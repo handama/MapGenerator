@@ -369,6 +369,7 @@ void RandomMapGenerator::ParseTmpBuffer(std::vector<TileCellAttr>& out,
             attr.flags36     = base[offset + 36];
             attr.terrainType = base[offset + 41];
             attr.rampType    = base[offset + 42];
+            attr.heightOffset = base[offset + 40];
             std::memcpy(&attr.extra4,  base + offset + 4,  4);
             std::memcpy(&attr.extra24, base + offset + 24, 4);
 

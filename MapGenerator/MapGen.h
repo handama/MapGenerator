@@ -442,6 +442,14 @@ struct GlobalMapOptions
     int vegetation;      // this[23]  Vegetation     RMGVegetationMinimums/Maximums[n3],
                          //                          clamped to 0..100, lo = min(lo, hi)
     int seed04C;         // this[29]  Seed           0 .. 0xFFFF - the map's random-seed label
+
+    // ---- [地形整形] 3 个移植侧参数（非原版） --------------------------------
+    // 都带默认值，保证任何构造路径（含 FA2sp 外部注入）都有确定值；读取处
+    // 一律再夹取一次区间。由 RollGlobalOptions 末尾从既有值推导，不消耗
+    // globalRng_，因此不会打乱原版参数序列。
+    int cliffMassifs  = 3;    // 1..6   独立台地（悬崖块体）目标数量
+    int cliffTerraces = 2;    // 1..3   每块台地的台阶层数（相邻层差恒为 4）
+    int coastMeander  = 60;   // 0..100 岸线曲折强度（越小越少海湾/岬角）
 };
 
 // ----------------------------------------------------------------------------
@@ -910,6 +918,7 @@ struct TileCellAttr
     bool          hasFrame;      // the TMP offset entry was non-zero
     unsigned char terrainType;   // extra[+41]
     unsigned char rampType;      // extra[+42]
+    unsigned char heightOffset;  // extra[+40]
     unsigned char flags36;       // extra[+36], read as a dword by sub_547150
     int           cellsInX;      // the TMP header, repeated per cell (sub_547150)
     int           cellsInY;      // the TMP header, repeated per cell (sub_547150)
@@ -994,6 +1003,21 @@ struct TiberiumInfo
 // One footprint cell outcome of a CliffSet piece stamped during PlaceCliffs
 // (genCode == -1). ok == 0 means the cell already carried a cliff-family tile
 // (a CliffRamp or an earlier CliffSet piece) and was skipped / aborted past.
+// 多格 isotile 的几何占位描述（原 MapGenRiver.cpp 文件内定义，现上提到头文件，
+// 让新翻译单元 MapGenTerrainShape.cpp 也能通过 FootprintForTile 查询，
+// 而不必直接引用那些 static const 数组）。
+//
+//   w / h   片体的格宽 / 格高
+//   mask    占位掩码，bit = row * w + col
+//   z       每个「占位格」相对锚点的 Level 偏移，按占用顺序排列（4 = 墙，0 = 脚）
+struct IsoFootprint
+{
+    int                w;
+    int                h;
+    unsigned long long mask;
+    signed char        z[24];
+};
+
 struct CliffStampOutcome
 {
     int16_t ox, oy;      // piece stamp origin
@@ -1004,9 +1028,55 @@ struct CliffStampOutcome
     uint8_t ok;         // 1 stamped, 0 blocked
 };
 
+// ============================================================================
+// [地形整形] 终态地形审计的统计结果（移植侧，非原版）
+//
+// 目的不是修地形，而是把「用户观感问题」变成可比的数字，让后续每一步改造
+// 都有前后对照。统计写入 rmg_diag.log，并缓存在 terrainAudit_ 里。
+// 全部基于最终 tile 网格线性扫描，O(N)。
+// ============================================================================
+struct TerrainAuditStats
+{
+    // ---- 基础格数 ----
+    int cells = 0;              // 菱形格总数
+    int waterCells = 0;         // 水族格
+    int shoreCells = 0;         // 岸片族格（ShorePieces 42 宽）
+    int cliffCells = 0;         // CliffSet 族格（40 宽）
+    int rampCells = 0;          // CliffRamps 族格（20 宽）
+    int waterCliffCells = 0;    // WaterCliffs 族格（28 宽）—— 本方案必须为 0
+    int bareCells = 0;          // 占位格（0 / 0xFFFF）
+    int highCells = 0;          // 高于基准面的格（台地面积）
+
+    // ---- 接缝缺陷（邻接代理判据；footprint 级判据在后续步骤接入）----
+    int cliffAdjWater = 0;      // CliffSet 格 8 邻有水
+    int cliffAdjShore = 0;      // CliffSet 格 8 邻有岸片格
+    int shoreAdjCliff = 0;      // 岸片格 8 邻有 CliffSet 格
+    int rampAdjWater = 0;       // CliffRamps 格 8 邻有水
+
+    // ---- 高度场 ----
+    int levelStepOver4 = 0;     // 4 邻 |ΔLevel| > 4 的边数（无法出图的落差）
+    int plateauBlocks = 0;      // 高于基准面的 4 邻连通块数
+    int cliffContourEdges = 0;
+    int cliffContourTurns = 0;
+    int cliffContourBends = 0;
+
+    // ---- 重复结构 ----
+    int cliffSlotKinds = 0;     // 实际用到的 CliffSet slot 种类（1..40）
+    int shoreVariantKinds = 0;  // 实际用到的岸片变体种类（1..42）
+    int longestCliffRun = 0;    // 同 tile 崖片沿 X / Y 的最长连续段
+    int longestShoreRun = 0;    // 同 tile 岸片沿 X / Y 的最长连续段
+
+    // ---- 终态 footprint 覆盖指标 ----
+    int cliffPartial = 0;       // 存活崖片 footprint 存在非崖格或越界缺格的片数
+    int fallbackPieces = 0;     // 降级成单格片的次数
+    int seamFixes = 0;          // 接缝裁决处理的片/格数
+};
+
 class RandomMapGenerator
 {
 public:
+    static constexpr int kMaxTerrainLevel = 12;
+
     RandomMapGenerator();
     ~RandomMapGenerator();
 
@@ -1226,6 +1296,103 @@ public:
     // more times later in the flow (after tiberium, before the hills, after the
     // LATs).
     void RecalculateCellAttributes();
+
+    // ========================================================================
+    // [地形整形] 移植侧新增 pass（实现全部在 MapGenTerrainShape.cpp）
+    //
+    // 设计约束：
+    //   * 任何新判定都不额外消耗 rng_，改用无状态坐标哈希 CoordHash，避免
+    //     一处抽取错位扩散到后续所有阶段（同种子必须仍可复现）。
+    //   * 崖片与水面的关系只按「落格集合是否重叠」判定，不设邻接距离阈值。
+    // ========================================================================
+
+    // 无状态坐标哈希：同格 + 同 salt 恒定。
+    static uint32_t CoordHash(int x, int y, uint32_t salt);
+
+    // 在 [base, base + count) 中按 hash 取一个变体，避开 avoid1 / avoid2。
+    // 用于替换 SelectShoreTile / PlaceCliffPiece / ResolveCliffVariant 里的
+    // roll % 3 与 roll & 1：原来那两处是纯白噪声，导致同一转角反复出现。
+    static int PickVariant(int base, int count, int avoid1, int avoid2,
+                           uint32_t hash);
+
+    // 终态地形审计（移植侧）：把观感问题量化成可比数字写进 rmg_diag.log。
+    // 当前只度量，不修改任何格。
+    void FinalTerrainAudit();
+
+    // 只读片体几何查询（实现在 MapGenRiver.cpp，族表所在翻译单元）。
+    const IsoFootprint* FootprintForTile(int tile) const;
+
+    // 海岸线不做任何改造：MeanderCoastline / FillSmallWaterPockets /
+    // SmoothCoastShape 三个 pass 已撤回（实现留在 MapGenTerrainShape.cpp 的
+    // #if 0 区块里作记录）。岸片组是 2x2 / 2x3 的固定几何，一旦改动水陆边界，
+    // 岸片就铺不全，观感反而更差。
+
+    // 多块多级台地：用坐标哈希派生种子 + 各向异性生长造出 1..6 块独立高地。
+    bool BuildCliffPlateaus();
+    void NormalizeTerrainDatum();
+
+    // 可砌墙边界修剪：台地边缘若低侧已被岸片/水占用（那里永远放不了崖壁），
+    // 就把该高格削回同级，只削相邻的一圈。必须在建 region 之前执行。
+    void TrimUnwallableCliffRim();
+
+    // 高度差收敛：禁止 4 邻 |ΔLevel| > 4 —— CliffMask 只认「恰好高 4」，
+    // 差 8 的边界根本不会出崖面。
+    void EnforceMaxLevelStep();
+
+    // 原版 Builder4..7 的等轴直带，保留多格端件与侧壁。
+    // lowId >= 0 指定外部低区（0 是有效编号）；-1 自动识别。
+    bool StraightRampAt(MapRegion* owner, MapCell* highCell, int lowId, bool preview = false, int span = 8);
+
+    // 沿连续崖线调度：以每50格一个出口为目标，并补覆盖空段；占地不可用处保留普通悬崖。
+    void PlaceStraightRamps();
+
+    // 默认只调度原版四向直带；关闭才运行旧角部级联。
+    static bool s_preferStraightRamps;
+
+    // [移植侧] 强制刻坡时放宽 RampRectClear 的整块区域检查（见 ConnectRegions）。
+    // 原版要求 (w+10)x(h+10) 的整块只属于两个区域，否则一次坡道都刻不出来；
+    // 开启后改为「只按高度判定」（每格必须是高区或低区的 Level），几何上更宽，
+    // 但仍不允许跨到第三种高度，避免白立面。
+    static bool s_relaxRampRect;
+
+    // 低桥（覆盖物 74..101）：在水面宽度 ≤3 的窄水道上架桥。
+    //
+    // 这**不是** BridgeSet 高架桥（那种需要抬高地形 + 两端引道），而是纯覆盖物
+    // 组成的低桥：两端落在同高程的平坦陆格上，中间跨水，地形不参与承重。
+    // 原版在 `LinkSameLevelRegions` 里已经写了这套码（74+col%4 / 92 / 94 /
+    // 96 / 98 + OverlayData），但它只在「同一片水域恰好同时挨着两个够大的
+    // 同高程陆区」时才尝试，河流一窄几乎不触发。这里单独扫一遍补上。
+    void PlaceLowBridges();
+
+    // 区域连通（仅内陆 / 山地）：把互相走不通的高地之间切出通道。
+    //
+    // 为什么需要：原版的坡道/桥梁是被「出生点必须彼此可达」这条玩法约束驱动
+    // 出来的；本项目去掉出生点逻辑后就没有任何压力，于是坡道全靠碰运气。
+    // 这里改成显式的连通 pass：按真实可走性（同高程，或经坡道格）切分连通块，
+    // 再把「只能翻崖才能过去」的相邻块之间切出一道可走的落差通道。
+    void ConnectRegions();
+
+    // 崖线曲折：在长直崖段上把外侧低格抬高 4，形成凸出的崖角。
+    // 注意：它会主动制造拐角，与「减少拐角重复」的目标相反，目前已从
+    // MakeRegions 的调用序列里停用（保留实现，需要时可再挂回去）。
+    void RoughenCliffEdges();
+
+    // 崖线整形：在**高程场**（Level）上把台地边界推平，减少拐角片的数量。
+    //
+    // 为什么只动 Level：等距砖里崖线只要转向就是转角片，锯齿状边界必然满是
+    // 拐角，靠「换变体」永远治不好。这里和高程场打交道，不写任何 tile，
+    // 因此不会碰到岸片/坡道那套几何。
+    void SmoothCliffShape();
+
+    // 落格预检：该 slot 的 footprint 是否全部可写（不覆盖水 / 岸片 / 他族格）。
+    bool CliffFootprintFits(const MapCell* anchor, int slot) const;
+
+    // 接缝裁决：崖片落格覆盖水/岸片的一律整片回退，裸格补绿地。
+    void ResolveTerrainSeams();
+
+    // 崖片重建已撤回（实现留在 MapGenTerrainShape.cpp 的 #if 0 区块里作记录）。
+    // 原因：原版的崖片贪心覆盖只是把「重复拐角」换成「大块重复」，并没有解决
+    // 用户关心的拐角问题，反而把现有崖面打乱。原版值得借鉴的是**坡道**构造。
 
     // MapClass::GetMoveError (0x56d230) - the movement cost of a cell for one
     // MovementZone: MovementZones[zone][LevelAndPassability[idx].ZoneArrayIndex],
@@ -1807,6 +1974,9 @@ public:
     int GetShorePiecesDebug() const { return shorePieces_; }
     int GetGreenTileDebug() const { return greenTileIndex_; }
 
+    // [地形整形] 最近一次 FinalTerrainAudit 的结果（Done 阶段填充）。
+    const TerrainAuditStats& GetTerrainAuditStats() const { return terrainAudit_; }
+
     R250Random& RNG() { return rng_; }
 
     // Diamond existence test (MapClass::CreateEmptyMap):
@@ -1822,6 +1992,7 @@ public:
     }
 
 private:
+    friend struct TerrainTests;
     MapSizeResult CalcMapSize(const MapGenConfig& cfg) const;
     void InitCells();
     void InitWorkArray();
@@ -2298,6 +2469,15 @@ private:
     // ---- region system (Init regions / Making regions) ----
     std::vector<MapRegion*> regions_;   // vanilla dword_ABDF94 + count dword_ABDFA0
     int regionIdCounter_;               // vanilla dword_ABED14: the next region id
+
+    // ---- [地形整形] 终态地形审计结果（见 TerrainAuditStats）----
+    TerrainAuditStats terrainAudit_;
+
+    // ---- [地形整形] 落崖 / 接缝的计数器 ----
+    int cliffPieceFail_ = 0;      // 落片失败但不中止的次数（PlaceCliffs）
+    int cliffFallbackUsed_ = 0;   // 多格片放不下、降级成单格片的次数
+    int seamFixes_ = 0;           // ResolveTerrainSeams 实际改动的片/格数
+    int shorePieceFails_ = 0;     // 岸片落片失败次数（不再中止整条 pass）
 
     // MapClass::InvalidCell sentinel: returned by CellAt when the requested
     // slot is null / out of range. Only MapCoords is meaningful (stamped with

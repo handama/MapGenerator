@@ -16,7 +16,14 @@
 #include "pch.h"
 #include "MapGen.h"
 #include "MapGenAtanTable.h"
+#include <algorithm>
 #include <cmath>
+
+// 旧版对比开关；正常生成始终使用严格的区域与高度检查。
+bool RandomMapGenerator::s_relaxRampRect = false;
+
+// 默认只调度原版四向直带；失败时不再回退绕弯的角部构造。
+bool RandomMapGenerator::s_preferStraightRamps = true;
 
 // ---------------------------------------------------------------------------
 // The region size gate (0x58ed89 - 0x58edae) multiplies three values that all
@@ -156,6 +163,21 @@ int PackCoords(CellStruct c)
 //   N (0,-1)  NE (1,-1)  E (1,0)  SE (1,1)  S (0,1)  SW (-1,1)  W (-1,0)  NW (-1,-1)
 const int16_t kDirX[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
 const int16_t kDirY[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+
+// [原版对齐] 坡道的两个 port-only 守卫（A 独有，原版没有）默认关闭。
+//
+// 这两条都会把「已经刻好的坡道」整块撤销：
+//   1. RampRectClear 里「坡带 2 格内有第三片更高的高原 → 拒绝」；
+//   2. CarveRampAt 里「刻完回头验：坡肩把 owner 高地切成两块 → 整块还原」
+//      与「坡顶侧向 2 格内有另一片等高高地 → 整块还原」。
+// 生效时坡道被大量撤销（用户报「原版坡道好看很多 / 现在几乎看不到」）。
+// 设 RMG_RAMPGUARD=1 可恢复旧行为做对比。
+static bool RampGuardsEnabled()
+{
+    char buf[8] = {};
+    const DWORD n = ::GetEnvironmentVariableA("RMG_RAMPGUARD", buf, sizeof(buf));
+    return n > 0 && buf[0] != '0';
+}
 
 // The global n0x64 @0xABE044 that sub_5905D0 gates the ramp count on is the RMG
 // instance's this[27] (base 0xABDFD8 + 0x6C = 0xABE044): sub_597260 rolls it as
@@ -924,13 +946,15 @@ void RandomMapGenerator::ReseedRegions()
     AssignRemainingCells(0);                          // 0x58efcb - 0x58f02b
 
     // ---- 5. Adjacency and ramps (0x58f033 - 0x58f0aa) ---------------------
-    if (pass)                                         // 0x58f038
+    if (pass || s_preferStraightRamps)
     {
         for (size_t j = 0; j < regions_.size(); ++j)  // 0x58f04b sub_58F0C0
             LinkRegionNeighbours(regions_[j]);
 
         // [SNAPSHOT-OFF] SaveStageSnapshot("LinkRegionNeighbours");
-        for (size_t j = 0; j < regions_.size(); ++j)
+        if (s_preferStraightRamps)
+            PlaceStraightRamps();
+        for (size_t j = 0; !s_preferStraightRamps && j < regions_.size(); ++j)
         {// 0x58f069 sub_5905D0
             CarveRegionRamps(regions_[j]); 
             // [SNAPSHOT-OFF] std::string fileName = std::string("CarveRegionRamps") + std::to_string(j);
@@ -983,7 +1007,7 @@ void RandomMapGenerator::ReseedRegions()
 // inlined below.
 bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 {
-    if (cell == nullptr || workCells_ == nullptr)
+    if (cell == nullptr || workCells_ == nullptr || IsRampArtCell(cell))
         return true;
 
     const int mask = CliffMask(cell);                     // 0x5790xx sub_579B70
@@ -1048,6 +1072,8 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
         if (mark > 0 && mark != mode && mode != -1)       // 0x5791xx
             return false;
 
+        if (cell->Level + 4 > kMaxTerrainLevel)
+            return false;
         cell->Level += 4;                                 // 0x5792xx
         own.data[14] = mode;                              // 0x5792xx sub_5A0090
 
@@ -1101,7 +1127,7 @@ int RandomMapGenerator::CliffMask(const MapCell* cell)
         const MapCell* n = CellAt(nx, ny);
         if (n->Level != level + 4)                        // exactly one level up
             continue;
-        if (IsCliffFamilyTile(n))                         // !sub_4863D0(n)
+        if (IsCliffFamilyTile(n))
             continue;
         mask |= kBit[d];
     }
@@ -1322,6 +1348,7 @@ void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
 
         int attempts = 0;                                 // vanilla's n100 / v44
         int carved = 0;                                   // vanilla's v40
+        (void)attempts;
 
         unsigned int roll;
         do
@@ -1349,7 +1376,7 @@ void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
             }
             while (ramps > 2);
         }
-        const int want = static_cast<int>(ramps) + 1;     // 0x5907xx (v45)
+        int want = static_cast<int>(ramps) + 1;     // 0x5907xx (v45)
 
         const bool regionIsHigher = other->level <= region->level;   // 0x5907xx
         const int higherId = regionIsHigher ? region->id : other->id;
@@ -1360,15 +1387,22 @@ void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
             continue;
         const std::vector<CellStruct> list = CollectRegionBoundary(higher);  // 0x5908cd
 
-        // Port tuning (user request 2026-10-01): the roll gate above
-        // (accessibility) already grants 2-3 ramp slots for most pairs; the
-        // vanilla 100-try sampling budget is kept on purpose. A test with 200
-        // tries did reach more boundary points, but the late-sampled strips
-        // landed with their L4 band foot right against a DIFFERENT cliff
-        // facade (ramps are carved before PlaceCliffs, so the strip clearance
-        // cannot see that later cliff) - producing two-level ramp/cliff
-        // clashes. Staying at 100 avoids those while the raised gate still
-        // boosts ramp frequency wherever the geometry is clean.
+        // [地形整形] 原版每条相邻对只给 1..3 条坡道，实测「斜坡仍然太稀」。
+        // 改为按高区边界的周长增长，下限 3 —— 长崖线上大约每 20 格一条。
+        {
+            const int perimeter = static_cast<int>(list.size());
+            int byPerimeter = 3 + perimeter / 20;
+            if (byPerimeter > 10) byPerimeter = 10;
+            if (byPerimeter > want)
+                want = byPerimeter;
+        }
+
+        // [原版对齐] 选点回到原版控制流：从区域边界点里**随机取样**，最多 100 次，
+        // `ratio = 尝试次数 * 0.01` 让 RampMask 的门槛从 15 逐步放宽到 5。
+        //
+        // 之前这里被改成「采样若干候选 + 评分排序 + 每个只试一次」，既减少了
+        // 尝试次数、又全程用最严门槛，坡道几乎全被拒。原版就是靠这 100 次
+        // 随机 + 逐步放宽，才既保证数量又能挑到合适的落点。
         const int kMaxRampAttempts = 100;
         while (carved < want)
         {
@@ -1387,7 +1421,7 @@ void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
 
                 const CellStruct c = list[static_cast<size_t>(idx)];
                 if (IsWithinUsableArea(c, true))          // 0x59099x
-                    carved += (CarveRampAt(region, c, lowerId,
+                    carved += (CarveRampAt(higher, c, lowerId,
                                            attempts * 0.01f) != 0);  // 0x590970
             }
             ++attempts;                                   // v44 = ++n100
@@ -1448,6 +1482,10 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 {
     const int x = coords.X;
     const int y = coords.Y;
+    if (owner == nullptr)
+        return 0;
+    if (s_preferStraightRamps)
+        return StraightRampAt(owner, GetCellAt(x, y), regionId) ? 1 : 0;
 
     bool ok = true;                                       // 0x590974 (flag[0] = 1)
     const int mask = RampMask(coords, ok, regionId, ratio);   // 0x590981 sub_590FD0
@@ -1544,7 +1582,9 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         return blocks;
     };
 
-    const int ownerHighBlocksBefore = countOwnerHighBlocks();
+    // 只有开启守卫时才需要这个基线（关掉时省掉一次 57x57 BFS）。
+    const int ownerHighBlocksBefore =
+        RampGuardsEnabled() ? countOwnerHighBlocks() : 0;
 
     std::vector<MapCell> snapCells(static_cast<size_t>(snapW) * snapH);
     std::vector<unsigned char> snapHas(static_cast<size_t>(snapW) * snapH, 0);
@@ -1677,6 +1717,11 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         if (builderResult == 0)
             return 0;
 
+        // [原版对齐] 原版刻完坡道就直接验收，没有这两道撤销。默认直通，
+        // 否则坡道会被成片撤销（这正是「几乎看不到坡道」的第二个原因）。
+        if (!RampGuardsEnabled())
+            return builderResult;
+
         int clashX = 0, clashY = 0, clashSlope = 0;
         if (sideHighClash(clashX, clashY, clashSlope))
         {
@@ -1694,6 +1739,11 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     CellStruct from;
     CellStruct to;
+
+    // [地形整形] s_preferStraightRamps 时整段跳过角部级联，直接走下面的直边流程。
+    const bool skipCornerBranches = s_preferStraightRamps;
+    if (!skipCornerBranches)
+    {
 
     if (!carved && (mask & 0x82) == 0x82 && (mask & 0x38) == 0)
     {
@@ -1815,8 +1865,12 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         carved = acceptBuilder(RampBuilder7(owner, from, to, regionId));        // 0x590cxx sub_5910F0
     }
 
+    }   // end of the corner cascade (skipped when s_preferStraightRamps)
+
     // The second sweep the vanilla runs only for the later tries (ratio > 0.5).
-    if (ratio > 0.5f && carved == 0)                      // 0x590d7x
+    // 这一遍才是「直边」坡道：四条对称直带，不平移、不抖动（只在 Y/X 上 ±1）。
+    // s_preferStraightRamps 时无条件进入，因为上面那一段已经被跳过。
+    if ((ratio > 0.5f || skipCornerBranches) && carved == 0)   // 0x590d7x
     {
         if ((mask & 0x08) == 0)                           // the mask skips this strip
         {
@@ -1852,6 +1906,16 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                 }
             }
         }
+    }
+
+    // [地形整形] 直带无解时退回角部级联：保证连通率不比原来差。
+    // 递归一次即可（内层会把标志清掉，不会再递归）。
+    if (skipCornerBranches && carved == 0)
+    {
+        s_preferStraightRamps = false;
+        carved = CarveRampAt(owner, coords, regionId, ratio);
+        s_preferStraightRamps = true;
+        return carved;
     }
 
     return carved;
@@ -2005,7 +2069,10 @@ void RandomMapGenerator::SetWorkMark(CellStruct coords, int value)
 bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, int h,
                                        int targetId)
 {
-    if (owner == nullptr || workCells_ == nullptr)
+    if (owner == nullptr || workCells_ == nullptr || w <= 0 || h <= 0)
+        return false;
+    const MapRegion* target = FindRegionById(targetId);
+    if (target == nullptr || owner->id == targetId || owner->level - target->level != 4)
         return false;
 
     const CellStruct c0{ static_cast<int16_t>(x), static_cast<int16_t>(y) };
@@ -2014,19 +2081,62 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
     const CellStruct c3{ static_cast<int16_t>(x + w - 1), static_cast<int16_t>(y + h - 1) };
     if (!IsWithinUsableArea(c0, true) || !IsWithinUsableArea(c1, true)
         || !IsWithinUsableArea(c2, true) || !IsWithinUsableArea(c3, true))
+    {
+        DiagLog("RAMP-REJECT bounds=(%d,%d,%d,%d) owner=%d L%d", x, y, w, h, owner->id, owner->level);
         return false;
+    }
 
     const int side = size_.workSide;
+
+    // [移植侧] 强制刻坡（ConnectRegions 调用）时放宽这块检查：
+    // 原版要求整块只属于 owner / target 两个区域。台地一多，这个矩形必然
+    // 跨到第三个区域，坡道一次都刻不出来 —— 这是「斜坡极其罕见」的结构性
+    // 原因。放宽后只按**高度**判定：每格必须是高区的 Level 或低区的 Level，
+    // 几何上更宽，但不会跨到第三种高度（那种才会拼出白立面）。
+    if (s_relaxRampRect)
+    {
+        const MapRegion* tgt = FindRegionById(targetId);
+        const int lowLevel = (tgt != nullptr) ? tgt->level : owner->level - 4;
+        for (int row = y; row < y + h; ++row)
+        {
+            for (int col = x; col < x + w; ++col)
+            {
+                if (!CellExists(static_cast<int16_t>(col),
+                                static_cast<int16_t>(row)))
+                    continue;
+                const MapCell* mc = CellAt(static_cast<int16_t>(col),
+                                           static_cast<int16_t>(row));
+                if (mc == nullptr)
+                    return false;
+                if (mc->Level != owner->level && mc->Level != lowLevel)
+                    return false;
+                if (!IsPlaceholderTile(mc) || IsWaterTile(mc))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     for (int row = y; row < y + h; ++row)
     {
         for (int col = x; col < x + w; ++col)
         {
             const int mark = workCells_[col + side * row].data[14];
             if (mark != owner->id && mark != targetId)      // 0x5941xx
+            {
+                DiagLog("RAMP-REJECT foreign=(%d,%d) mark=%d owner=%d target=%d", col, row, mark, owner->id, targetId);
                 return false;
-            if (!IsPlaceholderTile(CellAt(static_cast<int16_t>(col),
-                                          static_cast<int16_t>(row))))
-                return false;                               // sub_486380
+            }
+            const MapCell* cell = GetCellAt(col, row);
+            if (cell == nullptr || !IsPlaceholderTile(cell) || IsWaterTile(cell)
+                || cell->SlopeIndex != 0
+                || (mark == owner->id && cell->Level != owner->level)
+                || (mark == targetId && cell->Level != target->level))
+            {
+                DiagLog("RAMP-REJECT cell=(%d,%d) tile=%d L%d owner=%d target=%d", col, row,
+                        cell ? cell->IsoTileTypeIndex : -1, cell ? cell->Level : -1, owner->id, targetId);
+                return false;
+            }
         }
     }
 
@@ -2039,6 +2149,7 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
     // white triangle (observed up to two rows away, e.g. rmg_090008 where a
     // 386 band and a later cliff23 collided). One-level ramp-top touches (L7
     // vs L8) and the owner/target regions stay accepted.
+    if (RampGuardsEnabled())
     {
         const MapRegion* tgt = FindRegionById(targetId);
         const int lowLevel = (tgt != nullptr) ? tgt->level : owner->level - 1;
@@ -2056,7 +2167,10 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
                 const MapCell* mc = CellAt(static_cast<int16_t>(col),
                                            static_cast<int16_t>(row));
                 if (mc != nullptr && mc->Level >= highEnough)
+                {
+                    DiagLog("RAMP-REJECT rim=(%d,%d) mark=%d L%d owner=%d target=%d", col, row, m, mc->Level, owner->id, targetId);
                     return false;
+                }
             }
         }
     }
@@ -2843,7 +2957,7 @@ int RandomMapGenerator::RampBuilder5(MapRegion* owner, CellStruct from, CellStru
     const int maxY = (from.Y >= to.Y) ? from.Y : to.Y;
     const int blockX = to.X - 4;
     const int blockY = minY - 7;
-    const int blockW = from.X - to.X + 8;
+    const int blockW = from.X - to.X + 9;
     const int blockH = maxY - minY + 11;
     if (!RampRectClear(owner, blockX, blockY, blockW, blockH, targetId))  // 0x591dxx
         return 0;
@@ -3228,8 +3342,8 @@ int RandomMapGenerator::RampBuilder7(MapRegion* owner, CellStruct from, CellStru
     const int maxY = (from.Y >= to.Y) ? from.Y : to.Y;
     const int blockX = from.X - 5;
     const int blockY = minY - 3;
-    const int blockW = to.X - from.X + 9;
-    const int blockH = maxY - minY + 11;
+    const int blockW = to.X - from.X + 10;
+    const int blockH = maxY - minY + 13;
     if (!RampRectClear(owner, blockX, blockY, blockW, blockH, targetId))  // 0x5911xx
         return 0;
 
@@ -4154,6 +4268,8 @@ void RandomMapGenerator::FixCliffLevels()
                 || !IsPlaceholderTile(cell))
                 continue;                                 // 0x5a1bea
 
+            if (cell->Level + 4 > kMaxTerrainLevel)
+                continue;
             cell->Level += 4;                             // 0x5a1bfc
             mark(cell) = mark(west);                      // 0x5a1c45
         }
@@ -4203,7 +4319,8 @@ void RandomMapGenerator::PlaceCliffs()
     // ---- 3. Preview reset (sub_4A8BF0) ------------------------------------
     ResetPreviewState();
 
-    bool pass = true;                                     // vanilla v2
+    // vanilla 用一个共享的 `pass` 标志在两遍之间「一失败就停」；本移植改成
+    // 逐格记录（cliffPieceFail_），所以这里不再需要那个变量。
 
     // ---- 4. Pass 1: fill the depressions (sub_579010) ---------------------
     {
@@ -4211,9 +4328,11 @@ void RandomMapGenerator::PlaceCliffs()
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!pass)
-                break;
-            pass = CliffPass(cell, -1);                   // sub_579010
+            // [地形整形] 原版在这里 `pass = CliffPass(...)` + `if (!pass) break;`，
+            // 一次失败就会中止整条扫描，西北方向剩下的崖线全部不铺。改成
+            // 「记录失败继续扫」：填洼是逐格独立的局部操作，没有必须停下的理由。
+            if (!CliffPass(cell, -1))                     // sub_579010
+                ++cliffPieceFail_;
         }
     }
 
@@ -4223,10 +4342,12 @@ void RandomMapGenerator::PlaceCliffs()
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!pass)
-                break;
             if (cell->SlopeIndex == 0 && IsPlaceholderTile(cell))
-                pass = PlaceCliffPiece(cell, -1);         // sub_579620
+            {
+                // 同上：落一片失败只是这一格没有崖面，不应该吞掉后面的整条崖线。
+                if (!PlaceCliffPiece(cell, -1))           // sub_579620
+                    ++cliffPieceFail_;
+            }
         }
     }
 
@@ -4284,8 +4405,30 @@ void RandomMapGenerator::PlaceCliffs()
 // Returns false to stop the driver's walk.
 bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
 {
+    // [地形整形] roll 仍然照抽：它原本同时决定「变体」和两处朝向二选一。
+    // 抽取保留是为了不打乱后续阶段的 RNG 序列；变体本身改由坐标哈希决定，
+    // 因为纯白噪声会让同一处转角反复选中同一个变体（用户报的重复结构）。
     const int roll = rng_.RandomFloatRange(0, 5);         // 0x579630 sub_598030
-    const int mask = CliffMask(cell);                     // 0x579645 sub_579B70
+    (void)roll;
+    const int mask = CliffMask(cell);
+
+    const int px = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
+    const int py = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
+    const uint32_t hash = CoordHash(px, py, 0xC11FF5EAu);
+
+    // 相邻已落崖片的 slot：变体选择主动避开它们，避免同型片连续重复。
+    auto neighbourCliffSlot = [this](int x, int y) -> int
+    {
+        const MapCell* n = GetCellAt(x, y);
+        if (n == nullptr || shoreTileIndex_ < 0)
+            return -1;
+        const int t = n->IsoTileTypeIndex;
+        if (t < shoreTileIndex_ || t >= shoreTileIndex_ + 40)
+            return -1;
+        return t - shoreTileIndex_ + 1;
+    };
+    const int avoid1 = neighbourCliffSlot(px - 1, py);
+    const int avoid2 = neighbourCliffSlot(px, py - 1);
 
     int slot = 0;                                         // vanilla n34
 
@@ -4302,7 +4445,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         if ((southMask & 0x20) != 0 || (eastMask & 0x80) != 0)
             slot = 34;
         else
-            slot = roll % 3 + 9;
+            slot = PickVariant(9, 3, avoid1, avoid2, hash);
         if (slot <= 0)                                    // LABEL_81
             return true;
         goto place;
@@ -4323,7 +4466,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
                 slot = 18;
                 goto place;
             }
-            slot = roll % 3 + 15;
+            slot = PickVariant(15, 3, avoid1, avoid2, hash);
         }
         else if ((mask & 8) != 0)                         // S set
         {
@@ -4331,13 +4474,13 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
             const int seMask   = CliffMask(GetNeighbourCell(cell, 3));
             if ((mask & 4) == 0 || (mask & 3) != 0 || (eastMask & 0xA) == 0xA)
             {
-                if ((mask & 6) != 0 || (seMask & 8) != 0 || (roll & 1) == 0)
+                if ((mask & 6) != 0 || (seMask & 8) != 0 || ((hash >> 5) & 1u) == 0)
                     slot = 26;
                 else
                     slot = 21;
                 goto place;
             }
-            slot = roll % 3 + 23;
+            slot = PickVariant(23, 3, avoid1, avoid2, hash);
         }
         else if ((mask & 0x80) != 0)                      // N set
         {
@@ -4347,7 +4490,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
                 slot = 8;
                 goto place;
             }
-            slot = roll % 3 + 5;
+            slot = PickVariant(5, 3, avoid1, avoid2, hash);
         }
         else
         {
@@ -4365,12 +4508,12 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         const int seMask    = CliffMask(GetNeighbourCell(cell, 3));
         if ((mask & 4) != 0 && (mask & 0x18) == 0 && (southMask & 0xA) != 0xA)
         {
-            slot = roll % 3 + 35;
+            slot = PickVariant(35, 3, avoid1, avoid2, hash);
             if (slot <= 0)                                // LABEL_44 -> LABEL_81
                 return true;
             goto place;
         }
-        if ((mask & 0xC) != 0 || (seMask & 2) != 0 || (roll & 1) == 0)
+        if ((mask & 0xC) != 0 || (seMask & 2) != 0 || ((hash >> 6) & 1u) == 0)
             slot = 38;
         else
             slot = 1;
@@ -4381,13 +4524,13 @@ tail:
     // LABEL_73 - the shared tail for a cell with neither E, W, S nor N set.
     if ((mask & 1) != 0) { slot = 2; goto place; }        // NE
     if ((mask & 4) != 0)
-        slot = (roll & 1) + 29;                           // SE
+        slot = 29 + static_cast<int>((hash >> 5) & 1u);   // SE
     else
     {
         if ((mask & 0x10) != 0) { slot = 22; goto place; }  // SW
         if ((mask & 0x40) == 0)                           // no NW either
             return true;
-        slot = roll % 3 + 12;
+        slot = PickVariant(12, 3, avoid1, avoid2, hash);
     }
     if (slot <= 0)                                        // LABEL_81
         return true;
@@ -4434,6 +4577,37 @@ place:
                 slot, cx, cy, cell->Level);
         return true;
     }
+
+    // ---- [地形整形] 落格预检 + 单格降级链 ---------------------------------
+    // PlaceIsoTile 的语义是「逐格写，遇到第一格写不进去就整片放弃」，多格崖片
+    // 因此会留下半截墙。这里先确认整片可写再落；放不下就退到 1×1 的墙头片
+    // （只占锚点一格，几乎总能落），而不是把这一格留成裸格。
+    //
+    // 判据只有「落格集合不重叠」：不覆盖水格、不覆盖岸片格、不覆盖他族格。
+    // 不判邻接，因此崖壁可以紧贴岸线外侧落。
+    if (!CliffFootprintFits(cell, slot))
+    {
+        // 全 1×1 的墙头片：z=4，落一格就能补住一段落差。
+        static const int fallbackSlots[8] = {38, 34, 33, 39, 40, 26, 29, 30};
+        int fallback = 0;
+        for (int candidate : fallbackSlots)
+        {
+            if (!CliffFootprintFits(cell, candidate)) continue;
+            fallback = candidate;
+            break;
+        }
+        if (fallback == 0)
+        {
+            // 连单格片都放不下：这一格保持裸地，交给 ResolveTerrainSeams 收尾。
+            ++cliffPieceFail_;
+            return true;
+        }
+        DiagLog("CLIFF-FALLBACK slot=%d -> %d anchor=(%d,%d)",
+                slot, fallback, px, py);
+        slot = fallback;
+        ++cliffFallbackUsed_;
+    }
+
     currentBuildingType_ = shoreTileIndex_ + slot - 1;    // CliffSet + slot - 1
     SetFoundationCenter(CellStruct{                       // anchor table is all 0,
         static_cast<int16_t>(cell->MapCoords & 0xFFFF),   // so the anchor is the

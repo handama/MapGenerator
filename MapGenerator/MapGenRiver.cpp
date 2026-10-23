@@ -1492,14 +1492,23 @@ bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag)
         FillUnsolvableShoreCorners(genCode);
 
     // Pass 3: shore tile selection, first round.
+    //
+    // [地形整形] 原版把 SelectShoreTile 的返回值直接写回 ok 并在下一轮 break：
+    // 只要有**一格**的岸片放不下，整个第 3、4 遍 pass 全部放弃，全图一条岸片
+    // 都不铺。实测海图 water=14000+ 却 shore=0 就是这条路径。落片失败是逐格
+    // 的局部问题（那一格没有合适的 2x2/2x3 片），不该升级成全图失败。
+    // 这里改成：逐格尝试，失败只计数并跳过，pass 照常继续。
+    bool shoreOk = true;
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!ok)
-                break;
-            ok = SelectShoreTile(cell, 1, genCode, flag);
+            if (!SelectShoreTile(cell, 1, genCode, flag))
+            {
+                shoreOk = false;
+                ++shorePieceFails_;
+            }
         }
         // [SNAPSHOT-OFF] SaveStageSnapshot("SelectShoreTile");
     }
@@ -1510,14 +1519,19 @@ bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag)
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!ok)
-                break;
-            ok = SelectShoreTile(cell, 2, genCode, flag);
+            if (!SelectShoreTile(cell, 2, genCode, flag))
+            {
+                shoreOk = false;
+                ++shorePieceFails_;
+            }
         }
         // [SNAPSHOT-OFF] SaveStageSnapshot("SelectShoreTile2");
     }
 
-    return ok;
+    if (!shoreOk && ok)
+        DiagLog("SHORE-PIECE-FAIL count=%d g=%d", shorePieceFails_, genCode);
+
+    return ok && shoreOk;
 }
 
 // ---------------------------------------------------------------------------
@@ -2144,7 +2158,7 @@ int RandomMapGenerator::CleanupTile(MapCell* cell, int genCode)
 //             else        roll % 3 + 17
 //        none of 0x02 / 0x20 / 0x08 / 0x80 -> the LABEL_61 fallback
 //        (0x57b0ed): (roll&1)+35 if (mask&1), +33 elif (mask&4),
-//        +39 elif (mask&0x10), +37 elif (mask&0x40), else return true.
+//        +39 elif (mask&0x10), +37 elif (mask&0x40), else return true
 //   3. n12 <= 0 -> return true  (0x57b125, 0x57b127). Unreachable in practice
 //      (every computed n12 is > 0); kept for fidelity.
 //
@@ -2382,14 +2396,6 @@ CellStruct RandomMapGenerator::SetFoundationCenter(CellStruct target)
 // (row * w + col)) and the per-cell Z offsets (frame+0x28) of the OCCUPIED
 // cells in row-major order (empty cells contribute no entry, so the Z array is
 // indexed by the occupied-cell counter).
-struct IsoFootprint
-{
-    int                w;
-    int                h;
-    unsigned long long mask;
-    signed char        z[24];
-};
-
 // 42 entries, k = tile - shorePieces_ (shore01 .. shore42). Tiles 41 and 42
 // are the two irregular pieces; all the others are full rectangles. The whole
 // shore set has Z = 0 on every cell, so the Z arrays stay empty.
@@ -2711,6 +2717,15 @@ static const IsoFootprint* FindFamilyFootprint(
     return nullptr;
 }
 
+// [地形整形] 公开的只读查询入口：新翻译单元（MapGenTerrainShape.cpp）用它拿到
+// 片体几何，用于「落格预检」与「接缝裁决」，无需触碰本文件里的 static 数组。
+const IsoFootprint* RandomMapGenerator::FootprintForTile(int tile) const
+{
+    return FindFamilyFootprint(tile, shorePieces_, shoreTileIndex_,
+                               waterCliffsIndex_, destroyableCliffsIndex_,
+                               waterFamily4Base_);
+}
+
 // The two 42-entry variant tables sub_57B440 consults when an existing shore
 // piece and the one being placed share a cell: dword_82A7F4 @0x82A7F4 ("side"
 // id per shore variant) and dword_82A89C @0x82A89C (turn id), both int[42] read
@@ -2831,6 +2846,14 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
         return false;                                 // no image: 0x57b486
     if (fp->h <= 0)
         return true;                                  // 0x57b49c
+    if (shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40
+        && !CliffFootprintFits(GetCellAt(foundationPreview_.CenterCell.X,
+                                        foundationPreview_.CenterCell.Y),
+                               tile - shoreTileIndex_ + 1))
+    {
+        if (placed) *placed = false;
+        return false;
+    }
 
     TileFamilyBases families;
     families.cliff       = shoreTileIndex_;           // CliffSet
@@ -3118,8 +3141,8 @@ void RandomMapGenerator::RepairCliffPieces()
                 MapCell* top = CellAt(first.ox, first.oy);
                 MapCell* foot = CellAt(first.ox,
                                        static_cast<int16_t>(first.oy + 1));
-                if (stillHoldsPiece(top, slot) && top->Level >= 7
-                    && stillHoldsPiece(foot, slot) && foot->Level <= 5)
+                if (stillHoldsPiece(top, slot) && stillHoldsPiece(foot, slot)
+                    && top->Level == foot->Level + 4)
                 {
                     writeTile(first.ox, first.oy, tVStrip, 0);
                     writeTile(first.ox, first.oy + 1, tVStrip, 1);
@@ -3425,7 +3448,7 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
     const auto write = [&](int x, int y, int tile, int height, int level)
     {
         MapCell* c = CellAt(static_cast<int16_t>(x), static_cast<int16_t>(y));
-        if (c == nullptr || !IsPlaceholderTile(c))
+        if (c == nullptr || !IsPlaceholderTile(c) || level < 0 || level > kMaxTerrainLevel)
             return;
         DiagLog("CLIFF-TRIM slot=%d (%d,%d) -> t%d/h%d L%d",
                 slot, x, y, tile, height, level);
@@ -3895,17 +3918,23 @@ void RandomMapGenerator::PlaceWaterDetailTile(int tileIndex, int packedCoords,
     if (fp == nullptr)
         return;                                       // no image: 0x5a6c32
 
+    const TileCellAttr* first = TileCellAttrAt(tileIndex, 0);
+    const int width = first != nullptr ? first->cellsInX : fp->w;
+    const int rows = first != nullptr ? first->cellsInY : fp->h;
     const int anchorX = static_cast<int16_t>(packedCoords & 0xFFFF);
     const int anchorY = static_cast<int16_t>((uint32_t)packedCoords >> 16);
     int zIndex = 0;                                   // occupied-cell counter
 
-    for (int row = 0; row < fp->h; ++row)             // CellsInY
+    for (int row = 0; row < rows; ++row)
     {
-        for (int col = 0; col < fp->w; ++col)         // CellsInX
+        for (int col = 0; col < width; ++col)
         {
-            if (((fp->mask >> (row * fp->w + col)) & 1ULL) == 0)
-                continue;                             // frame == null: 0x5a6ce2
-            const int z = fp->z[zIndex];
+            const int subCell = col + row * width;
+            const TileCellAttr* attr = TileCellAttrAt(tileIndex, subCell);
+            if (first != nullptr ? attr == nullptr || !attr->hasFrame
+                : ((fp->mask >> subCell) & 1ULL) == 0)
+                continue;
+            const int z = attr != nullptr ? attr->heightOffset : fp->z[zIndex];
             ++zIndex;
 
             const int16_t x = static_cast<int16_t>(anchorX + col);
@@ -3914,11 +3943,11 @@ void RandomMapGenerator::PlaceWaterDetailTile(int tileIndex, int packedCoords,
                 continue;
 
             MapCell* cell = CellAt(x, y);
-            cell->Height           = col + row * fp->w;   // 0x5a6cea
-            cell->IsoTileTypeIndex = tileIndex;           // 0x5a6cf4
-            if (level != -1)                              // 0x5a6cfa
-                cell->Level = level + z - 4;              // + frame[+0x28]
-            cell->SlopeIndex       = 0;                   // frame[+0x2A]: not tabulated
+            cell->Height           = subCell;
+            cell->IsoTileTypeIndex = tileIndex;
+            if (level != -1)
+                cell->Level = level + z - 4;
+            cell->SlopeIndex = attr != nullptr ? attr->rampType : 0;
             WorkAt(x, y).data[14] = genCode;              // 0x5a6d3a
         }
     }

@@ -50,6 +50,9 @@
     <ClCompile Include="MapGenMakingSub.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="MapGenTerrainShape.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="MapGenRecalc.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

@@ -74,18 +74,48 @@ void RandomMapGenerator::MakeRegions()
 
     if (landType == 3 || landType == 4)
     {
-        RebuildRegionBodies();                      // 0x598d62  sub_58EBC0
+        // 新高程场由 ReseedRegions 重分区，不能按旧区域标记再执行合并。
+        // [地形整形] 低桥：此时水面已定稿、地面还是裸格，正好按几何铺覆盖物桥。
+        // 必须早于台地/落崖，否则桥头格会被抬高等或占掉。
+        PlaceLowBridges();
+
+        RebuildRegionBodies();
+        NormalizeTerrainDatum();
+        BuildCliffPlateaus();
+        SmoothCliffShape();
+        TrimUnwallableCliffRim();
+        EnforceMaxLevelStep();
         // [SNAPSHOT-OFF] SaveStageSnapshot("RebuildRegionBodies");
         ReseedRegions();                            // 0x598d67  sub_58EF10
         // [SNAPSHOT-OFF] SaveStageSnapshot("ReseedRegions");
+
+        // [地形整形] 区域连通：坡道刻完之后，把仍然「只能翻崖过去」的高地之间
+        // 切出通道。原版靠「出生点必须彼此可达」施加这条压力，本项目没有出生点
+        // 逻辑，所以必须显式补上，否则坡道只能靠碰运气。
+        ConnectRegions();
+        // [SNAPSHOT-OFF] SaveStageSnapshot("ConnectRegions");
+
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
         // [SNAPSHOT-OFF] SaveStageSnapshot("FixCliffLevels");
+
+        // [地形整形] RoughenCliffEdges 已停用：它会主动把低格抬高一级制造凸角，
+        // 而用户当前的问题是「拐角太多、重复」，加凸角只会让拐角更密。
+        // 形态变化改由 SmoothCliffShape（高程场上推平）承担，需要凸角时把下面
+        // 这行取消注释即可。
+        // RoughenCliffEdges();                     // [地形整形] 崖线曲折（停用）
+
         PlaceCliffs();                              // 0x598d7b  sub_578E60
         // [SNAPSHOT-OFF] SaveStageSnapshot("PlaceCliffs");
         CorrectCliffTiles();                        // 0x598d82  sub_5A17F0
         // [SNAPSHOT-OFF] SaveStageSnapshot("CorrectCliffTiles");
         RepairCliffPieces();                        // port-only swallowed-piece repair
         // [SNAPSHOT-OFF] SaveStageSnapshot("RepairCliffPieces");
+
+        // [地形整形] 接缝裁决：残缺崖片整片回退 + 裸格补绿地。
+        // 放在 RepairCliffPieces 之后、FillGreenPlaceholders 之前，这样补出来的
+        // 绿地还能被后者的「贴绿地的占位格」规则继续扩散。
+        ResolveTerrainSeams();
+        // [SNAPSHOT-OFF] SaveStageSnapshot("ResolveTerrainSeams");
     }
 
     // ---- 0x598e1a: runs for every land type ------------------------------

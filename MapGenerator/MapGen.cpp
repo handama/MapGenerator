@@ -708,8 +708,24 @@ void RandomMapGenerator::FillWorkCoords()
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 {
+    // [地形整形] RMG_DIAG=1 打开全程诊断日志。默认关闭（会拖慢并写大文件），
+    // 但地形出问题时这一段日志能直接看出 SPEC / RIVER-TRY / LAKE-TRY /
+    // SHORE-PIECE-FAIL / PLATEAU / COAST-MEANDER 各阶段到底发生了什么。
+    {
+        char flag[8] = {};
+        if (::GetEnvironmentVariableA("RMG_DIAG", flag, sizeof(flag)) > 0
+            && flag[0] != '0')
+            s_bDiagLogEnabled = true;
+    }
+
     DiagLog("==== MAP BODY START ====");
     config_ = cfg;
+    globalOptions_ = cfg.global;
+    terrainAudit_ = TerrainAuditStats{};
+    cliffPieceFail_ = 0;
+    cliffFallbackUsed_ = 0;
+    seamFixes_ = 0;
+    cliffStamps_.clear();
 
     // Water amount (this[19]): rolled by the caller, same as vanilla rolls
     // it in the dialog layer (sub_597260) before generation starts.
@@ -848,6 +864,13 @@ void RandomMapGenerator::GenerateTerrain()
     // above. GrowPatch's own sub_57A0C0(genCode, 1) call is followed by a
     // reclaim sweep (0x59c449) that turns those temporary shore tiles back
     // into bare land on purpose, so the shores have to be repainted here.
+    //
+    // [地形整形] 海岸线保持原版流程，不做任何形状干预。
+    // 曾经在这里插过 FillSmallWaterPockets / SmoothCoastShape / MeanderCoastline，
+    // 都会改动水陆边界，进而影响岸片组（2x2 / 2x3 固定几何）的可铺性，
+    // 实测观感反而变差，已全部撤回。
+
+
     SmoothWaterBody(0, 0);                                       // sub_57A0C0(0, 0)
 
     // Segment 5 (0x59a794 - 0x59a7c0): reset both work marks over the whole
@@ -968,14 +991,33 @@ void RandomMapGenerator::GenerateArchipelago()
     ClearWorkOccupancy();                               // 0x59ad74
 
     // Grow one organic island per block, in the order sub_59A8F0 emitted them.
+    //
+    // [地形整形] 岛的尺寸分档 + 岛链 + 环礁
+    //
+    // 原版对每块都用「0.90~1.00 × 块面积」，于是所有岛一样大、都几乎铺满
+    // 自己那块矩形，整张图看起来就是「规则网格里一格一个岛」（用户报的
+    // 「模式太过固定」）。这里保留块划分（它保证散布），但把预算改成
+    // 大/中/小三档，再在间隙里补 1~3 个小岛、把相邻小岛用窄地峡连成岛链、
+    // 随机挖一个内湖做环礁。
+    std::vector<int> centres;                           // 每块的中心（packed）
+    centres.reserve(blocks.size());
+
     for (size_t b = 0; b < blocks.size(); ++b)          // 0x59ad9c
     {
         const MapRectTag rect = blocks[b];              // v22..v25
 
-        // Island budget: 45%-50% of twice the rect area, i.e. ~90%-100% of W*H.
-        const int area = F2I64(                         // 0x59adcb
-            (rng_.Unit() * 0.05 + 0.45)
-            * (2.0 * rect.Width * rect.Height));        // v19
+        // 档位：第 1 块大岛，第 2~3 块中岛，其余小岛。
+        double scale;
+        if (b == 0)
+            scale = 0.90 + rng_.Unit() * 0.20;          // 0.90 .. 1.10
+        else if (b <= 2)
+            scale = 0.45 + rng_.Unit() * 0.25;          // 0.45 .. 0.70
+        else
+            scale = 0.15 + rng_.Unit() * 0.20;          // 0.15 .. 0.35
+
+        const int area = F2I64(scale * (2.0 * rect.Width * rect.Height));
+        if (area < 400)
+            continue;                                   // GrowPatch 的下限，太小直接跳过
 
         // Block centre in diamond coords; both the seed and GrowPatch's
         // directional-priority origin (arg 5) sit on it.
@@ -995,7 +1037,27 @@ void RandomMapGenerator::GenerateArchipelago()
                 break;
             ++genCode_;                                 // 0x59adeb
         }
+        centres.push_back(centrePacked);
     }
+
+    // ---- 间隙补岛：1~3 个随机位置的小岛 -----------------------------------
+    // 种子传 0 = GrowPatch 自己挑一个还空着的水格，正好用来填块与块之间的空档。
+    // 只调用 GrowPatch（原版陆地生长函数），不直接写任何格子。
+    {
+        const int mapCentre = size_.mapHeight / 2 + size_.mapWidth / 2;
+        const int mapCentrePacked = (mapCentre + 1) | (mapCentre << 16);
+        const int extraIslands = 1 + static_cast<int>(rng_.RandomFloatRange(0, 2));
+        for (int i = 0; i < extraIslands; ++i)
+        {
+            const int area = 500 + i * 200;
+            if (GrowPatch(area, &visible, 0, 1, mapCentrePacked, 0.25, 0))
+                ++genCode_;
+        }
+    }
+
+    // 说明：曾经尝试过「岛链地峡」与「环礁内湖」，两者都要直接改水陆归属，
+    // 会破坏岸片组（2x2 / 2x3 固定几何）的可铺性并引出水面高度问题，已撤回。
+    (void)centres;
 }
 
 // ---------------------------------------------------------------------------

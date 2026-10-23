@@ -729,6 +729,30 @@ GlobalMapOptions RandomMapGenerator::RollGlobalOptions(uint32_t seed)
 
     opt.seed04C = globalRng_.RandomRanged(0, 0xFFFF);              // 0x59736d
 
+    // ---- [地形整形] 3 个移植侧参数：由既有值推导，不新增抽取 --------------
+    //
+    // 为什么不新增 RandomRanged：这里每多抽一次，后面所有参数都会错位，
+    // 原版参数的含义（waterAmount / ruggedness …）就再也对不上。所以新参数
+    // 一律从已经掷好的值推导，保持 globalRng_ 的抽取序列完全不变。
+    //
+    // cliffMassifs  : 崎岖度越高，独立台地越多（1..6）。
+    // cliffTerraces : 台阶层数，崎岖度分档（1..3）。
+    // coastMeander  : 水量与崎岖度共同决定岸线曲折强度（20..100）。
+    {
+        int massifs = 3 + opt.ruggedness / 30;
+        if (massifs < 1) massifs = 1;
+        else if (massifs > 6) massifs = 6;
+        opt.cliffMassifs = massifs;
+
+        opt.cliffTerraces = (opt.ruggedness >= 70) ? 3
+                          : (opt.ruggedness >= 35) ? 2 : 1;
+
+        int meander = (opt.waterAmount + opt.ruggedness) / 2;
+        if (meander < 20) meander = 20;
+        else if (meander > 100) meander = 100;
+        opt.coastMeander = meander;
+    }
+
     globalOptions_ = opt;
     return opt;
 }

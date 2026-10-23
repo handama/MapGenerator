@@ -180,6 +180,9 @@ void RandomMapGenerator::MarkHillProtection()
         const int16_t y = static_cast<int16_t>(
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
 
+        if (IsBigRampPiece(cell))
+            continue;
+
         // ---- shore tile (0x5a3417 sub_4865B0) -----------------------------
         if (IsShoreTile(cell))
         {
@@ -457,6 +460,8 @@ bool RandomMapGenerator::CanHostSlope(int16_t x, int16_t y)
         return false;
 
     const MapCell* cell = CellAt(x, y);
+    if (IsBigRampPiece(cell))
+        return false;
     if (cell->OverlayTypeIndex != -1)          // sub_6B2520's this[17] (+0x44)
         return false;
     if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
@@ -544,8 +549,37 @@ void RandomMapGenerator::BuildElevationGrid()
             const MapCell* seed = CellAt(cx, cy);
             const unsigned int slope =
                 static_cast<unsigned int>(seed->SlopeIndex);
+            const int seedCorner = bx == cx ? (by == cy ? 0 : 3) : (by == cy ? 1 : 2);
             entry.corner = 15 * seed->Level
-                         + (slope < 19 ? kSlopeCorners[slope][0] : 0);
+                         + (slope < 19 ? kSlopeCorners[slope][seedCorner] : 0);
+
+            static const int probeX[4] = { 0, -1, -1, 0 };
+            static const int probeY[4] = { 0, 0, -1, -1 };
+            bool haveRampCorner = false;
+            int rampCorner = 0;
+            for (int k = 0; k < 4; ++k)
+            {
+                const MapCell* fixed = GetCellAt(bx + probeX[k], by + probeY[k]);
+                if (!IsBigRampPiece(fixed))
+                    continue;
+                const TileCellAttr* attr = TileCellAttrAt(fixed->IsoTileTypeIndex, fixed->Height);
+                if (attr == nullptr || !attr->hasFrame || attr->terrainType != 13 || attr->rampType >= 19)
+                    continue;
+                const int value = 15 * fixed->Level + kSlopeCorners[attr->rampType][k];
+                if (haveRampCorner && rampCorner != value)
+                    DiagLog("RAMP-CORNER conflict=(%d,%d) expected=%d actual=%d", bx, by, rampCorner, value);
+                else
+                {
+                    rampCorner = value;
+                    haveRampCorner = true;
+                }
+            }
+            if (haveRampCorner)
+            {
+                entry.corner = rampCorner;
+                entry.blocked = 1;
+                entry.touched = 1;
+            }
 
             // The four probes are all run on the ORIGINAL coords (0x6b2ca3 -
             // 0x6b2eda): (bx, by - 1), (bx - 1, by - 1), (bx - 1, by), (bx, by).
@@ -809,7 +843,8 @@ bool RandomMapGenerator::ValidateElevationStep(int delta, int16_t x, int16_t y)
             entry.touched = 1;
         }
 
-        if (entry.blocked || !ValidateElevationStep(delta, nx, ny))
+        if (entry.corner < 0 || entry.corner > 15 * kMaxTerrainLevel
+            || entry.blocked || !ValidateElevationStep(delta, nx, ny))
             return false;                                // 0x6b3c87
     }
     return true;                                         // 0x6b3cbc
@@ -863,12 +898,14 @@ bool RandomMapGenerator::ApplyElevationStep(int delta, int16_t x, int16_t y,
         }
 
         const int original = entry.corner;
-        entry.corner = 15 * delta + original;            // 0x6b3f42
-        if (entry.corner < 0 || entry.corner > 180)      // 0x6b3f4f
-            entry.corner = original;                     // 0x6b3fe8: undone in place
-        else
-            elevJournal_.push_back(
-                ElevationWrite{ index, original });      // 0x6b3faf
+        const int next = 15 * delta + original;
+        if (next < 0 || next > 15 * kMaxTerrainLevel)
+        {
+            RollbackElevationJournal();
+            return false;
+        }
+        entry.corner = next;
+        elevJournal_.push_back(ElevationWrite{ index, original });
         entry.touched = 1;                               // 0x6b3fcf
 
         if (!ValidateElevationStep(delta, nx, ny))       // 0x6b3fe2
@@ -933,65 +970,11 @@ void RandomMapGenerator::FinalizeElevationSlopes()
             if (corner[k] > highest)
                 highest = corner[k];
         }
-        if (highest - lowest > 15)                        // 0x6b391a
+        if (lowest < 0 || highest > 15 * kMaxTerrainLevel || highest - lowest > 15)
             continue;                                     // more than one level
 
         if (!CanHostSlope(x, y))                          // 0x6b396f - 0x6b39b2
             continue;
-
-        // Port tuning (user reports 2026-10-01): refuse a hill micro-slope
-        // that shares an EDGE with a CliffSet facade two or more levels higher
-        // unless that edge already holds a same-level CliffSet foot cell
-        // (whose art renders the intervening wall). Only ORTHOGONAL neighbours
-        // count: diagonal L4-slope/L8-cliff touches are a vanilla-legal
-        // configuration (verified on the reference map, e.g. t34 L4 next to
-        // t50 L8 on the NE corner) and suppressing those deleted a legitimate
-        // connecting band slope at (90,121) in rmg_085817.
-        {
-            const int newLevel = lowest / 15;
-            static const int16_t oDX[4] = { 0, 1, 0, -1 };
-            static const int16_t oDY[4] = { -1, 0, 1, 0 };
-            bool block = false;
-            for (int sd = 0; sd < 4; ++sd)
-            {
-                const MapCell* oq = CellAt(
-                    static_cast<int16_t>(x + oDX[sd]),
-                    static_cast<int16_t>(y + oDY[sd]));
-                if (oq != nullptr
-                    && oq->IsoTileTypeIndex >= shoreTileIndex_
-                    && oq->IsoTileTypeIndex <= shoreTileIndex_ + 39
-                    && oq->Level - newLevel >= 2)
-                {
-                    block = true;
-                    break;
-                }
-            }
-            if (block)
-            {
-                bool sameLevelFoot = false;
-                for (int sd = 0; sd < 4; ++sd)
-                {
-                    const MapCell* sq = CellAt(
-                        static_cast<int16_t>(x + oDX[sd]),
-                        static_cast<int16_t>(y + oDY[sd]));
-                    if (sq != nullptr
-                        && sq->IsoTileTypeIndex >= shoreTileIndex_
-                        && sq->IsoTileTypeIndex <= shoreTileIndex_ + 39
-                        && sq->Level == newLevel)
-                    {
-                        sameLevelFoot = true;
-                        break;
-                    }
-                }
-                if (!sameLevelFoot)
-                    continue;
-            }
-        }
-
-        // 0x6b39dc: the level. Written BEFORE the pattern lookup, so a cell whose
-        // corner pattern is not in the table still has its level updated - only
-        // the slope and the tile are skipped for it.
-        cell->Level = lowest / 15;
 
         for (int k = 0; k < 4; ++k)                       // 0x6b39ea
             corner[k] -= lowest;                          // the normalized pattern
@@ -1013,6 +996,8 @@ void RandomMapGenerator::FinalizeElevationSlopes()
         if (slope < 0)
             continue;                                     // 0x6b3a25 -> LABEL_36
 
+        cell->Level = lowest / 15;
+        cell->Height = 0;
         cell->SlopeIndex = slope;                         // 0x6b3a2b
         cell->IsoTileTypeIndex = slope
             ? (rampBaseIndex_ + slope - 1)                // 0x6b3a40 (0xABC1D8)
@@ -1075,54 +1060,35 @@ void RandomMapGenerator::MergeSlopeBlocks()
         for (int k = 0; k < 4; ++k)
         {
             const int expected = (anchor == 5) ? (k + 5) : kExpected11[k];
-            if (CellAt(static_cast<int16_t>(x + kOffX[k]),
-                       static_cast<int16_t>(y + kOffY[k]))->SlopeIndex != expected)
+            const MapCell* member = GetCellAt(x + kOffX[k], y + kOffY[k]);
+            if (member == nullptr || member->SlopeIndex != expected
+                || member->Level + bump > kMaxTerrainLevel
+                || WorkAt(x + kOffX[k], y + kOffY[k]).Byte(69) != 0)
                 allMatch = false;
         }
         if (!allMatch)                                    // LABEL_21
             continue;
 
-        // Port tuning (user report 2026-10-01): do not collapse a slope block
-        // when it sits right against a carved region ramp (CliffRamps
-        // 384-393) or a CliffSet facade outside the block. Vanilla's saved
-        // maps never carry a merged 0xFFFF cell on such a seam; collapsing
-        // here stamped empty cells beside the ramp and left white wall
-        // triangles (e.g. rmg_090407 near the 386/387 strips). On open ground
-        // the merge proceeds exactly as vanilla.
+        for (int k = 0; k < 4 && allMatch; ++k)
         {
-            bool touchesArt = false;
-            for (int k = 0; k < 4 && !touchesArt; ++k)
+            const MapCell* member = GetCellAt(x + kOffX[k], y + kOffY[k]);
+            if (IsBigRampPiece(member))
             {
-                const int16_t bx = static_cast<int16_t>(x + kOffX[k]);
-                const int16_t by = static_cast<int16_t>(y + kOffY[k]);
-                for (int adx = -1; adx <= 1 && !touchesArt; ++adx)
-                {
-                    for (int ady = -1; ady <= 1; ++ady)
-                    {
-                        if (adx == 0 && ady == 0)
-                            continue;
-                        const int16_t ax = static_cast<int16_t>(bx + adx);
-                        const int16_t ay = static_cast<int16_t>(by + ady);
-                        // ignore the other three cells of this very block
-                        if (ax >= x && ax <= x + 1 && ay >= y && ay <= y + 1)
-                            continue;
-                        const MapCell* aq = CellAt(ax, ay);
-                        if (aq == nullptr)
-                            continue;
-                        const int at = aq->IsoTileTypeIndex;
-                        if ((at >= cliffRampsIndex_ && at <= cliffRampsIndex_ + 9)
-                            || (at >= shoreTileIndex_
-                                && at <= shoreTileIndex_ + 39))
-                        {
-                            touchesArt = true;
-                            break;
-                        }
-                    }
-                }
+                allMatch = false;
+                break;
             }
-            if (touchesArt)
-                continue;
+            for (int corner = 0; corner < 4; ++corner)
+            {
+                static const int cx[4] = { 0, 1, 1, 0 };
+                static const int cy[4] = { 0, 0, 1, 1 };
+                const int px = kOffX[k] + cx[corner], py = kOffY[k] + cy[corner];
+                if ((px == 0 || px == 2 || py == 0 || py == 2)
+                    && kSlopeCorners[member->SlopeIndex][corner] != 15 * bump)
+                    allMatch = false;
+            }
         }
+        if (!allMatch)
+            continue;
 
         // Collapse the four cells into the multi-cell tile (0x5a382b - 0x5a3891):
         // 0xFFFF is the "no own tile" mark the delta corners use too.

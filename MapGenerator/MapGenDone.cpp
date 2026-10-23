@@ -68,6 +68,12 @@ void RandomMapGenerator::ReportProgress(int percent)
 
 void RandomMapGenerator::Done()
 {
+    // ---- [地形整形] 终态地形审计 -------------------------------------------
+    // 放在最后的 Done 里而不是 SaveMapFile 前：FA2sp（CMapGenBridge）与
+    // 独立 exe 两条流程都以 Done 收尾，但都不一定调用 SaveMapFile，这样两边
+    // 都能拿到同一份基线统计。本阶段只读不写，不消耗 RNG。
+    FinalTerrainAudit();
+
     // ---- 0x59947E: the 100 % tick -----------------------------------------
     // sub_643C50(&dword_AC4F58, 0, 100.0, NAN) on the local path; the network
     // path would call sub_69AE90(199) instead.
