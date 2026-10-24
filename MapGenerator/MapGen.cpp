@@ -1932,9 +1932,20 @@ void RandomMapGenerator::GenerateSpecialTerrain()
     // again, freeing a fresh code for the next water body (lakes).
     int landType = static_cast<int>(config_.landType);          // 0x59c594 mov eax,[esi+3Ch]
     DiagLog("SPEC g=%d landType=%d water=%d", genCode_, landType, waterAmount_);
+
+    // [Phase1.3] 水量配额：UI 水量滑块（0..100）取代原版「最多 1 河 + 1 湖」。
+    //   河流：water<=20 无河，否则 1 + (water-20)/26 -> 1..4 条
+    //   湖泊：round(water/25) -> 0..4 个
+    // 每条河/湖各自保留原版的 10 次尝试预算；GenerateLake 内部的
+    // usedWaterCells_ 预算门（H*W*water*0.008+100）仍然兜底总水量。
+    int riverQuota = 0;
     if ((landType == 3 || landType == 4) && waterAmount_ > 20)  // 0x59c598/0x59c5a3/0x59c5a8
+        riverQuota = 1 + (std::min)(80, waterAmount_ - 20) / 26;
+    const int lakeQuota = (std::min)(100, (std::max)(0, waterAmount_) + 12) / 25;
+    int rivers = 0;
+    if (riverQuota > 0)
     {
-        for (int i = 0; i < 10; ++i)                            // 0x59c5b5 max 10 tries
+        for (int i = 0; i < 10 * riverQuota && rivers < riverQuota; ++i)
         {
             // Zero the start before each attempt -> (0,0) = automatic
             // mode (random edge start)
@@ -1943,23 +1954,23 @@ void RandomMapGenerator::GenerateSpecialTerrain()
             if (GenerateRiver(&startXY, 0.0, false))            // 0x59c5cb top-level call
             {
                 ++genCode_;                                     // 0x59c5db
-                DiagLog("RIVER-OK g=%d", genCode_);
-                break;                                          // 0x59c5db
+                ++rivers;
+                DiagLog("RIVER-OK g=%d total=%d", genCode_, rivers);
+                // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateRiver");
             }
-            // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateRiver");
         }
     }
+    DiagLog("RIVER quota=%d made=%d", riverQuota, rivers);
+
     // ---- Stage 2: independent lakes (0x59c5e8 - 0x59c60b) ----
-    // NOT gated by land type or water amount: the lake body checks its own
-    // budget against the used-water counter inside sub_59C920 (§6.1). Up to 10
-    // attempts, each with seed (0,0) so the callee samples a point itself; the
-    // first success bumps the generation code (isolating a later rollback) and
-    // ends the stage. Vanilla's sub_59C580 returns 1 on a successful lake and 0
-    // when all ten fail - the caller here ignores it, so this stays void.
+    // 配额制：按水量放置 0..4 个独立湖；湖体自身的预算门决定还放不放得下。
+    // 原版语义是「最多 10 次尝试、成功一个就停」，这里改为成功数达到配额
+    // 或尝试次数（10×配额）耗尽为止。
     //
     // The stage itself consumes no RNG: seed selection and the rest happen
     // inside GenerateLake.
-    for (int i = 0; i < 10; ++i)                                // 0x59c5e8 max 10 tries
+    int lakes = 0;
+    for (int i = 0; i < 10 * lakeQuota && lakes < lakeQuota; ++i) // 0x59c5e8 max 10 tries/quota
     {
         int lakeSeed = 0;                                       // 0x59c5f5 (0,0) = automatic
         DiagLog("LAKE-TRY %d", i);
@@ -1967,10 +1978,11 @@ void RandomMapGenerator::GenerateSpecialTerrain()
         {
             // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateLake");
             ++genCode_;                                         // 0x59c605
-            DiagLog("LAKE-OK g=%d", genCode_);
-            return;                                             // 0x59c60b return 1
+            ++lakes;
+            DiagLog("LAKE-OK g=%d total=%d", genCode_, lakes);
         }
     }
+    DiagLog("LAKE quota=%d made=%d", lakeQuota, lakes);
 }
 
 // ---------------------------------------------------------------------------

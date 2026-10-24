@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -65,6 +66,14 @@ namespace
         char buf[16] = {};
         const DWORD n = ::GetEnvironmentVariableA(name, buf, sizeof(buf));
         return n > 0 && buf[0] != '0';
+    }
+
+    // EnvFlagSet 的反义：显式置 0 关闭（默认开启）。
+    bool EnvFlagOff(const char* name)
+    {
+        char buf[16] = {};
+        const DWORD n = ::GetEnvironmentVariableA(name, buf, sizeof(buf));
+        return n > 0 && buf[0] == '0';
     }
 }
 
@@ -311,6 +320,60 @@ void RandomMapGenerator::ResolveTerrainSeams()
 }
 
 // ============================================================================
+// RampCorridorFits / RampBuilderBlockRect - shared ramp geometry predicates
+//
+// StraightRampAt's clear test and BuildCliffPlateaus' exit precheck must agree
+// on the exact corridor profile and builder write-block rectangles, otherwise
+// the precheck can approve an exit the real ramp later rejects (or vice
+// versa). Both predicates live here so the call sites cannot drift apart.
+//
+// requireRegionMarks: StraightRampAt demands every corridor cell's work mark
+// to belong to {owner, target} at the matching level; the plateau exit
+// precheck runs before regions exist, so it only validates levels.
+// ============================================================================
+bool RandomMapGenerator::RampCorridorFits(int hx, int hy, int nx, int ny,
+                                          int half, int highLevel,
+                                          int ownerId, int targetId,
+                                          bool requireRegionMarks)
+{
+    if (workCells_ == nullptr)
+        return false;
+    const int side = size_.workSide;
+    for (int t = -half; t <= half; ++t)
+    for (int n = -2; n <= 6; ++n)
+    {
+        const int x = hx + nx * n - ny * t;
+        const int y = hy + ny * n + nx * t;
+        const MapCell* c = GetCellAt(x, y);
+        const int mark = c != nullptr ? workCells_[x + side * y].data[14] : -1;
+        const bool high = c != nullptr && c->Level == highLevel
+            && (!requireRegionMarks || mark == ownerId);
+        const bool low = c != nullptr && c->Level == highLevel - 4
+            && (!requireRegionMarks || mark == targetId);
+        if (c == nullptr || !IsPlaceholderTile(c) || IsWaterTile(c)
+            || c->SlopeIndex != 0
+            || (!high && !low)
+            || (t == 0 && (n <= 0 ? !high : !low))
+            || (n == -2 && !high) || (n == 6 && !low))
+            return false;
+    }
+    return true;
+}
+
+void RandomMapGenerator::RampBuilderBlockRect(int hx, int hy, int nx, int ny,
+                                              int half, int& bx, int& by,
+                                              int& bw, int& bh) const
+{
+    // The exact blocks RampBuilder4..7 write (builder5/7 include the port-side
+    // expanded edges - see the builders' own comments in MapGenMakingSub.cpp).
+    const int span = half * 2;
+    if (ny < 0)      { bx = hx - half - 4; by = hy - 8;        bw = span + 9;  bh = 11; }
+    else if (ny > 0) { bx = hx - half - 5; by = hy - 2;        bw = span + 10; bh = 13; }
+    else if (nx < 0) { bx = hx - 8;        by = hy - half - 4; bw = 11;        bh = span + 9; }
+    else             { bx = hx - 2;        by = hy - half - 4; bw = 11;        bh = span + 9; }
+}
+
+// ============================================================================
 // BuildCliffPlateaus - 多块多级台地
 //
 // 资格快照、完整占地隔离、整层提交；层间保留原版坡件所需的平地。
@@ -341,8 +404,30 @@ bool RandomMapGenerator::BuildCliffPlateaus()
     if (cellSlots_ == nullptr || EnvFlagSet("RMG_NOPLATEAU"))
         return false;
 
-    const int want = (std::max)(1, (std::min)(globalOptions_.cliffMassifs, 6));
     const int terraces = (std::max)(1, (std::min)(globalOptions_.cliffTerraces, 3));
+    // 悬崖密度（0..100，默认 50）+ 面积缩放：以 90x90 可见面积为基准，
+    // cliffDensity=50 时维持 cliffMassifs 的基准数量；更大的地图按面积比例
+    // 增加数量（180x180 约 4 倍），不超过 90x90 的地图保持基准数量不缩水。
+    // 0 = 不生成任何台地（MakeRegions 侧还会跳过整条悬崖链）。
+    int density = globalOptions_.cliffDensity;
+    if (density < 0) density = 0;
+    if (density > 100) density = 100;
+    const int64_t area = static_cast<int64_t>(size_.width) * size_.height;
+    const int areaScale = static_cast<int>(
+        (std::max)(int64_t{ 1 }, area / 8100));
+    const int baseline = (std::max)(1, (std::min)(globalOptions_.cliffMassifs, 6));
+    int want = density <= 0 ? 0
+        : baseline * areaScale * density / 50;
+    if (density > 0)
+    {
+        if (want < 1) want = 1;
+        if (want > 24) want = 24;
+    }
+    if (want <= 0)
+    {
+        DiagLog("PLATEAU disabled (cliffDensity=0)");
+        return false;
+    }
     const uint32_t salt = CoordHash(static_cast<int>(config_.mapRngSeed),
                                    globalOptions_.seed04C, 0x9A3Du);
     const int side = size_.workSide;
@@ -384,14 +469,23 @@ bool RandomMapGenerator::BuildCliffPlateaus()
     struct Massif { int x, y, rx, ry; };
     std::vector<Massif> placed;
     int raised = 0;
-    for (int pass = 0; pass < terraces && static_cast<int>(placed.size()) < want; ++pass)
+    // 层级阶梯泛化：全层块约占 1/4，中间层各占约 1/6，其余单层块补足。
+    // want 较小时退化为旧行为（1 全层 + 1 次层 + 单层补足）。
+    std::vector<int> tierQuota(terraces + 1, 0);
+    std::vector<int> tierPlaced(terraces + 1, 0);
+    tierQuota[terraces] = (std::max)(1, want / 4);
+    for (int tier = 2; tier < terraces; ++tier)
+        tierQuota[tier] = (std::max)(1, want / 6);
+    tierQuota[1] = want;
+    for (int pass = terraces; pass >= 1
+         && static_cast<int>(placed.size()) < want; --pass)
     for (const Candidate& c : candidates)
     {
         if (static_cast<int>(placed.size()) >= want
-            || (terraces - pass > 1 && !placed.empty()))
+            || tierPlaced[pass] >= tierQuota[pass])
             break;
         const uint32_t h = CoordHash(c.x, c.y, salt ^ 0x51C7u);
-        const int layers = terraces - pass;
+        const int layers = pass;
         if (c.base < 0 || c.base + 4 * layers > kMaxTerrainLevel)
             continue;
         const int rx = 7 + (layers - 1) * 11 + static_cast<int>(h % 4);
@@ -431,30 +525,65 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             return (a * (scale-fx) * (scale-fy) + b * fx * (scale-fy)
                 + d * (scale-fx) * fy + e * fx * fy) / (scale * scale);
         };
-        struct Lobe { int x, y, rx, ry; };
-        std::vector<Lobe> lobes{{0, 0, rx - 2, ry - 3}};
-        for (int lobe = 0; lobe < 2; ++lobe)
+        // 轮廓多样性：2..4 片哈希旋转的椭圆叶（打破轴向长直段），卫星叶
+        // 叶心限制在中央叶内（±min(rx,ry)/3），保证并集轮廓不会裂成两块。
+        // 参数组合由 Tests/ContourStudy.py 扫参验证：最长轴向直段 14..23、
+        // 无断块、锚点充足。
+        // 排障开关（不需要重新编译）：RMG_SHAPE_ROT / RMG_SHAPE_OCT2 /
+        // RMG_SHAPE_WARP 置 0 分别关闭叶旋转 / 第二噪声八度 / 距离场扭曲。
+        const bool shapeRot = !EnvFlagOff("RMG_SHAPE_ROT");
+        const bool shapeOct2 = !EnvFlagOff("RMG_SHAPE_OCT2");
+        const bool shapeWarp = !EnvFlagOff("RMG_SHAPE_WARP");
+        static const int kCosQ8[24] = { 256, 247, 222, 181, 128, 66, 0, -66, -128,
+            -181, -222, -247, -256, -247, -222, -181, -128, -66, 0, 66, 128, 181, 222, 247 };
+        static const int kSinQ8[24] = { 0, 66, 128, 181, 222, 247, 256, 247, 222,
+            181, 128, 66, 0, -66, -128, -181, -222, -247, -256, -247, -222, -181, -128, -66 };
+        struct Lobe { int x, y, rx, ry, ang; };
+        // 偏移与半径的经验值（Tests 二分验证）：卫星偏移 ±min/5、半径比中央
+        // 叶小 8..15，并集是「带凸角的近圆」而不是长花生——花生状平直侧翼
+        // 会把轴向直段拉到 24+；旋转角取 6 的倍数（0/90/180/270 度）时侧翼
+        // 恰好轴对齐，同样会出超长直段，一律偏转 45 度。
+        const auto ShapeAngle = [](uint32_t bits) -> int
+        {
+            int ang = static_cast<int>(bits % 24);
+            if (ang % 6 == 0) ang = (ang + 3) % 24;
+            return ang;
+        };
+        const int lobeCount = 2 + static_cast<int>((h >> 4) % 3);
+        const int lobeOff = (std::max)(3, (std::min)(rx, ry) / 5);
+        std::vector<Lobe> lobes;
+        lobes.push_back(Lobe{ 0, 0, rx - 2, ry - 3,
+                              shapeRot ? ShapeAngle(h >> 6) : 0 });
+        for (int lobe = 0; lobe < lobeCount - 1; ++lobe)
         {
             const uint32_t hl = CoordHash(lobe, c.y, h);
-            lobes.push_back(Lobe{static_cast<int>(hl % 9) - 4,
-                static_cast<int>((hl >> 8) % 9) - 4,
-                (std::max)(4, rx - 5 + static_cast<int>((hl >> 16) % 3)),
-                (std::max)(4, ry - 6 + static_cast<int>((hl >> 20) % 4))});
+            lobes.push_back(Lobe{
+                static_cast<int>(hl % (2 * lobeOff + 1)) - lobeOff,
+                static_cast<int>((hl >> 8) % (2 * lobeOff + 1)) - lobeOff,
+                (std::max)(4, rx - 10 + static_cast<int>((hl >> 16) % 5)),
+                (std::max)(4, ry - 11 + static_cast<int>((hl >> 20) % 5)),
+                shapeRot ? ShapeAngle(hl >> 24) : 0 });
         }
         const int w = 2 * rx + 3, rows = 2 * ry + 3;
         std::vector<int> distance(static_cast<size_t>(w) * rows, 0);
         for (int dy = -ry; dy <= ry; ++dy)
         for (int dx = -rx; dx <= rx; ++dx)
         {
+            // 双八度坐标扰动：6 格尺度小抖动 + 14 格尺度中波（破平行）。
             const int amplitude = (std::min)(4, (std::min)(rx, ry) / 3);
-            const int u = dx + amplitude * noise(dx, dy, 6, h) / 128;
-            const int v = dy + amplitude * noise(dx, dy, 6, h ^ 0x51C7u) / 128;
+            const int oct2 = shapeOct2 ? 3 : 0;
+            const int u = dx + (amplitude * noise(dx, dy, 6, h)
+                              + oct2 * noise(dx, dy, 14, h ^ 0x2AE1u)) / 128;
+            const int v = dy + (amplitude * noise(dx, dy, 6, h ^ 0x51C7u)
+                              + oct2 * noise(dx, dy, 14, (h ^ 0x2AE1u) ^ 0x51C7u)) / 128;
             bool inside = false;
             for (const Lobe& lobe : lobes)
             {
                 const int64_t ex = u - lobe.x, ey = v - lobe.y;
                 const int64_t xx = lobe.rx * lobe.rx, yy = lobe.ry * lobe.ry;
-                if (ex * ex * yy + ey * ey * xx <= xx * yy) inside = true;
+                const int64_t xr = (ex * kCosQ8[lobe.ang] + ey * kSinQ8[lobe.ang]) / 256;
+                const int64_t yr = (-ex * kSinQ8[lobe.ang] + ey * kCosQ8[lobe.ang]) / 256;
+                if (xr * xr * yy + yr * yr * xx <= xx * yy) inside = true;
             }
             if (!inside) continue;
             distance[dx + rx + 1 + (dy + ry + 1) * w] = w + rows;
@@ -479,11 +608,16 @@ bool RandomMapGenerator::BuildCliffPlateaus()
         }
         int highestLayer = 0;
         std::vector<std::pair<MapCell*, int>> original;
+        // 破同心圆：距离场整体加一个低频域扭曲（幅度 6..12，尺度 ~半径/2），
+        // 层线不再与外轮廓平行等距；单一标量场保证层间仍嵌套不交叉。
+        const int warpAmp = shapeWarp ? 6 + static_cast<int>((h >> 28) % 7) : 0;
+        const int warpScale = (std::max)(10, (rx + ry) / 4);
         for (int dy = -ry; dy <= ry; ++dy)
         for (int dx = -rx; dx <= rx; ++dx)
         {
             const int d = distance[dx + rx + 1 + (dy + ry + 1) * w];
             if (d == 0) continue;
+            const int dv = d + warpAmp * noise(dx, dy, warpScale, h ^ 0x9E37u) / 128;
             int levelCount = 1, threshold = 0;
             for (int layer = 1; layer < layers; ++layer)
             {
@@ -491,8 +625,11 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                 const int axis = (hl & 1u) != 0 ? dx : dy;
                 const int extent = (hl & 1u) != 0 ? rx : ry;
                 const int tilt = (hl & 2u) != 0 ? axis : -axis;
-                threshold += 27 + 12 * tilt / extent;
-                if (d <= threshold) break;
+                // 层距方差 ±5（chamfer）：配合 tilt 形成宽窄不一的台地面，
+                // 下限仍保证 9 格坡道走廊放得下。
+                const int spread = 10 * static_cast<int>((hl >> 24) % 6) / 6 - 5;
+                threshold += 27 + spread + 12 * tilt / extent;
+                if (dv <= threshold) break;
                 ++levelCount;
             }
             MapCell* cell = GetCellAt(c.x + dx, c.y + dy);
@@ -525,27 +662,22 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                         if (!seen[index]) { seen[index]=1; component.push_back(neighbor); }
                     }
                     if (exit || !neighbor || neighbor->Level!=high-4) continue;
-                    bool valid=true;
-                    for (int t=-4;t<=4 && valid;++t)
-                    for (int n=-2;n<=6;++n)
+                    // Shared predicate, level-only mode: region marks do not
+                    // exist yet at plateau-build time. StraightRampAt later
+                    // re-validates the same corridor with marks required.
+                    bool valid = RampCorridorFits(x, y, nx, ny, 4, high,
+                                                  -1, -1, false);
+                    if (valid)
                     {
-                        const MapCell* p=GetCellAt(x+nx*n-ny*t,y+ny*n+nx*t);
-                        if (!p || !IsPlaceholderTile(p) || IsWaterTile(p)
-                            || (p->Level!=high && p->Level!=high-4)
-                            || (t==0 && p->Level!=(n<=0 ? high : high-4))
-                            || (n==-2 && p->Level!=high) || (n==6 && p->Level!=high-4))
-                        { valid=false; break; }
-                    }
-                    const int bx=x+(nx<0 ? -8 : nx>0 ? -2 : ny<0 ? -8 : -9);
-                    const int by=y+(ny<0 ? -8 : ny>0 ? -2 : -8);
-                    const int bw=nx!=0 ? 11 : ny<0 ? 17 : 18;
-                    const int bh=nx!=0 ? 17 : ny<0 ? 11 : 13;
-                    for (int yy=by; yy<by+bh && valid; ++yy)
-                    for (int xx=bx; xx<bx+bw; ++xx)
-                    {
-                        const MapCell* p=GetCellAt(xx,yy);
-                        if (!p || !IsPlaceholderTile(p) || IsWaterTile(p)
-                            || (p->Level!=high && p->Level!=high-4)) { valid=false; break; }
+                        int bx=0, by=0, bw=0, bh=0;
+                        RampBuilderBlockRect(x, y, nx, ny, 4, bx, by, bw, bh);
+                        for (int yy=by; yy<by+bh && valid; ++yy)
+                        for (int xx=bx; xx<bx+bw; ++xx)
+                        {
+                            const MapCell* p=GetCellAt(xx,yy);
+                            if (!p || !IsPlaceholderTile(p) || IsWaterTile(p)
+                                || (p->Level!=high && p->Level!=high-4)) { valid=false; break; }
+                        }
                     }
                     exit=valid;
                 }
@@ -560,6 +692,7 @@ bool RandomMapGenerator::BuildCliffPlateaus()
         for (const auto& saved : original) raised+=(saved.first->Level-saved.second)/4;
         DiagLog("PLATEAU shape=(%d,%d) layers=%d bounds=%dx%d", c.x, c.y,
                 highestLayer, 2 * rx + 1, 2 * ry + 1);
+        ++tierPlaced[layers];
         placed.push_back(Massif{ c.x, c.y, rx, ry });
     }
     DiagLog("PLATEAU blocks=%d target=%d terraces=%d raised=%d",
@@ -1077,59 +1210,42 @@ bool RandomMapGenerator::StraightRampAt(MapRegion* owner, MapCell* highCell, int
             || target == nullptr || target->level != low->Level || target->waterFamily)
             continue;
 
-        bool clear = true;
-        for (int t = -half; t <= half && clear; ++t)
-        {
-            for (int n = -2; n <= 6; ++n)
-            {
-                const int x = hx + nx * n - ny * t;
-                const int y = hy + ny * n + nx * t;
-                const MapCell* c = GetCellAt(x, y);
-                const int mark = c != nullptr ? workCells_[x + side * y].data[14] : -1;
-                const bool high = c != nullptr && mark == owner->id && c->Level == owner->level;
-                const bool lowSide = c != nullptr && mark == targetId && c->Level == target->level;
-                if (c == nullptr || !IsPlaceholderTile(c) || IsWaterTile(c)
-                    || c->SlopeIndex != 0 || (!high && !lowSide)
-                    || (t == 0 && (n <= 0 ? !high : !lowSide))
-                    || (n == -2 && !high) || (n == 6 && !lowSide))
-                {
-                    clear = false;
-                    break;
-                }
-            }
-        }
+        bool clear = RampCorridorFits(hx, hy, nx, ny, half, owner->level,
+                                      owner->id, targetId, true);
         if (!clear)
             continue;
 
         CellStruct from{};
         CellStruct to{};
         int made = 0;
+        int bx = 0, by = 0, bw = 0, bh = 0;
+        RampBuilderBlockRect(hx, hy, nx, ny, half, bx, by, bw, bh);
         if (ny < 0)
         {
             from = CellStruct{ static_cast<int16_t>(hx + half), static_cast<int16_t>(hy - 1) };
             to = CellStruct{ static_cast<int16_t>(hx - half), static_cast<int16_t>(hy - 1) };
-            made = preview ? RampRectClear(owner, hx - half - 4, hy - 8, span + 9, 11, targetId)
+            made = preview ? RampRectClear(owner, bx, by, bw, bh, targetId)
                            : RampBuilder5(owner, from, to, targetId);
         }
         else if (ny > 0)
         {
             from = CellStruct{ static_cast<int16_t>(hx - half), static_cast<int16_t>(hy + 1) };
             to = CellStruct{ static_cast<int16_t>(hx + half), static_cast<int16_t>(hy + 1) };
-            made = preview ? RampRectClear(owner, hx - half - 5, hy - 2, span + 10, 13, targetId)
+            made = preview ? RampRectClear(owner, bx, by, bw, bh, targetId)
                            : RampBuilder7(owner, from, to, targetId);
         }
         else if (nx < 0)
         {
             from = CellStruct{ static_cast<int16_t>(hx - 1), static_cast<int16_t>(hy - half) };
             to = CellStruct{ static_cast<int16_t>(hx - 1), static_cast<int16_t>(hy + half) };
-            made = preview ? RampRectClear(owner, hx - 8, hy - half - 4, 11, span + 9, targetId)
+            made = preview ? RampRectClear(owner, bx, by, bw, bh, targetId)
                            : RampBuilder4(owner, from, to, targetId);
         }
         else
         {
             from = CellStruct{ static_cast<int16_t>(hx + 1), static_cast<int16_t>(hy + half) };
             to = CellStruct{ static_cast<int16_t>(hx + 1), static_cast<int16_t>(hy - half) };
-            made = preview ? RampRectClear(owner, hx - 2, hy - half - 4, 11, span + 9, targetId)
+            made = preview ? RampRectClear(owner, bx, by, bw, bh, targetId)
                            : RampBuilder6(owner, from, to, targetId);
         }
         if (made != 0)
@@ -1582,6 +1698,222 @@ void RandomMapGenerator::ConnectRegions()
 
     if (cuts > 0)
         DiagLog("CONNECT ramps=%d", cuts);
+}
+
+// ============================================================================
+// EnsurePlateauReachability - 台地可达性保证
+//
+// ConnectRegions 只给 ≥200 格的连通块切通道，PlaceStraightRamps 是覆盖目标
+// 驱动的配额制，都不保证「每个高地平地口袋都有到外部低地的路」——小口袋
+// （如 seed 2026 的 82 格 level-4 口袋）会被崖墙围死。
+//
+// 这里用与终态审计测试 UnreachablePlateauCells 完全相同的角高判据从基准面
+// 泛洪；对每个仍不可达的同高平地连通块（大块优先）沿其边缘尝试
+// StraightRampAt（span 8→12），刻通后重算，直到全部可达或再无合法落点
+// （后者标记放弃，防止死循环）。必须在 PlaceCliffs 之前运行：此时还没有
+// 崖片，新刻的坡道照常走下游的落崖/清理守卫。
+// ============================================================================
+void RandomMapGenerator::EnsurePlateauReachability()
+{
+    if (cellSlots_ == nullptr || workCells_ == nullptr
+        || EnvFlagSet("RMG_NOREACH"))
+        return;
+    const int landType = static_cast<int>(config_.landType);
+    if (landType != 3 && landType != 4)
+        return;
+
+    static const int kDX[4] = { 1, 0, -1, 0 };
+    static const int kDY[4] = { 0, 1, 0, -1 };
+    static const int kCorners[5][4] = {
+        { 0, 0, 0, 0 }, { 0, 1, 1, 0 }, { 0, 0, 1, 1 },
+        { 1, 0, 0, 1 }, { 1, 1, 0, 0 }
+    };
+    const int stride = slotStride_;
+    const size_t total = static_cast<size_t>(slotRows_)
+                       * static_cast<size_t>(stride);
+    const int side = size_.workSide;
+
+    auto traversable = [this](const MapCell* c) -> bool
+    {
+        return c != nullptr && !IsWaterTile(c) && !IsShoreTile(c)
+            && c->SlopeIndex <= 4
+            && !(c->IsoTileTypeIndex >= shoreTileIndex_
+                 && c->IsoTileTypeIndex < shoreTileIndex_ + 40);
+    };
+    // 预测 PlaceCliffs 将要砌墙的格：占位平格只要有一个 4 邻恰好高 4，
+    // 之后就会变成崖面（CliffMask），不能当作通路。坡道格（SlopeIndex 1..4）
+    // 永远不会被砌墙，仍按可通行处理——终态测试正是这样判的。
+    auto passable = [&](const MapCell* c) -> bool
+    {
+        if (!traversable(c))
+            return false;
+        if (c->SlopeIndex != 0)
+            return true;
+        const int x = CellX(c), y = CellY(c);
+        for (int d = 0; d < 4; ++d)
+        {
+            const MapCell* n = GetCellAt(x + kDX[d], y + kDY[d]);
+            if (n != nullptr && n->Level == c->Level + 4)
+                return false;
+        }
+        return true;
+    };
+    auto cornerLinked = [](const MapCell* a, int ax, int ay,
+                           const MapCell* b, int bx, int by) -> bool
+    {
+        int a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        if (bx == ax + 1)      { a0 = 1; a1 = 2; b0 = 0; b1 = 3; }
+        else if (bx == ax - 1) { a0 = 0; a1 = 3; b0 = 1; b1 = 2; }
+        else if (by == ay + 1) { a0 = 3; a1 = 2; b0 = 0; b1 = 1; }
+        else if (by == ay - 1) { a0 = 0; a1 = 1; b0 = 3; b1 = 2; }
+        else return false;
+        return a->Level + kCorners[a->SlopeIndex][a0]
+                == b->Level + kCorners[b->SlopeIndex][b0]
+            && a->Level + kCorners[a->SlopeIndex][a1]
+                == b->Level + kCorners[b->SlopeIndex][b1];
+    };
+
+    std::vector<uint8_t> reachable(total, 0);
+    std::vector<uint8_t> givenUp(total, 0);
+    std::vector<MapCell*> pending;
+    int carved = 0;
+
+    auto reflow = [&]()
+    {
+        std::fill(reachable.begin(), reachable.end(), 0);
+        pending.clear();
+        CellIterator it;
+        it.Reset(cellSlots_, size_.mapWidth, stride);
+        while (MapCell* cell = it.Next())
+        {
+            if (!passable(cell) || cell->Level != baseLevel_
+                || cell->SlopeIndex != 0)
+                continue;
+            reachable[static_cast<size_t>(CellY(cell)) * stride
+                      + static_cast<size_t>(CellX(cell))] = 1;
+            pending.push_back(cell);
+        }
+        while (!pending.empty())
+        {
+            MapCell* cell = pending.back();
+            pending.pop_back();
+            const int cx = CellX(cell), cy = CellY(cell);
+            for (int d = 0; d < 4; ++d)
+            {
+                MapCell* n = GetCellAt(cx + kDX[d], cy + kDY[d]);
+                if (!passable(n)) continue;
+                const size_t nidx = static_cast<size_t>(CellY(n)) * stride
+                                  + static_cast<size_t>(CellX(n));
+                if (reachable[nidx]) continue;
+                if (!cornerLinked(cell, cx, cy, n,
+                                  cx + kDX[d], cy + kDY[d]))
+                    continue;
+                reachable[nidx] = 1;
+                pending.push_back(n);
+            }
+        }
+    };
+
+    for (int round = 0; round < 32; ++round)
+    {
+        reflow();
+
+        // 收集不可达的高地平地连通块（与终态测试同口径：可用区内、
+        // 非坡件端头装饰格），按面积降序处理。
+        std::vector<std::vector<MapCell*>> pockets;
+        std::vector<uint8_t> seen(total, 0);
+        CellIterator it;
+        it.Reset(cellSlots_, size_.mapWidth, stride);
+        while (MapCell* cell = it.Next())
+        {
+            const int x = CellX(cell), y = CellY(cell);
+            const size_t idx = static_cast<size_t>(y) * stride
+                             + static_cast<size_t>(x);
+            if (reachable[idx] || givenUp[idx] || seen[idx]) continue;
+            if (!passable(cell) || cell->SlopeIndex != 0
+                || cell->Level <= baseLevel_
+                || !IsWithinUsableArea(
+                       CellStruct{ static_cast<int16_t>(x),
+                                   static_cast<int16_t>(y) }, true))
+                continue;
+            if (slopeSetPiecesIndex_ >= 0
+                && cell->IsoTileTypeIndex >= slopeSetPiecesIndex_
+                && cell->IsoTileTypeIndex < slopeSetPiecesIndex_ + 10)
+                continue;
+
+            std::vector<MapCell*> component{ cell };
+            seen[idx] = 1;
+            for (size_t i = 0; i < component.size(); ++i)
+            {
+                const int cx = CellX(component[i]);
+                const int cy = CellY(component[i]);
+                for (int d = 0; d < 4; ++d)
+                {
+                    MapCell* n = GetCellAt(cx + kDX[d], cy + kDY[d]);
+                    if (n == nullptr || n->Level != cell->Level
+                        || n->SlopeIndex != 0 || !passable(n))
+                        continue;
+                    const size_t nidx = static_cast<size_t>(CellY(n)) * stride
+                                      + static_cast<size_t>(CellX(n));
+                    if (seen[nidx] || reachable[nidx]) continue;
+                    seen[nidx] = 1;
+                    component.push_back(n);
+                }
+            }
+            pockets.push_back(std::move(component));
+        }
+        if (pockets.empty())
+            break;
+
+        std::stable_sort(pockets.begin(), pockets.end(),
+                         [](const std::vector<MapCell*>& a,
+                            const std::vector<MapCell*>& b)
+                         { return a.size() > b.size(); });
+
+        bool made = false;
+        for (const auto& component : pockets)
+        {
+            for (MapCell* cell : component)
+            {
+                const int x = CellX(cell), y = CellY(cell);
+                const int mark = workCells_[x + side * y].data[14];
+                MapRegion* owner = mark >= 0 ? FindRegionById(mark) : nullptr;
+                if (owner == nullptr || owner->level != cell->Level)
+                    continue;
+                for (int span = 8; span <= 12 && !made; span += 2)
+                {
+                    if (!StraightRampAt(owner, cell, -1, true, span))
+                        continue;
+                    if (!StraightRampAt(owner, cell, -1, false, span))
+                        continue;
+                    ++carved;
+                    made = true;
+                    DiagLog("REACH ramp=(%d,%d) width=%d pocket=%d", x, y,
+                            span - 5, static_cast<int>(component.size()));
+                }
+                if (made) break;
+            }
+            if (made) break;
+        }
+        if (made)
+            continue;               // 刻通了：下一轮重算可达性
+
+        // 所有口袋都没有合法落点：标记放弃并退出，避免死循环。
+        int strandedCells = 0;
+        for (const auto& component : pockets)
+        {
+            strandedCells += static_cast<int>(component.size());
+            for (MapCell* cell : component)
+                givenUp[static_cast<size_t>(CellY(cell)) * stride
+                        + static_cast<size_t>(CellX(cell))] = 1;
+        }
+        DiagLog("REACH give-up pockets=%d cells=%d",
+                static_cast<int>(pockets.size()), strandedCells);
+        break;
+    }
+
+    if (carved > 0)
+        DiagLog("REACH ramps=%d", carved);
 }
 
 // ============================================================================
@@ -2425,12 +2757,45 @@ void RandomMapGenerator::FinalTerrainAudit()
     static const int kDx[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     static const int kDy[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
 
+    // 楼梯链指标：同 level 的 turn 窗口沿对角方向连续出现，即「拐角崖片
+    // 连成一片」的量化。轴直崖线是 mask 5/10（不入链），圆滑轮廓的对角
+    // 走向很快偏离，链自然断掉；只有真正的 45° 楼梯边界能连出长链。
+    auto windowMaskAt = [&](int wx, int wy, int level) -> int
     {
+        const MapCell* w0 = GetCellAt(wx, wy);
+        const MapCell* w1 = GetCellAt(wx + 1, wy);
+        const MapCell* w2 = GetCellAt(wx + 1, wy + 1);
+        const MapCell* w3 = GetCellAt(wx, wy + 1);
+        if (w0 == nullptr || w1 == nullptr || w2 == nullptr || w3 == nullptr)
+            return 0;
+        int mask = 0;
+        if (w0->Level >= level) mask |= 1;
+        if (w1->Level >= level) mask |= 2;
+        if (w2->Level >= level) mask |= 4;
+        if (w3->Level >= level) mask |= 8;
+        return (mask == 0 || mask == 15) ? 0 : mask;
+    };
+    auto isTurnMask = [](int mask) -> bool
+    {
+        return mask == 1 || mask == 2 || mask == 4 || mask == 8
+            || mask == 7 || mask == 11 || mask == 13 || mask == 14;
+    };
+
+    {
+        std::map<int, int> stairPrevRow;   // key = x*4 + levelStep -> run length
+        std::map<int, int> stairCurRow;
+        int stairLastY = INT_MIN;
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
             const int x = CellX(cell), y = CellY(cell);
+            if (y != stairLastY)
+            {
+                stairPrevRow.swap(stairCurRow);
+                stairCurRow.clear();
+                stairLastY = y;
+            }
             const MapCell* window[4] = { cell, GetCellAt(x + 1, y),
                                         GetCellAt(x + 1, y + 1), GetCellAt(x, y + 1) };
             if (window[1] == nullptr || window[2] == nullptr || window[3] == nullptr)
@@ -2446,8 +2811,7 @@ void RandomMapGenerator::FinalTerrainAudit()
                 int mask = 0;
                 for (int k = 0; k < 4; ++k)
                     if (window[k]->Level >= level) mask |= 1 << k;
-                if (mask == 1 || mask == 2 || mask == 4 || mask == 8
-                    || mask == 7 || mask == 11 || mask == 13 || mask == 14)
+                if (isTurnMask(mask))
                 {
                     ++st.cliffContourTurns;
                     bool diagonalRun = false;
@@ -2463,6 +2827,22 @@ void RandomMapGenerator::FinalTerrainAudit()
                         if (previous == mask) diagonalRun = true;
                     }
                     if (!diagonalRun) ++st.cliffContourBends;
+
+                    const int step = (level - baseLevel_) / 4;
+                    const int key = x * 4 + (step & 3);
+                    int run = 1;
+                    for (int d = 0; d < 2; ++d)
+                    {
+                        const int px = x + (d == 0 ? -1 : 1);
+                        const int pm = windowMaskAt(px, y - 1, level);
+                        if (!isTurnMask(pm))
+                            continue;
+                        const auto prev = stairPrevRow.find(px * 4 + (step & 3));
+                        run = (std::max)(run, 1 + (prev != stairPrevRow.end()
+                                                       ? prev->second : 1));
+                    }
+                    stairCurRow[key] = run;
+                    st.longestStairRun = (std::max)(st.longestStairRun, run);
                 }
                 else if (mask == 5 || mask == 10)
                 {
@@ -2715,9 +3095,10 @@ void RandomMapGenerator::FinalTerrainAudit()
 
     DiagLog("TERRAIN-AUDIT height level-step>4=%d plateau-cells=%d plateau-blocks=%d",
             st.levelStepOver4, st.highCells, st.plateauBlocks);
-    DiagLog("TERRAIN-AUDIT contour edges=%d turns=%d turns-per-100=%d",
+    DiagLog("TERRAIN-AUDIT contour edges=%d turns=%d turns-per-100=%d stair-run=%d",
             st.cliffContourEdges, st.cliffContourTurns,
-            st.cliffContourEdges > 0 ? 100 * st.cliffContourTurns / st.cliffContourEdges : 0);
+            st.cliffContourEdges > 0 ? 100 * st.cliffContourTurns / st.cliffContourEdges : 0,
+            st.longestStairRun);
 
     DiagLog("TERRAIN-AUDIT variety cliff-slot-kinds=%d shore-variant-kinds=%d "
             "longest-cliff-run=%d longest-shore-run=%d",

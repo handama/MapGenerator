@@ -72,7 +72,10 @@ void RandomMapGenerator::MakeRegions()
     // ---- 0x598d55 - 0x598d60: the LandType 3/4 gate ----------------------
     const int landType = static_cast<int>(config_.landType);
 
-    if (landType == 3 || landType == 4)
+    // [地形整形] 悬崖密度滑块拉到 0：完全无悬崖（含原版 RebuildRegionBodies
+    // 的跨地图悬崖），只保留 CreateHills 的坡丘，得到纯平地 + 坡丘地图。
+    if ((landType == 3 || landType == 4)
+        && globalOptions_.cliffDensity != 0)
     {
         // 新高程场由 ReseedRegions 重分区，不能按旧区域标记再执行合并。
         // [地形整形] 低桥：此时水面已定稿、地面还是裸格，正好按几何铺覆盖物桥。
@@ -97,6 +100,14 @@ void RandomMapGenerator::MakeRegions()
 
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
         // [SNAPSHOT-OFF] SaveStageSnapshot("FixCliffLevels");
+
+        // [地形整形] 可达性保证：ConnectRegions 只处理 ≥200 格的连通块，
+        // 坡道配额制也不保证覆盖小台地口袋；且 FixCliffLevels 还会就地抬
+        // 高/降低边缘格（mask 131/56/224），可能把本来有出口的高地封死。
+        // 放在 FixCliffLevels 之后、PlaceCliffs 之前：高度场此时定稿，
+        // 「即将被砌墙的格」（4 邻恰好高 4 的占位平格）按不可通行预测，
+        // 与终态测试的判定一致；坡道走廊此时尚未落任何崖片，可以直接刻。
+        EnsurePlateauReachability();
 
         // [地形整形] RoughenCliffEdges 已停用：它会主动把低格抬高一级制造凸角，
         // 而用户当前的问题是「拐角太多、重复」，加凸角只会让拐角更密。

@@ -443,13 +443,16 @@ struct GlobalMapOptions
                          //                          clamped to 0..100, lo = min(lo, hi)
     int seed04C;         // this[29]  Seed           0 .. 0xFFFF - the map's random-seed label
 
-    // ---- [地形整形] 3 个移植侧参数（非原版） --------------------------------
+    // ---- [地形整形] 4 个移植侧参数（非原版） --------------------------------
     // 都带默认值，保证任何构造路径（含 FA2sp 外部注入）都有确定值；读取处
     // 一律再夹取一次区间。由 RollGlobalOptions 末尾从既有值推导，不消耗
     // globalRng_，因此不会打乱原版参数序列。
-    int cliffMassifs  = 3;    // 1..6   独立台地（悬崖块体）目标数量
+    int cliffMassifs  = 3;    // 1..6   独立台地（悬崖块体）基准数量（90x90 基准）
     int cliffTerraces = 2;    // 1..3   每块台地的台阶层数（相邻层差恒为 4）
     int coastMeander  = 60;   // 0..100 岸线曲折强度（越小越少海湾/岬角）
+    int cliffDensity  = 50;   // 0..100 悬崖密度：0 = 完全无悬崖（含原版跨地图
+                              //         悬崖）；50 = 90x90 基准；数值同时是
+                              //         台地数量随地图面积缩放的乘数（50=1x）。
 };
 
 // ----------------------------------------------------------------------------
@@ -1059,6 +1062,8 @@ struct TerrainAuditStats
     int cliffContourEdges = 0;
     int cliffContourTurns = 0;
     int cliffContourBends = 0;
+    int longestStairRun = 0;    // 同角 2x2 mask 沿对角方向的最长连续链
+                                // （「连续拐角崖片」的量化：链越长楼梯感越重）
 
     // ---- 重复结构 ----
     int cliffSlotKinds = 0;     // 实际用到的 CliffSet slot 种类（1..40）
@@ -1371,6 +1376,21 @@ public:
     // 这里改成显式的连通 pass：按真实可走性（同高程，或经坡道格）切分连通块，
     // 再把「只能翻崖才能过去」的相邻块之间切出一道可走的落差通道。
     void ConnectRegions();
+
+    // 可达性保证：ConnectRegions 只处理 ≥200 格的大连通块，坡道配额制也不保证
+    // 覆盖每个小台地口袋；这里按终态审计同款角高判据从基准面泛洪，对仍不可达
+    // 的高地平地连通块沿崖边补刻 StraightRampAt，直至全部可达或无合法落点。
+    void EnsurePlateauReachability();
+
+    // 坡道几何共享判据（StraightRampAt 的走廊预检与 BuildCliffPlateaus 的出口
+    // 预检共用同一实现，防止两处判据各自演化后不再一致）：
+    //   RampCorridorFits     t∈[-half,half] × n∈[-2,6] 走廊剖面判据；
+    //   RampBuilderBlockRect 四向 Builder4..7 的实际写入块矩形（含移植侧扩边）。
+    bool RampCorridorFits(int hx, int hy, int nx, int ny, int half,
+                          int highLevel, int ownerId, int targetId,
+                          bool requireRegionMarks);
+    void RampBuilderBlockRect(int hx, int hy, int nx, int ny, int half,
+                              int& bx, int& by, int& bw, int& bh) const;
 
     // 崖线曲折：在长直崖段上把外侧低格抬高 4，形成凸出的崖角。
     // 注意：它会主动制造拐角，与「减少拐角重复」的目标相反，目前已从

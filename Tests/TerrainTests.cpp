@@ -41,7 +41,8 @@ struct TerrainTests
         }
     }
 
-    MapGenConfig Config(uint32_t seed, int theater = 0)
+    MapGenConfig Config(uint32_t seed, int theater = 0, int cliffDensity = 50,
+                        int waterAmount = 0)
     {
         RandomMapGenerator options;
         MapGenConfig cfg{};
@@ -54,8 +55,9 @@ struct TerrainTests
         cfg.global.cliffMassifs = 5;
         cfg.global.cliffTerraces = 3;
         cfg.global.ruggedness = 60;
-        cfg.global.waterAmount = 0;
-        cfg.waterAmount = 0;
+        cfg.global.cliffDensity = cliffDensity;
+        cfg.global.waterAmount = waterAmount;
+        cfg.waterAmount = waterAmount;
         return cfg;
     }
 
@@ -605,8 +607,11 @@ struct TerrainTests
                 Check(thinTeeth==0, "contour perturbation creates no isolated one-cell teeth");
                 Check(st.cliffContourEdges>0 && st.cliffContourTurns*100<st.cliffContourEdges*75,
                       "contour curvature stays below checkerboard zigzag density");
-                if (repeat==0) std::printf("contour seed=%u longest=%d teeth=%d turns-per100=%d\n", seed,
-                    longestStraight,thinTeeth,100*st.cliffContourTurns/(std::max)(1,st.cliffContourEdges));
+                if (repeat==0) std::printf("contour seed=%u longest=%d teeth=%d turns-per100=%d stair=%d\n", seed,
+                    longestStraight,thinTeeth,100*st.cliffContourTurns/(std::max)(1,st.cliffContourEdges),
+                    st.longestStairRun);
+                Check(st.longestStairRun <= 16,
+                      "no unbroken corner staircase longer than sixteen pieces");
                 Check(st.cliffContourTurns > st.cliffContourBends,
                       "plateaus include diagonal segments instead of only rectangular outlines");
                 int maxLevel = 4;
@@ -638,6 +643,71 @@ struct TerrainTests
         Check(layouts.size() >= 5, "different seeds produce different plateau layouts");
         Check(terraceWidths.size() >= 5 && *terraceWidths.begin() < 8 && *terraceWidths.rbegin() > 11,
               "terrace separation includes close and wide sections rather than fixed concentric rings");
+    }
+
+    // ---- [Phase1] 悬崖密度滑块与面积缩放 ---------------------------------
+    void CliffDensityAndScale()
+    {
+        // density 0：整条悬崖链（含原版跨地图悬崖）都不跑，纯平地。
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            Check(map->GenerateMapBody(Config(2026, 0, 0)), "density-0 map init");
+            map->InitRegions();
+            map->MakeRegions();
+            map->FinalTerrainAudit();
+            const auto& st = map->GetTerrainAuditStats();
+            Check(st.cliffCells == 0, "cliff density zero leaves no cliff pieces");
+            Check(st.plateauBlocks == 0, "cliff density zero raises no plateaus");
+            Check(st.levelStepOver4 == 0, "cliff density zero keeps the field flat");
+        }
+        // 面积缩放：同 seed、同密度，4 倍面积至少两倍台地数。
+        auto countBlocks = [this](uint32_t seed, int width, int height)
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(seed);
+            cfg.overrideMapWidth = width;
+            cfg.overrideMapHeight = height;
+            if (!map->GenerateMapBody(cfg))
+                return -1;
+            map->NormalizeTerrainDatum();
+            map->BuildCliffPlateaus();
+            map->SmoothCliffShape();
+            map->TrimUnwallableCliffRim();
+            map->EnforceMaxLevelStep();
+            map->FinalTerrainAudit();
+            return map->GetTerrainAuditStats().plateauBlocks;
+        };
+        const int blocksSmall = countBlocks(2026, 90, 90);
+        const int blocksLarge = countBlocks(2026, 180, 180);
+        Check(blocksSmall >= 4, "baseline ninety-by-ninety map keeps its massif count");
+        Check(blocksLarge >= blocksSmall * 2,
+              "quadrupling the map area at least doubles the massif count");
+        std::printf("scale blocks(90x90)=%d blocks(180x180)=%d\n", blocksSmall, blocksLarge);
+    }
+
+    // ---- [Phase1] 水量滑块配额 -------------------------------------------
+    void WaterQuota()
+    {
+        auto waterCellsAt = [&](int water, uint32_t seed)
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            Check(map->GenerateMapBody(Config(seed, 0, 50, water)), "water map init");
+            // 与 CMapGenBridge::Run 的分派一致：3/4 且水量非零才走特殊水域；
+            // 水量为零时保持 GenerateMapBody 的纯平地，不调用任何造水阶段。
+            if (water > 0)
+                map->GenerateSpecialTerrain();
+            map->FinalTerrainAudit();
+            return map->GetTerrainAuditStats().waterCells;
+        };
+        const int none = waterCellsAt(0, 2026);
+        const int low = waterCellsAt(30, 2026);
+        const int high = waterCellsAt(100, 2026);
+        const int highRepeat = waterCellsAt(100, 2026);
+        Check(none == 0, "water slider zero produces a completely dry map");
+        Check(low > 0, "a small water quota still carves some water");
+        Check(high > low, "the highest quota leaves more water than a low quota");
+        Check(high == highRepeat, "water quota generation is reproducible");
+        std::printf("water none=%d low=%d high=%d\n", none, low, high);
     }
 
     void CoastCliffPlacement()
@@ -907,6 +977,8 @@ int wmain(int argc, wchar_t** argv)
     tests.LongCliffCoverage();
     tests.StraightRamps();
     tests.Plateaus();
+    tests.CliffDensityAndScale();
+    tests.WaterQuota();
     tests.OriginalCliffs();
     tests.RegionPipeline();
     tests.CoastCliffPlacement();
