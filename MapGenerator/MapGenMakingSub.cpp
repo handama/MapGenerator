@@ -753,6 +753,14 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
             // Hand the piece over to the biggest neighbour: adopt its Level,
             // shift the piece's cells by the difference, move them across.
             const int oldLevel = nr->level;                // v129
+            std::vector<std::pair<MapCell*, int>> proposed;
+            proposed.reserve(nr->cells.size());
+            for (const CellStruct& pos : nr->cells)
+            {
+                MapCell* c = GetCellAt(pos.X, pos.Y);
+                if (c) proposed.emplace_back(c, c->Level + bestLevel - oldLevel);
+            }
+            if (!CliffLayoutFits(proposed, waterAmount_ > 0)) continue;
             nr->level = bestLevel;                         // 0x58e422
             const int delta = bestLevel - oldLevel;        // v130 (a byte in vanilla)
             DiagLog("SPLIT-MERGE id=%d cells=%d oldL=%d -> best=%d L=%d delta=%d",
@@ -799,7 +807,24 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
             }
             while (pick > static_cast<int>(candidates.size()) - 1);
 
-            const int chosen = candidates[static_cast<size_t>(pick)];
+            int chosen = nr->level;
+            std::vector<std::pair<MapCell*, int>> proposed;
+            proposed.reserve(nr->cells.size());
+            for (size_t attempt = 0; attempt < candidates.size(); ++attempt)
+            {
+                const int level = candidates[(static_cast<size_t>(pick) + attempt) % candidates.size()];
+                proposed.clear();
+                for (const CellStruct& pos : nr->cells)
+                {
+                    MapCell* c = GetCellAt(pos.X, pos.Y);
+                    if (c) proposed.emplace_back(c, c->Level + level - nr->level);
+                }
+                if (CliffLayoutFits(proposed, waterAmount_ > 0))
+                {
+                    chosen = level;
+                    break;
+                }
+            }
             const int delta = chosen - nr->level;          // v125
             nr->level = chosen;                            // 0x58e3xx
             {
@@ -1074,6 +1099,8 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 
         if (cell->Level + 4 > kMaxTerrainLevel)
             return false;
+        if (cell->Level + 4 > CoastalCliffLevelLimit(x, y))
+            return true;
         cell->Level += 4;                                 // 0x5792xx
         own.data[14] = mode;                              // 0x5792xx sub_5A0090
 
@@ -4268,7 +4295,9 @@ void RandomMapGenerator::FixCliffLevels()
                 || !IsPlaceholderTile(cell))
                 continue;                                 // 0x5a1bea
 
-            if (cell->Level + 4 > kMaxTerrainLevel)
+            const int x = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
+            const int y = static_cast<int16_t>((uint32_t)cell->MapCoords >> 16);
+            if (cell->Level + 4 > CoastalCliffLevelLimit(x, y))
                 continue;
             cell->Level += 4;                             // 0x5a1bfc
             mark(cell) = mark(west);                      // 0x5a1c45
@@ -4548,14 +4577,20 @@ place:
         if (slot >= 35 && slot <= 37)
         {
             const int16_t southY = static_cast<int16_t>(sy + 1);
-            if (CellExists(sx, southY) && !IsPlaceholderTile(CellAt(sx, southY)))
-                slot = 38;
+            const MapCell* n = GetCellAt(sx, southY);
+            if (n && !IsPlaceholderTile(n)
+                && !(n->IsoTileTypeIndex >= shoreTileIndex_
+                     && n->IsoTileTypeIndex < shoreTileIndex_ + 40))
+                slot = CliffSingleSlot(slot);
         }
         else if (slot >= 23 && slot <= 25)
         {
             const int16_t eastX = static_cast<int16_t>(sx + 1);
-            if (CellExists(eastX, sy) && !IsPlaceholderTile(CellAt(eastX, sy)))
-                slot = 26;
+            const MapCell* n = GetCellAt(eastX, sy);
+            if (n && !IsPlaceholderTile(n)
+                && !(n->IsoTileTypeIndex >= shoreTileIndex_
+                     && n->IsoTileTypeIndex < shoreTileIndex_ + 40))
+                slot = CliffSingleSlot(slot);
         }
     }
     // Port guard: refuse a piece whose wall would ride down a ramp body. The
@@ -4587,16 +4622,8 @@ place:
     // 不判邻接，因此崖壁可以紧贴岸线外侧落。
     if (!CliffFootprintFits(cell, slot))
     {
-        // 全 1×1 的墙头片：z=4，落一格就能补住一段落差。
-        static const int fallbackSlots[8] = {38, 34, 33, 39, 40, 26, 29, 30};
-        int fallback = 0;
-        for (int candidate : fallbackSlots)
-        {
-            if (!CliffFootprintFits(cell, candidate)) continue;
-            fallback = candidate;
-            break;
-        }
-        if (fallback == 0)
+        const int fallback = CliffSingleSlot(slot);
+        if (!CliffFootprintFits(cell, fallback))
         {
             // 连单格片都放不下：这一格保持裸地，交给 ResolveTerrainSeams 收尾。
             ++cliffPieceFail_;

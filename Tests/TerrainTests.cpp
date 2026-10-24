@@ -20,7 +20,8 @@ struct TerrainTests
 
     void LoadRampAttrs(RandomMapGenerator& map)
     {
-        map.tileCellAttrs_.resize(static_cast<size_t>(map.slopeSetPiecesIndex_ + 10));
+        if (map.tileCellAttrs_.size() < static_cast<size_t>(map.slopeSetPiecesIndex_ + 10))
+            map.tileCellAttrs_.resize(static_cast<size_t>(map.slopeSetPiecesIndex_ + 10));
         for (int i = 0; i < 10; ++i)
         {
             wchar_t name[32] = {};
@@ -32,6 +33,39 @@ struct TerrainTests
                 bytes.data(), static_cast<int>(bytes.size()));
         }
     }
+    void LoadTheaterFixture(RandomMapGenerator& map, int theater)
+    {
+        const auto root = rampDir.parent_path().parent_path()
+            / L"MapGenerator-master" / L"Tile\u8d44\u6e90"
+            / (theater ? L"\u96ea\u5730" : L"\u6e29\u548c");
+        const auto ini = std::filesystem::path(RandomMapGenerator::s_gameIniDir)
+            / (theater ? L"snowmd.ini" : L"temperatmd.ini");
+        int running = 0, loaded = 0;
+        for (int set = 0; set < 1000; ++set)
+        {
+            wchar_t section[32] = {}, base[128] = {};
+            swprintf_s(section, L"TileSet%04d", set);
+            const int count = GetPrivateProfileIntW(section, L"TilesInSet", 0, ini.c_str());
+            if (count <= 0) continue;
+            GetPrivateProfileStringW(section, L"FileName", L"", base, 128, ini.c_str());
+            map.tileCellAttrs_.resize(static_cast<size_t>(running + count));
+            for (int k = 0; k < count; ++k)
+            {
+                wchar_t name[160] = {};
+                swprintf_s(name, L"%s%02d.%s", base, k + 1, theater ? L"sno" : L"tem");
+                std::ifstream file(root / name, std::ios::binary);
+                std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), {});
+                if (bytes.empty()) continue;
+                RandomMapGenerator::ParseTmpBuffer(map.tileCellAttrs_[running + k],
+                    bytes.data(), static_cast<int>(bytes.size()));
+                ++loaded;
+            }
+            running += count;
+        }
+        std::printf("theater fixture loaded=%d tiles=%d\n", loaded, running);
+        Check(loaded >= 250, "real theater TMP fixture is available");
+    }
+
     void Check(bool condition, const char* message)
     {
         if (!condition)
@@ -708,6 +742,89 @@ struct TerrainTests
         Check(high > low, "the highest quota leaves more water than a low quota");
         Check(high == highRepeat, "water quota generation is reproducible");
         std::printf("water none=%d low=%d high=%d\n", none, low, high);
+        for (uint32_t seed : {1u, 7u, 42u, 123u, 2026u, 987654u})
+        for (int theater = 0; theater < 2; ++theater)
+        {
+            int previous = 0;
+            for (int water : {30, 60, 100})
+            {
+                auto map = std::make_unique<RandomMapGenerator>();
+                auto cfg = Config(seed, theater, 50, water);
+                cfg.landType = theater ? RmLandType::Inland : RmLandType::Mountainous;
+                Check(map->GenerateMapBody(cfg), "water coverage map init");
+                map->GenerateSpecialTerrain();
+                int total = 0, wet = 0;
+                ForCells(*map, [&](MapCell* c, int, int) {
+                    ++total;
+                    if (map->IsWaterTile(c)) ++wet;
+                });
+                Check(wet * 100 >= total * water / 5,
+                      "water slider reaches at least eighty percent of coverage target");
+                Check(wet > previous, "water coverage rises across low medium and maximum settings");
+                Check(map->baseLevel_ == 4, "river does not raise all surrounding land into a parallel canyon");
+                previous = wet;
+                std::printf("coverage seed=%u theater=%d slider=%d wet=%d total=%d\n",
+                            seed, theater, water, wet, total);
+            }
+        }
+        for (uint32_t seed : {1u, 7u, 42u, 2026u})
+        {
+            int areas[2] = {};
+            for (int index = 0; index < 2; ++index)
+            {
+                auto map = std::make_unique<RandomMapGenerator>();
+                Check(map->GenerateMapBody(Config(seed, 0, 50, index ? 100 : 30)), "lake size fixture init");
+                ++map->genCode_;
+                int start = 0;
+                Check(map->GenerateLake(&start, index ? 700 : 250), "specified-size lake grows successfully");
+                ForCells(*map, [&](MapCell* c, int, int) { if (map->IsWaterTile(c)) ++areas[index]; });
+            }
+            Check(areas[1] > areas[0] * 2, "larger lake target increases area rather than just lake count");
+        }
+    }
+
+    void CliffDirectionRegressions()
+    {
+        for (int theater = 0; theater < 2; ++theater)
+        for (int obstacle : {0, 1})
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            Prepare(*map, 42, theater);
+            const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+            ForCells(*map, [](MapCell* c, int, int) {
+                c->Level = 4; c->IsoTileTypeIndex = 0; c->Height = 0; c->SlopeIndex = 0;
+            });
+            map->GetCellAt(x, y - 1)->Level = 8;
+            map->GetCellAt(x + 1, y - 1)->Level = 8;
+            MapCell* blocked = map->GetCellAt(x + 1, y + 1);
+            const int blockedTile = obstacle ? map->shorePieces_ : map->waterTileIndex_;
+            blocked->IsoTileTypeIndex = blockedTile;
+            Check(map->CliffMask(map->GetCellAt(x, y)) == 129, "front cliff fixture mask");
+            Check(map->PlaceCliffPiece(map->GetCellAt(x, y), -1), "front cliff near water places");
+            Check(map->GetCellAt(x, y)->IsoTileTypeIndex == map->shoreTileIndex_ + 38,
+                  "blocked north-facing cliff retains north corner rather than east back face");
+            Check(blocked->IsoTileTypeIndex == blockedTile, "directional fallback preserves water and shore");
+
+            MapCell* corner = map->GetCellAt(x + 10, y);
+            for (int slot : {1, 23, 35})
+            {
+                corner->IsoTileTypeIndex = map->shoreTileIndex_ + 33;
+                corner->Level = 8;
+                map->cliffStamps_.clear();
+                map->cliffStamps_.push_back({static_cast<int16_t>(x + 10), static_cast<int16_t>(y),
+                    static_cast<int16_t>(x + 10), static_cast<int16_t>(y),
+                    static_cast<uint8_t>(slot), 0, 4, 1});
+                map->cliffStamps_.push_back({static_cast<int16_t>(x + 10), static_cast<int16_t>(y),
+                    static_cast<int16_t>(x + 11), static_cast<int16_t>(y),
+                    static_cast<uint8_t>(slot), 1, 4, 0});
+                map->RepairCliffPieces();
+                Check(corner->IsoTileTypeIndex == map->shoreTileIndex_ + 33,
+                      "repair of an old strip cannot replace a newer corner from another variant group");
+            }
+            Check(map->CliffSingleSlot(23) == 26 && map->CliffSingleSlot(35) == 38
+                && map->CliffSingleSlot(5) == 39 && map->CliffSingleSlot(15) == 40,
+                "single-cell fallback distinguishes all four wall directions");
+        }
     }
 
     void CoastCliffPlacement()
@@ -747,6 +864,338 @@ struct TerrainTests
             blocked->IsoTileTypeIndex = 0;
             map->FinalTerrainAudit();
             Check(map->terrainAudit_.cliffPartial > 0, "missing cliff cell is detected without stamp history");
+        }
+    }
+
+    void InitialCliffLayout()
+    {
+        for (int ground : {0, 4, 8})
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            Prepare(*map);
+            const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+            ForCells(*map, [&](MapCell* c, int, int) { c->Level = ground; });
+            std::vector<std::pair<MapCell*, int>> bad, straight;
+            ForCells(*map, [&](MapCell* c, int cx, int cy) {
+                if (cx < x || cy < y) bad.emplace_back(c, ground + 4);
+                if (cy < y) straight.emplace_back(c, ground + 4);
+            });
+            const uint64_t before = Fingerprint(*map);
+            const R250Random rngBefore = map->RNG();
+            Check(!map->CliffLayoutFits(bad), "initial front-wall intersection is rejected before terrain is raised");
+            Check(map->CliffLayoutFits(straight), "a straight cliff boundary remains a valid initial layout");
+            for (int horizontal : {2, 3})
+            for (int vertical : {2, 3})
+            {
+                std::vector<std::pair<MapCell*, int>> bend;
+                for (int dy = -2; dy < vertical; ++dy)
+                for (int dx = -2; dx < horizontal; ++dx)
+                    if (dx < 0 || dy < 0)
+                        bend.emplace_back(map->GetCellAt(x + dx, y + dy), ground + 4);
+                Check(map->CliffLayoutFits(bend) == (horizontal == 2 && vertical == 2),
+                      "initial geometry rejects unequal two-by-three front arms but keeps compact short bends");
+            }
+            Check(Fingerprint(*map) == before, "layout rejection leaves every terrain cell unchanged");
+            R250Random expected = rngBefore, actual = map->RNG();
+            Check(expected.Next() == actual.Next(), "initial layout validation consumes no map RNG");
+        }
+    }
+
+    void PlateauWidth()
+    {
+        auto map = std::make_unique<RandomMapGenerator>();
+        Prepare(*map);
+        const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+        for (int neck : {1, 2, 7})
+        {
+            std::vector<std::pair<MapCell*, int>> proposed;
+            for (int dy = -7; dy <= 7; ++dy)
+            for (int dx = -20; dx <= 20; ++dx)
+                if (std::abs(dx) >= 6 || (dy >= -neck / 2 && dy < (neck + 1) / 2))
+                    proposed.emplace_back(map->GetCellAt(x + dx, y + dy), 4);
+            const uint64_t before = Fingerprint(*map);
+            Check(map->PlateauWidthFits(proposed) == (neck == 7),
+                  "plateau generation rejects thin necks but retains broad connected platforms");
+            Check(Fingerprint(*map) == before, "width rejection does not alter terrain or paint replacement tiles");
+        }
+        for (int inner : {9, 16})
+        {
+            std::vector<std::pair<MapCell*, int>> arc;
+            for (int dy = -18; dy <= 18; ++dy)
+            for (int dx = -18; dx <= 18; ++dx)
+            {
+                const int radius2 = dx * dx + dy * dy;
+                if (radius2 <= 18 * 18 && radius2 >= inner * inner && dx <= 8)
+                    arc.emplace_back(map->GetCellAt(x + dx, y + dy), 4);
+            }
+            Check(map->PlateauWidthFits(arc) == (inner == 9),
+                  "wide crescent remains available while a two-cell crescent is rejected before placement");
+        }
+    }
+
+    void CliffFootOverlap()
+    {
+        for (int theater = 0; theater < 2; ++theater)
+        for (int mark : {-1, 0, 1})
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            Prepare(*map, 42, theater);
+            const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+            const int frontTile = map->shoreTileIndex_ + 5;
+            MapCell* shared = map->GetCellAt(x, y + 1);
+            shared->IsoTileTypeIndex = map->shoreTileIndex_ + 11;
+            shared->Level = 0;
+            shared->Height = 0;
+            map->WorkAt(x, y + 1).data[14] = mark;
+            map->currentBuildingType_ = frontTile;
+            map->SetFoundationCenter({static_cast<int16_t>(x), static_cast<int16_t>(y)});
+            bool placed = false;
+            Check(map->PlaceIsoTile(0, 0, 0, -1, &placed, 0) && placed,
+                  "front wall completes when its first foot is occupied by another cliff");
+            const MapCell* last = map->GetCellAt(x + 1, y + 1);
+            Check(last->IsoTileTypeIndex == frontTile && last->Height == 3 && last->Level == 0,
+                  "last front-wall subtile is stamped after overlapping first foot");
+            Check(shared->IsoTileTypeIndex == map->shoreTileIndex_ + 11 && shared->Height == 0,
+                  "overlapping cliff foot artwork is preserved");
+            Check(map->cliffStamps_.size() == 4, "every footprint cell has a stamp result after overlap");
+            map->RepairCliffPieces();
+            Check(map->GetCellAt(x, y)->IsoTileTypeIndex == frontTile,
+                  "compatible cliff-foot overlap does not replace front wall with corner cap");
+            map->FinalTerrainAudit();
+            Check(map->terrainAudit_.cliffPartial == 0, "overlapping front wall has no missing subtiles");
+
+            shared->IsoTileTypeIndex = map->shorePieces_;
+            const uint64_t before = Fingerprint(*map);
+            placed = true;
+            Check(!map->PlaceIsoTile(0, 0, 0, -1, &placed, 0) && !placed,
+                  "shore is not mistaken for a compatible cliff-foot overlap");
+            Check(Fingerprint(*map) == before, "rejected shore overlap remains atomic");
+        }
+    }
+
+    void SurvivingCliffColumns()
+    {
+        for (int theater = 0; theater < 2; ++theater)
+        for (int slot : {5, 6, 7})
+        for (int base : {0, 4, 8})
+        for (int blocked : {0, 1})
+        for (int stage : {0, 1, 2})
+        {
+            if (stage == 2 && base == 0) continue;
+            auto map = std::make_unique<RandomMapGenerator>();
+            Prepare(*map, 42, theater);
+            const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+            const int tile = map->shoreTileIndex_ + slot - 1;
+            ForCells(*map, [&](MapCell* c, int, int) {
+                c->Level = base; c->IsoTileTypeIndex = 0; c->Height = 0; c->SlopeIndex = 0;
+            });
+            for (int dx = -3; dx <= 4; ++dx)
+                map->GetCellAt(x + dx, y - 1)->Level = base + 4;
+            map->GetCellAt(x - 1, y)->Level = base + 4;
+            map->GetCellAt(x + 2, y)->Level = base + 4;
+            const int survivor = 1 - blocked;
+            const int rampTile = map->slopeSetPiecesIndex_;
+            for (int row = 0; row < 2; ++row)
+            for (int col = 0; col < 2; ++col)
+            {
+                auto* c = map->GetCellAt(x + col, y + row);
+                if (stage != 0)
+                {
+                    c->IsoTileTypeIndex = tile;
+                    c->Height = static_cast<uint8_t>(col + row * 2);
+                    c->Level = base + (row ? 0 : 4);
+                }
+                if (col == blocked && (stage != 2 || row == 1))
+                {
+                    c->IsoTileTypeIndex = rampTile;
+                    c->Height = 0;
+                    c->Level = base;
+                }
+                if (stage == 1)
+                    map->cliffStamps_.push_back({static_cast<int16_t>(x), static_cast<int16_t>(y),
+                        static_cast<int16_t>(x + col), static_cast<int16_t>(y + row),
+                        static_cast<uint8_t>(slot), static_cast<uint8_t>(col + row * 2),
+                        static_cast<int8_t>(row ? 0 : 4), static_cast<uint8_t>(col != blocked)});
+            }
+            if (stage == 0)
+                Check(map->TrimCliffPieceForRamp(map->GetCellAt(x, y), slot) == 2,
+                      "ramp trim retains exactly one complete diagonal wall strip");
+            else if (stage == 1)
+                map->RepairCliffPieces();
+            else
+            {
+                Check(map->IsCliffWallRiding(x + blocked, y, base + 4),
+                      "final cleanup fixture has a wall over the low ramp body");
+                Check(!map->IsCliffWallRiding(x + survivor, y, base + 4),
+                      "final cleanup fixture preserves the neighboring wall");
+                map->RemoveCliffsOverRamps();
+                Check(map->GetCellAt(x + blocked, y)->Level == base,
+                      "removing the riding wall restores its ground height");
+            }
+            const auto* top = map->GetCellAt(x + survivor, y);
+            const auto* foot = map->GetCellAt(x + survivor, y + 1);
+            Check(top->IsoTileTypeIndex == map->shoreTileIndex_ + 7 && top->Height == 0
+                && top->Level == base + 4 && foot->IsoTileTypeIndex == top->IsoTileTypeIndex
+                && foot->Height == 1 && foot->Level == base,
+                "either surviving side retains C8 diagonal artwork rather than C39 and a flat cap");
+            Check(map->GetCellAt(x + blocked, y + 1)->IsoTileTypeIndex == rampTile,
+                  "surviving column repair never overwrites the adjacent ramp");
+            CheckHeightRange(*map);
+        }
+    }
+
+    void RampCliffDirection()
+    {
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(3156527215u, 0, 100, 40);
+        cfg.global = map->RollGlobalOptions(783600671u);
+        cfg.randomSeed = static_cast<uint32_t>(cfg.global.seed04C);
+        cfg.global.cliffDensity = 100;
+        cfg.global.waterAmount = cfg.waterAmount = 40;
+        cfg.overrideMapWidth = 100;
+        cfg.overrideMapHeight = 150;
+        cfg.landType = RmLandType::Inland;
+        LoadTheaterFixture(*map, 0);
+        Check(map->GenerateMapBody(cfg), "reported rectangular cliff fixture initializes");
+        LoadRampAttrs(*map);
+        map->GenerateSpecialTerrain();
+        map->DecorateWaterTiles();
+        auto trace = [&](const char* stage) {
+            std::printf("direction134 %s\n", stage);
+            for (int y = 118; y <= 124; ++y)
+            {
+                for (int x = 131; x <= 137; ++x)
+                {
+                    const auto* c = map->GetCellAt(x, y);
+                    std::printf(" (%d,%d)=%d/%d/%d/%d", x, y,
+                        c->Level, c->IsoTileTypeIndex, c->Height, c->SlopeIndex);
+                }
+                std::printf("\n");
+            }
+        };
+        map->InitRegions();
+        map->PlaceLowBridges();
+        map->RebuildRegionBodies();
+        map->NormalizeTerrainDatum();
+        map->BuildCliffPlateaus();
+        map->SmoothCliffShape();
+        map->TrimUnwallableCliffRim();
+        map->EnforceMaxLevelStep();
+        map->ReseedRegions();
+        map->ConnectRegions();
+        map->FixCliffLevels();
+        map->EnsurePlateauReachability();
+        trace("height");
+        map->PlaceCliffs();
+        trace("placed");
+        map->CorrectCliffTiles();
+        trace("corrected");
+        map->RepairCliffPieces();
+        trace("repaired");
+        map->ResolveTerrainSeams();
+        map->FillGreenPlaceholders();
+        trace("regions");
+        map->CreateHills();
+        trace("hills");
+    }
+
+    void CoastClearance()
+    {
+        for (int fixture : {0, 1})
+        for (int theater = 0; theater < 2; ++theater)
+        for (RmLandType land : {RmLandType::Inland, RmLandType::Mountainous})
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(fixture ? 4194877831u : 3477447095u, theater, 100, 40);
+            cfg.global = map->RollGlobalOptions(fixture ? 781845687u : 773178343u);
+            cfg.randomSeed = static_cast<uint32_t>(cfg.global.seed04C);
+            cfg.global.cliffDensity = 100;
+            cfg.global.waterAmount = cfg.waterAmount = 40;
+            cfg.overrideMapWidth = cfg.overrideMapHeight = 80;
+            cfg.landType = land;
+            LoadTheaterFixture(*map, theater);
+            Check(map->GenerateMapBody(cfg), "reported eighty-by-eighty coastal cliff fixture initializes");
+            LoadRampAttrs(*map);
+            map->GenerateSpecialTerrain();
+            map->DecorateWaterTiles();
+            const int initialDatum = map->baseLevel_;
+            struct CoastCell { MapCell* cell; int tile, height, level; };
+            std::vector<CoastCell> coast;
+            ForCells(*map, [&](MapCell* c, int, int) {
+                if (map->IsWaterTile(c) || map->IsShoreTile(c))
+                    coast.push_back({c, c->IsoTileTypeIndex, c->Height, c->Level});
+            });
+            Check(!coast.empty(), "reported fixture contains water and shore");
+            auto inspect = [&](const char* stage) {
+                int nearHigh = 0, gaps = 0;
+                ForCells(*map, [&](MapCell* c, int x, int y) {
+                    if (map->IsWaterTile(c) || map->IsShoreTile(c) || map->IsCliffFamilyTile(c)
+                        || map->IsRampArtCell(c)) return;
+                    bool nearCoast = false;
+                    for (int dy = -2; dy <= 2; ++dy)
+                    for (int dx = -2; dx <= 2; ++dx)
+                    {
+                        const MapCell* n = map->GetCellAt(x + dx, y + dy);
+                        if (n && (map->IsWaterTile(n) || map->IsShoreTile(n))
+                            && c->Level >= n->Level + 4) nearCoast = true;
+                    }
+                    if (!nearCoast) return;
+                    ++nearHigh;
+                    const int dx[4] = {1,0,-1,0}, dy[4] = {0,1,0,-1};
+                    for (int d = 0; d < 4; ++d)
+                    {
+                        const MapCell* n = map->GetCellAt(x + dx[d], y + dy[d]);
+                        if (n && c->Level >= n->Level + 4 && !map->IsCliffFamilyTile(n)
+                            && !map->IsRampArtCell(n))
+                        {
+                            if (gaps < 5) std::printf("coast gap %s (%d,%d) L%d/t%d -> L%d/t%d\n",
+                                stage, x, y, c->Level, c->IsoTileTypeIndex, n->Level, n->IsoTileTypeIndex);
+                            ++gaps;
+                        }
+                    }
+                });
+                std::printf("coast theater=%d land=%d stage=%s near-high=%d gaps=%d\n",
+                            theater, static_cast<int>(land), stage, nearHigh, gaps);
+                Check(nearHigh == 0, "coast apron has enough space for complete cliff footprints");
+                return gaps;
+            };
+            map->InitRegions();
+            map->MakeRegions();
+            const std::vector<CellStruct> reportedPoints = fixture
+                ? std::vector<CellStruct>{{104,122}, {39,81}, {81,39}}
+                : std::vector<CellStruct>{{56,94}, {84,104}};
+            for (const CellStruct pos : reportedPoints)
+            {
+                const auto* c = map->GetCellAt(pos.X, pos.Y);
+                const bool arcPoint = fixture && (pos.X == 39 || pos.Y == 39);
+                Check((arcPoint || c->Level == map->baseLevel_) && !map->IsCliffFamilyTile(c),
+                      "reported invalid connection is never created, not covered with replacement cliff pieces");
+                if (arcPoint)
+                    for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        const auto* n = map->GetCellAt(pos.X + dx, pos.Y + dy);
+                        Check(n && n->Level == c->Level && !map->IsCliffFamilyTile(n),
+                              "reported arc neck is replaced by a supported flat interior rather than intersecting cliffs");
+                    }
+                std::printf("initial-layout point=(%d,%d) level=%d tile=%d\n",
+                            pos.X, pos.Y, c->Level, c->IsoTileTypeIndex);
+            }
+            const int gaps = inspect("regions");
+            map->FinalTerrainAudit();
+            Check(map->terrainAudit_.cliffPartial == 0, "reported corner has no partial footprint before hills");
+            Check(UnreachablePlateauCells(*map) == 0, "reported map keeps plateau exits after shoreline retreat");
+            map->CreateHills();
+            const int hillGaps = inspect("hills");
+            for (const CoastCell& saved : coast)
+                Check(saved.cell->IsoTileTypeIndex == saved.tile && saved.cell->Height == saved.height
+                    && saved.cell->Level == saved.level - (initialDatum - map->baseLevel_),
+                    "coast clearance preserves water and shore artwork and relative levels");
+            map->FinalTerrainAudit();
+            Check(gaps == 0 && hillGaps == 0, "reported wet dense map has no bare cliff drop beside shore");
+            Check(map->terrainAudit_.cliffPartial == 0, "reported map retains complete cliff footprints");
+            Check(map->terrainAudit_.cliffCells > 0, "shore clearance preserves cliffs away from water");
+            CheckHeightRange(*map);
         }
     }
 
@@ -970,6 +1419,38 @@ int wmain(int argc, wchar_t** argv)
     RandomMapGenerator::s_gameIniDir = argv[1];
     RandomMapGenerator::s_bUseHostData = true;
     TerrainTests tests;
+    char filter[64] = {};
+    GetEnvironmentVariableA("RMG_TEST_CASE", filter, sizeof(filter));
+    if (std::string(filter) == "ramp-cliff-direction")
+    {
+        tests.SurvivingCliffColumns();
+        tests.RampCliffDirection();
+        std::printf("Terrain tests: %d failure(s)\n", TerrainTests::failures);
+        return TerrainTests::failures ? 1 : 0;
+    }
+    if (std::string(filter) == "coast-clearance")
+    {
+        tests.InitialCliffLayout();
+        tests.PlateauWidth();
+        tests.CliffFootOverlap();
+        tests.CoastClearance();
+        std::printf("Terrain tests: %d failure(s)\n", TerrainTests::failures);
+        return TerrainTests::failures ? 1 : 0;
+    }
+    if (std::string(filter) == "initial-integration")
+    {
+        tests.Plateaus();
+        tests.CliffDensityAndScale();
+        tests.OriginalCliffs();
+        tests.RegionPipeline();
+        tests.InitialCliffLayout();
+        tests.PlateauWidth();
+        tests.CoastClearance();
+        tests.WaterPipeline();
+        tests.HeightBudget();
+        std::printf("Terrain tests: %d failure(s)\n", TerrainTests::failures);
+        return TerrainTests::failures ? 1 : 0;
+    }
     tests.ActualRampJoins();
     tests.RampWriteBounds();
     tests.RampCornerMask();
@@ -978,10 +1459,16 @@ int wmain(int argc, wchar_t** argv)
     tests.StraightRamps();
     tests.Plateaus();
     tests.CliffDensityAndScale();
-    tests.WaterQuota();
+    if (std::string(filter) != "cliffs")
+        tests.WaterQuota();
     tests.OriginalCliffs();
     tests.RegionPipeline();
     tests.CoastCliffPlacement();
+    tests.CliffDirectionRegressions();
+    tests.InitialCliffLayout();
+    tests.PlateauWidth();
+    tests.CliffFootOverlap();
+    tests.CoastClearance();
     tests.WaterPipeline();
     tests.HeightBudget();
     std::printf("Terrain tests: %d failure(s)\n", TerrainTests::failures);

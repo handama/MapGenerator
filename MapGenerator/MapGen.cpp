@@ -1962,27 +1962,44 @@ void RandomMapGenerator::GenerateSpecialTerrain()
     }
     DiagLog("RIVER quota=%d made=%d", riverQuota, rivers);
 
-    // ---- Stage 2: independent lakes (0x59c5e8 - 0x59c60b) ----
-    // 配额制：按水量放置 0..4 个独立湖；湖体自身的预算门决定还放不放得下。
-    // 原版语义是「最多 10 次尝试、成功一个就停」，这里改为成功数达到配额
-    // 或尝试次数（10×配额）耗尽为止。
-    //
-    // The stage itself consumes no RNG: seed selection and the rest happen
-    // inside GenerateLake.
+    const bool inland = landType == 3 || landType == 4;
+    const int water = (std::max)(0, (std::min)(100, waterAmount_));
+    auto countWater = [&]() {
+        int count = 0;
+        CellIterator it;
+        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        while (const MapCell* c = it.Next())
+            if (IsWaterTile(c)) ++count;
+        return count;
+    };
+    int cellCount = 0;
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (cells.Next()) ++cellCount;
+    const int targetWater = inland ? cellCount * water / 400 : 0;
+    const int lakeArea = (std::max)(100,
+        size_.width * size_.height * (80 + 7 * water) / 10000);
+    int actualWater = countWater();
     int lakes = 0;
-    for (int i = 0; i < 10 * lakeQuota && lakes < lakeQuota; ++i) // 0x59c5e8 max 10 tries/quota
+    const int attempts = inland && water > 0 ? 64 : 10 * lakeQuota;
+    for (int i = 0; i < attempts; ++i)
     {
-        int lakeSeed = 0;                                       // 0x59c5f5 (0,0) = automatic
-        DiagLog("LAKE-TRY %d", i);
-        if (GenerateLake(&lakeSeed))                            // 0x59c5fb
+        if (inland ? actualWater >= targetWater : lakes >= lakeQuota)
+            break;
+        int lakeSeed = 0;
+        if (inland) usedWaterCells_ = actualWater;
+        const int remaining = targetWater - actualWater;
+        const int area = inland ? (std::max)(100, (std::min)(remaining + 80,
+            lakeArea * (i < 40 ? 100 : 60) / 100)) : 0;
+        if (GenerateLake(&lakeSeed, area))
         {
-            // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateLake");
-            ++genCode_;                                         // 0x59c605
+            ++genCode_;
             ++lakes;
-            DiagLog("LAKE-OK g=%d total=%d", genCode_, lakes);
+            actualWater = countWater();
         }
     }
-    DiagLog("LAKE quota=%d made=%d", lakeQuota, lakes);
+    DiagLog("LAKE quota=%d made=%d water=%d target=%d area=%d",
+            lakeQuota, lakes, actualWater, targetWater, lakeArea);
 }
 
 // ---------------------------------------------------------------------------

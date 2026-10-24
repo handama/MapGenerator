@@ -47,13 +47,8 @@ def smooth(cells, r, rounds=4):
 
 
 def shape(seed, params):
-    """Outline prototype: 2..4 hash-rotated ellipse lobes + two-octave
-    coordinate perturbation + the same 4-round CA smoothing as SmoothCliffShape.
-    Mirrors the shipped BuildCliffPlateaus constants: satellite centres stay
-    within +-min(r)/5 of the centre (a wider offset makes peanut-shaped unions
-    whose flat flanks push axis-aligned straight runs past 24), satellite
-    radii are r-10..r-6 / r-11..r-7, and angles never land on a multiple of
-    90 degrees (axis-aligned flanks again)."""
+    """Compact, elongated, bent-ridge and crescent prototypes using the
+    generator's fixed-point rotation, domain noise and smoothing constants."""
     r = params['r']
     h = coord_hash(seed, 0, 0x719)
 
@@ -65,29 +60,48 @@ def shape(seed, params):
 
     count = 2 + ((h >> 4) % 3)
     off = max(3, r // 5)
-    lobes = [(0, 0, r-5, r-7, angle(h >> 6))]
+    lobes = [(0, 0, r-2, r-3, angle(h >> 6))]
     for k in range(count - 1):
         v = coord_hash(k, seed, h)
         lobes.append(((v % (2*off+1)) - off, ((v >> 8) % (2*off+1)) - off,
-                      max(4, r - 10 + (v % 5)), max(4, r - 11 + ((v >> 12) % 5)),
-                      angle(v >> 16)))
-    amp = min(4, r // 3)
+                      max(4, r - 10 + ((v >> 16) % 5)), max(4, r - 11 + ((v >> 20) % 5)),
+                      angle(v >> 24)))
+    form = params.get('form', 0)
+    amp = 3 if form == 0 else 2
+    macro_angle = angle(h >> 12)
     oct2 = params['octave2']
     result = set()
     for y in range(-r, r+1):
         for x in range(-r, r+1):
-            u = x + (amp * noise(x, y, 6, h)
-                     + oct2 * noise(x, y, 14, h ^ 0x2ae1)) // 128
-            v = y + (amp * noise(x, y, 6, h ^ 0x51c7)
-                     + oct2 * noise(x, y, 14, (h ^ 0x2ae1) ^ 0x51c7)) // 128
-            for cx, cy, rx, ry, ang in lobes:
-                ex, ey = u - cx, v - cy
-                c, s = COS_Q8[ang], SIN_Q8[ang]
-                xr = (ex * c + ey * s) // 256
-                yr = (-ex * s + ey * c) // 256
-                if xr*xr*ry*ry + yr*yr*rx*rx <= rx*rx*ry*ry:
-                    result.add((x, y))
-                    break
+            u = x + int((amp * noise(x, y, 6, h)
+                         + oct2 * noise(x, y, 14, h ^ 0x2ae1)) / 128)
+            v = y + int((amp * noise(x, y, 6, h ^ 0x51c7)
+                         + oct2 * noise(x, y, 14, (h ^ 0x2ae1) ^ 0x51c7)) / 128)
+            def ellipse(a, b, rx, ry):
+                return a*a*ry*ry + b*b*rx*rx <= rx*rx*ry*ry
+            if form:
+                c, s = COS_Q8[macro_angle], SIN_Q8[macro_angle]
+                a, b = int((u*c + v*s)/256), int((-u*s + v*c)/256)
+                length = r - 3
+                width = max(7, r * (48 if params['layers'] == 1 else 65) // 100)
+                if form == 1:
+                    inside = ellipse(a, b, length, width)
+                elif form == 2:
+                    bend = int((a*a - length*length//2)/(2*length))
+                    inside = ellipse(a, b-bend, length, width)
+                else:
+                    inside = ellipse(a, b, r-2, r-3) and not ellipse(
+                        a-r//2-((h >> 20) % 3), b, max(5, r*68//100), r*63//100)
+            else:
+                inside = False
+                for cx, cy, rx, ry, ang in lobes:
+                    ex, ey = u-cx, v-cy
+                    c, s = COS_Q8[ang], SIN_Q8[ang]
+                    if ellipse(int((ex*c + ey*s)/256), int((-ex*s + ey*c)/256), rx, ry):
+                        inside = True
+                        break
+            if inside:
+                result.add((x, y))
     return smooth(result, r)
 
 

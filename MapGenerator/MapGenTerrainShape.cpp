@@ -334,7 +334,8 @@ void RandomMapGenerator::ResolveTerrainSeams()
 bool RandomMapGenerator::RampCorridorFits(int hx, int hy, int nx, int ny,
                                           int half, int highLevel,
                                           int ownerId, int targetId,
-                                          bool requireRegionMarks)
+                                          bool requireRegionMarks,
+                                          const std::vector<int>* projectedLevels) const
 {
     if (workCells_ == nullptr)
         return false;
@@ -346,9 +347,10 @@ bool RandomMapGenerator::RampCorridorFits(int hx, int hy, int nx, int ny,
         const int y = hy + ny * n + nx * t;
         const MapCell* c = GetCellAt(x, y);
         const int mark = c != nullptr ? workCells_[x + side * y].data[14] : -1;
-        const bool high = c != nullptr && c->Level == highLevel
+        const int level = c ? (projectedLevels ? (*projectedLevels)[x + side * y] : c->Level) : -1;
+        const bool high = c != nullptr && level == highLevel
             && (!requireRegionMarks || mark == ownerId);
-        const bool low = c != nullptr && c->Level == highLevel - 4
+        const bool low = c != nullptr && level == highLevel - 4
             && (!requireRegionMarks || mark == targetId);
         if (c == nullptr || !IsPlaceholderTile(c) || IsWaterTile(c)
             || c->SlopeIndex != 0
@@ -488,24 +490,21 @@ bool RandomMapGenerator::BuildCliffPlateaus()
         const int layers = pass;
         if (c.base < 0 || c.base + 4 * layers > kMaxTerrainLevel)
             continue;
-        const int rx = 7 + (layers - 1) * 11 + static_cast<int>(h % 4);
-        const int ry = 7 + (layers - 1) * 11 + static_cast<int>((h >> 8) % 4);
+        const int form = layers == 3 ? 0
+            : 1 + (tierPlaced[pass] + static_cast<int>(salt % 3)) % 3;
+        const int radius = layers == 1 ? 12 + static_cast<int>(h % 12)
+            : 7 + (layers - 1) * 11 + static_cast<int>(h % 4);
+        const int rx = radius;
+        const int ry = radius + static_cast<int>((h >> 8) % 4);
         bool clear = true;
-        for (const Massif& m : placed)
-        {
-            if (std::abs(c.x - m.x) <= rx + m.rx + 9
-                && std::abs(c.y - m.y) <= ry + m.ry + 9)
-            {
-                clear = false;
-                break;
-            }
-        }
+        if (!usable[c.x + side * c.y] || GetCellAt(c.x, c.y)->Level != c.base)
+            continue;
         for (int dy = -ry; dy <= ry && clear; ++dy)
         for (int dx = -rx; dx <= rx; ++dx)
         {
             const int x = c.x + dx, y = c.y + dy;
             const MapCell* cell = GetCellAt(x, y);
-            if (cell == nullptr || !usable[x + side * y] || cell->Level != c.base)
+            if (cell == nullptr)
             {
                 clear = false;
                 break;
@@ -564,13 +563,14 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                 (std::max)(4, ry - 11 + static_cast<int>((hl >> 20) % 5)),
                 shapeRot ? ShapeAngle(hl >> 24) : 0 });
         }
+        const int macroAngle = shapeRot ? ShapeAngle(h >> 12) : 0;
         const int w = 2 * rx + 3, rows = 2 * ry + 3;
         std::vector<int> distance(static_cast<size_t>(w) * rows, 0);
         for (int dy = -ry; dy <= ry; ++dy)
         for (int dx = -rx; dx <= rx; ++dx)
         {
             // 双八度坐标扰动：6 格尺度小抖动 + 14 格尺度中波（破平行）。
-            const int amplitude = (std::min)(4, (std::min)(rx, ry) / 3);
+            const int amplitude = form == 0 ? 3 : 2;
             const int oct2 = shapeOct2 ? 3 : 0;
             const int u = dx + (amplitude * noise(dx, dy, 6, h)
                               + oct2 * noise(dx, dy, 14, h ^ 0x2AE1u)) / 128;
@@ -584,6 +584,32 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                 const int64_t xr = (ex * kCosQ8[lobe.ang] + ey * kSinQ8[lobe.ang]) / 256;
                 const int64_t yr = (-ex * kSinQ8[lobe.ang] + ey * kCosQ8[lobe.ang]) / 256;
                 if (xr * xr * yy + yr * yr * xx <= xx * yy) inside = true;
+            }
+            if (form != 0)
+            {
+                const int a = (u * kCosQ8[macroAngle] + v * kSinQ8[macroAngle]) / 256;
+                const int b = (-u * kSinQ8[macroAngle] + v * kCosQ8[macroAngle]) / 256;
+                const int length = rx - 3;
+                const int width = (std::max)(7, ry * (layers == 1 ? 48 : 65) / 100);
+                const auto ellipse = [](int x, int y, int ex, int ey) {
+                    return int64_t{x} * x * ey * ey + int64_t{y} * y * ex * ex
+                        <= int64_t{ex} * ex * ey * ey;
+                };
+                if (form == 1)
+                    inside = ellipse(a, b, length, width);
+                else if (form == 2)
+                {
+                    const int bend = (a * a - length * length / 2) / (2 * length);
+                    inside = ellipse(a, b - bend, length, width);
+                }
+                else
+                {
+                    const int outer = rx - 2;
+                    const int cutX = rx / 2 + static_cast<int>((h >> 20) % 3);
+                    const int cutR = (std::max)(5, rx * 68 / 100);
+                    inside = ellipse(a, b, outer, ry - 3)
+                        && !ellipse(a - cutX, b, cutR, ry * 63 / 100);
+                }
             }
             if (!inside) continue;
             distance[dx + rx + 1 + (dy + ry + 1) * w] = w + rows;
@@ -606,8 +632,23 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                 distance[x + (y + 1) * w]), 4 + (std::min)(distance[x + 1 + (y + 1) * w],
                 distance[x - 1 + (y + 1) * w])));
         }
+        for (int dy = -ry; dy <= ry && clear; ++dy)
+        for (int dx = -rx; dx <= rx && clear; ++dx)
+        {
+            if (distance[dx + rx + 1 + (dy + ry + 1) * w] == 0) continue;
+            const int x = c.x + dx, y = c.y + dy;
+            if (!usable[x + side * y]) { clear = false; break; }
+            for (int by = -5; by <= 5 && clear; ++by)
+            for (int bx = -5; bx <= 5; ++bx)
+            {
+                const MapCell* n = GetCellAt(x + bx, y + by);
+                if (!n || n->Level != c.base) { clear = false; break; }
+            }
+        }
+        if (!clear) continue;
         int highestLayer = 0;
         std::vector<std::pair<MapCell*, int>> original;
+        std::vector<std::pair<MapCell*, int>> proposed;
         // 破同心圆：距离场整体加一个低频域扭曲（幅度 6..12，尺度 ~半径/2），
         // 层线不再与外轮廓平行等距；单一标量场保证层间仍嵌套不交叉。
         const int warpAmp = shapeWarp ? 6 + static_cast<int>((h >> 28) % 7) : 0;
@@ -634,9 +675,11 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             }
             MapCell* cell = GetCellAt(c.x + dx, c.y + dy);
             original.emplace_back(cell, cell->Level);
-            cell->Level = c.base + 4 * levelCount;
+            proposed.emplace_back(cell, c.base + 4 * levelCount);
             highestLayer = (std::max)(highestLayer, levelCount);
         }
+        if (!PlateauWidthFits(proposed) || !CliffLayoutFits(proposed)) continue;
+        for (const auto& item : proposed) item.first->Level = item.second;
         std::vector<uint8_t> seen(static_cast<size_t>(w) * rows, 0);
         bool hasExits = true;
         for (const auto& saved : original)
@@ -707,10 +750,23 @@ bool RandomMapGenerator::BuildCliffPlateaus()
 // 占位格。因此若一块高地的边缘外侧是岸片 / 水（非占位），那道落差就永远
 // 长不出崖面 —— 表现为「高台悬空、边缘缺墙」。
 //
-// 处理办法不是加离水距离参数，而是把这一圈注定砌不了墙的高格削回同级，
-// 只削相邻的一圈，向内级联到每段剩余高差都有可砌墙的低格为止。
-// 这必须在建 region 之前执行：此刻 region / 坡道 / CliffMask 都还没有依赖高度。
+// 水岸周围三格的占位高地退回岸高，为最远伸出两格的悬崖 footprint
+// 留出低侧落格空间；其它非占位边界沿用相邻高格退让。水岸美术不动。
+// 必须在建 region 之前执行；后续填洼与拐角抬高共用同一岸带上限。
 // ============================================================================
+int RandomMapGenerator::CoastalCliffLevelLimit(int x, int y) const
+{
+    int limit = kMaxTerrainLevel;
+    for (int dy = -3; dy <= 3; ++dy)
+    for (int dx = -3; dx <= 3; ++dx)
+    {
+        const MapCell* n = GetCellAt(x + dx, y + dy);
+        if (n && (IsWaterTile(n) || IsShoreTile(n)))
+            limit = (std::min)(limit, n->Level);
+    }
+    return limit;
+}
+
 void RandomMapGenerator::TrimUnwallableCliffRim()
 {
     if (cellSlots_ == nullptr || EnvFlagSet("RMG_NOPLATEAU"))
@@ -730,11 +786,17 @@ void RandomMapGenerator::TrimUnwallableCliffRim()
             it.Reset(cellSlots_, size_.mapWidth, slotStride_);
             while (MapCell* cell = it.Next())
             {
-                if (!IsPlaceholderTile(cell))
+                if (!IsPlaceholderTile(cell) || IsRampArtCell(cell))
                     continue;
 
                 const int x = CellX(cell);
                 const int y = CellY(cell);
+                const int coastLimit = CoastalCliffLevelLimit(x, y);
+                if (cell->Level > coastLimit)
+                {
+                    lower.emplace_back(cell, coastLimit);
+                    continue;
+                }
                 for (int d = 0; d < 8; d += 2)      // 只看 4 邻
                 {
                     const MapCell* n = GetCellAt(x + kDirX[d], y + kDirY[d]);
@@ -886,6 +948,185 @@ void RandomMapGenerator::SmoothCliffShape()
         changed += static_cast<int>(edits.size());
     }
     DiagLog("CLIFF-SHAPE changed=%d", changed);
+}
+
+bool RandomMapGenerator::PlateauWidthFits(
+    const std::vector<std::pair<MapCell*, int>>& proposed) const
+{
+    if (proposed.empty()) return false;
+    int minX = size_.workSide, minY = size_.workSide, maxX = 0, maxY = 0;
+    std::vector<int> tiers;
+    for (const auto& item : proposed)
+    {
+        minX = (std::min)(minX, CellX(item.first));
+        minY = (std::min)(minY, CellY(item.first));
+        maxX = (std::max)(maxX, CellX(item.first));
+        maxY = (std::max)(maxY, CellY(item.first));
+        tiers.push_back(item.second);
+    }
+    std::sort(tiers.begin(), tiers.end());
+    tiers.erase(std::unique(tiers.begin(), tiers.end()), tiers.end());
+    const int w = maxX - minX + 5, rows = maxY - minY + 5;
+    std::vector<int> levels(static_cast<size_t>(w) * rows, -1);
+    for (const auto& item : proposed)
+        levels[CellX(item.first) - minX + 2 + (CellY(item.first) - minY + 2) * w] = item.second;
+    for (int tier : tiers)
+    {
+        std::vector<uint8_t> core(levels.size(), 0), seen(levels.size(), 0);
+        int first = -1;
+        for (int y = 2; y < rows - 2; ++y)
+        for (int x = 2; x < w - 2; ++x)
+        {
+            if (levels[x + y * w] != tier) continue;
+            bool clear = true;
+            for (int dy = -2; dy <= 2 && clear; ++dy)
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                if (std::abs(dx) + std::abs(dy) > 2) continue;
+                if (levels[x + dx + (y + dy) * w] != tier) { clear = false; break; }
+            }
+            if (clear)
+            {
+                core[x + y * w] = 1;
+                first = x + y * w;
+            }
+        }
+        if (first < 0) return false;
+        std::vector<int> largest;
+        for (size_t seed = 0; seed < core.size(); ++seed)
+        {
+            if (!core[seed] || seen[seed]) continue;
+            std::vector<int> pending{static_cast<int>(seed)};
+            seen[seed] = 1;
+            for (size_t i = 0; i < pending.size(); ++i)
+            {
+                const int index = pending[i];
+                for (int delta : {1, -1, w, -w})
+                {
+                    const int next = index + delta;
+                    if (core[next] && !seen[next])
+                    {
+                        seen[next] = 1;
+                        pending.push_back(next);
+                    }
+                }
+            }
+            if (pending.size() > largest.size()) largest.swap(pending);
+        }
+        std::vector<uint8_t> covered(levels.size(), 0);
+        for (int index : largest)
+        for (int dy = -2; dy <= 2; ++dy)
+        for (int dx = -2; dx <= 2; ++dx)
+            covered[index + dx + dy * w] = 1;
+        int unsupported = 0, count = 0;
+        for (size_t index = 0; index < levels.size(); ++index)
+            if (levels[index] == tier)
+            {
+                ++count;
+                if (!covered[index]) ++unsupported;
+            }
+        if (unsupported * 100 > count * 12) return false;
+    }
+    return true;
+}
+
+bool RandomMapGenerator::CliffLayoutFits(
+    const std::vector<std::pair<MapCell*, int>>& proposed, bool requireExit) const
+{
+    if (proposed.empty()) return true;
+    const int side = size_.workSide;
+    std::vector<int> levels(static_cast<size_t>(side) * side, -1);
+    std::vector<uint8_t> changed(levels.size(), 0);
+    int minX = side, minY = side, maxX = 0, maxY = 0;
+    for (const auto& item : proposed)
+    {
+        const int x = CellX(item.first), y = CellY(item.first);
+        levels[x + side * y] = item.second;
+        changed[x + side * y] = item.second != item.first->Level ? 1 : 0;
+        minX = (std::min)(minX, x); minY = (std::min)(minY, y);
+        maxX = (std::max)(maxX, x); maxY = (std::max)(maxY, y);
+    }
+    const int x0 = (std::max)(0, minX - 12), y0 = (std::max)(0, minY - 12);
+    const int x1 = (std::min)(side - 1, maxX + 12);
+    const int y1 = (std::min)(side - 1, maxY + 12);
+    for (int y = y0; y <= y1; ++y)
+    for (int x = x0; x <= x1; ++x)
+    {
+        const auto* c = GetCellAt(x, y);
+        if (!c) continue;
+        int& level = levels[x + side * y];
+        if (level < 0) level = c->Level;
+        if (IsPlaceholderTile(c))
+            level = (std::min)(level, CoastalCliffLevelLimit(x, y));
+    }
+    const auto at = [&](int x, int y) {
+        if (x < x0 || x > x1 || y < y0 || y > y1) return -1;
+        return levels[x + side * y];
+    };
+    for (int y = y0 + 1; y + 2 <= y1; ++y)
+    for (int x = x0 + 1; x + 2 <= x1; ++x)
+    {
+        const int low = at(x, y), high = low + 4;
+        if (low < 0 || at(x - 1, y - 1) != high) continue;
+        int horizontal = 0, vertical = 0;
+        for (int step = 0; step < 3; ++step)
+        {
+            if (horizontal == step && at(x + step, y - 1) == high
+                && at(x + step, y) == low) ++horizontal;
+            if (vertical == step && at(x - 1, y + step) == high
+                && at(x, y + step) == low) ++vertical;
+        }
+        if (horizontal < 2 || vertical < 2
+            || (horizontal < 3 && vertical < 3)) continue;
+        bool affected = false;
+        for (int dy = -1; dy <= 2; ++dy)
+        for (int dx = -1; dx <= 2; ++dx)
+            if (changed[x + dx + side * (y + dy)]) affected = true;
+        if (affected) return false;
+    }
+    if (!requireExit) return true;
+    int floor = kMaxTerrainLevel;
+    for (int level : levels) if (level >= 0) floor = (std::min)(floor, level);
+    std::vector<uint8_t> seen(levels.size(), 0);
+    for (const auto& item : proposed)
+    {
+        const int sx = CellX(item.first), sy = CellY(item.first);
+        const int high = at(sx, sy);
+        if (high <= floor || seen[sx + side * sy]) continue;
+        std::vector<CellStruct> component{{static_cast<int16_t>(sx), static_cast<int16_t>(sy)}};
+        seen[sx + side * sy] = 1;
+        bool exit = false;
+        for (size_t i = 0; i < component.size(); ++i)
+        {
+            const int x = component[i].X, y = component[i].Y;
+            for (int dir = 0; dir < 8; dir += 2)
+            {
+                const int nx = kDirX[dir], ny = kDirY[dir];
+                const int level = at(x + nx, y + ny);
+                if (level == high && !seen[x + nx + side * (y + ny)])
+                {
+                    seen[x + nx + side * (y + ny)] = 1;
+                    component.push_back({static_cast<int16_t>(x + nx), static_cast<int16_t>(y + ny)});
+                }
+                if (exit || level != high - 4
+                    || !RampCorridorFits(x, y, nx, ny, 4, high, -1, -1, false, &levels)) continue;
+                int bx = 0, by = 0, bw = 0, bh = 0;
+                RampBuilderBlockRect(x, y, nx, ny, 4, bx, by, bw, bh);
+                bool clear = true;
+                for (int yy = by; yy < by + bh && clear; ++yy)
+                for (int xx = bx; xx < bx + bw; ++xx)
+                {
+                    const auto* c = GetCellAt(xx, yy);
+                    const int l = at(xx, yy);
+                    if (!c || !IsPlaceholderTile(c) || IsRampArtCell(c)
+                        || (l != high && l != high - 4)) { clear = false; break; }
+                }
+                exit = clear;
+            }
+        }
+        if (!exit) return false;
+    }
+    return true;
 }
 
 // ============================================================================

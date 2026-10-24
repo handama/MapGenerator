@@ -628,7 +628,8 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         // 0x59e358: one main-RNG draw normalised to [0,1) - the asm is
         // Random() * 1/(2^32-1), i.e. R250Random::Unit().
         const double roll = rng_.Unit();
-        if (roll < 0.7)                                     // 0x59e37e
+        if (roll < 0.7 && config_.landType != RmLandType::Inland
+            && config_.landType != RmLandType::Mountainous)
         {
             // 0x59e384 - 0x59e3fd. Vanilla builds the search rect inline
             // ({0, 0, 512, 512}, 0x59e3a6 - 0x59e3bb) and passes the river's
@@ -2913,6 +2914,15 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
                 }
             };
 
+            if (genCode == -1 && shoreTileIndex_ >= 0
+                && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40
+                && cell->IsoTileTypeIndex >= shoreTileIndex_
+                && cell->IsoTileTypeIndex < shoreTileIndex_ + 40)
+            {
+                recordCliff(0);
+                continue;
+            }
+
             if (flag == 0 && wc > 0 && wc != genCode && genCode != -1)
             {
                 if (!IsPlaceholderTile(cell))
@@ -3065,12 +3075,12 @@ void RandomMapGenerator::RepairCliffPieces()
     //   slots 14-16-> 13..15 slots 22-24 -> 21..23 slots 34-36 -> 33..35
     const auto clusterOf = [](int s) -> int
     {
-        if (s >= 3  && s <= 5)  return 1;
-        if (s >= 7  && s <= 9)  return 2;
-        if (s >= 10 && s <= 12) return 3;
-        if (s >= 13 && s <= 15) return 4;
-        if (s >= 21 && s <= 23) return 5;
-        if (s >= 33 && s <= 35) return 6;
+        if (s >= 4  && s <= 6)  return 1;
+        if (s >= 8  && s <= 10) return 2;
+        if (s >= 11 && s <= 13) return 3;
+        if (s >= 14 && s <= 16) return 4;
+        if (s >= 22 && s <= 24) return 5;
+        if (s >= 34 && s <= 36) return 6;
         return 0;
     };
 
@@ -3079,11 +3089,8 @@ void RandomMapGenerator::RepairCliffPieces()
         if (c == nullptr || !isCliffTile(c->IsoTileTypeIndex))
             return false;
         const int idx = c->IsoTileTypeIndex - shoreTileIndex_;
-        // Slots 4-7 (1-based) end up as indices 3..6 (slot 7 never swaps);
-        // every other damaged piece only needs its own swap cluster to match.
-        if (slot1 >= 4 && slot1 <= 7)
-            return idx >= 3 && idx <= 6;
-        return clusterOf(idx) == clusterOf(slot1 - 1);
+        const int cluster = clusterOf(slot1 - 1);
+        return idx == slot1 - 1 || (cluster != 0 && clusterOf(idx) == cluster);
     };
 
     const auto writeTile = [&](int x, int y, int tile, int height)
@@ -3097,7 +3104,6 @@ void RandomMapGenerator::RepairCliffPieces()
         c->Height           = static_cast<uint8_t>(height);
     };
 
-    const int tWallCap  = shoreTileIndex_ + 33;   // C34  1x1 inner corner, z4
     const int tVStrip   = shoreTileIndex_ + 7;    // C8   1x2 vertical wall
     const int tFlatBase = shoreTileIndex_ + 11;  // C12..C14 flat caps, z0
 
@@ -3120,35 +3126,54 @@ void RandomMapGenerator::RepairCliffPieces()
 
         if (blockedMask != 0)
         {
-            const int slot = first.slot;
-
-            // A1: 2x2 wall whose east column (h1/h3) is the only blocked part.
-            //     Surviving west column h0 (z4 origin) + h2 (z0 south) becomes
-            //     the 1x2 vertical C8 strip.
-            const bool eastColumnBlocked =
-                (blockedMask == ((1 << 1) | (1 << 3)));
-            bool haveH0 = false, haveH2 = false;
+            int baseLevel = -1;
             for (size_t k = i; k < j; ++k)
             {
-                if (!cliffStamps_[k].ok)
-                    continue;
-                if (cliffStamps_[k].h == 0) haveH0 = true;
-                if (cliffStamps_[k].h == 2) haveH2 = true;
-            }
-
-            if (slot >= 4 && slot <= 7 && eastColumnBlocked && haveH0 && haveH2)
-            {
-                MapCell* top = CellAt(first.ox, first.oy);
-                MapCell* foot = CellAt(first.ox,
-                                       static_cast<int16_t>(first.oy + 1));
-                if (stillHoldsPiece(top, slot) && stillHoldsPiece(foot, slot)
-                    && top->Level == foot->Level + 4)
+                const CliffStampOutcome& o = cliffStamps_[k];
+                MapCell* c = GetCellAt(o.x, o.y);
+                if (o.ok && stillHoldsPiece(c, first.slot))
                 {
-                    writeTile(first.ox, first.oy, tVStrip, 0);
-                    writeTile(first.ox, first.oy + 1, tVStrip, 1);
+                    baseLevel = c->Level - o.z;
+                    break;
                 }
             }
-            else
+            if (baseLevel >= 0)
+            {
+                int missingMask = 0;
+                for (size_t k = i; k < j; ++k)
+                {
+                    const CliffStampOutcome& o = cliffStamps_[k];
+                    const MapCell* c = GetCellAt(o.x, o.y);
+                    if (!c || !isCliffTile(c->IsoTileTypeIndex)
+                        || c->Level != baseLevel + o.z)
+                        missingMask |= 1 << o.h;
+                }
+                if (missingMask == 0)
+                {
+                    i = j;
+                    continue;
+                }
+            }
+            const int slot = first.slot;
+
+            if (slot >= 5 && slot <= 7)
+            {
+                for (int col = 0; col < 2; ++col)
+                {
+                    const int pair = (1 << col) | (1 << (col + 2));
+                    int surviving = 0;
+                    for (size_t k = i; k < j; ++k)
+                        if (cliffStamps_[k].ok) surviving |= 1 << cliffStamps_[k].h;
+                    MapCell* top = GetCellAt(first.ox + col, first.oy);
+                    MapCell* foot = GetCellAt(first.ox + col, first.oy + 1);
+                    if ((surviving & pair) != pair || !stillHoldsPiece(top, slot)
+                        || !stillHoldsPiece(foot, slot) || top->Height != col
+                        || foot->Height != col + 2 || top->Level != foot->Level + 4)
+                        continue;
+                    writeTile(first.ox + col, first.oy, tVStrip, 0);
+                    writeTile(first.ox + col, first.oy + 1, tVStrip, 1);
+                }
+            }
             {
                 // A2: take the surviving cells apart into 1x1 pieces.
                 for (size_t k = i; k < j; ++k)
@@ -3161,7 +3186,8 @@ void RandomMapGenerator::RepairCliffPieces()
                         continue;
                     if (o.z >= 4)
                     {
-                        writeTile(o.x, o.y, tWallCap, 0);
+                        writeTile(o.x, o.y,
+                            shoreTileIndex_ + CliffSingleSlot(slot, o.h) - 1, 0);
                     }
                     else
                     {
@@ -3191,6 +3217,28 @@ void RandomMapGenerator::RepairCliffPieces()
 // outside the 40-wide CliffSet family answers 1, which keeps the caller's
 // modulo and division defined.
 // ---------------------------------------------------------------------------
+int RandomMapGenerator::CliffSingleSlot(int slot, int subCell) const
+{
+    if (slot < 1 || slot > 40) return 34;
+    const IsoFootprint& fp = kCliffFootprints[slot - 1];
+    int zi = 0;
+    for (int bit = 0; bit < fp.w * fp.h; ++bit)
+    {
+        if (((fp.mask >> bit) & 1ULL) == 0) continue;
+        const int z = fp.z[zi++];
+        if (bit == subCell && z == 0)
+            return 12 + static_cast<int>(CoordHash(slot, subCell, 0xC41Fu) % 3);
+    }
+    if (fp.w == 1 && fp.h == 1) return slot;
+    if (slot >= 5 && slot <= 8) return 39;
+    if (slot >= 9 && slot <= 11) return 34;
+    if (slot >= 15 && slot <= 18) return 40;
+    if (slot >= 19 && slot <= 25) return 26;
+    if (slot == 27 || slot == 28) return 33;
+    if (slot == 31 || slot == 32) return 34;
+    return 38;
+}
+
 int RandomMapGenerator::CliffCellsInX(int tile) const
 {
     const int slot = tile - shoreTileIndex_;
@@ -3459,27 +3507,24 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
     };
 
     const int tVStrip   = shoreTileIndex_ + 7;    // C8
-    const int tWallCap  = shoreTileIndex_ + 33;   // C34
     const int tFlatBase = shoreTileIndex_ + 11;   // C12..C14
 
-    // C8: surviving west column h0 (wall z4) + h2 (foot z0) of a 2x2 wall.
-    if (slot >= 4 && slot <= 7 && baseLevel + 4 >= 7 && baseLevel <= 5)
+    if (slot >= 5 && slot <= 7)
     {
-        const auto has = [&](int h) {
-            for (const CellRef& r : walls) if (r.h == h) return true;
-            for (const CellRef& r : feet)  if (r.h == h) return true;
-            return false;
-        };
-        if (has(0) && has(2))
+        for (int col = 0; col < 2; ++col)
         {
-            write(ax, ay, tVStrip, 0, baseLevel + 4);
-            write(ax, ay + 1, tVStrip, 1, baseLevel);
-            return written;
+            const auto wall = std::find_if(walls.begin(), walls.end(),
+                [col](const CellRef& r) { return r.h == col; });
+            const auto foot = std::find_if(feet.begin(), feet.end(),
+                [col](const CellRef& r) { return r.h == col + 2; });
+            if (wall == walls.end() || foot == feet.end()) continue;
+            write(wall->x, wall->y, tVStrip, 0, wall->level);
+            write(foot->x, foot->y, tVStrip, 1, foot->level);
         }
     }
 
     for (const CellRef& r : walls)
-        write(r.x, r.y, tWallCap, 0, r.level);
+        write(r.x, r.y, shoreTileIndex_ + CliffSingleSlot(slot, r.h) - 1, 0, r.level);
     for (const CellRef& r : feet)
         write(r.x, r.y, tFlatBase + (ax + ay + r.h) % 3, 0, r.level);
     return written;

@@ -1169,7 +1169,6 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
     }
 
     const int tVStrip   = shoreTileIndex_ + 7;    // C8
-    const int tWallCap  = shoreTileIndex_ + 33;   // C34
     const int tFlatBase = shoreTileIndex_ + 11;   // C12..14
 
     DiagLog("UNWALL-START pieces=%zu shoreBase=%d slopeSetBase=%d",
@@ -1222,16 +1221,17 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
             c->Level = level;
         };
 
-        // C8: west column h0 wall + h2 foot survives, east column rides.
-        const Member* westTop  = memberAt(0);
-        const Member* westFoot = memberAt(2);
-        if (slot >= 4 && slot <= 7
-            && westTop != nullptr && westTop->level >= 7 && !isRider(0)
-            && westFoot != nullptr && westFoot->level <= 5 && !isRider(2))
+        if (slot >= 5 && slot <= 7)
         {
-            restamp(westTop->x, westTop->y, tVStrip, 0, westTop->level);
-            restamp(westFoot->x, westFoot->y, tVStrip, 1, westFoot->level);
-            continue;
+            for (int col = 0; col < 2; ++col)
+            {
+                const Member* top = memberAt(col);
+                const Member* foot = memberAt(col + 2);
+                if (!top || !foot || isRider(col) || isRider(col + 2)
+                    || top->level != foot->level + 4) continue;
+                restamp(top->x, top->y, tVStrip, 0, top->level);
+                restamp(foot->x, foot->y, tVStrip, 1, foot->level);
+            }
         }
 
         for (const Member& m : pc.cells)
@@ -1239,7 +1239,7 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
             if (isRider(m.h))
                 continue;                                   // stays t0
             if (m.level >= 7)
-                restamp(m.x, m.y, tWallCap, 0, m.level);
+                restamp(m.x, m.y, shoreTileIndex_ + CliffSingleSlot(slot, m.h) - 1, 0, m.level);
             else
                 restamp(m.x, m.y,
                         tFlatBase + (pc.ax + pc.ay + m.h) % 3, 0, m.level);

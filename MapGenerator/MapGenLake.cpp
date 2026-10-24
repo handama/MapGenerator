@@ -97,7 +97,7 @@ struct LakeHeap
             parent >>= 1;
         }
         slots[v] = node;
-        count = v;
+        ++count;
     }
 
     // Pop the minimum-priority node (vanilla inline: swap root with the last
@@ -229,7 +229,7 @@ void RandomMapGenerator::ClearPreviousGeneration(int genCode, int rings,
 // Returns true on success (the grown cell count is added to the water-cell
 // budget); a failure rolls the stamped cells back to plain land.
 // ---------------------------------------------------------------------------
-bool RandomMapGenerator::GenerateLake(int* startXY)
+bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
 {
     const int genCode = genCode_;
     const bool autoMode = (*startXY == 0);
@@ -383,7 +383,8 @@ bool RandomMapGenerator::GenerateLake(int* startXY)
         while (area < 75.0);
     }
     while (area > (double)lower);
-    const int target = F2I64(area);                       // n76 (0x59cd76)
+    const int target = targetArea > 0
+        ? (std::min)(remaining, (std::max)(76, targetArea)) : F2I64(area);
 
     // ---- 5. Seed push + growth (0x59cd95 - 0x59d147) ---------------------
     // Reset the heap, plant the seed as node 0, push it and pop it straight
@@ -439,7 +440,7 @@ bool RandomMapGenerator::GenerateLake(int* startXY)
                     // Foreign generation code is fatal; anything else is just
                     // skipped (0x59d0d2 - 0x59d0e5).
                     const int mark = nw.data[14];
-                    if (mark != 0 && mark != genCode)     // 0x59d0e3
+                    if (targetArea <= 0 && mark != 0 && mark != genCode)
                         ok = false;
                     continue;
                 }

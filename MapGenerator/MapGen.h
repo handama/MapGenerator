@@ -1388,7 +1388,8 @@ public:
     //   RampBuilderBlockRect 四向 Builder4..7 的实际写入块矩形（含移植侧扩边）。
     bool RampCorridorFits(int hx, int hy, int nx, int ny, int half,
                           int highLevel, int ownerId, int targetId,
-                          bool requireRegionMarks);
+                          bool requireRegionMarks,
+                          const std::vector<int>* projectedLevels = nullptr) const;
     void RampBuilderBlockRect(int hx, int hy, int nx, int ny, int half,
                               int& bx, int& by, int& bw, int& bh) const;
 
@@ -1403,9 +1404,14 @@ public:
     // 拐角，靠「换变体」永远治不好。这里和高程场打交道，不写任何 tile，
     // 因此不会碰到岸片/坡道那套几何。
     void SmoothCliffShape();
+    bool PlateauWidthFits(const std::vector<std::pair<MapCell*, int>>& proposed) const;
+    bool CliffLayoutFits(const std::vector<std::pair<MapCell*, int>>& proposed,
+                         bool requireExit = false) const;
 
     // 落格预检：该 slot 的 footprint 是否全部可写（不覆盖水 / 岸片 / 他族格）。
     bool CliffFootprintFits(const MapCell* anchor, int slot) const;
+    int CliffSingleSlot(int slot, int subCell = 0) const;
+    int CoastalCliffLevelLimit(int x, int y) const;
 
     // 接缝裁决：崖片落格覆盖水/岸片的一律整片回退，裸格补绿地。
     void ResolveTerrainSeams();
@@ -1788,7 +1794,7 @@ public:
     //   startXY     packed seed cell (low16 X, high16 Y); (0,0) = automatic
     // Returns true on success; at the river exit a failure clears the
     // river's success flag (0x59e235).
-    bool GenerateLake(int* startXY);
+    bool GenerateLake(int* startXY, int targetArea = 0);
 
     // Four full-map smoothing passes over one water body (replicates
     // sub_57A0C0). Repairs the cells stamped with genCode; all call sites

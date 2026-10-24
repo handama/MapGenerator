@@ -1,4 +1,4 @@
-param([switch]$SkipBuild, [ValidateSet('x64', 'Win32')][string]$Platform = 'x64')
+param([switch]$SkipBuild, [ValidateSet('x64', 'Win32')][string]$Platform = 'Win32')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
