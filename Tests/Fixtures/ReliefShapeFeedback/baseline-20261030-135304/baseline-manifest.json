@@ -1,0 +1,84 @@
+{
+  "baseline_exe_sha256": "094045AD8CAB0FD35BE9F9C594B341BFC26917DB850A110BE06B5C3F60121C89",
+  "frozen_directory": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304",
+  "configuration": {
+    "theater": "TEMPERATE",
+    "width": 80,
+    "height": 120,
+    "water": 78,
+    "cliffs": 100,
+    "connectivity": 64,
+    "slopes": 83,
+    "roads": 100,
+    "vegetation": 37,
+    "ore": 0,
+    "players": 2,
+    "max_terrain_level": 12,
+    "repeats": 1,
+    "qa_verify_connections": true
+  },
+  "supplementary_config": "Supplementary/TerrainGenerator.ini contains no [MapGen] override",
+  "source_mapping": "CoastalPerformanceTests.inl uses the same mix and salts as CMapGenBridge.h DeriveMapGenSeeds; kMaxTerrainLevel=12 in MapGen.h",
+  "seeds": [
+    {
+      "ui_seed": 264919312,
+      "global_seed": 2369852695,
+      "map_seed": 1938788435,
+      "result": {
+        "ExitCode": 0,
+        "WallMilliseconds": 31522,
+        "Seed": 264919312,
+        "Water": 78,
+        "Roads": 100,
+        "Players": 2,
+        "Ini": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\相关INI"
+      },
+      "target_cells": [
+        [
+          33,
+          92
+        ],
+        [
+          33,
+          91
+        ],
+        [
+          34,
+          91
+        ]
+      ],
+      "stage_state_count": 16,
+      "hard_errors": 0
+    },
+    {
+      "ui_seed": 265218171,
+      "global_seed": 3844011333,
+      "map_seed": 2604968286,
+      "result": {
+        "ExitCode": 0,
+        "WallMilliseconds": 18538,
+        "Seed": 265218171,
+        "Water": 78,
+        "Roads": 100,
+        "Players": 2,
+        "Ini": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\相关INI"
+      },
+      "target_cells": [
+        [
+          176,
+          115
+        ],
+        [
+          177,
+          115
+        ],
+        [
+          176,
+          116
+        ]
+      ],
+      "stage_state_count": 16,
+      "hard_errors": 0
+    }
+  ]
+}

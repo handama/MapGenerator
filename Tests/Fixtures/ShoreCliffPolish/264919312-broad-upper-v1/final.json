@@ -1,0 +1,13 @@
+{
+  "schema":1,"rules":"editor-plus-approved-20261026",
+  "pieces":2973,"ports":1829,"matched_ports":1812,"border_ports":9,"hard_errors":8,"issues":[
+    {"code":"cliff_port","hard":true,"x":76,"y":106,"tile":86,"other_tile":87,"expected":6,"actual":6,"piece":666},
+    {"code":"cliff_port","hard":true,"x":81,"y":109,"tile":87,"other_tile":0,"expected":6,"actual":6,"piece":788},
+    {"code":"cliff_port","hard":true,"x":81,"y":109,"tile":87,"other_tile":0,"expected":6,"actual":10,"piece":788},
+    {"code":"cliff_port","hard":true,"x":82,"y":109,"tile":87,"other_tile":0,"expected":6,"actual":6,"piece":803},
+    {"code":"cliff_port","hard":true,"x":82,"y":109,"tile":87,"other_tile":87,"expected":6,"actual":10,"piece":803},
+    {"code":"cliff_port","hard":true,"x":83,"y":109,"tile":87,"other_tile":0,"expected":6,"actual":6,"piece":826},
+    {"code":"cliff_port","hard":true,"x":83,"y":109,"tile":87,"other_tile":87,"expected":6,"actual":10,"piece":826},
+    {"code":"cliff_port","hard":true,"x":87,"y":109,"tile":61,"other_tile":37,"expected":6,"actual":9,"piece":917}
+  ]
+}

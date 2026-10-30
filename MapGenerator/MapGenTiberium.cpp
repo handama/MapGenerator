@@ -69,10 +69,16 @@
 #include "pch.h"
 #include "MapGen.h"
 
+namespace {
+    int CellX(const MapCell* c) { return static_cast<int16_t>(c->MapCoords & 0xffff); }
+    int CellY(const MapCell* c) { return static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16); }
+}
+
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
 #include <vector>
+#include <string>
 
 namespace
 {
@@ -87,12 +93,99 @@ namespace
     const int16_t kDirY[8] = { -1, -1,  0,  1,  1,  1,  0, -1 };
 }
 
+// Wait for the completed fields: the first flood seed may become an edge.
+void RandomMapGenerator::PlaceOrePillars()
+{
+    if (settings_.MinTiberium <= 0 && settings_.MaxTiberium <= 0) return;
+    const int side = size_.workSide;
+    const uint32_t salt = CoordHash(config_.mapRngSeed, globalOptions_.seed04C, 0x07E711u);
+    struct Candidate { CellStruct at; int depth; uint32_t rank; };
+    std::vector<int> resource(static_cast<size_t>(side) * side, -1), depth(resource.size(), 0);
+    std::vector<uint8_t> blocked(resource.size(), 0), seen(resource.size(), 0);
+    std::vector<int> queue;
+    CellIterator it; it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (const auto* c = it.Next()) {
+        const int x = CellX(c), y = CellY(c), id = x + side * y;
+        resource[id] = c->SlopeIndex==0 ? ToTiberiumIdx(c->OverlayTypeIndex) : -1;
+        blocked[id] = (c->AltFlags & AltCellFlags_ContainsBuilding) != 0 || IsOreClearArea(x, y)
+            || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c) || IsRampArtCell(c);
+    }
+    for (const auto& obj : terrainObjects_) {
+        const int x = obj.coords.X, y = obj.coords.Y;
+        if (x < 0 || y < 0 || x >= side || y >= side) continue;
+        blocked[x + side * y] = 1;
+        if (obj.typeName && std::string(obj.typeName).find("TIBTRE") == 0)
+            for (int yy = (std::max)(0, y - 3); yy <= (std::min)(side - 1, y + 3); ++yy)
+            for (int xx = (std::max)(0, x - 3); xx <= (std::min)(side - 1, x + 3); ++xx)
+                blocked[xx + side * yy] = 1;
+    }
+    for (int y = 1; y < side - 1; ++y) for (int x = 1; x < side - 1; ++x) {
+        const int id = x + side * y; if (resource[id] < 0) continue;
+        bool edge = false;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+            edge |= resource[x + dx + side * (y + dy)] != resource[id];
+        if (edge) { depth[id] = 1; queue.push_back(id); }
+    }
+    for (size_t k = 0; k < queue.size(); ++k) {
+        const int id = queue[k], x = id % side, y = id / side;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            const int xx = x + dx, yy = y + dy;
+            if (xx < 1 || yy < 1 || xx >= side - 1 || yy >= side - 1) continue;
+            const int n = xx + side * yy;
+            if (resource[n] == resource[id] && !depth[n]) {
+                depth[n] = depth[id] + 1; queue.push_back(n);
+            }
+        }
+    }
+    // The UI scales this budget continuously; the legacy 0..3 ore combo
+    // would quantise pillar counts. More ore also supplies more interior cells.
+    const double density = (std::min)(1.0,
+        (std::max)(settings_.MinTiberium, settings_.MaxTiberium) / 2750.0);
+    int total = 0, fields = 0;
+    for (int id = 0; id < side * side; ++id) {
+        if (resource[id] < 0 || seen[id]) continue;
+        std::vector<int> component{id}; seen[id] = 1;
+        std::vector<Candidate> candidates;
+        for (size_t k = 0; k < component.size(); ++k) {
+            const int at = component[k], x = at % side, y = at / side;
+            if (depth[at] >= 2 && !blocked[at])
+                candidates.push_back({{static_cast<int16_t>(x), static_cast<int16_t>(y)},
+                                      depth[at], CoordHash(x, y, salt)});
+            for (int d = 0; d < 8; d += 2) {
+                const int xx = x + kDirX[d], yy = y + kDirY[d];
+                if (xx < 0 || yy < 0 || xx >= side || yy >= side) continue;
+                const int n = xx + side * yy;
+                if (!seen[n] && resource[n] == resource[id]) { seen[n] = 1; component.push_back(n); }
+            }
+        }
+        if (candidates.empty()) continue;
+        ++fields;
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return a.depth != b.depth ? a.depth > b.depth : a.rank < b.rank;
+        });
+        const int target = (std::max)(1,
+            static_cast<int>(std::ceil(component.size() * (0.002 + 0.008 * density))));
+        int placed = 0;
+        for (const auto& c : candidates) {
+            if (placed >= target) break;
+            const int x = c.at.X, y = c.at.Y; if (blocked[x + side * y]) continue;
+            static const char* const names[] = {"TIBTRE01", "TIBTRE02", "TIBTRE03"};
+            terrainObjects_.emplace_back(c.at, names[c.rank % 3]); ++placed; ++total;
+            // Three complete cells separate any two pillar locations.
+            for (int yy = (std::max)(0, y - 3); yy <= (std::min)(side - 1, y + 3); ++yy)
+            for (int xx = (std::max)(0, x - 3); xx <= (std::min)(side - 1, x + 3); ++xx)
+                blocked[xx + side * yy] = 1;
+        }
+    }
+    DiagLog("ORE-PILLARS fields=%d placed=%d density=%.3f", fields, total, density);
+}
+
 // ---------------------------------------------------------------------------
 // sub_5A23A0 (0x5A23A0 - 0x5A289D)
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::AddTiberium()
 {
-    if (workCells_ == nullptr)
+    if (workCells_ == nullptr || (settings_.MinTiberium <= 0 && settings_.MaxTiberium <= 0))
         return;
 
     const int landType = static_cast<int>(config_.landType);   // this[15]
@@ -242,10 +335,8 @@ void RandomMapGenerator::AddTiberium()
         offset += region->startingPoints;                      // 0x5a2846
     }
 
-    // [port-only] 群岛：矿柱改由 PlaceArchipelagoOrePillars 统一按"每点相同"放置，
-    // GrowTiberiumField 已不再往 terrainObjects_ 里塞 TIBTRE。
-    if (landType == static_cast<int>(RmLandType::Archipelago))
-        PlaceArchipelagoOrePillars();
+    // Select pillars only after every field has finished growing.
+    PlaceOrePillars();
 
     // ---- the stage tail (0x598f04 - 0x598fbd) -----------------------------
     // Clear the two work marks over the whole work square, free every region
@@ -274,9 +365,6 @@ void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target,
         return;
 
     const int overlayBase = variant ? 27 : 102;                 // 0x5a296e
-
-    // [port-only] 群岛的矿柱由 PlaceArchipelagoOrePillars 统一放，矿田这里不撒。
-    const bool archipelago = (config_.landType == RmLandType::Archipelago);
 
     const int capacity = 10 * target;
     std::vector<TiberiumNode> pool(static_cast<size_t>(capacity));
@@ -392,22 +480,7 @@ void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target,
                 heap.push_back(-1);
                 nextNode = 0;
 
-                if (!variant && !archipelago)                   // 0x5a2b88
-                {
-                    // Ore decoration tree (0x5a2b98 - 0x5a2c05). Vanilla builds
-                    // a live object; the port records it (route B).
-                    int n3;
-                    do
-                    {
-                        n3 = F2I64(static_cast<double>(rng_.Next())
-                                   * (3.0 * kUnitScale) + 1.0);
-                    }
-                    while (n3 > 3);
-                    static const char* const kTibTreNames[3] =
-                        { "TIBTRE01", "TIBTRE02", "TIBTRE03" };
-                    terrainObjects_.push_back(
-                        MapTerrainObject(cc, kTibTreNames[(n3 % 10) - 1]));
-                }
+
             }
 
             // The cell itself (0x5a2c16 - 0x5a2c63)
@@ -476,233 +549,4 @@ void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target,
         }
         break;
     }
-}
-
-// ---------------------------------------------------------------------------
-// [port-only] PlaceArchipelagoOrePillars
-//
-// 群岛专用：矿柱（TIBTRE 装饰物）改成"每个出生点持有的数量完全相同"。
-//
-//   1) 目标数量 N = 1..5 随机一个；
-//   2) 对每个出生点，从它出发按可走陆地（Passable / Beach）4 向泛洪找出它所在
-//      的岛；同一座岛上的出生点归成一组共用一份候选格（有矿石的排前面，同档
-//      按离该岛第一个出生点的距离升序）。候选格 = 不在矿石净场里、在可用区内、
-//      当前没有矿柱的格子；
-//   3) N 按"每岛可用格数 ÷ 该岛出生点数"取最小值兜底，保证每座岛上的每个出生
-//      点都放得下 N 个（N 归零则说明有岛一个格子都放不下，此时整图不放矿柱）；
-//   4) 每座岛放"该岛出生点数 × N"个矿柱，于是每个出生点持有的数量必然相同。
-//
-// 名称与矿田原本的取法一致（1..3 随机）；矿柱落在矿石格上时就是常见的矿树，
-// 落在普通陆地格上则是裸矿柱。
-// ---------------------------------------------------------------------------
-void RandomMapGenerator::PlaceArchipelagoOrePillars()
-{
-    const int side = size_.workSide;
-    const int pointCount = static_cast<int>(startingPoints_.size());
-    if (workCells_ == nullptr || side <= 0 || pointCount <= 0)
-        return;
-
-    static const int16_t kDX4[4] = { 0, 1, 0, -1 };
-    static const int16_t kDY4[4] = { -1, 0, 1, 0 };
-
-    static const char* const kTibTreNames[3] =
-        { "TIBTRE01", "TIBTRE02", "TIBTRE03" };
-
-    const auto isTibTre = [](const char* n) -> bool
-    {
-        return n != nullptr && n[0] == 'T' && n[1] == 'I' && n[2] == 'B'
-            && n[3] == 'T' && n[4] == 'R' && n[5] == 'E';
-    };
-
-    // 已经被矿柱占住的格子（含本进程早先留下的 TIBTRE）。
-    std::vector<char> occupied(static_cast<size_t>(side) * side, 0);
-    for (size_t i = 0; i < terrainObjects_.size(); ++i)
-    {
-        if (!isTibTre(terrainObjects_[i].typeName))
-            continue;
-        const CellStruct c = terrainObjects_[i].coords;
-        if (c.X >= 0 && c.Y >= 0 && c.X < side && c.Y < side)
-            occupied[static_cast<size_t>(c.X) + static_cast<size_t>(side) * c.Y] = 1;
-    }
-
-    // ---- 逐岛归并：同一座岛上的出生点共用一份候选格 -------------------------
-    struct IslandSlot
-    {
-        int                     repIdx;      // 岛的极小索引，用来判同一座岛
-        std::vector<int>        points;      // 这座岛上的出生点序号
-        std::vector<CellStruct> oreCells;    // 岛上有矿石的可用格
-        std::vector<CellStruct> plainCells;  // 岛上普通可用格
-        IslandSlot() : repIdx(0) {}
-    };
-    std::vector<IslandSlot> islands;
-
-    std::vector<int> seen(static_cast<size_t>(side) * side, 0);
-    int stamp = 0;
-    std::vector<int> stack;
-    std::vector<CellStruct> islandCells;
-
-    for (int p = 0; p < pointCount; ++p)
-    {
-        const CellStruct sp = startingPoints_[static_cast<size_t>(p)].coords;
-        if (sp.X < 0 || sp.Y < 0 || sp.X >= side || sp.Y >= side)
-        {
-            // 点的坐标不合法就没法保证数量一致，整图不放。
-            DiagLog("ORE-PILLAR archipelago: 出生点坐标非法，整图不放矿柱");
-            return;
-        }
-
-        // 该出生点所在岛的整片可走陆地。
-        ++stamp;
-        islandCells.clear();
-        stack.clear();
-        const int spIdx = sp.X + side * sp.Y;
-        int repIdx = spIdx;
-        seen[static_cast<size_t>(spIdx)] = stamp;
-        stack.push_back(spIdx);
-        while (!stack.empty())
-        {
-            const int idx = stack.back();
-            stack.pop_back();
-            if (idx < repIdx)
-                repIdx = idx;
-            const int px = idx % side;
-            const int py = idx / side;
-            islandCells.push_back(
-                CellStruct{ static_cast<int16_t>(px), static_cast<int16_t>(py) });
-            for (int d = 0; d < 4; ++d)
-            {
-                const int nx = px + kDX4[d];
-                const int ny = py + kDY4[d];
-                if (nx < 0 || ny < 0 || nx >= side || ny >= side)
-                    continue;
-                const int ni = nx + side * ny;
-                if (seen[static_cast<size_t>(ni)] == stamp)
-                    continue;
-                if (!CellExists(static_cast<int16_t>(nx), static_cast<int16_t>(ny)))
-                    continue;
-                const MapCell* c = CellAt(nx, ny);
-                if (c->Passability != PassabilityType_Passable
-                    && c->Passability != PassabilityType_Beach)
-                    continue;
-                seen[static_cast<size_t>(ni)] = stamp;
-                stack.push_back(ni);
-            }
-        }
-
-        // 找同一座岛（代表格相同）的已有分组。
-        int isl = -1;
-        for (size_t k = 0; k < islands.size(); ++k)
-        {
-            if (islands[k].repIdx == repIdx)
-            {
-                isl = static_cast<int>(k);
-                break;
-            }
-        }
-        if (isl < 0)
-        {
-            islands.push_back(IslandSlot());
-            isl = static_cast<int>(islands.size()) - 1;
-            islands[static_cast<size_t>(isl)].repIdx = repIdx;
-        }
-        IslandSlot& slot = islands[static_cast<size_t>(isl)];
-        const bool firstOnIsland = slot.points.empty();
-        slot.points.push_back(p);
-
-        // 候选格每座岛只收集一次：不在矿石净场里、在可用区内、当前没有矿柱。
-        if (firstOnIsland)
-        {
-            for (size_t i = 0; i < islandCells.size(); ++i)
-            {
-                const CellStruct c = islandCells[i];
-                if (occupied[static_cast<size_t>(c.X)
-                             + static_cast<size_t>(side) * c.Y])
-                    continue;
-                if (IsOreClearArea(c.X, c.Y))
-                    continue;
-                if (!IsWithinUsableArea(c, true))
-                    continue;
-                const MapCell* cell = CellAt(c.X, c.Y);
-                // 科技建筑地基格不能在候选里：写盘前的剪枝会删掉地基上的任何
-                // 地形对象，若这里允许选中就会让该出生点少一个矿柱。
-                if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
-                    continue;
-                if (ToTiberiumIdx(cell->OverlayTypeIndex) != -1)
-                    slot.oreCells.push_back(c);
-                else
-                    slot.plainCells.push_back(c);
-            }
-
-            // 有矿石的排前面；同档按到本岛第一个出生点的距离升序。
-            const auto nearFirst =
-                [&](const CellStruct& a, const CellStruct& b) -> bool
-            {
-                const int ax = a.X - sp.X, ay = a.Y - sp.Y;
-                const int bx = b.X - sp.X, by = b.Y - sp.Y;
-                return ax * ax + ay * ay < bx * bx + by * by;
-            };
-            std::sort(slot.oreCells.begin(), slot.oreCells.end(), nearFirst);
-            std::sort(slot.plainCells.begin(), slot.plainCells.end(), nearFirst);
-        }
-    }
-
-    // ---- 统一数量：1..5 随机，再按"每岛可用格数 ÷ 该岛点数"兜底 ------------
-    int target = rng_.RandomFloatRange(1, 5);
-    for (size_t k = 0; k < islands.size(); ++k)
-    {
-        const int pts = static_cast<int>(islands[k].points.size());
-        const int avail = static_cast<int>(islands[k].oreCells.size()
-                                         + islands[k].plainCells.size());
-        const int cap = (pts > 0) ? avail / pts : 0;
-        if (cap < target)
-            target = cap;
-    }
-    if (target <= 0)
-    {
-        DiagLog("ORE-PILLAR archipelago: 有出生点所在岛没有可用格，整图不放矿柱");
-        return;
-    }
-
-    // ---- 每座岛放"该岛点数 × target"个，各点数量因此必然相同 ----------------
-    for (size_t k = 0; k < islands.size(); ++k)
-    {
-        IslandSlot& slot = islands[k];
-        const int need = static_cast<int>(slot.points.size()) * target;
-
-        int placed = 0;
-        for (size_t i = 0; i < slot.oreCells.size() && placed < need; ++i)
-        {
-            const CellStruct c = slot.oreCells[i];
-            const size_t ci = static_cast<size_t>(c.X)
-                            + static_cast<size_t>(side) * c.Y;
-            if (occupied[ci])
-                continue;
-            occupied[ci] = 1;
-            const int n3 = rng_.RandomFloatRange(1, 3);
-            terrainObjects_.push_back(
-                MapTerrainObject(c, kTibTreNames[n3 - 1]));
-            ++placed;
-        }
-        for (size_t i = 0; i < slot.plainCells.size() && placed < need; ++i)
-        {
-            const CellStruct c = slot.plainCells[i];
-            const size_t ci = static_cast<size_t>(c.X)
-                            + static_cast<size_t>(side) * c.Y;
-            if (occupied[ci])
-                continue;
-            occupied[ci] = 1;
-            const int n3 = rng_.RandomFloatRange(1, 3);
-            terrainObjects_.push_back(
-                MapTerrainObject(c, kTibTreNames[n3 - 1]));
-            ++placed;
-        }
-        if (placed < need)
-        {
-            DiagLog("ORE-PILLAR archipelago: 岛%d 只放下 %d/%d 个矿柱",
-                    static_cast<int>(k), placed, need);
-        }
-    }
-
-    DiagLog("ORE-PILLAR archipelago: 每个出生点 %d 个矿柱，共 %d 个点 %d 座岛",
-            target, pointCount, static_cast<int>(islands.size()));
 }

@@ -1,0 +1,206 @@
+[
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\baseline-20261030-135304\\baseline-source-hashes.json",
+    "Hash": "6699BC949FE36252818187C729415AA2748E21B45E64D264E6C91298AF4FE1BF"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\baseline-20261030-135304\\rmg_diag.log",
+    "Hash": "75AAF869103561EAA8E18F8F8938C7AFE602DF794D91FF0850CBF3BA4D734D8F"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\baseline-20261030-135304\\TerrainQuality.baseline.exe",
+    "Hash": "094045AD8CAB0FD35BE9F9C594B341BFC26917DB850A110BE06B5C3F60121C89"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-decorate.state",
+    "Hash": "7A65B9FEBA95DCA435CB2408CF898260F919498C92D8CFD16C64E9FB05DD1D28"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-decorations.state",
+    "Hash": "D9D7341D65A66A350FDAC026D2B7139E0E1863F77A972B5978A5CFD9495E1C5D"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-finish.state",
+    "Hash": "EB248C643AFEA07F76B93F8D79D31192056B2E01F6A4C9618956751145B95CF9"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-hill-connections.state",
+    "Hash": "68E7695EEB7DDF27BD67BBA6E39B5B504DF64C2233E7A657C0F64A733C8EABEE"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-hill-surface.state",
+    "Hash": "ADD3DE38E26833F1C5B016762A1470E22B940507E2458DFC1F5AC36FB9E4B9AD"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-initialize.state",
+    "Hash": "7834C3047CC3CE8096C7C575E9C03F61116CC6455319D04711EB9961E074D10C"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-lat-connections.state",
+    "Hash": "4C31AE259273199905EAAD6992C919F926D68525A95D07C1B1C1E8BACD3B5262"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-lat-roads.state",
+    "Hash": "4C31AE259273199905EAAD6992C919F926D68525A95D07C1B1C1E8BACD3B5262"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-lat-scatter.state",
+    "Hash": "F546B9624B498C75E0C95F1B4F6ABDEB8B30E400D8015E279DB71066C06A0CBE"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-micro-decoration.state",
+    "Hash": "82D98EF3D54161033EB49CD14F9D65E91C7818D6463D186D5FB98815DF84001D"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-objects.state",
+    "Hash": "ACA75555C3709F428BE13276C37B638078D29C01482CF1B7D4DC549636999A0A"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-regions.state",
+    "Hash": "D307958274994D5F8CCD4D0A881FD75E78BC170879B098D4EE6BC45BDEEA635B"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-resources.state",
+    "Hash": "1FDA5A717DCA4F8281A09F12A99CFE8B063A118611FE12A203F5E0A015DDF2D5"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-roads.state",
+    "Hash": "1FE88013CA5D6E584F7FD1461175D5623C175088DD4D87E3CA741D708B325D52"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-vegetation.state",
+    "Hash": "91D41199EE5E3CD2765E77278CF2B2C151E17DD60E5FB9CB3A9A798DCAA63AAF"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\264919312-water.state",
+    "Hash": "64CB8005519988BEC7F69F2A63EB6274ADBBAFF37418EDB1D80AFED0D91D2AB0"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\final.json",
+    "Hash": "B403E3AD9D5AC113408B10F6634ED506C76C703122A6D1A717E22EE9E2AB3957"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\final.state",
+    "Hash": "EB248C643AFEA07F76B93F8D79D31192056B2E01F6A4C9618956751145B95CF9"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\launch-without-required-arguments.json",
+    "Hash": "1A546AB156346BEC960CB2671545B1D366250DEB592FF3F7B2A377BAA694EAE7"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\launch-without-required-arguments.log",
+    "Hash": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\pre-water.bin",
+    "Hash": "426487F77B4DB2F542CB3C6977A6B241D3A2DB9D4F71E230506BB175F7AE6E02"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\pre-water.bin.state",
+    "Hash": "7157E6B31FA2E462D30525A55A94AAFEAB12A2095F396134BCE7F5CA0FDB98AA"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\reported-cell-stage-trace.json",
+    "Hash": "2F21AFBF51475464F95186C9B6DCB7F62AC6157CB5DDB8EA23C230618AC3490C"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\run-result.json",
+    "Hash": "427B881D8080DFFD83BBAE7C5ED5B2CE578F8CD1E35C23D32B444D59A10B90B0"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-264919312\\run.log",
+    "Hash": "B6B41C2645B1702196E92E00A69AE37B662512B8CF03416A1C0D98E74C7ECEC9"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-decorate.state",
+    "Hash": "FFD6D5A3C9573049FACDE63D6D18A45B67B509D31024175CDF300ACA49904268"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-decorations.state",
+    "Hash": "7972F838D8C4CFC6DDA78ABE0ED18EFC91B20292CFD22E95EAF7257DF07E178A"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-finish.state",
+    "Hash": "E6599097BEF5F3022C9299DB0CF3B83FB1842D5BBB4284812288C336EE8CEAA8"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-hill-connections.state",
+    "Hash": "D3622E1CA1A20D5B5710F322A42CBE2F7783DD8C38A97B0EE0E5665B0915F6BE"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-hill-surface.state",
+    "Hash": "48EA753642F02E7145A1A3A0D551D1D79CEC323AAC344D4B58BD0F3CC251408F"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-initialize.state",
+    "Hash": "7834C3047CC3CE8096C7C575E9C03F61116CC6455319D04711EB9961E074D10C"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-lat-connections.state",
+    "Hash": "6FD1031E1FCA826391A01EBADF67B5FD1F8B77A91652E816D4CF431AD11AA5E1"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-lat-roads.state",
+    "Hash": "6FD1031E1FCA826391A01EBADF67B5FD1F8B77A91652E816D4CF431AD11AA5E1"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-lat-scatter.state",
+    "Hash": "306407835EC8F4EB44417DD7FA997479B39AA4654D7E3963891422F7EEFAAB79"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-micro-decoration.state",
+    "Hash": "DD7B4F3AD1CAAB490799B331D1140A97AF7D363CBA2CF5044495EDB43F38B50A"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-objects.state",
+    "Hash": "AF9B5D555CC8E47F1195DCF29B6651243E436A7DACB5A91E441082B1CC3FB170"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-regions.state",
+    "Hash": "767D61D3FE2E18918A8F397206BC6451577D2C3B1E45CED1D2F1F09C87B24B05"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-resources.state",
+    "Hash": "1FDA5A717DCA4F8281A09F12A99CFE8B063A118611FE12A203F5E0A015DDF2D5"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-roads.state",
+    "Hash": "3FE0516A1D1984255ED17824663CFF496E2ADFA14FE329B27C2DC34EE43C149C"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-vegetation.state",
+    "Hash": "1133B8F7186968D8CBB18C0B2F34EC05CC48B8CC203E5EF49DB40F7DD160F45E"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\265218171-water.state",
+    "Hash": "C3ACCC60FA816D2B0CE2657D6F66C9D3A2AAFDDB7C42B3D08F127AF92B154631"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\final.json",
+    "Hash": "C8CBB6B68340FFEBC33256374777182F1E9777288DBED39098D2974F2B0949D9"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\final.state",
+    "Hash": "E6599097BEF5F3022C9299DB0CF3B83FB1842D5BBB4284812288C336EE8CEAA8"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\pre-water.bin",
+    "Hash": "AD77AA1E6B70D1693DA0C30D3C1D5A0BA27351388273712B869194204BB605A8"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\pre-water.bin.state",
+    "Hash": "E586C219518320413D08F64876730FB9E210C3CA23EE4F5C737DF1B601695343"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\reported-cell-stage-trace.json",
+    "Hash": "F879783D9DEB345ABA7C862F593F1FFB0350C237881759C764E7EB683C83BCFF"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\run-result.json",
+    "Hash": "CA8E80C67B70565E7597FE3E986E29C31355E9B843BEC83D804331FEE7B94CB0"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\baseline-20261030-135304\\before-265218171\\run.log",
+    "Hash": "A8F6DE291E3E458513101B9BF18FC7D898D95870016129F0181C113A4E84333D"
+  }
+]

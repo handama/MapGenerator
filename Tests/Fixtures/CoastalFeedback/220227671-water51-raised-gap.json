@@ -1,0 +1,19 @@
+{
+  "reported_date": "2026-10-30",
+  "status": "recorded; repair deferred at user's request",
+  "ui_seed": 220227671,
+  "map": [80, 120],
+  "water": 51,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "reported_center": [119, 173],
+  "affected_cells": "approximately three cells between two cliff pieces; exact coordinates not yet frozen",
+  "defect": "ground in the gap was incorrectly raised",
+  "evidence": "220227671-water51-raised-gap.png",
+  "evidence_sha256": "798e64c3ccec6bd3478ed3cb34e738b8e468ac9a95e93689952024874b19370b",
+  "original_map_state": null,
+  "other_parameters": "vegetation, ore, technology, and land type were not specified in this report",
+  "separate_from": "same UI seed with water 100, reported for generation latency"
+}

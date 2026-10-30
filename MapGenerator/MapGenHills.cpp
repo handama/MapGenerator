@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // MapGenHills.cpp - the "RMG: Creating hills" stage
 // (sub_598960 @ 0x599171 - 0x599214) and its driver sub_5A35F0.
 //
@@ -66,97 +66,45 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include <map>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // The stage body - sub_5A35F0 (0x5A35F0 - 0x5A38B0).
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::CreateHills()
 {
-    MarkTechBuildingProtection(); // [port-only] keep tech buildings on flat ground
-    MarkHillProtection();        // 0x5a35f9  sub_5A33F0
-    BuildHillHeightField();      // 0x5a3600  sub_5A2F50
-    BuildElevationGrid();        // 0x5a3605  sub_6B2A70
-    ApplyElevationLevels();      // 0x5a361a  the inline level-apply loop
-    FinalizeElevationSlopes();   // 0x5a36c1  sub_6B3850
-    MergeSlopeBlocks();          // 0x5a36cb  the inline 2x2 slope merge
-    RemoveCliffsOverRamps();     // port-only: keep ramp seams free of walls
+    // Finish structural joins while the surrounding ground is still free.
+    RefineConnectedTiles(false);
+    // Main connectivity is final; reserve decorations before hills fragment
+    // the remaining flat ground. Their protection marks also keep LATs out.
+    AddDecorativeTerrain();
+    // Establish paths while flat space remains available. The shared vertex
+    // solver keeps their real surfaces, including the existing ramp grades.
+    CreateDirtRoads();
+    // Ordinary slopes share actual surface vertices. Cliff faces keep their
+    // anchors, rather than reserving a full ring of flat neighbouring cells.
+    GenerateOrganicHills();
+    // The former riding-wall cleanup assumed a flat cliff apron. Exact
+    // shared vertices now admit direct ordinary slopes without deleting art.
 }
 
 // ---------------------------------------------------------------------------
-// MarkTechBuildingProtection [port-only]
-//
-// Tech buildings (AddTechBuildings) run BEFORE this stage. Each foundation cell
-// is flagged AltCellFlags_ContainsBuilding, which makes CanHostSlope fail for
-// that cell alone: its own level and tile stay put, but every neighbour is still
-// free game. The height field can then raise a plateau around the building and
-// the final slope pass carves its ramp band on the ring of cells touching the
-// foundation - the building ends up surrounded on all sides by slope tiles and
-// looks planted in the side of a hill (measured on rmg_20261003_121340: the
-// 3x3 CAAIRP foundation had 510..520 ramp tiles on every edge).
-//
-// Fix: paint the hill protection mark (work byte +69, the same one
-// MarkHillProtection uses for shore / cliff neighbours and the starting-point
-// flood uses) on every foundation cell and on every cell of an apron around
-// it. The height-field pass then forces those cells to ground level with a
-// near-zero amplitude, BuildElevationGrid blocks the elevation-grid corners
-// they touch, and FinalizeElevationSlopes never stamps a slope tile on them -
-// the whole hill (raise AND band) is pushed outside the apron.
-//
-// The apron is two cells wide: that is the same clearance the starting-point
-// area uses (a 2x2 MCV foundation plus a 2-cell outer ring = the 6x6 start
-// clear area), and it keeps one full flat row between the building art and the
-// first ramp tile.
+// MarkTechBuildingProtection: the ordinary surface solver pins whole building
+// foundations and a deterministic connected clearing. Its outline and extent
+// vary per building; the legacy height-field helpers can use the same marks.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::MarkTechBuildingProtection()
 {
-    if (cellSlots_ == nullptr || workCells_ == nullptr)
-        return;
-
-    const int side = size_.workSide;
-    const int kApron = 2;                          // flat cells kept around it
-    int foundations = 0;
-    int marked = 0;
-
-    CellIterator it;
-    it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-    while (MapCell* cell = it.Next())
-    {
-        if ((cell->AltFlags & AltCellFlags_ContainsBuilding) == 0)
-            continue;
-        ++foundations;
-
-        const int16_t bx = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
-        const int16_t by = static_cast<int16_t>(
-                              static_cast<uint32_t>(cell->MapCoords) >> 16);
-
-        for (int dy = -kApron; dy <= kApron; ++dy)
-        {
-            for (int dx = -kApron; dx <= kApron; ++dx)
-            {
-                const int16_t x = static_cast<int16_t>(bx + dx);
-                const int16_t y = static_cast<int16_t>(by + dy);
-                if (!CellExists(x, y))
-                    continue;
-                WorkCell& w = workCells_[x + side * y];
-                if (w.Byte(69) == 0)
-                {
-                    w.Byte(69) = 1;
-                    ++marked;
-                }
-            }
-        }
-    }
-
-    DiagLog("HILL-PROT tech foundations=%d newly marked apron cells=%d",
-            foundations, marked);
+    PrepareOrganicBuildingFlats();
 }
 
 // ---------------------------------------------------------------------------
 // Step 1 - MarkHillProtection (sub_5A33F0, 0x5A33F0 - 0x5A35EB).
 //
-// For every shore tile (sub_4865B0) the first placeholder-tile neighbour in
-// Neighbours order gets its height field seeded with the double 0.5
-// (work +8 / +12 = 0 / 0x3FE00000) and its protection mark (work byte +69) set.
+// For each occupied shore subframe, reserve every immediately adjacent natural
+// land cell, including beach/LAT cells. Sparse bounding-box holes are not shore
+// cells. This keeps the required one-cell beach flat before hills are grown.
 // For every cliff-family tile (sub_4863D0) the same neighbour only gets the
 // protection mark.
 //
@@ -181,27 +129,42 @@ void RandomMapGenerator::MarkHillProtection()
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
 
         if (IsBigRampPiece(cell))
+        {
+            // Only the cliff terminal needs a flat landing. Walkable edges
+            // of the ramp must still accept ordinary slopes directly.
+            const auto* a=TileCellAttrAt(cell->IsoTileTypeIndex,0);
+            const auto e=MapGenConnections::MicroRampEnd(cell->IsoTileTypeIndex-slopeSetPiecesIndex_+1);
+            if(a && a->cellsInX>0 && e.dir>=0) {
+                const int ax=x-cell->Height%a->cellsInX,ay=y-cell->Height/a->cellsInX;
+                const int nx=ax+e.x+(e.dir==1)-(e.dir==3),ny=ay+e.y+(e.dir==2)-(e.dir==0);
+                const auto* n=GetCellAt(nx,ny);bool nearCliff=false;
+                for(int yy=-2;yy<=2;++yy)for(int xx=-2;xx<=2;++xx) {
+                    const auto* wall=GetCellAt(nx+xx,ny+yy);
+                    if(wall && wall->IsoTileTypeIndex>=shoreTileIndex_ && wall->IsoTileTypeIndex<shoreTileIndex_+40)nearCliff=true;
+                }
+                if(nearCliff && n && !n->SlopeIndex && !IsRampArtCell(n) && !IsCliffFamilyTile(n)
+                    && (IsPlaceholderTile(n) || IsGreenGroundTile(n)))workCells_[nx+side*ny].Byte(69)=1;
+            }
             continue;
+        }
 
         // ---- shore tile (0x5a3417 sub_4865B0) -----------------------------
         if (IsShoreTile(cell))
         {
-            for (int d = 0; d < 8; ++d)                   // 0x5a3431 Neighbours order
+            if(!TileCellHasFrame(cell->IsoTileTypeIndex,cell->Height))continue;
+            for (int d = 0; d < 8; ++d)
             {
-                const CellStruct nb{
-                    static_cast<int16_t>(x + kDirX[d]),
-                    static_cast<int16_t>(y + kDirY[d]) };
-                if (!CellExists(nb.X, nb.Y))              // 0x5a3483 diamond test
-                    continue;
-                if (!IsPlaceholderTile(CellAt(nb.X, nb.Y)))   // 0x5a3496 sub_486380
-                    continue;
-
-                WorkCell& w = workCells_[nb.X + side * nb.Y];
-                // 0x5a34ce / 0x5a34dc: the two dwords 0 and 0x3FE00000, i.e. the
-                // height field (work +8) seeded with the double 0.5.
-                *reinterpret_cast<double*>(w.data + 2) = 0.5;
-                w.Byte(69) = 1;                           // 0x5a3503
-                break;                                    // 0x5a3508
+                const CellStruct nb{static_cast<int16_t>(x+kDirX[d]),static_cast<int16_t>(y+kDirY[d])};
+                const auto*land=GetCellAt(nb.X,nb.Y);
+                if(!land || land->SlopeIndex || IsWaterTile(land) || IsShoreTile(land) || IsCliffFamilyTile(land)
+                    || IsRampArtCell(land) || (land->AltFlags&AltCellFlags_ContainsBuilding))continue;
+                const int tile=land->IsoTileTypeIndex;
+                if(!IsPlaceholderTile(land) && !IsGreenGroundTile(land) && !IsClearToSandLatTile(land)
+                    && tile!=sandTileIndex_ && tile!=roughTileIndex_
+                    && !(clearToRoughLatIndex_>=0 && tile>=clearToRoughLatIndex_ && tile<clearToRoughLatIndex_+16))continue;
+                WorkCell&w=workCells_[nb.X+side*nb.Y];
+                *reinterpret_cast<double*>(w.data+2)=0.5;
+                w.Byte(69)=1;
             }
             continue;
         }
@@ -216,11 +179,11 @@ void RandomMapGenerator::MarkHillProtection()
                     static_cast<int16_t>(y + kDirY[d]) };
                 if (!CellExists(nb.X, nb.Y))
                     continue;
-                if (!IsPlaceholderTile(CellAt(nb.X, nb.Y)))
+                const auto* n=CellAt(nb.X,nb.Y);
+                if (!IsPlaceholderTile(n) && !IsGreenGroundTile(n))
                     continue;
 
                 workCells_[nb.X + side * nb.Y].Byte(69) = 1;  // 0x5a35ca
-                break;
             }
         }
     }
@@ -1105,6 +1068,60 @@ void RandomMapGenerator::MergeSlopeBlocks()
     }
 }
 
+bool RandomMapGenerator::RampSharesPlane(int x,int y,int level,int dx,int dy) const
+{
+    if((dx==0 && dy==0) || std::abs(dx)>1 || std::abs(dy)>1)return false;
+    const auto* ramp=GetCellAt(x+dx,y+dy);if(!IsRampArtCell(ramp))return false;
+    const auto* attr=TileCellAttrAt(ramp->IsoTileTypeIndex,ramp->Height);
+    if(!attr || !attr->hasFrame || attr->rampType>=19)return false;
+    const int cx[]={0,1,1,0},cy[]={0,0,1,1};bool shared=false;
+    for(int a=0;a<4;++a)for(int b=0;b<4;++b)if(cx[a]==dx+cx[b] && cy[a]==dy+cy[b]) {
+        shared=true;
+        if(15*ramp->Level+kSlopeCorners[attr->rampType][b]!=15*level)return false;
+    }
+    return shared;
+}
+
+bool RandomMapGenerator::HasRampTopSeam(int wx, int wy, int wallLevel,
+                                        int faceDX, int faceDY) const
+{
+    static const int cx[4] = { 0, 1, 1, 0 };
+    static const int cy[4] = { 0, 0, 1, 1 };
+    for (int dy = -1; dy <= 1; ++dy)
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        if ((dx == 0 && dy == 0) || dx * faceDX + dy * faceDY < 0)
+            continue;
+        const MapCell* ramp = GetCellAt(wx + dx, wy + dy);
+        if (!IsRampArtCell(ramp))
+            continue;
+        const TileCellAttr* attr = TileCellAttrAt(ramp->IsoTileTypeIndex, ramp->Height);
+        if (attr == nullptr || !attr->hasFrame || attr->rampType >= 19
+            || ((attr->terrainType != 13 || attr->rampType == 0)
+                && !(IsBigRampPiece(ramp) && attr->rampType == 0)))
+            continue;
+        const int* corners = kSlopeCorners[attr->rampType];
+        int top = corners[0];
+        for (int k = 1; k < 4; ++k)
+            if (corners[k] > top) top = corners[k];
+        if (15 * ramp->Level + top != 15 * wallLevel)
+            continue;
+        for (int k = 0; k < 4; ++k)
+        {
+            if (corners[k] != top)
+                continue;
+            const int px = dx + cx[k], py = dy + cy[k];
+            if (px < 0 || px > 1 || py < 0 || py > 1)
+                continue;
+            // Only the facade's shared vertices count; a slope touching the
+            // high-ground/back corner cannot mask a genuine riding wall.
+            if ((2 * px - 1) * faceDX + (2 * py - 1) * faceDY >= 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // RemoveCliffsOverRamps - port-only final sweep.
 //
@@ -1127,6 +1144,127 @@ void RandomMapGenerator::MergeSlopeBlocks()
 // Ramp-top seam pieces (a wall met at its own level by a ramp top cell) are
 // left untouched - their facade is required art.
 // ---------------------------------------------------------------------------
+// At a ramp's flat upper lip the last wall pair must extend over that lip.
+// Keeping its foot in the upper cell creates a premature inward turn (C22).
+void RandomMapGenerator::RepairRampCliffCorners()
+{
+    if (!cellSlots_ || shoreTileIndex_<0) return;
+    // A flat big-ramp shoulder needs a continuous diagonal facade. The old
+    // C8 -> low filler -> C40 -> C34 detour matches some ports but leaves an
+    // unpainted vertical face beside RAMP01 (and its transposed counterpart).
+    // Replace the whole kink, including its old foot, with two high/low pairs.
+    std::set<std::pair<int,int>> objects;
+    for (const auto& object : terrainObjects_) objects.emplace(object.coords.X,object.coords.Y);
+    CellIterator seamIt;seamIt.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while (auto* top=seamIt.Next())
+    {
+        if (top->IsoTileTypeIndex!=shoreTileIndex_+33 || top->Height) continue;
+        const int x=top->MapCoords&0xffff,y=static_cast<uint32_t>(top->MapCoords)>>16;
+        for (bool transpose : {false,true})
+        {
+            const auto at=[&](int u,int v) {return GetCellAt(x+(transpose?v:u),y+(transpose?u:v));};
+            auto* turn=at(0,1);auto* filler=at(0,2);auto* wall=at(-1,2);auto* foot=at(-1,3);auto* ground=at(-1,1);
+            const auto* lip=at(1,0);const auto* toe=at(1,1);
+            const int high=top->Level,low=high-4,pair=transpose?18:8,corner=transpose?39:40;
+            if (low<0 || !turn || !filler || !wall || !foot || !ground || !lip || !toe
+                || turn->IsoTileTypeIndex!=shoreTileIndex_+corner-1 || turn->Height || turn->Level!=high
+                || filler->IsoTileTypeIndex<shoreTileIndex_+11 || filler->IsoTileTypeIndex>shoreTileIndex_+13 || filler->Level!=low
+                || wall->IsoTileTypeIndex!=shoreTileIndex_+pair-1 || wall->Height || wall->Level!=high
+                || foot->IsoTileTypeIndex!=wall->IsoTileTypeIndex || foot->Height!=1 || foot->Level!=low
+                || (!IsPlaceholderTile(ground) && !IsGreenGroundTile(ground)) || ground->Level!=high
+                || !IsBigRampPiece(lip) || lip->IsoTileTypeIndex!=toe->IsoTileTypeIndex || lip->Level!=high || toe->Level!=low) continue;
+            const auto* la=TileCellAttrAt(lip->IsoTileTypeIndex,lip->Height);
+            const auto* ta=TileCellAttrAt(toe->IsoTileTypeIndex,toe->Height);
+            if (!la || !ta || !la->hasFrame || !ta->hasFrame || la->rampType || ta->rampType || la->cellsInX<1
+                || (lip->MapCoords&0xffff)-lip->Height%la->cellsInX!=(toe->MapCoords&0xffff)-toe->Height%la->cellsInX
+                || (static_cast<uint32_t>(lip->MapCoords)>>16)-lip->Height/la->cellsInX
+                    !=(static_cast<uint32_t>(toe->MapCoords)>>16)-toe->Height/la->cellsInX) continue;
+            bool clear=true;
+            for (const auto* c : {top,turn,filler,wall,foot,ground})
+                if (c->SlopeIndex || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
+                    || objects.count({c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16})) clear=false;
+            if (!clear) continue;
+            ground->IsoTileTypeIndex=shoreTileIndex_+33;ground->Height=0;
+            wall->IsoTileTypeIndex=shoreTileIndex_+11+(x+y)%3;wall->Height=0;wall->Level=low;
+            turn->IsoTileTypeIndex=shoreTileIndex_+11+(x+y+1)%3;turn->Height=0;turn->Level=low;
+            for (auto* c : {filler,foot}) {c->IsoTileTypeIndex=0;c->Height=0;c->Level=low;}
+            DiagLog("RAMP-CLIFF-DIAGONAL (%d,%d) transpose=%d",x,y,transpose?1:0);
+            break;
+        }
+    }
+    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while (auto* wall=it.Next())
+    {
+        const int slot=wall->IsoTileTypeIndex-shoreTileIndex_+1;
+        if ((slot!=22 && slot!=2) || wall->Height) continue;
+        const int x=static_cast<int16_t>(wall->MapCoords&0xFFFF);
+        const int y=static_cast<uint32_t>(wall->MapCoords)>>16;
+        const int dx=slot==22?1:0,dy=slot==2?1:0;
+        auto* foot=GetCellAt(x+dx,y+dy);
+        auto* end=GetCellAt(x+2*dx,y+2*dy);
+        const auto* lip=GetCellAt(x+dx+dy,y+dy+dx);
+        const auto* low=GetCellAt(x+2*dx+dy,y+2*dy+dx);
+        if (!foot || foot->IsoTileTypeIndex!=wall->IsoTileTypeIndex || foot->Height!=1
+            || foot->Level+4!=wall->Level || !end || !IsPlaceholderTile(end)
+            || end->Level!=foot->Level || end->SlopeIndex || end->OverlayTypeIndex>=0
+            || (end->AltFlags & AltCellFlags_ContainsBuilding)
+            || !lip || !IsRampArtCell(lip) || lip->Level!=wall->Level
+            || !low || low->Level!=foot->Level) continue;
+        // The edge facing the cliff must actually be flat at the upper level;
+        // a nearby ramp body at a different vertex cannot justify an extension.
+        const auto* a=TileCellAttrAt(lip->IsoTileTypeIndex,lip->Height);
+        const int slope=a?a->rampType:lip->SlopeIndex;
+        if (slope>=19) continue;
+        const int v0=0,v1=slot==22?1:3;
+        if (kSlopeCorners[slope][v0] || kSlopeCorners[slope][v1]) continue;
+        const int tile=wall->IsoTileTypeIndex;
+        wall->IsoTileTypeIndex=shoreTileIndex_+(slot==22?26:38)-1;
+        foot->Level=wall->Level;foot->Height=0;
+        end->IsoTileTypeIndex=tile;end->Height=1;
+        DiagLog("RAMP-CLIFF-EXTEND (%d,%d) C%d",x,y,slot);
+    }
+    // The ramp builder can leave the single-cell cap between its upper lip
+    // and a complete wall pair empty. Match the two shared edges, including
+    // their slope vertices, before restoring the editor's C39/C40 connector.
+    it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(auto* cap=it.Next())
+    {
+        if(!IsPlaceholderTile(cap) || cap->SlopeIndex || cap->OverlayTypeIndex>=0
+            || (cap->AltFlags & AltCellFlags_ContainsBuilding))continue;
+        const int x=static_cast<int16_t>(cap->MapCoords&0xFFFF);
+        const int y=static_cast<uint32_t>(cap->MapCoords)>>16;
+        bool occupied=false;
+        for(const auto& obj:terrainObjects_)if(obj.coords.X==x && obj.coords.Y==y){occupied=true;break;}
+        if(occupied)continue;
+        for(int transpose=0;transpose<2;++transpose)
+        {
+            const int dx=transpose?0:1,dy=transpose?1:0;
+            const int slot=transpose?2:22,fix=transpose?39:40;
+            const auto* wall=GetCellAt(x+dx,y+dy);
+            const auto* foot=GetCellAt(x+2*dx,y+2*dy);
+            const auto* lip=GetCellAt(x-dy,y-dx);
+            const auto* side=GetCellAt(x-dx,y-dy);
+            if(!wall || wall->IsoTileTypeIndex!=shoreTileIndex_+slot-1 || wall->Height
+                || wall->Level!=cap->Level+4 || !foot || foot->IsoTileTypeIndex!=wall->IsoTileTypeIndex
+                || foot->Height!=1 || foot->Level!=cap->Level || !lip || !side
+                || !IsRampArtCell(lip) || (!IsRampArtCell(side) && !side->SlopeIndex)
+                || !TileCellHasFrame(shoreTileIndex_+fix-1,0))continue;
+            const auto flatEdge=[&](const MapCell* cell,int v0,int v1) {
+                const auto* attr=TileCellAttrAt(cell->IsoTileTypeIndex,cell->Height);
+                const int slope=attr?attr->rampType:cell->SlopeIndex;
+                return slope>=0 && slope<19
+                    && 15*cell->Level+kSlopeCorners[slope][v0]==15*wall->Level
+                    && 15*cell->Level+kSlopeCorners[slope][v1]==15*wall->Level;
+            };
+            if(!flatEdge(lip,transpose?1:2,transpose?2:3)
+                || !flatEdge(side,transpose?2:1,transpose?3:2))continue;
+            cap->IsoTileTypeIndex=shoreTileIndex_+fix-1;cap->Height=0;cap->Level=wall->Level;
+            DiagLog("RAMP-CLIFF-CAP (%d,%d) C%d",x,y,fix);break;
+        }
+    }
+
+}
+
 void RandomMapGenerator::RemoveCliffsOverRamps()
 {
     if (cellSlots_ == nullptr || shoreTileIndex_ < 0)
@@ -1135,6 +1273,7 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
     struct Member { int16_t x, y; int h, level; };
     struct Piece { int tile; int16_t ax, ay; std::vector<Member> cells; };
     std::vector<Piece> pieces;
+    std::map<uint64_t, size_t> pieceIndex;
 
     CellIterator it;
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -1149,26 +1288,15 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
         const int ax = x - cell->Height % w;
         const int ay = y - cell->Height / w;
 
-        Piece* found = nullptr;
-        for (Piece& pc : pieces)
-        {
-            if (pc.tile == t && pc.ax == ax && pc.ay == ay)
-            {
-                found = &pc;
-                break;
-            }
-        }
-        if (found == nullptr)
-        {
-            pieces.push_back(Piece{ t,
-                                    static_cast<int16_t>(ax),
-                                    static_cast<int16_t>(ay), {} });
-            found = &pieces.back();
-        }
-        found->cells.push_back(Member{ x, y, cell->Height, cell->Level });
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(t)) << 32)
+            | (static_cast<uint64_t>(static_cast<uint16_t>(ay)) << 16)
+            | static_cast<uint16_t>(ax);
+        auto found = pieceIndex.emplace(key, pieces.size());
+        if (found.second)
+            pieces.push_back(Piece{t, static_cast<int16_t>(ax), static_cast<int16_t>(ay), {}});
+        pieces[found.first->second].cells.push_back(Member{x, y, cell->Height, cell->Level});
     }
 
-    const int tVStrip   = shoreTileIndex_ + 7;    // C8
     const int tFlatBase = shoreTileIndex_ + 11;   // C12..14
 
     DiagLog("UNWALL-START pieces=%zu shoreBase=%d slopeSetBase=%d",
@@ -1179,7 +1307,11 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
         std::vector<const Member*> riders;
         for (const Member& m : pc.cells)
         {
-            if (m.level >= 7 && IsCliffWallRiding(m.x, m.y, m.level))
+            // Height is the footprint subcell index, not a terrain level. Use
+            // the measured piece z so low feet at any base level are never
+            // mistaken for walls (and high walls below absolute L7 are seen).
+            const int z = CliffSubCellZ(slot, m.h);
+            if (z >= 4 && IsCliffWallRiding(m.x, m.y, m.level))
                 riders.push_back(&m);
         }
         if (riders.empty())
@@ -1221,16 +1353,20 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
             c->Level = level;
         };
 
-        if (slot >= 5 && slot <= 7)
+        const int pairSlot=CliffPairSlot(slot);
+        if (pairSlot)
         {
-            for (int col = 0; col < 2; ++col)
+            const bool vertical=pairSlot==2 || pairSlot==8;
+            const int width=CliffCellsInX(pc.tile);
+            for (const Member& m : pc.cells)
             {
-                const Member* top = memberAt(col);
-                const Member* foot = memberAt(col + 2);
-                if (!top || !foot || isRider(col) || isRider(col + 2)
-                    || top->level != foot->level + 4) continue;
-                restamp(top->x, top->y, tVStrip, 0, top->level);
-                restamp(foot->x, foot->y, tVStrip, 1, foot->level);
+                if (CliffSubCellZ(slot,m.h)!=4 || isRider(m.h)) continue;
+                const Member* foot=memberAt(m.h+(vertical?width:1));
+                if (!foot || CliffSubCellZ(slot,foot->h)!=0 || isRider(foot->h)
+                    || m.level!=foot->level+4 || foot->x!=m.x+(vertical?0:1)
+                    || foot->y!=m.y+(vertical?1:0)) continue;
+                restamp(m.x,m.y,shoreTileIndex_+pairSlot-1,0,m.level);
+                restamp(foot->x,foot->y,shoreTileIndex_+pairSlot-1,1,foot->level);
             }
         }
 
@@ -1238,7 +1374,8 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
         {
             if (isRider(m.h))
                 continue;                                   // stays t0
-            if (m.level >= 7)
+            const int z = CliffSubCellZ(slot, m.h);
+            if (z >= 4)
                 restamp(m.x, m.y, shoreTileIndex_ + CliffSingleSlot(slot, m.h) - 1, 0, m.level);
             else
                 restamp(m.x, m.y,
@@ -1255,4 +1392,5 @@ void RandomMapGenerator::RemoveCliffsOverRamps()
                 c->Level = r->level - 4;
         }
     }
+    RepairRampCliffCorners();
 }

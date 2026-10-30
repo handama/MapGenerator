@@ -55,7 +55,7 @@
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::AddTechBuildings()
 {
-    if (workCells_ == nullptr)
+    if (workCells_ == nullptr || !config_.withTechBuildings)
         return;
 
     const int landType = static_cast<int>(config_.landType);   // 0x5a95b6
@@ -205,9 +205,9 @@ void RandomMapGenerator::AddTechBuildings()
         // [port-only] 两道：先要求 1 格平坦围裙（避开刻区域时已经雕好的悬崖
         // 斜坡——实测 rmg_20261003_125504 的建筑虽地基平整，却紧贴 510/513
         // 坡带）；100 次仍找不到再用原版只看地基的规则，保证不少放。
-        for (int apronPass = 0; apronPass < 2 && !placed; ++apronPass)
+        for (int apronPass = 0; apronPass < 1 && !placed; ++apronPass)
         {
-            const int apron = (apronPass == 0) ? 1 : 0;
+            const int apron = 0; // Organic hill constraints shape the actual clearing.
         for (int attempt = 0; attempt < 100 && !placed; ++attempt) // 0x5a9718
         {
             ++attemptsUsed;

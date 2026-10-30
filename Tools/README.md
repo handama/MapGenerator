@@ -1,0 +1,58 @@
+# 地形回归的快速迭代
+
+在项目根目录运行。日常只选与改动直接相关的用例；旧入口不传参数仍会执行全部注册用例，耗时较长，不作为每轮开发的默认步骤。历史种子批次、参数矩阵和全量探索按需运行。
+
+```powershell
+# 只跑当前问题；逗号可选择多个用例，共用一次进程和构建
+./MapGenerator/Tools/RunTerrainQuality.ps1 -Case WaterCliffReference,WaterCliffSeaCoastReplay
+
+# 水上悬崖的短回归集，使用冻结布局和小路密度 0
+./MapGenerator/Tools/RunTerrainQuality.ps1 -Quick
+
+# 明确需要完整历史回归时，再用四个进程运行
+./MapGenerator/Tools/RunTerrainQuality.ps1 -Parallel
+
+# 新样本探索；失败批次在修复前保持不变
+./MapGenerator/Tools/RunTerrainQuality.ps1 -Explore
+
+# 仅准备驱动，供独立分片等工具复用
+./MapGenerator/Tools/RunTerrainQuality.ps1 -BuildOnly
+```
+
+QA 使用独立的 Release /O2 对象，保存在 `MapGenerator/Release/TerrainQuality/obj/`。修改生成器 `.cpp` 时仅编译变动文件并重新链接；测试源文件和生成器头文件不变时，复用 `TerrainQuality.obj`。源文件内容签名负责失效判断，构建锁避免多个分片同时写入对象。正式 Release 构建继续使用项目原有的整程序优化设置。
+
+`-Parallel` 的四份日志保存在 `MapGenerator/Release/TerrainQuality/shard-0.log` 至 `shard-3.log`。任何一个分片失败，命令都会返回非零退出码。未知用例名也会报错，不会默默跳过。`-Build` 强制重编测试驱动。
+
+日常修复先重放对应冻结布局，再执行相关短回归。发布本次结果时记录实际运行范围；宿主构建和单元测试按根项目要求执行。修改摆放或外观时检查少量代表性完整地图及渲染，不为每个修补重造所有历史整图。
+
+优化性能时先保存慢阶段的完整输入，后续直接重放该阶段；同一次无效候选或失败寻路不应反复运行。局部优化通过后，再做同参数的完整生成对照，不能把单阶段提速当作整图倍率，也不能通过丢失水崖、斜坡、岛或小路来制造提速。用户已允许新布局变化，确定性和真实图块约束仍须保留。
+
+完整验收优先使用隔离工作区，避免各分片覆盖同名输出。每份工作区独立复制冻结输入，并在结束时核对全部注册用例恰好执行一次、输入哈希未变、没有新增失败夹具。
+
+```powershell
+# 用历史完整日志估算用例成本，按最长用例优先分配，避免三个最慢用例挤在同一分片
+./MapGenerator/Tools/RunTerrainQualityIsolated.ps1 -Label FinalCheck -Greedy
+# 机器有足够核心时可用八个隔离进程；默认四个
+./MapGenerator/Tools/RunTerrainQualityIsolated.ps1 -Label FinalCheck8 -Greedy -Workers 8
+# 只预览分配；不构建、不复制、不运行
+./MapGenerator/Tools/RunTerrainQualityIsolated.ps1 -Label DispatchPreview -Greedy -PlanOnly
+# 岸线保全和本地水位通行的冻结正反例
+./MapGenerator/Tools/RunTerrainQuality.ps1 -Case CoastPreservationRoles,CoastReachabilityRoles
+```
+
+`-TimingLogDirectory` 可指定包含历史 `CASE END` 行的日志目录；新用例使用历史中位耗时估算。分配计划写入该标签的 `Isolated/dispatch-plan.json`。这些是并行 QA 耗时估计，不能当作单进程地图生成性能。生成器的私有 `.inl` 实现也计入构建签名，修改后不会复用旧驱动。
+
+## 海岸与小路的性能对照
+
+先运行 `RunTerrainQuality.ps1 -BuildOnly`，再单独测量。性能脚本固定一个 CPU 核心，逐个进程运行；默认每个输入在同一进程中生成三次，记录各阶段、中位数、最差值、程序和整图快照 SHA256。完整连接检查及状态保存放在生成计时之外。它不启用额外的 QA 局部/整图交叉检查；交付验证仍用上面的全量回归。
+
+```powershell
+python MapGenerator/Tools/BenchmarkCoastalPerformance.py --label after --scenario 52791:0 --scenario 220227671:100
+python MapGenerator/Tools/BenchmarkCoastalPerformance.py --label roads-after --road-replay
+# 用保存的旧驱动测相同输入；旧驱动也必须包含 coastal-performance 测试入口
+python MapGenerator/Tools/BenchmarkCoastalPerformance.py --exe <baseline.exe> --label before --scenario 220227671:100
+```
+
+`seed:road density` 表示界面种子和小路密度。全图基线固定水/悬崖 100、连通 64、斜坡 83、植被 37、矿物 0、科技关、Inland；地图为 80×120，种子 216004203 使用原反馈的 80×80。植被等并非新性能反馈提供的参数，而是明确固定的对照条件。`--road-replay` 则对相同冻结地形分别测小路 0 和 70。
+
+输出在 `MapGenerator/Release/CoastalPerformance/<label>/performance.json`。`--affinity` 可指定 Windows CPU 掩码，默认 1；前后须使用相同掩码及构建选项，且不得同时运行其他生成或回归进程。计时只覆盖独立生成器，编辑器写入及重绘另由 `[MapGen] timing-ms` 和 `[MapGen/UI] timing-ms` 日志记录。

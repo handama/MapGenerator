@@ -1,0 +1,56 @@
+{
+  "7-before.state": {
+    "sha256": "085928b8a4955b3364d7aa95cda5131026e66ba166ee311859a4099cc5218fe8",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\before.state",
+    "seed": 7,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "before"
+  },
+  "7-regions.state": {
+    "sha256": "b5491daffc98c01aab7b3ae14862b4b4743e0b5066728bcd147b209502751b8f",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\regions.state",
+    "seed": 7,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "regions"
+  },
+  "7-hills.state": {
+    "sha256": "ca3136e13e8ad02a996b85e069313a16df3a365fb067eb725428311b874987cf",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\hills.state",
+    "seed": 7,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "hills"
+  },
+  "2026-before.state": {
+    "sha256": "594a1c3690d639613a38b1d71da820b4818297be55130412b6065be63426cf9a",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\2026-before.state",
+    "seed": 2026,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "before"
+  },
+  "2026-regions.state": {
+    "sha256": "1fc80d886382346e3ad2a79007a8bd993a58d1b2a2f5400f78f52ec5cd0df2a4",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\2026-regions.state",
+    "seed": 2026,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "regions"
+  },
+  "2026-hills.state": {
+    "sha256": "d4c083bde05b9cdef19ecd7d7fc971d6fe7d5436e201937f28f408f8fefa14e3",
+    "source": "MapGenerator\\Release\\ValidationFinal-20261030\\CoastRoleDebug\\2026-hills.state",
+    "seed": 2026,
+    "roadDensity": 0,
+    "waterAmount": 35,
+    "slopeDensity": 50,
+    "stage": "hills"
+  }
+}

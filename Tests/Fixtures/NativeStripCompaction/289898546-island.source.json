@@ -1,0 +1,13 @@
+{
+  "seed": 289898546,
+  "source": "MapGenerator\\Release\\ShoreDiversityFeedback\\before-289898546\\final.state",
+  "source_sha256": "8690a94bd1b85fe7697f0ae5c37f71305c6c5099015862fa233da33ff734d2a0",
+  "bounds": [
+    156,
+    98,
+    171,
+    117
+  ],
+  "normalization": "only surrounding ordinary water is re-encoded into single-cell Water09; complete native island art and all original heights are unchanged",
+  "fixture_sha256": "eb4b6288820e8a4ff18652d9c30c7fae190727956a80ba47cd0981f6c45bed51"
+}

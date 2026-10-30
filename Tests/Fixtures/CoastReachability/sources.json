@@ -1,0 +1,64 @@
+{
+  "original-island.state": {
+    "sha256": "49b98ca76296f7c98994b1d02e34f9847e8d90bd7a558ec11d551a5046e8c625",
+    "source": "MapGenerator\\Release\\CoastPreservationQA\\original-0-3.state",
+    "seed04C": 773178343,
+    "cliffDensity": 100,
+    "waterAmount": 40,
+    "width": 80,
+    "height": 80,
+    "source_land_component": 386,
+    "original_plane": 8,
+    "uniform_shift": 4,
+    "normalized_local_plane": 4,
+    "original_map_edge_contacts": 0,
+    "current_ramp_pair": [
+      386,
+      387
+    ],
+    "source_dry_component": 386,
+    "source_dry_plane": 8,
+    "source_dry_boundary_wet_edges": 132,
+    "source_wet_body_cells": 930,
+    "source_waterfall_anchor": [
+      88,
+      55
+    ],
+    "source_waterfall_native_datum": 4,
+    "source_waterfall_upper_plane": 8,
+    "source_waterfall_lower_plane": 4,
+    "source_global_hard_errors_before_cliff_placement": 273,
+    "final_global_hard_errors": 0
+  },
+  "native-exit-island.state": {
+    "sha256": "3a15efe044551a858289852bfc21073e1cbc30872fea5111029f41f011428700",
+    "source": "MapGenerator\\Release\\CoastPreservationQA\\unreachable-0-3.state",
+    "seed04C": 773178343,
+    "cliffDensity": 100,
+    "waterAmount": 40,
+    "width": 80,
+    "height": 80,
+    "source_land_component": 386,
+    "original_plane": 8,
+    "uniform_shift": 4,
+    "normalized_local_plane": 4,
+    "original_map_edge_contacts": 0,
+    "current_ramp_pair": [
+      386,
+      387
+    ],
+    "source_dry_component": 386,
+    "source_dry_plane": 8,
+    "source_dry_boundary_wet_edges": 132,
+    "source_wet_body_cells": 930,
+    "source_waterfall_anchor": [
+      88,
+      55
+    ],
+    "source_waterfall_native_datum": 4,
+    "source_waterfall_upper_plane": 8,
+    "source_waterfall_lower_plane": 4,
+    "source_global_hard_errors_before_cliff_placement": 273,
+    "final_global_hard_errors": 0
+  }
+}

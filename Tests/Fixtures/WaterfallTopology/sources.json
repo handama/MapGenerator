@@ -1,0 +1,32 @@
+{
+  "seed": 44359937,
+  "dimensions": [
+    100,
+    150
+  ],
+  "foot": [
+    195,
+    160
+  ],
+  "captured_before_optional_region_layout": false,
+  "fixtures": [
+    {
+      "file": "44359937-original-final.txt",
+      "sha256": "700ec2d90d0f40a7fd33dd2e600f271108649ab429f3c2bbe3786cae30956ccc",
+      "original_path": "MapGenerator/Release/WaterfallTopologyQA/Before-44359937-final.txt",
+      "review_archive": "MapGenerator/Release/WaterfallFootReview-20261030/old-before-final.txt",
+      "rows": 29850,
+      "columns": "x y tile subtile level slope",
+      "preserved_byte_for_byte": true
+    },
+    {
+      "file": "44359937-valid-regions.txt",
+      "sha256": "be1230627bd9761ecc419c9e76ca6ca95f038bd1f62302ebd1a52a2fe9624a4f",
+      "original_path": "MapGenerator/Release/Validation-20261030/Isolated/worker-0/MapGenerator/Release/WaterfallTopologyQA/After-44359937-regions.txt",
+      "review_archive": "MapGenerator/Release/WaterfallFootReview-20261030/current-regions.txt",
+      "rows": 29850,
+      "columns": "x y tile subtile level slope",
+      "preserved_byte_for_byte": true
+    }
+  ]
+}

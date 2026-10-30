@@ -1,0 +1,21 @@
+{
+  "capture": "Full work/cell/R250 input immediately before PlaceWaterCliffs in the intermediate 2026-10-30 coastal regression",
+  "ui_seed": 220227671,
+  "map": [80, 120],
+  "water": 100,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "player_count": 2,
+  "theater": "TEMPERATE",
+  "land_type": "Inland",
+  "driver_sha256": "0AC6B5C130D16EFE5A08164BC45AC12E833BB3DA07E33B824CC86698436326DA",
+  "fixture_sha256": "a1f84b389d65ac4b09d7b1f9b722d54abb103725898697ac15781cedf273a2d6",
+  "binary_bytes": 4306111,
+  "counterexample": "All eight native ramp-island attempts failed, then kind3 fallback produced two water-cliff islands with no low-shore-to-RMP-to-upper-plane route.",
+  "root_cause": "TrimIslandResidue exposed a new wet foot of C22 at (158,115) after the material check, so the only viable ramp-island candidate failed its final proof."
+}

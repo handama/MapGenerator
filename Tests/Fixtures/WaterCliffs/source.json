@@ -1,0 +1,22 @@
+{
+  "path": "E:\\YURI\\地编\\1.001TX\\水上悬崖示例.yrm",
+  "sha256": "754daf7acc461c450d2395f9815fe715eb3e86bf62f4430ad4a95c561ae9a4a8",
+  "tmp": {
+    "ovrpsb02.tem": "2b0e4305d95e0d3fa1c447029742386186d24b99bb78ef5e642b1f4aa18edb1d",
+    "ovrpsb05.tem": "f31d2f33ea10c0ebd7bf99354d8a4df34d5ac60ac6d68783c11a9f2c970524fe"
+  },
+  "hidden_back_shore_cells": [
+    [
+      49,
+      69
+    ],
+    [
+      99,
+      98
+    ],
+    [
+      116,
+      70
+    ]
+  ]
+}

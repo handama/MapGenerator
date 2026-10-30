@@ -1,0 +1,72 @@
+{
+  "ui_seed": 862388203,
+  "dimensions": [
+    100,
+    150
+  ],
+  "source": "MapGenerator\\Release\\ValidationFinal-20261030\\Isolated\\worker-3\\MapGenerator\\Release\\FlowQA\\after\\862388203.txt",
+  "file": "862388203-final.txt",
+  "sha256": "2eb99a475a0af2b5af6bc6e6910aed0245baa40849ca4efce3c84ad6bfad9610",
+  "format": "unchanged six columns: x y tile subtile level slope",
+  "reported_edges": [
+    [
+      176,
+      187,
+      176,
+      186
+    ],
+    [
+      177,
+      186,
+      176,
+      186
+    ]
+  ],
+  "isolated_native_walk_component": [
+    [
+      176,
+      187
+    ],
+    [
+      176,
+      188
+    ],
+    [
+      177,
+      186
+    ],
+    [
+      177,
+      187
+    ]
+  ],
+  "snapshot_scope": "terrain-only six-column source; overlays, object locks, foundations and decoration marks were not recorded and are not claimed preserved",
+  "test_copy_bridge_context": {
+    "reason": "six-column source omits overlays; reconstruct the unique native bridge span only in the test copy",
+    "complete_heads": [
+      [
+        92,
+        137,
+        821,
+        0
+      ],
+      [
+        110,
+        137,
+        823,
+        0
+      ]
+    ],
+    "overlay": 237,
+    "overlay_data": 0,
+    "cells": {
+      "x": [
+        94,
+        109
+      ],
+      "y": 139
+    },
+    "validation": "complete native heads and full bridge assembly/clearance audited; not claimed to be archived overlay bytes"
+  },
+  "four_cell_lower_contrast": "checker/native-plane role contrast only; this is not a production repair API replay"
+}

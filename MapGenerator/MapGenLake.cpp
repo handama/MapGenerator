@@ -14,6 +14,11 @@
 
 #include "pch.h"
 #include "MapGen.h"
+
+namespace {
+    int CellX(const MapCell* c) { return static_cast<int16_t>(c->MapCoords & 0xffff); }
+    int CellY(const MapCell* c) { return static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16); }
+}
 #include "MapGenFastSqrt.h"
 
 #include <cmath>
@@ -242,7 +247,9 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     if (waterAmount_ != 0)
         budget = F2I64((double)(size_.height * size_.width * waterAmount_)
                        * 0.008 + 100.0);
-    const int remaining = budget - usedWaterCells_;
+    // Explicit seeded areas also serve edge seas. They share the lake
+    // growth engine, with a caller-owned total area budget.
+    const int remaining = !autoMode && targetArea > 0 ? targetArea + 100 : budget - usedWaterCells_;
     if (remaining <= 75)                                  // 0x59c970
         return false;
 
@@ -529,32 +536,17 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     // post-processes.
     if (ok && autoMode)
     {
-        if (SmoothWaterBody(genCode, 0))                  // 0x59d289 sub_57A0C0
-        {
-            if (ExpandWaterBody(genCode, 1, 0, 0, 512, 512, 0, 0))  // 0x59d32a
-            {
-                CellIterator it;
-                it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-                while (MapCell* c = it.Next())
-                {
-                    WorkCell& w = WorkAt(c->MapCoords & 0xFFFF,
-                                         (uint32_t)c->MapCoords >> 16);
-                    if (w.data[14] != genCode)            // 0x59d384
-                        continue;
-                    const int tile = c->IsoTileTypeIndex; // 0x59d386
-                    if (tile == 0 || tile == 0xFFFF)      // 0x59d393
-                        c->IsoTileTypeIndex = greenTileIndex_;  // 0x59d39b (dword_AA0E18)
-                }
-            }
-            else
-            {
-                ok = false;
-            }
-        }
-        else
-        {
-            ok = false;
-        }
+        const auto finish = [&]() {
+            if (!SmoothWaterBody(genCode, 0, targetArea > 0)) return false;
+            if (!ExpandWaterBody(genCode, 1, 0, 0, 512, 512, 0, 0)) return false;
+            CellIterator it; it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+            while (auto* c = it.Next())
+                if (WorkAt(CellX(c), CellY(c)).data[14] == genCode && IsPlaceholderTile(c))
+                    c->IsoTileTypeIndex = greenTileIndex_;
+            return true;
+        };
+        ok = finish();
+        if(ok)naturalLakeCodes_.push_back(genCode);
     }
 
     // ---- 7b. Result (0x59d2c3 - 0x59d2e3) --------------------------------

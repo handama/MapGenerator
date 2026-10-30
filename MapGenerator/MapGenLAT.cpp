@@ -102,6 +102,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // The stage body - the four calls of sub_598960's slice, in order.
@@ -112,6 +113,43 @@ void RandomMapGenerator::CreateLATs()
     ScatterLATBlobs();            // 0x599232  sub_5A3AE0
     ResetLATDensityFields();      // 0x59923E  the inline loop
     ScatterRocks();               // 0x5992AB  sub_5A4280
+    AddDecorativeTerrain();
+    DecorateMicroTerrain();
+    RefineConnectedTiles(false,true,0,true);
+    RefineConnectedTiles(true,false,0,true);
+    EnsureShoreBeach();
+    CreateDirtRoads();
+    RebuildVegetation();
+}
+
+// Fill the land side after shore placement and again after terrain scatter.
+// Only neighbours of occupied shore subframes are painted; sparse holes and
+// a second ring are not an implicit extension of the beach.
+void RandomMapGenerator::EnsureShoreBeach()
+{
+    if(!cellSlots_ || greenTileIndex_<0)return;
+    std::set<std::pair<int,int>> owned;
+    for(const auto& object:terrainObjects_)owned.emplace(object.coords.X,object.coords.Y);
+    const auto ground=[&](const MapCell*c) {
+        if(!c || c->SlopeIndex || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c)
+            || IsRampArtCell(c) || (c->AltFlags&AltCellFlags_ContainsBuilding) || c->OverlayTypeIndex>=0
+            || owned.count({static_cast<int16_t>(c->MapCoords&0xffff),static_cast<int>(static_cast<uint32_t>(c->MapCoords)>>16)}))return false;
+        const int t=c->IsoTileTypeIndex;
+        return IsPlaceholderTile(c) || IsGreenGroundTile(c) || IsClearToSandLatTile(c)
+            || t==sandTileIndex_ || t==roughTileIndex_
+            || (clearToRoughLatIndex_>=0 && t>=clearToRoughLatIndex_ && t<clearToRoughLatIndex_+16);
+    };
+    std::set<std::pair<int,int>> beach;
+    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(const auto*c=it.Next()) {
+        if(!IsShoreTile(c) || !TileCellHasFrame(c->IsoTileTypeIndex,c->Height))continue;
+        const int x=static_cast<int16_t>(c->MapCoords&0xFFFF),y=static_cast<int>(static_cast<uint32_t>(c->MapCoords)>>16);
+        for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)
+            if(ground(GetCellAt(x+xx,y+yy)))beach.emplace(x+xx,y+yy);
+    }
+    for(const auto&xy:beach){auto*c=GetCellAt(xy.first,xy.second);c->IsoTileTypeIndex=greenTileIndex_;c->Height=0;}
+    for(const auto&xy:beach)SetupLAT(GetCellAt(xy.first,xy.second));
+
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +184,7 @@ void RandomMapGenerator::PrepareLATDensities()
 
     // this[23] - the vegetation density rolled by sub_597260 into
     // GlobalMapOptions::vegetation (60..100 with the shipped rmgmd.ini).
-    const double half = static_cast<double>(globalOptions_.vegetation) * 0.01;
+    const double half = VegetationPercent() * 0.01;
     const int side = size_.workSide;
 
     CellIterator it;
@@ -233,6 +271,22 @@ bool RandomMapGenerator::IsClearToSandLatTile(const MapCell* cell) const
         return false;
     const int tile = cell->IsoTileTypeIndex;
     return tile >= clearToSandLatIndex_ && tile < clearToSandLatIndex_ + 16;
+}
+
+bool RandomMapGenerator::CanDecorateCoastalFloor(int x,int y) const
+{
+    const auto* c=GetCellAt(x,y);
+    if(!c || decorativeTerrain_.empty())return false;
+    const int index=x+size_.workSide*y;
+    const uint8_t mark=decorativeTerrain_[index];
+    // These features pin their shape with the hill-protection byte. Their
+    // ordinary upper floor is still entitled to the usual ground decoration.
+    if(!(mark&(16|32)) || (mark&3) || c->Level<=baseLevel_ || c->SlopeIndex || c->OverlayTypeIndex>=0
+        || !IsMorphableTile(c->IsoTileTypeIndex) || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c) || IsRampArtCell(c)
+        || (c->AltFlags&AltCellFlags_ContainsBuilding) || IsStartClearArea(x,y) || IsHighWoodBridgeClearance(x,y)
+        || (!hillFlatLevels_.empty() && hillFlatLevels_[index]>=0) || (!startHillFlats_.empty() && startHillFlats_[index]))return false;
+    for(const auto& object:terrainObjects_)if(object.coords.X==x && object.coords.Y==y)return false;
+    return true;
 }
 
 void RandomMapGenerator::ScatterLATBlobs()
@@ -341,7 +395,7 @@ void RandomMapGenerator::ScatterLATBlobs()
                 || cell->SlopeIndex != 0
                 || cell->OverlayTypeIndex != -1
                 || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0
-                || w.Byte(69) != 0)
+                || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
                 continue;
 
             const int slot = x + (y * slotStride_);                // 0x5a3c67
@@ -362,6 +416,37 @@ void RandomMapGenerator::ScatterLATBlobs()
             {
                 placeBlob(cell, roughTileIndex_, countRough, slot);
             }
+        }
+    }
+
+    // A compact cliff island can miss every low-probability seed. Give an
+    // otherwise undressed coastal feature one bounded connected patch, using
+    // the same actual flat-floor and protection checks as the ordinary pass.
+    if(!decorativeTerrain_.empty()) {
+        std::vector<uint8_t> seen(decorativeTerrain_.size(),0);
+        CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while(const auto* c=it.Next()) {
+            const int x=c->MapCoords&0xffff,y=static_cast<uint32_t>(c->MapCoords)>>16,index=x+side*y;
+            if(seen[index] || !(decorativeTerrain_[index]&(16|32)))continue;
+            std::vector<int> group{index},floor;seen[index]=1;bool dressed=false;
+            for(size_t q=0;q<group.size();++q) {
+                const int xx=group[q]%side,yy=group[q]/side;const auto* ground=GetCellAt(xx,yy);
+                if(CanDecorateCoastalFloor(xx,yy)) {
+                    floor.push_back(group[q]);dressed|=!IsPlaceholderTile(ground);
+                }
+                for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+                    const int nx=xx+dx,ny=yy+dy;
+                    if(!GetCellAt(nx,ny))continue;
+                    const int ni=nx+side*ny;
+                    if(!seen[ni] && (decorativeTerrain_[ni]&(16|32))){seen[ni]=1;group.push_back(ni);}
+                }
+            }
+            if(dressed || floor.size()<8)continue;
+            const auto seed=*std::min_element(floor.begin(),floor.end(),[&](int a,int b) {
+                return CoordHash(a%side,a/side,config_.mapRngSeed^0xC0A57u)<CoordHash(b%side,b/side,config_.mapRngSeed^0xC0A57u);
+            });
+            const int tile=(CoordHash(seed%side,seed/side,config_.mapRngSeed)&1u)?roughTileIndex_:sandTileIndex_;
+            if(TileCellHasFrame(tile,0))PlaceBlob(GetCellAt(seed%side,seed/side),tile,(std::min)(24,(std::max)(4,static_cast<int>(floor.size())/5)),seed,false);
         }
     }
 
@@ -451,7 +536,10 @@ void RandomMapGenerator::ScatterLATBlobs()
                 type = pick + 173;
             }
 
-            if (type >= 0)
+            // The legacy decoration range overlaps ore in some rules sets.
+            // A zero ore budget must cover this tail as well as AddTiberium.
+            if (type >= 0 && !((settings_.MinTiberium <= 0 && settings_.MaxTiberium <= 0)
+                              && ToTiberiumIdx(type) >= 0))
                 cell->OverlayTypeIndex = type;            // 0x5a424c
 
             // 0x5a424f zeroes the cell byte at +0x11E, which the port does not
@@ -561,7 +649,7 @@ void RandomMapGenerator::PlaceGreenPatches()
 
     int remaining = F2I64(
         (static_cast<double>(config_.sizeSlider) * 0.1 + 0.7)
-        * (static_cast<double>(globalOptions_.vegetation) * 0.01)
+        * (VegetationPercent() * 0.01)
         * static_cast<double>(settings_.MaxTrees));
 
     int patches = 0;
@@ -657,7 +745,7 @@ void RandomMapGenerator::ScatterRocks()
 
             if (!IsPlaceholderTile(cell))                   // 0x5a4328
                 continue;
-            if (cell->SlopeIndex != 0 || w.Byte(69) != 0)   // 0x5a4341
+            if (cell->SlopeIndex != 0 || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))   // 0x5a4341
                 continue;
             // [移植侧] 岩石种子不选在出生点净场 6x6 内。
             if (IsStartClearArea(x, y))
@@ -794,6 +882,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
     const int16_t seedX = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int16_t seedY = static_cast<int16_t>(
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
+    const bool coastalFloor=CanDecorateCoastalFloor(seedX,seedY);
 
     int nextNode = 0;
     pool[nextNode].packed = cell->MapCoords;            // 0x5a4c23
@@ -845,6 +934,8 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                 continue;
             if ((nb->AltFlags & AltCellFlags_ContainsBuilding) != 0)
                 continue;                               // FirstObject (+0xE4)
+            if(coastalFloor && (nb->Level!=cell->Level || nb->SlopeIndex
+                || (WorkAt(nx,ny).Byte(69) && !CanDecorateCoastalFloor(nx,ny))))continue;
 
             const double dx = static_cast<double>(seedX - nx);
             const double dy = static_cast<double>(seedY - ny);
@@ -891,6 +982,132 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
 // the route-B equivalent records one MapTerrainObject per tree (type name +
 // cell), as the tiberium stage does for its TIBTRE decorations.
 // ---------------------------------------------------------------------------
+
+// Placement policy shared by ordinary forests and micro terrain dressing.
+// Distances originate from actual shore TMP frames, including sparse shapes.
+int RandomMapGenerator::TreeShoreDistance(const MapCell* cell) const
+{
+    if(!cell)return 3;
+    const int x=static_cast<int16_t>(cell->MapCoords&0xffff),y=static_cast<uint32_t>(cell->MapCoords)>>16;
+    if(treeShoreDistance_.size()==static_cast<size_t>(size_.workSide)*size_.workSide)
+        return treeShoreDistance_[x+size_.workSide*y];
+    int distance=3;
+    for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx) {
+        const auto* n=GetCellAt(x+dx,y+dy);
+        if(n && IsShoreTile(n) && TileCellHasFrame(n->IsoTileTypeIndex,n->Height))
+            distance=(std::min)(distance,(std::max)(std::abs(dx),std::abs(dy)));
+    }
+    return distance;
+}
+
+double RandomMapGenerator::TreeDensityMultiplier(const MapCell* cell,uint32_t) const
+{
+    if(!cell || IsWaterTile(cell) || IsCliffFamilyTile(cell) || IsDirtRoadTile(cell)
+        || IsHighWoodBridgeClearance(cell->MapCoords&0xffff,static_cast<uint32_t>(cell->MapCoords)>>16))return 0;
+    const int tile=cell->IsoTileTypeIndex;
+    const bool ordinarySlope=(rampBaseIndex_>=0 && tile>=rampBaseIndex_ && tile<rampBaseIndex_+18)
+        || (rampSmoothIndex_>=0 && tile>=rampSmoothIndex_ && tile<rampSmoothIndex_+12);
+    if(ordinarySlope) {
+        const auto* a=TileCellAttrAt(tile,cell->Height);
+        return a && a->hasFrame && a->rampType>0 && a->rampType<19?1.0:0.0;
+    }
+    if(IsRampArtCell(cell))return 0;
+    if(IsShoreTile(cell)) {
+        const auto* a=TileCellAttrAt(cell->IsoTileTypeIndex,cell->Height);
+        return a && a->hasFrame && a->terrainType==14?0.3:0.0;
+    }
+    if(IsGreenGroundTile(cell))return TreeShoreDistance(cell)<=1?0.3:(config_.theater==0?0.1:0.0);
+    if(tile==roughTileIndex_ || (clearToRoughLatIndex_>=0 && tile>=clearToRoughLatIndex_ && tile<clearToRoughLatIndex_+16))
+        return 1.6;
+    if(tile==sandTileIndex_ || IsClearToSandLatTile(cell))return 0.3;
+    const auto* a=TileCellAttrAt(tile,cell->Height);
+    if(a && a->hasFrame && (LandTypeFromTerrainType(a->terrainType)==2 || LandTypeFromTerrainType(a->terrainType)==3))return 0;
+    return 1.0;
+}
+
+const char* RandomMapGenerator::TreeTypeForCell(const MapCell* cell,uint32_t choice) const
+{
+    static const char* const names[28]={
+        "TREE01","TREE02","TREE03","TREE04","TREE05","TREE06","TREE07",
+        "TREE08","TREE09","TREE10","TREE11","TREE12","TREE13","TREE14",
+        "TREE15","TREE16","TREE17","TREE18","TREE19","TREE20","TREE21",
+        "TREE22","TREE23","TREE24","TREE25","TREE26","TREE27","TREE28"};
+    if(!cell || TreeDensityMultiplier(cell,choice)<=0)return nullptr;
+    const int tile=cell->IsoTileTypeIndex;
+    const bool green=IsGreenGroundTile(cell),dryShore=IsShoreTile(cell);
+    const bool rough=tile==roughTileIndex_ || (clearToRoughLatIndex_>=0 && tile>=clearToRoughLatIndex_ && tile<clearToRoughLatIndex_+16);
+    const int distance=TreeShoreDistance(cell);
+    if(green && distance>1)return config_.theater==0?names[(choice&1u)?27:18]:nullptr;
+    const bool coastal=(green || dryShore)?distance<=1:rough && distance<=2;
+    const bool beach=green || dryShore;
+    int weights[28]={},total=0;
+    for(int type=1;type<=28;++type) {
+        if(type==9 || (type>=16 && type<=18) || (config_.theater==0 && type==28))continue;
+        const bool wet=type==13 || type==14 || (config_.theater==0 && type>=20 && type<=24);
+        if(wet && !coastal)continue;
+        if(beach && !wet)continue;
+        int weight=wet?4:1;
+        if(cell->Level>=8 && (config_.theater==0?(type>=25 && type<=27):type>=20))weight*=5;
+        weights[type-1]=weight;total+=weight;
+    }
+    if(!total)return nullptr;
+    int selected=static_cast<int>(choice%static_cast<uint32_t>(total));
+    for(int i=0;i<28;++i){selected-=weights[i];if(selected<0)return names[i];}
+    return nullptr;
+}
+
+void RandomMapGenerator::RebuildVegetation()
+{
+    if(!cellSlots_ || !workCells_)return;
+    const int side=size_.workSide;
+    const uint32_t salt=CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xF02E57u);
+    double groveSum=0;
+    treeShoreDistance_.assign(static_cast<size_t>(side)*side,3);
+    std::vector<uint8_t> occupied(treeShoreDistance_.size(),0);
+    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);int cellCount=0;
+    while(const auto* c=it.Next()) {
+        ++cellCount;
+        const int cx=static_cast<int16_t>(c->MapCoords&0xffff),cy=static_cast<uint32_t>(c->MapCoords)>>16;
+        groveSum+=1.0+ShapeNoise(cx,cy,10,salt^0x71EEu)/256.0;
+        if(!IsShoreTile(c) || !TileCellHasFrame(c->IsoTileTypeIndex,c->Height))continue;
+        const int x=static_cast<int16_t>(c->MapCoords&0xffff),y=static_cast<uint32_t>(c->MapCoords)>>16;
+        for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx) {
+            const int nx=x+dx,ny=y+dy;if(nx<0 || ny<0 || nx>=side || ny>=side)continue;
+            auto& d=treeShoreDistance_[nx+side*ny];d=static_cast<uint8_t>((std::min)(int(d),(std::max)(std::abs(dx),std::abs(dy))));
+        }
+    }
+    // Reclassify after LATs and shore sand have reached their final surface.
+    // Keep ore pillars and rocks; all generated trees use the same policy.
+    terrainObjects_.erase(std::remove_if(terrainObjects_.begin(),terrainObjects_.end(),[&](const MapTerrainObject& o){
+        if(o.typeName && std::strncmp(o.typeName,"TREE",4)==0)return true;
+        if(o.coords.X<0 || o.coords.Y<0 || o.coords.X>=side || o.coords.Y>=side)return false;
+        auto& used=occupied[o.coords.X+side*o.coords.Y];
+        if(used)return true;used=1;return false;
+    }),terrainObjects_.end());
+    if(VegetationPercent()<=0 || !cellCount)return;
+    // The old budget ran twice. The new maximum offers 7.5 times that budget
+    // on default ground, without multiplying the LAT ground-cover densities.
+    const double fullBudget=15.0*(config_.sizeSlider*0.1+0.7)*settings_.MaxTrees;
+    const double base=(std::min)(0.8,fullBudget/cellCount*VegetationPercent()*0.01);
+    const double groveScale=cellCount/groveSum;
+    it.Reset(cellSlots_,size_.mapWidth,slotStride_);int planted=0;
+    while(auto* c=it.Next()) {
+        const int x=static_cast<int16_t>(c->MapCoords&0xffff),y=static_cast<uint32_t>(c->MapCoords)>>16,index=x+side*y;
+        if(occupied[index] || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
+            || IsStartClearArea(x,y))continue;
+        const uint32_t hash=CoordHash(x,y,salt);
+        const double multiplier=TreeDensityMultiplier(c,hash);
+        // Smooth variation makes groves while keeping the same surface ratios.
+        const double grove=(1.0+ShapeNoise(x,y,10,salt^0x71EEu)/256.0)*groveScale;
+        const double chance=(std::min)(0.6,base*grove)*multiplier;
+        if(hash/4294967296.0>=chance)continue;
+        const char* type=TreeTypeForCell(c,CoordHash(x,y,salt^0x7A9Eu));if(!type)continue;
+        terrainObjects_.emplace_back(CellStruct{static_cast<int16_t>(x),static_cast<int16_t>(y)},type);
+        WorkAt(x,y).Byte(71)=1;++planted;
+    }
+    DiagLog("VEGETATION density=%.3f planted=%d base=%.4f",VegetationPercent(),planted,base);
+}
+
 int RandomMapGenerator::ScatterTrees(MapCell* cell, int count,
                                      double probability)
 {
@@ -899,17 +1116,6 @@ int RandomMapGenerator::ScatterTrees(MapCell* cell, int count,
 
     static const int16_t kDirX[8] = { 0,  1,  1,  1,  0, -1, -1, -1 };
     static const int16_t kDirY[8] = { -1, -1,  0,  1,  1,  1,  0, -1 };
-
-    // The vanilla builds the name with sprintf(name, "TREE%d%d", n / 10, n % 10)
-    // for n in 1..25 (0x5a486f), i.e. exactly this set.
-    static const char* const kTreeNames[25] =
-    {
-        "TREE01", "TREE02", "TREE03", "TREE04", "TREE05",
-        "TREE06", "TREE07", "TREE08", "TREE09", "TREE10",
-        "TREE11", "TREE12", "TREE13", "TREE14", "TREE15",
-        "TREE16", "TREE17", "TREE18", "TREE19", "TREE20",
-        "TREE21", "TREE22", "TREE23", "TREE24", "TREE25"
-    };
 
     struct TreeNode
     {
@@ -1012,7 +1218,7 @@ int RandomMapGenerator::ScatterTrees(MapCell* cell, int count,
                 // (operator new(0xE0) + sub_71BB90 with the type sub_71DD80
                 // resolves). The port records one terrain object instead.
                 terrainObjects_.push_back(
-                    MapTerrainObject(CellStruct{ cx, cy }, kTreeNames[type - 1]));
+                    MapTerrainObject(CellStruct{ cx, cy }, TreeTypeForCell(c,CoordHash(cx,cy,static_cast<uint32_t>(type)^0x71EEu))));
                 ++planted;                                  // 0x5a48af
             }
         }

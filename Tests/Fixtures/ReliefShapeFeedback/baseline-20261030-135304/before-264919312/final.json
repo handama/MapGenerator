@@ -1,0 +1,7 @@
+{
+  "schema":1,"rules":"editor-plus-approved-20261026",
+  "pieces":2994,"ports":2050,"matched_ports":2045,"border_ports":5,"hard_errors":0,"issues":[
+    {"code":"beach_missing","hard":false,"x":127,"y":148,"tile":94,"other_tile":267,"expected":1,"actual":0,"piece":1663},
+    {"code":"beach_missing","hard":false,"x":128,"y":148,"tile":94,"other_tile":267,"expected":1,"actual":0,"piece":1663}
+  ]
+}

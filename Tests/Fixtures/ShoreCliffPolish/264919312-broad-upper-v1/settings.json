@@ -1,0 +1,19 @@
+{
+  "ui_seed": 264919312,
+  "width": 80,
+  "height": 120,
+  "water": 78,
+  "cliffs": 100,
+  "connectivity": 64,
+  "slopes": 83,
+  "roads": 100,
+  "players": 2,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "max_height": 12,
+  "qa_proof": true,
+  "stages": true,
+  "profiling": true,
+  "timing_scope": "sequential complete map; total timer includes resource loading; optional proof/stage capture/profile must match for comparisons"
+}

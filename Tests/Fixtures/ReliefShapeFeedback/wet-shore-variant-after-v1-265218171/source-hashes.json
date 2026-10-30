@@ -1,0 +1,26 @@
+[
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\wet-shore-variant-after-v1-265218171\\265218171-water.state",
+    "Hash": "0BDE9900C6D89EABCC57634BF289641AEDCAECB66A5D079648F8FB5A52EB790C"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\wet-shore-variant-after-v1-265218171\\final.json",
+    "Hash": "1C788E3D5135341762EC709B7D89CA61FEF4EBD2E9E11D6D52A67BEB2360F17F"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\wet-shore-variant-after-v1-265218171\\final.state",
+    "Hash": "0F393A90F6D4D05DEB5562EC21EFEE4BF194F4DA545CE54BAF887F007F1684E4"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Tests\\Fixtures\\ReliefShapeFeedback\\wet-shore-variant-after-v1-265218171\\run.log",
+    "Hash": "6DD4B846D41F650987C32936ABB0F5DE7065EDD514999EDAC3104DE14D9A327A"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\Release\\TerrainQuality\\TerrainQuality.exe",
+    "Hash": "6AF19A7B461F82AD9354C88BB769B96360E458650497FB4B2AD162AB410F84F0"
+  },
+  {
+    "Path": "E:\\YURI\\源码\\FA2spHDM\\MapGenerator\\MapGenerator\\MapGenConnectionAudit.cpp",
+    "Hash": "58389F5C9432F632D2B2F31E6C7ED6E3567DA568D17721BFE148ADFC2F910BE4"
+  }
+]

@@ -649,7 +649,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     // The port's slot array is slotRows_ * 512, slotRows_ = mapWidth + mapHeight
     // + 1 (AllocateCells). Walk it whole and skip the empty slots, so no cell
     // can be missed regardless of how the diamond was laid out.
-    const int rows = size_.mapWidth + size_.mapHeight + 1;
+    const int rows = slotRows_;
 
     // ---- 1. [IsoMapPack5]: 11 bytes per cell ------------------------------
     // The same records are collected in readable form as well, because the
@@ -680,9 +680,9 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     int foundationTilesStamped = 0;   // [port-only] 地基占位瓦替换计数
     for (int y = 0; y < rows; ++y)
     {
-        for (int x = 0; x < 512; ++x)
+        for (int x = 0; x < slotStride_; ++x)
         {
-            const MapCell* cell = slots[512 * y + x];
+            const MapCell* cell = slots[slotStride_ * y + x];
             if (!cell)
                 continue;
 
@@ -763,9 +763,9 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
 
     for (int y = 0; y < rows; ++y)
     {
-        for (int x = 0; x < 512; ++x)
+        for (int x = 0; x < slotStride_; ++x)
         {
-            const MapCell* cell = slots[512 * y + x];
+            const MapCell* cell = slots[slotStride_ * y + x];
             if (!cell)
                 continue;
             if (cell->OverlayTypeIndex < 0 || cell->OverlayTypeIndex > 0xFE)
@@ -828,8 +828,8 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
             {
                 const int cellX = loopY;
                 const int cellY = loopX;
-                const MapCell* cell = (cellX < 512 && cellY < rows)
-                                          ? slots[512 * cellY + cellX] : nullptr;
+                const MapCell* cell = (cellX < slotStride_ && cellY < rows)
+                                          ? slots[slotStride_ * cellY + cellX] : nullptr;
                 const int height = cell ? cell->Height : 0;
 
                 if (!(loopX + loopY > playWidth + 2 * localTop + height))

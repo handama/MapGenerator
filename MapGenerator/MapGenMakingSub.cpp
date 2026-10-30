@@ -941,6 +941,9 @@ void RandomMapGenerator::ReseedRegions()
         }
     }
     // [SNAPSHOT-OFF] SaveStageSnapshot("CliffPass");
+    if (plannedRiverbankExits_ == 0) VaryRiverbankCliffs();
+    ShapeRiverbankCliffs();
+    VaryCliffRuns();
 
     // ---- 2. Reset the work marks (0x58ef67 - 0x58ef96) --------------------
     for (int idx = 0; idx < workCount; ++idx)         // 0x58ef7e
@@ -978,7 +981,19 @@ void RandomMapGenerator::ReseedRegions()
 
         // [SNAPSHOT-OFF] SaveStageSnapshot("LinkRegionNeighbours");
         if (s_preferStraightRamps)
+        {
+            for (size_t i = 0; i < plannedCliffExits_.size(); ++i)
+            {
+                const CellStruct p = plannedCliffExits_[i];
+                MapCell* c = GetCellAt(p.X, p.Y);
+                const int mark = workCells_[p.X + side * p.Y].data[14];
+                MapRegion* owner = mark >= 0 ? FindRegionById(mark) : nullptr;
+                const bool made = StraightRampAt(owner, c, -1, false, 8) || RepairRampApproach(owner, c, -1);
+                if (i < static_cast<size_t>(plannedRiverbankExits_) && made) ++placedRiverbankExits_;
+            }
+            DiagLog("BANK-EXITS planned=%d placed=%d", plannedRiverbankExits_, placedRiverbankExits_);
             PlaceStraightRamps();
+        }
         for (size_t j = 0; !s_preferStraightRamps && j < regions_.size(); ++j)
         {// 0x58f069 sub_5905D0
             CarveRegionRamps(regions_[j]); 
@@ -1128,6 +1143,29 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 //
 // The bit layout comes straight out of the vanilla's per-direction stores:
 // SE -> 4, S -> 8, SW -> 0x10, W -> 0x20, NW -> 0x40, N -> 0x80, NE -> 1, E -> 2.
+void RandomMapGenerator::CaptureCliffGround()
+{
+    cliffGroundLevels_.assign(static_cast<size_t>(size_.workSide) * size_.workSide, -1);
+    CellIterator it;
+    it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (const MapCell* c = it.Next())
+    {
+        const int x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
+        const int y = static_cast<int>(static_cast<uint32_t>(c->MapCoords) >> 16);
+        if (!IsCliffFamilyTile(c)) cliffGroundLevels_[x + size_.workSide * y] = c->Level;
+    }
+}
+
+int RandomMapGenerator::CliffGroundLevel(const MapCell* cell) const
+{
+    if (!cell) return -1;
+    if (cliffGroundLevels_.empty()) return cell->Level;
+    const int x = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
+    const int y = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
+    if (x < 0 || y < 0 || x >= size_.workSide || y >= size_.workSide) return -1;
+    return cliffGroundLevels_[x + size_.workSide * y];
+}
+
 int RandomMapGenerator::CliffMask(const MapCell* cell)
 {
     if (cell == nullptr || workCells_ == nullptr)
@@ -1141,7 +1179,7 @@ int RandomMapGenerator::CliffMask(const MapCell* cell)
     if (workCells_[x + size_.workSide * y].Byte(74) == 0)  // 0x579bxx
         return 0;
 
-    const int level = cell->Level;
+    const int level = CliffGroundLevel(cell);
     static const int kBit[8] = { 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40 };
 
     int mask = 0;
@@ -1152,9 +1190,9 @@ int RandomMapGenerator::CliffMask(const MapCell* cell)
         if (!CellExists(nx, ny))                          // CoordinatesLegal
             continue;
         const MapCell* n = CellAt(nx, ny);
-        if (n->Level != level + 4)                        // exactly one level up
+        if (CliffGroundLevel(n) != level + 4)                        // exactly one level up
             continue;
-        if (IsCliffFamilyTile(n))
+        if (cliffGroundLevels_.empty() && IsCliffFamilyTile(n))
             continue;
         mask |= kBit[d];
     }
@@ -1330,38 +1368,13 @@ void RandomMapGenerator::LinkRegionNeighbours(MapRegion* region)
 // +4 vector is populated.
 void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
 {
+    if(config_.connectivity==0)return;
     if (region == nullptr || workCells_ == nullptr)
         return;
 
-    if (region->waterFamily)                              // 0x5905f7
-    {
-        const std::vector<int> nb = region->neighbours;   // a copy: callees can
-        const int count = static_cast<int>(nb.size());    // reshape the array
-        if (count - 1 > 0)                                // 0x59060c
-        {
-            for (int i = 1; i < count; ++i)               // 0x5906xx (v42)
-            {
-                MapRegion* a = FindRegionById(nb[static_cast<size_t>(i)]);
-                if (a == nullptr)                         // vanilla reads past the
-                    continue;                             // array here
-                if (a->neighbours.size() <= 1 && a->cellCount <= 50)   // 0x5906xx
-                    continue;                             // LABEL_28
-                for (int j = i; j < count; ++j)           // 0x5907xx (j starts at i)
-                {
-                    MapRegion* b = FindRegionById(nb[static_cast<size_t>(j)]);
-                    if (b == nullptr)
-                        continue;
-                    if ((b->neighbours.size() > 1 || b->cellCount > 50)
-                        && !b->waterFamily)               // 0x5907xx
-                    {
-                        if (b->level == a->level && a->level == region->level)
-                            LinkSameLevelRegions(region, a, b);   // 0x5906d5 sub_58F2C0
-                    }
-                }
-            }
-        }
-        return;
-    }
+    // Bridges need the final land graph. MakeRegions places them after cliffs
+    // and ramps, when short lake-end detours can be measured accurately.
+    if (region->waterFamily) return;
 
     const std::vector<int> nb = region->neighbours;       // 0x5906a6
     for (size_t k = 0; k < nb.size(); ++k)
@@ -2114,6 +2127,7 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
     }
 
     const int side = size_.workSide;
+    if (!RampBuilderBorderFits(x, y, w, h, owner->level, target->level)) return false;
 
     // [移植侧] 强制刻坡（ConnectRegions 调用）时放宽这块检查：
     // 原版要求整块只属于 owner / target 两个区域。台地一多，这个矩形必然
@@ -3723,7 +3737,7 @@ void RandomMapGenerator::CreateNeutralBridgeRepairHut(CellStruct coords)
     if (!CellExists(coords.X, coords.Y))
         return;
 
-    structures_.push_back(MapStructure(coords, "CABHUT", "Neutral House", 0 /*North*/));
+    structures_.push_back(MapStructure(coords, "CABHUT", "Neutral House", 0 /*North*/, MapStructurePurpose::BridgeRepair));
 
     // Unlimbo's side effect that the placer of sub_5904B0 depends on: the cell
     // now reads as occupied, so no second hut is dropped on it.
@@ -3790,7 +3804,7 @@ bool RandomMapGenerator::CorridorBandClear(int x, int y, bool horizontal)
 void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regionA,
                                               MapRegion* regionB)
 {
-    if (water == nullptr || regionA == nullptr || regionB == nullptr
+    if (config_.connectivity == 0 || water == nullptr || regionA == nullptr || regionB == nullptr
         || workCells_ == nullptr)
         return;
 
@@ -3986,6 +4000,12 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
         if (n3_8 <= 0 || n3_9 <= 0)                        // LABEL_128
             continue;
 
+        if (!BridgeEndsOnLand(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1))
+            continue;
+
+        if (!BridgeSavesTravel(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1))
+            continue;
+
         if (v50)                                           // the horizontal corridor
         {
             if (!OverlayRectClear(X_4, Y_5, n3_8, n3_9))   // 0x58fa66
@@ -4069,6 +4089,7 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
             if (!PlaceBridgeRepairHut(n3_8 + X_4 - 2, Y_5 - 1, 2, 5))
                 PlaceBridgeRepairHut(n3_8 + X_4 - 2, Y_5 - 2, 3, 7);
 
+            RecordBridge(X_4,Y_5,1,0,n3_8-1);
             return;                                        // LABEL_127 (v51 = 1)
         }
 
@@ -4155,7 +4176,8 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
             if (!PlaceBridgeRepairHut(X_4 - 1, n3_9 + Y_5 - 2, 5, 2))
                 PlaceBridgeRepairHut(X_4 - 2, n3_9 + Y_5 - 2, 7, 3);
 
-            return;                                        // LABEL_127 (v51 = 1)
+            RecordBridge(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1);
+        return;                                        // LABEL_127 (v51 = 1)
         }
     }
 }
@@ -4327,6 +4349,11 @@ void RandomMapGenerator::PlaceCliffs()
 {
     if (cellSlots_ == nullptr)
         return;
+    if(beforeCliffs_.empty() && !rampTransactions_.empty()) {
+        CellIterator input;input.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while(const auto* c=input.Next())beforeCliffs_.push_back({*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
+        beforeCliffDecor_=decorativeTerrain_;
+    }
 
     // Port extension: fresh per-map footprint outcomes for RepairCliffPieces.
     cliffStamps_.clear();
@@ -4365,6 +4392,10 @@ void RandomMapGenerator::PlaceCliffs()
         }
     }
 
+    MergeNarrowCliffGaps();
+    RepairCliffHeightfield();
+    CaptureCliffGround();
+
     // ---- 5. Pass 2: one cliff piece per placeholder cell (sub_579620) -----
     {
         CellIterator it;
@@ -4379,6 +4410,8 @@ void RandomMapGenerator::PlaceCliffs()
             }
         }
     }
+
+    cliffGroundLevels_.clear();
 
     // ---- 6. Teardown (0x578f3x) -------------------------------------------
     // The vanilla also destroys MouseClass::CurrentBuilding here. The port has
@@ -4622,6 +4655,7 @@ place:
     // 不判邻接，因此崖壁可以紧贴岸线外侧落。
     if (!CliffFootprintFits(cell, slot))
     {
+        if (TrimCliffPieceForRamp(cell,slot)>0) return true;
         const int fallback = CliffSingleSlot(slot);
         if (!CliffFootprintFits(cell, fallback))
         {

@@ -1,0 +1,69 @@
+{
+  "ui_seed": 251179750,
+  "width": 80,
+  "height": 120,
+  "water": 100,
+  "cliffs": 100,
+  "connectivity": 64,
+  "slopes": 83,
+  "roads": 100,
+  "players": 2,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "land_type": "Inland",
+  "parameter_scope": "The user explicitly confirmed water100 for seed251179750; previous water84 captures are supplemental regression evidence only.",
+  "driver_sha256": "2A5818324F708A7171BE238EEEEDA6542A523AAC96B7A2BC678AD333709BBE52",
+  "before_fixture": "251179750-water100-objects-before-refinement.state",
+  "before_source": "MapGenerator/Release/CoastalArtifactFeedback/final-v3-251179750-water100/stages/251179750-objects.state",
+  "before_sha256": "AED98CA0FF5DC1DF7FEC75F31A2FD3975D3438DC81F47586DF730BC886D2886F",
+  "after_fixture": "251179750-water100-final-lost-floor.state",
+  "after_source": "MapGenerator/Release/CoastalArtifactFeedback/final-v3-251179750-water100/final.state",
+  "after_sha256": "62F1F7C965E3AD7381F6C4775D9E00338D8B4069675146C20DEEDCD416FD916C",
+  "original_island_floor": 127,
+  "before_walkable": 127,
+  "before_via_native_ramp": 127,
+  "after_walkable": 123,
+  "after_via_native_ramp": 123,
+  "first_defective_stage": "hill-connections: first RefineConnectedTiles(false)",
+  "lost_cells": [
+    {
+      "y": 149,
+      "before_tile": 0,
+      "after_tile": 88,
+      "level": 4,
+      "mark": 48,
+      "after_asset": "Cliff40",
+      "x": 106
+    },
+    {
+      "y": 149,
+      "before_tile": 0,
+      "after_tile": 74,
+      "level": 4,
+      "mark": 48,
+      "after_asset": "Cliff26",
+      "x": 107
+    },
+    {
+      "y": 148,
+      "before_tile": 0,
+      "after_tile": 86,
+      "level": 4,
+      "mark": 48,
+      "after_asset": "Cliff38",
+      "x": 108
+    },
+    {
+      "y": 149,
+      "before_tile": 0,
+      "after_tile": 81,
+      "level": 4,
+      "mark": 48,
+      "after_asset": "Cliff33",
+      "x": 108
+    }
+  ],
+  "hard_errors_final": 0,
+  "capture": "Immutable iteration13 objects-stage input and final counterexample; a topologically valid refinement replaced four original reachable island-floor cells with cliff images."
+}

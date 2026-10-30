@@ -1,0 +1,28 @@
+[
+  {
+    "fixture": "289898546-water-original.state",
+    "kind": "unchanged local crop from original failing water-decoration stage, after provisional water images are assembled; native reported island unchanged",
+    "source": "MapGenerator\\Release\\ShoreDiversityFeedback\\before-289898546\\stages\\289898546-decorate.state",
+    "source_sha256": "e4a070b21d82e6361a7463ac15fbc7e40e9dadba5a7c90f378f1fb1064f53a56",
+    "bounds": [
+      34,
+      80,
+      66,
+      116
+    ],
+    "fixture_sha256": "b3603432f5a01230a2ba1210d884231e263c271de00500bc1c387cda060702b7"
+  },
+  {
+    "fixture": "265218171-backshore-original.state",
+    "kind": "unchanged local crop from original failing whole-map stage",
+    "source": "MapGenerator\\Release\\ShoreCliffPolish\\polish-v5-water30-265218171\\stages\\265218171-lat-connections.state",
+    "source_sha256": "b1aa619f370c8119dfc7ea66637f40c23935aef207e83d84caa83dd866074a72",
+    "bounds": [
+      96,
+      123,
+      123,
+      148
+    ],
+    "fixture_sha256": "a95476a4c42408ad0142a57e4216a13bd6af798fdc9d90a2c57c95f417952da3"
+  }
+]

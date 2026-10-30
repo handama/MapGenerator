@@ -57,6 +57,8 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include <algorithm>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // MakeRegions - the "RMG: Making regions" stage of sub_598960, 0x598D44 ..
@@ -78,12 +80,9 @@ void RandomMapGenerator::MakeRegions()
         && globalOptions_.cliffDensity != 0)
     {
         // 新高程场由 ReseedRegions 重分区，不能按旧区域标记再执行合并。
-        // [地形整形] 低桥：此时水面已定稿、地面还是裸格，正好按几何铺覆盖物桥。
-        // 必须早于台地/落崖，否则桥头格会被抬高等或占掉。
-        PlaceLowBridges();
-
         RebuildRegionBodies();
         NormalizeTerrainDatum();
+        TrimUnwallableCliffRim();
         BuildCliffPlateaus();
         SmoothCliffShape();
         TrimUnwallableCliffRim();
@@ -99,6 +98,7 @@ void RandomMapGenerator::MakeRegions()
         // [SNAPSHOT-OFF] SaveStageSnapshot("ConnectRegions");
 
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
+        PlaceRiverbankRamps();
         // [SNAPSHOT-OFF] SaveStageSnapshot("FixCliffLevels");
 
         // [地形整形] 可达性保证：ConnectRegions 只处理 ≥200 格的连通块，
@@ -131,5 +131,76 @@ void RandomMapGenerator::MakeRegions()
 
     // ---- 0x598e1a: runs for every land type ------------------------------
     FillGreenPlaceholders();                        // sub_59B740
+    FinalizeRegionConnections();
+    // Search the finished cliff/ramp layout before starts and neutral objects.
+    if (landType==3 || landType==4) {
+        PlaceWaterCliffs();
+        PlaceHighWoodBridges(true);
+        PlaceLowBridges();
+    }
     // [SNAPSHOT-OFF] SaveStageSnapshot("FillGreenPlaceholders");
+}
+
+void RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
+{
+    const auto settle=[&]() {
+    RepairRampCliffCorners();
+    RepairWaterfallCliffSides();
+    RefineConnectedTiles(false);
+    RepairWaterfallCliffSides();
+    RefineConnectedTiles(true);
+    auto closure=RepairTerrainConnections();
+    // A replacement near a waterfall may expose a second dependent join.
+    // Retry only unresolved layouts through the same transaction checker;
+    // ordinary successful maps do not pay for another contour search.
+    for(int retry=0;retry<2 && closure.after.HardErrors()>0;++retry) {
+        connectionRefineValid_[0]=connectionRefineValid_[1]=false;
+        RefineConnectedTiles(false);RepairWaterfallCliffSides();RefineConnectedTiles(true);
+        EnsureShoreBeach();closure=RepairTerrainConnections(512,16);
+    }
+    EnsureShoreBeach();
+        return closure;
+    };
+    auto closure=settle();
+    for(int attempt=0;allowRampRollback && attempt<3 && closure.after.HardErrors()>0
+        && !beforeCliffs_.empty() && !rampTransactions_.empty();++attempt) {
+        int chosen=-1,best=5;
+        for(size_t i=0;i<rampTransactions_.size();++i)for(const auto& issue:closure.after.issues) {
+            if(!issue.hard || issue.code!="cliff_port")continue;
+            for(const auto& cell:rampTransactions_[i].before) {
+                const int x=cell.cell.MapCoords&0xffff,y=static_cast<uint32_t>(cell.cell.MapCoords)>>16;
+                const int distance=std::abs(x-issue.x)+std::abs(y-issue.y);
+                if(distance<=best){best=distance;chosen=static_cast<int>(i);}
+            }
+        }
+        if(chosen<0)break;
+        const auto& failed=rampTransactions_[chosen];
+        std::vector<uint8_t> removed(rampTransactions_.size(),0);removed[chosen]=1;
+        std::set<std::pair<int,int>> touched;
+        const auto include=[&](size_t i){for(const auto& old:rampTransactions_[i].before)touched.emplace(old.cell.MapCoords&0xffff,static_cast<uint32_t>(old.cell.MapCoords)>>16);};
+        include(chosen);
+        for(size_t i=chosen+1;i<rampTransactions_.size();++i) {
+            for(const auto& old:rampTransactions_[i].before)if(touched.count({old.cell.MapCoords&0xffff,static_cast<int>(static_cast<uint32_t>(old.cell.MapCoords)>>16)})){removed[i]=1;break;}
+            if(removed[i])include(i);
+        }
+        for(const auto& old:beforeCliffs_) {
+            const int x=old.cell.MapCoords&0xffff,y=static_cast<uint32_t>(old.cell.MapCoords)>>16;
+            *GetCellAt(x,y)=old.cell;WorkAt(x,y)=old.work;
+        }
+        decorativeTerrain_=beforeCliffDecor_;
+        for(int i=static_cast<int>(rampTransactions_.size())-1;i>=chosen;--i)if(removed[i])for(const auto& old:rampTransactions_[i].before) {
+            const int x=old.cell.MapCoords&0xffff,y=static_cast<uint32_t>(old.cell.MapCoords)>>16;
+            *GetCellAt(x,y)=old.cell;WorkAt(x,y)=old.work;
+        }
+        for(size_t i=0;i<rampTransactions_.size();++i)if(removed[i]) {
+            const auto& transaction=rampTransactions_[i];
+            placedRamps_.erase(std::remove_if(placedRamps_.begin(),placedRamps_.end(),[&](const PlacedRamp& p){return p.x==transaction.x && p.y==transaction.y && p.level==transaction.level;}),placedRamps_.end());
+        }
+        DiagLog("RAMP-ROLLBACK anchor=(%d,%d) before=%d cells=%zu",failed.x,failed.y,closure.after.HardErrors(),touched.size());
+        for(int i=static_cast<int>(rampTransactions_.size())-1;i>=chosen;--i)if(removed[i])rampTransactions_.erase(rampTransactions_.begin()+i);
+        beforeCliffs_.clear();beforeCliffDecor_.clear();connectionRefineValid_[0]=connectionRefineValid_[1]=false;
+        PlaceCliffs();CorrectCliffTiles();RepairCliffPieces();ResolveTerrainSeams();FillGreenPlaceholders();
+        closure=settle();
+    }
+    rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
 }

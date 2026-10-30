@@ -1,0 +1,50 @@
+{
+  "capture": "Supplementary frozen counterexample with the same four-piece island-on-land pattern; the user confirmed water100, so this water84 capture is not the requested input.",
+  "ui_seed": 251179750,
+  "map": [
+    80,
+    120
+  ],
+  "land_type": "Inland",
+  "water": 84,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "player_count": 8,
+  "parameter_source": "Local saved water84 settings supplied a structural negative control. The user explicitly confirmed water100 with other settings unchanged; formal validation uses water100.",
+  "original_driver_sha256": "3353a3a23f2869b27ba363d52f02bab82ebb0a8520f978583d84567c03a3c631",
+  "override_test_driver_sha256": "14cfa740eea0902d970b47e9a5cdf9c24c8e55868c619db548f4992d7d4af184",
+  "object_hashes": "MapGenerator/Release/CoastalPerformance/Feedback-20261030-before/old-obj/objects-before-sha256.csv",
+  "fixtures_sha256": {
+    "251179750-water84-before.state": "4f95bae69f49b7eb121f2b83002eec4c07a14641aff52210c60f832098694fb4",
+    "251179750-water84-water-stage.state": "f580c322d178db1dc4c0ef2f003ce2429d5291f3816711ca511edd72153db8bf",
+    "251179750-water84-pre-water.state": "0a57247c8009607be2fb3ea358d1d524e04cc45fcfac71bcdd0a7987ea4ae39b"
+  },
+  "old_checker_hard_errors": 0,
+  "reported_point": [
+    89,
+    123
+  ],
+  "coordinate_mode": "direct generator coordinates confirmed by visual screenshot match",
+  "first_defective_stage": "water (GenerateSpecialTerrain), before normalization to base level0",
+  "reported_cell_final": {
+    "tile": 95,
+    "file": "Shore07.tem",
+    "subtile": 0,
+    "level": 0
+  },
+  "ring_slots": [
+    7,
+    15,
+    24,
+    31
+  ],
+  "render": "MapGenerator/Release/CoastalPerformance/Feedback-20261030-before/stages-water84-players8/251179750-finish-89-123.png",
+  "missing_framework_assets": 0,
+  "user_confirmed_water": 100,
+  "scope": "Supplementary regression only; never substitute water84 for the requested water100."
+}

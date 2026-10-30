@@ -1,0 +1,21 @@
+{
+  "capture": "First verification of the 2026-10-30 coastal fixes, iteration4, before wet one-cell strip compression",
+  "ui_seed": 251179750,
+  "map": [80, 120],
+  "water": 84,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "player_count": 8,
+  "theater": "TEMPERATE",
+  "land_type": "Inland",
+  "driver_sha256": "0AC6B5C130D16EFE5A08164BC45AC12E833BB3DA07E33B824CC86698436326DA",
+  "fixture_sha256": "86f701ad266f37bb14e67ef20251335a4598427d3153f03c74c063a447f080ce",
+  "hard_errors": 0,
+  "actual_counterexample": "Four consecutive complete WC18 pieces at (132,85), (132,86), (132,87), (132,88); the fixture filename predates identification of the repeated straight strips.",
+  "note": "The same intermediate maps lost accessible ramp islands. They are diagnostic intermediate outputs, not final delivery evidence."
+}

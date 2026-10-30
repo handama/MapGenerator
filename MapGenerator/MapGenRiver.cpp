@@ -29,13 +29,17 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenConnections.h"
+
+using namespace MapGenConnections;
 
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <vector>
 #include <algorithm>
-#include <windows.h>
+#include <map>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // GenerateRiver - sub_59D510 river carving (one attempt). Implemented:
@@ -1135,7 +1139,6 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
     int waveX = 0, waveY = 0, waveSpanX = 0, waveCountY = 0;
     int fanX = 0, fanY = 0, fanW = 0, fanH = 0;
     int anchorX = 0, anchorY = 0;
-    int family = -1;                                   // nIdx_0..3 by heading
 
     switch (direction)
     {
@@ -1147,7 +1150,6 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
         waveY = startY - 12; waveCountY = 8;   waveX = startX;     waveSpanX = span + 1;
         fanX = 0; fanY = startY - 4; fanW = 512; fanH = 512 - (startY - 4);
         anchorX = startX; anchorY = startY - 4;
-        family = waterFamily4Base_[3];                 // WaterfallNorth
         break;
     }
     case 2:                                            // heading +x (0x59e8e1)
@@ -1155,10 +1157,9 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
         const int span = endY - startY;                // v21
         scanY = startY - 2; scanCountY = span + 5; scanX = startX + 1; scanSpanX = 12;
         bandY = startY;     bandCountY = span + 1; bandX = startX + 1; bandSpanX = 4;
-        waveY = startY;     waveCountY = 8;        waveX = startX + 5; waveSpanX = span + 1;
+        waveY = startY;     waveCountY = span + 1; waveX = startX + 5; waveSpanX = 8;
         fanX = 0; fanY = 0; fanW = startX + 4; fanH = 512;
         anchorX = startX + 5; anchorY = startY;
-        family = waterFamily4Base_[0];                 // WaterfallEast
         break;
     }
     case 4:                                            // heading +y (0x59e855)
@@ -1169,7 +1170,6 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
         waveY = endY + 5; waveCountY = 8;      waveX = endX;     waveSpanX = span + 1;
         fanX = 0; fanY = 0; fanW = 512; fanH = endY + 4;
         anchorX = endX; anchorY = endY + 1;
-        family = waterFamily4Base_[2];                 // WaterfallSouth
         break;
     }
     case 6:                                            // heading -x (0x59e975)
@@ -1180,7 +1180,6 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
         waveY = endY;     waveCountY = span + 1; waveX = endX - 12; waveSpanX = 8;
         fanX = endX - 4;  fanY = 0; fanW = 512 - (endX - 4); fanH = 512;
         anchorX = endX - 4; anchorY = endY;
-        family = waterFamily4Base_[1];                 // WaterfallWest
         break;
     }
     default:
@@ -1203,6 +1202,11 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
                 return;                                // 0x59eaca
         }
     }
+
+    std::vector<std::pair<MapCell*,MapCell>> deltaCells;
+    CellIterator snapshot;snapshot.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(auto*c=snapshot.Next())deltaCells.emplace_back(c,*c);
+    const std::vector<WorkCell> deltaWork(workCells_,workCells_+size_.workSide*size_.workSide);
 
     // ---- C. First fan fill (0x59eadc - 0x59ec43) -------------------------
     // Each cell gets a random water variant (6-way) and a random Height
@@ -1289,105 +1293,16 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
                     }
                 }
 
-                // ---- E. Waterfall dressing (0x59eee1 - 0x59ffd4) ----------
-                // Four direction arms, each: one family start piece plus one
-                // end piece via SetFoundationCenter + PlaceIsoTile, a run of
-                // 0xFFFF / Level adjustments, two diamond-gated corner blocks
-                // and an alternating stamp run. The stamps go through
-                // PlaceIsoTile, which currently carries geometry for the
-                // shore family only, so the waterfall pieces are placed as
-                // no-ops (see PlaceIsoTile).
-                auto stamp = [&](int x, int y, int tileIndex, int level)
-                {
-                    currentBuildingType_ = tileIndex;
-                    SetFoundationCenter(CellStruct{ static_cast<int16_t>(x),
-                                                    static_cast<int16_t>(y) });
-                    bool placed = true;
-                    PlaceIsoTile(0, 0x10000, level, genCode, &placed, 0);
-                };
-                auto markCorner = [&](int x, int y)
-                {
-                    if (!CellExists(x, y))
-                        return;
-                    MapCell* cell = cellSlots_[slotStride_ * y + x];
-                    cell->IsoTileTypeIndex = 0xFFFF;
-                    cell->Level += 4;
-                    cell->Height = 0;
-                    workCells_[x + size_.workSide * y].data[14] = genCode;
-                };
+                // A complete waterfall has two shore/cliff caps and an
+                // optional run of one/two-cell interior art between them.
+                const int familyIndex=direction==2?0:direction==6?1:direction==4?2:3;
+                const int across=(direction==0 || direction==4)?std::abs(endX-startX)+1:std::abs(endY-startY)+1;
+                const int ax=(direction==0 || direction==4)?(std::min)(startX,endX)-2
+                    :direction==2?startX+3:endX-6;
+                const int ay=(direction==2 || direction==6)?(std::min)(startY,endY)-2
+                    :direction==4?endY+3:startY-6;
+                ok=BuildWaterfallMouth(ax,ay,familyIndex,across,baseLevel_,genCode);
 
-                int baseX, baseY, level;
-                switch (direction)
-                {
-                case 0:
-                    baseX = bandX - 2;  baseY = bandY - 2;               // 0x59fb4d
-                    level = SlotOrInvalid(slotStride_ * (bandY - 4) + (bandX - 2))->Level;
-                    stamp(baseX, baseY, family, level);                  // 0x59fbd6
-                    stamp(baseX + waveSpanX + 2, baseY, family + 3, level); // 0x59fc55
-                    SlotOrInvalid(slotStride_ * baseY + (baseX + 1))->IsoTileTypeIndex = 0xFFFF;
-                    SlotOrInvalid(slotStride_ * baseY + (baseX + waveSpanX + 2))->IsoTileTypeIndex = 0xFFFF;
-                    for (int k = 0; k < waveSpanX + 2; ++k)              // 0x59fcdb
-                        SlotOrInvalid(slotStride_ * baseY + (baseX + k + 1))->Level -= 4;
-                    markCorner(baseX - 1, baseY + 1);                    // 0x59fdba
-                    markCorner(baseX + waveSpanX + 4, baseY + 1);        // 0x59fe6b
-                    for (int k = 0; k < waveSpanX; )                     // 0x59fef9
-                    {
-                        if ((waveSpanX - k) % 2) { stamp(baseX + k + 2, baseY + 1, family + 1, level); k += 1; }
-                        else                     { stamp(baseX + k + 2, baseY + 1, family + 2, level); k += 2; }
-                    }
-                    break;
-                case 2:
-                    baseX = waveX;      baseY = waveY + waveCountY;      // 0x59eef4
-                    level = SlotOrInvalid(slotStride_ * (baseY + 2) + (baseX + 2))->Level;
-                    stamp(baseX, baseY, family, level);                  // 0x59ef7c
-                    stamp(baseX, baseY - (waveCountY + 2), family + 3, level); // 0x59eff7
-                    SlotOrInvalid(slotStride_ * (baseY - (waveCountY + 3)) + baseX)->IsoTileTypeIndex = 0xFFFF;
-                    SlotOrInvalid(slotStride_ * (baseY + 2) + baseX)->IsoTileTypeIndex = 0xFFFF;
-                    for (int k = 0; k < waveCountY + 2; ++k)             // 0x59f467
-                        SlotOrInvalid(slotStride_ * (baseY - k) + baseX)->Level -= 4;
-                    markCorner(baseX, baseY + 2);                        // 0x59f53e
-                    markCorner(baseX + 1, baseY - (waveCountY + 3));     // 0x59f5fb
-                    for (int k = 0; k < waveCountY; )                    // 0x59f1d8
-                    {
-                        if ((waveCountY - k) % 2) { stamp(baseX, baseY - (k + 1), family + 1, level); k += 1; }
-                        else                     { stamp(baseX, baseY - (k + 2), family + 2, level); k += 2; }
-                    }
-                    break;
-                case 4:
-                    baseX = bandX - 2;  baseY = waveY;                   // 0x59f784
-                    level = SlotOrInvalid(slotStride_ * (baseY + 2) + (baseX + 2))->Level;
-                    stamp(baseX, baseY, family, level);                  // 0x59f80c
-                    stamp(baseX + waveSpanX + 2, baseY, family + 3, level); // 0x59f88b
-                    SlotOrInvalid(slotStride_ * baseY + (baseX - 1))->IsoTileTypeIndex = 0xFFFF;
-                    SlotOrInvalid(slotStride_ * baseY + (baseX + waveSpanX + 4))->IsoTileTypeIndex = 0xFFFF;
-                    for (int k = 0; k < waveSpanX + 2; ++k)              // 0x59fa30
-                        SlotOrInvalid(slotStride_ * baseY + (baseX + k + 1))->Level -= 4;
-                    markCorner(baseX - 1, baseY);                        // 0x59f912
-                    markCorner(baseX + waveSpanX + 4, baseY);            // 0x59f9c7
-                    for (int k = 0; k < waveSpanX; )                     // 0x59fa4b
-                    {
-                        if ((waveSpanX - k) % 2) { stamp(baseX + k + 2, baseY, family + 1, level); k += 1; }
-                        else                     { stamp(baseX + k + 2, baseY, family + 2, level); k += 2; }
-                    }
-                    break;
-                default: // 6
-                    baseX = waveX - 2;  baseY = waveY + waveCountY;      // 0x59f2d5
-                    level = SlotOrInvalid(slotStride_ * (baseY + 2) + (baseX - 2))->Level;
-                    stamp(baseX, baseY, family, level);                  // 0x59f362
-                    stamp(baseX, baseY - (waveCountY + 2), family + 3, level); // 0x59f3dd
-                    SlotOrInvalid(slotStride_ * (baseY + 2) + baseX)->IsoTileTypeIndex = 0xFFFF;
-                    SlotOrInvalid(slotStride_ * (baseY - (waveCountY + 2)) + baseX)->IsoTileTypeIndex = 0xFFFF;
-                    for (int k = 0; k < waveCountY + 2; ++k)             // 0x59f467
-                        SlotOrInvalid(slotStride_ * (baseY - k) + baseX)->Level -= 4;
-                    markCorner(baseX + 1, baseY + 2);                    // 0x59f53e
-                    markCorner(baseX + 1, baseY - (waveCountY + 3));     // 0x59f5fb
-                    for (int k = 0; k < waveCountY; )                    // 0x59f690
-                    {
-                        if ((waveCountY - k) % 2) { stamp(baseX + 1, baseY - (k + 1), family + 1, level); k += 1; }
-                        else                     { stamp(baseX + 1, baseY - (k + 2), family + 2, level); k += 2; }
-                    }
-                    break;
-                }
             }
         }
         ok = ok;                                       // v40 = v122 (0x59ffd4)
@@ -1401,7 +1316,418 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
         *centerX += kMouthX[direction / 2];
         *centerY += kMouthY[direction / 2];
     }
+    if(!ok) {
+        for(const auto&saved:deltaCells)*saved.first=saved.second;
+        std::copy(deltaWork.begin(),deltaWork.end(),workCells_);
+    }
     *success = ok;                                     // 0x5a003f
+}
+
+// Build a complete, level-correct waterfall and its four shore joins.
+// Local u runs across the channel, v follows the tile's normal axis. Caps
+// always occupy two cells; only the interior length may be zero or extended.
+bool RandomMapGenerator::BuildWaterfallMouth(int x,int y,int family,int interior,int low,int genCode)
+{
+    if(!cellSlots_ || !workCells_ || family<0 || family>3 || interior<0 || interior>18
+        || low<0 || low+4>kMaxTerrainLevel || waterFamily4Base_[family]<0)return false;
+    const bool horizontal=family>=2,front=family==0 || family==2;
+    const int width=interior+4,depth=front?4:2;
+    const auto coord=[&](int u,int v){return std::pair<int,int>{x+(horizontal?u:v),y+(horizontal?v:u)};};
+    struct Write {int tile,sub,level;};std::map<std::pair<int,int>,Write> writes;
+    const auto seed=[&](int u,int v,int tile,int sub,int level){writes[coord(u,v)]={tile,sub,level};};
+    for(int v=-2;v<depth+2;++v)for(int u=-2;u<width+2;++u) {
+        const int level=low+((front?v<2:v>=0)?4:0);
+        seed(u,v,u>=1 && u<width-1?waterTileIndex_:greenTileIndex_,0,level);
+    }
+    bool valid=true;
+    const auto stamp=[&](int tile,int u,int v,int base) {
+        const auto*a=TileCellAttrAt(tile,0);
+        if(!a || a->cellsInX<1 || a->cellsInY<1){valid=false;return;}
+        const auto anchor=coord(u,v);
+        for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx) {
+            const int sub=xx+yy*a->cellsInX;const auto*f=TileCellAttrAt(tile,sub);if(!f || !f->hasFrame)continue;
+            const int level=base+f->heightOffset;
+            writes[{anchor.first+xx,anchor.second+yy}]={tile,sub,level};
+            if(level<0 || level>kMaxTerrainLevel)valid=false;
+        }
+    };
+    const int waterfall=waterFamily4Base_[family];
+    stamp(waterfall+(horizontal?0:3),0,0,low);
+    int offset=2,remaining=interior;
+    while(remaining) {
+        const int span=remaining>=2?2:1;stamp(waterfall+(span==2?2:1),offset,0,low);offset+=span;remaining-=span;
+    }
+    stamp(waterfall+(horizontal?3:0),width-2,0,low);
+    const int before=front?low+4:low,after=front?low:low+4;
+    const int leftShore=horizontal?9:1,rightShore=horizontal?25:17;
+    stamp(shorePieces_+leftShore-1,0,-2,before);stamp(shorePieces_+rightShore-1,width-2,-2,before);
+    stamp(shorePieces_+leftShore-1,0,depth,after);stamp(shorePieces_+rightShore-1,width-2,depth,after);
+    // Cliff extensions are chosen from the cap ports after region placement.
+    // No fixed two-cell straight segment is imposed on either end.
+    if(!valid)return false;
+    // Source images touched by the new composition are removed in full. Reefs,
+    // ramps, independent cliffs, buildings and terrain objects remain barriers.
+    std::set<std::pair<int,int>> objectCells;
+    for(const auto&o:terrainObjects_)objectCells.emplace(o.coords.X,o.coords.Y);
+    const auto eligible=[&](int cx,int cy) {
+        const auto*c=GetCellAt(cx,cy);if(!c || c->SlopeIndex || IsRampArtCell(c) || c->OverlayTypeIndex>=0
+            || (c->AltFlags&AltCellFlags_ContainsBuilding) || objectCells.count({cx,cy}))return false;
+        const int tile=c->IsoTileTypeIndex;
+        if(tile==waterTileIndex_+6 || tile==waterTileIndex_+7 || tile==waterTileIndex_+13)return false;
+        return (IsPlaceholderTile(c) || IsGreenGroundTile(c) || IsWaterTile(c) || IsShoreTile(c))
+            && c->Level>=low && c->Level<=low+4;
+    };
+    auto source=writes;
+    for(const auto&w:source) {
+        const int cx=w.first.first,cy=w.first.second;if(!eligible(cx,cy))return false;
+        const auto*c=GetCellAt(cx,cy);if(!IsWaterTile(c) && !IsShoreTile(c))continue;
+        const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!a || a->cellsInX<1 || a->cellsInY<1)return false;
+        const int ax=cx-c->Height%a->cellsInX,ay=cy-c->Height/a->cellsInX;
+        for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx) {
+            const int sub=xx+yy*a->cellsInX;if(!TileCellHasFrame(c->IsoTileTypeIndex,sub))continue;
+            const auto*n=GetCellAt(ax+xx,ay+yy);if(!eligible(ax+xx,ay+yy))return false;
+            // The legacy delta fill carries random water subframes before the
+            // detail pass; shore art must still retain exact ownership.
+            if(IsShoreTile(c) && (n->IsoTileTypeIndex!=c->IsoTileTypeIndex || n->Height!=sub))return false;
+            const auto*f=TileCellAttrAt(n->IsoTileTypeIndex,n->Height);
+            writes.emplace(std::make_pair(ax+xx,ay+yy),Write{IsShoreTile(n) && f && f->terrainType==14?greenTileIndex_:waterTileIndex_,0,n->Level});
+        }
+    }
+    // Reconnect the four new bank ports to the original coastline. Removing
+    // whole images alone is insufficient: a complete neighbouring rectangle
+    // can still expose an incompatible endpoint at a different cell.
+    const int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
+    struct Shore {int x,y,slot,level;};
+    using Port=std::tuple<int,int,int,int,int>;
+    std::vector<Shore> shores;
+    std::map<Port,std::pair<int,int>> ports;
+    std::set<std::tuple<int,int,int>> found;
+    CellIterator shoreIt;shoreIt.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(const auto*c=shoreIt.Next()) {
+        if(!IsShoreTile(c))continue;
+        const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!a || a->cellsInX<1)continue;
+        const int cx=c->MapCoords&0xffff,cy=static_cast<uint32_t>(c->MapCoords)>>16;
+        Shore p{cx-c->Height%a->cellsInX,cy-c->Height/a->cellsInX,c->IsoTileTypeIndex-shorePieces_+1,c->Level};
+        if(p.slot<1 || p.slot>42 || !found.emplace(p.x,p.y,p.slot).second)continue;
+        bool complete=true;
+        for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx) {
+            const int sub=xx+yy*a->cellsInX;if(!TileCellHasFrame(c->IsoTileTypeIndex,sub))continue;
+            const auto*n=GetCellAt(p.x+xx,p.y+yy);
+            if(!n || n->IsoTileTypeIndex!=c->IsoTileTypeIndex || n->Height!=sub || n->Level!=p.level)complete=false;
+        }
+        if(!complete)continue;
+        const int id=static_cast<int>(shores.size());shores.push_back(p);
+        for(int e=0;e<2;++e) {
+            const auto end=MicroShoreLinks(p.slot).ends[e];ports[{p.x+end.x,p.y+end.y,end.dir,end.side,p.level}]={id,e};
+        }
+    }
+    const auto shoreCells=[&](const Shore&p) {
+        std::vector<std::pair<int,int>> cells;const auto*a=TileCellAttrAt(shorePieces_+p.slot-1,0);
+        for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx)
+            if(TileCellHasFrame(shorePieces_+p.slot-1,xx+yy*a->cellsInX))cells.emplace_back(p.x+xx,p.y+yy);
+        return cells;
+    };
+    std::set<int> removed;
+    for(size_t i=0;i<shores.size();++i)for(const auto&xy:shoreCells(shores[i]))if(writes.count(xy)){removed.insert(static_cast<int>(i));break;}
+    // Two complete neighbours provide space for a bend without moving
+    // the river reach or forcing the old bank into a rectangular channel.
+    for(int expansion=0;expansion<2;++expansion) {
+    const auto initialRemoved=removed;
+    for(int id:initialRemoved)for(const auto&e:MicroShoreLinks(shores[id].slot).ends) {
+        const auto&p=shores[id];const auto n=ports.find({p.x+e.x+dx[e.dir],p.y+e.y+dy[e.dir],e.dir^2,e.side,p.level});
+        if(n!=ports.end())removed.insert(n->second.first);
+    }
+    }
+    std::set<std::pair<int,int>> cleared;
+    for(const auto&w:writes)if(IsShoreTile(GetCellAt(w.first.first,w.first.second)))cleared.insert(w.first);
+    for(int id:removed)for(const auto&xy:shoreCells(shores[id])) {
+        if(!eligible(xy.first,xy.second))return false;
+        const auto*c=GetCellAt(xy.first,xy.second);const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,c->Height);
+        writes.emplace(xy,Write{a && a->terrainType==14?greenTileIndex_:waterTileIndex_,0,c->Level});cleared.insert(xy);
+    }
+    std::vector<Port> goals;
+    for(size_t id=0;id<shores.size();++id)if(!removed.count(static_cast<int>(id)))for(const auto&e:MicroShoreLinks(shores[id].slot).ends) {
+        const auto&p=shores[id];const auto n=ports.find({p.x+e.x+dx[e.dir],p.y+e.y+dy[e.dir],e.dir^2,e.side,p.level});
+        if(n!=ports.end() && removed.count(n->second.first))goals.emplace_back(p.x+e.x,p.y+e.y,e.dir,e.side,p.level);
+    }
+    if(!goals.empty())for(int u:{0,width-2})for(int v:{-2,depth}) {
+        const int slot=u==0?leftShore:rightShore;const auto a=coord(u,v);const auto*f=TileCellAttrAt(shorePieces_+slot-1,0);
+        for(int yy=0;yy<f->cellsInY;++yy)for(int xx=0;xx<f->cellsInX;++xx) {
+            const auto*attr=TileCellAttrAt(shorePieces_+slot-1,xx+yy*f->cellsInX);if(!attr || !attr->hasFrame)continue;
+            writes[{a.first+xx,a.second+yy}]={attr->terrainType==14?greenTileIndex_:waterTileIndex_,0,v<0?before:after};
+            cleared.emplace(a.first+xx,a.second+yy);
+        }
+    }
+    std::set<std::pair<int,int>> occupied;
+    for(const auto&w:writes)if(w.second.tile>=shorePieces_ && w.second.tile<shorePieces_+42
+        || w.second.tile>=waterfall && w.second.tile<waterfall+4
+        || w.second.tile>=shoreTileIndex_ && w.second.tile<shoreTileIndex_+40)occupied.insert(w.first);
+    const auto reserveWater=[&](int cx,int cy) {
+        const auto*c=GetCellAt(cx,cy);if(!IsWaterTile(c))return true;
+        const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!a || a->cellsInX<1)return false;
+        const int ax=cx-c->Height%a->cellsInX,ay=cy-c->Height/a->cellsInX;
+        for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx) {
+            const int sub=xx+yy*a->cellsInX;if(!TileCellHasFrame(c->IsoTileTypeIndex,sub))continue;
+            if(!eligible(ax+xx,ay+yy))return false;
+            const auto*n=GetCellAt(ax+xx,ay+yy);
+            writes.emplace(std::make_pair(ax+xx,ay+yy),Write{waterTileIndex_,0,n->Level});
+        }
+        return true;
+    };
+    for(int u:{0,width-2})for(int v:{-2,depth}) {
+        const int slot=u==0?leftShore:rightShore;const auto anchor=coord(u,v);
+        const auto link=MicroShoreLinks(slot);const int normalDir=horizontal?(v<0?0:2):(v<0?3:1);
+        MicroCliffEnd out=link.ends[link.ends[0].dir==normalDir?1:0];out.x+=anchor.first;out.y+=anchor.second;
+        const int level=v<0?before:after;
+        std::vector<int> goalOrder;
+        for(size_t i=0;i<goals.size();++i)if(std::get<4>(goals[i])==level)goalOrder.push_back(static_cast<int>(i));
+        std::sort(goalOrder.begin(),goalOrder.end(),[&](int a,int b){
+            return std::abs(std::get<0>(goals[a])-out.x)+std::abs(std::get<1>(goals[a])-out.y)
+                <std::abs(std::get<0>(goals[b])-out.x)+std::abs(std::get<1>(goals[b])-out.y);
+        });
+        // Blank reference channels have no pre-existing coastline to join.
+        if(goalOrder.empty()){if(!goals.empty())return false;continue;}
+        bool connected=false;std::vector<Shore> path;
+        for(int goalId:goalOrder) {
+            const auto goal=goals[goalId];const int gx=std::get<0>(goal),gy=std::get<1>(goal),gd=std::get<2>(goal),gs=std::get<3>(goal);
+            if(std::abs(gx-out.x)+std::abs(gy-out.y)>14)continue;
+            int budget=1600;
+            const auto grow=[&](const auto&self,MicroCliffEnd port,int depth)->void {
+                if(connected || --budget<0 || depth>10)return;
+                if(port.x==gx && port.y==gy && port.dir==gd && port.side==gs){connected=true;return;}
+                struct Choice {int score,slot,in,x,y;};std::vector<Choice> choices;
+                for(int s:{1,9,17,25,5,6,13,14,21,22,29,30,7,15,23,31,33,35,37,39,4,12,20,28})for(int in=0;in<2;++in) {
+                    const auto a=MicroShoreLinks(s).ends[in];if(a.dir!=port.dir || a.side!=port.side)continue;
+                    Shore p{port.x-a.x,port.y-a.y,s,level};bool fits=true;
+                    const auto*attr=TileCellAttrAt(shorePieces_+s-1,0);if(!attr || !attr->hasFrame)continue;
+                    for(const auto&xy:shoreCells(p)) {
+                        const auto*c=GetCellAt(xy.first,xy.second);const auto w=writes.find(xy);
+                        if(!eligible(xy.first,xy.second) || (w==writes.end()?c->Level:w->second.level)!=level || occupied.count(xy)
+                            || (IsShoreTile(c) && !cleared.count(xy)) || std::abs(xy.first-out.x)>12 || std::abs(xy.second-out.y)>12
+                            || (w!=writes.end() && w->second.level!=level)){fits=false;break;}
+                    }
+                    if(!fits)continue;
+                    const auto e=MicroShoreLinks(s).ends[in^1];
+                    choices.push_back({10*(std::abs(p.x+e.x+dx[e.dir]-gx)+std::abs(p.y+e.y+dy[e.dir]-gy))+(e.side!=gs?5:0),s,in,p.x,p.y});
+                }
+                std::stable_sort(choices.begin(),choices.end(),[](const Choice&a,const Choice&b){return a.score<b.score;});
+                for(const auto&q:choices) {
+                    Shore p{q.x,q.y,q.slot,level};path.push_back(p);const auto cells=shoreCells(p);for(const auto&xy:cells)occupied.insert(xy);
+                    auto next=MicroShoreLinks(p.slot).ends[q.in^1];next.x+=p.x+dx[next.dir];next.y+=p.y+dy[next.dir];next.dir^=2;
+                    self(self,next,depth+1);
+                    if(connected)return;
+                    for(const auto&xy:cells)occupied.erase(xy);path.pop_back();
+                }
+            };
+            auto start=out;grow(grow,start,0);
+            if(connected){goals.erase(goals.begin()+goalId);break;}
+        }
+        if(!connected)return false;
+        for(const auto&p:path) {
+            const auto*a=TileCellAttrAt(shorePieces_+p.slot-1,0);
+            for(const auto&xy:shoreCells(p)) {
+                if(!reserveWater(xy.first,xy.second))return false;
+                writes[xy]={shorePieces_+p.slot-1,(xy.first-p.x)+(xy.second-p.y)*a->cellsInX,p.level};
+            }
+        }
+    }
+    if(!goals.empty())return false;
+    // Clear images leave cells on both sides of the new bank. Classify each
+    // connected remainder by its surrounding surface rather than copying a
+    // beach frame's coarse terrain byte into an isolated square of water.
+    std::set<std::pair<int,int>> remainder;
+    for(const auto&w:writes)if(w.second.tile==greenTileIndex_ || w.second.tile==waterTileIndex_)remainder.insert(w.first);
+    while(!remainder.empty()) {
+        std::vector<std::pair<int,int>> patch{*remainder.begin()};remainder.erase(remainder.begin());
+        const int level=writes[patch.front()].level;bool dry=false,wet=false;
+        for(size_t i=0;i<patch.size();++i)for(int d=0;d<4;++d) {
+            const std::pair<int,int> xy{patch[i].first+dx[d],patch[i].second+dy[d]};
+            const auto w=writes.find(xy);const auto*c=GetCellAt(xy.first,xy.second);if(!c)continue;
+            const int nl=w==writes.end()?c->Level:w->second.level;if(nl!=level)continue;
+            if(remainder.count(xy)){remainder.erase(xy);patch.push_back(xy);continue;}
+            if(std::find(patch.begin(),patch.end(),xy)!=patch.end())continue;
+            const int tile=w==writes.end()?c->IsoTileTypeIndex:w->second.tile,sub=w==writes.end()?c->Height:w->second.sub;
+            if(tile>=waterTileIndex_ && tile<waterTileIndex_+14)wet=true;
+            else if(tile>=shorePieces_ && tile<shorePieces_+42) {
+                const auto*a=TileCellAttrAt(tile,sub);if(a && a->terrainType==14)dry=true;else if(a && a->terrainType==9)wet=true;
+            } else if(tile==greenTileIndex_ || (w==writes.end() && IsPlaceholderTile(c)))dry=true;
+        }
+        if(dry && wet)return false;
+        if(dry || wet)for(const auto&xy:patch)writes[xy].tile=dry?greenTileIndex_:waterTileIndex_;
+    }
+
+
+    for(const auto&w:writes) {
+        auto*c=GetCellAt(w.first.first,w.first.second);c->IsoTileTypeIndex=w.second.tile;c->Height=static_cast<uint8_t>(w.second.sub);
+        c->Level=w.second.level;c->SlopeIndex=0;auto&work=WorkAt(w.first.first,w.first.second);work.data[14]=genCode;work.Byte(69)=1;
+    }
+    if(decorativeTerrain_.empty())decorativeTerrain_.resize(static_cast<size_t>(size_.workSide)*size_.workSide,0);
+    for(const auto&w:writes)for(int yy=-2;yy<=2;++yy)for(int xx=-2;xx<=2;++xx) {
+        const int cx=w.first.first+xx,cy=w.first.second+yy;if(!GetCellAt(cx,cy))continue;
+        decorativeTerrain_[cx+size_.workSide*cy]|=8;WorkAt(cx,cy).Byte(69)=1;
+    }
+    DiagLog("WATERFALL family=%d origin=(%d,%d) interior=%d low=%d",family,x,y,interior,low);
+    return true;
+}
+
+// Add a modest number of falls at real narrow river necks. Removing the
+// proposed cross-section must disconnect two water reaches; lifting a small
+// upstream reach cannot introduce a height seam in a still-connected lake.
+int RandomMapGenerator::UpstreamBankRadius(int x,int y,int bank,uint32_t seed) const
+{
+    const uint32_t salt=seed^(bank?0xB417u:0x61A5u);
+    const int noise=ShapeNoise(x,y,13,salt)+ShapeNoise(x,y,29,salt^0x72Bu)/2;
+    return 4+(std::max)(0,(std::min)(6,(noise+192)*7/385));
+}
+
+int RandomMapGenerator::AddRiverWaterfalls()
+{
+    if(!cellSlots_ || !workCells_ || globalOptions_.cliffDensity<=0 || waterAmount_<=20)return 0;
+    const uint32_t salt=CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xFA115u);
+    if(!random25Flag_ && salt%100>=35)return 0;
+    ResetPreviewState();
+    const int side=size_.workSide;
+    const auto water=[&](const MapCell*c) {
+        if(!c)return false;if(IsWaterTile(c))return true;
+        const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,c->Height);
+        return IsShoreTile(c) && a && a->terrainType!=14;
+    };
+    struct Candidate {int x,y,width,family;uint32_t rank;};std::vector<Candidate> candidates;
+    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(const auto*c=it.Next()) {
+        const int slot=c->IsoTileTypeIndex-shorePieces_+1;
+        const bool horizontal=slot>=9 && slot<=12;
+        if(!horizontal && !(slot>=1 && slot<=4))continue;
+        if(c->Height!=0)continue;
+        const int x=c->MapCoords&0xFFFF,y=static_cast<uint32_t>(c->MapCoords)>>16;
+        for(int width=4;width<=12;++width) {
+            const auto*end=GetCellAt(x+(horizontal?width-2:0),y+(horizontal?0:width-2));if(!end)break;
+            const int other=end->IsoTileTypeIndex-shorePieces_+1;
+            if(!(horizontal?other>=25 && other<=28:other>=17 && other<=20))continue;
+            for(int direction=0;direction<2;++direction) {
+                const int family=(horizontal?2:0)+direction;
+                candidates.push_back({x,y,width,family,CoordHash(x+family,y,salt)});
+            }
+            break;
+        }
+    }
+    std::sort(candidates.begin(),candidates.end(),[](const Candidate&a,const Candidate&b){return a.rank<b.rank;});
+    std::vector<CellStruct> origins;
+    it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while(const auto*c=it.Next())if(!c->Height)for(int family=0;family<4;++family)
+        if(c->IsoTileTypeIndex==waterFamily4Base_[family])origins.push_back({static_cast<int16_t>(c->MapCoords&0xFFFF),static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords)>>16)});
+    const int existing=static_cast<int>(origins.size());int made=existing,screened=0,split=0,lifted=0;
+    const int quota=(std::min)(2,1+size_.mapWidth*size_.mapHeight/20000);
+    for(const auto&candidate:candidates) {
+        if(made>=quota)break;
+        const int x=candidate.x,y=candidate.y,width=candidate.width,family=candidate.family;
+        const bool horizontal=family>=2,front=family==0 || family==2;const int depth=front?4:2;
+        const auto point=[&](int u,int v){return CellStruct{static_cast<int16_t>(x+(horizontal?u:v)),static_cast<int16_t>(y+(horizontal?v:u))};};
+        bool valid=true;for(const auto&o:origins)if(std::abs(o.X-x)+std::abs(o.Y-y)<45)valid=false;
+        const auto*anchor=GetCellAt(x,y);const int low=anchor?anchor->Level:-1;if(low<0 || low+4>kMaxTerrainLevel)continue;
+        for(int v=-3;v<depth+3 && valid;++v)for(int u=-3;u<width+3;++u) {
+            const auto p=point(u,v);const auto*c=GetCellAt(p.X,p.Y);
+            if(!c || c->Level!=low || c->SlopeIndex || IsCliffFamilyTile(c) || IsRampArtCell(c)
+                || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
+                || (!IsPlaceholderTile(c) && !IsGreenGroundTile(c) && !IsWaterTile(c) && !IsShoreTile(c))
+                || c->IsoTileTypeIndex==waterTileIndex_+6 || c->IsoTileTypeIndex==waterTileIndex_+7 || c->IsoTileTypeIndex==waterTileIndex_+13){valid=false;break;}
+            if(v<0 || v>=depth) {
+                if(u>=1 && u<width-1 && !water(c)){valid=false;break;}
+                if((u<0 || u>=width) && water(c)){valid=false;break;}
+            }
+        }
+        if(!valid)continue;
+        ++screened;
+        const auto highSeed=point(1,front?-1:depth),lowSeed=point(1,front?depth:-1);
+        const auto inside=[&](int cx,int cy) {
+            const int u=(horizontal?cx-x:cy-y),v=(horizontal?cy-y:cx-x);
+            return u>=0 && u<width && v>=0 && v<depth;
+        };
+        std::vector<uint8_t> seen(static_cast<size_t>(side)*side,0);std::vector<CellStruct> reach{highSeed};seen[highSeed.X+side*highSeed.Y]=1;
+        for(size_t n=0;n<reach.size() && valid;++n) {
+            if(reach.size()>1500){valid=false;break;}
+            const auto p=reach[n];if(p.X==lowSeed.X && p.Y==lowSeed.Y){valid=false;break;}
+            for(const auto d:{CellStruct{1,0},CellStruct{0,1},CellStruct{-1,0},CellStruct{0,-1}}) {
+                const int cx=p.X+d.X,cy=p.Y+d.Y;const auto*c=GetCellAt(cx,cy);
+                if(!c || !water(c) || inside(cx,cy))continue;
+                if(c->Level!=low){valid=false;break;}
+                const int id=cx+side*cy;if(!seen[id]){seen[id]=1;reach.push_back({static_cast<int16_t>(cx),static_cast<int16_t>(cy)});}
+            }
+        }
+        if(!valid || reach.size()<18)continue;
+        ++split;
+        std::set<std::tuple<int,int,int>> upstreamShores;
+        for(const auto&p:reach) {
+            const auto*c=GetCellAt(p.X,p.Y);if(!IsShoreTile(c))continue;
+            const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!a || a->cellsInX<1)continue;
+            upstreamShores.emplace(p.X-c->Height%a->cellsInX,p.Y-c->Height/a->cellsInX,c->IsoTileTypeIndex);
+        }
+        const auto upstreamShore=[&](int cx,int cy,const MapCell*c) {
+            const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);
+            return a && a->cellsInX>0 && upstreamShores.count({cx-c->Height%a->cellsInX,cy-c->Height/a->cellsInX,c->IsoTileTypeIndex});
+        };
+        std::set<std::pair<int,int>> raised;
+        std::vector<uint8_t> bankRadii(static_cast<size_t>(side)*side*2,255);
+        for(const auto&p:reach)for(int yy=-10;yy<=10;++yy)for(int xx=-10;xx<=10;++xx) {
+            const int cx=p.X+xx,cy=p.Y+yy;const auto*c=GetCellAt(cx,cy);if(!c)continue;
+            if(inside(cx,cy))continue;
+            const int u=horizontal?cx-x:cy-y,v=horizontal?cy-y:cx-x;
+            const int bank=(horizontal?xx:yy)<0?0:1;
+            const bool mouth=std::abs(v)<depth+4 && u>=-4 && u<width+4;
+            auto& cachedRadius=bankRadii[cx+side*cy+bank*side*side];
+            if(cachedRadius==255)cachedRadius=static_cast<uint8_t>(UpstreamBankRadius(cx,cy,bank,salt));
+            const int radius=mouth?6:cachedRadius;
+            if((std::max)(std::abs(xx),std::abs(yy))>radius)continue;
+            // The bank continues the fall's cliff plane. Do not lift the dry
+            // downstream bank while dilating the upstream shore apron.
+            if(u>=-8 && u<width+8 && (front?(v>=2 && v<depth+7):(v<0 && v>=-7)))continue;
+            if(IsShoreTile(c) && !upstreamShore(cx,cy,c)){valid=false;break;}
+            if(water(c) && !seen[cx+side*cy]){valid=false;break;}
+            if(c->Level!=low || c->SlopeIndex || IsCliffFamilyTile(c) || IsRampArtCell(c)
+                || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
+                || (!IsPlaceholderTile(c) && !IsGreenGroundTile(c) && !IsWaterTile(c) && !IsShoreTile(c))){valid=false;break;}
+            raised.emplace(cx,cy);
+        }
+        if(!valid)continue;
+        // Finish complete shore images belonging to the upstream water reach.
+        const auto current=raised;
+        for(const auto&xy:current) {
+            const auto*c=GetCellAt(xy.first,xy.second);if(!IsShoreTile(c))continue;
+            const auto*a=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!a || a->cellsInX<1){valid=false;break;}
+            const int ax=xy.first-c->Height%a->cellsInX,ay=xy.second-c->Height/a->cellsInX;
+            for(int yy=0;yy<a->cellsInY;++yy)for(int xx=0;xx<a->cellsInX;++xx) {
+                if(!TileCellHasFrame(c->IsoTileTypeIndex,xx+yy*a->cellsInX))continue;
+                const auto*n=GetCellAt(ax+xx,ay+yy);if(!n)continue;if(n->Level!=low){valid=false;break;}
+                if(!inside(ax+xx,ay+yy))raised.emplace(ax+xx,ay+yy);
+            }
+        }
+        if(!valid)continue;
+        ++lifted;
+        std::vector<std::pair<MapCell*,MapCell>> old;
+        it.Reset(cellSlots_,size_.mapWidth,slotStride_);while(auto*c=it.Next())old.emplace_back(c,*c);
+        const std::vector<WorkCell> oldWork(workCells_,workCells_+side*side);const auto oldMarks=decorativeTerrain_;
+        const auto restore=[&](){for(const auto&p:old)*p.first=p.second;std::copy(oldWork.begin(),oldWork.end(),workCells_);decorativeTerrain_=oldMarks;};
+        for(const auto&xy:raised)GetCellAt(xy.first,xy.second)->Level=low+4;
+        if(!BuildWaterfallMouth(x,y,family,width-4,low,genCode_)){restore();continue;}
+        // The rest of the upstream apron obeys normal coastal clearance. Only
+        // the assembled, verified waterfall joins can meet a lower shore.
+        for(const auto&xy:raised) {
+            const auto*c=GetCellAt(xy.first,xy.second);
+            if(!c || c->Level!=low+4 || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c)
+                || (!decorativeTerrain_.empty() && (decorativeTerrain_[xy.first+side*xy.second]&8)))continue;
+            for(int yy=-2;yy<=2 && valid;++yy)for(int xx=-2;xx<=2;++xx) {
+                const auto*n=GetCellAt(xy.first+xx,xy.second+yy);
+                if(n && (IsWaterTile(n) || IsShoreTile(n)) && n->Level<c->Level){valid=false;break;}
+            }
+            if(!valid)break;
+        }
+        if(!valid){restore();continue;}
+        if(waterfallApron_.empty())waterfallApron_.assign(static_cast<size_t>(side)*side,0);
+        for(const auto&xy:raised)waterfallApron_[xy.first+side*xy.second]=1;
+        origins.push_back({static_cast<int16_t>(x),static_cast<int16_t>(y)});++made;
+    }
+    DiagLog("WATERFALL-PLAN candidates=%zu screen=%d split=%d lifted=%d made=%d",candidates.size(),screened,split,lifted,made-existing);
+    return made-existing;
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,7 +1765,7 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
 // Dropped from the vanilla body (no effect on map data): the
 // MouseClass::CurrentBuilding / CurrentBuildingType teardown at 0x57a2ca.
 // ---------------------------------------------------------------------------
-bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag)
+bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag, bool isolateShore)
 {
     DiagLog("SMOOTH g=%d flag=%d", genCode, flag);
     ResetPreviewState();
@@ -1505,7 +1831,7 @@ bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag)
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!SelectShoreTile(cell, 1, genCode, flag))
+            if (!SelectShoreTile(cell, 1, genCode, flag, isolateShore))
             {
                 shoreOk = false;
                 ++shorePieceFails_;
@@ -1520,7 +1846,7 @@ bool RandomMapGenerator::SmoothWaterBody(int genCode, int flag)
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            if (!SelectShoreTile(cell, 2, genCode, flag))
+            if (!SelectShoreTile(cell, 2, genCode, flag, isolateShore))
             {
                 shoreOk = false;
                 ++shorePieceFails_;
@@ -2191,7 +2517,7 @@ int RandomMapGenerator::CleanupTile(MapCell* cell, int genCode)
 // kShoreFootprints, which holds the piece sizes it needs.
 static CellStruct ShoreStampOffset(int n12, int mask);
 
-bool RandomMapGenerator::SelectShoreTile(MapCell* cell, int mode, int genCode, int flag)
+bool RandomMapGenerator::SelectShoreTile(MapCell* cell, int mode, int genCode, int flag, bool isolateBody)
 {
     // 0. One RNG draw per visited cell.
     const int roll = rng_.RandomFloatRange(0, 5);
@@ -2205,6 +2531,23 @@ bool RandomMapGenerator::SelectShoreTile(MapCell* cell, int mode, int genCode, i
                                  : TileNeighbourMask(cell, 0);
     if (mask == 0)                                          // 0x57ad2f
         return true;
+
+    // A later lake must not retry an unrelated body's unfinished shore and
+    // roll itself back when that foreign footprint rejects its generation.
+    // Keep the per-cell RNG draw above, and retain all placement checks at
+    // actual contacts between this body and an older one.
+    if (isolateBody && genCode > 0 && !flag)
+    {
+        bool belongs = WorkAt(cellX, cellY).data[14] == genCode;
+        for (int d = 0; d < 8 && !belongs; ++d)
+        {
+            const auto* neighbour = GetNeighbourCell(cell, d);
+            const int nx = neighbour->MapCoords & 0xFFFF;
+            const int ny = static_cast<uint32_t>(neighbour->MapCoords) >> 16;
+            belongs = CellExists(nx, ny) && WorkAt(nx, ny).data[14] == genCode;
+        }
+        if (!belongs) return true;
+    }
 
     int n12;
 
@@ -2850,7 +3193,7 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
     if (shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40
         && !CliffFootprintFits(GetCellAt(foundationPreview_.CenterCell.X,
                                         foundationPreview_.CenterCell.Y),
-                               tile - shoreTileIndex_ + 1))
+                               tile - shoreTileIndex_ + 1, level))
     {
         if (placed) *placed = false;
         return false;
@@ -3045,12 +3388,10 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
 //     by a CliffRamp piece (carved earlier by the region ramp builder) or by
 //     another CliffSet piece. PlaceIsoTile skips those cells (or aborts the
 //     whole stamp midway), so the multi-cell art is left half-rendered:
-//       - a 2x2 wall (slots 4-7) whose EAST column is blocked collapses to the
-//         1x2 vertical wall strip C8 (slot 8, t56);
-//       - every other damaged piece is taken apart into single cells: the
-//         z=4 wall cell becomes the 1x1 inner corner C34 (slot 34, t82) and
-//         each z=0 foot cell becomes one of the flat caps C12..C14
-//         (slots 12-14, t60..t62).
+//       - retain each surviving wall/foot pair as the matching small piece
+//         C2, C8, C18 or C22, preserving its facade direction;
+//       - use the matching single wall or flat C12..C14 foot only for cells
+//         that cannot form a complete pair.
 //
 // Only art (IsoTileTypeIndex / Height) is changed; Level, marks, SlopeIndex
 // and the RNG stream are never touched.
@@ -3104,7 +3445,6 @@ void RandomMapGenerator::RepairCliffPieces()
         c->Height           = static_cast<uint8_t>(height);
     };
 
-    const int tVStrip   = shoreTileIndex_ + 7;    // C8   1x2 vertical wall
     const int tFlatBase = shoreTileIndex_ + 11;  // C12..C14 flat caps, z0
 
     // ---- A. damaged multi-cell pieces (outcomes are contiguous per piece) ---
@@ -3145,7 +3485,8 @@ void RandomMapGenerator::RepairCliffPieces()
                     const CliffStampOutcome& o = cliffStamps_[k];
                     const MapCell* c = GetCellAt(o.x, o.y);
                     if (!c || !isCliffTile(c->IsoTileTypeIndex)
-                        || c->Level != baseLevel + o.z)
+                        || c->Level != baseLevel + o.z
+                        || (CliffSubCellZ(c->IsoTileTypeIndex - shoreTileIndex_ + 1, c->Height) >= 4) != (o.z >= 4))
                         missingMask |= 1 << o.h;
                 }
                 if (missingMask == 0)
@@ -3156,22 +3497,20 @@ void RandomMapGenerator::RepairCliffPieces()
             }
             const int slot = first.slot;
 
-            if (slot >= 5 && slot <= 7)
+            const int pairSlot = CliffPairSlot(slot);
+            if (pairSlot)
             {
-                for (int col = 0; col < 2; ++col)
+                const bool vertical = pairSlot == 2 || pairSlot == 8;
+                for (size_t k=i;k<j;++k)
                 {
-                    const int pair = (1 << col) | (1 << (col + 2));
-                    int surviving = 0;
-                    for (size_t k = i; k < j; ++k)
-                        if (cliffStamps_[k].ok) surviving |= 1 << cliffStamps_[k].h;
-                    MapCell* top = GetCellAt(first.ox + col, first.oy);
-                    MapCell* foot = GetCellAt(first.ox + col, first.oy + 1);
-                    if ((surviving & pair) != pair || !stillHoldsPiece(top, slot)
-                        || !stillHoldsPiece(foot, slot) || top->Height != col
-                        || foot->Height != col + 2 || top->Level != foot->Level + 4)
-                        continue;
-                    writeTile(first.ox + col, first.oy, tVStrip, 0);
-                    writeTile(first.ox + col, first.oy + 1, tVStrip, 1);
+                    const auto& o=cliffStamps_[k];
+                    if (!o.ok || o.z!=4) continue;
+                    auto* wall=GetCellAt(o.x,o.y);
+                    auto* foot=GetCellAt(o.x+(vertical?0:1),o.y+(vertical?1:0));
+                    if (!stillHoldsPiece(wall,slot) || wall->Height!=o.h || !stillHoldsPiece(foot,slot)
+                        || CliffSubCellZ(slot,foot->Height)!=0 || wall->Level!=foot->Level+4) continue;
+                    writeTile(o.x,o.y,shoreTileIndex_+pairSlot-1,0);
+                    writeTile(o.x+(vertical?0:1),o.y+(vertical?1:0),shoreTileIndex_+pairSlot-1,1);
                 }
             }
             {
@@ -3217,6 +3556,32 @@ void RandomMapGenerator::RepairCliffPieces()
 // outside the 40-wide CliffSet family answers 1, which keeps the caller's
 // modulo and division defined.
 // ---------------------------------------------------------------------------
+int RandomMapGenerator::CliffSubCellZ(int slot, int subCell) const
+{
+    if (slot < 1 || slot > 40 || subCell < 0)
+        return -1;
+    const IsoFootprint& fp = kCliffFootprints[slot - 1];
+    int zi = 0;
+    for (int bit = 0; bit < fp.w * fp.h; ++bit)
+    {
+        if (((fp.mask >> bit) & 1ULL) == 0)
+            continue;
+        if (bit == subCell)
+            return fp.z[zi];
+        ++zi;
+    }
+    return -1;
+}
+
+int RandomMapGenerator::CliffPairSlot(int slot) const
+{
+    if (slot == 1 || slot == 3 || slot == 4) return 2;
+    if (slot >= 5 && slot <= 7) return 8;
+    if (slot >= 15 && slot <= 17) return 18;
+    if (slot >= 19 && slot <= 21) return 22;
+    return 0;
+}
+
 int RandomMapGenerator::CliffSingleSlot(int slot, int subCell) const
 {
     if (slot < 1 || slot > 40) return 34;
@@ -3338,13 +3703,21 @@ bool RandomMapGenerator::IsCliffWallRiding(int wx, int wy, int wallLevel)
     const int faceY = -highY;
 
     int bestDir = -1;
-    int bestDot = -1000;
+    int bestDot = 0;
+    int bestLen2 = 1;
+    if (faceX == 0 && faceY == 0)
+        return false;
     for (int d = 0; d < 8; ++d)
     {
         const int dot = kDirX[d] * faceX + kDirY[d] * faceY;
-        if (dot > bestDot)
+        if (dot <= 0)
+            continue;
+        const int dirLen2 = kDirX[d] * kDirX[d] + kDirY[d] * kDirY[d];
+        if (bestDir < 0
+            || dot * dot * bestLen2 > bestDot * bestDot * dirLen2)
         {
             bestDot = dot;
+            bestLen2 = dirLen2;
             bestDir = d;
         }
     }
@@ -3400,6 +3773,8 @@ bool RandomMapGenerator::IsCliffWallRiding(int wx, int wy, int wallLevel)
             }
         }
     }
+    if (lowRamp && !topRamp)
+        topRamp = HasRampTopSeam(wx, wy, wallLevel, kDirX[bestDir], kDirY[bestDir]);
     DiagLog("RIDING (%d,%d) L%d faceDir=%d low=%d top=%d",
             wx, wy, wallLevel, bestDir, lowRamp ? 1 : 0, topRamp ? 1 : 0);
     return lowRamp && !topRamp;
@@ -3449,11 +3824,8 @@ bool RandomMapGenerator::CliffPieceHitsRamp(const MapCell* anchor, int slot)
     return false;
 }
 
-// Re-stamp the footprint cells of a rejected piece as smaller CliffSet art:
-//   - a 2x2 wall (slots 4-7) whose EAST column is the riding side collapses to
-//     the C8 1x2 vertical strip (t56) on its surviving west column;
-//   - every other surviving wall cell becomes the C34 1x1 corner (t82), and
-//     every surviving foot cell one of C12..C14 (t60..t62).
+// Re-stamp rejected footprints as complete, correctly oriented wall/foot
+// pairs first. Remaining cells use directional single walls or C12..C14 feet.
 // Only placeholder cells are written, so ramp / plateau art is never touched.
 int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
 {
@@ -3482,6 +3854,8 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
             if (!IsPlaceholderTile(c))
                 continue;                               // ramp / art: keep it
             const int newLevel = baseLevel + z;
+            if (!cliffGroundLevels_.empty() && CliffGroundLevel(c)!=baseLevel
+                && !(z>=4 && CliffGroundLevel(c)==newLevel)) continue;
             if (z >= 4 && IsCliffWallRiding(x, y, newLevel))
                 continue;                               // the rejected side
             (z >= 4 ? walls : feet)
@@ -3506,20 +3880,19 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
         ++written;
     };
 
-    const int tVStrip   = shoreTileIndex_ + 7;    // C8
-    const int tFlatBase = shoreTileIndex_ + 11;   // C12..C14
-
-    if (slot >= 5 && slot <= 7)
+    const int tFlatBase = shoreTileIndex_ + 11;
+    const int pairSlot = CliffPairSlot(slot);
+    if (pairSlot)
     {
-        for (int col = 0; col < 2; ++col)
+        const bool vertical = pairSlot == 2 || pairSlot == 8;
+        for (const CellRef& wall : walls)
         {
-            const auto wall = std::find_if(walls.begin(), walls.end(),
-                [col](const CellRef& r) { return r.h == col; });
-            const auto foot = std::find_if(feet.begin(), feet.end(),
-                [col](const CellRef& r) { return r.h == col + 2; });
-            if (wall == walls.end() || foot == feet.end()) continue;
-            write(wall->x, wall->y, tVStrip, 0, wall->level);
-            write(foot->x, foot->y, tVStrip, 1, foot->level);
+            const int fx=wall.x+(vertical?0:1), fy=wall.y+(vertical?1:0);
+            const auto foot=std::find_if(feet.begin(),feet.end(),
+                [&](const CellRef& r) { return r.x==fx && r.y==fy && r.level==wall.level-4; });
+            if (foot==feet.end()) continue;
+            write(wall.x,wall.y,shoreTileIndex_+pairSlot-1,0,wall.level);
+            write(foot->x,foot->y,shoreTileIndex_+pairSlot-1,1,foot->level);
         }
     }
 
@@ -3829,6 +4202,13 @@ void RandomMapGenerator::DecorateWaterTiles()
         const MapCell* nS  = GetNeighbourCell(cell, 4);   // 0x59c67d
         const MapCell* nSE = GetNeighbourCell(cell, 3);   // 0x59c688
 
+        // A completed native image can already exist after a coastal merge.
+        // Replacing only its anchor would leave three orphaned subframes.
+        if(nE->IsoTileTypeIndex==waterTileIndex_ && nE->Height==1
+            && nS->IsoTileTypeIndex==waterTileIndex_ && nS->Height==2
+            && nSE->IsoTileTypeIndex==waterTileIndex_ && nSE->Height==3
+            && nE->Level==cell->Level && nS->Level==cell->Level && nSE->Level==cell->Level)continue;
+
         const bool plain =
             nE->IsoTileTypeIndex  == waterTileIndex_ && nE->Height  == 0 &&
             nS->IsoTileTypeIndex  == waterTileIndex_ && nS->Height  == 0 &&
@@ -3877,6 +4257,12 @@ void RandomMapGenerator::DecorateWaterTiles()
                                  -1);                     // 0x59c795
         }
     }
+    const std::set<int> lakes(naturalLakeCodes_.begin(),naturalLakeCodes_.end());naturalLakeCodes_.clear();
+    for(int code:lakes)VaryLakeBoundary(code);
+    // Water detail assembly has now retired the provisional sub0 images.
+    // Remove old pond rings engulfed by later lakes before objects, bridges
+    // and the independent decorative-island quotas reserve this water.
+    RepairCoastalContacts();
 }
 
 // ---------------------------------------------------------------------------

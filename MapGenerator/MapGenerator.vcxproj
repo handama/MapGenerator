@@ -108,11 +108,17 @@
     <ClCompile Include="MapGenMaking.cpp" />
     <ClCompile Include="MapGenMakingSub.cpp" />
     <ClCompile Include="MapGenTerrainShape.cpp" />
+    <ClCompile Include="MapGenConnectionAudit.cpp" />
     <ClCompile Include="MapGenRecalc.cpp" />
     <ClCompile Include="MapGenStartpoint.cpp" />
     <ClCompile Include="MapGenTech.cpp" />
     <ClCompile Include="MapGenTiberium.cpp" />
+    <ClCompile Include="MapGenRoads.cpp" />
+    <ClCompile Include="MapGenWoodBridges.cpp" />
+    <ClCompile Include="MapGenWaterCliffs.cpp" />
+    <ClCompile Include="MapGenCoastalCliffs.cpp" />
     <ClCompile Include="MapGenHills.cpp" />
+    <ClCompile Include="MapGenOrganicHills.cpp" />
     <ClCompile Include="MapGenLAT.cpp" />
     <ClCompile Include="MapGenCleanup.cpp" />
     <ClCompile Include="MapGenRadar.cpp" />

@@ -3071,9 +3071,9 @@ bool RandomMapGenerator::GiveRegionATechBuilding(MapRegion* region)
     // [port-only] 先要求 1 格平坦围裙（避开刻区域阶段已存在的悬崖斜坡）；100
     // 次都找不到再用原版仅看地基的规则兜底，保证不比原版少放建筑。
     const int cellCount = static_cast<int>(region->cells.size());
-    for (int pass = 0; pass < 2; ++pass)
+    for (int pass = 0; pass < 1; ++pass)
     {
-        const int apron = (pass == 0) ? 1 : 0;
+        const int apron = 0; // Foundation flatness is the placement requirement.
         for (int attempt = 0; attempt < 100; ++attempt)
         {
             int index;
@@ -3273,6 +3273,7 @@ bool RandomMapGenerator::PaintStartingPointTerrain()
     static const int16_t kDirY[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
 
     const int side = size_.workSide;
+    startHillFlats_.assign(static_cast<size_t>(side)*side,0);
 
     for (int i = 0; i < startingPointCount_; ++i)
     {
@@ -3313,6 +3314,7 @@ bool RandomMapGenerator::PaintStartingPointTerrain()
 
             const CellStruct cur = node->coords;
             workCells_[cur.X + side * cur.Y].Byte(69) = 1;
+            startHillFlats_[cur.X + side * cur.Y]=1;
 
             for (int dir = 0; dir < 8; ++dir)
             {

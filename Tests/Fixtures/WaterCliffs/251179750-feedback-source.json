@@ -1,0 +1,30 @@
+{
+  "capture": "Frozen unmodified optimized TerrainQuality driver, UI-seed benchmark generation on 2026-10-30",
+  "ui_seed": 251179750,
+  "map": [
+    80,
+    120
+  ],
+  "land_type": "Inland",
+  "water": 100,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "player_count": 2,
+  "parameter_scope": "Water/cliff/connectivity/slope/roads and dimensions are the user request; vegetation/ore/technology/Inland/player_count retain prior benchmark comparison settings.",
+  "driver_sha256": "3353a3a23f2869b27ba363d52f02bab82ebb0a8520f978583d84567c03a3c631",
+  "final_sha256": "2ed479e4faa3dace9e89c91705da846ad9ec90a6969d662da4df080c409a879b",
+  "phase_sha256": {},
+  "old_checker_hard_errors": 0,
+  "coordinate_evidence": "Neither direct nor transposed report coordinate currently reproduces the isolated four-piece ring at water=100; no 7/15/24/31 ring found in the final map. Current Release/TerrainGenerator.ini records the same seed with WaterAmount=84, which remains to be investigated.",
+  "reported_points": [
+    [
+      89,
+      123
+    ]
+  ]
+}

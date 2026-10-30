@@ -1,0 +1,61 @@
+{
+  "capture": "Frozen unmodified optimized TerrainQuality driver, UI-seed benchmark generation on 2026-10-30",
+  "ui_seed": 220227671,
+  "map": [
+    80,
+    120
+  ],
+  "land_type": "Inland",
+  "water": 100,
+  "cliff": 100,
+  "connectivity": 64,
+  "slope": 83,
+  "roads": 100,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "player_count": 2,
+  "parameter_scope": "Water/cliff/connectivity/slope/roads and dimensions are the user request; vegetation/ore/technology/Inland/player_count retain prior benchmark comparison settings.",
+  "driver_sha256": "3353a3a23f2869b27ba363d52f02bab82ebb0a8520f978583d84567c03a3c631",
+  "final_sha256": "a5dc893b926802507ba981406a1777b379cf80172d786cadc55ccdf41ba3d938",
+  "phase_sha256": {
+    "220227671-feedback-micro-decoration.state": "8b7c3ec9637e2bdbbece92461f3d1308cc98b67f8ccf1f3a3f85db29d14c914a",
+    "220227671-feedback-pre-water.state": "271490e3ce6e67efddb9d17d5c66e051a71bc898b59e22898ef56e31cd9ce9ee"
+  },
+  "old_checker_hard_errors": 0,
+  "coordinate_evidence": "Direct generator coordinates visually match both supplied 220 screenshots. The bridge export transformation is separate; preserve screenshot matching for this regression.",
+  "reported_points": [
+    [
+      50,
+      93
+    ],
+    [
+      49,
+      93
+    ],
+    [
+      59,
+      81
+    ],
+    [
+      61,
+      83
+    ],
+    [
+      150,
+      133
+    ],
+    [
+      161,
+      116
+    ],
+    [
+      163,
+      119
+    ],
+    [
+      89,
+      61
+    ]
+  ]
+}

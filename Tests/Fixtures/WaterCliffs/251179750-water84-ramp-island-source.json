@@ -1,0 +1,17 @@
+{
+  "ui_seed": 251179750,
+  "width": 80,
+  "height": 120,
+  "water": 84,
+  "cliffs": 100,
+  "connectivity": 64,
+  "slopes": 83,
+  "roads": 100,
+  "players": 8,
+  "vegetation": 37,
+  "ore": 0,
+  "technology": false,
+  "source": "MapGenerator/Release/CoastalArtifactFeedback/final-v2-251179750-water84/pre-water.bin",
+  "input_sha256": "F88CB18F558FCCC4A3A023A4E6703B14EB03927176998A6B49271C3C20B80CE3",
+  "capture": "Iteration-7 source state immediately before PlaceWaterCliffs; binary contains RNG, work cells, map cells and decorative/river masks."
+}

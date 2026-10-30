@@ -407,6 +407,8 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = handOver;           // 0x58cdbf
                     w.Byte(75) = 0;                  // 0x58cdc2
+                    // A waterfall compound owns its banks and complete cliff ends.
+                    if(!decorativeTerrain_.empty() && (decorativeTerrain_[x+side*y]&8))continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cdc6
                     c->Height = 0;                   // 0x58cdc9
                     c->Level = (handLevel != -1) ? handLevel     // 0x58cddd
@@ -460,6 +462,8 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = -1;                 // 0x58cc39
                     w.Byte(75) = 0;                  // 0x58cc3c
+                    // A waterfall compound owns its banks and complete cliff ends.
+                    if(!decorativeTerrain_.empty() && (decorativeTerrain_[x+side*y]&8))continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cc40
                     c->Height = 0;                   // 0x58cc43
                     c->Level = (nbLevel != -1) ? nbLevel         // 0x58cc56

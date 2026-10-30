@@ -1,0 +1,14 @@
+{
+  "capture_date": "2026-10-30",
+  "source_case": "NaturalWaterfallReference",
+  "ui_seed": 869380406,
+  "map": [100, 150],
+  "water": 60,
+  "cliffs": 100,
+  "format": "complete terrain cell field: x y tile sub level slope; bridge overlays are not serialized",
+  "purpose": "independent waterfall cliff-port matcher must recognize the real Ramp03 terminal at 100,11 closing Cliff10 at 100,12",
+  "fixture": "869380406-final.txt",
+  "sha256": "09dbb8496b40909a358bd1bab7b718964d039d0d43abaf23e3b5955c13185a38",
+  "negative_control": "remove the entire real ramp owner, then restore its exact cells",
+  "limit": "terrain-only data is not a bridge-overlay or object placement audit input"
+}
