@@ -62,6 +62,61 @@
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::InitRegions()
 {
+    if (waterSourceCodes_.empty() && workCells_ && waterAmount_ > 0) {
+        waterSourceCodes_.assign(static_cast<size_t>(size_.workSide) * size_.workSide, -1);
+        CellIterator source;
+        source.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        while (const auto* cell = source.Next()) {
+            if (!IsWaterTile(cell) && !IsShoreTile(cell)) continue;
+            const int x = cell->MapCoords & 0xffff;
+            const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+            waterSourceCodes_[x + size_.workSide * y] = WorkAt(x, y).data[14];
+        }
+        // Native shore variation can wet an old dry cell. Carry the nearest
+        // established source over the connected, same-level wet surface.
+        // Dry shore halves do not transmit provenance between water bodies.
+        std::vector<CellStruct> queue;
+        const auto wet=[&](const MapCell* cell) {
+            if(!cell)return false;
+            if(IsWaterTile(cell))return true;
+            const auto* frame=TileCellAttrAt(cell->IsoTileTypeIndex,cell->Height);
+            return IsShoreTile(cell) && frame && (frame->terrainType==9 || frame->terrainType==10);
+        };
+        source.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while(const auto* cell=source.Next()) {
+            const int x=cell->MapCoords&0xffff,y=static_cast<uint32_t>(cell->MapCoords)>>16;
+            if(wet(cell) && waterSourceCodes_[x+size_.workSide*y]>0)
+                queue.push_back({static_cast<int16_t>(x),static_cast<int16_t>(y)});
+        }
+        constexpr int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
+        for(size_t i=0;i<queue.size();++i) {
+            const auto at=queue[i];const auto* cell=GetCellAt(at.X,at.Y);
+            for(int d=0;d<4;++d) {
+                const int x=at.X+dx[d],y=at.Y+dy[d];const auto* next=GetCellAt(x,y);
+                if(!wet(next) || next->Level!=cell->Level)continue;
+                auto& code=waterSourceCodes_[x+size_.workSide*y];
+                if(code>0)continue;
+                code=waterSourceCodes_[at.X+size_.workSide*at.Y];
+                queue.push_back({static_cast<int16_t>(x),static_cast<int16_t>(y)});
+            }
+        }
+    }
+    // Capture before InitRegions reuses the water work marks. Water provenance
+    // and the waterfall apron are immutable across all assembly attempts.
+    const auto land = static_cast<int>(config_.landType);
+    if (regionStageAttempt_ == 0 && (land == 3 || land == 4) && globalOptions_.cliffDensity > 0
+        && waterAmount_ > 0 && waterCliffsIndex_ >= 0 && cellPool_ && workCells_) {
+        beforeRegions_.cells.assign(cellPool_, cellPool_ + cellCount_);
+        beforeRegions_.work.assign(workCells_, workCells_ + GetWorkCellCount());
+        beforeRegions_.decoration = decorativeTerrain_;
+        beforeRegions_.shoreStyle = shoreStyleCells_;
+        beforeRegions_.rng = rng_;
+        beforeRegions_.globalRng = globalRng_;
+        beforeRegions_.base = baseLevel_;
+        beforeRegions_.cliffFailures = cliffPieceFail_;
+        beforeRegions_.cliffFallbacks = cliffFallbackUsed_;
+        beforeRegions_.seamFixes = seamFixes_;
+    }
     // ---- 1. Reset the work region marks (0x598c38 - 0x598c64) -------------
     if (workCells_)
     {

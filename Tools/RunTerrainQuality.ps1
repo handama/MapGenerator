@@ -56,11 +56,17 @@ if ($Build -or !(Test-Path $driver) -or !(Test-Path $signaturePath) -or [IO.File
     # objects. Ordinary native objects link in seconds without whole-program
     # code generation, and ClCompile skips the unused GUI executable.
     $objectDir = Join-Path $out 'obj/'
-    & "$vs/MSBuild/Current/Bin/MSBuild.exe" MapGenerator/MapGenerator/MapGenerator.vcxproj /t:ClCompile /m /p:Configuration=Release /p:Platform=Win32 /p:WholeProgramOptimization=false "/p:IntDir=$objectDir" /v:minimal /nologo
+    $projectPath = Join-Path $root 'MapGenerator/MapGenerator/MapGenerator.vcxproj'
+    & "$vs/MSBuild/Current/Bin/MSBuild.exe" $projectPath /t:ClCompile /m /p:Configuration=Release /p:Platform=Win32 /p:WholeProgramOptimization=false "/p:IntDir=$objectDir" /v:minimal /nologo
     if ($LASTEXITCODE) { throw 'Generator compilation failed.' }
     Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x86 -host_arch=x64' | Out-Null
-    $objects = @(Get-ChildItem "$objectDir/*.obj" | Where-Object BaseName -ne 'WinMain' | ForEach-Object FullName)
+    # Incremental builds can leave objects for sources removed from the project.
+    $compileItems = Select-Xml -LiteralPath $projectPath -XPath '/msb:Project/msb:ItemGroup/msb:ClCompile[@Include]' -Namespace @{ msb = 'http://schemas.microsoft.com/developer/msbuild/2003' }
+    $objects = @(foreach ($item in $compileItems) {
+        $name = [IO.Path]::GetFileNameWithoutExtension($item.Node.GetAttribute('Include'))
+        if ($name -ne 'WinMain') { Join-Path $objectDir "$name.obj" }
+    })
     if ($Build -or !(Test-Path $testObject) -or !(Test-Path $testSignaturePath) -or [IO.File]::ReadAllText($testSignaturePath) -ne $testSignature) {
         & cl /nologo /c /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /IMapGenerator/MapGenerator $sourcePath "/Fo$testObject"
         if ($LASTEXITCODE) { throw 'Terrain test compilation failed.' }

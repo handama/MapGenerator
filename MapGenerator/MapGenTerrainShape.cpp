@@ -23,6 +23,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenDryCliffPath.h"
 #include "MapGenContourPath.h"
 #include "MapGenShorePath.h"
 #include <unordered_map>
@@ -809,6 +810,7 @@ bool RandomMapGenerator::BuildCliffPlateaus()
 {
     generatedBasins_ = 0;
     generatedNetworks_ = 0;
+    ordinaryPlateauCells_.clear();
     plannedCliffExits_.clear();
     plannedRiverbankExits_ = 0;
     placedRiverbankExits_ = 0;
@@ -852,7 +854,7 @@ bool RandomMapGenerator::BuildCliffPlateaus()
     } coastCache{coastalCliffLimitCache_, coastalCliffLimitCache_};
     coastalCliffLimitCache_ = &coastLimits;
     const int prefixSide = slotStride_ + 1;
-    const auto makePrefix = [&](int base, bool requireUsable) {
+    const auto makePrefix = [&](int base, bool requireUsable, bool allowGreen = false) {
         std::vector<int> prefix(static_cast<size_t>(prefixSide) * (slotRows_ + 1), 0);
         for (int y = 0; y < slotRows_; ++y)
         {
@@ -861,8 +863,8 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             {
                 const MapCell* cell = GetCellAt(x, y);
                 row += !cell || cell->Level != base
-                    || (requireUsable && (!IsPlaceholderTile(cell) || IsWaterTile(cell)
-                        || cell->SlopeIndex != 0 || cell->OverlayTypeIndex >= 0));
+                    || (requireUsable && ((!IsPlaceholderTile(cell) && !(allowGreen && IsGreenGroundTile(cell)))
+                        || IsWaterTile(cell) || cell->SlopeIndex != 0 || cell->OverlayTypeIndex >= 0));
                 prefix[x + 1 + (y + 1) * prefixSide] = row + prefix[x + 1 + y * prefixSide];
             }
         }
@@ -876,35 +878,116 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                 - prefix[x1 + y0 * prefixSide] + prefix[x0 + y0 * prefixSide] == 0;
     };
     std::map<int, std::vector<int>> qualificationPrefixes;
-    std::map<int, std::vector<int>> levelPrefixes;
-    struct Candidate { int x, y, base; uint32_t rank; };
-    std::vector<Candidate> candidates;
+    std::map<int, std::vector<int>> levelPrefixes, greenPrefixes;
+    std::vector<PlateauCandidate> candidates, coastCandidates;
     CellIterator it;
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (MapCell* c = it.Next())
     {
-        if (!IsPlaceholderTile(c) || IsWaterTile(c) || c->SlopeIndex != 0
-            || c->OverlayTypeIndex >= 0)
-            continue;
+        if ((!IsPlaceholderTile(c) && !IsGreenGroundTile(c)) || IsWaterTile(c)
+            || c->SlopeIndex != 0 || c->OverlayTypeIndex >= 0) continue;
         const int x = CellX(c), y = CellY(c);
+        const PlateauCandidate candidate{x, y, c->Level, CoordHash(x, y, salt)};
         auto prefix = qualificationPrefixes.find(c->Level);
         if (prefix == qualificationPrefixes.end())
             prefix = qualificationPrefixes.emplace(c->Level, makePrefix(c->Level, true)).first;
-        if (!windowClear(prefix->second, x, y, 3))
-            continue;
-        usable[x + side * y] = 1;
-        candidates.push_back(Candidate{ x, y, c->Level, CoordHash(x, y, salt) });
+        if (windowClear(prefix->second, x, y, 3)) {
+            usable[x + side * y] = 1;
+            candidates.push_back(candidate);
+            coastCandidates.push_back(candidate);
+        } else if (waterAmount_ && !regionStageAttempt_) {
+            // Water shaping may already have filled some otherwise dry cells
+            // with green art. The coast transaction can own those cells too.
+            auto green = greenPrefixes.find(c->Level);
+            if (green == greenPrefixes.end())
+                green = greenPrefixes.emplace(c->Level, makePrefix(c->Level, true, true)).first;
+            if (windowClear(green->second, x, y, 3)) coastCandidates.push_back(candidate);
+        }
     }
-    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    // Fit the shoreline variants of the same qualified dry candidates before
+    // choosing the disjoint, entirely inland contours.
+    const int waterContacts = BuildPlateauWaterContacts(want, salt, coastCandidates);
+    const int dryQuota = want - waterContacts;
+    if (waterContacts) ordinaryPlateauCells_.resize(usable.size(), 0);
+    ordinaryFusionShoulders_.clear();
+    for (const auto& contact : plateauWaterContacts_) {
+        int depth = 0;
+        for (const auto& edit : contact.edits) {
+            if (edit.result.tile != clearTileIndex_ || edit.result.level != contact.datum + 4) continue;
+            depth = (std::max)(depth, (contact.shore.first - edit.at.first) * contact.intoX
+                          + (contact.shore.second - edit.at.second) * contact.intoY);
+        }
+        if (depth < 8) continue;
+        // Leave room for the ordinary land wall to approach the dry return.
+        // Required ramps can still cross this shoulder if other exits fail.
+        ordinaryFusionShoulders_.push_back({contact.shore.first - depth * contact.intoX,
+            contact.shore.second - depth * contact.intoY, contact.intoX, contact.intoY,
+            contact.datum + 4, (std::max)(9, contact.bankSpan / 2 + 3), contact.river < 0});
+    }
+    // If only one bank fits, the normal inland massifs still need a chance
+    // to occupy its dry return before the ordinary candidate budget is used.
+    const auto bankApproach = [&](const PlateauCandidate& c) {
+        if (ordinaryFusionShoulders_.empty()) return 1000;
+        const auto& shoulder = ordinaryFusionShoulders_.front();
+        if (c.base + 4 != shoulder.level) return 1000;
+        const int dx = c.x - shoulder.x, dy = c.y - shoulder.y;
+        const int depth = -dx * shoulder.intoX - dy * shoulder.intoY;
+        const int tangent = std::abs(shoulder.intoX ? dy : dx);
+        if (depth < 8 || depth > 24 || tangent > shoulder.halfWidth + 6) return 1000;
+        return 2 * tangent + std::abs(depth - 14);
+    };
+    // On a paired reach, an ordinary massif can meet the end of a bank
+    // along the river when there is insufficient width behind that bank.
+    const auto flankApproach = [&](const PlateauCandidate& c, const OrdinaryFusionShoulder& shoulder) {
+        if (shoulder.lake || c.base + 4 != shoulder.level) return 1000;
+        const int dx = c.x - shoulder.x, dy = c.y - shoulder.y;
+        const int depth = -dx * shoulder.intoX - dy * shoulder.intoY;
+        const int tangent = std::abs(shoulder.intoX ? dy : dx);
+        if (depth < -9 || depth > 15 || tangent < shoulder.halfWidth + 8 || tangent > shoulder.halfWidth + 25)
+            return 1000;
+        return std::abs(depth + 1) + std::abs(tangent - shoulder.halfWidth - 14);
+    };
+    const auto fusionApproach = [&](const PlateauCandidate& c) {
+        int score = bankApproach(c);
+        for (const auto& shoulder : ordinaryFusionShoulders_) {
+            if (!shoulder.lake || c.base + 4 != shoulder.level) continue;
+            const int dx = c.x - shoulder.x, dy = c.y - shoulder.y;
+            const int depth = -dx * shoulder.intoX - dy * shoulder.intoY;
+            const int tangent = std::abs(shoulder.intoX ? dy : dx);
+            if (depth >= 11 && depth <= 29 && tangent <= shoulder.halfWidth)
+                score = (std::min)(score, std::abs(depth - 17) + 2 * tangent);
+        }
+        return score;
+    };
+    std::sort(candidates.begin(), candidates.end(), [&](const PlateauCandidate& a, const PlateauCandidate& b) {
+        const int approachA = fusionApproach(a), approachB = fusionApproach(b);
+        if (approachA != approachB) return approachA < approachB;
         if (a.rank != b.rank) return a.rank < b.rank;
         if (a.y != b.y) return a.y < b.y;
         return a.x < b.x;
     });
+    std::vector<PlateauCandidate> flankCandidates;
+    if (plateauWaterContacts_.size() == 2) {
+        const auto bestFlank = [&](const PlateauCandidate& c) {
+            int score = 1000;
+            for (const auto& shoulder : ordinaryFusionShoulders_)
+                score = (std::min)(score, flankApproach(c, shoulder));
+            return score;
+        };
+        for (const auto& c : candidates) if (bestFlank(c) < 1000) flankCandidates.push_back(c);
+        std::stable_sort(flankCandidates.begin(), flankCandidates.end(), [&](const auto& a, const auto& b) {
+            return bestFlank(a) < bestFlank(b);
+        });
+    }
     const int bucketSide = (side + 3) / 4;
     std::vector<uint8_t> bucketCounts(static_cast<size_t>(bucketSide) * bucketSide, 0);
     size_t candidateCount = 0;
-    for (const Candidate& candidate : candidates)
+    for (const PlateauCandidate& candidate : candidates)
     {
+        if (IsPlateauWaterContactCell(candidate.x, candidate.y)) {
+            usable[candidate.x + side * candidate.y] = 0;
+            continue;
+        }
         auto& count = bucketCounts[candidate.x / 4 + bucketSide * (candidate.y / 4)];
         if (count >= 1) continue;
         ++count;
@@ -923,30 +1006,42 @@ bool RandomMapGenerator::BuildCliffPlateaus()
     tierQuota[terraces] = (std::max)(1, want / 4);
     for (int tier = 2; tier < terraces; ++tier)
         tierQuota[tier] = (std::max)(1, want / 6);
-    tierQuota[1] = want;
+    tierQuota[1] = dryQuota;
     std::vector<int> contourAttempts(terraces + 2, 0);
     constexpr int kContourBudgetPerPass = 256;
-    for (int pass = terraces + 1; pass >= 1
-         && static_cast<int>(placed.size()) < want; --pass)
-    for (const Candidate& c : candidates)
+    int refits = 0;
+    for (int pass = terraces + 1; pass >= 0
+         && static_cast<int>(placed.size()) < dryQuota; --pass)
+    for (const PlateauCandidate& c : pass == 0 ? flankCandidates : candidates)
     {
+        const bool flank = pass == 0;
         const bool basin = pass > terraces;
-        if (static_cast<int>(placed.size()) >= want
+        if (flank && std::none_of(ordinaryFusionShoulders_.begin(), ordinaryFusionShoulders_.end(),
+            [&](const OrdinaryFusionShoulder& shoulder) {
+                if (flankApproach(c, shoulder) >= 1000) return false;
+                return std::none_of(placed.begin(), placed.end(), [&](const Massif& massif) {
+                    const int dx = massif.x - shoulder.x, dy = massif.y - shoulder.y;
+                    return -dx * shoulder.intoX - dy * shoulder.intoY >= -2 && std::abs(dx) + std::abs(dy) <= 36;
+                });
+            })) continue;
+        if (static_cast<int>(placed.size()) >= dryQuota
             || (basin ? generatedBasins_ >= (salt % 3 == 0 ? 1 : 0)
-                      : tierPlaced[pass] >= tierQuota[pass]))
+                      : !flank && tierPlaced[pass] >= tierQuota[pass]))
             break;
         const uint32_t h = CoordHash(c.x, c.y, salt ^ 0x51C7u);
-        const int layers = basin ? (std::min)(terraces, 1 + c.base / 4) : pass;
+        const int layers = basin ? (std::min)(terraces, 1 + c.base / 4) : (std::max)(1, pass);
         if (c.base < 0 || c.base + 4 * layers > kMaxTerrainLevel)
             continue;
         const bool broad = !basin && (layers > 1 || ((h >> 20) % 4 == 0));
         const int radius = basin ? 26 + (layers - 1) * 8 + static_cast<int>(h % 5)
             : broad ? 30 + (layers - 1) * 7 + static_cast<int>(h % 12)
             : 12 + static_cast<int>(h % 12);
-        for (int fit = 0; fit < 3; ++fit)
+        const bool bankShoulder = !basin && layers == 1 && (flank || fusionApproach(c) < 1000);
+        const int minRadius = bankShoulder ? 11 : 12;
+        for (int fit = 0; fit < (bankShoulder ? 4 : 3); ++fit)
         {
-        const int rx = (std::max)(12, (radius + (broad ? static_cast<int>((h >> 8) % 18) : 0)) * (4 - fit) / 4);
-        const int ry = (std::max)(12, (radius + static_cast<int>((h >> 16) % 4)) * (4 - fit) / 4);
+        const int rx = (std::max)(minRadius, (radius + (broad ? static_cast<int>((h >> 8) % 18) : 0)) * (4 - fit) / 4);
+        const int ry = (std::max)(minRadius, (radius + static_cast<int>((h >> 16) % 4)) * (4 - fit) / 4);
         bool clear = true;
         if (!usable[c.x + side * c.y] || GetCellAt(c.x, c.y)->Level != c.base)
             continue;
@@ -954,18 +1049,35 @@ bool RandomMapGenerator::BuildCliffPlateaus()
         const uint32_t shapeSeed = basin ? (h & ~(3u << 6)) : h;
         if (contourAttempts[pass] >= kContourBudgetPerPass) break;
         ++contourAttempts[pass];
-        const std::vector<int> distance = PlateauContour(rx, ry, layers, shapeSeed);
+        std::vector<int> distance = PlateauContour(rx, ry, layers, shapeSeed);
         auto levelPrefix = levelPrefixes.find(c.base);
         if (levelPrefix == levelPrefixes.end())
             levelPrefix = levelPrefixes.emplace(c.base, makePrefix(c.base, false)).first;
         for (int dy = -ry; dy <= ry && clear; ++dy)
         for (int dx = -rx; dx <= rx && clear; ++dx)
         {
-            if (distance[dx + rx + 1 + (dy + ry + 1) * w] == 0) continue;
+            auto& depth = distance[dx + rx + 1 + (dy + ry + 1) * w];
+            if (!depth) continue;
             const int x = c.x + dx, y = c.y + dy;
-            if (!GetCellAt(x, y) || !usable[x + side * y]) { clear = false; break; }
-            if (!windowClear(levelPrefix->second, x, y, 2)
-                || CoastalCliffLevelLimit(x, y) < c.base + 4) clear = false;
+            const auto* cell = GetCellAt(x, y);
+            const bool dryShoulder = cell && bankShoulder && IsPlaceholderTile(cell) && cell->Level == c.base
+                && !IsPlateauWaterContactCell(x, y) && cell->SlopeIndex == 0 && cell->OverlayTypeIndex < 0;
+            if (cell && (usable[x + side * y] || dryShoulder) && windowClear(levelPrefix->second, x, y, 2)
+                && CoastalCliffLevelLimit(x, y) >= c.base + 4) continue;
+            // Retain the dry part of a massif beside a river instead of
+            // discarding its entire broad contour at the first coastal cell.
+            // The coast limit still leaves the native shore/joint clearance.
+            bool coastal = cell && cell->Level == c.base
+                && (IsWaterTile(cell) || IsShoreTile(cell) || IsPlateauWaterContactCell(x, y)
+                    || CoastalCliffLevelLimit(x, y) < c.base + 4);
+            if (!coastal && cell && cell->Level == c.base) {
+                for (int yy = -3; yy <= 3 && !coastal; ++yy) for (int xx = -3; xx <= 3; ++xx) {
+                    const auto* nearbyCell = GetCellAt(x + xx, y + yy);
+                    if (nearbyCell && (IsWaterTile(nearbyCell) || IsShoreTile(nearbyCell))) { coastal = true; break; }
+                }
+            }
+            if (bankShoulder || (layers == 1 && coastal)) depth = 0;
+            else { clear = false; break; }
         }
         if (!clear) continue;
         int highestLayer = 0;
@@ -983,7 +1095,27 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             highestLayer = (std::max)(highestLayer, (level - c.base) / 4);
         }
         if (!RepairCliffLayout(proposed)) { if (basin) ++basinLayout; continue; }
+        if (proposed.size() < 75) continue; // ReseedRegions would erase the shoulder.
         if (!PlateauWidthFits(proposed)) { if (basin) ++basinWidth; continue; }
+        if (bankShoulder && refits < 2) {
+            size_t target = 0;
+            int best = 1000;
+            for (size_t i = 0; i < plateauWaterContacts_.size(); ++i) {
+                const auto& contact = plateauWaterContacts_[i];
+                if (!contact.ordinaryWall.empty() || contact.waterwardArc.empty()) continue;
+                const int offset = (contact.core.first - c.x) * contact.intoX + (contact.core.second - c.y) * contact.intoY;
+                if (offset < -2) continue;
+                const int rank = std::abs(contact.core.first - c.x) + std::abs(contact.core.second - c.y);
+                if (rank < best) { best = rank; target = i; }
+            }
+            if (best < 1000) {
+                ++refits;
+                if (RefitPlateauWaterContact(c, proposed, target)) {
+                    placed.push_back({c.x, c.y, rx, ry});
+                    break;
+                }
+            }
+        }
         original.clear();
         for (const auto& item : proposed)
         {
@@ -1002,6 +1134,8 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             std::vector<MapCell*> component{start};
             seen[startIndex] = 1;
             bool exit = false;
+            bool foundFallback = false;
+            CellStruct fallback{};
             for (size_t i=0; i<component.size(); ++i)
             {
                 MapCell* cell=component[i];
@@ -1023,12 +1157,14 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                     const int ex = descending ? nx : -nx;
                     const int ey = descending ? ny : -ny;
                     const int top = (std::max)(high, neighbor->Level);
-                    bool valid = RampCorridorFits(hx, hy, ex, ey, 4, top,
-                                                  -1, -1, false);
-                    if (valid)
+                    const bool nearFusion = IsOrdinaryFusionShoulder(hx, hy, top);
+                    if (nearFusion && foundFallback) continue;
+                    bool valid = false;
+                    for (int half = 4; half >= (bankShoulder ? 2 : 4) && !valid; --half)
                     {
+                        if (!RampCorridorFits(hx, hy, ex, ey, half, top, -1, -1, false)) continue;
                         int bx=0, by=0, bw=0, bh=0;
-                        RampBuilderBlockRect(hx, hy, ex, ey, 4, bx, by, bw, bh);
+                        RampBuilderBlockRect(hx, hy, ex, ey, half, bx, by, bw, bh);
                         valid = RampBuilderBorderFits(bx, by, bw, bh, top, top - 4);
                         for (int yy=by; yy<by+bh && valid; ++yy)
                         for (int xx=bx; xx<bx+bw; ++xx)
@@ -1039,14 +1175,18 @@ bool RandomMapGenerator::BuildCliffPlateaus()
                                 || (p->Level!=top && p->Level!=top-4)) { valid=false; break; }
                         }
                     }
-                    exit=valid;
-                    if (valid) exits.push_back({static_cast<int16_t>(hx), static_cast<int16_t>(hy)});
+                    if (!valid) continue;
+                    const CellStruct anchor{static_cast<int16_t>(hx), static_cast<int16_t>(hy)};
+                    if (nearFusion) { fallback = anchor; foundFallback = true; }
+                    else { exit = true; exits.push_back(anchor); }
                 }
             }
+            if (!exit && foundFallback) { exits.push_back(fallback); exit = true; }
             if (!exit) hasExits=false;
         }
         if (!hasExits)
         {
+            if (bankShoulder) DiagLog("PLATEAU dry return rejected for lack of exit center=%d,%d cells=%zu", c.x, c.y, proposed.size());
             if (basin) ++basinExit;
             for (const auto& saved : original) saved.first->Level=saved.second;
             continue;
@@ -1056,6 +1196,8 @@ bool RandomMapGenerator::BuildCliffPlateaus()
         for (const auto& saved : original)
         {
             raised += (saved.first->Level - saved.second) / 4;
+            if (!ordinaryPlateauCells_.empty() && saved.first->Level == saved.second + 4)
+                ordinaryPlateauCells_[CellX(saved.first) + side * CellY(saved.first)] = 1;
             if (saved.first->Level != saved.second
                 && (IsWaterTile(saved.first) || IsShoreTile(saved.first)))
                 std::fill(coastLimits.begin(), coastLimits.end(), kMaxTerrainLevel + 1);
@@ -1075,7 +1217,7 @@ bool RandomMapGenerator::BuildCliffPlateaus()
             static_cast<int>(placed.size()), want, terraces, raised);
     DiagLog("PLATEAU variety networks=%d basins=%d rejects=%d/%d/%d",
             generatedNetworks_, generatedBasins_, basinWidth, basinLayout, basinExit);
-    return !placed.empty();
+    return !placed.empty() || waterContacts > 0;
 }
 
 // ============================================================================
@@ -1101,11 +1243,27 @@ int RandomMapGenerator::CoastalCliffClearance(int x, int y) const
         if(xx<0 || yy<0 || xx>=size_.workSide || yy>=size_.workSide)continue;
         if(decorativeTerrain_[xx+size_.workSide*yy]&8)return 3;
     }
+    for (const auto& shoulder : ordinaryFusionShoulders_) {
+        if (shoulder.lake) continue;
+        const int dx = x - shoulder.x, dy = y - shoulder.y;
+        const int depth = -dx * shoulder.intoX - dy * shoulder.intoY;
+        const int tangent = std::abs(shoulder.intoX ? dy : dx);
+        if (plateauWaterContacts_.size() == 1) {
+            if (depth >= 0 && depth <= 32 && tangent <= shoulder.halfWidth + 10) return 5;
+        } else if (depth >= -12 && depth <= 19 && tangent >= shoulder.halfWidth + 2
+            && tangent <= shoulder.halfWidth + 30) {
+            return 5;
+        }
+    }
     return 12;
 }
 
 int RandomMapGenerator::CoastalCliffLevelLimit(int x, int y) const
 {
+    // The long shore plan owns its rise and its ramp landings. Keep the
+    // ordinary height field low here until its complete images are placed.
+    const int reservedDatum = PlateauWaterContactDatumLimit(x, y);
+    if (reservedDatum < kMaxTerrainLevel) return reservedDatum;
     const bool cacheable = coastalCliffLimitCache_ != nullptr
         && x >= 0 && y >= 0 && x < size_.workSide && y < size_.workSide;
     const size_t index = cacheable ? static_cast<size_t>(x) + static_cast<size_t>(size_.workSide) * y : 0;
@@ -2535,8 +2693,21 @@ int RandomMapGenerator::RampSpacing() const
     return density>=50 ? 16+(100-density)*48/50 : 64+(50-density)*2;
 }
 
+bool RandomMapGenerator::IsOrdinaryFusionShoulder(int x, int y, int level) const
+{
+    for (const auto& shoulder : ordinaryFusionShoulders_) {
+        if (level != shoulder.level) continue;
+        const int dx = x - shoulder.x, dy = y - shoulder.y;
+        const int depth = -dx * shoulder.intoX - dy * shoulder.intoY;
+        const int tangent = shoulder.intoX ? dy : dx;
+        if (depth >= 0 && depth <= 18 && std::abs(tangent) <= shoulder.halfWidth + 4) return true;
+    }
+    return false;
+}
+
 bool RandomMapGenerator::RampPlacementAllowed(int x,int y,int region,int level) const
 {
+    if (!requiredRamp_ && IsOrdinaryFusionShoulder(x, y, level)) return false;
     const int density=config_.connectivity;
     if(density==100)return true;
     if(density==0)return false;
@@ -3265,13 +3436,14 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
         for(const auto&i:after.issues)if(i.hard && (--counts[i.code]<0 || !existing.count({i.code,i.x,i.y}))) {
             DiagLog("CONNECTED rejected %s (%d,%d) tile=%d",i.code.c_str(),i.x,i.y,i.tile);valid=false;break;
         }
-        if(!valid) {
+        const bool keepsWater = WaterLandformsIntact(finalScene);
+        if(!valid || !keepsWater) {
             for(const auto&entry:original.cells) {
                 auto*c=GetCellAt(entry.first.first,entry.first.second);const auto&v=entry.second;
                 c->IsoTileTypeIndex=v.tile;c->Height=static_cast<uint8_t>(v.sub);c->Level=v.level;c->SlopeIndex=static_cast<uint8_t>(v.ramp);
             }
             decorativeTerrain_=originalDecorative;shoreStyleCells_=originalShoreStyle;
-            DiagLog("CONNECTED rollback: candidate introduced a new hard constraint violation");
+            DiagLog("CONNECTED rollback reason=%s", keepsWater ? "hard-constraint" : "water-landform");
         }
         const auto repair=RepairTerrainConnections(256,8,shore?MapGenConnections::RepairScope::Shores:MapGenConnections::RepairScope::Cliffs);
         connectionRefineHash_[shore?1:0]=fingerprint();
@@ -4157,6 +4329,7 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
         if(merged || bent) {RefineConnectedTiles(false);return;}
         MapGenShorePath::Controls cliffStyle;cliffStyle.cliffs=true;cliffStyle.maxChanges=16;
         cliffStyle.totalBudget=12000;cliffStyle.arcBudget=450;cliffStyle.maxDeviation=4.0;
+        cliffStyle.maxDirectionRun=6.0;
         cliffStyle.slots={1,2,3,5,8,9,12,15,18,19,21,22,23,26,27,29,31,33,34,35,38,39,40};
         const auto styleEligible=[&](const std::pair<int,int>& at,const std::set<std::pair<int,int>>& old) {
             const auto* c=GetCellAt(at.first,at.second);
@@ -4263,9 +4436,7 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
     const auto joinCliffPath=[&](MicroCliffEnd start,MicroCliffEnd goal,int base,
                                 const std::vector<int>& ids,int depthLimit,int& totalBudget,const std::set<std::pair<int,int>>* vacate=nullptr) {
         if(totalBudget<=0)return false;
-        using Key=std::tuple<int,int,int,int>;
-        const auto key=[](const MicroCliffEnd& e){return Key{e.x,e.y,e.dir,e.side};};
-        std::set<std::pair<int,int>> allowed,occupied;
+        std::set<std::pair<int,int>> allowed;
         for(int id:ids)for(const auto& f:shapes[pieces[id].slot].frames)allowed.emplace(pieces[id].x+f.x,pieces[id].y+f.y);
         std::vector<int> slots;
         std::set<std::vector<int>> geometries;
@@ -4289,47 +4460,17 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
             }
             return true;
         };
-        const auto advance=[&](int slot,int in,int ax,int ay) {
-            auto e=shapes[slot].link.ends[in^1];e.x+=ax+dx[e.dir];e.y+=ay+dy[e.dir];e.dir^=2;return e;
-        };
-        const auto reversed=repairState.profile?GetTickCount64():0;
-        std::map<Key,int> distance;std::vector<MicroCliffEnd> queue{goal};distance[key(goal)]=0;
-        for(size_t q=0;q<queue.size();++q) {
-            const auto at=queue[q];const int cost=distance.at(key(at));if(cost>=depthLimit)continue;
-            for(int slot:slots)for(int in=0;in<2;++in) {
-                const auto& out=shapes[slot].link.ends[in^1];if(out.dir!=(at.dir^2) || out.side!=at.side)continue;
-                const int ax=at.x+dx[at.dir]-out.x,ay=at.y+dy[at.dir]-out.y;
-                if(!fits(slot,ax,ay))continue;
-                auto before=shapes[slot].link.ends[in];before.x+=ax;before.y+=ay;
-                if(distance.emplace(key(before),cost+1).second)queue.push_back(before);
-            }
-        }
-        if(repairState.profile){repairState.reverseMs+=GetTickCount64()-reversed;repairState.reverseVisits+=static_cast<int>(queue.size());}
-        const auto first=distance.find(key(start));if(first==distance.end())return false;
-        std::vector<Piece> path;std::set<Key> visited;bool joined=false;int budget=vacate?256:192,limit=first->second;
-        const auto solve=[&](const auto& self,MicroCliffEnd port,int depth)->void {
-            if(joined || budget<=0 || totalBudget<=0)return;
-            --budget;--totalBudget;
-            if(key(port)==key(goal)){joined=replaceCliff(ids,path,true);return;}
-            const auto cost=distance.find(key(port));if(cost==distance.end() || depth+cost->second>limit || !visited.insert(key(port)).second)return;
-            struct Choice {int cost,slot,in,x,y;};std::vector<Choice> choices;
-            for(int slot:slots)for(int in=0;in<2;++in) {
-                const auto& e=shapes[slot].link.ends[in];if(e.dir!=port.dir || e.side!=port.side)continue;
-                const int ax=port.x-e.x,ay=port.y-e.y;if(!fits(slot,ax,ay))continue;
-                const auto next=advance(slot,in,ax,ay);const auto remaining=distance.find(key(next));
-                if(remaining==distance.end() || depth+1+remaining->second>limit)continue;
-                bool overlap=false;for(const auto& f:shapes[slot].frames)if(occupied.count({ax+f.x,ay+f.y})){overlap=true;break;}
-                if(!overlap)choices.push_back({remaining->second,slot,in,ax,ay});
-            }
-            std::stable_sort(choices.begin(),choices.end(),[](const Choice&a,const Choice&b){return a.cost<b.cost;});
-            for(const auto& c:choices) {
-                path.push_back({c.x,c.y,c.slot,base});for(const auto& f:shapes[c.slot].frames)occupied.emplace(c.x+f.x,c.y+f.y);
-                self(self,advance(c.slot,c.in,c.x,c.y),depth+1);if(joined)return;
-                for(const auto& f:shapes[c.slot].frames)occupied.erase({c.x+f.x,c.y+f.y});path.pop_back();
-            }
-            visited.erase(key(port));
-        };
-        for(;limit<=depthLimit && budget>0 && totalBudget>0 && !joined;++limit)solve(solve,start,0);
+        const int allowance=(std::min)(totalBudget,vacate?256:192);
+        int budget=allowance;
+        const bool joined=MapGenConnections::FindDryCliffPath(start,goal,slots,depthLimit,budget,
+            [&](int slot){return shapes[slot].link;},
+            [&](int slot)->const std::vector<Frame>&{return shapes[slot].frames;}, fits,
+            [&](const std::vector<MapGenConnections::DryCliffStep>& steps) {
+                std::vector<Piece> path;
+                for(const auto& step:steps)path.push_back({step.x,step.y,step.slot,base});
+                return replaceCliff(ids,path,true);
+            });
+        totalBudget-=allowance-budget;
         return joined;
     };
     const auto clearApron=[&](MicroCliffEnd start,int base,int excluded,int& budget) {
@@ -7726,7 +7867,7 @@ void RandomMapGenerator::FinalTerrainAudit()
     }
 
     TerrainAuditStats& st = terrainAudit_;
-    const auto connections=AuditTerrainConnections();
+    const auto connections=AuditTerrainConnections("final");
     st.connectionHardErrors=connections.HardErrors();
     st.cliffOpenPorts=connections.Count("cliff_port");
     st.shoreOpenPorts=connections.Count("shore_port");

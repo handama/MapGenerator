@@ -11,7 +11,7 @@
 // the command-line checker and transaction preflight. Coordinates are map X/Y.
 namespace MapGenConnections
 {
-    enum class Kind { Ground, Cliff, Shore, Ramp, Waterfall, Water, WoodBridge, WaterCliff };
+    enum class Kind { Ground, Cliff, Shore, Ramp, Waterfall, Water, WoodBridge, WaterCliff, WaterBridge };
     enum class Domain { Cliff, Shore, WaterfallBody };
     struct Port { int x=0,y=0,dir=0,side=1,datum=0; Domain domain=Domain::Cliff; };
     struct Frame { int x=0,y=0,sub=0,z=0,ramp=0,terrain=0; };

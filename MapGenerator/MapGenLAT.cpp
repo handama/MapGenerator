@@ -276,7 +276,7 @@ bool RandomMapGenerator::IsClearToSandLatTile(const MapCell* cell) const
 bool RandomMapGenerator::CanDecorateCoastalFloor(int x,int y) const
 {
     const auto* c=GetCellAt(x,y);
-    if(!c || decorativeTerrain_.empty())return false;
+    if(!c || decorativeTerrain_.empty() || IsWoodBridgeLanding(x,y))return false;
     const int index=x+size_.workSide*y;
     const uint8_t mark=decorativeTerrain_[index];
     // These features pin their shape with the hill-protection byte. Their
@@ -1004,6 +1004,8 @@ double RandomMapGenerator::TreeDensityMultiplier(const MapCell* cell,uint32_t) c
 {
     if(!cell || IsWaterTile(cell) || IsCliffFamilyTile(cell) || IsDirtRoadTile(cell)
         || IsHighWoodBridgeClearance(cell->MapCoords&0xffff,static_cast<uint32_t>(cell->MapCoords)>>16))return 0;
+    const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+    if (IsWoodBridgeLanding(x,y)) return 0;
     const int tile=cell->IsoTileTypeIndex;
     const bool ordinarySlope=(rampBaseIndex_>=0 && tile>=rampBaseIndex_ && tile<rampBaseIndex_+18)
         || (rampSmoothIndex_>=0 && tile>=rampSmoothIndex_ && tile<rampSmoothIndex_+12);

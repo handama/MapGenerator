@@ -58,6 +58,7 @@
 #include "pch.h"
 #include "MapGen.h"
 #include <algorithm>
+#include <fstream>
 #include <set>
 
 // ---------------------------------------------------------------------------
@@ -69,7 +70,77 @@
 // land type jumps straight to the placeholder fill. The vanilla UI / session
 // tail between the gate and the last call is not ported - see the file header.
 // ---------------------------------------------------------------------------
+void RandomMapGenerator::RestoreRegionStageCheckpoint()
+{
+    std::copy(beforeRegions_.cells.begin(), beforeRegions_.cells.end(), cellPool_);
+    std::copy(beforeRegions_.work.begin(), beforeRegions_.work.end(), workCells_);
+    decorativeTerrain_ = beforeRegions_.decoration;
+    shoreStyleCells_ = beforeRegions_.shoreStyle;
+    rng_ = beforeRegions_.rng;
+    globalRng_ = beforeRegions_.globalRng;
+    baseLevel_ = beforeRegions_.base;
+    cliffPieceFail_ = beforeRegions_.cliffFailures;
+    cliffFallbackUsed_ = beforeRegions_.cliffFallbacks;
+    seamFixes_ = beforeRegions_.seamFixes;
+    plateauWaterContacts_.clear();
+    plateauWaterContactsAssembled_ = false;
+    plateauWaterContactCells_.clear();
+    ordinaryFusionShoulders_.clear();
+    ordinaryPlateauCells_.clear();
+    placedRamps_.clear();
+    rampTransactions_.clear();
+    beforeCliffs_.clear();
+    beforeCliffDecor_.clear();
+    cliffStamps_.clear();
+    cliffGroundLevels_.clear();
+    plannedCliffExits_.clear();
+    connectionRefineValid_[0] = connectionRefineValid_[1] = false;
+    InitRegions();
+}
+
 void RandomMapGenerator::MakeRegions()
+{
+    if (!AssembleRegionTerrain() && !beforeRegions_.cells.empty()) {
+        if (GetEnvironmentVariableA("RMG_CAPTURE_PLATEAU_RETRY", nullptr, 0)) {
+            const auto path = outputDir_ + L"plateau-contact-rejected-" + std::to_wstring(config_.mapRngSeed) + L".state";
+            std::ofstream output(path.c_str());
+            output << size_.mapWidth << ' ' << size_.mapHeight << ' ' << baseLevel_ << '\n';
+            const auto scene = CaptureTerrainConnections();
+            for (const auto& entry : scene.cells) {
+                const auto& at = entry.first;
+                const auto& cell = entry.second;
+                const size_t mark = at.first + size_.workSide * at.second;
+                const int decoration = mark < decorativeTerrain_.size() ? decorativeTerrain_[mark] : 0;
+                output << at.first << ' ' << at.second << ' ' << cell.tile << ' ' << cell.sub << ' '
+                    << cell.level << ' ' << cell.ramp << ' ' << cell.locked << ' ' << decoration << ' '
+                    << cell.overlay << ' ' << cell.overlayData << '\n';
+            }
+        }
+        // Limit retries to one smaller contact and then the ordinary dry
+        // candidate stream. Rebuild zones and ramps from the water checkpoint.
+        for (regionStageAttempt_ = 1; regionStageAttempt_ <= 2; ++regionStageAttempt_) {
+            DiagLog("PLATEAU-CONTACT retry=%d", regionStageAttempt_);
+            RestoreRegionStageCheckpoint();
+            if (AssembleRegionTerrain()) break;
+        }
+    }
+    regionStageAttempt_ = 0;
+    beforeRegions_ = {};
+    MergePlateauWaterContacts();
+    // Shape native contours while their supporting floors are still flat.
+    // Hills, objects and bridge landings otherwise occupy the only legal
+    // shallow detours before the final artwork pass gets to these runs.
+    RefineConnectedTiles(false, true, 0, true);
+    const int landType = static_cast<int>(config_.landType);
+    if (landType == 3 || landType == 4) {
+        PlaceWaterCliffs(true);
+        PlaceWaterBridges();
+        PlaceHighWoodBridges(true, false);
+        PlaceLowBridges();
+    }
+}
+
+bool RandomMapGenerator::AssembleRegionTerrain()
 {
     // ---- 0x598d55 - 0x598d60: the LandType 3/4 gate ----------------------
     const int landType = static_cast<int>(config_.landType);
@@ -131,18 +202,13 @@ void RandomMapGenerator::MakeRegions()
 
     // ---- 0x598e1a: runs for every land type ------------------------------
     FillGreenPlaceholders();                        // sub_59B740
-    FinalizeRegionConnections();
-    // Search the finished cliff/ramp layout before starts and neutral objects.
-    if (landType==3 || landType==4) {
-        PlaceWaterCliffs();
-        PlaceHighWoodBridges(true);
-        PlaceLowBridges();
-    }
-    // [SNAPSHOT-OFF] SaveStageSnapshot("FillGreenPlaceholders");
+    return FinalizeRegionConnections();
 }
 
-void RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
+bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
 {
+    // Complete the reserved height/shore joint before global shore refinement.
+    if (!MaterializePlateauWaterContacts()) return false;
     const auto settle=[&]() {
     RepairRampCliffCorners();
     RepairWaterfallCliffSides();
@@ -199,8 +265,11 @@ void RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
         DiagLog("RAMP-ROLLBACK anchor=(%d,%d) before=%d cells=%zu",failed.x,failed.y,closure.after.HardErrors(),touched.size());
         for(int i=static_cast<int>(rampTransactions_.size())-1;i>=chosen;--i)if(removed[i])rampTransactions_.erase(rampTransactions_.begin()+i);
         beforeCliffs_.clear();beforeCliffDecor_.clear();connectionRefineValid_[0]=connectionRefineValid_[1]=false;
+        plateauWaterContactsAssembled_ = false;
         PlaceCliffs();CorrectCliffTiles();RepairCliffPieces();ResolveTerrainSeams();FillGreenPlaceholders();
+        if (!MaterializePlateauWaterContacts()) return false;
         closure=settle();
     }
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
+    return !plateauWaterContactsAssembled_ || WaterLandformsIntact(CaptureTerrainConnections());
 }

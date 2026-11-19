@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-void RandomMapGenerator::PlaceWaterCliffs()
+void RandomMapGenerator::PlaceWaterCliffs(bool seaOnly)
 {
     using MapGenConnections::XY;
     if(!cellSlots_ || !workCells_ || !globalOptions_.cliffDensity || waterCliffsIndex_<0 || waterTileIndex_<0)return;
@@ -41,8 +41,13 @@ void RandomMapGenerator::PlaceWaterCliffs()
     // Reserve a useful crossing while both original river banks are still
     // available. Random coast features and islands then respect its real
     // native heads, approaches and locked three-lane clearance.
-    PlanWaterWoodBridgeBanks(true);
-    const int contacts=BuildCoastalCliffs(quota);
+    int contacts = 0;
+    if (!seaOnly) {
+        PlanWaterWoodBridgeBanks(true);
+        contacts = BuildCoastalCliffs(quota);
+    } else if (seaWaterCode_ < 0 || waterSourceCodes_.empty()) {
+        return;
+    }
     const bool largeIslands=waterAmount_>=55;
     struct Candidate {int x,y,clearance,usable;uint32_t rank;};std::vector<Candidate> candidates;
     std::set<XY> objectBuffer;
@@ -52,6 +57,7 @@ void RandomMapGenerator::PlaceWaterCliffs()
     while(const auto* c=it.Next()) {
         const int x=c->MapCoords&0xffff,y=static_cast<uint32_t>(c->MapCoords)>>16;
         if((x&3) || (y&3) || !IsWaterTile(c) || c->Level+4>kMaxTerrainLevel)continue;
+        if (seaOnly && waterSourceCodes_[x + size_.workSide*y] != seaWaterCode_) continue;
         int clearance=0,usable=0;bool usableStillClear=true;
         for(int radius=1;radius<=15;++radius) {
             bool clear=true;

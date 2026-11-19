@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenLakeShape.h"
 
 namespace {
     int CellX(const MapCell* c) { return static_cast<int16_t>(c->MapCoords & 0xffff); }
@@ -403,6 +404,8 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     if (seedX >= 0x8000) seedX -= 0x10000;
     if (seedY >= 0x8000) seedY -= 0x10000;
 
+    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode));
+
     nodes.emplace_back();                                 // vanilla Block[0]
     LakeNode* seedNode = &nodes.back();
     seedNode->coords.X = static_cast<int16_t>(seedX);
@@ -475,7 +478,7 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
                 // double 再转 float 与该结果只差末位，故字面量按原版取 float。
                 const float priority = static_cast<float>(
                     10.0 * randUnit
-                    + 0.5 * static_cast<double>(dist)
+                    + 0.5 * (autoMode ? lakeShape.Distance(-dx, -dy) : static_cast<double>(dist))
                     - static_cast<double>(0.02f) * static_cast<double>(expanded));
 
                 nw.data[15] = genCode;                    // 0x59d05c (occupies)

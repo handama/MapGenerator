@@ -32,7 +32,7 @@ namespace MapGenConnections
         bool Walkable(const Snapshot& s,const Cell& c) {
             if(c.ramp<0 || c.ramp>=19)return false;
             const auto kind=CellKind(s,c);if(kind==Kind::Ground)return true;
-            if(kind!=Kind::Ramp && kind!=Kind::Shore && kind!=Kind::WoodBridge)return false;
+            if(kind!=Kind::Ramp && kind!=Kind::Shore && kind!=Kind::WoodBridge && kind!=Kind::WaterBridge)return false;
             const auto shape=s.shapes.find(c.tile);const auto* frame=FindFrame(shape->second,c.sub);if(!frame)return false;
             // Ramp TMPs include both walkable ground and impassable rock.
             // The shore's dry sand cells are also real walkable surfaces.
@@ -45,7 +45,7 @@ namespace MapGenConnections
                 const auto found=s.surfaceRamps->find({c.tile,c.sub});
                 return found==s.surfaceRamps->end()?-1:found->second;
             }
-            if((kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge) && Walkable(s,c)) {
+            if((kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge || kind==Kind::WaterBridge) && Walkable(s,c)) {
                 const auto* frame=FindFrame(s.shapes.at(c.tile),c.sub);
                 return frame?frame->ramp:-1;
             }
@@ -145,6 +145,17 @@ namespace MapGenConnections
         }
         if(kind==Kind::Shore && slot>=1 && slot<=42)
             for(const auto& e:MicroShoreLinks(slot).ends)add(e,Domain::Shore);
+        if(kind==Kind::WaterBridge) {
+            // The two banks have independent shore chains. The middle two
+            // rows/columns carry the native shallow crossing artwork.
+            if(slot==1) {
+                add({0,0,3,1},Domain::Shore);add({1,0,1,1},Domain::Shore);
+                add({0,3,3,2},Domain::Shore);add({1,3,1,2},Domain::Shore);
+            } else if(slot==2) {
+                add({0,0,0,1},Domain::Shore);add({0,1,2,1},Domain::Shore);
+                add({3,0,0,2},Domain::Shore);add({3,1,2,2},Domain::Shore);
+            }
+        }
         if(kind==Kind::Ramp)add(MicroRampEnd(slot),Domain::Cliff);
         if(kind==Kind::WoodBridge) {
             if(slot==1 || slot==2) {add({0,0,0,1},Domain::Cliff);add({0,4,2,1},Domain::Cliff);}
@@ -265,11 +276,22 @@ namespace MapGenConnections
             if(c.ramp)return false;
             if(OrdinaryWater(scene,c))return true;
             const auto shape=scene.shapes.find(c.tile);
-            if(shape==scene.shapes.end() || shape->second.kind!=Kind::Shore)return false;
+            if(shape==scene.shapes.end())return false;
             const auto* frame=FindFrame(shape->second,c.sub);
+            if(frame && shape->second.kind==Kind::WaterCliff && shape->second.slot<=22 && frame->z==0)return true;
             // A mixed shore's wet frame supports water, not a dry island.
             // Its real dry sand (terrain14) still protects legal island floor.
-            return frame && !frame->ramp && (frame->terrain==9 || frame->terrain==10);
+            return frame && !frame->ramp && (frame->terrain==9 || frame->terrain==10)
+                && (shape->second.kind==Kind::Shore
+                    || (shape->second.kind==Kind::WaterCliff && frame->z==0));
+        };
+        const auto backWall=[&](const Cell& cell,int low) {
+            if(cell.ramp || cell.level!=low+4)return false;
+            const auto shape=scene.shapes.find(cell.tile);
+            if(shape==scene.shapes.end() || shape->second.kind!=Kind::Cliff || shape->second.ports.size()!=2)return false;
+            const auto* frame=FindFrame(shape->second,cell.sub);
+            return frame && frame->z==4 && std::all_of(shape->second.ports.begin(),shape->second.ports.end(),
+                [](const Port& port){return port.domain==Domain::Cliff && port.side==2;});
         };
         std::set<XY> visited;std::vector<std::vector<XY>> result;
         for(const auto& e:scene.cells) {
@@ -277,18 +299,23 @@ namespace MapGenConnections
             int wet=0;bool possible=true;
             for(int d=0;d<4;++d) {
                 const auto n=scene.cells.find({e.first.first+dx[d],e.first.second+dy[d]});
-                if(n==scene.cells.end() || n->second.level!=e.second.level){possible=false;break;}
+                if(n==scene.cells.end()){possible=false;break;}
+                if(backWall(n->second,e.second.level))continue;
+                if(n->second.level!=e.second.level){possible=false;break;}
                 if(wetBoundary(n->second))++wet;
                 else if(!ground(n->second)){possible=false;break;}
             }
             if(!possible || wet<2)continue;
             std::vector<XY> group{e.first};std::set<XY> local{e.first};visited.insert(e.first);bool enclosed=true;
-            // This is a local residue proof, not a flood of every mainland.
-            // Larger or ambiguous components remain untouched for diagnosis.
+            int wetEdges=0,wallEdges=0;
+            // A raised native back wall can close a small pocket on one side.
+            // Require the water to form most of the pocket's outside edge.
             for(size_t q=0;q<group.size() && enclosed;++q)for(int d=0;d<4;++d) {
                 const XY at{group[q].first+dx[d],group[q].second+dy[d]};const auto n=scene.cells.find(at);
-                if(n==scene.cells.end() || n->second.level!=e.second.level){enclosed=false;break;}
-                if(wetBoundary(n->second))continue;
+                if(n==scene.cells.end()){enclosed=false;break;}
+                if(backWall(n->second,e.second.level)){++wallEdges;continue;}
+                if(n->second.level!=e.second.level){enclosed=false;break;}
+                if(wetBoundary(n->second)){++wetEdges;continue;}
                 if(!ground(n->second)){enclosed=false;break;}
                 if(local.insert(at).second) {
                     if(!visited.insert(at).second){enclosed=false;break;}
@@ -296,7 +323,7 @@ namespace MapGenConnections
                     if(group.size()>128){enclosed=false;break;}
                 }
             }
-            if(enclosed)result.push_back(std::move(group));
+            if(enclosed && (!wallEdges || (group.size()<=2 && wetEdges>wallEdges)))result.push_back(std::move(group));
         }
         return result;
     }
@@ -319,6 +346,159 @@ namespace MapGenConnections
             }
         }
         return changed;
+    }
+
+    namespace {
+        struct UnseamedCliffPocket {
+            std::vector<XY> water;
+            std::vector<Placement> cliffs;
+        };
+
+        // Detect a small low-side puddle with bare ground on its perimeter
+        // and no shore or native shoreline transition anywhere along it.
+        std::vector<UnseamedCliffPocket> FindUnseamedCliffPockets(const Snapshot& scene, const Audit& audit)
+        {
+            constexpr size_t maxPocketCells = 16;
+            std::set<XY> visited;
+            std::vector<UnseamedCliffPocket> pockets;
+            for (const auto& piece : audit.pieces) {
+                const auto& art = scene.shapes.at(piece.tile);
+                if (!piece.complete || art.kind != Kind::WaterCliff || art.slot > 22) continue;
+                for (const auto& frame : art.frames) {
+                    const XY start{piece.x + frame.x, piece.y + frame.y};
+                    if (frame.z || !scene.cells.count(start) || visited.count(start)) continue;
+                    const int datum = piece.datum;
+                    std::vector<XY> wet{start};
+                    std::set<XY> found{start};
+                    std::set<Anchor> cliffs;
+                    UnseamedCliffPocket pocket;
+                    bool enclosed = true, bareEdge = false;
+                    for (size_t i = 0; i < wet.size() && enclosed; ++i) {
+                        const auto at = wet[i];
+                        const auto& cell = scene.cells.at(at);
+                        const auto& shape = scene.shapes.at(cell.tile);
+                        const auto* part = FindFrame(shape, cell.sub);
+                        if (!part) { enclosed = false; break; }
+                        if (shape.kind == Kind::Water) pocket.water.push_back(at);
+                        else {
+                            const int x = at.first - part->x, y = at.second - part->y;
+                            if (cliffs.emplace(x, y, cell.tile).second)
+                                pocket.cliffs.push_back({x, y, cell.tile, datum});
+                        }
+                        for (int dir = 0; dir < 4; ++dir) {
+                            const XY next{at.first + dx[dir], at.second + dy[dir]};
+                            const auto n = scene.cells.find(next);
+                            if (n == scene.cells.end()) { enclosed = false; break; }
+                            const auto kind = CellKind(scene, n->second);
+                            if (kind == Kind::Shore || kind == Kind::Waterfall || kind == Kind::WaterBridge || kind == Kind::WoodBridge) {
+                                enclosed = false; break;
+                            }
+                            const auto artIt = scene.shapes.find(n->second.tile);
+                            if (kind == Kind::WaterCliff && artIt->second.slot > 22) { enclosed = false; break; }
+                            if (kind == Kind::Water && (!OrdinaryWater(scene, n->second) || n->second.level != datum)) {
+                                enclosed = false; break;
+                            }
+                            if (n->second.level != datum) continue;
+                            if (kind == Kind::Ground && shape.kind == Kind::Water) bareEdge = true;
+                            if ((kind == Kind::Water || kind == Kind::WaterCliff) && found.insert(next).second) {
+                                wet.push_back(next);
+                                if (wet.size() > maxPocketCells) { enclosed = false; break; }
+                            }
+                        }
+                    }
+                    if (!enclosed || !bareEdge || pocket.water.empty()) continue;
+                    // Retire only whole images. A face or water image shared
+                    // with another plane/component cannot be repaired here.
+                    for (const auto& at : wet) {
+                        const auto& cell = scene.cells.at(at);
+                        const auto& shape = scene.shapes.at(cell.tile);
+                        const auto* part = FindFrame(shape, cell.sub);
+                        const int x = at.first - part->x, y = at.second - part->y;
+                        for (const auto& f : shape.frames) {
+                            const XY xy{x + f.x, y + f.y};
+                            const auto c = scene.cells.find(xy);
+                            if (c == scene.cells.end() || c->second.tile != cell.tile || c->second.sub != f.sub
+                                || c->second.level != datum + f.z || (f.z == 0 && !found.count(xy))) {
+                                enclosed = false; break;
+                            }
+                        }
+                        if (!enclosed) break;
+                    }
+                    if (enclosed) {
+                        visited.insert(found.begin(), found.end());
+                        pockets.push_back(std::move(pocket));
+                    }
+                }
+            }
+            return pockets;
+        }
+
+        bool StageDryCliffPocket(Snapshot& scene, const Audit& audit, const UnseamedCliffPocket& pocket)
+        {
+            // Wet faces can share material across C34 even when their low
+            // frames are not physically adjacent. Dry the complete front.
+            std::map<Key, int> fronts;
+            for (size_t i = 0; i < audit.pieces.size(); ++i) {
+                const auto& p = audit.pieces[i];
+                if (!p.complete) continue;
+                const auto& art = scene.shapes.at(p.tile);
+                for (const auto& e : art.ports) if (e.domain == Domain::Cliff && e.side == 1)
+                    fronts[{p.x + e.x, p.y + e.y, e.dir, e.side, p.datum + e.datum, e.domain}] = static_cast<int>(i);
+            }
+            auto chain = pocket.cliffs;
+            std::set<Anchor> visited;
+            for (const auto& p : chain) visited.emplace(p.x, p.y, p.tile);
+            const std::set<XY> water(pocket.water.begin(), pocket.water.end());
+            std::map<XY, int> tiles;
+            for (const auto at : water) tiles[at] = 0;
+            for (size_t i = 0; i < chain.size(); ++i) {
+                if (i == 16) return false;
+                const auto piece = chain[i];
+                const auto& wet = scene.shapes.at(piece.tile);
+                for (const auto& e : wet.ports) if (e.domain == Domain::Cliff && e.side == 1) {
+                    const auto next = fronts.find({piece.x + e.x + dx[e.dir], piece.y + e.y + dy[e.dir],
+                        e.dir ^ 2, e.side, piece.datum + e.datum, e.domain});
+                    if (next == fronts.end()) continue;
+                    const auto& p = audit.pieces[next->second];
+                    const auto& art = scene.shapes.at(p.tile);
+                    if (art.kind != Kind::WaterCliff && !(art.kind == Kind::Cliff && art.slot == 34)) continue;
+                    if (visited.emplace(p.x, p.y, p.tile).second) chain.push_back(p);
+                }
+                if (wet.kind == Kind::Cliff) continue;
+                if (wet.slot > 22) return false;
+                for (const auto& f : wet.frames) if (!f.z) for (int d = 0; d < 4; ++d) {
+                    const XY at{piece.x + f.x + dx[d], piece.y + f.y + dy[d]};
+                    const auto n = scene.cells.find(at);
+                    if (n == scene.cells.end()) return false;
+                    const auto kind = CellKind(scene, n->second);
+                    if ((kind == Kind::Water && !water.count(at)) || kind == Kind::Shore || kind == Kind::Waterfall
+                        || kind == Kind::WaterBridge || kind == Kind::WoodBridge) return false;
+                }
+                const auto sameGeometry = [&](const auto& entry) {
+                    const auto& dry = entry.second;
+                    if (dry.kind != Kind::Cliff || dry.slot != wet.slot || dry.frames.size() != wet.frames.size()
+                        || dry.ports.size() != wet.ports.size()) return false;
+                    return std::equal(wet.frames.begin(), wet.frames.end(), dry.frames.begin(), [](const Frame& a, const Frame& b) {
+                        return std::tie(a.x, a.y, a.sub, a.z, a.ramp) == std::tie(b.x, b.y, b.sub, b.z, b.ramp);
+                    }) && std::equal(wet.ports.begin(), wet.ports.end(), dry.ports.begin(), [](const Port& a, const Port& b) {
+                        return std::tie(a.x, a.y, a.dir, a.side, a.datum, a.domain) == std::tie(b.x, b.y, b.dir, b.side, b.datum, b.domain);
+                    });
+                };
+                const auto dry = std::find_if(scene.shapes.begin(), scene.shapes.end(), sameGeometry);
+                if (dry == scene.shapes.end()) return false;
+                for (const auto& f : wet.frames) tiles[{piece.x + f.x, piece.y + f.y}] = dry->first;
+            }
+            for (const auto& entry : tiles) {
+                const auto& cell = scene.cells.at(entry.first);
+                if (cell.locked || cell.overlay >= 0 || cell.ramp || cell.waterfallPlane) return false;
+            }
+            for (const auto& entry : tiles) {
+                auto& cell = scene.cells.at(entry.first);
+                cell.tile = entry.second;
+                if (!cell.tile) { cell.sub = 0; cell.sand = false; }
+            }
+            return true;
+        }
     }
 
     std::vector<std::vector<Placement>> UnsupportedShoreIslands(const Snapshot& scene,const Audit& audit)
@@ -681,7 +861,7 @@ namespace MapGenConnections
             if(c.ramp<0 || c.ramp>=19)return false;
             const auto shape=shapes.find(c.tile);const auto kind=shape==shapes.end()?Kind::Ground:shape->second.kind;
             if(kind==Kind::Ground)return true;
-            if(kind!=Kind::Ramp && kind!=Kind::Shore && kind!=Kind::WoodBridge)return false;
+            if(kind!=Kind::Ramp && kind!=Kind::Shore && kind!=Kind::WoodBridge && kind!=Kind::WaterBridge)return false;
             const auto* frame=FindFrame(shape->second,c.sub);if(!frame)return false;
             return kind==Kind::Shore?frame->terrain==14:frame->terrain!=15;
         };
@@ -692,7 +872,7 @@ namespace MapGenConnections
                 const auto found=scene.surfaceRamps->find({c.tile,c.sub});
                 return found==scene.surfaceRamps->end()?-1:found->second;
             }
-            if((kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge) && walkable(c)) {
+            if((kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge || kind==Kind::WaterBridge) && walkable(c)) {
                 const auto* frame=FindFrame(shapes.at(c.tile),c.sub);return frame?frame->ramp:-1;
             }
             return -1;
@@ -766,6 +946,16 @@ namespace MapGenConnections
                     const auto& shape=shapes.at(p.tile);found|=shape.kind==Kind::WoodBridge && MapGenWoodBridges::CanonicalSlot(shape.slot)==slot;
                 }
                 if(!found)issue("wood_bridge_head",hx,hy,-1,-1,slot,0,-1);
+            }
+        }
+        for(const auto& p:out.pieces)if(shapes.at(p.tile).kind==Kind::WaterBridge && p.complete) {
+            const bool acrossY=shapes.at(p.tile).slot==1;
+            for(int end:{-1,4})for(int lane=0;lane<2;++lane) {
+                const XY at{p.x+(acrossY?lane:end),p.y+(acrossY?end:lane)};
+                const auto cell=cells.find(at);
+                if(cell==cells.end() || cell->second.level!=p.datum || cell->second.ramp || !walkable(cell->second))
+                    issue("water_bridge_landing",at.first,at.second,p.tile,
+                        cell==cells.end()?-1:cell->second.tile,p.datum,cell==cells.end()?-1:cell->second.level,-1);
             }
         }
         for(const auto& p:out.pieces)if(shapes.at(p.tile).kind==Kind::WoodBridge) {
@@ -1170,6 +1360,10 @@ namespace MapGenConnections
         }
         for(const auto& group:UnsupportedShoreIslands(scene,out))for(const auto& p:group)
             issue("shore_island_on_land",p.x,p.y,p.tile,-1,1,0,-1);
+        for (const auto& pocket : FindUnseamedCliffPockets(scene, out)) {
+            const auto at = pocket.water.front();
+            issue("unseamed_water_cliff_pocket", at.first, at.second, cells.at(at).tile, -1, 0, static_cast<int>(pocket.water.size()), -1);
+        }
         for(const auto& group:UnsupportedWaterGround(scene))for(const auto at:group)
             issue("water_ground_residue",at.first,at.second,cells.at(at).tile,-1,0,1,-1);
         for(const auto& artifact:MisplacedShoreComponents(scene,out))for(const auto& p:artifact.pieces)
@@ -1257,7 +1451,7 @@ namespace MapGenConnections
                 inside=true;
                 if(c->second.locked || p.datum+f.z<0 || p.datum+f.z>12 || !occupied.insert(at).second)return false;
                 const bool wet=(((shape->second.kind==Kind::Shore || shape->second.kind==Kind::WaterCliff) && c->second.level==p.datum)
-                    || (shape->second.kind==Kind::WoodBridge && c->second.level==p.datum)) && OrdinaryWater(scene,c->second);
+                    || ((shape->second.kind==Kind::WoodBridge || shape->second.kind==Kind::WaterBridge) && c->second.level==p.datum)) && OrdinaryWater(scene,c->second);
                 const bool deck=shape->second.kind==Kind::WoodBridge && f.terrain==11 && c->second.level==p.datum;
                 if(!reusable.count(at) && ((CellKind(scene,c->second)!=Kind::Ground && !wet) || c->second.ramp
                     || (repairHeights?std::abs(c->second.level-p.datum-f.z)>4:(!deck && c->second.level!=p.datum+f.z))))return false;
@@ -1440,7 +1634,7 @@ namespace MapGenConnections
                     Art value;int terrain=-1,ramp=0;const auto shape=scene.shapes.find(c.tile);
                     if(shape!=scene.shapes.end()) {
                         const auto kind=shape->second.kind;const auto* frame=FindFrame(shape->second,c.sub);
-                        value.pass=kind==Kind::Ground || (frame && (kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge)
+                        value.pass=kind==Kind::Ground || (frame && (kind==Kind::Ramp || kind==Kind::Shore || kind==Kind::WoodBridge || kind==Kind::WaterBridge)
                             && (kind==Kind::Shore?frame->terrain==14:frame->terrain!=15));
                         if(frame){terrain=frame->terrain;ramp=frame->ramp;}
                     } else {
@@ -1571,6 +1765,14 @@ namespace MapGenConnections
             if(scope!=RepairScope::Cliffs && current.Count("shore_island_on_land")) {
                 ++result.candidates;staged=scene;
                 if(FillUnsupportedShoreIslands(staged,&current) && accept(staged))continue;
+            }
+            if (scope == RepairScope::All && current.Count("unseamed_water_cliff_pocket")) {
+                for (const auto& pocket : FindUnseamedCliffPockets(scene, current)) {
+                    ++result.candidates;
+                    staged = scene;
+                    if (StageDryCliffPocket(staged, current, pocket) && accept(staged)) { changed = true; break; }
+                }
+                if (changed) continue;
             }
             if(scope!=RepairScope::Cliffs && current.Count("water_ground_residue")) {
                 ++result.candidates;staged=scene;
@@ -2127,6 +2329,7 @@ MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections() cons
     for(int slot=1;slot<=40;++slot)if(shoreTileIndex_>=0)add(shoreTileIndex_+slot-1,Kind::Cliff,slot);
     for(int slot=1;slot<=28;++slot)if(waterCliffsIndex_>=0)add(waterCliffsIndex_+slot-1,Kind::WaterCliff,slot);
     for(int slot=1;slot<=42;++slot)if(shorePieces_>=0)add(shorePieces_+slot-1,Kind::Shore,slot);
+    for(int slot=1;slot<=2;++slot)if(waterBridgeIndex_>=0)add(waterBridgeIndex_+slot-1,Kind::WaterBridge,slot);
     for(int slot=1;slot<=10;++slot)if(slopeSetPiecesIndex_>=0)add(slopeSetPiecesIndex_+slot-1,Kind::Ramp,slot);
     for(int family=0;family<4;++family)if(waterFamily4Base_[family]>=0)
         for(int slot=1;slot<=4;++slot)add(waterFamily4Base_[family]+slot-1,Kind::Waterfall,slot,family);
@@ -2172,7 +2375,7 @@ MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections() cons
         const XY at{static_cast<int16_t>(c->MapCoords&0xffff),static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords)>>16)};
         const size_t mark=static_cast<size_t>(at.first+size_.workSide*at.second);
         scene.cells[at]={c->IsoTileTypeIndex,c->Height,c->Level,c->SlopeIndex,
-            c->OverlayTypeIndex>=0 || IsHighWoodBridgeClearance(at.first,at.second) || (c->AltFlags&AltCellFlags_ContainsBuilding)!=0 || objects.count(at)!=0 || IsDirtRoadTile(c),IsGreenGroundTile(c),
+            c->OverlayTypeIndex>=0 || IsHighWoodBridgeClearance(at.first,at.second) || IsWoodBridgeLanding(at.first,at.second) || (c->AltFlags&AltCellFlags_ContainsBuilding)!=0 || objects.count(at)!=0 || IsDirtRoadTile(c),IsGreenGroundTile(c),
             mark<decorativeTerrain_.size() && (decorativeTerrain_[mark]&8)!=0,c->OverlayTypeIndex,c->OverlayData};
         if(c->AltFlags&AltCellFlags_ContainsBuilding)foundations.insert(at);
     }
@@ -2187,15 +2390,31 @@ MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections() cons
     return scene;
 }
 
-MapGenConnections::Audit RandomMapGenerator::AuditTerrainConnections() const
+MapGenConnections::Audit RandomMapGenerator::AuditTerrainConnections(const char* phase) const
 {
-    return MapGenConnections::Check(CaptureTerrainConnections());
+    const auto scene = CaptureTerrainConnections();
+    auto audit = MapGenConnections::Check(scene);
+    if (plateauWaterContactsAssembled_ && !PlateauWaterContactsIntact(scene, phase)) {
+        const auto& at = plateauWaterContacts_.front().shore;
+        audit.issues.push_back({"plateau_water_contact", at.first, at.second});
+    }
+    if (!RiverFallChainIntact(scene, phase)) {
+        const auto& head = riverFallWitness_.upper;
+        audit.issues.push_back({"river_fall_chain", head.x, head.y});
+    }
+    return audit;
 }
 
 MapGenConnections::RepairResult RandomMapGenerator::RepairTerrainConnections(int candidateBudget,int commitBudget,MapGenConnections::RepairScope scope)
 {
     const auto started=GetTickCount64();
     auto scene=CaptureTerrainConnections();auto result=MapGenConnections::Repair(scene,candidateBudget,commitBudget,scope);
+    if (result.accepted && !WaterLandformsIntact(scene)) {
+        DiagLog("CONNECTION-REPAIR rollback reason=water-landform");
+        result.rejected += result.accepted;
+        result.accepted = 0;
+        result.after = result.before;
+    }
     if(result.accepted)for(const auto& entry:scene.cells) {
         auto* c=GetCellAt(entry.first.first,entry.first.second);const auto& v=entry.second;
         if(c && (c->IsoTileTypeIndex!=v.tile || c->Height!=v.sub || c->Level!=v.level || c->SlopeIndex!=v.ramp)) {

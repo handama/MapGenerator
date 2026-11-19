@@ -110,6 +110,8 @@ void RandomMapGenerator::ReserveOrganicReliefDatum()
     for(auto& old:beforeCliffs_)old.cell.Level+=shift;
     for(auto& level:cliffGroundLevels_)if(level>=0)level+=shift;
     for(auto& level:hillFlatLevels_)if(level>=0)level=static_cast<int8_t>(level+shift);
+    for (auto& contact : plateauWaterContacts_) contact.datum += shift;
+    if (riverFallWitness_.low >= 0) riverFallWitness_.low += shift;
     for(auto& entry:elevGrid_)entry.corner+=15*shift;
     connectionRefineValid_[0]=connectionRefineValid_[1]=false;
     DiagLog("HILL-DATUM shift=%d base=%d structural-top=%d",shift,baseLevel_,highest+shift);

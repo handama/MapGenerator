@@ -74,6 +74,7 @@
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::CreateHills()
 {
+    ProtectWoodBridgeLandings();
     // Finish structural joins while the surrounding ground is still free.
     RefineConnectedTiles(false);
     // Main connectivity is final; reserve decorations before hills fragment

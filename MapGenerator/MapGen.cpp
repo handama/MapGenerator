@@ -740,6 +740,19 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     hillFlatLevels_.clear();
     startHillFlats_.clear();
     waterfallApron_.clear();
+    riverCourses_.clear();
+    riverFallWitness_ = {};
+    woodBridgeLandings_.clear();
+    waterSourceCodes_.clear();
+    lakeSourceCodes_.clear();
+    seaWaterCode_ = -1;
+    plateauWaterContactCells_.clear();
+    ordinaryFusionShoulders_.clear();
+    ordinaryPlateauCells_.clear();
+    plateauWaterContacts_.clear();
+    plateauWaterContactsAssembled_ = false;
+    beforeRegions_ = {};
+    regionStageAttempt_ = 0;
     hillSurfaceMetadata_.reset();surfaceTerrainMetadata_.reset();hillSurfaceMetadataHash_=0;
     placedBridges_.clear();naturalLakeCodes_.clear();lakeContourBand_.clear();shoreStyleCells_.clear();riverChannelMask_.clear();
     dirtRoadsCreated_=false;
@@ -1985,7 +1998,8 @@ void RandomMapGenerator::GenerateSpecialTerrain()
                 CellIterator snapshot;snapshot.Reset(cellSlots_,size_.mapWidth,slotStride_);
                 while(auto* c=snapshot.Next())saved.push_back({c,*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
             }
-            bool made=GenerateRiver(&startXY,0.0,false);
+            std::vector<MapGenConnections::XY> course;
+            bool made=GenerateRiver(&startXY,0.0,false,&course);
             if(divideLand) {
                 const int masses=made?CountLandMasses():0;
                 if(!made || masses<=oldMasses || masses>landTarget) {
@@ -1998,6 +2012,7 @@ void RandomMapGenerator::GenerateSpecialTerrain()
                 ++genCode_;                                     // 0x59c5db
                 ++rivers;
                 ++plannedRiverPaths_;
+                riverCourses_.push_back(std::move(course));
                 DiagLog("RIVER-OK g=%d total=%d", genCode_, rivers);
                 if(divideLand && CountLandMasses()>=landTarget)break;
                 // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateRiver");
@@ -2061,6 +2076,7 @@ void RandomMapGenerator::GenerateSpecialTerrain()
             lakeArea * (i < 16 ? 100 : 60) / 100)) : 0;
         if (GenerateLake(&lakeSeed, area))
         {
+            lakeSourceCodes_.push_back(genCode_);
             ++genCode_;
             ++lakes;
             ++plannedLakes_;

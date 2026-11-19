@@ -9,6 +9,28 @@
 // participate in this measure. All lengths use map-cell coordinates.
 namespace MapGenPathStyle
 {
+    // Measure complete native runs, including the context on either side of
+    // an edited arc. A ten-cell style window can hide a longer straight.
+    inline double DirectionRunExcess(const std::vector<std::pair<double,double>>& line,
+                                    double limit, size_t first = 0, size_t last = size_t(-1))
+    {
+        double excess = 0, length = 0, vx = 0, vy = 0;
+        bool touches = false;
+        const auto finish = [&]() { if (touches) excess += (std::max)(0., length - limit); };
+        for (size_t i = 1; i < line.size(); ++i) {
+            const double x = line[i].first - line[i-1].first, y = line[i].second - line[i-1].second;
+            const double span = std::hypot(x,y);
+            if (span < 1e-9) continue;
+            if (length && (std::abs(vx*y-vy*x) > 1e-7 * span || vx*x+vy*y <= 0)) {
+                finish(); length = 0; touches = false;
+            }
+            length += span; vx = x/span; vy = y/span;
+            touches |= i-1 >= first && i-1 < last;
+        }
+        finish();
+        return excess;
+    }
+
     struct Stats
     {
         int windows=0,monotonous=0;

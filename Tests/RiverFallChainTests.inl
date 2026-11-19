@@ -1,0 +1,198 @@
+    struct FrozenRiverFall
+    {
+        using Site = RandomMapGenerator::RiverFallSite;
+        static constexpr int z = 4, firstX = 28, lastX = 118, bankY = 72, width = 8, depth = 4;
+        static constexpr int centerY = bankY + width / 2;
+        static constexpr Site upper{48, bankY, width, 0}, lower{88, bankY, width, 0};
+        static constexpr uint32_t salt = 0xFA115u;
+    };
+
+    std::unique_ptr<RandomMapGenerator> MakeFrozenRiverFall()
+    {
+        using F = FrozenRiverFall;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(123u, 0, 100, 50);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 80;
+        cfg.roadDensity = 0;
+        LoadTheaterFixture(*map, 0);
+        const bool ready = map->GenerateMapBody(cfg) && map->waterTileIndex_ >= 0 && map->waterFamily4Base_[0] >= 0;
+        Check(ready, "temperate river-fall fixture loads its native water and mouth tiles");
+        if (!ready) return {};
+        map->baseLevel_ = F::z;
+        map->genCode_ = 1;
+        // Frozen six-cell wet strip flowing in +X. Both mouths use the
+        // four-cell-deep native family-0 layout.
+        ForCells(*map, [&](MapCell* cell, int x, int y) {
+            const bool water = x >= F::firstX && x <= F::lastX && y > F::bankY && y < F::bankY + F::width - 1;
+            cell->IsoTileTypeIndex = water ? map->waterTileIndex_ + 8 : 0;
+            cell->Level = F::z;
+            cell->Height = cell->SlopeIndex = cell->OverlayData = cell->AltFlags = 0;
+            cell->OverlayTypeIndex = -1;
+        });
+        return map;
+    }
+
+    bool CompleteFrozenRiverMouth(const RandomMapGenerator& map, const MapGenConnections::Audit& audit,
+        const FrozenRiverFall::Site& site, int datum)
+    {
+        constexpr int slots[] = {4, 3, 3, 1};
+        for (int i = 0; i < 4; ++i) {
+            const int tile = map.waterFamily4Base_[site.family] + slots[i] - 1;
+            const bool found = std::any_of(audit.pieces.begin(), audit.pieces.end(), [&](const auto& piece) {
+                return piece.complete && piece.x == site.x && piece.y == site.y + 2 * i
+                    && piece.datum == datum && piece.tile == tile;
+            });
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    void CheckFrozenRiverFallRouteEdits(const RandomMapGenerator& map, const MapGenConnections::Snapshot& reference)
+    {
+        using F = FrozenRiverFall;
+        using MapGenConnections::Snapshot;
+        using MapGenConnections::XY;
+        constexpr int middle = F::z + 4, wetY = F::bankY + 1;
+        const int water = map.waterTileIndex_ + 8;
+        const bool intact = map.riverFallWitness_.low == F::z && map.WaterLandformsIntact(reference);
+        Check(intact, "the recorded chain passes the water-landform guard used by bridge placement and repair");
+        if (!intact) return;
+
+        const auto reject = [&](const Snapshot& trial, const char* name, const char* message) {
+            const auto audit = MapGenConnections::Check(trial);
+            const bool mouths = CompleteFrozenRiverMouth(map, audit, F::upper, middle)
+                && CompleteFrozenRiverMouth(map, audit, F::lower, F::z)
+                && audit.Count("waterfall_body") == 0 && audit.Count("waterfall_water_plane") == 0;
+            const bool accepted = map.WaterLandformsIntact(trial);
+            Check(mouths, "the route control preserves both native mouths and their adjacent water planes");
+            Check(!accepted, message);
+            std::printf("RIVER-FALL-ROUTE %s mouths=%d accepted=%d\n", name, mouths, accepted);
+        };
+
+        // Cut one cross-section at the bridge's X coordinate. Both endpoints
+        // stay wet, and the upstream half still has more than 18 wet cells.
+        auto cut = reference;
+        constexpr int cutX = (F::upper.x + F::lower.x) / 2;
+        bool open = true;
+        for (int y = wetY; y < F::bankY + F::width - 1; ++y) {
+            auto& cell = cut.cells.at({cutX, y});
+            open &= cell.tile == water && cell.sub == 0 && cell.level == middle;
+            cell.tile = 0;
+        }
+        Check(open, "the cross-section edit cuts all six cells of open middle water");
+        reject(cut, "middle-cut", "the guard rejects a divided middle reach with two intact mouths");
+
+        // Route around each fall on dry land outside the stamped shore frames.
+        // The bypass changes datum once, so a same-level flood alone misses it.
+        for (const auto& site : {F::upper, F::lower}) {
+            auto bypass = reference;
+            const bool upper = site.x == F::upper.x;
+            const int low = upper ? middle : F::z;
+            const int beforeX = site.x - 3, afterX = site.x + F::depth + 2;
+            constexpr int bank = F::bankY - 3;
+            const auto openAt = [&](XY at, int level) {
+                const auto& cell = reference.cells.at(at);
+                return cell.tile == water && cell.sub == 0 && cell.level == level;
+            };
+            bool path = openAt({beforeX, wetY}, low + 4) && openAt({afterX, wetY}, low);
+            const auto addWater = [&](XY at, int level) {
+                auto& cell = bypass.cells.at(at);
+                path &= cell.tile == 0 && cell.sub == 0 && cell.ramp == 0;
+                cell.tile = water;
+                cell.level = level;
+            };
+            for (int x = beforeX; x <= afterX; ++x)
+                addWater({x, bank}, x < site.x ? low + 4 : low);
+            for (int y = bank + 1; y < wetY; ++y) {
+                addWater({beforeX, y}, low + 4);
+                addWater({afterX, y}, low);
+            }
+            Check(path, "the bypass connects both water levels through cells that were flat dry land");
+            reject(bypass, upper ? "upper-bypass" : "lower-bypass",
+                "the guard rejects an uninterrupted wet path around a complete fall across two datums");
+        }
+    }
+
+    void RiverFallChain()
+    {
+        using F = FrozenRiverFall;
+        using Site = F::Site;
+        using Plan = RandomMapGenerator::RiverFallPlan;
+        constexpr auto upper = F::upper, lower = F::lower;
+        constexpr int z = F::z, depth = F::depth, bankY = F::bankY, centerY = F::centerY;
+        constexpr CellStruct object{static_cast<int16_t>(upper.x + 1), centerY};
+        constexpr uint32_t salt = F::salt;
+
+        auto map = MakeFrozenRiverFall();
+        if (!map) return;
+        const bool built = map->BuildRiverFallChain(upper, lower, salt);
+        Check(built, "two native falls build on the frozen straight river");
+        if (built) {
+            const auto wet = [&](int x, int y, int level) {
+                const auto* cell = map->GetCellAt(x, y);
+                return map->IsRiverFallWater(cell) && cell->Level == level;
+            };
+            const auto wetRun = [&](int from, int to, int level) {
+                for (int x = from; x <= to; ++x) if (!wet(x, centerY, level)) return false;
+                return true;
+            };
+            Check(wetRun(F::firstX, upper.x - 1, z + 8), "the upstream wet run rises to z+8");
+            Check(wetRun(lower.x + depth, F::lastX, z), "the downstream wet run remains at z");
+            bool middle = wetRun(upper.x + depth, lower.x - 1, z + 4);
+            for (int y = bankY + 1; y < centerY; ++y)
+                middle = middle && wet(upper.x + depth, y, z + 4) && wet(lower.x - 1, y, z + 4);
+            Check(middle, "the upper outlet and lower inlet share the contiguous z+4 wet run");
+
+            const auto scene = map->CaptureTerrainConnections();
+            const auto audit = MapGenConnections::Check(scene);
+            Check(CompleteFrozenRiverMouth(*map, audit, upper, z + 4) && CompleteFrozenRiverMouth(*map, audit, lower, z)
+                && audit.Count("waterfall_body") == 0,
+                "each mouth has its full native cap-body-body-cap assembly at the intended datum");
+            CheckFrozenRiverFallRouteEdits(*map, scene);
+        }
+
+        auto blocked = MakeFrozenRiverFall();
+        if (!blocked) return;
+        // PlanRiverFall accepts this terrain object. The mouth stamp checks
+        // the object footprint when the upstream mouth is installed second.
+        blocked->terrainObjects_.emplace_back(object, "QA_RIVER_FALL_LOCK");
+        const auto saveBytes = [](const void* source, size_t size) {
+            std::vector<unsigned char> bytes(size);
+            std::memcpy(bytes.data(), source, size);
+            return bytes;
+        };
+        const auto cells = saveBytes(blocked->cellPool_, size_t(blocked->GetCellCount()) * sizeof(MapCell));
+        const auto work = saveBytes(blocked->GetWorkCells(), size_t(blocked->GetWorkCellCount()) * sizeof(WorkCell));
+        const auto rng = saveBytes(&blocked->RNG(), sizeof(R250Random));
+        const auto globalRng = saveBytes(&blocked->globalRng_, sizeof(R250Random));
+        const auto decoration = blocked->decorativeTerrain_;
+        const auto apron = blocked->waterfallApron_;
+        const bool rejected = !blocked->BuildRiverFallChain(upper, lower, salt);
+        Check(rejected, "an occupied second mouth rejects the entire fall chain");
+        const auto sameBytes = [](const auto& saved, const void* live) {
+            return std::memcmp(saved.data(), live, saved.size()) == 0;
+        };
+        const bool restored = sameBytes(cells, blocked->cellPool_) && sameBytes(work, blocked->GetWorkCells())
+            && sameBytes(rng, &blocked->RNG()) && sameBytes(globalRng, &blocked->globalRng_)
+            && decoration == blocked->decorativeTerrain_ && apron == blocked->waterfallApron_;
+        Check(restored, "second-mouth failure restores terrain, work cells, RNG, decoration and apron for both mouths");
+        if (!rejected || !restored) return;
+
+        // Replay the stages on the restored fixture to prove the blocker
+        // leaves the first stamp and the second site's replan viable.
+        const auto stamp = [&](const Site& site, const Plan& plan) {
+            for (const auto& xy : plan.raised) blocked->GetCellAt(xy.first, xy.second)->Level = plan.low + 4;
+            return blocked->BuildWaterfallMouth(site.x, site.y, site.family, site.width - 4, plan.low, blocked->genCode_);
+        };
+        Plan head, foot;
+        const bool initiallyPlanned = blocked->PlanRiverFall(upper, salt, head) && blocked->PlanRiverFall(lower, salt, foot)
+            && head.low == z && foot.low == z;
+        Check(initiallyPlanned, "both sites pass initial planning with the second-mouth object present");
+        if (!initiallyPlanned) return;
+        const bool firstStamped = stamp(lower, foot);
+        Check(firstStamped, "the downstream mouth installs before the second-mouth collision");
+        if (!firstStamped) return;
+        const bool replanned = blocked->PlanRiverFall(upper, salt, head) && head.low == z + 4;
+        Check(replanned, "the upstream site still plans on the raised middle plane");
+        if (replanned) Check(!stamp(upper, head), "the second native mouth stamp encounters the terrain object");
+    }

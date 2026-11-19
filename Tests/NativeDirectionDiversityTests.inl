@@ -1,6 +1,14 @@
     void NativeDirectionDiversity()
     {
         using Point=std::pair<double,double>;
+        Check(MapGenPathStyle::DirectionRunExcess({{0,0},{3,0},{6,0}},6)==0
+            && MapGenPathStyle::DirectionRunExcess({{0,0},{3,0},{6,0},{7,0}},6)==1,
+            "the six-cell direction limit includes adjacent images and their texture variants");
+        Check(std::abs(MapGenPathStyle::DirectionRunExcess({{0,0},{3,3},{5,5}},6)-(std::sqrt(50.)-6))<1e-9,
+            "diagonal repetition is measured in real native port distance");
+        Check(MapGenPathStyle::DirectionRunExcess({{0,0},{8,0},{8,2},{8,5}},6,1,3)==0
+            && MapGenPathStyle::DirectionRunExcess({{0,0},{5,0},{8,0}},6,1,2)==2,
+            "an edited arc checks its joins while unrelated context runs remain independent");
         MapGenPathStyle::DirectionCatalogue shore,cliff;
         const int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
         for(bool water:{false,true})for(int slot=1;slot<=(water?42:40);++slot) {

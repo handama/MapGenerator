@@ -2,7 +2,7 @@
     // its low dry frames exposed directly to water behind a shared back.
     // Reconnect complete native shore chains in the original shore band;
     // neither the cliff planes nor any pre-existing surface level may move.
-    bool RestoreLostCoastalShores(const Snapshot& reference,Snapshot& scene,unsigned seed,const Audit* knownReference=nullptr,bool* complete=nullptr)
+    bool RestoreLostCoastalShores(const Snapshot& reference,Snapshot& scene,unsigned seed,const Audit* knownReference=nullptr,bool* complete=nullptr,const std::set<XY>* requiredWet=nullptr)
     {
         if(complete)*complete=true;
         const auto kind=[](const Snapshot& s,const Cell& c) {
@@ -57,7 +57,8 @@
             for(const auto at:group){left=(std::min)(left,at.first);right=(std::max)(right,at.first);top=(std::min)(top,at.second);bottom=(std::max)(bottom,at.second);}
             left-=4;right+=4;top-=4;bottom+=4;
             const int datum=scene.cells.at(start).level;
-            const auto prior=Check(scene);const auto rules=ShoreClearance(scene,prior,datum);const auto previousBare=naked(scene);
+            const auto prior=Check(scene);auto rules=ShoreClearance(scene,prior,datum);const auto previousBare=naked(scene);
+            if (requiredWet) rules.wet.insert(requiredWet->begin(), requiredWet->end());
             struct Choice {Placement p;int cost;};std::vector<Choice> choices;
             std::set<std::tuple<int,int,int>> seen;
             for(const auto& source:sources) {
@@ -95,7 +96,7 @@
                 }
                 if(!bounded)continue;
                 for(const auto& f:trial.shapes.at(choice.p.tile).frames)trial.cells.at({choice.p.x+f.x,choice.p.y+f.y}).locked=true;
-                if(!JoinCoast(reference,trial,datum,seed+attempts*0x9E3779B1u,fringe))continue;
+                if(!JoinCoast(reference,trial,datum,seed+attempts*0x9E3779B1u,fringe,nullptr,0,false,3,requiredWet))continue;
                 for(auto& e:trial.cells)e.second.locked=scene.cells.at(e.first).locked;
                 auto after=Check(trial);
                 if(after.Count("shore_land_side") && FillShoreLandSides(trial,&after))after=Check(trial);

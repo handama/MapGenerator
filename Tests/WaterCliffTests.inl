@@ -50,6 +50,89 @@
         std::ofstream("MapGenerator/Release/WaterCliffQA/reference-approved.json")<<audit.Json();
     }
 
+    void WaterCliffPlateauJunction()
+    {
+        using namespace MapGenConnections;
+        auto map = WaterCliffTeachingMap();
+        const auto scene = map->CaptureTerrainConnections();
+        // W23 joins the dry back (-Y), W08 (+X) and S02 (-X).
+        constexpr Placement junction{50,72,170,0}, back{50,71,86,0};
+        constexpr Placement wetFace{52,73,155,0}, shore{48,73,90,0};
+        constexpr XY tail{51,74}; // Effective W23 frame 5, away from the anchor.
+
+        const auto saveBytes = [](const void* source, size_t size) {
+            std::vector<unsigned char> bytes(size);
+            std::memcpy(bytes.data(), source, size);
+            return bytes;
+        };
+        const auto cellBytes = saveBytes(map->cellPool_, size_t(map->GetCellCount()) * sizeof(MapCell));
+        const auto workBytes = saveBytes(map->GetWorkCells(), size_t(map->GetWorkCellCount()) * sizeof(WorkCell));
+        const auto rngBytes = saveBytes(&map->RNG(), sizeof(R250Random));
+        const auto globalRngBytes = saveBytes(&map->globalRng_, sizeof(R250Random));
+        const auto checkLive = [&](const char* message) {
+            const auto same = [](const auto& saved, const void* live) {
+                return std::memcmp(saved.data(), live, saved.size()) == 0;
+            };
+            Check(same(cellBytes, map->cellPool_) && same(workBytes, map->GetWorkCells())
+                && same(rngBytes, &map->RNG()) && same(globalRngBytes, &map->globalRng_), message);
+        };
+        const auto hasPiece = [](const Audit& audit, const Placement& wanted) {
+            return std::any_of(audit.pieces.begin(), audit.pieces.end(), [&](const Placement& p) {
+                return p.complete && p.x == wanted.x && p.y == wanted.y && p.tile == wanted.tile && p.datum == wanted.datum;
+            });
+        };
+
+        Snapshot cleared, trial;
+        const bool restored = StageReplacement(scene, {junction}, {}, cleared)
+            && StageReplacement(cleared, {}, {junction}, trial);
+        Check(restored, "the frozen W23 can be removed and restaged on its original footprint");
+        if (!restored) return;
+        const auto approved = MapGenConnections::Check(trial);
+        Check(hasPiece(approved, back) && hasPiece(approved, junction) && hasPiece(approved, wetFace) && hasPiece(approved, shore),
+            "the frozen C38, W23, W08 and S02 are complete at datum zero");
+        Check(approved.HardErrors() == 0 && ClosesChangedImages(cleared, trial, approved),
+            "W23 closes the ordinary back, wet face and shore in the restored junction");
+
+        const auto checkOpenBack = [&](const Snapshot& before, const Snapshot& after, const Placement& candidate,
+            int neighborTile, const char* message) {
+            const auto audit = MapGenConnections::Check(after);
+            const bool openBack = std::any_of(audit.issues.begin(), audit.issues.end(), [&](const Issue& issue) {
+                return issue.hard && issue.code == "cliff_port" && issue.x == junction.x && issue.y == junction.y
+                    && issue.tile == junction.tile && issue.otherTile == neighborTile && issue.expected == candidate.datum;
+            });
+            Check(hasPiece(audit, candidate) && openBack && !ClosesChangedImages(before, after, audit), message);
+        };
+
+        // C26 uses the same single back frame but has X-facing ports.
+        constexpr Placement turnedBack{50,71,74,0};
+        Snapshot turnedBase;
+        const bool turned = StageReplacement(cleared, {back}, {turnedBack}, turnedBase)
+            && StageReplacement(turnedBase, {}, {junction}, trial);
+        Check(turned, "C26 and W23 fit the original footprint at the original height");
+        if (turned) checkOpenBack(turnedBase, trial, junction, turnedBack.tile, "the turned C26 leaves a hard open W23 back port");
+        checkLive("wrong-direction W23 replay leaves live MapCell, WorkCell and RNG state unchanged");
+
+        auto raised = junction;
+        raised.datum += 4;
+        const bool higher = StageReplacement(scene, {junction}, {raised}, trial);
+        Check(higher, "all W23 frames can be staged one cliff level higher");
+        if (higher) checkOpenBack(scene, trial, raised, back.tile, "the higher W23 fails closure against C38 at datum zero");
+        checkLive("wrong-height W23 replay leaves live MapCell, WorkCell and RNG state unchanged");
+
+        const auto& orphan = scene.cells.at(tail);
+        Check(orphan.tile == junction.tile && orphan.sub == 5 && cleared.cells.at(tail).tile == 0,
+            "the occupancy control restores an effective non-anchor W23 frame");
+        auto occupied = cleared;
+        occupied.cells.at(tail) = orphan;
+        Check(!StageReplacement(occupied, {}, {junction}, trial), "W23 preflight rejects an orphan frame in its footprint");
+        checkLive("partial-occupancy W23 replay leaves live MapCell, WorkCell and RNG state unchanged");
+
+        auto protectedFootprint = cleared;
+        protectedFootprint.cells.at(tail).locked = true;
+        Check(!StageReplacement(protectedFootprint, {}, {junction}, trial), "W23 preflight rejects a protected frame in its footprint");
+        checkLive("protected-footprint W23 replay leaves live MapCell, WorkCell and RNG state unchanged");
+    }
+
     MapGenConnections::Audit CheckScene(const MapGenConnections::Snapshot& scene) {return MapGenConnections::Check(scene);}
 
     void WaterCliffIslands()

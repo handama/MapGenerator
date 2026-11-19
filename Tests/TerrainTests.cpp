@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <cstdint>
 #include <cwctype>
 #include <cstddef>
@@ -2139,6 +2139,8 @@ struct TerrainTests
     #include "WaterCliffTests.inl"
     #include "WaterfallFootTests.inl"
     #include "WaterfallPortTests.inl"
+    #include "RiverFallChainTests.inl"
+    #include "RiverFallBridgeTests.inl"
     #include "CoastalFeedbackTests.inl"
     #include "CoastalBackshoreTests.inl"
     #include "CoastalArtifactFeedbackTests.inl"
@@ -2153,6 +2155,7 @@ struct TerrainTests
     #include "BridgeOpportunityTests.inl"
     #include "DirectionStyleTests.inl"
     #include "NativeDirectionDiversityTests.inl"
+    #include "WadingFeedbackTests.inl"
     #include "NativeStripCompactionTests.inl"
     #include "ShoreArtifactFeedbackTests.inl"
     #include "DirectionReviewTests.inl"
@@ -2191,12 +2194,18 @@ struct TerrainTests
         broken=good;++broken.cells.at({100,74}).overlayData;
         Check(MapGenConnections::Check(broken).Count("wood_bridge_overlay")>0,"overlay frames retain the measured bridge orientation");
         const auto random=map->RNG();map->config_.slopeDensity=100;map->GenerateOrganicHills();
-        ForCells(*map,[&](MapCell*c,int xx,int yy){if(map->IsHighWoodBridgeClearance(xx,yy))Check(c->Level==good.cells.at({xx,yy}).level && !c->SlopeIndex,"maximum hill relief preserves all three lanes below elevated bridges");});
+        const int datumShift = map->baseLevel_ - good.baseLevel;
+        ForCells(*map, [&](MapCell* c, int xx, int yy) {
+            if (map->IsHighWoodBridgeClearance(xx, yy))
+                Check(c->Level == good.cells.at({xx, yy}).level + datumShift && !c->SlopeIndex,
+                    "maximum hill relief preserves all three lanes below elevated bridges");
+        });
         auto actual=map->RNG(),expected=random;Check(actual.Next()==expected.Next(),"bridge protection preserves the main random stream");
         // Restore the exact original layout, replacing just the two pairs of
         // heads by ordinary straight cliff chains. Generation must discover
         // these crossings without moving or reshaping their plateaux.
         const auto reset=[&]() {
+            map->baseLevel_ = good.baseLevel;
             map->placedBridges_.clear();map->hillFlatLevels_.clear();map->decorativeTerrain_.clear();
             map->structures_.clear();map->terrainObjects_.clear();
             for(const auto&e:good.cells){auto*c=map->GetCellAt(e.first.first,e.first.second);c->IsoTileTypeIndex=e.second.tile;c->Height=static_cast<uint8_t>(e.second.sub);c->Level=e.second.level;c->SlopeIndex=e.second.ramp;c->OverlayTypeIndex=-1;c->AltFlags=0;}
@@ -2236,7 +2245,9 @@ struct TerrainTests
         }
         std::printf("WOOD-BRIDGE-REFERENCE overlays=%d reference-hard=%d generated-heads=%d bridges=%zu hard=%d\n",count,audit.HardErrors(),heads,map->placedBridges_.size(),after.HardErrors());
         reset();map->config_.connectivity=100;
-        for(int yy=72;yy<=76;yy+=2)for(int xx=86;xx<=114;xx+=2)
+        // Keep the dry front's required apron. The opposite head still
+        // overlaps complete two-by-two water art at the end of the span.
+        for(int yy=72;yy<=76;yy+=2)for(int xx=88;xx<=114;xx+=2)
             map->PlaceWaterDetailTile(map->waterTileIndex_,xx|(yy<<16),0,4);
         WriteConnectionState(*map,"MapGenerator/Release/LocalTrailDetailQA/wood-water-before.state");
         map->PlaceHighWoodBridges();int overWater=0;
@@ -7131,6 +7142,8 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::WaterfallFlexibleCliffStarts,"WaterfallFlexibleCliffStarts");
     run(&TerrainTests::WaterfallDeltaReference,"WaterfallDeltaReference");
     run(&TerrainTests::NaturalWaterfallReference,"NaturalWaterfallReference");
+    run(&TerrainTests::RiverFallChain,"RiverFallChain");
+    run(&TerrainTests::RiverFallBridge,"RiverFallBridge");
     run(&TerrainTests::CoastFeedbackReference,"CoastFeedbackReference");
     run(&TerrainTests::CoastHillProtectionReference,"CoastHillProtectionReference");
     run(&TerrainTests::ConnectedStripMerging,"ConnectedStripMerging");
@@ -7144,6 +7157,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::WoodBridgeLandingReplay,"WoodBridgeLandingReplay");
     run(&TerrainTests::WoodBridgeReference,"WoodBridgeReference");
     run(&TerrainTests::WaterCliffReference,"WaterCliffReference");
+    run(&TerrainTests::WaterCliffPlateauJunction,"WaterCliffPlateauJunction");
     run(&TerrainTests::WaterCliffSeaCoastReplay,"WaterCliffSeaCoastReplay");
     run(&TerrainTests::WaterCliffSeaLayouts,"WaterCliffSeaLayouts");
     run(&TerrainTests::WaterCliffZeroConnectivity,"WaterCliffZeroConnectivity");
@@ -7175,6 +7189,12 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::ShoreArtifactFeedback,"ShoreArtifactFeedback");
     run(&TerrainTests::NativeStripCompaction,"NativeStripCompaction");
     run(&TerrainTests::NativeDirectionDiversity,"NativeDirectionDiversity");
+    run(&TerrainTests::NativeWaterBridgeCrossings,"NativeWaterBridgeCrossings");
+    run(&TerrainTests::EarlyNativeCliffDiversity,"EarlyNativeCliffDiversity");
+    run(&TerrainTests::LongWadingRiverBank,"LongWadingRiverBank");
+    run(&TerrainTests::FrozenRiverCliffPlateauFusion,"FrozenRiverCliffPlateauFusion");
+    run(&TerrainTests::WaterCliffToeResidue,"WaterCliffToeResidue");
+    run(&TerrainTests::UnseamedWaterCliffPocket,"UnseamedWaterCliffPocket");
     run(&TerrainTests::DirectionStyleMetric,"DirectionStyleMetric");
     run(&TerrainTests::ContourDirectionStyle,"ContourDirectionStyle");
     run(&TerrainTests::ShoreIsland251179750,"ShoreIsland251179750");
