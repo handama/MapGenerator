@@ -395,20 +395,31 @@ void RandomMapGenerator::MergePlateauWaterContacts()
                 }
             }
             DiagLog("PLATEAU-FUSION cut-axis=%d,%d coast=%zu inland=%zu", axis.x, axis.y, cuts[0].size(), cuts[1].size());
-            for (size_t a = 0; a < cuts[0].size(); ++a) for (size_t b = 0; b < cuts[1].size(); ++b) {
-                const auto& c = cuts[0][a]; const auto& i = cuts[1][b];
+            const auto consider = [&](const PlateauWallCut& c, const PlateauWallCut& i, int extraRank) {
+                if (&c == &i) return;
                 const int aligned = std::abs(c.alongLow - i.alongLow) + std::abs(c.alongHigh - i.alongHigh);
-                if (aligned > 12) continue;
+                if (aligned > 12) return;
                 const int g0 = normal(c.line.front()) - normal(i.line.front());
                 const int g1 = normal(c.line.back()) - normal(i.line.back());
-                if (g0 < 1 || g1 < 1 || g0 > 19 || g1 > 19) continue;
+                if (g0 < 1 || g1 < 1 || g0 > 19 || g1 > 19) return;
                 const int width = (std::min)(c.alongHigh, i.alongHigh) - (std::max)(c.alongLow, i.alongLow);
                 const int setback = (std::max)(normal(i.line.front()), normal(i.line.back()));
-                if ((std::min)(normal(c.line.front()), normal(c.line.back())) <= setback) continue;
+                if ((std::min)(normal(c.line.front()), normal(c.line.back())) <= setback) return;
                 const auto pointsIntoGap = [&](Port p, int direction) { return axis.Normal(DX[p.dir], DY[p.dir]) == direction; };
                 const int suitableEnds = pointsIntoGap(c.line.front(), 1) + pointsIntoGap(c.line.back(), 1)
                     + pointsIntoGap(i.line.front(), -1) + pointsIntoGap(i.line.back(), -1);
-                choices.push_back({axis, c, i, (g0 + g1) * 5 + aligned * 7 - width * 13 - suitableEnds * 8});
+                choices.push_back({axis, c, i,
+                    extraRank + (g0 + g1) * 5 + aligned * 7 - width * 13 - suitableEnds * 8});
+            };
+            for (size_t a = 0; a < cuts[0].size(); ++a) for (size_t b = 0; b < cuts[1].size(); ++b)
+                consider(cuts[0][a], cuts[1][b], 0);
+            if (cuts[0].empty()) {
+                // A river bank built only from dry cliff has no water-side wall
+                // to pair with, so its contact plateau can never be spliced
+                // back into the massif behind it.  Pair two inland cuts
+                // instead; ranked behind real coast/inland pairs.
+                for (size_t a = 0; a < cuts[1].size(); ++a) for (size_t b = 0; b < cuts[1].size(); ++b)
+                    consider(cuts[1][a], cuts[1][b], 1000);
             }
         }
         constexpr size_t attempts = 32;

@@ -42,6 +42,21 @@ QA 使用独立的 Release /O2 对象，保存在 `MapGenerator/Release/TerrainQ
 
 `-TimingLogDirectory` 可指定包含历史 `CASE END` 行的日志目录；新用例使用历史中位耗时估算。分配计划写入该标签的 `Isolated/dispatch-plan.json`。这些是并行 QA 耗时估计，不能当作单进程地图生成性能。生成器的私有 `.inl` 实现也计入构建签名，修改后不会复用旧驱动。
 
+## 丰富度与块结构指标
+
+`hard=0` 只说明没违规——一张全平空地也是 `hard=0`。`AnalyzeTerrainMetrics.py` 从 `.state` 和剧场 INI 重算「到底建成了什么」：地形块种类、各角色（悬崖/涉水崖/岸/坡/瀑布/水）格数与类型数、用真实 `IsoFootprint` 还原的悬崖/涉水崖/岸块数与槽位分布、高度分层、单调度、水域形状，以及半铺块和错 sub 这类硬审计看不到的伤。
+
+```powershell
+# 导出一张成品的指标，再查看另一张图触发了哪些单图差异规则
+python MapGenerator/Tools/AnalyzeTerrainMetrics.py map.state --json base.metrics.json
+python MapGenerator/Tools/AnalyzeTerrainMetrics.py new.state --baseline base.metrics.json
+
+# 反例门禁：成品图清成全平空地后必须 exit 1
+python MapGenerator/Tools/AnalyzeTerrainMetrics.py blank.state --baseline base.metrics.json
+```
+
+面积量按每千格密度报告，`types` 是实际使用的类别数。基线 JSON 带 `schema`，升级工具后须重新生成基线。流程重排时对每张图导出指标，按相同尺寸和参数组汇总，结合成功率、地貌出现率及整图评阅判定质量。单图 `--baseline` 退出码适用于定向对照与反例测试。[验收契约中的地貌丰富度与性能](../docs/验收契约.md#地貌丰富度与性能)
+
 ## 海岸与小路的性能对照
 
 先运行 `RunTerrainQuality.ps1 -BuildOnly`，再单独测量。性能脚本固定一个 CPU 核心，逐个进程运行；默认每个输入在同一进程中生成三次，记录各阶段、中位数、最差值、程序和整图快照 SHA256。完整连接检查及状态保存放在生成计时之外。它不启用额外的 QA 局部/整图交叉检查；交付验证仍用上面的全量回归。
