@@ -492,139 +492,26 @@ static void OnGenerate(HWND hWnd)
     // roll 出 0 时内陆/山地走"全陆地"分支（对应原版 this[19]==0 跳过 sub_59C580）。
     cfg.waterAmount = cfg.global.waterAmount;
 
-    // 调用地形生成主体（对应 sub_599650）
-    bool ok = rmg.GenerateMapBody(cfg);
-
-    // 地形生成分派（对应 sub_598960 @ 0x598aed - 0x598b0d）：
-    //   LandType 3/4 且水量(this[19])非零 → sub_59C580 特殊地形（骨架）
-    //   其余                              → sub_59A6C0 常规地形（第 1/2 段）
-    wchar_t pathText[160];
-    StringCchCopyW(pathText, ARRAYSIZE(pathText), L"未执行");
-    if (ok)
+    const auto generation = rmg.GenerateMap(cfg);
+    wchar_t pathText[160] = {};
+    if (generation.Succeeded())
     {
-        if (cfg.landType == RmLandType::Inland || cfg.landType == RmLandType::Mountainous)
+        switch (generation.terrain)
         {
-            if (rmg.GetWaterAmount() != 0)
-            {
-                rmg.GenerateSpecialTerrain(); 
-                // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("GenerateSpecialTerrain");    // sub_59C580
-                StringCchPrintfW(pathText, ARRAYSIZE(pathText),
-                    L"sub_59C580 特殊地形（骨架，水量=%d）", rmg.GetWaterAmount());
-            }
-            else
-            {
-                StringCchCopyW(pathText, ARRAYSIZE(pathText),
-                    L"跳过（水量=0，全陆地图）");
-            }
-        }
-        else
-        {
-            rmg.GenerateTerrain();              // sub_59A6C0
-            StringCchPrintfW(pathText, ARRAYSIZE(pathText),
-                L"sub_59A6C0 常规地形（淹水 %d 格）", rmg.GetCellCount());
+        case MapTerrainBranch::Dry:
+            StringCchCopyW(pathText, ARRAYSIZE(pathText), L"全陆地图（水量=0）");
+            break;
+        case MapTerrainBranch::InlandWater:
+            StringCchPrintfW(pathText, ARRAYSIZE(pathText), L"内陆水域（水量=%d）",
+                             rmg.GetWaterAmount());
+            break;
+        case MapTerrainBranch::Ocean:
+            StringCchPrintfW(pathText, ARRAYSIZE(pathText), L"海洋地形（%d 个地图单元）",
+                             rmg.GetCellCount());
+            break;
         }
 
-        // sub_598960 @ 0x598b14: the water-detail pass runs for every land
-        // type, unconditionally, right after the dispatch above.
-        rmg.DecorateWaterTiles();               // sub_59C630
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("DecorateWaterTiles");
-
-        // 进度阶梯。vanilla 的 sub_643C50 tick 位置见 5994B0_Done.c；
-        // 55% 与 60% 之间原版只夹了一段对话框泵，所以这里连续报两次。
-        rmg.ReportProgress(55);                 // 0x598B4B
-        rmg.ReportProgress(60);                 // 0x598BD1
-
-        // sub_598960 @ 0x598C24: the Init-regions stage runs next, again for
-        // every land type (0x598C24 - 0x598D42).
-        rmg.InitRegions();                      // 0x598C24
-        rmg.ReportProgress(65);                 // 0x598D34
-
-        // sub_598960 @ 0x598D44: the Making-regions stage follows (0x598D44 -
-        // 0x598E1E). Its cliff / region-merge / ramp chain is LandType 3/4 only;
-        // the trailing placeholder fill runs for every land type.
-        rmg.MakeRegions();                      // 0x598D44
-        // 原版的 70% tick（0x598DBA）落在本阶段的悬崖链与绿地填充之间；端口把
-        // 这两半合在 MakeRegions 里，所以 tick 放在其后。
-        rmg.ReportProgress(70);                 // 0x598DBA
-
-        // sub_598960 @ 0x598E1F: "Recalculating cell attributes" (0x598E1F -
-        // 0x598E9E). Runs for every land type and is repeated three more times
-        // further down the vanilla flow.
-        rmg.RecalculateCellAttributes();        // 0x598E1F
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("RecalculateCellAttributes_1");
-        rmg.ReportProgress(75);                 // 0x598E99
-
-        // sub_598960 @ 0x598E9E: "Creating starting points" (0x598E9E -
-        // 0x598EBE). A retry loop over its two steps; the steps themselves are
-        // still shells in this port.
-        rmg.CreateStartingPoints();             // 0x598E9E
-
-        // sub_598960 @ 0x598EBF: "Adding tech buildings" (0x598EBF - 0x598EE4).
-        // Skipped only for LandType_Archipelago (0); every other land type,
-        // including the Inland / Mountainous maps this port targets, runs it.
-        rmg.AddTechBuildings();                 // 0x598EBF
-
-        // sub_598960 @ 0x598EE5: "Creating tiberium" (0x598EE5 - 0x598FB7).
-        // Grows the ore / gem fields, then tears the region system down.
-        rmg.AddTiberium();                      // 0x598EE5
-
-        // sub_598960 @ 0x598FB8: "Recalculating cell attributes" again -
-        // the 2nd of the four passes (0x598FB8 - 0x599129). Same walk as the
-        // first call; the UI / session tail that follows it is not ported.
-        rmg.RecalculateCellAttributes();        // 0x598FB8
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("RecalculateCellAttributes_2");
-        rmg.ReportProgress(80);                 // 0x59902C
-        rmg.ReportProgress(85);                 // 0x5990D1
-
-        // sub_598960 @ 0x59912A: "Recalculating cell attributes" a third
-        // time (0x59912A - 0x599170), right before the hills stage. Same walk;
-        // only the psub_48D1D0 callback follows it, and that is not ported.
-        rmg.RecalculateCellAttributes();        // 0x59912A
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("RecalculateCellAttributes_3");
-
-        // sub_598960 @ 0x599171: "Creating hills" (0x599171 - 0x599214).
-        // The stage's six-step body is in place; every step is still a stub.
-        rmg.CreateHills();                      // 0x599171
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("CreateHills");
-        rmg.ReportProgress(90);                 // 0x5991BC
-
-        // sub_598960 @ 0x599215: "Creating LATs, rocks etc"
-        // (0x599215 - 0x599353). The stage's four-step body is in place;
-        // every step is still a stub.
-        rmg.CreateLATs();                       // 0x599215
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("CreateLATs");
-        rmg.ReportProgress(95);                 // 0x5992EE
-
-        // sub_598960 @ 0x599354: the fourth "Recalculating cell attributes"
-        // pass (0x599354 - 0x5993A0). Same walk as the second and third calls;
-        // the two engine-side calls that close the slice (sub_722D00 /
-        // sub_722240, the tiberium growth + spread logic rebuild) are not ported.
-        rmg.RecalculateCellAttributes();        // 0x599354
-        // [SNAPSHOT-OFF] rmg.SaveStageSnapshot("RecalculateCellAttributes_4");
-
-        // [移植侧] 瓦片全部定型后，剔除落在水面/悬崖上的树并让出生点周围
-        // 少放树（必须在第 4 次重算之后，此时多格水/崖片已铺满）。
-        rmg.PruneTerrainTrees();
-
-        // sub_598960 @ 0x5993A5: the "RMG: Cleanup" teardown (0x5993A5 -
-        // 0x59944C). A pure release; it changes nothing about the finished map.
-        rmg.Cleanup();                          // 0x5993A5
-
-        // sub_598960 @ 0x599451: the "RMG: Compute Radar Image" stage
-        // (0x599451 - 0x599477). Builds the radar image (MapGenRadar.cpp) with
-        // FinalAlert 2's own minimap algorithm and writes it to
-        // radar_preview.png; the pixels are handed to the preview panel below.
-        rmg.ComputeRadarImage();                // 0x599451
-
-        // sub_598960 @ 0x59947E: the "RMG: Done" stage (0x59947E - 0x59951A),
-        // the last stage of the main flow: the 100% progress tick, the
-        // "RMG: Done" banner and the local progress bar teardown - see
-        // MapGenDone.cpp for how each maps onto the port. It ends by detaching
-        // the progress sink, so it stays the last call.
-        rmg.Done();                             // 0x59947E
-
-        // 把这一轮算出的雷达底图交给预览区。ComputeRadarImage 已经同时把它写成了
-        // 程序目录下的 radar_preview.png。
+        rmg.ComputeRadarImage();
         SetRadarBitmap(rmg.GetRadarImage());
 
         // ---- 落盘：把这一轮的结果写成 .map -------------------------------
@@ -669,9 +556,10 @@ static void OnGenerate(HWND hWnd)
     g_progressWindow = nullptr;
 
     wchar_t text[1024];
-    if (!ok)
+    if (!generation.Succeeded())
     {
-        StringCchPrintfW(text, ARRAYSIZE(text), L"地形生成失败！");
+        StringCchPrintfW(text, ARRAYSIZE(text), L"地形生成失败（%hs）\n%hs",
+                         MapGenerationStageName(generation.stage), generation.reason.c_str());
     }
     else
     {

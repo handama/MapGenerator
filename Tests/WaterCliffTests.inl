@@ -109,7 +109,26 @@
         const bool turned = StageReplacement(cleared, {back}, {turnedBack}, turnedBase)
             && StageReplacement(turnedBase, {}, {junction}, trial);
         Check(turned, "C26 and W23 fit the original footprint at the original height");
-        if (turned) checkOpenBack(turnedBase, trial, junction, turnedBack.tile, "the turned C26 leaves a hard open W23 back port");
+        if (turned)
+        {
+            checkOpenBack(turnedBase, trial, junction, turnedBack.tile, "the turned C26 leaves a hard open W23 back port");
+            auto originalSeam = scene;
+            const XY edit{back.x, back.y};
+            for (auto& entry : originalSeam.cells)
+                entry.second.locked = entry.first != edit;
+            auto changedSeam = originalSeam;
+            changedSeam.cells.at(edit) = trial.cells.at(edit);
+            Issue failure;
+            Check(ValidateSelectionTerrain(originalSeam, originalSeam, failure),
+                "selection preflight accepts the C38 back against the retained W23");
+            Check(changedSeam.cells.at({junction.x, junction.y}).locked
+                && !ValidateSelectionTerrain(originalSeam, changedSeam, failure)
+                && failure.code == "cliff_port" && failure.otherTile == turnedBack.tile
+                && originalSeam.cells.at({failure.x, failure.y}).locked,
+                "selection preflight rejects a complete turned back against the unchanged W23");
+            std::printf("SELECTION seam=%s at=(%d,%d) retained_w23=(%d,%d)\n",
+                failure.code.c_str(), failure.x, failure.y, junction.x, junction.y);
+        }
         checkLive("wrong-direction W23 replay leaves live MapCell, WorkCell and RNG state unchanged");
 
         auto raised = junction;
@@ -134,6 +153,39 @@
     }
 
     MapGenConnections::Audit CheckScene(const MapGenConnections::Snapshot& scene) {return MapGenConnections::Check(scene);}
+
+    void IslandShoreGap()
+    {
+        using namespace MapGenConnections;
+        Snapshot scene;
+        Shape water;
+        water.tile = 322;
+        water.slot = 9;
+        water.kind = Kind::Water;
+        water.width = water.height = 1;
+        water.frames.push_back({0, 0, 0, 0, 0, 9});
+        scene.shapes[water.tile] = water;
+        // A lower shelf remains joined to ordinary ground along its back.
+        // Its open edge still needs shore art even though the shelf is not
+        // an isolated ground pocket.
+        for (int y = 0; y < 5; ++y) {
+            scene.cells[{0, y}] = {0, 0, 2};
+            scene.cells[{1, y}] = {493, 0, 2};
+            scene.cells[{2, y}] = {water.tile, 0, 2};
+        }
+        Audit audit;
+        AuditIslandShoreCell(scene, {1, 2}, scene.cells.at({1, 2}), audit);
+        Check(audit.HardErrors() == 1 && audit.Count("island_shore_gap") == 1,
+            "an exposed island shelf is a shoreline defect even beside a connected lower floor");
+        Shape shore = water;
+        shore.tile = 89;
+        shore.kind = Kind::Shore;
+        scene.shapes[shore.tile] = shore;
+        scene.cells.at({2, 2}).tile = shore.tile;
+        Audit covered;
+        AuditIslandShoreCell(scene, {1, 2}, scene.cells.at({1, 2}), covered);
+        Check(!covered.HardErrors(), "a native shoreline frame closes the bare water edge");
+    }
 
     void WaterCliffIslands()
     {
@@ -225,6 +277,102 @@
         Check(wetHeads==2 && map->placedBridges_.size()==2 && overlays==58 && wetOverlays>40 && audit.HardErrors()==0,
             "both water-front/land-back wood bridges generate at the shared twenty-nine-cell maximum span");
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/wood-max.state");std::ofstream("MapGenerator/Release/WaterCliffQA/wood-max.json")<<audit.Json();
+        std::map<MapGenConnections::XY, std::pair<int, int>> deck;
+        ForCells(*map, [&](MapCell* cell, int x, int y) {
+            if (map->IsHighWoodBridgeClearance(x, y) && map->IsWaterTile(cell))
+                deck[{x, y}] = {cell->OverlayTypeIndex, cell->Level};
+        });
+        Check(deck.size() > static_cast<size_t>(wetOverlays), "the fixture has water below the side lanes as well as the deck overlay");
+        map->DecorateWaterTiles();
+        for (const auto& entry : deck) {
+            const auto* cell = map->GetCellAt(entry.first.first, entry.first.second);
+            const bool sameDeck = cell->OverlayTypeIndex == entry.second.first && cell->Level == entry.second.second;
+            Check(sameDeck && map->IsWaterTile(cell) && cell->IsoTileTypeIndex != map->WaterFillTile(),
+                "all deck lanes use final water art without moving the overlay or changing the water plane");
+        }
+        Check(map->AuditTerrainConnections().HardErrors() == 0, "the final deck underlay passes the terrain audit");
+        WriteConnectionState(*map, "MapGenerator/Release/WaterCliffQA/wood-max-smoothed.state");
+    }
+
+    void WaterCliffValleyBridge()
+    {
+        using namespace MapGenConnections;
+        using namespace MapGenWoodBridges;
+        const std::filesystem::path out("MapGenerator/Release/WaterCliffValleyBridgeQA");
+        std::filesystem::create_directories(out);
+        constexpr int front = 90, datum = 0;
+        for (const int span : {1, 5}) {
+            const int back = front + span + 3;
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(317, 0, 100, 60);
+            cfg.overrideMapWidth = 80;
+            cfg.overrideMapHeight = 120;
+            cfg.connectivity = 25;
+            LoadTheaterFixture(*map, 0);
+            Check(map->GenerateMapBody(cfg), "the direct wet cliff bridge field initializes");
+            LoadRampAttrs(*map);
+            map->baseLevel_ = datum;
+            // The two teaching maps use a wet Ovrpsb05 front and a shared
+            // Ovrpsb06 back. Give those native heads complete continuous banks.
+            ForCells(*map, [&](MapCell* cell, int x, int y) {
+                const bool river = y > front && y < back;
+                cell->IsoTileTypeIndex = river ? map->waterTileIndex_ + 8 : 0;
+                cell->Level = river ? datum : datum + 4;
+                cell->Height = cell->SlopeIndex = cell->AltFlags = 0;
+                cell->OverlayTypeIndex = -1;
+                map->WorkAt(x, y) = WorkCell();
+            });
+            ForCells(*map, [&](MapCell*, int x, int y) {
+                if (y == front)
+                    map->PlaceWaterDetailTile(map->waterCliffsIndex_ + 7, x | (y << 16), datum, 4);
+                if (y == back)
+                    map->PlaceWaterDetailTile(map->shoreTileIndex_ + 25, x | (y << 16), datum, 4);
+            });
+            const auto stem = out / (std::to_string(span) + "-cell-wet-bridge");
+            const auto before = map->AuditTerrainConnections();
+            Check(before.HardErrors() == 0, "both complete valley walls end in native wet ground");
+            WriteConnectionState(*map, stem.string() + "-before.state");
+            std::ofstream(stem.string() + "-before.json") << before.Json();
+            if (before.HardErrors()) continue;
+
+            map->PlaceHighWoodBridges(false, false);
+            map->ProtectWoodBridgeLandings();
+            map->RecalculateCellAttributes();
+            const auto scene = map->CaptureTerrainConnections();
+            const auto audit = map->AuditTerrainConnections(scene, nullptr);
+            int deck = 0, underWater = 0, heads = 0;
+            XY upLanding{}, downLanding{};
+            auto blocked = map->OccupiedLandCells(scene);
+            for (const auto& p : audit.pieces) {
+                const auto& art = scene.shapes.at(p.tile);
+                if (!p.complete || art.kind != Kind::WoodBridge) continue;
+                for (const auto& frame : art.frames) blocked.emplace(p.x + frame.x, p.y + frame.y);
+                if (art.slot == 5) { upLanding = {p.x + 2, p.y - 1}; ++heads; }
+                if (art.slot == 6) { downLanding = {p.x + 2, p.y + 2}; ++heads; }
+            }
+            ForCells(*map, [&](MapCell* cell, int x, int y) {
+                if (map->IsHighWoodBridgeClearance(x, y)) blocked.emplace(x, y);
+                if (cell->OverlayTypeIndex != OverlayY) return;
+                ++deck;
+                underWater += map->IsWaterTile(cell);
+            });
+            const bool approach = heads == 2
+                && LandRouteParents(scene, upLanding, blocked).count({upLanding.first, upLanding.second - 15})
+                && LandRouteParents(scene, downLanding, blocked).count({downLanding.first, downLanding.second + 15});
+            const auto* center = map->GetCellAt(upLanding.first, front + 2);
+            bool channel = heads == 2 && center && center->OverlayTypeIndex == OverlayY;
+            for (int x = upLanding.first - 8; x <= upLanding.first + 8 && channel; ++x) {
+                const auto* cell = map->GetCellAt(x, front + 2);
+                channel = cell && cell->Level == center->Level && !cell->SlopeIndex
+                    && (map->IsWaterTile(cell) || (cell->IsoTileTypeIndex == map->woodBridgeSetIndex_ + 4 && cell->Height >= 10));
+            }
+            std::printf("WET-VALLEY-BRIDGE span=%d overlays=%d open-water=%d heads=%d banks=%d channel=%d hard=%d\n",
+                span, deck, underWater, heads, approach, channel, audit.HardErrors());
+            Check(deck == span && underWater == span - 1 && approach && channel && audit.HardErrors() == 0,
+                "the wet span crosses the river and both heads walk back to their own high banks");
+            WriteConnectionState(*map, stem.string() + ".state");
+            std::ofstream(stem.string() + ".json") << audit.Json();
+        }
     }
 
     void WaterCliffMaps()
@@ -235,10 +383,10 @@
             auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(seed,0,100,seed==44556677u?100:75);
             cfg.overrideMapWidth=100;cfg.overrideMapHeight=150;cfg.connectivity=100;cfg.SetEditorControls(40,40,false,0);
             LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"complete water-cliff map initializes");LoadRampAttrs(*map);
-            map->GenerateSpecialTerrain();map->DecorateWaterTiles();map->InitRegions();map->MakeRegions();
+            map->GenerateSpecialTerrain();map->PrepareWaterShores();map->InitRegions();map->MakeRegions();
             WriteConnectionState(*map,out/(std::to_string(seed)+"-regions.state"));
-            map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();
-            map->RecalculateCellAttributes();map->CreateHills();map->CreateLATs();map->RecalculateCellAttributes();map->PruneTerrainTrees();map->Cleanup();map->Done();
+            map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();map->FinishRegionPlanning();
+            map->RecalculateCellAttributes();map->PlanLandStructure();ReplayLegacySurface(*map);map->RecalculateCellAttributes();map->PruneTerrainTrees();map->Cleanup();map->Done();
             const auto audit=map->AuditTerrainConnections();int wet=0,joins=0;
             ForCells(*map,[&](MapCell*c,int,int){wet+=c->IsoTileTypeIndex>=map->waterCliffsIndex_ && c->IsoTileTypeIndex<map->waterCliffsIndex_+28;
                 joins+=!c->Height && c->IsoTileTypeIndex>=map->waterCliffsIndex_+22 && c->IsoTileTypeIndex<map->waterCliffsIndex_+28;});
@@ -256,9 +404,11 @@
         cfg.overrideMapWidth=100;cfg.overrideMapHeight=150;cfg.connectivity=100;
         LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"fixed natural coast initializes");LoadRampAttrs(*map);
         map->baseLevel_=0;map->terrainObjects_.clear();map->structures_.clear();map->startingPoints_.clear();
-        ForCells(*map,[&](MapCell*c,int x,int y){c->IsoTileTypeIndex=y>=130?map->waterTileIndex_:0;c->Height=c->SlopeIndex=0;c->Level=0;c->AltFlags=0;
+        // Seed the unpainted half sea with the same one-cell water
+        // images used by production before its final smoothing pass.
+        ForCells(*map,[&](MapCell*c,int x,int y){c->IsoTileTypeIndex=y>=130?map->WaterFillTile():0;c->Height=c->SlopeIndex=0;c->Level=0;c->AltFlags=0;
             c->OverlayTypeIndex=-1;map->WorkAt(x,y).Byte(69)=map->WorkAt(x,y).Byte(71)=0;map->WorkAt(x,y).data[14]=y>=130?7:0;});
-        Check(map->SmoothWaterBody(7,0,true),"the original coast is tiled before cliff placement");map->DecorateWaterTiles();
+        Check(map->BuildWaterShore(7,0,true),"the original coast is tiled before cliff placement");map->PrepareWaterShores();
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/natural-coast-before.state");
         const auto before=map->CaptureTerrainConnections();Check(MapGenConnections::Check(before).HardErrors()==0,"the unchanged natural shoreline is legal");
         RandomMapGenerator::s_bDiagLogEnabled=true;RandomMapGenerator::s_diagDir_=std::filesystem::absolute("MapGenerator/Release/WaterCliffQA").wstring()+L"/";
@@ -281,7 +431,7 @@
         cfg.overrideMapWidth=100;cfg.overrideMapHeight=150;
         LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"high-water continent initializes");LoadRampAttrs(*map);
         RandomMapGenerator::s_bDiagLogEnabled=true;RandomMapGenerator::s_diagDir_=std::filesystem::absolute("MapGenerator/Release/WaterCliffQA").wstring()+L"/";
-        map->GenerateSpecialTerrain();map->DecorateWaterTiles();RandomMapGenerator::s_bDiagLogEnabled=false;
+        map->GenerateSpecialTerrain();map->PrepareWaterShores();RandomMapGenerator::s_bDiagLogEnabled=false;
         int water=0,total=0;ForCells(*map,[&](MapCell*c,int,int){++total;water+=map->IsWaterTile(c);});
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/high-water.state");const auto audit=map->AuditTerrainConnections();
         std::ofstream("MapGenerator/Release/WaterCliffQA/high-water.json")<<audit.Json();
@@ -341,6 +491,41 @@
         Check(built>0 && joins>0 && wet>0 && ramps>0 && audit.HardErrors()==0,"natural half-sea coasts include wet/dry transitions and a native small ramp");
     }
 
+    void SeaShoreBoundaryReplay()
+    {
+        // Preview seed 533546389 left one shore port three cells from the
+        // playable boundary on otherwise recoverable sea outlines.
+        constexpr uint32_t globalSeed = 3623435498u;
+        constexpr uint32_t mapSeed = 1490983714u;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto settings = map->GetSettings();
+        settings.MinTiberium = settings.MaxTiberium = 0;
+        settings.VegetationMinimums.assign(5, 37);
+        settings.VegetationMaximums.assign(5, 37);
+        map->SetSettings(settings);
+        auto cfg = Config(mapSeed, 0, 100, 100);
+        cfg.global = map->RollGlobalOptions(globalSeed);
+        cfg.randomSeed = cfg.global.seed04C;
+        cfg.global.cliffDensity = cfg.global.waterAmount = 100;
+        cfg.landType = RmLandType::Inland;
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        cfg.playerCount = 2;
+        cfg.connectivity = 100;
+        cfg.SetEditorControls(83, 37, false, 100);
+        LoadTheaterFixture(*map, 0);
+        const bool initialized = map->GenerateMapBody(cfg);
+        Check(initialized, "the recorded sea and river layout initializes");
+        if (!initialized) return;
+        LoadRampAttrs(*map);
+        map->GenerateSpecialTerrain();
+        int wet = 0, total = 0;
+        ForCells(*map, [&](MapCell* cell, int, int) { wet += map->IsWaterTile(cell); ++total; });
+        Check(map->seaWaterCode_ >= 0 && map->plannedRiverPaths_ > 0 && std::abs(wet * 100 - total * 50) <= total,
+            "the river and native shore close against the map edge at the requested sea coverage");
+        Check(map->AuditTerrainConnections().HardErrors() == 0, "the recovered sea has complete native shoreline ports");
+    }
+
     void WaterCliffZeroConnectivity()
     {
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(52791,0,100,100);
@@ -349,6 +534,24 @@
         Check(ReplayConnectionState(*map,"MapGenerator/Tests/Fixtures/WaterCliffs/half-sea-52791-before.state",true,true)==0,"the original coast has no hard error");
         map->PlaceWaterCliffs();int ramps=0;ForCells(*map,[&](MapCell*c,int,int){ramps+=map->IsBigRampPiece(c);});
         Check(ramps==0 && map->placedBridges_.empty() && map->AuditTerrainConnections().HardErrors()==0,"coastal plateaus also respect zero connectivity without adding a ramp or bridge");
+    }
+
+    bool PlanEdgeBasinForTest(RandomMapGenerator& map)
+    {
+        // Exercise the edge-basin planner directly. The density slider now
+        // calls it only when ordinary river and lake footprints are too small.
+        ++map.genCode_;
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            RandomMapGenerator::RiverCourse course;
+            int start = 0;
+            if (!map.GenerateRiver(&start, 0.0, false, &course.stations, nullptr, &course.outlet))
+                continue;
+            ++map.genCode_;
+            map.riverCourses_.push_back(std::move(course));
+            ++map.plannedRiverPaths_;
+            break;
+        }
+        return map.GenerateCoastalSea(map.cellCount_ / 2);
     }
 
     void WaterCliffSeaLayouts()
@@ -366,11 +569,13 @@
             cfg.overrideMapWidth=100;cfg.overrideMapHeight=150;cfg.SetEditorControls(40,40,false,0);
             auto map=std::make_unique<RandomMapGenerator>();LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"the selected sea layout initializes");LoadRampAttrs(*map);
             RandomMapGenerator::s_bDiagLogEnabled=true;RandomMapGenerator::s_diagDir_=std::filesystem::absolute("MapGenerator/Release/WaterCliffQA").wstring()+L"/";
-            map->GenerateSpecialTerrain();const auto before=shoreHash(*map);map->DecorateWaterTiles();varied+=before!=shoreHash(*map);RandomMapGenerator::s_bDiagLogEnabled=false;
+            Check(PlanEdgeBasinForTest(*map), "the recorded edge-basin geometry can be planned");
+            const auto before=shoreHash(*map);map->PrepareWaterShores();varied+=before!=shoreHash(*map);RandomMapGenerator::s_bDiagLogEnabled=false;
             std::filesystem::copy_file("MapGenerator/Release/WaterCliffQA/rmg_diag.log","MapGenerator/Release/WaterCliffQA/sea-layout-"+std::to_string(layout)+".log",std::filesystem::copy_options::overwrite_existing);
-            const auto audit=map->AuditTerrainConnections();std::set<std::pair<int,int>> pending;int wet=0,total=0;
-            ForCells(*map,[&](MapCell*c,int x,int y){++total;wet+=map->IsWaterTile(c);const auto* f=map->TileCellAttrAt(c->IsoTileTypeIndex,c->Height);
-                if(map->IsWaterTile(c) || (map->IsShoreTile(c) && f && f->terrainType!=14))pending.emplace(x,y);});
+            const auto audit=map->AuditTerrainConnections();
+            std::set<std::pair<int,int>> pending;
+            ForCells(*map,[&](MapCell* c,int x,int y){ if (map->IsRiverFallWater(c)) pending.emplace(x,y); });
+            const int wet=static_cast<int>(pending.size()),total=map->cellCount_;
             int seas=0;
             while(!pending.empty()) {
                 std::vector<std::pair<int,int>> group{*pending.begin()};pending.erase(pending.begin());

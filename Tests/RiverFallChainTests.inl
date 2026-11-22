@@ -113,6 +113,52 @@
         }
     }
 
+    void RiverFallMixedDirections()
+    {
+        using F = FrozenRiverFall;
+        auto map = MakeFrozenRiverFall();
+        if (!map) return;
+        LoadRampAttrs(*map);
+        constexpr F::Site lower{85, 105, 8, 2};
+        constexpr int riverCode = 7;
+        ForCells(*map, [&](MapCell* cell, int x, int y) {
+            const bool water = (x >= 28 && x <= 90 && y >= 74 && y <= 77)
+                || (x >= 87 && x <= 90 && y >= 74 && y <= 125);
+            cell->IsoTileTypeIndex = water ? map->waterTileIndex_ : 0;
+            map->WorkAt(x, y).data[14] = water ? riverCode : 0;
+        });
+        const auto useOpenWater = [&] {
+            ForCells(*map, [&](MapCell* cell, int, int) {
+                if (map->IsWaterTile(cell)) {
+                    cell->IsoTileTypeIndex = map->waterTileIndex_ + 8;
+                    cell->Height = cell->SlopeIndex = 0;
+                }
+            });
+        };
+        const bool painted = map->BuildWaterShore(riverCode, 0, true);
+        useOpenWater();
+        const bool built = painted && map->BuildRiverFallChain(F::upper, lower, F::salt);
+        Check(built, "two different native mouth orientations build on the same turning river");
+        if (!built) return;
+        useOpenWater();
+        map->EnforceMaxLevelStep();
+        map->PlaceCliffs();
+        map->CorrectCliffTiles();
+        map->RepairCliffPieces();
+        map->ResolveTerrainSeams();
+        map->FinalizeRegionConnections(false);
+        const auto scene = map->CaptureTerrainConnections();
+        const auto audit = map->AuditTerrainConnections(scene, "mixed-directions");
+        const bool connected = map->RiverFallChainIntact(scene);
+        std::printf("RIVER-FALL-MIXED families=%d,%d levels=%d,%d,%d connected=%d hard=%d\n",
+            F::upper.family, lower.family, F::z + 8, F::z + 4, F::z, connected, audit.HardErrors());
+        Check(connected && audit.HardErrors() == 0, "the complete native cliffs and the three wet planes survive the turn");
+        const std::filesystem::path output("MapGenerator/Release/WaterfallQA/mixed-directions");
+        std::filesystem::create_directories(output);
+        WriteConnectionState(*map, output / "turning-river.state");
+        std::ofstream(output / "turning-river.json") << audit.Json();
+    }
+
     void RiverFallChain()
     {
         using F = FrozenRiverFall;
@@ -149,6 +195,22 @@
                 && audit.Count("waterfall_body") == 0,
                 "each mouth has its full native cap-body-body-cap assembly at the intended datum");
             CheckFrozenRiverFallRouteEdits(*map, scene);
+
+            map->waterAmount_ = 60;
+            map->InitRegions();
+            map->NormalizeTerrainDatum();
+            Check(map->riverFallWitness_.low == 0
+                && map->RiverFallChainIntact(map->CaptureTerrainConnections()),
+                "normalizing terrain also moves the existing waterfall chain's datum");
+            map->regionStageAttempt_ = 1;
+            map->RestoreRegionStageCheckpoint();
+            Check(map->riverFallWitness_.low == z
+                && map->RiverFallChainIntact(map->CaptureTerrainConnections()),
+                "retry restores the waterfall chain with the original terrain");
+            map->NormalizeTerrainDatum();
+            Check(map->riverFallWitness_.low == 0
+                && map->RiverFallChainIntact(map->CaptureTerrainConnections()),
+                "normalization after retry moves the chain exactly once");
         }
 
         auto blocked = MakeFrozenRiverFall();

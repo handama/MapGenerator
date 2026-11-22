@@ -113,30 +113,13 @@ void RandomMapGenerator::InitRegions()
         beforeRegions_.rng = rng_;
         beforeRegions_.globalRng = globalRng_;
         beforeRegions_.base = baseLevel_;
+        beforeRegions_.waterfallChain = riverFallWitness_;
         beforeRegions_.cliffFailures = cliffPieceFail_;
         beforeRegions_.cliffFallbacks = cliffFallbackUsed_;
         beforeRegions_.seamFixes = seamFixes_;
     }
-    // ---- 1. Reset the work region marks (0x598c38 - 0x598c64) -------------
-    if (workCells_)
-    {
-        const int workCount = size_.workSide * size_.workSide;   // 0x598c40
-        for (int i = 0; i < workCount; ++i)                      // 0x598c47
-        {
-            workCells_[i].data[14] = -1;                         // 0x598c52 (byte 56)
-            workCells_[i].data[15] = -1;                         // 0x598c5c (byte 60)
-        }
-    }
-
-    // ---- 2. Tear the previous region objects down (0x598c71) -------------
-    for (int i = static_cast<int>(regions_.size()) - 1; i >= 0; --i)
-    {
-        if (regions_[i])
-            ReleaseRegionObject(regions_[i], true);              // 0x598c81
-    }
-
-    // ---- 3. Region-id counter reset (0x598c89) ---------------------------
-    regionIdCounter_ = 0;
+    // Discard the previous attempt's regions and work marks before seeding.
+    FinishRegionPlanning();
 
     // ---- 4. Seed regions from the water-family / green-ground cells ------
     // (0x598c8f)
@@ -198,6 +181,28 @@ void RandomMapGenerator::InitRegions()
 //
 // Vanilla returns the object pointer; every call site (the stage teardown loop,
 // 0x598c81) discards it, so the result is dropped here.
+void RandomMapGenerator::ClearRegions()
+{
+    for (MapRegion* region : regions_)
+        delete region;
+    regions_.clear();
+    regionIdCounter_ = 0;
+}
+
+void RandomMapGenerator::FinishRegionPlanning()
+{
+    if (workCells_)
+    {
+        const int count = GetWorkCellCount();
+        for (int i = 0; i < count; ++i)
+        {
+            workCells_[i].data[14] = -1;
+            workCells_[i].data[15] = -1;
+        }
+    }
+    ClearRegions();
+}
+
 void RandomMapGenerator::ReleaseRegionObject(MapRegion* region, bool freeObject)
 {
     if (region == nullptr)

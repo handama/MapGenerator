@@ -66,26 +66,35 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenTiming.h"
 #include <map>
 #include <set>
 
 // ---------------------------------------------------------------------------
 // The stage body - sub_5A35F0 (0x5A35F0 - 0x5A38B0).
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::CreateHills()
+void RandomMapGenerator::PlanLandStructure()
 {
+    MapGenTiming::Steps timing("land-structure");
     ProtectWoodBridgeLandings();
-    // Finish structural joins while the surrounding ground is still free.
-    RefineConnectedTiles(false);
+    // Region assembly owns the inland joins and cliff styling. Recover a
+    // remaining defect while the approaches are still free of relief.
+    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
+    if (!inland || AuditTerrainConnections().HardErrors())
+        RefineConnectedTiles(false);
+    timing.Mark("landings-and-entry-audit");
     // Main connectivity is final; reserve decorations before hills fragment
     // the remaining flat ground. Their protection marks also keep LATs out.
     AddDecorativeTerrain();
+    timing.Mark("small-landforms");
     // Establish paths while flat space remains available. The shared vertex
     // solver keeps their real surfaces, including the existing ramp grades.
     CreateDirtRoads();
+    timing.Mark("dirt-roads");
     // Ordinary slopes share actual surface vertices. Cliff faces keep their
     // anchors, rather than reserving a full ring of flat neighbouring cells.
     GenerateOrganicHills();
+    timing.Mark("organic-relief");
     // The former riding-wall cleanup assumed a flat cliff apron. Exact
     // shared vertices now admit direct ordinary slopes without deleting art.
 }

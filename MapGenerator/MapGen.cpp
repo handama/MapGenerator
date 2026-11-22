@@ -3,6 +3,7 @@
 #include "MapGenFastSqrt.h"
 #include "MapGenHillSurface.h"
 #include "MapGenControls.h"
+#include "MapGenTiming.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -524,6 +525,7 @@ void RandomMapGenerator::SetOutputDir(const std::wstring& dir)
 
 RandomMapGenerator::~RandomMapGenerator()
 {
+    ClearRegions();
     delete[] cellPool_;
     delete[] cellSlots_;
     delete[] workCells_;
@@ -730,6 +732,17 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     if(config_.effectiveVegetation>=0)config_.effectiveVegetation=(std::min)(100.0,config_.effectiveVegetation);
     globalOptions_ = cfg.global;
     terrainAudit_ = TerrainAuditStats{};
+    // These outputs can refer to asset metadata reloaded by this request.
+    terrainObjects_.clear();
+    structures_.clear();
+    currentBuildingType_ = 0;
+    radarImage_ = {};
+    ClearRegions();
+    genCode_ = 0;
+    generatedBasins_ = generatedNetworks_ = 0;
+    plannedCliffExits_.clear();
+    plannedRiverbankExits_ = placedRiverbankExits_ = 0;
+    shorePieceFails_ = 0;
     cliffPieceFail_ = 0;
     cliffFallbackUsed_ = 0;
     seamFixes_ = 0;
@@ -741,6 +754,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     startHillFlats_.clear();
     waterfallApron_.clear();
     riverCourses_.clear();
+    tributaryCourses_.clear();
     riverFallWitness_ = {};
     woodBridgeLandings_.clear();
     waterSourceCodes_.clear();
@@ -750,11 +764,17 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     ordinaryFusionShoulders_.clear();
     ordinaryPlateauCells_.clear();
     plateauWaterContacts_.clear();
+    protectedLandRouteCells_.clear();
     plateauWaterContactsAssembled_ = false;
     beforeRegions_ = {};
     regionStageAttempt_ = 0;
     hillSurfaceMetadata_.reset();surfaceTerrainMetadata_.reset();hillSurfaceMetadataHash_=0;
-    placedBridges_.clear();naturalLakeCodes_.clear();lakeContourBand_.clear();shoreStyleCells_.clear();riverChannelMask_.clear();
+    placedBridges_.clear();
+    naturalShoreCodes_.clear();
+    shoreContourBand_.clear();
+    shoreStyleCells_.clear();
+    riverShoreStyle_.clear();
+    riverChannelMask_.clear();
     dirtRoadsCreated_=false;
     requiredRamp_ = false;
     cliffGroundLevels_.clear();
@@ -855,7 +875,7 @@ void RandomMapGenerator::GenerateTerrain()
     CellIterator it;
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (MapCell* cell = it.Next())
-        cell->IsoTileTypeIndex = waterTileIndex_;
+        cell->IsoTileTypeIndex = WaterFillTile();
 
     // Segment 2: land type dispatch (generator bodies pending)
     switch (config_.landType)
@@ -879,7 +899,7 @@ void RandomMapGenerator::GenerateTerrain()
     holeIt.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (MapCell* cell = holeIt.Next())
     {
-        if (cell->IsoTileTypeIndex != waterTileIndex_)            // 0x59a741
+        if (cell->IsoTileTypeIndex != WaterFillTile())            // 0x59a741
             continue;
         bool allPlaceholder = true;                              // 0x59a743
         for (int facing = 0; facing < 8; facing += 2)            // 0x59a745
@@ -906,7 +926,7 @@ void RandomMapGenerator::GenerateTerrain()
     // 实测观感反而变差，已全部撤回。
 
 
-    SmoothWaterBody(0, 0);                                       // sub_57A0C0(0, 0)
+    BuildWaterShore(0, 0);                                       // sub_57A0C0(0, 0)
 
     // Segment 5 (0x59a794 - 0x59a7c0): reset both work marks over the whole
     // work grid. 0x59a7cc - 0x59a86a then frees the island list hanging off
@@ -1598,7 +1618,7 @@ struct PatchHeap
 //   D 0x59bfe4  growth loop: mark land, IsoTileTypeIndex = 0, push water
 //               neighbours, advance cursor by one 2-D gaussian step, pop
 //   E 0x59c332  drain the leftover queue (frontier fringe becomes land too)
-//   F 0x59c405  SmoothWaterBody(genCode, 1), then reclaim the shore family cells
+//   F 0x59c405  BuildWaterShore(genCode, 1), then reclaim the shore family cells
 //   G 0x59c486  success: return cells grown, ++genCode_; failure: roll back
 //               every cell marked with this generation to plain water
 // Full annotated walkthrough: sub_59BBC0_注释.md.
@@ -1791,7 +1811,7 @@ int RandomMapGenerator::GrowPatch(int area, const MapRectTag* bounds,
 
     // F. Smoothing check, then the shore family cells are reclaimed as land
     // (0x59c43d / 0x59c449).
-    const bool smoothed = SmoothWaterBody(genCode_, 1);     // 0x59c43d
+    const bool smoothed = BuildWaterShore(genCode_, 1);     // 0x59c43d
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -1825,7 +1845,7 @@ int RandomMapGenerator::GrowPatch(int area, const MapRectTag* bounds,
         {
             w.data[14] = 0;                                 // 0x59c4d4
             w.Byte(75) = 0;                                 // 0x59c4dc
-            cell->IsoTileTypeIndex = waterTileIndex_;       // 0x59c4e4
+            cell->IsoTileTypeIndex = WaterFillTile();       // 0x59c4e4
             cell->Height = 0;
             cell->Level = baseLevel_;                       // 0x59c4f0
         }
@@ -1936,159 +1956,260 @@ double RandomMapGenerator::PatchDirectionalPriority(int cursorXY, int cellXY,
 }
 
 // ---------------------------------------------------------------------------
-// GenerateSpecialTerrain - sub_59C580 (LandType 3/4, Inland / Mountainous)
-//
-// Full annotated walkthrough: sub_59C580_注释.md (flowchart §11).
-//
-// Implemented: prologue (preparation, 0x59c58e - 0x59c59b) + river stage
-//              dispatch loop (0x59c5ac - 0x59c5db) + lake stage
-//              (0x59c5e8 - 0x59c60b, up to 10 GenerateLake tries).
-// GenerateRiver / GenerateDelta / GenerateLake are all implemented, so this
-// whole special-terrain path (sub_59C580) now runs end to end.
-// ---------------------------------------------------------------------------
-void RandomMapGenerator::GenerateSpecialTerrain()
+// Inland water volume is measured after native shore placement. Wet shore
+// subframes contribute to the same budget as open water.
+int RandomMapGenerator::CountInlandWetCells() const
 {
-    // [Preparation] generation-code increment (0x59c58e - 0x59c59b,
-    // ++this[194] / ++genCode_). Every cell carved by this special-water
-    // pass gets stamped with the new code (work-cell generation mark,
-    // byte offset 56). On any failure the rollback pass identifies this
-    // attempt's cells exactly by "generation mark == current code" and
-    // clears them (rollback details: doc §5.9 / §6.7). The code is 0 on
-    // entry: LandType 3/4 never runs sub_59A6C0 (which sets it to 1), so
-    // after the increment the current code is 1, distinct from the
-    // map-wide 0 (free land).
-    ++genCode_;
-
-    // ---- Stage 1: river (0x59c5ac - 0x59c5db) ----
-    // Enabled only when the land type is Inland or Mountainous (this[15]
-    // is 3 or 4; cached into a register at entry) and water amount > 20
-    // (this[19]). Up to 10 attempts, first success stops (at most one
-    // main river per map); on success the generation code is incremented
-    // again, freeing a fresh code for the next water body (lakes).
-    int landType = static_cast<int>(config_.landType);          // 0x59c594 mov eax,[esi+3Ch]
-    DiagLog("SPEC g=%d landType=%d water=%d", genCode_, landType, waterAmount_);
-
-    // Keep the original river/lake stages. The water control only changes
-    // their quotas: rivers become a little more common, while standalone
-    // lakes remain occasional. Each water body uses the existing carving,
-    // rollback, smoothing and shore-placement pipeline.
-    int riverQuota = 0;
-    if ((landType == 3 || landType == 4) && waterAmount_ > 20)  // 0x59c598/0x59c5a3/0x59c5a8
-        riverQuota = 1 + (std::min)(80, waterAmount_ - 20) / 26;
-    const int water = (std::max)(0, (std::min)(100, waterAmount_));
-    const uint32_t waterRoll = MapGenHills::Hash(config_.mapRngSeed, globalOptions_.seed04C, 0x1A4B7u) % 100u;
-    const int lakeQuota = water < 50 ? (waterRoll < 18u ? 1 : 0)
-        : water < 80 ? 1 + (waterRoll < 25u ? 1 : 0) : 2;
-    const bool divideLand=(landType==3 || landType==4) && water>=50;
-    const int landTarget=divideLand?2+CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xD1A1DEu)%3:1;
-    if(divideLand)riverQuota=landTarget-1;
-    struct RiverSaved {MapCell* c;MapCell value;WorkCell work;};
-    int rivers = 0;
-    if (riverQuota > 0)
-    {
-        for (int i = 0; i < (divideLand?24:12) * riverQuota && rivers < riverQuota; ++i)
-        {
-            // Zero the start before each attempt -> (0,0) = automatic
-            // mode (random edge start)
-            int startXY = 0;                                    // 0x59c5c1/0x59c5c6 v6=v7=0
-            DiagLog("RIVER-TRY %d", i);
-            std::vector<RiverSaved> saved;const int oldCode=genCode_,oldUsed=usedWaterCells_,oldBase=baseLevel_;
-            const int oldMasses=divideLand?CountLandMasses():0;
-            if(divideLand) {
-                CellIterator snapshot;snapshot.Reset(cellSlots_,size_.mapWidth,slotStride_);
-                while(auto* c=snapshot.Next())saved.push_back({c,*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
-            }
-            std::vector<MapGenConnections::XY> course;
-            bool made=GenerateRiver(&startXY,0.0,false,&course);
-            if(divideLand) {
-                const int masses=made?CountLandMasses():0;
-                if(!made || masses<=oldMasses || masses>landTarget) {
-                    for(const auto& p:saved){*p.c=p.value;WorkAt(p.c->MapCoords&0xffff,static_cast<uint32_t>(p.c->MapCoords)>>16)=p.work;}
-                    genCode_=oldCode;usedWaterCells_=oldUsed;baseLevel_=oldBase;made=false;
-                }
-            }
-            if (made)
-            {
-                ++genCode_;                                     // 0x59c5db
-                ++rivers;
-                ++plannedRiverPaths_;
-                riverCourses_.push_back(std::move(course));
-                DiagLog("RIVER-OK g=%d total=%d", genCode_, rivers);
-                if(divideLand && CountLandMasses()>=landTarget)break;
-                // [SNAPSHOT-OFF] SaveStageSnapshot("GenerateRiver");
-            }
-        }
-    }
-    DiagLog("RIVER quota=%d made=%d", riverQuota, rivers);
-    riverChannelMask_.assign(static_cast<size_t>(size_.workSide)*size_.workSide,0);
-    {
-        CellIterator channel;channel.Reset(cellSlots_,size_.mapWidth,slotStride_);
-        while(const auto* c=channel.Next()) {
-            const auto* f=TileCellAttrAt(c->IsoTileTypeIndex,c->Height);
-            if(IsWaterTile(c) || (IsShoreTile(c) && f && f->terrainType!=14))
-                riverChannelMask_[(c->MapCoords&0xffff)+size_.workSide*(static_cast<uint32_t>(c->MapCoords)>>16)]=1;
-        }
-    }
-    // Include river-mouth lakes and low-water river shores in the same
-    // one-time contour pass as standalone lakes and the broad coastal sea.
-    // Later water-decoration calls must not compound an existing excursion.
-    {
-        std::set<int> codes;
-        CellIterator shores;shores.Reset(cellSlots_,size_.mapWidth,slotStride_);
-        while(const auto* c=shores.Next())if(IsShoreTile(c)) {
-            const int code=WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16).data[14];
-            if(code>0)codes.insert(code);
-        }
-        naturalLakeCodes_.insert(naturalLakeCodes_.end(),codes.begin(),codes.end());
-    }
-    if (GenerateCoastalSea()) return;
-
-    const bool inland = landType == 3 || landType == 4;
-    auto countWater = [&]() {
-        int count = 0;
-        CellIterator it;
-        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-        while (const MapCell* c = it.Next())
-            if (IsWaterTile(c)) ++count;
-        return count;
-    };
-    int cellCount = 0;
+    int wet = 0;
     CellIterator cells;
     cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
-    while (cells.Next()) ++cellCount;
-    // Taper only the lake-filling budget above 80. The original river width,
-    // course, fork and rollback rules remain unchanged.
+    while (const auto* cell = cells.Next()) wet += IsRiverFallWater(cell);
+    return wet;
+}
 
-    const int targetWater = inland ? static_cast<int>(cellCount * MapGenControls::WaterFraction(water)) : 0;
-    const int lakeArea = (std::max)(100,
-        size_.width * size_.height * (80 + 7 * water) / 10000);
-    int actualWater = countWater();
-    int lakes = 0;
-    const int attempts = inland && water > 0 ? (water>80?32:24) : 10 * lakeQuota;
-    for (int i = 0; i < attempts; ++i)
-    {
-        if (inland ? (actualWater >= targetWater || lakes >= lakeQuota) : lakes >= lakeQuota)
-            break;
-        int lakeSeed = 0;
-        if (inland) usedWaterCells_ = actualWater;
-        const int remaining = targetWater - actualWater;
-        const int area = inland ? (std::max)(100, (std::min)(remaining + 80,
-            lakeArea * (i < 16 ? 100 : 60) / 100)) : 0;
-        if (GenerateLake(&lakeSeed, area))
-        {
-            lakeSourceCodes_.push_back(genCode_);
-            ++genCode_;
-            ++lakes;
-            ++plannedLakes_;
-            actualWater = countWater();
+void RandomMapGenerator::RecordRiverShores(InlandWaterLayout layout)
+{
+    // Record the river bed before standalone lakes or shoreline styling.
+    riverChannelMask_.assign(static_cast<size_t>(size_.workSide) * size_.workSide, 0);
+    std::set<int> outlines;
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (const auto* cell = cells.Next()) {
+        const int x = cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+        bool wet = IsRiverFallWater(cell);
+        if (IsShoreTile(cell)) {
+            const int code = WorkAt(x, y).data[14];
+            if (code > 0) outlines.insert(code);
+            if (layout == InlandWaterLayout::LegacyHighWater) {
+                const auto* frame = TileCellAttrAt(cell->IsoTileTypeIndex, cell->Height);
+                wet = frame && frame->terrainType != 14;
+            }
         }
+        if (wet) riverChannelMask_[x + size_.workSide * y] = 1;
     }
-    DiagLog("LAKE quota=%d made=%d water=%d target=%d area=%d",
-            lakeQuota, lakes, actualWater, targetWater, lakeArea);
-    // Native water cliffs and waterfall mouths coexist. A loaded CliffWaterSet
-    // must not suppress falls at valid inland river necks. Successful coastal
-    // seas already returned above; retain their existing generation path.
-    AddRiverWaterfalls();
+    naturalShoreCodes_.insert(naturalShoreCodes_.end(), outlines.begin(), outlines.end());
+}
+
+void RandomMapGenerator::GenerateHighDensityWater(int water, bool allowWaterfalls)
+{
+    constexpr auto layout = InlandWaterLayout::LegacyHighWater;
+    const int targetWater = static_cast<int>(cellCount_ * MapGenControls::WaterFraction(water));
+    const int landTarget = 2 + CoordHash(config_.mapRngSeed, globalOptions_.seed04C, 0xD1A1DEu) % 3;
+    const int riverQuota = landTarget - 1;
+    ++genCode_;
+
+    struct SavedCell { MapCell* cell; MapCell terrain; WorkCell work; };
+    std::vector<SavedCell> checkpoint;
+    checkpoint.reserve(cellCount_);
+    CellIterator cells;
+    int landMasses = CountLandMasses();
+    for (int attempt = 0; attempt < 24 * riverQuota && plannedRiverPaths_ < riverQuota; ++attempt) {
+        checkpoint.clear();
+        cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        while (auto* cell = cells.Next()) {
+            const int x = cell->MapCoords & 0xffff;
+            const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+            checkpoint.push_back({cell, *cell, WorkAt(x, y)});
+        }
+        const int oldCode = genCode_, oldUsed = usedWaterCells_, oldDatum = baseLevel_;
+        RiverCourse course;
+        std::vector<MapGenConnections::XY> branch;
+        int start = 0;
+        const bool carved = GenerateRiver(&start, 0.0, false, &course.stations, &branch, &course.outlet);
+        const int remainingLand = carved ? CountLandMasses() : landMasses;
+        if (!carved || remainingLand <= landMasses || remainingLand > landTarget) {
+            for (const auto& saved : checkpoint) {
+                *saved.cell = saved.terrain;
+                const int x = saved.cell->MapCoords & 0xffff;
+                const int y = static_cast<uint32_t>(saved.cell->MapCoords) >> 16;
+                WorkAt(x, y) = saved.work;
+            }
+            genCode_ = oldCode;
+            usedWaterCells_ = oldUsed;
+            baseLevel_ = oldDatum;
+            continue;
+        }
+        ++genCode_;
+        ++plannedRiverPaths_;
+        landMasses = remainingLand;
+        riverCourses_.push_back(std::move(course));
+        if (!branch.empty()) tributaryCourses_.push_back(std::move(branch));
+        if (landMasses >= landTarget) break;
+    }
+    RecordRiverShores(layout);
+    DiagLog("HIGH-WATER density=%d target=%d rivers=%d", water, targetWater, plannedRiverPaths_);
+    if (GenerateCoastalSea(targetWater, layout)) return;
+
+    // If the open coast cannot fit, use the same small number of lakes and
+    // open-water accounting as the original high-density path.
+    const auto countOpenWater = [&] {
+        cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        int count = 0;
+        while (const auto* cell = cells.Next()) count += IsWaterTile(cell);
+        return count;
+    };
+    const uint32_t roll = MapGenHills::Hash(config_.mapRngSeed, globalOptions_.seed04C, 0x1A4B7u) % 100;
+    const int lakeQuota = water < 80 ? 1 + (roll < 25) : 2;
+    const int lakeArea = (std::max)(100, size_.width * size_.height * (80 + 7 * water) / 10000);
+    const int attempts = water > 80 ? 32 : 24;
+    int openWater = countOpenWater();
+    for (int attempt = 0; attempt < attempts && openWater < targetWater && plannedLakes_ < lakeQuota; ++attempt) {
+        usedWaterCells_ = openWater;
+        const int area = (std::max)(100, (std::min)(targetWater - openWater + 80,
+            lakeArea * (attempt < 16 ? 100 : 60) / 100));
+        if (!GenerateLake(0, area, nullptr, 0, layout)) continue;
+        lakeSourceCodes_.push_back(genCode_++);
+        ++plannedLakes_;
+        openWater = countOpenWater();
+    }
+    DiagLog("HIGH-WATER FALLBACK water=%d target=%d lakes=%d", openWater, targetWater, plannedLakes_);
+    if (allowWaterfalls) AddRiverWaterfalls();
+}
+
+void RandomMapGenerator::GenerateSpecialTerrain(bool allowWaterfalls)
+{
+    MapGenTiming::Steps timing("inland-water");
+    const int water = MapGenControls::Percent(waterAmount_);
+    if (!water) return;
+    if (water >= 70) {
+        GenerateHighDensityWater(water, allowWaterfalls);
+        timing.Mark("high-density-water");
+        return;
+    }
+
+    const int target = static_cast<int>(cellCount_ * MapGenControls::WaterFraction(water) + .5);
+    const int tolerance = (std::max)(18, cellCount_ / 600);
+    const int shortSide = (std::min)(size_.width, size_.height);
+    const int reach = (std::max)(40, (size_.width + size_.height) * 2 / 3);
+    const int widthLimit = (std::min)({18, (std::max)(3, shortSide / 4), 3 + water / 5});
+    // Each new course needs its own riverbed, shore frames, and dry banks.
+    const int maxCourses = (std::max)(1, shortSide / 24);
+    int wet = 0;
+    ++genCode_;
+
+    // A candidate can change the neighbouring shore while fitting its art.
+    // Keep one checkpoint of the last accepted layout and reuse it on misses.
+    struct WaterCheckpoint {
+        std::vector<MapCell> cells;
+        std::vector<WorkCell> work;
+        int code, used, level, shoreFailures;
+        size_t shoreCodes;
+    } checkpoint;
+    const auto save = [&] {
+        checkpoint.cells.assign(cellPool_, cellPool_ + cellCount_);
+        checkpoint.work.assign(workCells_, workCells_ + GetWorkCellCount());
+        checkpoint.code = genCode_;
+        checkpoint.used = usedWaterCells_;
+        checkpoint.level = baseLevel_;
+        checkpoint.shoreFailures = shorePieceFails_;
+        checkpoint.shoreCodes = naturalShoreCodes_.size();
+    };
+    const auto restore = [&] {
+        std::copy(checkpoint.cells.begin(), checkpoint.cells.end(), cellPool_);
+        std::copy(checkpoint.work.begin(), checkpoint.work.end(), workCells_);
+        genCode_ = checkpoint.code;
+        usedWaterCells_ = checkpoint.used;
+        baseLevel_ = checkpoint.level;
+        shorePieceFails_ = checkpoint.shoreFailures;
+        naturalShoreCodes_.resize(checkpoint.shoreCodes);
+    };
+    save();
+
+    int riverAttempts = 0;
+    while (plannedRiverPaths_ < maxCourses && target - wet > tolerance) {
+        const int remaining = target - wet;
+        // Allocate width while routing the course, before placing native
+        // shores. A later course takes only the remaining allowance.
+        const int preferred = (std::max)(1, (std::min)(widthLimit, (remaining + reach / 2) / reach));
+        const int maxRiverWet = target + tolerance;
+        int widthCeiling = preferred;
+        bool accepted = false;
+        for (int attempt = 0; attempt < 18 && !accepted; ++attempt) {
+            const int width = (std::max)(1, (std::min)(widthCeiling,
+                preferred - (attempt / 6) * (std::max)(1, preferred / 4)));
+            RiverCourse course;
+            std::vector<MapGenConnections::XY> branch;
+            int start = 0;
+            ++riverAttempts;
+            const bool carved = GenerateRiver(&start, 0.0, false, &course.stations, &branch, &course.outlet, width);
+            const int measured = carved ? CountInlandWetCells() : wet;
+            if (measured <= wet || measured > maxRiverWet) {
+                if (measured > maxRiverWet && width > 1 && !MapGenControls::NarrowRivers(water)) {
+                    // Rescale wide courses after overshoots. For narrow
+                    // channels, native shore thickness dominates the area,
+                    // so prefer a shorter route at the planned width.
+                    widthCeiling = (std::min)(width - 1, width * (maxRiverWet - wet) / (measured - wet));
+                }
+                restore();
+                continue;
+            }
+            DiagLog("WATER-BUDGET river width=%d wet=%d gain=%d target=%d", width, measured, measured - wet, target);
+            wet = measured;
+            ++genCode_;
+            ++plannedRiverPaths_;
+            riverCourses_.push_back(std::move(course));
+            if (!branch.empty()) tributaryCourses_.push_back(std::move(branch));
+            accepted = true;
+            save();
+        }
+        if (!accepted) break;
+    }
+    timing.Mark("rivers");
+
+    RecordRiverShores(InlandWaterLayout::RiverBudget);
+    save();
+    const int riverWet = wet;
+    timing.Mark("river-provenance");
+
+    int lakeAttempts = 0, misses = 0, nextArea = 0;
+    constexpr int minimumLakeArea = 76;
+    while (target - wet >= minimumLakeArea && lakeAttempts < 12 && misses < 6) {
+        const int remaining = target - wet;
+        // The heap sizes the water core. Leave room for the wet shoreline
+        // added by native tiling, then use the measured gain on an overshoot.
+        const int core = remaining * 4 / 5 - static_cast<int>(std::sqrt(remaining));
+        const int area = (std::max)(40, nextArea ? nextArea : core * (4 - misses / 2) / 4);
+        ++lakeAttempts;
+        const bool placed = GenerateLake(0, area, nullptr, lakeAttempts * 0x9E3779B9u);
+        const int measured = placed ? CountInlandWetCells() : wet;
+        if (measured <= wet || measured > target + tolerance) {
+            DiagLog("WATER-BUDGET lake declined core=%d gain=%d remaining=%d", area, measured - wet, remaining);
+            nextArea = measured > wet ? static_cast<int>(static_cast<int64_t>(area) * remaining / (measured - wet)) : 0;
+            restore();
+            ++misses;
+            continue;
+        }
+        DiagLog("WATER-BUDGET lake core=%d wet=%d gain=%d target=%d", area, measured, measured - wet, target);
+        wet = measured;
+        lakeSourceCodes_.push_back(genCode_++);
+        ++plannedLakes_;
+        misses = nextArea = 0;
+        save();
+    }
+    timing.Mark("lakes");
+
+    // An edge basin is a large-area fallback when interior basins cannot
+    // absorb the shortfall. Its planner receives this same total budget.
+    if (target - wet > (std::max)(minimumLakeArea, cellCount_ / 20) && GenerateCoastalSea(target)) {
+        timing.Mark("edge-basin");
+        DiagLog("WATER-BUDGET density=%d target=%d wet=%d river-wet=%d rivers=%d attempts=%d lakes=%d attempts=%d",
+            water, target, CountInlandWetCells(), riverWet, plannedRiverPaths_, riverAttempts, plannedLakes_, lakeAttempts);
+        return;
+    }
+    timing.Mark("edge-basin");
+    for (int pond = 0; pond < 2 && target - wet > tolerance; ++pond) {
+        if (!GenerateSmallLake()) break;
+        wet = CountInlandWetCells();
+        lakeSourceCodes_.push_back(genCode_++);
+        ++plannedLakes_;
+    }
+    timing.Mark("ponds");
+    DiagLog("WATER-BUDGET density=%d target=%d wet=%d river-wet=%d rivers=%d attempts=%d lakes=%d attempts=%d",
+        water, target, wet, riverWet, plannedRiverPaths_, riverAttempts, plannedLakes_, lakeAttempts);
+
+    if (allowWaterfalls) AddRiverWaterfalls();
+    timing.Mark("waterfalls");
 }
 
 // ---------------------------------------------------------------------------

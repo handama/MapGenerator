@@ -143,10 +143,17 @@ def main():
         if "hard_errors" not in audit:
             continue
         style = inspect(dump, paths, first, ramps, links)
+        direction = max((issue for issue in audit.get("issues", ()) if issue["code"] == "cliff_direction_run"),
+                        key=lambda issue: issue["actual"], default=None)
+        caption = f"{dump.stem} | hard={audit['hard_errors']} | run={style['same_tile_run_across_caps']}"
+        if direction:
+            style["focus"] = [direction["x"], direction["y"]]
+            style["cliff_direction_run"] = direction
+            caption += f" | direction={direction['actual']}/{direction['expected']}"
         record = {"map": dump.name, "hard_errors": audit["hard_errors"], **style, "dump_sha256": hashlib.sha256(dump.read_bytes()).hexdigest()}
         records.append(record)
         x, y = style["focus"]
-        pictures.append(renderer.view(dump, x, y, 8, f"{dump.stem} | hard={audit['hard_errors']} | run={style['same_tile_run_across_caps']}", [(x, y)]))
+        pictures.append(renderer.view(dump, x, y, 8, caption, [(x, y)]))
     if not records:
         raise SystemExit("No complete-map audit outputs were found.")
     sheet = Image.new("RGB", (920 * 4, 610 * ((len(pictures) + 3) // 4)), (28, 34, 38))

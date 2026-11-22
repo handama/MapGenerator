@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import struct
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -26,37 +25,7 @@ def main():
     spec.loader.exec_module(frame)
     source = ROOT / 'MapGenerator/Release/TrailCliffWoodBridgeQA/Assets'
     shp_path, pal_path = source / 'bridgb.tem', source / 'isotem.pal'
-    shp = shp_path.read_bytes()
-    palette = [min(255, v * 4) for v in pal_path.read_bytes()]
-    _, full_width, full_height, count = struct.unpack_from('<4H', shp)
-    deck_cache = {}
     font = ImageFont.truetype('C:/Windows/Fonts/arial.ttf', 24)
-
-    def deck(index):
-        if index not in deck_cache:
-            assert 0 <= index < count
-            x, y, w, h, compression, _, _, offset = struct.unpack_from('<4HB3x3I', shp, 8 + index * 24)
-            assert compression == 3
-            pixels = bytearray(w * h)
-            for row in range(h):
-                length = struct.unpack_from('<H', shp, offset)[0]
-                pos, end, col = offset + 2, offset + length, 0
-                while pos < end:
-                    value = shp[pos]
-                    pos += 1
-                    if value:
-                        assert col < w
-                        pixels[row * w + col] = value
-                        col += 1
-                    else:
-                        col += shp[pos]
-                        pos += 1
-                assert col <= w + 1
-                offset = end
-            pic = Image.frombytes('P', (w, h), bytes(pixels))
-            pic.putpalette(palette)
-            deck_cache[index] = pic.convert('RGB'), pic.point(lambda v: 255 if v else 0, 'L'), x, y
-        return deck_cache[index]
 
     records = []
 
@@ -71,10 +40,8 @@ def main():
             for pic, mask, dx, dy in frame.pieces(tile, sub, z, slope):
                 layers.append((pic, mask, (x-y)*30+dx, (x+y)*15-z*15+dy))
             if len(value) >= 8 and value[6] in (237, 238):
-                data = value[7]
-                pic, mask, dx, dy = deck(data)
-                decks.append((pic, mask, (x-y)*30+30-full_width//2+dx,
-                              (x+y)*15-z*15+15-full_height//2+dy+(-1 if data < 9 else -16)))
+                pic, mask, dx, dy = frame.wood_bridge_frame(value[7])
+                decks.append((pic, mask, (x-y)*30+dx, (x+y)*15-z*15+dy))
         left = min(p[2] for p in layers)
         top = min(p[3] for p in layers + decks)
         right = max(p[2] + p[0].width for p in layers + decks)

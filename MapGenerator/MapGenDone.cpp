@@ -37,10 +37,7 @@
 //     (sub_643C50(0, 0.0)) and the sink is detached (sub_643E70's
 //     progress->hWnd = 0).
 //
-// The percentages the UI shows come from the main flow: ReportProgress(55..95)
-// is called between the stages in WinMain.cpp, at the points where the vanilla
-// emits its sub_643C50 ticks - it is the same flow, so the ladder matches the
-// table in 5994B0_Done.c one for one.
+// The shared generation flow reports the intermediate progress ticks.
 // ============================================================================
 
 #include "pch.h"
@@ -66,18 +63,18 @@ void RandomMapGenerator::ReportProgress(int percent)
         progressSink_(progressContext_, percent);
 }
 
-void RandomMapGenerator::Done()
+MapGenConnections::Audit RandomMapGenerator::Done(std::vector<MapGenConnections::Issue> planIssues)
 {
-    // ---- [地形整形] 终态地形审计 -------------------------------------------
-    // 放在最后的 Done 里而不是 SaveMapFile 前：FA2sp（CMapGenBridge）与
-    // 独立 exe 两条流程都以 Done 收尾，但都不一定调用 SaveMapFile，这样两边
-    // 都能拿到同一份基线统计。本阶段只读不写，不消耗 RNG。
-    FinalTerrainAudit();
+    auto audit = FinalTerrainAudit();
+    for (auto& issue : planIssues)
+        audit.issues.push_back(std::move(issue));
+    terrainAudit_.connectionHardErrors = audit.HardErrors();
 
     // ---- 0x59947E: the 100 % tick -----------------------------------------
     // sub_643C50(&dword_AC4F58, 0, 100.0, NAN) on the local path; the network
     // path would call sub_69AE90(199) instead.
-    ReportProgress(100);
+    if (audit.HardErrors() == 0)
+        ReportProgress(100);
 
     // ---- 0x5994BA: the teardown, local path only ---------------------------
     // The vanilla hides dialog control 1592 and then runs
@@ -86,4 +83,5 @@ void RandomMapGenerator::Done()
     // There is no control to hide in the port; the two state changes map to:
     progressPercent_ = 0;                              // sub_643C50(0, 0.0)
     SetProgressSink(nullptr, nullptr);                 // sub_643E70
+    return audit;
 }

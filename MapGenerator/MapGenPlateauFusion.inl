@@ -21,7 +21,7 @@ namespace
 
     struct FusionSearchStats
     {
-        int routed = 0, pieceOverlap = 0, blockedFloor = 0, detachedFloor = 0, bestWidth = 0, audits = 0;
+        int routed = 0, pieceOverlap = 0, blockedFloor = 0, detachedFloor = 0, bestWidth = 0, audits = 0, wholeAudits = 0;
         std::string firstIssue;
     };
 
@@ -69,6 +69,14 @@ namespace
             }
         }
         left -= 3; right += 3; top -= 3; bottom += 3;
+        // Both connector paths, their fill and the vacated shoulders are
+        // confined to the splice. Keep whole neighboring images as read-only
+        // context and audit the world only after a local draft survives.
+        int halo = 2;
+        for (const auto& entry : scene.shapes)
+            halo = (std::max)({halo, entry.second.width + 2, entry.second.height + 2});
+        const auto local = Crop(scene, left - halo, top - halo, right + halo, bottom + halo);
+        const auto localAudit = Check(local);
         const auto tangent = [&](int x, int y) { return axis.Along(x, y); };
         const auto& lowerStart = coast.line.front();
         const auto& lowerEnd = inland.line.front();
@@ -93,7 +101,7 @@ namespace
         const auto install = [&](const std::vector<DryCliffStep>& lower, const std::vector<DryCliffStep>& upper) {
             ++stats.routed;
             std::vector<Placement> added;
-            auto trial = scene;
+            auto trial = local;
             std::set<XY> newFrames;
             for (const auto* steps : {&lower, &upper}) for (const auto& step : *steps) {
                 added.push_back({step.x, step.y, VisualVariant(scene, step.slot, step.x, step.y, seed), base, true});
@@ -242,23 +250,29 @@ namespace
                 if (reachesCoast && reachesInland) break;
             }
             if (!reachesCoast || !reachesInland) { ++stats.detachedFloor; return false; }
-            const auto proof = Check(staged);
-            if (!PreservesHardConstraints(scene, staged, audit, proof) || !PreservesLandAccess(scene, staged)) {
+            const auto accepts = [&](const Snapshot& before, const Snapshot& after, const Audit& prior, const Audit& proof) {
+                if (PreservesHardConstraints(before, after, prior, proof)) return true;
                 ++stats.audits;
                 if (stats.firstIssue.empty()) {
                     for (const auto& issue : proof.issues) {
                         if (!issue.hard) continue;
-                        const auto old = std::find_if(audit.issues.begin(), audit.issues.end(), [&](const Issue& prior) {
-                            return prior.hard && prior.code == issue.code && prior.x == issue.x && prior.y == issue.y;
+                        const auto old = std::find_if(prior.issues.begin(), prior.issues.end(), [&](const Issue& known) {
+                            return known.hard && known.code == issue.code && known.x == issue.x && known.y == issue.y;
                         });
-                        if (old != audit.issues.end()) continue;
+                        if (old != prior.issues.end()) continue;
                         stats.firstIssue = issue.code + "@" + std::to_string(issue.x) + "," + std::to_string(issue.y);
                         break;
                     }
                 }
                 return false;
-            }
-            merged = std::move(staged);
+            };
+            if (!accepts(local, staged, localAudit, Check(staged))) return false;
+            auto whole = scene;
+            for (const auto& entry : staged.cells) whole.cells.at(entry.first) = entry.second;
+            ++stats.wholeAudits;
+            if (!accepts(scene, whole, audit, Check(whole))) return false;
+            if (!PreservesLandAccess(scene, whole)) { ++stats.audits; return false; }
+            merged = std::move(whole);
             ground = std::move(joinedFloor);
             width = minimumWidth;
             return true;
@@ -269,6 +283,13 @@ namespace
         const int upperMin = (std::min)(along(upperStart), along(upperEnd)) - 2;
         const int upperMax = (std::max)(along(upperStart), along(upperEnd)) + 2;
         const auto routeLength = [](Port a, Port b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y) + 4; };
+        const auto fitsUpper = [&](int tile, int x, int y) { return fits(tile, x, y, upperMin, upperMax); };
+        const auto upperGoal = MicroEnd(Across(upperEnd));
+        const int upperLength = routeLength(upperStart, upperEnd);
+        // Prove the upper corridor before routing the lower one. Its static
+        // guide stays a lower bound when a lower route reserves extra cells.
+        const auto upperGuide = BuildDryCliffGuide(upperGoal, slots, upperLength, links, fitsUpper);
+        if (!upperGuide.count(DryCliffPortKey(MicroEnd(upperStart)))) return false;
         int budget = 420;
         return FindDryCliffPath(MicroEnd(lowerStart), MicroEnd(Across(lowerEnd)), slots,
             routeLength(lowerStart, lowerEnd), budget, links, frames,
@@ -277,21 +298,20 @@ namespace
                 firstPathCells.clear();
                 for (const auto& step : lower) for (const auto& f : frames(step.slot))
                     firstPathCells.emplace(step.x + f.x, step.y + f.y);
-                const bool fused = FindDryCliffPath(MicroEnd(upperStart), MicroEnd(Across(upperEnd)), slots,
-                    routeLength(upperStart, upperEnd), budget, links, frames,
-                    [&](int tile,int x,int y) { return fits(tile, x, y, upperMin, upperMax); },
-                    [&](const std::vector<DryCliffStep>& upper) { return install(lower, upper); });
+                const bool fused = FindDryCliffPath(MicroEnd(upperStart), upperGoal, slots,
+                    upperLength, budget, links, frames, fitsUpper,
+                    [&](const std::vector<DryCliffStep>& upper) { return install(lower, upper); }, &upperGuide);
                 firstPathCells.clear();
                 return fused;
             });
     }
 }
 
-void RandomMapGenerator::MergePlateauWaterContacts()
+void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snapshot& scene,
+                                                         std::vector<PlateauWaterContact>& contacts)
 {
     using namespace MapGenConnections;
-    if (!plateauWaterContactsAssembled_ || ordinaryPlateauCells_.empty()) return;
-    auto scene = CaptureTerrainConnections();
+    if (ordinaryPlateauCells_.empty()) return;
     const int side = size_.workSide;
     const auto save = [&](const wchar_t* stage) {
         if (!GetEnvironmentVariableW(L"RMG_CAPTURE_PLATEAU_FUSION", nullptr, 0)) return;
@@ -318,13 +338,12 @@ void RandomMapGenerator::MergePlateauWaterContacts()
         const int tile = entry.first;
         const auto& shape = entry.second;
         if (shape.kind != Kind::Cliff || shape.ports.size() != 2 || shape.frames.empty()) continue;
-        std::vector<int> signature;
-        for (const auto& p : shape.ports) signature.insert(signature.end(), {p.x,p.y,p.dir,p.side});
-        for (const auto& f : shape.frames) signature.insert(signature.end(), {f.x,f.y,f.z});
-        if (geometries.insert(signature).second) slots.push_back(tile);
+        if (geometries.insert(MapGenPathStyle::NativeGeometry(shape.ports, shape.frames)).second)
+            slots.push_back(tile);
     }
-    for (auto& plan : plateauWaterContacts_) {
+    for (auto& plan : contacts) {
         if (!plan.ordinaryWall.empty()) continue;
+        const auto started = GetTickCount64();
         const auto audit = Check(scene);
         const auto coastalFrames = ContactWallFrames(scene, plan.wall);
         const std::set<XY> coastalCore(plan.dryCore.begin(), plan.dryCore.end());
@@ -477,7 +496,7 @@ void RandomMapGenerator::MergePlateauWaterContacts()
             }
             if (retainedWall.empty()) continue;
             plan.ordinaryWall = std::move(retainedWall);
-            if (!WaterLandformsIntact(merged)) {
+            if (!CheckPlateauWaterContacts(merged, contacts) || !RiverFallChainIntact(merged)) {
                 DiagLog("PLATEAU-FUSION rejected water/ordinary-wall witness shore=%d,%d width=%d", plan.shore.first, plan.shore.second, width);
                 plan.ordinaryWall.clear();
                 continue;
@@ -489,32 +508,16 @@ void RandomMapGenerator::MergePlateauWaterContacts()
             widest = width;
         }
         if (widest) {
-            for (const auto& entry : bestScene.cells) {
-                const auto& before = scene.cells.at(entry.first);
-                const auto& after = entry.second;
-                if (std::tie(before.tile,before.sub,before.level,before.ramp) == std::tie(after.tile,after.sub,after.level,after.ramp)) continue;
-                auto* cell = GetCellAt(entry.first.first, entry.first.second);
-                cell->IsoTileTypeIndex = after.tile;
-                cell->Height = static_cast<uint8_t>(after.sub);
-                cell->Level = after.level;
-                cell->SlopeIndex = static_cast<uint8_t>(after.ramp);
-                const auto at = entry.first;
-                if (!bestScene.shapes.count(after.tile) && decorativeTerrain_.size() > static_cast<size_t>(at.first + side * at.second)) {
-                    decorativeTerrain_[at.first + side * at.second] &= ~32;
-                    WorkAt(at.first, at.second).Byte(69) = 0;
-                }
-            }
             plan.ordinaryWall = std::move(bestWall);
             plan.mergedGround = std::move(bestGround);
             plan.fusionWidth = widest;
-            connectionRefineValid_[0] = connectionRefineValid_[1] = false;
             scene = std::move(bestScene);
-            DiagLog("PLATEAU-FUSION committed shore=%d,%d retained=%zu connected-floor=%zu width=%d", plan.shore.first,
+            DiagLog("PLATEAU-FUSION planned shore=%d,%d retained=%zu connected-floor=%zu width=%d", plan.shore.first,
                     plan.shore.second, plan.ordinaryWall.size(), plan.mergedGround.size(), plan.fusionWidth);
         }
-        if (tried) DiagLog("PLATEAU-FUSION search pairs=%d routed=%d overlap=%d blocked=%d detached=%d width=%d audit=%d first=%s",
+        if (tried) DiagLog("PLATEAU-FUSION search pairs=%d routed=%d overlap=%d blocked=%d detached=%d width=%d audit=%d whole=%d ms=%llu first=%s",
             tried, stats.routed, stats.pieceOverlap, stats.blockedFloor, stats.detachedFloor, stats.bestWidth,
-            stats.audits, stats.firstIssue.c_str());
+            stats.audits, stats.wholeAudits, GetTickCount64() - started, stats.firstIssue.c_str());
     }
     save(L"after");
 }

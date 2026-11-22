@@ -123,6 +123,7 @@
     <ClCompile Include="MapGenCleanup.cpp" />
     <ClCompile Include="MapGenRadar.cpp" />
     <ClCompile Include="MapGenDone.cpp" />
+    <ClCompile Include="MapGenPipeline.cpp" />
     <ClCompile Include="MapGenMapFile.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>

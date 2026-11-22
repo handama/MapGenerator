@@ -17,21 +17,22 @@ $out = Join-Path $root 'MapGenerator/Release/TerrainQuality'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $sourcePath = Join-Path $root 'MapGenerator/Tests/TerrainTests.cpp'
 $source = [IO.File]::ReadAllText($sourcePath)
-$source += (Get-ChildItem MapGenerator/Tests -Filter '*.inl' -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+$source += (Get-ChildItem MapGenerator/Tests -Filter '*.inl' -File -Recurse | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
 $directories = @('TerrainGeometryQA', 'RampLatencyFeedback', 'RampJoinFeedback', 'CliffHeightFeedback')
 $directories += @([regex]::Matches($source, '"MapGenerator/Release/([^/"\\]+)') | ForEach-Object { $_.Groups[1].Value })
 $directories += @([regex]::Matches($source, '"MapGenerator"\s*/\s*"Release"\s*/\s*"([^"/]+)"') | ForEach-Object { $_.Groups[1].Value })
 foreach ($directory in ($directories | Sort-Object -Unique)) {
     New-Item -ItemType Directory -Path (Join-Path $root "MapGenerator/Release/$directory") -Force | Out-Null
 }
-$headers = @(Get-ChildItem MapGenerator/MapGenerator -Filter '*.h' -File)
-$testInputs = @((Get-Item $sourcePath)) + $headers
-$testInputs += Get-ChildItem MapGenerator/Tests -File | Where-Object { $_.Extension -in '.inl', '.h' }
+$generatorInputs = @(Get-ChildItem MapGenerator/MapGenerator -File -Recurse |
+    Where-Object { $_.Extension -in '.cpp', '.h', '.inl', '.vcxproj', '.props' })
+$testInputs = @((Get-Item $sourcePath)) + @($generatorInputs | Where-Object { $_.Extension -eq '.h' })
+$testInputs += Get-ChildItem MapGenerator/Tests -File -Recurse | Where-Object { $_.Extension -in '.inl', '.h' }
 function Get-SourceSignature($Files) {
     ($Files | Sort-Object FullName -Unique | ForEach-Object { "$($_.FullName):$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }) -join "`n"
 }
 $testSignature = "native-o2-v1`n" + (Get-SourceSignature $testInputs)
-$inputs = $testInputs + @((Get-Item $PSCommandPath)) + @(Get-ChildItem MapGenerator/MapGenerator -File | Where-Object { $_.Extension -in '.cpp', '.inl', '.vcxproj', '.props' })
+$inputs = $testInputs + @((Get-Item $PSCommandPath)) + $generatorInputs
 $signature = Get-SourceSignature $inputs
 $signaturePath = Join-Path $out 'sources.sha256'
 $testSignaturePath = Join-Path $out 'tests.sha256'

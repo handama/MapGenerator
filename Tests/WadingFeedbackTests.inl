@@ -1,42 +1,9 @@
     static double NativeDirectionExcess(const MapGenConnections::Snapshot& scene)
     {
-        using namespace MapGenConnections;
-        constexpr int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
-        const auto audit=MapGenConnections::Check(scene);
-        using Key=std::tuple<int,int,int,int,int>;
-        std::map<Key,std::pair<int,int>> ports;
-        std::set<int> remaining;
-        for(size_t i=0;i<audit.pieces.size();++i) {
-            const auto& p=audit.pieces[i];const auto& s=scene.shapes.at(p.tile);
-            if(!p.complete || (s.kind!=Kind::Cliff && s.kind!=Kind::WaterCliff) || s.ports.size()!=2
-                || s.ports[0].domain!=Domain::Cliff || s.ports[1].domain!=Domain::Cliff)continue;
-            remaining.insert(static_cast<int>(i));
-            for(int end=0;end<2;++end){const auto& e=s.ports[end];ports[{p.x+e.x,p.y+e.y,e.dir,e.side,p.datum+e.datum}]={static_cast<int>(i),end};}
-        }
-        const auto next=[&](int id,int end) {
-            const auto& p=audit.pieces[id];const auto& e=scene.shapes.at(p.tile).ports[end];
-            const auto it=ports.find({p.x+e.x+dx[e.dir],p.y+e.y+dy[e.dir],e.dir^2,e.side,p.datum+e.datum});
-            return it==ports.end()?std::pair<int,int>{-1,-1}:it->second;
-        };
-        double excess=0;
-        while(!remaining.empty()) {
-            int root=*remaining.begin(),enter=0;
-            for(int id:remaining)for(int e=0;e<2;++e)if(next(id,e).first<0){root=id;enter=e;goto foundStart;}
-        foundStart:
-            std::vector<std::pair<double,double>> line;
-            int id=root,in=enter;
-            const auto point=[&](int n,int e) {
-                const auto& p=audit.pieces[n];const auto& port=scene.shapes.at(p.tile).ports[e];
-                return std::pair<double,double>{p.x+port.x+.5*dx[port.dir],p.y+port.y+.5*dy[port.dir]};
-            };
-            line.push_back(point(id,in));
-            while(remaining.erase(id)) {
-                line.push_back(point(id,in^1));
-                const auto n=next(id,in^1);id=n.first;in=n.second;if(id<0)break;
-            }
-            if(id==root)for(size_t i=1,n=(std::min)(line.size(),size_t{9});i<n;++i)line.push_back(line[i]);
-            excess+=MapGenPathStyle::DirectionRunExcess(line,6);
-        }
+        double excess = 0;
+        const auto audit = MapGenConnections::Check(scene);
+        for (const auto& run : MapGenConnections::CliffStyleRuns(scene, audit))
+            if (!run.repeatedGeometry) excess += run.length - run.limit;
         return excess;
     }
 
@@ -49,7 +16,7 @@
         const auto before=map->CaptureTerrainConnections();const auto random=map->RNG();
         const double old=NativeDirectionExcess(before);
         Check(old>0,"the original pre-decoration layout retains its real over-six-cell cliff runs");
-        map->RefineConnectedTiles(false,true,0,true);
+        map->RefineCliffContours();
         const auto after=map->CaptureTerrainConnections();const double current=NativeDirectionExcess(after);
         std::printf("EARLY-NATIVE-DIVERSITY excess=%.3f->%.3f hard=%d\n",old,current,CheckScene(after).HardErrors());
         Check(current<1e-7,"all native directions in the frozen complete map obey the six-cell limit before hills and objects");
@@ -67,10 +34,20 @@
         LoadTheaterFixture(*map,0);
         Check(map->GenerateMapBody(cfg),"the reported river plateau map initializes");
         LoadRampAttrs(*map);
-        Check(ReplayConnectionState(*map,
-            "MapGenerator/Tests/Fixtures/WadingFeedback/91151250-before-plateau-fusion.state",true,true)==0,
-            "both original cliffs are complete before fusion");
-        const auto before=map->CaptureTerrainConnections();
+        ReplayConnectionState(*map,
+            "MapGenerator/Tests/Fixtures/WadingFeedback/91151250-before-plateau-fusion.state",true,true);
+        auto before=map->CaptureTerrainConnections();
+        const auto sourceAudit = CheckScene(before);
+        // The old capture predates the ramp apron check. Close that native
+        // shore joint in the working copy before exercising the dry fusion.
+        if (sourceAudit.HardErrors()) {
+            Check(sourceAudit.HardErrors() == 1 && sourceAudit.Count("ramp_shore_clearance") == 1
+                && RefitIslandRampShore(before, sourceAudit, cfg.mapRngSeed),
+                "the frozen ramp apron is closed by the shared shore fit");
+            map->ApplyTerrainConnectionChanges(before);
+            before = map->CaptureTerrainConnections();
+        }
+        Check(CheckScene(before).HardErrors() == 0, "both original cliffs and their shore are complete before fusion");
         constexpr XY inlandSeed{60,29}, coastalSeed{57,39}, gap{60,32};
         const auto raisedFloor=[](const Snapshot& scene,XY start) {
             std::set<XY> seen{start};
@@ -118,21 +95,23 @@
         for(size_t i=0;i<std::size(wetIntervals);++i) {
             const int x=53+static_cast<int>(i);
             const auto [y0,y1]=wetIntervals[i];
-            contact.channel.emplace_back(x,y0);
+            const int center = (y0 + y1) / 2;
+            contact.riverSections.push_back({static_cast<int>(i), {x,center}, 0, center-y0, y1-center});
             for(int y=y0;y<=y1;++y)contact.channelArea.emplace(x,y);
         }
         const int side=map->size_.workSide;
         map->ordinaryPlateauCells_.assign(static_cast<size_t>(side)*side,0);
         for(const auto& [x,y]:inland)map->ordinaryPlateauCells_[x+y*side]=1;
-        map->plateauWaterContactsAssembled_=true;
-        Check(map->WaterLandformsIntact(before),"the restored contact witnesses a continuous river and native bank");
+        Check(map->PlateauWaterContactsIntact(before),"the restored contact witnesses a continuous river and native bank");
 
-        map->MergePlateauWaterContacts();
+        Check(map->MaterializePlateauWaterContacts(),"the production contact plan commits both the bank and the dry return");
+        if (map->plateauWaterContacts_.empty()) return;
+        const auto& result = map->plateauWaterContacts_.front();
         const auto after=map->CaptureTerrainConnections();
         const auto joined=raisedFloor(after,inlandSeed);
         std::printf("FROZEN-PLATEAU-FUSION width=%d retained=%zu floor=%zu\n",
-            contact.fusionWidth,contact.ordinaryWall.size(),contact.mergedGround.size());
-        Check(contact.fusionWidth>=5 && !contact.ordinaryWall.empty() && !contact.mergedGround.empty()
+            result.fusionWidth,result.ordinaryWall.size(),result.mergedGround.size());
+        Check(result.fusionWidth>=5 && !result.ordinaryWall.empty() && !result.mergedGround.empty()
             && joined.count(gap) && joined.count(coastalSeed),
             "the original raised floors connect through the gap with a retained ordinary cliff wall");
         Check(CheckScene(after).HardErrors()==0 && PreservesLandAccess(before,after)
@@ -140,38 +119,186 @@
             "the retained wall connects by native ports to the wet bank and preserves river and land access");
     }
 
+    void FrozenRiverBendSections()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(123, 0, 0);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 80;
+        LoadTheaterFixture(*map, 0);
+        Check(map->GenerateMapBody(cfg), "the temperate bend fixture loads native shapes");
+        LoadRampAttrs(*map);
+
+        auto bend = map->CaptureTerrainConnections();
+        bend.cells.clear();
+        std::ifstream input("MapGenerator/Tests/Fixtures/WadingFeedback/river-valley-bend.txt");
+        int x, y, tile, sub, level, ramp;
+        while (input >> x >> y >> tile >> sub >> level >> ramp)
+            bend.cells[{x, y}] = {tile, sub, level, ramp};
+        Check(bend.cells.size() == 254, "the original bend and adjacent cells are present");
+        if (bend.cells.size() != 254) return;
+
+        const int wet = map->waterCliffsIndex_, cliff = map->shoreTileIndex_;
+        const std::vector<Placement> wall{
+            {42,81,wet+15,0,true}, {43,79,wet+8,0,true}, {45,78,wet+2,0,true},
+            {42,80,cliff+33,0,true}, {44,78,cliff+33,0,true}
+        };
+        Snapshot bare, restored;
+        const bool closed = StageReplacement(bend, wall, {}, bare) && StageReplacement(bare, {}, wall, restored);
+        Check(closed, "the original bend is restored with complete native TMP footprints");
+        if (!closed) return;
+        const auto before = CheckScene(bend);
+        const auto after = CheckScene(restored);
+        Check(PreservesHardConstraints(bend, restored, before, after),
+              "restoring the native bend keeps the original surrounding ports");
+
+        RandomMapGenerator::PlateauWaterContact contact;
+        contact.river = 0;
+        contact.bendStation = 2;
+        contact.wall = wall;
+        contact.riverSections = {
+            {0,{44,82},3,1,0}, {1,{44,81},3,1,0}, {2,{44,80},3,1,0},
+            {3,{45,80},0,1,0}, {4,{46,81},0,1,0}
+        };
+        for (const auto& section : contact.riverSections)
+            contact.channelArea.insert(section.center);
+        contact.channelArea.emplace(45, 81);
+        const std::set<int> all{0, 1, 2, 3, 4};
+        Check(map->ReadRiverBankSections(restored, contact) == all,
+              "one bank meets the real wetted surface across both local directions");
+        const auto upper = LandRouteParents(restored, {40,75});
+        Check(upper.count({46,75}) == 1, "the native bend keeps the reference land anchors connected");
+
+        auto blocked = restored;
+        blocked.cells.at({44,81}) = {0,0,0,0};
+        Check(map->ReadRiverBankSections(blocked, contact).empty(),
+              "the designated bend cannot borrow a wet shortcut outside the frozen channel");
+
+        auto wrong = contact;
+        for (auto& section : wrong.riverSections)
+            section.outward ^= 2;
+        Check(map->ReadRiverBankSections(restored, wrong).empty(),
+              "reversing local directions cannot credit the same native wall to the opposite bank");
+
+        auto misplaced = wall;
+        ++misplaced[1].x;
+        Snapshot broken;
+        const bool placed = StageReplacement(bare, {}, misplaced, broken);
+        Check(!placed || !PreservesHardConstraints(bend, broken, before, CheckScene(broken)),
+              "a shifted wet corner cannot keep all of the original native joins");
+    }
+
+    void FrozenValleyShoulders()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(123, 0, 0);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        LoadTheaterFixture(*map, 0);
+        Check(map->GenerateMapBody(cfg), "the valley shoulders load temperate shapes");
+        LoadRampAttrs(*map);
+
+        auto fixture = map->CaptureTerrainConnections();
+        fixture.cells.clear();
+        std::ifstream input("MapGenerator/Tests/Fixtures/WadingFeedback/river-valley-shoulders.txt");
+        int x, y, tile, sub, level, ramp;
+        while (input >> x >> y >> tile >> sub >> level >> ramp)
+            fixture.cells[{x, y}] = {tile, sub, level, ramp};
+        Check(fixture.cells.size() == 427, "both reference transitions include their surroundings");
+        if (fixture.cells.size() != 427) return;
+
+        const int wet = map->waterCliffsIndex_, cliff = map->shoreTileIndex_, shore = map->shorePieces_;
+        const std::vector<Placement> entry{{49,93,wet+24}, {49,92,cliff+33}, {50,91,wet+8},
+                                           {47,92,cliff}, {50,94,shore+8}};
+        const std::vector<Placement> exit{{115,58,wet+25}, {114,58,wet+7},
+                                          {115,57,cliff+17}, {117,58,shore+2}};
+        for (const auto* shoulder : {&entry, &exit}) {
+            Snapshot bare, rebuilt;
+            const bool fit = StageReplacement(fixture, *shoulder, {}, bare)
+                && StageReplacement(bare, {}, *shoulder, rebuilt);
+            Check(fit, "each reference shoulder restamps all three native branches");
+            if (!fit) continue;
+
+            const auto& transition = shoulder->front();
+            const auto report = CheckScene(rebuilt);
+            const auto atTransition = [&](const Audit& audit, const Issue& issue) {
+                if (!issue.hard || issue.piece < 0) return false;
+                const auto& piece = audit.pieces[issue.piece];
+                return piece.x == transition.x && piece.y == transition.y && piece.tile == transition.tile;
+            };
+            Check(std::none_of(report.issues.begin(), report.issues.end(), [&](const Issue& issue) {
+                return atTransition(report, issue);
+            }), "the transition meets dry cliff, wet cliff and shore at the original datum");
+
+            Snapshot missingShore;
+            const bool removed = StageReplacement(rebuilt, {shoulder->back()}, {}, missingShore);
+            Check(removed, "the negative fixture removes just the native shore mate");
+            if (!removed) continue;
+            const auto broken = CheckScene(missingShore);
+            Check(std::any_of(broken.issues.begin(), broken.issues.end(), [&](const Issue& issue) {
+                return issue.code == "shore_port" && atTransition(broken, issue);
+            }), "matched cliff ports alone cannot accept a missing third shore port");
+        }
+    }
+
     void NativeWaterBridgeCrossings()
     {
         using namespace MapGenConnections;
         const auto output=std::filesystem::path("MapGenerator/Release/WaterCliffQA/NativeWaterBridges");
         std::filesystem::create_directories(output);
-        for (bool acrossY : {false,true}) for (int width : {2,3,4,8}) {
+        {
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(1029474175u, 0, 100, 51);
+            cfg.overrideMapWidth = 80;
+            cfg.overrideMapHeight = 120;
+            LoadTheaterFixture(*map, 0);
+            Check(map->GenerateMapBody(cfg), "the crossing from seed 1029474175 initializes");
+            LoadRampAttrs(*map);
+            ReplayConnectionState(*map, "MapGenerator/Tests/Fixtures/WadingFeedback/1029474175-crossing.state", true, true);
+            const auto scene = map->CaptureTerrainConnections();
+            const auto before = MapGenConnections::Check(Crop(scene, 111, 74, 125, 87));
+            Check(std::any_of(before.issues.begin(), before.issues.end(), [&](const Issue& issue) {
+                return issue.hard && issue.code == "shore_port" && issue.x == 117 && issue.y == 81
+                    && issue.tile == map->waterBridgeIndex_ + 1;
+            }), "the frozen crossing fails because its corner turns the shore edge back into the waterway");
+        }
+        struct Reach { int width, length; };
+        const Reach reaches[] = {{2,0}, {3,0}, {4,0}, {8,0}, {2,10}, {2,60}};
+        for (bool acrossY : {false,true}) for (const auto& reach : reaches) {
+            const int width = reach.width;
             auto map=std::make_unique<RandomMapGenerator>();
             auto cfg=Config(491u,0,100,31);cfg.overrideMapWidth=80;cfg.overrideMapHeight=120;cfg.connectivity=100;
             LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"native shallow crossing field initializes");LoadRampAttrs(*map);
             map->baseLevel_=0;
             ForCells(*map,[&](MapCell* cell,int x,int y) {
                 const int depth=acrossY?y:x;
-                const bool water=depth>=90 && depth<90+width;
+                const int along = acrossY ? x : y;
+                const bool water=depth>=90 && depth<90+width
+                    && (!reach.length || std::abs(along - 100) < reach.length / 2);
                 cell->IsoTileTypeIndex=water?map->waterTileIndex_:0;
                 cell->Height=cell->SlopeIndex=0;cell->Level=0;cell->OverlayTypeIndex=-1;cell->AltFlags=0;
                 map->WorkAt(x,y)=WorkCell();map->WorkAt(x,y).data[14]=water?7:0;
             });
-            Check(map->SmoothWaterBody(7,0,true),"the crossing begins on real native river shores");
+            Check(map->BuildWaterShore(7,0,true),"the crossing begins on real native river shores");
             ForCells(*map,[&](MapCell* cell,int,int) {if(map->IsWaterTile(cell)){cell->IsoTileTypeIndex=map->waterTileIndex_+8;cell->Height=0;}});
             const auto before=map->CaptureTerrainConnections();
             Check(CheckScene(before).HardErrors()==0,"the original narrow/wide river is fully closed");
             const auto rng=map->RNG();
-            const int built=map->PlaceWaterBridges();
+            auto plan=before;
+            const int built=map->PlaceWaterBridges(plan);
             const auto after=map->CaptureTerrainConnections();
             const auto audit=CheckScene(after);
-            std::printf("NATIVE-WATER-BRIDGE axis=%d width=%d built=%d hard=%d\n",acrossY,width,built,audit.HardErrors());
-            if(width==2)Check(built>0,"a narrow channel receives the actual WaterBridge set before wood or road bridges");
+            std::printf("NATIVE-WATER-BRIDGE axis=%d width=%d length=%d built=%d hard=%d\n",acrossY,width,reach.length,built,audit.HardErrors());
+            if(width==2 && reach.length!=10)Check(built>0,"a narrow channel with a useful crossing receives the actual WaterBridge set");
+            if(reach.length==10)Check(!built,"the short detour around a small pool does not justify a shallow bridge");
             if(width==8)Check(!built,"wide water is never filled just to manufacture a shallow crossing");
             Check(audit.HardErrors()==0 && PreservesLandAccess(before,after),"both complete banks, all four shore terminals and the old land routes survive");
+            if (built) Check(audit.Count("beach_missing") == 0, "the crossing publishes the green apron with its banks");
             auto actual=map->RNG(),expected=rng;Check(actual.Next()==expected.Next(),"shallow crossing selection preserves the random stream");
-            const auto hash=Fingerprint(*map);Check(map->PlaceWaterBridges()==0 && Fingerprint(*map)==hash,"native shallow crossings respect spacing and are idempotent");
-            WriteConnectionState(*map,output/(std::to_string(acrossY)+"-"+std::to_string(width)+".state"));
+            const auto hash=Fingerprint(*map);Check(map->PlaceWaterBridges(plan)==0 && Fingerprint(*map)==hash,"native shallow crossings respect spacing and are idempotent");
+            WriteConnectionState(*map,output/(std::to_string(acrossY)+"-"+std::to_string(width)
+                + (reach.length ? "-" + std::to_string(reach.length) : "") + ".state"));
             if(built) {
                 auto broken=after;
                 const auto piece=std::find_if(audit.pieces.begin(),audit.pieces.end(),[&](const Placement& p){return after.shapes.at(p.tile).kind==Kind::WaterBridge;});
@@ -195,11 +322,11 @@
             cell->Level=0;cell->OverlayTypeIndex=-1;cell->AltFlags=0;
             map->WorkAt(x,y)=WorkCell();map->WorkAt(x,y).data[14]=water?7:0;
         });
-        Check(map->SmoothWaterBody(7,0,true),"the long river receives real complete shore images");
+        Check(map->BuildWaterShore(7,0,true),"the long river receives real complete shore images");
         ForCells(*map,[&](MapCell* cell,int,int) {if(map->IsWaterTile(cell)){cell->IsoTileTypeIndex=map->waterTileIndex_+8;cell->Height=0;}});
         std::vector<MapGenConnections::XY> course;
         for(int y=66;y<=134;++y)course.emplace_back(102,y);
-        map->riverCourses_.push_back(course);map->plannedRiverPaths_=1;
+        map->riverCourses_.push_back({std::move(course), {}});map->plannedRiverPaths_=1;
         // Exercise the same candidate planning and complete native seam
         // transaction, with qualified dry cores frozen independently of the
         // unrelated multi-tier plateau/ramp generator.
@@ -226,6 +353,136 @@
         Check(map->WaterLandformsIntact(scene) && audit.HardErrors()==0,"the long bank keeps its native joins and complete continuous river water");
         Check(NativeDirectionExcess(scene)<1e-7,"a long wading bank uses actual direction changes within every six cells");
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/long-wading-river.state");
+    }
+
+    void LongBentValley()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(127954674u, 0, 100, 31);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        cfg.connectivity = 100;
+        cfg.global.cliffDensity = 100;
+        LoadTheaterFixture(*map, 0);
+        Check(map->GenerateMapBody(cfg), "the controlled valley field initializes");
+        LoadRampAttrs(*map);
+        map->baseLevel_ = 0;
+        map->genCode_ = 7;
+        std::vector<XY> course;
+        for (int x = 65; x <= 104; ++x) course.emplace_back(x, 91);
+        for (int step = 1; step <= 24; ++step) {
+            const double angle = step * 1.5707963267948966 / 24;
+            const XY center{104 + static_cast<int>(std::lround(13 * std::sin(angle))),
+                             104 - static_cast<int>(std::lround(13 * std::cos(angle)))};
+            if (course.back() != center) course.push_back(center);
+        }
+        for (int y = 105; y <= 140; ++y) course.emplace_back(117, y);
+        ForCells(*map, [&](MapCell* cell, int x, int y) {
+            const bool water = std::any_of(course.begin(), course.end(), [&](XY at) {
+                const int dx = at.first - x, dy = at.second - y;
+                return dx * dx + dy * dy <= 25;
+            });
+            cell->IsoTileTypeIndex = water ? map->waterTileIndex_ : 0;
+            cell->Height = cell->SlopeIndex = cell->Level = 0;
+            cell->OverlayTypeIndex = -1; cell->AltFlags = 0;
+            map->WorkAt(x, y) = WorkCell();
+            map->WorkAt(x, y).data[14] = water ? 7 : 0;
+        });
+        Check(map->BuildWaterShore(7, 0, true), "the prepared bend has native shores");
+        ForCells(*map, [&](MapCell* cell, int, int) {
+            if (map->IsWaterTile(cell)) {
+                cell->IsoTileTypeIndex = map->waterTileIndex_ + 8;
+                cell->Height = 0;
+            }
+        });
+        map->riverCourses_.push_back({std::move(course), {}});
+        map->plannedRiverPaths_ = 1;
+        map->waterSourceCodes_.assign(map->GetWorkCellCount(), -1);
+        std::vector<RandomMapGenerator::PlateauCandidate> candidates;
+        ForCells(*map, [&](MapCell* cell, int x, int y) {
+            if (map->IsWaterTile(cell) || map->IsShoreTile(cell))
+                map->waterSourceCodes_[x + map->size_.workSide * y] = 7;
+            if (!map->IsPlaceholderTile(cell)) return;
+            for (int dy = -3; dy <= 3; ++dy) for (int dx = -3; dx <= 3; ++dx) {
+                const auto* next = map->GetCellAt(x + dx, y + dy);
+                if (!next || !map->IsPlaceholderTile(next)) return;
+            }
+            candidates.push_back({x, y, 0, map->CoordHash(x, y, cfg.mapRngSeed)});
+        });
+        const std::filesystem::path out("MapGenerator/Release/WadingBendProbe");
+        std::filesystem::create_directories(out);
+        map->SetOutputDir(out.wstring());
+        WriteConnectionState(*map, out / "input.state");
+        const int banks = map->BuildPlateauWaterContacts(2, cfg.mapRngSeed, candidates);
+        const bool committed = map->MaterializePlateauWaterContacts();
+        const auto scene = map->CaptureTerrainConnections();
+        WriteConnectionState(*map, out / "output.state");
+        const auto& plans = map->plateauWaterContacts_;
+        const int hardErrors = CheckScene(scene).HardErrors();
+        std::printf("LONG-BEND-VALLEY planned=%d committed=%d contacts=%zu hard=%d\n",
+                    banks, committed, plans.size(), hardErrors);
+        Check(hardErrors == 0, "the complete frozen valley passes the map-wide native audit");
+        if (plans.size() == 2) {
+            const auto a = map->ReadRiverBankSections(scene, plans[0]);
+            const auto b = map->ReadRiverBankSections(scene, plans[1]);
+            int begin = plans[0].bendStation, end = begin;
+            if (a.count(begin) && b.count(begin)) {
+                while (a.count(begin - 1) && b.count(begin - 1)) --begin;
+                while (a.count(end + 1) && b.count(end + 1)) ++end;
+            }
+            std::printf("LONG-BEND-VALLEY turn=%d,%d water-stations=%zu,%zu overlap=%d,%d\n",
+                        plans[0].bendStation, plans[1].bendStation, a.size(), b.size(), begin, end);
+            Check(committed && plans[0].bendStation >= 0 && plans[0].bendStation == plans[1].bendStation
+                  && end - begin + 1 >= 31 && map->WaterLandformsIntact(scene),
+                  "both native banks share more than thirty continuous wet stations around one bend");
+            const std::array<XY, 2> lowerLand{{{148,125}, {83,128}}};
+            const std::array<XY, 2> upperLand{{{145,108}, {89,108}}};
+            for (const auto& plan : plans) {
+                const auto base = scene.cells.find(lowerLand[plan.bank]);
+                const auto crest = scene.cells.find(upperLand[plan.bank]);
+                const auto access = LandRouteParents(scene, lowerLand[plan.bank]);
+                Check(base != scene.cells.end() && base->second.level == plan.datum
+                      && crest != scene.cells.end() && crest->second.level == plan.datum + 4
+                      && access.count(upperLand[plan.bank]),
+                      "the bent bank keeps a real slope route from its own low land to its highland");
+            }
+        } else {
+            Check(false, "the controlled valley commits two native banks around the same turn");
+        }
+
+        std::vector<Issue> routeIssues;
+        const auto routes = map->ReserveRiverBankRoutes(routeIssues);
+        Check(routeIssues.empty() && routes.size() == 2, "each bend bank reserves an actual lower landing and its planned crest");
+        if (routes.size() != 2) return;
+        const auto reserved = map->CaptureTerrainConnections();
+        for (const auto& route : routes) {
+            const XY at = route.upper;
+            const int datum = reserved.cells.at(at).level - 4;
+            const std::vector<Placement> cliff{{at.first, at.second, map->shoreTileIndex_ + 38, datum, true}};
+            Snapshot trial;
+            Check(StageReplacement(scene, {}, cliff, trial), "a native C39 footprint fits the unreserved crest");
+            Check(!StageReplacement(reserved, {}, cliff, trial), "the same C39 cannot take the reserved landing");
+        }
+        for (const auto& at : map->protectedLandRouteCells_) {
+            const size_t index = at.first + map->size_.workSide * at.second;
+            Check(map->startHillFlats_[index] && map->WorkAt(at.first, at.second).Byte(69),
+                "the retained bank path is protected from relief and occupied decoration");
+        }
+        map->RebuildVegetation(map->protectedLandRouteCells_);
+        const auto finished = map->CaptureTerrainConnections();
+        std::set<XY> occupied;
+        for (const auto& object : map->terrainObjects_)
+            occupied.emplace(object.coords.X, object.coords.Y);
+        for (const auto& foundation : finished.foundations)
+            occupied.insert(foundation.begin(), foundation.end());
+        for (const auto& route : routes)
+            Check(finished.cells.at(route.upper).level == finished.cells.at(route.lower).level + 4
+                && LandRouteParents(finished, route.lower, occupied).count(route.upper),
+                "vegetation preserves the designated landing and four-level ascent on each bank");
+        Check(map->WaterLandformsIntact(finished) && CheckScene(finished).HardErrors() == 0,
+              "the finished valley keeps its banks, water and native joins after route reservation");
+        WriteConnectionState(*map, out / "reserved-surface.state");
     }
 
     void WaterCliffToeResidue()
@@ -287,4 +544,32 @@
         Check(after.cells.at(pool).tile == 0 && after.shapes.at(toe.tile).kind == Kind::Cliff
             && toe.level == before.cells.at(wetToe).level, "the reported low plane is dry beside an ordinary cliff at the original elevation");
         Check(after.cells.at(road).tile == before.cells.at(road).tile, "the nearby trail is retained");
+
+        // Seed 109686703 has two exposed water cells and a separate wet toe.
+        // The slopes facing the water start one level below its surface.
+        Snapshot sloped = before;
+        sloped.cells.clear();
+        sloped.foundations.clear();
+        std::ifstream input("MapGenerator/Tests/Fixtures/WadingFeedback/109686703-sloped-cliff-pocket.state");
+        int width, height, x, y, locked, mark;
+        Cell cell;
+        input >> width >> height >> sloped.baseLevel;
+        while (input >> x >> y >> cell.tile >> cell.sub >> cell.level >> cell.ramp
+                     >> locked >> mark >> cell.overlay >> cell.overlayData) {
+            cell.locked = locked != 0;
+            cell.sand = cell.tile == sloped.beachTile;
+            sloped.cells.emplace(XY{x, y}, cell);
+        }
+        Check(input.eof() && sloped.cells.size() == 340, "the original sloped cliff pocket region is restored");
+        if (sloped.cells.size() != 340) return;
+        const auto slopedAudit = MapGenConnections::Check(sloped);
+        Check(slopedAudit.Count("unseamed_water_cliff_pocket") == 2,
+              "both the puddle against lower ramps and the isolated wet toe are reported");
+        const auto fixed = Repair(sloped, 16, 4);
+        Check(fixed.accepted == 2 && fixed.after.Count("unseamed_water_cliff_pocket") == 0,
+              "the sloped pocket and its detached wet toe repair independently");
+        const auto& dryToe = sloped.cells.at({55, 81});
+        Check(sloped.cells.at({51, 79}).tile == 0 && sloped.cells.at({52, 79}).tile == 0
+              && sloped.shapes.at(dryToe.tile).kind == Kind::Cliff && dryToe.level == 2,
+              "drying the two pockets keeps their native cliff heights");
     }

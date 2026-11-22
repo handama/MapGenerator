@@ -3,8 +3,9 @@ namespace
     // Path search may select two one-cell strips after the earlier artwork
     // pass already compacted them. Re-encode only exact surface/port matches;
     // this final pass never moves a contour or changes any supporting cell.
+    // The coastal fusion proof follows those same physical wall frames.
     int CompactNativeCliffStrips(MapGenConnections::Snapshot& scene,
-                                const MapGenConnections::Audit& before,unsigned seed)
+                                MapGenConnections::Audit& before,unsigned seed)
     {
         using namespace MapGenConnections;
         using PortKey=std::tuple<int,int,int,int,int,int>;
@@ -24,6 +25,37 @@ namespace
             const auto& p=before.pieces[i];if(p.complete)anchors[{p.x,p.y,p.tile,p.datum}]=static_cast<int>(i);
         }
         auto trial=scene;std::set<int> consumed;int merged=0;
+        const auto extendsRepeatedStrip = [&](const Placement& replacement, const Shape& shape, int sx, int sy) {
+            const auto geometry = MapGenPathStyle::NativeGeometry(shape.ports, shape.frames);
+            int count = 1;
+            // All the supported replacements below are exactly two cells
+            // long. Count matching native strips on both sides, including
+            // replacements already accepted into this draft.
+            for (int direction : {-1, 1}) {
+                const int exit = sx ? (direction < 0 ? 3 : 1) : (direction < 0 ? 0 : 2);
+                const auto ownPort = std::find_if(shape.ports.begin(), shape.ports.end(),
+                    [&](const Port& port) { return port.dir == exit; });
+                if (ownPort == shape.ports.end()) continue;
+                for (int distance = 2; ; distance += 2) {
+                    const XY at{replacement.x + direction * distance * sx, replacement.y + direction * distance * sy};
+                    const auto cell = trial.cells.find(at);
+                    if (cell == trial.cells.end()) break;
+                    const auto art = scene.shapes.find(cell->second.tile);
+                    if (art == scene.shapes.end()) break;
+                    const auto& other = art->second;
+                    if (MapGenPathStyle::NativeGeometry(other.ports, other.frames) != geometry) break;
+                    const auto origin = std::find_if(other.frames.begin(), other.frames.end(),
+                        [](const Frame& frame) { return !frame.x && !frame.y; });
+                    if (origin == other.frames.end() || cell->second.sub != origin->sub
+                        || cell->second.level != replacement.datum + origin->z) break;
+                    const auto otherPort = std::find_if(other.ports.begin(), other.ports.end(),
+                        [&](const Port& port) { return port.dir == (exit ^ 2); });
+                    if (otherPort == other.ports.end() || !CompatibleCliffPorts(shape, *ownPort, other, *otherPort)) break;
+                    if (++count > MapGenPathStyle::NativeCliffGeometryLimit) return true;
+                }
+            }
+            return false;
+        };
         for(size_t i=0;i<before.pieces.size();++i) {
             const auto& p=before.pieces[i];const auto& shape=scene.shapes.at(p.tile);
             if(!p.complete || consumed.count(static_cast<int>(i))
@@ -60,7 +92,7 @@ namespace
                     const auto surface=surfaces.find({p.x+f.x,p.y+f.y});
                     if(surface==surfaces.end() || surface->second!=Surface{f.z,f.ramp,f.terrain}){equivalent=false;break;}
                 }
-                if(!equivalent)continue;
+                if(!equivalent || extendsRepeatedStrip(p, wideShape, sx, sy))continue;
                 for(const auto& f:wideShape.frames) {
                     auto& cell=trial.cells.at({p.x+f.x,p.y+f.y});cell.tile=tile;cell.sub=f.sub;
                 }
@@ -68,24 +100,67 @@ namespace
             }
         }
         if(!merged)return 0;
-        const auto after=Check(trial);
+        auto after=Check(trial);
         if(!PreservesHardConstraints(scene,trial,before,after) || !PreservesLandAccess(scene,trial))return 0;
-        scene=std::move(trial);return merged;
+        scene=std::move(trial);
+        before=std::move(after);
+        return merged;
     }
 }
 
 // Refine the final native port chain, including shared backs and wet faces.
-int RandomMapGenerator::VaryNativeCliffPaths()
+int RandomMapGenerator::RefineCliffContours(bool repairOnly)
 {
     using namespace MapGenConnections;
     if(!cellSlots_ || !globalOptions_.cliffDensity)return 0;
     auto scene=CaptureTerrainConnections();auto audit=Check(scene);
-    struct NativeShape {MicroCliffLink link;std::vector<Frame> frames;int tile=0;};
+    // Exact compaction can remove repeats without changing the contour.
+    // Run it even on short walls and again after edits that add new strips.
+    const auto compact = [&] {
+        const int count = CompactNativeCliffStrips(scene, audit, config_.mapRngSeed);
+        if (count) {
+            for (const auto& entry : scene.cells) {
+                auto* cell = GetCellAt(entry.first.first, entry.first.second);
+                cell->IsoTileTypeIndex = entry.second.tile;
+                cell->Height = static_cast<uint8_t>(entry.second.sub);
+            }
+            connectionRefineValid_[0] = connectionRefineValid_[1] = false;
+        }
+        return count;
+    };
+    const int compactedBefore = compact();
+    const auto measureExcess=[](const std::vector<CliffStyleRun>& runs) {
+        double total=0;
+        for (const auto& run : runs)
+            total += run.length - run.limit;
+        return total;
+    };
+    auto styleRuns = CliffStyleRuns(scene, audit);
+    double remainingExcess = measureExcess(styleRuns);
+    const bool repairStyleRuns = remainingExcess > 1e-7;
+    if (repairOnly && !repairStyleRuns) return compactedBefore;
+    const auto wet=[&](const Cell& c) {
+        const auto s=scene.shapes.find(c.tile);if(s==scene.shapes.end())return false;
+        if(s->second.kind==Kind::Water)return true;
+        for(const auto& f:s->second.frames)if(f.sub==c.sub)
+            return (s->second.kind==Kind::WaterCliff && f.z==0)
+                || (s->second.kind==Kind::Shore && (f.terrain==9 || f.terrain==10));
+        return false;
+    };
+    const bool dryInland = (config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous)
+        && GetWaterAmount() == 0;
+    // A dry cliff variation cannot introduce the first water surface.
+    const bool allowWetCliffs = !dryInland || std::any_of(scene.cells.begin(), scene.cells.end(),
+        [&](const auto& entry) { return wet(entry.second); });
+    struct NativeShape {MicroCliffLink link;std::vector<Frame> frames;int tile=0,geometry=0;};
     struct NativePiece {int x,y,slot,base;};
     std::vector<NativeShape> shapes(1);std::map<int,int> slots;
     MapGenShorePath::Controls control;control.cliffs=true;control.maxChanges=24;
     control.totalBudget=18000;control.arcBudget=600;control.maxDeviation=5.0;
-    control.maxDirectionRun=6.0;
+    control.maxDirectionRun=MapGenPathStyle::NativeCliffDirectionLimit;
+    control.maxGeometryRun=MapGenPathStyle::NativeCliffGeometryLimit;
+    std::map<std::vector<int>, int> geometryFamilies;
+    control.repairStyleRuns=repairStyleRuns;
     std::set<std::vector<int>> geometries;
     for(const auto& entry:scene.shapes) {
         const auto& s=entry.second;
@@ -99,14 +174,19 @@ int RandomMapGenerator::VaryNativeCliffPaths()
             signature.insert(signature.end(),{p.x,p.y,p.dir,p.side});
         }
         for(const auto& f:s.frames)signature.insert(signature.end(),{f.x,f.y,f.z,f.terrain});
+        shape.geometry = geometryFamilies.emplace(MapGenPathStyle::NativeGeometry(s.ports, s.frames),
+            static_cast<int>(geometryFamilies.size())).first->second;
         shapes.push_back(std::move(shape));
-        if(geometries.insert(signature).second)control.slots.push_back(slot);
+        if ((allowWetCliffs || s.kind != Kind::WaterCliff) && geometries.insert(signature).second)
+            control.slots.push_back(slot);
     }
     control.maximumSlot=static_cast<int>(shapes.size())-1;
     std::vector<NativePiece> pieces;
     using PortKey=std::tuple<int,int,int,int,int>;
     std::map<PortKey,std::pair<int,int>> ports;
+    bool pathsCurrent = false;
     const auto rebuildPaths=[&]() {
+        if (pathsCurrent) return;
         pieces.clear();
         ports.clear();
         for(const auto& p:audit.pieces) {
@@ -119,6 +199,7 @@ int RandomMapGenerator::VaryNativeCliffPaths()
                 ports[{p.x+port.x,p.y+port.y,port.dir,port.side,p.datum}]={id,e};
             }
         }
+        pathsCurrent = true;
     };
     rebuildPaths();
     const auto next=[&](int id,int e) {
@@ -140,14 +221,6 @@ int RandomMapGenerator::VaryNativeCliffPaths()
         }
         return true;
     };
-    const auto wet=[&](const Cell& c) {
-        const auto s=scene.shapes.find(c.tile);if(s==scene.shapes.end())return false;
-        if(s->second.kind==Kind::Water)return true;
-        for(const auto& f:s->second.frames)if(f.sub==c.sub)
-            return (s->second.kind==Kind::WaterCliff && f.z==0)
-                || (s->second.kind==Kind::Shore && (f.terrain==9 || f.terrain==10));
-        return false;
-    };
     const auto eligible=[&](XY at,const std::set<XY>& old) {
         if(!freeCell(at))return false;
         const auto& c=scene.cells.at(at);const auto s=scene.shapes.find(c.tile);
@@ -167,7 +240,29 @@ int RandomMapGenerator::VaryNativeCliffPaths()
     };
     int rejected[5]={};
     int coastClosures=8;
-    const auto commit=[&](const std::vector<int>& ids,const std::vector<NativePiece>& path,const std::set<XY>& swept,bool corner=false) {
+    enum class Edit { Search, Example, CornerSize };
+    const auto areaSnapshot = [&](const Snapshot& source, const std::set<XY>& area, int shoreRoom = 0) {
+        int left=size_.workSide,top=size_.workSide,right=0,bottom=0;
+        for (const auto at : area) {
+            left = (std::min)(left, at.first);
+            right = (std::max)(right, at.first);
+            top = (std::min)(top, at.second);
+            bottom = (std::max)(bottom, at.second);
+        }
+        return ConnectionArea(source,left-shoreRoom,top-shoreRoom,right+shoreRoom,bottom+shoreRoom);
+    };
+    const auto validLocalEdit = [&](const Snapshot& before, const Snapshot& after, const NativePiece& start) {
+        const auto check = Check(after);
+        if (PreservesHardConstraints(before,after,Check(before),check)) return true;
+        ++rejected[2];
+        if (rejected[2] <= 3 && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",nullptr,0)) {
+            for (const auto& issue : check.issues) if (issue.hard)
+                std::printf("NATIVE-CLIFF-REJECT arc=%d,%d code=%s at=%d,%d expected=%d actual=%d\n",
+                    start.x,start.y,issue.code.c_str(),issue.x,issue.y,issue.expected,issue.actual);
+        }
+        return false;
+    };
+    const auto commit=[&](const std::vector<int>& ids,const std::vector<NativePiece>& path,const std::set<XY>& swept,Edit edit=Edit::Search) {
         const int base=path.front().base;std::set<XY> old,used,area=swept;
         for(int id:ids)for(const auto& f:shapes[pieces[id].slot].frames)old.emplace(pieces[id].x+f.x,pieces[id].y+f.y);
         for(const auto at:swept)if(!eligible(at,old)){++rejected[0];return false;}
@@ -176,9 +271,20 @@ int RandomMapGenerator::VaryNativeCliffPaths()
             const XY at{p.x+f.x,p.y+f.y};
             if(!eligible(at,old) || !used.insert(at).second){++rejected[0];return false;}
             area.insert(at);
-            if(!corner)for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)area.emplace(at.first+xx,at.second+yy);
+            if(edit==Edit::Search)for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)area.emplace(at.first+xx,at.second+yy);
         }
-        auto trial=scene;
+        bool touchesWater = false;
+        for (const auto at : old) for (int d=0;d<4 && !touchesWater;++d) {
+            const auto cell=scene.cells.find({at.first+MapGenShorePath::DX[d],at.second+MapGenShorePath::DY[d]});
+            touchesWater=cell!=scene.cells.end() && cell->second.level==base && wet(cell->second);
+        }
+        const bool closeCoast = touchesWater && edit == Edit::Search;
+        // A coast edit can move its neighbouring shore owners as well as
+        // the cliff. Include the neighbouring native frames in its window.
+        // The whole map only sees candidates that finish this local repair.
+        constexpr int ShoreRepairRoom = 8;
+        const auto localBefore = areaSnapshot(scene, area, closeCoast ? ShoreRepairRoom : 0);
+        auto draft = localBefore;
         for(const auto at:area) {
             if(used.count(at) || !eligible(at,old))continue;
             const auto& original=scene.cells.at(at);
@@ -210,26 +316,26 @@ int RandomMapGenerator::VaryNativeCliffPaths()
             }
             if(ambiguous || best>6)continue;
             if(wet(original) && !water && level!=base+4){++rejected[1];return false;}
-            auto& c=trial.cells.at(at);c.tile=water?waterTileIndex_+8:0;c.sub=0;c.ramp=0;c.sand=false;c.level=level;
+            auto& c=draft.cells.at(at);c.tile=water?WaterFillTile():0;c.sub=0;c.ramp=0;c.sand=false;c.level=level;
         }
         for(const auto& p:path)for(const auto& f:shapes[p.slot].frames) {
             const XY at{p.x+f.x,p.y+f.y};const auto& before=scene.cells.at(at);
             if(before.level!=base && before.level!=base+4){++rejected[0];return false;}
-            auto& c=trial.cells.at(at);c.tile=shapes[p.slot].tile;c.sub=f.sub;c.level=base+f.z;c.ramp=0;c.sand=false;
+            auto& c=draft.cells.at(at);c.tile=shapes[p.slot].tile;c.sub=f.sub;c.level=base+f.z;c.ramp=0;c.sand=false;
         }
-        bool nearWater=false;
-        for(const auto at:old)for(int d=0;d<4 && !nearWater;++d) {
-            const auto cell=scene.cells.find({at.first+MapGenShorePath::DX[d],at.second+MapGenShorePath::DY[d]});
-            nearWater=cell!=scene.cells.end() && cell->second.level==base && wet(cell->second);
-        }
-        if(nearWater && !corner) {
-            // Material ports and both old shores belong to the moved bank.
-            // A dry-only replacement cannot validate this coupled join.
-            if(!CloseNativeCoastStyle(scene,trial,coastClosures)){++rejected[2];return false;}
-            for(const auto& entry:trial.cells) {
-                const auto& before=scene.cells.at(entry.first);const auto& after=entry.second;
+        if (closeCoast) {
+            if (!CloseNativeCoastStyle(localBefore, draft, coastClosures)) { ++rejected[2]; return false; }
+            for (const auto& entry : draft.cells) {
+                const auto& before=localBefore.cells.at(entry.first);const auto& after=entry.second;
                 if(std::tie(before.tile,before.sub,before.level,before.ramp)!=std::tie(after.tile,after.sub,after.level,after.ramp))area.insert(entry.first);
             }
+        }
+        if (!validLocalEdit(localBefore, draft, path.front())) return false;
+
+        auto trial = scene;
+        for (const auto at : area) {
+            const auto cell = draft.cells.find(at);
+            if (cell != draft.cells.end()) trial.cells.at(at) = cell->second;
         }
         std::set<XY> consumed;
         for(const auto at:area) {
@@ -259,29 +365,32 @@ int RandomMapGenerator::VaryNativeCliffPaths()
             const auto connected=flood(trial,remaining.front());
             if(std::any_of(remaining.begin(),remaining.end(),[&](XY at){return !connected.count(at);})){++rejected[1];return false;}
         }
-        int left=size_.workSide,top=size_.workSide,right=0,bottom=0;
-        for(const auto at:area){left=(std::min)(left,at.first);right=(std::max)(right,at.first);top=(std::min)(top,at.second);bottom=(std::max)(bottom,at.second);}
-        const auto localBefore=ConnectionArea(scene,left,top,right,bottom),localAfter=ConnectionArea(trial,left,top,right,bottom);
-        const auto localAudit=Check(localAfter);
-        if(!PreservesHardConstraints(localBefore,localAfter,Check(localBefore),localAudit)) {
-            ++rejected[2];
-            if(rejected[2]<=3 && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",nullptr,0)) {
-                for(const auto& issue:localAudit.issues)if(issue.hard)
-                    std::printf("NATIVE-CLIFF-REJECT arc=%d,%d code=%s at=%d,%d expected=%d actual=%d\n",
-                        path.front().x,path.front().y,issue.code.c_str(),issue.x,issue.y,issue.expected,issue.actual);
-            }
-            return false;
-        }
+        auto after=Check(trial);
+        if(!PreservesHardConstraints(scene,trial,audit,after)){++rejected[4];return false;}
+        auto nextRuns = CliffStyleRuns(trial, after);
+        const double nextExcess = measureExcess(nextRuns);
+        if (nextExcess > remainingExcess + 1e-7
+            || (edit != Edit::CornerSize && repairStyleRuns && nextExcess >= remainingExcess - 1e-7)) return false;
+        // Only a locally valid edit that improves the contour style
+        // is worth the map-wide waterway and land-access checks.
         if(!PreservesLandAccess(scene,trial)){++rejected[3];return false;}
-        const auto after=Check(trial);
-        if(!PreservesHardConstraints(scene,trial,audit,after) || (corner && !WaterLandformsIntact(trial))){++rejected[4];return false;}
-        for(const auto& entry:trial.cells) {
-            const auto& before=scene.cells.at(entry.first);const auto& c=entry.second;
+        if(!WaterLandformsIntact(trial)){++rejected[4];return false;}
+        remainingExcess = nextExcess;
+        styleRuns = std::move(nextRuns);
+        for (const auto at : area) {
+            const auto cell = trial.cells.find(at);
+            if (cell == trial.cells.end()) continue;
+            const auto& before=scene.cells.at(at);const auto& c=cell->second;
             if(std::tie(before.tile,before.sub,before.level,before.ramp)==std::tie(c.tile,c.sub,c.level,c.ramp))continue;
-            auto* cell=GetCellAt(entry.first.first,entry.first.second);
-            cell->IsoTileTypeIndex=c.tile;cell->Height=static_cast<uint8_t>(c.sub);cell->Level=c.level;cell->SlopeIndex=static_cast<uint8_t>(c.ramp);
+            auto* target=GetCellAt(at.first,at.second);
+            target->IsoTileTypeIndex=c.tile;target->Height=static_cast<uint8_t>(c.sub);target->Level=c.level;target->SlopeIndex=static_cast<uint8_t>(c.ramp);
         }
-        scene=std::move(trial);audit=after;return true;
+        scene=std::move(trial);
+        audit=std::move(after);
+        // The corner passes refresh paths after a commit. The arc solver
+        // keeps its original indices until it returns and rechecks holds().
+        pathsCurrent = false;
+        return true;
     };
     // Short turns recorded from the temperate example maps. Match both
     // ports and their datum before borrowing the footprint of an example.
@@ -339,6 +448,31 @@ int RandomMapGenerator::VaryNativeCliffPaths()
     // River valley example: the offset front diagonal uses the same pieces
     // with the filler leading into the turn.
     registerTurn({{34,1},{10,0},{18,1}});
+    // Port-equivalent bends for a straight front wall in either orientation.
+    registerTurn({{3,0},{8,1},{12,1},{34,1},{5,0}});
+    registerTurn({{3,0},{5,0},{12,1},{34,1},{8,1}});
+    registerTurn({{8,1},{3,0},{5,0},{12,1},{34,1}});
+    registerTurn({{8,1},{12,1},{34,1},{3,0},{5,0}});
+    registerTurn({{5,0},{12,1},{34,1},{3,0},{8,1}});
+    registerTurn({{5,0},{8,1},{12,1},{34,1},{3,0}});
+    registerTurn({{19,0},{18,0},{12,0},{34,0},{15,0}});
+    registerTurn({{19,0},{15,0},{12,0},{34,0},{18,0}});
+    registerTurn({{18,0},{19,0},{15,0},{12,0},{34,0}});
+    registerTurn({{18,0},{12,0},{34,0},{19,0},{15,0}});
+    registerTurn({{15,0},{12,0},{34,0},{19,0},{18,0}});
+    registerTurn({{15,0},{18,0},{12,0},{34,0},{19,0}});
+    // A shallow jog interrupts the C12/C34 diagonal without widening the
+    // entire terrace. Both orders are useful when a ramp occupies one side.
+    registerTurn({{8,1},{12,1},{18,1},{34,1},{12,1}});
+    registerTurn({{12,1},{18,1},{34,1},{8,1},{12,1}});
+    registerTurn({{18,1},{34,1},{8,1},{12,1},{34,1}});
+    registerTurn({{34,1},{8,1},{12,1},{18,1},{34,1}});
+    // C9-C11 carry the same diagonal in a longer image. Use the long
+    // diagonal inside the jog so it meets the existing outer ports.
+    registerTurn({{8,1},{9,0},{18,1},{34,1},{12,1}});
+    registerTurn({{12,1},{18,1},{34,1},{8,1},{9,0}});
+    registerTurn({{18,1},{34,1},{8,1},{9,0},{34,1}});
+    registerTurn({{34,1},{8,1},{9,0},{18,1},{34,1}});
     const auto points=[&](const Arc& arc) {
         const auto point=[](const MicroCliffEnd& end) {
             return MapGenShorePath::Point{end.x+.5*DX[end.dir],end.y+.5*DY[end.dir]};
@@ -348,7 +482,22 @@ int RandomMapGenerator::VaryNativeCliffPaths()
         return line;
     };
     const auto spliceExampleTurn=[&]() {
-        for(int root=0;root<static_cast<int>(pieces.size());++root)for(int entering=0;entering<2;++entering) {
+        // Use the limited splice passes on the worst measured runs first.
+        // A long dry wall becomes harder to move once the adjacent slopes
+        // and routes occupy its return, so keep the early pass focused.
+        struct Start { int id; double excess; };
+        std::vector<Start> starts;
+        for (int id = 0; id < static_cast<int>(pieces.size()); ++id) {
+            const auto& piece = pieces[id];
+            double excess = 0;
+            for (const auto& run : styleRuns)
+                if (std::abs(run.at.first - piece.x) + std::abs(run.at.second - piece.y) <= 8)
+                    excess = (std::max)(excess, run.length - run.limit);
+            starts.push_back({id, excess});
+        }
+        std::stable_sort(starts.begin(), starts.end(), [](const Start& a, const Start& b) { return a.excess > b.excess; });
+        for (const auto& candidate : starts) for (int entering = 0; entering < 2; ++entering) {
+            const int root = candidate.id;
             const auto start=absolutePort(pieces[root],entering);
             const auto preceding=next(root,entering);
             if(preceding.first<0)continue;
@@ -390,10 +539,13 @@ int RandomMapGenerator::VaryNativeCliffPaths()
                     auto context=prefix;
                     context.insert(context.end(),arc.begin(),arc.end());
                     context.insert(context.end(),suffix.begin(),suffix.end());
-                    return MapGenPathStyle::DirectionRunExcess(points(context),control.maxDirectionRun,
-                        prefix.size(),prefix.size()+arc.size());
+                    std::vector<int> types;
+                    for (const auto& step : context) types.push_back(shapes[step.first.slot].geometry);
+                    return MapGenPathStyle::RunExcess(points(context), types, control.maxDirectionRun,
+                        control.maxGeometryRun, prefix.size(), prefix.size() + arc.size());
                 };
-                if(excess(removed)<=1e-7)continue;
+                const double beforeExcess=excess(removed);
+                if(beforeExcess<=1e-7)continue;
                 const auto oldLine=points(removed);
                 for(const auto& example:matches->second) {
                     if(example.replacesWetCorner!=hasWetCorner)continue;
@@ -404,7 +556,7 @@ int RandomMapGenerator::VaryNativeCliffPaths()
                         step.first.y+=start.y-origin.y;
                         step.first.base=piece.base;
                     }
-                    if(excess(replacement)>1e-7)continue;
+                    if(excess(replacement)>(repairStyleRuns?(std::max)(1e-7,beforeExcess-1e-7):1e-7))continue;
                     auto polygon=oldLine;
                     const auto newLine=points(replacement);
                     polygon.insert(polygon.end(),newLine.rbegin(),newLine.rend());
@@ -421,28 +573,75 @@ int RandomMapGenerator::VaryNativeCliffPaths()
                         if(MapGenShorePath::Inside(polygon,x,y))swept.emplace(x,y);
                     std::vector<NativePiece> path;
                     for(const auto& step:replacement)path.push_back(step.first);
-                    if(commit(ids,path,swept,true))return true;
+                    if(commit(ids,path,swept,Edit::Example))return true;
                 }
             }
         }
         return false;
     };
+    const auto landSlot = [&](int id) {
+        const auto& art = scene.shapes.at(shapes[pieces[id].slot].tile);
+        return art.kind==Kind::Cliff ? art.slot : 0;
+    };
+    const auto mergeSmallCorners = [&](bool vertical) {
+        const int smallSlot=vertical?22:2, largeSlot=vertical?21:1, straightSlot=vertical?18:8;
+        const int cap=vertical?40:39, direction=vertical?0:1;
+        const auto isStrip = [&](int slot) { return slot>=straightSlot-3 && slot<=straightSlot; };
+        int smallCount=0, largeCount=0;
+        for (size_t id=0;id<pieces.size();++id) {
+            smallCount+=landSlot(static_cast<int>(id))==smallSlot;
+            largeCount+=landSlot(static_cast<int>(id))==largeSlot;
+        }
+        if (largeCount>=smallCount) return false;
+        for (int root=0;root<static_cast<int>(pieces.size());++root) {
+            const auto& a=pieces[root];
+            if (landSlot(root)!=smallSlot || !holds(a)) continue;
+            std::vector<int> ids{root};
+            auto following=next(root,direction);
+            while (following.first>=0 && ids.size()<8) {
+                const int id=following.first, slot=landSlot(id);
+                if (!holds(pieces[id]) || (!isStrip(slot) && slot!=cap && slot!=smallSlot)) break;
+                ids.push_back(id);
+                if (slot==smallSlot) break;
+                following=next(id,following.second^1);
+            }
+            if (ids.size()<3 || landSlot(ids.back())!=smallSlot) continue;
+            const auto previous=next(root,direction^1);
+            const auto successor=next(ids.back(),following.second^1);
+            if ((previous.first>=0 && landSlot(previous.first)==largeSlot)
+                || (successor.first>=0 && landSlot(successor.first)==largeSlot)) continue;
+            const auto& b=pieces[ids.back()];
+            const int along=vertical?b.y-a.y:b.x-a.x, normal=vertical?b.x-a.x:b.y-a.y;
+            if (normal!=1 || along<1 || along>4) continue;
+            std::vector<NativePiece> path{{a.x,a.y,slots.at(shoreTileIndex_+largeSlot-1),a.base}};
+            for (int step=2;step<=along;++step)
+                path.push_back({a.x+(vertical?1:step),a.y+(vertical?step:1),slots.at(shoreTileIndex_+straightSlot-1),a.base});
+            if (commit(ids,path,{},Edit::CornerSize)) return true;
+        }
+        return false;
+    };
     const auto started=GetTickCount64();MapGenShorePath::Stats stats;
-    int changed=MapGenShorePath::Refine(pieces,shapes,next,holds,eligible,commit,
-        CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xC11FFu),&stats,control);
+    int largerCorners=0;
+    for (;!repairOnly && largerCorners<24;++largerCorners) {
+        rebuildPaths();
+        if (!mergeSmallCorners(false) && !mergeSmallCorners(true)) break;
+    }
     int cornerChanges=0;
-    for(;cornerChanges<12;++cornerChanges) {
+    for(;cornerChanges<12 && remainingExcess>1e-7;++cornerChanges) {
         rebuildPaths();
         if(!spliceExampleTurn())break;
     }
     if(cornerChanges)DiagLog("NATIVE-CLIFF-CORNERS spliced=%d",cornerChanges);
-    changed+=cornerChanges;
-    const int compacted=CompactNativeCliffStrips(scene,audit,config_.mapRngSeed);
-    if(compacted)for(const auto& entry:scene.cells) {
-        auto* cell=GetCellAt(entry.first.first,entry.first.second);
-        cell->IsoTileTypeIndex=entry.second.tile;cell->Height=static_cast<uint8_t>(entry.second.sub);
+    int changed=largerCorners+cornerChanges;
+    if (!repairStyleRuns || remainingExcess>1e-7) {
+        rebuildPaths();
+        for (const auto& run : styleRuns)
+            control.styleAnchors.push_back(run.at);
+        changed+=MapGenShorePath::Refine(pieces,shapes,next,holds,eligible,commit,
+            CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xC11FFu),&stats,control);
     }
-    if(changed || compacted)connectionRefineValid_[0]=connectionRefineValid_[1]=false;
+    const int compacted = compactedBefore + (changed ? compact() : 0);
+    if (changed) connectionRefineValid_[0] = connectionRefineValid_[1] = false;
     char profile[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",profile,sizeof(profile)))
         std::printf("NATIVE-CLIFF-STYLE arcs=%d goals=%d style-reject=%d submits=%d accepted=%d rejected=%d,%d,%d,%d,%d ms=%llu\n",stats.arcs,stats.goals,stats.runs,stats.commits,changed,rejected[0],rejected[1],rejected[2],rejected[3],rejected[4],GetTickCount64()-started);
     if(compacted)DiagLog("NATIVE-CLIFF-STRIPS compacted=%d",compacted);

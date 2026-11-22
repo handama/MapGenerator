@@ -12,27 +12,23 @@ namespace MapGenConnections
     // Use editor cliff ports to route a complete dry path. A caller can accept
     // the result only after staging all dependent joins and their shared fill.
     struct DryCliffStep { int slot, in, x, y; };
-
-    template<class Links, class Frames, class Fits, class Accept>
-    bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const std::vector<int>& slots,
-                         int depthLimit, int& budget, Links links, Frames frames, Fits fits, Accept accept)
+    inline auto DryCliffPortKey(MicroCliffEnd end)
     {
-        if (budget <= 0) return false;
+        return std::make_tuple(end.x, end.y, end.dir, end.side);
+    }
+    using DryCliffGuide = std::map<decltype(DryCliffPortKey({})), int>;
+
+    template<class Links, class Fits>
+    DryCliffGuide BuildDryCliffGuide(MicroCliffEnd goal, const std::vector<int>& slots,
+                                   int depthLimit, Links links, Fits fits)
+    {
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
-        const auto key = [](MicroCliffEnd e) { return std::make_tuple(e.x, e.y, e.dir, e.side); };
-        const auto advance = [&](const DryCliffStep& step) {
-            auto end = links(step.slot).ends[step.in ^ 1];
-            end.x += step.x + dx[end.dir];
-            end.y += step.y + dy[end.dir];
-            end.dir ^= 2;
-            return end;
-        };
-        std::map<decltype(key(goal)), int> distance;
+        DryCliffGuide distance;
         std::vector<MicroCliffEnd> queue{goal};
-        distance.emplace(key(goal), 0);
+        distance.emplace(DryCliffPortKey(goal), 0);
         for (size_t i = 0; i < queue.size(); ++i) {
             const auto at = queue[i];
-            const int cost = distance.at(key(at));
+            const int cost = distance.at(DryCliffPortKey(at));
             if (cost >= depthLimit) continue;
             for (int slot : slots) for (int in = 0; in < 2; ++in) {
                 const auto ends = links(slot);
@@ -43,9 +39,29 @@ namespace MapGenConnections
                 auto before = ends.ends[in];
                 before.x += x;
                 before.y += y;
-                if (distance.emplace(key(before), cost + 1).second) queue.push_back(before);
+                if (distance.emplace(DryCliffPortKey(before), cost + 1).second) queue.push_back(before);
             }
         }
+        return distance;
+    }
+
+    template<class Links, class Frames, class Fits, class Accept>
+    bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const std::vector<int>& slots,
+                         int depthLimit, int& budget, Links links, Frames frames, Fits fits, Accept accept,
+                         const DryCliffGuide* guide = nullptr)
+    {
+        if (budget <= 0) return false;
+        constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
+        const auto key = DryCliffPortKey;
+        const auto advance = [&](const DryCliffStep& step) {
+            auto end = links(step.slot).ends[step.in ^ 1];
+            end.x += step.x + dx[end.dir];
+            end.y += step.y + dy[end.dir];
+            end.dir ^= 2;
+            return end;
+        };
+        const auto computed = guide ? DryCliffGuide{} : BuildDryCliffGuide(goal, slots, depthLimit, links, fits);
+        const auto& distance = guide ? *guide : computed;
         const auto first = distance.find(key(start));
         if (first == distance.end()) return false;
         std::vector<DryCliffStep> path;

@@ -3,6 +3,9 @@
 namespace MapGenControls
 {
     constexpr int Percent(int value) { return value<0?0:value>100?100:value; }
+    constexpr bool NarrowRivers(int value) { return value > 0 && value < 40; }
+    constexpr bool WideRiver(int width) { return width > 7; }
+    constexpr int WaterfallBankClearance = 3;
     constexpr double WaterFraction(int value)
     {
         const double t=(Percent(value)-60)/40.0;

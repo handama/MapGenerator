@@ -42,6 +42,23 @@ QA 使用独立的 Release /O2 对象，保存在 `MapGenerator/Release/TerrainQ
 
 `-TimingLogDirectory` 可指定包含历史 `CASE END` 行的日志目录；新用例使用历史中位耗时估算。分配计划写入该标签的 `Isolated/dispatch-plan.json`。这些是并行 QA 耗时估计，不能当作单进程地图生成性能。生成器的私有 `.inl` 实现也计入构建签名，修改后不会复用旧驱动。
 
+## 完整生成预览
+
+```powershell
+./MapGenerator/Tools/PreviewHarness/preview.ps1 -Seed 1001 -Water 0 -SaveMap
+./MapGenerator/Tools/PreviewHarness/preview.ps1 -Seed 1002 -Water 50 -SaveMap
+```
+
+预览与编辑器、独立程序共用 `RandomMapGenerator::GenerateMap`。`-Stages` 保存阶段状态。默认输出在 `MapGenerator/Release/PreviewHarness/out`，可以用 `-Out` 指定目录。审计拒绝时保留带 `-rejected` 后缀的诊断状态和审计。指定 `-SaveMap` 时也会保存诊断 `.yrm`，命令仍返回非零退出码。
+
+预览支持内陆和山地。它读取 `MapGenerator/相关INI` 中的剧场和规则、`Release/MapGenerator-master/Tile资源` 中的 TMP 与 `Release/Resources/HighPriority` 中的坡道覆盖。整图渲染还使用 `Release/fa2extra.mix` 和 Python Pillow。由 `BuildConnectionCheck.ps1` 构建检查器后，`CheckTerrain.py` 可独立审计状态和导出的地图。 [执行手册](../docs/生成器重构执行手册.md#b生成读回和实图审计)
+
+## 批量审查窗口
+
+在 Windows 双击 [RunMapReview.bat](PreviewHarness/RunMapReview.bat)，或运行 `python MapGenerator/Tools/PreviewHarness/map_review.py`。窗口使用温和剧场，支持设定整图尺寸、地形类型、密度、坡度、连通性与科技建筑。固定种子生成一张，随机种子可以指定张数。密度、坡度和连通性可逐项设置随机，也可全部勾选。每张图独立抽取 0 到 100 的值，实际参数记录在批次 `manifest.json` 和各图的 `result.json` 中。选中一张图后可把种子复制到剪切板。并行进程按可用逻辑处理器设置。
+
+每批自动检查并构建一次预览驱动。成图后自动渲染，选中列表行即可查看，双击打开渲染图。默认输出在 `MapGenerator/Release/MapReview`，每批保留参数和种子，每张保留 `.yrm`、PNG、状态及日志。同向崖超过六格或同形崖超过两片时标记为「待复核」，保留地图，并在渲染图上标出最严重的位置。完整的坐标和限值见 `map.json`。审计拒绝时，打开地图目录即可取出 `map-rejected.yrm` 和审计报告。诊断渲染用红圈标出报告中的硬错误坐标。运行需要 Visual Studio x86 构建工具以及带 Tkinter 和 Pillow 的 Python。
+
 ## 丰富度与块结构指标
 
 `hard=0` 只说明没违规——一张全平空地也是 `hard=0`。`AnalyzeTerrainMetrics.py` 从 `.state` 和剧场 INI 重算「到底建成了什么」：地形块种类、各角色（悬崖/涉水崖/岸/坡/瀑布/水）格数与类型数、用真实 `IsoFootprint` 还原的悬崖/涉水崖/岸块数与槽位分布、高度分层、单调度、水域形状，以及半铺块和错 sub 这类硬审计看不到的伤。

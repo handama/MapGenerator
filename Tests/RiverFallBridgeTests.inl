@@ -34,7 +34,7 @@
                 }
             });
         };
-        const bool painted = map->SmoothWaterBody(riverCode, 0, true);
+        const bool painted = map->BuildWaterShore(riverCode, 0, true);
         plainWater();
         const bool closed = painted && map->AuditTerrainConnections().HardErrors() == 0;
         Check(closed, "the frozen river has complete native shores before the two lifts");
@@ -45,26 +45,7 @@
         // The mouth stamp uses unadorned placeholder water next to its caps.
         plainWater();
 
-        // Both lifts raise the same upstream apron in places. Give the upper
-        // rim a four-cell shelf at the middle datum so the native cliff art
-        // can close two separate four-level steps. Only widen unpainted low
-        // ground upstream of the donor bridge banks.
-        constexpr int shelfRadius = 4, shelfEndX = F::upper.x + F::depth + 2;
-        std::vector<MapCell*> shelf;
-        ForCells(*map, [&](MapCell* cell, int x, int y) {
-            if (x > shelfEndX || cell->Level != F::z || !map->IsPlaceholderTile(cell)) return;
-            for (int dy = -shelfRadius; dy <= shelfRadius; ++dy) {
-                for (int dx = -shelfRadius; dx <= shelfRadius; ++dx) {
-                    const auto* high = map->GetCellAt(x + dx, y + dy);
-                    if (high && high->Level == F::z + 8) {
-                        shelf.push_back(cell);
-                        return;
-                    }
-                }
-            }
-        });
-        for (auto* cell : shelf) cell->Level = middleZ;
-        std::printf("RIVER-FALL-BRIDGE shelf cells=%zu\n", shelf.size());
+        // The production lift leaves the middle shelf for these dry joints.
         map->EnforceMaxLevelStep();
 
         // Join the native caps to the dry walls with the shared terrain passes.
@@ -214,9 +195,9 @@
 
         map->RecalculateCellAttributes();
         if (!verify("input", false)) return;
-        map->CreateHills();
+        map->PlanLandStructure();
         verify("hills", true);
-        map->CreateLATs();
+        ReplayLegacySurface(*map);
         verify("lats", true);
         map->RecalculateCellAttributes();
         map->PruneTerrainTrees();

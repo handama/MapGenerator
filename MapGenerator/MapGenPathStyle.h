@@ -9,25 +9,82 @@
 // participate in this measure. All lengths use map-cell coordinates.
 namespace MapGenPathStyle
 {
+    constexpr double NativeCliffDirectionLimit = 6.0;
+    constexpr int NativeCliffGeometryLimit = 2;
+
+    template<class Ports, class Frames>
+    std::vector<int> NativeGeometry(const Ports& ports, const Frames& frames)
+    {
+        std::vector<int> signature;
+        for (const auto& port : ports)
+            signature.insert(signature.end(), {port.x, port.y, port.dir, port.side});
+        for (const auto& frame : frames)
+            signature.insert(signature.end(), {frame.x, frame.y, frame.z});
+        return signature;
+    }
+
+    template<class Visit>
+    void ForEachGeometryRun(const std::vector<int>& types, bool closed, Visit visit)
+    {
+        if (types.empty()) return;
+        size_t start = 0;
+        if (closed)
+            while (start < types.size() && types[start] == types.back()) ++start;
+        if (start == types.size()) start = 0;
+        for (size_t offset = 0; offset < types.size();) {
+            const size_t first = (start + offset) % types.size();
+            size_t count = 1;
+            while (offset + count < types.size() && types[(first + count) % types.size()] == types[first])
+                ++count;
+            visit(first, count);
+            offset += count;
+        }
+    }
+
+    template<typename Visit>
+    inline void ForEachDirectionRun(const std::vector<std::pair<double,double>>& line, Visit visit)
+    {
+        double length = 0, vx = 0, vy = 0;
+        size_t start = 0;
+        for (size_t i = 1; i < line.size(); ++i) {
+            const double x = line[i].first - line[i-1].first, y = line[i].second - line[i-1].second;
+            const double span = std::hypot(x, y);
+            if (span < 1e-9) continue;
+            if (length && (std::abs(vx*y-vy*x) > 1e-7 * span || vx*x+vy*y <= 0)) {
+                visit(start, i-1, length);
+                length = 0;
+            }
+            if (!length) start = i-1;
+            length += span;
+            vx = x/span;
+            vy = y/span;
+        }
+        if (length) visit(start, line.size()-1, length);
+    }
+
     // Measure complete native runs, including the context on either side of
     // an edited arc. A ten-cell style window can hide a longer straight.
     inline double DirectionRunExcess(const std::vector<std::pair<double,double>>& line,
                                     double limit, size_t first = 0, size_t last = size_t(-1))
     {
-        double excess = 0, length = 0, vx = 0, vy = 0;
-        bool touches = false;
-        const auto finish = [&]() { if (touches) excess += (std::max)(0., length - limit); };
-        for (size_t i = 1; i < line.size(); ++i) {
-            const double x = line[i].first - line[i-1].first, y = line[i].second - line[i-1].second;
-            const double span = std::hypot(x,y);
-            if (span < 1e-9) continue;
-            if (length && (std::abs(vx*y-vy*x) > 1e-7 * span || vx*x+vy*y <= 0)) {
-                finish(); length = 0; touches = false;
-            }
-            length += span; vx = x/span; vy = y/span;
-            touches |= i-1 >= first && i-1 < last;
-        }
-        finish();
+        if (first >= last) return 0;
+        double excess = 0;
+        ForEachDirectionRun(line, [&](size_t start, size_t end, double length) {
+            if (start < last && end > first) excess += (std::max)(0., length - limit);
+        });
+        return excess;
+    }
+
+    inline double RunExcess(const std::vector<std::pair<double, double>>& line,
+        const std::vector<int>& types, double directionLimit, int geometryLimit,
+        size_t first = 0, size_t last = size_t(-1))
+    {
+        double excess = directionLimit ? DirectionRunExcess(line, directionLimit, first, last) : 0;
+        if (geometryLimit)
+            ForEachGeometryRun(types, false, [&](size_t start, size_t count) {
+                if (start < last && start + count > first && count > static_cast<size_t>(geometryLimit))
+                    excess += count - geometryLimit;
+            });
         return excess;
     }
 

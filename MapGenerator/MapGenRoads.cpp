@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenTiming.h"
 
 namespace {
     int CellX(const MapCell* c) { return static_cast<int16_t>(c->MapCoords & 0xffff); }
@@ -12,26 +13,31 @@ namespace {
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <queue>
 #include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
-    struct RoadFailureCache {
+    struct RoadSearchCache {
+        const RandomMapGenerator* owner;
+        bool bridgeHeadsKnown = false;
+        std::vector<MapGenRoads::BridgeLanding> bridgeHeads;
         std::set<std::vector<int>> entries;
         int hits=0,misses=0;
     };
-    thread_local RoadFailureCache* roadFailureCache=nullptr;
+    thread_local RoadSearchCache* roadSearchCache = nullptr;
 
-    struct RoadFailureCacheScope {
-        RoadFailureCache cache;
-        RoadFailureCache* previous=roadFailureCache;
-        RoadFailureCacheScope(){roadFailureCache=&cache;}
-        ~RoadFailureCacheScope(){
-            roadFailureCache=previous;
+    struct RoadSearchCacheScope {
+        RoadSearchCache cache;
+        RoadSearchCache* previous = roadSearchCache;
+        explicit RoadSearchCacheScope(const RandomMapGenerator* owner) : cache{owner} { roadSearchCache = &cache; }
+        ~RoadSearchCacheScope(){
+            roadSearchCache = previous;
             char flag[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_ROAD_TIME",flag,sizeof(flag)))
                 std::printf("ROAD-FAILURE-CACHE hits=%d misses=%d\n",cache.hits,cache.misses);
         }
@@ -53,6 +59,44 @@ namespace {
             if(enabled){Next(phase);std::printf("ROAD-PHASE %s setup=%llu search=%llu finish=%llu\n",name,ms[0],ms[1],ms[2]);}
         }
     };
+
+    enum TrailStep {
+        TrailEntry, TrailArt, TrailExistingRoads, TrailFieldBuild, TrailFieldReuse, TrailWindow,
+        TrailFailureKey, TrailInitialize, TrailTopology, TrailSearch, TrailWrite, TrailRecordFailure, TrailStepCount
+    };
+    constexpr const char* TrailSteps[TrailStepCount] = {
+        "resolve-endpoints", "load-road-art", "scan-existing-roads", "rebuild-road-field", "reuse-road-field", "scan-window",
+        "failure-cache-key", "initialize-search", "reverse-port-probe", "search", "stamp-route", "record-failure"
+    };
+    using TrailTiming = MapGenTiming::Breakdown<TrailStepCount>;
+
+    struct TrailProfile {
+        const int id = MapGenTiming::NextDetailId();
+        TrailTiming timing{"road-trial", id, TrailSteps};
+        CellStruct start, finish;
+        const char* result = "precheck";
+        int visits = 0;
+        size_t reversePorts = 0, forwardPorts = 0;
+
+        TrailProfile(CellStruct from, CellStruct to) : start(from), finish(to) {}
+        ~TrailProfile() {
+            timing.Pause();
+            if (id) std::printf("ROAD-TRIAL id=%d result=%s from=%d,%d to=%d,%d visits=%d reverse_ports=%zu forward_ports=%zu\n",
+                id, result, start.X, start.Y, finish.X, finish.Y, visits, reversePorts, forwardPorts);
+        }
+    };
+
+    enum RoadNetworkStep {
+        RoadNetworkPrepare, RoadGroundRegions, RoadComponents, RoadGrowEnds, RoadDirectJoin, RoadJunctionSites,
+        RoadJunctionToBridge, RoadEndToBridge, RoadJunctionToEnd, RoadJunctionPair, RoadSpurs, RoadEndJunction,
+        RoadValidate, RoadTrim, RoadNetworkStepCount
+    };
+    constexpr const char* RoadNetworkSteps[RoadNetworkStepCount] = {
+        "prepare", "ground-regions", "rebuild-components", "grow-existing-ends", "direct-end-joins", "enumerate-junction-sites",
+        "junction-to-bridge", "road-end-to-bridge", "junction-to-road-end", "junction-pairs", "junction-spurs", "end-junctions",
+        "verify-network", "trim-fragments"
+    };
+    using RoadNetworkTiming = MapGenTiming::Breakdown<RoadNetworkStepCount>;
 }
 
 bool RandomMapGenerator::IsDirtRoadTile(const MapCell* c) const
@@ -67,17 +111,33 @@ bool RandomMapGenerator::IsDirtRoadTile(const MapCell* c) const
 
 std::vector<MapGenRoads::BridgeLanding> RandomMapGenerator::RoadBridgeLandings() const
 {
-    using namespace MapGenRoads;std::vector<BridgeLanding> result;
-    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
-    while(const auto*c=it.Next()) {
-        const int x=CellX(c),y=CellY(c),o=c->OverlayTypeIndex;
-        if(c->OverlayData==1 && (o==92 || o==94 || o==96 || o==98))result.push_back(LowBridgeLanding(x,y,c->Level,o));
-        if(c->Height)continue;
-        for(const auto& h:MapGenWoodBridges::Heads)if(c->IsoTileTypeIndex==woodBridgeSetIndex_+h.slot-1) {
-            const auto*f=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!f)continue;
-            const int dir=h.dx==1?6:h.dx==-1?2:h.dy==1?0:4;
-            result.push_back({x+h.entryX,y+h.entryY,c->Level-f->heightOffset+4,dir});
+    using namespace MapGenRoads;
+    const auto collect = [&]() {
+        std::vector<BridgeLanding> heads;
+        CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while(const auto*c=it.Next()) {
+            const int x=CellX(c),y=CellY(c),o=c->OverlayTypeIndex;
+            if(c->OverlayData==1 && (o==92 || o==94 || o==96 || o==98))heads.push_back(LowBridgeLanding(x,y,c->Level,o));
+            if(c->Height)continue;
+            for(const auto& h:MapGenWoodBridges::Heads)if(c->IsoTileTypeIndex==woodBridgeSetIndex_+h.slot-1) {
+                const auto*f=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!f)continue;
+                const int dir=h.dx==1?6:h.dx==-1?2:h.dy==1?0:4;
+                heads.push_back({x+h.entryX,y+h.entryY,c->Level-f->heightOffset+4,dir});
+            }
         }
+        return heads;
+    };
+    std::vector<BridgeLanding> result;
+    // Road trials may repaint the approaches, but they do not move any
+    // bridge heads. Read the three approach lanes from the live trial below.
+    if (roadSearchCache && roadSearchCache->owner == this) {
+        if (!roadSearchCache->bridgeHeadsKnown) {
+            roadSearchCache->bridgeHeads = collect();
+            roadSearchCache->bridgeHeadsKnown = true;
+        }
+        result = roadSearchCache->bridgeHeads;
+    } else {
+        result = collect();
     }
     for(auto& bank:result)for(int lane=-1;lane<=1;++lane) {
         const auto*c=GetCellAt(bank.x+(DY[bank.dir]?lane:0),bank.y+(DX[bank.dir]?lane:0));
@@ -90,6 +150,9 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                                       int startDir,int startLevel,int finishDir,int finishLevel)
 {
     RoadPhaseTimer timer("trail");
+    TrailProfile profile(start, finish);
+    auto& timing = profile.timing;
+    timing.Begin(TrailEntry);
     using namespace MapGenRoads;
     if (!cellSlots_ || dirtRoadCurveIndex_ < 0 || dirtRoadStraightIndex_ < 0) return false;
     const auto bridgeLandings=RoadBridgeLandings();
@@ -105,9 +168,12 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     const auto distance = [](int x, int y, CellStruct p) { return (std::max)(std::abs(x - p.X), std::abs(y - p.Y)); };
     const int reach = distance(start.X, start.Y, finish);
     const bool edgeGoal = finishDir<0 && GetCellAt(finish.X,finish.Y)==nullptr;
+    const bool bridgeTarget = startDir >= 0 && finishDir < 0 && !edgeGoal && required
+        && via.X == finish.X && via.Y == finish.Y;
     if (reach < (joining || (required && startDir>=0)?1:approach?4:startDir<0?8:3) || reach > 110) return false;
     const uint32_t salt = CoordHash(start.X + finish.X, start.Y + finish.Y, config_.mapRngSeed ^ 0xD170ADu);
     const int runLimit=startDir>=0?9:(salt%4==0)?4+static_cast<int>((salt>>4)%3):8+static_cast<int>((salt>>6)%2);
+    timing.Begin(TrailArt);
     struct Frame {int x,y,sub,z,slope;};
     struct Piece {int tile;std::vector<Port> ports;std::vector<Frame> frames;int shape=0;std::vector<int> selfDensity;};
     std::vector<Piece> pieces;
@@ -137,6 +203,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         else for (const auto& port : a.ports) entering[(port.dir + 4) % 8].push_back(n);
     }
     if (caps.size() != 24) return false;
+    timing.Begin(TrailExistingRoads);
     struct ExistingPort {int x,y,z,end;const Art* art;};
     using PortKey=std::tuple<int,int,int,int>;
     const auto existingCatalogue=Catalogue(dirtRoadCurveIndex_,dirtRoadStraightIndex_,dirtRoadSlopesIndex_,dirtRoadJunctionIndex_);
@@ -202,44 +269,80 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         std::vector<std::tuple<int,int,int>> cells;
         std::vector<uint8_t> distance;
         std::vector<int> density;
+        std::array<int, 13> layers;
     };
-    static thread_local RoadFieldCache field;
-    const bool rebuild=field.side!=side || field.cells!=existingCells;
+    // Joining a bridge or junction can temporarily stamp a road and then
+    // restore the same checkpoint. Keep both fields available across that
+    // rollback. Each entry still requires the exact ordered road cells.
+    static thread_local std::array<RoadFieldCache, 3> fields;
+    static thread_local size_t nextField = 0;
+    auto foundField = std::find_if(fields.begin(), fields.end(), [&](const RoadFieldCache& cached) {
+        return cached.side == side && cached.cells == existingCells;
+    });
+    const bool rebuild = foundField == fields.end();
+    if (rebuild) {
+        foundField = fields.begin() + nextField;
+        nextField = (nextField + 1) % fields.size();
+    }
+    auto& field = *foundField;
+    timing.Begin(rebuild ? TrailFieldBuild : TrailFieldReuse);
     if(rebuild) {
         field.side=side;field.cells=existingCells;
-        field.distance.assign(existingCells.empty()?0:area*13,9);
+        field.layers.fill(-1);
+        int layerCount = 0;
+        for (const auto& at : existingCells)
+            for (int z = (std::max)(0, std::get<2>(at) - 1); z <= (std::min)(12, std::get<2>(at) + 1); ++z)
+                if (field.layers[z] < 0) field.layers[z] = layerCount++;
+        // A datum without any road within one level has zero density and
+        // maximum clearance everywhere. There is no raster to build for it.
+        field.distance.assign(area * layerCount, 9);
         for(const auto& at:existingCells)for(int dy=-8;dy<=8;++dy)for(int dx=-8;dx<=8;++dx) {
             const int x=std::get<0>(at)+dx,y=std::get<1>(at)+dy;if(x<0 || y<0 || x>=side || y>=side)continue;
             for(int z=(std::max)(0,std::get<2>(at)-1);z<=(std::min)(12,std::get<2>(at)+1);++z) {
-                auto& value=field.distance[x+side*y+area*z];value=static_cast<uint8_t>((std::min)(int(value),(std::max)(std::abs(dx),std::abs(dy))));
+                auto& value=field.distance[x+side*y+area*field.layers[z]];value=static_cast<uint8_t>((std::min)(int(value),(std::max)(std::abs(dx),std::abs(dy))));
             }
         }
-        field.density.assign(existingCells.empty()?0:prefixArea*13,0);
+        field.density.assign(prefixArea * layerCount, 0);
         for(const auto& at:existingCells)for(int z=(std::max)(0,std::get<2>(at)-1);z<=(std::min)(12,std::get<2>(at)+1);++z)
-            ++field.density[std::get<0>(at)+1+prefixSide*(std::get<1>(at)+1)+prefixArea*z];
-        if(!field.density.empty())for(int z=0;z<13;++z)for(int y=1;y<=side;++y)for(int x=1;x<=side;++x) {
-            const size_t i=x+prefixSide*y+prefixArea*z;
+            ++field.density[std::get<0>(at)+1+prefixSide*(std::get<1>(at)+1)+prefixArea*field.layers[z]];
+        for(int layer=0;layer<layerCount;++layer)for(int y=1;y<=side;++y)for(int x=1;x<=side;++x) {
+            const size_t i=x+prefixSide*y+prefixArea*layer;
             field.density[i]+=field.density[i-1]+field.density[i-prefixSide]-field.density[i-prefixSide-1];
         }
     }
-    const auto& roadDistance=field.distance;
-    const auto& density=field.density;
+    const auto layerAt=[&](int z) {
+        return z >= 0 && z < static_cast<int>(field.layers.size()) ? field.layers[z] : -1;
+    };
+    const auto roadGap=[&](int x,int y,int z) {
+        const int layer=layerAt(z);
+        return layer < 0 ? 9 : static_cast<int>(field.distance[x+side*y+area*layer]);
+    };
     const auto nearbyRoads=[&](int x,int y,int z) {
-        if(density.empty())return 0;const size_t layer=prefixArea*z;
+        const int layer=layerAt(z);
+        if (layer < 0) return 0;
+        const size_t offset=prefixArea*layer;
         const int l=(std::max)(0,x-6),t=(std::max)(0,y-6),r=(std::min)(side,x+7),b=(std::min)(side,y+7);
-        return density[layer+r+prefixSide*b]-density[layer+l+prefixSide*b]-density[layer+r+prefixSide*t]+density[layer+l+prefixSide*t];
+        const auto& density=field.density;
+        return density[offset+r+prefixSide*b]-density[offset+l+prefixSide*b]-density[offset+r+prefixSide*t]+density[offset+l+prefixSide*t];
     };
     if(rebuild) {
         field.peakLimit=64;
         for(const auto& p:existingCells)field.peakLimit=(std::max)(field.peakLimit,nearbyRoads(std::get<0>(p),std::get<1>(p),std::get<2>(p)));
     }
     const int peakLimit=field.peakLimit;
-    std::vector<uint8_t> available(static_cast<size_t>(side) * side, 0);
-    CellIterator it; it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-    while (const auto* c = it.Next()) {
-        const int x = CellX(c), y = CellY(c);
-        if (x < (std::min)(start.X, finish.X) - 12 || x > (std::max)(start.X, finish.X) + 12
-            || y < (std::min)(start.Y, finish.Y) - 12 || y > (std::max)(start.Y, finish.Y) + 12) continue;
+    timing.Begin(TrailWindow);
+    const int left = (std::max)(0, (std::min)(start.X, finish.X) - 12);
+    const int right = (std::min)(side - 1, (std::max)(start.X, finish.X) + 12);
+    const int top = (std::max)(0, (std::min)(start.Y, finish.Y) - 12);
+    const int bottom = (std::min)(side - 1, (std::max)(start.Y, finish.Y) + 12);
+    if (right < left || bottom < top) return false;
+    const int width = right - left + 1;
+    std::vector<uint8_t> available(static_cast<size_t>(width) * (bottom - top + 1), 0);
+    const auto inWindow = [&](int x, int y) { return x >= left && x <= right && y >= top && y <= bottom; };
+    const auto routeCell = [&](int x, int y) { return x - left + width * (y - top); };
+    for (int y = top; y <= bottom; ++y) for (int x = left; x <= right; ++x) {
+        const auto* c = GetCellAt(x, y);
+        if (!c) continue;
         if (c->OverlayTypeIndex >= 0 || (c->AltFlags & AltCellFlags_ContainsBuilding)
             || IsStartClearArea(x,y) || IsHighWoodBridgeClearance(x,y) || IsDirtRoadTile(c) || IsWaterTile(c) || IsShoreTile(c)
             || IsCliffFamilyTile(c) || IsBigRampPiece(c) || c->SlopeIndex >= 19 || IsCliffBackCovered(c)
@@ -255,29 +358,52 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             const auto* n = GetCellAt(x + dx, y + dy);
             if (n && IsShoreTile(n) && TileCellHasFrame(n->IsoTileTypeIndex,n->Height)) {beach = true; break;}
         }
-        if (!beach || bridgeApron(x,y,c->Level)) available[x + side * y] = 1;
+        if (!beach || bridgeApron(x,y,c->Level)) available[routeCell(x, y)] = 1;
     }
     for (const auto& o : terrainObjects_) {
         if (o.typeName && std::string(o.typeName).find("TREE") == 0) continue;
-        if (o.coords.X >= 0 && o.coords.Y >= 0 && o.coords.X < side && o.coords.Y < side)
-            available[o.coords.X + side * o.coords.Y] = 0;
+        if (inWindow(o.coords.X, o.coords.Y)) available[routeCell(o.coords.X, o.coords.Y)] = 0;
     }
+    if (required && (!inWindow(via.X, via.Y) || !available[routeCell(via.X, via.Y)])) {
+        profile.result = "blocked-waypoint";
+        return false;
+    }
+    timing.Begin(TrailFailureKey);
     std::vector<int> failureKey;
-    if(roadFailureCache) {
-        // A failed search is reusable only when every input consumed by the
-        // route search is unchanged, including temporary road transactions.
-        failureKey={start.X,start.Y,finish.X,finish.Y,via.X,via.Y,startDir,startLevel,finishDir,finishLevel,startRun,endRun};
+    auto* failures = roadSearchCache && roadSearchCache->owner == this ? roadSearchCache : nullptr;
+    if(failures) {
+        // Existing roads affect cells within eight tiles. The final density
+        // test also checks existing road cells within six tiles of a new road
+        // and their own six-cell neighbourhoods. Include that whole margin,
+        // plus the global density limit and the actual entry-port history.
+        // Edits beyond the margin cannot change this search.
+        constexpr int roadInfluence = 12;
+        failureKey={start.X,start.Y,finish.X,finish.Y,via.X,via.Y,startDir,startLevel,finishDir,finishLevel,
+            startRun,endRun,peakLimit,static_cast<int>(startHistory.size())};
+        for (const auto& at : startHistory) failureKey.insert(failureKey.end(), {at.first, at.second});
         failureKey.push_back(static_cast<int>(bridgeLandings.size()));
         for(const auto& bank:bridgeLandings)failureKey.insert(failureKey.end(),{bank.x,bank.y,bank.z,bank.dir,bank.direct?1:0});
-        failureKey.push_back(static_cast<int>(existingCells.size()));
-        for(const auto& cell:existingCells)failureKey.insert(failureKey.end(),{std::get<0>(cell),std::get<1>(cell),std::get<2>(cell)});
-        for(size_t index=0;index<available.size();++index)if(available[index]) {
-            const auto* cell=GetCellAt(static_cast<int>(index%side),static_cast<int>(index/side));
-            failureKey.insert(failureKey.end(),{static_cast<int>(index),cell->Level,cell->SlopeIndex});
+        const auto roadCount = failureKey.size();
+        failureKey.push_back(0);
+        for (const auto& cell : existingCells) {
+            const int x = std::get<0>(cell), y = std::get<1>(cell);
+            if (x < left - roadInfluence || x > right + roadInfluence
+                || y < top - roadInfluence || y > bottom + roadInfluence) continue;
+            failureKey.insert(failureKey.end(), {x, y, std::get<2>(cell)});
+            ++failureKey[roadCount];
         }
-        if(roadFailureCache->entries.count(failureKey)){++roadFailureCache->hits;return false;}
-        ++roadFailureCache->misses;
+        for (int y = top; y <= bottom; ++y) for (int x = left; x <= right; ++x) {
+            if (!available[routeCell(x, y)]) continue;
+            const auto* cell = GetCellAt(x, y);
+            failureKey.insert(failureKey.end(), {x + side * y, cell->Level, cell->SlopeIndex});
+        }
+        if(failures->entries.count(failureKey)){
+            profile.result = "cached-failure";
+            ++failures->hits;return false;
+        }
+        ++failures->misses;
     }
+    timing.Begin(TrailInitialize);
     struct Stamp {int piece,x,y,z;bool through;};
     std::unordered_map<uint64_t,Stamp> fits;fits.reserve(16384);
     const auto fit = [&](int piece, int x, int y, Stamp& result) {
@@ -289,11 +415,11 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         result = {piece,x,y,-1,false}; const auto& p = pieces[piece]; int z = -1;
         for (const auto& f : p.frames) {
             const int xx = x + f.x, yy = y + f.y;
-            if (xx < 0 || yy < 0 || xx >= side || yy >= side || !available[xx + side * yy]) { z = -1; break; }
+            if (!inWindow(xx, yy) || !available[routeCell(xx, yy)]) { z = -1; break; }
             const auto* c = GetCellAt(xx,yy);
             if (!c || c->SlopeIndex != f.slope) { z = -1; break; }
-            if(!roadDistance.empty()) {
-                const int gap=roadDistance[xx+side*yy+area*c->Level];
+            if(layerAt(c->Level)>=0) {
+                const int gap=roadGap(xx,yy,c->Level);
                 const int fromStart=distance(xx,yy,start),fromFinish=distance(xx,yy,finish);
                 const bool contact=(startDir>=0 && fromStart<=3) || (finishDir>=0 && fromFinish<=3);
                 int spacing=joining || required?3:6;
@@ -332,6 +458,172 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         for(const auto& p:existingCells)if(!fitsDensity(p))return false;
         return true;
     };
+    const auto portKey = [side](int x, int y, int direction, int datum) {
+        return ((static_cast<uint64_t>(x) + side * y) * 8 + direction) * 13 + datum;
+    };
+    const auto insideMap = [side](int x, int y, int datum) {
+        return x >= 0 && x < side && y >= 0 && y < side && datum >= 0 && datum <= 12;
+    };
+    const double routeCostLimit = reach * 2.5 + 25;
+    const auto travelCost = [&](const Stamp& stamp, int x, int y, int dir, int datum, int nextX, int nextY, int nextDir) {
+        const auto& piece = pieces[stamp.piece];
+        const int step = (std::max)(std::abs(nextX - x), std::abs(nextY - y));
+        const int gap = roadGap(stamp.x + piece.frames.front().x, stamp.y + piece.frames.front().y, datum);
+        const bool nearEnd = ((startDir >= 0 || approach) && distance(nextX, nextY, start) <= 5)
+            || (finishDir >= 0 && distance(nextX, nextY, finish) <= 5);
+        const double proximity = nearEnd ? 0 : (std::max)(0, 8 - gap) * .42;
+        const bool flexible = MapGenRoads::FlexibleAxis(piece.tile, dirtRoadStraightIndex_) >= 0;
+        const int turn = std::abs(nextDir - dir);
+        return step * (1.25 + .60 * noiseAt(nextX, nextY) + proximity - (flexible ? .18 : 0))
+            + .12 + (std::max)(0, (std::min)(turn, 8 - turn) - 1) * 1.4;
+    };
+    std::unordered_map<uint64_t, double> nativeRemaining;
+    const auto remainingCost = [&](uint64_t key, bool through) {
+        double cost = (std::numeric_limits<double>::infinity)();
+        const auto via = nativeRemaining.find(key + 1);
+        if (via != nativeRemaining.end()) cost = via->second;
+        if (!required || through) {
+            const auto direct = nativeRemaining.find(key);
+            if (direct != nativeRemaining.end()) cost = (std::min)(cost, direct->second);
+        }
+        return cost;
+    };
+    const auto cannotJoinEnds = [&] {
+        TrailTiming::Step topologyTiming(timing, TrailTopology);
+        struct RoadEnd { int x, y, direction, datum; bool through; };
+        const auto keyOf = [&](const RoadEnd& end) {
+            return 2 * portKey(end.x, end.y, end.direction, end.datum);
+        };
+        const RoadEnd entrance{start.X, start.Y, startDir, startLevel, !required};
+        std::vector<RoadEnd> reverse, forward{entrance};
+        std::unordered_set<uint64_t> canReachFinish;
+        std::unordered_set<uint64_t> fromStart{keyOf(entrance) + entrance.through};
+        const auto closeAt = [&](RoadEnd end) {
+            if (insideMap(end.x, end.y, end.datum) && canReachFinish.insert(keyOf(end) + end.through).second)
+                reverse.push_back(end);
+        };
+        if (finishDir >= 0) {
+            closeAt({finish.X, finish.Y, (finishDir + 4) % 8, finishLevel, !required});
+            if (canReachFinish.count(keyOf(entrance) + 1)) return false;
+        } else {
+            // Any interior end can close with a cap within three cells.
+            // Bridge approaches can also meet either native deck lane.
+            if (bridgeTarget) for (const auto& bank : bridgeLandings) {
+                if (!bank.Contains(finish.X, finish.Y, bank.z)) continue;
+                for (int lane = 0; lane < 2; ++lane) {
+                    const auto p = bank.RoadPort(lane);
+                    closeAt({p.x + DX[p.dir], p.y + DY[p.dir], p.dir, p.z, false});
+                }
+            }
+            for (const int id : caps) {
+                if (pieces[id].shape != id) continue;
+                const auto p = pieces[id].ports[0];
+                for (int y = finish.Y - 3; y <= finish.Y + 3; ++y)
+                    for (int x = finish.X - 3; x <= finish.X + 3; ++x) {
+                        Stamp stamp;
+                        if (fit(id, x - p.x, y - p.y, stamp))
+                            closeAt({x, y, (p.dir + 4) % 8, stamp.z + p.z, false});
+                    }
+            }
+        }
+        if (reverse.empty()) return true;
+        std::array<std::vector<std::pair<int, int>>, 8> exits;
+        for (int id = 0; id < static_cast<int>(pieces.size()); ++id) {
+            const auto& piece = pieces[id];
+            if (piece.shape != id || piece.ports.size() != 2) continue;
+            for (int end = 0; end < 2; ++end)
+                exits[piece.ports[end].dir].emplace_back(id, end);
+        }
+        const auto predecessors = [&](const RoadEnd& end, const auto& visit) {
+            for (const auto& exit : exits[end.direction]) {
+                const auto& piece = pieces[exit.first];
+                const auto output = piece.ports[exit.second];
+                const auto input = piece.ports[exit.second ^ 1];
+                const int x = end.x - DX[output.dir] - output.x;
+                const int y = end.y - DY[output.dir] - output.y;
+                Stamp stamp;
+                if (!fit(exit.first, x, y, stamp) || stamp.z + output.z != end.datum) continue;
+                const RoadEnd prior{x + input.x, y + input.y, (input.dir + 4) % 8,
+                    stamp.z + input.z, end.through || stamp.through};
+                if (insideMap(prior.x, prior.y, prior.datum) && visit(prior, stamp)) return true;
+            }
+            return false;
+        };
+        if (finishDir < 0 && !bridgeTarget && reach >= 28) {
+            // Long growth trials often reach the right terrace only through
+            // a detour. Rank by native travel cost after the cheap first
+            // pass. The guide ignores history and spacing, so it is also
+            // a lower bound for rejecting a route beyond its cost limit.
+            struct Step { RoadEnd at; double cost; };
+            const auto later = [](const Step& a, const Step& b) { return a.cost > b.cost; };
+            std::priority_queue<Step, std::vector<Step>, decltype(later)> pending(later);
+            for (const auto& end : reverse) {
+                nativeRemaining.emplace(keyOf(end) + end.through, 0);
+                pending.push({end, 0});
+            }
+            while (!pending.empty()) {
+                const auto current = pending.top();
+                pending.pop();
+                const auto& end = current.at;
+                if (nativeRemaining.at(keyOf(end) + end.through) != current.cost) continue;
+                predecessors(end, [&](const RoadEnd& prior, const Stamp& stamp) {
+                    const auto cost = current.cost + travelCost(stamp, prior.x, prior.y, prior.direction,
+                        prior.datum, end.x, end.y, end.direction);
+                    if (cost > routeCostLimit) return false;
+                    const auto key = keyOf(prior) + prior.through;
+                    const auto known = nativeRemaining.find(key);
+                    if (known == nativeRemaining.end() || cost < known->second) {
+                        nativeRemaining.insert_or_assign(key, cost);
+                        pending.push({prior, cost});
+                    }
+                    return false;
+                });
+            }
+            profile.reversePorts = nativeRemaining.size();
+            return remainingCost(keyOf(entrance), entrance.through) > routeCostLimit;
+        }
+        const auto advance = [&](const RoadEnd& end, auto& queue, auto& seen, const auto& other) {
+            if (!insideMap(end.x, end.y, end.datum)) return false;
+            const auto key = keyOf(end);
+            if (other.count(key + 1) || (end.through && other.count(key))) return true;
+            if (seen.insert(key + end.through).second) queue.push_back(end);
+            return false;
+        };
+        // Expand the smaller frontier of actual native road ports. This
+        // exhausts a short terrace on either end before exploring a broad
+        // one. Each half records whether it can pass through the required
+        // cell. Disconnection here rules out every full route before spacing
+        // and style history make the search more expensive.
+        size_t front = 0, back = 0;
+        bool joined = false;
+        while (!joined && front < forward.size() && back < reverse.size()) {
+            if (reverse.size() - back <= forward.size() - front) {
+                const auto end = reverse[back++];
+                joined = predecessors(end, [&](const RoadEnd& prior, const Stamp&) {
+                    return advance(prior, reverse, canReachFinish, fromStart);
+                });
+            } else {
+                const auto end = forward[front++];
+                for (const auto& entranceArt : exits[(end.direction + 4) % 8]) {
+                    const auto& piece = pieces[entranceArt.first];
+                    const auto input = piece.ports[entranceArt.second];
+                    const auto output = piece.ports[entranceArt.second ^ 1];
+                    Stamp stamp;
+                    if (!fit(entranceArt.first, end.x - input.x, end.y - input.y, stamp)
+                        || stamp.z + input.z != end.datum) continue;
+                    if (advance({stamp.x + output.x + DX[output.dir], stamp.y + output.y + DY[output.dir],
+                        output.dir, stamp.z + output.z, end.through || stamp.through}, forward, fromStart, canReachFinish)) {
+                        joined = true;
+                        break;
+                    }
+                }
+            }
+        }
+        profile.forwardPorts = forward.size();
+        profile.reversePorts = reverse.size();
+        return !joined;
+    };
+
     struct Node {int x,y,dir,parent;bool through;double cost;Stamp stamp;int datum,run,stiff;};
     struct Item {double score;int node;bool operator<(const Item& other)const{return score!=other.score?score>other.score:node>other.node;}};
     std::vector<Node> nodes;std::priority_queue<Item> open;std::unordered_map<uint64_t,int> best;
@@ -339,15 +631,21 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     const auto heuristic = [&](int x,int y,bool through) {
         return required && !through ? distance(x,y,via)+distance(via.X,via.Y,finish) : (std::max)(0,distance(x,y,finish)-3);
     };
+    const auto score = [&](const Node& node, uint64_t port) {
+        return nativeRemaining.empty() ? node.cost + 2.4 * heuristic(node.x, node.y, node.through)
+            : node.cost + 1.35 * remainingCost(port * 2, node.through);
+    };
     const auto push = [&](const Node& node) {
-        if (node.x<0 || node.y<0 || node.x>=side || node.y>=side || node.datum<0 || node.datum>12 || node.cost>reach*2.5+25) return;
-        const uint64_t key=(((static_cast<uint64_t>(node.x)+side*node.y)*8+node.dir)*2+node.through)*13+node.datum;
+        if (!insideMap(node.x,node.y,node.datum) || node.cost > routeCostLimit) return;
+        const uint64_t port = portKey(node.x,node.y,node.dir,node.datum);
+        if (!nativeRemaining.empty() && node.cost + remainingCost(port * 2, node.through) > routeCostLimit) return;
+        const uint64_t key = port * 2 + node.through;
         // Compete by real port; each retained path still carries and checks
         // its own run, stiffness, artwork history and occupied frames.
         const auto prior=best.find(key);
         if(prior!=best.end() && nodes[prior->second].cost<=node.cost)return;
         const int id=static_cast<int>(nodes.size());nodes.push_back(node);best[key]=id;
-        open.push({node.cost+2.4*heuristic(node.x,node.y,node.through),id});
+        open.push({score(node, port), id});
     };
     if(startDir>=0)push({start.X,start.Y,startDir,-1,false,0,{-1,0,0,0,false},startLevel,startRun,0});
     else for(int dy=approach?-5:-2;dy<=(approach?5:2);++dy)for(int dx=approach?-5:-2;dx<=(approach?5:2);++dx)for(int id:caps) {
@@ -375,7 +673,10 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         return length<=9;
     };
     timer.Next(1);
+    timing.Begin(TrailSearch);
     int visits=0;
+    bool finishUnreachable = false;
+    bool probedFinish = false;
     std::vector<int8_t> ancestry(pieces.size()*2,-1);
     int ancestorRadiusX=12,ancestorRadiusY=12;
     for(const auto& p:pieces)for(const auto& port:p.ports) {
@@ -386,8 +687,31 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     nearAncestors.reserve(64);
     while(!open.empty() && visits<28000) {
         const int index=open.top().node;open.pop();const Node n=nodes[index];
-        const uint64_t key=(((static_cast<uint64_t>(n.x)+side*n.y)*8+n.dir)*2+n.through)*13+n.datum;
-        if(best[key]!=index)continue;
+        const uint64_t port = portKey(n.x,n.y,n.dir,n.datum);
+        if(best[port * 2 + n.through]!=index)continue;
+        // Growth from an existing road end uses the same port proof as a
+        // bridge approach. Test the real cap sites before spending the
+        // longer search on a grade or bend with no native route.
+        if (startDir >= 0 && !edgeGoal && !probedFinish && visits == 128) {
+            probedFinish = true;
+            finishUnreachable = cannotJoinEnds();
+            if (finishUnreachable) break;
+            if (!nativeRemaining.empty()) {
+                decltype(open) guided;
+                open.push({score(n, port), index});
+                while (!open.empty()) {
+                    const int pending = open.top().node;
+                    open.pop();
+                    const auto& next = nodes[pending];
+                    const auto end = portKey(next.x, next.y, next.dir, next.datum);
+                    if (best.at(end * 2 + next.through) != pending
+                        || next.cost + remainingCost(end * 2, next.through) > routeCostLimit) continue;
+                    guided.push({score(next, end), pending});
+                }
+                open = std::move(guided);
+                continue;
+            }
+        }
         ++visits;
         std::fill(ancestry.begin(),ancestry.end(),int8_t(-1));
         // Every candidate anchor is the current port minus its incoming
@@ -483,7 +807,6 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                 const int step=(std::max)(std::abs(x-n.x),std::abs(y-n.y));
                 const int run=b.dir==n.dir?n.run+step:step;
                 if(run>runLimit)continue;
-                const double noise=noiseAt(x,y);
                 const bool flexible=MapGenRoads::FlexibleAxis(p.tile,dirtRoadStraightIndex_)>=0;
                 const bool grade=p.tile>=dirtRoadSlopesIndex_ && p.tile<dirtRoadSlopesIndex_+8;
                 const int stiff=flexible || grade?0:n.stiff+1;
@@ -509,26 +832,28 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                     previous=before.parent;
                 }
                 if(!grade && repeated>=3)continue;
-                int turn=std::abs(b.dir-n.dir);turn=(std::min)(turn,8-turn);
                 const double rhythmCost=grade?0:repeated*repeated*.65+paired*paired*1.4;
-                const int gap=roadDistance.empty()?9:roadDistance[stamp.x+p.frames[0].x+side*(stamp.y+p.frames[0].y)+area*n.datum];
                 const bool contact=((startDir>=0 || approach) && distance(x,y,start)<=5)
                     || (finishDir>=0 && distance(x,y,finish)<=5);
-                const double proximity=contact?0:(std::max)(0,8-gap)*.42;
                 styleTail.emplace_back(x,y);
                 const double directionCost=step*(contact || grade?.25:1.2)*MapGenPathStyle::TailPenalty(styleTail);
                 styleTail.pop_back();
-                const double cost=n.cost+step*(1.25+.60*noise+proximity-(flexible?.18:0))+.12
-                    +.12*(std::max)(0,run-3)+rhythmCost+directionCost+(turn>1?(turn-1)*1.4:0);
+                const double cost = n.cost + travelCost(stamp, n.x, n.y, n.dir, n.datum, x, y, b.dir)
+                    + .12 * (std::max)(0, run - 3) + rhythmCost + directionCost;
                 push({x,y,b.dir,index,n.through||stamp.through,cost,stamp,stamp.z+b.z,run,stiff});
             }
         }
     }
     timer.Next(2);
+    profile.visits = visits;
     if(route.empty()) {
-        if(roadFailureCache) {
-            if(roadFailureCache->entries.size()>=128)roadFailureCache->entries.clear();
-            roadFailureCache->entries.insert(std::move(failureKey));
+        timing.Begin(TrailRecordFailure);
+        profile.result = finishUnreachable ? "unreachable-port" : open.empty() ? "search-exhausted" : "visit-limit";
+        // A dead-end port costs almost nothing to prove. Keep the cache for
+        // routes that actually spent work exploring alternatives.
+        if(failures && (!finishUnreachable || profile.reversePorts + profile.forwardPorts > 512)) {
+            if(failures->entries.size()>=128)failures->entries.clear();
+            failures->entries.insert(std::move(failureKey));
         }
         DiagLog("TRAIL rejected=(%d,%d)-(%d,%d) via=%d visits=%d",start.X,start.Y,finish.X,finish.Y,required,visits);
         char trace[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_ROADS",trace,sizeof(trace)))
@@ -539,6 +864,8 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         }
         return false;
     }
+    timing.Begin(TrailWrite);
+    profile.result = "stamped";
     std::set<std::pair<int,int>> covered;
     for(const auto& stamp:route) {
         const auto& p=pieces[stamp.piece];
@@ -595,8 +922,9 @@ void RandomMapGenerator::CreateDirtRoads()
 {
     const int density=MapGenControls::Percent(config_.roadDensity);
     if(!cellSlots_ || dirtRoadStraightIndex_<0 || density==0)return;
-    RoadFailureCacheScope failureCache;
+    RoadSearchCacheScope searchCache(this);
     RoadPhaseTimer timer("create");
+    MapGenTiming::Steps steps("road-planner");
     const auto quota=[&](int baseline){return MapGenControls::RoadQuota(baseline,density);};
     CellIterator scan;scan.Reset(cellSlots_,size_.mapWidth,slotStride_);int cells=0;
     bool existing=false;while(const auto* c=scan.Next()){existing|=IsDirtRoadTile(c);++cells;}
@@ -606,7 +934,11 @@ void RandomMapGenerator::CreateDirtRoads()
     std::vector<CellStruct> places;
     for(const auto& b:structures_)if(b.purpose==MapStructurePurpose::NeutralTech)
         places.push_back(point(b.coords.X+4,b.coords.Y+3));
-    for(const auto& w:waypoints_)places.push_back(point(w.X+8,w.Y+8));
+    for (const auto& waypoint : waypoints_) {
+        if (waypoint.X == 0 && waypoint.Y == 0) continue;
+        places.push_back(point(waypoint.X + 8, waypoint.Y + 8));
+    }
+    DiagLog("TRAILS destinations=%zu", places.size());
     int built=0,bridgeAttempts=0,bridgeBuilt=0,rampBuilt=0;
     scan.Reset(cellSlots_,size_.mapWidth,slotStride_);
     while(const auto* c=scan.Next()) {
@@ -640,6 +972,7 @@ void RandomMapGenerator::CreateDirtRoads()
         const auto landing=point(x,y);
         if(BuildBridgeApproachRoad(landing,-h.dx,-h.dy)){++built;++bridgeBuilt;places.push_back(landing);}
     }
+    steps.Mark("seed-bridge-approaches");
     auto roadRamps=placedRamps_;
     std::sort(roadRamps.begin(),roadRamps.end(),[&](const auto&a,const auto&b){return CoordHash(a.x,a.y,seed)<CoordHash(b.x,b.y,seed);});
     const int rampQuota=quota((std::max)(2,(std::min)(5,cells/9000+1)));
@@ -670,6 +1003,7 @@ void RandomMapGenerator::CreateDirtRoads()
     // Landmark tracks form initial components. Native junctions join those
     // components after bridge approaches and ramp crossings have been kept.
     scan.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    steps.Mark("seed-ramp-crossings");
     std::vector<std::pair<uint32_t,CellStruct>> open;
     while(const auto* c=scan.Next()) {
         if(c->SlopeIndex || c->OverlayTypeIndex>=0 || IsStartClearArea(CellX(c),CellY(c))
@@ -700,6 +1034,7 @@ void RandomMapGenerator::CreateDirtRoads()
     }
     // A small number of tracks may continue out of the map. Such a terminal
     // is a real boundary port and does not need a fading end cap.
+    steps.Mark("seed-inland-trails");
     std::vector<std::pair<uint32_t,CellStruct>> exits;
     scan.Reset(cellSlots_,size_.mapWidth,slotStride_);
     while(const auto* c=scan.Next()) {
@@ -721,8 +1056,11 @@ void RandomMapGenerator::CreateDirtRoads()
         ++edgeAttempts;if(BuildDirtTrail(start,e.second)){++built;break;}
     }
     timer.Next(1);
+    steps.Mark("seed-edge-trails");
     ConnectDirtRoadNetwork();
+    steps.Mark("grow-and-connect");
     ConnectDirtRoadNetwork(false);
+    steps.Mark("connect-without-growth");
     dirtRoadsCreated_=true;
     DiagLog("TRAILS total=%d bridge-approaches=%d/%d ramp-crossings=%d",built,bridgeBuilt,bridgeAttempts,rampBuilt);
 }
@@ -732,6 +1070,10 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
     RoadPhaseTimer timer("network");
     using namespace MapGenRoads;
     if(dirtRoadJunctionIndex_<0 || !cellSlots_ || config_.roadDensity<=0)return;
+    const int networkId = MapGenTiming::NextDetailId();
+    RoadNetworkTiming timing("road-network", networkId, RoadNetworkSteps);
+    if (networkId) std::printf("ROAD-NETWORK id=%d grow=%d\n", networkId, grow);
+    timing.Begin(RoadNetworkPrepare);
     using Key=std::tuple<int,int,int,int>;
     struct Image {int x,y,z;const Art* art;};
     struct Saved {MapCell* cell;MapCell value;uint8_t mark;};
@@ -795,6 +1137,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         return false;
     };
     const auto valid=[&]() {
+        RoadNetworkTiming::Step verifyTiming(timing, RoadValidate);
         std::map<Key,int> ports;
         for(const auto& image:images()) {
             bool complete=true;
@@ -832,6 +1175,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
     // Do not spend route searches trying to join opposite shores or separate
     // plateaux. These labels describe drawable ground, including real ramp
     // passages; bridge overlays remain reserved for the bridge itself.
+    timing.Begin(RoadGroundRegions);
     const int side=size_.workSide;
     std::vector<int> ground(static_cast<size_t>(side)*side,-1);
     CellIterator flood;flood.Reset(cellSlots_,size_.mapWidth,slotStride_);
@@ -863,6 +1207,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
     std::set<std::tuple<int,int,int,int>> failedDirect;
     std::set<std::tuple<int,int,int,int,int>> failedSites;
     for(int round=0;round<40;++round) {
+        timing.Begin(RoadComponents);
         const auto current=images();if(current.empty())break;
         std::vector<int> parent(current.size());for(size_t i=0;i<parent.size();++i)parent[i]=static_cast<int>(i);
         const auto root=[&](int id){while(parent[id]!=id)id=parent[id];return id;};
@@ -901,6 +1246,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         for(const auto&e:componentSize)largestSize=(std::max)(largestSize,e.second);
         for(const auto& image:current)frames(image,[&](int,int,int,const TileCellAttr&){++roadCells;});
         if(grow && grown<8 && (components.size()==1 || allowGrowth) && roadCells<static_cast<int>(ground.size()/38)) {
+            timing.Begin(RoadGrowEnds);
             struct Growth {int cap,rank;CellStruct to,via;};std::vector<Growth> growth;
             for(int cap:caps) {
                 const auto& stem=stems.at(cap);const int penalty=(largestSize-componentSize[root(cap)])*12;
@@ -951,6 +1297,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             }
             if(extended){allowGrowth=false;continue;}
         }
+        timing.Begin(RoadDirectJoin);
         struct Goal {int a,b,d;};std::vector<Goal> goals;
         for(size_t i=0;i<caps.size();++i)for(size_t j=i+1;j<caps.size();++j) {
             const auto& a=current[caps[i]];const auto& b=current[caps[j]];
@@ -981,10 +1328,12 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             failedDirect.emplace(a.x,a.y,b.x,b.y);
         }
         if(direct)continue;
-        const auto connectBranch=[&](CellStruct from,int direction,int level,std::set<int>& used) {
-            struct Target {int id,d;};std::vector<Target> targets;
+        timing.Begin(RoadJunctionSites);
+        struct BranchTarget { int id, distanceSquared; };
+        const auto branchTargets = [&](CellStruct from, int direction, const std::set<int>& used) {
+            std::vector<BranchTarget> targets;
             const int region=GetCellAt(from.X,from.Y)?ground[from.X+side*from.Y]:-1;
-            if(region<0)return false;
+            if(region<0)return targets;
             for(int cap:caps) {
                 if(used.count(root(cap)))continue;const auto& image=current[cap];const auto p=image.art->ports[0];const auto& stem=stems.at(cap);
                 const int vx=stem.x-from.X,vy=stem.y-from.Y,d=vx*vx+vy*vy;
@@ -992,9 +1341,18 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
                     || ground[image.x+p.x+side*(image.y+p.y)]!=region)continue;
                 targets.push_back({cap,d});
             }
-            std::sort(targets.begin(),targets.end(),[](const Target&a,const Target&b){return a.d<b.d;});
+            std::sort(targets.begin(),targets.end(),[](const BranchTarget& a,const BranchTarget& b){
+                return a.distanceSquared < b.distanceSquared;
+            });
+            return targets;
+        };
+        const auto connectBranch=[&](CellStruct from,int direction,int level,std::set<int>& used,
+                                     const std::vector<BranchTarget>& targets) {
             int attempts=0;
             for(const auto& target:targets) {
+                // A preceding arm can consume a component after targets
+                // were listed. Its new road also affects the actual route fit.
+                if (used.count(root(target.id))) continue;
                 if(++attempts>4)break;const auto& stem=stems.at(target.id);std::vector<Saved> saved;
                 for(int id:stem.removed)frames(current[id],[&](int x,int y,int,const TileCellAttr&){auto*c=GetCellAt(x,y);saved.push_back({c,*c,workCells_?WorkAt(x,y).Byte(69):uint8_t(0)});});
                 for(int id:stem.removed)clear(current[id]);const auto to=point(stem.x-DX[stem.dir],stem.y-DY[stem.dir]);
@@ -1060,6 +1418,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         // A trunk passing a bridge is an explicit destination for a short
         // third arm, even when its existing fading ends point elsewhere.
         // Reuse the exact two outside ports so the through road stays joined.
+        timing.Begin(RoadJunctionToBridge);
         struct BankLink {int hub,bank,rank;};std::vector<BankLink> bankLinks;
         for(size_t bank=0;bank<bridgeLandings.size();++bank) {
             const auto& landing=bridgeLandings[bank];const auto* approachCell=GetCellAt(landing.at.X,landing.at.Y);
@@ -1099,6 +1458,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         // bridge, while its nearest replaceable through strip lies far away.
         // Keep that end's outside port, insert a native T, and retain a real
         // fading cap on its other arm while the third arm reaches the bank.
+        timing.Begin(RoadEndToBridge);
         struct CapBank {int cap,bank,rank;bool retract;};std::vector<CapBank> capBanks;
         for(size_t bank=0;bank<bridgeLandings.size();++bank) {
             const auto& landing=bridgeLandings[bank];if(IsDirtRoadTile(GetCellAt(landing.at.X,landing.at.Y)))continue;
@@ -1117,9 +1477,10 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             for(const auto& art:catalogue)if(art.ports.size()==3)for(size_t input=0;input<3 && !bankConnected && capAttempts<=72;++input) {
                 const auto pi=art.ports[input];if(pi.dir!=(tip.dir+4)%8)continue;
                 const Image hub{tip.x-pi.x,tip.y-pi.y,tip.z-pi.z,&art};
-                std::set<std::pair<int,int>> reusable;
+                std::set<std::pair<int,int>> reusable, hubCells;
                 for(int id:tip.removed)frames(current[id],[&](int x,int y,int,const TileCellAttr&){reusable.emplace(x,y);});
                 bool fits=true;frames(hub,[&](int x,int y,int,const TileCellAttr& f){const auto*c=GetCellAt(x,y);
+                    hubCells.emplace(x,y);
                     fits&=reusable.count({x,y})?(c && c->Level==hub.z && !c->SlopeIndex):free(x,y,hub.z);fits&=!f.rampType && !f.heightOffset;});
                 if(!fits)continue;
                 for(size_t output=0;output<3;++output)if(output!=input) {
@@ -1128,12 +1489,22 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
                     if((bank.at.X-start.X)*DX[p.dir]+(bank.at.Y-start.Y)*DY[p.dir]<0)continue;
                     for(const auto& cap:catalogue)if(cap.ports.size()==1 && cap.ports[0].dir==(q.dir+4)%8) {
                         if(++capAttempts>72)break;
+                        const auto ep=cap.ports[0];
+                        const Image end{hub.x+q.x+DX[q.dir]-ep.x,hub.y+q.y+DY[q.dir]-ep.y,hub.z+q.z-ep.z,&cap};
+                        // Reject impossible caps before copying the entire map. Cells
+                        // from the retracted stem are checked after it is cleared;
+                        // all other cells must already be free and outside the hub.
+                        bool possible=true;
+                        frames(end,[&](int x,int y,int,const TileCellAttr& f){
+                            if(f.rampType || f.heightOffset || hubCells.count({x,y})
+                                || (!reusable.count({x,y}) && !free(x,y,end.z)))possible=false;
+                        });
+                        if(!possible)continue;
                         std::vector<Saved> saved;CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
                         while(auto*c=it.Next())saved.push_back({c,*c,workCells_?WorkAt(CellX(c),CellY(c)).Byte(69):uint8_t(0)});
                         const auto objects=terrainObjects_;for(int id:tip.removed)clear(current[id]);
                         const auto stamp=[&](const Image& image) {frames(image,[&](int x,int y,int sub,const TileCellAttr& f){auto*c=GetCellAt(x,y);c->IsoTileTypeIndex=image.art->tile;c->Height=static_cast<uint8_t>(sub);c->SlopeIndex=f.rampType;if(workCells_)WorkAt(x,y).Byte(69)=1;});};
-                        stamp(hub);const auto ep=cap.ports[0];
-                        const Image end{hub.x+q.x+DX[q.dir]-ep.x,hub.y+q.y+DY[q.dir]-ep.y,hub.z+q.z-ep.z,&cap};
+                        stamp(hub);
                         bool clearCap=true;frames(end,[&](int x,int y,int,const TileCellAttr& f){clearCap&=free(x,y,end.z) && !f.rampType && !f.heightOffset;});
                         if(clearCap) {
                             stamp(end);
@@ -1150,6 +1521,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             if(bankConnected || capAttempts>72)break;
         }
         if(bankConnected)continue;
+        timing.Begin(RoadJunctionToEnd);
         std::sort(sites.begin(),sites.end(),[](const Site&a,const Site&b){return a.rank<b.rank;});
         bool inserted=false;int siteTries=0;
         for(const auto& site:sites) {
@@ -1174,7 +1546,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
                         if(static_cast<int>(k)==site.output || static_cast<int>(k)==site.input || static_cast<int>(k)==site.through)continue;
                         const auto from=point(hub.x+q.x+DX[q.dir],hub.y+q.y+DY[q.dir]);
                         std::set<int> used{root(site.a),root(site.target)};
-                        fits=connectBranch(from,q.dir,hub.z+q.z,used);
+                        fits=connectBranch(from,q.dir,hub.z+q.z,used,branchTargets(from,q.dir,used));
                         if(!fits)break;
                     }
                 }
@@ -1183,6 +1555,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             restore();failedSites.emplace(site.x,site.y,end.x,end.y,site.art->tile);
         }
         if(inserted)continue;
+        timing.Begin(RoadJunctionPair);
         struct HubLink {int a,b,rank;};std::vector<HubLink> hubLinks;
         for(size_t i=0;i<hubs.size();++i)for(size_t j=i+1;j<hubs.size();++j) {
             const auto& a=hubs[i];const auto& b=hubs[j];if(root(a.a)==root(b.a))continue;
@@ -1223,6 +1596,7 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         // Grow additional coverage from a real trunk junction. Seeding a new
         // capped trail here would increase the fragment count again.
         if(grow && allowGrowth && spurs<3 && roadCells<static_cast<int>(ground.size()/38)) {
+            timing.Begin(RoadSpurs);
             std::vector<int> order;for(size_t i=0;i<hubs.size();++i)order.push_back(static_cast<int>(i));
             std::sort(order.begin(),order.end(),[&](int i,int j) {
                 const auto rank=[&](int k){return (largestSize-componentSize[root(hubs[k].a)])*1000
@@ -1250,14 +1624,14 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         }
         if(inserted)continue;
         if(goals.empty()){if(grow && !allowGrowth && grown<8){allowGrowth=true;continue;}break;}
+        timing.Begin(RoadEndJunction);
         bool committed=false;int tries=0;
         for(const auto& goal:goals) {
             if(++tries>6)break;
             const auto& a=current[goal.a];const auto ap=a.art->ports[0];
-            const auto b=goal.b>=0?current[goal.b]:a;const auto bp=b.art->ports[0];
+            const auto& b=current[goal.b];
             const auto& targetStem=stems.at(goal.b);
-            const auto target=goal.b>=0?point(targetStem.x-DX[targetStem.dir],targetStem.y-DY[targetStem.dir])
-                :point(a.x+ap.x-DX[ap.dir]*20,a.y+ap.y-DY[ap.dir]*20);
+            const auto target=point(targetStem.x-DX[targetStem.dir],targetStem.y-DY[targetStem.dir]);
             std::vector<Saved> saved;CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
             while(auto* c=it.Next())saved.push_back({c,*c,workCells_?WorkAt(CellX(c),CellY(c)).Byte(69):uint8_t(0)});
             const auto objects=terrainObjects_;
@@ -1275,35 +1649,55 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
             std::sort(choices.begin(),choices.end(),[](const Choice& a,const Choice& b){return a.rank<b.rank;});
             int candidates=0;
             for(const auto& choice:choices) {
-                if(++candidates>7)break;restore();clear(a);for(int id:targetStem.removed)clear(current[id]);
                 const auto input=choice.art->ports[choice.input];
                 const Image hub{a.x+ap.x-input.x,a.y+ap.y-input.y,a.z+ap.z-input.z,choice.art};
+                // Find a destination for every spare arm before carving the
+                // direct route. These lists use the immutable ground regions
+                // and road components of this round, even during a trial.
+                struct BranchExit {
+                    CellStruct from;
+                    int direction, level;
+                    std::vector<BranchTarget> targets;
+                };
+                std::vector<BranchExit> branchesToConnect;
+                std::set<int> used{root(goal.a),root(goal.b)};
+                bool hasDestinations = true;
+                for (int k = 0; k < static_cast<int>(hub.art->ports.size()); ++k) {
+                    if (k == choice.input || k == choice.output) continue;
+                    const auto& port = hub.art->ports[k];
+                    const auto from = point(hub.x + port.x + DX[port.dir], hub.y + port.y + DY[port.dir]);
+                    auto targets = branchTargets(from, port.dir, used);
+                    if (targets.empty()) {
+                        hasDestinations = false;
+                        break;
+                    }
+                    branchesToConnect.push_back({from, port.dir, hub.z + port.z, std::move(targets)});
+                }
+                if (!hasDestinations) continue;
+                if (++candidates > 7) break;
+                restore();
+                clear(a);
+                for (int id : targetStem.removed) clear(current[id]);
                 bool fits=true;frames(hub,[&](int x,int y,int,const TileCellAttr&){fits&=free(x,y,hub.z);});
                 if(!fits)continue;
                 frames(hub,[&](int x,int y,int sub,const TileCellAttr& f){auto*c=GetCellAt(x,y);c->IsoTileTypeIndex=hub.art->tile;c->Height=static_cast<uint8_t>(sub);c->Level=hub.z+f.heightOffset;c->SlopeIndex=f.rampType;if(workCells_)WorkAt(x,y).Byte(69)=1;});
-                std::vector<int> order{choice.output};for(size_t p=0;p<hub.art->ports.size();++p)if(static_cast<int>(p)!=choice.input && static_cast<int>(p)!=choice.output)order.push_back(static_cast<int>(p));
-                bool connected=true;
-                std::set<int> used{root(goal.a),root(goal.b)};
-                for(int output:order) {
-                    const auto p=hub.art->ports[output];const auto start=point(hub.x+p.x+DX[p.dir],hub.y+p.y+DY[p.dir]);
-                    const int z=hub.z+p.z;
-                    if(output==choice.output && goal.b>=0) {
-                        connected=BuildDirtTrail(start,target,{-1,-1},p.dir,z,targetStem.dir,targetStem.z);
-                    } else {
-                        connected=connectBranch(start,p.dir,z,used);
-                    }
-                    if(!connected)break;
-                }
-                if(connected && valid()){committed=true;++branches;joins+=goal.b>=0;break;}
+                const auto& output = hub.art->ports[choice.output];
+                const auto start = point(hub.x + output.x + DX[output.dir], hub.y + output.y + DY[output.dir]);
+                if (!BuildDirtTrail(start,target,{-1,-1},output.dir,hub.z+output.z,targetStem.dir,targetStem.z)) continue;
+                const bool connected = std::all_of(branchesToConnect.begin(), branchesToConnect.end(), [&](const BranchExit& branch) {
+                    return connectBranch(branch.from,branch.direction,branch.level,used,branch.targets);
+                });
+                if(connected && valid()){committed=true;++branches;++joins;break;}
             }
             if(committed)break;
-            restore();if(goal.b>=0)failed.emplace(a.x,a.y,b.x,b.y);
+            restore();failed.emplace(a.x,a.y,b.x,b.y);
         }
         if(!committed){if(grow && !allowGrowth && grown<8){allowGrowth=true;continue;}break;}
     }
     // A disconnected little decorative fragment adds visual noise. Keep
     // the main network and useful bridge/ramp approaches; withdraw short
     // remnants which could not be joined, restoring their actual surface.
+    timing.Begin(RoadTrim);
     const auto final=images();std::vector<int> parent(final.size());for(size_t i=0;i<parent.size();++i)parent[i]=static_cast<int>(i);
     const auto root=[&](int id){while(parent[id]!=id)id=parent[id];return id;};std::map<Key,int> finalPorts;
     for(size_t i=0;i<final.size();++i)for(const auto&p:final[i].art->ports)finalPorts[{final[i].x+p.x,final[i].y+p.y,p.dir,final[i].z+p.z}]=static_cast<int>(i);

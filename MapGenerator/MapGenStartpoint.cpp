@@ -1523,6 +1523,10 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
     // ---- 陆路连通分块（4 向泛洪）-----------------------------------------
     std::vector<int> compOf(static_cast<size_t>(side) * side, -1);
     std::vector<std::vector<CellStruct> > compCells;
+    const bool useActualSurface = config_.landType == RmLandType::Inland
+        || config_.landType == RmLandType::Mountainous;
+    const auto surface = useActualSurface ? CaptureTerrainConnections() : MapGenConnections::Snapshot{};
+    const auto occupied = useActualSurface ? OccupiedLandCells(surface) : std::set<MapGenConnections::XY>{};
     for (int sy = 0; sy < side; ++sy)
     {
         for (int sx = 0; sx < side; ++sx)
@@ -1537,7 +1541,26 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
                 continue;
 
             const int cid = static_cast<int>(compCells.size());
-            compCells.push_back(std::vector<CellStruct>());
+            if (useActualSurface)
+            {
+                const auto reachable = MapGenConnections::LandRouteParents(surface, {sx, sy}, occupied);
+                if (reachable.empty())
+                {
+                    compOf[seedIdx] = -2;
+                    continue;
+                }
+                compCells.emplace_back();
+                auto& cells = compCells.back();
+                cells.reserve(reachable.size());
+                for (const auto& entry : reachable)
+                {
+                    const auto& at = entry.first;
+                    compOf[at.first + side * at.second] = cid;
+                    cells.push_back({static_cast<int16_t>(at.first), static_cast<int16_t>(at.second)});
+                }
+                continue;
+            }
+            compCells.emplace_back();
             std::vector<int> st;
             st.push_back(seedIdx);
             compOf[seedIdx] = cid;
@@ -1633,7 +1656,12 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
             continue;
         // 6x6 同高净空：基地车展开需要一块与锚点同高程的平地，坡/崖只允许留在
         // 这块净空之外（连通由泛洪保证，玩家仍可经坡走到别的台面）。
-        if (!TileRectLevelClear(picked.X - 3, picked.Y - 3, 6, 6, false))
+        if (!TileRectLevelClear(picked.X - kStartClearOuter, picked.Y - kStartClearOuter,
+                                kStartClearSize, kStartClearSize, false))
+            continue;
+        // Region assembly can put a bridge repair hut on an otherwise flat tile.
+        // Select the entire deployment footprint against the same occupancy as the audit.
+        if (useActualSurface && !HasClearStartingFootprint(surface, occupied, picked))
             continue;
         if (!IsWithinUsableRect(picked, true, visX, visY, visW, visH))
             continue;
@@ -2398,9 +2426,14 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
     std::vector<CellStruct> candidates;
     const int cellCount = static_cast<int>(plane.size());
     candidates.reserve(static_cast<size_t>(cellCount));
+    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
+    const auto surface = inland ? CaptureTerrainConnections() : MapGenConnections::Snapshot{};
+    const auto occupied = inland ? OccupiedLandCells(surface) : std::set<MapGenConnections::XY>{};
     for (int i = 0; i < cellCount; ++i)
     {
         const CellStruct picked = plane[static_cast<size_t>(i)];
+        if (inland && !HasClearStartingFootprint(surface, occupied, picked))
+            continue;
         if (!TileRectClear(picked.X - 3, picked.Y - 3, 6, 6, false, false))
             continue;
         if (!IsWithinUsableRect(picked, true, visX, visY, visW, visH))
@@ -2647,6 +2680,9 @@ void RandomMapGenerator::StampStartingPointCells(MapRegion* region, int offset)
 
     const int wanted = n2 + 15 * points;            // 12 * points + 3 * points
 
+    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
+    const auto surface = inland ? CaptureTerrainConnections() : MapGenConnections::Snapshot{};
+    const auto occupied = inland ? OccupiedLandCells(surface) : std::set<MapGenConnections::XY>{};
     std::vector<CellStruct> candidates;
     int rejectRect = 0;
     int rejectBand = 0;
@@ -2664,7 +2700,8 @@ void RandomMapGenerator::StampStartingPointCells(MapRegion* region, int offset)
         while (index > cellCount - 1);
 
         const CellStruct picked = region->cells[static_cast<size_t>(index)];
-        if (!TileRectClear(picked.X - 3, picked.Y - 3, 6, 6, false, false))
+        if (!TileRectClear(picked.X - 3, picked.Y - 3, 6, 6, false, false)
+            || (inland && !HasClearStartingFootprint(surface, occupied, picked)))
         {
             ++rejectRect;
             continue;
@@ -2988,24 +3025,35 @@ void RandomMapGenerator::LoadMultiplayerHouses()
     if (!FindGameIni(L"rulesmd.ini", rulesPath, MAX_PATH))
         return;
 
-    // The keys are contiguous from 0, so stop at the first absent index. The
-    // sentinel default tells "no such key" apart from a present, empty value.
+    // Win32 profile reads retain inline comments. Resolve the country section
+    // with its actual identifier before copying either identifier to the map.
+    const auto readIdentifier = [&](const char* section, const char* key)
+    {
+        char buffer[64] = "";
+        RmReadString(section, key, "", buffer, sizeof(buffer), rulesPath);
+        if (auto* comment = std::strchr(buffer, ';'))
+            *comment = '\0';
+        const std::string value(buffer);
+        const auto first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
+            return std::string{};
+        return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+    };
+
+    // The keys are contiguous from 0, so stop at the first missing identifier.
     for (int index = 0; index < 64; ++index)
     {
         char key[16];
         sprintf_s(key, sizeof(key), "%d", index);
 
-        char country[64] = "";
-        RmReadString("Countries", key, "\x01", country,
-                                 sizeof(country), rulesPath);
-        if (country[0] == '\0' || country[0] == '\x01')
+        const auto country = readIdentifier("Countries", key);
+        if (country.empty())
             break;
 
         MultiplayerHouse house;
-        strncpy_s(house.country, country, _TRUNCATE);
-        RmReadString(country, "Color", "Grey", house.color,
-                                 sizeof(house.color), rulesPath);
-
+        strncpy_s(house.country, country.c_str(), _TRUNCATE);
+        const auto color = readIdentifier(country.c_str(), "Color");
+        strncpy_s(house.color, color.empty() ? "Grey" : color.c_str(), _TRUNCATE);
         multiplayerHouses_.push_back(house);
     }
 
@@ -3280,6 +3328,14 @@ bool RandomMapGenerator::PaintStartingPointTerrain()
         if (i >= static_cast<int>(waypoints_.size()))
             break;                          // no waypoint stamped that far
         const CellStruct start = waypoints_[static_cast<size_t>(i)];
+
+        for (int y = start.Y - kStartClearOuter; y <= start.Y + kStartClearOuter + 1; ++y)
+            for (int x = start.X - kStartClearOuter; x <= start.X + kStartClearOuter + 1; ++x)
+            {
+                if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y))) continue;
+                WorkAt(x, y).Byte(69) = 1;
+                startHillFlats_[x + side * y] = 1;
+            }
 
         std::vector<StartFloodNode> pool;
         pool.reserve(1 + 400 * 8);

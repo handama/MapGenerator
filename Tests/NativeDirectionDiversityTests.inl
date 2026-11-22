@@ -9,6 +9,21 @@
         Check(MapGenPathStyle::DirectionRunExcess({{0,0},{8,0},{8,2},{8,5}},6,1,3)==0
             && MapGenPathStyle::DirectionRunExcess({{0,0},{5,0},{8,0}},6,1,2)==2,
             "an edited arc checks its joins while unrelated context runs remain independent");
+        using namespace MapGenConnections;
+        Snapshot shortWall;
+        const int c18 = 66;
+        shortWall.shapes[c18] = Shape{c18, 18, -1, 2, 1, Kind::Cliff,
+            {{0,0,0,4,0,14}, {1,0,1,0,0,15}}, PortsFor(Kind::Cliff, 18)};
+        for (int y = 165; y <= 167; ++y) {
+            shortWall.cells[{140,y}] = Cell{c18,0,6,0};
+            shortWall.cells[{141,y}] = Cell{c18,1,2,0};
+        }
+        auto audit = MapGenConnections::Check(shortWall);
+        AuditCliffStyle(shortWall, audit);
+        Check(audit.Count("cliff_geometry_run") == 1 && audit.Count("cliff_direction_run") == 0
+            && std::any_of(audit.issues.begin(), audit.issues.end(), [](const Issue& issue) {
+                return issue.code == "cliff_geometry_run" && issue.x == 140 && issue.y == 166 && issue.actual == 3;
+            }), "three reported C18 pieces repeat geometry even below the six-cell direction limit");
         MapGenPathStyle::DirectionCatalogue shore,cliff;
         const int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
         for(bool water:{false,true})for(int slot=1;slot<=(water?42:40);++slot) {

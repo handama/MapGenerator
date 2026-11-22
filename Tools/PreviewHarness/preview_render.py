@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Render a generated-map .state dump to PNG with the real editor TMPs.
+
+Two outputs per run:
+
+  <name>.png            full isometric render of the map (default max
+                        3000x2000, painter-sorted, real TMP art through the
+                        same framework the terrain tests use)
+  <name>-structure.png  classification diagram: ordinary land cliff / water
+                        cliff / shore / water / ramp / LAT / bridge / ground
+  <name>-levels.png     height band diagram (Level 0..12 colour scale) with the
+                        water cells marked, so "a cliff meets the water" is
+                        obvious at a glance
+
+The classification ranges come from the sibling `<state>.json` written by
+PreviewMaps.exe (generator tile-family bases). When that file is missing the
+ranges are re-derived from temperatmd.ini exactly like the generator does.
+A reusable classification table is written to `preview_render_classification.json`.
+For a `*-rejected.state`, the sibling `*-rejected.audit.json` supplies hard
+error coordinates for the red circles on the isometric render.
+
+TMP / palette extraction and frame decoding are reused from
+MapGenerator/Tests/RenderFramework.py (imported as a module); missing assets are
+collected instead of aborting the run.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import sys
+from collections import OrderedDict
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parents[3]
+HARNESS_OUTPUT = ROOT / "MapGenerator/Release/PreviewHarness"
+
+# ---------------------------------------------------------------------------
+# Colours used by the structure diagram. Kept in one place so the table can be
+# written out for reuse.
+# ---------------------------------------------------------------------------
+CATEGORY_COLORS = OrderedDict([
+    ("cliff",       (226, 87, 76)),    # ordinary land cliff set
+    ("water_cliff", (255, 140, 66)),   # native cliff/water set
+    ("shore",       (242, 193, 78)),   # coast pieces
+    ("waterfall",   (155, 93, 229)),   # four waterfall families
+    ("water",       (46, 134, 193)),   # ordinary water surface
+    ("ramp",        (88, 214, 141)),   # cliff ramps / slope set pieces
+    ("slope",       (80, 180, 200)),   # ordinary single-level slope tiles
+    ("lat",         (166, 172, 175)),  # LAT transition pieces
+    ("bridge",      (141, 110, 99)),   # road / wood bridge sets
+    ("water_caves", (120, 66, 18)),
+    ("ground",      (58, 64, 70)),     # ordinary ground / green ground
+])
+CATEGORY_ORDER = [
+    "water_cliff", "cliff", "shore", "waterfall", "water", "bridge",
+    "ramp", "slope", "lat", "water_caves", "ground",
+]
+CATEGORY_LABELS = {
+    "cliff": "land cliff",
+    "water_cliff": "water cliff",
+    "shore": "shore",
+    "waterfall": "waterfall",
+    "water": "water",
+    "ramp": "cliff ramp",
+    "slope": "ground slope",
+    "lat": "LAT",
+    "bridge": "bridge",
+    "water_caves": "water cave",
+    "ground": "ground",
+}
+
+
+def load_framework():
+    """Import the terrain tests' real-TMP renderer."""
+    spec = importlib.util.spec_from_file_location(
+        "terrain_render_framework", ROOT / "MapGenerator/Tests/RenderFramework.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_state(path: Path):
+    lines = path.read_text(errors="replace").splitlines()
+    if not lines:
+        raise SystemExit(f"empty state file: {path}")
+    header = [int(v) for v in lines[0].split()]
+    width, height, base = header[0], header[1], header[2]
+    cells = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        row = [int(v) for v in line.split()]
+        if len(row) < 6:
+            continue
+        cells[(row[0], row[1])] = {
+            "tile": row[2], "sub": row[3], "level": row[4], "ramp": row[5],
+            "locked": row[6] if len(row) > 6 else 0,
+            "mark": row[7] if len(row) > 7 else 0,
+            "overlay": row[8] if len(row) > 8 else -1,
+            "overlay_data": row[9] if len(row) > 9 else 0,
+        }
+    return width, height, base, cells
+
+
+def read_rejection_points(state: Path):
+    if not state.stem.endswith("-rejected"):
+        return None
+    path = state.with_suffix(".audit.json")
+    try:
+        audit = json.loads(path.read_text(encoding="utf-8"))
+        return [(issue["x"], issue["y"]) for issue in audit["issues"] if issue["hard"]]
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"could not annotate rejected state: {error}", file=sys.stderr)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Tile classification
+# ---------------------------------------------------------------------------
+def tile_set_bases(cfg):
+    """Running tile index at each TileSet section, the way the generator's
+    LoadTheaterTiles does it (sum of TilesInSet before the named section)."""
+    bases = {}
+    total = 0
+    for i in range(1000):
+        section = f"TileSet{i:04d}"
+        count = cfg.getint(section, "TilesInSet", fallback=0)
+        id_name = cfg.get(section, "SetName", fallback="").strip().lower()
+        bases.setdefault(id_name, total)
+        total += count
+    return bases, total
+
+
+def general_key(cfg, key):
+    return cfg.getint("General", key, fallback=-1)
+
+
+def families_from_json(info):
+    families = []
+    for entry in info.get("families", []):
+        try:
+            families.append({
+                "name": entry["name"],
+                "category": entry["category"],
+                "base": int(entry["base"]),
+                "count": int(entry["count"]),
+                "_source": "json",
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return families
+
+
+def families_from_ini(frame):
+    cfg = frame.cfg
+    general = {
+        "CliffSet": 40,
+        "WaterCliffs": 28,
+        "ShorePieces": 42,
+        "WaterSet": 14,
+        "CliffRamps": 20,
+        "SlopeSetPieces": 10,
+        "SlopeSetPieces2": 20,
+        "ClearToGreenLat": 16,
+        "ClearToRoughLat": 16,
+        "ClearToSandLat": 16,
+        "ClearToPaveLat": 16,
+        "BridgeSet": 16,
+        "WoodBridgeSet": 16,
+        "WaterCaves": 4,
+        "DestroyableCliffs": 2,
+        "RampBase": 20,
+        "GreenTile": 1,
+        "ClearTile": 1,
+        "RoughTile": 1,
+        "SandTile": 1,
+    }
+    category = {
+        "CliffSet": "cliff", "WaterCliffs": "water_cliff", "ShorePieces": "shore",
+        "WaterSet": "water", "CliffRamps": "ramp", "SlopeSetPieces": "ramp",
+        "SlopeSetPieces2": "ramp", "RampBase": "ramp",
+        "ClearToGreenLat": "lat", "ClearToRoughLat": "lat",
+        "ClearToSandLat": "lat", "ClearToPaveLat": "lat",
+        "BridgeSet": "bridge", "WoodBridgeSet": "bridge",
+        "WaterCaves": "water_caves", "DestroyableCliffs": "cliff",
+        "GreenTile": "ground", "ClearTile": "ground",
+        "RoughTile": "ground", "SandTile": "ground",
+    }
+    families = []
+    for key, count in general.items():
+        set_index = general_key(cfg, key)
+        if set_index < 0:
+            continue
+        # The generator resolves the section NUMBER to the running tile index.
+        base = section_base(cfg, set_index)
+        if base < 0:
+            continue
+        families.append({
+            "name": key, "category": category.get(key, "ground"),
+            "base": base, "count": count, "_source": "ini",
+        })
+    for key, name in (("WaterfallEast", "waterfall_east"),
+                      ("WaterfallWest", "waterfall_west"),
+                      ("WaterfallSouth", "waterfall_south"),
+                      ("WaterfallNorth", "waterfall_north")):
+        set_index = general_key(cfg, key)
+        base = section_base(cfg, set_index) if set_index >= 0 else -1
+        if base >= 0:
+            families.append({"name": name, "category": "waterfall",
+                             "base": base, "count": 4, "_source": "ini"})
+    return families
+
+
+def section_base(cfg, set_index):
+    total = 0
+    for i in range(1000):
+        if i == set_index:
+            return total
+        total += cfg.getint(f"TileSet{i:04d}", "TilesInSet", fallback=0)
+    return -1
+
+
+def classify(tile, families):
+    for family in families:
+        base, count = family["base"], family["count"]
+        if base >= 0 and count > 0 and base <= tile < base + count:
+            category = family["category"]
+            if category in CATEGORY_COLORS:
+                return category, family["name"]
+            return "ground", family["name"]
+    return "ground", ""
+
+
+def merge_families(json_families, ini_families):
+    """Prefer the generator's own numbers; fill gaps from the INI."""
+    merged = list(json_families)
+    have = {f["name"] for f in merged}
+    for family in ini_families:
+        if family["name"] not in have:
+            merged.append(family)
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Isometric geometry helpers
+# ---------------------------------------------------------------------------
+CELL_W = 60
+CELL_H = 30
+
+
+def iso_origin(x, y, level):
+    return (x - y) * (CELL_W // 2), (x + y) * (CELL_H // 2) - level * 15
+
+
+def sort_key(item):
+    (x, y), _ = item
+    return (x + y, x)
+
+
+def font(size):
+    for name in ("arial.ttf", "segoeui.ttf", "tahoma.ttf"):
+        try:
+            return ImageFont.truetype(f"C:/Windows/Fonts/{name}", size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def title_bar(image, text, bar_height=52, size=24):
+    canvas = Image.new("RGB", (image.width, image.height + bar_height), (24, 30, 34))
+    canvas.paste(image, (0, bar_height))
+    ImageDraw.Draw(canvas).text((14, 12), text, font=font(size), fill=(240, 240, 240))
+    return canvas
+
+
+def fit(image, max_width, max_height):
+    if image.width <= max_width and image.height <= max_height:
+        return image
+    scale = min(max_width / image.width, max_height / image.height)
+    size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
+    return image.resize(size, Image.LANCZOS)
+
+
+def draw_marks(image, cells, left, top, base_width, marks, audit_points=()):
+    """Draw cell annotations on top of the rendered art (scaled with the image)."""
+    if not marks and not audit_points:
+        return image
+    scale = image.width / float(base_width)
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    fnt = font(max(14, int(CELL_H * 0.9 * scale)))
+    for label, colour, points in marks:
+        first = None
+        for (x, y) in points:
+            cell = cells.get((x, y))
+            level = cell["level"] if cell else 0
+            ox, oy = iso_origin(x, y, level)
+            ox = (ox - left) * scale
+            oy = (oy - top) * scale
+            w, h = CELL_W * scale, CELL_H * scale
+            poly = [(ox + w / 2, oy), (ox + w, oy + h / 2), (ox + w / 2, oy + h), (ox, oy + h / 2)]
+            draw.polygon(poly, fill=colour + (70,), outline=colour + (255,))
+            draw.line(poly + [poly[0]], fill=colour + (255,), width=max(2, int(2 * scale)))
+            if first is None:
+                first = (ox + w / 2, oy)
+        if first is not None:
+            draw.text((first[0] - 10 * scale, first[1] - 14 * scale), label,
+                      font=fnt, fill=colour + (255,))
+    radius = max(16, round(CELL_H * scale * 0.78))
+    stroke = max(4, round(3 * scale))
+    rings = []
+    for x, y in audit_points:
+        ox, oy = iso_origin(x, y, cells[x, y]["level"])
+        cx = round((ox - left + CELL_W / 2) * scale)
+        cy = round((oy - top + CELL_H / 2) * scale)
+        rings.append((cx - radius, cy - radius, cx + radius, cy + radius))
+    for ring in rings:
+        draw.ellipse(ring, outline=(22, 15, 17, 255), width=stroke + 4)
+    for ring in rings:
+        red_ring = (ring[0] + 2, ring[1] + 2, ring[2] - 2, ring[3] - 2)
+        draw.ellipse(red_ring, outline=(255, 63, 79, 255), width=stroke)
+    return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+
+
+def render_art(frame, cells, title, max_width, max_height, missing, crop=None, marks=None, audit_points=()):
+    layers = []
+    decks = []
+    skipped = 0
+    for (x, y), cell in sorted(cells.items(), key=sort_key):
+        try:
+            pieces = frame.pieces(cell["tile"], cell["sub"], cell["level"], cell["ramp"])
+        except FileNotFoundError:
+            skipped += 1
+            missing.add(f"tile={cell['tile']} sub={cell['sub']}")
+            continue
+        ox, oy = iso_origin(x, y, cell["level"])
+        for picture, mask, dx, dy in pieces:
+            layers.append((picture, mask, ox + dx, oy + dy))
+        if cell["overlay"] in (237, 238):
+            try:
+                picture, mask, dx, dy = frame.wood_bridge_frame(cell["overlay_data"])
+            except FileNotFoundError as error:
+                missing.add(Path(error.filename).name)
+            except ValueError as error:
+                missing.add(str(error))
+            else:
+                decks.append((picture, mask, ox + dx, oy + dy))
+    if not layers:
+        raise SystemExit("no TMP layers could be rendered (all assets missing?)")
+    layers.extend(decks)
+    left = min(item[2] for item in layers)
+    top = min(item[3] for item in layers)
+    right = max(item[2] + item[0].width for item in layers)
+    bottom = max(item[3] + item[0].height for item in layers)
+    image = Image.new("RGB", (max(1, right - left), max(1, bottom - top)), (28, 34, 38))
+    for picture, mask, px, py in layers:
+        image.paste(picture, (px - left, py - top), mask)
+    base_width = image.width
+    if crop is not None:
+        image = image.resize((image.width * 2, image.height * 2), Image.LANCZOS)
+    else:
+        image = fit(image, max_width, max_height)
+    image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points)
+    return title_bar(image, title), skipped
+
+
+def draw_cell(draw, x, y, color, level=0, outline=None, width=0, offset=(0, 0)):
+    cx, cy = iso_origin(x, y, level)
+    cx -= offset[0]
+    cy -= offset[1]
+    points = [(cx + CELL_W // 2, cy), (cx + CELL_W, cy + CELL_H // 2),
+              (cx + CELL_W // 2, cy + CELL_H), (cx, cy + CELL_H // 2)]
+    draw.polygon(points, fill=color, outline=outline, width=width)
+
+
+def diagram_bounds(cells):
+    """Pixel box of the flat (level-0) diamond diagram."""
+    diffs = [x - y for x, y in cells]
+    sums = [x + y for x, y in cells]
+    left = min(diffs) * (CELL_W // 2)
+    right = max(diffs) * (CELL_W // 2) + CELL_W
+    top = min(sums) * (CELL_H // 2)
+    bottom = max(sums) * (CELL_H // 2) + CELL_H
+    return left, top, right, bottom
+
+
+def render_structure(cells, categories, title, max_width, max_height, crop=None):
+    left, top, right, bottom = diagram_bounds(cells)
+    image = Image.new("RGB", (max(1, right - left), max(1, bottom - top)), (24, 28, 32))
+    draw = ImageDraw.Draw(image)
+    counts = {}
+    offset = (left, top)
+    for (x, y), cell in sorted(cells.items(), key=sort_key):
+        category, _ = classify(cell["tile"], categories)
+        counts[category] = counts.get(category, 0) + 1
+        draw_cell(draw, x, y, CATEGORY_COLORS.get(category, (90, 90, 90)), offset=offset)
+        # Water marking: a small blue-ish notch is unnecessary for water (it is
+        # already blue); outline waterfall / water-cliff cells so they pop.
+        if category in ("waterfall", "water_cliff"):
+            draw_cell(draw, x, y, None, outline=(255, 255, 255), width=1, offset=offset)
+    image = draw_legend(image, counts, title)
+    if crop is not None:
+        image = image.resize((image.width * 2, image.height * 2), Image.LANCZOS)
+    else:
+        image = fit(image, max_width, max_height)
+    return image, counts
+
+
+LEVEL_COLORS = [
+    (38, 70, 83), (42, 157, 143), (138, 201, 38), (255, 183, 3),
+    (251, 133, 0), (233, 80, 43), (215, 38, 61), (166, 30, 77),
+    (114, 17, 74), (76, 12, 66), (48, 70, 120), (33, 45, 90), (18, 18, 46),
+]
+
+
+def render_levels(cells, title, base_level, max_width, max_height, crop=None):
+    left, top, right, bottom = diagram_bounds(cells)
+    image = Image.new("RGB", (max(1, right - left), max(1, bottom - top)), (14, 14, 18))
+    draw = ImageDraw.Draw(image)
+    counts = {}
+    for (x, y), cell in sorted(cells.items(), key=sort_key):
+        level = max(0, min(len(LEVEL_COLORS) - 1, cell["level"]))
+        counts[level] = counts.get(level, 0) + 1
+        draw_cell(draw, x, y, LEVEL_COLORS[level])
+    # Water overlay: cell is ordinary water if the tile looks like the water set.
+    water_cells = [key for key, cell in cells.items() if cell.get("_water")]
+    for x, y in water_cells:
+        level = max(0, min(len(LEVEL_COLORS) - 1, cells[(x, y)]["level"]))
+        cx, cy = iso_origin(x, y, 0)
+        points = [(cx + CELL_W // 2, cy), (cx + CELL_W, cy + CELL_H // 2),
+                  (cx + CELL_W // 2, cy + CELL_H), (cx, cy + CELL_H // 2)]
+        draw.polygon(points, fill=(70, 150, 220), outline=(210, 235, 255))
+    image = draw_legend(image, counts, title, level_scale=True)
+    if crop is not None:
+        image = image.resize((image.width * 2, image.height * 2), Image.LANCZOS)
+    else:
+        image = fit(image, max_width, max_height)
+    return image, counts
+
+
+def draw_legend(image, counts, title, level_scale=False):
+    """Bake a small legend onto the right/bottom of the diagram."""
+    entries = list(CATEGORY_LABELS.items()) if not level_scale else \
+        [(f"Level {i}", None) for i in range(len(LEVEL_COLORS))]
+    legend_width = 230
+    canvas = Image.new("RGB", (image.width + legend_width, image.height), (20, 24, 28))
+    canvas.paste(image, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((image.width + 14, 12), title[:34], font=font(17), fill=(235, 235, 235))
+    y = 46
+    if level_scale:
+        for level, color in enumerate(LEVEL_COLORS):
+            draw.rectangle((image.width + 16, y, image.width + 40, y + 16), fill=color)
+            draw.text((image.width + 50, y), f"L{level:02d}  {counts.get(level, 0)}",
+                      font=font(13), fill=(225, 225, 225))
+            y += 21
+        y += 6
+        draw.rectangle((image.width + 16, y, image.width + 40, y + 16), fill=(70, 150, 220),
+                       outline=(210, 235, 255))
+        draw.text((image.width + 50, y), "water cell", font=font(13), fill=(225, 225, 225))
+    else:
+        for key, label in CATEGORY_LABELS.items():
+            color = CATEGORY_COLORS[key]
+            draw.rectangle((image.width + 16, y, image.width + 40, y + 16), fill=color)
+            draw.text((image.width + 50, y), f"{label}  {counts.get(key, 0)}",
+                      font=font(13), fill=(225, 225, 225))
+            y += 21
+    return canvas
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("state", type=Path, help=".state dump written by PreviewMaps.exe")
+    parser.add_argument("--png", type=Path, default=None, help="main PNG path")
+    parser.add_argument("--crop", type=str, default=None, help="x,y,r local zoom")
+    parser.add_argument("--title", default=None, help="title text")
+    parser.add_argument("--max-width", type=int, default=3000)
+    parser.add_argument("--max-height", type=int, default=2000)
+    parser.add_argument("--no-analysis", action="store_true", help="skip structure/levels diagrams")
+    parser.add_argument("--show-debug-markers", action="store_true",
+                        help="overlay object/structure/ore/spawn debug diamonds (off by default)")
+    parser.add_argument("--classification", type=Path, default=HARNESS_OUTPUT / "preview_render_classification.json")
+    parser.add_argument("--mark", action="append", default=[],
+                        help="LABEL:RRGGBB:x1,y1;x2,y2 ... annotate cells on the real art")
+    args = parser.parse_args()
+
+    state = args.state.resolve()
+    width, height, base, cells = read_state(state)
+    info = {}
+    json_path = state.with_suffix(".json")
+    if json_path.exists():
+        try:
+            info = json.loads(json_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            info = {}
+
+    frame = load_framework()
+    json_families = families_from_json(info)
+    ini_families = families_from_ini(frame)
+    families = merge_families(json_families, ini_families)
+    for family in families:
+        family.pop("_source", None)
+
+    # A cell is "water" when it is an ordinary water-set tile (W/ sub 0).
+    for cell in cells.values():
+        cell["_water"] = False
+    water_ranges = [(f["base"], f["count"]) for f in families
+                    if f["category"] == "water"]
+    for cell in cells.values():
+        for water_base, water_count in water_ranges:
+            if water_base >= 0 and water_count > 0 and water_base <= cell["tile"] < water_base + water_count:
+                cell["_water"] = True
+                break
+
+    crop = None
+    crop_tag = ""
+    if args.crop:
+        try:
+            cx, cy, radius = [int(v) for v in args.crop.split(",")]
+        except ValueError as exc:
+            raise SystemExit("--crop expects x,y,r") from exc
+        crop = (cx, cy, radius)
+        crop_tag = f" | crop ({cx},{cy}) r={radius}"
+        cells = {key: value for key, value in cells.items()
+                 if abs(key[0] - cx) <= radius and abs(key[1] - cy) <= radius}
+        if not cells:
+            raise SystemExit(f"crop ({cx},{cy},{radius}) contains no cells")
+
+    # T6 terrain-object overlay: the TMP art cannot show editor objects, so
+    # draw their footprint diamonds on top of the real-tile render.
+    object_points = []
+    objects_path = Path(str(state) + ".objects")
+    if objects_path.exists():
+        for line in objects_path.read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    object_points.append((int(parts[0]), int(parts[1])))
+                except ValueError:
+                    pass
+        if crop is not None:
+            object_points = [p for p in object_points
+                             if abs(p[0] - crop[0]) <= crop[2]
+                             and abs(p[1] - crop[1]) <= crop[2]]
+
+    bridge_points = [(x, y) for (x, y), cell in cells.items()
+                     if cell.get("overlay", -1) == 92]
+    ore_points = [(x, y) for (x, y), cell in cells.items()
+                  if 105 <= cell.get("overlay", -1) <= 124]
+    spawn_points = []
+    spawns_path = Path(str(state) + ".spawns")
+    if spawns_path.exists():
+        for line in spawns_path.read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    spawn_points.append((int(parts[0]), int(parts[1])))
+                except ValueError:
+                    pass
+        if crop is not None:
+            spawn_points = [p for p in spawn_points
+                            if abs(p[0] - crop[0]) <= crop[2]
+                            and abs(p[1] - crop[1]) <= crop[2]]
+
+    structure_points = []
+    structures_path = Path(str(state) + ".structures")
+    if structures_path.exists():
+        for line in structures_path.read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    structure_points.append((int(parts[0]), int(parts[1])))
+                except ValueError:
+                    pass
+        if crop is not None:
+            structure_points = [p for p in structure_points
+                                if abs(p[0] - crop[0]) <= crop[2]
+                                and abs(p[1] - crop[1]) <= crop[2]]
+
+    marks = []
+    if args.show_debug_markers:
+        if spawn_points:
+            marks.append(("spawns", (200, 90, 235), spawn_points))
+        if bridge_points:
+            marks.append(("bridge", (185, 135, 80), bridge_points))
+        if ore_points:
+            marks.append(("ore", (235, 200, 80), ore_points))
+        if structure_points:
+            marks.append(("structures", (90, 150, 235), structure_points))
+        if object_points:
+            marks.append(("objects", (90, 210, 130), object_points))
+    for spec in args.mark:
+        try:
+            label_part, colour_part, points_part = spec.split(":", 2)
+            colour = tuple(int(colour_part[i:i + 2], 16) for i in (0, 2, 4))
+            points = []
+            for chunk in points_part.split(";"):
+                cx_, cy_ = (int(v) for v in chunk.split(","))
+                points.append((cx_, cy_))
+            marks.append((label_part, colour, points))
+        except ValueError:
+            raise SystemExit(f"--mark expects LABEL:RRGGBB:x,y;x,y (got {spec!r})")
+
+    label = info.get("label") or state.stem
+    png = args.png or state.with_suffix(".png")
+    png.parent.mkdir(parents=True, exist_ok=True)
+    rejection_points = read_rejection_points(state)
+    audit_points = sorted(cells.keys() & (rejection_points or ()))
+    title = args.title or (
+        f"{label} | {width}x{height} | water {info.get('params', {}).get('water', '?')} "
+        f"| cliffs {info.get('params', {}).get('cliffs', '?')}"
+        f" | seed {info.get('seed_user', '?')}"
+        f" | objects {len(object_points)} | structures {len(structure_points)}"
+        f" | ore {len(ore_points)} | spawns {len(spawn_points)}"
+        f" | bridges {len(bridge_points)}{crop_tag}")
+    if rejection_points is not None:
+        title += f"  |  {len(rejection_points)} hard errors"
+
+    missing = set()
+    art, skipped = render_art(frame, cells, title, args.max_width, args.max_height,
+                              missing, crop, marks=marks, audit_points=audit_points)
+    art.save(png)
+    print(f"art       {png}  ({art.width}x{art.height}, {len(cells)} cells, {skipped} cells without TMP)")
+
+    counts = {}
+    if not args.no_analysis:
+        structure_name = png.with_name(png.stem + "-structure.png")
+        levels_name = png.with_name(png.stem + "-levels.png")
+        categories_for_cell = families
+        structure, counts = render_structure(cells, categories_for_cell, title,
+                                             args.max_width, args.max_height, crop)
+        structure.save(structure_name)
+        levels, _ = render_levels(cells, title, base, args.max_width, args.max_height, crop)
+        levels.save(levels_name)
+        print(f"structure {structure_name}")
+        print(f"levels    {levels_name}")
+
+    missing.update(frame.missing)
+    report = {
+        "state": str(state),
+        "png": str(png),
+        "width": width,
+        "height": height,
+        "base_level": base,
+        "cells": len(cells),
+        "families": families,
+        "category_colors": {key: list(value) for key, value in CATEGORY_COLORS.items()},
+        "category_counts": counts,
+        "missing_assets": sorted(missing),
+        "tiles_without_tmp": skipped,
+    }
+    if rejection_points is not None:
+        report["hard_errors"] = len(rejection_points)
+        report["marked_hard_error_cells"] = audit_points
+    args.classification.parent.mkdir(parents=True, exist_ok=True)
+    args.classification.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"classify  {args.classification}")
+    if missing:
+        print(f"missing assets ({len(missing)}): " + ", ".join(sorted(missing)[:12]) +
+              (" ..." if len(missing) > 12 else ""))
+    else:
+        print("missing assets: none")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

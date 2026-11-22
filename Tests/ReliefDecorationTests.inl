@@ -33,6 +33,19 @@
         ForCells(*map,[&](MapCell* c,int,int){c->IsoTileTypeIndex=0;c->Height=c->SlopeIndex=0;c->Level=0;});
         map->baseLevel_=0;auto* cap=map->GetCellAt(80,80);cap->IsoTileTypeIndex=map->rampBaseIndex_+12;cap->SlopeIndex=13;cap->Level=10;
         map->ReserveOrganicReliefDatum();Check(map->baseLevel_==0 && cap->Level==10,"an existing twelve-high steep corner prevents a datum lift");
+        // Keep the ceiling in this synthetic field without a disconnected
+        // ground edge between the isolated cap and the editable floor.
+        cap->IsoTileTypeIndex = map->WaterFillTile();
+        cap->SlopeIndex = 0;
+        cap->Level = 12;
+        map->GenerateOrganicHills();
+        int risingSlopes = 0;
+        ForCells(*map, [&](MapCell* cell, int, int) {
+            risingSlopes += cell != cap && cell->SlopeIndex > 0 && cell->Level < 4;
+        });
+        Check(map->baseLevel_ == 0 && cap->Level == 12 && risingSlopes > 0,
+            "a capped map gains upslope relief on its bottom floor without shifting the datum");
+        CheckHeightRange(*map);
     }
 
     void CoastalFloorDecoration()

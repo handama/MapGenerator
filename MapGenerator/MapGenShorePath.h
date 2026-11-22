@@ -18,10 +18,14 @@ static constexpr int DX[4]={0,1,0,-1},DY[4]={-1,0,1,0};
 struct Stats {int arcs=0,goals=0,offsets=0,corners=0,runs=0,commits=0,accepted=0,returns=0,lateral=0;};
 struct Controls {
     bool cliffs=false;
+    bool repairStyleRuns=false;
     int maximumSlot=40,maxChanges=10,totalBudget=14000,arcBudget=800;
     double maxDeviation=4.5;
     double maxDirectionRun=0;
+    int maxGeometryRun=0;
     std::vector<int> slots;
+    std::vector<XY> styleAnchors;
+    std::function<double(const std::set<XY>&)> deviationLimit;
     std::function<bool(int,int,int,const std::set<XY>&)> placementFits;
 };
 inline double DistanceToLine(Point at,const std::vector<Point>& line) {
@@ -47,9 +51,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     const auto offset=[&](int slot){return !control.cliffs && Offset(slot);};
     std::vector<int> geometry(shapes.size());std::map<std::vector<int>,int> families;
     for(int slot=1;slot<=control.maximumSlot && slot<static_cast<int>(shapes.size());++slot) {
-        std::vector<int> signature;
-        for(const auto& e:shapes[slot].link.ends)signature.insert(signature.end(),{e.x,e.y,e.dir,e.side});
-        for(const auto& f:shapes[slot].frames)signature.insert(signature.end(),{f.x,f.y,f.z});
+        auto signature = MapGenPathStyle::NativeGeometry(shapes[slot].link.ends, shapes[slot].frames);
         geometry[slot]=families.emplace(std::move(signature),static_cast<int>(families.size())).first->second;
     }
     MapGenPathStyle::DirectionCatalogue angles;
@@ -76,10 +78,34 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     const auto measure=[&](const std::vector<Piece>& p,const std::vector<int>& inputs) {
         return MapGenPathStyle::AnalyzeNative(polygonOf(p,inputs),angles,typesOf(p));
     };
+    const auto excess = [&](const auto& path, const auto& inputs, size_t first = 0, size_t last = size_t(-1)) {
+        if (!control.maxDirectionRun && !control.maxGeometryRun) return 0.0;
+        return MapGenPathStyle::RunExcess(polygonOf(path, inputs), typesOf(path),
+            control.maxDirectionRun, control.maxGeometryRun, first, last);
+    };
     struct Arc {std::vector<int> ids,in;uint32_t rank;bool strip=false;double penalty=0;int monotonous=0;double excess=0;};std::vector<Arc> arcs;
     for(size_t i=0;i<pieces.size();++i) {
         const auto rank=MapGenHills::Hash(pieces[i].x,pieces[i].y,seed);
         if(pieces[i].slot>control.maximumSlot || !holds(pieces[i]))continue;
+        if (control.repairStyleRuns) {
+            const auto& start=pieces[i];
+            if (std::none_of(control.styleAnchors.begin(),control.styleAnchors.end(),[&](XY at) {
+                return std::abs(at.first-start.x)+std::abs(at.second-start.y)<=8;
+            })) continue;
+            for (int entry=0;entry<2;++entry) {
+                Arc arc{{},{},rank};
+                int id=static_cast<int>(i), in=entry;
+                for (int n=0;n<7 && id>=0;++n) {
+                    if (!holds(pieces[id]) || std::find(arc.ids.begin(),arc.ids.end(),id)!=arc.ids.end()) break;
+                    arc.ids.push_back(id);
+                    arc.in.push_back(in);
+                    if (arc.ids.size()>=2) arcs.push_back(arc);
+                    const auto following=next(id,in^1);
+                    id=following.first;in=following.second;
+                }
+            }
+            continue;
+        }
         Arc strip{{},{},rank,true};int stripId=static_cast<int>(i),stripIn=rank&1;
         for(int k=0;k<8 && stripId>=0;++k) {
             const auto&p=pieces[stripId];if(p.slot>control.maximumSlot || !holds(p))break;
@@ -99,13 +125,15 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     }
     std::set<std::vector<int>> distinct;
     arcs.erase(std::remove_if(arcs.begin(),arcs.end(),[&](const Arc& arc){
-        auto ids=arc.ids;std::sort(ids.begin(),ids.end());return !distinct.insert(std::move(ids)).second;
+        auto ids=arc.ids;
+        if (!control.repairStyleRuns) std::sort(ids.begin(),ids.end());
+        return !distinct.insert(std::move(ids)).second;
     }),arcs.end());
     for(auto& arc:arcs) {
         std::vector<Piece> old;for(int id:arc.ids)old.push_back(pieces[id]);
         const auto style=measure(old,arc.in);
         arc.penalty=style.penalty;arc.monotonous=style.monotonous;
-        if(control.maxDirectionRun)arc.excess=MapGenPathStyle::DirectionRunExcess(polygonOf(old,arc.in),control.maxDirectionRun);
+        arc.excess = excess(old, arc.in);
     }
     std::sort(arcs.begin(),arcs.end(),[](const Arc&a,const Arc&b){
         if(a.excess!=b.excess)return a.excess>b.excess;
@@ -128,10 +156,10 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         start.x+=first.x;start.y+=first.y;goal.x+=last.x;goal.y+=last.y;
         const Point begin{start.x+.5*DX[start.dir],start.y+.5*DY[start.dir]},end{goal.x+.5*DX[goal.dir],goal.y+.5*DY[goal.dir]};
         const double vx=end.first-begin.first,vy=end.second-begin.second,length=std::sqrt(vx*vx+vy*vy);
-        if(length<6 || length>20)continue;
-        if(stats)++stats->arcs;
+        if(length<(control.repairStyleRuns?4:6) || length>20)continue;
         const double tx=vx/length,ty=vy/length,nx=-ty,ny=tx,sign=(arc.rank&2)?1.0:-1.0;
-        const double amplitude=arc.excess>0?1.25:(control.cliffs?3.0:2.0)+((arc.rank>>10)%3);
+        const double maxDeviation = control.deviationLimit ? control.deviationLimit(oldCells) : control.maxDeviation;
+        const double amplitude = (std::min)(maxDeviation, arc.excess > 0 ? 1.25 : (control.cliffs ? 3.0 : 2.0) + ((arc.rank >> 10) % 3));
         const bool wantReturn=!arc.strip && (arc.rank>>16)%100<20;
         const auto guidePoint=[&](double u,double v){return Point{begin.first+u*tx+v*nx,begin.second+u*ty+v*ny};};
         const int family=(arc.rank>>19)%3;
@@ -183,8 +211,10 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         oldContext.insert(oldContext.end(),old.begin(),old.end());oldContextIn.insert(oldContextIn.end(),arc.in.begin(),arc.in.end());
         oldContext.insert(oldContext.end(),suffix.begin(),suffix.end());oldContextIn.insert(oldContextIn.end(),suffixIn.begin(),suffixIn.end());
         const auto beforeStyle=measure(oldContext,oldContextIn);
-        const double beforeExcess=control.maxDirectionRun?MapGenPathStyle::DirectionRunExcess(
-            polygonOf(oldContext,oldContextIn),control.maxDirectionRun,prefix.size(),prefix.size()+old.size()):0;
+        const double beforeExcess = excess(oldContext, oldContextIn, prefix.size(), prefix.size() + old.size());
+        if(control.repairStyleRuns && beforeExcess<=1e-7)continue;
+        if(stats)++stats->arcs;
+        const double allowedExcess=control.repairStyleRuns?(std::max)(1e-7,beforeExcess-1e-7):1e-7;
         auto prefixLine=polygonOf(prefix,prefixIn);if(prefixLine.empty())prefixLine.push_back(begin);
 
         std::map<std::tuple<int,int,int>,bool> placementCache;
@@ -236,7 +266,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             }
             if(backLegs>1 || lateral<(beforeExcess>0?.4:1.0))return false;
             for(const auto at:polygonOf(path,incoming))
-                if(DistanceToLine(at,originalLine)>control.maxDeviation)return false;
+                if(DistanceToLine(at,originalLine)>maxDeviation)return false;
             // Compare complete context windows across both native joins.
             // A legal native alternative may retain difficult windows; it
             // must improve their geometry rather than pass an absolute cap.
@@ -251,9 +281,8 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 }
             }
             const auto afterStyle=measure(context,contextIn);
-            const double afterExcess=control.maxDirectionRun?MapGenPathStyle::DirectionRunExcess(
-                polygonOf(context,contextIn),control.maxDirectionRun,prefix.size(),prefix.size()+path.size()):0;
-            if(afterExcess>1e-7){if(stats)++stats->runs;return false;}
+            const double afterExcess = excess(context, contextIn, prefix.size(), prefix.size() + path.size());
+            if(afterExcess>allowedExcess){if(stats)++stats->runs;return false;}
             const double beforeMean=beforeStyle.penalty/(std::max)(1,beforeStyle.windows);
             const double afterMean=afterStyle.penalty/(std::max)(1,afterStyle.windows);
             const double beforeRatio=double(beforeStyle.monotonous)/(std::max)(1,beforeStyle.windows);
@@ -309,13 +338,13 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 auto partial=prefixLine;const auto current=polygonOf(path,incoming);
                 if(!current.empty())partial.insert(partial.end(),current.begin()+1,current.end());
                 partial.push_back(at);
-                if(control.maxDirectionRun && MapGenPathStyle::DirectionRunExcess(
-                    partial,control.maxDirectionRun,prefix.size())>1e-7)continue;
                 std::set<int> types{geometry[slot]};
                 for(size_t k=path.size()>5?path.size()-5:0;k<path.size();++k)types.insert(geometry[path[k].slot]);
                 const double typePenalty=(4-(std::min)(4,static_cast<int>(types.size())))*.25;
                 auto partialTypes=typesOf(prefix);const auto currentTypes=typesOf(path);
                 partialTypes.insert(partialTypes.end(),currentTypes.begin(),currentTypes.end());partialTypes.push_back(geometry[slot]);
+                if (MapGenPathStyle::RunExcess(partial, partialTypes, control.maxDirectionRun,
+                    control.maxGeometryRun, prefix.size()) > allowedExcess) continue;
                 const auto nativeTail=MapGenPathStyle::TailNativeMeasure(partial,angles,partialTypes);
                 const double score=distance(at,guide[nextPhase])*3+distance(at,end)*.35+typePenalty
                     +nativeTail.penalty*9.0-nativeTail.angleCoverage*2.0
@@ -333,7 +362,8 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 if(!visited.insert(state).second)continue;
                 for(const auto&f:shapes[p.slot].frames)occupied.emplace(p.x+f.x,p.y+f.y);
                 path.push_back(p);incoming.push_back(o.in);
-                if(p.x+e.x==goal.x && p.y+e.y==goal.y && e.dir==goal.dir && e.side==goal.side && path.size()>=4)accepted=validate();
+                if(p.x+e.x==goal.x && p.y+e.y==goal.y && e.dir==goal.dir && e.side==goal.side
+                    && path.size()>=(control.repairStyleRuns?3u:4u))accepted=validate();
                 else self(self,p.x+e.x+DX[e.dir],p.y+e.y+DY[e.dir],e.dir^2,e.side,o.phase,
                           (input.dir^2)==e.dir?0:cornerRun+1,stripOnly);
                 path.pop_back();incoming.pop_back();

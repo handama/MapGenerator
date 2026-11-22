@@ -41,7 +41,7 @@
             c->IsoTileTypeIndex=std::abs(x-100)<=3?map->waterTileIndex_+8:0;c->Height=c->SlopeIndex=0;c->Level=0;c->OverlayTypeIndex=-1;c->AltFlags=0;
             map->WorkAt(x,y).Byte(69)=map->WorkAt(x,y).Byte(71)=0;map->WorkAt(x,y).data[14]=std::abs(x-100)<=3?7:0;
         });
-        Check(map->SmoothWaterBody(7,0,true),"a real narrow river receives complete native shore art before planning");map->DecorateWaterTiles();
+        Check(map->BuildWaterShore(7,0,true),"a real narrow river receives complete native shore art before planning");map->PrepareWaterShores();
         const auto before=map->CaptureTerrainConnections();const auto random=map->RNG();
         Check(CheckScene(before).HardErrors()==0,"the flat-bank opportunity starts with a legal river and no manufactured cliffs");
         WriteConnectionState(*map,output/"flat-banks-before.state");

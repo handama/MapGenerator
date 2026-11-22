@@ -166,7 +166,7 @@ def overlays(ini, section):
     return out
 
 
-def map_cells(path):
+def map_cells(path, *, include_bridge_repair_huts=False):
     ini = configparser.ConfigParser(interpolation=None, strict=False)
     ini.read_string(path.read_bytes().decode("utf-8-sig", errors="replace"))
     _, _, width, height = map(int, ini["Map"]["Size"].split(","))
@@ -214,6 +214,20 @@ def map_cells(path):
             kind, data = overlay.get((x, y), (-1, 0))
             line += f" 0 0 {kind} {data}"
         lines.append(line)
+    if include_bridge_repair_huts:
+        structures = ini["Structures"].values() if ini.has_section("Structures") else ()
+        for value in structures:
+            fields = [field.strip() for field in value.split(",")]
+            if len(fields) < 5:
+                raise ValueError("invalid structure record")
+            # Structure fields 3 and 4 use the same order as IsoMapPack5.
+            x, y = int(fields[3]), int(fields[4])
+            kind = "bridge-repair-hut" if fields[1].upper() == "CABHUT" else "wheel-obstacle"
+            lines.append(f"# {kind} {x} {y}")
+        if ini.has_section("Terrain"):
+            for index in ini["Terrain"]:
+                y, x = divmod(int(index), 1000)
+                lines.append(f"# wheel-obstacle {x} {y}")
     return theater, "\n".join(lines) + "\n"
 
 
@@ -232,7 +246,7 @@ def main():
     if not exe.exists():
         parser.error("Run MapGenerator/Tools/BuildConnectionCheck.ps1 first")
     ini_dir = args.ini_dir or next(p for p in (root / "MapGenerator").iterdir() if (p / "temperatmd.ini").exists())
-    theater, text = (map_cells(args.map) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
+    theater, text = (map_cells(args.map, include_bridge_repair_huts=True) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
     if args.report.resolve() == args.map.resolve() or (args.repair_snapshot and args.repair_snapshot.resolve() in (args.map.resolve(), args.report.resolve())):

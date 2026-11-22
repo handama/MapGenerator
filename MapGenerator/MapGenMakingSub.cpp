@@ -705,6 +705,14 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
             }
         }
 
+        // A split can lose its last neighboring record to a merge.
+        // Keep the existing plane when there is no elevation reference.
+        if (minLevel == -1)
+        {
+            DiagLog("SPLIT-KEEP id=%d cells=%d level=%d no adjacent region", nr->id, nr->cellCount, nr->level);
+            continue;
+        }
+
         // Candidate Levels for this piece (0x58e16a - 0x58e341).
         std::vector<int> candidates;
         const int span = maxLevel - minLevel;
@@ -941,9 +949,20 @@ void RandomMapGenerator::ReseedRegions()
         }
     }
     // [SNAPSHOT-OFF] SaveStageSnapshot("CliffPass");
-    if (plannedRiverbankExits_ == 0) VaryRiverbankCliffs();
-    ShapeRiverbankCliffs();
-    VaryCliffRuns();
+    {
+        // These passes propose dry height edits against the same water and
+        // waterfall layout. Reuse its clearance for all contour trials.
+        std::vector<int> coastLimits(workCount, kMaxTerrainLevel + 1);
+        struct CoastCache {
+            std::vector<int>*& active;
+            std::vector<int>* previous;
+            ~CoastCache() { active = previous; }
+        } cache{coastalCliffLimitCache_, coastalCliffLimitCache_};
+        coastalCliffLimitCache_ = &coastLimits;
+        if (plannedRiverbankExits_ == 0) VaryRiverbankCliffs();
+        ShapeRiverbankCliffs();
+        VaryCliffRuns();
+    }
 
     // ---- 2. Reset the work marks (0x58ef67 - 0x58ef96) --------------------
     for (int idx = 0; idx < workCount; ++idx)         // 0x58ef7e
@@ -1105,7 +1124,7 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 
     if ((mask & 0x88) == 0x88 || (mask & 0x22) == 0x22 || hit)
     {
-        if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y)))
+        if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y)) || IsPendingPlateauWaterFootprint(x, y))
             return true;                                  // out-of-diamond cell: mask 0
         WorkCell& own = workCells_[x + size_.workSide * y];
         const int mark = own.data[14];                    // 0x5791xx sub_5A00C0
@@ -2128,6 +2147,11 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
 
     const int side = size_.workSide;
     if (!RampBuilderBorderFits(x, y, w, h, owner->level, target->level)) return false;
+    if (!plateauWaterContactsAssembled_ && !plateauWaterContactCells_.empty()) {
+        for (int row = y; row < y + h; ++row)
+            for (int col = x; col < x + w; ++col)
+                if (IsPendingPlateauWaterFootprint(col, row)) return false;
+    }
 
     // [移植侧] 强制刻坡（ConnectRegions 调用）时放宽这块检查：
     // 原版要求整块只属于 owner / target 两个区域。台地一多，这个矩形必然
@@ -3676,44 +3700,6 @@ bool RandomMapGenerator::OverlayRectClear(int x, int y, int w, int h)
     return true;
 }
 
-// sub_5904B0 - the bridge repair hut placer (0x5904b0 - 0x5906cf).
-//
-//   for every cell of the (w + 1) x (h + 1) rectangle:
-//       OverlayTypeIndex == -1 && placeholder tile && no object
-//       -> hand the cell to CreateNeutralBridgeRepairHut and answer 1
-//   false when the scan runs out
-//
-// The caller (sub_58F2C0) uses the answer to decide whether to search its wider
-// fallback rectangle, so the scan itself is what the port must reproduce.
-// ---------------------------------------------------------------------------
-bool RandomMapGenerator::PlaceBridgeRepairHut(int x, int y, int w, int h)
-{
-    if (workCells_ == nullptr)
-        return false;
-
-    for (int row = y; row < y + h + 1; ++row)              // 0x5904xx
-    {
-        for (int col = x; col < x + w + 1; ++col)
-        {
-            const MapCell* cell = CellAt(col, row);
-            // vanilla: OverlayTypeIndex == -1 && placeholder tile && !FirstObject.
-            // The port has no object chain, so "occupied" is carried by the
-            // cell's AltFlags instead - CreateNeutralBridgeRepairHut sets it for
-            // every hut it records, which is what keeps a second hut off the
-            // same cell.
-            if (cell->OverlayTypeIndex == -1 && IsPlaceholderTile(cell)
-                && (cell->AltFlags & AltCellFlags_ContainsBuilding) == 0)
-            {
-                CreateNeutralBridgeRepairHut(
-                    CellStruct{ static_cast<int16_t>(col),
-                                static_cast<int16_t>(row) });    // 0x5905b2
-                return true;                                     // 0x5905bb
-            }
-        }
-    }
-    return false;
-}
-
 // The bridge repair hut of sub_5904B0 (0x590548 - 0x5905c6).
 //
 // Vanilla resolves the owner and the type by name, then builds a live object:
@@ -4003,7 +3989,10 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
         if (!BridgeEndsOnLand(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1))
             continue;
 
-        if (!BridgeSavesTravel(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1))
+        const int span = v50 ? n3_8 : n3_9;
+        const int level = CellAt(X_4, Y_5)->Level;
+        if (!BridgeSpanVisible(X_4, Y_5, v50 ? 1 : 0, v50 ? 0 : 1, span, level)
+            || !BridgeSavesTravel(X_4, Y_5, v50 ? 1 : 0, v50 ? 0 : 1, span - 1))
             continue;
 
         if (v50)                                           // the horizontal corridor
@@ -4083,11 +4072,9 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
                     -1, -1);
             }
 
-            // the two bridge repair hut spots (0x58fd95 / 0x58fdd8 and 0x58fe14)
-            if (!PlaceBridgeRepairHut(X_4, Y_5 - 1, 2, 5))
-                PlaceBridgeRepairHut(X_4 - 1, Y_5 - 2, 3, 7);
-            if (!PlaceBridgeRepairHut(n3_8 + X_4 - 2, Y_5 - 1, 2, 5))
-                PlaceBridgeRepairHut(n3_8 + X_4 - 2, Y_5 - 2, 3, 7);
+            PlaceBridgeRepairHuts({MapGenConnections::LowBridgeRepairEnd({X_4, Y_5 + 1}, CellAt(X_4, Y_5 + 1)->Level, 94),
+                MapGenConnections::LowBridgeRepairEnd({X_4 + n3_8 - 1, Y_5 + 1},
+                    CellAt(X_4 + n3_8 - 1, Y_5 + 1)->Level, 92)});
 
             RecordBridge(X_4,Y_5,1,0,n3_8-1);
             return;                                        // LABEL_127 (v51 = 1)
@@ -4170,11 +4157,9 @@ void RandomMapGenerator::LinkSameLevelRegions(MapRegion* water, MapRegion* regio
                     -1, -1);
             }
 
-            // the two bridge repair hut spots (0x5901cf / 0x59020e and 0x59024a / 0x590290)
-            if (!PlaceBridgeRepairHut(X_4 - 1, Y_5, 5, 2))
-                PlaceBridgeRepairHut(X_4 - 2, Y_5 - 1, 7, 3);
-            if (!PlaceBridgeRepairHut(X_4 - 1, n3_9 + Y_5 - 2, 5, 2))
-                PlaceBridgeRepairHut(X_4 - 2, n3_9 + Y_5 - 2, 7, 3);
+            PlaceBridgeRepairHuts({MapGenConnections::LowBridgeRepairEnd({X_4 + 1, Y_5}, CellAt(X_4 + 1, Y_5)->Level, 96),
+                MapGenConnections::LowBridgeRepairEnd({X_4 + 1, Y_5 + n3_9 - 1},
+                    CellAt(X_4 + 1, Y_5 + n3_9 - 1)->Level, 98)});
 
             RecordBridge(X_4,Y_5,v50?1:0,v50?0:1,(v50?n3_8:n3_9)-1);
         return;                                        // LABEL_127 (v51 = 1)
@@ -4279,6 +4264,14 @@ void RandomMapGenerator::FixCliffLevels()
         return WorkAt(x, y).data[14];
     };
 
+    // The coastal planner already fitted complete native pieces in reserved
+    // cells. Flattening one of those cells here invalidates the whole joint.
+    const auto editable = [this](const MapCell* c) {
+        return IsPlaceholderTile(c) && !IsPendingPlateauWaterFootprint(
+            static_cast<int16_t>(c->MapCoords & 0xFFFF),
+            static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16));
+    };
+
     CellIterator it;                                      // 0x5a19e9 sub_578350
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (MapCell* cell = it.Next())                     // 0x5a19f3
@@ -4293,7 +4286,7 @@ void RandomMapGenerator::FixCliffLevels()
 
         if (mask == 131)
         {
-            if (CliffMask(southEast) != 131 || !IsPlaceholderTile(east))
+            if (CliffMask(southEast) != 131 || !editable(east))
                 continue;                                 // 0x5a1a6e
             if (DrawZeroOrOne())                          // 0x5a1a85 - 0x5a1aa7
                 continue;
@@ -4303,7 +4296,7 @@ void RandomMapGenerator::FixCliffLevels()
         }
         else if (mask == 56)
         {
-            if (CliffMask(southEast) != 56 || !IsPlaceholderTile(west))
+            if (CliffMask(southEast) != 56 || !editable(west))
                 continue;                                 // 0x5a1b1f
             if (DrawZeroOrOne())                          // 0x5a1b36 - 0x5a1b58
                 continue;
@@ -4314,7 +4307,7 @@ void RandomMapGenerator::FixCliffLevels()
         else if (mask == 224)
         {
             if (CliffMask(southWest) != 224 || CliffMask(northEast) != 224
-                || !IsPlaceholderTile(cell))
+                || !editable(cell))
                 continue;                                 // 0x5a1bea
 
             const int x = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
@@ -4415,7 +4408,7 @@ void RandomMapGenerator::PlaceCliffs()
 
     // ---- 6. Teardown (0x578f3x) -------------------------------------------
     // The vanilla also destroys MouseClass::CurrentBuilding here. The port has
-    // no live object system (same note as SmoothWaterBody's), so only the
+    // no live object system (same note as BuildWaterShore's), so only the
     // isotile selection cursor is cleared.
     currentBuildingType_ = 0;
 

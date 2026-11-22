@@ -255,6 +255,14 @@ shore frames before final-stage cleanup. All four layouts are permanent
 regressions, with protected-cell checks, negative checker controls and repair
 replays. The registered autonomous sweep covers all six batches (24 maps).
 
+## Shallow crossing shore orientation (1029474175)
+
+The shallow crossing crop in `WadingFeedback/1029474175-crossing.state` retains
+the original WBRDGE02 and its four shoreline mates. Several corners matched the
+dry reference ports while turning their mixed edges back into the crossing.
+The bridge test checks the frozen rejection and fresh narrow crossings on both
+axes.
+
 ## Bare sand on the water side (38347937)
 
 `38347937-water-sand.state` freezes the exact complete temperate 80x80 output,

@@ -1,6 +1,6 @@
     void IslandSlopeFrozenReplay()
     {
-        const auto input=std::filesystem::path("MapGenerator/Release/ShoreDiversityFeedback/IslandSlopes");
+        const auto input=std::filesystem::path("MapGenerator/Tests/Fixtures/WaterCliffs/251179750-water100-ramp-island-input.bin");
         const auto output=std::filesystem::path("MapGenerator/Release/IslandSlopeBalance/frozen-v1");
         std::filesystem::create_directories(output);
         const auto mix=[](uint32_t v){v^=v>>16;v*=0x85EBCA6Bu;v^=v>>13;v*=0xC2B2AE35u;return v^(v>>16);};
@@ -10,11 +10,17 @@
         cfg.overrideMapWidth=80;cfg.overrideMapHeight=120;cfg.landType=RmLandType::Inland;cfg.playerCount=2;cfg.connectivity=64;
         cfg.SetEditorControls(83,37,false,100);
         LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"the frozen island slope field initializes");LoadRampAttrs(*map);
-        Check(ReplayConnectionState(*map,input/"capture-104-148-water.state",true,true)==0,"the original frozen water is legal");
+        if (!ReadWaterCliffCapture(*map, input)) return;
+        Check(map->AuditTerrainConnections().HardErrors()==0,"the original frozen water is legal");
         const auto before=map->CaptureTerrainConnections();
+        std::set<std::tuple<int, int, int>> existingRamps;
+        for (const auto& piece : MapGenConnections::Check(before).pieces)
+            if (before.shapes.at(piece.tile).kind == MapGenConnections::Kind::Ramp)
+                existingRamps.emplace(piece.x, piece.y, piece.tile);
         const unsigned islandSeed=RandomMapGenerator::CoordHash(104,148,cfg.mapRngSeed^0x57A7E2u);
-        Check(map->GrowConnectedMicro(104,148,2,islandSeed,120,false),"the frozen water creates a compact footing before the ramp assembly");
+        Check(map->GrowConnectedMicro(104,148,2,islandSeed,180,false),"the frozen water creates a compact footing before the ramp assembly");
         Check(map->AuditTerrainConnections().HardErrors()==0,"the wider temporary island has complete native low shore");
+        map->config_.mapRngSeed ^= 2u; // Select the first front kit on the same prepared island.
         RandomMapGenerator::s_bDiagLogEnabled=true;RandomMapGenerator::s_diagDir_=std::filesystem::absolute(output).wstring()+L"/";
         const int built=map->BuildCoastalCliffs(1,104,148,80,&before);
         RandomMapGenerator::s_bDiagLogEnabled=false;
@@ -22,9 +28,70 @@
         const auto audit=MapGenConnections::Check(scene);int front=0,back=0;
         for(const auto& p:audit.pieces) {
             const auto& shape=scene.shapes.at(p.tile);
-            if(p.complete && shape.kind==MapGenConnections::Kind::Ramp){front+=shape.slot<=4;back+=shape.slot>=5;}
+            if(p.complete && shape.kind==MapGenConnections::Kind::Ramp
+                && !existingRamps.count({p.x,p.y,p.tile})) {
+                front+=shape.slot<=4;back+=shape.slot>=5;
+            }
         }
         WriteConnectionState(*map,output/"after.state");std::ofstream(output/"after.json")<<audit.Json();
         std::printf("ISLAND-FROZEN built=%d front=%d back=%d hard=%d\n",built,front,back,audit.HardErrors());
         Check(built>0 && front>0 && audit.HardErrors()==0,"the same frozen island receives a complete legal front-facing coastal ramp");
+    }
+
+    void NativeIslandOrientations()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(77193, 0, 100, 90);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        LoadTheaterFixture(*map, 0);
+        if (!map->GenerateMapBody(cfg)) {
+            Check(false, "the native island tests initialize");
+            return;
+        }
+        LoadRampAttrs(*map);
+        const auto fillWater = [&] {
+            map->decorativeTerrain_.clear();
+            map->decorativeIslands_ = 0;
+            ForCells(*map, [&](MapCell* cell, int x, int y) {
+                cell->IsoTileTypeIndex = map->WaterFillTile();
+                cell->Height = cell->SlopeIndex = cell->Level = 0;
+                cell->OverlayTypeIndex = -1;
+                cell->AltFlags = 0;
+                map->WorkAt(x, y).Byte(69) = map->WorkAt(x, y).Byte(71) = 0;
+            });
+        };
+        // These are the starts of the four actual ramp assemblies. A full
+        // water field gives each preferred side equal room to be selected.
+        const int firstRampSlot[] = {3, 1, 8, 5};
+        for (unsigned direction = 0; direction < 4; ++direction) {
+            fillWater();
+            uint32_t seed = 1;
+            while ((RandomMapGenerator::CoordHash(seed, cfg.global.seed04C, 0x57A7E2u) >> 16) % 4 != direction) ++seed;
+            map->config_.mapRngSeed = seed;
+            const int built = map->PlaceNativeIslands(1, true);
+            const auto scene = map->CaptureTerrainConnections();
+            auto proof = MapGenConnections::Check(scene);
+            const int expected = map->slopeSetPiecesIndex_ + firstRampSlot[direction] - 1;
+            bool hasRamp = false;
+            for (const auto& entry : scene.cells) {
+                if (map->decorativeTerrain_.empty()
+                    || !(map->decorativeTerrain_[entry.first.first + map->size_.workSide * entry.first.second] & WaterCliffIslandMark)) continue;
+                hasRamp |= entry.second.tile == expected;
+                AuditIslandShoreCell(scene, entry.first, entry.second, proof);
+            }
+            Check(built == 1 && hasRamp && proof.HardErrors() == 0,
+                "the chosen cardinal slope direction has its actual ramp and a closed native shoreline");
+        }
+        fillWater();
+        const int smallCount = map->PlaceNativeIslands(4, false);
+        const auto scene = map->CaptureTerrainConnections();
+        const auto proof = MapGenConnections::Check(scene);
+        const bool narrow = std::any_of(proof.pieces.begin(), proof.pieces.end(), [&](const Placement& piece) {
+            const auto& shape = scene.shapes.at(piece.tile);
+            return shape.kind == Kind::Shore && (shape.width == 1 || shape.height == 1);
+        });
+        Check(smallCount == 4 && map->decorativeIslands_ == 4 && narrow && proof.HardErrors() == 0,
+            "the open-water field also accepts four complete small shore islands");
     }

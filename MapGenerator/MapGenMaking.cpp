@@ -57,6 +57,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenTiming.h"
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -79,6 +80,7 @@ void RandomMapGenerator::RestoreRegionStageCheckpoint()
     rng_ = beforeRegions_.rng;
     globalRng_ = beforeRegions_.globalRng;
     baseLevel_ = beforeRegions_.base;
+    riverFallWitness_ = beforeRegions_.waterfallChain;
     cliffPieceFail_ = beforeRegions_.cliffFailures;
     cliffFallbackUsed_ = beforeRegions_.cliffFallbacks;
     seamFixes_ = beforeRegions_.seamFixes;
@@ -100,7 +102,11 @@ void RandomMapGenerator::RestoreRegionStageCheckpoint()
 
 void RandomMapGenerator::MakeRegions()
 {
-    if (!AssembleRegionTerrain() && !beforeRegions_.cells.empty()) {
+    MapGenTiming::Steps timing("regions");
+    bool plannedBend = false;
+    bool assembled = AssembleRegionTerrain(true, &plannedBend);
+    timing.Mark("first-layout");
+    if (!assembled && !beforeRegions_.cells.empty()) {
         if (GetEnvironmentVariableA("RMG_CAPTURE_PLATEAU_RETRY", nullptr, 0)) {
             const auto path = outputDir_ + L"plateau-contact-rejected-" + std::to_wstring(config_.mapRngSeed) + L".state";
             std::ofstream output(path.c_str());
@@ -116,75 +122,116 @@ void RandomMapGenerator::MakeRegions()
                     << cell.overlay << ' ' << cell.overlayData << '\n';
             }
         }
-        // Limit retries to one smaller contact and then the ordinary dry
-        // candidate stream. Rebuild zones and ramps from the water checkpoint.
-        for (regionStageAttempt_ = 1; regionStageAttempt_ <= 2; ++regionStageAttempt_) {
+        // A dry extension can interfere with an already fitted shoreline.
+        // Keep the validated coastal contour and rebuild only the dry layout
+        // before considering a wholly different coast.
+        if (!beforeRegions_.waterContactsBeforeFusion.empty()) {
+            DiagLog("PLATEAU-CONTACT retry=dry-layout-with-fitted-coast");
+            regionStageAttempt_ = 1;
+            RestoreRegionStageCheckpoint();
+            assembled = AssembleRegionTerrain(true, nullptr, true);
+            regionStageAttempt_ = 0;
+        }
+        // Retry a rejected optional curve using the same water and the normal
+        // straight-bank planner. Smaller contacts remain the last fallback.
+        if (!assembled && plannedBend) {
+            DiagLog("PLATEAU-CONTACT retry=straight-banks");
+            RestoreRegionStageCheckpoint();
+            assembled = AssembleRegionTerrain(false);
+        }
+        for (regionStageAttempt_ = 1; !assembled && regionStageAttempt_ <= 2; ++regionStageAttempt_) {
             DiagLog("PLATEAU-CONTACT retry=%d", regionStageAttempt_);
             RestoreRegionStageCheckpoint();
-            if (AssembleRegionTerrain()) break;
+            assembled = AssembleRegionTerrain(false);
         }
     }
+    timing.Mark("layout-recovery");
     regionStageAttempt_ = 0;
     beforeRegions_ = {};
-    MergePlateauWaterContacts();
-    // Shape native contours while their supporting floors are still flat.
-    // Hills, objects and bridge landings otherwise occupy the only legal
-    // shallow detours before the final artwork pass gets to these runs.
-    RefineConnectedTiles(false, true, 0, true);
     const int landType = static_cast<int>(config_.landType);
     if (landType == 3 || landType == 4) {
         PlaceWaterCliffs(true);
-        PlaceWaterBridges();
-        PlaceHighWoodBridges(true, false);
+        timing.Mark("sea-islands");
+        // The contour is complete enough to see both dry and wet chains.
+        // Leave its shallow turns room before assigning bridge landings.
+        RefineCliffContours();
+        EnsureShoreBeach();
+        timing.Mark("contours-and-beach");
+        // The bridge proves its native landings here. CreateDirtRoads seeds
+        // approach roads later, after the rest of the crossing network exists.
+        PlaceHighWoodBridges(false, false);
+        timing.Mark("high-bridges");
         PlaceLowBridges();
+        timing.Mark("low-bridges");
     }
 }
 
-bool RandomMapGenerator::AssembleRegionTerrain()
+bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* plannedBend, bool reuseWaterContacts)
 {
+    MapGenTiming::Steps timing("region-layout", regionStageAttempt_);
+    auto started = GetTickCount64();
+    const auto profile = [&](const char* stage) {
+        const auto now = GetTickCount64();
+        DiagLog("REGION-STEP stage=%s attempt=%d ms=%llu", stage, regionStageAttempt_, now - started);
+        started = now;
+    };
     // ---- 0x598d55 - 0x598d60: the LandType 3/4 gate ----------------------
     const int landType = static_cast<int>(config_.landType);
 
-    // [地形整形] 悬崖密度滑块拉到 0：完全无悬崖（含原版 RebuildRegionBodies
-    // 的跨地图悬崖），只保留 CreateHills 的坡丘，得到纯平地 + 坡丘地图。
+    // At zero cliff density, skip native cliffs, including the original
+    // RebuildRegionBodies map-wide cliffs. CreateHills still adds relief.
     if ((landType == 3 || landType == 4)
         && globalOptions_.cliffDensity != 0)
     {
-        // 新高程场由 ReseedRegions 重分区，不能按旧区域标记再执行合并。
+        // ReseedRegions rebuilds the height regions. The old region IDs
+        // cannot be used to merge the new height field.
         RebuildRegionBodies();
         NormalizeTerrainDatum();
         TrimUnwallableCliffRim();
-        BuildCliffPlateaus();
+        timing.Mark("height-field");
+        profile("height-field");
+        const bool plannedPlateaus = BuildCliffPlateaus(allowBentBanks, reuseWaterContacts);
+        timing.Mark("plateaus");
+        if (reuseWaterContacts && !plannedPlateaus) return false;
+        profile("plateaus");
+        if (plannedBend) *plannedBend = std::any_of(plateauWaterContacts_.begin(), plateauWaterContacts_.end(),
+            [](const PlateauWaterContact& contact) { return contact.bendStation >= 0; });
         SmoothCliffShape();
         TrimUnwallableCliffRim();
         EnforceMaxLevelStep();
+        timing.Mark("smooth-height-field");
         // [SNAPSHOT-OFF] SaveStageSnapshot("RebuildRegionBodies");
         ReseedRegions();                            // 0x598d67  sub_58EF10
+        timing.Mark("reseed-regions");
+        profile("region-layout");
         // [SNAPSHOT-OFF] SaveStageSnapshot("ReseedRegions");
 
-        // [地形整形] 区域连通：坡道刻完之后，把仍然「只能翻崖过去」的高地之间
-        // 切出通道。原版靠「出生点必须彼此可达」施加这条压力，本项目没有出生点
-        // 逻辑，所以必须显式补上，否则坡道只能靠碰运气。
+        // After carving the initial ramps, add crossings between plateaux
+        // still separated by cliffs. This runs before spawn placement, so
+        // inter-region access must be established explicitly here.
         ConnectRegions();
+        timing.Mark("connect-regions");
         // [SNAPSHOT-OFF] SaveStageSnapshot("ConnectRegions");
 
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
         PlaceRiverbankRamps();
         // [SNAPSHOT-OFF] SaveStageSnapshot("FixCliffLevels");
 
-        // [地形整形] 可达性保证：ConnectRegions 只处理 ≥200 格的连通块，
-        // 坡道配额制也不保证覆盖小台地口袋；且 FixCliffLevels 还会就地抬
-        // 高/降低边缘格（mask 131/56/224），可能把本来有出口的高地封死。
-        // 放在 FixCliffLevels 之后、PlaceCliffs 之前：高度场此时定稿，
-        // 「即将被砌墙的格」（4 邻恰好高 4 的占位平格）按不可通行预测，
-        // 与终态测试的判定一致；坡道走廊此时尚未落任何崖片，可以直接刻。
+        // ConnectRegions handles connected areas of at least 200 cells, and
+        // the ramp quota can leave small plateaux uncovered. FixCliffLevels
+        // can also move edges under masks 131, 56 and 224, closing an exit.
+        // Check after the final height adjustment and before placing cliffs.
+        // A flat placeholder beside a cardinal neighbour four levels higher
+        // will become a wall cell. Treat it as blocked while the ramp
+        // corridors can still be carved without replacing native art.
         EnsurePlateauReachability();
+        timing.Mark("ramp-fit");
+        profile("ramps");
 
-        // [地形整形] RoughenCliffEdges 已停用：它会主动把低格抬高一级制造凸角，
-        // 而用户当前的问题是「拐角太多、重复」，加凸角只会让拐角更密。
-        // 形态变化改由 SmoothCliffShape（高程场上推平）承担，需要凸角时把下面
-        // 这行取消注释即可。
-        // RoughenCliffEdges();                     // [地形整形] 崖线曲折（停用）
+        // SmoothCliffShape varies the contour in the height field.
+        // RoughenCliffEdges raises low cells to add convex corners and has
+        // been disabled here because the extra corners form repeated runs.
+        // RoughenCliffEdges();
 
         PlaceCliffs();                              // 0x598d7b  sub_578E60
         // [SNAPSHOT-OFF] SaveStageSnapshot("PlaceCliffs");
@@ -193,41 +240,65 @@ bool RandomMapGenerator::AssembleRegionTerrain()
         RepairCliffPieces();                        // port-only swallowed-piece repair
         // [SNAPSHOT-OFF] SaveStageSnapshot("RepairCliffPieces");
 
-        // [地形整形] 接缝裁决：残缺崖片整片回退 + 裸格补绿地。
-        // 放在 RepairCliffPieces 之后、FillGreenPlaceholders 之前，这样补出来的
-        // 绿地还能被后者的「贴绿地的占位格」规则继续扩散。
+        // Resolve seams after repairing cliff pieces. Retire incomplete
+        // images as a whole and fill exposed cells with green ground before
+        // FillGreenPlaceholders extends that ground to adjacent placeholders.
         ResolveTerrainSeams();
+        timing.Mark("cliff-images-and-seams");
+        profile("cliff-images");
         // [SNAPSHOT-OFF] SaveStageSnapshot("ResolveTerrainSeams");
     }
 
     // ---- 0x598e1a: runs for every land type ------------------------------
     FillGreenPlaceholders();                        // sub_59B740
-    return FinalizeRegionConnections();
+    timing.Mark("ground-fill");
+    const bool completed = FinalizeRegionConnections();
+    timing.Mark("close-native-joints");
+    profile("native-joins");
+    return completed;
 }
 
 bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
 {
+    MapGenTiming::Steps timing("native-joints", regionStageAttempt_);
     // Complete the reserved height/shore joint before global shore refinement.
-    if (!MaterializePlateauWaterContacts()) return false;
-    const auto settle=[&]() {
-    RepairRampCliffCorners();
-    RepairWaterfallCliffSides();
-    RefineConnectedTiles(false);
-    RepairWaterfallCliffSides();
-    RefineConnectedTiles(true);
-    auto closure=RepairTerrainConnections();
-    // A replacement near a waterfall may expose a second dependent join.
-    // Retry only unresolved layouts through the same transaction checker;
-    // ordinary successful maps do not pay for another contour search.
-    for(int retry=0;retry<2 && closure.after.HardErrors()>0;++retry) {
-        connectionRefineValid_[0]=connectionRefineValid_[1]=false;
-        RefineConnectedTiles(false);RepairWaterfallCliffSides();RefineConnectedTiles(true);
-        EnsureShoreBeach();closure=RepairTerrainConnections(512,16);
-    }
-    EnsureShoreBeach();
+    const bool materialized = MaterializePlateauWaterContacts();
+    timing.Mark("materialize-water-contacts");
+    if (!materialized) return false;
+    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
+    const auto settle = [&]() {
+        MapGenTiming::Steps repair("settle-joints", regionStageAttempt_);
+        RepairRampCliffCorners();
+        RepairWaterfallCliffSides();
+        // Resolve measured wet/dry conflicts before the general cliff solver
+        // tries to connect ports across shore tiles it cannot move.
+        if (inland && RepairCoastalContacts()) RepairTerrainConnections();
+        repair.Mark("coast-before-cliffs");
+        RefineConnectedTiles(false);
+        repair.Mark("cliff-refinement");
+        RepairWaterfallCliffSides();
+        RefineConnectedTiles(true);
+        repair.Mark("shore-refinement");
+        auto closure = RepairTerrainConnections();
+        if (closure.after.Count("cliff_shore_clearance") && RepairCoastalContacts())
+            closure = RepairTerrainConnections();
+        repair.Mark("joint-repair");
+        // A replacement near a waterfall may expose a second dependent join.
+        // Retry only unresolved layouts through the same transaction checker.
+        for (int retry = 0; retry < 2 && closure.after.HardErrors() > 0; ++retry) {
+            RefineConnectedTiles(false);
+            RepairWaterfallCliffSides();
+            RefineConnectedTiles(true);
+            EnsureShoreBeach();
+            closure = RepairTerrainConnections(512, 16);
+            repair.Mark("joint-retry");
+        }
+        EnsureShoreBeach();
+        repair.Mark("finish-beach");
         return closure;
     };
     auto closure=settle();
+    timing.Mark("settle-joints");
     for(int attempt=0;allowRampRollback && attempt<3 && closure.after.HardErrors()>0
         && !beforeCliffs_.empty() && !rampTransactions_.empty();++attempt) {
         int chosen=-1,best=5;
@@ -270,6 +341,16 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
         if (!MaterializePlateauWaterContacts()) return false;
         closure=settle();
     }
+    timing.Mark("ramp-rollback");
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
+    // Reject a broken port while region planning can still choose a different
+    // layout. Spawns, roads and relief would otherwise occupy the repair area.
+    if (inland && closure.after.HardErrors()) {
+        const auto first = std::find_if(closure.after.issues.begin(), closure.after.issues.end(),
+            [](const MapGenConnections::Issue& issue) { return issue.hard; });
+        DiagLog("REGION-LAYOUT rejected attempt=%d hard=%d code=%s xy=%d,%d",
+            regionStageAttempt_, closure.after.HardErrors(), first->code.c_str(), first->x, first->y);
+        return false;
+    }
     return !plateauWaterContactsAssembled_ || WaterLandformsIntact(CaptureTerrainConnections());
 }

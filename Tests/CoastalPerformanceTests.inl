@@ -41,16 +41,16 @@
                     measure("resources",[&]{LoadTheaterFixture(*map,0);});
                     measure("initialize",[&]{Check(map->GenerateMapBody(cfg),"coastal benchmark initializes");LoadRampAttrs(*map);});
                     measure("water",[&]{map->GenerateSpecialTerrain();});
-                    measure("decorate",[&]{map->DecorateWaterTiles();});
+                    measure("decorate",[&]{map->PrepareWaterShores();});
                     measure("regions",[&]{map->InitRegions();map->MakeRegions();});
-                    measure("objects",[&]{map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();map->RecalculateCellAttributes();});
+                    measure("objects",[&]{map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();map->FinishRegionPlanning();map->RecalculateCellAttributes();});
                     measure("hill-connections",[&]{map->RefineConnectedTiles(false);});
                     measure("decorations",[&]{map->AddDecorativeTerrain();});
                     measure("roads",[&]{map->CreateDirtRoads();});
                     measure("hill-surface",[&]{map->GenerateOrganicHills();});
                     measure("lat-scatter",[&]{map->PrepareLATDensities();map->ScatterLATBlobs();map->ResetLATDensityFields();map->ScatterRocks();});
-                    measure("micro-decoration",[&]{map->AddDecorativeTerrain();map->DecorateMicroTerrain();});
-                    measure("lat-connections",[&]{map->RefineConnectedTiles(false,true,0,true);map->RefineConnectedTiles(true,false,0,true);map->EnsureShoreBeach();});
+                    measure("micro-decoration",[&]{map->AddDecorativeTerrain();map->GenerateOrganicHills(true);map->DressDecorativeTerrain();});
+                    measure("lat-connections",[&]{map->RefineCliffContours();map->RefineConnectedTiles(true,false,0,true);map->EnsureShoreBeach();});
                     measure("lat-roads",[&]{map->CreateDirtRoads();});
                     measure("vegetation",[&]{map->RebuildVegetation();});
                     measure("finish",[&]{map->RecalculateCellAttributes();map->PruneTerrainTrees();map->Cleanup();map->Done();});
@@ -68,6 +68,25 @@
                 }
             }
         }
+    }
+
+    bool ReadWaterCliffCapture(RandomMapGenerator& map, const std::filesystem::path& path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        const auto read=[&](auto& value){in.read(reinterpret_cast<char*>(&value),sizeof(value));};
+        uint32_t magic=0,rngSize=0,count=0,objects=0,starts=0,bridges=0;int side=0;
+        read(magic);read(rngSize);read(map.baseLevel_);read(map.genCode_);read(side);read(map.random25Flag_);
+        const bool layout = in && magic==0x57434631 && rngSize==sizeof(R250Random) && side==map.size_.workSide;
+        Check(layout, "frozen water-cliff input matches the generator layout");
+        if (!layout) return false;
+        read(map.rng_);in.read(reinterpret_cast<char*>(map.workCells_),side*side*sizeof(WorkCell));read(count);
+        for(uint32_t i=0;i<count;++i){MapCell cell;read(cell);auto* target=map.GetCellAt(cell.MapCoords&0xffff,static_cast<uint32_t>(cell.MapCoords)>>16);if(!target){Check(false,"captured cell remains in the map");return false;}*target=cell;}
+        read(count);map.decorativeTerrain_.resize(count);in.read(reinterpret_cast<char*>(map.decorativeTerrain_.data()),count);
+        read(count);map.riverChannelMask_.resize(count);in.read(reinterpret_cast<char*>(map.riverChannelMask_.data()),count);
+        read(objects);read(starts);read(bridges);
+        const bool complete = in && !objects && !starts && !bridges;
+        Check(complete, "the frozen water-cliff capture has work data with no external objects");
+        return complete;
     }
 
     void WaterCliff220Stage()
@@ -89,19 +108,7 @@
         cfg.SetEditorControls(83,37,false,100);
         LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"220 water cliff stage initializes");LoadRampAttrs(*map);
         const char* selectedInput=std::getenv("RMG_BENCH_WATER_INPUT");
-        std::ifstream in(selectedInput?std::filesystem::path(selectedInput):output/"actual-before.bin",std::ios::binary);
-        const auto read=[&](auto& value){in.read(reinterpret_cast<char*>(&value),sizeof(value));};
-        uint32_t magic=0,rngSize=0,count=0,objects=0,starts=0,bridges=0;int side=0;
-        read(magic);read(rngSize);read(map->baseLevel_);read(map->genCode_);read(side);read(map->random25Flag_);
-        Check(magic==0x57434631 && rngSize==sizeof(R250Random) && side==map->size_.workSide,"220 frozen water-cliff input matches the generator layout");
-        if(!in || magic!=0x57434631 || rngSize!=sizeof(R250Random) || side!=map->size_.workSide)return;
-        read(map->rng_);in.read(reinterpret_cast<char*>(map->workCells_),side*side*sizeof(WorkCell));read(count);
-        for(uint32_t i=0;i<count;++i){MapCell cell;read(cell);auto* target=map->GetCellAt(cell.MapCoords&0xffff,static_cast<uint32_t>(cell.MapCoords)>>16);if(!target){Check(false,"captured cell remains in the map");return;}*target=cell;}
-        read(count);map->decorativeTerrain_.resize(count);in.read(reinterpret_cast<char*>(map->decorativeTerrain_.data()),count);
-        read(count);map->riverChannelMask_.resize(count);in.read(reinterpret_cast<char*>(map->riverChannelMask_.data()),count);
-        read(objects);read(starts);read(bridges);
-        Check(in.good() && !objects && !starts && !bridges,"220 water-cliff capture has complete work data and no external objects");
-        if(!in || objects || starts || bridges)return;
+        if (!ReadWaterCliffCapture(*map, selectedInput ? std::filesystem::path(selectedInput) : output/"actual-before.bin")) return;
         WriteConnectionState(*map,output/"before.state");
         const auto start=GetTickCount64();map->PlaceWaterCliffs();
         int wet=0;ForCells(*map,[&](MapCell* c,int,int){wet+=c->IsoTileTypeIndex>=map->waterCliffsIndex_ && c->IsoTileTypeIndex<map->waterCliffsIndex_+28;});
@@ -130,7 +137,7 @@
         };
         measure("initialize",[&]{LoadTheaterFixture(*map,0);Check(map->GenerateMapBody(cfg),"connectivity hotspot initializes");LoadRampAttrs(*map);});
         measure("water",[&]{map->GenerateSpecialTerrain();});
-        measure("decorate",[&]{map->DecorateWaterTiles();});
+        measure("decorate",[&]{map->PrepareWaterShores();});
         measure("regions-init",[&]{map->InitRegions();});
         measure("regions-shape",[&]{map->RebuildRegionBodies();map->NormalizeTerrainDatum();map->TrimUnwallableCliffRim();map->BuildCliffPlateaus();map->SmoothCliffShape();map->TrimUnwallableCliffRim();map->EnforceMaxLevelStep();});
         measure("ramps",[&]{map->ReseedRegions();map->ConnectRegions();map->FixCliffLevels();map->PlaceRiverbankRamps();map->EnsurePlateauReachability();});
@@ -141,13 +148,13 @@
         measure("wood-bridges",[&]{map->PlaceHighWoodBridges(true);});
         measure("low-bridges",[&]{map->PlaceLowBridges();});
         measure("low-bridges-repeat",[&]{map->PlaceLowBridges();});
-        measure("objects",[&]{map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();map->RecalculateCellAttributes();});
+        measure("objects",[&]{map->RecalculateCellAttributes();map->CreateStartingPoints();map->AddTechBuildings();map->AddTiberium();map->FinishRegionPlanning();map->RecalculateCellAttributes();});
         measure("hill-connections",[&]{map->RefineConnectedTiles(false);});
         measure("decorations",[&]{map->AddDecorativeTerrain();});
         WriteConnectionState(*map,output/"before-roads.state");
         measure("roads",[&]{map->CreateDirtRoads();});
         measure("organic-hills",[&]{map->GenerateOrganicHills();});
-        measure("lat",[&]{map->CreateLATs();});
+        measure("lat",[&]{ReplayLegacySurface(*map);});
         measure("finish",[&]{map->RecalculateCellAttributes();map->PruneTerrainTrees();map->Cleanup();map->Done();});
         const auto audit=map->AuditTerrainConnections();WriteConnectionState(*map,output/"final.state");
         std::ofstream(output/"final.json")<<audit.Json();

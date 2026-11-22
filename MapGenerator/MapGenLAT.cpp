@@ -21,7 +21,7 @@
 // ----------------------------------------------------------------------------
 // THE STAGE BODY IS A FOUR-STEP SEQUENCE PLUS AN INLINE LOOP
 // ----------------------------------------------------------------------------
-//   CreateLATs below mirrors the instruction order one call per step:
+//   PaintSurfacePatterns uses the four terrain calls in this order:
 //
 //     1. PrepareLATDensities()  sub_5A38C0 - writes the three density doubles
 //        (work +0x18 / +0x20 / +0x28) from this[23] * 0.01, but only for shore
@@ -107,49 +107,43 @@
 // ---------------------------------------------------------------------------
 // The stage body - the four calls of sub_598960's slice, in order.
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::CreateLATs()
+void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::XY>& reserved)
 {
-    PrepareLATDensities();        // 0x59922B  sub_5A38C0
-    ScatterLATBlobs();            // 0x599232  sub_5A3AE0
-    ResetLATDensityFields();      // 0x59923E  the inline loop
-    ScatterRocks();               // 0x5992AB  sub_5A4280
-    AddDecorativeTerrain();
-    DecorateMicroTerrain();
-    RefineConnectedTiles(false,true,0,true);
-    RefineConnectedTiles(true,false,0,true);
-    EnsureShoreBeach();
-    CreateDirtRoads();
-    RebuildVegetation();
+    PrepareLATDensities();
+    ScatterLATBlobs(reserved);
+    ResetLATDensityFields();
+    ScatterRocks();
 }
 
-// Fill the land side after shore placement and again after terrain scatter.
-// Only neighbours of occupied shore subframes are painted; sparse holes and
-// a second ring are not an implicit extension of the beach.
 void RandomMapGenerator::EnsureShoreBeach()
 {
-    if(!cellSlots_ || greenTileIndex_<0)return;
-    std::set<std::pair<int,int>> owned;
-    for(const auto& object:terrainObjects_)owned.emplace(object.coords.X,object.coords.Y);
-    const auto ground=[&](const MapCell*c) {
-        if(!c || c->SlopeIndex || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c)
-            || IsRampArtCell(c) || (c->AltFlags&AltCellFlags_ContainsBuilding) || c->OverlayTypeIndex>=0
-            || owned.count({static_cast<int16_t>(c->MapCoords&0xffff),static_cast<int>(static_cast<uint32_t>(c->MapCoords)>>16)}))return false;
-        const int t=c->IsoTileTypeIndex;
-        return IsPlaceholderTile(c) || IsGreenGroundTile(c) || IsClearToSandLatTile(c)
-            || t==sandTileIndex_ || t==roughTileIndex_
-            || (clearToRoughLatIndex_>=0 && t>=clearToRoughLatIndex_ && t<clearToRoughLatIndex_+16);
-    };
-    std::set<std::pair<int,int>> beach;
-    CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
-    while(const auto*c=it.Next()) {
-        if(!IsShoreTile(c) || !TileCellHasFrame(c->IsoTileTypeIndex,c->Height))continue;
-        const int x=static_cast<int16_t>(c->MapCoords&0xFFFF),y=static_cast<int>(static_cast<uint32_t>(c->MapCoords)>>16);
-        for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)
-            if(ground(GetCellAt(x+xx,y+yy)))beach.emplace(x+xx,y+yy);
-    }
-    for(const auto&xy:beach){auto*c=GetCellAt(xy.first,xy.second);c->IsoTileTypeIndex=greenTileIndex_;c->Height=0;}
-    for(const auto&xy:beach)SetupLAT(GetCellAt(xy.first,xy.second));
+    EnsureShoreBeach(MapGenConnections::ShoreBeachCells(CaptureTerrainConnections()));
+}
 
+void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, int>& beach)
+{
+    if (!cellSlots_ || greenTileIndex_ < 0 || beach.empty()) return;
+    std::set<MapGenConnections::XY> objects;
+    for (const auto& object : terrainObjects_)
+        objects.emplace(object.coords.X, object.coords.Y);
+    std::set<MapGenConnections::XY> repairHuts;
+    for (const auto& structure : structures_)
+        if (structure.purpose == MapStructurePurpose::BridgeRepair)
+            repairHuts.emplace(structure.coords.X, structure.coords.Y);
+    std::vector<MapCell*> painted;
+    painted.reserve(beach.size());
+    for (const auto& entry : beach)
+    {
+        const auto& at = entry.first;
+        auto* cell = GetCellAt(at.first, at.second);
+        if (!cell || cell->SlopeIndex || cell->OverlayTypeIndex >= 0
+            || ((cell->AltFlags & AltCellFlags_ContainsBuilding) && !repairHuts.count(at)) || objects.count(at)
+            || IsDirtRoadTile(cell)) continue;
+        cell->IsoTileTypeIndex = greenTileIndex_;
+        cell->Height = 0;
+        painted.push_back(cell);
+    }
+    for (auto* cell : painted) SetupLAT(cell);
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +283,7 @@ bool RandomMapGenerator::CanDecorateCoastalFloor(int x,int y) const
     return true;
 }
 
-void RandomMapGenerator::ScatterLATBlobs()
+void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& reserved)
 {
     if (cellSlots_ == nullptr || workCells_ == nullptr)
         return;
@@ -507,7 +501,7 @@ void RandomMapGenerator::ScatterLATBlobs()
         // FA2 里表现为沙地上的碎石/土堆，即用户在 (109,111) 看到的"岩石"）。
         // 跳过本格继续重抽，不影响别处 overlay 数量目标。
         // 科技建筑地基格同样不铺：地基上不能有任何覆盖物。
-        if (IsStartClearArea(ovX, ovY)
+        if (IsStartClearArea(ovX, ovY) || reserved.count({ovX, ovY})
             || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
             continue;
 
@@ -1058,7 +1052,7 @@ const char* RandomMapGenerator::TreeTypeForCell(const MapCell* cell,uint32_t cho
     return nullptr;
 }
 
-void RandomMapGenerator::RebuildVegetation()
+void RandomMapGenerator::RebuildVegetation(const std::set<MapGenConnections::XY>& reserved)
 {
     if(!cellSlots_ || !workCells_)return;
     const int side=size_.workSide;
@@ -1079,7 +1073,7 @@ void RandomMapGenerator::RebuildVegetation()
         }
     }
     // Reclassify after LATs and shore sand have reached their final surface.
-    // Keep ore pillars and rocks; all generated trees use the same policy.
+    // Keep ore pillars; all generated trees use the same policy.
     terrainObjects_.erase(std::remove_if(terrainObjects_.begin(),terrainObjects_.end(),[&](const MapTerrainObject& o){
         if(o.typeName && std::strncmp(o.typeName,"TREE",4)==0)return true;
         if(o.coords.X<0 || o.coords.Y<0 || o.coords.X>=side || o.coords.Y>=side)return false;
@@ -1096,7 +1090,7 @@ void RandomMapGenerator::RebuildVegetation()
     while(auto* c=it.Next()) {
         const int x=static_cast<int16_t>(c->MapCoords&0xffff),y=static_cast<uint32_t>(c->MapCoords)>>16,index=x+side*y;
         if(occupied[index] || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
-            || IsStartClearArea(x,y))continue;
+            || IsStartClearArea(x,y) || reserved.count({x,y}))continue;
         const uint32_t hash=CoordHash(x,y,salt);
         const double multiplier=TreeDensityMultiplier(c,hash);
         // Smooth variation makes groves while keeping the same surface ratios.
@@ -1436,7 +1430,6 @@ void RandomMapGenerator::PruneTerrainTrees()
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::IsStartClearArea(int x, int y) const
 {
-    static const int kStartClearOuter = 2;   // 6x6
     for (const StartingPointRecord& sp : startingPoints_)
     {
         if (x >= sp.coords.X - kStartClearOuter

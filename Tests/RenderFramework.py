@@ -1,4 +1,6 @@
+from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import configparser,struct
 from PIL import Image,ImageDraw,ImageFont
 import zlib
@@ -18,7 +20,17 @@ def extract(name):
  if entry:
   offset,size=entry
   payload=mix[dataStart+offset:dataStart+offset+size]
-  if not p.exists() or p.read_bytes()!=payload:p.write_bytes(payload)
+  if not p.exists() or p.read_bytes()!=payload:
+   # Independent render processes share this cache. Publish complete assets.
+   with NamedTemporaryFile(dir=framework, delete=False) as output:
+    temporary=Path(output.name)
+    output.write(payload)
+   try:
+    temporary.replace(p)
+   except PermissionError:
+    if not p.exists() or p.read_bytes()!=payload:raise
+   finally:
+    temporary.unlink(missing_ok=True)
  extracted.add(name)
  return p
 extra=extract('fa2extra_temperatmd.ini')
@@ -71,6 +83,47 @@ def pieces(t,h,level=0,slope=0):
    extra=Image.frombytes('P',(ew,eh),b[o+hdr[2]:o+hdr[2]+ew*eh]);extra.putpalette(pal);m=extra.point(lambda v:255 if v else 0,'L')
    result.append((extra.convert('RGB'),m,hdr[5]-hdr[0],hdr[6]-hdr[1]))
  cache[key]=result;return result
+
+
+@lru_cache(maxsize=1)
+def wood_bridge_art():
+    assets = root / 'MapGenerator/Release/TrailCliffWoodBridgeQA/Assets'
+    shp = (assets / 'bridgb.tem').read_bytes()
+    palette = [min(255, value * 4) for value in (assets / 'isotem.pal').read_bytes()]
+    return shp, palette
+
+
+@lru_cache(maxsize=18)
+def wood_bridge_frame(index):
+    shp, palette = wood_bridge_art()
+    _, full_width, full_height, count = struct.unpack_from('<4H', shp)
+    if not 0 <= index < count:
+        raise ValueError(f'invalid wood bridge overlay frame {index}')
+    x, y, width, height, compression, _, _, offset = struct.unpack_from('<4HB3x3I', shp, 8 + index * 24)
+    assert compression == 3
+    pixels = bytearray(width * height)
+    for row in range(height):
+        length = struct.unpack_from('<H', shp, offset)[0]
+        pos, end, col = offset + 2, offset + length, 0
+        while pos < end:
+            value = shp[pos]
+            pos += 1
+            if value:
+                assert col < width
+                pixels[row * width + col] = value
+                col += 1
+            else:
+                col += shp[pos]
+                pos += 1
+        # BRIDGB can end a row one transparent pixel past the visible frame.
+        assert col <= width + 1
+        offset = end
+    pic = Image.frombytes('P', (width, height), bytes(pixels))
+    pic.putpalette(palette)
+    return (pic.convert('RGB'), pic.point(lambda value: 255 if value else 0, 'L'),
+            x + 30 - full_width // 2, y + 15 - full_height // 2 - (1 if index < 9 else 16))
+
+
 font=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',18);small=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',15)
 def view(path,cx,cy,r,label,marks):
  rows=[list(map(int,l.split())) for l in path.read_text().splitlines()];rows=[row for row in rows if abs(row[0]-cx)<=r and abs(row[1]-cy)<=r]

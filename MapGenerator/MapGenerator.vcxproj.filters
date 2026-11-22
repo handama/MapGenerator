@@ -80,6 +80,9 @@
     <ClCompile Include="MapGenDone.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="MapGenPipeline.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="MapGenMapFile.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

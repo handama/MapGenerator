@@ -9,7 +9,7 @@
 //   0x598EF2  ecx = this
 //   0x598EF4  sub_5A23A0(this)                  // place the ore / gem fields
 //   0x598EF9  if (psub_48D1D0) psub_48D1D0()    // UI callback, not ported
-//   0x598F04  -- region-system teardown (the stage tail) --
+//   0x598F04  -- region-system teardown (now owned by the generation flow) --
 //             for (every work cell) { data[14] = -1; data[15] = -1; }
 //             for (every region, reverse order) ReleaseRegionObject(r, true)
 //   0x598FBD  dword_ABED14 = 0                  // region-id counter
@@ -77,6 +77,8 @@ namespace {
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
+#include <functional>
+#include <queue>
 #include <vector>
 #include <string>
 
@@ -183,11 +185,19 @@ void RandomMapGenerator::PlaceOrePillars()
 // ---------------------------------------------------------------------------
 // sub_5A23A0 (0x5A23A0 - 0x5A289D)
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::AddTiberium()
+void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* settledReservations)
 {
     if (workCells_ == nullptr || (settings_.MinTiberium <= 0 && settings_.MaxTiberium <= 0))
         return;
 
+    std::set<MapGenConnections::XY> oreReservations;
+    if (settledReservations)
+    {
+        oreReservations = *settledReservations;
+        for (const auto& object : terrainObjects_)
+            oreReservations.emplace(object.coords.X, object.coords.Y);
+        settledReservations = &oreReservations;
+    }
     const int landType = static_cast<int>(config_.landType);   // this[15]
     const int control = config_.oreDensity;                    // this[16]
 
@@ -208,7 +218,6 @@ void RandomMapGenerator::AddTiberium()
                                                  - settings_.MinTiberium)
                            + static_cast<double>(settings_.MinTiberium));
 
-    const int side = size_.workSide;
     int offset = 0;                                            // v45
 
     for (size_t i = 0; i < regions_.size(); ++i)
@@ -291,7 +300,7 @@ void RandomMapGenerator::AddTiberium()
             const int amount = F2I64(static_cast<double>(per) + jitter);
             if (amount >= 0)                                   // 0x5a260a
                 GrowTiberiumField(region->startPointPicks[static_cast<size_t>(c)],
-                                  amount, offset + c + 1, c == chosen);
+                                  amount, offset + c + 1, c == chosen, settledReservations);
         }
 
         // Pass 2 (0x5a2643 - 0x5a2846): one field per starting point, its size
@@ -329,7 +338,7 @@ void RandomMapGenerator::AddTiberium()
             const int amount =
                 F2I64((avg[static_cast<size_t>(w)] - minAvg) * 15.0) + 500;
             GrowTiberiumField(waypoints_[static_cast<size_t>(offset + w)],
-                              amount, offset + w + 1, variant);  // 0x5a2816
+                              amount, offset + w + 1, variant, settledReservations);  // 0x5a2816
         }
 
         offset += region->startingPoints;                      // 0x5a2846
@@ -337,34 +346,185 @@ void RandomMapGenerator::AddTiberium()
 
     // Select pillars only after every field has finished growing.
     PlaceOrePillars();
-
-    // ---- the stage tail (0x598f04 - 0x598fbd) -----------------------------
-    // Clear the two work marks over the whole work square, free every region
-    // object and reset the region-id counter. Same three steps the Init-regions
-    // stage opens with.
-    if (side > 0)
-    {
-        for (int k = 0; k < side * side; ++k)
-        {
-            workCells_[k].data[14] = -1;                       // 0x598f24
-            workCells_[k].data[15] = -1;                       // 0x598f2e
-        }
-    }
-    for (size_t k = regions_.size(); k-- > 0; )                // 0x598f4a
-        ReleaseRegionObject(regions_[k], true);
-    regionIdCounter_ = 0;                                      // 0x598fbd
 }
 
 // ---------------------------------------------------------------------------
 // sub_5A28C0 (0x5A28C0 - 0x5A2ECB)
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target,
-                                           int mark, bool variant)
+void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target, int mark, bool variant,
+                                           const std::set<MapGenConnections::XY>* settledReservations)
 {
     if (workCells_ == nullptr || target <= 0)
         return;
 
+    const bool dryField = settledReservations && GetWaterAmount() == 0;
+    const auto fieldGround = [&](const MapCell* cell) {
+        if (!settledReservations) return IsPlaceholderTile(cell);
+        return cell->SlopeIndex == 0 && (IsPlaceholderTile(cell) || IsGreenGroundTile(cell));
+    };
+    const auto canReceiveOre = [&](const MapCell* cell) {
+        return cell->OverlayTypeIndex == -1 || (cell->OverlayData < 11 && ToTiberiumIdx(cell->OverlayTypeIndex) >= 0);
+    };
+    const auto canPlace = [&](const MapCell* cell, CellStruct at) {
+        if (IsOreClearArea(at.X, at.Y) || (cell->AltFlags & AltCellFlags_ContainsBuilding)) return false;
+        if (!settledReservations) return WorkAt(at.X, at.Y).Byte(69) == 0;
+        return fieldGround(cell) && canReceiveOre(cell) && !settledReservations->count({at.X, at.Y})
+            && !IsWoodBridgeLanding(at.X, at.Y) && !IsHighWoodBridgeClearance(at.X, at.Y);
+    };
     const int overlayBase = variant ? 27 : 102;                 // 0x5a296e
+    if (settledReservations)
+    {
+        using MapGenConnections::XY;
+        const auto* source = GetCellAt(seed.X, seed.Y);
+        if (!source) return;
+        const int level = source->Level;
+        const CellStruct origin = seed;
+        const auto canVisit = [&](const MapCell* cell, CellStruct at) {
+            return cell && fieldGround(cell) && canReceiveOre(cell)
+                && !(cell->AltFlags & AltCellFlags_ContainsBuilding) && IsWithinUsableArea(at, true);
+        };
+        std::set<XY> exhausted;
+        const auto capacityFrom = [&](CellStruct anchor) {
+            if (exhausted.count({anchor.X, anchor.Y})) return 0;
+            const int floorLevel = GetCellAt(anchor.X, anchor.Y)->Level;
+            std::set<XY> seen{{anchor.X, anchor.Y}};
+            std::vector<CellStruct> pending{anchor};
+            int available = 0;
+            for (size_t i = 0; i < pending.size(); ++i)
+            {
+                const auto at = pending[i];
+                const auto* cell = GetCellAt(at.X, at.Y);
+                if (canPlace(cell, at))
+                    available += cell->OverlayTypeIndex < 0 ? 12 : 11 - cell->OverlayData;
+                if (available >= target) return available;
+                for (int d = 0; d < 8; ++d)
+                {
+                    const CellStruct next{static_cast<int16_t>(at.X + kDirX[d]), static_cast<int16_t>(at.Y + kDirY[d])};
+                    const auto* neighbor = GetCellAt(next.X, next.Y);
+                    if (neighbor && neighbor->Level == floorLevel && !seen.count({next.X, next.Y}) && canVisit(neighbor, next))
+                    {
+                        seen.emplace(next.X, next.Y);
+                        pending.push_back(next);
+                    }
+                }
+            }
+            exhausted.insert(seen.begin(), seen.end());
+            return available;
+        };
+        int capacity = canVisit(source, origin) && canPlace(source, origin) ? capacityFrom(origin) : 0;
+        if (capacity < target)
+        {
+            using Candidate = std::pair<int, XY>;
+            std::vector<Candidate> candidates;
+            const auto addCandidate = [&](XY point, bool sameFloor) {
+                const CellStruct at{static_cast<int16_t>(point.first), static_cast<int16_t>(point.second)};
+                const auto* cell = GetCellAt(at.X, at.Y);
+                if (!canVisit(cell, at) || (sameFloor && cell->Level != level) || !canPlace(cell, at)
+                    || exhausted.count(point)) return;
+                const int dx = at.X - origin.X, dy = at.Y - origin.Y;
+                candidates.push_back({dx * dx + dy * dy, point});
+            };
+            const auto chooseFloor = [&]() {
+                std::sort(candidates.begin(), candidates.end());
+                for (const auto& candidate : candidates)
+                {
+                    const auto& point = candidate.second;
+                    const CellStruct at{static_cast<int16_t>(point.first), static_cast<int16_t>(point.second)};
+                    const int available = capacityFrom(at);
+                    if (available <= capacity) continue;
+                    seed = at;
+                    capacity = available;
+                    if (capacity >= target) break;
+                }
+            };
+            // Prefer a close replacement on the original plane.
+            constexpr int searchRadius = 16;
+            for (int dy = -searchRadius; dy <= searchRadius; ++dy)
+                for (int dx = -searchRadius; dx <= searchRadius; ++dx)
+                    if ((dx || dy) && dx * dx + dy * dy <= searchRadius * searchRadius)
+                        addCandidate({origin.X + dx, origin.Y + dy}, true);
+            chooseFloor();
+
+            // Dry hills can consume most of a flat field. Follow actual land
+            // links to find more room before accepting a partial deposit.
+            if (capacity < target && dryField)
+            {
+                const auto terrain = CaptureTerrainConnections();
+                const auto occupied = OccupiedLandCells(terrain);
+                auto reachable = MapGenConnections::LandRouteParents(terrain, {origin.X, origin.Y}, occupied);
+                if (reachable.empty() && (seed.X != origin.X || seed.Y != origin.Y))
+                    reachable = MapGenConnections::LandRouteParents(terrain, {seed.X, seed.Y}, occupied);
+                candidates.clear();
+                for (const auto& entry : reachable) addCandidate(entry.first, false);
+                chooseFloor();
+            }
+            if (!capacity)
+            {
+                DiagLog("ORE-FIELD no-settled-floor anchor=%d,%d level=%d target=%d", origin.X, origin.Y, level, target);
+                return;
+            }
+            DiagLog("ORE-FIELD adjusted anchor=%d,%d to=%d,%d level=%d->%d target=%d capacity=%d",
+                    origin.X, origin.Y, seed.X, seed.Y, level, GetCellAt(seed.X, seed.Y)->Level, target, capacity);
+        }
+
+        std::vector<int> oreImages;
+        for (int tile = overlayBase; tile < overlayBase + 12; ++tile)
+            if (ToTiberiumIdx(tile) >= 0) oreImages.push_back(tile);
+        if (oreImages.empty()) return;
+
+        // Pick a compact footprint before enriching it. The field keeps its
+        // ore budget and can still use the full depth on constrained floors.
+        using Node = std::pair<double, XY>;
+        std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pending;
+        std::set<XY> seen{{seed.X, seed.Y}};
+        pending.push({0.0, {seed.X, seed.Y}});
+        std::vector<MapCell*> field;
+        const int floorLevel = GetCellAt(seed.X, seed.Y)->Level;
+        constexpr int preferredUnitsPerCell = 7;
+        const int preferredCells = (target + preferredUnitsPerCell - 1) / preferredUnitsPerCell;
+        int available = 0;
+        while (!pending.empty() && (static_cast<int>(field.size()) < preferredCells || available < target))
+        {
+            const auto point = pending.top().second;
+            pending.pop();
+            auto* cell = GetCellAt(point.first, point.second);
+            const CellStruct at{static_cast<int16_t>(point.first), static_cast<int16_t>(point.second)};
+            if (canPlace(cell, at))
+            {
+                field.push_back(cell);
+                available += cell->OverlayTypeIndex < 0 ? 12 : 11 - cell->OverlayData;
+            }
+            for (int dir = 0; dir < 8; ++dir)
+            {
+                const CellStruct next{static_cast<int16_t>(at.X + kDirX[dir]), static_cast<int16_t>(at.Y + kDirY[dir])};
+                const auto* neighbor = GetCellAt(next.X, next.Y);
+                if (!neighbor || neighbor->Level != floorLevel || !canVisit(neighbor, next)
+                    || !seen.emplace(next.X, next.Y).second) continue;
+                const double d = std::hypot(seed.X - next.X, seed.Y - next.Y);
+                pending.push({d + rng_.Next() * (5.0 * kUnitScale), {next.X, next.Y}});
+            }
+        }
+        int remaining = target;
+        for (auto* cell : field)
+        {
+            if (cell->OverlayTypeIndex >= 0) continue;
+            const int index = (std::min)(static_cast<int>(oreImages.size()) - 1,
+                F2I64(rng_.Next() * (oreImages.size() * kUnitScale)));
+            cell->OverlayTypeIndex = oreImages[index];
+            cell->OverlayData = 0;
+            --remaining;
+        }
+        for (auto* cell : field)
+        {
+            if (remaining == 0) break;
+            const int added = (std::min)(remaining, 11 - cell->OverlayData);
+            cell->OverlayData += added;
+            remaining -= added;
+        }
+        if (remaining)
+            DiagLog("ORE-FIELD shortage anchor=%d,%d placed=%d target=%d", seed.X, seed.Y, target - remaining, target);
+        return;
+    }
 
     const int capacity = 10 * target;
     std::vector<TiberiumNode> pool(static_cast<size_t>(capacity));
@@ -465,12 +625,7 @@ void RandomMapGenerator::GrowTiberiumField(CellStruct seed, int target,
         // 居，矿田会绕过净场继续生长），出生点在本阶段之前已确定。
         // [移植侧] 科技建筑的地基格同样跳过：科技建筑在本阶段之前已经放好，
         // 矿石覆盖或矿柱压到地基上会让建筑在游戏里无法使用/显示异常。
-        const bool skipOverlay =
-            (workCells_[cc.X + side * cc.Y].Byte(69) != 0)
-            || IsOreClearArea(cc.X, cc.Y)
-            || ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0);
-
-        if (!skipOverlay)
+        if (canPlace(cell, cc))
         {
             if (!first)                                         // 0x5a2b4a
             {

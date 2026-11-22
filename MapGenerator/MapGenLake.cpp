@@ -2,27 +2,27 @@
 // MapGenLake.cpp - lake subsystem of the random map generator
 //
 //   GenerateLake            sub_59C920   standalone lake generation
-//   ClearPreviousGeneration sub_5A0410   ring-spread relabel
 //
-// Two call sites share GenerateLake: the river exit phase (0x59e22c, seeded
-// with the river-mouth cell on natural termination) and the top-level lake
-// stage of GenerateSpecialTerrain (0x59c5fb, random start points, up to 10
-// tries).
+// Standalone lakes reserve room for native shores and grow inside a free
+// patch of land. Rivers and edge basins can supply a seed to the same heap
+// growth routine and tile their shoreline after the water bodies join.
 //
 // Full annotated walkthrough: sub_59C580_注释.md §6.1 - §6.7.
 // ============================================================================
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenFastSqrt.h"
 #include "MapGenLakeShape.h"
 
 namespace {
     int CellX(const MapCell* c) { return static_cast<int16_t>(c->MapCoords & 0xffff); }
     int CellY(const MapCell* c) { return static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16); }
 }
-#include "MapGenFastSqrt.h"
 
+#include <algorithm>
 #include <cmath>
+#include <set>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -122,123 +122,167 @@ struct LakeHeap
 };
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// ClearPreviousGeneration - sub_5A0410 - ring-spread relabel.
-//
-// Called once by the lake auto-seed pass as ClearPreviousGeneration(0, 2, -2)
-// (0x59ca9a). Takes ring 0 of the body carrying `genCode` (BuildWaterRing,
-// sub_5A0700) and then walks `rings` successive rings:
-//   (1) every cell of the current ring has its generation mark stamped with
-//       `mark` (data[14]) and its tile reset to bare land at baseLevel_;
-//   (2) the next ring is the set of in-diamond 8-neighbours of the current
-//       ring that still carry the generation mark and were not claimed by this
-//       round - their visited byte (data[15]) holds the round number r + 1.
-// The visited byte is cleared over the whole diamond before and after the walk
-// when more than one ring is requested.
-//
-// Net effect for the lake caller: the code-0 body's boundary and a `mark`-wide
-// band behind it are relabelled, so the qualification sweep that follows turns
-// every mark cell (== -2) back into free land, wiping the previous generation's
-// traces.
-//
-// Vanilla returns 1; the call site ignores the value, so this stays void.
-// ---------------------------------------------------------------------------
-void RandomMapGenerator::ClearPreviousGeneration(int genCode, int rings,
-                                                 int mark)
+bool RandomMapGenerator::GenerateSmallLake()
 {
-    std::vector<CellStruct> ring = BuildWaterRing(genCode);   // 0x5a0422
-
-    const bool clearVisited = (rings > 1);                    // 0x5a042d
-    if (clearVisited)
-    {
-        CellIterator it;                                      // 0x5a043b
-        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-        while (MapCell* cell = it.Next())
-        {
-            const int x = cell->MapCoords & 0xFFFF;
-            const int y = (uint32_t)cell->MapCoords >> 16;
-            WorkAt(x, y).data[15] = 0;                        // byte 60
-        }
+    using MapGenConnections::XY;
+    struct Site { int x, y; uint32_t rank; };
+    std::vector<Site> sites;
+    CellIterator it;
+    it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (const auto* cell = it.Next()) {
+        const int x = CellX(cell), y = CellY(cell);
+        if (x % 3 || y % 3 || !IsPlaceholderTile(cell)) continue;
+        sites.push_back({x, y, CoordHash(x, y, config_.mapRngSeed ^ (genCode_ * 0xB17u))});
     }
+    std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) { return a.rank < b.rank; });
 
-    for (int r = 0; r < rings; ++r)
-    {
-        // (1) Stamp the current ring (vanilla walks it back to front).
-        for (int j = (int)ring.size() - 1; j >= 0; --j)       // 0x5a0499
-        {
-            const CellStruct c = ring[j];
-            WorkAt(c.X, c.Y).data[14] = mark;                 // 0x5a04ca
-            MapCell* cell = CellAt(c.X, c.Y);
-            cell->IsoTileTypeIndex = 0;                       // 0x5a04dd
-            cell->Height = 0;                                 // 0x5a04e0
-            cell->Level = baseLevel_;                         // 0x5a04ee
+    // A dry apron gives the native shore kit room to close all four corners.
+    const auto hasRoom = [&](const Site& site) {
+        constexpr int clearance = 7;
+        for (int dy = -clearance; dy <= clearance; ++dy) for (int dx = -clearance; dx <= clearance; ++dx) {
+            const int x = site.x + dx, y = site.y + dy;
+            const auto* cell = GetCellAt(x, y);
+            if (!cell || !IsPlaceholderTile(cell) || cell->Level != baseLevel_
+                || cell->SlopeIndex || cell->OverlayTypeIndex >= 0 || WorkAt(x, y).data[14] != 0)
+                return false;
         }
+        return IsWithinUsableArea({static_cast<int16_t>(site.x), static_cast<int16_t>(site.y)}, true);
+    };
+    sites.erase(std::remove_if(sites.begin(), sites.end(), [&](const Site& site) { return !hasRoom(site); }), sites.end());
+    if (sites.empty()) return false;
 
-        // (2) Grow the next ring, for every round but the last.
-        if (r < rings - 1)                                    // 0x5a0501
-        {
-            std::vector<CellStruct> next;
-            for (int j = (int)ring.size() - 1; j >= 0; --j)   // 0x5a0540
-            {
-                const CellStruct c = ring[j];
-                for (int dir = 0; dir < 8; ++dir)             // 0x5a055c
-                {
-                    const int16_t nx =
-                        static_cast<int16_t>(c.X + kLakeDirX[dir]);
-                    const int16_t ny =
-                        static_cast<int16_t>(c.Y + kLakeDirY[dir]);
-
-                    if (!CellExists(nx, ny))                  // 0x5a05b9
-                        continue;
-
-                    WorkCell& nw = WorkAt(nx, ny);
-                    if (nw.data[14] != genCode)               // 0x5a05d6
-                        continue;
-                    if (nw.data[15] == r + 1)                 // 0x5a05e7
-                        continue;                             // claimed already
-
-                    next.push_back(CellStruct{ nx, ny });     // 0x5a0625
-                    nw.data[15] = static_cast<unsigned char>(r + 1);  // 0x5a0628
+    const std::vector<MapCell> cells(cellPool_, cellPool_ + cellCount_);
+    const std::vector<WorkCell> work(workCells_, workCells_ + GetWorkCellCount());
+    const auto rngBefore = rng_;
+    const int shoreFailures = shorePieceFails_;
+    const auto original = CaptureTerrainConnections();
+    const auto prior = MapGenConnections::Check(original);
+    const auto countWet = [&](XY root) {
+        if (!IsRiverFallWater(GetCellAt(root.first, root.second))) return size_t{0};
+        std::set<XY> reached{root};
+        std::vector<XY> pending{root};
+        for (size_t i = 0; i < pending.size(); ++i) {
+            for (int dir = 0; dir < 8; dir += 2) {
+                const XY at{pending[i].first + kLakeDirX[dir], pending[i].second + kLakeDirY[dir]};
+                if (IsRiverFallWater(GetCellAt(at.first, at.second)) && reached.insert(at).second)
+                    pending.push_back(at);
+            }
+        }
+        return reached.size();
+    };
+    for (size_t i = 0; i < (std::min)(sites.size(), size_t{3}); ++i) {
+        const auto site = sites[i];
+        // Smoothing adds a wet shoreline fringe around the initial water.
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            const int x = site.x + dx, y = site.y + dy;
+            auto* cell = GetCellAt(x, y);
+            cell->IsoTileTypeIndex = WaterFillTile();
+            cell->Height = 0;
+            WorkAt(x, y).data[14] = genCode_;
+        }
+        const bool tiled = BuildWaterShore(genCode_, 0, true);
+        const size_t wet = tiled ? countWet({site.x, site.y}) : 0;
+        const auto trial = tiled ? CaptureTerrainConnections() : MapGenConnections::Snapshot{};
+        const auto audit = tiled ? MapGenConnections::Check(trial) : MapGenConnections::Audit{};
+        // Other water bodies may still have unfinished joints. Prove that
+        // this pond introduces no hard issues before the shared shore pass.
+        if (wet > 0 && wet < 30 && MapGenConnections::PreservesHardConstraints(original, trial, prior, audit)) {
+            usedWaterCells_ += static_cast<int>(wet);
+            // Keep two rows of flat green ground outside the native
+            // shore frames, including the dry parts of the corner images.
+            std::set<XY> apron;
+            for (int y = site.y - 5; y <= site.y + 5; ++y) for (int x = site.x - 5; x <= site.x + 5; ++x) {
+                const auto* edge = GetCellAt(x, y);
+                if (!edge || !(IsWaterTile(edge) || IsShoreTile(edge))) continue;
+                for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+                    const auto* cell = GetCellAt(x + dx, y + dy);
+                    if (cell && (IsPlaceholderTile(cell) || IsGreenGroundTile(cell))) apron.emplace(x + dx, y + dy);
                 }
             }
-            ring.swap(next);
+            for (const auto& at : apron) {
+                auto* cell = GetCellAt(at.first, at.second);
+                cell->IsoTileTypeIndex = greenTileIndex_;
+                cell->Height = 0;
+                WorkAt(at.first, at.second).Byte(69) = 1;
+                protectedLandRouteCells_.insert(at);
+            }
+            DiagLog("SMALL-LAKE g=%d center=%d,%d wet=%zu green-apron=%zu", genCode_, site.x, site.y, wet, apron.size());
+            return true;
         }
+        const auto issue = std::find_if(audit.issues.begin(), audit.issues.end(), [](const auto& entry) { return entry.hard; });
+        DiagLog("SMALL-LAKE rejected g=%d center=%d,%d tiled=%d wet=%zu hard=%d first=%s",
+            genCode_, site.x, site.y, tiled, wet, audit.HardErrors(),
+            issue == audit.issues.end() ? "" : issue->code.c_str());
+        std::copy(cells.begin(), cells.end(), cellPool_);
+        std::copy(work.begin(), work.end(), workCells_);
+        rng_ = rngBefore;
+        shorePieceFails_ = shoreFailures;
+    }
+    return false;
+}
+
+int RandomMapGenerator::SelectLegacyLakeSeed()
+{
+    // Clear the two free-land rings beside earlier bodies, then keep those
+    // cells out of this lake's growth. The old high-water fallback used the
+    // random sample and its RNG consumption even when a lake did not fit.
+    constexpr int margin = -2;
+    const auto first = BuildWaterRing(0);
+    auto clear = [&](CellStruct at) {
+        auto* cell = CellAt(at.X, at.Y);
+        WorkAt(at.X, at.Y).data[14] = margin;
+        cell->IsoTileTypeIndex = 0;
+        cell->Height = 0;
+        cell->Level = baseLevel_;
+    };
+    for (const auto at : first) clear(at);
+    for (const auto at : first) for (int dir = 0; dir < 8; ++dir) {
+        const CellStruct next{static_cast<int16_t>(at.X + kLakeDirX[dir]), static_cast<int16_t>(at.Y + kLakeDirY[dir])};
+        if (CellExists(next.X, next.Y) && WorkAt(next.X, next.Y).data[14] == 0) clear(next);
+    }
+    const int count = size_.workSide * size_.workSide;
+    for (int i = 0; i < count; ++i) {
+        auto& work = WorkAtLinear(i);
+        const int owner = work.data[14];
+        work.data[17] = owner == 0 || owner == genCode_;
+        if (owner == margin) work.data[14] = 0;
     }
 
-    if (clearVisited)                                         // 0x5a0696
-    {
-        CellIterator it;
-        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-        while (MapCell* cell = it.Next())
-        {
-            const int x = cell->MapCoords & 0xFFFF;
-            const int y = (uint32_t)cell->MapCoords >> 16;
-            WorkAt(x, y).data[15] = 0;                        // byte 60
-        }
+    const int width = size_.mapWidth, height = size_.mapHeight;
+    for (int tries = 1; tries <= 200; ++tries) {
+        int x, y;
+        do { x = F2I64(static_cast<double>(static_cast<uint32_t>(rng_.Next())) * width * kUnitScale); } while (x >= width);
+        do { y = F2I64(static_cast<double>(static_cast<uint32_t>(rng_.Next())) * height * kUnitScale); } while (y >= height);
+        if (tries == 200) break;
+        const int sx = x + y + 1, sy = width - x + y;
+        if (WorkAt(sx, sy).data[14] == 0 && WorkAt(sx, sy).data[17] && IsPlaceholderTile(CellAt(sx, sy)))
+            return sx | (sy << 16);
     }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
-// GenerateLake - sub_59C920 - one standalone lake attempt.
+// GenerateLake - sub_59C920 - one lake attempt.
 //
 // Phases (doc §6.1 - §6.7), with the vanilla addresses they mirror:
 //   1  budget gate         0x59c92e - 0x59c970
 //   2  node block + heap   0x59c976 - 0x59ca07
-//   3  qualification       0x59ca10 - 0x59cc83   (+ auto-mode seed sampling)
+//   3  reserve room and select the seed for a standalone lake
 //   4  area sampling       0x59cca7 - 0x59cd76
 //   5  seed push + growth  0x59cd95 - 0x59d147
 //   6  heap drain + gates  0x59d14d - 0x59d259
 //   7  finish / rollback   0x59d25e - 0x59d418
 //
-//   startXY     packed seed cell (low16 X, high16 Y); (0,0) = automatic mode
-//               (the routine samples and qualifies its own start point)
-// Returns true on success (the grown cell count is added to the water-cell
-// budget); a failure rolls the stamped cells back to plain land.
+// A zero seed requests a standalone lake with an explicit core area.
+// A supplied seed grows a river mouth or edge lobe before shore placement.
 // ---------------------------------------------------------------------------
-bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
+bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
+    std::vector<MapGenConnections::XY>* basin, unsigned siteSalt, InlandWaterLayout layout)
 {
     const int genCode = genCode_;
-    const bool autoMode = (*startXY == 0);
+    const bool standalone = seedPacked == 0;
+    const bool budgeted = standalone && layout == InlandWaterLayout::RiverBudget;
+    if (budgeted && targetArea <= 0) return false;
 
     // ---- 1. Budget gate (0x59c92e - 0x59c970) ----------------------------
     // budget = F2I64(H * W * waterAmount * 0.008 + 100). With waterAmount 0 the
@@ -250,7 +294,8 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
                        * 0.008 + 100.0);
     // Explicit seeded areas also serve edge seas. They share the lake
     // growth engine, with a caller-owned total area budget.
-    const int remaining = !autoMode && targetArea > 0 ? targetArea + 100 : budget - usedWaterCells_;
+    const int remaining = targetArea > 0 && (budgeted || !standalone)
+        ? targetArea + 100 : budget - usedWaterCells_;
     if (remaining <= 75)                                  // 0x59c970
         return false;
 
@@ -258,7 +303,7 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
 
     // [TEMP DIAG] lake attempt that passed the budget gate.
     DiagLog("LAKE g=%d auto=%d remaining=%d",
-            genCode, static_cast<int>(autoMode), remaining);
+            genCode, static_cast<int>(standalone), remaining);
 
     // ---- 2. Node block + min-heap (0x59c976 - 0x59ca07) ------------------
     int cap = 2 * remaining + 2;                          // 0x59c976
@@ -289,76 +334,62 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     const int side = size_.workSide;
     const int workCount = side * side;                    // 0x59ca61
 
-    if (!autoMode)
+    if (budgeted)
     {
-        // Specified seed (river mouth): every cell may host the lake.
-        for (int i = 0; i < workCount; ++i)               // 0x59cc89
+        // Grow on an eroded land mask. Reserve space for native shore frames
+        // and their dry apron before the heap can claim any cells.
+        constexpr int apron = 4;
+        constexpr uint8_t open = 255;
+        std::vector<uint8_t> clearance(workCount, 0);
+        CellIterator cells;
+        cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        while (const auto* cell = cells.Next()) {
+            const int x = CellX(cell), y = CellY(cell);
+            if (x > 0 && y > 0 && x < side - 1 && y < side - 1
+                && WorkAt(x, y).data[14] == 0 && IsPlaceholderTile(cell) && cell->Level == baseLevel_)
+                clearance[x + side * y] = open;
+        }
+        // Two grid sweeps compute the distance to the nearest occupied cell
+        // or map edge, including diagonal neighbours used by shore frames.
+        for (int y = 1; y < side - 1; ++y) for (int x = 1; x < side - 1; ++x) {
+            const int at = x + side * y;
+            clearance[at] = static_cast<uint8_t>((std::min<int>)(clearance[at],
+                1 + (std::min)({clearance[at - 1], clearance[at - side - 1],
+                    clearance[at - side], clearance[at - side + 1]})));
+        }
+        for (int y = side - 2; y > 0; --y) for (int x = side - 2; x > 0; --x) {
+            const int at = x + side * y;
+            clearance[at] = static_cast<uint8_t>((std::min<int>)(clearance[at],
+                1 + (std::min)({clearance[at + 1], clearance[at + side - 1],
+                    clearance[at + side], clearance[at + side + 1]})));
+        }
+        const int desiredClearance = apron + static_cast<int>(std::sqrt(targetArea) * .72);
+        int best = apron;
+        uint32_t bestRank = 0;
+        for (int at = 0; at < workCount; ++at) {
+            WorkAtLinear(at).data[17] = clearance[at] > apron;
+            const int score = (std::min)(desiredClearance, static_cast<int>(clearance[at]));
+            if (score < best || score <= apron) continue;
+            const int x = at % side, y = at / side;
+            const uint32_t rank = CoordHash(x, y, config_.mapRngSeed ^ (genCode * 0x4A5D1u) ^ siteSalt);
+            if (score == best && rank <= bestRank) continue;
+            best = score;
+            bestRank = rank;
+            seedPacked = x | (y << 16);
+        }
+        if (!seedPacked) return false;
+    }
+    else if (standalone)
+    {
+        seedPacked = SelectLegacyLakeSeed();
+        if (!seedPacked) return false;
+    }
+    else
+    {
+        // The caller plans the connected mouth or edge. Growth still stops
+        // at the map boundary and avoids occupied cells.
+        for (int i = 0; i < workCount; ++i)
             WorkAtLinear(i).data[17] = 1;
-    }
-    else
-    {
-        for (int i = 0; i < workCount; ++i)               // 0x59ca7b
-            WorkAtLinear(i).data[17] = 0;
-
-        ClearPreviousGeneration(0, 2, -2);                // 0x59ca9a sub_5A0410
-
-        for (int i = 0; i < workCount; ++i)               // 0x59caaa
-        {
-            WorkCell& w = WorkAtLinear(i);
-            const int mark = w.data[14];                  // byte 56
-            if (mark == 0 || mark == genCode)
-                w.data[17] = 1;                           // free, or ours
-            else if (mark == -2)
-                w.data[14] = 0;                           // drop stale marker
-        }
-    }
-
-    // ---- 3c. Auto-mode seed sampling (0x59caf1 - 0x59cc83) ---------------
-    // x = rand % W', y = rand % H' (rejection sampling), remapped onto the
-    // diamond as (x + y + 1, W' - x + y). Accept only a free, placeholder,
-    // qualified cell; 200 tries and the attempt fails.
-    int seedPacked;                                       // pMapCoord_
-    if (autoMode)
-    {
-        const int Wp = size_.mapWidth;                    // W'
-        const int Hp = size_.mapHeight;                   // H'
-        int tries = 0;                                    // n200
-        for (;;)
-        {
-            int x;
-            do                                            // 0x59cb09
-            {
-                x = F2I64((double)(uint32_t)rng_.Next() * Wp * kUnitScale);
-            }
-            while (x > Wp - 1);
-
-            int y;
-            do                                            // 0x59cb4a
-            {
-                y = F2I64((double)(uint32_t)rng_.Next() * Hp * kUnitScale);
-            }
-            while (y > Hp - 1);
-
-            const int16_t sx = static_cast<int16_t>(x + y + 1);      // 0x59cbc9
-            const int16_t sy = static_cast<int16_t>(Wp - x + y);     // 0x59cbcb
-            seedPacked = (int)sx | ((int)sy << 16);
-
-            if (++tries >= 200)                           // 0x59cbee
-                return false;
-
-            WorkCell& w = WorkAt(sx, sy);
-            if (w.data[14] != 0)                          // 0x59cc17
-                continue;
-            MapCell* cell = CellAt(sx, sy);
-            if (!IsPlaceholderTile(cell))                 // 0x59cc34
-                continue;
-            if (w.data[17] != 0)                          // 0x59cc60
-                break;                                    // -> LABEL_50
-        }
-    }
-    else
-    {
-        seedPacked = *startXY;                            // 0x59cca3
     }
 
     // [TEMP DIAG] resolved lake seed cell.
@@ -371,28 +402,22 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     // mu = remaining / 3. If the mu +/- sigma window leaves [75, lower],
     // recentre sigma on the 75 floor. Gaussian rejection keeps the drawn area
     // inside [75, lower]; target = F2I64(area).
-    int lower = remaining;                                // n76_1
-    if (lower < 76)                                       // 0x59ccbc
-        lower = 76;
-    double sigma = (double)(remaining / 6);               // 0x59cce7 (v88)
-    double mu    = (double)(remaining / 3);               // 0x59ccfa (v87)
-    if (mu - sigma > (double)lower || mu + sigma < 75.0)  // 0x59cd20
-    {
-        sigma = ((double)lower - 75.0) * 0.5;             // 0x59cd32
-        mu    = sigma + 75.0;                             // 0x59cd3c
-    }
-    double area;
-    do                                                    // 0x59cd70
-    {
-        do                                                // 0x59cd61
-        {
-            area = rng_.Gaussian() * sigma + mu;          // sub_5980C0
+    constexpr int minimumStandaloneArea = 40;
+    int target = (std::min)(remaining, (std::max)(budgeted ? minimumStandaloneArea : 76, targetArea));
+    if (!budgeted) {
+        const int upper = (std::max)(76, remaining);
+        double sigma = static_cast<double>(remaining / 6);
+        double mu = static_cast<double>(remaining / 3);
+        if (mu - sigma > upper || mu + sigma < 75.0) {
+            sigma = (upper - 75.0) * 0.5;
+            mu = sigma + 75.0;
         }
-        while (area < 75.0);
+        double area;
+        do {
+            area = rng_.Gaussian() * sigma + mu;
+        } while (area < 75.0 || area > upper);
+        if (targetArea <= 0) target = F2I64(area);
     }
-    while (area > (double)lower);
-    const int target = targetArea > 0
-        ? (std::min)(remaining, (std::max)(76, targetArea)) : F2I64(area);
 
     // ---- 5. Seed push + growth (0x59cd95 - 0x59d147) ---------------------
     // Reset the heap, plant the seed as node 0, push it and pop it straight
@@ -426,8 +451,9 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
             // (1) Stamp the current cell as water of this generation.
             WorkAt(cx, cy).data[14] = genCode;            // 0x59ceba
             MapCell* cell = CellAt(cx, cy);
-            cell->IsoTileTypeIndex = waterTileIndex_;     // 0x59ced3 (nIdx)
+            cell->IsoTileTypeIndex = WaterFillTile();     // 0x59ced3 (nIdx)
             cell->Height = 0;                             // 0x59ced6
+            if (basin) basin->emplace_back(cx, cy);
 
             // (2) Look at the four orthogonal neighbours.
             for (int step = 0; step < 8; step += 2)       // 0x59cef4 - 0x59d0f8
@@ -461,25 +487,19 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
                 //   priority = 10 * rand * kUnitScale
                 //            + 0.5 * dist(neighbour, seed)
                 //            - 0.02 * expanded
-                // 距离项原版用的是 YRMath::sqrt（0x4cac40 位运算查表快速近似，
-                // 返回 float，最大相对误差约 0.003%），不是精确平方根。先前移植
-                // 误用 std::sqrt(double)，距离项的细微偏差在随机项接近时翻转
-                // 小顶堆在相邻前沿格之间的选择，湖形因此长出原版没有的单格水
-                // 刺/陆尖角（后续铺岸片无法覆盖）。这里按原版逐位复刻。
-                const int dx = seedX - nx;                // 0x59cfda
-                const int dy = seedY - ny;                // 0x59cfe1
-                const int d2 = dx * dx + dy * dy;
-                const double randUnit =
-                    (double)(uint32_t)rng_.Next() * kUnitScale;
-                const float dist = MapGenFastSqrt::Sqrt((double)d2);  // 0x59cff3
-                // 原版 x87 链：fild 随机数 -> fmul kUnitScale(double) -> fld 10.0
-                // -> 距离 fmul 0.5(float) -> expanded fild -> fmul 0.02(float)
-                // -> fstp dword。中间在 80 位寄存器，最后落 float；SSE2 下全程
-                // double 再转 float 与该结果只差末位，故字面量按原版取 float。
-                const float priority = static_cast<float>(
-                    10.0 * randUnit
-                    + 0.5 * (autoMode ? lakeShape.Distance(-dx, -dy) : static_cast<double>(dist))
-                    - static_cast<double>(0.02f) * static_cast<double>(expanded));
+                const int dx = nx - seedX;
+                const int dy = ny - seedY;
+                const double randUnit = static_cast<uint32_t>(rng_.Next()) * kUnitScale;
+
+                // Budgeted lakes grow along the shape's coherent arms. A
+                // small random offset roughens the bank without rewarding
+                // younger frontier cells for projecting narrow fingers.
+                // Seeded outlets and edge lobes keep the legacy distance
+                // and heap order, including the game's approximate sqrt.
+                const double distance = standalone ? lakeShape.Distance(dx, dy)
+                    : MapGenFastSqrt::Sqrt(static_cast<double>(dx * dx + dy * dy));
+                const float priority = static_cast<float>(budgeted ? distance + 1.25 * randUnit
+                    : 10.0 * randUnit + 0.5 * distance - static_cast<double>(0.02f) * expanded);
 
                 nw.data[15] = genCode;                    // 0x59d05c (occupies)
                 if (nodes.size() < (size_t)cap)
@@ -507,7 +527,7 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     // unacceptable cell only clears the success flag (no neighbours added).
     {
         LakeNode* node = heap.Pop();
-        while (node != nullptr && ok)
+        while (node != nullptr && ok && (!budgeted || expanded < target))
         {
             const int nx = node->coords.X;
             const int ny = node->coords.Y;
@@ -515,9 +535,10 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
             MapCell*  c = CellAt(nx, ny);
             if (w.data[14] == 0 && IsPlaceholderTile(c) && w.data[17] != 0)
             {
-                c->IsoTileTypeIndex = waterTileIndex_;    // 0x59d1de
+                c->IsoTileTypeIndex = WaterFillTile();    // 0x59d1de
                 c->Height = 0;                            // 0x59d1e1
                 w.data[14] = genCode;                     // 0x59d1ee
+                if (basin) basin->emplace_back(nx, ny);
             }
             else
             {
@@ -529,7 +550,8 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     }
 
     // ---- 6b. Size gate (0x59d23f - 0x59d259) -----------------------------
-    if (ok && (expanded <= 75 || expanded <= target / 4))
+    const int minimumArea = budgeted ? minimumStandaloneArea : 76;
+    if (expanded < (std::max)(minimumArea, target / 4 + 1))
         ok = false;
 
     // ---- 7a. Finish (0x59d25e - 0x59d3ac) --------------------------------
@@ -537,10 +559,10 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
     // ground tile over the cells the expansion left as placeholders. A
     // specified-seed lake (river exit) skips all of it - the river caller
     // post-processes.
-    if (ok && autoMode)
+    if (ok && standalone)
     {
         const auto finish = [&]() {
-            if (!SmoothWaterBody(genCode, 0, targetArea > 0)) return false;
+            if (!BuildWaterShore(genCode, 0, true)) return false;
             if (!ExpandWaterBody(genCode, 1, 0, 0, 512, 512, 0, 0)) return false;
             CellIterator it; it.Reset(cellSlots_, size_.mapWidth, slotStride_);
             while (auto* c = it.Next())
@@ -549,7 +571,7 @@ bool RandomMapGenerator::GenerateLake(int* startXY, int targetArea)
             return true;
         };
         ok = finish();
-        if(ok)naturalLakeCodes_.push_back(genCode);
+        if(ok)naturalShoreCodes_.push_back(genCode);
     }
 
     // ---- 7b. Result (0x59d2c3 - 0x59d2e3) --------------------------------

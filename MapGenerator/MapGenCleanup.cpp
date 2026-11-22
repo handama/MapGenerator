@@ -30,10 +30,6 @@
 //
 // Full annotated slice: 5993A5_Cleanup.c.
 //
-// The port's ReleaseRegionObject(region, true) is exactly the vanilla's
-// "remove from the list + dtor + operator delete" sequence (it erases the
-// pointer from regions_ and deletes the object), so the region loop reuses it.
-//
 // NOTE: every container released here is re-created at the head of the next
 // Generate call (InitCells / InitWorkArray / the stage inits), so this stage is
 // behaviourally a no-op for the port. It is implemented anyway: the release is
@@ -49,15 +45,8 @@ void RandomMapGenerator::Cleanup()
     delete[] workCells_;
     workCells_ = nullptr;
 
-    // ---- 0x5993D6 - 0x59943C: every region object -------------------------
-    // The vanilla walks a fixed index range backwards over the list; the port's
-    // helper erases the pointer as it goes, so pop from the back instead - each
-    // region is then still visited exactly once.
-    while (!regions_.empty())
-        ReleaseRegionObject(regions_.back(), true);
-
-    // ---- 0x599446: the region-id counter ----------------------------------
-    regionIdCounter_ = 0;
+    // Partial runs can still own their region plan at cleanup.
+    ClearRegions();
 
     // ---- 0x59944C: MouseClass's per-cell attribute arrays -----------------
     // Four parallel containers in the port. The vanilla frees the buffers, so

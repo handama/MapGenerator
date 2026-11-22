@@ -52,10 +52,25 @@ struct TerrainConnectionTool
         if(!map->GenerateMapBody(cfg))return 2;
         auto scene=map->CaptureTerrainConnections();
         scene.baseLevel=datum;
+        scene.bridgeRepairHuts.clear();
         for(auto& entry:scene.cells)entry.second={0,0,datum,0,false,false};
         std::set<MapGenConnections::XY> seen;
+        std::set<MapGenConnections::XY> wheelObstacles;
+        std::vector<MapGenConnections::XY> islandCells;
         while(std::getline(input,line)) {
-            if(line.empty() || line[0]=='#')continue;
+            if(line.empty())continue;
+            if(line[0]=='#') {
+                std::istringstream comment(line);
+                std::string hash,kind,extra;
+                comment>>hash>>kind;
+                if(hash=="#" && (kind=="bridge-repair-hut" || kind=="wheel-obstacle")) {
+                    int x,y;
+                    if(!(comment>>x>>y) || (comment>>extra) || !map->GetCellAt(x,y))return 2;
+                    if (kind == "bridge-repair-hut") scene.bridgeRepairHuts.emplace_back(x,y);
+                    else wheelObstacles.emplace(x,y);
+                }
+                continue;
+            }
             std::istringstream in(line);int x,y,tile,sub,level,ramp=-1,locked=0,mark=0,overlay=-1,overlayData=0;
             if(!(in>>x>>y>>tile>>sub>>level))return 2;
             in>>ramp;
@@ -69,14 +84,25 @@ struct TerrainConnectionTool
             MapCell temporary{};temporary.IsoTileTypeIndex=tile;cell.sand=map->IsGreenGroundTile(&temporary);
             const MapGenConnections::XY at{x,y};if(!seen.insert(at).second)return 2;
             scene.cells[at]=cell;
+            if (mark & MapGenConnections::WaterCliffIslandMark) islandCells.push_back(at);
         }
+        if (!wheelObstacles.empty()) scene.terrainObjects = std::make_shared<const std::set<MapGenConnections::XY>>(wheelObstacles);
+        if (!islandCells.empty())
+            scene.raisedIslandCells = std::make_shared<const std::vector<MapGenConnections::XY>>(std::move(islandCells));
         auto result=MapGenConnections::Check(scene);
         if(argc>7) {
             result=MapGenConnections::Repair(scene).after;
             std::ofstream repaired(argv[7]);repaired<<width<<' '<<height<<' '<<datum<<'\n';
+            for(const auto& hut:scene.bridgeRepairHuts)repaired<<"# bridge-repair-hut "<<hut.first<<' '<<hut.second<<'\n';
+            for(const auto& at:wheelObstacles)repaired<<"# wheel-obstacle "<<at.first<<' '<<at.second<<'\n';
             for(const auto& entry:scene.cells){const auto& c=entry.second;repaired<<entry.first.first<<' '<<entry.first.second<<' '<<c.tile<<' '<<c.sub<<' '<<c.level<<' '<<c.ramp<<' '<<(c.locked?1:0)<<'\n';}
             if(!repaired)return 2;
         }
+        MapGenConnections::AuditBridgeRepairHuts(scene, result);
+        MapGenConnections::AuditCliffStyle(scene, result);
+        if (scene.raisedIslandCells)
+            for (const auto at : *scene.raisedIslandCells)
+                MapGenConnections::AuditIslandShoreCell(scene, at, scene.cells.at(at), result);
         std::ofstream report(argv[6]);report<<result.Json();if(!report)return 2;
         std::cout<<"pieces="<<result.pieces.size()<<" hard_errors="<<result.HardErrors()<<" issues="<<result.issues.size()<<'\n';
         return result.HardErrors()?1:0;

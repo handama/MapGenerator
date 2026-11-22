@@ -102,39 +102,33 @@ void RandomMapGenerator::LoadOverlayTypes()
     char path[MAX_PATH];
     WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, MAX_PATH, nullptr, nullptr);
 
-    // ---- every key of [OverlayTypes] --------------------------------------
-    // GetPrivateProfileString with a null key name lists the section's keys,
-    // each NUL-terminated, the list closed by an empty string.
-    std::vector<char> keys(65536);
-    const DWORD keyBytes = RmReadString(
-        "OverlayTypes", nullptr, "", keys.data(),
-        static_cast<DWORD>(keys.size()), path);
-    if (keyBytes == 0)
-        return;                                    // no section / no file
-
-    // ---- size the table to the highest index the file names ---------------
-    int maxIndex = 0;
-    for (const char* key = keys.data(); *key != '\0'; key += strlen(key) + 1)
+    std::vector<std::string> names;
+    if (!s_iniSource || !s_iniSource->GetOverlayTypeNames(names))
     {
-        const int index = atoi(key);
-        if (index > maxIndex)
-            maxIndex = index;
+        // Overlay indices follow the ordered type list. INI keys can be sparse
+        // or name the same type more than once.
+        std::vector<char> keys(65536);
+        RmReadString("OverlayTypes", nullptr, "", keys.data(),
+                     static_cast<DWORD>(keys.size()), path);
+        std::set<std::string> seen;
+        for (const char* key = keys.data(); *key != '\0'; key += strlen(key) + 1)
+        {
+            char name[64] = "";
+            RmReadString("OverlayTypes", key, "", name, sizeof(name), path);
+            if (name[0] != '\0' && seen.emplace(name).second)
+                names.emplace_back(name);
+        }
     }
-    overlayTypes_.assign(static_cast<size_t>(maxIndex) + 1, OverlayTypeInfo());
+    if (names.empty())
+        return;
 
-    // ---- one entry per named index ----------------------------------------
-    for (const char* key = keys.data(); *key != '\0'; key += strlen(key) + 1)
+    overlayTypes_.reserve(names.size());
+    for (const auto& type : names)
     {
-        const int index = atoi(key);
-        if (index <= 0)
-            continue;                              // the shipped lists start at 1
-
-        char name[64] = "";
-        RmReadString("OverlayTypes", key, "", name, sizeof(name), path);
-        if (name[0] == '\0')
-            continue;
-
-        OverlayTypeInfo& info = overlayTypes_[static_cast<size_t>(index)];
+        const char* name = type.c_str();
+        overlayTypes_.emplace_back();
+        OverlayTypeInfo& info = overlayTypes_.back();
+        info.name = type;
         info.present = true;
 
         char text[64] = "";
@@ -177,6 +171,12 @@ void RandomMapGenerator::LoadOverlayTypes()
     // value is 2, which is the only setting that rewrites a floor to Rock.
     cliffBackImpassability_ = (int)RmReadInt(
         "General", "CliffBackImpassability", (UINT)-1, path);
+}
+
+bool RandomMapGenerator::IsRockOverlay(int index) const
+{
+    return index >= 0 && static_cast<size_t>(index) < overlayTypes_.size()
+        && overlayTypes_[index].isARock;
 }
 
 // ---------------------------------------------------------------------------
