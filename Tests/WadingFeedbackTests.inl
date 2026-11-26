@@ -3,7 +3,7 @@
         double excess = 0;
         const auto audit = MapGenConnections::Check(scene);
         for (const auto& run : MapGenConnections::CliffStyleRuns(scene, audit))
-            if (!run.repeatedGeometry) excess += run.length - run.limit;
+            if (!run.repeatedGeometry && !run.repeatedCorners) excess += run.length - run.limit;
         return excess;
     }
 
@@ -498,11 +498,21 @@
         const auto& cliff=scene.cells.at({52,74});
         Check(scene.shapes.count(cliff.tile) && scene.shapes.at(cliff.tile).kind==Kind::WaterCliff,"the frozen residue abuts the real wet cliff foot");
         const auto groups=UnsupportedWaterGround(scene);
-        Check(std::any_of(groups.begin(),groups.end(),[&](const auto& group){return std::find(group.begin(),group.end(),at)!=group.end();}),
+        Check(std::any_of(groups.begin(),groups.end(),[&](const auto& group){return std::find(group.cells.begin(),group.cells.end(),at)!=group.cells.end();}),
             "plain land next to a wet cliff toe cannot escape the residue checker");
         auto repaired=scene;Check(ClearUnsupportedWaterGround(repaired)>0 && repaired.cells.at(at).tile!=0,"the native toe pocket returns to complete single-cell water");
         auto protectedPocket=scene;protectedPocket.cells.at(at).locked=true;
         ClearUnsupportedWaterGround(protectedPocket);Check(protectedPocket.cells.at(at).tile==0,"protected toe ground is retained as one transaction");
+
+        // A retired wet cliff can leave its bare crest at the upper grade.
+        auto raised=scene;
+        raised.cells.at(at).level=4;
+        const auto raisedProof=MapGenConnections::Check(raised);
+        Check(std::any_of(raisedProof.issues.begin(),raisedProof.issues.end(),[&](const auto& issue) {
+            return issue.code=="water_ground_residue" && XY{issue.x,issue.y}==at && issue.expected==0 && issue.actual==4;
+        }),"a detached crest four levels above the wet toe is also reported");
+        Check(ClearUnsupportedWaterGround(raised,&raisedProof)>0 && raised.cells.at(at).tile==map->WaterFillTile()
+            && raised.cells.at(at).level==0,"repair uses the surrounding water plane for the detached crest");
 
         // Local footprint from seed 90741328 at the reported editor sliders.
         // The two clear cells sit against the high frames of real C29/C38.

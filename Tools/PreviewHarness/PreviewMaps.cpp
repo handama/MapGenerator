@@ -133,9 +133,13 @@ namespace
         std::string land = "inland";
         std::string theater = "temperate";
         int      roads = 0;
+        int      highways = 0;
         int      veg = 50;
         int      ore = 50;
         int      slopes = 50;
+        int      players = 2;
+        int      startingArea = MapGenControls::DefaultStartingArea;
+        bool     multiplayer = true;
         bool     tech = true;
         bool     stages = false;
         bool     saveMap = false;
@@ -372,6 +376,30 @@ namespace
                 if (!value(text) || !ParseInt(text, number))
                 { error = L"--roads needs an integer"; return false; }
                 spec.roads = ClampInt(number, 0, 100);
+            }
+            else if (key == L"--players")
+            {
+                if (!value(text) || !ParseInt(text, number) || number < 0 || number > MapGenControls::MaximumPlayers)
+                { error = L"--players must be from 0 to 8"; return false; }
+                spec.players = number;
+            }
+            else if (key == L"--start-area")
+            {
+                if (!value(text) || !ParseInt(text, number) || number < MapGenControls::MinimumStartingArea)
+                { error = L"--start-area needs an integer of at least 36"; return false; }
+                spec.startingArea = number;
+            }
+            else if (key == L"--multiplayer")
+            {
+                if (!value(text) || !ParseInt(text, number) || (number != 0 && number != 1))
+                { error = L"--multiplayer must be 0 or 1"; return false; }
+                spec.multiplayer = number != 0;
+            }
+            else if (key == L"--highways")
+            {
+                if (!value(text) || !ParseInt(text, number))
+                { error = L"--highways needs an integer"; return false; }
+                spec.highways = ClampInt(number, 0, 100);
             }
             else if (key == L"--veg")
             {
@@ -745,9 +773,51 @@ namespace
             << ", \"connectivity\": " << spec.connectivity
             << ", \"land\": \"" << JsonEscape(spec.land) << "\""
             << ", \"theater\": \"" << JsonEscape(spec.theater) << "\""
+            << ", \"highways\": " << spec.highways
             << ", \"roads\": " << spec.roads << ", \"vegetation\": " << spec.veg
             << ", \"ore\": " << spec.ore << ", \"slope_density\": " << spec.slopes
+            << ", \"players\": " << spec.players << ", \"start_area\": " << spec.startingArea
+            << ", \"multiplayer\": " << (spec.multiplayer ? "true" : "false")
             << ", \"tech\": " << (spec.tech ? "true" : "false") << "},\n";
+        out << "  \"starting_areas\": [";
+        const auto& start = map.GetStartingPoints();
+        const auto& areas = map.GetStartingAreas();
+        const auto& teams = map.GetStartingTeams();
+        const auto budgets = map.MeasureResourceBudgets();
+        const auto settings = map.GetSettings();
+        for (size_t i = 0; i < areas.size(); ++i) {
+            if (i) out << ',';
+            const auto& budget = budgets[i][0];
+            const auto& wild = budgets[i][1];
+            const auto value = [&](const auto& minerals) {
+                return minerals[1]*settings.OreValuePerUnit+minerals[3]*settings.GemValuePerUnit;
+            };
+            out << "\n    {\"x\": " << start[i].coords.X << ", \"y\": " << start[i].coords.Y
+                << ", \"team\": " << (teams.empty() ? 0 : teams[i])
+                << ", \"base_value\": " << value(budget) << ", \"outside_value\": " << value(wild)
+                << ", \"ore\": " << budget[1] << ", \"gems\": " << budget[3]
+                << ", \"pillars\": " << budget[4] << ", \"wild_ore\": " << wild[1]
+                << ", \"wild_gems\": " << wild[3] << ", \"wild_pillars\": " << wild[4] << ", \"cells\": [";
+            bool first = true;
+            for (const auto at : areas[i]) {
+                if (!first) out << ',';
+                first = false;
+                out << '[' << at.first << ',' << at.second << ']';
+            }
+            out << "]}";
+        }
+        out << "],\n";
+        out << "  \"shared_resources\": [";
+        bool shared = false;
+        for (const auto& plot : map.GetResourceApproaches()) {
+            const unsigned owners = plot.second;
+            if (!(owners & (owners-1))) continue;
+            if (shared) out << ',';
+            shared = true;
+            out << "\n    {\"x\": " << plot.first.first << ", \"y\": " << plot.first.second
+                << ", \"owners\": " << owners << '}';
+        }
+        out << "],\n";
         out << "  \"map\": {\"map_width\": " << TerrainConnectionTool::MapWidth(map)
             << ", \"map_height\": " << TerrainConnectionTool::MapHeight(map)
             << ", \"visible_width\": " << TerrainConnectionTool::VisibleWidth(map)
@@ -847,9 +917,10 @@ namespace
         cfg.theater = spec.theater == "snow" ? 1 : 0;
         cfg.timeOfDay = 1;
         cfg.sizeSlider = 1;         // unused: overrideMapWidth/Height replace it
-        cfg.playerCount = 2;        // fixed for comparable preview cases
+        cfg.playerCount = spec.players;
+        cfg.startingArea = spec.startingArea;
         cfg.oreDensity = std::clamp(orePercent * 3 / 100, 0, 3);
-        cfg.multiplayer = true;     // only the .map writer reads this
+        cfg.multiplayer = spec.multiplayer;
         cfg.overrideMapWidth = spec.width;
         cfg.overrideMapHeight = spec.height;
 
@@ -862,6 +933,7 @@ namespace
         cfg.global.cliffDensity = std::clamp(spec.cliffs, 0, 100);
         cfg.connectivity = std::clamp(spec.connectivity, 0, 100);
         cfg.SetEditorControls(spec.slopes, spec.veg, spec.tech, spec.roads);
+        cfg.highwayDensity = spec.highways;
         cfg.waterAmount = std::clamp(spec.water, 0, 100);
         cfg.global.waterAmount = cfg.waterAmount;
 
@@ -982,7 +1054,7 @@ namespace
         Print("  state " + Narrow(stateFile.filename().wstring()));
         if (spec.saveMap)
         {
-            const fs::path mapFile = outDir / Wide(spec.label + ".yrm");
+            const fs::path mapFile = outDir / Wide(spec.label + (spec.multiplayer ? ".yrm" : ".map"));
             if (!map->SaveMapFile(mapFile.c_str()))
             {
                 error = L"could not export the editor map";

@@ -15,13 +15,14 @@ LAND_TYPES = {
     "内陆": "inland",
     "山地": "mountainous",
     "群岛": "archipelago",
-    "大陆": "continent",
-    "组队大陆": "team-continent",
+    "大岛屿": "continent",
+    "大岛屿群": "team-continent",
 }
 SLIDERS = (
     ("矿物密度", "ore"), ("坡度密度", "slopes"),
     ("植被密度", "vegetation"), ("小路密度", "roads"),
-    ("水密度", "water"), ("悬崖密度", "cliffs"), ("连通性", "connectivity"),
+    ("水密度", "water"), ("公路密度", "highways"),
+    ("悬崖密度", "cliffs"), ("连通性", "connectivity"),
 )
 STATUS = {
     "generate": "生成中", "render": "渲染中", "done": "完成",
@@ -52,9 +53,12 @@ class MapReview:
         self.all_densities_random = tk.BooleanVar(value=False)
         self.density_inputs = {}
         self.land = tk.StringVar(value="内陆")
+        self.framework_render = tk.BooleanVar(value=True)
         self.width = tk.StringVar(value=str(defaults.width))
         self.height = tk.StringVar(value=str(defaults.height))
         self.tech = tk.BooleanVar(value=defaults.tech)
+        self.players = tk.StringVar(value=str(defaults.players))
+        self.starting_area = tk.StringVar(value=str(defaults.starting_area))
         self.seed = tk.StringVar(value=str(secrets.randbits(32)))
         self.random = tk.BooleanVar(value=True)
         self.count = tk.StringVar(value="5")
@@ -136,7 +140,13 @@ class MapReview:
         ttk.Label(form, text=f"{self.cores} 逻辑核", style="Secondary.TLabel").grid(row=5, column=2, columnspan=2, padx=(6, 0))
         ttk.Separator(form).grid(row=6, columnspan=4, sticky="ew", pady=10)
 
-        for row, (label, name) in enumerate(SLIDERS, 7):
+        ttk.Label(form, text="玩家数").grid(row=7, column=0, sticky="w")
+        ttk.Combobox(form, textvariable=self.players, values=tuple(range(9)),
+                     width=4, state="readonly").grid(row=7, column=1, sticky="w", pady=3)
+        ttk.Label(form, text="出生区格数").grid(row=8, column=0, sticky="w")
+        ttk.Entry(form, textvariable=self.starting_area, width=8).grid(row=8, column=1, sticky="w", pady=3)
+
+        for row, (label, name) in enumerate(SLIDERS, 9):
             value = self.controls[name]
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12))
             slider = ttk.Scale(form, from_=0, to=100, variable=value, length=135, style="Review.Horizontal.TScale",
@@ -147,17 +157,21 @@ class MapReview:
             ttk.Checkbutton(form, text="随机", variable=self.random_densities[name], command=self.set_density_mode).grid(
                 row=row, column=3, padx=(7, 0), sticky="w")
             self.density_inputs[name] = (slider, number)
-        ttk.Checkbutton(form, text="科技建筑", variable=self.tech).grid(row=14, columnspan=2, sticky="w", pady=(7, 4))
+        settings_row = 9 + len(SLIDERS)
+        ttk.Checkbutton(form, text="科技建筑", variable=self.tech).grid(
+            row=settings_row, column=0, sticky="w", pady=(7, 4))
+        ttk.Checkbutton(form, text="使用框架模式", variable=self.framework_render).grid(
+            row=settings_row, column=1, sticky="w", pady=(7, 4))
         ttk.Checkbutton(form, text="全部密度随机", variable=self.all_densities_random, command=self.set_all_density_modes).grid(
-            row=14, column=2, columnspan=2, sticky="w", pady=(7, 4))
-        ttk.Separator(form).grid(row=15, columnspan=4, sticky="ew", pady=10)
-        ttk.Label(form, text="输出目录").grid(row=16, column=0, sticky="w")
-        ttk.Entry(form, textvariable=self.output, width=17).grid(row=16, column=1, sticky="ew")
-        ttk.Button(form, text="浏览…", command=self.browse).grid(row=16, column=2, columnspan=2, padx=(6, 0))
+            row=settings_row, column=2, columnspan=2, sticky="w", pady=(7, 4))
+        ttk.Separator(form).grid(row=settings_row + 1, columnspan=4, sticky="ew", pady=10)
+        ttk.Label(form, text="输出目录").grid(row=settings_row + 2, column=0, sticky="w")
+        ttk.Entry(form, textvariable=self.output, width=17).grid(row=settings_row + 2, column=1, sticky="ew")
+        ttk.Button(form, text="浏览…", command=self.browse).grid(row=settings_row + 2, column=2, columnspan=2, padx=(6, 0))
         self.run_button = ttk.Button(form, text="生成并渲染", style="Run.TButton", command=self.start)
-        self.run_button.grid(row=17, columnspan=2, sticky="ew", pady=(13, 0), padx=(0, 6))
+        self.run_button.grid(row=settings_row + 3, columnspan=2, sticky="ew", pady=(13, 0), padx=(0, 6))
         self.stop_button = ttk.Button(form, text="停止", command=self.cancel, state="disabled")
-        self.stop_button.grid(row=17, column=2, columnspan=2, sticky="ew", pady=(13, 0))
+        self.stop_button.grid(row=settings_row + 3, column=2, columnspan=2, sticky="ew", pady=(13, 0))
 
         review = ttk.Frame(layout, padding=14)
         review.grid(row=0, column=1, sticky="nsew")
@@ -237,7 +251,8 @@ class MapReview:
             if not all(0 <= value <= 100 for value in controls.values()):
                 raise ValueError("密度、连通性和坡度须为 0 到 100。")
             settings = MapSettings(width=width, height=height, land=LAND_TYPES[self.land.get()],
-                                   tech=self.tech.get(), **controls)
+                                   tech=self.tech.get(), players=int(self.players.get()),
+                                   starting_area=int(self.starting_area.get()), **controls)
             workers = int(self.workers.get())
             if not 1 <= workers <= self.cores:
                 raise ValueError(f"并行进程须为 1 到 {self.cores}。")
@@ -257,6 +272,7 @@ class MapReview:
             if not self.output.get().strip():
                 raise ValueError("请填写输出目录。")
             output = Path(self.output.get().strip()).expanduser().resolve()
+            render_mode = "framework" if self.framework_render.get() else "normal"
         except (ValueError, tk.TclError, OSError) as error:
             messagebox.showerror("参数无效", str(error), parent=self.root)
             return
@@ -273,15 +289,16 @@ class MapReview:
         self.progress_text.set("准备生成器…")
         self.run_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
-        self.worker = threading.Thread(target=self.work, args=(settings, seeds, workers, output, random_fields))
+        self.worker = threading.Thread(target=self.work, args=(settings, seeds, workers, output, random_fields, render_mode))
         self.worker.start()
 
-    def work(self, settings, seeds, workers, output, random_fields):
+    def work(self, settings, seeds, workers, output, random_fields, render_mode):
         def emit(index, phase, detail, result=None):
             self.events.put((index, phase, detail, result))
 
         try:
-            run_batch(settings, seeds, workers, output, emit, self.stop, random_fields=random_fields)
+            run_batch(settings, seeds, workers, output, emit, self.stop, random_fields=random_fields,
+                      render_mode=render_mode)
         except Exception as error:
             emit(None, "error", str(error))
         finally:

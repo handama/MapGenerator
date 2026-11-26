@@ -298,7 +298,7 @@
                     if(ordinary(next) && next.level==top) {
                         if(seen.insert(at).second)group.push_back(at);
                     } else if((ordinary(next) && (next.ramp || c.ramp) && std::abs(next.level-top)<=1)
-                        || (art!=scene.shapes.end() && (art->second.kind==Kind::Ramp || art->second.kind==Kind::WoodBridge)))access=true;
+                        || (art!=scene.shapes.end() && (art->second.kind==Kind::Ramp || art->second.kind==Kind::HighBridge)))access=true;
                     if(next.level!=top-4 || art==scene.shapes.end())continue;
                     const auto* frame=FrameAt(art->second,next.sub);
                     wet|=OpenWater(art->second) || (art->second.kind==Kind::Shore && frame && (frame->terrain==9 || frame->terrain==10));

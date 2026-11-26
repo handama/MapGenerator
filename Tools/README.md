@@ -53,11 +53,13 @@ QA 使用独立的 Release /O2 对象，保存在 `MapGenerator/Release/TerrainQ
 
 预览支持内陆和山地。它读取 `MapGenerator/相关INI` 中的剧场和规则、`Release/MapGenerator-master/Tile资源` 中的 TMP 与 `Release/Resources/HighPriority` 中的坡道覆盖。整图渲染还使用 `Release/fa2extra.mix` 和 Python Pillow。由 `BuildConnectionCheck.ps1` 构建检查器后，`CheckTerrain.py` 可独立审计状态和导出的地图。 [执行手册](../docs/生成器重构执行手册.md#b生成读回和实图审计)
 
+渲染模式用 `-Mode` 选择，默认 `framework`：完整叠加 `fa2extra.mix` 内的 `fa2extra_temperatmd.ini`，解析 `NewMarbleMadness` 与 `CustomPalette`，普通平地用 `HeightBase`、普通坡面用 `MMRampBase`。`-Mode normal` 是正常模式：只读基础剧场 INI 和 `Tile资源` 里的原始 TMP，每格按自身图块编号与调色板绘制，普通坡面用 `RampBase` 组，不做 `MarbleMadness` 替换。正常模式默认输出 `<名字>-normal.png`，分类报告写到 `preview_render_classification-normal.json`。
+
 ## 批量审查窗口
 
 在 Windows 双击 [RunMapReview.bat](PreviewHarness/RunMapReview.bat)，或运行 `python MapGenerator/Tools/PreviewHarness/map_review.py`。窗口使用温和剧场，支持设定整图尺寸、地形类型、密度、坡度、连通性与科技建筑。固定种子生成一张，随机种子可以指定张数。密度、坡度和连通性可逐项设置随机，也可全部勾选。每张图独立抽取 0 到 100 的值，实际参数记录在批次 `manifest.json` 和各图的 `result.json` 中。选中一张图后可把种子复制到剪切板。并行进程按可用逻辑处理器设置。
 
-每批自动检查并构建一次预览驱动。成图后自动渲染，选中列表行即可查看，双击打开渲染图。默认输出在 `MapGenerator/Release/MapReview`，每批保留参数和种子，每张保留 `.yrm`、PNG、状态及日志。同向崖超过六格或同形崖超过两片时标记为「待复核」，保留地图，并在渲染图上标出最严重的位置。完整的坐标和限值见 `map.json`。审计拒绝时，打开地图目录即可取出 `map-rejected.yrm` 和审计报告。诊断渲染用红圈标出报告中的硬错误坐标。运行需要 Visual Studio x86 构建工具以及带 Tkinter 和 Pillow 的 Python。
+每批自动检查并构建一次预览驱动。成图后自动渲染，选中列表行即可查看，双击打开渲染图。默认输出在 `MapGenerator/Release/MapReview`，每批保留参数和种子，每张保留 `.yrm`、PNG、状态及日志。窗口的「使用框架模式」复选框默认勾选，取消勾选即按正常模式渲染，实际模式记录在批次 `manifest.json` 和各图的 `result.json` 中。同向崖超过六格或同形崖超过两片时标记为「待复核」，保留地图，并在渲染图上标出最严重的位置。完整的坐标和限值见 `map.json`。审计拒绝时，打开地图目录即可取出 `map-rejected.yrm` 和审计报告。诊断渲染用红圈标出报告中的硬错误坐标。运行需要 Visual Studio x86 构建工具以及带 Tkinter 和 Pillow 的 Python。
 
 ## 丰富度与块结构指标
 

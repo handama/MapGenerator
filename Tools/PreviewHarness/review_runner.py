@@ -20,7 +20,8 @@ ROOT = HERE.parents[2]
 EXE = ROOT / 'MapGenerator/Release/PreviewHarness/PreviewMaps.exe'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 LAND_TYPES = ('inland', 'mountainous', 'archipelago', 'continent', 'team-continent')
-DENSITY_FIELDS = ('water', 'cliffs', 'connectivity', 'vegetation', 'ore', 'slopes', 'roads')
+DENSITY_FIELDS = ('water', 'cliffs', 'connectivity', 'vegetation', 'ore', 'slopes', 'roads', 'highways')
+RENDER_MODES = ('framework', 'normal')
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,10 @@ class MapSettings:
     ore: int = 0
     slopes: int = 83
     roads: int = 100
+    highways: int = 0
     tech: bool = False
+    players: int = 2
+    starting_area: int = 400
 
     def __post_init__(self):
         if type(self.width) is not int or type(self.height) is not int or self.width < 8 or self.height < 13:
@@ -49,6 +53,12 @@ class MapSettings:
             value = getattr(self, name)
             if type(value) is not int or not 0 <= value <= 100:
                 raise ValueError(f'{name} must be an integer from 0 to 100')
+        if type(self.players) is not int or not 0 <= self.players <= 8:
+            raise ValueError('玩家数须为 0 到 8。')
+        if type(self.starting_area) is not int or self.starting_area < 36:
+            raise ValueError('出生区面积至少为 36 格。')
+        if self.players * self.starting_area > 2 * (self.width - 4) * (self.height - 12):
+            raise ValueError('出生区总面积超过可用地图面积。')
         if type(self.tech) is not bool:
             raise ValueError('tech must be a boolean')
 
@@ -70,27 +80,41 @@ def _json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str) + '\n', encoding='utf-8')
 
 
-def _cliff_style_notice(report: Path) -> tuple[str, str | None]:
+def _contour_style_notice(report: Path) -> tuple[str, list[str]]:
     labels = {
         'cliff_direction_run': ('同向长崖', 'Cliff length', '格'),
+        'cliff_sustained_direction': ('崖线走势近直', 'Cliff direction score', '%'),
         'cliff_geometry_run': ('连续同形崖', 'Repeated cliff shape', '片'),
+        'shore_pattern_run': ('周期重复岸线', 'Repeated shore pattern', '格'),
+        'shore_direction_run': ('同向长岸', 'Shore length', '格'),
+        'shore_sustained_direction': ('岸线走势近直', 'Shore direction score', '%'),
+        'cliff_pattern_run': ('周期重复崖线', 'Repeated cliff pattern', '格'),
+        'shore_geometry_run': ('连续同形岸', 'Repeated shore shape', '片'),
+        'cliff_corner_repeat': ('周期重复崖角', 'Repeated cliff corner pair', '组'),
+        'shore_corner_repeat': ('周期重复岸角', 'Repeated shore corner pair', '组'),
     }
     try:
         audit = json.loads(report.read_text(encoding='utf-8'))['audit']
         warnings = [issue for issue in audit['issues'] if not issue['hard'] and issue['code'] in labels]
     except (OSError, ValueError, TypeError, KeyError):
-        return '成图审计报告不可用', None
+        return '成图审计报告不可用', []
     if not warnings:
-        return '', None
-    issue = max(warnings, key=lambda item: item['actual'] - item['expected'])
-    label, marker_label, unit = labels[issue['code']]
-    length, limit, x, y = (issue[key] for key in ('actual', 'expected', 'x', 'y'))
-    detail = f'{label} {length}/{limit} {unit}（{x},{y}） · 共 {len(warnings)} 项崖线提示'
-    marker = f'{marker_label} {length}/{limit}:FFB443:{x},{y}'
-    return detail, marker
+        return '', []
+    details, markers = [], []
+    for domain in ('shore', 'cliff'):
+        issues = [issue for issue in warnings if issue['code'].startswith(domain + '_')]
+        if not issues:
+            continue
+        issue = max(issues, key=lambda item: item['actual'] - item['expected'])
+        label, marker_label, unit = labels[issue['code']]
+        length, limit, x, y = (issue[key] for key in ('actual', 'expected', 'x', 'y'))
+        details.append(f'{label} {length}/{limit} {unit}（{x},{y}）')
+        markers.append(f'{marker_label} {length}/{limit}:FFB443:{x},{y}')
+    return ' · '.join([*details, f'共 {len(warnings)} 项轮廓提示']), markers
 
 
-def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(), build=True) -> list[MapResult]:
+def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(), build=True,
+              render_mode='framework') -> list[MapResult]:
     if not isinstance(settings, MapSettings):
         raise TypeError('settings must be MapSettings')
     seeds = list(seeds)
@@ -98,6 +122,8 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
         raise ValueError('seeds must be unsigned 32-bit integers')
     if type(workers) is not int or workers < 1:
         raise ValueError('workers must be a positive integer')
+    if render_mode not in RENDER_MODES:
+        raise ValueError(f'render_mode must be one of {", ".join(RENDER_MODES)}')
     random_fields = tuple(dict.fromkeys(random_fields))
     if any(name not in DENSITY_FIELDS for name in random_fields):
         raise ValueError('only densities and connectivity can be randomized')
@@ -124,7 +150,7 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
     workers = min(workers, len(seeds))
     _json(batch / 'manifest.json', {
         'settings': asdict(settings), 'theater': 'temperate', 'seeds': seeds, 'workers': workers,
-        'random_density_fields': random_fields,
+        'random_density_fields': random_fields, 'render_mode': render_mode,
         'jobs': [{'seed': seed, 'settings': asdict(inputs)} for _, seed, inputs in jobs],
     })
     emit(None, 'batch', str(batch))
@@ -145,6 +171,8 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
         raise FileNotFoundError(f'Preview driver not found: {EXE}')
 
     child_env = {**os.environ, 'PREVIEW_REPO_ROOT': str(ROOT)}
+    # Keep the candidate and recovery decisions beside each generated map.
+    child_env.setdefault('RMG_DIAG', '1')
 
     def child(args, folder, name):
         with (folder / f'{name}.stdout.log').open('wb') as stdout, (folder / f'{name}.stderr.log').open('wb') as stderr:
@@ -179,7 +207,9 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
                         '--land', settings.land, '--theater', 'temperate', '--water', str(settings.water),
                         '--cliffs', str(settings.cliffs), '--connectivity', str(settings.connectivity),
                         '--veg', str(settings.vegetation), '--ore', str(settings.ore),
-                        '--slopes', str(settings.slopes), '--roads', str(settings.roads), '--tech', str(int(settings.tech))]
+                        '--slopes', str(settings.slopes), '--roads', str(settings.roads),
+                        '--highways', str(settings.highways), '--tech', str(int(settings.tech)),
+                        '--players', str(settings.players), '--start-area', str(settings.starting_area)]
                 started = time.monotonic()
                 code = child(args, folder, 'generate')
                 generation_ms = round((time.monotonic() - started) * 1000)
@@ -208,11 +238,15 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
                         title = f'Seed {seed}  |  {settings.width}x{settings.height}  |  Water {settings.water}'
                         if rejected:
                             title = f'Rejected  |  {title}'
+                        title += f'  |  {render_mode}'
                         render_cmd = [sys.executable, str(HERE / 'preview_render.py'), str(render_state),
                                       '--png', str(image), '--classification', str(classification),
+                                      '--mode', render_mode,
                                       '--title', title, '--no-analysis', '--max-width', '2400', '--max-height', '1800']
-                        notice, marker = ('', None) if generation_error else _cliff_style_notice(folder / 'map.json')
-                        if marker:
+                        if settings.players and not generation_error:
+                            render_cmd.append('--show-start-areas')
+                        notice, markers = ('', []) if generation_error else _contour_style_notice(folder / 'map.json')
+                        for marker in markers:
                             render_cmd.extend(('--mark', marker))
                         render_code = child(render_cmd, folder, 'render')
                         if stop.is_set():
@@ -235,7 +269,7 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
             detail = f'{type(exc).__name__}: {exc}'
         result = MapResult(index, seed, folder, status, detail, image if image.is_file() else None,
                            generation_ms, map_file if map_file.is_file() else None, settings)
-        _json(folder / 'result.json', {**asdict(result), 'theater': 'temperate', 'logs': {'generation_stdout': folder / 'generate.stdout.log', 'generation_stderr': folder / 'generate.stderr.log', 'render_stdout': folder / 'render.stdout.log', 'render_stderr': folder / 'render.stderr.log'}})
+        _json(folder / 'result.json', {**asdict(result), 'theater': 'temperate', 'render_mode': render_mode, 'logs': {'generation_stdout': folder / 'generate.stdout.log', 'generation_stderr': folder / 'generate.stderr.log', 'render_stdout': folder / 'render.stdout.log', 'render_stderr': folder / 'render.stderr.log'}})
         emit(index, status, detail, result)
         return result
 

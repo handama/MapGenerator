@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <queue>
 #include <windows.h>
 
 // ---------------------------------------------------------------------------
@@ -234,10 +235,11 @@ namespace
         // capacity - the node keeps its mark but never enters the queue.
         void Push(StartFloodNode* node)
         {
-            size_t v = count + 1;
-            size_t parent = v >> 1;
-            if (v >= kCapacity)
+            const size_t newCount = count + 1;
+            if (newCount >= kCapacity)
                 return;
+            size_t v = newCount;
+            size_t parent = v >> 1;
             while (v > 1 && slots[parent]->distance > node->distance)
             {
                 slots[v] = slots[parent];
@@ -245,7 +247,7 @@ namespace
                 parent >>= 1;
             }
             slots[v] = node;
-            count = v;
+            count = newCount;
         }
 
         // Pop the nearest node (sub_5AC960): root out, last slot into its
@@ -760,15 +762,614 @@ GlobalMapOptions RandomMapGenerator::RollGlobalOptions(uint32_t seed)
 // ---------------------------------------------------------------------------
 // The stage body (0x598e9e - 0x598ebe).
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::CreateStartingPoints()
+namespace
 {
-    while (true)
+    int StartDistanceSquared(MapGenConnections::XY a, MapGenConnections::XY b)
     {
-        if (!SelectStartingPointRegions())     // 0x598eab  sub_594B50
-            continue;
-        if (!PaintStartingPointTerrain())      // 0x598eb6  sub_5A1FB0
-            continue;
-        break;
+        const int dx = a.first-b.first, dy = a.second-b.second;
+        return dx*dx+dy*dy;
+    }
+}
+
+void RandomMapGenerator::PlanStartingDistribution(uint32_t seed)
+{
+    using namespace MapGenControls;
+    using MapGenConnections::XY;
+    const int players = config_.playerCount;
+    if (players < 2 || config_.editorSelection[0]) return;
+    const auto salt = CoordHash(players,0,seed ^ 0x5EA171u);
+    startingDistribution_ = StartingDistribution(players,salt%100);
+    const int teamCount = StartingTeamCount(startingDistribution_,players);
+    DiagLog("START-LAYOUT mode=%s roll=%u players=%d teams=%d",
+        startingDistribution_ == StartDistribution::Spread ? "spread"
+            : startingDistribution_ == StartDistribution::Pairs ? "pairs" : teamCount ? "teams" : "random",
+        salt%100,players,teamCount);
+    if (startingDistribution_ == StartDistribution::Random) return;
+
+    // Plan against the playable diamond. One horizontal/vertical map unit
+    // is sqrt(2) terrain cells, so distances must use matching coordinates.
+    const int width = size_.width, height = size_.height, mapWidth = size_.mapWidth;
+    const double diagonal = std::sqrt(2.0)*std::hypot(mapWidth,size_.mapHeight);
+    const int footprint = static_cast<int>(std::ceil(std::sqrt(config_.startingArea/6.2831853)))+3;
+    const int insetX = (std::min)(width/3,footprint), insetY = (std::min)(height/3,footprint);
+    const auto onMap = [mapWidth](int u, int v) -> XY { return {8+u+v,mapWidth+3+v-u}; };
+    struct Site { XY projected, world; unsigned rank; };
+    std::vector<Site> sites;
+    constexpr int intervals = 8;
+    for (int y = 0; y <= intervals; ++y) for (int x = 0; x <= intervals; ++x) {
+        const auto rank = CoordHash(x,y,salt);
+        const auto axis = [rank](int i, int span, int inset, int bit) {
+            const int step = (span-2*inset)/intervals;
+            const int drift = i == 0 || i == intervals ? 0 : (static_cast<int>((rank>>bit)%3)-1)*step/3;
+            return inset+(span-2*inset)*i/intervals+drift;
+        };
+        const XY at{axis(x,width,insetX,0),axis(y,height,insetY,8)};
+        sites.push_back({at,onMap(at.first,at.second),rank});
+    }
+
+    auto& targets = startingLayoutTargets_;
+
+    if (startingDistribution_ == StartDistribution::Teams) {
+        // Separate two compact groups along an axis with enough room for
+        // their centroids. The shorter axis is still viable on many maps.
+        const bool across = width-2*insetX >= height-2*insetY
+            || ((salt & 256) && std::sqrt(2.0)*(width-2*insetX) >= diagonal*.52);
+        const int length = across ? width : height, cross = across ? height : width;
+        const int inset = across ? insetX : insetY;
+        const int station = (std::min)(length/2,(std::max)(inset,
+            static_cast<int>((length-diagonal*.59/std::sqrt(2.0))/2)));
+        const double aim = std::sqrt(config_.startingArea)*1.12;
+        for (int team = 0; team < 2; ++team) {
+            const int u = team == 0 ? station : length-station;
+            const int v = cross*(44+static_cast<int>(CoordHash(team,players,salt)%13))/100;
+            const XY center = across ? onMap(u,v) : onMap(v,u);
+            const size_t first = targets.size();
+            for (int i = 0; i < players/2; ++i) {
+                const auto cost = [&](const Site& site) {
+                    const int pos = across ? site.projected.first : site.projected.second;
+                    if ((pos > length/2) != (team != 0)) return 1e12;
+                    double rank = StartDistanceSquared(site.world,center) + (site.rank%101)*.08;
+                    for (size_t peer = first; peer < targets.size(); ++peer) {
+                        const double gap = (std::max)(0.0,aim-std::sqrt(StartDistanceSquared(site.world,targets[peer])));
+                        rank += 10*gap*gap;
+                    }
+                    return rank;
+                };
+                const auto best = std::min_element(sites.begin(),sites.end(),[&](const Site& a,const Site& b) {
+                    return cost(a) < cost(b);
+                });
+                targets.push_back(best->world);
+                sites.erase(best);
+            }
+        }
+        return;
+    }
+
+    // Seek several spread-out arrangements on the coarse grid. Compare
+    // only spacing deficits once the ideal is met, to keep variety among
+    // equally good layouts and allow crowded maps to fall short smoothly.
+    const auto spread = [&](int count, double aim) {
+        std::vector<XY> result;
+        double bestLoss = (std::numeric_limits<double>::max)();
+        for (unsigned trial = 0; trial < 8; ++trial) {
+            std::vector<XY> placed{sites[CoordHash(trial,players,salt)%sites.size()].world};
+            double loss = 0;
+            while (static_cast<int>(placed.size()) < count) {
+                const auto penalty = [&](const Site& site) {
+                    double value = 0, largest = 0;
+                    for (const auto at : placed) {
+                        const auto squared = StartDistanceSquared(at,site.world);
+                        if (!squared) return 1e10;
+                        const double shortfall = (std::max)(0.0,aim-std::sqrt(squared));
+                        value += shortfall*shortfall;
+                        largest = (std::max)(largest,shortfall*shortfall);
+                    }
+                    return value+largest;
+                };
+                const auto rank = [&](const Site& site) {
+                    return penalty(site) + (CoordHash(site.world.first,site.world.second,salt+trial)%101)*.02;
+                };
+                const auto at = std::min_element(sites.begin(),sites.end(),[&](const Site& a,const Site& b) {
+                    return rank(a) < rank(b);
+                });
+                loss += penalty(*at);
+                placed.push_back(at->world);
+            }
+            if (loss < bestLoss) {
+                bestLoss = loss;
+                result = std::move(placed);
+            }
+            if (bestLoss == 0) break;
+        }
+        return result;
+    };
+    if (startingDistribution_ != StartDistribution::Pairs) {
+        targets = spread(players,diagonal*SpreadDistance(players));
+        return;
+    }
+
+    // Spread the team centers first. Each pair then fits in the space
+    // around its own center, with a gap for both complete starting plots.
+    const auto centers = spread(teamCount,diagonal*.4);
+    const double gap = std::sqrt(config_.startingArea)*1.12;
+    for (const auto center : centers) for (int member = 0; member < 2; ++member) {
+        const auto score = [&](const Site& site) {
+            const int distance = StartDistanceSquared(site.world,center);
+            int closest = distance;
+            for (const auto other : centers)
+                closest = (std::min)(closest,StartDistanceSquared(site.world,other));
+            double rank = distance + 4.0*(distance-closest) + (site.rank%101)*.08;
+            for (const auto peer : targets) {
+                const double deficit = (std::max)(0.0,gap-std::sqrt(StartDistanceSquared(site.world,peer)));
+                rank += 12*deficit*deficit;
+            }
+            return rank;
+        };
+        const auto best = std::min_element(sites.begin(),sites.end(),[&](const Site& a,const Site& b) {
+            return score(a) < score(b);
+        });
+        targets.push_back(best->world);
+        sites.erase(best);
+    }
+}
+
+std::vector<size_t> RandomMapGenerator::MatchStartingTargetIndices(
+    const std::vector<MapGenConnections::XY>& locations) const
+{
+    using MapGenConnections::XY;
+    if (locations.size() != startingLayoutTargets_.size() || locations.empty()) return {};
+    const unsigned all = (1u<<locations.size())-1;
+    std::vector<double> cost(all+1,(std::numeric_limits<double>::max)());
+    std::vector<unsigned> last(all+1);
+    cost[0] = 0;
+    // Match reference locations to unique targets. Repeated locations can
+    // represent several starting plots on the same source island.
+    for (unsigned used = 0; used < all; ++used) {
+        size_t count = 0;
+        for (unsigned bits = used; bits; bits &= bits-1) ++count;
+        for (unsigned t = 0; t < locations.size(); ++t) {
+            const unsigned bit = 1u<<t;
+            if (used & bit) continue;
+            const double distance = cost[used]+StartDistanceSquared(locations[count],startingLayoutTargets_[t]);
+            if (distance >= cost[used|bit]) continue;
+            cost[used|bit] = distance;
+            last[used|bit] = t;
+        }
+    }
+    std::vector<size_t> indices(locations.size());
+    unsigned used = all;
+    for (size_t i = indices.size(); i > 0; --i) {
+        const unsigned t = last[used];
+        indices[i-1] = t;
+        used ^= 1u<<t;
+    }
+    return indices;
+}
+
+std::vector<MapGenConnections::XY> RandomMapGenerator::MatchStartingTargets(
+    const std::vector<MapGenConnections::XY>& locations) const
+{
+    std::vector<MapGenConnections::XY> targets;
+    for (const size_t i : MatchStartingTargetIndices(locations)) targets.push_back(startingLayoutTargets_[i]);
+    return targets;
+}
+
+std::vector<uint8_t> RandomMapGenerator::SpatialStartingTeams(const std::vector<MapGenConnections::XY>& locations) const
+{
+    const auto count = MapGenControls::StartingTeamCount(startingDistribution_,static_cast<int>(locations.size()));
+    if (!count) return {};
+    std::vector<uint8_t> teams;
+    const auto groupSize = locations.size()/count;
+    for (const size_t i : MatchStartingTargetIndices(locations)) teams.push_back(static_cast<uint8_t>(1+i/groupSize));
+    return teams;
+}
+
+bool RandomMapGenerator::NeedsTeamConnections() const
+{
+    return config_.connectivity > 50 && !config_.editorSelection[0]
+        && MapGenControls::StartingTeamCount(startingDistribution_,config_.playerCount) > 0;
+}
+
+void RandomMapGenerator::CreateStartingPoints(const MapGenConnections::Snapshot* proposedTerrain)
+{
+    if (!cellSlots_ || !workCells_ || !startingAreas_.empty() || config_.playerCount == 0) return;
+    const auto live = proposedTerrain ? MapGenConnections::Snapshot{} : CaptureTerrainConnections();
+    const auto& scene = proposedTerrain ? *proposedTerrain : live;
+    auto plan = DraftStartingAreas(scene);
+    if (plan.anchors.empty()) return;
+    if (UsesIslandTeams()) plan.teams = ChooseIslandTeams(scene,plan.anchors);
+    CommitStartingAreas(std::move(plan),scene);
+}
+
+void RandomMapGenerator::PreferRaisedStartingPoints()
+{
+    if (startingAreas_.empty() || !globalOptions_.cliffDensity || config_.editorSelection[0]
+        || UsesIslandWaterLayout(config_.landType)) return;
+
+    // Early flat reservations guarantee space during height-field assembly.
+    // Now that the ramps exist, consider the same full footprints on natural
+    // high ground. Keep the early plan unless every player still fits.
+    const auto scene = CaptureTerrainConnections(true,false);
+    const auto reachable = MapGenConnections::ReachableUpperGround(scene);
+    if (reachable.size() < static_cast<size_t>(config_.startingArea)) return;
+    auto plan = DraftStartingAreas(scene,{},{},&reachable);
+    if (plan.anchors.size() != startingAreas_.size()
+        || std::none_of(plan.anchors.begin(),plan.anchors.end(),[&](const auto& at) { return reachable.count(at); })) return;
+    plan.teams = SpatialStartingTeams(plan.anchors);
+    if (NeedsTeamConnections()) {
+        const MapGenConnections::WheelNetwork wheel(scene,OccupiedLandCells(scene));
+        for (const auto& group : IslandConnectionTargets(scene,wheel,&plan)) {
+            if (group.empty()) continue;
+            const int component = wheel.Component(group.front());
+            if (component < 0 || std::any_of(group.begin(),group.end(),[&](const auto at) { return wheel.Component(at) != component; }))
+                return;
+        }
+    }
+    CommitStartingAreas(std::move(plan),scene);
+}
+
+RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
+    const MapGenConnections::Snapshot& scene, const std::vector<int>& requestedSlots,
+    const std::vector<IslandRelief>& relief, const std::set<MapGenConnections::XY>* preferredCenters)
+{
+    using MapGenConnections::XY;
+    const int area = config_.startingArea, players = config_.playerCount;
+    if (players < 1 || players > MapGenControls::MaximumPlayers
+        || area < MapGenControls::MinimumStartingArea || area > cellCount_ / players) return {};
+    const int side = size_.workSide;
+    const int crestArea = MapGenControls::StartingCrestArea(area);
+    const auto index = [side](XY at) { return at.first + side * at.second; };
+    const auto& selection = config_.editorSelection;
+    std::vector<int8_t> floor(static_cast<size_t>(side) * side, -1);
+    std::vector<uint8_t> pavement(floor.size());
+    for (const auto& entry : scene.cells) {
+        const auto at = entry.first;
+        const auto& cell = entry.second;
+        if (selection[0] && (at.first < selection[0] || at.second < selection[1]
+            || at.first > selection[2] || at.second > selection[3])) continue;
+        const CellStruct coords{static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)};
+        const bool road = scene.roadShapes.count(cell.tile) != 0;
+        if (!IsWithinUsableArea(coords,true) || (cell.locked && !road) || cell.overlay >= 0
+            || !IsBuildableStartingSurface(scene,cell)) continue;
+        const int source = relief.empty() ? 0 : SourceIslandAt(at,0);
+        if (source && relief[source] != IslandRelief::Flat && cell.level != baseLevel_+4) continue;
+        floor[index(at)] = static_cast<int8_t>(cell.level);
+        pavement[index(at)] = road;
+    }
+    const auto level = [&](XY at) {
+        if (at.first < 1 || at.first >= side-1 || at.second < 1 || at.second >= side-1) return -1;
+        return static_cast<int>(floor[index(at)]);
+    };
+    constexpr XY cardinal[] = {{1,0},{-1,0},{0,1},{0,-1}};
+    const auto add = [](XY a, XY b) { return XY{a.first+b.first,a.second+b.second}; };
+    std::vector<int> clearance(floor.size(),0);
+    std::vector<XY> frontier;
+    // A single distance transform ranks the centers. The exact footprint
+    // and its height are still checked before it reserves any cells.
+    for (const auto& entry : scene.cells) {
+        const auto at = entry.first;
+        const int datum = level(at);
+        if (datum < 0) continue;
+        if (std::any_of(std::begin(cardinal), std::end(cardinal), [&](XY d) { return level(add(at,d)) != datum; })) {
+            clearance[index(at)] = 1;
+            frontier.push_back(at);
+        }
+    }
+    std::vector<XY> centers;
+    for (size_t i = 0; i < frontier.size(); ++i) {
+        const XY at = frontier[i];
+        const int distance = clearance[index(at)], datum = level(at);
+        if (distance >= kStartClearOuter+1) centers.push_back(at);
+        for (const auto d : cardinal) {
+            const XY next = add(at,d);
+            if (level(next) != datum || clearance[index(next)]) continue;
+            clearance[index(next)] = distance + 1;
+            frontier.push_back(next);
+        }
+    }
+
+    std::vector<uint8_t> raisedRoom;
+    if (preferredCenters) {
+        // One walk per buildable shelf avoids growing a candidate plot
+        // repeatedly on a ridge whose entire floor is too small.
+        raisedRoom.resize(floor.size());
+        for (const auto at : *preferredCenters) {
+            const int datum = level(at);
+            if (datum <= scene.baseLevel || raisedRoom[index(at)]) continue;
+            std::vector<XY> shelf{at};
+            raisedRoom[index(at)] = 1;
+            for (size_t i = 0; i < shelf.size(); ++i) for (const auto d : cardinal) {
+                const auto next = add(shelf[i],d);
+                if (level(next) != datum || raisedRoom[index(next)]) continue;
+                raisedRoom[index(next)] = 1;
+                shelf.push_back(next);
+            }
+            if (shelf.size() >= static_cast<size_t>(crestArea))
+                for (const auto cell : shelf) raisedRoom[index(cell)] = 2;
+        }
+        if (std::none_of(centers.begin(),centers.end(),[&](XY at) {
+            return raisedRoom[index(at)] == 2 && preferredCenters->count(at);
+        })) return {};
+    }
+
+    // The squared-distance order supplies an exact, connected footprint.
+    // A few slight stretches fit curved shores without giving players long
+    // strips of ground. Every shape includes the same level central apron.
+    const int radius = static_cast<int>(std::ceil(std::sqrt(area))) + 1;
+    std::vector<std::vector<XY>> footprints;
+    for (int direction : {-1,0,1,2,3}) {
+        const auto rank = [&](XY at) {
+            const int x = 2*at.first-1, y = 2*at.second-1;
+            if (std::abs(x) <= 2*kStartClearOuter+1 && std::abs(y) <= 2*kStartClearOuter+1) return -1;
+            if (direction < 0) return 3*(x*x+y*y);
+            if (direction == 0) return 2*x*x+4*y*y;
+            if (direction == 1) return 4*x*x+2*y*y;
+            const int along = direction == 2 ? x+y : x-y;
+            const int across = direction == 2 ? x-y : x+y;
+            return along*along+2*across*across;
+        };
+        std::vector<XY> offsets;
+        for (int dy = -radius; dy <= radius+1; ++dy)
+            for (int dx = -radius; dx <= radius+1; ++dx) offsets.emplace_back(dx,dy);
+        const auto less = [&](XY a,XY b) { return std::make_pair(rank(a),a) < std::make_pair(rank(b),b); };
+        std::partial_sort(offsets.begin(),offsets.begin()+area,offsets.end(),less);
+        offsets.resize(area);
+        footprints.push_back(std::move(offsets));
+    }
+    StartingAreaPlan plan;
+    auto& mask = plan.mask;
+    mask.resize(floor.size());
+    std::vector<uint32_t> visited;
+    uint32_t visit = 0;
+    const auto growFloor = [&](XY origin, int plotSize, int searchRadius, std::vector<XY>& cells) {
+        const int datum = level(origin);
+        if (visited.empty()) visited.resize(floor.size());
+        ++visit;
+        using Neighbor = std::pair<int,XY>;
+        std::priority_queue<Neighbor,std::vector<Neighbor>,std::greater<Neighbor>> next;
+        const auto offer = [&](XY at) {
+            const int x = at.first-origin.first, y = at.second-origin.second;
+            if (x < -searchRadius || x > searchRadius+1 || y < -searchRadius || y > searchRadius+1
+                || level(at) != datum || mask[index(at)] || visited[index(at)] == visit) return;
+            visited[index(at)] = visit;
+            const int dx = 2*x-1, dy = 2*y-1;
+            next.emplace(dx*dx+dy*dy,at);
+        };
+        for (const auto at : cells) visited[index(at)] = visit;
+        for (const auto at : cells) for (const auto delta : cardinal) offer(add(at,delta));
+        while (!next.empty() && cells.size() < static_cast<size_t>(plotSize)) {
+            const auto at = next.top().second;
+            next.pop();
+            cells.push_back(at);
+            for (const auto delta : cardinal) offer(add(at,delta));
+        }
+        return cells.size() == static_cast<size_t>(plotSize);
+    };
+    const int searchRadius = static_cast<int>(std::ceil(std::sqrt(area)*.68));
+    const auto fitCoastalArea = [&](XY origin, std::vector<XY>& cells) {
+        // The apron seeds the contiguous plot. Water and beach can sit
+        // inside its outline without contributing to its area.
+        cells.clear();
+        const int datum = level(origin);
+        const auto& core = footprints.front();
+        for (int i = 0; i < MapGenControls::MinimumStartingArea; ++i) {
+            const auto at = add(origin,core[i]);
+            if (level(at) != datum || mask[index(at)]) return false;
+            cells.push_back(at);
+        }
+        if (!growFloor(origin,area,searchRadius,cells)) return false;
+        // Bound the offset of the centroid and the ratio of the principal
+        // axes. A narrow neck or a bay cannot turn this into a long strip.
+        double xSum = 0, ySum = 0, xx = 0, yy = 0, xy = 0;
+        for (const auto at : cells) {
+            const double x = at.first-origin.first-.5, y = at.second-origin.second-.5;
+            xSum += x;
+            ySum += y;
+            xx += x*x;
+            yy += y*y;
+            xy += x*y;
+        }
+        const double a = xx-xSum*xSum/area, b = yy-ySum*ySum/area, c = xy-xSum*ySum/area;
+        return std::hypot(xSum,ySum) <= area*searchRadius*.30
+            && std::hypot(a-b,2*c) <= (a+b)*.36;
+    };
+    struct StartingAreaDraft {
+        XY anchor;
+        std::vector<XY> cells;
+    };
+    constexpr int TemplateAttempts = 3;
+    const bool islandLayout = UsesIslandWaterLayout(config_.landType);
+    const auto pack = [&](const std::vector<XY>& points, int count, int plotSize, const std::vector<XY>& targets) {
+        std::vector<StartingAreaDraft> best;
+        if (plotSize > cellCount_/count) return best;
+        for (int attempt = 0; attempt <= TemplateAttempts && static_cast<int>(best.size()) < count; ++attempt) {
+            std::vector<StartingAreaDraft> draft;
+            std::fill(mask.begin(),mask.end(),0);
+            for (int player = 0; player < count; ++player) {
+                const auto score = [&](XY at) {
+                    int separation = draft.empty() ? 0 : StartDistanceSquared(at,draft.front().anchor);
+                    for (const auto& old : draft) separation = (std::min)(separation,StartDistanceSquared(at,old.anchor));
+                    const int depth = (std::min)(radius,clearance[index(at)]);
+                    const auto random = CoordHash(at.first,at.second,config_.mapRngSeed ^ (0xA55E11u + attempt));
+                    // Edge-first packing can leave room for another full
+                    // footprint on the same island once the best core is taken.
+                    const bool edgeFirst = attempt >= 2;
+                    const int depthWeight = edgeFirst ? -2 : attempt == 1 ? 8 : 3;
+                    // Targeted layouts already prove every plot below. Once
+                    // a candidate has a good apron, lean toward its target
+                    // instead of pulling it toward the depth maximum.
+                    const int comfort = targets.empty() || islandLayout ? (std::min)(depth,(radius*3)/5+1) : depth;
+                    const int distanceWeight = targets.empty() ? 16
+                        : islandLayout && startingDistribution_ == MapGenControls::StartDistribution::Spread ? 2 : 8;
+                    const int targetWeight = (attempt == 0 ? 2 : 4)-static_cast<int>(islandLayout);
+                    const int targetPenalty = targets.empty() || attempt == TemplateAttempts ? 0
+                        : StartDistanceSquared(at,targets[player])/targetWeight;
+                    return comfort*comfort*depthWeight + (std::min)(separation,16*area)/distanceWeight
+                        + static_cast<int>(random%static_cast<unsigned>(edgeFirst || targets.empty() ? 6*radius : radius))
+                        - targetPenalty;
+                };
+                std::vector<std::pair<int,XY>> candidates;
+                const auto preferred = [&](XY at) {
+                    return preferredCenters && raisedRoom[index(at)] == 2 && preferredCenters->count(at);
+                };
+                for (const auto at : points) {
+                    if (mask[index(at)] || (preferredCenters && level(at) > scene.baseLevel && !preferred(at))) continue;
+                    candidates.emplace_back(score(at),at);
+                }
+                std::sort(candidates.begin(),candidates.end(),std::greater<>{});
+                if (preferredCenters && player == 0)
+                    std::stable_partition(candidates.begin(),candidates.end(),[&](const auto& candidate) {
+                        return preferred(candidate.second);
+                    });
+                const auto fit = [&](XY origin, const auto& shape) {
+                    const int datum = level(origin);
+                    return std::all_of(shape.begin(),shape.end(),[&](XY offset) {
+                        const auto at = add(origin,offset);
+                        return level(at) == datum && !mask[index(at)];
+                    });
+                };
+                std::vector<XY> cells;
+                cells.reserve(plotSize);
+                for (const auto& candidate : candidates) {
+                    const auto at = candidate.second;
+                    // Level pavement is usable at the edge of a base. Keep
+                    // the building apron clear and leave the road out of the
+                    // ore budget, as for the rest of the generated network.
+                    bool clearApron = true;
+                    for (int dy = -kStartClearOuter; dy <= kStartClearOuter+1 && clearApron; ++dy)
+                        for (int dx = -kStartClearOuter; dx <= kStartClearOuter+1; ++dx)
+                            if (pavement[index({at.first+dx,at.second+dy})]) { clearApron = false; break; }
+                    if (!clearApron) continue;
+                    if (attempt == TemplateAttempts) {
+                        if (!fitCoastalArea(at,cells)) continue;
+                    } else {
+                        const auto shape = std::find_if(footprints.begin(),footprints.end(),
+                            [&](const auto& offsets) { return fit(at,offsets); });
+                        if (shape != footprints.end()) {
+                            for (const auto offset : *shape) cells.push_back(add(at,offset));
+                        } else {
+                            // Use the same compact grower as a coastal base
+                            // for an irregular but sufficiently wide crest.
+                            if (!preferred(at) || !fitCoastalArea(at,cells)) {
+                                cells.clear();
+                                continue;
+                            }
+                        }
+                    }
+                    // Keep the compact base shape and reserve additional
+                    // same-grade ground around it on a raised island.
+                    const int reservedArea = preferred(at) ? crestArea : plotSize;
+                    if (reservedArea > area && !growFloor(at,reservedArea,side,cells)) {
+                        cells.clear();
+                        continue;
+                    }
+                    for (const auto point : cells) mask[index(point)] = 1;
+                    draft.push_back({at,std::move(cells)});
+                    break;
+                }
+                if (draft.size() != static_cast<size_t>(player+1)) break;
+            }
+            if (draft.size() > best.size()) best = std::move(draft);
+        }
+        return best;
+    };
+    const bool archipelago = config_.landType == RmLandType::Archipelago;
+    const bool teamContinent = config_.landType == RmLandType::TeamContinent;
+    auto slots = requestedSlots;
+    if (slots.empty() && (archipelago || teamContinent) && !sourceIslandLabels_.empty()) {
+        const size_t expected = archipelago ? static_cast<size_t>(players) : 2;
+        if (primaryIslandIds_.size() != expected) {
+            DiagLog("START-AREA expected=%zu distinct primary islands found=%zu",expected,primaryIslandIds_.size());
+            return {};
+        }
+        for (size_t i = 0; i < expected; ++i) {
+            const int count = archipelago ? 1 : i == 0 ? (players+1)/2 : players/2;
+            slots.insert(slots.end(),count,primaryIslandIds_[i]);
+        }
+    }
+
+    std::vector<StartingAreaDraft> draft;
+    if (slots.empty()) {
+        draft = pack(centers,players,area,startingLayoutTargets_);
+        if (draft.size() != static_cast<size_t>(players)) {
+            DiagLog("START-AREA capacity requested=%d area=%d fitted=%zu",players,area,draft.size());
+            return {};
+        }
+    } else {
+        // Parallel vectors keep the final waypoint order even when several
+        // slots share one physical island and are packed together.
+        std::map<int,std::vector<size_t>> islandSlots;
+        for (size_t i = 0; i < slots.size(); ++i) islandSlots[slots[i]].push_back(i);
+        draft.resize(slots.size());
+        std::vector<XY> locations(slots.size());
+        if (!startingLayoutTargets_.empty()) {
+            for (const auto seed : primaryIslandSeeds_) {
+                const auto island = islandSlots.find(SourceIslandAt(seed,0));
+                if (island == islandSlots.end()) continue;
+                for (const size_t slot : island->second) locations[slot] = seed;
+            }
+        }
+        const auto targets = std::find(locations.begin(),locations.end(),XY{}) == locations.end()
+            ? MatchStartingTargets(locations) : std::vector<XY>{};
+        for (const auto& entry : islandSlots) {
+            const int source = entry.first;
+            std::vector<XY> local;
+            for (const auto at : centers) if (SourceIslandAt(at,0) == source) local.push_back(at);
+            const int count = static_cast<int>(entry.second.size());
+            const bool raised = !relief.empty() && relief[source] != IslandRelief::Flat;
+            const int plotSize = raised ? crestArea : area;
+            std::vector<XY> localTargets;
+            if (!targets.empty())
+                for (const size_t slot : entry.second) localTargets.push_back(targets[slot]);
+            auto fitted = pack(local,count,plotSize,localTargets);
+            if (static_cast<int>(fitted.size()) != count) {
+                DiagLog("START-AREA island=%d requested=%d area=%d fitted=%zu",source,count,plotSize,fitted.size());
+                return {};
+            }
+            for (size_t i = 0; i < fitted.size(); ++i) draft[entry.second[i]] = std::move(fitted[i]);
+        }
+    }
+
+    auto& anchors = plan.anchors;
+    auto& areas = plan.areas;
+    std::fill(mask.begin(),mask.end(),0);
+    for (auto& slot : draft) {
+        const uint8_t player = static_cast<uint8_t>(anchors.size()+1);
+        // The larger plot is fitted as one continuous floor. Only its
+        // inner base is used for the player area and starting resources.
+        for (size_t i = 0; i < slot.cells.size(); ++i)
+            mask[index(slot.cells[i])] = i < static_cast<size_t>(area) ? player : kStartTerrainShoulder+player;
+        slot.cells.resize(area);
+        anchors.push_back(slot.anchor);
+        areas.push_back(std::move(slot.cells));
+    }
+    // Protect a flat shoulder where a cliff can paint its low frames.
+    // The shoulder belongs to the surrounding terrain rather than the base.
+    constexpr int shoulder = 3;
+    for (const auto& cells : areas) for (const auto at : cells)
+        for (int dy = -shoulder; dy <= shoulder; ++dy)
+            for (int dx = -shoulder; dx <= shoulder; ++dx) {
+                const XY next{at.first+dx,at.second+dy};
+                if (level(next) == level(at) && !mask[index(next)]) mask[index(next)] = kStartTerrainShoulder;
+            }
+    return plan;
+}
+
+void RandomMapGenerator::CommitStartingAreas(StartingAreaPlan plan, const MapGenConnections::Snapshot& scene)
+{
+    startAreaMask_ = std::move(plan.mask);
+    startingAreas_ = std::move(plan.areas);
+    startingTeams_ = plan.teams.empty() ? SpatialStartingTeams(plan.anchors) : std::move(plan.teams);
+    SetIslandTeams(plan.anchors,startingTeams_);
+    startingPoints_.clear();
+    startingPointCount_ = static_cast<int>(plan.anchors.size());
+    for (int i = 0; i < startingPointCount_; ++i) {
+        const auto at = plan.anchors[i];
+        const CellStruct coords{static_cast<int16_t>(at.first), static_cast<int16_t>(at.second)};
+        waypoints_[i] = coords;
+        startingPoints_.emplace_back(i,coords);
+        DiagLog("START-AREA player=%d xyz=%d,%d,%d cells=%zu team=%d",i,at.first,at.second,
+            scene.cells.at(at).level,startingAreas_[i].size(),startingTeams_.empty() ? 0 : startingTeams_[i]);
     }
 }
 
@@ -3189,7 +3790,7 @@ bool RandomMapGenerator::FoundationFitsAt(CellStruct base, int level,
             const int16_t y = static_cast<int16_t>(base.Y + row);
 
             MapCell* cell = CellAt(x, y);
-            if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
+            if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0 || IsStartClearArea(x,y))
                 return false;
             if (!IsPlaceholderTile(cell))                 // 0x5955a6 sub_486380
                 return false;

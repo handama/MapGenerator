@@ -79,8 +79,7 @@ void RandomMapGenerator::PlanLandStructure()
     ProtectWoodBridgeLandings();
     // Region assembly owns the inland joins and cliff styling. Recover a
     // remaining defect while the approaches are still free of relief.
-    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
-    if (!inland || AuditTerrainConnections().HardErrors())
+    if (AuditTerrainConnections().HardErrors())
         RefineConnectedTiles(false);
     timing.Mark("landings-and-entry-audit");
     // Main connectivity is final; reserve decorations before hills fragment
@@ -91,6 +90,10 @@ void RandomMapGenerator::PlanLandStructure()
     // solver keeps their real surfaces, including the existing ramp grades.
     CreateDirtRoads();
     timing.Mark("dirt-roads");
+    JoinHighwayTrails();
+    timing.Mark("highway-trail-joins");
+    PlanBridgeRepairHuts();
+    timing.Mark("bridge-repair-huts");
     // Ordinary slopes share actual surface vertices. Cliff faces keep their
     // anchors, rather than reserving a full ring of flat neighbouring cells.
     GenerateOrganicHills();

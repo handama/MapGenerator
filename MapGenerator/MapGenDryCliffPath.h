@@ -2,6 +2,7 @@
 
 #include "MapGenConnections.h"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <tuple>
@@ -18,9 +19,42 @@ namespace MapGenConnections
     }
     using DryCliffGuide = std::map<decltype(DryCliffPortKey({})), int>;
 
-    template<class Links, class Fits>
-    DryCliffGuide BuildDryCliffGuide(MicroCliffEnd goal, const std::vector<int>& slots,
-                                   int depthLimit, Links links, Fits fits)
+    // Both directions of the search use the same native port index. A
+    // frontier port only visits pieces capable of joining it, in tile order.
+    class DryCliffPalette {
+    public:
+        struct Turn { int slot, in; MicroCliffEnd entry, exit; };
+
+        template<class Links>
+        DryCliffPalette(const std::vector<int>& slots, Links links)
+        {
+            for (const int slot : slots) {
+                const auto ends = links(slot);
+                for (int in = 0; in < 2; ++in) {
+                    const Turn turn{slot,in,ends.ends[in],ends.ends[in^1]};
+                    const int entry = Index(turn.entry.dir,turn.entry.side);
+                    const int exit = Index(turn.exit.dir,turn.exit.side);
+                    if (entry == InvalidPort || exit == InvalidPort) continue;
+                    entering_[entry].push_back(turn);
+                    leaving_[exit].push_back(turn);
+                }
+            }
+        }
+
+        const std::vector<Turn>& Entering(MicroCliffEnd at) const { return entering_[Index(at.dir,at.side)]; }
+        const std::vector<Turn>& Before(MicroCliffEnd at) const { return leaving_[Index(at.dir^2,at.side)]; }
+
+    private:
+        static constexpr int InvalidPort = 8;
+        static int Index(int dir, int side) {
+            return dir >= 0 && dir < 4 && side >= 1 && side <= 2 ? 4*(side-1)+dir : InvalidPort;
+        }
+        std::array<std::vector<Turn>,InvalidPort+1> entering_, leaving_;
+    };
+
+    template<class Fits>
+    DryCliffGuide BuildDryCliffGuide(MicroCliffEnd goal, const DryCliffPalette& palette,
+                                   int depthLimit, Fits fits)
     {
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
         DryCliffGuide distance;
@@ -30,37 +64,44 @@ namespace MapGenConnections
             const auto at = queue[i];
             const int cost = distance.at(DryCliffPortKey(at));
             if (cost >= depthLimit) continue;
-            for (int slot : slots) for (int in = 0; in < 2; ++in) {
-                const auto ends = links(slot);
-                const auto& out = ends.ends[in ^ 1];
-                if (out.dir != (at.dir ^ 2) || out.side != at.side) continue;
-                const int x = at.x + dx[at.dir] - out.x, y = at.y + dy[at.dir] - out.y;
-                if (!fits(slot, x, y)) continue;
-                auto before = ends.ends[in];
+            for (const auto& turn : palette.Before(at)) {
+                const int x = at.x + dx[at.dir] - turn.exit.x, y = at.y + dy[at.dir] - turn.exit.y;
+                auto before = turn.entry;
                 before.x += x;
                 before.y += y;
-                if (distance.emplace(DryCliffPortKey(before), cost + 1).second) queue.push_back(before);
+                const auto key = DryCliffPortKey(before);
+                // The reverse search visits each port at its shortest
+                // distance. A second footprint cannot improve that guide.
+                if (distance.count(key) || !fits(turn.slot, x, y)) continue;
+                distance.emplace(key, cost + 1);
+                queue.push_back(before);
             }
         }
         return distance;
     }
 
-    template<class Links, class Frames, class Fits, class Accept>
-    bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const std::vector<int>& slots,
-                         int depthLimit, int& budget, Links links, Frames frames, Fits fits, Accept accept,
+    template<class Links, class Fits>
+    DryCliffGuide BuildDryCliffGuide(MicroCliffEnd goal, const std::vector<int>& slots,
+                                   int depthLimit, Links links, Fits fits)
+    {
+        return BuildDryCliffGuide(goal,DryCliffPalette(slots,links),depthLimit,fits);
+    }
+
+    template<class Frames, class Fits, class Accept>
+    bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const DryCliffPalette& palette,
+                         int depthLimit, int& budget, Frames frames, Fits fits, Accept accept,
                          const DryCliffGuide* guide = nullptr)
     {
         if (budget <= 0) return false;
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
         const auto key = DryCliffPortKey;
-        const auto advance = [&](const DryCliffStep& step) {
-            auto end = links(step.slot).ends[step.in ^ 1];
+        const auto advance = [&](const DryCliffStep& step, MicroCliffEnd end) {
             end.x += step.x + dx[end.dir];
             end.y += step.y + dy[end.dir];
             end.dir ^= 2;
             return end;
         };
-        const auto computed = guide ? DryCliffGuide{} : BuildDryCliffGuide(goal, slots, depthLimit, links, fits);
+        const auto computed = guide ? DryCliffGuide{} : BuildDryCliffGuide(goal, palette, depthLimit, fits);
         const auto& distance = guide ? *guide : computed;
         const auto first = distance.find(key(start));
         if (first == distance.end()) return false;
@@ -76,15 +117,13 @@ namespace MapGenConnections
             if (cost == distance.end() || depth + cost->second > limit || !visited.insert(key(at)).second) return false;
             struct Choice { DryCliffStep step; MicroCliffEnd next; int remaining; };
             std::vector<Choice> choices;
-            for (int slot : slots) for (int in = 0; in < 2; ++in) {
-                const auto entry = links(slot).ends[in];
-                if (entry.dir != at.dir || entry.side != at.side) continue;
-                const DryCliffStep step{slot, in, at.x - entry.x, at.y - entry.y};
-                if (!fits(slot, step.x, step.y)) continue;
-                const auto next = advance(step);
+            for (const auto& turn : palette.Entering(at)) {
+                const DryCliffStep step{turn.slot,turn.in,at.x-turn.entry.x,at.y-turn.entry.y};
+                const auto next = advance(step,turn.exit);
                 const auto remaining = distance.find(key(next));
-                if (remaining == distance.end() || depth + 1 + remaining->second > limit) continue;
-                const auto& footprint = frames(slot);
+                if (remaining == distance.end() || depth + 1 + remaining->second > limit
+                    || !fits(step.slot, step.x, step.y)) continue;
+                const auto& footprint = frames(step.slot);
                 if (std::any_of(footprint.begin(), footprint.end(), [&](const auto& f) {
                     return occupied.count({step.x + f.x, step.y + f.y}) != 0;
                 })) continue;
@@ -107,5 +146,13 @@ namespace MapGenConnections
         for (; limit <= depthLimit && budget > 0; ++limit)
             if (solve(solve, start, 0)) return true;
         return false;
+    }
+
+    template<class Links, class Frames, class Fits, class Accept>
+    bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const std::vector<int>& slots,
+                         int depthLimit, int& budget, Links links, Frames frames, Fits fits, Accept accept,
+                         const DryCliffGuide* guide = nullptr)
+    {
+        return FindDryCliffPath(start,goal,DryCliffPalette(slots,links),depthLimit,budget,frames,fits,accept,guide);
     }
 }

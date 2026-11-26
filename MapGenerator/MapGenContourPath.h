@@ -4,6 +4,7 @@
 #include "MapGenPathStyle.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <set>
 #include <utility>
@@ -129,27 +130,82 @@ namespace MapGenContours
         return legal && result.back()==b?result:std::vector<Point>{};
     }
 
-    inline bool VaryCells(std::set<Point>& cells,uint32_t seed,int range=8,int window=20,int phase=-1,int phases=1)
+    inline std::vector<Point> OutsideRim(const std::set<Point>& cells,std::set<Point>* vertices = nullptr,
+                                         bool requireSimple = false)
     {
-        if(cells.size()<20)return false;
-        std::map<Point,Point> edges;
         const int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
+        std::map<Point,std::vector<std::pair<Point,int>>> edges;
+        std::set<std::pair<Point,Point>> unused;
         for(const auto p:cells)for(int d=0;d<4;++d) {
             if(cells.count({p.first+dx[d],p.second+dy[d]}))continue;
             const Point corners[4]={{p.first,p.second},{p.first+1,p.second},{p.first+1,p.second+1},{p.first,p.second+1}};
-            if(!edges.emplace(corners[d],corners[(d+1)%4]).second)return false;
+            const auto a = corners[d], b = corners[(d+1)%4];
+            if (requireSimple && edges.count(a)) return {};
+            edges[a].emplace_back(b,d);
+            unused.emplace(a,b);
+            if (vertices) vertices->insert(a);
         }
-        if(edges.size()<8)return false;
-        std::vector<Point> boundary{edges.begin()->first};
-        while(boundary.size()<=edges.size()) {
-            const auto found=edges.find(boundary.back());if(found==edges.end())return false;
-            if(found->second==boundary.front())break;boundary.push_back(found->second);
+        std::vector<Point> largest;
+        int64_t largestArea = 0;
+        while (!unused.empty()) {
+            const auto start = unused.begin()->first;
+            auto at = start;
+            std::vector<Point> loop;
+            int direction = -1;
+            int64_t twiceArea = 0;
+            do {
+                const auto available = edges.find(at);
+                if (available == edges.end()) break;
+                int best = 4, nextDirection = -1;
+                Point next{};
+                for (const auto& step : available->second) {
+                    if (!unused.count({at,step.first})) continue;
+                    const int turn = direction < 0 ? 0 : (direction+5-step.second)%4;
+                    if (turn >= best) continue;
+                    best = turn;
+                    nextDirection = step.second;
+                    next = step.first;
+                }
+                if (nextDirection < 0) break;
+                unused.erase({at,next});
+                loop.push_back(at);
+                twiceArea += int64_t(at.first)*next.second-int64_t(next.first)*at.second;
+                direction = nextDirection;
+                at = next;
+            } while (at != start);
+            if (at == start && twiceArea > largestArea) {
+                largestArea = twiceArea;
+                largest = std::move(loop);
+            }
         }
-        if(boundary.size()!=edges.size())return false;
+        if (requireSimple && largest.size() != edges.size()) return {};
+        return largest;
+    }
+
+    inline bool VaryCells(std::set<Point>& cells,uint32_t seed,int range=8,int editLength=20,int phase=-1,int phases=1,
+                          const std::function<bool(Point,bool)>& canChange = {}, bool targetSustained = false)
+    {
+        if(cells.size()<20)return false;
+        const int dx[4]={0,1,0,-1},dy[4]={-1,0,1,0};
+        std::set<Point> edgeVertices;
+        // A proposed player crest can have internal holes. Follow its
+        // exterior and let the height and starting-area proofs check the
+        // full footprint. Callers that replace a whole outline require one
+        // unambiguous loop.
+        auto boundary = OutsideRim(cells,&edgeVertices,!targetSustained);
+        if (boundary.size() < 8) return false;
+        std::vector<std::pair<size_t,size_t>> spans;
+        if (targetSustained) {
+            std::rotate(boundary.begin(),boundary.begin()+seed%boundary.size(),boundary.end());
+            MapGenPathStyle::ForEachSustainedDirection(boundary,false,[&](size_t first,size_t last,const auto&) {
+                spans.emplace_back(first,last);
+            });
+            if (spans.empty()) return false;
+        }
         const auto closedStyle=[&](std::vector<Point> path) {
             if(path.empty())return MapGenPathStyle::Stats{};
             const auto original=path;double reach=0;auto previous=path.back();
-            for(size_t i=0;i<original.size() && reach<10.0;++i) {
+            for(size_t i=0;i<original.size() && reach<MapGenPathStyle::DirectionWindow;++i) {
                 reach+=std::hypot(original[i].first-previous.first,original[i].second-previous.second);
                 path.push_back(original[i]);previous=original[i];
             }
@@ -160,11 +216,21 @@ namespace MapGenContours
             const uint32_t rank=MapGenHills::Hash(attempt,static_cast<int>(cells.size()),seed);
             const int span=static_cast<int>(boundary.size())-6;
             const int first=phase<0?0:span*phase/phases,last=phase<0?span:span*(phase+1)/phases;
-            const int begin=first+rank%(std::max)(1,last-first),length=(std::min)(window,static_cast<int>(boundary.size())-begin-1);
+            int begin=first+rank%(std::max)(1,last-first), length=(std::min)(editLength,static_cast<int>(boundary.size())-begin-1);
+            if (targetSustained) {
+                // Try the detected reaches in a seeded order, switching
+                // sides rather than adding noise along the same bearing.
+                const auto& reach = spans[(seed+attempt/2)%spans.size()];
+                begin = static_cast<int>(reach.first);
+                length = (std::min)((std::max)(editLength,static_cast<int>(reach.second-reach.first)),
+                    static_cast<int>(boundary.size())-begin-1);
+            }
             std::vector<Point> arc(boundary.begin()+begin,boundary.begin()+begin+length+1);
-            const auto path=Reroute(arc,rank,rank%100<45,attempt<4?range:(std::min)(range,4));if(path.empty())continue;
+            const auto choice = targetSustained ? (rank&~1u) | ((seed+attempt)&1u) : rank;
+            const bool returnBend = rank%100<45 && (!targetSustained || attempt >= 4);
+            const auto path=Reroute(arc,choice,returnBend,attempt<4?range:(std::min)(range,4));if(path.empty())continue;
             std::set<Point> reusable(arc.begin(),arc.end());bool clear=true;
-            for(size_t k=1;k+1<path.size();++k)if(edges.count(path[k]) && !reusable.count(path[k]))clear=false;
+            for(size_t k=1;k+1<path.size();++k)if(edgeVertices.count(path[k]) && !reusable.count(path[k]))clear=false;
             if(!clear)continue;
             std::vector<Point> proposedBoundary(boundary.begin(),boundary.begin()+begin);
             proposedBoundary.insert(proposedBoundary.end(),path.begin(),path.end());
@@ -176,11 +242,23 @@ namespace MapGenContours
             auto polygon=arc;polygon.insert(polygon.end(),path.rbegin(),path.rend());
             int l=1000,t=1000,r=-1000,b=-1000;for(const auto p:polygon){l=(std::min)(l,p.first);r=(std::max)(r,p.first);t=(std::min)(t,p.second);b=(std::max)(b,p.second);}
             auto next=cells;
-            for(int y=t;y<b;++y)for(int x=l;x<r;++x)if(Inside(polygon,x+.5,y+.5)) {
-                const Point at{x,y};if(!next.erase(at))next.insert(at);
+            for(int y=t;y<b && clear;++y)for(int x=l;x<r;++x)if(Inside(polygon,x+.5,y+.5)) {
+                const Point at{x,y};
+                const bool raise = !next.count(at);
+                if (canChange && !canChange(at,raise)) { clear=false; break; }
+                if (raise) next.insert(at);
+                else next.erase(at);
             }
+            if (!clear) continue;
             if(next.empty() || std::abs(static_cast<int>(next.size())-static_cast<int>(cells.size()))*100>static_cast<int>(cells.size())*15)continue;
-            bool supported=true;for(const auto p:next){int n=0;for(int d=0;d<4;++d)n+=next.count({p.first+dx[d],p.second+dy[d]})!=0;if(n<2){supported=false;break;}}
+            const auto support = [&](const std::set<Point>& surface,Point at) {
+                int count = 0;
+                for (int d=0;d<4;++d) count += surface.count({at.first+dx[d],at.second+dy[d]}) != 0;
+                return count;
+            };
+            const bool supported = std::all_of(next.begin(),next.end(),[&](Point at) {
+                return support(next,at) >= 2 || (targetSustained && cells.count(at) && support(cells,at) < 2);
+            });
             if(!supported)continue;
             std::set<Point> remaining=next;std::vector<Point> queue{*remaining.begin()};remaining.erase(queue.front());
             for(size_t k=0;k<queue.size();++k)for(int d=0;d<4;++d){const Point at{queue[k].first+dx[d],queue[k].second+dy[d]};if(remaining.erase(at))queue.push_back(at);}

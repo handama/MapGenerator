@@ -112,7 +112,7 @@ void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::
     PrepareLATDensities();
     ScatterLATBlobs(reserved);
     ResetLATDensityFields();
-    ScatterRocks();
+    ScatterRocks(reserved);
 }
 
 void RandomMapGenerator::EnsureShoreBeach()
@@ -136,9 +136,13 @@ void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, 
     {
         const auto& at = entry.first;
         auto* cell = GetCellAt(at.first, at.second);
-        if (!cell || cell->SlopeIndex || cell->OverlayTypeIndex >= 0
+        // Native bridge decks are overlays. ShoreBeachCells already
+        // excludes wet frames and pavement, so paint the dry TMP beneath
+        // every deck without changing its overlay or three-lane alignment.
+        if (!cell || cell->SlopeIndex || (cell->OverlayTypeIndex >= 0
+            && !MapGenBridgeTiles::High(cell->OverlayTypeIndex) && !MapGenBridgeTiles::Low(cell->OverlayTypeIndex))
             || ((cell->AltFlags & AltCellFlags_ContainsBuilding) && !repairHuts.count(at)) || objects.count(at)
-            || IsDirtRoadTile(cell)) continue;
+            || IsDirtRoadTile(cell) || IsPavedRoadTile(cell) || IsPavedRoadEndTile(cell)) continue;
         cell->IsoTileTypeIndex = greenTileIndex_;
         cell->Height = 0;
         painted.push_back(cell);
@@ -352,7 +356,7 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
             size = rng_.Gaussian() * span + mean;
         }
         while (size < 4.0 || size > 80.0);
-        PlaceBlob(cell, tileIndex, F2I64(size), slot, false);
+        PlaceBlob(cell, tileIndex, F2I64(size), slot, false, reserved);
     };
 
     // ---- 3. the LAT pass (0x5a3bea - 0x5a3f0a) ----------------------------
@@ -389,6 +393,7 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
                 || cell->SlopeIndex != 0
                 || cell->OverlayTypeIndex != -1
                 || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0
+                || reserved.count({x,y})
                 || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
                 continue;
 
@@ -425,7 +430,7 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
             std::vector<int> group{index},floor;seen[index]=1;bool dressed=false;
             for(size_t q=0;q<group.size();++q) {
                 const int xx=group[q]%side,yy=group[q]/side;const auto* ground=GetCellAt(xx,yy);
-                if(CanDecorateCoastalFloor(xx,yy)) {
+                if (!reserved.count({xx,yy}) && CanDecorateCoastalFloor(xx,yy)) {
                     floor.push_back(group[q]);dressed|=!IsPlaceholderTile(ground);
                 }
                 for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
@@ -440,7 +445,10 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
                 return CoordHash(a%side,a/side,config_.mapRngSeed^0xC0A57u)<CoordHash(b%side,b/side,config_.mapRngSeed^0xC0A57u);
             });
             const int tile=(CoordHash(seed%side,seed/side,config_.mapRngSeed)&1u)?roughTileIndex_:sandTileIndex_;
-            if(TileCellHasFrame(tile,0))PlaceBlob(GetCellAt(seed%side,seed/side),tile,(std::min)(24,(std::max)(4,static_cast<int>(floor.size())/5)),seed,false);
+            if (TileCellHasFrame(tile,0)) {
+                const int count = (std::min)(24,(std::max)(4,static_cast<int>(floor.size())/5));
+                PlaceBlob(GetCellAt(seed%side,seed/side),tile,count,seed,false,reserved);
+            }
         }
     }
 
@@ -699,7 +707,7 @@ void RandomMapGenerator::PlaceGreenPatches()
     }
 }
 
-void RandomMapGenerator::ScatterRocks()
+void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& reserved)
 {
     if (cellSlots_ == nullptr || workCells_ == nullptr)
         return;
@@ -739,7 +747,8 @@ void RandomMapGenerator::ScatterRocks()
 
             if (!IsPlaceholderTile(cell))                   // 0x5a4328
                 continue;
-            if (cell->SlopeIndex != 0 || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))   // 0x5a4341
+            if (cell->SlopeIndex != 0 || reserved.count({x,y})
+                || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
                 continue;
             // [移植侧] 岩石种子不选在出生点净场 6x6 内。
             if (IsStartClearArea(x, y))
@@ -769,7 +778,7 @@ void RandomMapGenerator::ScatterRocks()
             // (sub_5A3AE0's equivalent is the clean x + (y * slotStride_)); harmless,
             // since +0x3C is cleared per call and only compared for equality.
             PlaceBlob(cell, roughTileIndex_, F2I64(size),
-                      cell->MapCoords + (static_cast<int>(y) << 9), false,
+                      cell->MapCoords + (static_cast<int>(y) << 9), false, reserved,
                       /*avoidStartClear=*/true);   // [移植侧] 岩石避开出生点
         }
     }
@@ -804,7 +813,7 @@ void RandomMapGenerator::ScatterRocks()
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                                    int slotIndex, bool allowLatToLat,
-                                   bool avoidStartClear)
+                                   const std::set<MapGenConnections::XY>& reserved, bool avoidStartClear)
 {
     if (cell == nullptr || count <= 0)
         return;
@@ -876,6 +885,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
     const int16_t seedX = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int16_t seedY = static_cast<int16_t>(
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
+    if (reserved.count({seedX,seedY})) return;
     const bool coastalFloor=CanDecorateCoastalFloor(seedX,seedY);
 
     int nextNode = 0;
@@ -928,6 +938,9 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                 continue;
             if ((nb->AltFlags & AltCellFlags_ContainsBuilding) != 0)
                 continue;                               // FirstObject (+0xE4)
+            // The same reservations that kept the seed off the shore and
+            // cliff backs must also bound the expanding paint frontier.
+            if (reserved.count({nx,ny})) continue;
             if(coastalFloor && (nb->Level!=cell->Level || nb->SlopeIndex
                 || (WorkAt(nx,ny).Byte(69) && !CanDecorateCoastalFloor(nx,ny))))continue;
 
@@ -997,6 +1010,7 @@ int RandomMapGenerator::TreeShoreDistance(const MapCell* cell) const
 double RandomMapGenerator::TreeDensityMultiplier(const MapCell* cell,uint32_t) const
 {
     if(!cell || IsWaterTile(cell) || IsCliffFamilyTile(cell) || IsDirtRoadTile(cell)
+        || IsPavedRoadTile(cell) || IsPavedRoadEndTile(cell)
         || IsHighWoodBridgeClearance(cell->MapCoords&0xffff,static_cast<uint32_t>(cell->MapCoords)>>16))return 0;
     const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
     if (IsWoodBridgeLanding(x,y)) return 0;
@@ -1421,46 +1435,38 @@ void RandomMapGenerator::PruneTerrainTrees()
 }
 
 // ---------------------------------------------------------------------------
-// IsStartClearArea - 出生点净场 6x6 判定（移植侧）。
-//
-// 出生点 2x2（MCV 占地）居中、四周外扩 kStartClearOuter 格 => 边长
-// 2 + 2*kStartClearOuter = 6。CreateStartingPoints 在 AddTiberium 与
-// CreateLATs 之前运行，故矿石、矿柱、树、岩石生成时直接调用它跳过这些格，
-// 不改写已经铺好的 LAT / 地形。
+// The start mask stores player IDs for the configured plots. Values past
+// the grading shoulder identify that player's free expansion land. All
+// three reservations keep ground works away from the protected floor.
 // ---------------------------------------------------------------------------
-bool RandomMapGenerator::IsStartClearArea(int x, int y) const
+bool RandomMapGenerator::IsStartTerrainReserved(int x, int y) const
 {
-    for (const StartingPointRecord& sp : startingPoints_)
-    {
-        if (x >= sp.coords.X - kStartClearOuter
-            && x <= sp.coords.X + kStartClearOuter + 1
-            && y >= sp.coords.Y - kStartClearOuter
-            && y <= sp.coords.Y + kStartClearOuter + 1)
-        {
-            return true;
-        }
-    }
-    return false;
+    return !startAreaMask_.empty() && x >= 0 && y >= 0 && x < size_.workSide && y < size_.workSide
+        && startAreaMask_[x+size_.workSide*y] != 0;
 }
 
-// 矿石/矿柱净场：出生点 2x2 外扩 8 格 => 18x18（默认口径）。
-// 群岛例外：外扩 3 格 => 8x8，这是群岛特有的规则。
-bool RandomMapGenerator::IsOreClearArea(int x, int y) const
+bool RandomMapGenerator::IsStartBuildingApron(int x, int y, const StartingAreaPlan* starts) const
 {
-    static const int kOreClearOuter = 8;              // 默认 18x18
-    static const int kOreClearOuterIsles = 3;         // 群岛 8x8
-    const int outer = (config_.landType == RmLandType::Archipelago)
-                          ? kOreClearOuterIsles
-                          : kOreClearOuter;
-    for (const StartingPointRecord& sp : startingPoints_)
-    {
-        if (x >= sp.coords.X - outer
-            && x <= sp.coords.X + outer + 1
-            && y >= sp.coords.Y - outer
-            && y <= sp.coords.Y + outer + 1)
-        {
-            return true;
-        }
-    }
-    return false;
+    const auto inApron = [&](int sx, int sy) {
+        return x >= sx-kStartClearOuter && x <= sx+kStartClearOuter+1
+            && y >= sy-kStartClearOuter && y <= sy+kStartClearOuter+1;
+    };
+    if (starts) return std::any_of(starts->anchors.begin(),starts->anchors.end(),
+        [&](MapGenConnections::XY at) { return inApron(at.first,at.second); });
+    return std::any_of(startingPoints_.begin(),startingPoints_.end(),
+        [&](const auto& start) { return inApron(start.coords.X,start.coords.Y); });
+}
+
+bool RandomMapGenerator::IsStartClearArea(int x, int y, const StartingAreaPlan* starts) const
+{
+    const auto& mask = starts ? starts->mask : startAreaMask_;
+    if (mask.empty()) return IsStartBuildingApron(x,y,starts);
+    if (x < 0 || y < 0 || x >= size_.workSide || y >= size_.workSide) return false;
+    const auto owner = mask[x+size_.workSide*y];
+    return owner != 0 && owner != kStartTerrainShoulder;
+}
+
+bool RandomMapGenerator::IsStartExpansionArea(int x, int y) const
+{
+    return IsStartTerrainReserved(x,y) && startAreaMask_[x+size_.workSide*y] > kStartTerrainShoulder;
 }

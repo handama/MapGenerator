@@ -111,9 +111,11 @@
     <ClCompile Include="MapGenConnectionAudit.cpp" />
     <ClCompile Include="MapGenRecalc.cpp" />
     <ClCompile Include="MapGenStartpoint.cpp" />
+    <ClCompile Include="MapGenIslandLayout.cpp" />
     <ClCompile Include="MapGenTech.cpp" />
     <ClCompile Include="MapGenTiberium.cpp" />
     <ClCompile Include="MapGenRoads.cpp" />
+    <ClCompile Include="MapGenHighways.cpp" />
     <ClCompile Include="MapGenWoodBridges.cpp" />
     <ClCompile Include="MapGenWaterCliffs.cpp" />
     <ClCompile Include="MapGenCoastalCliffs.cpp" />

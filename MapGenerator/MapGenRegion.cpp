@@ -62,7 +62,7 @@
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::InitRegions()
 {
-    if (waterSourceCodes_.empty() && workCells_ && waterAmount_ > 0) {
+    if (waterSourceCodes_.empty() && workCells_ && (waterAmount_ > 0 || UsesIslandWaterLayout(config_.landType))) {
         waterSourceCodes_.assign(static_cast<size_t>(size_.workSide) * size_.workSide, -1);
         CellIterator source;
         source.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -103,9 +103,8 @@ void RandomMapGenerator::InitRegions()
     }
     // Capture before InitRegions reuses the water work marks. Water provenance
     // and the waterfall apron are immutable across all assembly attempts.
-    const auto land = static_cast<int>(config_.landType);
-    if (regionStageAttempt_ == 0 && (land == 3 || land == 4) && globalOptions_.cliffDensity > 0
-        && waterAmount_ > 0 && waterCliffsIndex_ >= 0 && cellPool_ && workCells_) {
+    if (regionStageAttempt_ == 0 && globalOptions_.cliffDensity > 0
+        && !waterSourceCodes_.empty() && waterCliffsIndex_ >= 0 && cellPool_ && workCells_) {
         beforeRegions_.cells.assign(cellPool_, cellPool_ + cellCount_);
         beforeRegions_.work.assign(workCells_, workCells_ + GetWorkCellCount());
         beforeRegions_.decoration = decorativeTerrain_;
@@ -125,13 +124,7 @@ void RandomMapGenerator::InitRegions()
     // (0x598c8f)
     SeedRegionsFromWaterCells();
 
-    // ---- 5. Grow the body of every water region (0x598c9d - 0x598cfa) ----
-    // isInlandOrMountain is the stage's only land-type dependency: it turns the
-    // pass count into 4 (inland / mountainous) or 5 (everything else), plus one
-    // more when the region covers more than 8000 cells.
-    const int  landType = static_cast<int>(config_.landType);
-    const bool inlandOrMountain = (landType == 3 || landType == 4);  // 0x598cc7
-
+    // Grow the water regions on every initial water layout.
     for (size_t j = 0; j < regions_.size(); ++j)                 // 0x598c9d
     {
         MapRegion* region = regions_[j];
@@ -140,8 +133,7 @@ void RandomMapGenerator::InitRegions()
         if (!region->waterFamily)                                // 0x598cad (byte +0x14)
             continue;
 
-        const int passes = (region->cellCount > 8000)            // 0x598ce4
-                         + (inlandOrMountain ? 0 : 1) + 4;
+        const int passes = 4 + (region->cellCount > 8000);
         GrowRegionBody(region, passes);
         SweepRegionBody(region);                                 // 0x598ceb
     }
@@ -380,6 +372,13 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
     static const int16_t kDirY[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
 
     const int side = size_.workSide;
+    const auto keepsTerrain = [&](int x, int y) {
+        // Merging a small region can transfer its ownership. Existing
+        // terrain plans keep their wall, slopes and approach heights.
+        return (!decorativeTerrain_.empty() && (decorativeTerrain_[x+side*y]&8))
+            || IsReservedWaterfallApron(x,y) || IsReservedTerrainCorridor(x,y)
+            || highwayTerrainReservation_.count({x,y}) != 0;
+    };
 
     // ---- 1. Seed the flood list (0x58c816 - 0x58c89c) ---------------------
     const int seedPacked = cell->MapCoords;
@@ -467,8 +466,7 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = handOver;           // 0x58cdbf
                     w.Byte(75) = 0;                  // 0x58cdc2
-                    // A waterfall compound owns its banks and complete cliff ends.
-                    if(!decorativeTerrain_.empty() && (decorativeTerrain_[x+side*y]&8))continue;
+                    if (keepsTerrain(x,y)) continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cdc6
                     c->Height = 0;                   // 0x58cdc9
                     c->Level = (handLevel != -1) ? handLevel     // 0x58cddd
@@ -522,8 +520,7 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = -1;                 // 0x58cc39
                     w.Byte(75) = 0;                  // 0x58cc3c
-                    // A waterfall compound owns its banks and complete cliff ends.
-                    if(!decorativeTerrain_.empty() && (decorativeTerrain_[x+side*y]&8))continue;
+                    if (keepsTerrain(x,y)) continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cc40
                     c->Height = 0;                   // 0x58cc43
                     c->Level = (nbLevel != -1) ? nbLevel         // 0x58cc56

@@ -13,6 +13,24 @@ namespace MapGenHills
         {2,1,0,1},{1,2,1,0},{0,1,0,1},{1,0,1,0}};
     static constexpr int X[4]={0,1,1,0},Y[4]={0,0,1,1};
 
+    constexpr bool CanBeCoveredByCliff(int terrain)
+    {
+        return terrain == 0 || terrain == 13;
+    }
+
+    template<class TerrainAbove>
+    bool HasCliffBackAbove(int x, int y, int level, const TerrainAbove& terrainAbove)
+    {
+        // Rock four levels higher can cover ground behind it in the same
+        // screen column. Live cells and the packed-map audit share these
+        // offsets even though they read TMP metadata differently.
+        for (int offset : {1,2}) {
+            const int terrain = terrainAbove(x+offset,y+offset,level+4);
+            if (terrain == 7 || terrain == 8 || terrain == 15) return true;
+        }
+        return false;
+    }
+
     inline int Pattern(const int* heights)
     {
         const int low=(std::min)({heights[0],heights[1],heights[2],heights[3]});

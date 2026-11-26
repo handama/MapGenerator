@@ -66,10 +66,8 @@
 // MakeRegions - the "RMG: Making regions" stage of sub_598960, 0x598D44 ..
 // 0x598E1E.
 //
-// The gate is the only land-type dependency: LandType 3 (Inland) / 4
-// (Mountainous) run the whole cliff / region-merge / ramp chain, every other
-// land type jumps straight to the placeholder fill. The vanilla UI / session
-// tail between the gate and the last call is not ported - see the file header.
+// The initial water layout is already settled. All land types now share
+// the same relief, bridge, and shore-connection passes.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::RestoreRegionStageCheckpoint()
 {
@@ -103,6 +101,35 @@ void RandomMapGenerator::RestoreRegionStageCheckpoint()
 void RandomMapGenerator::MakeRegions()
 {
     MapGenTiming::Steps timing("regions");
+    // Engineering takes place on the traced shore before ordinary cliffs
+    // occupy the bridge ramps. Keep the proved route when a separate
+    // region or shore joint needs to be laid out again.
+    if (PlaceDryHighwayWithBanks() || (NeedsHighwayCliffCrossing() && !beforeRegions_.cells.empty() && PlaceWetHighwayWithBanks()))
+        InitRegions();
+    timing.Mark("engineered-highway-crossing");
+    const bool islandRelief = PlanPrimaryIslandRelief();
+    timing.Mark("primary-island-relief");
+    // On a selected island route, survey native bank supports after the
+    // relief and starts have their protected ground. A failed survey leaves
+    // the coast available for the ordinary local or one-ended highway.
+    const bool islandThrough = PrefersIslandHighwaySplit() && elevatedHighwayGuides_.empty()
+        && PlaceWetHighwayWithBanks();
+    if (islandRelief || islandThrough) InitRegions();
+    timing.Mark("optional-island-through-route");
+    // Flat starting areas share the initial grade. Ordinary cliffs and
+    // later hills check this reservation before stamping any native image.
+    CreateStartingPoints();
+    timing.Mark("starting-areas");
+    if (startingAreas_.size() != static_cast<size_t>(config_.playerCount)) return;
+    PlanIslandConnections();
+    timing.Mark("plan-island-connections");
+    if (islandRelief && config_.highwayDensity > 50 && elevatedHighwayGuides_.empty()) {
+        // Reserve the opposite bank using the same native fit as the
+        // later highway pass. Paving here would expose the ramp images to
+        // the ordinary wall fitter and its height-field repairs.
+        PlanWaterBridgeBanks(false, BridgeBankMode::ReserveHighway);
+    }
+    timing.Mark("reserve-island-elevated-bank");
     bool plannedBend = false;
     bool assembled = AssembleRegionTerrain(true, &plannedBend);
     timing.Mark("first-layout");
@@ -148,54 +175,109 @@ void RandomMapGenerator::MakeRegions()
     timing.Mark("layout-recovery");
     regionStageAttempt_ = 0;
     beforeRegions_ = {};
-    const int landType = static_cast<int>(config_.landType);
-    if (landType == 3 || landType == 4) {
+    {
         PlaceWaterCliffs(true);
         timing.Mark("sea-islands");
-        // The contour is complete enough to see both dry and wet chains.
-        // Leave its shallow turns room before assigning bridge landings.
-        RefineCliffContours();
         EnsureShoreBeach();
+        // Finish native shore curves before the relief or route planners
+        // occupy the dry cells needed for their one-cell beach collar.
+        RefineConnectedTiles(true, false, 0, true);
         timing.Mark("contours-and-beach");
-        // The bridge proves its native landings here. CreateDirtRoads seeds
-        // approach roads later, after the rest of the crossing network exists.
-        PlaceHighWoodBridges(false, false);
+        // The island reservation protects complete native images during
+        // region assembly. Now those same images are eligible as bridge
+        // heads. Starts, ramp landings and wheel routes retain their locks.
+        primaryIslandReliefCells_.clear();
+        // Resolve the native shore and cliff shoulders before fitting a
+        // bridgehead. Build the highway approaches in the same transaction,
+        // ahead of the wooden crossings and their detour measurements.
+        const bool preferredHighway = !elevatedHighwayGuides_.empty() || PlacePreferredElevatedHighway();
+        timing.Mark("preferred-elevated-highway");
+        const bool candidatesForBanks = UsesIslandWaterLayout(config_.landType) ? !primaryIslandRelief_.empty()
+            : GetWaterAmount() < 70 && !riverCourses_.empty();
+        if (!preferredHighway && config_.highwayDensity > 50 && !config_.editorSelection[0]
+            && candidatesForBanks) PlanWaterBridgeBanks(false, BridgeBankMode::Highway);
+        PlaceHighways();
+        highwayTerrainReservation_.clear();
+        protectPavedHighwayShoulders_ = false;
+        JoinHighwayApproaches();
+        timing.Mark("highways");
+        // Wood bridges and cliff styling cannot complete a missing paved
+        // route. Let the pipeline reject this layout before fitting either.
+        // The pipeline still checks the final surface on successful maps.
+        const bool needsCore = RequiresCoreHighway();
+        if (needsCore && !MapGenConnections::FindBalancedHighway(CaptureTerrainConnections(),NeedsHighwayCliffCrossing()).Balanced()) {
+            DiagLog("HIGHWAY-CORE unavailable before wooden bridges and cliff styling");
+            return;
+        }
+        const bool noHighway = config_.highwayDensity <= 0 || pavedRoadsIndex_ < 0 || pavedRoadEndsIndex_ < 0;
+        // Real opposing cliffs get first use. If they leave no useful river
+        // crossing, the wooden bridge can still fit its own bank pair.
+        const bool fitWoodBanks = noHighway && candidatesForBanks;
+        // A required elevated link reserves its native heads before
+        // optional bridges. Leave other high crossings ahead of low spans.
+        PlaceRequiredIslandBridges(true);
+        PlaceHighWoodBridges(false, fitWoodBanks);
         timing.Mark("high-bridges");
+        PlaceRequiredIslandBridges();
+        timing.Mark("required-island-crossings");
         PlaceLowBridges();
         timing.Mark("low-bridges");
+        // A usable bridge needs a straight run of native wall at each end.
+        // Give the roads and bridges first choice of those runs. The style
+        // pass works around the occupied heads, approaches and start plots.
+        RefineCliffContours();
+        timing.Mark("cliff-style");
     }
 }
 
 bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* plannedBend, bool reuseWaterContacts)
 {
     MapGenTiming::Steps timing("region-layout", regionStageAttempt_);
+    highwayGuides_.clear();
+    if (elevatedHighwayGuides_.empty()) highwayTerrainReservation_.clear();
+    protectPavedHighwayShoulders_ = !elevatedHighwayGuides_.empty();
+    coreHighwayRamps_ = {};
+    coreHighwayRidge_ = {};
+    dryHighwayBridgeCenter_ = {-1,-1};
+    dryHighwayBridgeBanks_.clear();
     auto started = GetTickCount64();
     const auto profile = [&](const char* stage) {
         const auto now = GetTickCount64();
         DiagLog("REGION-STEP stage=%s attempt=%d ms=%llu", stage, regionStageAttempt_, now - started);
         started = now;
     };
-    // ---- 0x598d55 - 0x598d60: the LandType 3/4 gate ----------------------
-    const int landType = static_cast<int>(config_.landType);
-
-    // At zero cliff density, skip native cliffs, including the original
-    // RebuildRegionBodies map-wide cliffs. CreateHills still adds relief.
-    if ((landType == 3 || landType == 4)
-        && globalOptions_.cliffDensity != 0)
+    // Both continental and island layouts use native cliffs. At zero
+    // density the ordinary slope solver still adds relief.
+    if (globalOptions_.cliffDensity != 0)
     {
-        // ReseedRegions rebuilds the height regions. The old region IDs
-        // cannot be used to merge the new height field.
+        // Fit a recovery crossing on the existing dry plane before
+        // region splitting puts different levels on its ramp approaches.
+        if (designCoreCliffCrossing_ || !elevatedHighwayGuides_.empty()) ReserveCoreHighway();
+        else if (waterAmount_ > 0 && NeedsHighwayCliffCrossing()) ReserveCoreHighway(true);
         RebuildRegionBodies();
         NormalizeTerrainDatum();
         TrimUnwallableCliffRim();
         timing.Mark("height-field");
         profile("height-field");
+        // Let the main route use the same massifs as the rest of the map.
+        // Recovery can reserve a pair of cliff ramps before fitting the other massifs.
+        if (highwayGuides_.empty() && (!NeedsHighwayCliffCrossing() || designCoreCliffCrossing_))
+            ReserveCoreHighway();
+        timing.Mark("reserve-core-highway");
+        // The existing height field can already offer two opposing cliffs.
+        // Shape their heads while the ordinary and wet contours are still free.
+        ReserveDryHighwayBridgeBanks();
+        timing.Mark("reserve-bridge-heads");
         const bool plannedPlateaus = BuildCliffPlateaus(allowBentBanks, reuseWaterContacts);
         timing.Mark("plateaus");
         if (reuseWaterContacts && !plannedPlateaus) return false;
         profile("plateaus");
         if (plannedBend) *plannedBend = std::any_of(plateauWaterContacts_.begin(), plateauWaterContacts_.end(),
             [](const PlateauWaterContact& contact) { return contact.bendStation >= 0; });
+        // New massifs may create a gap where the initial height field had
+        // none. It still gets a planned head before native cliff art is laid.
+        ReserveDryHighwayBridgeBanks();
+        timing.Mark("dry-highway-bridge-banks");
         SmoothCliffShape();
         TrimUnwallableCliffRim();
         EnforceMaxLevelStep();
@@ -233,6 +315,15 @@ bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* planne
         // been disabled here because the extra corners form repeated runs.
         // RoughenCliffEdges();
 
+        // A recovery corridor has already reserved its cut and built both
+        // approaches. Close the pavement before any cliff corner can claim
+        // its three lanes. The native terrain audit still checks the grades.
+        if (coreHighwayRamps_[0].crest.X && highwayGuides_.size() == 1) {
+            const auto& guide = highwayGuides_.front();
+            if (guide.openFirst && guide.openLast && PaveStraightHighway(guide.alongX,guide.line,baseLevel_,true))
+                DiagLog("HIGHWAY-CORE paved reserved grade axis=%c line=%d",guide.alongX ? 'X' : 'Y',guide.line);
+        }
+
         PlaceCliffs();                              // 0x598d7b  sub_578E60
         // [SNAPSHOT-OFF] SaveStageSnapshot("PlaceCliffs");
         CorrectCliffTiles();                        // 0x598d82  sub_5A17F0
@@ -247,6 +338,8 @@ bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* planne
         timing.Mark("cliff-images-and-seams");
         profile("cliff-images");
         // [SNAPSHOT-OFF] SaveStageSnapshot("ResolveTerrainSeams");
+    } else {
+        ReserveCoreHighway();
     }
 
     // ---- 0x598e1a: runs for every land type ------------------------------
@@ -265,32 +358,78 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
     const bool materialized = MaterializePlateauWaterContacts();
     timing.Mark("materialize-water-contacts");
     if (!materialized) return false;
-    const bool inland = config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous;
+    const auto ridgeConflict = [&](const MapGenConnections::Audit& audit) {
+        const auto& ridge = coreHighwayRidge_;
+        constexpr int NativeWallReach = 3;
+        return ridge.origin.first >= 0 && std::any_of(audit.issues.begin(),audit.issues.end(),
+            [&](const MapGenConnections::Issue& issue) {
+                return issue.hard && (issue.code == "cliff_port" || issue.code == "unpainted_height_edge")
+                    && issue.x >= ridge.left-NativeWallReach && issue.x <= ridge.right+NativeWallReach
+                    && issue.y >= ridge.top-NativeWallReach && issue.y <= ridge.bottom+NativeWallReach;
+            });
+    };
+    const auto rejectRidge = [&] {
+        const auto at = coreHighwayRidge_.origin;
+        rejectedHighwayGradeSites_.insert(at);
+        DiagLog("HIGHWAY-CORE replan ridge at=%d,%d",at.first,at.second);
+    };
+    if (regionStageAttempt_ == 0 && coreHighwayRidge_.canRelocate && !beforeRegions_.cells.empty()) {
+        // Try the local seam before opening the map-wide connection search.
+        // A surveyed alternate can move a failed road formation on this same
+        // water layout. On the retry, give normal native repair its full pass.
+        const auto local = RepairTerrainConnections(128,8,MapGenConnections::RepairScope::Cliffs,true);
+        timing.Mark("verify-highway-wall");
+        if (ridgeConflict(local.after)) {
+            rejectRidge();
+            return false;
+        }
+    }
     const auto settle = [&]() {
         MapGenTiming::Steps repair("settle-joints", regionStageAttempt_);
+        const auto localRepair = [&](int candidates = 128, int commits = 8) {
+            return RepairTerrainConnections(candidates,commits,MapGenConnections::RepairScope::All,true);
+        };
+        const auto refine = [&](bool shore) { RefineConnectedTiles(shore,true,0,false,true); };
         RepairRampCliffCorners();
         RepairWaterfallCliffSides();
         // Resolve measured wet/dry conflicts before the general cliff solver
         // tries to connect ports across shore tiles it cannot move.
-        if (inland && RepairCoastalContacts()) RepairTerrainConnections();
+        if (RepairCoastalContacts()) localRepair();
         repair.Mark("coast-before-cliffs");
-        RefineConnectedTiles(false);
+        refine(false);
         repair.Mark("cliff-refinement");
         RepairWaterfallCliffSides();
-        RefineConnectedTiles(true);
+        refine(true);
         repair.Mark("shore-refinement");
-        auto closure = RepairTerrainConnections();
+        auto closure = localRepair();
         if (closure.after.Count("cliff_shore_clearance") && RepairCoastalContacts())
-            closure = RepairTerrainConnections();
+            closure = localRepair();
         repair.Mark("joint-repair");
         // A replacement near a waterfall may expose a second dependent join.
         // Retry only unresolved layouts through the same transaction checker.
+        const auto geometry = [&] {
+            uint64_t hash = 14695981039346656037ULL;
+            CellIterator cells;
+            cells.Reset(cellSlots_,size_.mapWidth,slotStride_);
+            while (const auto* cell = cells.Next()) {
+                const uint64_t image = cell->IsoTileTypeIndex | (uint64_t(cell->Height) << 16)
+                    | (uint64_t(cell->Level) << 24) | (uint64_t(cell->SlopeIndex) << 32);
+                hash = (hash ^ image) * 1099511628211ULL;
+            }
+            return hash;
+        };
         for (int retry = 0; retry < 2 && closure.after.HardErrors() > 0; ++retry) {
-            RefineConnectedTiles(false);
+            const auto prior = geometry();
+            refine(false);
             RepairWaterfallCliffSides();
-            RefineConnectedTiles(true);
+            refine(true);
             EnsureShoreBeach();
-            closure = RepairTerrainConnections(512, 16);
+            if (geometry() == prior) {
+                DiagLog("REGION-JOINT unchanged attempt=%d retry=%d hard=%d", regionStageAttempt_,retry,closure.after.HardErrors());
+                repair.Mark("unchanged-joint-retry");
+                break;
+            }
+            closure = localRepair(256,16);
             repair.Mark("joint-retry");
         }
         EnsureShoreBeach();
@@ -312,6 +451,15 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
         }
         if(chosen<0)break;
         const auto& failed=rampTransactions_[chosen];
+        if (std::any_of(coreHighwayRamps_.begin(),coreHighwayRamps_.end(),[&](const CoreHighwayRamp& ramp) {
+            return ramp.crest.X == failed.x && ramp.crest.Y == failed.y;
+        })) {
+            // Removing a required ramp can close the wall but leaves the
+            // core road broken. Try a different mouth on the same water.
+            rejectedHighwayGradeSites_.emplace(failed.x,failed.y);
+            DiagLog("HIGHWAY-CORE replan failed ramp at=%d,%d hard=%d",failed.x,failed.y,closure.after.HardErrors());
+            return false;
+        }
         std::vector<uint8_t> removed(rampTransactions_.size(),0);removed[chosen]=1;
         std::set<std::pair<int,int>> touched;
         const auto include=[&](size_t i){for(const auto& old:rampTransactions_[i].before)touched.emplace(old.cell.MapCoords&0xffff,static_cast<uint32_t>(old.cell.MapCoords)>>16);};
@@ -345,9 +493,10 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback)
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
     // Reject a broken port while region planning can still choose a different
     // layout. Spawns, roads and relief would otherwise occupy the repair area.
-    if (inland && closure.after.HardErrors()) {
+    if (closure.after.HardErrors()) {
         const auto first = std::find_if(closure.after.issues.begin(), closure.after.issues.end(),
             [](const MapGenConnections::Issue& issue) { return issue.hard; });
+        if (ridgeConflict(closure.after)) rejectRidge();
         DiagLog("REGION-LAYOUT rejected attempt=%d hard=%d code=%s xy=%d,%d",
             regionStageAttempt_, closure.after.HardErrors(), first->code.c_str(), first->x, first->y);
         return false;

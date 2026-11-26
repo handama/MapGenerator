@@ -26,6 +26,17 @@
             "a right-angle native chain has explicit longer travel, angled length and transverse extent");
         Check(stair.smoothedDetour<1.06 && stair.angleShare<.10,
             "smoothing prevents digital diagonal raster steps from claiming false native curvature");
+        const auto publishedRuns = [](const std::vector<Point>& line,bool closed = false) {
+            int runs = 0;
+            MapGenPathStyle::ForEachSustainedDirection(line,closed,[&](size_t,size_t,const auto&) { ++runs; });
+            return runs;
+        };
+        const std::vector<Point> irregularStair{{0,0},{2,1},{2,2},{5,3},{6,5},{8,6},{10,9},{13,10},{15,13}};
+        const std::vector<Point> closedRectangle{{4,0},{20,0},{20,5},{0,5},{0,0},{4,0}};
+        Check(publishedRuns(diagonal) > 0 && publishedRuns(irregularStair) > 0 && publishedRuns(dogleg) > 0,
+            "published sustained directions use the existing score for irregular turns");
+        Check(publishedRuns(openReturn) == 0 && publishedRuns(closedRectangle,true) >= 2,
+            "a real bend passes and closed straight stretches survive a split start");
         const std::vector<Point> mixed{{0,0},{15,0},{15,6},{22,6},{22,7},{34,7}};
         const auto original=MapGenPathStyle::Analyze(mixed);
         Check(original.monotonous>0 && original.monotonous<original.windows,"local windows expose long runs even when the whole path changes direction");

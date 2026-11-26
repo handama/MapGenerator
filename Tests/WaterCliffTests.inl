@@ -177,6 +177,9 @@
         AuditIslandShoreCell(scene, {1, 2}, scene.cells.at({1, 2}), audit);
         Check(audit.HardErrors() == 1 && audit.Count("island_shore_gap") == 1,
             "an exposed island shelf is a shoreline defect even beside a connected lower floor");
+        Audit readback;
+        AuditShoreCoverage(scene, readback);
+        Check(readback.Count("unbanked_land_edge") == 5, "saved terrain needs no island marks to expose a missing shoreline");
         Shape shore = water;
         shore.tile = 89;
         shore.kind = Kind::Shore;
@@ -185,6 +188,22 @@
         Audit covered;
         AuditIslandShoreCell(scene, {1, 2}, scene.cells.at({1, 2}), covered);
         Check(!covered.HardErrors(), "a native shoreline frame closes the bare water edge");
+
+        Snapshot clipped;
+        clipped.mapWidth = clipped.mapHeight = 10;
+        clipped.shapes[water.tile] = water;
+        for (int x = 1; x <= 20; ++x) for (int y = 1; y <= 20; ++y)
+            if (!OutsideMap(clipped,{x,y})) clipped.cells[{x,y}] = {water.tile,0,2};
+        clipped.cells.at({19,10}).tile = 493;
+        clipped.cells.at({18,10}).tile = 493;
+        Check(RepairUnbankedMapEdge(clipped) == 2, "a clipped, shoreless remnant is flooded before relief is assigned");
+        Audit shoreline;
+        AuditShoreCoverage(clipped,shoreline);
+        Check(!shoreline.HardErrors(), "the clipped repair removes the actual bare land edge");
+        for (auto& entry : clipped.cells) entry.second.tile = 0;
+        clipped.cells.at({19,10}).tile = water.tile;
+        clipped.cells.at({18,10}).tile = water.tile;
+        Check(RepairUnbankedMapEdge(clipped) == 2, "a small unbanked water pocket can be filled against a real map edge");
     }
 
     void WaterCliffIslands()
@@ -232,15 +251,56 @@
             }
             Check(map->AuditTerrainConnections().HardErrors()==0,"wet-front/common-back cliff banks are legal before bridge discovery");
             WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/wood-"+std::to_string(axis)+"-before.state");
+            if (map->TileCellHasFrame(map->bridgeSetIndex_, 0) && map->TileCellHasFrame(map->pavedRoadEndsIndex_, 0)) {
+                using namespace MapGenConnections;
+                // Use the original wet cliff banks to exercise the direct
+                // concrete placement before the wooden pass writes anything.
+                const auto coast = map->CaptureTerrainConnections();
+                const auto concrete = map->SurveyElevatedBridges(coast, CheckScene(coast), true);
+                bool fits = false;
+                for (const auto& layout : concrete.layouts) {
+                    if (!layout.water) continue;
+                    const auto& a = concrete.sites[layout.a];
+                    const auto& b = concrete.sites[layout.b];
+                    if (a.head.x != heads[0][0] || a.head.y != heads[0][1]
+                        || b.head.x != heads[1][0] || b.head.y != heads[1][1]) continue;
+                    Snapshot staged;
+                    if (!map->StageElevatedBridge(coast, a, b, layout.length, true, staged)) continue;
+                    for (const auto* site : {&a, &b}) {
+                        const auto& direction = Heads[site->direction];
+                        const int slot = direction.dx ? (direction.dx > 0 ? 2 : 0) : (direction.dy > 0 ? 1 : 3);
+                        const int x = site->head.x+direction.entryX-std::abs(direction.dy);
+                        const int y = site->head.y+direction.entryY-std::abs(direction.dx);
+                        const auto& cap = staged.roadShapes.at(map->pavedRoadEndsIndex_+slot);
+                        for (const auto& frame : cap.frames) {
+                            auto& cell = staged.cells.at({x+frame.x, y+frame.y});
+                            cell.tile = cap.tile;
+                            cell.sub = frame.sub;
+                            cell.locked = true;
+                        }
+                    }
+                    auto audit = CheckScene(staged);
+                    if (audit.HardErrors()) map->RepairElevatedBridgeShoulders(staged, audit, {&a, &b});
+                    fits = !audit.HardErrors();
+                    if (fits) break;
+                }
+                Check(fits, "the native wet banks accept a directly planned concrete span with complete paving");
+            }
             const auto& head=Heads[axis?5:4];const int crossing=(axis?8:14)+5;
             const int detour=map->BridgeLandDistance(heads[0][0]+head.entryX-head.dy,heads[0][1]+head.entryY-head.dx,head.dx,head.dy,crossing);
+            const auto banks = map->MeasureBridgeBanks(map->CaptureTerrainConnections());
+            const auto& back = Heads[axis ? 3 : 1];
+            const bool largeBanks = banks.Supports({heads[0][0]+head.entryX,heads[0][1]+head.entryY})
+                && banks.Supports({heads[1][0]+back.entryX,heads[1][1]+back.entryY});
             const auto random=map->RNG();map->PlaceHighWoodBridges();auto actual=map->RNG(),expected=random;
             const auto audit=map->AuditTerrainConnections();int wet=0;
             ForCells(*map,[&](MapCell*c,int,int){wet+=!c->Height && c->IsoTileTypeIndex==map->woodBridgeSetIndex_+(axis?4:1);});
             std::printf("WATER-WOOD axis=%d before=%d crossing=%d built=%zu hard=%d\n",axis,detour,crossing,map->placedBridges_.size(),audit.HardErrors());
             Check(detour!=-2 && audit.HardErrors()==0,"water-front/common-back bridge candidates retain valid approaches and native connections");
-            Check(SavesTravel(detour,crossing)?wet==1 && !map->placedBridges_.empty():wet==0 && map->placedBridges_.empty(),
-                "water wood bridges use the same thirty-cell travel benefit as land wood bridges");
+            Check(SavesTravel(detour,crossing) == (axis == 1), "the teaching map exercises both sides of the travel threshold");
+            const bool expectedBridge = SavesTravel(detour,crossing) && largeBanks;
+            Check(expectedBridge ? wet == 1 && !map->placedBridges_.empty() : wet == 0 && map->placedBridges_.empty(),
+                "water wood bridges require sufficient travel benefit and reachable ground on both banks");
             Check(actual.Next()==expected.Next(),"wet bridge discovery preserves the terrain random stream");
             WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/wood-"+std::to_string(axis)+".state");
             std::ofstream("MapGenerator/Release/WaterCliffQA/wood-"+std::to_string(axis)+".json")<<audit.Json();
@@ -270,12 +330,51 @@
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/wood-max-before.state");
         const auto before=map->AuditTerrainConnections();std::ofstream("MapGenerator/Release/WaterCliffQA/wood-max-before.json")<<before.Json();
         Check(before.HardErrors()==0,"the original maximal land-bridge contours also form legal water-front/shared-back banks");
-        map->PlaceHighWoodBridges();const auto audit=map->AuditTerrainConnections();int wetHeads=0,overlays=0,wetOverlays=0;
+        map->PlaceHighWoodBridges();
+        Check(map->placedBridges_.empty(), "the small teaching ledges are below the production bank threshold");
+        // Keep the hand-built ledges as a maximum-span geometry fixture.
+        // Fit the original heads directly to still exercise all deck lanes.
+        auto scene = map->CaptureTerrainConnections();
+        const auto survey = map->SurveyElevatedBridges(scene, before, false);
+        int fitted = 0;
+        for (const auto& layout : survey.layouts) {
+            if (!layout.water || layout.length != MapGenWoodBridges::MaxOverlayCells) continue;
+            const auto& first = survey.sites[layout.a];
+            const auto& last = survey.sites[layout.b];
+            const auto& direction = MapGenWoodBridges::Heads[first.direction];
+            const MapGenConnections::XY seaLane{first.head.x+2+direction.dx*layout.length/2,
+                first.head.y+2+direction.dy*layout.length/2};
+            auto reserved = scene;
+            auto& tread = reserved.cells.at(seaLane);
+            tread.locked = true;
+            MapGenConnections::Snapshot blocked;
+            Check(!map->StageElevatedBridge(reserved,first,last,layout.length,false,blocked),
+                "ordinary terrain reservations still stop an elevated deck");
+            tread.reservedSeaLane = true;
+            MapGenConnections::Snapshot trial;
+            if (!map->StageElevatedBridge(reserved,first,last,layout.length,false,trial)) continue;
+            Check(trial.cells.at(seaLane).tile == tread.tile && trial.cells.at(seaLane).level == tread.level,
+                "the deck crosses a reserved sea lane without replacing its water");
+            auto proof = CheckScene(trial);
+            if (proof.HardErrors() && !map->RepairElevatedBridgeShoulders(trial,proof,{&first,&last})) continue;
+            scene = std::move(trial);
+            ++fitted;
+        }
+        ForCells(*map,[&](MapCell* cell,int cx,int cy) {
+            const auto& next = scene.cells.at({cx,cy});
+            cell->IsoTileTypeIndex = next.tile;
+            cell->Height = static_cast<uint8_t>(next.sub);
+            cell->Level = next.level;
+            cell->SlopeIndex = static_cast<uint8_t>(next.ramp);
+            cell->OverlayTypeIndex = next.overlay;
+            cell->OverlayData = static_cast<uint8_t>(next.overlayData);
+        });
+        const auto audit=map->AuditTerrainConnections();int wetHeads=0,overlays=0,wetOverlays=0;
         ForCells(*map,[&](MapCell*c,int,int){wetHeads+=!c->Height && (c->IsoTileTypeIndex==map->woodBridgeSetIndex_+1 || c->IsoTileTypeIndex==map->woodBridgeSetIndex_+4);
             if(MapGenWoodBridges::Overlay(c->OverlayTypeIndex)){++overlays;wetOverlays+=map->IsWaterTile(c);}});
-        std::printf("WATER-WOOD-MAX heads=%d bridges=%zu overlays=%d water=%d hard=%d\n",wetHeads,map->placedBridges_.size(),overlays,wetOverlays,audit.HardErrors());
-        Check(wetHeads==2 && map->placedBridges_.size()==2 && overlays==58 && wetOverlays>40 && audit.HardErrors()==0,
-            "both water-front/land-back wood bridges generate at the shared twenty-nine-cell maximum span");
+        std::printf("WATER-WOOD-MAX heads=%d bridges=%d overlays=%d water=%d hard=%d\n",wetHeads,fitted,overlays,wetOverlays,audit.HardErrors());
+        Check(wetHeads==2 && fitted==2 && overlays==58 && wetOverlays>40 && audit.HardErrors()==0,
+            "both water-front/land-back wood bridges fit at the shared twenty-nine-cell maximum span");
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/wood-max.state");std::ofstream("MapGenerator/Release/WaterCliffQA/wood-max.json")<<audit.Json();
         std::map<MapGenConnections::XY, std::pair<int, int>> deck;
         ForCells(*map, [&](MapCell* cell, int x, int y) {
@@ -335,7 +434,33 @@
             std::ofstream(stem.string() + "-before.json") << before.Json();
             if (before.HardErrors()) continue;
 
-            map->PlaceHighWoodBridges(false, false);
+            if (span == 5) {
+                // The same real TMP banks represent two islands with no
+                // base-level landing. Their required link needs the wet head.
+                map->config_.connectivity = 100;
+                map->config_.landType = RmLandType::Archipelago;
+                map->sourceIslandLabels_.assign(map->GetWorkCellCount(),0);
+                map->sourceIslandSizes_ = {0,0,0};
+                map->primaryIslandIds_ = {1,2};
+                ForCells(*map,[&](MapCell*,int x,int y) {
+                    const int island = y <= front ? 1 : y >= back ? 2 : 0;
+                    map->sourceIslandLabels_[x + map->size_.workSide*y] = island;
+                    ++map->sourceIslandSizes_[island];
+                });
+                map->PlanIslandConnections();
+                const auto& plan = map->requiredIslandBridges_;
+                Check(plan.connected && plan.low.empty() && plan.elevated.size() == 1,
+                    "required island planning accepts a real high crossing where no low bridge can connect");
+                Check(!plan.elevatedFootprint.empty() && !map->islandBridgeReservations_.empty(),
+                    "the native heads and span are reserved before later terrain passes");
+                map->PlaceRequiredIslandBridges(true);
+                std::vector<Issue> connectivity;
+                map->AuditIslandConnections(map->CaptureTerrainConnections(),connectivity);
+                Check(map->placedBridges_.size() == 1 && connectivity.empty(),
+                    "the reserved elevated island link is installed by the normal wood bridge builder");
+            } else {
+                map->PlaceHighWoodBridges(false, false);
+            }
             map->ProtectWoodBridgeLandings();
             map->RecalculateCellAttributes();
             const auto scene = map->CaptureTerrainConnections();

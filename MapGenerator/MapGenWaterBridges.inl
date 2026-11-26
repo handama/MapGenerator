@@ -75,28 +75,9 @@ int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
         return std::tie(a.reclaimedOpen,a.narrowed,a.rank) < std::tie(b.reclaimedOpen,b.narrowed,b.rank);
     });
     if (sites.empty()) return 0;
+    const auto banks = MeasureBridgeBanks(scene);
 
-    // The TMP below a deck can be water. Use the existing deck surface
-    // in both route searches while preserving its underlying terrain.
-    std::map<XY, Cell> bridgeDecks;
-    for (const auto& entry : scene.cells) {
-        const auto& at = entry.first;
-        const auto& cell = entry.second;
-        if (cell.overlay >= 74 && cell.overlay <= 101) {
-            bridgeDecks[at] = cell;
-        } else if (MapGenWoodBridges::Overlay(cell.overlay)) {
-            const bool alongX = cell.overlay == MapGenWoodBridges::OverlayX;
-            for (int lane = -1; lane <= 1; ++lane) {
-                const XY laneAt{at.first + (alongX ? 0 : lane), at.second + (alongX ? lane : 0)};
-                const auto foot = scene.cells.find(laneAt);
-                if (foot == scene.cells.end()) continue;
-                auto deck = foot->second;
-                deck.level += 4;
-                deck.ramp = 0;
-                bridgeDecks[laneAt] = deck;
-            }
-        }
-    }
+    const auto bridgeDecks = OverlayBridgeTravelSurfaces(scene);
     int built = 0, attempts = 0, noBenefit = 0;
     std::set<XY> tried;
     // A late bridge can extend a beach into vegetation that was generated
@@ -116,7 +97,6 @@ int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
         if (std::any_of(tried.begin(),tried.end(),[&](XY at) {
             return std::abs(at.first-p.x)+std::abs(at.second-p.y)<3;
         })) continue;
-        tried.emplace(p.x,p.y);
         const bool acrossY = p.tile == waterBridgeIndex_;
         const auto at = [&](int lane, int depth) {
             return XY{p.x + (acrossY ? lane : depth), p.y + (acrossY ? depth : lane)};
@@ -132,6 +112,14 @@ int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
                 if (dry(landing, p.datum) && !occupied.count(landing)) { to.push_back(landing); break; }
             }
         }
+        const auto supported = [&](const std::vector<XY>& landings) {
+            return std::any_of(landings.begin(), landings.end(), [&](XY at) { return banks.Supports(at); });
+        };
+        if (!supported(from) || !supported(to)) continue;
+        if (std::any_of(from.begin(),from.end(),[&](XY a) {
+            return std::any_of(to.begin(),to.end(),[&](XY b) { return !AllowsIslandCrossing(a,b); });
+        })) continue;
+        tried.emplace(p.x,p.y);
         const int nearby = LandTravelDistance(scene, from, to, occupied,
             shortestCrossing + minimumSaving - 1, bridgeDecks);
         if (nearby != -1) {
@@ -234,6 +222,9 @@ int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
             continue;
         }
         if (!WaterLandformsIntact(trial) || !PreservesLandAccess(scene,trial)) continue;
+        // This is the only crossing added after the shared deposits. A
+        // shortcut for one owner must preserve their agreed wheel distances.
+        if (!PreservesSharedResourceRoutes(trial,finishedOccupied)) continue;
         proof.issues.erase(std::remove_if(proof.issues.begin(), proof.issues.end(),
             [](const Issue& issue) { return issue.code == "beach_missing"; }), proof.issues.end());
         if (decorativeTerrain_.empty()) decorativeTerrain_.resize(static_cast<size_t>(size_.workSide)*size_.workSide,0);

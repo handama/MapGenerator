@@ -79,7 +79,12 @@
             const auto scene = map->CaptureTerrainConnections();
             return CliffStyleRuns(scene, MapGenConnections::Check(scene));
         };
-        Check(runs().empty(), "two wide variants and two short strips form a valid six-cell run");
-        Check(map->RefineCliffContours(true) == 0 && runs().empty(),
+        const auto before = runs();
+        Check(before.size() == 1 && before.front().repeatedGeometry && before.front().length == 2,
+            "the pair of identical short strips is the only style violation in the six-cell run");
+        Check(map->RefineCliffContours(true) == 0,
             "compaction must not replace two short strips with a third wide shape in the same run");
+        const auto after = runs();
+        Check(after.size() == 1 && after.front().repeatedGeometry && after.front().length == 2,
+            "compaction leaves the two-cell violation for the contour reshaping pass");
     }

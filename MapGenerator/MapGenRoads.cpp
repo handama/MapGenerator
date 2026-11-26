@@ -109,20 +109,26 @@ bool RandomMapGenerator::IsDirtRoadTile(const MapCell* c) const
         || (dirtRoadSlopesIndex_ >= 0 && t >= dirtRoadSlopesIndex_ && t < dirtRoadSlopesIndex_ + 8);
 }
 
-std::vector<MapGenRoads::BridgeLanding> RandomMapGenerator::RoadBridgeLandings() const
+std::vector<MapGenRoads::BridgeLanding> RandomMapGenerator::RoadBridgeLandings(bool includePaved) const
 {
     using namespace MapGenRoads;
+    // Dirt trails use only timber bridge ports and keep their own cached
+    // geometry. Terrain reservations need both bridge families.
     const auto collect = [&]() {
         std::vector<BridgeLanding> heads;
         CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
         while(const auto*c=it.Next()) {
             const int x=CellX(c),y=CellY(c),o=c->OverlayTypeIndex;
-            if(c->OverlayData==1 && (o==92 || o==94 || o==96 || o==98))heads.push_back(LowBridgeLanding(x,y,c->Level,o));
+            if (c->OverlayData == 1 && MapGenBridgeTiles::LowEnd(o) >= 0 && (includePaved || !MapGenBridgeTiles::PavedLow(o)))
+                heads.push_back(LowBridgeLanding(x,y,c->Level,o));
             if(c->Height)continue;
-            for(const auto& h:MapGenWoodBridges::Heads)if(c->IsoTileTypeIndex==woodBridgeSetIndex_+h.slot-1) {
-                const auto*f=TileCellAttrAt(c->IsoTileTypeIndex,0);if(!f)continue;
-                const int dir=h.dx==1?6:h.dx==-1?2:h.dy==1?0:4;
-                heads.push_back({x+h.entryX,y+h.entryY,c->Level-f->heightOffset+4,dir});
+            for (const auto& head : MapGenWoodBridges::Heads) {
+                const int tile = c->IsoTileTypeIndex;
+                const bool wood = woodBridgeSetIndex_ >= 0 && tile == woodBridgeSetIndex_+head.slot-1;
+                const bool paved = includePaved && bridgeSetIndex_ >= 0 && tile == bridgeSetIndex_+head.slot-1;
+                if (!wood && !paved) continue;
+                const auto* frame = TileCellAttrAt(tile,0);
+                if (frame) heads.push_back(HighBridgeLanding(x,y,c->Level-frame->heightOffset,head,paved));
             }
         }
         return heads;
@@ -130,7 +136,7 @@ std::vector<MapGenRoads::BridgeLanding> RandomMapGenerator::RoadBridgeLandings()
     std::vector<BridgeLanding> result;
     // Road trials may repaint the approaches, but they do not move any
     // bridge heads. Read the three approach lanes from the live trial below.
-    if (roadSearchCache && roadSearchCache->owner == this) {
+    if (!includePaved && roadSearchCache && roadSearchCache->owner == this) {
         if (!roadSearchCache->bridgeHeadsKnown) {
             roadSearchCache->bridgeHeads = collect();
             roadSearchCache->bridgeHeadsKnown = true;
@@ -140,14 +146,15 @@ std::vector<MapGenRoads::BridgeLanding> RandomMapGenerator::RoadBridgeLandings()
         result = collect();
     }
     for(auto& bank:result)for(int lane=-1;lane<=1;++lane) {
-        const auto*c=GetCellAt(bank.x+(DY[bank.dir]?lane:0),bank.y+(DX[bank.dir]?lane:0));
+        const auto at = bank.ApronCell(lane);
+        const auto* c = GetCellAt(at.first,at.second);
         if(!c || c->Level!=bank.z || c->SlopeIndex || IsShoreTile(c) || IsWaterTile(c) || IsCliffFamilyTile(c) || IsCliffBackCovered(c))bank.direct=false;
     }
     return result;
 }
 
 bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, CellStruct via,
-                                      int startDir,int startLevel,int finishDir,int finishLevel)
+                                      int startDir,int startLevel,int finishDir,int finishLevel,TrailJournal* journal)
 {
     RoadPhaseTimer timer("trail");
     TrailProfile profile(start, finish);
@@ -870,7 +877,12 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     for(const auto& stamp:route) {
         const auto& p=pieces[stamp.piece];
         for(const auto& f:p.frames) {
-            auto* c=GetCellAt(stamp.x+f.x,stamp.y+f.y);
+            const int x = stamp.x+f.x, y = stamp.y+f.y;
+            auto* c=GetCellAt(x,y);
+            // A highway junction can require two trail connections. Record
+            // only the written footprints so both arms can roll back together.
+            if (journal) journal->emplace(MapGenConnections::XY{x,y},
+                TrailCellBackup{*c, workCells_ ? WorkAt(x,y).Byte(69) : uint8_t(0)});
             c->IsoTileTypeIndex=p.tile;c->Height=static_cast<uint8_t>(f.sub);
             if(workCells_)WorkAt(stamp.x+f.x,stamp.y+f.y).Byte(69)=1;
             // Keep actual height and slope: fit proved equality at every corner.

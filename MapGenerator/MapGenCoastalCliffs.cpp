@@ -3,12 +3,14 @@
 #include "MapGenTiming.h"
 #include "MapGenDryCliffPath.h"
 #include "MapGenControls.h"
+#include "MapGenContourPath.h"
 #include "MapGenHillSurface.h"
 #include "MapGenWoodBridges.h"
 #include "MapGenShorePath.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -62,15 +64,7 @@ namespace
     {
         const auto cell = scene.cells.find(at);
         if (cell == scene.cells.end() || (datum >= 0 && cell->second.level != datum)) return false;
-        const auto art = scene.shapes.find(cell->second.tile);
-        if (art == scene.shapes.end()) return false;
-        if (art->second.kind == Kind::Water) return true;
-        const auto* frame = FrameAt(art->second, cell->second.sub);
-        if (frame && art->second.kind == Kind::WaterBridge)
-            return art->second.slot == 1 ? frame->y == 1 || frame->y == 2 : frame->x == 1 || frame->x == 2;
-        return frame && (frame->terrain == 9 || frame->terrain == 10)
-            && (art->second.kind == Kind::Shore || art->second.kind == Kind::WaterCliff
-                || (art->second.kind == Kind::WoodBridge && frame->z == 0));
+        return IsWetSurface(scene,cell->second);
     }
 
     bool RiverBedAt(const Snapshot& scene, XY at, int datum)
@@ -79,10 +73,17 @@ namespace
         const auto cell = scene.cells.find(at);
         if (cell == scene.cells.end() || cell->second.level != datum) return false;
         const auto art = scene.shapes.find(cell->second.tile);
-        if (art == scene.shapes.end() || (art->second.kind != Kind::Shore
-            && !(art->second.kind == Kind::WaterCliff && art->second.slot >= 23))) return false;
+        if (art == scene.shapes.end()) return false;
+        const auto& shape = art->second;
         const auto* frame = FrameAt(art->second, cell->second.sub);
-        return frame && frame->z == 0 && frame->terrain == 14;
+        if (!frame) return false;
+        // The wet head replaces the native water-cliff toe. The low row
+        // carries the river under the artwork. RiverChannel still needs
+        // genuine water and must connect the reach on both sides.
+        if (shape.kind == Kind::HighBridge)
+            return MapGenBridgeTiles::WetHeadChannelFrame(shape.slot, frame->x, frame->y, frame->z);
+        return frame->z == 0 && frame->terrain == 14
+            && (shape.kind == Kind::Shore || (shape.kind == Kind::WaterCliff && shape.slot >= 23));
     }
 
     std::set<XY> ConnectedWater(const Snapshot& scene, XY root, int datum,
@@ -250,6 +251,41 @@ namespace
             RiverChannel(scene, contact), wall);
     }
 
+    using BridgeSpan = std::array<BridgeRepairEnd, 2>;
+
+    bool BridgeCrossesRiverBed(const Snapshot& scene, const BridgeSpan& bridge, const std::set<XY>& channel, int datum)
+    {
+        const auto& head = bridge[0];
+        const auto& other = bridge[1].center;
+        const auto art = scene.shapes.find(scene.cells.at(head.center).tile);
+        if (art == scene.shapes.end() || art->second.kind != Kind::HighBridge || head.level != datum + 4) return false;
+        const int distance = std::abs(head.center.first - other.first) + std::abs(head.center.second - other.second);
+        for (int row = 2; row < distance - 1; ++row)
+            if (channel.count(head.At(-row, 0))) return true;
+        return false;
+    }
+
+    void AddBridgeBankStations(const Contact& bank, const BridgeRepairEnd& head, const std::set<XY>& channel,
+                               std::set<int>& stations)
+    {
+        const auto inland = head.At(1, 0);
+        const int dx = inland.first - head.center.first, dy = inland.second - head.center.second;
+        for (const auto& section : bank.riverSections) {
+            if (SectionX[section.outward] != dx || SectionY[section.outward] != dy) continue;
+            const int x = head.center.first - section.center.first, y = head.center.second - section.center.second;
+            const int across = x * dx + y * dy, along = x * dy - y * dx;
+            // The complete head substitutes for the underlying five-cell
+            // wall across this wetted section. Its deck can mask the low
+            // frames the ordinary bank scan uses as the point of contact.
+            if (std::abs(along) > 2 || across < 0 || std::abs(across - section.toBank) > 3) continue;
+            for (int offset = -section.toOpposite; offset <= section.toBank; ++offset) {
+                if (!channel.count(StationPoint(section, offset))) continue;
+                stations.insert(section.station);
+                break;
+            }
+        }
+    }
+
     int ConsecutiveStations(const std::set<int>& stations, const std::set<int>* opposing = nullptr)
     {
         int best = 0, length = 0, previous = -2;
@@ -320,7 +356,7 @@ namespace
             if (art == scene.shapes.end()) continue;
             if (art->second.kind == Kind::Cliff || art->second.kind == Kind::WaterCliff) {
                 result.insert(at);
-            } else if (art->second.kind == Kind::WoodBridge) {
+            } else if (art->second.kind == Kind::HighBridge) {
                 const auto* sub = FrameAt(art->second, cell->second.sub);
                 if (sub) heads.emplace(at.first - sub->x, at.second - sub->y,
                     art->first, cell->second.level - sub->z);
@@ -329,16 +365,40 @@ namespace
         // A bridge replaces a complete section of the bank, including its
         // lower edge beyond the old cliff frames. Count that actual owner,
         // while the separate wet flood still checks the channel under it.
+        const auto addCompleteWall = [&](const Shape& shape, const Placement& wall) {
+            for (const auto& frame : shape.frames) {
+                const auto cell = scene.cells.find({wall.x + frame.x, wall.y + frame.y});
+                if (cell == scene.cells.end() || cell->second.tile != wall.tile || cell->second.sub != frame.sub
+                    || cell->second.level != wall.datum + frame.z) return false;
+            }
+            for (const auto& frame : shape.frames) result.emplace(wall.x + frame.x, wall.y + frame.y);
+            return true;
+        };
         for (const auto& head : heads) {
             int x, y, tile, datum;
             std::tie(x, y, tile, datum) = head;
-            const auto& frames = scene.shapes.at(tile).frames;
-            const bool complete = std::all_of(frames.begin(), frames.end(), [&](const Frame& frame) {
-                const auto cell = scene.cells.find({x + frame.x, y + frame.y});
-                return cell != scene.cells.end() && cell->second.tile == tile && cell->second.sub == frame.sub
-                    && cell->second.level == datum + frame.z;
-            });
-            if (complete) for (const auto& frame : frames) result.emplace(x + frame.x, y + frame.y);
+            const auto& shape = scene.shapes.at(tile);
+            const Placement owner{x, y, tile, datum, true};
+            if (!addCompleteWall(shape, owner)) continue;
+            // Replacing the head can move the end of its bank by a frame.
+            // Follow the two adjoining native shoulders at their actual
+            // positions, with the same ports and low datum as the head.
+            for (const auto& exit : shape.ports) {
+                if (exit.domain != Domain::Cliff) continue;
+                const auto across = Across(At(owner, exit));
+                const auto cell = scene.cells.find({across.x, across.y});
+                if (cell == scene.cells.end()) continue;
+                const auto other = scene.shapes.find(cell->second.tile);
+                if (other == scene.shapes.end() || (other->second.kind != Kind::Cliff
+                    && other->second.kind != Kind::WaterCliff)) continue;
+                const auto* frame = FrameAt(other->second, cell->second.sub);
+                if (!frame) continue;
+                const Placement shoulder{across.x - frame->x, across.y - frame->y, other->first,
+                    cell->second.level - frame->z, true};
+                if (std::any_of(other->second.ports.begin(), other->second.ports.end(), [&](const Port& in) {
+                    return KeyOf(At(shoulder, in)) == KeyOf(across) && CompatibleCliffPorts(shape, exit, other->second, in);
+                })) addCompleteWall(other->second, shoulder);
+            }
         }
         return result;
     }
@@ -407,15 +467,23 @@ namespace
         return depth;
     }
 
+    bool LakeSurfaceIntact(const Snapshot& scene, const Contact& plan, const std::vector<int>& labels)
+    {
+        int component = 0;
+        for (const auto at : plan.lakeWater) {
+            const auto cell = scene.cells.find(at);
+            if (cell == scene.cells.end()) continue;
+            const int part = labels[cell-scene.cells.begin()];
+            if (!part) continue;
+            if (component && part != component) return false;
+            component = part;
+        }
+        return component != 0;
+    }
+
     bool LakeSurfaceIntact(const Snapshot& scene, const Contact& plan)
     {
-        const auto wet = [&](XY at) { return WetAt(scene, at, plan.datum); };
-        const auto first = std::find_if(plan.lakeWater.begin(), plan.lakeWater.end(), wet);
-        if (first == plan.lakeWater.end()) return false;
-        const auto reached = ConnectedWater(scene, *first, plan.datum);
-        return std::none_of(plan.lakeWater.begin(), plan.lakeWater.end(), [&](XY at) {
-            return wet(at) && !reached.count(at);
-        });
+        return LakeSurfaceIntact(scene,plan,LabelWaterSurface(scene,plan.datum));
     }
 
     bool FinishRiverBackApron(const Snapshot& before, Snapshot& after, int datum, int waterTile)
@@ -575,7 +643,14 @@ namespace
         return a->second.kind==Kind::Shore?3:0;
     }
 
-    struct ShoreRules { std::set<XY> wet, dry, bridgeDry, rampApron; };
+    void ExposeShoreFrame(Cell& cell, const Frame& frame, int beach, int water)
+    {
+        cell.sand = frame.terrain == 14;
+        cell.tile = cell.sand ? beach : water;
+        cell.sub = cell.ramp = 0;
+    }
+
+    struct ShoreRules { std::set<XY> wet, dry, bridgeDry, openApron; };
 
     template<typename Visit>
     void ForEachRampApron(const Shape& shape, const Placement& piece, int datum, const Visit& visit)
@@ -598,7 +673,7 @@ namespace
         ForEachDryCliffApronCell(shape, piece, [&](XY at, int level) {
             if (level == datum) rules.dry.insert(at);
         });
-        ForEachRampApron(shape, piece, datum, [&](XY at) { rules.rampApron.insert(at); });
+        ForEachRampApron(shape, piece, datum, [&](XY at) { rules.openApron.insert(at); });
     }
 
     ShoreRules ShoreClearance(const Snapshot& scene,const Audit& audit,int datum)
@@ -608,15 +683,15 @@ namespace
             AddCliffShoreClearance(rules, scene.shapes.at(p.tile), p, datum);
         for(const auto& e:scene.cells) {
             const auto& c=e.second;
-            if(c.level!=datum || c.overlayData!=1 || (c.overlay!=92 && c.overlay!=94 && c.overlay!=96 && c.overlay!=98))continue;
+            if(c.level!=datum || c.overlayData!=1 || MapGenBridgeTiles::LowEnd(c.overlay) < 0)continue;
             const auto landing=MapGenRoads::LowBridgeLanding(e.first.first,e.first.second,c.level,c.overlay);
-            for(int lane=-1;lane<=1;++lane)rules.bridgeDry.emplace(landing.x+(MapGenRoads::DY[landing.dir]?lane:0),landing.y+(MapGenRoads::DX[landing.dir]?lane:0));
+            for(int lane=-1;lane<=1;++lane)rules.bridgeDry.insert(landing.ApronCell(lane));
         }
         return rules;
     }
     bool ShoreSurfaceFits(const ShoreRules& rules,XY at,int terrain)
     {
-        if (rules.rampApron.count(at)) return false;
+        if (rules.openApron.count(at)) return false;
         // A rough TMP subframe is real dry ground. It cannot replace the
         // wet toe of a water face, or the green apron of an ordinary cliff.
         if(terrain!=14 && rules.bridgeDry.count(at))return false;
@@ -728,13 +803,63 @@ namespace
         }
     };
 
+    struct IslandRampApron {
+        const std::vector<XY>& landings;
+        const std::set<XY>& anchors;
+        int waterTile;
+        const std::set<XY>* cliffWater = nullptr;
+    };
+
+    // A low apron must be enclosed by the cliff and the actual shore
+    // footprint. During search, proposed images already block the flood.
+    template<class Occupied>
+    bool FindIslandRampApron(const Snapshot& scene, int datum, const std::set<XY>& fringe,
+        const IslandRampApron& apron, Occupied occupied, std::set<XY>& floor, XY* leak = nullptr)
+    {
+        for (const auto root : apron.landings) {
+            if (!fringe.count(root) || occupied(root)) return false;
+            if (!floor.insert(root).second) continue;
+            std::vector<XY> pending{root};
+            for (size_t i=0; i<pending.size(); ++i) for (int dir=0; dir<4; ++dir) {
+                const XY at{pending[i].first+DX[dir],pending[i].second+DY[dir]};
+                const auto found = scene.cells.find(at);
+                if (found == scene.cells.end()) {
+                    if (leak) *leak = at;
+                    return false;
+                }
+                const auto& cell = found->second;
+                const bool ground = !scene.shapes.count(cell.tile) && !scene.roadShapes.count(cell.tile);
+                if (cell.level != datum || cell.ramp || occupied(at) || (!ground && cell.tile != apron.waterTile)) continue;
+                // Adjacent front exits can share a landing. The fringe
+                // still bounds the flood, even when that landing is large.
+                if (!fringe.count(at) || (apron.cliffWater && apron.cliffWater->count(at))
+                    || (cell.locked && !apron.anchors.count(at))
+                    || cell.waterfallPlane || cell.overlay >= 0
+                    || pending.size() > 100+30*apron.landings.size()) {
+                    if (leak) *leak = at;
+                    return false;
+                }
+                if (floor.insert(at).second) pending.push_back(at);
+            }
+        }
+        return true;
+    }
+
     struct ShoreJoinOptions {
         ShoreJoinMode mode = ShoreJoinMode::Ordinary;
         int clearRadius = 3;
         bool keepWater = false;
         bool keepDryBank = false;
         bool planWetCliffApron = false;
+        bool deferMaterial = false;
+        // New ramp aprons can meet a cliff back where no old shore was
+        // present. Rear-only landings can target only these returns.
+        bool offerNewBackTargets = false;
+        bool backTargetsOnly = false;
+        const std::set<XY>* dryCliffAnchors = nullptr;
+        const IslandRampApron* islandRampApron = nullptr;
         const std::set<XY>* requiredWet = nullptr;
+        const std::set<XY>* requiredApron = nullptr;
         const std::set<XY>* repairContacts = nullptr;
         // The full diamond distinguishes a real map edge from an edit crop.
         const TerrainCells* mapCells = nullptr;
@@ -758,7 +883,8 @@ namespace
     bool JoinCoast(const Snapshot& original,Snapshot& scene,int datum,unsigned seed,const std::set<XY>& shoreFringe,
                    const ShoreJoinOptions& options = {},int materialPass = 0,const ShoreLayout* inputLayout = nullptr);
     bool RepairShoreContacts(Snapshot& scene,unsigned seed,ShoreFitWork* work=nullptr,CoastTiming* timing=nullptr);
-    bool RestoreWetCliffFaces(Snapshot& scene,const Audit* knownAudit=nullptr,bool* changed=nullptr);
+    bool RestoreWetCliffFaces(Snapshot& scene,const Audit* knownAudit=nullptr,bool* changed=nullptr,
+        const std::set<XY>* dryAnchors=nullptr);
     bool SameCliffFootprint(const Shape& a,const Shape& b)
     {
         if(a.width!=b.width || a.height!=b.height || a.frames.size()!=b.frames.size() || a.ports.size()!=b.ports.size())return false;
@@ -782,7 +908,43 @@ namespace
             hit ^= CrossesEastRay(polygon[i], polygon[j], x, y);
         return hit;
     }
-    struct Art {Shape shape;std::vector<Placement> parts;bool ramp=false;};
+    struct Art {
+        Shape shape;
+        std::vector<Placement> parts;
+        bool ramp = false;
+        int treadTile = -1;
+        std::vector<Frame> tread;
+    };
+
+    Art BridgeBankWall(const Snapshot& scene, int headTile, const MapGenWoodBridges::Head& direction,
+        int dryCliffs, int waterCliffs)
+    {
+        const auto head = scene.shapes.find(headTile);
+        if (head == scene.shapes.end() || head->second.kind != Kind::HighBridge) return {};
+        const int slot = direction.dx < 0 ? 38 : direction.dy < 0 ? 26 : direction.dx ? 18 : 8;
+        const bool wet = direction.slot == 2 || direction.slot == 5;
+        const int tile = (wet ? waterCliffs : dryCliffs)+slot-1;
+        const auto wall = scene.shapes.find(tile);
+        if (wall == scene.shapes.end() || wall->second.frames.empty()) return {};
+        Art art;
+        // Five straight cliff pieces expose exactly the same end ports as
+        // the head that will replace them when the entire span is proved.
+        art.shape = head->second;
+        art.shape.kind = wall->second.kind;
+        art.shape.slot = slot;
+        art.shape.frames.clear();
+        for (int lane = 0; lane < MapGenWoodBridges::HeadWidth; ++lane) {
+            const Placement part{direction.dx < 0 ? 1 : direction.dy ? lane : 0,
+                direction.dy < 0 ? 1 : direction.dx ? lane : 0,tile,0,true};
+            art.parts.push_back(part);
+            for (auto frame : wall->second.frames) {
+                frame.x += part.x;
+                frame.y += part.y;
+                art.shape.frames.push_back(frame);
+            }
+        }
+        return art;
+    }
     struct CoastalPiece { Placement p; int art, in; };
     struct CoastalArc {
         CoastalPiece piece;
@@ -1234,6 +1396,42 @@ namespace
         return room;
     }
 
+    std::vector<Art> CoastalRampArts(const Snapshot& scene, int ramps, int treadBase = -1, int lanes = 3)
+    {
+        const bool wide = treadBase >= 0;
+        std::vector<Art> result;
+        for (int slope = 4; slope >= 1; --slope) {
+            auto kit = NativeCliffRamp(ramps,treadBase,slope,wide ? lanes : 0);
+            Art a;
+            a.ramp = true;
+            a.parts = std::move(kit.flanks);
+            a.tread = std::move(kit.tread);
+            a.treadTile = kit.treadTile;
+            a.shape.kind = Kind::Ramp;
+            a.shape.slot = (wide ? 105 : 101)+4-slope;
+            bool valid = true;
+            std::set<XY> used;
+            for (const auto& p : a.parts) {
+                const auto found = scene.shapes.find(p.tile);
+                if (found == scene.shapes.end() || found->second.frames.empty()) { valid = false; break; }
+                for (auto f : found->second.frames) {
+                    f.x += p.x;
+                    f.y += p.y;
+                    if (!used.emplace(f.x,f.y).second) valid = false;
+                    a.shape.frames.push_back(f);
+                }
+                for (const auto& port : found->second.ports) a.shape.ports.push_back(At(p,port));
+            }
+            if (!valid || a.shape.ports.size() != 2) continue;
+            for (const auto& f : a.tread) {
+                if (!used.emplace(f.x,f.y).second) valid = false;
+                a.shape.frames.push_back(f);
+            }
+            if (valid) result.push_back(std::move(a));
+        }
+        return result;
+    }
+
     std::vector<Art> CoastalArt(const Snapshot& scene,int ramps,bool bend = false)
     {
         std::vector<Art> result;
@@ -1254,24 +1452,8 @@ namespace
             })) continue;
             result.push_back({s,{{0,0,s.tile,0,true}},false});
         }
-        // Minimal native ramp assemblies, including the split back halves.
-        // They expose the same two cliff terminals as a short dry wall run.
-        const std::vector<std::vector<Placement>> kits={
-            {{0,0,ramps,0,true},{3,0,ramps+1,0,true}},
-            {{0,0,ramps+3,0,true},{0,3,ramps+2,0,true}},
-            {{0,0,ramps+4,0,true},{3,0,ramps+5,0,true},{4,2,ramps+6,0,true}},
-            {{0,0,ramps+7,0,true},{0,3,ramps+8,0,true},{2,4,ramps+9,0,true}}
-        };
-        for(size_t k=0;k<kits.size();++k) {
-            Art a;a.ramp=true;a.parts=kits[k];a.shape.kind=Kind::Ramp;a.shape.slot=101+static_cast<int>(k);bool valid=true;
-            std::set<XY> used;
-            for(const auto& p:a.parts) {
-                const auto found=scene.shapes.find(p.tile);if(found==scene.shapes.end() || found->second.frames.empty()){valid=false;break;}
-                for(auto f:found->second.frames) {f.x+=p.x;f.y+=p.y;if(!used.emplace(f.x,f.y).second)valid=false;a.shape.frames.push_back(f);}
-                for(auto e:found->second.ports)a.shape.ports.push_back(At(p,e));
-            }
-            if(valid && a.shape.ports.size()==2)result.push_back(std::move(a));
-        }
+        auto rampArts = CoastalRampArts(scene,ramps);
+        result.insert(result.end(),std::make_move_iterator(rampArts.begin()),std::make_move_iterator(rampArts.end()));
         return result;
     }
 
@@ -1353,10 +1535,19 @@ namespace
                     auto& c=cleared.cells.at({p.x+f.x,p.y+f.y});c.tile=0;c.sub=c.ramp=0;c.level=datum+f.z;c.sand=false;
                 }
                 Snapshot trial;if(!StageReplacement(cleared,{},added,trial))continue;
+                for (const auto& f : kit.tread) {
+                    auto& c = trial.cells.at({ax+f.x,ay+f.y});
+                    c.tile = kit.treadTile;
+                    c.sub = 0;
+                    c.level = datum+f.z;
+                    c.ramp = f.ramp;
+                    c.sand = false;
+                }
                 if(++checks>128)return false;
                 const auto proof = Check(trial);
                 const bool sealed = !proof.HardErrors() || (pendingRiverWalls && PreservesHardConstraints(scene, trial, audit, proof));
                 if(!sealed || !PreservesLandAccess(original,trial))continue;
+                if (!kit.tread.empty()) RandomMapGenerator::DiagLog("COAST-WIDE-RAMP at=%d,%d width=%zu",ax,ay,kit.tread.size()/4);
                 scene=std::move(trial);return true;
             }
         }
@@ -1366,6 +1557,10 @@ namespace
     bool RepairCoastJoints(Snapshot& scene, CoastTiming* timing = nullptr, ShoreFitWork* wetWork = nullptr)
     {
         auto audit=Check(scene);
+        // A covered beach remnant is often the apparent dry side of a
+        // wet cliff. Drop unsupported remnants before trying different
+        // shore paths around a ground cell that should have been water.
+        if (ClearUnsupportedWaterGround(scene,&audit)) audit = Check(scene);
         if(audit.Count("shore_island_on_land") && FillUnsupportedShoreIslands(scene,&audit))audit=Check(scene);
         if(audit.Count("water_cliff_water_side") || audit.Count("cliff_shore_clearance") || audit.Count("land_cliff_water_side")) {
             CoastTiming::Step wetRepairTiming(timing, CoastRepairWetContact);
@@ -1445,6 +1640,21 @@ namespace
             const auto apply = [&](const Audit& after) {
                 if (after.HardErrors() >= prior.HardErrors()
                     || !PreservesHardConstraints(before, joined, prior, after)) return false;
+                const auto keepsCoast = [&] {
+                    std::set<XY> edited;
+                    for (const auto& entry : joined.cells)
+                        if (ShoreCellLayout(entry.second) != ShoreCellLayout(before.cells.at(entry.first)))
+                            edited.insert(entry.first);
+                    return PreservesShoreCoverage(before, joined, edited);
+                };
+                if (!keepsCoast()) {
+                    // The port count misses bare land left by a clipped shore image.
+                    // Resolve a small border remnant before accepting the join.
+                    if (!RepairUnbankedMapEdge(joined) || !keepsCoast()) return false;
+                    const auto repaired = Check(joined);
+                    if (repaired.HardErrors() >= prior.HardErrors()
+                        || !PreservesHardConstraints(before, joined, prior, repaired)) return false;
+                }
                 for (const auto& entry : joined.cells) scene.cells.at(entry.first) = entry.second;
                 return true;
             };
@@ -1531,9 +1741,10 @@ namespace
             return cachedAudit;
         };
         const auto finishMaterial=[&]() {
+            if (options.deferMaterial) return true;
             CoastTiming::Step materialTiming(options.timing, ShoreMaterial);
             bool changed = false;
-            if(!RestoreWetCliffFaces(scene,&auditScene(),&changed))return false;
+            if(!RestoreWetCliffFaces(scene,&auditScene(),&changed,options.dryCliffAnchors))return false;
             if (changed) auditValid = false;
             // A short native shore loop can close inside the dry ramp foot.
             // Repair only its proven complete footprint before the island's
@@ -1545,7 +1756,11 @@ namespace
             // on the reclaimed side. Resolve that dry pocket in this draft.
             if (auditScene().Count("unbanked_water_pocket") && FillUnbankedWaterPockets(scene, auditScene()))
                 auditValid = false;
-            if(narrowBank && auditScene().Count("water_ground_residue") && ClearUnsupportedWaterGround(scene,&auditScene()))auditValid=false;
+            // A fixed wet bank may leave an old beach frame fully enclosed
+            // by the channel. Reclaim that pocket before auditing the join.
+            // Both callers still verify the original channel after fitting.
+            if ((narrowBank || options.keepWater || options.planWetCliffApron) && auditScene().Count("water_ground_residue")
+                && ClearUnsupportedWaterGround(scene,&auditScene())) auditValid = false;
             const auto& proof = auditScene();
             const auto publish = [&] {
                 // Callers may reuse this audit until they change a tile,
@@ -1577,6 +1792,7 @@ namespace
         const auto& initial=auditScene();std::vector<XY> joints;
         auto rules=ShoreClearance(scene,initial,datum);
         if (options.requiredWet) rules.wet.insert(options.requiredWet->begin(), options.requiredWet->end());
+        if (options.requiredApron) rules.openApron.insert(options.requiredApron->begin(), options.requiredApron->end());
         if(options.keepWater)for(const auto& entry:original.cells) {
             const auto shape=original.shapes.find(entry.second.tile);
             if(shape==original.shapes.end() || entry.second.level!=datum)continue;
@@ -1603,6 +1819,10 @@ namespace
         // A transition can straddle an old shoreline image. Retile complete
         // neighbouring shores together so their old footprints do not block
         // the short connection to the new native transition terminal.
+        const auto water = std::find_if(scene.shapes.begin(), scene.shapes.end(), [](const auto& entry) {
+            return OpenWater(entry.second) && entry.second.width == 1 && entry.second.height == 1;
+        });
+        const int fill = water == scene.shapes.end() ? 0 : water->first;
         std::set<XY> clearedShores;
         for(const auto& p:initial.pieces) {
             const auto& s=scene.shapes.at(p.tile);
@@ -1618,9 +1838,7 @@ namespace
             for(const auto& f:s.frames) {
                 if (options.mapCells && !options.mapCells->count({p.x + f.x, p.y + f.y})) continue;
                 auto& c=scene.cells.at({p.x+f.x,p.y+f.y});
-                c.tile=f.terrain==14?scene.beachTile:0;
-                if(f.terrain!=14)for(const auto& a:scene.shapes)if(OpenWater(a.second) && a.second.width==1 && a.second.height==1){c.tile=a.first;break;}
-                c.sub=c.ramp=0;c.sand=f.terrain==14;
+                ExposeShoreFrame(c,f,scene.beachTile,fill);
                 clearedShores.emplace(p.x+f.x,p.y+f.y);
             }
         }
@@ -1628,11 +1846,11 @@ namespace
             const bool wet=rules.wet.count(at)!=0,dry=rules.dry.count(at)!=0;
             auto& c=scene.cells.at(at);
             if(wet) {
-                for(const auto& a:scene.shapes)if(OpenWater(a.second) && a.second.width==1 && a.second.height==1) {
-                    c.tile=a.first;c.sub=c.ramp=0;c.sand=false;break;
+                if (water != scene.shapes.end()) {
+                    c.tile=fill;c.sub=c.ramp=0;c.sand=false;
                 }
             }
-            else if(dry || rules.rampApron.count(at)){c.tile=scene.beachTile;c.sub=c.ramp=0;c.sand=true;}
+            else if(dry || rules.openApron.count(at)){c.tile=scene.beachTile;c.sub=c.ramp=0;c.sand=true;}
         }
         if (!clearedShores.empty()) auditValid = false;
         bool adjustedApron = false;
@@ -1665,7 +1883,7 @@ namespace
         // rather than letting the later land-side fill dry out the foot.
         std::vector<XY> wetCover;
         for (const auto& issue : check.issues)
-            if (issue.code == "shore_land_side" && wetApron.count({issue.x, issue.y}))
+            if (issue.code == "shore_land_side" && wetApron.count({issue.x, issue.y}) && inRepairArea({issue.x,issue.y}))
                 wetCover.emplace_back(issue.x, issue.y);
 
         std::map<Key,std::vector<std::pair<int,Port>>> ports;
@@ -1697,7 +1915,12 @@ namespace
             }
         }
         if (pending.empty()) {
-            if (wetCover.empty()) return finishMaterial();
+            if (wetCover.empty()) {
+                std::set<XY> floor;
+                if (options.islandRampApron && !FindIslandRampApron(scene,datum,shoreFringe,
+                    *options.islandRampApron,[](XY) { return false; },floor)) return false;
+                return finishMaterial();
+            }
             if (options.work) ++options.work->unmetAprons;
             if (options.failedAudit) options.failedAudit->issues = check.issues;
             return false;
@@ -1716,8 +1939,13 @@ namespace
             if(!p.complete || p.datum!=datum || (s.kind!=Kind::Cliff && s.kind!=Kind::WaterCliff))continue;
             const bool onlyBack=std::all_of(s.ports.begin(),s.ports.end(),[](const Port& e){return e.domain==Domain::Cliff && e.side==2;});
             for(const auto& f:s.frames)if(f.z==4) {
-                const int x=p.x+f.x,y=p.y+f.y;bool nearShore=Surface(original,{x,y},datum)==3;
-                for(int d=0;d<4;++d)nearShore|=Surface(original,{x+DX[d],y+DY[d]},datum)==3;
+                const int x=p.x+f.x,y=p.y+f.y;
+                bool nearShore=Surface(original,{x,y},datum)==3;
+                for(int d=0;d<4;++d) {
+                    const XY at{x+DX[d],y+DY[d]};
+                    nearShore |= Surface(original,at,datum)==3
+                        || (options.offerNewBackTargets && shoreFringe.count(at));
+                }
                 if(!nearShore)continue;
                 for(int dir=0;dir<4;++dir) {
                     const int out=dir^2;bool terminal=onlyBack;
@@ -1862,10 +2090,11 @@ namespace
                     return std::abs(port.x - pending[first].x) + std::abs(port.y - pending[first].y);
                 };
                 auto& goals = goalsByPort[first];
-                for (size_t n = first + 1; n < pending.size(); ++n)
-                    if (continuesBridgeBank(pending[first], pending[n])
-                        && continuesBridgeBank(pending[n], pending[first]))
-                        goals.push_back({n, pending[n], distanceFromFirst(pending[n])});
+                if (!options.backTargetsOnly)
+                    for (size_t n = first + 1; n < pending.size(); ++n)
+                        if (continuesBridgeBank(pending[first], pending[n])
+                            && continuesBridgeBank(pending[n], pending[first]))
+                            goals.push_back({n, pending[n], distanceFromFirst(pending[n])});
                 const auto back = std::min_element(backTargets.begin(), backTargets.end(), [&](const Port& a, const Port& b) {
                     return distanceFromFirst(a) < distanceFromFirst(b);
                 });
@@ -1983,7 +2212,10 @@ namespace
             if (first == pending.size()) {
                 const bool covered = std::all_of(wetCover.begin(), wetCover.end(), [&](XY at) { return window.IsOccupied(at); });
                 if (!covered && options.work) ++options.work->unmetAprons;
-                return covered;
+                if (!covered || !options.islandRampApron) return covered;
+                std::set<XY> floor;
+                return FindIslandRampApron(scene,datum,shoreFringe,*options.islandRampApron,
+                    [&](XY at) { return window.IsOccupied(at); },floor);
             }
             if (budget < 0) return false;
             paired[first] = true;
@@ -2087,11 +2319,14 @@ namespace
     #include "MapGenCoastalShoreRepair.inl"
 
     struct DryCoastSwap {std::vector<Placement> before,after;};
-    bool RestoreWetCliffFaces(Snapshot& scene,const Audit* knownAudit,bool* changed)
+    bool RestoreWetCliffFaces(Snapshot& scene,const Audit* knownAudit,bool* changed,const std::set<XY>* dryAnchors)
     {
         if (changed) *changed = false;
         const auto localAudit = knownAudit ? Audit{} : Check(scene);
         const auto& audit = knownAudit ? *knownAudit : localAudit;
+        const auto keepsDryMaterial = [&](const Placement& p) {
+            return dryAnchors && dryAnchors->count({p.x,p.y}) != 0;
+        };
         std::vector<Placement> removed,added;std::set<int> seen;
         std::map<Key,std::vector<std::pair<int,int>>> ports;
         std::vector<std::pair<int,int>> pending;std::set<std::pair<int,int>> visited;
@@ -2103,7 +2338,7 @@ namespace
             }
         }
         for(const auto& issue:audit.issues) {
-            if(issue.code!="land_cliff_water_side" || issue.piece<0)continue;
+            if(issue.code!="land_cliff_water_side" || issue.piece<0 || keepsDryMaterial(audit.pieces[issue.piece]))continue;
             seen.insert(issue.piece);
             const auto& s=scene.shapes.at(audit.pieces[issue.piece].tile);
             for(size_t e=0;e<s.ports.size();++e)if(s.ports[e].domain==Domain::Cliff && s.ports[e].side==1)
@@ -2115,7 +2350,7 @@ namespace
             const auto found=ports.find(KeyOf(Across(At(p,s.ports[end.second]))));
             if(found==ports.end() || found->second.size()!=1)continue;
             const auto other=found->second.front();const auto& a=scene.shapes.at(audit.pieces[other.first].tile);
-            if(a.kind!=Kind::Cliff || a.ports[other.second].side!=1)continue;
+            if(a.kind!=Kind::Cliff || a.ports[other.second].side!=1 || keepsDryMaterial(audit.pieces[other.first]))continue;
             // C34 carries a visible front material through its shared art.
             // A front-to-back C39/C40 does not carry it to the back plane.
             if(a.slot<=22)seen.insert(other.first);else if(a.slot!=34)continue;
@@ -2323,6 +2558,61 @@ namespace
     }
 }
 
+MapGenConnections::CliffRampParts MapGenConnections::NativeCliffRamp(int flankBase, int treadBase, int slope, int lanes)
+{
+    CliffRampParts ramp;
+    const int gap = 3+lanes;
+    switch (slope) {
+    case 4: ramp.flanks = {{0,0,flankBase},{gap,0,flankBase+1}}; break;
+    case 3: ramp.flanks = {{0,0,flankBase+3},{0,gap,flankBase+2}}; break;
+    case 2: ramp.flanks = {{0,0,flankBase+4},{gap,0,flankBase+5},{gap+1,2,flankBase+6}}; break;
+    case 1: ramp.flanks = {{0,0,flankBase+7},{0,gap,flankBase+8},{2,gap+1,flankBase+9}}; break;
+    }
+    // The narrow assemblies have adjoining flanks. A two-lane exit and
+    // a three-lane highway use the same flanks around real slope tiles.
+    if (!lanes) return ramp;
+    const bool alongY = slope%2 == 0;
+    ramp.treadTile = treadBase+slope-1;
+    for (int step = 0; step < 4; ++step) for (int lane = 3; lane < gap; ++lane)
+        ramp.tread.push_back({alongY ? lane : step,alongY ? step : lane,0,slope >= 3 ? 3-step : step,slope,13});
+    return ramp;
+}
+
+MapGenConnections::CornerRampParts MapGenConnections::NativeCornerRamp(int flankBase, CliffTurn turn,
+    XY elbow, int width, int depth)
+{
+    const int x = elbow.first, y = elbow.second;
+    CornerRampParts ramp;
+    int dx, dy, diagonal;
+    switch (turn) {
+    case CliffTurn::SouthWest:
+        dx = -1; dy = 1; diagonal = 8;
+        ramp.flanks = {{x-3,y-depth,flankBase+7},{x+width-2,y,flankBase+1}};
+        break;
+    case CliffTurn::NorthWest:
+        dx = -1; dy = -1; diagonal = 5;
+        ramp.flanks = {{x+width-2,y-3,flankBase+5},{x+width-1,y-1,flankBase+6},
+            {x-3,y+depth-2,flankBase+8},{x-1,y+depth-1,flankBase+9}};
+        break;
+    case CliffTurn::NorthEast:
+        dx = 1; dy = -1; diagonal = 6;
+        ramp.flanks = {{x,y+depth-2,flankBase+2},{x-width,y-3,flankBase+4}};
+        break;
+    default: return {};
+    }
+    // Each elevation has a diagonal cell flanked by two perpendicular
+    // treads. The treads widen toward the lower landing.
+    for (int drop = 0; drop < 4; ++drop) {
+        const int cx = x+dx*drop, cy = y+dy*drop, level = 3-drop;
+        ramp.tread.push_back({cx,cy,0,level,diagonal,13});
+        for (int lane = 1; lane <= depth+drop-3; ++lane)
+            ramp.tread.push_back({cx,cy-dy*lane,0,level,dx < 0 ? 1 : 3,13});
+        for (int lane = 1; lane <= width+drop-3; ++lane)
+            ramp.tread.push_back({cx-dx*lane,cy,0,level,dy < 0 ? 2 : 4,13});
+    }
+    return ramp;
+}
+
 bool MapGenConnections::RefitIslandRampShore(Snapshot& scene, const Audit& before, unsigned seed)
 {
     std::set<XY> contacts, fringe;
@@ -2351,10 +2641,1534 @@ bool MapGenConnections::RefitIslandRampShore(Snapshot& scene, const Audit& befor
     return true;
 }
 
+namespace
+{
+    struct IslandRampMouth {
+        int slope, station, firstLane, lastLane, treadLanes;
+
+        XY At(int lane) const { return slope%2 ? XY{station,lane} : XY{lane,station}; }
+    };
+
+    bool KeepsDryCliffShoreApron(const Snapshot& scene, int tile, XY origin, int datum)
+    {
+        bool clear = true;
+        ForEachDryCliffApronCell(scene.shapes.at(tile),{origin.first,origin.second,tile,datum,true},
+            [&](XY at,int level) {
+                if (!clear) return;
+                const auto cell = scene.cells.find(at);
+                if (cell == scene.cells.end() || cell->second.level != level) return;
+                const auto art = scene.shapes.find(cell->second.tile);
+                if (art == scene.shapes.end() || art->second.kind != Kind::Shore) return;
+                clear = std::none_of(art->second.frames.begin(),art->second.frames.end(),[&](const Frame& f) {
+                    return f.sub == cell->second.sub && f.terrain == 14;
+                });
+            });
+        return clear;
+    }
+
+    bool IsIndependentIslandTread(const Snapshot& scene, const Cell& cell, int treadTile, int slope)
+    {
+        if (scene.shapes.count(cell.tile)) return false;
+        if (cell.tile == treadTile+slope-1 || scene.roadShapes.count(cell.tile)) return true;
+        // Smoothing and trails can replace the original slope artwork.
+        if (!scene.surfaceRamps) return false;
+        const auto frame = scene.surfaceRamps->find({cell.tile,cell.sub});
+        return frame != scene.surfaceRamps->end() && frame->second == slope;
+    }
+
+    template<class OnIsland>
+    std::vector<IslandRampMouth> IslandRampMouths(const Snapshot& scene, int treadTile, OnIsland onIsland,
+        const std::function<bool(XY)>& onCrest = {})
+    {
+        // Keep the walkable lanes of the sparse flanks to identify the
+        // opening, but only the independent treads between them add width.
+        std::map<std::pair<int,int>,std::vector<std::pair<int,bool>>> toeRows;
+        for (const auto& entry : scene.cells) {
+            const auto& cell = entry.second;
+            if (cell.level != scene.baseLevel || cell.ramp < 1 || cell.ramp > 4) continue;
+            bool tread = IsIndependentIslandTread(scene,cell,treadTile,cell.ramp);
+            if (!tread) {
+                const auto shape = scene.shapes.find(cell.tile);
+                if (shape == scene.shapes.end() || shape->second.kind != Kind::Ramp) continue;
+            }
+            const auto at = entry.first;
+            const bool alongX = cell.ramp%2 != 0;
+            const int climb = cell.ramp <= 2 ? 1 : -1;
+            const auto step = [&](int rise) {
+                return XY{at.first+(alongX ? climb*rise : 0),at.second+(alongX ? 0 : climb*rise)};
+            };
+            // Split flanks also contain a few single-cell slope corners.
+            // Count only treads that climb all four levels in one lane.
+            bool fullLane = true;
+            for (int rise=1; rise<4; ++rise) {
+                const auto next = scene.cells.find(step(rise));
+                if (next == scene.cells.end() || next->second.ramp != cell.ramp
+                    || next->second.level != scene.baseLevel+rise) { fullLane = false; break; }
+                tread &= IsIndependentIslandTread(scene,next->second,treadTile,cell.ramp);
+            }
+            if (!fullLane) continue;
+            // A new low toe can extend past the old source land. Its
+            // upper landing still associates the tread with that island.
+            const auto landing = step(4);
+            if ((!onIsland(at) && !onIsland(landing)) || (onCrest && !onCrest(landing))) continue;
+            toeRows[{cell.ramp,alongX ? at.first : at.second}].emplace_back(alongX ? at.second : at.first,tread);
+        }
+        std::vector<IslandRampMouth> mouths;
+        // Distinct treads on a long wall may reach the same elevation row.
+        for (auto& row : toeRows) {
+            auto& lanes = row.second;
+            std::sort(lanes.begin(),lanes.end());
+            for (auto first = lanes.begin(), last = first; first != lanes.end(); first = ++last) {
+                int width = first->second;
+                while (last+1 != lanes.end() && (last+1)->first == last->first+1) width += (++last)->second;
+                if (first != last) mouths.push_back({row.first.first,row.first.second,first->first,last->first,width});
+            }
+        }
+        return mouths;
+    }
+
+}
+
+std::set<XY> RandomMapGenerator::PrimaryIslandCornerRelief(const Snapshot& scene,
+    const PrimaryIslandDraft& draft) const
+{
+    // Find the four native diagonal grades, then trace their ordinary
+    // treads on both sides. The diagonal moves by one cell on every row,
+    // so the extra treads near the toe are shorter than the through lanes.
+    const auto isTread = [&](XY at,int slope,int rise) {
+        const auto cell = scene.cells.find(at);
+        return cell != scene.cells.end() && cell->second.level == scene.baseLevel+rise
+            && cell->second.tile == rampBaseIndex_+slope-1 && cell->second.ramp == slope;
+    };
+    std::set<XY> flexible;
+    int spareWidth = -1;
+    for (const auto& entry : draft.edits) {
+        const auto toe = entry.first;
+        const auto& cell = scene.cells.at(toe);
+        const int diagonal = cell.ramp;
+        if ((diagonal != 5 && diagonal != 6 && diagonal != 8) || !isTread(toe,diagonal,0)) continue;
+        const int climbX = diagonal == 6 ? -1 : 1;
+        const int climbY = diagonal == 8 ? -1 : 1;
+        std::array<XY,4> spine;
+        for (int rise = 0; rise < 4; ++rise)
+            spine[rise] = {toe.first+rise*climbX,toe.second+rise*climbY};
+        if (!std::all_of(spine.begin(),spine.end(),[&](const XY& at) {
+            return isTread(at,diagonal,std::abs(at.first-toe.first));
+        })) continue;
+        if (spareWidth < 0) {
+            const auto exits = MeasurePrimaryIslandRamps(scene,draft.island);
+            spareWidth = (std::max)(0,exits.treadLanes-(3*exits.count+1)/2);
+        }
+
+        for (const bool alongX : {true,false}) {
+            const int slope = alongX ? (climbX > 0 ? 1 : 3) : (climbY > 0 ? 2 : 4);
+            const int side = alongX ? climbY : climbX;
+            const int firstLane = (alongX ? spine.back().second : spine.back().first)+side;
+            const auto surfaceAt = [&](int rise,int lane) {
+                return alongX ? XY{spine[rise].first,lane} : XY{lane,spine[rise].second};
+            };
+            int width = 0;
+            for (;; ++width) {
+                bool continuous = true;
+                for (int rise = 0; rise < 4; ++rise)
+                    continuous &= isTread(surfaceAt(rise,firstLane+side*width),slope,rise);
+                if (!continuous) break;
+            }
+            if (!width) continue;
+            bool shoulderLane = true;
+            for (int rise = 0; rise < 4; ++rise) {
+                const auto cell = scene.cells.find(surfaceAt(rise,firstLane+side*width));
+                if (cell == scene.cells.end() || cell->second.ramp != slope
+                    || cell->second.level != scene.baseLevel+rise) {
+                    shoulderLane = false;
+                    break;
+                }
+                const auto art = scene.shapes.find(cell->second.tile);
+                shoulderLane &= art != scene.shapes.end() && art->second.kind == Kind::Ramp;
+            }
+            // Keep two continuous travel lanes beside the native flank.
+            // A walkable flank can supply one of those lanes, but only the
+            // independent treads count toward the island's average width.
+            const int released = (std::min)(spareWidth,(std::max)(0,width-(shoulderLane ? 1 : 2)));
+            spareWidth -= released;
+            const int firstFixed = firstLane+side*released, lastFixed = firstLane+side*(width-1);
+            const int lo = (std::min)(firstFixed,lastFixed), hi = (std::max)(firstFixed,lastFixed);
+            for (int rise = 0; rise < 4; ++rise) {
+                const int edge = alongX ? spine[rise].second : spine[rise].first;
+                for (int lane = edge+side; isTread(surfaceAt(rise,lane),slope,rise); lane += side) {
+                    if (lane < lo || lane > hi) flexible.insert(surfaceAt(rise,lane));
+                }
+            }
+        }
+    }
+    if (!flexible.empty()) {
+        auto reshaped = scene;
+        for (const auto at : flexible) reshaped.cells.at(at).ramp = 0;
+        const auto exits = MeasurePrimaryIslandRamps(reshaped,draft.island);
+        if (!exits.MeetsWidth() || !exits.MeetsDistribution()) {
+            // Treads at the bend can also be part of another through lane.
+            // Prove the whole island before leaving them to ordinary relief.
+            // Keep short shoulders available on either side of those lanes.
+            const auto mouths = IslandRampMouths(scene,rampBaseIndex_,[&](XY at) {
+                return SourceIslandAt(at,2) == draft.island;
+            });
+            for (const auto& mouth : mouths) for (int lane = mouth.firstLane; lane <= mouth.lastLane; ++lane) {
+                const auto toe = mouth.At(lane);
+                const int step = mouth.slope <= 2 ? 1 : -1;
+                for (int rise = 0; rise < 4; ++rise)
+                    flexible.erase({toe.first+(mouth.slope%2 ? step*rise : 0),
+                                    toe.second+(mouth.slope%2 ? 0 : step*rise)});
+            }
+        }
+    }
+    return flexible;
+}
+
+RandomMapGenerator::PrimaryIslandRampLayout RandomMapGenerator::MeasurePrimaryIslandRamps(
+    const Snapshot& scene, int island, bool committedCrest) const
+{
+    std::unique_ptr<BridgeBankAreas> crest;
+    std::set<int> components;
+    if (committedCrest) {
+        // Regional relief can add separate terraces at the same datum.
+        // Their ramps are irrelevant unless the landing reaches this
+        // starting crest without first descending to the lower island.
+        crest = std::make_unique<BridgeBankAreas>(scene,[&](XY at) {
+            return scene.cells.at(at).level >= scene.baseLevel+4 && SourceIslandAt(at,0) == island;
+        });
+        for (const auto& start : startingPoints_) {
+            const int part = crest->Component({start.coords.X,start.coords.Y});
+            if (part >= 0) components.insert(part);
+        }
+    }
+    const auto onCrest = [&](XY at) { return !crest || components.count(crest->Component(at)) != 0; };
+    const auto mouths = IslandRampMouths(scene,rampBaseIndex_,[&](XY at) {
+        // Local native prototypes have no source-island labels.
+        return !island || SourceIslandAt(at,2) == island;
+    },onCrest);
+    PrimaryIslandRampLayout layout;
+    std::vector<int> widths;
+    std::vector<XY> positions;
+    widths.reserve(mouths.size());
+    positions.reserve(mouths.size());
+    for (const auto& mouth : mouths) {
+        layout.directions |= 1u << (mouth.slope-1);
+        widths.push_back(mouth.treadLanes);
+        const int lane = (mouth.firstLane+mouth.lastLane)/2;
+        positions.push_back(mouth.At(lane));
+    }
+    for (size_t i = 0; i < mouths.size(); ++i) {
+        const auto& mouth = mouths[i];
+        if (mouth.slope%2 == 0) continue;
+        // The two treads of a native corner share one diagonal toe.
+        // Count one outlet with its narrower approach and both directions.
+        for (const int lane : {mouth.firstLane-1,mouth.lastLane+1}) {
+            const auto toe = scene.cells.find({mouth.station,lane});
+            if (toe == scene.cells.end() || toe->second.level != scene.baseLevel) continue;
+            const int slope = toe->second.ramp;
+            if ((slope != 5 && slope != 6 && slope != 8) || !IsIndependentIslandTread(scene,toe->second,rampBaseIndex_,slope)
+                || mouth.slope != (slope == 6 ? 3 : 1)) continue;
+            const int secondLane = mouth.station+(slope == 6 ? -1 : 1);
+            const auto mate = std::find_if(mouths.begin(),mouths.end(),[&](const IslandRampMouth& other) {
+                return other.slope == (slope == 8 ? 4 : 2) && other.station == lane
+                    && secondLane >= other.firstLane && secondLane <= other.lastLane;
+            });
+            if (mate == mouths.end()) continue;
+            const size_t other = static_cast<size_t>(mate-mouths.begin());
+            if (widths[other] < 0) continue;
+            widths[i] = (std::min)(widths[i],widths[other]);
+            widths[other] = -1;
+            positions[i] = {mouth.station,lane};
+            break;
+        }
+    }
+    for (const int width : widths) if (width >= 0) {
+        ++layout.count;
+        layout.treadLanes += width;
+    }
+    if (layout.count < 2) return layout;
+
+    int64_t sumX = 0, sumY = 0, cells = 0;
+    for (const auto& entry : scene.cells) {
+        const auto& cell = entry.second;
+        if (cell.level != scene.baseLevel+4 || cell.ramp || (island && SourceIslandAt(entry.first,0) != island)
+            || !IsBuildableStartingSurface(scene,cell) || !onCrest(entry.first)) continue;
+        sumX += entry.first.first;
+        sumY += entry.first.second;
+        ++cells;
+    }
+    if (!cells) return layout;
+    // Use the same 2:1 projection as the rendered map. Two outlets must
+    // be at least a quarter-turn apart around the actual buildable crest.
+    const auto bearing = [&](XY at) {
+        const int64_t x = at.first*cells-sumX, y = at.second*cells-sumY;
+        return std::make_pair(2*(x-y),x+y);
+    };
+    for (size_t i = 0; i < widths.size(); ++i) {
+        if (widths[i] < 0) continue;
+        const auto a = bearing(positions[i]);
+        if (a.first == 0 && a.second == 0) continue;
+        for (size_t j = i+1; j < widths.size(); ++j) {
+            if (widths[j] < 0) continue;
+            const auto b = bearing(positions[j]);
+            if ((b.first || b.second) && a.first*b.first+a.second*b.second <= 0) {
+                layout.spread = true;
+                return layout;
+            }
+        }
+    }
+    return layout;
+}
+
+Snapshot RandomMapGenerator::StagePrimaryIslandContour(const Snapshot& ground, const std::vector<uint8_t>& crest,
+    const std::vector<PrimaryIslandRampSite>& ramps, int island, bool wet,
+    const std::vector<IslandRampCoast>& rampCoasts, std::set<XY>& fittedApron, int cornerChoice,
+    std::set<std::pair<XY,int>>* blockedWetMouths) const
+{
+    if (ramps.size() < 2) return {};
+    const int side = size_.workSide;
+    const auto index = [side](XY at) { return at.first+side*at.second; };
+    const auto inside = [side](XY at) {
+        return at.first >= 0 && at.second >= 0 && at.first < side && at.second < side;
+    };
+    const auto raised = [&](XY at) { return inside(at) && crest[index(at)]; };
+
+    // Use the same perimeter that was measured while the crest was
+    // still editable. An arc between ramps follows that rim.
+    struct Edge { XY land; int outward; };
+    std::set<XY> raisedCells;
+    std::vector<uint8_t> available(crest.size());
+    for (const auto& entry : ground.cells) {
+        const auto at = entry.first;
+        const auto& c = entry.second;
+        if (!c.locked && !c.ramp && c.overlay < 0 && !c.waterfallPlane && c.level == ground.baseLevel) {
+            const auto pos = index(at);
+            const bool groundRoom = c.tile == 0 || c.tile == 0xffff || c.tile == greenTileIndex_;
+            // A native corner may need a low frame just outside the old
+            // coast. Keep those few sea cells available to the wet rim,
+            // while still preserving protected channels and other islands.
+            const bool wetRoom = wet && c.tile == WaterFillTile() && SourceIslandAt(at,2) == island
+                && (islandSeaLanes_.empty() || !islandSeaLanes_[pos])
+                && (riverChannelMask_.empty() || !riverChannelMask_[pos])
+                && !IsReservedWaterfallApron(at.first,at.second);
+            available[pos] = (groundRoom && SourceIslandAt(at,wet ? 1 : 0) == island) || wetRoom;
+        }
+        if (raised(at)) raisedCells.insert(at);
+    }
+    const auto ring = MapGenContours::OutsideRim(raisedCells);
+    if (ring.empty()) return {};
+    std::vector<Edge> outline;
+    std::map<std::pair<XY,int>,size_t> stations;
+    constexpr XY innerCell[] = {{0,0},{-1,0},{-1,-1},{0,-1}};
+    for (size_t i = 0; i < ring.size(); ++i) {
+        const auto p = ring[i], q = ring[(i+1)%ring.size()];
+        const int d = q.first > p.first ? 0 : q.second > p.second ? 1 : q.first < p.first ? 2 : 3;
+        const XY land{p.first+innerCell[d].first,p.second+innerCell[d].second};
+        stations.emplace(std::make_pair(land,d),outline.size());
+        outline.push_back({land,d});
+    }
+
+    struct Gate { size_t station; MicroCliffEnd in,out; std::vector<MicroCliffEnd> wall; };
+    std::vector<Gate> gates;
+    std::map<XY,Cell> images;
+    std::set<XY> sealedApron, crestSupport;
+    const auto free = [&](XY p) { return inside(p) && available[index(p)] && !images.count(p); };
+    const auto stamp = [&](int tile, XY origin, const Frame& f) {
+        images.emplace(XY{origin.first+f.x,origin.second+f.y},Cell{tile,f.sub,ground.baseLevel+f.z,f.ramp});
+    };
+    std::vector<int> slots;
+    for (const auto& entry : ground.shapes) {
+        const auto& shape = entry.second;
+        if (shape.kind == Kind::Cliff && shape.slot >= 1 && shape.slot <= 40 && shape.ports.size() == 2)
+            slots.push_back(entry.first);
+    }
+    const auto links = [&](int tile) { return MicroCliffLinks(ground.shapes.at(tile).slot); };
+    const auto frames = [&](int tile) -> const std::vector<Frame>& { return ground.shapes.at(tile).frames; };
+    const DryCliffPalette palette(slots,links);
+    const auto distance = [](XY a,XY b) { return std::abs(a.first-b.first)+std::abs(a.second-b.second); };
+    XY cornerCrest{};
+    int replacedRamp = -1;
+    if (cornerChoice && !wet) {
+        // A convex turn with dry land on both faces can use the same
+        // diagonal tread and native shoulders as a mainland cliff.
+        struct CornerSite { size_t station; int score, replaced; };
+        std::vector<CornerSite> corners;
+        for (size_t i = 0; i < outline.size(); ++i) {
+            const auto& edge = outline[i];
+            const auto& next = outline[(i+1)%outline.size()];
+            if (edge.land != next.land || next.outward != (edge.outward+1)%4 || edge.outward == 1) continue;
+            int closest = -1, gap = 16, nearby = 0;
+            for (size_t j = 0; j < ramps.size(); ++j) {
+                const int steps = distance(edge.land,ramps[j].crest);
+                nearby += steps < 13;
+                if (steps >= gap) continue;
+                gap = steps;
+                closest = static_cast<int>(j);
+            }
+            if (nearby > 1) continue;
+            const int jitter = static_cast<int>(CoordHash(edge.land.first,edge.land.second,config_.mapRngSeed)%8);
+            corners.push_back({i,2*std::abs(gap-5)+jitter,closest});
+        }
+        std::stable_sort(corners.begin(),corners.end(),[](const CornerSite& a,const CornerSite& b) { return a.score < b.score; });
+        for (const auto& site : corners) {
+            const auto& edge = outline[site.station];
+            const auto& next = outline[(site.station+1)%outline.size()];
+            const auto turn = edge.outward == 2 ? CliffTurn::SouthWest
+                : edge.outward == 3 ? CliffTurn::NorthWest : CliffTurn::NorthEast;
+            const XY elbow{edge.land.first+DX[edge.outward]+DX[next.outward],
+                edge.land.second+DY[edge.outward]+DY[next.outward]};
+            const auto kit = NativeCornerRamp(slopeSetPiecesIndex_,turn,elbow,5,6);
+            if (kit.flanks.empty() || std::any_of(kit.flanks.begin(),kit.flanks.end(),[&](const Placement& p) {
+                const auto shape = ground.shapes.find(p.tile);
+                return shape == ground.shapes.end() || shape->second.frames.empty();
+            })) continue;
+            std::set<XY> footprint;
+            const auto reserves = [&](XY p) { return free(p) && footprint.insert(p).second; };
+            Gate gate{site.station,{-1,-1,-1,0},{-1,-1,-1,0}};
+            bool fits = true;
+            for (const auto& p : kit.flanks) {
+                for (const auto& f : frames(p.tile)) fits &= reserves({p.x+f.x,p.y+f.y});
+                for (const auto& port : ground.shapes.at(p.tile).ports) {
+                    auto& end = port.dir == (next.outward+1)%4 ? gate.out : gate.in;
+                    end = {p.x+port.x,p.y+port.y,port.dir,port.side};
+                }
+            }
+            for (const auto& f : kit.tread) fits &= reserves({f.x,f.y});
+            if (!fits || gate.in.dir != (edge.outward+3)%4 || gate.out.dir < 0) continue;
+            if (--cornerChoice != 0) continue;
+            for (const auto& p : kit.flanks) for (const auto& f : frames(p.tile)) stamp(p.tile,{p.x,p.y},f);
+            for (const auto& f : kit.tread) stamp(rampBaseIndex_+f.ramp-1,{0,0},f);
+            gate.wall = {gate.in,{elbow.first,elbow.second,edge.outward,0},gate.out};
+            gates.push_back(std::move(gate));
+            cornerCrest = edge.land;
+            replacedRamp = site.replaced;
+            break;
+        }
+    }
+    const auto two = CoastalRampArts(ground,slopeSetPiecesIndex_,rampBaseIndex_,2);
+    const auto three = CoastalRampArts(ground,slopeSetPiecesIndex_,rampBaseIndex_,3);
+    for (size_t i = 0; i < ramps.size(); ++i) {
+        if (static_cast<int>(i) == replacedRamp) continue;
+        const auto& ramp = ramps[i];
+        const auto rejectGate = [&](const char* reason) {
+            DiagLog("PRIMARY-ISLAND-CONTOUR id=%d gate=%d,%d side=%d reason=%s",
+                island,ramp.crest.first,ramp.crest.second,ramp.direction,reason);
+        };
+        const auto station = stations.find({ramp.crest,ramp.direction});
+        if (station == stations.end()) continue;
+        const int slope = (ramp.direction+1)%4+1;
+        const bool alongX = slope%2 != 0;
+        const auto originFor = [&](int width) {
+            const int axis = (alongX ? ramp.crest.first : ramp.crest.second)+(slope > 2 ? 1 : -4);
+            const int lane = (alongX ? ramp.crest.second : ramp.crest.first)-(width == 2 ? 3 : 4);
+            return alongX ? XY{axis,lane} : XY{lane,axis};
+        };
+        const auto fitLakeCoast = [&] {
+            const auto hash = CoordHash(ramp.crest.first,ramp.crest.second,config_.mapRngSeed);
+            bool fitsUnoccupiedGround = false;
+            constexpr XY shifts[] = {{0,0},{2,0},{0,2},{0,-2},{4,0},{-2,0},{2,3},{2,-3},{6,0}};
+            for (const int width : {ramp.width,ramp.width == 2 ? 3 : 2,1,0})
+                for (const auto shift : shifts) for (size_t i = 0; i < rampCoasts.size(); ++i) {
+                const auto& cap = rampCoasts[(i+hash)%rampCoasts.size()];
+                if (cap.slope != slope || cap.treadLanes != width) continue;
+                const int side = (ramp.direction+1)%4;
+                const XY origin{ramp.crest.first-cap.crest.first-DX[ramp.direction]*shift.first+DX[side]*shift.second,
+                    ramp.crest.second-cap.crest.second-DY[ramp.direction]*shift.first+DY[side]*shift.second};
+                const auto fits = [&](const TerrainCells::Entry& entry) {
+                    const XY at{origin.first+entry.first.first,origin.second+entry.first.second};
+                    if (!inside(at)) return false;
+                    if (available[index(at)]) return true;
+                    const auto cell = ground.cells.find(at);
+                    const int owner = SourceIslandAt(at,0);
+                    // The tested beach may extend past the old coastline.
+                    // Only its low frames can use free sea beyond the rim.
+                    return entry.second.level == 0 && !entry.second.ramp && (!owner || owner == island)
+                        && cell != ground.cells.end() && !cell->second.locked && !cell->second.waterfallPlane
+                        && cell->second.overlay < 0 && cell->second.tile == WaterFillTile()
+                        && cell->second.level == ground.baseLevel
+                        && (islandSeaLanes_.empty() || !islandSeaLanes_[index(at)])
+                        && (riverChannelMask_.empty() || !riverChannelMask_[index(at)])
+                        && !IsReservedWaterfallApron(at.first,at.second);
+                };
+                if (!std::all_of(cap.cells.begin(),cap.cells.end(),fits)) continue;
+                fitsUnoccupiedGround = true;
+                if (std::any_of(cap.cells.begin(),cap.cells.end(),[&](const auto& entry) {
+                    return images.count({origin.first+entry.first.first,origin.second+entry.first.second}) != 0;
+                })) continue;
+                Gate gate{station->second,{},{}};
+                for (const auto& port : cap.wall)
+                    gate.wall.push_back({origin.first+port.x,origin.second+port.y,port.dir,port.side});
+                gate.in = gate.wall.front();
+                gate.out = gate.wall.back();
+                const auto hasContinuation = [&](MicroCliffEnd end) {
+                    const XY neighbor{end.x+DX[end.dir],end.y+DY[end.dir]};
+                    // The fit of the apron itself cannot guarantee its
+                    // two exposed ports have room for even one cliff tile.
+                    return std::any_of(slots.begin(),slots.end(),[&](int tile) {
+                        for (const auto input : links(tile).ends) {
+                            if (input.dir != (end.dir^2) || input.side != end.side) continue;
+                            const auto& footprint = frames(tile);
+                            if (std::all_of(footprint.begin(),footprint.end(),[&](const Frame& frame) {
+                                const XY at{neighbor.first-input.x+frame.x,neighbor.second-input.y+frame.y};
+                                if (!free(at)) return false;
+                                const XY local{at.first-origin.first,at.second-origin.second};
+                                const auto occupied = std::lower_bound(cap.cells.begin(),cap.cells.end(),local,
+                                    [](const TerrainCells::Entry& entry,XY xy) { return entry.first < xy; });
+                                return occupied == cap.cells.end() || occupied->first != local
+                                    || (occupied->second.level == 4 && !ground.shapes.count(occupied->second.tile));
+                            })) return true;
+                        }
+                        return false;
+                    });
+                };
+                if (!hasContinuation(gate.in) || !hasContinuation(gate.out)) continue;
+                for (const auto& entry : cap.cells) {
+                    const XY at{origin.first+entry.first.first,origin.second+entry.first.second};
+                    auto cell = entry.second;
+                    if (!cell.ramp && !ground.shapes.count(cell.tile)) {
+                        if (cell.level == 4) {
+                            crestSupport.insert(at);
+                            continue;
+                        }
+                        sealedApron.insert(at);
+                    }
+                    cell.level += ground.baseLevel;
+                    images.emplace(at,cell);
+                }
+                gates.push_back(std::move(gate));
+                DiagLog("PRIMARY-ISLAND-LAKE-RAMP id=%d slope=%d width=%d at=%d,%d",island,slope,width,origin.first,origin.second);
+                return true;
+            }
+            // Gangways may collide with gates already in this draft.
+            // Only rule out this mouth for later layouts if every native
+            // apron conflicts with the underlying coast before those gates.
+            if (!fitsUnoccupiedGround && blockedWetMouths)
+                blockedWetMouths->emplace(ramp.crest,ramp.direction);
+            return false;
+        };
+        if (wet) {
+            if (!fitLakeCoast()) rejectGate("lake-apron");
+            continue;
+        }
+
+        const auto& arts = ramp.width == 2 ? two : three;
+        const auto kit = std::find_if(arts.begin(),arts.end(),[&](const Art& a) {
+            return a.treadTile == rampBaseIndex_+slope-1;
+        });
+        if (kit == arts.end()) return {};
+        const auto origin = originFor(ramp.width);
+        if (std::any_of(kit->shape.frames.begin(),kit->shape.frames.end(),[&](const Frame& f) {
+            const XY at{origin.first+f.x,origin.second+f.y};
+            return !free(at);
+        })) {
+            rejectGate("footprint");
+            continue;
+        }
+        bool landingsClear = true;
+        for (const auto& f : kit->tread) {
+            // All lanes need open flat ground at both ends. A two-cell
+            // ramp must reach the real crest and its future beach apron.
+            if (f.z != 0 && f.z != 3) continue;
+            const int step = (f.z == 0) == (slope > 2) ? 1 : -1;
+            const XY landing{origin.first+f.x+(alongX ? step : 0),origin.second+f.y+(alongX ? 0 : step)};
+            landingsClear &= free(landing);
+        }
+        if (!landingsClear) {
+            rejectGate("landing");
+            continue;
+        }
+        for (const auto& part : kit->parts) for (const auto& f : ground.shapes.at(part.tile).frames)
+            stamp(part.tile,{origin.first+part.x,origin.second+part.y},f);
+        for (const auto& f : kit->tread) stamp(kit->treadTile,origin,f);
+
+        Gate gate{station->second,{},{}};
+        for (const auto& port : kit->shape.ports) {
+            const MicroCliffEnd end{origin.first+port.x,origin.second+port.y,port.dir,port.side};
+            ((ramp.direction+1)%4 == port.dir ? gate.out : gate.in) = end;
+        }
+        gates.push_back(gate);
+    }
+    if (gates.size() < 2) return {};
+    std::sort(gates.begin(),gates.end(),[](const Gate& a,const Gate& b) { return a.station < b.station; });
+
+    const auto vertex = [](MicroCliffEnd end) -> std::pair<double,double> {
+        return {end.x+0.5*DX[end.dir],end.y+0.5*DY[end.dir]};
+    };
+    std::vector<std::pair<double,double>> wall{vertex(gates.front().in)};
+    std::vector<uint8_t> corridor(crest.size());
+    std::vector<uint8_t> inner(crest.size());
+    for (const auto& entry : ground.cells) {
+        const auto at = entry.first;
+        if (!raised(at)) continue;
+        bool awayFromOutline = true;
+        for (int y = -3; y <= 3 && awayFromOutline; ++y) for (int x = -3; x <= 3; ++x) {
+            if (raised({at.first+x,at.second+y})) continue;
+            awayFromOutline = false;
+            break;
+        }
+        inner[index(at)] = awayFromOutline;
+    }
+    for (size_t i = 0; i < gates.size(); ++i) {
+        const auto& from = gates[i];
+        const auto& to = gates[(i+1)%gates.size()];
+        if (!from.wall.empty())
+            for (size_t n = 1; n+1 < from.wall.size(); ++n) wall.push_back(vertex(from.wall[n]));
+        wall.push_back(vertex(from.out));
+        const auto arcLength = (to.station+outline.size()-from.station)%outline.size();
+        const auto mark = static_cast<uint8_t>(i+1);
+        const auto openCorridor = [&](int room) {
+            const auto openAround = [&](XY p,int radius) {
+                for (int y = -radius; y <= radius; ++y) for (int x = -radius; x <= radius; ++x) {
+                    const XY cell{p.first+x,p.second+y};
+                    if (inside(cell)) corridor[index(cell)] = mark;
+                }
+            };
+            for (size_t n = 0; n <= arcLength; ++n) {
+                const auto p = outline[(from.station+n)%outline.size()].land;
+                openAround(p,room);
+            }
+            // A native lake entrance can turn back toward the cliff
+            // before it leaves the apron, away from the height outline.
+            if (!from.wall.empty()) openAround({from.out.x,from.out.y},5);
+            if (!to.wall.empty()) openAround({to.in.x,to.in.y},5);
+        };
+        bool preserveCrest = true;
+        const auto fits = [&](int tile,int x,int y) {
+            const auto& footprint = frames(tile);
+            const bool room = std::all_of(footprint.begin(),footprint.end(),[&](const Frame& f) {
+                const XY p{x+f.x,y+f.y};
+                return free(p) && corridor[index(p)] == mark
+                    && (!preserveCrest || !inner[index(p)]);
+            });
+            return room && (wet || KeepsDryCliffShoreApron(ground,tile,{x,y},ground.baseLevel));
+        };
+        const auto store = [&](const std::vector<DryCliffStep>& path) {
+            for (const auto& piece : path) {
+                for (const auto& f : frames(piece.slot)) stamp(piece.slot,{piece.x,piece.y},f);
+                auto end = links(piece.slot).ends[piece.in^1];
+                end.x += piece.x;
+                end.y += piece.y;
+                wall.push_back(vertex(end));
+            }
+            return true;
+        };
+        const auto a = from.out;
+        const MicroCliffEnd begin{a.x+DX[a.dir],a.y+DY[a.dir],a.dir^2,a.side};
+        const auto close = [&](int room) {
+            openCorridor(room);
+            int budget = 512;
+            const int limit = static_cast<int>(arcLength)+8;
+            const auto guide = BuildDryCliffGuide(to.in,palette,limit,fits);
+            const bool joined = FindDryCliffPath(begin,to.in,palette,limit,budget,frames,fits,store,&guide);
+            if (!joined && (!from.wall.empty() || !to.wall.empty()))
+                DiagLog("PRIMARY-ISLAND-ENTRANCE-JOIN id=%d at=%d,%d,%d,%d to=%d,%d,%d,%d room=%d reachable=%d budget=%d",
+                    island,begin.x,begin.y,begin.dir,begin.side,to.in.x,to.in.y,to.in.dir,to.in.side,room,
+                    static_cast<int>(guide.count(DryCliffPortKey(begin))),budget);
+            return joined;
+        };
+        bool joined = close(3);
+        if (!joined) {
+            preserveCrest = wet;
+            joined = close(5);
+        }
+        if (!joined && (wet || !from.wall.empty() || !to.wall.empty())) {
+            // Shortcuts through the inside of a long rim can take away
+            // much more usable ground than its wall footprint needs.
+            // Relax that preference only at a stuck local join.
+            preserveCrest = false;
+            joined = close(8);
+        }
+        if (!joined) {
+            DiagLog("PRIMARY-ISLAND-CONTOUR id=%d arc=%zu/%zu unjoined at=%d,%d to=%d,%d",
+                island,i,gates.size(),begin.x,begin.y,to.in.x,to.in.y);
+            return {};
+        }
+    }
+    auto draft = ground;
+    for (auto& entry : draft.cells) {
+        const auto image = images.find(entry.first);
+        if (image != images.end()) {
+            entry.second = image->second;
+            continue;
+        }
+        if (!crestSupport.count(entry.first) && !Inside(wall,entry.first.first,entry.first.second)) continue;
+        if (!available[index(entry.first)]) {
+            DiagLog("PRIMARY-ISLAND-CONTOUR id=%d interior=%d,%d blocked",island,entry.first.first,entry.first.second);
+            return {};
+        }
+        entry.second = {0,0,ground.baseLevel+4};
+    }
+    // Dry contours are complete here. Wet contours still have a dry work
+    // shelf beside the new shore images. Prove the complete wet candidate
+    // in StagePrimaryIslandWetCoast after that shelf has been flooded.
+    if (!wet) {
+        const auto proof = Check(draft);
+        if (!PreservesHardConstraints(ground,draft,Check(ground),proof)) {
+            const auto first = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& i) { return i.hard; });
+            if (first != proof.issues.end())
+                DiagLog("PRIMARY-ISLAND-CONTOUR id=%d code=%s at=%d,%d",island,first->code.c_str(),first->x,first->y);
+            return {};
+        }
+    }
+    DiagLog("PRIMARY-ISLAND-CONTOUR id=%d native=%zu outline=%zu ramps=%zu",island,images.size(),outline.size(),gates.size());
+    if (cornerCrest != XY{}) DiagLog("PRIMARY-ISLAND-CORNER-RAMP id=%d crest=%d,%d",island,cornerCrest.first,cornerCrest.second);
+    fittedApron = std::move(sealedApron);
+    return draft;
+}
+
+int RandomMapGenerator::FitPrimaryIslandRamps(const MapGenConnections::Snapshot& lowIsland,
+    MapGenConnections::Snapshot& draft, int island, int target, bool wetCoast, bool preferBacks) const
+{
+    using namespace MapGenConnections;
+    if (rampBaseIndex_ < 0) return 0;
+    constexpr int ExitWidth = 2;
+    const auto kits = CoastalRampArts(draft,slopeSetPiecesIndex_,rampBaseIndex_,ExitWidth);
+    std::vector<Art> backs;
+    if (preferBacks) std::copy_if(kits.begin(),kits.end(),std::back_inserter(backs),
+        [](const Art& kit) { return RampSide(kit) == 2; });
+    int count = CountPrimaryIslandRamps(draft,island);
+    for (; count < target; ++count) {
+        const auto proof = Check(draft);
+        // A wet rim is sealed after all its mouths are in place. The ramp
+        // fitter can keep existing unsealed edges while it closes its cut.
+        const bool pendingShore = wetCoast && proof.HardErrors();
+        std::vector<XY> exits;
+        for (const auto& p : proof.pieces) {
+            const auto& shape = draft.shapes.at(p.tile);
+            if (shape.kind == Kind::Ramp && p.datum == draft.baseLevel) exits.emplace_back(p.x,p.y);
+        }
+        std::vector<Placement> walls;
+        for (const auto& p : proof.pieces) {
+            if (p.datum != draft.baseLevel || SourceIslandAt({p.x,p.y},0) != island
+                || draft.shapes.at(p.tile).kind != Kind::Cliff) continue;
+            if (std::any_of(exits.begin(),exits.end(),[&](XY at) {
+                return std::abs(at.first-p.x)+std::abs(at.second-p.y) < 10;
+            })) continue;
+            walls.push_back(p);
+        }
+        if (!backs.empty() && AddCoastalRamp(lowIsland,draft,proof,walls,backs,draft.baseLevel,pendingShore)) continue;
+        if (wetCoast && !preferBacks) {
+            // Try each orientation from a seeded side. The low shore still
+            // has to fit its real apron before either ramp can be accepted.
+            const unsigned first = CoordHash(island,count,config_.mapRngSeed ^ 0x44B3u)%4;
+            bool placed = false;
+            for (unsigned n = 0; n < 4 && !placed; ++n) {
+                const int tile = rampBaseIndex_+static_cast<int>((first+n)%4);
+                std::vector<Art> side;
+                for (const auto& kit : kits) if (kit.treadTile == tile) side.push_back(kit);
+                if (!side.empty()) placed = AddCoastalRamp(lowIsland,draft,proof,walls,side,draft.baseLevel,pendingShore);
+            }
+            if (placed) continue;
+            break;
+        }
+        if (!AddCoastalRamp(lowIsland,draft,proof,walls,kits,draft.baseLevel,pendingShore)) break;
+    }
+    // An organic contour often has no run that can be replaced by a kit
+    // without touching a neighboring piece. Survey crest and landing rows
+    // first, then reuse the bounded native descent fitter for those exits.
+    if (count >= target) return count;
+    const size_t attempts = 8+2*static_cast<size_t>(target-count);
+    const int datum = draft.baseLevel;
+    const auto flat = [&](XY at, int level) {
+        const auto c = draft.cells.find(at);
+        return c != draft.cells.end() && c->second.level == level && !c->second.locked && !c->second.ramp
+            && c->second.overlay < 0 && !draft.shapes.count(c->second.tile) && !draft.roadShapes.count(c->second.tile);
+    };
+    struct Exit { XY crest, descent; unsigned rank; };
+    std::vector<Exit> sites;
+    std::vector<XY> previous;
+    for (const auto& entry : draft.cells) {
+        const auto at = entry.first;
+        if (SourceIslandAt(at,0) != island) continue;
+        if (entry.second.ramp && entry.second.level == datum && entry.second.tile >= rampBaseIndex_
+            && entry.second.tile < rampBaseIndex_+4) previous.push_back(at);
+        if (!flat(at,datum+4)) continue;
+        for (int direction = 0; direction < 4; ++direction) {
+            const XY d{DX[direction],DY[direction]};
+            const auto row = [&](int step, int level) {
+                for (int lane = -1; lane <= 1; ++lane)
+                    if (!flat({at.first+d.first*step+d.second*lane,at.second+d.second*step+d.first*lane},level)) return false;
+                return true;
+            };
+            // A footpath needs two dry landing rows. The bridge approach
+            // passes its own longer run to this same descent fitter.
+            if (row(-1,datum+4) && row(0,datum+4) && row(5,datum) && row(6,datum)) {
+                const auto front = draft.cells.find({at.first+d.first,at.second+d.second});
+                if (front != draft.cells.end() && draft.shapes.count(front->second.tile))
+                    sites.push_back({at,d,CoordHash(at.first,at.second,config_.mapRngSeed+direction)});
+            }
+        }
+    }
+    std::stable_sort(sites.begin(),sites.end(),[](const Exit& a,const Exit& b) { return a.rank < b.rank; });
+    std::vector<Exit> attempted;
+    for (const auto& site : sites) {
+        const auto distance = [&](XY at) { return std::abs(at.first-site.crest.first)+std::abs(at.second-site.crest.second); };
+        if (std::any_of(previous.begin(),previous.end(),[&](XY at) { return distance(at) < 12; })
+            || std::any_of(attempted.begin(),attempted.end(),[&](const Exit& e) {
+                return e.descent == site.descent && distance(e.crest) < 3;
+            })) continue;
+        attempted.push_back(site);
+        Snapshot open;
+        const CellStruct step{static_cast<int16_t>(site.descent.first),static_cast<int16_t>(site.descent.second)};
+        if (StageHighwayDescent(draft,site.crest,step,2,open)) {
+            draft = std::move(open);
+            previous.push_back(site.crest);
+            ++count;
+            DiagLog("PRIMARY-ISLAND-WIDE-EXIT at=%d,%d width=3",site.crest.first,site.crest.second);
+        }
+        if (count >= target || attempted.size() >= attempts) break;
+    }
+    return count;
+}
+
+bool RandomMapGenerator::StagePrimaryIslandWetCoast(const Snapshot& coast, Snapshot& draft, int island,
+    unsigned seed, const std::set<XY>& fittedApron, bool& retryWithDifferentSeed) const
+{
+    retryWithDifferentSeed = false;
+    const int datum = draft.baseLevel;
+    const auto point = [](int slope, int station, int lane) {
+        return slope%2 ? XY{station,lane} : XY{lane,station};
+    };
+    const auto mouths = IslandRampMouths(draft,rampBaseIndex_,[&](XY at) {
+        return SourceIslandAt(at,2) == island;
+    });
+    const auto reject = [&](const char* reason) {
+        DiagLog("PRIMARY-ISLAND-SEA rejected id=%d reason=%s mouths=%zu",island,reason,mouths.size());
+        return false;
+    };
+    if (mouths.size() < 2) return reject("mouth-count");
+    const auto lowerLanding = [&](const IslandRampMouth& mouth, int lane) {
+        return point(mouth.slope,mouth.station+(mouth.slope >= 3 ? 1 : -1),lane);
+    };
+    // The free-form shore fitter cannot make a new apron for a wide
+    // mouth. Those exits must come with a complete native apron from
+    // the contour plan. Test this before converting the cliff ring.
+    for (const auto& mouth : mouths) {
+        if (mouth.lastLane-mouth.firstLane <= 2) continue;
+        for (int lane = mouth.firstLane; lane <= mouth.lastLane; ++lane)
+            if (!fittedApron.count(lowerLanding(mouth,lane))) return reject("mouth-width");
+    }
+
+    auto wet = draft;
+    const int water = WaterFillTile();
+    const auto inundate = [&](XY at) {
+        auto& c = wet.cells.at(at);
+        c.tile = water;
+        c.sub = c.ramp = 0;
+        c.sand = false;
+    };
+    const auto editable = [&](const Cell& c) {
+        return c.level == datum && !c.locked && !c.ramp && !c.waterfallPlane && c.overlay < 0
+            && !wet.roadShapes.count(c.tile);
+    };
+    for (const auto& entry : draft.cells) {
+        if (SourceIslandAt(entry.first,0) == island && !fittedApron.count(entry.first) && editable(entry.second)
+            && !draft.shapes.count(entry.second.tile)) inundate(entry.first);
+    }
+    // Retire the old shore images whole. Keep the same upper outline and
+    // water plane, then fit new beaches only at the actual ramp mouths.
+    for (const auto& p : Check(coast).pieces) {
+        const auto& art = coast.shapes.at(p.tile);
+        if (!p.complete || p.datum != datum || art.kind != Kind::Shore) continue;
+        bool ours = false, keep = false;
+        for (const auto& f : art.frames) {
+            const XY at{p.x+f.x,p.y+f.y};
+            const int owner = SourceIslandAt(at,f.terrain == 14 ? 3 : 0);
+            const auto c = wet.cells.find(at);
+            ours |= owner == island;
+            keep |= (owner && owner != island) || c == wet.cells.end()
+                || !editable(c->second) || c->second.tile != p.tile;
+        }
+        if (ours && !keep) for (const auto& f : art.frames) inundate({p.x+f.x,p.y+f.y});
+    }
+    // Keep the exact dry toe of a wall joined to a ramp. A material seam
+    // can cross a shared back, but a plain water face cannot mate to a ramp.
+    const auto dryWall = Check(draft);
+    std::map<Key,size_t> cliffPorts;
+    for (size_t id = 0; id < dryWall.pieces.size(); ++id) {
+        const auto& p = dryWall.pieces[id];
+        if (!p.complete || p.datum != datum) continue;
+        for (const auto& port : draft.shapes.at(p.tile).ports)
+            if (port.domain == Domain::Cliff) cliffPorts.emplace(KeyOf(At(p,port)),id);
+    }
+    std::vector<size_t> dryFaces;
+    std::set<XY> dryCliffAnchors,fringe,anchors;
+    std::set<size_t> tracked;
+    const auto keepMate = [&](const Placement& p, const Port& port) {
+        const auto other = cliffPorts.find(KeyOf(Across(At(p,port))));
+        if (other == cliffPorts.end()) return;
+        const auto& art = draft.shapes.at(dryWall.pieces[other->second].tile);
+        if (art.kind == Kind::Cliff && (art.slot <= 22 || art.slot == 34)
+            && tracked.insert(other->second).second) dryFaces.push_back(other->second);
+    };
+    for (const auto& p : dryWall.pieces) {
+        const auto& art = draft.shapes.at(p.tile);
+        if (!p.complete || art.kind != Kind::Ramp || p.datum != datum || SourceIslandAt({p.x,p.y},1) != island) continue;
+        for (const auto& port : art.ports)
+            if (port.domain == Domain::Cliff) keepMate(p,port);
+    }
+    for (size_t i = 0; i < dryFaces.size(); ++i) {
+        const auto& p = dryWall.pieces[dryFaces[i]];
+        const auto& art = draft.shapes.at(p.tile);
+        dryCliffAnchors.emplace(p.x,p.y);
+        for (const auto& port : art.ports)
+            if (port.domain == Domain::Cliff && port.side == 1) keepMate(p,port);
+        ForEachDryCliffApronCell(art,p,[&](XY at,int level) {
+            const auto c = draft.cells.find(at);
+            if (level != datum || c == draft.cells.end() || !editable(c->second)) return;
+            if (!draft.shapes.count(c->second.tile)) wet.cells.at(at) = c->second;
+            else if (c->second.tile == water && SourceIslandAt(at,1) == island) {
+                auto& apron = wet.cells.at(at);
+                apron.tile = greenTileIndex_;
+                apron.sub = 0;
+                apron.sand = true;
+            } else return;
+            // A front-facing ramp can keep a short dry cliff arc. Its
+            // shore needs room along that arc, including away from the toe.
+            for (int y=-3; y<=3; ++y) for (int x=-3; x<=3; ++x) {
+                const XY neighbor{at.first+x,at.second+y};
+                const auto cell = wet.cells.find(neighbor);
+                const int owner = SourceIslandAt(neighbor,0);
+                if (cell != wet.cells.end() && (owner == 0 || owner == island) && editable(cell->second))
+                    fringe.insert(neighbor);
+            }
+        });
+    }
+
+    if (!RestoreWetCliffFaces(wet,nullptr,nullptr,&dryCliffAnchors)) return reject("wet-face");
+    // The dry ramp flanks need a native back wall or a mixed transition.
+    // An ordinary water face cannot take their place.
+    const auto wetted = Check(wet);
+    const auto openPort = std::find_if(wetted.issues.begin(),wetted.issues.end(),
+        [](const Issue& issue) { return issue.code == "cliff_port"; });
+    if (openPort != wetted.issues.end()) {
+        DiagLog("PRIMARY-ISLAND-SEA id=%d dry-wet joint at=%d,%d tile=%d other=%d",
+            island,openPort->x,openPort->y,openPort->tile,openPort->otherTile);
+        return reject("cliff-port");
+    }
+    const auto cliffWater = ShoreClearance(wet,wetted,datum).wet;
+
+    ShoreJoinOptions join;
+    join.planWetCliffApron = true;
+    join.offerNewBackTargets = true;
+    join.backTargetsOnly = std::all_of(mouths.begin(),mouths.end(),[](const IslandRampMouth& mouth) { return mouth.slope <= 2; });
+    join.dryCliffAnchors = &dryCliffAnchors;
+    std::vector<XY> landings;
+    const bool manyExits = mouths.size() >= 4;
+    for (const auto& mouth : mouths) {
+        const int slope = mouth.slope, station = mouth.station, sign = slope >= 3 ? 1 : -1;
+        const int low = mouth.firstLane, high = mouth.lastLane;
+        // A native ramp can have isolated sloping flank cells. A landing
+        // belongs only to adjacent full treads, like the exit count above.
+        if (low == high) continue;
+        std::set<XY> bank;
+        std::set<XY> toe;
+        std::vector<XY> thisLanding;
+        for (int row = -3; row <= 14; ++row) for (int lane = low-9; lane <= high+9; ++lane) {
+            const auto at = point(slope,station+sign*row,lane);
+            const auto cell = wet.cells.find(at);
+            const int owner = SourceIslandAt(at,0);
+            if (cell != wet.cells.end() && (!owner || owner == island) && editable(cell->second))
+                bank.insert(at);
+        }
+        fringe.insert(bank.begin(),bank.end());
+        for (int lane = low; lane <= high; ++lane) {
+            landings.push_back(lowerLanding(mouth,lane));
+            thisLanding.push_back(landings.back());
+        }
+        if (std::all_of(thisLanding.begin(),thisLanding.end(),[&](XY at) { return fittedApron.count(at); })) {
+            fringe.insert(fittedApron.begin(),fittedApron.end());
+            continue;
+        }
+        for (int lane = low; lane <= high; ++lane) {
+            for (int row : {1,2}) {
+                const auto at = point(slope,station+sign*row,lane);
+                if (!bank.count(at) || !anchors.insert(at).second) return reject("toe-width");
+                toe.insert(at);
+                auto& cell = wet.cells.at(at);
+                if (cell.tile != water && wet.shapes.count(cell.tile)) return reject("toe-material");
+                cell.tile = greenTileIndex_;
+                cell.sub = 0;
+                cell.sand = true;
+                cell.locked = true;
+            }
+        }
+        const unsigned landingSeed = CoordHash(station,low,seed);
+        const IslandRampApron ownApron{thisLanding,toe,water,&cliffWater};
+
+        // The outer native image gives the shore fitter two real ports.
+        // They can turn back into the cliff and seal a small landing.
+        const int slots[] = {25,17,9,1};
+        const int beach = shorePieces_+slots[slope-1]-1;
+        const auto art = wet.shapes.find(beach);
+        if (art == wet.shapes.end()) return false;
+        const int preferred = 5+static_cast<int>(landingSeed%3);
+        std::vector<XY> candidates;
+        for (const int reach : {preferred,5,6,7,8,9}) {
+            const XY origin = point(slope,station+sign*reach-(sign > 0),low);
+            if (std::find(candidates.begin(),candidates.end(),origin) != candidates.end()) continue;
+            if (std::all_of(art->second.frames.begin(),art->second.frames.end(),[&](const Frame& frame) {
+                const XY at{origin.first+frame.x,origin.second+frame.y};
+                return bank.count(at) && wet.cells.at(at).tile == water && !anchors.count(at);
+            })) candidates.push_back(origin);
+        }
+        if (candidates.empty())
+            return reject("shore-anchor");
+        retryWithDifferentSeed = true; // This landing still uses the seeded shore fitter.
+        const auto stampAnchor = [&](Snapshot& scene, XY origin) {
+            for (const auto& f : art->second.frames) {
+                auto& c = scene.cells.at({origin.first+f.x,origin.second+f.y});
+                c.tile = beach;
+                c.sub = f.sub;
+                c.sand = f.terrain == 14;
+                c.locked = true;
+            }
+        };
+        const auto keepAnchor = [&](XY origin) {
+            for (const auto& f : art->second.frames) anchors.emplace(origin.first+f.x,origin.second+f.y);
+        };
+        bool sealed = false;
+        if (manyExits && slope <= 2) {
+            // Fit the two shore ends before reserving the next mouth.
+            // A preferred landing may physically fit but leave one end
+            // boxed in by a neighboring cliff. Try its other local reaches
+            // here before sending an impossible layout to the full join.
+            auto local = join;
+            local.clearRadius = 8;
+            local.deferMaterial = true;
+            local.backTargetsOnly = true;
+            for (const auto origin : candidates) {
+                std::set<XY> contacts;
+                for (const auto& p : art->second.ports) contacts.emplace(origin.first+p.x,origin.second+p.y);
+                local.repairContacts = &contacts;
+                auto staged = wet;
+                stampAnchor(staged,origin);
+                local.islandRampApron = &ownApron;
+                if (!JoinCoast(coast,staged,datum,seed,bank,local)) continue;
+                wet = std::move(staged);
+                keepAnchor(origin);
+                sealed = true;
+                break;
+            }
+        }
+        if (!sealed) {
+            stampAnchor(wet,candidates.front());
+            keepAnchor(candidates.front());
+        }
+    }
+    const IslandRampApron apron{landings,anchors,water,&cliffWater};
+    join.islandRampApron = &apron;
+    if (anchors.empty() && wetted.Count("shore_land_side")) {
+        // A native shore can end against a wall continued outside the
+        // transplant. Fill its dry collar using the lake island's shore
+        // proof before deciding that the whole shore needs refitting.
+        FillShoreLandSides(wet,&wetted);
+    }
+    bool unreachablePort = false;
+    join.unreachablePort = &unreachablePort;
+    if (!JoinCoast(coast,wet,datum,seed,fringe,join)) {
+        // A native landing fixes its shore terminals. When a terminal
+        // cannot leave its footprint, another ordering of the same tiles
+        // cannot help. Try a different ramp layout immediately.
+        retryWithDifferentSeed |= !unreachablePort;
+        for (const auto& issue : wetted.issues)
+            if (issue.code == "shore_port" || issue.code == "cliff_shore_clearance" || issue.code == "water_cliff_water_side")
+                DiagLog("PRIMARY-ISLAND-LANDING id=%d code=%s at=%d,%d tile=%d other=%d",island,
+                    issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile);
+        DiagLog("PRIMARY-ISLAND-SEA rejected id=%d shores",island);
+        return false;
+    }
+    retryWithDifferentSeed = true; // Another legal join can enclose a different shelf.
+    for (const auto at : anchors) wet.cells.at(at).locked = false;
+
+    // The exact enclosed pocket supplies the low floor. A return that
+    // leaves the ramp open to the sea is discarded before touching live land.
+    std::set<XY> shelf;
+    XY leak{};
+    if (!FindIslandRampApron(wet,datum,fringe,apron,[](XY) { return false; },shelf,&leak)) {
+        DiagLog("PRIMARY-ISLAND-SEA id=%d open-shelf at=%d,%d",island,leak.first,leak.second);
+        return reject("open-shelf");
+    }
+    for (const auto xy : shelf) {
+        auto& c = wet.cells.at(xy);
+        c.tile = greenTileIndex_;
+        c.sub = 0;
+        c.sand = true;
+    }
+
+    auto proof = Check(wet);
+    if (ClearUnsupportedWaterGround(wet,&proof)) proof = Check(wet);
+    AuditShoreCoverage(wet,proof);
+    // Retiling the old shallow lip can leave a clear cell just outside a
+    // closed landing. Only let it return to sea if it supplies no ramp row.
+    const auto shoreRules = ShoreClearance(wet,proof,datum);
+    std::set<XY> dryShoreSupport;
+    for (const auto& piece : proof.pieces)
+        ForEachDryShoreNeighbor(wet.shapes.at(piece.tile),piece,[&](XY at,int level) {
+            if (level == datum) dryShoreSupport.insert(at);
+        });
+    const auto issues = proof.issues;
+    bool trimmed = false;
+    for (const auto& issue : issues) {
+        const XY at{issue.x,issue.y};
+        if (issue.code != "unbanked_land_edge" || SourceIslandAt(at,0) != island
+            || anchors.count(at) || shoreRules.openApron.count(at) || shoreRules.dry.count(at)
+            || dryShoreSupport.count(at) || !editable(wet.cells.at(at))) continue;
+        inundate(at);
+        trimmed = true;
+    }
+    if (trimmed) {
+        proof = Check(wet);
+        AuditShoreCoverage(wet,proof);
+    }
+    if (proof.HardErrors()) {
+        const auto issue = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& i) { return i.hard; });
+        DiagLog("PRIMARY-ISLAND-SEA rejected id=%d code=%s at=%d,%d cliff-ports=%d shore-ports=%d bare=%d errors=%d",
+            island,issue->code.c_str(),issue->x,issue->y,proof.Count("cliff_port"),proof.Count("shore_port"),
+            proof.Count("unbanked_land_edge"),proof.HardErrors());
+        return false;
+    }
+
+    draft = std::move(wet);
+    return true;
+}
+
+bool RandomMapGenerator::RefitDryTerraceShore(const Snapshot& coast, Snapshot& draft,
+    const std::vector<Placement>& displaced, int island, unsigned seed) const
+{
+    const int datum = draft.baseLevel;
+    const auto editable = [&](XY at) {
+        const auto cell = coast.cells.find(at);
+        if (cell == coast.cells.end() || cell->second.locked || cell->second.overlay >= 0
+            || cell->second.ramp || cell->second.waterfallPlane || cell->second.level != datum
+            || IsReservedWaterfallApron(at.first,at.second)) return false;
+        const int index = at.first+size_.workSide*at.second;
+        const int owner = SourceIslandAt(at,0);
+        return (!owner || owner == island) && (islandSeaLanes_.empty() || !islandSeaLanes_[index])
+            && (riverChannelMask_.empty() || !riverChannelMask_[index]);
+    };
+    std::set<XY> fringe;
+    for (const auto& p : displaced) for (const auto& f : coast.shapes.at(p.tile).frames) {
+        const XY at{p.x+f.x,p.y+f.y};
+        if (!editable(at)) return false;
+        auto& c = draft.cells.at(at);
+        // Leave frames already replaced by the terrace in place.
+        if (c.tile == p.tile && c.sub == f.sub) ExposeShoreFrame(c,f,draft.beachTile,WaterFillTile());
+        for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+            const XY nearby{at.first+x,at.second+y};
+            if (editable(nearby)) fringe.insert(nearby);
+        }
+    }
+
+    // A dry terrace needs a green strip between its low faces and the
+    // new coast. Fit that strip with the same apron used by the audit.
+    const auto originalBank = Check(draft);
+    const auto rules = ShoreClearance(draft,originalBank,datum);
+    std::set<XY> openApron, wallAnchors;
+    for (const auto& p : originalBank.pieces) {
+        const auto& shape = draft.shapes.at(p.tile);
+        if (shape.kind == Kind::Cliff && SourceIslandAt({p.x,p.y},0) == island)
+            wallAnchors.emplace(p.x,p.y);
+    }
+    for (const auto at : fringe) {
+        if (!rules.dry.count(at) && !rules.openApron.count(at)) continue;
+        auto& c = draft.cells.at(at);
+        if (c.level != datum || c.locked || c.ramp || c.overlay >= 0 || draft.roadShapes.count(c.tile)) continue;
+        const auto art = draft.shapes.find(c.tile);
+        if (art != draft.shapes.end() && !OpenWater(art->second)) continue;
+        c.tile = draft.beachTile;
+        c.sub = 0;
+        c.sand = true;
+        openApron.insert(at);
+    }
+
+    Audit proof;
+    ShoreJoinOptions join;
+    join.dryCliffAnchors = &wallAnchors;
+    join.requiredApron = &openApron;
+    join.failedAudit = &proof;
+    join.finalAudit = &proof;
+    const bool closed = JoinCoast(coast,draft,datum,seed,fringe,join);
+    if (closed) AuditShoreCoverage(draft,proof);
+    const auto first = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& issue) { return issue.hard; });
+    DiagLog("PRIMARY-ISLAND-SHORE id=%d moved=%zu closed=%d hard=%d first=%s",island,displaced.size(),closed,
+        proof.HardErrors(),first == proof.issues.end() ? "-" : first->code.c_str());
+    return closed && !proof.HardErrors();
+}
+
+bool RandomMapGenerator::BuildDryCliffTerrace(const MapGenConnections::Snapshot& theater, bool alongX, int length,
+    std::map<MapGenConnections::XY,MapGenConnections::Cell>& edits, int bridgeEnd,
+    const MapGenConnections::XY* bankOrigin, int crestHalfWidth, int bridgeHeadTile, bool compactCrest) const
+{
+    using namespace MapGenConnections;
+    // Set the ramp mouths and optional bridge wall first. Their exposed
+    // ports determine the short dry returns and the area of the crest.
+    const auto point = [&](int station, int lane) { return alongX ? XY{station,lane} : XY{lane,station}; };
+    const auto kits = CoastalRampArts(theater,slopeSetPiecesIndex_,rampBaseIndex_);
+    std::array<std::array<MicroCliffEnd,2>,2> ports{};
+    std::map<XY,Cell> images;
+    const auto available = [&](XY at) {
+        if (!bankOrigin) return true;
+        const auto cell = theater.cells.find({at.first+bankOrigin->first,at.second+bankOrigin->second});
+        return cell != theater.cells.end() && !cell->second.locked && !cell->second.ramp && cell->second.overlay < 0
+            && !cell->second.waterfallPlane && cell->second.level == theater.baseLevel
+            && !theater.shapes.count(cell->second.tile) && !theater.roadShapes.count(cell->second.tile);
+    };
+    const auto leavesApron = [&](int tile, XY at) {
+        // Use the audit's exact lower and upper apron cells. An arc that
+        // uses the beach's only dry neighbor cannot be part of this return.
+        return !bankOrigin || KeepsDryCliffShoreApron(theater,tile,
+            {at.first+bankOrigin->first,at.second+bankOrigin->second},theater.baseLevel);
+    };
+    const auto free = [&](XY at) { return available(at) && !images.count(at); };
+    const auto stamp = [&](int tile, XY at, const Frame& f) {
+        const XY frame{at.first+f.x,at.second+f.y};
+        return free(frame) && images.emplace(frame,Cell{tile,f.sub,f.z,f.ramp}).second;
+    };
+    for (int end = 0; end < 2; ++end) {
+        Art bridgeWall;
+        const Art* rim = nullptr;
+        XY at;
+        if (end == bridgeEnd) {
+            const auto& head = MapGenWoodBridges::Heads[(alongX ? 0 : 2)+1-end];
+            const int tile = bridgeHeadTile >= 0 ? bridgeHeadTile : bridgeSetIndex_+head.slot-1;
+            bridgeWall = BridgeBankWall(theater,tile,head,shoreTileIndex_,waterCliffsIndex_);
+            const auto apron = point(end ? length : 0,0);
+            at = {apron.first-head.entryX,apron.second-head.entryY};
+            rim = &bridgeWall;
+        } else {
+            const int slope = alongX ? (end ? 3 : 1) : (end ? 4 : 2);
+            const auto kit = std::find_if(kits.begin(),kits.end(),[&](const Art& art) {
+                return art.treadTile == rampBaseIndex_+slope-1;
+            });
+            if (kit == kits.end()) return false;
+            at = point(end ? length+1 : -4,-4);
+            rim = &*kit;
+        }
+        if (rim->shape.ports.size() != 2) return false;
+        for (const auto& part : rim->parts) {
+            const XY origin{at.first+part.x,at.second+part.y};
+            if (!leavesApron(part.tile,origin)) return false;
+            for (const auto& frame : theater.shapes.at(part.tile).frames)
+                if (!stamp(part.tile,origin,frame)) return false;
+        }
+        for (const auto& frame : rim->tread) if (!stamp(rim->treadTile,at,frame)) return false;
+        for (const auto& port : rim->shape.ports) {
+            const int flank = port.dir == (alongX ? 2 : 1);
+            ports[flank][end] = {at.first+port.x,at.second+port.y,port.dir,port.side};
+        }
+    }
+    std::vector<int> slots;
+    for (const auto& entry : theater.shapes) {
+        const auto& shape = entry.second;
+        if (shape.kind == Kind::Cliff && shape.slot >= 1 && shape.slot <= 40 && shape.ports.size() == 2) slots.push_back(entry.first);
+    }
+    const auto links = [&](int tile) { return MicroCliffLinks(theater.shapes.at(tile).slot); };
+    const auto frames = [&](int tile) -> const std::vector<Frame>& { return theater.shapes.at(tile).frames; };
+    using Vertex = std::pair<double,double>;
+    const auto vertex = [&](MicroCliffEnd port) -> Vertex {
+        return {port.x+0.5*DX[port.dir],port.y+0.5*DY[port.dir]};
+    };
+    std::array<std::vector<Vertex>,2> sides;
+    for (int flank = 0; flank < 2; ++flank) {
+        const auto a = ports[flank][0], b = ports[flank][1];
+        const auto fits = [&](int tile, int x, int y) {
+            return leavesApron(tile,{x,y}) && std::all_of(frames(tile).begin(), frames(tile).end(), [&](const Frame& frame) {
+                const XY at{x+frame.x,y+frame.y};
+                const int station = alongX ? at.first : at.second, lane = alongX ? at.second : at.first;
+                const int outward = flank ? lane : -lane;
+                // Join the fixed ramp ports through a bounded shoulder.
+                // A starting terrace widens between its two exits so it
+                // can hold a compact base on the same continental grade.
+                const int narrow = bridgeEnd < 0 ? 3 : 2;
+                const int inset = (std::max)(0,(std::min)(station,length-station));
+                const int width = (std::min)(crestHalfWidth,4+(compactCrest ? 5*inset/4 : inset));
+                const int inner = crestHalfWidth ? (std::max)(narrow,width-2) : narrow;
+                const int outer = crestHalfWidth ? width+2 : 8;
+                return station >= -4 && station <= length+4
+                    && outward >= inner && outward <= outer && free(at);
+            });
+        };
+        int budget = 512;
+        const auto store = [&](const std::vector<DryCliffStep>& path) {
+            auto& boundary = sides[flank];
+            boundary.push_back(vertex(a));
+            for (const auto& step : path) {
+                for (const auto& frame : frames(step.slot)) stamp(step.slot,{step.x,step.y},frame);
+                auto out = links(step.slot).ends[step.in^1];
+                out.x += step.x;
+                out.y += step.y;
+                boundary.push_back(vertex(out));
+            }
+            return true;
+        };
+        const MicroCliffEnd start{a.x+DX[a.dir],a.y+DY[a.dir],a.dir^2,a.side};
+        if (!FindDryCliffPath(start,b,slots,length+7+crestHalfWidth,budget,links,frames,fits,store)) {
+            return false;
+        }
+    }
+    auto contour = std::move(sides[0]);
+    contour.insert(contour.end(),sides[1].rbegin(),sides[1].rend());
+    auto draft = Crop(theater,0,0,-1,-1);
+    draft.mapWidth = draft.mapHeight = draft.baseLevel = 0;
+    draft.terrainObjects.reset();
+    TerrainCells::Entries cells;
+    // A flat apron surrounds the prototype during its proof. Only changed
+    // cells go back to the map, once a real site can supply that dry apron.
+    const int proofHalfWidth = crestHalfWidth ? crestHalfWidth+5 : 11;
+    for (int station = -8; station <= length+8; ++station) for (int lane = -proofHalfWidth; lane <= proofHalfWidth; ++lane) {
+        const auto at = point(station,lane);
+        const auto art = images.find(at);
+        const auto cell = art != images.end() ? art->second : Cell{0,0,Inside(contour,at.first,at.second) ? 4 : 0};
+        if (cell.level && !available(at)) return false;
+        cells.emplace_back(at,cell);
+    }
+    draft.cells.Assign(std::move(cells));
+    const auto proof = Check(draft);
+    if (proof.HardErrors()) {
+        const auto bad = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& issue) { return issue.hard; });
+        DiagLog("CLIFF-TERRACE rejected recipe axis=%c length=%d bridge-end=%d code=%s at=%d,%d hard=%d",
+            alongX?'X':'Y',length,bridgeEnd,bad->code.c_str(),bad->x,bad->y,proof.HardErrors());
+        return false;
+    }
+    for (const auto& entry : draft.cells)
+        if (entry.second.tile != 0 || entry.second.level != 0) edits.insert(entry);
+    return true;
+}
+
+bool RandomMapGenerator::StageHighwayDescent(const MapGenConnections::Snapshot& scene,
+    MapGenConnections::XY upper, CellStruct downhill, int landingRows,
+    MapGenConnections::Snapshot& graded, bool bridgeApproach) const
+{
+    using namespace MapGenConnections;
+    if (rampBaseIndex_ < 0 || slopeSetPiecesIndex_ < 0) return false;
+    const auto high = scene.cells.find(upper);
+    if (high == scene.cells.end() || high->second.level < 4) return false;
+    const int datum = high->second.level-4;
+    const bool alongX = downhill.X != 0;
+    const int sign = downhill.X+downhill.Y;
+    const int slope = alongX ? (sign > 0 ? 3 : 1) : (sign > 0 ? 4 : 2);
+    const int station = (alongX ? upper.first : upper.second)+(sign > 0 ? 1 : -4);
+    const int line = (alongX ? upper.second : upper.first)-4;
+    const XY origin = alongX ? XY{station,line} : XY{line,station};
+    const auto arts = CoastalRampArts(scene,slopeSetPiecesIndex_,rampBaseIndex_);
+    const auto kit = std::find_if(arts.begin(),arts.end(),[&](const Art& art) { return art.treadTile == rampBaseIndex_+slope-1; });
+    if (kit == arts.end()) return false;
+
+    // Cut only complete dry owners. The neighboring crop supplies the
+    // original cliff ports, and its outer cells cannot move in repair.
+    const auto behind = scene.cells.find({upper.first-downhill.X,upper.second-downhill.Y});
+    const bool pavedCrest = scene.roadShapes.count(high->second.tile) != 0;
+    const bool fromPavement = pavedCrest || (behind != scene.cells.end() && scene.roadShapes.count(behind->second.tile));
+    // A bridge bank will receive its pavement in the same transaction.
+    // Keep both flanks as complete native images while fitting that route.
+    const bool reserveApproach = fromPavement || bridgeApproach;
+    constexpr int Context = 5;
+    const int workMargin = reserveApproach ? 6 : 4;
+    const int right = origin.first+(alongX ? 3 : 8), bottom = origin.second+(alongX ? 8 : 3);
+    const auto inWork = [&](XY at) {
+        return at.first >= origin.first-workMargin && at.first <= right+workMargin
+            && at.second >= origin.second-workMargin && at.second <= bottom+workMargin;
+    };
+    const auto atFrame = [&](const Frame& frame) { return XY{origin.first+frame.x,origin.second+frame.y}; };
+    std::set<XY> footprint;
+    bool wall = false;
+    const auto takeDryCell = [&](XY at, bool clip) {
+        const auto cell = scene.cells.find(at);
+        if (cell == scene.cells.end()) return clip && OutsideMap(scene,at);
+        const auto& c = cell->second;
+        if (c.locked || c.waterfallPlane || c.overlay >= 0 || c.level < datum || c.level > datum+4
+            || scene.roadShapes.count(c.tile)) return false;
+        const auto shape = scene.shapes.find(c.tile);
+        if (shape != scene.shapes.end()) {
+            if (shape->second.kind != Kind::Cliff && shape->second.kind != Kind::Ramp) return false;
+            wall = true;
+        } else if (c.ramp) return false;
+        footprint.insert(at);
+        return true;
+    };
+    for (const auto& frame : kit->shape.frames) {
+        const auto at = atFrame(frame);
+        if (takeDryCell(at,true)) continue;
+        const auto cell = scene.cells.find(at);
+        if (cell != scene.cells.end() && scene.roadShapes.count(high->second.tile))
+            DiagLog("HIGHWAY-DESCENT blocked at=%d,%d tile=%d locked=%d level=%d ramp=%d",at.first,at.second,
+                cell->second.tile,cell->second.locked,cell->second.level,cell->second.ramp);
+        return false;
+    }
+    std::vector<XY> crest;
+    if (fromPavement && !pavedCrest) for (int lane = -1; lane <= 1; ++lane) {
+        const XY at{upper.first+lane*!alongX,upper.second+lane*alongX};
+        if (!takeDryCell(at,false)) return false;
+        crest.push_back(at);
+    }
+    // The lower landing may need to cut through the tread of the old
+    // narrow ramp. Step back onto the plateau when the wider flank would
+    // otherwise occupy a beach or another pinned part of the coast.
+    std::vector<XY> landing;
+    for (int step = 5; step < 5+landingRows; ++step) for (int lane = -1; lane <= 1; ++lane) {
+        const XY at{upper.first+step*downhill.X+lane*!alongX,upper.second+step*downhill.Y+lane*alongX};
+        if (!takeDryCell(at,false)) return false;
+        landing.push_back(at);
+    }
+    if (!wall) return false;
+    const auto original = Crop(scene,origin.first-workMargin-Context,origin.second-workMargin-Context,
+        right+workMargin+Context,bottom+workMargin+Context);
+    const auto before = Check(original);
+    std::vector<Placement> removed, added;
+    for (const auto& p : before.pieces) {
+        const auto& shape = original.shapes.at(p.tile);
+        if (std::none_of(shape.frames.begin(),shape.frames.end(),[&](const Frame& f) {
+            return footprint.count({p.x+f.x,p.y+f.y});
+        })) continue;
+        if (!p.complete || p.datum != datum || (shape.kind != Kind::Cliff && shape.kind != Kind::Ramp)) return false;
+        removed.push_back(p);
+    }
+    if (reserveApproach) {
+        // A split ramp flank still owns both native images after cropping.
+        // Include its mate in the same cut before routing the two cliff seams.
+        for (size_t i = 0; i < removed.size(); ++i) {
+            const auto p = removed[i];
+            const auto& shape = original.shapes.at(p.tile);
+            if (shape.kind != Kind::Ramp) continue;
+            const auto mate = RampMate(shape.slot);
+            if (!mate.slot) continue;
+            const auto equalsMate = [&](const Placement& other) {
+                return other.x == p.x+mate.x && other.y == p.y+mate.y && other.datum == datum
+                    && other.tile == p.tile+mate.slot-shape.slot && other.complete;
+            };
+            if (std::any_of(removed.begin(),removed.end(),equalsMate)) continue;
+            const auto other = std::find_if(before.pieces.begin(),before.pieces.end(),equalsMate);
+            if (other == before.pieces.end()) return false;
+            removed.push_back(*other);
+        }
+    }
+    for (auto p : kit->parts) {
+        p.x += origin.first;
+        p.y += origin.second;
+        p.datum = datum;
+        added.push_back(p);
+    }
+    Snapshot cleared;
+    if (!StageReplacement(original,removed,{},cleared)) return false;
+    for (const auto& frame : kit->shape.frames) {
+        const auto cell = cleared.cells.find(atFrame(frame));
+        if (cell != cleared.cells.end()) cell->second.level = datum+frame.z;
+    }
+    for (const auto at : landing) cleared.cells.at(at).level = datum;
+    for (const auto at : crest) cleared.cells.at(at).level = datum+4;
+    Snapshot draft;
+    if (!StageReplacement(cleared,{},added,draft)) return false;
+    for (const auto& frame : kit->tread) {
+        const auto cell = draft.cells.find(atFrame(frame));
+        if (cell == draft.cells.end()) return false;
+        auto& c = cell->second;
+        c.tile = kit->treadTile;
+        c.sub = 0;
+        c.ramp = frame.ramp;
+        c.sand = false;
+    }
+    for (auto& entry : draft.cells) {
+        const auto tile = draft.shapes.find(entry.second.tile);
+        entry.second.locked |= footprint.count(entry.first) || !inWork(entry.first)
+            || (tile != draft.shapes.end() && tile->second.kind != Kind::Cliff);
+    }
+    auto after = Repair(draft,reserveApproach ? 160 : 64,reserveApproach ? 8 : 5,RepairScope::Cliffs).after;
+    // The same native return can close against a private island ramp or
+    // a paved approach. Its search is confined to the two exposed ports.
+    if (after.Count("cliff_port") && CloseDryCliffSeam(draft,after,datum))
+        DiagLog("HIGHWAY-DESCENT closed cliff return at=%d,%d",upper.first,upper.second);
+    // Replacing a narrow flank can strand a small piece of its old plane
+    // on the other side of the new wall. Fit the whole dry pocket together,
+    // without moving a shore, another ramp, or the surrounding plateau.
+    constexpr XY neighbors[] = {{0,-1},{1,0},{0,1},{-1,0}};
+    const auto joinShoulder = [&](XY root, int level) {
+        const auto old = draft.cells.find(root);
+        if (old == draft.cells.end() || old->second.level == level) return false;
+        const int prior = old->second.level;
+        const auto sameGround = [&](const Cell& c) {
+            return c.level == prior && !c.ramp && c.overlay < 0 && !c.waterfallPlane
+                && !draft.shapes.count(c.tile) && !draft.roadShapes.count(c.tile);
+        };
+        if (!sameGround(old->second)) return false;
+        constexpr size_t MaximumShoulder = 24;
+        std::set<XY> seen{root};
+        std::vector<XY> wedge{root};
+        for (size_t i = 0; i < wedge.size(); ++i) {
+            const auto at = wedge[i];
+            if (draft.cells.at(at).locked || wedge.size() > MaximumShoulder) return false;
+            for (const auto step : neighbors) {
+                const XY xy{at.first+step.first,at.second+step.second};
+                const auto next = draft.cells.find(xy);
+                if (next != draft.cells.end() && sameGround(next->second) && seen.insert(xy).second) wedge.push_back(xy);
+            }
+        }
+        auto fitted = draft;
+        for (const auto at : wedge) fitted.cells.at(at).level = level;
+        auto proof = Check(fitted);
+        if (proof.HardErrors() >= after.HardErrors() || !PreservesHardConstraints(draft,fitted,after,proof)) return false;
+        draft = std::move(fitted);
+        after = std::move(proof);
+        return true;
+    };
+    for (int joined = 0; joined < 2 && after.HardErrors() > before.HardErrors(); ++joined) {
+        // Both checks report the anchor of an east or south edge. Inspect
+        // its two ends to find the dry pocket and its required flat level.
+        bool fitted = false;
+        const auto issues = after.issues;
+        for (const auto& seam : issues) {
+            if (!seam.hard || (seam.code != "unpainted_height_edge" && seam.code != "ordinary_slope_edge")) continue;
+            const XY at{seam.x,seam.y};
+            for (int dir : {1,2}) {
+                const XY peer{at.first+neighbors[dir].first,at.second+neighbors[dir].second};
+                const auto a = draft.cells.find(at), b = draft.cells.find(peer);
+                if (a == draft.cells.end() || b == draft.cells.end()) continue;
+                const auto e = RampEdgeLevels(a->second.level,a->second.ramp,dir);
+                const auto f = RampEdgeLevels(b->second.level,b->second.ramp,dir^2);
+                if (e == f) continue;
+                if ((f.first == f.second && joinShoulder(at,f.first))
+                    || (e.first == e.second && joinShoulder(peer,e.first))) {
+                    fitted = true;
+                    break;
+                }
+            }
+            if (fitted) break;
+        }
+        if (!fitted) break;
+    }
+    if (!PreservesHardConstraints(original,draft,before,after)) {
+        const auto issue = std::find_if(after.issues.begin(),after.issues.end(),[](const Issue& v) { return v.hard; });
+        if (issue != after.issues.end()) DiagLog("HIGHWAY-DESCENT rejected at=%d,%d dir=%d,%d code=%s cell=%d,%d hard=%d",
+            upper.first,upper.second,downhill.X,downhill.Y,issue->code.c_str(),issue->x,issue->y,after.HardErrors());
+        if (fromPavement) for (const auto& failure : after.issues) {
+            if (!failure.hard || !inWork({failure.x,failure.y})) continue;
+            DiagLog("HIGHWAY-MERGE cliff join %s at=%d,%d tile=%d other=%d expected=%d actual=%d",
+                failure.code.c_str(),failure.x,failure.y,failure.tile,failure.otherTile,failure.expected,failure.actual);
+        }
+        return false;
+    }
+    auto trial = scene;
+    std::set<XY> changed;
+    for (const auto& entry : draft.cells) {
+        auto& c = trial.cells.at(entry.first);
+        const auto& next = entry.second;
+        if (std::tie(c.tile,c.sub,c.level,c.ramp) == std::tie(next.tile,next.sub,next.level,next.ramp)) continue;
+        changed.insert(entry.first);
+        const bool locked = c.locked;
+        c = next;
+        c.locked = locked;
+    }
+    if (!PreservesShoreCoverage(scene,trial,changed) || Check(trial).HardErrors()
+        || !PreservesLandAccess(scene,trial) || !WaterLandformsIntact(trial)) return false;
+    graded = std::move(trial);
+    return true;
+}
+
 bool RandomMapGenerator::CloseNativeCoastStyle(const MapGenConnections::Snapshot& original,
     MapGenConnections::Snapshot& candidate, int& coastBudget) const
 {
     using namespace MapGenConnections;
+    const auto prior = Check(original);
     // Convert a newly exposed dry face only when its actual low footprint
     // already borders water. Propagating from every wet port can repaint the
     // entire dry return before the local shoreline has been closed.
@@ -2371,7 +4185,10 @@ bool RandomMapGenerator::CloseNativeCoastStyle(const MapGenConnections::Snapshot
         converted = true;
     }
     if (converted) proof = Check(candidate);
-    if(!proof.HardErrors())return true;
+    // A local window can clip an unrelated road or bridge image. Compare
+    // against the same window before the edit; the caller audits the merged map.
+    const auto sealed = [&] { return PreservesHardConstraints(original,candidate,prior,proof); };
+    if (sealed()) return true;
     const bool coast=proof.Count("shore_port") || proof.Count("cliff_shore_clearance") || proof.Count("water_cliff_water_side")
         || proof.Count("land_cliff_water_side") || proof.Count("shore_land_side");
     if(!coast || coastBudget--<=0)return false;
@@ -2379,7 +4196,7 @@ bool RandomMapGenerator::CloseNativeCoastStyle(const MapGenConnections::Snapshot
         std::printf("NATIVE-COAST-REJECT code=%s at=%d,%d tile=%d other=%d expected=%d actual=%d\n",
             issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile,issue.expected,issue.actual);
     std::set<XY> fringe;
-    for(const auto& p:Check(original).pieces)if(original.shapes.at(p.tile).kind==Kind::Shore)
+    for(const auto& p:prior.pieces)if(original.shapes.at(p.tile).kind==Kind::Shore)
         for(const auto& f:original.shapes.at(p.tile).frames)for(int yy=-2;yy<=2;++yy)for(int xx=-2;xx<=2;++xx)
             fringe.emplace(p.x+f.x+xx,p.y+f.y+yy);
     std::set<int> datums;
@@ -2393,17 +4210,19 @@ bool RandomMapGenerator::CloseNativeCoastStyle(const MapGenConnections::Snapshot
         if (!JoinCoast(original, candidate, datum, config_.mapRngSeed ^ 0x6CE11u, fringe, join)) return false;
         proof = std::move(next);
     }
-    return proof.HardErrors() == 0;
+    return sealed();
 }
 
 int RandomMapGenerator::RepairCoastalContacts(const MapGenConnections::Snapshot* originalShore)
 {
     using namespace MapGenConnections;
-    const auto original=CaptureTerrainConnections();const auto before=Check(original);
+    const auto original=CaptureTerrainConnections();
+    auto before=Check(original);
+    AuditShoreCoverage(original,before);
     const bool contacts=before.Count("water_cliff_water_side") || before.Count("cliff_shore_clearance") || before.Count("land_cliff_water_side");
     if(!contacts && !before.Count("cliff_ground_plane") && !before.Count("shore_island_on_land") && !before.Count("water_ground_residue")
         && !before.Count("shore_lake_in_sea") && !before.Count("shore_inland_back_chain")
-        && !before.Count("unbanked_water_pocket") && !originalShore)return 0;
+        && !before.Count("unbanked_water_pocket") && !before.Count("unbanked_land_edge") && !originalShore)return 0;
     auto source=original;
     std::set<XY> protectedCells;
     for(const auto& object:terrainObjects_)protectedCells.emplace(object.coords.X,object.coords.Y);
@@ -2411,11 +4230,12 @@ int RandomMapGenerator::RepairCoastalContacts(const MapGenConnections::Snapshot*
     // A low bridge overlay reserves its deck, not an invalid water/shore
     // image below it. Retile that image atomically while preserving every
     // overlay byte and every real object/foundation cell.
-    for(auto& e:source.cells)if(e.second.overlay>=74 && e.second.overlay<=101 && !protectedCells.count(e.first)) {
+    for(auto& e:source.cells)if(MapGenBridgeTiles::Low(e.second.overlay) && !protectedCells.count(e.first)) {
         const auto s=source.shapes.find(e.second.tile);
         if(s!=source.shapes.end() && (s->second.kind==Kind::Shore || s->second.kind==Kind::Water))e.second.locked=false;
     }
     auto staged=source;
+    if (before.Count("unbanked_land_edge")) RepairUnbankedMapEdge(staged);
     if(before.Count("shore_lake_in_sea") || before.Count("shore_inland_back_chain"))RepairMisplacedShoreComponents(staged,&before);
     if(before.Count("shore_island_on_land"))FillUnsupportedShoreIslands(staged,&before);
     if(before.Count("water_ground_residue"))ClearUnsupportedWaterGround(staged,&before);
@@ -2425,7 +4245,8 @@ int RandomMapGenerator::RepairCoastalContacts(const MapGenConnections::Snapshot*
         auto& c=staged.cells.at({issue.x,issue.y});if(!c.locked && c.overlay<0)c.level=issue.expected;
     }
     if(originalShore)RestoreLostCoastalShores(*originalShore,staged,config_.mapRngSeed^0xC0457u);
-    const auto after=Check(staged);
+    auto after=Check(staged);
+    AuditShoreCoverage(staged,after);
     if(!PreservesHardConstraints(source,staged,before,after) || !PreservesLandAccess(source,staged)
         || !WaterLandformsIntact(staged))return 0;
     for(const auto& e:original.cells) {
@@ -2732,9 +4553,19 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
     const std::vector<PlateauCandidate>& candidates, bool allowBentBanks)
 {
     using namespace MapGenConnections;
-    if (!quota || !waterAmount_ || waterSourceCodes_.empty() || waterCliffsIndex_ < 0 || regionStageAttempt_ >= 2) return 0;
+    if (!quota || waterSourceCodes_.empty() || waterCliffsIndex_ < 0 || regionStageAttempt_ >= 2) return 0;
     MapGenTiming::Steps planner("contact-planner", regionStageAttempt_);
-    const auto original = CaptureTerrainConnections();
+    const int bridgeRows = ElevatedBridgeBankRows();
+    auto original = CaptureTerrainConnections();
+    const bool islandCoasts = !primaryIslandIds_.empty();
+    if (islandCoasts) {
+        // The bridges are still planned at this point. Keep their complete
+        // landing rows legal while the coastal planner looks for cliff toes.
+        for (const auto at : islandBridgeReservations_) {
+            const auto cell = original.cells.find(at);
+            if (cell != original.cells.end()) cell->second.locked = true;
+        }
+    }
     const auto audit = Check(original);
     std::map<XY, const PlateauCandidate*> qualified;
     for (const auto& candidate : candidates)
@@ -2750,8 +4581,7 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         return IsWithinUsableArea({static_cast<int16_t>(xy.first), static_cast<int16_t>(xy.second)}, true);
     };
     const bool highWater = waterAmount_ >= 70;
-    const bool narrowRiver = waterAmount_ >= 15 && waterAmount_ < 40
-        && (config_.landType == RmLandType::Inland || config_.landType == RmLandType::Mountainous);
+    const bool narrowRiver = waterAmount_ >= 15 && waterAmount_ < 40;
     const auto readMainland = [&](const Snapshot& scene) {
         std::set<XY> unvisited;
         for (const auto& entry : scene.cells)
@@ -3019,6 +4849,69 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         bool aboveFall = false, extendedBend = false;
         unsigned rank = 0;
     };
+    const auto planBridgeCrossing = [&](Candidate& candidate) {
+        auto& a = candidate.banks[0];
+        auto& b = candidate.banks[1];
+        if (a.intoX != -b.intoX || a.intoY != -b.intoY) return;
+        const int frontIndex = a.intoX + a.intoY > 0 ? 0 : 1;
+        const auto& front = candidate.banks[frontIndex];
+        const auto& back = candidate.banks[frontIndex ^ 1];
+        const bool alongX = front.intoX != 0;
+        const auto normal = [alongX](XY at) { return alongX ? at.first : at.second; };
+        const auto tangent = [alongX](XY at) { return alongX ? at.second : at.first; };
+        const auto at = [alongX](int depth, int line) {
+            return alongX ? XY{depth, line} : XY{line, depth};
+        };
+        std::array<std::map<int, int>, 2> edges;
+        for (int bank = 0; bank < 2; ++bank)
+            for (const auto xy : candidate.banks[bank].bankEdges)
+                edges[bank].emplace(tangent(xy), normal(xy));
+        const auto usableWall = [&](const Contact& bank, const std::map<int, int>& edge,
+                                    int depth, int line, int direction) {
+            int score = 0, wetLanes = 0;
+            for (int lane = 0; lane < 5; ++lane) {
+                const auto shore = edge.find(line + lane);
+                if (shore == edge.end() || std::abs(shore->second - depth) > ShoreAdjustment + 1) return -1;
+                const XY upper = at(depth, line + lane);
+                const XY toe = at(depth + direction, line + lane);
+                const int surface = Surface(original, upper, bank.datum);
+                if (!surface || surface == 2 || !RiverBedAt(original, toe, bank.datum)) return -1;
+                wetLanes += WetAt(original, toe, bank.datum);
+                score += std::abs(shore->second - depth) + 2 * WetAt(original, upper, bank.datum);
+            }
+            if (wetLanes < 2) return -1;
+            for (int lane = 1; lane <= 3; ++lane) for (int row = 1; row <= bridgeRows; ++row) {
+                const auto xy = at(depth - direction * row, line + lane);
+                if (!usable(xy) || !Surface(original, xy, bank.datum) || RiverBedAt(original, xy, bank.datum))
+                    return -1;
+            }
+            return score;
+        };
+        // Select a common transverse window while both banks can move.
+        // The three approach lanes sit inside a five-cell native cliff head.
+        int best = (std::numeric_limits<int>::max)();
+        for (const auto& edge : edges[frontIndex]) {
+            const int line = edge.first;
+            const auto other = edges[frontIndex ^ 1].find(line);
+            if (other == edges[frontIndex ^ 1].end()) continue;
+            for (int frontDepth = edge.second - 2; frontDepth <= edge.second + 2; ++frontDepth) {
+                const int firstCost = usableWall(front, edges[frontIndex], frontDepth, line, 1);
+                if (firstCost < 0) continue;
+                for (int rearDepth = other->second - 2; rearDepth <= other->second + 2; ++rearDepth) {
+                    const int deck = rearDepth - frontDepth - 3;
+                    if (deck < 1 || deck > MapGenWoodBridges::MaxOverlayCells) continue;
+                    const int lastCost = usableWall(back, edges[frontIndex ^ 1], rearDepth, line, -1);
+                    if (lastCost < 0) continue;
+                    const int center = tangent(candidate.edges[frontIndex]);
+                    const int rank = 3 * (firstCost + lastCost) + std::abs(line + 2 - center);
+                    if (rank >= best) continue;
+                    best = rank;
+                    candidate.banks[frontIndex].bridgeWall = at(frontDepth, line);
+                    candidate.banks[frontIndex ^ 1].bridgeWall = at(rearDepth, line);
+                }
+            }
+        }
+    };
     std::vector<Candidate> valleys, tributaryBanks, lakes;
     std::vector<const std::vector<XY>*> courses;
     for (const auto& course : riverCourses_) courses.push_back(&course.stations);
@@ -3119,11 +5012,34 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
             const int datum = anchor.datum;
             if (candidate.code <= 0) candidate.code = source(anchor.center);
             std::set<XY> channelArea;
+            int straight = 0, bridgeFrontage = 0;
+            const Section* previous = nullptr;
             for (size_t j = begin; j <= end; ++j) {
                 const auto& section = sectionAt(j);
                 const auto& edges = section.edges;
                 const int extent = (std::max)(std::abs(edges[0].first - edges[1].first),
                                               std::abs(edges[0].second - edges[1].second));
+                if (bridgeRows > 0 && section.outward < 4
+                    && extent <= MapGenWoodBridges::MaxOverlayCells) {
+                    // Look for the few adjacent stations that a native head
+                    // needs on each side. A bend elsewhere on the reach is
+                    // still welcome. Repeated river samples count only once.
+                    if (!previous || previous->edges != edges) {
+                        XY step{};
+                        if (previous)
+                            step = {edges[0].first - previous->edges[0].first, edges[0].second - previous->edges[0].second};
+                        const bool follows = previous && previous->outward == section.outward
+                            && std::abs(step.first) + std::abs(step.second) == 1
+                            && step.first * SectionX[section.outward] + step.second * SectionY[section.outward] == 0
+                            && edges[1] == XY{previous->edges[1].first + step.first, previous->edges[1].second + step.second};
+                        straight = follows ? straight + 1 : 1;
+                    }
+                    bridgeFrontage = (std::max)(bridgeFrontage, straight);
+                    previous = &section;
+                } else {
+                    straight = 0;
+                    previous = nullptr;
+                }
                 const int nx = -SectionX[section.outward], ny = -SectionY[section.outward];
                 for (int k = 0; k <= extent; ++k) {
                     const XY at{edges[0].first + nx * k, edges[0].second + ny * k};
@@ -3178,6 +5094,9 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
                 }
             }
             if (!fit && !tributary) return;
+            if (turn < 0 && !tributary && bridgeRows > 0
+                && !candidate.banks[0].dryCore.empty() && !candidate.banks[1].dryCore.empty())
+                planBridgeCrossing(candidate);
             candidate.extendedBend = minimumExtendedSpan != 0;
             if (candidate.extendedBend && (candidate.banks[0].dryCore.empty() || candidate.banks[1].dryCore.empty()))
                 return;
@@ -3188,6 +5107,17 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
                                         : std::abs(path[j].second - path[j - 1].second);
             }
             candidate.length = 32 * length - 3 * lateralDrift - 18 * centerDrift;
+            if (!tributary && turn < 0 && candidate.banks[0].bridgeWall.first >= 0) {
+                const auto crossing = riverCourses_[river].bridgeReach;
+                if (crossing.first >= 0) {
+                    const auto wall = candidate.banks[0].bridgeWall;
+                    const int along = candidate.banks[0].intoX ? std::abs(wall.second + 2 - crossing.second)
+                                                               : std::abs(wall.first + 2 - crossing.first);
+                    if (along <= 2) candidate.length += 32 * 12;
+                }
+            }
+            if (bridgeFrontage >= 5 && !candidate.banks[0].dryCore.empty() && !candidate.banks[1].dryCore.empty())
+                candidate.length += 32 * 6;
             candidate.rank = CoordHash(path[i].first, path[i].second, seed);
             candidate.aboveFall = waterfallHeadwaters.count(path[i]) != 0;
             (tributary ? tributaryBanks : valleys).push_back(std::move(candidate));
@@ -3322,7 +5252,7 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
                 // Broad rivers can extend well past a geometric radius
                 // around the course. Use the deposited water body's identity.
                 const bool sea = code == seaWaterCode_;
-                if (code <= 0 || (sea ? !highWater : riverSources.count(code) != 0)) continue;
+                if (code <= 0 || (sea ? !highWater && !islandCoasts : riverSources.count(code) != 0)) continue;
                 if (Surface(original, water, p.datum) != 2 || source(water) != code
                     || Surface(original, advance(water, dir ^ 2, 2), p.datum) != 2) continue;
                 Candidate c;
@@ -3334,7 +5264,11 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
                 c.dirs[0] = dir;
                 c.code = code;
                 if (!makeContact(plan, edge, dir, code, false)) continue;
-                if (highWater && !mainland.count(plan.core)) continue;
+                const int island = sea && islandCoasts ? SourceIslandAt(plan.core,0) : 0;
+                const bool primary = island && std::find(primaryIslandIds_.begin(),primaryIslandIds_.end(),island)
+                    != primaryIslandIds_.end();
+                if (sea && islandCoasts && !primary) continue;
+                if (highWater && !primary && !mainland.count(plan.core)) continue;
                 c.deepReach = deepLakeReach(edge, dir, p.datum, code);
                 c.length = plan.lakeReach * 4 + (DX[dir] + DY[dir] < 0 ? 2 : 1);
                 c.frontage = 1;
@@ -3371,6 +5305,8 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         // across the turn. Give the eligible same-bend pair a chance first.
         if (pairedTurnA != pairedTurnB) return pairedTurnA;
         if (quota >= 2 && paired(a) != paired(b)) return paired(a);
+        if ((a.banks[0].bridgeWall.first >= 0) != (b.banks[0].bridgeWall.first >= 0))
+            return a.banks[0].bridgeWall.first >= 0;
         if (a.length != b.length) return a.length > b.length;
         return a.rank < b.rank;
     };
@@ -3409,6 +5345,8 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         DiagLog("PLATEAU-CONTACT reach lake=%d stations=%zu edges=%zu bank-run=%d,%d..%d,%d",
             plan.lakeReach, plan.riverSections.size(), plan.bankEdges.size(),
             first.first, first.second, last.first, last.second);
+        if (plan.bridgeWall.first >= 0)
+            DiagLog("PLATEAU-CONTACT planned bridge wall=%d,%d", plan.bridgeWall.first, plan.bridgeWall.second);
         const auto started = GetTickCount64();
         const bool fitted = BuildCoastalCliffs(1, -1, -1, 0, nullptr, nullptr, &plan) != 0;
         timing.Mark(fitted ? "accepted" : "rejected");
@@ -3553,7 +5491,32 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         -> Contact {
         auto plan = candidate.banks[bank];
         if (plan.bendStation >= 0) return {};
+        auto edge = candidate.edges[bank];
         if (plan.river >= 0) {
+            const auto axis = [&](XY at) { return plan.intoX ? at.second : at.first; };
+            if (plan.bridgeWall.first >= 0) {
+                // Give a nearby head window the center of the short collar.
+                // Keep the original reach when the window belongs to a
+                // different river bend or would move the collar too far.
+                const int center = axis(plan.bridgeWall) + 2;
+                const auto station = std::min_element(plan.riverSections.begin(), plan.riverSections.end(),
+                    [&](const Contact::RiverSection& a, const Contact::RiverSection& b) {
+                        return std::abs(axis(a.center) - center) < std::abs(axis(b.center) - center);
+                    });
+                const auto oppositeWall = candidate.banks[bank ^ 1].bridgeWall;
+                const int span = (oppositeWall.first - plan.bridgeWall.first) * plan.intoX
+                    + (oppositeWall.second - plan.bridgeWall.second) * plan.intoY - 3;
+                const bool reachesWindow = station != plan.riverSections.end() && std::abs(axis(station->center) - center) <= 1
+                    && (plan.fitBridgeWall || (span >= 8 && span <= MapGenWoodBridges::MaxOverlayCells / 2
+                        && std::abs(station->station - plan.station) <= 3));
+                const auto shore = reachesWindow ? shoreOwner.find(StationPoint(*station, station->toBank)) : shoreOwner.end();
+                if (shore != shoreOwner.end()) {
+                    edge = shore->first;
+                    const auto& owner = audit.pieces[shore->second];
+                    plan.station = station->station;
+                    plan.shore = {owner.x, owner.y};
+                } else if (plan.fitBridgeWall) return {};
+            }
             // Search the exact joints near the station if the whole reach
             // had no pair of compatible termini. This is a fallback search
             // window, not a limit on the normal reach or the fitted contour.
@@ -3561,7 +5524,6 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
             const int look = MinimumBankLength / 2 + 2;
             const int first = (std::max)(0, plan.station - look);
             const int last = (std::min)(static_cast<int>(path.size()) - 1, plan.station + look);
-            const auto axis = [&](XY at) { return candidate.dirs[bank] == 1 || candidate.dirs[bank] == 3 ? at.second : at.first; };
             const auto lo = (std::min)(axis(path[first]), axis(path[last]));
             const auto hi = (std::max)(axis(path[first]), axis(path[last]));
             plan.riverSections.erase(std::remove_if(plan.riverSections.begin(), plan.riverSections.end(),
@@ -3579,14 +5541,13 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         }
         plan.dryCore.clear();
         plan.outline.clear();
-        if (!makeContact(plan, candidate.edges[bank], candidate.dirs[bank], candidate.code, true, extraWidth, deepReach)) return {};
+        if (!makeContact(plan, edge, candidate.dirs[bank], candidate.code, true, extraWidth, deepReach)) return {};
         if (!fit(plan)) return {};
         if (!plan.waterwardArc.empty()) {
             // Refitting the larger dry contour must keep the already closed
             // reach, including both native joints and their low datum.
             auto inland = plan;
             inland.edits.clear();
-            const auto edge = candidate.edges[bank];
             const int depth = std::abs(plan.core.first - edge.first) + std::abs(plan.core.second - edge.second);
             std::set<XY> added(plan.dryCore.begin(), plan.dryCore.end());
             for (const auto at : candidate.banks[bank].dryCore) {
@@ -3628,12 +5589,11 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         // Neighbouring centers with the same banks share most of their
         // native joints. Give the shortlist distinct reaches before trying
         // a different footprint on a bank that has already been selected.
-        if ((highWater || bank.bankSpan >= LongBankLength) && std::any_of(finalists.begin(), finalists.end(), [&](size_t index) {
+        if (std::any_of(finalists.begin(), finalists.end(), [&](size_t index) {
             const auto& other = valleys[index].banks[0];
             return valleys[index].extendedBend == valleys[i].extendedBend
                 && bank.river == other.river && bank.datum == other.datum && bank.bendStation == other.bendStation
                 && bank.intoX == other.intoX && bank.intoY == other.intoY
-                && (highWater || other.bankSpan >= LongBankLength)
                 && std::abs(bank.station - other.station) < MinimumBankLength;
         })) continue;
         finalists.push_back(i);
@@ -3658,7 +5618,39 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         if (across && !placeFullBank(across->banks[side])) compact(*across, side);
     }
     planner.Mark("fit-fork");
-    if (!wrappedFork) for (size_t i : finalists) {
+    // Fit the paired opening on the same river draft while neither bank
+    // has been published. Each side uses the normal coast and land-access
+    // checks. An unavailable opening leaves the ordinary valley fit intact.
+    const auto bridgeFinalist = std::find_if(finalists.begin(),finalists.end(),[&](size_t id) {
+        const auto& banks = valleys[id].banks;
+        return banks[0].bridgeWall.first >= 0 && banks[1].bridgeWall.first >= 0;
+    });
+    if (!wrappedFork && quota >= 2 && bridgeFinalist != finalists.end()) {
+        auto crossing = valleys[*bridgeFinalist];
+        auto& banks = crossing.banks;
+        if (banks[0].bridgeWall.first >= 0 && banks[1].bridgeWall.first >= 0) {
+            const int front = banks[0].intoX + banks[0].intoY > 0 ? 0 : 1;
+            // Close the less flexible shared back first on narrow rivers.
+            const int first = IsNarrowBank(banks[front]) ? front ^ 1 : front;
+            const auto fitBridgeBank = [&](int side) {
+                auto& bank = banks[side];
+                bank.fitBridgeWall = true;
+                if (bank.bankSpan < LongBankLength) bank = fitCompact(crossing, side, 0, 0);
+                else if (!fit(bank)) return false;
+                if (bank.edits.empty()) return false;
+                bank.fitBridgeWall = false;
+                auto& otherWall = banks[side ^ 1].bridgeWall;
+                if (bank.intoX) otherWall.second = bank.bridgeWall.second;
+                else otherWall.first = bank.bridgeWall.first;
+                return accept(std::move(bank));
+            };
+            if (!(fitBridgeBank(first) && fitBridgeBank(first ^ 1))) {
+                plateauWaterContacts_.clear();
+                built = 0;
+            }
+        }
+    }
+    if (!wrappedFork && !built) for (size_t i : finalists) {
         const auto& banks = valleys[i].banks;
         const bool turn = banks[0].bendStation >= 0;
         const bool narrowPair = narrowRiver && !turn && quota >= 2
@@ -3793,6 +5785,112 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         const auto fallback = [&](const Candidate& candidate) {
             return (candidate.code != seaWaterCode_ && placeFullBank(candidate.banks[0])) || compact(candidate, 0);
         };
+        if (highWater && !designCoreCliffCrossing_ && config_.highwayDensity > 50
+            && !config_.editorSelection[0] && bridgeSetIndex_ >= 0 && built+2 <= shoreLimit) {
+            // Fit both landings before ordinary headlands take their room.
+            // Their inland shelves must carry three road lanes and leave
+            // room for a turn or a descent beyond the head.
+            const auto landingRoom = [&](const Candidate& candidate) {
+                const int dir = candidate.dirs[0], datum = candidate.banks[0].datum;
+                const auto edge = candidate.edges[0];
+                const int tangent = (dir+1)%4;
+                int rows = 0;
+                for (int depth = 1; depth <= 20; ++depth) {
+                    const auto center = advance(edge,dir,depth);
+                    bool clear = true;
+                    for (int lane = -2; lane <= 2; ++lane) {
+                        const auto at = advance(center,tangent,lane);
+                        if (!usable(at)) { clear = false; break; }
+                        const auto it = original.cells.find(at);
+                        const int surface = Surface(original,at,datum);
+                        if (it == original.cells.end() || it->second.locked || (surface != 1 && (depth > 3 || surface != 3))) {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if (!clear) break;
+                    ++rows;
+                }
+                return rows;
+            };
+            struct Landing { const Candidate* candidate; int rows; };
+            std::map<std::tuple<int,int,int,int>,std::vector<Landing>> landings;
+            const auto lane = [](int dir, XY at) { return DX[dir] ? at.second : at.first; };
+            for (const auto& candidate : lakes) {
+                if (!canAdd(candidate) || candidate.frontage < 9 || candidate.banks[0].lakeReach < 8) continue;
+                const int rows = landingRoom(candidate);
+                const int dir = candidate.dirs[0];
+                if (rows >= 10)
+                    landings[{candidate.code,candidate.banks[0].datum,dir,lane(dir,candidate.edges[0])}].push_back({&candidate,rows});
+            }
+            const Candidate* first = nullptr;
+            const Candidate* last = nullptr;
+            int bestScore = 0;
+            for (const auto& entry : landings) {
+                const int code = std::get<0>(entry.first), datum = std::get<1>(entry.first);
+                const int dir = std::get<2>(entry.first), line = std::get<3>(entry.first);
+                if (DX[dir]+DY[dir] != -1) continue;
+                const auto opposite = landings.find({code,datum,dir^2,line});
+                if (opposite == landings.end()) continue;
+                for (const auto& a : entry.second) for (const auto& b : opposite->second) {
+                    const auto from = a.candidate->edges[0], to = b.candidate->edges[0];
+                    const int span = (from.first-to.first)*DX[dir] + (from.second-to.second)*DY[dir];
+                    if (span < 26) continue;
+                    const int score = 3*(a.rows+b.rows) + a.candidate->frontage + b.candidate->frontage
+                        + (std::min)(span,70) - static_cast<int>(a.candidate->rank%9);
+                    if (score <= bestScore) continue;
+                    bool clear = true;
+                    for (int station = 3; station < span-2 && clear; ++station) {
+                        const auto center = advance(from,dir^2,station);
+                        const int width = station <= 8 || station >= span-8 ? 3 : 1;
+                        for (int offset = -width; offset <= width; ++offset)
+                            if (!openLakeAt(advance(center,(dir+1)%4,offset),datum,code)) { clear = false; break; }
+                    }
+                    if (!clear) continue;
+                    first = a.candidate;
+                    last = b.candidate;
+                    bestScore = score;
+                }
+            }
+            if (first) {
+                const auto bridgeBank = [&](const Candidate& candidate, int lineShift) {
+                    auto plan = candidate.banks[0];
+                    const int dir = candidate.dirs[0];
+                    const XY edge = advance(candidate.edges[0],DX[dir] ? 2 : 1,lineShift);
+                    plan.dryCore.clear();
+                    plan.outline.clear();
+                    if (!makeContact(plan,edge,dir,candidate.code,true,4,8)) return Contact{};
+                    const auto center = advance(edge,dir^2,5);
+                    const int tangent = DX[dir] ? 2 : 1;
+                    plan.bridgeWall = advance(center,tangent,-2);
+                    for (int offset = -4; offset <= 4; ++offset)
+                        plan.bankEdges.push_back(advance(center,tangent,offset));
+                    plan.fitBridgeWall = true;
+                    if (!fit(plan)) return Contact{};
+                    plan.fitBridgeWall = false;
+                    return plan;
+                };
+                const int savedBuilt = built;
+                const int dir = first->dirs[0];
+                auto firstBank = bridgeBank(*first,0);
+                if (!firstBank.edits.empty()) {
+                    const int commonLine = lane(dir,firstBank.bridgeWall)+2;
+                    accept(std::move(firstBank));
+                    auto lastBank = bridgeBank(*last,commonLine-lane(dir,last->edges[0]));
+                    if (!lastBank.edits.empty() && lane(dir,lastBank.bridgeWall)+2 == commonLine) {
+                        accept(std::move(lastBank));
+                        tried.push_back(first->banks[0].shore);
+                        tried.push_back(last->banks[0].shore);
+                        covered = reachesCoverage();
+                        DiagLog("PLATEAU-CONTACT lake bridge banks axis=%c line=%d",DX[dir] ? 'X' : 'Y',commonLine);
+                    } else {
+                        plateauWaterContacts_.resize(savedBuilt);
+                        built = savedBuilt;
+                    }
+                }
+            }
+        }
+        planner.Mark("fit-paired-lake-landings");
         for (const auto& candidate : lakes) {
             if (built >= shoreLimit || covered || tried.size() >= (highWater ? 12 : 4)) break;
             if (!canAdd(candidate)) continue;
@@ -3844,20 +5942,26 @@ namespace
 {
     // Cliff styling compacts adjacent strips into larger TMP images. Track
     // the retained wall's physical frames and prove its current port path.
-    bool HasOrdinaryWallToWater(const Snapshot& scene, const Audit& audit, const Contact& contact, int ramps)
+    bool HasOrdinaryWallToWater(const Snapshot& scene, const Audit& audit, const Contact& contact, int ramps, int treadBase)
     {
         const auto wetFrames = ContactWallFrames(scene, contact.wall);
         std::set<XY> retainedFrames;
         for (const auto& retained : contact.ordinaryWall) {
             const auto& oldFrames = scene.shapes.at(retained.tile).frames;
             const bool sameWall = std::all_of(oldFrames.begin(), oldFrames.end(), [&](const Frame& old) {
-                const auto cell = scene.cells.find({retained.x + old.x, retained.y + old.y});
+                const XY at{retained.x + old.x, retained.y + old.y};
+                const auto cell = scene.cells.find(at);
                 if (cell == scene.cells.end() || cell->second.level != contact.datum + old.z) return false;
                 const auto art = scene.shapes.find(cell->second.tile);
-                if (art == scene.shapes.end() || art->second.kind != Kind::Cliff) return false;
+                if (art == scene.shapes.end()) return false;
                 const auto* frame = FrameAt(art->second, cell->second.sub);
-                return frame && std::tie(frame->z, frame->ramp, frame->terrain)
-                    == std::tie(old.z, old.ramp, old.terrain);
+                if (!frame || frame->z != old.z || frame->ramp != old.ramp) return false;
+                if (art->second.kind == Kind::Cliff) return frame->terrain == old.terrain;
+                // A complete head can replace the shared native wall where a
+                // river contact was fused. Its height and actual lateral
+                // ports must still carry that wall through to the river.
+                return contact.river >= 0 && art->second.kind == Kind::HighBridge
+                    && art->second.slot <= 6 && wetFrames.count(at);
             });
             if (sameWall)
                 for (const auto& frame : oldFrames)
@@ -3875,9 +5979,10 @@ namespace
             for (const auto& port : shape.ports) if (port.domain == Domain::Cliff)
                 ports.emplace(KeyOf(At(piece, port)), std::make_pair(i, port));
             if (shape.kind == Kind::Ramp) rampPieces.emplace(std::make_tuple(piece.x,piece.y,piece.tile), i);
-            if (shape.kind == Kind::Cliff && std::any_of(shape.frames.begin(), shape.frames.end(), [&](const Frame& frame) {
-                return retainedFrames.count({piece.x + frame.x, piece.y + frame.y}) != 0;
-            })) {
+            if ((shape.kind == Kind::Cliff || shape.kind == Kind::HighBridge)
+                && std::any_of(shape.frames.begin(), shape.frames.end(), [&](const Frame& frame) {
+                    return retainedFrames.count({piece.x + frame.x, piece.y + frame.y}) != 0;
+                })) {
                 seen.insert(i);
                 queue.push_back(i);
             }
@@ -3885,11 +5990,16 @@ namespace
         // An individual ramp TMP has one cliff port. Its opposite port
         // belongs to a different member of the same intact native kit.
         std::map<size_t, std::vector<size_t>> rampMates;
-        if (!rampPieces.empty()) for (const auto& art : CoastalArt(scene, ramps)) {
-            if (!art.ramp) continue;
-            for (const auto& entry : rampPieces) {
+        const auto linkRampEnds = [&](const std::vector<Art>& arts) {
+            for (const auto& art : arts) for (const auto& entry : rampPieces) {
                 const auto& root = audit.pieces[entry.second];
                 if (root.tile != art.parts.front().tile) continue;
+                // Paving can replace the center of a full-width ramp later.
+                // Its native wings still link only across a complete tread.
+                if (!std::all_of(art.tread.begin(),art.tread.end(),[&](const Frame& f) {
+                    const auto cell = scene.cells.find({root.x+f.x,root.y+f.y});
+                    return cell != scene.cells.end() && cell->second.level == root.datum+f.z && cell->second.ramp == f.ramp;
+                })) continue;
                 std::vector<size_t> members;
                 for (const auto& part : art.parts) {
                     const auto found = rampPieces.find({root.x + part.x, root.y + part.y, part.tile});
@@ -3898,6 +6008,10 @@ namespace
                 }
                 if (members.size() == art.parts.size()) for (size_t member : members) rampMates.emplace(member, members);
             }
+        };
+        if (!rampPieces.empty()) {
+            linkRampEnds(CoastalRampArts(scene, ramps));
+            if (treadBase >= 0) linkRampEnds(CoastalRampArts(scene, ramps, treadBase));
         }
         std::set<XY> reachedBank;
         for (size_t n = 0; n < queue.size(); ++n) {
@@ -3953,6 +6067,21 @@ bool RandomMapGenerator::CheckPlateauWaterContacts(const MapGenConnections::Snap
 {
     using namespace MapGenConnections;
     std::vector<std::set<int>> banks(contacts.size());
+    const bool reportCrossings = s_bDiagLogEnabled && phase && std::strcmp(phase, "final") == 0;
+    std::vector<std::set<XY>> walls(contacts.size());
+    bool hasCrossing = false;
+    for (size_t i = 0; i < contacts.size(); ++i) {
+        if (contacts[i].river < 0) continue;
+        walls[i] = ContactWallFrames(scene, contacts[i].wall);
+        if (!hasCrossing) hasCrossing = std::any_of(walls[i].begin(), walls[i].end(), [&](XY at) {
+            const auto art = scene.shapes.find(scene.cells.at(at).tile);
+            return art != scene.shapes.end() && art->second.kind == Kind::HighBridge;
+        });
+    }
+    const auto crossings = hasCrossing ? BridgeRepairSpans(scene) : std::vector<BridgeSpan>{};
+    // Several headlands can share one sea or lake. Label the wet surface
+    // once per datum on this draft instead of flooding it for every contact.
+    std::map<int,std::vector<int>> waterComponents;
     Audit closure;
     if (std::any_of(contacts.begin(), contacts.end(), [](const Contact& c) {
         return !c.ordinaryWall.empty();
@@ -3961,14 +6090,16 @@ bool RandomMapGenerator::CheckPlateauWaterContacts(const MapGenConnections::Snap
         const auto& plan = contacts[i];
         if (failed) *failed = plan.shore;
         if (!plan.ordinaryWall.empty()) {
-            const bool connected = HasOrdinaryWallToWater(scene, closure, plan, slopeSetPiecesIndex_);
+            const bool connected = HasOrdinaryWallToWater(scene, closure, plan, slopeSetPiecesIndex_, rampBaseIndex_);
             if (phase) DiagLog("PLATEAU-FUSION %s shore=%d,%d width=%d ordinary-wall-to-water=%d",
                 phase, plan.shore.first, plan.shore.second, plan.fusionWidth, connected);
             if (!connected) return false;
         }
         if (plan.river < 0) {
             const int depth = PeninsulaDepth(scene, plan);
-            const bool wet = LakeSurfaceIntact(scene, plan);
+            auto surface = waterComponents.emplace(plan.datum,std::vector<int>{});
+            if (surface.second) surface.first->second = LabelWaterSurface(scene,plan.datum);
+            const bool wet = LakeSurfaceIntact(scene,plan,surface.first->second);
             if (phase) {
                 const auto seedIndex = static_cast<size_t>(plan.lakeSeed.first + size_.workSide * plan.lakeSeed.second);
                 const bool mainland = seaWaterCode_ > 0 && seedIndex < waterSourceCodes_.size()
@@ -3982,8 +6113,20 @@ bool RandomMapGenerator::CheckPlateauWaterContacts(const MapGenConnections::Snap
         }
         const auto channel = RiverChannel(scene, plan);
         const bool wet = !channel.empty();
-        const auto wall = ContactWallFrames(scene, plan.wall);
+        const auto& wall = walls[i];
         banks[i] = CliffBankStations(scene, plan.datum, plan.bendStation, plan.riverSections, channel, wall);
+        for (const auto& bridge : crossings) {
+            if (!BridgeCrossesRiverBed(scene, bridge, channel, plan.datum)) continue;
+            for (size_t end = 0; end < bridge.size(); ++end) {
+                if (!wall.count(bridge[end].center)) continue;
+                for (size_t j = 0; j < contacts.size(); ++j) {
+                    if (OpposingBanks(plan, contacts[j]) && walls[j].count(bridge[end ^ 1].center)) {
+                        AddBridgeBankStations(plan, bridge[end], channel, banks[i]);
+                        break;
+                    }
+                }
+            }
+        }
         const int span = BankSpan(plan, banks[i]);
         if (phase) DiagLog("PLATEAU-CONTACT %s bank river=%d station=%d side=%d shore=%d,%d level=%d span=%d water-connected=%d",
             phase, plan.river, plan.station, plan.bank, plan.shore.first, plan.shore.second, plan.datum, span, wet);
@@ -4002,9 +6145,24 @@ bool RandomMapGenerator::CheckPlateauWaterContacts(const MapGenConnections::Snap
             const auto& other = contacts[j];
             if (!OpposingBanks(plan, other)) continue;
             const int span = PairSpan(plan, other, banks[i], banks[j]);
-            if (phase) DiagLog("PLATEAU-CONTACT %s valley river=%d station=%d overlap=%d", phase, plan.river, plan.station, span);
             const int minimumPair = plan.bendStation >= 0 && plan.bankSpan >= LongBankLength
                 && other.bankSpan >= LongBankLength ? LongBankLength : MinimumBankLength;
+            bool paved = false;
+            if (reportCrossings && span >= minimumPair) for (const auto& bridge : crossings) {
+                const auto& first = bridge[0];
+                const auto& last = bridge[1];
+                const auto& cell = scene.cells.at(first.center);
+                const auto shape = scene.shapes.find(cell.tile);
+                if (shape == scene.shapes.end() || !shape->second.pavedBridge) continue;
+                if (!(walls[i].count(first.center) && walls[j].count(last.center))
+                    && !(walls[j].count(first.center) && walls[i].count(last.center))) continue;
+                if (BridgeCrossesRiverBed(scene, bridge, channel, plan.datum)) {
+                    paved = true;
+                    break;
+                }
+            }
+            if (phase) DiagLog("PLATEAU-CONTACT %s valley river=%d station=%d overlap=%d paved=%d",
+                phase, plan.river, plan.station, span, paved);
             if (span < minimumPair) return false;
         }
     }
@@ -4293,7 +6451,7 @@ bool RandomMapGenerator::RefitPlateauWaterContact(const PlateauCandidate& core,
     return true;
 }
 
-int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int islandMinimumLand,const MapGenConnections::Snapshot* beforeIsland,const MapGenConnections::Placement* bridgeAnchor,PlateauWaterContact* contact)
+int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int islandMinimumLand,const MapGenConnections::Snapshot* beforeIsland,const MapGenConnections::Placement* bridgeAnchor,PlateauWaterContact* contact,MapGenConnections::Snapshot* bridgeDraft)
 {
     using namespace MapGenConnections;
     const bool islandTarget=islandX>=0 && islandY>=0;
@@ -4312,10 +6470,14 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
     char dedupProfile[4]={};const bool profileDedup=GetEnvironmentVariableA("RMG_PROFILE_COAST_DEDUP",dedupProfile,sizeof(dedupProfile))>0;
     char noDedup[4]={};const bool deduplicate=GetEnvironmentVariableA("RMG_COAST_NO_DEDUP",noDedup,sizeof(noDedup))==0;
     char noFast[4]={};const bool fastSearch=GetEnvironmentVariableA("RMG_COAST_NO_FAST",noFast,sizeof(noFast))==0;
-    auto original=CaptureTerrainConnections();
+    auto original=bridgeDraft ? *bridgeDraft : CaptureTerrainConnections();
     if (contact) for (const auto& previous : plateauWaterContacts_) {
         if (previous.river == contact->river && previous.bank == contact->bank && previous.shore == contact->shore) continue;
         for (const auto& edit : previous.edits) original.cells.at(edit.at) = edit.result;
+    }
+    if (contact && !primaryIslandIds_.empty()) for (const auto at : islandBridgeReservations_) {
+        const auto cell = original.cells.find(at);
+        if (cell != original.cells.end()) cell->second.locked = true;
     }
     Snapshot whole;
     const bool boundedFit = islandTarget || contact || bridgeAnchor;
@@ -4380,9 +6542,13 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         && waterAmount_ >= 15 && waterAmount_ < 40
         && (contact->bankSpan >= LongBankLength || tightRaisedBack) && IsNarrowBank(*contact);
     const bool tracedBank = bend || narrowBank;
-    const bool localShoreJoints = tracedBank || multipleBanks;
+    const bool fitBridgeWall = contact && contact->fitBridgeWall;
+    const int bridgeRows = contact && (contact->river >= 0 || fitBridgeWall) ? ElevatedBridgeBankRows() : 0;
+    const bool localShoreJoints = tracedBank || multipleBanks || fitBridgeWall;
     const bool intoLake = contact && contact->river < 0;
     auto arts=CoastalArt(original,slopeSetPiecesIndex_,localShoreJoints || islandTarget);if(arts.empty())return 0;
+    const auto highwayGrades = (bridgeDraft || (intoLake && broadLake_)) && config_.highwayDensity && rampBaseIndex_ >= 0
+        ? CoastalRampArts(original,slopeSetPiecesIndex_,rampBaseIndex_) : std::vector<Art>{};
     MapGenPathStyle::DirectionCatalogue directionCatalogue;
     for(const auto& a:arts) {
         if(a.shape.ports.size()<2)continue;
@@ -4394,26 +6560,33 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
     }
     directionCatalogue.Prepare();
     size_t bridgeRoot=arts.size();const MapGenWoodBridges::Head* bridgeDirection=nullptr;
+    std::set<XY> bridgeApproach, bridgeClearance;
+    std::set<XY> plannedBridgeApproach, plannedBridgeHead;
+    XY selectedBridgeWall{-1, -1};
     if(bridgeAnchor) {
         const auto head=original.shapes.find(bridgeAnchor->tile);
-        if(head==original.shapes.end() || head->second.kind!=Kind::WoodBridge)return 0;
+        if(head==original.shapes.end() || head->second.kind!=Kind::HighBridge)return 0;
         for(const auto& h:MapGenWoodBridges::Heads)if(h.slot==head->second.slot)bridgeDirection=&h;
         if(!bridgeDirection)return 0;
         const auto& h=*bridgeDirection;
-        const int slot=h.dx<0?38:h.dy<0?26:h.dx?18:8;
-        const int tile=((h.slot==2 || h.slot==5)?waterCliffsIndex_:shoreTileIndex_)+slot-1;
-        const auto precursor=original.shapes.find(tile);if(precursor==original.shapes.end() || precursor->second.frames.empty())return 0;
-        // The exact native five-cell straight is the root of each bank.
-        // Later bridge replacement therefore finds two already aligned ends.
-        Art root;root.shape=head->second;root.shape.kind=precursor->second.kind;root.shape.slot=slot;root.shape.frames.clear();
-        for(int u=0;u<5;++u) {
-            Placement part{h.dx<0?1:h.dy?u:0,h.dy<0?1:h.dx?u:0,tile,0,true};
-            root.parts.push_back(part);
-            for(auto frame:precursor->second.frames){frame.x+=part.x;frame.y+=part.y;root.shape.frames.push_back(frame);}
+        auto root = BridgeBankWall(original,bridgeAnchor->tile,h,shoreTileIndex_,waterCliffsIndex_);
+        if (root.parts.empty()) return 0;
+        // The bank builder offers ordinary cliff ramps after closing the
+        // ring. Reserve the future head and approach before either ramp pass
+        // can use those same cells.
+        for (const auto& f : root.shape.frames)
+            bridgeClearance.emplace(bridgeAnchor->x + f.x, bridgeAnchor->y + f.y);
+        const int rows = MapGenBridgeTiles::ApproachRows(head->second.pavedBridge);
+        constexpr int halfRoad = MapGenWoodBridges::RoadHalfWidth;
+        for (int row = 0; row < rows; ++row) for (int lane = -halfRoad; lane <= halfRoad; ++lane) {
+            const auto at = MapGenWoodBridges::ApproachCell(h,bridgeAnchor->x,bridgeAnchor->y,row,lane);
+            bridgeApproach.insert(at);
+            bridgeClearance.insert(at);
         }
         arts.push_back(std::move(root));
     }
-    const auto shoreMates = localShoreJoints || intoLake || islandTarget
+    const bool wetBridgeBank = bridgeDirection && (bridgeDirection->slot == 2 || bridgeDirection->slot == 5);
+    const auto shoreMates = localShoreJoints || intoLake || islandTarget || wetBridgeBank
         ? ShoreJointArt(original, true) : std::vector<const Shape*>{};
     const ShoreEntries shoreEntries(shoreMates);
     struct ShoreMate { const Shape* art; int dx, dy; };
@@ -4453,7 +6626,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
     for (const auto* shape : shoreMates) for (const auto& port : shape->ports) for (const auto& frame : shape->frames)
         shoreReach = (std::max)(shoreReach, 1 + (std::max)(std::abs(frame.x - port.x), std::abs(frame.y - port.y)));
     std::set<Key> existingShorePorts;
-    if (intoLake || islandTarget) for (const auto& piece : audit.pieces) {
+    if (localShoreJoints || intoLake || islandTarget || wetBridgeBank) for (const auto& piece : audit.pieces) {
         const auto& shape = original.shapes.at(piece.tile);
         if (!piece.complete) continue;
         for (const auto& port : shape.ports) if (port.domain == Domain::Shore)
@@ -4513,7 +6686,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         retainedRiverBed = RiverBedRoute(original, *contact);
         DiagLog("PLATEAU-CONTACT retained river bed cells=%zu", retainedRiverBed.size());
     }
-    if(bridgeAnchor && (bridgeDirection->slot==2 || bridgeDirection->slot==5)) {
+    if (wetBridgeBank) {
         // Wet bridge transitions may reshape existing shore subframes, but
         // must not introduce water into ordinary land or consume open water.
         for(auto it=shoreFringe.begin();it!=shoreFringe.end();) {
@@ -4539,10 +6712,19 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         const auto entryAudit = draftAudit ? Audit{} : Check(stamped);
         const auto& checked = draftAudit ? *draftAudit : entryAudit;
         if(!closesDraft(stamped, checked)){commitFailure=1;return false;}
+        // The reservation is local to this draft. Committing copies the
+        // terrain and leaves it available to the actual bridge fitter.
+        for (const auto at : bridgeClearance) stamped.cells.at(at).locked = true;
+        for (const auto at : plannedBridgeApproach) stamped.cells.at(at).locked = true;
+        for (const auto at : plannedBridgeHead) stamped.cells.at(at).locked = true;
         timing.Begin(CoastRamps);
         const bool addRamp = (config_.connectivity || islandTarget) && !ramps;
-        if(addRamp && !AddCoastalRamp(original,stamped,checked,placed,arts,datum,pendingRiverWalls,requiredRampKit)){
-            commitFailure=2;return false;
+        if (addRamp) {
+            const bool wide = !highwayGrades.empty() && requiredRampKit < 0
+                && AddCoastalRamp(original,stamped,checked,placed,highwayGrades,datum,pendingRiverWalls);
+            if (!wide && !AddCoastalRamp(original,stamped,checked,placed,arts,datum,pendingRiverWalls,requiredRampKit)) {
+                commitFailure=2;return false;
+            }
         }
         // Residue cleanup can expose the true wet foot of a formerly dry
         // corner. Its native material belongs to this same island transaction.
@@ -4641,6 +6823,17 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             }
             commitFailure=4;return false;
         }
+        // An intact chain of ports can still leave a stretch of raw
+        // ground behind the new cliff. Reject it while this contour is
+        // replaceable, before it becomes the basis for the rest of the map.
+        std::set<XY> changedCoast;
+        for (const auto& entry : original.cells) {
+            const auto& old = entry.second;
+            const auto& next = stamped.cells.at(entry.first);
+            if (std::tie(old.tile,old.sub,old.level,old.ramp) != std::tie(next.tile,next.sub,next.level,next.ramp))
+                changedCoast.insert(entry.first);
+        }
+        if (!PreservesShoreCoverage(original, stamped, changedCoast)) {commitFailure=14;return false;}
         if(islandTarget && !IslandRampAccess(stamped,floor,datum,islandX,islandY,islandMinimumLand)){commitFailure=5;return false;}
         if(!CoastalLowBackPlanesFit(original,stamped,placed,finalProof)){commitFailure=6;return false;}
         if(!PreservesLandAccess(original,stamped)){commitFailure=7;return false;}
@@ -4740,6 +6933,8 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     contact->river, contact->station, contact->bank, bankLength);
             }
             contact->wall = placed;
+            if (fitBridgeWall && selectedBridgeWall.first >= 0)
+                contact->bridgeWall = selectedBridgeWall;
             if (!contact->plannedInland.empty()) {
                 const std::set<XY> ordinary(contact->plannedInland.begin(), contact->plannedInland.end());
                 for (const auto& piece : placed) {
@@ -4762,6 +6957,11 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 contact->edits.push_back({e.first, old, next});
             }
             return !contact->edits.empty();
+        }
+        if (bridgeDraft) {
+            for (const auto at : bridgeClearance) merged.cells.at(at).locked = whole.cells.at(at).locked;
+            *bridgeDraft = std::move(merged);
+            return true;
         }
         if(decorativeTerrain_.empty())decorativeTerrain_.resize(static_cast<size_t>(size_.workSide)*size_.workSide,0);
         for(const auto& e:stamped.cells) {
@@ -4959,10 +7159,23 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         if (contact) {
             desired = std::set<XY>(contact->outline.begin(), contact->outline.end());
             for (const auto at : retainedRiverBed) desired.erase(at);
+            if (contact->bridgeWall.first >= 0) {
+                const auto head = contact->bridgeWall;
+                const int dx = contact->intoX, dy = contact->intoY;
+                for (int lane = 1; lane <= 3; ++lane) for (int row = 0; row <= bridgeRows; ++row) {
+                    const XY at{head.first - dx*row + std::abs(dy)*lane,
+                                head.second - dy*row + std::abs(dx)*lane};
+                    if (Surface(original, at, datum) == 1 && !retainedRiverBed.count(at)) desired.insert(at);
+                }
+            }
         }
+        XY contourCore{islandX, islandY};
         if(bridgeAnchor) {
             desired.clear();const auto& h=*bridgeDirection;
             const int cx=bridgeAnchor->x+h.entryX,cy=bridgeAnchor->y+h.entryY;
+            // Ring closure alone can seal a narrow strip along the face.
+            // Route around a real approach far enough behind the bridgehead.
+            contourCore = {cx - 6 * h.dx, cy - 6 * h.dy};
             const int reach=variation==0?18:variation==1?15:13,halfWidth=variation==0?9:variation==1?7:6;
             for(int depth=-1;depth<=reach;++depth)for(int lateral=-halfWidth;lateral<=halfWidth;++lateral) {
                 const int width=(std::min)({halfWidth,3+depth,reach-depth+1});
@@ -4978,7 +7191,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 }
             }
         }
-        if(desired.size()<35)continue;
+        if(desired.size()<35 || (bridgeAnchor && !desired.count(contourCore)))continue;
         // One plateau follows one connected height field. Small land pockets
         // separated by old cliffs or a narrow bay are independent candidates.
         std::set<XY> remaining=desired;std::vector<XY> largest;int components=0;
@@ -5080,17 +7293,33 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         const int outline = variation + (islandTarget && searchPhase == 0 ? 8 : 0);
         auto& closedCandidates=seenCandidates[{coast.front(),outline}];
         std::vector<int8_t> fixedFits(arts.size()*surfaces.size(),-1);
+        // The native pieces, original shore and editable fringe are fixed
+        // throughout this contour search. A new return only changes which
+        // of the already possible mates are blocked by its own frames.
+        std::map<std::tuple<ShoreMateKey,int,int>,std::vector<const ShoreMate*>> siteShoreMates;
         const auto fitsShoreMate = [&](const Shape& wall, int x, int y, const Port& port,
                                       const std::set<XY>* blocked = nullptr, const ShoreRules* rules = nullptr) {
-            const auto mates = usableShoreMates.find(shoreMateKey(wall, x, y, port));
-            if (mates == usableShoreMates.end()) return false;
-            for (const auto& mate : mates->second) {
-                const bool fits = std::all_of(mate.art->frames.begin(), mate.art->frames.end(), [&](const Frame& frame) {
-                    const XY at{x + mate.dx + frame.x, y + mate.dy + frame.y};
-                    const int surface = Surface(original, at, datum);
-                    const bool changesSurface = frame.terrain == 14 ? surface == 2 && !narrowBank : surface == 1;
-                    if (!surface || (changesSurface && !shoreFringe.count(at))) return false;
-                    return (!blocked || !blocked->count(at)) && (!rules || ShoreSurfaceFits(*rules, at, frame.terrain));
+            const auto key = shoreMateKey(wall,x,y,port);
+            auto cached = siteShoreMates.emplace(std::make_tuple(key,x,y),std::vector<const ShoreMate*>{});
+            auto& possible = cached.first->second;
+            if (cached.second) {
+                const auto mates = usableShoreMates.find(key);
+                if (mates == usableShoreMates.end()) return false;
+                for (const auto& mate : mates->second) {
+                    const bool fits = std::all_of(mate.art->frames.begin(),mate.art->frames.end(),[&](const Frame& frame) {
+                        const XY at{x+mate.dx+frame.x,y+mate.dy+frame.y};
+                        const int surface = Surface(original,at,datum);
+                        const bool changesSurface = frame.terrain == 14 ? surface == 2 && !narrowBank : surface == 1;
+                        return surface && (!changesSurface || shoreFringe.count(at));
+                    });
+                    if (fits) possible.push_back(&mate);
+                }
+            }
+            if (!blocked && !rules) return !possible.empty();
+            for (const auto* mate : possible) {
+                const bool fits = std::all_of(mate->art->frames.begin(),mate->art->frames.end(),[&](const Frame& frame) {
+                    const XY at{x+mate->dx+frame.x,y+mate->dy+frame.y};
+                    return (!blocked || !blocked->count(at)) && (!rules || ShoreSurfaceFits(*rules,at,frame.terrain));
                 });
                 if (fits) return true;
             }
@@ -5121,6 +7350,8 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 // Native W25/W26 and related transitions carry a third port
                 // that needs a complete, non-overlapping shore template.
                 if (localShoreJoints && !fitsShoreMate(a.shape, x, y, end)) return false;
+                if (wetBridgeBank && !existingShorePorts.count(KeyOf(Across(end)))
+                    && !fitsShoreMate(a.shape, x, y, end)) return false;
                 if (rearContact && !WetAt(original, {end.x, end.y}, datum)) {
                     const auto mate = Across(end);
                     const int low = end.side == 1 ? 1 : -1;
@@ -5172,9 +7403,17 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     const auto* old = FrameAt(original.shapes.at(c.tile), c.sub);
                     if (!old || old->terrain != 14) return false;
                 }
+                if ((a.ramp && bridgeClearance.count(xy)) || bridgeApproach.count(xy)) return false;
                 if (a.ramp && !islandTarget && shoreFringe.count(xy)) return false;
                 if(pureBack && mask==3)return false;
-                const bool mayShiftShore = narrowBank && shoreFringe.count(xy);
+                const int dx = contact ? contact->intoX : 0, dy = contact ? contact->intoY : 0;
+                const bool front = contact && contact->bridgeWall.first >= 0 && dx + dy > 0;
+                const int bridgeLane = front ? (dx ? y - contact->bridgeWall.second : x - contact->bridgeWall.first) : -1;
+                const bool plannedToe = front && bridgeLane >= 0 && bridgeLane < 5
+                    && (dx ? x == contact->bridgeWall.first : y == contact->bridgeWall.second)
+                    && a.shape.kind == Kind::WaterCliff && a.shape.slot == (dx ? 18 : 8)
+                    && RiverBedAt(original, xy, datum);
+                const bool mayShiftShore = (narrowBank && shoreFringe.count(xy)) || plannedToe;
                 if(f.z==0 && a.shape.kind==Kind::WaterCliff && a.shape.slot<=22 && mask==1 && !mayShiftShore)return false;
                 if(f.z==0 && a.shape.kind==Kind::WaterCliff && a.shape.slot<=22 && mask==3) {
                     const auto& c=original.cells.at(xy);const auto* old=FrameAt(original.shapes.at(c.tile),c.sub);
@@ -5336,16 +7575,26 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 contact->fusionWidth = attached;
             }
             maxFloor=(std::max)(maxFloor,static_cast<int>(floor.size()));
-            if(floor.size()<static_cast<size_t>(islandTarget?islandMinimumLand:config_.connectivity?48:24) || overlap*5<static_cast<int>(desired.size())){++badFloor;++smallFloor;return false;}
+            if ((!plannedBridgeApproach.empty() && !std::includes(floor.begin(), floor.end(), plannedBridgeApproach.begin(), plannedBridgeApproach.end()))
+                || (bridgeAnchor && (!floor.count(contourCore) || !std::includes(floor.begin(), floor.end(),
+                    bridgeApproach.begin(), bridgeApproach.end())))
+                || floor.size()<static_cast<size_t>(islandTarget?islandMinimumLand:config_.connectivity?48:24)
+                || overlap*5<static_cast<int>(desired.size())){++badFloor;++smallFloor;return false;}
             std::set<XY> changed = frames;
             changed.insert(floor.begin(), floor.end());
-            if (islandTarget || (intoLake && shoreRoom.searched)) {
-                // Headlands can learn a shore corridor from the first
-                // failed draft. Once that has been tried, and for islands
-                // from the start, reject a ring that blocks every shore mate.
+            if (islandTarget || intoLake || localShoreJoints) {
+                // Qualify the transition against the whole ring before
+                // stamping anything. Keep pre-existing and shared cliff
+                // ends eligible, but do not solve a shoreline whose first
+                // native piece has nowhere to go.
                 std::set<Key> newEnds;
-                for (const auto& piece : placed) for (const auto& port : original.shapes.at(piece.tile).ports)
-                    if (port.domain == Domain::Shore) newEnds.insert(KeyOf(At(piece, port)));
+                ShoreRules rules;
+                for (const auto& piece : placed) {
+                    const auto& shape = original.shapes.at(piece.tile);
+                    for (const auto& port : shape.ports)
+                        if (port.domain == Domain::Shore) newEnds.insert(KeyOf(At(piece,port)));
+                    AddCliffShoreClearance(rules,shape,piece,datum);
+                }
                 for (const auto& piece : placed) {
                     const auto& shape = original.shapes.at(piece.tile);
                     for (const auto& port : shape.ports) {
@@ -5355,7 +7604,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                         const auto cell = original.cells.find({mate.x, mate.y});
                         if (cell == original.cells.end() || existingShorePorts.count(KeyOf(mate))
                             || newEnds.count(KeyOf(mate)) || cell->second.level == mate.datum + 4
-                            || fitsShoreMate(shape, piece.x, piece.y, end, &changed)
+                            || fitsShoreMate(shape, piece.x, piece.y, end, &changed, &rules)
                             || std::any_of(placed.begin(), placed.end(), [&](const Placement& wall) {
                                 return ShoreCanEndAtBack(original.shapes.at(wall.tile), wall, end);
                             })) continue;
@@ -5414,6 +7663,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             bool materialChanged = false;
             if (!RestoreWetCliffFaces(stamped, &beforeJoin, &materialChanged)) return false;
             if (materialChanged) beforeJoin = Check(stamped);
+            if (contact && ClearUnsupportedWaterGround(stamped,&beforeJoin)) beforeJoin = Check(stamped);
             if (intoLake && beforeJoin.Count("cliff_port")) {
                 // Wet material can propagate along the ordinary face and
                 // reach the dry arm of a native water-to-land transition.
@@ -5466,7 +7716,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             bool unreachablePort = false;
             const auto joinMode = narrowBank ? ShoreJoinMode::NarrowBank
                 : localShoreJoints ? ShoreJoinMode::BentBank : ShoreJoinMode::Ordinary;
-            const bool needsShoreJoin = !bridgeAnchor || bridgeDirection->slot == 2 || bridgeDirection->slot == 5;
+            const bool needsShoreJoin = !bridgeAnchor || wetBridgeBank;
             if (needsShoreJoin) {
                 ShoreJoinOptions join;
                 join.mode = joinMode;
@@ -5642,7 +7892,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             }
             std::vector<CoastalArc> arcs;
             std::map<Key, std::vector<size_t>> routes, arrivals;
-            struct Start { int score; std::vector<size_t> pieces; };
+            struct Start { int score; std::vector<size_t> pieces; bool bridge = false; };
             std::vector<Start> roots;
             const bool rearBank = rearContact;
             const auto& shoreAnchor = contact->shore;
@@ -5752,53 +8002,76 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 }
             }
             int straightStarts = 0;
-            const bool bridgeFront = contact->river >= 0 && !bend && !multipleBanks
-                && contact->intoX + contact->intoY > 0 && config_.connectivity >= 50;
-            if (rearBank || bridgeFront) {
+            const bool bridgeBank = bridgeRows > 0 && !bend && !multipleBanks;
+            const bool bridgeFront = !bend && !multipleBanks && contact->intoX + contact->intoY > 0
+                && (bridgeBank || (contact->river >= 0 && config_.connectivity >= 50));
+            const bool bridgeBack = rearBank || (bridgeBank && contact->intoX + contact->intoY < 0);
+            if (bridgeBack || bridgeFront) {
                 // A native bridgehead replaces five straight cliff cells.
                 // Offer one run on the wet front where the river is within
                 // span. The rear bank can then align its ordinary straight.
                 const int frontSlot = contact->intoX ? 18 : 8;
-                const int straightSlot = rearBank ? (contact->intoX ? 38 : 26) : frontSlot;
-                const Kind straightKind = rearBank ? Kind::Cliff : Kind::WaterCliff;
+                const int backSlot = contact->intoX ? 38 : 26;
+                const int straightSlot = bridgeBack ? backSlot : frontSlot;
+                const Kind straightKind = bridgeBack ? Kind::Cliff : Kind::WaterCliff;
                 const auto tangentAt = [&](XY at) { return contact->intoX ? at.second : at.first; };
                 std::set<int> oppositeStations;
-                std::set<int> bridgeStarts;
-                if (rearBank && !plateauWaterContacts_.empty()) {
-                    const auto& opposite = plateauWaterContacts_.front();
-                    const auto hits = ReadRiverBankSections(original, opposite);
-                    for (const auto& section : opposite.riverSections)
+                std::multimap<int, XY> bridgeStarts;
+                const auto opposite = std::find_if(plateauWaterContacts_.begin(), plateauWaterContacts_.end(),
+                    [&](const Contact& bank) {
+                        return OpposingBanks(*contact, bank) && bank.intoX == -contact->intoX && bank.intoY == -contact->intoY;
+                    });
+                if (opposite != plateauWaterContacts_.end()) {
+                    const auto hits = ReadRiverBankSections(original, *opposite);
+                    for (const auto& section : opposite->riverSections)
                         if (hits.count(section.station))
                             oppositeStations.insert(contact->intoX ? section.center.second : section.center.first);
-                    if (OpposingBanks(*contact, opposite) && contact->datum == opposite.datum) {
-                        std::set<XY> fronts;
-                        for (const auto& wall : opposite.wall) {
-                            const auto& shape = original.shapes.at(wall.tile);
-                            if (shape.kind == Kind::WaterCliff && shape.slot == frontSlot) fronts.emplace(wall.x, wall.y);
-                        }
-                        for (const auto& at : fronts) {
-                            bool continuous = true;
-                            for (int n = 1; n < 5 && continuous; ++n)
-                                continuous = fronts.count({at.first + (contact->intoX ? 0 : n),
-                                    at.second + (contact->intoX ? n : 0)}) != 0;
-                            if (continuous) bridgeStarts.insert(tangentAt(at));
-                        }
+                    std::set<XY> straights;
+                    for (const auto& wall : opposite->wall) {
+                        const auto& shape = original.shapes.at(wall.tile);
+                        if (shape.kind == (bridgeBack ? Kind::WaterCliff : Kind::Cliff)
+                            && shape.slot == (bridgeBack ? frontSlot : backSlot)) straights.emplace(wall.x, wall.y);
+                    }
+                    for (const auto& at : straights) {
+                        bool continuous = true;
+                        for (int n = 1; n < 5 && continuous; ++n)
+                            continuous = straights.count({at.first + (contact->intoX ? 0 : n),
+                                at.second + (contact->intoX ? n : 0)}) != 0;
+                        if (continuous) bridgeStarts.emplace(tangentAt(at), at);
                     }
                 }
                 const auto tangent = [&](const Port& p) { return contact->intoX ? p.y : p.x; };
-                Start bestBridge{(std::numeric_limits<int>::max)(), {}};
+                const auto normalAt = [&](XY at) { return contact->intoX ? at.first : at.second; };
+                const auto closeToPlannedWall = [&](XY anchor) {
+                    const auto plan = contact->bridgeWall;
+                    const int along = std::abs(tangentAt(anchor) - tangentAt(plan));
+                    const int setback = std::abs(normalAt(anchor) - normalAt(plan));
+                    return plan.first >= 0 && along <= 2 && setback <= 2;
+                };
+                std::vector<Start> bridgeRoots;
                 const auto enoughRoomForBridge = [&](XY anchor) {
                     const int dx = contact->intoX, dy = contact->intoY;
-                    for (int lane = 1; lane <= 3; ++lane) for (int back = 1; back <= 2; ++back)
-                        if (!wantedAt({anchor.first - dx * back + dy * lane, anchor.second - dy * back + dx * lane}))
-                            return false;
+                    for (int lane = 1; lane <= 3; ++lane) for (int back = 1; back <= (bridgeBank ? bridgeRows : 2); ++back) {
+                        const XY at{anchor.first-dx*back+std::abs(dy)*lane,anchor.second-dy*back+std::abs(dx)*lane};
+                        if (!wantedAt(at)) return 0;
+                    }
+                    const auto aligned = bridgeStarts.equal_range(tangentAt(anchor));
+                    for (auto site = aligned.first; site != aligned.second; ++site) {
+                        const int span = (site->second.first-anchor.first)*dx + (site->second.second-anchor.second)*dy - 3;
+                        if (span >= 1 && span <= MapGenWoodBridges::MaxOverlayCells) return 2;
+                    }
+                    if (!bridgeStarts.empty() && bridgeBank) return 0;
+                    // A lake crossing reserves a relay chain and the other
+                    // landing in the caller. Its far shore can be well
+                    // beyond the span limit of a single deck.
+                    if (intoLake) return 0;
                     bool acrossWater = false;
                     for (int depth = 1; depth <= MapGenWoodBridges::MaxOverlayCells + 2; ++depth) {
-                        const XY next{anchor.first + dx * depth + 2 * dy, anchor.second + dy * depth + 2 * dx};
+                        const XY next{anchor.first+dx*depth+2*std::abs(dy),anchor.second+dy*depth+2*std::abs(dx)};
                         if (RiverBedAt(original, next, datum)) acrossWater = true;
-                        else if (acrossWater) return Surface(original, next, datum) == 1;
+                        else if (acrossWater) return Surface(original, next, datum) == 1 ? 1 : 0;
                     }
-                    return false;
+                    return 0;
                 };
                 for (size_t id = 0; id < arcs.size(); ++id) {
                     const auto& start = arcs[id];
@@ -5814,8 +8087,12 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                         const auto& art = arts[arc.piece.art];
                         const XY at{arc.piece.p.x, arc.piece.p.y};
                         const XY low{at.first + contact->intoX, at.second + contact->intoY};
-                        if (!WetAt(original, low, datum) || bankDeviation(at.first, at.second, art) > 2
-                            || (!oppositeStations.empty() && !oppositeStations.count(tangent(arc.entry)))) break;
+                        const auto anchor = contact->bridgeWall;
+                        const int lane = tangentAt(at) - tangentAt(anchor);
+                        const bool onPlannedWall = anchor.first >= 0 && lane >= 0 && lane < 5
+                            && (contact->intoX ? at.first == anchor.first : at.second == anchor.second);
+                        if (!onPlannedWall && (!RiverBedAt(original, low, datum) || bankDeviation(at.first, at.second, art) > 2
+                            || (rearBank && !oppositeStations.empty() && !oppositeStations.count(tangent(arc.entry))))) break;
                         run.pieces.push_back(next);
                         run.score += arc.cost;
                         const int length = static_cast<int>(run.pieces.size());
@@ -5823,16 +8100,24 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                             // The longest straight may end on a bend with no
                             // native shore joint. Offer its shorter prefixes too.
                             const int line = (std::min)(tangent(arcs[id].entry), tangent(arc.entry));
-                            const int alignment = length == 5 && bridgeStarts.count(line) ? 350 : 0;
+                            const int alignment = length == 5 && !bridgeBank && bridgeStarts.count(line) ? 350 : 0;
                             roots.push_back({run.score / length - 600 - 8 * length - alignment, run.pieces});
                             ++straightStarts;
                         }
-                        if (!rearBank && length == 5) {
+                        if ((bridgeFront || bridgeBank) && length == 5) {
                             const auto& startAt = arcs[id].piece.p;
                             const XY anchor{(std::min)(at.first, startAt.x), (std::min)(at.second, startAt.y)};
-                            const int score = run.score / length - 600;
-                            if (score < bestBridge.score && enoughRoomForBridge(anchor)) bestBridge = {score, run.pieces};
-                            break;
+                            const int room = enoughRoomForBridge(anchor);
+                            const bool planned = anchor == contact->bridgeWall
+                                || (fitBridgeWall && closeToPlannedWall(anchor));
+                            if (fitBridgeWall && (!planned || (opposite != plateauWaterContacts_.end() && room != 2))) break;
+                            if (planned || room) {
+                                const int adjustment = std::abs(anchor.first - contact->bridgeWall.first)
+                                    + std::abs(anchor.second - contact->bridgeWall.second);
+                                bridgeRoots.push_back({run.score / length - 600 - (planned ? 1800 - 80 * adjustment : room == 2 ? 850 : 0),
+                                    run.pieces, planned || room == 2});
+                            }
+                            if (!rearBank) break;
                         }
                         const auto following = routes.find(KeyOf(arc.exit));
                         if (following == routes.end()) break;
@@ -5844,9 +8129,17 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                         next = *wall;
                     }
                 }
-                if (!bestBridge.pieces.empty()) {
-                    roots.push_back(std::move(bestBridge));
+                std::stable_sort(bridgeRoots.begin(), bridgeRoots.end(), [](const Start& a, const Start& b) { return a.score < b.score; });
+                std::set<int> offered;
+                if (fitBridgeWall) roots.clear();
+                for (auto& root : bridgeRoots) {
+                    const auto& a = arcs[root.pieces.front()].piece.p;
+                    const auto& b = arcs[root.pieces.back()].piece.p;
+                    const XY anchor{(std::min)(a.x,b.x), (std::min)(a.y,b.y)};
+                    if (!offered.insert(tangentAt(anchor)).second) continue;
+                    roots.push_back(std::move(root));
                     ++straightStarts;
+                    if (offered.size() >= (bridgeBank ? 2u : 1u)) break;
                 }
             }
             const bool fixedWaterwardArc = !contact->waterwardArc.empty();
@@ -5877,7 +8170,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             };
             int targetDepth = 0;
             timing.Begin(CoastRootArcs);
-            if (tracedBank && !fixedWaterwardArc) {
+            if (tracedBank && !fixedWaterwardArc && !fitBridgeWall) {
                 auto paths = PlanRiverBankArcs(*contact, arts, arcs, routes);
                 for (auto& wetPath : paths) roots.push_back({0, std::move(wetPath)});
             }
@@ -5939,6 +8232,22 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     if (tryAnotherFootprint()) break;
                     const auto& first = arcs[root.pieces.front()];
                     const auto& lastArc = arcs[root.pieces.back()];
+                    plannedBridgeApproach.clear();
+                    plannedBridgeHead.clear();
+                    selectedBridgeWall = {-1, -1};
+                    if (root.bridge) {
+                        const int x = (std::min)(first.piece.p.x,lastArc.piece.p.x);
+                        const int y = (std::min)(first.piece.p.y,lastArc.piece.p.y);
+                        selectedBridgeWall = {x, y};
+                        const int dx = contact->intoX, dy = contact->intoY;
+                        const int rows = bridgeRows > 0 ? bridgeRows : 2;
+                        for (int row = 1; row <= rows; ++row) for (int lane = 1; lane <= 3; ++lane)
+                            plannedBridgeApproach.emplace(x-dx*row+std::abs(dy)*lane,y-dy*row+std::abs(dx)*lane);
+                        for (size_t id : root.pieces) {
+                            const auto& wall = arcs[id].piece;
+                            for (const auto& f : arts[wall.art].shape.frames) plannedBridgeHead.emplace(wall.p.x+f.x,wall.p.y+f.y);
+                        }
+                    }
                     if (!tried.emplace(first.entry.x, first.entry.y, first.entry.dir, lastArc.exit.x, lastArc.exit.y).second) continue;
                     timing.Begin(CoastReturnGuide);
                     const auto goal = KeyOf(first.entry);
@@ -6036,7 +8345,9 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                                 + (arc.piece.p.y - shoreAnchor.second) * contact->intoY <= -9;
                         const bool supported = arc.orientation == first.orientation && fitsShore && rampFits
                             && (bend || (advance >= -.22 && advance <= .9))
-                            && fit(art, arc.piece.p.x, arc.piece.p.y);
+                            && fit(art, arc.piece.p.x, arc.piece.p.y)
+                            && (plannedBridgeApproach.empty() || std::none_of(art.shape.frames.begin(),art.shape.frames.end(),
+                                [&](const Frame& f) { return plannedBridgeApproach.count({arc.piece.p.x+f.x,arc.piece.p.y+f.y}) != 0; }));
                         cached = supported;
                         return supported;
                     };
@@ -6382,27 +8693,28 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             return built;
         }
         bool frontRampSeed=false;
+        const bool encloseCore = islandTarget || bridgeAnchor;
         constexpr double fullTurn = 6.283185307179586;
-        int islandWinding = 0;
-        const auto computeIslandAngle = [&](const Port& at) {
-            return std::atan2(at.y + .5 * DY[at.dir] - islandY, at.x + .5 * DX[at.dir] - islandX);
+        int coreWinding = 0;
+        const auto computeCoreAngle = [&](const Port& at) {
+            return std::atan2(at.y + .5 * DY[at.dir] - contourCore.second, at.x + .5 * DX[at.dir] - contourCore.first);
         };
-        std::vector<std::array<double, 4>> islandAngles;
-        if (islandTarget) {
-            islandAngles.resize(surfaces.size());
+        std::vector<std::array<double, 4>> coreAngles;
+        if (encloseCore) {
+            coreAngles.resize(surfaces.size());
             for (int y = top; y <= bottom; ++y) for (int x = left; x <= right; ++x)
                 for (int dir = 0; dir < 4; ++dir)
-                    islandAngles[indexAt({x, y})][dir] = computeIslandAngle({x, y, dir});
+                    coreAngles[indexAt({x, y})][dir] = computeCoreAngle({x, y, dir});
         }
-        const auto islandAngle = [&](const Port& at) {
+        const auto coreAngle = [&](const Port& at) {
             const int index = indexAt({at.x, at.y});
-            return index >= 0 ? islandAngles[index][at.dir] : computeIslandAngle(at);
+            return index >= 0 ? coreAngles[index][at.dir] : computeCoreAngle(at);
         };
-        const auto islandAdvance = [&](const Piece& piece) {
+        const auto coreAdvance = [&](const Piece& piece) {
             const auto& art = arts[piece.art];
             const auto in = At(piece.p, art.shape.ports[piece.in]);
             const auto out = At(piece.p, art.shape.ports[piece.in ^ 1]);
-            return islandWinding * std::remainder(islandAngle(out) - islandAngle(in), fullTurn);
+            return coreWinding * std::remainder(coreAngle(out) - coreAngle(in), fullTurn);
         };
         const auto walk=[&](auto&& self,int winding,int rampCount,int material,int wetCount,double swept)->bool {
             ++totalWork;maxDepth=(std::max)(maxDepth,static_cast<int>(path.size()));if(--budget<0)return false;
@@ -6413,7 +8725,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 && std::any_of(path.begin(),path.end(),[&](const Piece& q){return q.p.x==104 && q.p.y==150 && RampSide(arts[q.art])==1;}))
                 std::printf("ISLAND-SEED-ENTRY last=%d/%d/%d at=%d,%d start=%d,%d/%d/%d closed=%d\n",art.shape.slot,p.in,e.dir,e.x,e.y,
                     start.x,start.y,start.dir,start.side,KeyOf(at)==KeyOf(start)?1:0);
-            if(KeyOf(at)==KeyOf(start) && path.size()>=8 && (!islandTarget || swept > fullTurn - .1)
+            if(KeyOf(at)==KeyOf(start) && path.size()>=8 && (!encloseCore || swept > fullTurn - .1)
                 && (!firstMaterial || !material || material==firstMaterial)
                 && CompatibleCliffPorts(art.shape,e,arts[first.art].shape,arts[first.art].shape.ports[first.in]) && submit())return true;
             if(path.size()>edge.size()*2+16)return false;
@@ -6451,15 +8763,15 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 if(nextWinding!=winding && (!islandTarget || input.side==out.side))continue;
                 const int ax=at.x-input.x,ay=at.y-input.y;if(!fit(a,ax,ay))continue;
                 const Piece nextPiece{{ax,ay,0,datum,true},static_cast<int>(n),in};
-                const double advance = islandTarget ? islandAdvance(nextPiece) : 0;
+                const double advance = encloseCore ? coreAdvance(nextPiece) : 0;
                 const double nextSweep = swept + advance;
-                if (islandTarget && (advance < -.38 || nextSweep < -.45 || nextSweep > fullTurn + .45)) continue;
+                if (encloseCore && (advance < (islandTarget ? -.38 : -.63) || nextSweep < -.45 || nextSweep > fullTurn + .45)) continue;
                 int mismatch=0;for(const auto& f:a.shape.frames)if(!a.ramp || f.z==0 || f.z==4)mismatch+=wantedAt({ax+f.x,ay+f.y})!=(f.z>0);
                 const int dist=distanceToOutline({ax+out.x,ay+out.y});
                 const int contourLimit=islandTarget && (frontRampSeed || RampSide(arts[path.front().art])==1)?6:3;
                 if(dist>contourLimit)continue;
                 int rank=mismatch*65+portMismatch(a,ax,ay)*110+dist*35+static_cast<int>(CoordHash(ax,ay,seed+a.shape.slot)%23);
-                if(islandTarget) {
+                if (encloseCore) {
                     const auto next=Across(At({ax,ay,0,datum,true},out));
                     const int close=std::abs(next.x-start.x)+std::abs(next.y-start.y);
                     // The contour must enclose the usable upper floor.
@@ -6467,6 +8779,8 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     // narrow strip next to the ramp.
                     if (swept > 4.5) rank += close * 18;
                     rank -= static_cast<int>(advance * 440);
+                }
+                if(islandTarget) {
                     if(!wetCount && a.shape.kind==Kind::WaterCliff && a.shape.slot<=22)rank-=350;
                     if(frontRoot && frontWetPiece)rank-=350;
                     for(const auto& port:a.shape.ports)if(port.domain==Domain::Shore && !portMap.count(KeyOf(Across(At({ax,ay,0,datum,true},port)))))rank+=180;
@@ -6899,9 +9213,9 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     material=output.side==2?0:outgoingMaterial?outgoingMaterial:material;
                     const int hx=output.dir%2?0:(output.side==1?-1:1),hy=output.dir%2?(output.side==1?-1:1):0;
                     winding=DX[output.dir]*hy-DY[output.dir]*hx;
-                    if (islandTarget) {
-                        if (n == 0) islandWinding = winding;
-                        swept += islandAdvance(piece);
+                    if (encloseCore) {
+                        if (n == 0) coreWinding = winding;
+                        swept += coreAdvance(piece);
                     }
                 }
                 if(walk(walk,winding,rampCount,material,wetCount,swept)){committed=true;++built;break;}
@@ -6944,28 +9258,179 @@ void RandomMapGenerator::PrepareWaterShores()
     timing.Mark("vary-lake-outlines");
     RepairCoastalContacts();
     timing.Mark("repair-coastal-contacts");
-    if (outlines.empty()) return;
+    if (outlines.empty() && sourceIslandLabels_.empty()) return;
 
-    // Solve shared river/lake openings once in their own work windows.
+    // Close initial sea banks as well as river and lake openings. The
+    // engineered road survey needs actual joined shore art before it can
+    // reserve a bridgehead on either shore.
     // Validate the assembled map before handing unresolved issues to the
     // general repair used by the later native cliff/shore stage.
-    const auto original = CaptureTerrainConnections();
-    const auto prior = Check(original);
-    if (prior.Count("shore_port")) {
+    auto original = CaptureTerrainConnections();
+    auto coast = Check(original);
+    if (coast.Count("shore_port")) {
         auto joined = original;
-        RepairLocalShoreJoins(joined, prior, config_.mapRngSeed);
-        const auto after = Check(joined);
-        if (after.HardErrors() < prior.HardErrors()
-            && PreservesHardConstraints(original, joined, prior, after) && WaterLandformsIntact(joined)) {
+        RepairLocalShoreJoins(joined, coast, config_.mapRngSeed);
+        auto after = Check(joined);
+        if (after.HardErrors() < coast.HardErrors()
+            && PreservesHardConstraints(original, joined, coast, after) && WaterLandformsIntact(joined)) {
             ApplyTerrainConnectionChanges(joined);
-            if (!after.HardErrors()) {
-                timing.Mark("close-initial-shore-joins");
-                return;
-            }
+            original = std::move(joined);
+            coast = std::move(after);
         }
     }
-    if (prior.HardErrors()) RepairTerrainConnections(256, 8, RepairScope::Shores);
+    if (coast.HardErrors()) {
+        coast = RepairTerrainConnections(256, 8, RepairScope::Shores).after;
+        if (!sourceIslandLabels_.empty() && !coast.HardErrors()) original = CaptureTerrainConnections();
+    }
     timing.Mark("close-initial-shore-joins");
+
+    // Break measured repeats while the original island banks still have
+    // room to move. Later passes verify the finished coast with its ramps,
+    // starting areas and bridgeheads in place.
+    if (!sourceIslandLabels_.empty() && !coast.HardErrors() && !ShoreStyleRuns(original,coast).empty()) {
+        RefineConnectedTiles(true,false,0,true);
+        timing.Mark("style-initial-island-shores");
+    }
+    ReserveIslandSeaLanes();
+}
+
+bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint32_t seed)
+{
+    // Plan the dry rim before rivers or cliffs can cut it. Rotated map
+    // coordinates make this margin follow the visible sides of the map.
+    struct SavedCell { MapCell* cell; MapCell value; WorkCell work; XY at; };
+    std::vector<SavedCell> saved;
+    saved.reserve(cellCount_);
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (auto* cell = cells.Next()) {
+        const XY at{cell->MapCoords & 0xffff,static_cast<uint32_t>(cell->MapCoords) >> 16};
+        saved.push_back({cell,*cell,WorkAt(at.first,at.second),at});
+    }
+    const auto originalRandom = rng_;
+    const int originalFailures = shorePieceFails_, code = genCode_+1;
+    const auto restore = [&] {
+        for (const auto& entry : saved) {
+            *entry.cell = entry.value;
+            WorkAt(entry.at.first,entry.at.second) = entry.work;
+        }
+        rng_ = originalRandom;
+        shorePieceFails_ = originalFailures;
+    };
+
+    const int width = size_.mapWidth, height = size_.mapHeight;
+    const int top = width+1, bottom = width+2*height;
+    const int openSide = enclosed ? -1 : static_cast<int>((seed >> 9)%4);
+    const auto edges = [&](XY at) -> std::array<int,4> {
+        const int u = at.first-at.second, v = at.first+at.second;
+        return {{u+width-1,width-1-u,v-top,bottom-v}};
+    };
+    struct Site { size_t cell; double score; };
+    int rawVolume = targetWater + (width+height)/3;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        MapGenTiming::Steps timing("broad-lake",attempt);
+        const uint32_t shape = CoordHash(width,height,seed+attempt*7351u);
+        const auto phase = [](uint32_t h) { return (h%127)/20.0; };
+        const double driftU = (static_cast<int>(shape%21)-10)*.013;
+        const double driftV = (static_cast<int>((shape>>8)%21)-10)*.013;
+        const double reach = .52 + (shape%7)*.027;
+        const double centerU = openSide == 0 ? -reach : openSide == 1 ? reach : driftU;
+        const double centerV = openSide == 2 ? -reach : openSide == 3 ? reach : driftV;
+        const double stretch = .88 + ((shape >> 16)%24)*.012;
+        // A constant setback clips a wide lake into one repeated diagonal
+        // staircase. Vary the amount of dry land along each closed bank
+        // before tracing any native shore art. The shallowest bay still
+        // leaves a dry margin, even after fitting the shore's wider frames.
+        std::array<std::vector<int>,4> setbacks;
+        for (int side = 0; side < 4; ++side) {
+            const int length = side < 2 ? bottom-top : 2*(width-1);
+            const uint32_t profile = CoordHash(side, length, shape);
+            auto& bank = setbacks[side];
+            bank.reserve(length+1);
+            for (int u = 0; u <= length; ++u) {
+                const double bay = std::sin(u*.128+phase(profile));
+                const double point = std::cos(u*.239+phase(profile>>8));
+                bank.push_back(14+static_cast<int>(std::lround(5.5*bay+3.0*point)));
+            }
+        }
+        std::vector<Site> sites;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            const auto at = saved[i].at;
+            const auto rim = edges(at);
+            bool canFlood = true;
+            for (int side = 0; side < 4; ++side) {
+                const auto& bank = setbacks[side];
+                const int along = (std::max)(0, (std::min)(rim[side < 2 ? 2 : 0], static_cast<int>(bank.size())-1));
+                if (side != openSide && rim[side] < bank[along]) canFlood = false;
+            }
+            if (!canFlood) continue;
+            const double u = (static_cast<double>(at.first-at.second)/(width-1)-centerU)*stretch;
+            const double v = (static_cast<double>(2*(at.first+at.second)-top-bottom)/(bottom-top)-centerV)/stretch;
+            const double angle = std::atan2(v,u);
+            const double curve = 1 + .10*std::sin(3*angle+phase(shape)) + .065*std::cos(5*angle+phase(shape>>8));
+            sites.push_back({i,(u*u+v*v)/(curve*curve)});
+        }
+        if (sites.size() < static_cast<size_t>(rawVolume)) break;
+        std::nth_element(sites.begin(),sites.begin()+rawVolume-1,sites.end(),[](const Site& a, const Site& b) {
+            return std::tie(a.score,a.cell) < std::tie(b.score,b.cell);
+        });
+        const auto core = std::min_element(sites.begin(),sites.begin()+rawVolume,[](const Site& a, const Site& b) { return a.score < b.score; });
+        const XY lakeCenter = saved[core->cell].at;
+        for (int i = 0; i < rawVolume; ++i) {
+            auto& entry = saved[sites[i].cell];
+            entry.cell->IsoTileTypeIndex = WaterFillTile();
+            entry.cell->Height = 0;
+            WorkAt(entry.at.first,entry.at.second).data[14] = code;
+        }
+        timing.Mark("outline");
+        if (BuildWaterShore(code,0,true)) ExpandWaterBody(code,1,0,0,512,512,0,0);
+        auto scene = CaptureTerrainConnections();
+        ClearUnsupportedWaterGround(scene);
+        RepairUnbankedMapEdge(scene);
+        auto proof = Check(scene);
+        if (proof.HardErrors()) {
+            RepairLocalShoreJoins(scene,proof,shape);
+            proof = Check(scene);
+        }
+        AuditShoreCoverage(scene,proof);
+        timing.Mark("native-shore");
+        const auto reached = ConnectedWater(scene,lakeCenter,baseLevel_);
+        std::array<bool,4> open{};
+        for (const auto at : reached) {
+            const auto rim = edges(at);
+            for (int side = 0; side < 4; ++side) open[side] |= rim[side] <= 1;
+        }
+        const int openEdges = static_cast<int>(std::count(open.begin(),open.end(),true));
+        const bool expectedRim = enclosed ? openEdges == 0 : openEdges == 1 && open[openSide];
+        const int actual = static_cast<int>(reached.size());
+        const auto defect = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& issue) { return issue.hard; });
+        DiagLog("BROAD-LAKE shape=%s side=%d attempt=%d target=%d wet=%d rim=%d hard=%d first=%s",
+            enclosed ? "enclosed" : "inlet",openSide,attempt,targetWater,actual,expectedRim,proof.HardErrors(),
+            defect == proof.issues.end() ? "-" : defect->code.c_str());
+        if (!proof.HardErrors() && expectedRim && std::abs(actual-targetWater) <= (std::max)(60,targetWater/30)) {
+            for (const auto& entry : scene.cells) {
+                auto* cell = GetCellAt(entry.first.first,entry.first.second);
+                cell->IsoTileTypeIndex = entry.second.tile;
+                cell->Height = static_cast<uint8_t>(entry.second.sub);
+                cell->SlopeIndex = static_cast<uint8_t>(entry.second.ramp);
+                auto& mark = WorkAt(entry.first.first,entry.first.second).data[14];
+                if (reached.count(entry.first) || IsShoreTile(cell))
+                    mark = code;
+                if (WorkAt(entry.first.first,entry.first.second).data[14] == code && IsPlaceholderTile(cell))
+                    cell->IsoTileTypeIndex = greenTileIndex_;
+            }
+            genCode_ = code+1;
+            lakeSourceCodes_.push_back(code);
+            naturalShoreCodes_.push_back(code);
+            usedWaterCells_ = actual;
+            ++plannedLakes_;
+            broadLake_ = true;
+            return true;
+        }
+        if (actual > targetWater/2) rawVolume += (targetWater-actual)/2;
+        restore();
+    }
+    return false;
 }
 
 bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout waterLayout)
@@ -7314,6 +9779,13 @@ bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout w
         for(const auto& p:cells){*p.c=p.value;WorkAt(p.c->MapCoords&0xffff,static_cast<uint32_t>(p.c->MapCoords)>>16)=p.work;}rng_=random;usedWaterCells_=oldUsed;genCode_=seaCode;
         decorativeTerrain_=originalDecor;naturalShoreCodes_=originalShores;shoreStyleCells_=originalShoreStyle;
         DiagLog("COASTAL-SEA rejected smoothing");return false;
+    }
+    // Shore selection can leave small unbanked remnants against the
+    // physical edge. Settle their surface before regions, hills or roads.
+    auto acceptedSea = CaptureTerrainConnections();
+    if (const int changed = RepairUnbankedMapEdge(acceptedSea)) {
+        apply(acceptedSea);
+        DiagLog("COASTAL-SEA repaired unbanked edge cells=%d", changed);
     }
     seaWaterCode_ = seaCode;
     naturalShoreCodes_.push_back(seaCode);++plannedLakes_;++genCode_;

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -11,6 +12,49 @@ namespace MapGenPathStyle
 {
     constexpr double NativeCliffDirectionLimit = 6.0;
     constexpr int NativeCliffGeometryLimit = 2;
+    constexpr double NativeCliffPatternLimit = 10.0;
+    constexpr int NativeShoreGeometryLimit = 2;
+    constexpr double NativeShoreDirectionLimit = 10.0;
+    constexpr double NativeShorePatternLimit = 12.0;
+    constexpr int NativeCornerPairLimit = 3;
+    constexpr int NativeCliffCornerPairLimit = 1;
+    constexpr double DirectionWindow = 10.0;
+    constexpr double Monotonous = 0.40;
+
+    struct ContourStyleLimits {
+        double straightLength, patternReach;
+        size_t cornerPairs;
+        int minimumGeometryLimit = 1;
+        double directionWindow = DirectionWindow;
+        double directionScore = Monotonous;
+        double lateralRange = std::numeric_limits<double>::infinity();
+        bool includeAdjacentShoulders = false;
+    };
+    constexpr ContourStyleLimits CliffFit{NativeCliffDirectionLimit, NativeCliffPatternLimit,
+        NativeCliffCornerPairLimit, 1, DirectionWindow, Monotonous, std::numeric_limits<double>::infinity(), true};
+    constexpr ContourStyleLimits ShoreFit{NativeShoreDirectionLimit, NativeShorePatternLimit, NativeCornerPairLimit};
+
+    // Keep local defects in the fitter's score. The completed-map review
+    // reports repetition at a visible scale, including almost straight arcs
+    // that exceed the longer chord window despite small local turns.
+    constexpr ContourStyleLimits CliffReview{8, 10, 3, 2, 18, .80, 1.0};
+    constexpr ContourStyleLimits ShoreReview{12, 12, 3, 2, 18, .80, 1.0};
+
+    inline bool UnitStraight(const std::pair<double, double>& from, const std::pair<double, double>& to)
+    {
+        const double x = std::abs(to.first - from.first), y = std::abs(to.second - from.second);
+        return (x == 1.0 && y == 0.0) || (x == 0.0 && y == 1.0);
+    }
+
+    inline int CliffGeometryLimit(const std::pair<double, double>& from, const std::pair<double, double>& to)
+    {
+        return UnitStraight(from,to) ? 1 : NativeCliffGeometryLimit;
+    }
+
+    inline int ShoreGeometryLimit(const std::pair<double, double>& from, const std::pair<double, double>& to)
+    {
+        return UnitStraight(from,to) ? 1 : NativeShoreGeometryLimit;
+    }
 
     template<class Ports, class Frames>
     std::vector<int> NativeGeometry(const Ports& ports, const Frames& frames)
@@ -21,6 +65,83 @@ namespace MapGenPathStyle
         for (const auto& frame : frames)
             signature.insert(signature.end(), {frame.x, frame.y, frame.z});
         return signature;
+    }
+
+    template<class Port>
+    bool ChangesCourse(const Port& a, const Port& b)
+    {
+        return (a.dir ^ 2) != b.dir || (a.dir % 2 ? a.y != b.y : a.x != b.x);
+    }
+
+    enum CornerStyle : uint8_t { Straight, Turn, Transfer, SmallEast, LargeEast, SmallSouth, LargeSouth };
+
+    template<class Port>
+    uint8_t CliffCorner(const Port& a, const Port& b)
+    {
+        if (a.side == b.side) return ChangesCourse(a,b) ? Turn : Straight;
+        const auto& back = a.side == 2 ? a : b;
+        const auto& front = a.side == 1 ? a : b;
+        const bool large = a.x != b.x || a.y != b.y;
+        if (back.dir == 0 && front.dir == 1) return large ? LargeEast : SmallEast;
+        if (back.dir == 3 && front.dir == 2) return large ? LargeSouth : SmallSouth;
+        return Transfer;
+    }
+
+    // Two different TMP footprints can repeat a single visible stair step.
+    // Use the actual ports to recognise the corners even when both pieces
+    // advance along the same diagonal. Art variants share a geometry ID.
+    template<class Visit>
+    void ForEachCornerRepeat(const std::vector<int>& types, const std::vector<uint8_t>& corners,
+                             bool closed, Visit visit, size_t limit = NativeCornerPairLimit)
+    {
+        const size_t count = types.size();
+        if (count < 2 * (limit + 1)) return;
+        size_t origin = 0;
+        if (closed) {
+            // Begin one image before a break, so a run can include its
+            // whole span even when the original trace started in its middle.
+            for (size_t i = 0; i < count; ++i) {
+                if (types[i] != types[(i + count - 2) % count] || types[i] == types[(i + count - 1) % count]) {
+                    origin = (i + count - 1) % count;
+                    break;
+                }
+            }
+        }
+        const auto type = [&](size_t i) { return types[(origin + i) % count]; };
+        const size_t end = count + (closed ? 1 : 0);
+        for (size_t first = 0; first + 1 < count;) {
+            const int a = type(first), b = type(first + 1);
+            if (a == b || (!corners[a] && !corners[b])) { ++first; continue; }
+            size_t last = first + 2;
+            while (last < end && last - first < count && type(last) == type(last - 2)) ++last;
+            const size_t pairs = (last - first) / 2;
+            if (pairs > limit) visit((origin + first) % count, last - first);
+            first = last - 1;
+        }
+    }
+
+    // A wet wall and its dry equivalent have the same visible shoulder.
+    // Measure the separator in cells. Splitting a native two-cell strip
+    // into two images does not change how close the shoulders look.
+    template<class Visit>
+    void ForEachCliffShoulderRepeat(const std::vector<std::pair<double,double>>& line,
+                                   const std::vector<int>& types, const std::vector<uint8_t>& corners,
+                                   bool closed, Visit visit)
+    {
+        const size_t count = types.size();
+        for (size_t i = 0; i < count; ++i) {
+            const auto corner = corners[types[i]];
+            if (corner < SmallEast) continue;
+            double gap = 0;
+            for (size_t step = 1; gap < 3.0 && step < count && (closed || i+step < count); ++step) {
+                const size_t piece = (i+step)%count;
+                const auto next = corners[types[piece]];
+                if (next == corner) visit(i,step+1);
+                if (next != Straight && next != Transfer) break;
+                gap += std::abs(line[piece+1].first-line[piece].first)
+                    + std::abs(line[piece+1].second-line[piece].second);
+            }
+        }
     }
 
     template<class Visit>
@@ -38,6 +159,47 @@ namespace MapGenPathStyle
                 ++count;
             visit(first, count);
             offset += count;
+        }
+    }
+
+    struct PatternRun { size_t first, count; double reach; };
+
+    // Native port displacements preserve the cycle of a staircase, unlike
+    // the local heading on any one of its corners. Texture is irrelevant.
+    template<class Visit>
+    void ForEachPatternRun(const std::vector<std::pair<double,double>>& line, bool closed, Visit visit,
+                           bool cliffs = false)
+    {
+        if (line.size() < 4) return;
+        const size_t count = line.size()-1;
+        const auto delta = [&](size_t i) {
+            i %= count;
+            return std::make_pair(line[i+1].first-line[i].first,line[i+1].second-line[i].second);
+        };
+        const size_t end = closed ? 2*count-1 : count;
+        const size_t repeats = cliffs ? 2 : 3;
+        // Cliff motifs can interleave a face, a cap and two turns. A
+        // long repeated motif is visible even when it only occurs twice.
+        const size_t maxPeriod = cliffs ? 6 : 4;
+        for (size_t period = cliffs ? 3 : 1; period <= maxPeriod && period*repeats <= count; ++period) {
+            for (size_t first = 0; first < count;) {
+                size_t last = first+period;
+                while (last < end && last-first < count && delta(last) == delta(last-period)) ++last;
+                bool turns = !cliffs;
+                if (cliffs && last-first >= period*repeats) {
+                    const auto direction = delta(first);
+                    for (size_t step = 1; step < period && !turns; ++step) {
+                        const auto next = delta(first+step);
+                        turns = direction.first*next.second != direction.second*next.first
+                            || direction.first*next.first+direction.second*next.second <= 0;
+                    }
+                }
+                if (turns && last-first >= period*repeats) {
+                    const auto a = line[first], b = line[closed ? last%count : last];
+                    visit(PatternRun{first,last-first,std::hypot(b.first-a.first,b.second-a.second)});
+                }
+                first = last-period+1;
+            }
         }
     }
 
@@ -62,6 +224,27 @@ namespace MapGenPathStyle
         if (length) visit(start, line.size()-1, length);
     }
 
+    template<class Visit>
+    void ForEachContourDirectionRun(const std::vector<std::pair<double,double>>& line, bool closed, Visit visit)
+    {
+        size_t turn = 0;
+        if (closed) ForEachDirectionRun(line,[&](size_t, size_t end, double) {
+            if (!turn && end+1 < line.size()) turn = end;
+        });
+        if (!turn) {
+            ForEachDirectionRun(line,visit);
+            return;
+        }
+        // Starting at a turn keeps the last and first pieces of a closed
+        // contour in the same run when they point in the same direction.
+        auto rotated = line;
+        std::rotate(rotated.begin(),rotated.begin()+turn,rotated.end()-1);
+        rotated.back() = rotated.front();
+        ForEachDirectionRun(rotated,[&](size_t first, size_t last, double length) {
+            visit(first+turn,last+turn,length);
+        });
+    }
+
     // Measure complete native runs, including the context on either side of
     // an edited arc. A ten-cell style window can hide a longer straight.
     inline double DirectionRunExcess(const std::vector<std::pair<double,double>>& line,
@@ -77,15 +260,33 @@ namespace MapGenPathStyle
 
     inline double RunExcess(const std::vector<std::pair<double, double>>& line,
         const std::vector<int>& types, double directionLimit, int geometryLimit,
-        size_t first = 0, size_t last = size_t(-1))
+        size_t first = 0, size_t last = size_t(-1), double patternLimit = 0, bool cliffs = false,
+        const std::vector<uint8_t>* cornerGeometry = nullptr)
     {
         double excess = directionLimit ? DirectionRunExcess(line, directionLimit, first, last) : 0;
         if (geometryLimit)
             ForEachGeometryRun(types, false, [&](size_t start, size_t count) {
-                if (start < last && start + count > first && count > static_cast<size_t>(geometryLimit))
-                    excess += count - geometryLimit;
+                const int limit = cliffs ? CliffGeometryLimit(line[start],line[start+1])
+                    : (std::min)(geometryLimit,ShoreGeometryLimit(line[start],line[start+1]));
+                if (start < last && start + count > first && count > static_cast<size_t>(limit))
+                    excess += count - limit;
             });
-        return excess;
+        double patternExcess = 0;
+        if (patternLimit) ForEachPatternRun(line,false,[&](const PatternRun& run) {
+            if (run.first < last && run.first+run.count > first)
+                patternExcess = (std::max)(patternExcess,run.reach-patternLimit);
+        },cliffs);
+        double cornerExcess = 0;
+        if (cornerGeometry) {
+            const size_t limit = cliffs ? NativeCliffCornerPairLimit : NativeCornerPairLimit;
+            ForEachCornerRepeat(types,*cornerGeometry,false,[&](size_t start, size_t count) {
+                if (start < last && start + count > first) cornerExcess += count/2-limit;
+            },limit);
+            if (cliffs) ForEachCliffShoulderRepeat(line,types,*cornerGeometry,false,[&](size_t start, size_t count) {
+                if (start < last && start + count > first) ++cornerExcess;
+            });
+        }
+        return excess + patternExcess + cornerExcess;
     }
 
     struct Stats
@@ -138,6 +339,22 @@ namespace MapGenPathStyle
         inline double Length(Point p){return std::sqrt(p.first*p.first+p.second*p.second);}
         inline double Clamp(double x){return (std::max)(0.0,(std::min)(1.0,x));}
 
+        template<class At>
+        double LateralRange(size_t first, size_t last, const At& at)
+        {
+            const auto a = at(first);
+            const auto chord = Minus(at(last),a);
+            const double length = Length(chord);
+            double low = 0, high = 0;
+            for (size_t i = first+1; i < last; ++i) {
+                const auto v = Minus(at(i),a);
+                const double offset = length > 1e-9 ? (chord.first*v.second-chord.second*v.first)/length : Length(v);
+                low = (std::min)(low,offset);
+                high = (std::max)(high,offset);
+            }
+            return high-low;
+        }
+
         // Four headings spanning 2.5 cells suppress digital-diagonal steps
         // and the familiar one-cell dogleg. Lateral range then distinguishes
         // a broad arc or real elbow from a nearly straight drifting line.
@@ -160,13 +377,7 @@ namespace MapGenPathStyle
             result.smoothedDetour=smoothLength/(std::max)(1e-9,chordLength);
             result.angleShare=chordLength<1e-9?1.0:angledLength/(std::max)(1e-9,smoothLength);
             const double concentration=Length(heading)*0.25;
-            double low=0,high=0;
-            for(int i=1;i<20;++i) {
-                const auto v=Minus(points[i],points[0]);
-                const double side=chordLength>1e-9?(chord.first*v.second-chord.second*v.first)/chordLength:Length(v);
-                low=(std::min)(low,side);high=(std::max)(high,side);
-            }
-            result.lateral=high-low;
+            result.lateral=LateralRange(0,20,[&](size_t i) { return points[i]; });
             if(chordLength<window*0.35 || degenerate)return result;
             const double normalizedLateral=result.lateral*10.0/window;
             const double detourMonotony=1.0-Clamp((result.smoothedDetour-1.035)/0.16);
@@ -218,8 +429,8 @@ namespace MapGenPathStyle
     // Full ten-cell windows begin one cell apart by default; an exact final
     // window covers the tail as well. Penalty is the sum of window scores,
     // worst is the largest score, and scores >= 0.40 count as monotonous.
-    template<class X,class Y>
-    inline Stats Analyze(const std::vector<std::pair<X,Y>>& path,double window=10.0)
+    template<class X,class Y,class Visit>
+    inline Stats Analyze(const std::vector<std::pair<X,Y>>& path,double window,Visit visit)
     {
         Stats result;
         if(!(window>0) || !std::isfinite(window))return result;
@@ -232,20 +443,71 @@ namespace MapGenPathStyle
         std::vector<Detail::Point> samples;samples.reserve(static_cast<size_t>(count)+1);
         size_t segment=0;
         for(int i=0;i<=count;++i)samples.push_back(Detail::At(points,distance,i*step,segment));
-        const auto add=[&](const Window& measured) {
+        const auto add=[&](const Window& measured, double start) {
             const double score=measured.penalty;
-            ++result.windows;result.monotonous+=score>=0.40;
+            visit(start,measured);
+            ++result.windows;result.monotonous+=score>=Monotonous;
             result.penalty+=score;result.worst=(std::max)(result.worst,score);
             result.detour+=measured.detour;result.smoothedDetour+=measured.smoothedDetour;
             result.angleShare+=measured.angleShare;result.lateral+=measured.lateral;
         };
         int last=-1;
         for(int i=0;i+20<=count && i*step+window<=total+epsilon;i+=2) {
-            add(Detail::Measure(samples.data()+i,window));last=i;
+            add(Detail::Measure(samples.data()+i,window),i*step);last=i;
         }
-        if(last<0 || total-window-last*step>epsilon)add(Detail::LastMeasure(points,distance,window));
+        if(last<0 || total-window-last*step>epsilon)add(Detail::LastMeasure(points,distance,window),(std::max)(0.,total-window));
         if(result.windows){result.detour/=result.windows;result.smoothedDetour/=result.windows;result.angleShare/=result.windows;result.lateral/=result.windows;}
         return result;
+    }
+
+    template<class X,class Y>
+    inline Stats Analyze(const std::vector<std::pair<X,Y>>& path,double window=DirectionWindow)
+    {
+        return Analyze(path,window,[](double,const Window&) {});
+    }
+
+    // An island ring can continue past its arbitrary first tile. Publish
+    // each affected reach once even when several overlapping samples match.
+    template<class X,class Y,class Visit>
+    void ForEachSustainedDirection(const std::vector<std::pair<X,Y>>& line,bool closed,Visit visit,
+        double span=DirectionWindow,double threshold=Monotonous,
+        double lateralRange=std::numeric_limits<double>::infinity())
+    {
+        if (line.size() < 2) return;
+        std::vector<Detail::Point> path;
+        path.reserve(line.size());
+        for (const auto& p : line) path.emplace_back(static_cast<double>(p.first),static_cast<double>(p.second));
+        const size_t count = path.size()-(closed && path.front() == path.back() ? 1 : 0);
+        if (closed && path.front() != path.back()) path.push_back(path.front());
+        const double period = Detail::Distances(path).back();
+        if (period+1e-7 < span) return;
+        if (closed) {
+            double extra = 0;
+            for (size_t i = 1; i <= count && extra < span; ++i) {
+                const auto p = path[i%count];
+                extra += Detail::Length(Detail::Minus(p,path.back()));
+                path.push_back(p);
+            }
+        }
+        const auto distance = Detail::Distances(path);
+        double previous = -1;
+        Analyze(path,span,[&](double start,const Window& window) {
+            if (start+1e-7 < previous || start >= period-1e-7 || window.penalty < threshold
+                || window.lateral > lateralRange+1e-7) return;
+            const auto first = std::upper_bound(distance.begin(),distance.end(),start)-distance.begin()-1;
+            const auto last = std::lower_bound(distance.begin(),distance.end(),start+span-1e-7)-distance.begin();
+            visit(static_cast<size_t>(first),static_cast<size_t>(last),window);
+            previous = start+span;
+        });
+    }
+
+    inline double SustainedDirectionExcess(const std::vector<Detail::Point>& line,size_t first,size_t last)
+    {
+        double excess = 0;
+        ForEachSustainedDirection(line,false,[&](size_t begin,size_t end,const Window& window) {
+            if (begin < last && end > first) excess += window.penalty;
+        });
+        return excess;
     }
 
     // Nonnegative [0,1] score for just the last complete window. Short paths

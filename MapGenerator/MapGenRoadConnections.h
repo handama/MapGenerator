@@ -1,6 +1,8 @@
 #pragma once
 #include <vector>
 #include <cstdlib>
+#include "MapGenBridgeTiles.h"
+#include "MapGenWoodBridges.h"
 
 // Normalised DirtRoads catalogue from ConnectedTileDrawer.ini.
 // End-cap ports are measured from the user supplied road-end reference map.
@@ -12,6 +14,10 @@ static constexpr int DY[8]={-1,-1,0,1,1,1,0,-1};
 struct BridgeLanding {
     int x,y,z,dir; // Centre of the three dry apron cells; direction outwards.
     bool direct=true;
+    bool paved=false;
+    std::pair<int,int> ApronCell(int lane) const {
+        return {x+(DY[dir]?lane:0),y+(DX[dir]?lane:0)};
+    }
     bool Contains(int xx,int yy,int level) const {
         return direct && level==z && (DX[dir]?xx==x && std::abs(yy-y)<=1:yy==y && std::abs(xx-x)<=1);
     }
@@ -25,8 +31,15 @@ struct BridgeLanding {
     }
 };
 inline BridgeLanding LowBridgeLanding(int x,int y,int z,int overlay) {
-    const int dir=overlay==94?6:overlay==92?2:overlay==96?0:4;
-    return {x+DX[dir],y+DY[dir],z,dir};
+    const int slot=MapGenBridgeTiles::LowEnd(overlay);
+    const int dir=slot==94?6:slot==92?2:slot==96?0:4;
+    return {x+DX[dir],y+DY[dir],z,dir,true,MapGenBridgeTiles::PavedLow(overlay)};
+}
+inline BridgeLanding HighBridgeLanding(int x, int y, int datum,
+                                        const MapGenWoodBridges::Head& head, bool paved = false) {
+    const int dir = head.dx == 1 ? 6 : head.dx == -1 ? 2 : head.dy == 1 ? 0 : 4;
+    const auto at = MapGenWoodBridges::ApproachCell(head,x,y,0,0);
+    return {at.first,at.second,datum+4,dir,true,paved};
 }
 inline std::vector<Art> Catalogue(int curves,int straight,int slopes,int junctions=-1) {
     std::vector<Art> out;

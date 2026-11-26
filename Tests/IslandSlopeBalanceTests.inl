@@ -38,6 +38,79 @@
         Check(built>0 && front>0 && audit.HardErrors()==0,"the same frozen island receives a complete legal front-facing coastal ramp");
     }
 
+    void StartingCliffExitLayout()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(77193,0,100,31);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        LoadTheaterFixture(*map,0);
+        if (!map->GenerateMapBody(cfg)) {
+            Check(false,"the starting cliff outlet fixture initializes");
+            return;
+        }
+        LoadRampAttrs(*map);
+        map->sourceIslandLabels_.assign(map->GetWorkCellCount(),1);
+        const auto catalogue = map->CaptureTerrainConnections();
+        const auto measure = [&](XY first,int firstSlope,int firstWidth,XY second,int secondSlope,int secondWidth) {
+            auto board = catalogue;
+            std::map<XY,Cell> terrain;
+            for (int x = 90; x <= 110; ++x) for (int y = 90; y <= 110; ++y)
+                terrain.emplace(XY{x,y},Cell{0,0,board.baseLevel+4});
+            const auto add = [&](XY origin,int slope,int width) {
+                const auto recipe = NativeCliffRamp(map->slopeSetPiecesIndex_,map->rampBaseIndex_,slope,width);
+                for (const auto& flank : recipe.flanks) for (const auto& frame : board.shapes.at(flank.tile).frames)
+                    terrain[{origin.first+flank.x+frame.x,origin.second+flank.y+frame.y}]
+                        = {flank.tile,frame.sub,board.baseLevel+frame.z,frame.ramp};
+                const auto smooth = std::find_if(board.surfaceRamps->begin(),board.surfaceRamps->end(),[&](const auto& item) {
+                    return item.first.first >= map->rampSmoothIndex_ && item.first.first < map->rampSmoothIndex_+12
+                        && item.second == slope;
+                });
+                Check(smooth != board.surfaceRamps->end(),"the theatre exposes smoothed art for this slope");
+                for (const auto& frame : recipe.tread) {
+                    const auto art = smooth == board.surfaceRamps->end() ? XY{recipe.treadTile,0} : smooth->first;
+                    terrain[{origin.first+frame.x,origin.second+frame.y}]
+                        = {art.first,art.second,board.baseLevel+frame.z,frame.ramp};
+                }
+            };
+            add(first,firstSlope,firstWidth);
+            add(second,secondSlope,secondWidth);
+            board.cells.Assign(TerrainCells::Entries(terrain.begin(),terrain.end()));
+            return map->MeasurePrimaryIslandRamps(board,1);
+        };
+        const auto narrow = measure({72,97},1,0,{122,97},3,0);
+        Check(narrow.count == 2 && narrow.treadLanes == 0 && !narrow.MeetsWidth(),
+            "two touching native flanks still expose a zero-width outlet");
+        const auto mixed = measure({72,97},1,1,{122,97},3,2);
+        Check(mixed.count == 2 && mixed.treadLanes == 3 && mixed.MeetsWidth() && mixed.MeetsDistribution(),
+            "one and two inserted treads average 1.5 after terrain smoothing");
+        const auto aligned = measure({72,97},3,2,{122,97},3,2);
+        Check(aligned.MeetsWidth() && aligned.spread && !aligned.MeetsDistribution(),
+            "distant outlets on one facing direction fail the direction rule");
+        const auto corner = measure({147,88},1,2,{146,112},3,2);
+        Check(corner.MeetsWidth() && !corner.spread && !corner.MeetsDistribution(),
+            "outlets on different faces can still be clustered around one corner");
+
+        auto bent = catalogue;
+        RandomMapGenerator::PrimaryIslandDraft draft;
+        draft.island = 1;
+        const auto recipe = NativeCornerRamp(map->slopeSetPiecesIndex_,CliffTurn::SouthWest,{110,100},5,6);
+        for (const auto& flank : recipe.flanks) for (const auto& frame : bent.shapes.at(flank.tile).frames)
+            bent.cells[{flank.x+frame.x,flank.y+frame.y}] =
+                {flank.tile,frame.sub,bent.baseLevel+frame.z,frame.ramp};
+        for (const auto& frame : recipe.tread) {
+            const XY at{frame.x,frame.y};
+            const Cell cell{map->rampBaseIndex_+frame.ramp-1,0,bent.baseLevel+frame.z,frame.ramp};
+            bent.cells[at] = cell;
+            draft.edits.emplace_back(at,cell);
+        }
+        const auto flexible = map->PrimaryIslandCornerRelief(bent,draft);
+        Check(flexible.count({107,102}) && flexible.count({108,103})
+            && !flexible.count({107,103}) && !flexible.count({107,97}) && !flexible.count({112,103}),
+            "both ordinary fan edges can receive relief while the diagonal and through treads remain available");
+    }
+
     void NativeIslandOrientations()
     {
         using namespace MapGenConnections;

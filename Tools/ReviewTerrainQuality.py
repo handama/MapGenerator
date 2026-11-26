@@ -143,13 +143,29 @@ def main():
         if "hard_errors" not in audit:
             continue
         style = inspect(dump, paths, first, ramps, links)
-        direction = max((issue for issue in audit.get("issues", ()) if issue["code"] == "cliff_direction_run"),
+        direction = max((issue for issue in audit.get("issues", ())
+                         if issue["code"] in ("cliff_direction_run", "shore_direction_run")),
                         key=lambda issue: issue["actual"], default=None)
+        sustained = max((issue for issue in audit.get("issues", ())
+                         if issue["code"] in ("cliff_sustained_direction", "shore_sustained_direction")),
+                        key=lambda issue: issue["actual"], default=None)
+        corners = max((issue for issue in audit.get("issues", ()) if issue["code"] in
+                       ("cliff_corner_repeat", "shore_corner_repeat")),
+                      key=lambda issue: issue["actual"], default=None)
         caption = f"{dump.stem} | hard={audit['hard_errors']} | run={style['same_tile_run_across_caps']}"
-        if direction:
+        if corners:
+            style["focus"] = [corners["x"], corners["y"]]
+            style[corners["code"]] = corners
+            caption += f" | corner pairs={corners['actual']}/{corners['expected']}"
+        elif direction:
             style["focus"] = [direction["x"], direction["y"]]
-            style["cliff_direction_run"] = direction
+            style[direction["code"]] = direction
             caption += f" | direction={direction['actual']}/{direction['expected']}"
+        elif sustained:
+            style["focus"] = [sustained["x"], sustained["y"]]
+            caption += f" | direction score={sustained['actual']}/{sustained['expected']}%"
+        if sustained:
+            style[sustained["code"]] = sustained
         record = {"map": dump.name, "hard_errors": audit["hard_errors"], **style, "dump_sha256": hashlib.sha256(dump.read_bytes()).hexdigest()}
         records.append(record)
         x, y = style["focus"]

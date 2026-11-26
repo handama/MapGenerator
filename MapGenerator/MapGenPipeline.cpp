@@ -73,9 +73,21 @@ std::set<MapGenConnections::XY> RandomMapGenerator::OccupiedLandCells(const MapG
     return cells;
 }
 
+bool RandomMapGenerator::IsBuildableStartingSurface(const MapGenConnections::Snapshot& scene,
+    const MapGenConnections::Cell& cell) const
+{
+    // Shore TMPs include walkable beach frames. Building plots require
+    // ordinary ground, including where the frame's Wheel cost is nonzero.
+    if (cell.ramp || cell.waterfallPlane || scene.shapes.count(cell.tile)
+        || TileCellRampType(cell.tile,cell.sub)) return false;
+    const int land = TileCellLandType(cell.tile,cell.sub);
+    const auto& ground = GroundTypeFor(land);
+    return land != 2 && land != 3 && ground.buildable && ground.cost[2] > .01f;
+}
+
 bool RandomMapGenerator::HasClearStartingFootprint(const MapGenConnections::Snapshot& scene,
     const std::set<MapGenConnections::XY>& occupied, CellStruct start,
-    MapGenConnections::XY* obstruction) const
+    MapGenConnections::XY* obstruction, int withinArea) const
 {
     const auto center = scene.cells.find({start.X, start.Y});
     if (center == scene.cells.end())
@@ -89,8 +101,9 @@ bool RandomMapGenerator::HasClearStartingFootprint(const MapGenConnections::Snap
             const MapGenConnections::XY at{start.X + dx, start.Y + dy};
             const auto cell = scene.cells.find(at);
             if (cell == scene.cells.end() || cell->second.level != center->second.level
-                || cell->second.ramp || cell->second.overlay >= 0 || occupied.count(at)
-                || scene.shapes.count(cell->second.tile))
+                || !IsBuildableStartingSurface(scene,cell->second) || cell->second.overlay >= 0 || occupied.count(at)
+                || scene.roadShapes.count(cell->second.tile)
+                || (withinArea && startAreaMask_[at.first + size_.workSide*at.second] != withinArea))
             {
                 if (obstruction) *obstruction = at;
                 return false;
@@ -102,7 +115,76 @@ bool RandomMapGenerator::HasClearStartingFootprint(const MapGenConnections::Snap
 void RandomMapGenerator::CheckStartingPointClearance(const MapGenConnections::Snapshot& scene,
     const std::set<MapGenConnections::XY>& occupied, std::vector<MapGenConnections::Issue>& issues) const
 {
-    MapGenConnections::XY at;
+    using MapGenConnections::XY;
+    if (!startingAreas_.empty()) {
+        std::set<XY> orePillars;
+        for (const auto& object : terrainObjects_)
+            if (object.typeName && std::strncmp(object.typeName,"TIBTRE",6) == 0)
+                orePillars.emplace(object.coords.X,object.coords.Y);
+        for (size_t i = 0; i < startingAreas_.size(); ++i) {
+            const auto start = startingPoints_[i].coords;
+            const int expected = scene.cells.at({start.X,start.Y}).level;
+            for (const auto at : startingAreas_[i]) {
+                const auto& cell = scene.cells.at(at);
+                const bool core = at.first >= start.X && at.first <= start.X+1
+                    && at.second >= start.Y && at.second <= start.Y+1;
+                const bool occupiedByObject = occupied.count(at)
+                    && (core || !orePillars.count(at));
+                // The planner permits level pavement along the outer edge.
+                // A later road pass must leave the building apron clear.
+                const bool pavedApron = scene.roadShapes.count(cell.tile)
+                    && IsStartBuildingApron(at.first,at.second);
+                if (cell.level == expected && IsBuildableStartingSurface(scene,cell) && !pavedApron && !occupiedByObject
+                    && (cell.overlay < 0 || (!core && ToTiberiumIdx(cell.overlay) >= 0))) continue;
+                issues.push_back({"starting_area_clearance",at.first,at.second,cell.tile,-1,expected,cell.level});
+                return;
+            }
+        }
+        if (primaryIslandRelief_.empty()) return;
+
+        // The expansion was grown from each base at its own height. Make
+        // sure the exact reserved cells still exist after roads, relief,
+        // ore and vegetation. Ore allowed in a base uses a separate mask.
+        std::array<int,MapGenControls::MaximumPlayers> expansion{};
+        for (const auto& entry : scene.cells) {
+            const auto at = entry.first;
+            const auto marker = startAreaMask_[at.first+size_.workSide*at.second];
+            if (marker <= kStartTerrainShoulder) continue;
+            const size_t i = marker-kStartTerrainShoulder-1;
+            const auto start = startingPoints_[i].coords;
+            const int datum = scene.cells.at({start.X,start.Y}).level;
+            const auto& cell = entry.second;
+            if (cell.level == datum && IsBuildableStartingSurface(scene,cell) && cell.overlay < 0 && !occupied.count(at)) {
+                ++expansion[i];
+                continue;
+            }
+            issues.push_back({"starting_crest_clearance",at.first,at.second,cell.tile,-1,datum,cell.level});
+            return;
+        }
+        const int minimum = MapGenControls::StartingCrestArea(config_.startingArea)-config_.startingArea;
+        std::set<int> auditedIslands;
+        for (size_t i = 0; i < startingPoints_.size(); ++i) {
+            const auto start = startingPoints_[i].coords;
+            const int island = SourceIslandAt({start.X,start.Y},0);
+            if (!island || primaryIslandRelief_[island] == IslandRelief::Flat) continue;
+            if (expansion[i] < minimum) {
+                issues.push_back({"starting_crest_capacity",start.X,start.Y,-1,-1,minimum,expansion[i]});
+                return;
+            }
+            if (!auditedIslands.insert(island).second) continue;
+            const auto ramps = MeasurePrimaryIslandRamps(scene,island,true);
+            DiagLog("STARTING-CLIFF-EXITS island=%d exits=%d width=%d directions=%u spread=%d",
+                island,ramps.count,ramps.treadLanes,ramps.directions,ramps.spread);
+            if (ramps.count < 2)
+                issues.push_back({"starting_cliff_exits",start.X,start.Y,-1,-1,2,ramps.count});
+            else if (!ramps.MeetsWidth())
+                issues.push_back({"starting_cliff_ramp_width",start.X,start.Y,-1,-1,150,100*ramps.treadLanes/ramps.count});
+            if (!ramps.MeetsDistribution())
+                issues.push_back({"starting_cliff_ramp_distribution",start.X,start.Y});
+        }
+        return;
+    }
+    XY at;
     for (const auto& start : startingPoints_)
         if (!HasClearStartingFootprint(scene, occupied, start.coords, &at))
         {
@@ -198,36 +280,51 @@ MapGenerationResult RandomMapGenerator::GenerateMap(const MapGenConfig& cfg,
 {
     const auto sink = progressSink_;
     auto* context = progressContext_;
-    auto result = GenerateMapAttempt(cfg, options, false);
-    const bool inland = cfg.landType == RmLandType::Inland || cfg.landType == RmLandType::Mountainous;
+    auto result = GenerateMapAttempt(cfg, options, cfg.mapRngSeed, false);
     const auto needsRecovery = [&] {
         return result.stage != MapGenerationStage::Initialize && result.audit.HardErrors() > 0;
     };
-    if (!inland || !options.recoverTerrain || !needsRecovery()) return result;
+    if (!options.recoverTerrain || !needsRecovery()) return result;
 
-    // The first recovery keeps all requested controls. Its layout is still
-    // reproducible from the user's seed, without retrying the same geometry.
+    // Keep the traced water for ordinary cliff and shore repairs. On
+    // islands, a missing through road can be a property of the original
+    // sea channels. Give the early bridge planner another initial coast
+    // with the same sea, relief, and starting-area settings.
     auto alternate = cfg;
+    const bool designCoreHighway = result.audit.Count("highway_core_missing") != 0;
+    const bool islandLayout = UsesIslandWaterLayout(cfg.landType);
+    const bool rerollIslandCoast = islandLayout
+        && (designCoreHighway || result.stage == MapGenerationStage::ShorePreparation || !primaryIslandRelief_.empty()
+            || result.audit.Count("island_link_missing") || result.audit.Count("island_link_forbidden"));
+    const auto onlyRoadFailures = [](const Audit& audit) {
+        return audit.HardErrors() == audit.Count("highway_core_missing") + audit.Count("highway_parallel_spacing");
+    };
+    const bool keepWater = !rerollIslandCoast && !result.audit.Count("starting_area_capacity")
+        && (cfg.waterAmount >= 70 || onlyRoadFailures(result.audit));
     alternate.mapRngSeed += 0x9E3779B9u;
     DiagLog("GENERATION recovery=alternate map-seed=%u after=%s", alternate.mapRngSeed, result.reason.c_str());
     SetProgressSink(sink, context);
-    result = GenerateMapAttempt(alternate, options, false);
+    result = GenerateMapAttempt(alternate, options, cfg.mapRngSeed, false, designCoreHighway, keepWater ? &cfg : nullptr);
     result.terrainAttempt = 1;
-    if (!needsRecovery()) return result;
+    if (!needsRecovery() || result.audit.Count("starting_area_capacity")) return result;
 
-    // If both full layouts fail, keep the original water planning and use
-    // ordinary relief in place of tall cliff plateaus and waterfall joins.
+    // Keep the selected water plan if the remaining problem is a highway.
+    // Where there is no required cliff crossing, simplify the relief.
     auto conservative = cfg;
-    conservative.global.cliffDensity = 0;
-    DiagLog("GENERATION recovery=ordinary-relief map-seed=%u after=%s", conservative.mapRngSeed, result.reason.c_str());
+    const bool keepCliffsForHighway = cfg.highwayDensity > 50 && !cfg.editorSelection[0];
+    if (rerollIslandCoast) conservative.mapRngSeed = alternate.mapRngSeed + 0x9E3779B9u;
+    if (!keepCliffsForHighway && !islandLayout) conservative.global.cliffDensity = 0;
+    DiagLog("GENERATION recovery=conservative-water map-seed=%u after=%s", conservative.mapRngSeed, result.reason.c_str());
     SetProgressSink(sink, context);
-    result = GenerateMapAttempt(conservative, options, true);
+    result = GenerateMapAttempt(conservative, options, cfg.mapRngSeed, true, keepCliffsForHighway,
+        !rerollIslandCoast && (keepWater || onlyRoadFailures(result.audit)) ? &cfg : nullptr);
     result.terrainAttempt = 2;
     return result;
 }
 
 MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& cfg,
-    const MapGenerationOptions& options, bool conservativeRelief)
+    const MapGenerationOptions& options, uint32_t requestedSeed, bool conservativeRelief, bool designCoreHighway,
+    const MapGenConfig* waterLayout)
 {
     MapGenTiming::Steps timing("generation");
     MapGenerationResult result;
@@ -272,14 +369,19 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         return refuseInitialization("Invalid map extent (width > 4, height > 12, width + height <= 2048 required)");
     if (cfg.landType < RmLandType::Archipelago || cfg.landType > RmLandType::Mountainous)
         return refuseInitialization("Unsupported terrain mode");
+    if (cfg.playerCount < 0 || cfg.playerCount > MapGenControls::MaximumPlayers
+        || (cfg.playerCount > 0 && cfg.startingArea < MapGenControls::MinimumStartingArea))
+        return refuseInitialization("Invalid starting area size or player count");
     if (cfg.theater != 0 && cfg.theater != 1)
         return refuseInitialization("Unsupported theater");
-    if (!GenerateMapBody(cfg))
+    if (!GenerateMapBody(waterLayout ? *waterLayout : cfg))
         return refuseInitialization("Map initialization refused the requested size");
 
-    const bool inland = cfg.landType == RmLandType::Inland || cfg.landType == RmLandType::Mountainous;
+    const bool islandLayout = UsesIslandWaterLayout(cfg.landType);
+    designCoreCliffCrossing_ = designCoreHighway && NeedsHighwayCliffCrossing();
+    rejectedHighwayGradeSites_.clear();
     if (!TileCellHasFrame(0, 0) || !TileCellHasFrame(greenTileIndex_, 0)
-        || ((!inland || GetWaterAmount() != 0) && !TileCellHasFrame(WaterFillTile(), 0)))
+        || ((islandLayout || GetWaterAmount() != 0) && !TileCellHasFrame(WaterFillTile(), 0)))
     {
         Cleanup();
         return refuseInitialization("Missing required theater INI settings or TMP frames");
@@ -298,14 +400,15 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     completed(MapGenerationStage::Initialize);
     timing.Mark("initialize");
 
-    if (!inland)
+    PlanStartingDistribution(requestedSeed);
+    if (islandLayout)
     {
         GenerateTerrain();
         result.terrain = MapTerrainBranch::Ocean;
     }
     else if (GetWaterAmount() != 0)
     {
-        GenerateSpecialTerrain(!conservativeRelief);
+        GenerateSpecialTerrain(waterLayout || !conservativeRelief);
         result.terrain = MapTerrainBranch::InlandWater;
     }
     completed(MapGenerationStage::Terrain);
@@ -316,7 +419,22 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     ReportProgress(60);
     completed(MapGenerationStage::ShorePreparation);
     timing.Mark("prepare-shores");
+    if (islandLayout) {
+        auto coast = Check(CaptureTerrainConnections());
+        // A truncated shore piece has no legal port for a later bridge or
+        // cliff. Recover the native coast here, before rebuilding any relief.
+        if (coast.Count("incomplete_image") && recordAuditRejection(MapGenerationStage::ShorePreparation,coast))
+            return rejectStructure(std::move(coast));
+    }
 
+    if (waterLayout) {
+        // Only the relief and road choices use the retry seed. Water
+        // provenance, lake/river layout and the traced shore are settled.
+        config_.mapRngSeed = cfg.mapRngSeed;
+        globalOptions_.cliffDensity = cfg.global.cliffDensity;
+        if (cfg.mapRngSeed != waterLayout->mapRngSeed) rng_.Seed(cfg.mapRngSeed);
+        DiagLog("GENERATION fixed-water map-seed=%u relief-seed=%u",waterLayout->mapRngSeed,cfg.mapRngSeed);
+    }
     InitRegions();
     ReportProgress(65);
     timing.Mark("initialize-regions");
@@ -325,23 +443,41 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     completed(MapGenerationStage::Regions);
     timing.Mark("assemble-regions");
 
-    // A broken water-landform witness makes every later decoration on that
-    // scene fail the same proof. Resolve the layout before adding content.
-    if (inland && (plateauWaterContactsAssembled_ || riverFallWitness_.low >= 0))
+    if (startingAreas_.size() != static_cast<size_t>(cfg.playerCount)) {
+        Issue capacity{"starting_area_capacity"};
+        capacity.expected = cfg.playerCount;
+        capacity.actual = static_cast<int>(startingAreas_.size());
+        Audit audit;
+        audit.issues.push_back(std::move(capacity));
+        recordAuditRejection(MapGenerationStage::Regions,audit);
+        result.reason += " (requested " + std::to_string(cfg.playerCount) + " x "
+            + std::to_string(cfg.startingArea) + " cells)";
+        return rejectStructure(std::move(audit));
+    }
+    // Both the shore witnesses and the primary road belong to the layout.
+    // Check them before starts, terrain detail and vegetation use the map.
+    const bool needsCore = RequiresCoreHighway();
+    const bool checkSpacing = cfg.highwayDensity > 0 && !cfg.editorSelection[0];
+    if (checkSpacing || plateauWaterContactsAssembled_ || riverFallWitness_.low >= 0)
     {
         const auto scene = CaptureTerrainConnections();
-        if (!WaterLandformsIntact(scene))
+        const bool lacksCore = needsCore && !FindBalancedHighway(scene,NeedsHighwayCliffCrossing()).Balanced();
+        const auto spacing = checkSpacing ? HighwaySpacingIssue(scene) : Issue{};
+        if (lacksCore || !spacing.code.empty() || !WaterLandformsIntact(scene))
         {
             auto audit = AuditTerrainConnections(scene, "regions");
+            if (lacksCore) audit.issues.push_back({"highway_core_missing",0,0,-1,-1,30,0});
+            if (!spacing.code.empty()) audit.issues.push_back(spacing);
             if (recordAuditRejection(MapGenerationStage::Regions, audit))
                 return rejectStructure(std::move(audit));
         }
     }
 
+    PreferRaisedStartingPoints();
+    timing.Mark("select-raised-starts");
     RecalculateCellAttributes();
     ReportProgress(75);
-    CreateStartingPoints();
-    timing.Mark("starting-points");
+    timing.Mark("recalculate-starting-surface");
 
     std::vector<MapGenConnections::Issue> planIssues;
     const auto bankRoutes = ReserveRiverBankRoutes(planIssues);
@@ -359,75 +495,71 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     };
     const bool planDry = result.terrain == MapTerrainBranch::Dry;
     const char* routeIssue = planDry ? "dry_land_route" : "starting_point_land_route";
-    LandRoutes routes;
-    if (inland && !startingPoints_.empty())
-    {
-        const auto& start = startingPoints_.front().coords;
-        routes.origin = {start.X, start.Y};
-        for (size_t i = 1; i < startingPoints_.size(); ++i)
-        {
-            const auto& goal = startingPoints_[i].coords;
-            routes.destinations.emplace_back(goal.X, goal.Y);
-        }
+    std::vector<LandRoutes> landRoutes;
+    if (!startingPoints_.empty()) {
         const auto scene = CaptureTerrainConnections();
-        const auto reachable = LandRouteParents(scene, routes.origin, OccupiedLandCells(scene));
-        if (planDry && !placedRamps_.empty())
-        {
-            // Take a pair of nearby landings from the actual ramp surface.
-            // The selected anchors remain fixed through relief and vegetation.
-            for (const auto& ramp : placedRamps_)
+        const auto occupied = OccupiedLandCells(scene);
+        std::vector<XY> starts;
+        for (const auto& start : startingPoints_) starts.emplace_back(start.coords.X,start.coords.Y);
+        std::set<XY> covered;
+        for (size_t i = 0; i < starts.size(); ++i) {
+            if (!covered.insert(starts[i]).second) continue;
+            LandRoutes routes;
+            routes.origin = starts[i];
+            const auto reachable = LandRouteParents(scene,routes.origin,occupied);
+            // A map can intentionally have separate landmasses. Preserve
+            // the paths that actually join starts on the same wheel network.
+            for (const auto at : starts) {
+                if (reachable.count(at) && covered.insert(at).second) routes.destinations.push_back(at);
+            }
+            if (planDry && i == 0 && !placedRamps_.empty())
             {
-                XY lower{}, upper{};
-                constexpr int reach = 12;
-                int lowerDistance = reach + 1, upperDistance = reach + 1;
-                for (const auto& entry : reachable)
+                // Take a pair of nearby landings from the actual ramp surface.
+                // The selected anchors remain fixed through relief and vegetation.
+                for (const auto& ramp : placedRamps_)
                 {
-                    const auto& at = entry.first;
-                    const int distance = std::abs(at.first - ramp.x) + std::abs(at.second - ramp.y);
-                    const auto& cell = scene.cells.at(at);
-                    if (distance > reach || cell.ramp || scene.shapes.count(cell.tile))
-                        continue;
-                    if (cell.level == ramp.level - 4 && distance < lowerDistance)
+                    XY lower{}, upper{};
+                    constexpr int reach = 12;
+                    int lowerDistance = reach + 1, upperDistance = reach + 1;
+                    for (const auto& entry : reachable)
                     {
-                        lower = at;
-                        lowerDistance = distance;
+                        const auto& at = entry.first;
+                        const int distance = std::abs(at.first - ramp.x) + std::abs(at.second - ramp.y);
+                        const auto& cell = scene.cells.at(at);
+                        if (distance > reach || cell.ramp || scene.shapes.count(cell.tile))
+                            continue;
+                        if (cell.level == ramp.level - 4 && distance < lowerDistance)
+                        {
+                            lower = at;
+                            lowerDistance = distance;
+                        }
+                        if (cell.level == ramp.level && distance < upperDistance)
+                        {
+                            upper = at;
+                            upperDistance = distance;
+                        }
                     }
-                    if (cell.level == ramp.level && distance < upperDistance)
+                    if (lowerDistance <= reach && upperDistance <= reach)
                     {
-                        upper = at;
-                        upperDistance = distance;
+                        routes.destinations.push_back(lower);
+                        routes.destinations.push_back(upper);
+                        DiagLog("DRY-RAMP anchors=(%d,%d)-(%d,%d) route-origin=(%d,%d)",
+                                lower.first, lower.second, upper.first, upper.second,
+                                routes.origin.first, routes.origin.second);
+                        break;
                     }
-                }
-                if (lowerDistance <= reach && upperDistance <= reach)
-                {
-                    routes.destinations.push_back(lower);
-                    routes.destinations.push_back(upper);
-                    DiagLog("DRY-RAMP anchors=(%d,%d)-(%d,%d) route-origin=(%d,%d)",
-                            lower.first, lower.second, upper.first, upper.second,
-                            routes.origin.first, routes.origin.second);
-                    break;
                 }
             }
-        }
-        // Keep existing routes open while choosing foundations and relief.
-        // Road stamps may still reuse those grades.
-        std::vector<Issue> disconnected;
-        routes.Check(reachable, routeIssue, disconnected);
-        if (disconnected.empty() && !routes.destinations.empty())
-        {
-            if (startHillFlats_.empty())
-                startHillFlats_.assign(GetWorkCellCount(), 0);
+            if (routes.destinations.empty()) continue;
             const auto path = routes.Reserve(reachable);
-            protectedLandRouteCells_.insert(path.begin(), path.end());
-            for (const auto& at : path)
-            {
-                WorkAt(at.first, at.second).Byte(69) = 1;
-                startHillFlats_[at.first + size_.workSide * at.second] = 1;
+            if (startHillFlats_.empty()) startHillFlats_.assign(GetWorkCellCount(),0);
+            protectedLandRouteCells_.insert(path.begin(),path.end());
+            for (const auto at : path) {
+                WorkAt(at.first,at.second).Byte(69) = 1;
+                startHillFlats_[at.first+size_.workSide*at.second] = 1;
             }
+            landRoutes.push_back(std::move(routes));
         }
-        else if (!disconnected.empty())
-            DiagLog("START-ROUTE unresolved before relief origin=%d,%d endpoints=%zu",
-                    routes.origin.first, routes.origin.second, disconnected.size());
     }
     timing.Mark("reserve-land-routes");
     AddTechBuildings();
@@ -446,12 +578,21 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     timing.Mark("decorative-relief");
     // The placement proofs cover new landforms and ramps. Reopen structural
     // joins only if relief left an actual defect, then finish native style.
-    if (!inland || AuditTerrainConnections().HardErrors())
-        RefineConnectedTiles(false);
-    if (!planDry)
-        RefineConnectedTiles(true, false, 0, true);
+    {
+        const auto relief = CaptureTerrainConnections();
+        const auto audit = AuditTerrainConnections(relief,nullptr);
+        if (audit.HardErrors()) RefineConnectedTiles(false);
+    }
     RefineCliffContours(true);
+    // Cliff shaping is the last relief edit. Survey the finished native
+    // shore here, before its dry collar and wheel routes are frozen for ore.
+    if (!planDry) {
+        const auto coast = CaptureTerrainConnections();
+        if (!ShoreStyleRuns(coast,Check(coast)).empty()) RefineConnectedTiles(true,false,0,true);
+    }
     timing.Mark("finish-native-art");
+    PlaceHighwayDamage();
+    timing.Mark("highway-damage");
 
     auto landPlan = CaptureTerrainConnections();
     const auto beach = ShoreBeachCells(landPlan);
@@ -461,7 +602,6 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         landPlan = CaptureTerrainConnections();
     }
     auto reserved = protectedLandRouteCells_;
-    if (inland)
     {
         const auto occupied = OccupiedLandCells(landPlan);
         CheckStartingPointClearance(landPlan, occupied, planIssues);
@@ -478,7 +618,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             if (wet != landPlan.cells.end())
                 planIssues.push_back({"dry_structure_water", wet->first.first, wet->first.second, wet->second.tile});
         }
-        if (!routes.destinations.empty())
+        for (const auto& routes : landRoutes)
         {
             const auto parents = LandRouteParents(landPlan, routes.origin, occupied);
             routes.Check(parents, routeIssue, planIssues);
@@ -497,7 +637,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             return rejectStructure(std::move(audit));
     }
     DiagLog("STRUCTURE frozen cells=%zu foundations=%zu land-destinations=%zu bank-routes=%zu reserved=%zu",
-            landPlan.cells.size(), landPlan.foundations.size(), routes.destinations.size(),
+            landPlan.cells.size(), landPlan.foundations.size(), landRoutes.size(),
             bankRoutes.size(), reserved.size());
     ReportProgress(90);
     completed(MapGenerationStage::Hills);
@@ -506,10 +646,21 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     auto surfaceReservations = reserved;
     for (const auto& entry : beach)
         surfaceReservations.insert(entry.first);
+    // Paving participates in the relief solve. Reserve the resulting road
+    // surface for ore and decoration after all of its grades are settled.
+    for (const auto& entry : landPlan.cells) {
+        const auto art = landPlan.roadShapes.find(entry.second.tile);
+        if (art != landPlan.roadShapes.end() && art->second.family >= 0)
+            surfaceReservations.insert(entry.first);
+        // The structural audit allows clear ground under a cliff back.
+        // Painting a rough LAT there can expose an otherwise sealed bank.
+        else if (MapGenConnections::IsCliffBackCovered(landPlan,entry.first))
+            surfaceReservations.insert(entry.first);
+    }
     for (const auto& at : surfaceReservations)
         WorkAt(at.first, at.second).Byte(69) = 1;
     RecalculateCellAttributes();
-    AddTiberium(inland ? &surfaceReservations : nullptr);
+    AddTiberium(&surfaceReservations);
     FinishRegionPlanning();
     DiagLog("RESOURCES after structure reserved=%zu beach=%zu", surfaceReservations.size(), beach.size());
     timing.Mark("ore");
@@ -526,7 +677,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     CheckStructureProjection(landPlan, actual, planDry, planIssues);
     // Compare the shallow crossing against the finished banks, including
     // relief, vegetation and other bridge decks.
-    if (inland && !planDry && planIssues.empty())
+    if (!planDry && planIssues.empty())
     {
         for (const auto& at : reserved)
             actual.cells.at(at).locked = true;
@@ -538,21 +689,15 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         }
     }
     timing.Mark("surface-proof-and-water-bridges");
-    if (!placedBridges_.empty())
-    {
-        CompleteBridgeRepairHuts(reserved);
-        actual = CaptureTerrainConnections();
-    }
-    timing.Mark("complete-bridge-repair-huts");
-    if (inland || !bankRoutes.empty())
     {
         const auto occupied = OccupiedLandCells(actual);
-        if (inland)
-            CheckStartingPointClearance(actual, occupied, planIssues);
-        if (planIssues.empty() && !routes.destinations.empty())
+        CheckStartingPointClearance(actual, occupied, planIssues);
+        for (const auto& routes : landRoutes)
             routes.Check(LandRouteParents(actual, routes.origin, occupied), routeIssue, planIssues);
         checkBankRoutes(actual, occupied, "final");
     }
+    AuditIslandConnections(actual, planIssues);
+    AuditResources(actual,planIssues);
     timing.Mark("final-land-routes");
     DecorateWaterTiles();
     completed(MapGenerationStage::WaterDecoration);

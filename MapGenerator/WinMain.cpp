@@ -19,6 +19,9 @@
 #define ID_CLEAR_BTN    102
 #define ID_PROGRESS_BAR 120
 #define ID_OUTDIR_EDIT  121   // 输出目录显示框（只读，显示当前输出文件夹）
+#define ID_HIGHWAY_SLIDER 123
+#define ID_HIGHWAY_VALUE 124
+#define ID_START_AREA_EDIT 125
 #define ID_BROWSE_BTN   122   // "浏览…"按钮：弹文件夹选择对话框
 
 #define ID_ENV_COMBO     110
@@ -34,6 +37,8 @@
 // 玩家可调整的生成参数（除玩家数外均为下拉框选中项索引）
 struct MapGenParams
 {
+    int highwayDensity;
+    unsigned startingArea;
     int environment;  // 环境：0群岛 1大岛屿 2大岛屿群 3内陆 4山地
     int timeOfDay;    // 时间：0早晨 1下午 2黄昏 3夜晚
     int theater;      // 剧场：0温带 1雪地
@@ -44,7 +49,7 @@ struct MapGenParams
     unsigned int globalSeedInput;  // 全局种子框的输入：0=每次随机
     unsigned int mapSeedInput;     // 地形主体种子框的输入：0=原版默认(0)
 
-    int PlayerCount() const { return playerIndex + 2; }
+    int PlayerCount() const { return playerIndex; }
 };
 
 static const wchar_t* kEnvOptions[]     = { L"群岛", L"大岛屿", L"大岛屿群", L"内陆", L"山地" };
@@ -52,7 +57,7 @@ static const wchar_t* kTimeOptions[]    = { L"早晨", L"下午", L"黄昏", L"�
 static const wchar_t* kTheaterOptions[] = { L"温带", L"雪地" };
 static const wchar_t* kSizeOptions[]    = { L"小", L"中", L"大", L"特大" };
 static const wchar_t* kOreOptions[]     = { L"低", L"中", L"高", L"极高" };
-static const wchar_t* kPlayerOptions[]  = { L"2", L"3", L"4", L"5", L"6", L"7", L"8" };
+static const wchar_t* kPlayerOptions[]  = { L"0", L"1", L"2", L"3", L"4", L"5", L"6", L"7", L"8" };
 static const wchar_t* kGameTypeOptions[] = { L"单人地图(.map)", L"多人地图(.yrm)" };
 
 // 每一行参数UI：标签 + 选项列表 + 下拉框控件ID
@@ -71,7 +76,7 @@ static const ParamRow kParamRows[] =
     { L"剧场",     kTheaterOptions, 2, ID_THEATER_COMBO },
     { L"地图大小", kSizeOptions,    4, ID_SIZE_COMBO },
     { L"资源",     kOreOptions,     4, ID_ORE_COMBO },
-    { L"玩家数",   kPlayerOptions,  7, ID_PLAYER_COMBO },
+    { L"玩家数",   kPlayerOptions,  ARRAYSIZE(kPlayerOptions), ID_PLAYER_COMBO },
     { L"地图类型", kGameTypeOptions, 2, ID_GAMETYPE_COMBO },
 };
 
@@ -214,7 +219,9 @@ static MapGenParams ReadParams(HWND hWnd)
     p.theater     = ComboSel(hWnd, ID_THEATER_COMBO);
     p.mapSize     = ComboSel(hWnd, ID_SIZE_COMBO);
     p.oreDensity  = ComboSel(hWnd, ID_ORE_COMBO);
+    p.highwayDensity = static_cast<int>(SendDlgItemMessageW(hWnd, ID_HIGHWAY_SLIDER, TBM_GETPOS, 0, 0));
     p.playerIndex = ComboSel(hWnd, ID_PLAYER_COMBO);
+    p.startingArea = GetDlgItemInt(hWnd, ID_START_AREA_EDIT, nullptr, FALSE);
     p.gameType    = ComboSel(hWnd, ID_GAMETYPE_COMBO);
     p.globalSeedInput = SeedEditValue(hWnd, ID_GLOBALSEED_EDIT);
     p.mapSeedInput    = SeedEditValue(hWnd, ID_MAPSEED_EDIT);
@@ -441,8 +448,10 @@ static void OnGenerate(HWND hWnd)
     cfg.theater     = p.theater;
     cfg.timeOfDay   = p.timeOfDay;
     cfg.sizeSlider  = p.mapSize;     // 尺寸滑块 0-3
+    cfg.startingArea = static_cast<int>(p.startingArea);
     cfg.playerCount = p.PlayerCount(); // 玩家数 2-8
     cfg.oreDensity  = p.oreDensity;
+    cfg.highwayDensity = p.highwayDensity;
     // 地图类型：单人 = .map（[Basic] 有 Player，[Countries]+[Houses] 登记
     // "Neutral House"），多人 = .yrm（无 Player，[Header] 带地图矩形和
     // Waypoint1..8，[Houses] 登记 rulesmd.ini [Countries] 的整份国家表）。
@@ -669,7 +678,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
             for (int j = 0; j < row.optionCount; ++j)
                 SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)row.options[j]);
-            SendMessageW(combo, CB_SETCURSEL, 0, 0); // 默认选中第一项
+            SendMessageW(combo, CB_SETCURSEL, row.comboId == ID_PLAYER_COMBO ? 2 : 0, 0); // 默认选中第一项
         }
 
         // [已移除] 两个种子输入框（全局种子 / 地形种子）。
@@ -719,14 +728,29 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 308, 240, 56, 26, ID_BROWSE_BTN, cs->hInstance);
         }
 
+        CreateCtl(hWnd, L"Static", L"公路密度", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+            28, 271, 84, 22, 0, cs->hInstance);
+        const HWND highway = CreateCtl(hWnd, TRACKBAR_CLASSW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+            124, 270, 198, 26, ID_HIGHWAY_SLIDER, cs->hInstance);
+        SendMessageW(highway, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        CreateCtl(hWnd, L"Static", L"0", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+            330, 271, 34, 22, ID_HIGHWAY_VALUE, cs->hInstance);
+
+        CreateCtl(hWnd, L"Static", L"出生区格数", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+            28, 301, 84, 24, 0, cs->hInstance);
+        CreateCtl(hWnd, L"Edit", std::to_wstring(MapGenControls::DefaultStartingArea).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL,
+            124, 303, 104, 24, ID_START_AREA_EDIT, cs->hInstance);
+
         CreateCtl(hWnd, L"Button", L"生成",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-            152, 302, 120, 36, ID_GENERATE_BTN, cs->hInstance);
+            152, 336, 120, 36, ID_GENERATE_BTN, cs->hInstance);
 
         // 清除输出：删掉所选输出文件夹下历次生成的 .map 和阶段快照
         CreateCtl(hWnd, L"Button", L"清除输出",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-            280, 302, 84, 36, ID_CLEAR_BTN, cs->hInstance);
+            280, 336, 84, 36, ID_CLEAR_BTN, cs->hInstance);
 
         // 右侧预览面板里的进度条；位置由 LayoutPreviewPanel 按面板矩形摆好。
         g_progressBar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
@@ -746,6 +770,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SIZE:
         // 只有预览面板里的进度条需要跟着窗口尺寸走，左侧控件位置固定
         LayoutPreviewPanel(hWnd);
+        break;
+    case WM_HSCROLL:
+        if (reinterpret_cast<HWND>(lParam) == GetDlgItem(hWnd, ID_HIGHWAY_SLIDER))
+            SetDlgItemInt(hWnd, ID_HIGHWAY_VALUE, static_cast<UINT>(SendMessageW(
+                reinterpret_cast<HWND>(lParam), TBM_GETPOS, 0, 0)), FALSE);
         break;
     case WM_CTLCOLORSTATIC:
         // 静态标签默认背景是灰色按钮底色，这里改成与窗口一致的白色
@@ -877,7 +906,7 @@ int __stdcall wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     RandomMapGenerator::s_bLoadRmgmdIni = true;
 
     // 进度条控件在 comctl32 里，用之前先初始化
-    INITCOMMONCONTROLSEX icc = { sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS };
+    INITCOMMONCONTROLSEX icc = { sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
 
     // 新版"选择文件夹"对话框（BIF_NEWDIALOGSTYLE）要求先初始化 COM。
@@ -899,7 +928,7 @@ int __stdcall wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         L"地图生成器",                  // 窗口标题
         WS_OVERLAPPEDWINDOW,           // 窗口样式
         CW_USEDEFAULT, CW_USEDEFAULT,  // 默认位置
-        880, 400,                      // 窗口大小（左侧参数控件 + 右侧雷达预览）
+        880, 440,                      // 窗口大小（左侧参数控件 + 右侧雷达预览）
         NULL, NULL, hInstance, NULL
     );
 

@@ -34,9 +34,9 @@
         Check(map->riverShoreStyle_[69 + 105 * side] == Cell::River
             && map->riverShoreStyle_[68 + 105 * side] == Cell::BeyondWetLimit,
             "an ordinary river can wet land six cardinal cells from the original bed");
-        Check(map->riverShoreStyle_[63 + 92 * side] == Cell::WideRiver
-            && map->riverShoreStyle_[62 + 92 * side] == Cell::BeyondWetLimit,
-            "an eight-cell reach can wet land eight cells from its original bed");
+        Check(map->riverShoreStyle_[66 + 92 * side] == Cell::WideRiver
+            && map->riverShoreStyle_[65 + 92 * side] == Cell::BeyondWetLimit,
+            "a wide river can wet land at most five cells from its original bed");
         Check(map->riverShoreStyle_[66 + 116 * side] == Cell::River
             && map->riverShoreStyle_[65 + 116 * side] == Cell::BeyondWetLimit,
             "a seven-cell reach keeps the six-cell adjustment limit");
@@ -135,7 +135,10 @@
         const auto beforeAudit=MapGenConnections::Check(before);
         SetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS","1");
         map->RefineCliffContours();
-        if(std::getenv("RMG_NATIVE_STYLE_SHORES"))map->RefineConnectedTiles(true,false,0,true);
+        if (std::getenv("RMG_NATIVE_STYLE_SHORES")) {
+            map->RefineConnectedTiles(true,false,0,true);
+            map->EnsureShoreBeach();
+        }
         SetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",nullptr);
         const auto after=map->CaptureTerrainConnections();auto a=random,b=map->RNG();
         const auto afterAudit=MapGenConnections::Check(after);

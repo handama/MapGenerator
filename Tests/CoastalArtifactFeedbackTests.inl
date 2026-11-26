@@ -184,6 +184,10 @@
         Check(FillUnsupportedShoreIslands(repaired,&before)==4,"the unsupported closed ring rejoins its surrounding dry mainland");
         std::set<XY> footprint;
         for(const auto& p:islands.front())for(const auto& f:original.shapes.at(p.tile).frames)footprint.emplace(p.x+f.x,p.y+f.y);
+        auto clipped = original;
+        clipped.cells.erase(*footprint.begin());
+        Check(FillUnsupportedShoreIslands(clipped,&before)==0,
+              "a local draft may not replace an unsupported ring that extends past its cell set");
         bool bounded=true;
         for(const auto& e:original.cells) {
             const auto& a=e.second;const auto& b=repaired.cells.at(e.first);

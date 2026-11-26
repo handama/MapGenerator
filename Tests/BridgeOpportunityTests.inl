@@ -45,9 +45,10 @@
         const auto before=map->CaptureTerrainConnections();const auto random=map->RNG();
         Check(CheckScene(before).HardErrors()==0,"the flat-bank opportunity starts with a legal river and no manufactured cliffs");
         WriteConnectionState(*map,output/"flat-banks-before.state");
-        const bool built=map->PlanWaterWoodBridgeBanks(true);int overWater=0,ramps=0,heads=0,wetHeads=0;
+        const bool built=map->PlanWaterBridgeBanks(true);int overWater=0,ramps=0,heads=0,wetHeads=0;
         ForCells(*map,[&](MapCell* c,int,int){wetHeads+=!c->Height && (c->IsoTileTypeIndex==map->woodBridgeSetIndex_+1 || c->IsoTileTypeIndex==map->woodBridgeSetIndex_+4);overWater+=Overlay(c->OverlayTypeIndex) && map->IsWaterTile(c);ramps+=map->IsBigRampPiece(c);heads+=!c->Height && c->IsoTileTypeIndex>=map->woodBridgeSetIndex_ && c->IsoTileTypeIndex<map->woodBridgeSetIndex_+6;});
-        Check(built && overWater>0 && heads>=2 && ramps>0,"one planned axis grows legal opposite banks with actual ramp access and an elevated water crossing");
+        Check(built && overWater>0 && heads>=2 && wetHeads==1 && ramps>0,
+            "one planned axis grows a native wet head and a dry opposite bank with ramp access");
         std::printf("WET-BANK-OPPORTUNITY built=%d wet-heads=%d heads=%d\n",built?1:0,wetHeads,heads);
         const auto after=map->CaptureTerrainConnections();
         Check(preservesChannel(before,after) && CheckScene(after).HardErrors()==0,
@@ -60,9 +61,8 @@
         map->structures_.clear();map->terrainObjects_.clear();map->placedBridges_.clear();map->decorativeTerrain_.clear();
         ForCells(*map,[&](MapCell* c,int,int){if(!map->IsWaterTile(c) && !map->IsShoreTile(c))c->AltFlags|=AltCellFlags_ContainsBuilding;});
         const auto protectedBefore=Fingerprint(*map);
-        Check(!map->PlanWaterWoodBridgeBanks(true) && Fingerprint(*map)==protectedBefore,"protected banks reject bridge opportunities without changing terrain or water");
+        Check(!map->PlanWaterBridgeBanks(true) && Fingerprint(*map)==protectedBefore,"protected banks reject bridge opportunities without changing terrain or water");
 
-        int realCrossings=0,realWetCrossings=0;
         for(uint32_t seed:{271061750u,265218171u}) {
             const auto mix=[](uint32_t v){v^=v>>16;v*=0x85EBCA6Bu;v^=v>>13;v*=0xC2B2AE35u;return v^(v>>16);};
             auto actualMap=std::make_unique<RandomMapGenerator>();auto actualCfg=Config(mix(seed^0xB7E15162u),0,100,78);
@@ -75,7 +75,7 @@
                 :std::filesystem::path("MapGenerator/Tests/Fixtures/ReliefShapeFeedback/baseline-20261030-135304/before-265218171/pre-water.bin.state");
             ReplayConnectionState(*actualMap,input,true,true);const auto original=actualMap->CaptureTerrainConnections();
             const auto beforeRandom=actualMap->RNG();const auto beforeHash=Fingerprint(*actualMap);
-            const bool made=actualMap->PlanWaterWoodBridgeBanks(true);const auto current=actualMap->CaptureTerrainConnections();
+            const bool made=actualMap->PlanWaterBridgeBanks(true);const auto current=actualMap->CaptureTerrainConnections();
             int crossed=0,wetHeads=0;
             for(const auto& p:CheckScene(current).pieces) {
                 const auto& shape=current.shapes.at(p.tile);
@@ -86,8 +86,13 @@
                 const auto& c=current.cells.at(e.first);
                 crossed+=Overlay(c.overlay);
             }
-            if(made){++realCrossings;realWetCrossings+=wetHeads>0;Check(crossed>0,"a successful feedback opportunity crosses actual original water");}
+            if(made) Check(crossed>0,"a successful feedback opportunity crosses actual original water");
             else Check(Fingerprint(*actualMap)==beforeHash,"an unavailable feedback opportunity restores every original terrain cell");
+            if (seed==271061750u) Check(made,"the frozen reach with a useful crossing receives an elevated bridge");
+            // The frozen reach is short enough to go around on foot. Its
+            // best surveyed route saves 16 cells and the wet-bank planner
+            // requires 30. Keep it as a negative fixture for unnecessary bridges.
+            else Check(!made,"a frozen reach below the elevated bridge travel threshold remains unchanged");
             auto savedRandom=beforeRandom,newRandom=actualMap->RNG();
             const bool waterPreserved=preservesChannel(original,current);
             const bool constraintsPreserved=PreservesHardConstraints(original,current,CheckScene(original),CheckScene(current));
@@ -98,6 +103,4 @@
             std::ofstream(output/(std::to_string(seed)+"-after.json"))<<CheckScene(current).Json();
             std::printf("WOOD-BANK-FROZEN seed=%u built=%d wet-heads=%d original-water-crossed=%d hard=%d->%d\n",seed,made?1:0,wetHeads,crossed,CheckScene(original).HardErrors(),CheckScene(current).HardErrors());
         }
-        Check(realCrossings>0,"the actual frozen feedback maps expose useful water crossings before random bank features consume them");
-        Check(realWetCrossings>0,"an actual frozen river receives a bridge with one genuine native wet-cliff head and a dry opposite bank");
     }

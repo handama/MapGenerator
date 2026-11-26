@@ -19,17 +19,28 @@ A reusable classification table is written to `preview_render_classification.jso
 For a `*-rejected.state`, the sibling `*-rejected.audit.json` supplies hard
 error coordinates for the red circles on the isometric render.
 
-TMP / palette extraction and frame decoding are reused from
-MapGenerator/Tests/RenderFramework.py (imported as a module); missing assets are
-collected instead of aborting the run.
+Two tile sources are supported (`--mode`):
+
+  framework  (default) framework mode: the `fa2extra_` overlay from
+             Release/fa2extra.mix, `NewMarbleMadness` named sections,
+             `CustomPalette`, and the `HeightBase` / `MMRampBase` framework art.
+  normal     the ordinary theatre view: the base theatre INI and the original
+             TMPs in Release/MapGenerator-master/Tile资源, drawing every cell
+             with its own tile set art and palette and taking ordinary ramps
+             from the `RampBase` set. No MarbleMadness substitution.
+
+TMP / palette extraction and frame decoding for the framework mode are reused
+from MapGenerator/Tests/RenderFramework.py (imported as a module); missing
+assets are collected instead of aborting the run.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
+import configparser
+import errno
 import importlib.util
 import json
-import math
+import struct
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -38,6 +49,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESS_OUTPUT = ROOT / "MapGenerator/Release/PreviewHarness"
+TILE_ROOT = ROOT / "Release/MapGenerator-master/Tile资源"
+THEATER_TILE_FOLDERS = {"temperate": "温和", "snow": "雪地"}
+THEATER_EXTENSIONS = {"temperate": "tem", "snow": "sno"}
 
 # ---------------------------------------------------------------------------
 # Colours used by the structure diagram. Kept in one place so the table can be
@@ -82,6 +96,139 @@ def load_framework():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def theater_ini_directory():
+    for candidate in sorted((ROOT / "MapGenerator").iterdir()):
+        if candidate.is_dir() and (candidate / "temperatmd.ini").is_file():
+            return candidate
+    raise SystemExit("could not find the theatre INI directory under MapGenerator")
+
+
+def decode_frame(data, name, sub, palette):
+    """Decode one TMP sub-frame the same way RenderFramework.pieces does."""
+    if len(data) < 20 + 4 * sub:
+        raise FileNotFoundError(errno.ENOENT, f"{name} has no sub-frame {sub}", name)
+    offset = struct.unpack_from("<I", data, 16 + 4 * sub)[0]
+    if not offset:
+        return []
+    if offset + 952 > len(data):
+        raise FileNotFoundError(errno.ENOENT, f"{name} sub-frame {sub} is truncated", name)
+    header = struct.unpack_from("<9i", data, offset)
+    raw = data[offset + 52:offset + 952]
+    image = Image.new("P", (60, 30))
+    image.putpalette(palette)
+    mask = Image.new("L", (60, 30))
+    k = 0
+    for y in range(30):
+        width = 4 * (y + 1) if y < 15 else 4 * (29 - y)
+        for x in range(30 - width // 2, 30 + width // 2):
+            value = raw[k]
+            image.putpixel((x, y), value)
+            mask.putpixel((x, y), 255 if value else 0)
+            k += 1
+    result = [(image.convert("RGB"), mask, 0, 0)]
+    if data[offset + 36] & 1:
+        width, height = header[7], header[8]
+        if 0 < width < 2000 and 0 < height < 2000:
+            start = offset + header[2]
+            if start + width * height > len(data):
+                raise FileNotFoundError(
+                    errno.ENOENT, f"{name} sub-frame {sub} extra image is truncated", name)
+            extra = Image.frombytes("P", (width, height), data[start:start + width * height])
+            extra.putpalette(palette)
+            extra_mask = extra.point(lambda value: 255 if value else 0, "L")
+            result.append((extra.convert("RGB"), extra_mask,
+                           header[5] - header[0], header[6] - header[1]))
+    return result
+
+
+class PlainTheater:
+    """正常模式 tiles: the base theatre INI and the original TMP files.
+
+    Every cell is drawn with the art and palette of its own tile set, so the
+    `fa2extra_` overlay, `NewMarbleMadness` sections and the `HeightBase` /
+    `MMRampBase` framework art are all skipped. Ordinary ramps use the
+    theatre's own `RampBase` set, which holds the same pieces the framework
+    render takes from `MMRampBase`.
+    """
+
+    mode = "normal"
+
+    def __init__(self, theater: str = "temperate"):
+        self.theater = "snow" if str(theater).lower() == "snow" else "temperate"
+        snow = self.theater == "snow"
+        self.folder = TILE_ROOT / THEATER_TILE_FOLDERS[self.theater]
+        self.extension = THEATER_EXTENSIONS[self.theater]
+        self.cfg = configparser.ConfigParser(
+            strict=False, interpolation=None, inline_comment_prefixes=(";",))
+        self.cfg.read(theater_ini_directory() / ("snowmd.ini" if snow else "temperatmd.ini"),
+                      encoding="latin1")
+        self.missing = set()
+        self.paths = []
+        self.flat = []
+        self._palette = None
+        self._frames = {}
+        self._bridge = None
+        flat_sets = {self.cfg.getint("General", key, fallback=-1) for key in (
+            "ClearTile", "RoughTile", "SandTile", "GreenTile", "PaveTile", "MiscPaveTile",
+            "ClearToRoughLat", "ClearToSandLat", "ClearToGreenLat", "ClearToPaveLat")}
+        for index in range(1000):
+            section = f"TileSet{index:04d}"
+            if not self.cfg.has_section(section):
+                continue
+            count = self.cfg.getint(section, "TilesInSet", fallback=0)
+            if count <= 0:
+                continue
+            name = self.cfg.get(section, "FileName", fallback="").strip().lower()
+            flat = not self.cfg.has_option(section, "MarbleMadness") and (
+                index in flat_sets
+                or self.cfg.getboolean(section, "Morphable", fallback=False)
+                or name.endswith("lat"))
+            self.paths.extend(self.folder / f"{name}{k + 1:02d}.{self.extension}"
+                              for k in range(count))
+            self.flat.extend([flat] * count)
+        ramp_set = self.cfg.getint("General", "RampBase", fallback=-1)
+        self.ramp_prefix = self.cfg.get(f"TileSet{ramp_set:04d}", "FileName", fallback="").strip().lower() \
+            if ramp_set >= 0 else ""
+        self.ramp_count = self.cfg.getint(f"TileSet{ramp_set:04d}", "TilesInSet", fallback=0) \
+            if ramp_set >= 0 else 0
+
+    def palette(self):
+        if self._palette is None:
+            candidates = [self.folder / "isotem.pal", self.folder / "isosno.pal",
+                          TILE_ROOT / THEATER_TILE_FOLDERS["temperate"] / "isotem.pal"]
+            for path in candidates:
+                if path.is_file():
+                    self._palette = [min(255, value * 4) for value in path.read_bytes()]
+                    break
+            else:
+                raise FileNotFoundError(errno.ENOENT, "no theatre palette", str(candidates[0]))
+        return self._palette
+
+    def pieces(self, tile, sub, level=0, ramp=0):
+        tile = 0 if tile == 65535 else tile
+        if tile < 0 or tile >= len(self.paths):
+            raise FileNotFoundError(errno.ENOENT, f"tile {tile} is outside the theatre", str(tile))
+        path = self.paths[tile]
+        if ramp and self.flat[tile] and 1 <= ramp <= self.ramp_count:
+            path = self.folder / f"{self.ramp_prefix}{ramp:02d}.{self.extension}"
+            sub = 0
+        key = (str(path), sub)
+        frames = self._frames.get(key)
+        if frames is None:
+            if not path.is_file():
+                self.missing.add(path.name)
+                raise FileNotFoundError(errno.ENOENT, "missing theatre TMP", str(path))
+            frames = decode_frame(path.read_bytes(), path.name, sub, self.palette())
+            self._frames[key] = frames
+        return frames
+
+    def bridge_overlay_frame(self, overlay, index):
+        # The bridge SHP frames are the same original art in both modes.
+        if self._bridge is None:
+            self._bridge = load_framework()
+        return self._bridge.bridge_overlay_frame(overlay, index)
 
 
 def read_state(path: Path):
@@ -286,14 +433,59 @@ def fit(image, max_width, max_height):
     return image.resize(size, Image.LANCZOS)
 
 
-def draw_marks(image, cells, left, top, base_width, marks, audit_points=()):
+def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), starting_areas=(), show_resources=False):
     """Draw cell annotations on top of the rendered art (scaled with the image)."""
-    if not marks and not audit_points:
+    if not marks and not audit_points and not starting_areas and not show_resources:
         return image
     scale = image.width / float(base_width)
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     fnt = font(max(14, int(CELL_H * 0.9 * scale)))
+    area_ink = (111, 235, 249)
+    edges = ((0, -1), (1, 0), (0, 1), (-1, 0))
+
+    def diamond(x, y, level):
+        ox, oy = iso_origin(x, y, level)
+        ox, oy = (ox - left) * scale, (oy - top) * scale
+        w, h = CELL_W * scale, CELL_H * scale
+        return [(ox + w / 2, oy), (ox + w, oy + h / 2), (ox + w / 2, oy + h), (ox, oy + h / 2)]
+
+    def minerals(cell):
+        if 102 <= cell["overlay"] <= 121:
+            return (255, 186, 30)
+        if 27 <= cell["overlay"] <= 38:
+            return (239, 118, 226)
+        return None
+
+    if show_resources:
+        for (x, y), cell in cells.items():
+            color = minerals(cell)
+            if color is not None:
+                alpha = 65 + 14 * min(11, cell["overlay_data"])
+                draw.polygon(diamond(x, y, cell["level"]), fill=(*color, alpha))
+
+    team_colors = {2: (255, 185, 100), 3: (190, 147, 255), 4: (117, 239, 157)}
+    for number, area in enumerate(starting_areas, 1):
+        team = area.get("team", 0)
+        ink = team_colors.get(team, area_ink)
+        footprint = set(map(tuple, area["cells"]))
+        boundary = []
+        for x, y in sorted(footprint.intersection(cells)):
+            cell = cells[x, y]
+            poly = diamond(x, y, cell["level"])
+            if not show_resources or minerals(cell) is None:
+                draw.polygon(poly, fill=(*ink, 35))
+            for i, (dx, dy) in enumerate(edges):
+                if (x + dx, y + dy) not in footprint:
+                    boundary.append((poly[i], poly[(i + 1) % 4]))
+        for edge in boundary:
+            draw.line(edge, fill=(*ink, 255), width=2)
+        center = (area["x"], area["y"])
+        if center in cells:
+            ox, oy = iso_origin(*center, cells[center]["level"])
+            label = f"P{number} T{team}" if team else f"P{number}"
+            draw.text(((ox - left + CELL_W / 2) * scale, (oy - top) * scale), label,
+                      font=fnt, anchor="ms", fill=(250, 250, 250), stroke_width=2, stroke_fill=(24, 32, 41))
     for label, colour, points in marks:
         first = None
         for (x, y) in points:
@@ -327,7 +519,7 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=()):
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
-def render_art(frame, cells, title, max_width, max_height, missing, crop=None, marks=None, audit_points=()):
+def render_art(frame, cells, title, max_width, max_height, missing, crop=None, marks=None, audit_points=(), starting_areas=(), show_resources=False):
     layers = []
     decks = []
     skipped = 0
@@ -341,15 +533,19 @@ def render_art(frame, cells, title, max_width, max_height, missing, crop=None, m
         ox, oy = iso_origin(x, y, cell["level"])
         for picture, mask, dx, dy in pieces:
             layers.append((picture, mask, ox + dx, oy + dy))
-        if cell["overlay"] in (237, 238):
+        overlay = cell["overlay"]
+        if overlay in (24, 25, 237, 238) or 74 <= overlay <= 101 or 205 <= overlay <= 232:
             try:
-                picture, mask, dx, dy = frame.wood_bridge_frame(cell["overlay_data"])
+                deck = frame.bridge_overlay_frame(overlay, cell["overlay_data"])
             except FileNotFoundError as error:
-                missing.add(Path(error.filename).name)
+                if not 74 <= overlay <= 101:
+                    missing.add(Path(error.filename).name)
             except ValueError as error:
                 missing.add(str(error))
             else:
-                decks.append((picture, mask, ox + dx, oy + dy))
+                if deck:
+                    picture, mask, dx, dy = deck
+                    decks.append((picture, mask, ox + dx, oy + dy))
     if not layers:
         raise SystemExit("no TMP layers could be rendered (all assets missing?)")
     layers.extend(decks)
@@ -365,7 +561,7 @@ def render_art(frame, cells, title, max_width, max_height, missing, crop=None, m
         image = image.resize((image.width * 2, image.height * 2), Image.LANCZOS)
     else:
         image = fit(image, max_width, max_height)
-    image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points)
+    image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points, starting_areas, show_resources)
     return title_bar(image, title), skipped
 
 
@@ -484,9 +680,15 @@ def main():
     parser.add_argument("--no-analysis", action="store_true", help="skip structure/levels diagrams")
     parser.add_argument("--show-debug-markers", action="store_true",
                         help="overlay object/structure/ore/spawn debug diamonds (off by default)")
-    parser.add_argument("--classification", type=Path, default=HARNESS_OUTPUT / "preview_render_classification.json")
+    parser.add_argument("--show-start-areas", action="store_true",
+                        help="outline the reserved starting areas and highlight ore and gems across the map")
+    parser.add_argument("--classification", type=Path, default=None,
+                        help="classification report path (default depends on --mode)")
     parser.add_argument("--mark", action="append", default=[],
                         help="LABEL:RRGGBB:x1,y1;x2,y2 ... annotate cells on the real art")
+    parser.add_argument("--mode", choices=("framework", "normal"), default="framework",
+                        help="framework art (fa2extra overlay + NewMarbleMadness + HeightBase/"
+                             "MMRampBase, default) or the ordinary theatre art (normal)")
     args = parser.parse_args()
 
     state = args.state.resolve()
@@ -499,7 +701,11 @@ def main():
         except json.JSONDecodeError:
             info = {}
 
-    frame = load_framework()
+    theater = str(info.get("params", {}).get("theater", "temperate")).lower()
+    if args.mode == "normal":
+        frame = PlainTheater(theater)
+    else:
+        frame = load_framework()
     json_families = families_from_json(info)
     ini_families = families_from_ini(frame)
     families = merge_families(json_families, ini_families)
@@ -551,7 +757,7 @@ def main():
     bridge_points = [(x, y) for (x, y), cell in cells.items()
                      if cell.get("overlay", -1) == 92]
     ore_points = [(x, y) for (x, y), cell in cells.items()
-                  if 105 <= cell.get("overlay", -1) <= 124]
+                  if 102 <= cell.get("overlay", -1) <= 121]
     spawn_points = []
     spawns_path = Path(str(state) + ".spawns")
     if spawns_path.exists():
@@ -606,8 +812,10 @@ def main():
         except ValueError:
             raise SystemExit(f"--mark expects LABEL:RRGGBB:x,y;x,y (got {spec!r})")
 
+    mode = args.mode
     label = info.get("label") or state.stem
-    png = args.png or state.with_suffix(".png")
+    suffix = "-normal" if mode == "normal" else ""
+    png = args.png or state.with_name(f"{state.stem}{suffix}.png")
     png.parent.mkdir(parents=True, exist_ok=True)
     rejection_points = read_rejection_points(state)
     audit_points = sorted(cells.keys() & (rejection_points or ()))
@@ -617,13 +825,15 @@ def main():
         f" | seed {info.get('seed_user', '?')}"
         f" | objects {len(object_points)} | structures {len(structure_points)}"
         f" | ore {len(ore_points)} | spawns {len(spawn_points)}"
-        f" | bridges {len(bridge_points)}{crop_tag}")
+        f" | bridges {len(bridge_points)}{crop_tag} | {mode}")
     if rejection_points is not None:
         title += f"  |  {len(rejection_points)} hard errors"
 
     missing = set()
     art, skipped = render_art(frame, cells, title, args.max_width, args.max_height,
-                              missing, crop, marks=marks, audit_points=audit_points)
+                              missing, crop, marks=marks, audit_points=audit_points,
+                              starting_areas=info.get("starting_areas", ()) if args.show_start_areas else (),
+                              show_resources=args.show_start_areas)
     art.save(png)
     print(f"art       {png}  ({art.width}x{art.height}, {len(cells)} cells, {skipped} cells without TMP)")
 
@@ -644,6 +854,9 @@ def main():
     report = {
         "state": str(state),
         "png": str(png),
+        "mode": mode,
+        "theater": theater,
+        "tile_source": str(frame.folder) if mode == "normal" else "Release/fa2extra.mix",
         "width": width,
         "height": height,
         "base_level": base,
@@ -657,9 +870,12 @@ def main():
     if rejection_points is not None:
         report["hard_errors"] = len(rejection_points)
         report["marked_hard_error_cells"] = audit_points
-    args.classification.parent.mkdir(parents=True, exist_ok=True)
-    args.classification.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"classify  {args.classification}")
+    classification = args.classification or HARNESS_OUTPUT / (
+        "preview_render_classification-normal.json" if mode == "normal"
+        else "preview_render_classification.json")
+    classification.parent.mkdir(parents=True, exist_ok=True)
+    classification.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"classify  {classification}")
     if missing:
         print(f"missing assets ({len(missing)}): " + ", ".join(sorted(missing)[:12]) +
               (" ..." if len(missing) > 12 else ""))

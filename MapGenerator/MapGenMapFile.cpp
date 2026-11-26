@@ -895,7 +895,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
             text += "\n";
         }
     }
-    text += "NumberStartingPoints=" + Int(static_cast<int>(startingPoints_.size())) + "\n\n";
+    text += "NumberStartingPoints=" + Int(config_.multiplayer ? static_cast<int>(startingPoints_.size()) : 0) + "\n\n";
 
     text += "[Basic]\n";
     text += "Name=No name\n";
@@ -1074,16 +1074,13 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
 
     // [Waypoints] keys on the waypoint number, values are the packed cell
     // X + 1000*Y (FA2 / the engine decode X = value mod 1000, Y = value / 1000).
-    text += "[Waypoints]\n";
-    for (size_t i = 0; i < startingPoints_.size(); ++i)
-    {
-        const StartingPointRecord& sp = startingPoints_[i];
-        text += Int(sp.index);
-        text += '=';
-        text += Int(sp.coords.X + 1000 * sp.coords.Y);
+    if (config_.multiplayer && !startingPoints_.empty()) {
+        text += "[Waypoints]\n";
+        for (const auto& sp : startingPoints_) {
+            text += Int(sp.index) + "=" + Int(sp.coords.X + 1000 * sp.coords.Y) + "\n";
+        }
         text += '\n';
     }
-    text += '\n';
 
     // [Terrain] keys on the packed cell, values are the type name
     // (CMapData::UpdateTerrain: PosToXY(key), value = the type).

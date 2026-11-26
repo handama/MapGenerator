@@ -60,45 +60,8 @@ void RandomMapGenerator::AddTechBuildings()
 
     const int landType = static_cast<int>(config_.landType);   // 0x5a95b6
 
-    // 0x598ecf: the stage slice is skipped entirely for LandType_Archipelago
-    // (0). Every other land type - including the Inland (3) / Mountainous (4)
-    // maps this project targets - reaches sub_5A95B0.
-    if (landType == 0)
-        return;
-
-    // ---- Branch A: TeamContinent (0x5a95bf - 0x5a9626) --------------------
-    if (landType == 2)
-    {
-        int rounds;
-        do
-        {
-            rounds = F2I64(static_cast<double>(rng_.Next())
-                           * (3.0 * kUnitScale));              // 0x5a95df
-        }
-        while (rounds > 2);                                    // 0x5a95e7
-
-        for (int k = 0; k < rounds; ++k)                       // 0x5a9626
-        {
-            // The vanilla re-reads the region array and its count after every
-            // call (0x5a9615 / 0x5a961b); sub_595400 never changes either, so a
-            // straight pass over the vector is equivalent.
-            for (size_t i = 0; i < regions_.size(); ++i)       // 0x5a9602
-            {
-                MapRegion* region = regions_[i];
-                if (region != nullptr && region->startingPoints > 0) // +0x20
-                    GiveRegionATechBuilding(region);           // 0x5a9610
-            }
-        }
-        return;
-    }
-
-    // ---- Branch B: every other land type (0x5a9630 - 0x5a9908) ------------
-    // The vanilla resolves the owner first:
-    //     HouseClass::FindByCountryIndex(
-    //         HouseTypeClass::FindIndexOfName("Neutral"))     // 0x5a9635 / 0x5a9641
-    // It draws no RNG and the port records the fixed owner name in the
-    // MapStructure, so there is nothing to resolve here.
-
+    // A placed technology building uses the same foundation checks on
+    // every land layout.
     int count;
     do
     {
@@ -180,6 +143,13 @@ void RandomMapGenerator::AddTechBuildings()
         }
     }
 
+    const auto beach = MapGenConnections::ShoreBeachCells(CaptureTerrainConnections());
+    const auto awayFromBeach = [&](CellStruct at, int width, int height) {
+        for (int dy = 0; dy < height; ++dy)
+            for (int dx = 0; dx < width; ++dx)
+                if (beach.count({at.X+dx,at.Y+dy})) return false;
+        return true;
+    };
     for (int k = 0; k < count; ++k)                            // 0x5a9908
     {
         // One draw for the building type (0x5a9690 - 0x5a96fd). In the vanilla
@@ -246,8 +216,8 @@ void RandomMapGenerator::AddTechBuildings()
             // uses, over the type's W x H foundation at the sampled cell.
             // [port-only] 第一道再加一圈平坦围裙；第二道退回原版口径。
             const int level = CellAt(coords.X, coords.Y)->Level; // 0x5a97c1
-            if (FoundationFitsAtFlat(coords, level,
-                                     type.width, type.height, apron))
+            if (FoundationFitsAtFlat(coords, level,type.width, type.height, apron)
+                && awayFromBeach(coords,type.width,type.height))
             {
                 // Vanilla Unlimbos here and answers 1 (0x5a98c2 / 0x5a98cc).
                 if (apron == 0)

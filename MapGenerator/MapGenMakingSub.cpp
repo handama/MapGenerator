@@ -16,6 +16,7 @@
 #include "pch.h"
 #include "MapGen.h"
 #include "MapGenAtanTable.h"
+#include "MapGenTiming.h"
 #include <algorithm>
 #include <cmath>
 
@@ -645,6 +646,22 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
         if (nr->consumed != 0)                            // 0x58dfaf
             continue;
 
+        // The same cells were used to validate this height change. Applying
+        // it from the region roster keeps a split or merge local to its piece.
+        const auto shiftLevels = [&](const std::vector<std::pair<MapCell*,int>>& proposed, int delta, const MapRegion* into) {
+            if (!delta) return;
+            for (const auto& edit : proposed) {
+                auto* cell = edit.first;
+                const int x = cell->MapCoords & 0xffff;
+                const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+                if (workCells_[x+side*y].data[14] != nr->id) continue;
+                const int before = cell->Level;
+                cell->Level = edit.second;
+                DiagLog("SPLIT-SHIFT (%d,%d) L%d->%d id=%d target=%d",
+                        x,y,before,cell->Level,nr->id,into ? into->id : nr->id);
+            }
+        };
+
         // The boundary cells: sub_58E5D0 collects the record's own cells that
         // have an in-diamond neighbour with a different mark - the same set
         // sub_58D410 yields, only swept in the record's list order. This step
@@ -684,6 +701,11 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
                 continue;                                 // the array here
             if (r2->consumed != 0)                        // 0x58e... 
                 continue;
+
+            // A waterfall or ramp frame can be one or two levels off its
+            // bank. It is not a datum for a flat region requiring native
+            // four-level walls. Keep the split on its structural levels.
+            if ((r2->level - nr->level) % 4 != 0) continue;
 
             if (r2->cellCount > bestSize && !r2->waterFamily)   // 0x58e0xx
             {
@@ -729,17 +751,7 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
             if (maxLevel <= 7)                            // 0x58e... 
                 candidates.push_back(maxLevel + 4);
         }
-        if (static_cast<int>(config_.landType) == 3        // n3 @0xABE014 == 3 / 4
-            || static_cast<int>(config_.landType) == 4)
-        {
-            size_t w = 0;                                 // 0x58e308 - 0x58e341
-            for (size_t r = 0; r < candidates.size(); ++r)
-            {
-                if (candidates[r] != 0)
-                    candidates[w++] = candidates[r];
-            }
-            candidates.resize(w);
-        }
+        candidates.erase(std::remove(candidates.begin(),candidates.end(),0),candidates.end());
 
         if (nr->cellCount <= 100)                          // 0x58e354
         {
@@ -768,27 +780,13 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
                 MapCell* c = GetCellAt(pos.X, pos.Y);
                 if (c) proposed.emplace_back(c, c->Level + bestLevel - oldLevel);
             }
-            if (!CliffLayoutFits(proposed, waterAmount_ > 0)) continue;
+            if (!CliffLayoutFits(proposed, !waterSourceCodes_.empty())) continue;
             nr->level = bestLevel;                         // 0x58e422
             const int delta = bestLevel - oldLevel;        // v130 (a byte in vanilla)
             DiagLog("SPLIT-MERGE id=%d cells=%d oldL=%d -> best=%d L=%d delta=%d",
                     nr->id, nr->cellCount, oldLevel, best->id, bestLevel, delta);
 
-            CellIterator it;                               // 0x58e427
-            it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-            while (MapCell* c = it.Next())                 // 0x58e3cc
-            {
-                const int16_t x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
-                const int16_t y = static_cast<int16_t>((uint32_t)c->MapCoords >> 16);
-                if (workCells_[x + side * y].data[14] == nr->id)   // 0x58e3e5
-                {
-                    const int before = c->Level;
-                    c->Level += delta;                     // 0x58e3ef
-                    if (delta != 0)
-                        DiagLog("SPLIT-SHIFT (%d,%d) L%d->%d id=%d merge->%d",
-                                x, y, before, c->Level, nr->id, best->id);
-                }
-            }
+            shiftLevels(proposed,delta,best);
 
             for (size_t c = nr->cells.size(); c-- > 0;)    // 0x58e410 - 0x58e4f5
             {
@@ -827,7 +825,7 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
                     MapCell* c = GetCellAt(pos.X, pos.Y);
                     if (c) proposed.emplace_back(c, c->Level + level - nr->level);
                 }
-                if (CliffLayoutFits(proposed, waterAmount_ > 0))
+                if (CliffLayoutFits(proposed, !waterSourceCodes_.empty()))
                 {
                     chosen = level;
                     break;
@@ -844,21 +842,7 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
                         pick, chosen, delta, cs.c_str());
             }
 
-            CellIterator it;                               // 0x58e3bd
-            it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-            while (MapCell* c = it.Next())                 // 0x58e3ce
-            {
-                const int16_t x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
-                const int16_t y = static_cast<int16_t>((uint32_t)c->MapCoords >> 16);
-                if (workCells_[x + side * y].data[14] == nr->id)
-                {
-                    const int before = c->Level;
-                    c->Level += delta;                     // 0x58e3ef
-                    if (delta != 0)
-                        DiagLog("SPLIT-SHIFT (%d,%d) L%d->%d id=%d pick",
-                                x, y, before, c->Level, nr->id);
-                }
-            }
+            shiftLevels(proposed,delta,nullptr);
         }
     }
 
@@ -1001,16 +985,24 @@ void RandomMapGenerator::ReseedRegions()
         // [SNAPSHOT-OFF] SaveStageSnapshot("LinkRegionNeighbours");
         if (s_preferStraightRamps)
         {
-            for (size_t i = 0; i < plannedCliffExits_.size(); ++i)
+            const auto carveExit = [&](size_t i)
             {
                 const CellStruct p = plannedCliffExits_[i];
                 MapCell* c = GetCellAt(p.X, p.Y);
                 const int mark = workCells_[p.X + side * p.Y].data[14];
                 MapRegion* owner = mark >= 0 ? FindRegionById(mark) : nullptr;
-                const bool made = StraightRampAt(owner, c, -1, false, 8) || RepairRampApproach(owner, c, -1);
-                if (i < static_cast<size_t>(plannedRiverbankExits_) && made) ++placedRiverbankExits_;
-            }
+                return StraightRampAt(owner,c,-1,false,8) || RepairRampApproach(owner,c,-1);
+            };
+            const size_t riverExits = (std::min)(plannedCliffExits_.size(),static_cast<size_t>(plannedRiverbankExits_));
+            for (size_t i = 0; i < riverExits; ++i)
+                if (carveExit(i)) ++placedRiverbankExits_;
             DiagLog("BANK-EXITS planned=%d placed=%d", plannedRiverbankExits_, placedRiverbankExits_);
+            // Required bank exits are fitted first. A complete highway
+            // gets its grades next, while dry exits can still move.
+            MapGenTiming::Steps highwayTiming("region-highway", regionStageAttempt_);
+            PlanHighwayRamps();
+            highwayTiming.Mark("grade-reservation");
+            for (size_t i = riverExits; i < plannedCliffExits_.size(); ++i) carveExit(i);
             PlaceStraightRamps();
         }
         for (size_t j = 0; !s_preferStraightRamps && j < regions_.size(); ++j)
@@ -1072,6 +1064,8 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
     const int mask = CliffMask(cell);                     // 0x5790xx sub_579B70
     const int x = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int y = static_cast<int16_t>((uint32_t)cell->MapCoords >> 16);
+
+    if (IsPrimaryIslandReliefReserved(x,y)) return true;
 
     bool hit = false;
     if ((mask & 0xA0) == 0xA0)
@@ -2242,6 +2236,20 @@ bool RandomMapGenerator::RampRectClear(MapRegion* owner, int x, int y, int w, in
     return true;
 }
 
+void RandomMapGenerator::StampCornerRampArt(const MapGenConnections::CornerRampParts& ramp, int targetId, int crest)
+{
+    for (const auto& flank : ramp.flanks)
+        PlaceWaterDetailTile(flank.tile,PackCoords(CellStruct{static_cast<int16_t>(flank.x),static_cast<int16_t>(flank.y)}),
+            targetId,crest);
+    for (const auto& f : ramp.tread) {
+        auto* cell = CellAt(static_cast<int16_t>(f.x),static_cast<int16_t>(f.y));
+        cell->SlopeIndex = static_cast<uint8_t>(f.ramp);
+        cell->Level = crest-4+f.z;
+        cell->IsoTileTypeIndex = rampBaseIndex_+f.ramp-1;
+        cell->Height = 0;
+    }
+}
+
 // sub_593AF0 - the first ramp builder: the module stamping plus the three ramp
 // bands of one ramp (593AF0.c, 0x593af0 - 0x593ffe). No RNG.
 //
@@ -2359,54 +2367,8 @@ int RandomMapGenerator::RampBuilder1(MapRegion* owner, CellStruct from, CellStru
         }
     }
 
-    // 4. the two slope-set pieces (0x593f4x - 0x593f9x)
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 7,
-                         PackCoords(CellStruct{ static_cast<int16_t>(from.X - 3),
-                                                from.Y }),
-                         targetId, ownerLevel);
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 1,
-                         PackCoords(CellStruct{ static_cast<int16_t>(to.X - 2), to.Y }),
-                         targetId, ownerLevel);
-
-    // 5. band A - the diagonal run (0x593f9x)
-    for (int n = 0; n < 4; ++n)
-    {
-        MapCell* cell = CellAt(static_cast<int16_t>(from.X - n),
-                               static_cast<int16_t>(to.Y + n));
-        cell->SlopeIndex = 8;
-        cell->Level = ownerLevel - n - 1;
-        cell->IsoTileTypeIndex = rampBaseIndex_ + 7;
-        cell->Height = 0;
-    }
-
-    // band B - the downward run (0x593fcx)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int i = 0; i < h + n - 3; ++i)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(from.X - n),
-                                   static_cast<int16_t>(from.Y + i + 3));
-            cell->SlopeIndex = 1;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_;
-            cell->Height = 0;
-        }
-    }
-
-    // band C - the sideways run (0x593fex)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int j = 0; j < w + n - 3; ++j)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(to.X - j - 3),
-                                   static_cast<int16_t>(to.Y + n));
-            cell->SlopeIndex = 4;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_ + 3;
-            cell->Height = 0;
-        }
-    }
-
+    StampCornerRampArt(MapGenConnections::NativeCornerRamp(slopeSetPiecesIndex_,
+        MapGenConnections::CliffTurn::SouthWest,{from.X,to.Y},w,h),targetId,ownerLevel);
     return 1;
 }
 
@@ -2527,63 +2489,8 @@ int RandomMapGenerator::RampBuilder2(MapRegion* owner, CellStruct from, CellStru
         }
     }
 
-    // 3. the four slope-set pieces (0x5938xx - 0x5939xx)
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 5,
-                         PackCoords(CellStruct{ static_cast<int16_t>(from.X - 2),
-                                                static_cast<int16_t>(from.Y - 3) }),
-                         targetId, ownerLevel);
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 6,
-                         PackCoords(CellStruct{ static_cast<int16_t>(from.X - 1),
-                                                static_cast<int16_t>(from.Y - 1) }),
-                         targetId, ownerLevel);
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 8,
-                         PackCoords(CellStruct{ static_cast<int16_t>(to.X - 3),
-                                                static_cast<int16_t>(to.Y - 2) }),
-                         targetId, ownerLevel);
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 9,
-                         PackCoords(CellStruct{ static_cast<int16_t>(to.X - 1),
-                                                static_cast<int16_t>(to.Y - 1) }),
-                         targetId, ownerLevel);
-
-    // 4. band A - the anti-diagonal run (0x593a0x)
-    for (int n = 0; n < 4; ++n)
-    {
-        MapCell* cell = CellAt(static_cast<int16_t>(to.X - n),
-                               static_cast<int16_t>(from.Y - n));
-        cell->SlopeIndex = 5;
-        cell->Level = ownerLevel - n - 1;
-        cell->IsoTileTypeIndex = rampBaseIndex_ + 4;
-        cell->Height = 0;
-    }
-
-    // band B - the upward run (0x593a5x)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int i = 0; i < w + n - 3; ++i)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(from.X - i - 3),
-                                   static_cast<int16_t>(from.Y - n));
-            cell->SlopeIndex = 2;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_ + 1;
-            cell->Height = 0;
-        }
-    }
-
-    // band C - the sideways run (0x593aax)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int j = 0; j < h + n - 3; ++j)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(to.X - n),
-                                   static_cast<int16_t>(to.Y - j - 3));
-            cell->SlopeIndex = 1;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_;
-            cell->Height = 0;
-        }
-    }
-
+    StampCornerRampArt(MapGenConnections::NativeCornerRamp(slopeSetPiecesIndex_,
+        MapGenConnections::CliffTurn::NorthWest,{to.X,from.Y},w,h),targetId,ownerLevel);
     return 1;
 }
 
@@ -2701,55 +2608,8 @@ int RandomMapGenerator::RampBuilder3(MapRegion* owner, CellStruct from, CellStru
         }
     }
 
-    // 3. the two slope-set pieces (0x5937xx)
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 2,
-                         PackCoords(CellStruct{ from.X,
-                                                static_cast<int16_t>(from.Y - 2) }),
-                         targetId, ownerLevel);
-    PlaceWaterDetailTile(slopeSetPiecesIndex_ + 4,
-                         PackCoords(CellStruct{ to.X,
-                                                static_cast<int16_t>(to.Y - 3) }),
-                         targetId, ownerLevel);
-
-    // 4. band A - the diagonal run (0x5937xx)
-    for (int n = 0; n < 4; ++n)
-    {
-        MapCell* cell = CellAt(static_cast<int16_t>(from.X + n),
-                               static_cast<int16_t>(to.Y - n));
-        cell->SlopeIndex = 6;
-        cell->Level = ownerLevel - n - 1;
-        cell->IsoTileTypeIndex = rampBaseIndex_ + 5;
-        cell->Height = 0;
-    }
-
-    // band B - the downward run (0x59384x)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int i = 0; i < h + n - 3; ++i)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(from.X + n),
-                                   static_cast<int16_t>(from.Y - 3 - i));
-            cell->SlopeIndex = 3;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_ + 2;
-            cell->Height = 0;
-        }
-    }
-
-    // band C - the sideways run (0x5938ax)
-    for (int n = 0; n < 4; ++n)
-    {
-        for (int j = 0; j < w + n - 3; ++j)
-        {
-            MapCell* cell = CellAt(static_cast<int16_t>(to.X + 3 + j),
-                                   static_cast<int16_t>(to.Y - n));
-            cell->SlopeIndex = 2;
-            cell->Level = ownerLevel - n - 1;
-            cell->IsoTileTypeIndex = rampBaseIndex_ + 1;
-            cell->Height = 0;
-        }
-    }
-
+    StampCornerRampArt(MapGenConnections::NativeCornerRamp(slopeSetPiecesIndex_,
+        MapGenConnections::CliffTurn::NorthEast,{from.X,to.Y},w,h),targetId,ownerLevel);
     return 1;
 }
 // sub_592440 - the fourth ramp builder. It serves the fifth cascade branch (mask
@@ -4267,9 +4127,10 @@ void RandomMapGenerator::FixCliffLevels()
     // The coastal planner already fitted complete native pieces in reserved
     // cells. Flattening one of those cells here invalidates the whole joint.
     const auto editable = [this](const MapCell* c) {
-        return IsPlaceholderTile(c) && !IsPendingPlateauWaterFootprint(
-            static_cast<int16_t>(c->MapCoords & 0xFFFF),
-            static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16));
+        if (!IsPlaceholderTile(c)) return false;
+        const int x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
+        const int y = static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16);
+        return !IsPendingPlateauWaterFootprint(x,y) && !IsReservedTerrainCorridor(x,y) && !highwayTerrainReservation_.count({x,y});
     };
 
     CellIterator it;                                      // 0x5a19e9 sub_578350
@@ -4338,83 +4199,52 @@ void RandomMapGenerator::FixCliffLevels()
 //   6. Clear the isotile selection and tear MouseClass::CurrentBuilding down.
 //   7. Free the work array when step 1 allocated it.
 // Decompile: 578E60.c (58C2C0.c, 579620.c).
-void RandomMapGenerator::PlaceCliffs()
+void RandomMapGenerator::PlaceCliffs(const std::vector<MapCell*>* window)
 {
-    if (cellSlots_ == nullptr)
-        return;
-    if(beforeCliffs_.empty() && !rampTransactions_.empty()) {
-        CellIterator input;input.Reset(cellSlots_,size_.mapWidth,slotStride_);
-        while(const auto* c=input.Next())beforeCliffs_.push_back({*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
-        beforeCliffDecor_=decorativeTerrain_;
+    if (!cellSlots_ || (window && !workCells_)) return;
+    if (!window && beforeCliffs_.empty() && !rampTransactions_.empty()) {
+        CellIterator input;
+        input.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while (const auto* c = input.Next()) beforeCliffs_.push_back({*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
+        beforeCliffDecor_ = decorativeTerrain_;
     }
-
-    // Port extension: fresh per-map footprint outcomes for RepairCliffPieces.
-    cliffStamps_.clear();
 
     const int workCount = size_.workSide * size_.workSide;
-
-    // ---- 1. Work array, on demand (0x578e6x) ------------------------------
-    bool allocatedHere = false;                           // vanilla v12
-    if (workCells_ == nullptr)
-    {
-        workCells_ = new WorkCell[workCount];             // sub_58BDC0 per cell
-        allocatedHere = true;
+    const bool allocatedHere = !workCells_;
+    if (allocatedHere) workCells_ = new WorkCell[workCount];
+    if (!window) {
+        cliffStamps_.clear();
+        for (int i = 0; i < workCount; ++i) WorkAtLinear(i).Byte(74) = 1;
+        ResetPreviewState();
     }
 
-    // ---- 2. Enable every work cell (0x578exx) -----------------------------
-    for (int i = 0; i < workCount; ++i)
-        WorkAtLinear(i).Byte(74) = 1;                     // sub_58C2C0
-
-    // ---- 3. Preview reset (sub_4A8BF0) ------------------------------------
-    ResetPreviewState();
-
-    // vanilla 用一个共享的 `pass` 标志在两遍之间「一失败就停」；本移植改成
-    // 逐格记录（cliffPieceFail_），所以这里不再需要那个变量。
-
-    // ---- 4. Pass 1: fill the depressions (sub_579010) ---------------------
-    {
-        CellIterator it;                                  // sub_578350
-        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-        while (MapCell* cell = it.Next())
-        {
-            // [地形整形] 原版在这里 `pass = CliffPass(...)` + `if (!pass) break;`，
-            // 一次失败就会中止整条扫描，西北方向剩下的崖线全部不铺。改成
-            // 「记录失败继续扫」：填洼是逐格独立的局部操作，没有必须停下的理由。
-            if (!CliffPass(cell, -1))                     // sub_579010
-                ++cliffPieceFail_;
+    // Island drafts provide an enabled window in the same order as the
+    // full map. Their caller restores the cells and temporary stamp log.
+    const auto visit = [&](const auto& action) {
+        if (window) {
+            for (auto* cell : *window) action(cell);
+            return;
         }
-    }
-
-    MergeNarrowCliffGaps();
-    RepairCliffHeightfield();
-    CaptureCliffGround();
-
-    // ---- 5. Pass 2: one cliff piece per placeholder cell (sub_579620) -----
-    {
         CellIterator it;
-        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-        while (MapCell* cell = it.Next())
-        {
-            if (cell->SlopeIndex == 0 && IsPlaceholderTile(cell))
-            {
-                // 同上：落一片失败只是这一格没有崖面，不应该吞掉后面的整条崖线。
-                if (!PlaceCliffPiece(cell, -1))           // sub_579620
-                    ++cliffPieceFail_;
-            }
-        }
-    }
-
+        it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while (auto* cell = it.Next()) action(cell);
+    };
+    visit([&](MapCell* cell) {
+        if (!CliffPass(cell,-1)) ++cliffPieceFail_;
+    });
+    // Region generation can have separate masses close enough to merge.
+    // An island window paints one preselected crest on its existing coast.
+    if (!window) MergeNarrowCliffGaps();
+    RepairCliffHeightfield(window);
+    CaptureCliffGround();
+    visit([&](MapCell* cell) {
+        if (!cell->SlopeIndex && IsPlaceholderTile(cell) && (!window || CliffMask(cell))
+            && !PlaceCliffPiece(cell,-1)) ++cliffPieceFail_;
+    });
     cliffGroundLevels_.clear();
 
-    // ---- 6. Teardown (0x578f3x) -------------------------------------------
-    // The vanilla also destroys MouseClass::CurrentBuilding here. The port has
-    // no live object system (same note as BuildWaterShore's), so only the
-    // isotile selection cursor is cleared.
-    currentBuildingType_ = 0;
-
-    // ---- 7. Release the array if step 1 allocated it (0x578f4x) -----------
-    if (allocatedHere)
-    {
+    if (!window) currentBuildingType_ = 0;
+    if (allocatedHere) {
         delete[] workCells_;
         workCells_ = nullptr;
     }
@@ -4763,6 +4593,7 @@ void RandomMapGenerator::CorrectCliffTiles()
         const int cellsInX = CliffCellsInX(tile);         // Array.Items[tile]->CellsInX
         const int baseX = static_cast<int16_t>(neighbour->MapCoords & 0xFFFF);
         const int baseY = static_cast<int16_t>((uint32_t)neighbour->MapCoords >> 16);
+        if (IsPrimaryIslandReliefReserved(baseX,baseY)) return;
         const int cellX = baseX - neighbour->Height % cellsInX;
         const int cellY = baseY - neighbour->Height / cellsInX;
 
@@ -4790,6 +4621,7 @@ void RandomMapGenerator::CorrectCliffTiles()
         const int tile = cell->IsoTileTypeIndex;
         if (tile < shoreTileIndex_ || tile >= shoreTileIndex_ + 40)
             continue;                                     // not a CliffSet tile
+        const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
 
         const MapCell* south = GetNeighbourCell(cell, 4); // (x, y+1)
         const MapCell* east  = GetNeighbourCell(cell, 2); // (x+1, y)

@@ -85,21 +85,43 @@ def pieces(t,h,level=0,slope=0):
  cache[key]=result;return result
 
 
+def bridge_asset(name):
+    path = root / 'Release/MapGenerator-master/Tile资源/温和' / name
+    return path if path.is_file() else root / 'MapGenerator/Release/TrailCliffWoodBridgeQA/Assets' / name
+
+
+@lru_cache(maxsize=1)
+def bridge_palette():
+    return [min(255, value * 4) for value in bridge_asset('isotem.pal').read_bytes()]
+
+
 @lru_cache(maxsize=1)
 def wood_bridge_art():
-    assets = root / 'MapGenerator/Release/TrailCliffWoodBridgeQA/Assets'
-    shp = (assets / 'bridgb.tem').read_bytes()
-    palette = [min(255, value * 4) for value in (assets / 'isotem.pal').read_bytes()]
-    return shp, palette
+    return bridge_asset('bridgb.tem').read_bytes(), bridge_palette()
 
 
-@lru_cache(maxsize=18)
-def wood_bridge_frame(index):
-    shp, palette = wood_bridge_art()
+@lru_cache(maxsize=128)
+def bridge_overlay_frame(overlay, index):
+    """Place the SHP against the tile rather than the center of its diamond."""
+    elevated = overlay in (24, 25, 237, 238)
+    if overlay in (237, 238):
+        shp, palette = wood_bridge_art()
+    else:
+        if overlay in (24, 25):
+            name = 'bridge.tem'
+        elif 74 <= overlay <= 101:
+            name = f'lobrdg{overlay-73:02d}.tem'
+        elif 205 <= overlay <= 232:
+            name = f'lobrdb{overlay-204:02d}.tem'
+        else:
+            raise ValueError(f'invalid bridge overlay {overlay}')
+        shp, palette = bridge_asset(name).read_bytes(), bridge_palette()
     _, full_width, full_height, count = struct.unpack_from('<4H', shp)
     if not 0 <= index < count:
-        raise ValueError(f'invalid wood bridge overlay frame {index}')
+        raise ValueError(f'invalid bridge overlay {overlay} frame {index}')
     x, y, width, height, compression, _, _, offset = struct.unpack_from('<4HB3x3I', shp, 8 + index * 24)
+    if not width or not height:
+        return None
     assert compression == 3
     pixels = bytearray(width * height)
     for row in range(height):
@@ -120,8 +142,15 @@ def wood_bridge_frame(index):
         offset = end
     pic = Image.frombytes('P', (width, height), bytes(pixels))
     pic.putpalette(palette)
+    # CIsoViewExt::GetOverlayDrawOffset is relative to the diamond top once
+    # the editor's terrain/SHP blit offsets cancel. Keep the cropped SHP frame's origin.
+    shift = (-16 if 9 <= index <= 17 else -1) if elevated else 15
     return (pic.convert('RGB'), pic.point(lambda value: 255 if value else 0, 'L'),
-            x + 30 - full_width // 2, y + 15 - full_height // 2 - (1 if index < 9 else 16))
+            x + 30 - full_width // 2, y - full_height // 2 + shift)
+
+
+def wood_bridge_frame(index):
+    return bridge_overlay_frame(237 if index < 9 else 238, index)
 
 
 font=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',18);small=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',15)

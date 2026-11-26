@@ -41,6 +41,7 @@ def mix(data):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game",type=Path,help="Local game directory containing ra2.mix and ra2md.mix")
+    parser.add_argument("--highways",action="store_true",help="Also install paved roads and bridge artwork for the headless preview")
     args=parser.parse_args()
     containers=[]
     for parent in ("ra2.mix","ra2md.mix"):
@@ -48,17 +49,25 @@ def main():
         for name in ("isotemp.mix","isotemmd.mix"):
             content=get(name)
             if content:containers.append(mix(content))
+        if args.highways:
+            for name in ("temperat.mix", "temperatmd.mix", "cache.mix"):
+                content=get(name)
+                if content:containers.append(mix(content))
     destination=ROOT/"Release/MapGenerator-master/Tile资源/温和"
     destination.mkdir(parents=True,exist_ok=True)
     manifest={}
-    for prefix,count in (("droads",66),("droadc",24),("droadj",11),("drslpe",8)):
-        for slot in range(1,count+1):
-            name=f"{prefix}{slot:02d}.tem"
-            data=next((get(name) for get in reversed(containers) if get(name)),None)
-            if data is None:raise FileNotFoundError(f"Native tile unavailable: {name}")
-            target=destination/name
-            if not target.exists() or target.read_bytes()!=data:target.write_bytes(data)
-            manifest[name]=hashlib.sha256(data).hexdigest()
+    families=[("droads",66),("droadc",24),("droadj",11),("drslpe",8)]
+    if args.highways:
+        families.extend((('proad',21),('p_end',4),('prslpe',4),('ovrps',16),('lobrdg',28),('lobrdb',28)))
+    names=[f"{prefix}{slot:02d}.tem" for prefix,count in families for slot in range(1,count+1)]
+    if args.highways:
+        names.extend(('bridge.tem', 'bridgb.tem', 'isotem.pal'))
+    for name in names:
+        data=next((get(name) for get in reversed(containers) if get(name)),None)
+        if data is None:raise FileNotFoundError(f"Native art unavailable: {name}")
+        target=destination/name
+        if not target.exists() or target.read_bytes()!=data:target.write_bytes(data)
+        manifest[name]=hashlib.sha256(data).hexdigest()
     output=ROOT/"MapGenerator/Release/TrailsContourOreQA"
     output.mkdir(exist_ok=True)
     (output/"road-tmp-fixtures.json").write_text(json.dumps(manifest,indent=2)+"\n")

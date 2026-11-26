@@ -12,6 +12,12 @@
 #   # extra options: -Cliffs 100 -Width 80 -Height 120 -Connectivity 100
 #   #                -Land inland|mountainous -Theater temperate|snow
 #   #                -Roads 0 -Veg 50 -Stages -Label mylabel -Out <dir>
+#   #                -Mode framework|normal
+#
+#   # rendering mode: framework (default) draws the fa2extra overlay plus
+#   # NewMarbleMadness / HeightBase / MMRampBase framework art; normal draws the
+#   # original theatre TMP art of every tile with the plain RampBase ramps.
+#   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Seed 1003 -Mode normal
 #
 #   # batch: one map per line, same --options as the CLI
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Batch cases.txt
@@ -19,6 +25,7 @@
 #   # render an existing state only (no generation)
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Crop 120,100,25
+#   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Mode normal
 #
 # Incremental behaviour: a hash of every MapGenerator/*.cpp/.h/.inl/.vcxproj,
 # PreviewMaps.cpp and this script is stored in PreviewHarness/build.sha256. Any
@@ -43,6 +50,9 @@ param(
     [string]$Land = 'inland',
     [string]$Theater = 'temperate',
     [int]$Roads = 0,
+    [int]$Highways = 0,
+    [ValidateRange(0,8)][int]$Players = 2,
+    [int]$StartingArea = 400,
     [int]$Veg = 50,
     [int]$Ore = 50,
     [int]$Slopes = 50,
@@ -56,6 +66,7 @@ param(
     [string]$Png,
     [string]$Crop,
     [string]$Title,
+    [ValidateSet('framework', 'normal')][string]$Mode = 'framework',
     [switch]$NoRender
 )
 
@@ -159,9 +170,13 @@ function Invoke-Preview([string[]]$arguments) {
     if ($LASTEXITCODE) { throw "PreviewMaps.exe failed with exit code $LASTEXITCODE" }
 }
 
-function Invoke-Render([string]$state, [string]$png, [string]$crop, [string]$title) {
+function Invoke-Render([string]$state, [string]$png, [string]$crop, [string]$title, [string]$mode) {
     if (!(Test-Path $renderer)) { throw "Renderer missing: $renderer" }
-    $arguments = @($state)
+    if ($crop) {
+        # Accept both "x,y,r" and the unquoted x,y,r PowerShell arrays.
+        $crop = (($crop -split '[,\s]+') | Where-Object { $_ }) -join ','
+    }
+    $arguments = @($state, '--mode', $mode)
     if ($png) { $arguments += @('--png', $png) }
     if ($crop) { $arguments += @('--crop', $crop) }
     if ($title) { $arguments += @('--title', $title) }
@@ -182,7 +197,7 @@ if ($Render) {
              else { Join-Path $harness (Join-Path 'out' $Render) }
     if (!(Test-Path -LiteralPath $state) -and (Test-Path -LiteralPath "$state.state")) { $state = "$state.state" }
     if (!(Test-Path -LiteralPath $state)) { throw "State file not found: $Render" }
-    Invoke-Render $state $Png $Crop $Title
+    Invoke-Render $state $Png $Crop $Title $Mode
     return
 }
 
@@ -203,7 +218,8 @@ else {
         '--seed', "$Seed", '--water', "$Water", '--cliffs', "$Cliffs",
         '--width', "$Width", '--height', "$Height", '--connectivity', "$Connectivity",
         '--land', $Land, '--theater', $Theater, '--roads', "$Roads", '--veg', "$Veg",
-        '--ore', "$Ore", '--slopes', "$Slopes", '--tech', "$Tech"
+        '--ore', "$Ore", '--slopes', "$Slopes", '--highways', "$Highways", '--tech', "$Tech",
+        '--players', "$Players", '--start-area', "$StartingArea"
     )
     if ($Label) { $arguments += @('--label', $Label) }
 }
@@ -214,12 +230,12 @@ if (!$NoRender) {
     if ($useBatch) {
         foreach ($state in (Get-ChildItem -LiteralPath $outDir -Filter '*.state' |
                             Where-Object { $_.BaseName -notmatch '-stage|-rejected$' })) {
-            Invoke-Render $state.FullName $null $Crop $Title
+            Invoke-Render $state.FullName $null $Crop $Title $Mode
         }
     }
     else {
         $labelValue = if ($Label) { $Label } else { "s$Seed-w$Water" }
-        Invoke-Render (Join-Path $outDir "$labelValue.state") $Png $Crop $Title
+        Invoke-Render (Join-Path $outDir "$labelValue.state") $Png $Crop $Title $Mode
     }
     Write-Output ("Render: {0:N2}s" -f $renderTimer.Elapsed.TotalSeconds)
 }
