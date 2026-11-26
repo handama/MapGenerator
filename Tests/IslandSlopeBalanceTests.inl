@@ -1,4 +1,4 @@
-    void IslandSlopeFrozenReplay()
+﻿    void IslandSlopeFrozenReplay()
     {
         const auto input=std::filesystem::path("MapGenerator/Tests/Fixtures/WaterCliffs/251179750-water100-ramp-island-input.bin");
         const auto output=std::filesystem::path("MapGenerator/Release/IslandSlopeBalance/frozen-v1");

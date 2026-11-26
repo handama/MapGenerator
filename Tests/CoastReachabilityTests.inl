@@ -1,4 +1,4 @@
-    const MapGenConnections::Frame* CoastSnapshotFrame(
+﻿    const MapGenConnections::Frame* CoastSnapshotFrame(
         const MapGenConnections::Snapshot& scene,const MapGenConnections::Cell& c)
     {
         const auto shape=scene.shapes.find(c.tile);if(shape==scene.shapes.end())return nullptr;

@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenTiming.h"
 
@@ -38,8 +38,10 @@ namespace {
         explicit RoadSearchCacheScope(const RandomMapGenerator* owner) : cache{owner} { roadSearchCache = &cache; }
         ~RoadSearchCacheScope(){
             roadSearchCache = previous;
+#if RMG_DEV
             char flag[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_ROAD_TIME",flag,sizeof(flag)))
                 std::printf("ROAD-FAILURE-CACHE hits=%d misses=%d\n",cache.hits,cache.misses);
+#endif
         }
     };
 
@@ -49,7 +51,11 @@ namespace {
         int phase=0;
         uint64_t tick=0,ms[3]={};
         explicit RoadPhaseTimer(const char* label):name(label) {
+#if RMG_DEV
             char flag[4]={};enabled=GetEnvironmentVariableA("RMG_PROFILE_ROAD_TIME",flag,sizeof(flag))!=0;
+#else
+            enabled=false;
+#endif
             if(enabled)tick=GetTickCount64();
         }
         void Next(int next) {
@@ -863,12 +869,14 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             failures->entries.insert(std::move(failureKey));
         }
         DiagLog("TRAIL rejected=(%d,%d)-(%d,%d) via=%d visits=%d",start.X,start.Y,finish.X,finish.Y,required,visits);
+#if RMG_DEV
         char trace[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_ROADS",trace,sizeof(trace)))
         {
             int closest=-1;for(size_t k=0;k<nodes.size();++k)
                 if(closest<0 || distance(nodes[k].x,nodes[k].y,finish)<distance(nodes[closest].x,nodes[closest].y,finish))closest=static_cast<int>(k);
             std::printf("ROAD-SEARCH rejected=(%d,%d)-(%d,%d) via=%d visits=%d run=%d nodes=%zu closest=(%d,%d) cost=%.1f\n",start.X,start.Y,finish.X,finish.Y,required,visits,runLimit,nodes.size(),closest<0?-1:nodes[closest].x,closest<0?-1:nodes[closest].y,closest<0?0:nodes[closest].cost);
         }
+#endif
         return false;
     }
     timing.Begin(TrailWrite);
@@ -925,8 +933,10 @@ bool RandomMapGenerator::BuildBridgeApproachRoad(CellStruct landing,int dx,int d
         // road on ordinary ground a few cells farther into this bank.
         for(int back:{3,4})if(BuildDirtTrail(point(landing.X+dx*back,landing.Y+dy*back),goal.at))return true;
     }
+#if RMG_DEV
     char profile[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_ROADS",profile,sizeof(profile)))
         std::printf("BRIDGE-ROAD rejected=(%d,%d) level=%d tile=%d slope=%d goals=%zu attempts=%d\n",landing.X,landing.Y,anchor->Level,anchor->IsoTileTypeIndex,anchor->SlopeIndex,goals.size(),attempts);
+#endif
     return false;
 }
 

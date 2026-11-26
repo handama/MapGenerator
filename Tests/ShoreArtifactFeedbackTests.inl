@@ -1,4 +1,4 @@
-    void ShoreArtifactFeedback()
+﻿    void ShoreArtifactFeedback()
     {
         using namespace MapGenConnections;
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(123,0,100,100);

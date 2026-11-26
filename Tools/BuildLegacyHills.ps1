@@ -19,8 +19,8 @@ $source = Join-Path $temporarySource 'LegacyMapGenHills.cpp'
 Copy-Item -LiteralPath $original -Destination $source -Force
 & cl /nologo /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /IMapGenerator/MapGenerator /c $source "/Fo$out/LegacyMapGenHills.obj"
 if ($LASTEXITCODE) { throw 'Original hill implementation compilation failed.' }
-$objects = @(Get-ChildItem MapGenerator/MapGenerator/Release/*.obj |
-    Where-Object { $_.BaseName -notin @('WinMain', 'MapGenHills') } | ForEach-Object FullName)
+$objects = @(Get-ChildItem MapGenerator/MapGenerator/QA-cli/Win32/*.obj |
+    Where-Object { $_.BaseName -notin @('CliMain', 'MapGenHills') } | ForEach-Object FullName)
 $driver = Join-Path $root 'MapGenerator/Release/TerrainQuality/TerrainQuality.obj'
 & link /nologo /LTCG "/OUT:$out/LegacyHills.exe" $driver "$out/LegacyMapGenHills.obj" @objects gdiplus.lib ole32.lib user32.lib gdi32.lib
 if ($LASTEXITCODE) { throw 'Original hill driver linking failed.' }

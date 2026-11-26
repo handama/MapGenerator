@@ -62,7 +62,6 @@ using namespace MapGenConnections;
 // canyon branch, the finish expansion and the rollback - implemented. Both of
 // the canyon's primitives (FindCandidateCenter / ExpandWaterBody) have landed,
 // so the whole tail consumes RNG exactly as vanilla does.
-// Full annotated walkthrough: sub_59C580_注释.md §5.2 - §5.9:
 //   §5.2 start + initial angle (automatic mode: random edge, gaussian angle)
 //   §5.3 river width / target length parameters
 //   §5.4 main loop (per-step: carve cross-section, delta trigger, advance,
@@ -859,7 +858,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         ++steps;
     } while (budgetedTrunk || termRand >= 0.005 || ((broadMainReach || guidedNarrowReach) && steps <= ReachEnd)
         || (narrowMainReach && steps < minimumLength));
-    // [SNAPSHOT-OFF] SaveStageSnapshot("termRand");
 
     // [TEMP DIAG] main loop exited: advanced cells, live flag, last 0.5% roll.
     DiagLog("RIVER-END steps=%d alive=%d term=%.4f",
@@ -924,7 +922,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     }
     if (outlet && course && !course->empty() && !CellExists(F2I64(cx), F2I64(cy)))
         *outlet = {course->back(), false};
-    // [SNAPSHOT-OFF] SaveStageSnapshot("lakeStartA");
 
     // ---- 5.6 Top-level post-processing (0x59e241 - 0x59e307) ----
     // Three-stage pipeline, top-level rivers only (entry-snapshot gate,
@@ -938,7 +935,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         // water cells stamped with the current generation code; failure
         // kills the river.
         alive = BuildWaterShore(genCode_, 0, plannedWidth > 0);
-        // [SNAPSHOT-OFF] SaveStageSnapshot("BuildWaterShore2");
 
         if (alive)
         {
@@ -976,7 +972,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         }
     }
 
-    // [SNAPSHOT-OFF] SaveStageSnapshot("Top-level");
     // ---- 5.7 canyon branch / 5.8 finish expansion / 5.9 rollback ----
     // (0x59e31c - 0x59e52d, the tail of sub_59D510). The vanilla goto graph is
     // reproduced below with the label names quoted, so each branch can be
@@ -1017,7 +1012,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
             if (!FindCandidateCenter(genCode_, 0.01, rect, anchor, 1))
                 return RollbackRiver(genCode_, deltaCount);  // LABEL_151
             alive = ExpandWaterBody(genCode_, 6, 0, 0, 512, 512, 0, 0);
-            // [SNAPSHOT-OFF] SaveStageSnapshot("TExpandWaterBody1");
             if (!alive)
                 return RollbackRiver(genCode_, deltaCount);
 
@@ -1055,7 +1049,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
             if (!canyonLifted)
             {
                 alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 0, 0);
-                // [SNAPSHOT-OFF] SaveStageSnapshot("ExpandWaterBody2");
                 if (!alive)
                     return RollbackRiver(genCode_, deltaCount);  // LABEL_146/147
             }
@@ -1064,7 +1057,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         {
             // 0x59e4f7: delta present, so the ring is lifted by baseLevel_.
             alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 1, baseLevel_);
-            // [SNAPSHOT-OFF] SaveStageSnapshot("ExpandWaterBody3");
             if (!alive)
                 return RollbackRiver(genCode_, deltaCount);
         }
@@ -1080,7 +1072,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         if (deltaCount > 0)
         {
             alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 1, baseLevel_);
-            // [SNAPSHOT-OFF] SaveStageSnapshot("ExpandWaterBody4");
             if (!alive)
                 return RollbackRiver(genCode_, deltaCount);
         }
@@ -1603,11 +1594,10 @@ void RandomMapGenerator::GenerateDelta(int genCode, int startXY, int endXY,
     {
         ok = BuildWaterShore(genCode_, 0);
 
-        // [SNAPSHOT-OFF] SaveStageSnapshot("BuildWaterShore");// 0x59ec8d
+        // 0x59ec8d
         if (ok)
         {
             ok = ExpandWaterBody(genCode_, 2, fanX, fanY, fanW, fanH, 0, 0); // 0x59ecd5
-            // [SNAPSHOT-OFF] SaveStageSnapshot("ExpandWaterBody0");
             if (ok)
             {
                 // 0x59ecee - 0x59ed36: raise every cell of THIS fan.
@@ -2785,7 +2775,6 @@ bool RandomMapGenerator::BuildWaterShore(int genCode, int flag, bool isolateShor
         }
     }
 
-    // [SNAPSHOT-OFF] SaveStageSnapshot("FloodFill");
     // Pass 2: placeholder tile cleanup (return value deliberately ignored).
     {
         CellIterator it;
@@ -2796,7 +2785,6 @@ bool RandomMapGenerator::BuildWaterShore(int genCode, int flag, bool isolateShor
                 break;
             CleanupTile(cell, genCode);
         }
-        // [SNAPSHOT-OFF] SaveStageSnapshot("CleanupTile");
     }
 
     // [FIX] Carve staircase-bend inner tips before shore pieces are chosen,
@@ -2804,19 +2792,20 @@ bool RandomMapGenerator::BuildWaterShore(int genCode, int flag, bool isolateShor
     // fighting at an internal seam.
     if (ok)
         FillStaircaseBends(genCode);
-    // [SNAPSHOT-OFF] SaveStageSnapshot("FillStaircaseBends");
 
-    // [FIX] 铺岸片前把"2x2 岸片无解"的对角水角填回陆地（每处 1 格）。
+    // [FIX] Before laying shore pieces, fill the "no 2x2 shore piece exists" diagonal water corners back to land (one cell each).
     if (ok)
         FillUnsolvableShoreCorners(genCode);
 
     // Pass 3: shore tile selection, first round.
     //
-    // [地形整形] 原版把 SelectShoreTile 的返回值直接写回 ok 并在下一轮 break：
-    // 只要有**一格**的岸片放不下，整个第 3、4 遍 pass 全部放弃，全图一条岸片
-    // 都不铺。实测海图 water=14000+ 却 shore=0 就是这条路径。落片失败是逐格
-    // 的局部问题（那一格没有合适的 2x2/2x3 片），不该升级成全图失败。
-    // 这里改成：逐格尝试，失败只计数并跳过，pass 照常继续。
+    // [terrain shaping] The original wrote SelectShoreTile's return value straight back into
+    // ok and broke out of the loop, so a single cell without a fitting piece threw away
+    // the whole of passes 3 and 4 - not one shore piece was laid anywhere on the map
+    // (the measured water=14000+ / shore=0 sea map came from exactly this path). A piece
+    // that does not fit is a local, per-cell problem (that cell has no suitable
+    // 2x2/2x3 piece); it must not escalate into a whole-map failure.
+    // Now each cell is tried on its own: failures are counted and skipped, the pass continues.
     bool shoreOk = true;
     {
         CellIterator it;
@@ -2829,7 +2818,6 @@ bool RandomMapGenerator::BuildWaterShore(int genCode, int flag, bool isolateShor
                 ++shorePieceFails_;
             }
         }
-        // [SNAPSHOT-OFF] SaveStageSnapshot("SelectShoreTile");
     }
 
     // Pass 4: shore tile selection, second round - its result is the return.
@@ -2844,7 +2832,6 @@ bool RandomMapGenerator::BuildWaterShore(int genCode, int flag, bool isolateShor
                 ++shorePieceFails_;
             }
         }
-        // [SNAPSHOT-OFF] SaveStageSnapshot("SelectShoreTile2");
     }
 
     if (!shoreOk && ok)
@@ -2945,25 +2932,33 @@ void RandomMapGenerator::FillStaircaseBends(int genCode)
 }
 
 // ---------------------------------------------------------------------------
-// FillUnsolvableShoreCorners - 铺岸片前抹掉"2x2 岸片无解"的单格水角
-// （移植侧修形，非原版逻辑；判据对原版 6 张山地图 0 命中）。
+// FillUnsolvableShoreCorners - wipe the single-cell water corners where "no 2x2 shore
+// piece exists" before laying shore pieces (a port-side shaping fix, not original
+// logic; the check matched 0 cells on the original's six mountain maps).
 //
-// 病根（截图实证：一格宽沙颈、单格沙菱形扎进深水）：岸片最小是 2x2，下列
-// 两种水形里无论怎么选片都盖不全水边——
-//   A 型：陆格 a 正交四邻全陆、只在一个对角 d 触水，而拐角片朝对角反方向
-//         展开的那一列/行，两格自己又贴着一堵正交深水墙。拐角片的浅水绿
-//         边只朝 d，盖不住水墙那一侧，于是沙/草直接接深水。
-//   B 型：两个对角相邻的陆格各只在"互相背离"的对角触水（NE 对 SW、NW 对
-//         SE），它们选中的两个 2x2 拐角片重叠抢占、绿边朝向相反，先到的
-//         落片、后到的第二遍也铺不上。
+// Root cause (screenshot evidence: a one-cell-wide sand neck, a single-cell sand
+// diamond poking into deep water): the smallest shore piece is 2x2, and the two water
+// shapes below cannot be covered completely whichever piece is chosen.
+//   Type A: land cell a has all four orthogonal neighbours on land and touches water
+//           only at one diagonal d, while the column/row the corner piece unfolds
+//           into on the far side of d has two cells against an orthogonal deep-water
+//           wall. The piece's shallow-water green edge faces d only, so it cannot
+//           cover the wall side - sand or grass ends up directly against deep water.
+//   Type B: two diagonally adjacent land cells each touch water only at the diagonal
+//           pointing away from the other (NE vs SW, NW vs SE); the two 2x2 corner
+//           pieces they pick overlap and contend, the green edges face opposite ways,
+//           and the second one never fits - not even on a retry.
 //
-// 处理：把咬得最近的那个"对角水角"填回陆地（每处恰好 1 格）。岸线随即退
-// 成 2 格尺度、沙颈变粗，pass 3/4 的 2x2 片就能正常铺。实测本种子只命中
-// 两处、共 2 格：A 型填 (47,49)，B 型填 (109,67)。先整批判定位再统一改，
-// 填陆按湖体回滚的同款写法（tile 0 占位、Level 归基准、清生成代号），并
-// 失效周围 3x3 的邻接掩码缓存，让 pass 3/4 重算。
+// Fix: fill the tightest of those diagonal water corners back to land (exactly one
+// cell per site). The shoreline then retreats to a 2-cell scale and the sand neck
+// thickens, so the 2x2 pieces of passes 3/4 fit. On this seed only two sites matched,
+// 2 cells in total: type A filled (47,49), type B (109,67). Every site is located
+// first and changed in one go,
+// using the same restore as the lake rollback (tile 0 placeholder, Level back to the
+// baseline, generation stamp cleared), and the 3x3 adjacency mask cache around them
+// is invalidated so passes 3/4 recompute.
 //
-// 时序：FillStaircaseBends 之后、pass 3 选岸片之前。
+// Timing: after FillStaircaseBends, before pass 3 picks shore pieces.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::FillUnsolvableShoreCorners(int genCode)
 {
@@ -2985,8 +2980,9 @@ void RandomMapGenerator::FillUnsolvableShoreCorners(int genCode)
         return c != nullptr && IsWaterTile(c);
     };
 
-    // 候选陆格只取占位格（与 SelectShoreTile 的 mode-0 门同源）。方框内
-    // 菱形外的槽为 null，必须先判空，否则解引用即崩。
+    // Candidate land cells are placeholder cells only (the same source as
+    // SelectShoreTile's mode-0 gate). Slots inside the box but outside the diamond are
+    // null, so they must be null-checked - dereferencing one crashes.
     auto placeholder = [&](int x, int y) -> bool
     {
         if (x < 0 || y < 0 || x >= side || y >= side)
@@ -2995,7 +2991,7 @@ void RandomMapGenerator::FillUnsolvableShoreCorners(int genCode)
         return c != nullptr && IsPlaceholderTile(c);
     };
 
-    // 收集需要填回陆地的"对角水角"坐标（去重）。
+    // Collect the coordinates of the diagonal water corners to fill back (deduplicated).
     std::vector<std::pair<int, int> > fills;
     auto addFill = [&](int x, int y)
     {
@@ -3011,7 +3007,7 @@ void RandomMapGenerator::FillUnsolvableShoreCorners(int genCode)
             if (!placeholder(x, y))
                 continue;
 
-            // 正交四邻必须全是陆地。
+            // All four orthogonal neighbours must be land.
             if (water(x, y - 1) || water(x + 1, y) ||
                 water(x, y + 1) || water(x - 1, y))
                 continue;
@@ -3025,41 +3021,43 @@ void RandomMapGenerator::FillUnsolvableShoreCorners(int genCode)
             if (diagCount != 1)
                 continue;
 
-            // ---- B 型：背靠背角岸对。a 为偏南那侧角格，优先处理 ----
-            // SW 角格 a=(x,y) 与 NE 角格 b=(x+1,y-1) 配对。
+            // ---- type B: back-to-back corner pairs. a is the southern corner cell and is
+            // handled first ----
+            // The SW corner cell a=(x,y) pairs with the NE corner cell b=(x+1,y-1).
             if (sw && placeholder(x + 1, y - 1) && land(x + 1, y - 1)
-                && !water(x + 1, y - 2) && !water(x + 2, y - 1)   // b 的 N/E
-                && !water(x + 1, y)     && !water(x, y - 1)       // b 的 S/W
-                && water(x + 2, y - 2)                            // b 仅 NE 对角水
+                && !water(x + 1, y - 2) && !water(x + 2, y - 1)   // b's N/E
+                && !water(x + 1, y)     && !water(x, y - 1)       // b's S/W
+                && water(x + 2, y - 2)                            // b touches water only at NE
                 && !water(x, y - 2) && !water(x + 2, y))
             {
-                addFill(x - 1, y + 1);  // 填 a 的 SW 水角
+                addFill(x - 1, y + 1);  // fill a's SW water corner
                 continue;
             }
-            // SE 角格 a=(x,y) 与 NW 角格 b=(x-1,y-1) 配对。
+            // The SE corner cell a=(x,y) pairs with the NW corner cell b=(x-1,y-1).
             if (se && placeholder(x - 1, y - 1) && land(x - 1, y - 1)
-                && !water(x - 1, y - 2) && !water(x, y - 1)       // b 的 N/E
-                && !water(x - 1, y)     && !water(x - 2, y - 1)   // b 的 S/W
-                && water(x - 2, y - 2)                            // b 仅 NW 对角水
+                && !water(x - 1, y - 2) && !water(x, y - 1)       // b's N/E
+                && !water(x - 1, y)     && !water(x - 2, y - 1)   // b's S/W
+                && water(x - 2, y - 2)                            // b touches water only at NW
                 && !water(x, y - 2) && !water(x - 2, y))
             {
-                addFill(x + 1, y + 1);  // 填 a 的 SE 水角
+                addFill(x + 1, y + 1);  // fill a's SE water corner
                 continue;
             }
 
-            // ---- A 型：拐角片展开侧整列/整行贴着正交深水墙 ----
+            // ---- type A: the column/row the corner piece unfolds into runs against an
+            // orthogonal deep-water wall ----
             if (nw && water(x + 2, y) && water(x + 2, y + 1))
-                addFill(x - 1, y - 1);  // 填 NW 水角
+                addFill(x - 1, y - 1);  // fill the NW water corner
             else if (ne && water(x, y + 2) && water(x + 1, y + 2))
-                addFill(x + 1, y - 1);  // 填 NE 水角
+                addFill(x + 1, y - 1);  // fill the NE water corner
             else if (sw && water(x + 2, y) && water(x + 2, y + 1))
-                addFill(x - 1, y + 1);  // 填 SW 水角
+                addFill(x - 1, y + 1);  // fill the SW water corner
             else if (se && water(x, y - 2) && water(x + 1, y - 2))
-                addFill(x + 1, y + 1);  // 填 SE 水角
+                addFill(x + 1, y + 1);  // fill the SE water corner
         }
     }
 
-    // 统一把命中的水角填回陆地（与湖体失败回滚同款还原）。
+    // Fill every matched water corner back to land (the same restore as the lake rollback).
     for (size_t k = 0; k < fills.size(); ++k)
     {
         const int fx = fills[k].first;
@@ -4053,8 +4051,9 @@ static const IsoFootprint* FindFamilyFootprint(
     return nullptr;
 }
 
-// [地形整形] 公开的只读查询入口：新翻译单元（MapGenTerrainShape.cpp）用它拿到
-// 片体几何，用于「落格预检」与「接缝裁决」，无需触碰本文件里的 static 数组。
+// [terrain shaping] The public read-only query entry point: the new translation unit
+// (MapGenTerrainShape.cpp) uses it to reach the piece geometry for its "cell pre-check"
+// and "seam arbitration" without touching this file's static arrays.
 const IsoFootprint* RandomMapGenerator::FootprintForTile(int tile) const
 {
     return FindFamilyFootprint(tile, shorePieces_, shoreTileIndex_,
@@ -4735,13 +4734,15 @@ bool RandomMapGenerator::IsCliffWallRiding(int wx, int wy, int wallLevel)
                 if (n->Level <= wallLevel - 2)
                 {
                     lowRamp = true;
-                    // 斜对角的大坡格只有在坡面真的伸到墙立面下方时才算
-                    // 骑坡。CliffSet 的立面只沿正交方向，所以当斜向两个正交
-                    // 邻居里有一个是非坡、且高度不高于该坡格的地面时，它就是
-                    // 与坡同层接平的墙脚行（坡顶在 (x,y-1)、坡底在 (x+1,y-1)、
-                    // 墙脚在 (x+1,y) 这种共线衔接），坡只是悬崖线的延续而不
-                    // 是被墙切断。少了这道关，全场墙片放完后的高度场会让高台
-                    // 合成方向偏向斜角，把本来完好的墙片在拆除阶段误拆掉。
+                    // A large diagonal slope cell only counts as straddling the slope when the slope
+                    // surface really reaches below the wall face. CliffSet's faces run along the
+                    // orthogonal directions only, so when one of the two diagonal orthogonal neighbours
+                    // is not a slope and is no higher than this cell's ground, this is the wall-foot row
+                    // meeting flush with the slope's own level (slope top at (x,y-1), slope foot at
+                    // (x+1,y-1), wall foot at (x+1,y) - a collinear join); the slope continues the cliff
+                    // line instead of being cut off by the wall. Without this gate the height field after
+                    // all wall pieces are laid biases high-platform synthesis toward the diagonal and the
+                    // removal stage later tears down perfectly good wall pieces.
                     if ((d & 1) != 0)
                     {
                         const MapCell* gx = CellAt(

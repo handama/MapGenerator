@@ -1,4 +1,4 @@
-    void NaturalCliffRectanglePreview()
+﻿    void NaturalCliffRectanglePreview()
     {
         auto map=std::make_unique<RandomMapGenerator>();LoadTheaterFixture(*map,0);Prepare(*map,42);
         map->terrainObjects_.clear();map->structures_.clear();map->decorativeTerrain_.clear();map->plannedCliffExits_.clear();

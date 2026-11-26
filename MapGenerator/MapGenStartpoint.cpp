@@ -731,15 +731,16 @@ GlobalMapOptions RandomMapGenerator::RollGlobalOptions(uint32_t seed)
 
     opt.seed04C = globalRng_.RandomRanged(0, 0xFFFF);              // 0x59736d
 
-    // ---- [地形整形] 3 个移植侧参数：由既有值推导，不新增抽取 --------------
+    // ---- [terrain shaping] 3 port-side parameters, derived from existing values - no new draws --
     //
-    // 为什么不新增 RandomRanged：这里每多抽一次，后面所有参数都会错位，
-    // 原版参数的含义（waterAmount / ruggedness …）就再也对不上。所以新参数
-    // 一律从已经掷好的值推导，保持 globalRng_ 的抽取序列完全不变。
+    // Why no extra RandomRanged: every extra draw here shifts everything after it and the
+    // vanilla parameters (waterAmount / ruggedness ...) would no longer line up. So the new
+    // parameters are always derived from values already rolled, keeping globalRng_'s draw
+    // sequence exactly as it was.
     //
-    // cliffMassifs  : 崎岖度越高，独立台地越多（1..6）。
-    // cliffTerraces : 台阶层数，崎岖度分档（1..3）。
-    // coastMeander  : 水量与崎岖度共同决定岸线曲折强度（20..100）。
+    // cliffMassifs  : the more rugged, the more separate plateaus (1..6).
+    // cliffTerraces : number of terrace levels, banded by ruggedness (1..3).
+    // coastMeander  : water amount and ruggedness together set the coastline meander strength (20..100).
     {
         int massifs = 3 + opt.ruggedness / 30;
         if (massifs < 1) massifs = 1;
@@ -1487,9 +1488,11 @@ bool RandomMapGenerator::SelectStartingPointRegions()
                 diagInDiamond, diagPassable, diagMatchErr, referenceError);
     }
 
-    // 切断主因诊断：全菱形格按 Passability 类别计数；纯可通行格(Passable=0)
-    // 里 GetMoveError 的取值分布（=referenceError 的才是出生点可用平地，
-    // 其余就是把平地切开的带：水/沙滩/树等在 Normal 区被归到别的代价类）。
+    // Cutting-cause diagnostic: count every diamond cell by Passability class; among pure
+    // passable cells (Passable=0) look at the distribution of GetMoveError values (only
+    // == referenceError is usable flat ground for a start point; the rest are water / beach /
+    // trees etc. that the Normal region maps to other cost classes - the things that cut the
+    // flat ground apart).
     {
         int passHist[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         int errMatch = 0;
@@ -1556,9 +1559,10 @@ bool RandomMapGenerator::SelectStartingPointRegions()
     DiagLog("SP-SIZE maxRegionCells=%d  >=200:%d >=300:%d >=400:%d",
             maxSeenCells, hist200, hist300, hist400);
 
-    // 隔离带诊断：对"Passable 且 err=referenceError"的格按 8 邻域一次性连通分块
-    // （与 SeedRegionFromCell 同口径），给每格记块号；再对最大 5 块统计其边界外侧
-    // 相邻的非合格格类别，看清平地主要被什么切开。
+    // Isolation diagnostic: one-shot 8-neighbour flood fill over "Passable and err ==
+    // referenceError" cells (same criterion as SeedRegionFromCell), stamping a block id on
+    // each; then, for the largest 5 blocks, tally the classes of the ineligible cells just
+    // outside their border to see what mostly cuts the flat ground apart.
     {
         const int side = size_.workSide;
         static const int16_t kDX[8] = { 0,1,1,1,0,-1,-1,-1 };
@@ -1636,7 +1640,7 @@ bool RandomMapGenerator::SelectStartingPointRegions()
                     if (!CellExists(static_cast<int16_t>(nx), static_cast<int16_t>(ny)))
                     { ++nbOut; continue; }
                     const MapCell* nc = CellAt(nx, ny);
-                    if (isGood(nx, ny)) continue;          // 合格平地（块内/别的块）
+    if (isGood(nx, ny)) continue;          // eligible flat ground (this block or another)
                     if (nc->Passability == PassabilityType_Beach) ++nbBeach;
                     else if (nc->Passability == PassabilityType_Water) ++nbWater;
                     else if (nc->Passability == PassabilityType_Impassable) ++nbImpass;
@@ -1740,20 +1744,23 @@ bool RandomMapGenerator::SelectStartingPointRegions()
     }
     startingPointCount_ = offset;
 
-    // ---- 8b. 稳定出生点兜底：严格口径一个点都没放出来时，放宽重圈 ----------
-    // 原版严格要求"纯可通行 + 移动代价==最大分量"。在我们这版山地（坡道密度被
-    // 定制提高）上，崖/坡会把同一片可行走平地切到不同移动分量里，最大分量被
-    // 切成一堆 <400 格的碎块，名额无处可分（实测种子 0x524E55BC：最大块仅 327
-    // 格，另有 1090 格可行走平地落在别的分量）。此时放宽为"只认纯可通行平地"，
-    // 让相邻的不同分量平地合并成大块，再按原流程分名额、落点。这只改变出生点
-    // 选址阶段的圈地口径，不改地形，也不影响正常图（正常图严格口径已放点，不
-    // 会进到这里）。
+    // ---- 8b. stable start-point fallback: when the strict rule places nothing, widen the ring --
+    // Vanilla insists on "purely passable + movement cost == the largest component". On this
+    // port's mountains (ramp density raised on purpose) cliffs and slopes cut one piece of
+    // walkable flat ground into different movement components, so the largest component
+    // splinters into chunks of <400 cells and there is nowhere to put the players (seed
+    // 0x524E55BC measured: the largest chunk is 327 cells, with another 1090 walkable flat
+    // cells in other components). The relax is "pure passable flat ground only", which merges
+    // adjacent flat cells of different components into one big area; allocation and placement
+    // then run as before. This only changes the enclosure criterion of the start-point stage -
+    // not the terrain, and not normal maps (they place their points under the strict rule and
+    // never reach here).
     if (startingPoints_.empty())
     {
         startpointRelaxedMove_ = true;
         DiagLog("SP-RELAX strict pass produced 0 start points - reseeding on plain-passable ground");
 
-        // 清场（同第 4 步）
+    // clear the field (same as step 4)
         {
             const int side2 = size_.workSide;
             const int workCount2 = side2 * side2;
@@ -1768,7 +1775,7 @@ bool RandomMapGenerator::SelectStartingPointRegions()
             regionIdCounter_ = 0;
         }
 
-        // 放宽播种：只要求在菱形内、无标记、纯可通行（flood 同样忽略移动分量）
+    // relaxed seeding: inside the diamond, unmarked, purely passable (the flood ignores movement components too)
         {
             CellIterator it;
             it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -1786,8 +1793,9 @@ bool RandomMapGenerator::SelectStartingPointRegions()
             }
         }
 
-        // 剔除小块。同高平面可能比原版 400 格门槛还碎；门槛取 min(400, 最大块
-        // 大小)，保证至少最大的那块同高平面入选（否则又会 0 出生点）。
+    // Drop small blocks. A flat plateau can fragment more than vanilla's 400-cell threshold;
+    // the threshold is min(400, largest block size) so the largest plateau always qualifies
+    // (otherwise there would be 0 start points again).
         int maxRelaxCells = 0;
         for (size_t i = 0; i < regions_.size(); ++i)
             if (regions_[i] != nullptr && regions_[i]->cellCount > maxRelaxCells)
@@ -1801,7 +1809,7 @@ bool RandomMapGenerator::SelectStartingPointRegions()
         }
         DiagLog("SP-RELAX-FLOOR floor=%d maxSameLevelCells=%d", relaxFloor, maxRelaxCells);
 
-        // 排序取前 10
+    // take the top 10 by size
         std::vector<MapRegion*> relaxedSelected;
         {
             std::vector<std::pair<int, MapRegion*> > ranked;
@@ -1824,10 +1832,12 @@ bool RandomMapGenerator::SelectStartingPointRegions()
                 relaxedSelected.push_back(ranked[i].second);
         }
 
-        // 分名额：放宽口径下各块之间隔着水/崖，彼此没有陆路（8 邻域都不相连才
-        // 会被分成两块）。若按格数把玩家拆到不同块，出生点之间就无法陆地通行。
-        // 因此全部名额都给最大的那一块（主大陆），其余块名额为 0 —— 保证所有
-        // 玩家落在同一片正交连通的可行走地面上。块内选点仍做最远分散。
+    // Allocation: under the relaxed rule the blocks are separated by water / cliffs with no
+    // land route between them (they only split because even the 8-neighbourhood does not
+    // connect). Spreading the players over different blocks would leave them unable to reach
+    // each other overland, so every slot goes to the largest block (the main continent) and
+    // the rest get 0 - all players then land on one orthogonally connected piece of walkable
+    // ground. Within the block, sites are still spread as far apart as possible.
         {
             const long long budget = config_.playerCount;
             for (size_t i = 0; i < relaxedSelected.size(); ++i)
@@ -1841,7 +1851,7 @@ bool RandomMapGenerator::SelectStartingPointRegions()
             }
         }
 
-        // 重放出生点（先清掉严格流程可能留下的空账与路标计数）
+    // Re-place the start points (first clearing the empty slots and waypoint counters the strict path left behind)
         startingPoints_.clear();
         offset = 0;
         for (size_t i = 0; i < relaxedSelected.size(); ++i)
@@ -1873,12 +1883,14 @@ bool RandomMapGenerator::SelectStartingPointRegions()
         }
     }
 
-    // ---- 10. 出生点连通性保证（端口定制，不动 CreateHills）----------------
-    // 上面的名额分配可能把玩家点放到不同区域；即便它们移动代价同类，也可能在
-    // 8 邻同高意义上并不相邻（隔着别的格类）。放完点立刻在当前高度场校验：
-    // 所有出生点必须落在同一个"可通行 + 同高程 + 正交连通"平面（平面内部零
-    // 高差，单位必然直达，不依赖斜坡朝向）。不满足就把全部点收进最大的那块
-    // 同高平面重新分散放置。
+    // ---- 10. start-point connectivity guarantee (port customisation, CreateHills untouched) --
+    // The allocation above may place players in different regions; even at the same movement
+    // cost they may not be adjacent in the 8-neighbour equal-height sense (other cell classes
+    // in between). Right after placement the current height field is checked: every start
+    // point must lie on one "passable + same elevation + orthogonally connected" plane (zero
+    // height difference inside it, so units reach each other without relying on ramp
+    // orientation). Otherwise all points are pulled onto the largest such plane and spread
+    // again.
     EnsureStartingPointsConnected();
 
     return true;
@@ -1914,21 +1926,25 @@ bool RandomMapGenerator::IsCliffClearAround(CellStruct anchor, int radius)
 // ---------------------------------------------------------------------------
 // BuildCoastalDistance [port-only]
 //
-// 大岛屿出生点"靠海"判定用的步数表。原版 RMG 没有这条规则，是按用户口径定制：
-// 出生点必须能在陆路上 15 步（kCoastalSteps）以内走到海边。
+    // Step-count table behind the "near the sea" test for start points on large islands.
+    // Vanilla RMG has no such rule; it is a custom rule: a start point must reach the sea
+    // overland within 15 steps (kCoastalSteps).
 //
-//   1. 先圈"外海"：从"贴着地图外圈"的水格出发——外圈指不可用区
-//      （Passability == OutsideMap，即 IsWithinUsableArea 之外的那一圈）。
-//      只在 Passability == Water 的格之间做正交泛洪。连不到外圈的水（岛内
-//      湖泊、河流）自然落选，正好对应"不算岛屿内部的水体"。
-//      注意：不能拿"邻格越出菱形(CellExists=false)"当边界——实测那张大岛屿图
-//      最外一圈全是 OutsideMap 不是水，水格一个都贴不到菱形边，会圈出 0 个
-//      海格（rmg_20261003_210359 的 seaCells=0、候选全被否掉就是这么来的）。
-//   2. 再以贴着外海的陆军格为种子，用与出生点连通完全相同的陆军口径向外做多
-//      源 BFS：可踩 = Passable/Beach；同 Level 直通；相差 1 必须有一格是真坡
-//      （SlopeIndex 非 0）；差 2 及以上不通。记录每个可走格到海边的步数。
+    //   1. Flood the "outer sea" first: start from water cells "against the map rim" - the rim
+    //      being the unusable band (Passability == OutsideMap, the ring outside IsWithinUsableArea).
+    //      Orthogonal flood only between cells with Passability == Water. Water that cannot
+    //      reach the rim (inland lakes, rivers) drops out - exactly "water that does not count
+    //      as the island's surrounding sea".
+    //      Note: a neighbour leaving the diamond (CellExists == false) is NOT a boundary - on
+    //      that big-island map the outermost ring is all OutsideMap, not water, so no water
+    //      cell touches the diamond edge and the flood finds 0 sea cells (rmg_20261003_210359
+    //      had seaCells=0 and every candidate rejected because of exactly this).
+    //   2. Then seed from land cells touching the outer sea and run a multi-source BFS with the
+    //      very same land criterion used for start-point connectivity: walkable = Passable/Beach;
+    //      equal Level = direct; difference 1 needs a real slope (SlopeIndex != 0); 2 or more
+    //      is blocked. Record the number of steps from each walkable cell to the sea.
 //
-// 外海格记 0，贴海陆格记 1，其余按步数递增；走不到的格保持 -1。
+    // Outer sea cells are 0, land cells touching the sea are 1, the rest increase by steps; unreachable cells stay -1.
 // ---------------------------------------------------------------------------
 static const int kCoastalSteps = 15;
 
@@ -1943,7 +1959,7 @@ std::vector<int> RandomMapGenerator::BuildCoastalDistance()
     std::vector<int> distance(total, -1);
     std::vector<int> queue;
 
-    // ---- 1. 外海泛洪（只走水格，且必须贴着地图外圈 OutsideMap）-------------
+    // ---- 1. outer-sea flood (water cells only, and they must touch the OutsideMap rim) --
     CellIterator it;
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (MapCell* cell = it.Next())
@@ -1991,15 +2007,17 @@ std::vector<int> RandomMapGenerator::BuildCoastalDistance()
     }
     const int seaCells = static_cast<int>(queue.size());
 
-    // 找不到外海（极端情况：整图无水）时返回空表，本轮不启用靠海约束。否则空表
-    // 会让每个候选点都判成"走不到海"，把候选全否掉，连拉远距离都做不成。
+    // When no outer sea is found (extreme case: not a drop of water on the map) return an empty
+    // table and disable the coastal constraint for this run. An empty table would judge every
+    // candidate as "cannot reach the sea" and reject them all, not even the far-spread
+    // fallback would run.
     if (seaCells == 0)
     {
         DiagLog("SP-COAST seaCells=0 - coastal constraint skipped this round");
         return std::vector<int>();
     }
 
-    // ---- 2. 陆军步数 BFS：种子 = 贴着外海的可走陆格 ------------------------
+    // ---- 2. land step BFS: seeds = walkable land cells touching the outer sea --------
     queue.clear();
     const auto walkableLand = [](const MapCell* c) -> bool
     {
@@ -2067,28 +2085,32 @@ std::vector<int> RandomMapGenerator::BuildCoastalDistance()
 // ---------------------------------------------------------------------------
 // RelocateStartingPointsLandConnected [port-only]
 //
-// 旧版 EnsureStartingPointsConnected 把全部出生点强行收进同一个"同高程正交
-// 连通平面"：一个点在崖下、另一个点在崖上，即使两者之间刻了斜坡也不算连通。
-// 本函数改用真正的陆军陆路口径分块：
+    // The old EnsureStartingPointsConnected forced every start point onto one "same-elevation
+    // orthogonally connected plane": a point below a cliff and one above it did not count as
+    // connected even with a ramp carved between them.
+    // This function uses the real land-route criterion instead:
 //
-//   两正交相邻格 A、B 可步行连通，当且仅当
-//     1. 两格都是陆军可踩：Passability 为 Passable 或 Beach（水/不可通过/越界
-//        一律不行——实测崖墙瓦片(CliffSet 49..88)在 Recalc 后全部是
-//        Impassable/OutsideMap，所以崖墙天然挡住泛洪，只有坡瓦漏得过来）；
-//     2. 两格 Level 相等 —— 直接连通；
-//     3. 两格 Level 相差恰好 1 —— 必须有一格 SlopeIndex != 0，即真斜坡。
-//        坡道雕刻给每级坡带写的就是逐级 -1 的 Level + 非 0 SlopeIndex
-//        （RampBuilder: ownerLevel-n-1），造丘陵阶段的 ±1 微坡同理；没有坡瓦
-//        的一档直壁仍是断墙，不放行；
-//     4. Level 相差 2 及以上 —— 不连通（两级及以上无单格坡可跨越）。
+    //   two orthogonally adjacent cells A and B are walk-connected iff
+    //     1. both are walkable land: Passability is Passable or Beach (water / impassable /
+    //        out of bounds never is - measured, the cliff wall tiles (CliffSet 49..88) are all
+    //        Impassable/OutsideMap after RecalculateCellAttributes, so walls block the flood
+    //        naturally and only the ramp tiles let it through);
+    //     2. equal Level -> directly connected;
+    //     3. Levels differing by exactly 1 -> one of the two must have SlopeIndex != 0, a real
+    //        slope. Ramp carving writes level n-1 with a non-zero SlopeIndex per band
+    //        (RampBuilder: ownerLevel-n-1), and the +-1 micro-slopes of the hill stage are the
+    //        same; a one-step vertical wall without a ramp tile still counts as broken;
+    //     4. Levels differing by 2 or more -> not connected (no single-cell slope spans that).
 //
-// 这与原版移动区泛洪 sub_56CB90 的邻格判据（|level diff| < 2 且同类可行走）
-// 同口径，再补一条"跨级必须有坡瓦"以严格排除无坡直壁。只用正交接壤，斜对
-// 角擦着不算连通（与出生点圈地的既有口径一致）。
+    // This matches the neighbour test of vanilla's movement-zone flood sub_56CB90 (|level diff|
+    // < 2 and the same walkable class), plus the extra "crossing a level needs a ramp tile"
+    // rule that strictly excludes wall-only steps. Only orthogonal contacts count; diagonal
+    // touches are not connections (same criterion as the start-point enclosure).
 //
-// 选定陆块后，在陆块内部所有"可通行 + 自身平(SlopeIndex=0) + 6x6 同高净空"
-// 的候选里，按旧版同样的几何最远对 + 贪心规则分散 players 个点，所以不同出
-// 生点可以落在不同高度的台面上，彼此仍有斜坡陆路可达。
+    // Once a land block is chosen, spread players points over its candidates that are "passable
+    // + flat itself (SlopeIndex=0) + 6x6 equal-height clearance", using the same geometric
+    // farthest-pair + greedy rule as the old version, so different start points may sit on
+    // terraces of different heights while still being reachable overland via slopes.
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
 {
@@ -2103,7 +2125,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
                 || c->Passability == PassabilityType_Beach);
     };
 
-    // 判定正交邻格 (px,py)->(nx,ny) 是否为同一条陆军陆路（见函数头四条规则）。
+    // Tests whether the orthogonal step (px,py)->(nx,ny) is one and the same land route (the four rules above).
     const auto landEdge = [&](const MapCell* a, int nx, int ny) -> bool
     {
         if (nx < 0 || ny < 0 || nx >= side || ny >= side)
@@ -2121,7 +2143,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
         return false;
     };
 
-    // ---- 陆路连通分块（4 向泛洪）-----------------------------------------
+    // ---- land-route connected components (4-way flood) ---------------------------------
     std::vector<int> compOf(static_cast<size_t>(side) * side, -1);
     std::vector<std::vector<CellStruct> > compCells;
     const bool useActualSurface = config_.landType == RmLandType::Inland
@@ -2196,7 +2218,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
     if (compCells.empty())
         return false;
 
-    // ---- 选陆块：原点全在同一块就锁定它，否则取最大块 ----------------------
+    // ---- pick a land block: if all original points are in it, lock it; else take the largest --
     int target = -1;
     int originComp = -1;
     bool allSame = true;
@@ -2217,7 +2239,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
 
     const std::vector<CellStruct>& land = compCells[target];
 
-    // 陆块的高程跨度（日志用：这个陆块串起了几级台面）
+    // elevation span of the block (for the log: how many terraces this block strings together)
     int loLevel = 1000, hiLevel = -1000;
     for (size_t i = 0; i < land.size(); ++i)
     {
@@ -2229,19 +2251,22 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
             compCells.size(), target, static_cast<int>(land.size()),
             loLevel, hiLevel, allSame ? "YES" : "NO");
 
-    // ---- 枚举陆块内全部可放点：可通行、自身平、6x6 同高净空、在可见区内 ----
-    // 另加"离悬崖缓冲"：6x6 净空只保证基地车有一块同高平地，点仍可能紧挨崖
-    // 边（实测 rmg_20261003_185613 pt3：锚点自身平整，但北侧 3 格就是 L3 斜
-    // 坡、东侧贴着 L8 崖顶台地）。再要求以锚点为中心 kCliffClear 格内没有斜
-    // 坡(SlopeIndex!=0)、不可通行格(崖墙 Impassable) 或高差 >=2 的台地，让出
-    // 生点和悬崖之间留出一圈平地。
+    // ---- enumerate every placeable cell in the block: passable, flat itself, 6x6 equal-height
+    //      clearance, inside the visible area ----
+    // Plus a "cliff buffer": the 6x6 clearance only guarantees the MCV a flat patch at the same
+    // height, the point can still sit right at a cliff edge (measured rmg_20261003_185613 pt3:
+    // the anchor itself is flat, but 3 cells north is an L3 slope and the east side touches an
+    // L8 cliff-top plateau). So also require no slope (SlopeIndex != 0), no impassable cell
+    // (cliff wall) and no plateau with a height difference >= 2 within kCliffClear cells of the
+    // anchor, leaving a ring of flat ground between the start point and the cliff.
     const int kCliffClear = 4;
     const int visX = kVisibleOffsetX + 4;
     const int visY = kVisibleOffsetY + 4;
     const int visW = size_.width - 8;
     const int visH = size_.height - 8;
-    // 大岛屿硬约束：出生点必须能在陆路上 kCoastalSteps 步内走到海边（岛内湖泊
-    // /河流不计入）。海图（群岛/大岛屿群）与内陆/山地不加这条。
+    // Hard constraint for large islands: the start point must reach the sea overland within
+    // kCoastalSteps steps (inland lakes / rivers do not count). Sea maps (archipelago / team
+    // continent) and inland / mountainous do not add it.
     const bool needCoastal = (config_.landType == RmLandType::Continent);
     std::vector<int> coastalDist;
     if (needCoastal)
@@ -2252,11 +2277,12 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
     {
         const CellStruct picked = land[i];
         const MapCell* c = CellAt(picked.X, picked.Y);
-        // 锚点必须是纯可通行（Beach 只能当路面不能摆基地车），且自身是平格。
+    // The anchor must be purely passable (Beach is only a road surface - no MCV) and flat itself.
         if (c->Passability != PassabilityType_Passable || c->SlopeIndex != 0)
             continue;
-        // 6x6 同高净空：基地车展开需要一块与锚点同高程的平地，坡/崖只允许留在
-        // 这块净空之外（连通由泛洪保证，玩家仍可经坡走到别的台面）。
+    // 6x6 equal-height clearance: deploying the MCV needs a flat patch at the anchor's elevation;
+    // slopes / cliffs may only stay outside that patch (connectivity comes from the flood, so
+    // the player can still walk to another terrace over a ramp).
         if (!TileRectLevelClear(picked.X - kStartClearOuter, picked.Y - kStartClearOuter,
                                 kStartClearSize, kStartClearSize, false))
             continue;
@@ -2267,12 +2293,13 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
         if (!IsWithinUsableRect(picked, true, visX, visY, visW, visH))
             continue;
 
-        // 悬崖缓冲圈：圈内不得出现坡瓦 / 不可通行崖墙 / 高差 >=2。
+    // Cliff buffer ring: no ramp tile / impassable cliff wall / height difference >= 2 inside it.
         if (!IsCliffClearAround(picked, kCliffClear))
             continue;
 
-        // 靠海硬约束：走不到海（-1）或超出 kCoastalSteps 步一律作废换点。
-        // coastalDist 为空表示本轮没圈到外海（约束自动失效），此时不做过滤。
+    // Hard coastal constraint: cannot reach the sea (-1) or farther than kCoastalSteps -> reject
+    // the point and pick another. An empty coastalDist means no outer sea was enclosed this run
+    // (the constraint is disabled) and nothing is filtered.
         if (needCoastal && !coastalDist.empty())
         {
             const int steps = coastalDist[static_cast<size_t>(picked.X)
@@ -2291,7 +2318,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
         return false;
     }
 
-    // ---- 几何最远对 + 贪心最远分散（与旧版同算法，候选跨多个高程）----------
+    // ---- geometric farthest pair + greedy farthest spread (same algorithm as the old version, candidates span several elevations) --
     std::vector<CellStruct> picks;
     int bi = -1, bj = -1;
     double bd = -1.0;
@@ -2334,7 +2361,7 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
         return false;
     }
 
-    // ---- 清旧点写新点（路标索引 0..players-1 连续）------------------------
+    // ---- clear the old points, write the new ones (waypoint indices 0..players-1 contiguous) --
     for (size_t i = 0; i < startingPoints_.size(); ++i)
     {
         MapCell* old = CellAt(startingPoints_[i].coords.X,
@@ -2363,18 +2390,24 @@ bool RandomMapGenerator::RelocateStartingPointsLandConnected(int players)
 }
 
 // ---------------------------------------------------------------------------
-// 大岛屿群（RmLandType::TeamContinent）专用：两个岛均分出生点。
+    // Team continent (RmLandType::TeamContinent) only: split the start points between two islands.
 //
-// 这一型与其它地形都不同：**不做陆地连通要求**（"所有出生点彼此陆路可达"只是
-// 内陆、山地、大岛屿的规则），也不要求同一高程平面。只有两条规则：
-//   1. 出生点平均分摊到两块最大的陆地上（8 人 → 每岛 4 人；奇数时排前面的岛多 1）；
-//   2. 沿用大岛屿的"靠海"硬约束：陆路 kCoastalSteps 步内必须能走到外海。
-// 岛内仍用"几何最远对 + 贪心最远"把同岛的点拉开——那是全局偏好，不是连通规则。
+    // This type differs from every other terrain: it does **not require land connectivity**
+    // ("all start points reachable overland" is only the rule for inland / mountainous / large
+    // islands) and does not require one elevation plane. Only two rules:
+    //   1. spread the start points evenly over the two largest land masses (8 players -> 4 per
+    //      island; odd numbers give the first island one more);
+    //   2. keep the large-island "near the sea" hard constraint: reach the outer sea overland
+    //      within kCoastalSteps steps.
+    // Inside an island the "geometric farthest pair + greedy farthest" rule still spreads the
+    // points - that is a global preference, not a connectivity rule.
 //
-// 两块岛用与陆路连通完全相同的陆军口径 4 向泛洪找出（可通行/沙滩、同高直通、
-// 差 1 须有真坡），取格子数最大的两块；两块按外接框"先上后左"排序，排在前面的
-// 岛放前半批玩家（索引小的一批）。任一步凑不齐（岛太小、找不到靠海平地）返回
-// false，交调用方回退旧逻辑。
+    // Both islands are found with the very same land criterion and 4-way flood as land
+    // connectivity (passable / beach, equal height direct, difference 1 needs a real slope);
+    // take the two with the most cells, order them by bounding box "top first, then left", and
+    // give the first island the first batch of players (the lower indices). If any step cannot
+    // be completed (island too small, no coastal flat ground) return false and let the caller
+    // fall back to the old logic.
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
 {
@@ -2389,7 +2422,7 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
                 || c->Passability == PassabilityType_Beach);
     };
 
-    // 正交邻格是否属于同一条陆军陆路（与陆路连通版同口径）。
+    // Whether the orthogonal neighbour belongs to the same land route (same criterion as the land-connectivity version).
     const auto landEdge = [&](const MapCell* a, int nx, int ny) -> bool
     {
         if (nx < 0 || ny < 0 || nx >= side || ny >= side)
@@ -2407,7 +2440,7 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
         return false;
     };
 
-    // ---- 陆块 4 向泛洪 ----------------------------------------------------
+    // ---- 4-way flood of land blocks ----------------------------------------------
     std::vector<int> compOf(static_cast<size_t>(side) * side, -1);
     std::vector<std::vector<CellStruct> > compCells;
     for (int sy = 0; sy < side; ++sy)
@@ -2463,7 +2496,7 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
         return false;
     }
 
-    // ---- 取两个最大的陆块 --------------------------------------------------
+    // ---- take the two largest land blocks ----------------------------------------
     int isl[2] = { -1, -1 };
     for (size_t i = 0; i < compCells.size(); ++i)
     {
@@ -2486,7 +2519,7 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
         return false;
     }
 
-    // 外接框左上角（用于给两岛定序：先上后左）。
+    // Top-left corner of the bounding box (orders the two islands: top first, then left).
     const auto boxMin = [&](int id) -> CellStruct
     {
         int minX = 0x7FFFFFFF;
@@ -2517,12 +2550,13 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
     const int visW = size_.width - 8;
     const int visH = size_.height - 8;
 
-    // 靠海距离表（与大岛屿共用；为空表示本轮没圈到外海，靠海约束自动失效）。
+    // Coastal distance table (shared with large islands; empty = no outer sea this run, the constraint is disabled).
     std::vector<int> coastalDist = BuildCoastalDistance();
 
-    // 在某块岛内挑 count 个点：锚点纯可通行、自身平、6x6 同高净空、在可见区内、
-    // 离崖够远、且靠海；再按几何最远对 + 贪心最远拉开。点位只与本岛已选点比较，
-    // 不会跑到另一块岛那一侧去。
+    // Pick count points inside one island: anchor purely passable, flat itself, 6x6 equal-height
+    // clearance, inside the visible area, far enough from cliffs and near the sea; then spread
+    // them with the geometric farthest pair + greedy farthest rule. A point is only compared
+    // with the points already chosen on this island, so it never crosses to the other one.
     const auto spreadOnIsland =
         [&](const std::vector<CellStruct>& island, int count,
             std::vector<CellStruct>& out) -> bool
@@ -2615,7 +2649,7 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
         return false;
     }
 
-    // ---- 清旧点写新点（路标索引 0..players-1 连续）------------------------
+    // ---- clear the old points, write the new ones (waypoint indices 0..players-1 contiguous) --
     for (size_t i = 0; i < startingPoints_.size(); ++i)
     {
         MapCell* old = CellAt(startingPoints_[i].coords.X,
@@ -2648,15 +2682,18 @@ bool RandomMapGenerator::RelocateStartingPointsTwoIslands(int players)
 // ---------------------------------------------------------------------------
 // RelocateStartingPointsOneIslandEach [port-only]
 //
-// 群岛（RmLandType::Archipelago）专用：出生点改成"一岛一点"。
+    // Archipelago (RmLandType::Archipelago) only: one start point per island.
 //
-//   * 陆地按陆军口径 4 向泛洪成一块块岛，按格子数从大到小取前 min(玩家人数,
-//     岛数) 块，每块放**恰好一个**出生点；岛数多于玩家人数时多出来的不管。
-//   * 不做陆地连通要求、不要求同一高程平面、**不要求靠海**。
-//   * 岛内锚点沿用各路径共用口径（可通行 + 自身平 + 6x6 同高净空 + 在可见区内
-//     + 离崖 4 格）；某岛严格口径找不到时依次放宽到"可通行 + 自身平 + 可见区
-//     内"、再到"可通行"，尽量保证每岛都有点。
-//   * 岛数少于玩家人数时凑不齐，返回 false 交调用方回退旧逻辑。
+    //   * Land is flooded with the land criterion into islands, 4-way; take the largest
+    //     min(players, island count) blocks by cell count and place **exactly one** start point
+    //     on each; islands beyond the player count are ignored.
+    //   * No land-connectivity requirement, no equal-elevation plane, **no coastal requirement**.
+    //   * The anchor follows the shared criterion (passable + flat itself + 6x6 equal-height
+    //     clearance + inside the visible area + 4 cells from a cliff); when an island has no
+    //     such cell, relax step by step to "passable + flat + visible area" and then to
+    //     "passable", so every island gets a point if at all possible.
+    //   * Fewer islands than players cannot be satisfied: return false so the caller falls back
+    //     to the old logic.
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
 {
@@ -2671,7 +2708,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
                 || c->Passability == PassabilityType_Beach);
     };
 
-    // 正交邻格是否属于同一条陆军陆路（与陆路连通版同口径）。
+    // Whether the orthogonal neighbour belongs to the same land route (same criterion as the land-connectivity version).
     const auto landEdge = [&](const MapCell* a, int nx, int ny) -> bool
     {
         if (nx < 0 || ny < 0 || nx >= side || ny >= side)
@@ -2689,7 +2726,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
         return false;
     };
 
-    // ---- 陆块 4 向泛洪 ----------------------------------------------------
+    // ---- 4-way flood of land blocks ----------------------------------------------
     std::vector<int> compOf(static_cast<size_t>(side) * side, -1);
     std::vector<std::vector<CellStruct> > compCells;
     for (int sy = 0; sy < side; ++sy)
@@ -2745,7 +2782,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
         return false;
     }
 
-    // ---- 按格子数从大到小挑出前 players 块岛 ------------------------------
+    // ---- pick the first players islands, largest cell count first -----------------
     std::vector<char> used(compCells.size(), 0);
     std::vector<int> order;
     order.reserve(static_cast<size_t>(players));
@@ -2782,7 +2819,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
             && IsCliffClearAround(picked, kCliffClear);
     };
 
-    // ---- 每岛恰好一个点 ----------------------------------------------------
+    // ---- exactly one point per island --------------------------------------------
     std::vector<CellStruct> picks;
     picks.reserve(static_cast<size_t>(players));
     for (int k = 0; k < players; ++k)
@@ -2803,7 +2840,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
         }
         for (size_t i = 0; i < island.size() && !found; ++i)
         {
-            // 放宽一档：可通行 + 自身平 + 在可见区内。
+    // Relax one step: passable + flat itself + inside the visible area.
             const MapCell* c = CellAt(island[i].X, island[i].Y);
             if (c->Passability == PassabilityType_Passable && c->SlopeIndex == 0
                 && IsWithinUsableRect(island[i], true, visX, visY, visW, visH))
@@ -2814,7 +2851,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
         }
         for (size_t i = 0; i < island.size() && !found; ++i)
         {
-            // 再放宽一档：只要是能站人的陆地格。
+    // Relax once more: any land cell a unit can stand on.
             const MapCell* c = CellAt(island[i].X, island[i].Y);
             if (c->Passability == PassabilityType_Passable)
             {
@@ -2832,7 +2869,7 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
         picks.push_back(chosen);
     }
 
-    // ---- 清旧点写新点（路标索引 0..players-1 连续）------------------------
+    // ---- clear the old points, write the new ones (waypoint indices 0..players-1 contiguous) --
     for (size_t i = 0; i < startingPoints_.size(); ++i)
     {
         MapCell* old = CellAt(startingPoints_[i].coords.X,
@@ -2860,15 +2897,16 @@ bool RandomMapGenerator::RelocateStartingPointsOneIslandEach(int players)
     return true;
 }
 
-// 出生点阶段内部的连通性校正：把所有出生点收拢到最大的同高可行走平面。
+    // Connectivity correction inside the start-point stage: gather every start point onto the largest same-height walkable plane.
 void RandomMapGenerator::EnsureStartingPointsConnected()
 {
     const int players = config_.playerCount;
     if (players <= 1 || static_cast<int>(startingPoints_.size()) <= 1)
-        return;   // 0/1 个点谈不上互相连通
+    return;   // 0 or 1 points cannot be interconnected
 
-    // [port-only] 群岛（Archipelago）单独一套：一岛一点 —— 取最大的 min(玩家人数,
-    // 岛数) 块陆岛各放一个点。不要求靠海、不做陆地连通/同高平面要求。失败时回退。
+    // [port-only] Archipelago has its own path: one point per island - take the largest
+    // min(players, island count) land islands and put one point on each. No coastal requirement,
+    // no land-connectivity / equal-plane requirement. Falls back on failure.
     const int landType = static_cast<int>(config_.landType);
     if (landType == static_cast<int>(RmLandType::Archipelago)
         && RelocateStartingPointsOneIslandEach(players))
@@ -2876,19 +2914,22 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
         return;
     }
 
-    // [port-only] 大岛屿群（TeamContinent）单独一套：出生点平均分摊到两块最大的
-    // 陆地上，**不做陆地连通要求**（"彼此陆路可达"只是内陆/山地/大岛屿的规则），
-    // 也不要求同一高程平面；只保留与大岛屿共有的靠海约束。失败时回退旧逻辑。
+    // [port-only] Team continent has its own path: split the start points evenly over the two
+    // largest land masses, **no land-connectivity requirement** ("reachable overland" is only
+    // the rule for inland / mountainous / large islands) and no equal-elevation plane; only the
+    // coastal constraint shared with large islands stays. Falls back to the old logic on failure.
     if (landType == static_cast<int>(RmLandType::TeamContinent)
         && RelocateStartingPointsTwoIslands(players))
     {
         return;
     }
 
-    // [port-only] 三种陆地型（大岛屿/内陆/山地）：出生点不强制在同一高程平面
-    // 上，只要彼此可经真实斜坡陆路连通即可（可一个在崖上一个在崖下）。群岛保持
-    // 旧的"同一同高平面"机制不变。新版失败时（极小概率：一个陆块里实在凑不齐
-    // 全部玩家的 6x6 平地）回退旧逻辑，绝不比旧版差。
+    // [port-only] Three land types (large island / inland / mountainous): start points need not
+    // share one elevation plane, they only have to be connected overland through real slopes
+    // (one may be above a cliff and one below). Archipelago keeps the old "one same-height
+    // plane" mechanism unchanged. The new path falls back to the old logic on failure (very
+    // unlikely: one land block simply cannot hold a 6x6 flat patch for every player), so it is
+    // never worse than the old one.
     if ((landType == static_cast<int>(RmLandType::Continent)
          || landType == static_cast<int>(RmLandType::Inland)
          || landType == static_cast<int>(RmLandType::Mountainous))
@@ -2901,7 +2942,7 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
     static const int16_t kDX[4] = { 0, 1, 0, -1 };
     static const int16_t kDY[4] = { -1, 0, 1, 0 };
 
-    // ---- 同高正交连通分块 ------------------------------------------------
+    // ---- same-height orthogonal connected components -----------------------------
     std::vector<int> blockOf(static_cast<size_t>(side) * side, -1);
     std::vector<std::vector<CellStruct> > blockCells;
     for (int sy = 0; sy < side; ++sy)
@@ -2953,7 +2994,7 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
         }
     }
 
-    // ---- 记录原点是否已连通（仅用于日志）；无论是否连通都要重选以拉远距离 --
+    // ---- record whether the original points are already connected (log only); reselect either way to spread them further --
     int commonBlock = -1;
     bool allSame = true;
     for (size_t i = 0; i < startingPoints_.size(); ++i)
@@ -2979,10 +3020,12 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
             allSame ? "YES" : "NO",
             (commonBlock >= 0 ? static_cast<int>(blockCells[commonBlock].size()) : 0));
 
-    // ---- 选定用来放全部玩家的连通平面 ------------------------------------
-    // 优先锁定"原点已经共同所在的那个平面"：只在其内把点拉到最远，绝不把玩家
-    // 搬到另一块（哪怕更大的）台地——否则会改变出生地形、且新平面未必安全。
-    // 只有当原点分散在不同平面（不连通）时，才回退到能容纳全部玩家的最大平面。
+    // ---- choose the connected plane that will hold every player -------------------
+    // Prefer the plane the original points already share: pull them as far apart as possible
+    // inside it and never move a player to another (even larger) terrace - that would change
+    // the spawn terrain and the new plane is not necessarily safe. Only when the original
+    // points are spread over different (unconnected) planes fall back to the largest plane that
+    // can hold every player.
     int best = -1;
     if (allSame && commonBlock >= 0
         && static_cast<int>(blockCells[commonBlock].size()) >= players)
@@ -3008,17 +3051,18 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
     const std::vector<CellStruct>& plane = blockCells[best];
     const int planeLevel = CellAt(plane[0].X, plane[0].Y)->Level;
 
-    // ---- 枚举平面内全部 6×6 净地格作为候选（不随机限量）------------------
-    // 连通是硬约束，在此前提下要让玩家点尽量远，就必须在整块连通平面的所有能放
-    // 建筑的格子里挑几何最远的，而不是只在一小撮随机样本里挑（那样抽不到平面
-    // 两端，点会挤在一起）。
+    // ---- enumerate every 6x6 free cell of the plane as a candidate (no random subset) --
+    // Connectivity is a hard constraint, so to spread the players as far as possible the
+    // geometric extremes have to be picked from every buildable cell of the whole plane, not
+    // from a small random sample (that never reaches the two ends of the plane and the points
+    // bunch up).
     const int visX = kVisibleOffsetX + 4;
     const int visY = kVisibleOffsetY + 4;
     const int visW = size_.width - 8;
     const int visH = size_.height - 8;
-    // 与陆路版同一圈悬崖缓冲，保证回退到同高平面时也不会把点放到崖边。
+    // The same cliff buffer ring as the land-route version, so falling back to the equal-height plane never puts a point at a cliff edge.
     const int kCliffClear = 4;
-    // 大岛屿 + 大岛屿群硬约束在回退路径上同样生效：点必须靠海。
+    // The hard constraints of large island and team continent apply on the fallback path too: the point must be near the sea.
     const bool needCoastal = (config_.landType == RmLandType::Continent
                               || config_.landType == RmLandType::TeamContinent);
     std::vector<int> coastalDist;
@@ -3041,8 +3085,9 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
             continue;
         if (!IsCliffClearAround(picked, kCliffClear))
             continue;
-        // 靠海硬约束（大岛屿）：走不到海或超出 kCoastalSteps 步一律作废。
-        // coastalDist 为空表示本轮没圈到外海（约束自动失效），此时不做过滤。
+    // Hard coastal constraint (large islands): cannot reach the sea or farther than kCoastalSteps
+    // -> reject. An empty coastalDist means no outer sea was enclosed this run (the constraint is
+    // disabled) and nothing is filtered.
         if (needCoastal && !coastalDist.empty())
         {
             const int steps = coastalDist[static_cast<size_t>(picked.X)
@@ -3059,7 +3104,7 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
         return;
     }
 
-    // ---- 最远分散选 players 个 -------------------------------------------
+    // ---- spread and pick 'players' points ----------------------------------------
     std::vector<CellStruct> picks;
     int bi = -1, bj = -1;
     double bd = -1.0;
@@ -3102,7 +3147,7 @@ void RandomMapGenerator::EnsureStartingPointsConnected()
         return;
     }
 
-    // ---- 清旧点写新点（路标索引 0..players-1 连续）-----------------------
+    // ---- clear the old points, write the new ones (waypoint indices 0..players-1 contiguous) --
     for (size_t i = 0; i < startingPoints_.size(); ++i)
     {
         MapCell* old = CellAt(startingPoints_[i].coords.X,
@@ -3182,9 +3227,11 @@ void RandomMapGenerator::SeedRegionFromCell(MapCell* seedCell, int movementZone,
     std::vector<CellStruct> pending;
     pending.push_back(CellStruct{ seedX, seedY });                 // 0x5944e0
 
-    // 连通判据严格沿用游戏自己的移动分量（与原版 sub_594420 完全一致）：8 邻域、
-    // Passable 且 GetMoveError 等于参考分量。放宽重圈只降低后续的区域大小门槛，
-    // 绝不改变连通判据——否则会把游戏单位实际走不通的相邻格误判成连通。
+    // The connectivity criterion follows the game's own movement components exactly (identical
+    // to vanilla sub_594420): 8-neighbourhood, Passable and GetMoveError equal to the reference
+    // component. Relaxing the ring only lowers the later region-size thresholds; it never
+    // changes the connectivity criterion - otherwise cells the game's units cannot actually
+    // walk between would be misjudged as connected.
     while (!pending.empty())
     {
         const CellStruct cur = pending.back();                     // 0x594503
@@ -3717,8 +3764,9 @@ bool RandomMapGenerator::GiveRegionATechBuilding(MapRegion* region)
         static_cast<size_t>(typeIndex)];
 
     // ---- 2. up to 100 attempts (0x5954bb - 0x595647) ----------------------
-    // [port-only] 先要求 1 格平坦围裙（避开刻区域阶段已存在的悬崖斜坡）；100
-    // 次都找不到再用原版仅看地基的规则兜底，保证不比原版少放建筑。
+    // [port-only] First require a one-cell flat apron (avoiding the cliff slopes that already
+    // exist when the area is carved); if 100 attempts fail, fall back to vanilla's
+    // foundation-only rule so no building is dropped.
     const int cellCount = static_cast<int>(region->cells.size());
     for (int pass = 0; pass < 1; ++pass)
     {
@@ -4007,8 +4055,9 @@ bool RandomMapGenerator::PaintStartingPointTerrain()
                 i, start.X, start.Y, painted);
     }
 
-    // 诊断：对每一对出生点，检查二者之间能否沿"占位/可通行同高"格连通，
-    // 以及路径中点是否被任一 byte69 保护区覆盖。
+    // Diagnostic: for every pair of start points, check whether they are connected along
+    // "placeholder / passable, same height" cells, and whether the middle of the path is
+    // covered by any byte69 protected zone.
     if (startingPointCount_ >= 2)
     {
         static const int16_t pDX[4] = { 0, 1, 0, -1 };

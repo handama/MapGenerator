@@ -1,4 +1,4 @@
-    void DirectionWindowReview()
+﻿    void DirectionWindowReview()
     {
         using namespace MapGenConnections;
         using Point=std::pair<double,double>;

@@ -1,4 +1,4 @@
-    void RaisedCliffPocket264919312()
+﻿    void RaisedCliffPocket264919312()
     {
         using namespace MapGenConnections;
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(123,0,100,78);

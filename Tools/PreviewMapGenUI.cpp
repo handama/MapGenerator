@@ -1,4 +1,4 @@
-// Resource-only UI verification: the editor extension is never executed.
+﻿// Resource-only UI verification: the editor extension is never executed.
 #include <windows.h>
 #include <commctrl.h>
 #include <filesystem>

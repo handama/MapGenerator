@@ -1,4 +1,4 @@
-    int RampReachableWaterIslands(RandomMapGenerator& map)
+﻿    int RampReachableWaterIslands(RandomMapGenerator& map)
     {
         using namespace MapGenConnections;
         const auto scene=map.CaptureTerrainConnections();

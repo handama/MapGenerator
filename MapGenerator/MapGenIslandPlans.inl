@@ -1,4 +1,4 @@
-// Native island rings measured from complete, audited temperate layouts.
+﻿// Native island rings measured from complete, audited temperate layouts.
 // Coordinates are local to the upper-left corner of the plan. C/W/S/R
 // identify cliff, wet cliff, shore and ramp slots in the active theatre.
 // The floor rows describe only uncovered cells: H is the upper floor,

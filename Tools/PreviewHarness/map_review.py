@@ -1,4 +1,4 @@
-"""Whole-map generation and native terrain previews in a desktop window."""
+"""地图生成器：整图生成，并在地编之外预览原生地形渲染。"""
 
 import os
 import queue
@@ -74,7 +74,7 @@ class MapReview:
         self.root.after(80, self.poll)
 
     def build_ui(self):
-        self.root.title("地图生成审查")
+        self.root.title("地图生成器")
         self.root.geometry("1240x790")
         self.root.minsize(1040, 710)
         self.root.configure(background=BG)
@@ -179,7 +179,7 @@ class MapReview:
         review.rowconfigure(5, weight=1)
         header = ttk.Frame(review)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        ttk.Label(header, text="成图审查", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="成图预览", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="打开批次目录", command=self.open_batch).pack(side="right")
         self.progress = ttk.Progressbar(review, mode="determinate")
         self.progress.grid(row=1, column=0, sticky="ew")

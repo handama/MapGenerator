@@ -1,4 +1,4 @@
-#pragma once
+๏ปฟ#pragma once
 
 #include <cstdint>
 #include <cstddef>
@@ -731,10 +731,18 @@ struct OverlayTypeInfo
     bool isARock;               // "IsARock="
     bool isRubble;              // "IsRubble="
 
+    // The overlay's radar colour, "RadarColor=R,G,B" (ore types may take theirs
+    // from [Riparius]/[Cruentus]/[Vinifera]/[Aboreus] "MinimapColor=" instead).
+    // The map preview (FA2sp SaveMap.cpp) paints the cell with this colour.
+    unsigned char radarR;
+    unsigned char radarG;
+    unsigned char radarB;
+
     OverlayTypeInfo()
         : present(false), landType(0), tiberium(false)
         , noUseTileLandType(false), crushable(false), wall(false)
         , isARock(false), isRubble(false)
+        , radarR(0), radarG(0), radarB(0)
     {}
 };
 
@@ -1187,6 +1195,11 @@ public:
     // The host points this at the game directory, which is where FA2 loaded
     // them from, so every INI lookup resolves to the same file the editor used.
     static std::wstring s_gameIniDir;
+
+    // [port] Folder holding the per-theater TMP tile art (the "Tile resources"
+    // tree: <dir>\<theater>\<name><nn>.tem), with a trailing backslash. Empty =
+    // the tree two levels above the executable, where the project keeps it.
+    static std::wstring s_tileArtDir;
 
     // Resolve one of the game's INI files. Tries s_gameIniDir first, then the
     // standalone tool's candidate list (exe folder, one and two levels up, the
@@ -1760,7 +1773,7 @@ public:
 
     // ????????(StraightRampAt ?????? BuildCliffPlateaus ???
     // ????????,???????????????):
-    //   RampCorridorFits     t?[-half,half] ื n?[-2,6] ??????;
+    //   RampCorridorFits     t?[-half,half] ร— n?[-2,6] ??????;
     //   RampBuilderBlockRect ?? Builder4..7 ????????(??????)?
     bool RampCorridorFits(int hx, int hy, int nx, int ny, int half,
                           int highLevel, int ownerId, int targetId,
@@ -1950,6 +1963,10 @@ public:
     // see MapGenRadar.cpp.
     void ComputeRadarImage();
 
+    // Writes the frame above as a PNG. The command-line tool's --radar option is
+    // the only caller; false when the frame is empty or GDI+ fails.
+    bool SaveRadarPreview(const wchar_t* path) const;
+
     // The last stage, "RMG: Done" (0x59947E - 0x59951A): the 100% progress tick,
     // the "RMG: Done" banner and the teardown of the local progress bar. The port
     // has a UI instead of a dialog, so it is implemented as the local path: the
@@ -1985,7 +2002,12 @@ public:
     // Set true only when reproducing a generation bug.
     static bool s_bDiagLogEnabled;
     static int s_connectionCheckFailures; // Opt-in native QA differential checks.
+    // The DiagLog macro (MapGenDiag.h) expands to the same name; keep the
+    // declaration from being rewritten by it.
+#pragma push_macro("DiagLog")
+#undef DiagLog
     static void DiagLog(const char* fmt, ...);
+#pragma pop_macro("DiagLog")
 
     // Step 1 of that stage - sub_594B50 (0x594B50). Picks the regions the
     // starting points sit in; see MapGenStartpoint.cpp for the phases.
@@ -2178,7 +2200,7 @@ public:
     // branch, the finish expansion and the rollback (5.7-5.9) with both of
     // the canyon's primitives (FindCandidateCenter, ExpandWaterBody) landed -
     // the whole chain now consumes RNG as vanilla does.
-    // Full annotated walkthrough: sub_59C580_??.md ง5.2 - ง5.9.
+    // Full annotated walkthrough: sub_59C580_??.md ยง5.2 - ยง5.9.
     //   startXY      packed start coords (low16 X, high16 Y);
     //                (0,0) = automatic mode (random edge start), used by
     //                the top-level call; nonzero = specified start
@@ -2342,7 +2364,7 @@ public:
     //                           anchor = the river's start cell - outputs
     //                           discarded
     //   delta fan   (0x59ec6a): density 0.003, flag 0 - outputs are the fan
-    //                           center (doc ง7 X_11 / v123)
+    //                           center (doc ยง7 X_11 / v123)
     // The routine also mutates the work array: it stamps the generation code
     // on every absorbed cell (data[14]), sets the ring marker (byte 75) and
     // the visited marker (byte 15), and - when flag != 0 - walks the leftover
@@ -2530,7 +2552,7 @@ private:
     double RegionNodePriority(CellStruct seed, CellStruct cell, double angle);
     void ReseedRegions();              // sub_58EF10  re-seed + adjacency + ramps
     // sub_579010 - one recursive step of the "fill the depressions" pass
-    // ReseedRegions runs over the whole diamond (ง12.6.1 of the project notes).
+    // ReseedRegions runs over the whole diamond (ยง12.6.1 of the project notes).
     // Its only `return 0` sits behind `mode != -1`, so with the -1 the caller
     // passes it always answers 1.
     bool CliffPass(MapCell* cell, int mode);
@@ -3007,7 +3029,7 @@ private:
                             // the river / lake budget. Grown by the river step
                             // count on success (sub_59D510 0x59e525) and read
                             // by the lake budget (sub_59C920 0x59c970, doc
-                            // ง6.1). Reset per map alongside baseLevel_.
+                            // ยง6.1). Reset per map alongside baseLevel_.
     int  genCode_;          // RMG this[194]: generation code, ++ per successful
                             // patch; generators enter with 1; reset to 0 at the
                             // end of sub_598960 (0x5993b5)
@@ -3359,4 +3381,7 @@ private:
 // bits (MapGenAtanTable.h); std::atan differs by 1-14 float ULP and desyncs the
 // region-growth and river-shore geometry.
 double TableAtan(double x);
-
+// DiagLog(...) and the RMG_DIAGNOSTICS / RMG_DEV switches every source file
+// uses. Included at the end: the class above declares a member of the same
+// name, guarded with push_macro / pop_macro.
+#include "MapGenDiag.h"

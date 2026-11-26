@@ -1,4 +1,4 @@
-    struct FrozenRiverFall
+﻿    struct FrozenRiverFall
     {
         using Site = RandomMapGenerator::RiverFallSite;
         static constexpr int z = 4, firstX = 28, lastX = 118, bankY = 72, width = 8, depth = 4;

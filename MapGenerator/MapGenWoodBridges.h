@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <utility>
 
 // Verified against both maximal-length examples in the user's map. The

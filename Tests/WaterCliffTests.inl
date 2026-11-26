@@ -1,4 +1,4 @@
-    std::unique_ptr<RandomMapGenerator> WaterCliffTeachingMap()
+﻿    std::unique_ptr<RandomMapGenerator> WaterCliffTeachingMap()
     {
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(317);
         cfg.overrideMapWidth=cfg.overrideMapHeight=80;cfg.connectivity=100;

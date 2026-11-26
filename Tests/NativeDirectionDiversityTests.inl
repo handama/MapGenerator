@@ -1,4 +1,4 @@
-    void NativeDirectionDiversity()
+﻿    void NativeDirectionDiversity()
     {
         using Point=std::pair<double,double>;
         Check(MapGenPathStyle::DirectionRunExcess({{0,0},{3,0},{6,0}},6)==0

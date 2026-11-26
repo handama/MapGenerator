@@ -1,4 +1,4 @@
-    void WaterfallRampPorts()
+﻿    void WaterfallRampPorts()
     {
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(869380406u,0,100,60);
         cfg.overrideMapWidth=100;cfg.overrideMapHeight=150;

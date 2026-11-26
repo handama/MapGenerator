@@ -134,6 +134,7 @@ void RandomMapGenerator::MakeRegions()
     bool assembled = AssembleRegionTerrain(true, &plannedBend);
     timing.Mark("first-layout");
     if (!assembled && !beforeRegions_.cells.empty()) {
+#if RMG_DEV
         if (GetEnvironmentVariableA("RMG_CAPTURE_PLATEAU_RETRY", nullptr, 0)) {
             const auto path = outputDir_ + L"plateau-contact-rejected-" + std::to_wstring(config_.mapRngSeed) + L".state";
             std::ofstream output(path.c_str());
@@ -149,6 +150,7 @@ void RandomMapGenerator::MakeRegions()
                     << cell.overlay << ' ' << cell.overlayData << '\n';
             }
         }
+#endif
         // A dry extension can interfere with an already fitted shoreline.
         // Keep the validated coastal contour and rebuild only the dry layout
         // before considering a wholly different coast.
@@ -282,22 +284,18 @@ bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* planne
         TrimUnwallableCliffRim();
         EnforceMaxLevelStep();
         timing.Mark("smooth-height-field");
-        // [SNAPSHOT-OFF] SaveStageSnapshot("RebuildRegionBodies");
         ReseedRegions();                            // 0x598d67  sub_58EF10
         timing.Mark("reseed-regions");
         profile("region-layout");
-        // [SNAPSHOT-OFF] SaveStageSnapshot("ReseedRegions");
 
         // After carving the initial ramps, add crossings between plateaux
         // still separated by cliffs. This runs before spawn placement, so
         // inter-region access must be established explicitly here.
         ConnectRegions();
         timing.Mark("connect-regions");
-        // [SNAPSHOT-OFF] SaveStageSnapshot("ConnectRegions");
 
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
         PlaceRiverbankRamps();
-        // [SNAPSHOT-OFF] SaveStageSnapshot("FixCliffLevels");
 
         // ConnectRegions handles connected areas of at least 200 cells, and
         // the ramp quota can leave small plateaux uncovered. FixCliffLevels
@@ -325,11 +323,8 @@ bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* planne
         }
 
         PlaceCliffs();                              // 0x598d7b  sub_578E60
-        // [SNAPSHOT-OFF] SaveStageSnapshot("PlaceCliffs");
         CorrectCliffTiles();                        // 0x598d82  sub_5A17F0
-        // [SNAPSHOT-OFF] SaveStageSnapshot("CorrectCliffTiles");
         RepairCliffPieces();                        // port-only swallowed-piece repair
-        // [SNAPSHOT-OFF] SaveStageSnapshot("RepairCliffPieces");
 
         // Resolve seams after repairing cliff pieces. Retire incomplete
         // images as a whole and fill exposed cells with green ground before
@@ -337,7 +332,6 @@ bool RandomMapGenerator::AssembleRegionTerrain(bool allowBentBanks, bool* planne
         ResolveTerrainSeams();
         timing.Mark("cliff-images-and-seams");
         profile("cliff-images");
-        // [SNAPSHOT-OFF] SaveStageSnapshot("ResolveTerrainSeams");
     } else {
         ReserveCoreHighway();
     }

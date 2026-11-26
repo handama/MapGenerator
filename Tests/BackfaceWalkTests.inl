@@ -1,4 +1,4 @@
-    void BackfaceWalkability()
+﻿    void BackfaceWalkability()
     {
         using namespace MapGenConnections;
         Snapshot route;

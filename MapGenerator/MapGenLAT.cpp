@@ -505,10 +505,10 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
                                    static_cast<uint32_t>(packed) >> 16);
         MapCell* cell = CellAt(ovX, ovY);
 
-        // [移植侧] 出生点净场 6x6 内不放这种随机地面 overlay（168..177，
-        // FA2 里表现为沙地上的碎石/土堆，即用户在 (109,111) 看到的"岩石"）。
-        // 跳过本格继续重抽，不影响别处 overlay 数量目标。
-        // 科技建筑地基格同样不铺：地基上不能有任何覆盖物。
+        // [port side] This kind of random ground overlay (168..177 - what FA2 shows as
+        // rubble / mounds on sand, the "rocks" the user saw at (109,111)) is not placed
+        // inside the 6x6 start-point clearing. Skipping the cell and re-rolling leaves
+        // the overlay count targets elsewhere untouched. Tech-building foundation cells
         if (IsStartClearArea(ovX, ovY) || reserved.count({ovX, ovY})
             || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
             continue;
@@ -750,12 +750,12 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
             if (cell->SlopeIndex != 0 || reserved.count({x,y})
                 || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
                 continue;
-            // [移植侧] 岩石种子不选在出生点净场 6x6 内。
+            // [port side] A rock seed is never picked inside the 6x6 start-point clearing.
             if (IsStartClearArea(x, y))
                 continue;
-            // [移植侧] 岩石种子不选在科技建筑地基上（扩散时对地基格另有
-            // 拦截，见 PlaceBlob；种子本身在扩散循环外，必须在这里挡掉，
-            // 否则岩石地砖会直接盖到建筑下）。
+            // [port side] A rock seed is never picked on a tech-building foundation. The
+            // spread loop blocks foundation cells in PlaceBlob, but the seed itself is
+            // chosen outside that loop, so it has to be blocked here - otherwise the rock
             if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0)
                 continue;
 
@@ -779,7 +779,7 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
             // since +0x3C is cleared per call and only compared for equality.
             PlaceBlob(cell, roughTileIndex_, F2I64(size),
                       cell->MapCoords + (static_cast<int>(y) << 9), false, reserved,
-                      /*avoidStartClear=*/true);   // [移植侧] 岩石避开出生点
+                      /*avoidStartClear=*/true);   // [port side] rocks avoid the start points
         }
     }
 
@@ -904,9 +904,9 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
         const int16_t cy = static_cast<int16_t>(
                                static_cast<uint32_t>(packed) >> 16);
 
-        // [移植侧] 岩石 blob 不盖出生点净场格，也不盖科技建筑地基格（扩散
-        // 候选在下面的邻居循环里已排除地基格，但种子格不在候选循环内，要在
-        // 这里一并挡住）。跳过盖章但继续扩散邻居。
+        // [port side] A rock blob covers neither start-clearing cells nor tech-building
+        // foundation cells. The spread candidates below already exclude foundation
+        // cells, but the seed cell is not part of that loop, so it is blocked here as
         const bool stampBlocked
             = (avoidStartClear && IsStartClearArea(cx, cy))
            || ((CellAt(cx, cy)->AltFlags & AltCellFlags_ContainsBuilding) != 0);
@@ -919,7 +919,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
             const int16_t ny = static_cast<int16_t>(cy + kDirY[k]);
             if (!CellExists(nx, ny))
                 continue;
-            // [移植侧] 岩石 blob 不把净场格纳入候选，岩石不会漫进出生区。
+            // [port side] Clearing cells never enter the candidate set, so rocks cannot creep into the start area.
             if (avoidStartClear && IsStartClearArea(nx, ny))
                 continue;
 
@@ -1273,32 +1273,32 @@ int RandomMapGenerator::ScatterTrees(MapCell* cell, int count,
 }
 
 // ---------------------------------------------------------------------------
-// PruneTerrainTrees - 移植侧：最终瓦片定型后剔除放错位置的树。
+// PruneTerrainTrees - [port side]: drop misplaced trees once the final tiles
 //
-// 为什么放在第 4 次 RecalculateCellAttributes 之后：种树（ScatterTrees）在
-// CreateLATs 阶段，那时悬崖 / 水体多格大片 footprint 内的覆盖格还是
-// 0xFFFF（"被多格片占位"），与真正的空地 tile 0 无法区分，树会被种进这些
-// 格；等多格片落定，它们就是水面或悬崖墙。只有在所有瓦片定型后按最终格
-// 属性判定才能可靠剔除。
+// Why after the fourth RecalculateCellAttributes: ScatterTrees runs in the
+// CreateLATs stage, when the covered cells inside multi-cell cliff / water
+// footprints are still 0xFFFF ("taken by a multi-cell piece") and cannot be
+// told apart from a genuine empty tile 0, so trees are planted on cells that
+// later turn out to be water or a cliff wall. Only once every tile is final
 //
-// 剔除规则（只作用于 TREE01..25，TIBTRE 矿树不动）：
-//   1. 格不存在 / tile == 0xFFFF（多格片覆盖，非可站立地面）；
-//   2. 水面格（IsWaterTile）；
-//   3. 真悬崖墙格：CliffSet（shoreTileIndex_ 起 40 宽）或 WaterCliffs
-//      （waterCliffsIndex_ 起 28 宽）。坡一律保留——RampBase / CliffRamps /
-//      RampSmooth 都是可行走坡面，不在剔除区间内。
-//   4. 出生点周围少放：切比雪夫距离 <= kTreeClearRadius（2）的全删，给开局
-//      建筑留地；kTreeClearRadius < d <= kTreeSparseRadius（5）的按棋盘格
-//      （x+y 为偶）删掉一半做稀疏；更远不动。
+// Pruning rules (TREE01..25 only - TIBTRE ore trees are left alone):
+//   1. the cell does not exist, or tile == 0xFFFF (multi-cell piece, not standable ground);
+//   2. a water cell (IsWaterTile);
+//   3. a genuine cliff wall: CliffSet (40 wide from shoreTileIndex_) or
+//      WaterCliffs (28 wide from waterCliffsIndex_). Slopes are always kept -
+//      RampBase / CliffRamps / RampSmooth are walkable surfaces and lie outside
+//   4. thin them out around the start points: every cell within a Chebyshev
+//      distance <= kTreeClearRadius (2) goes, leaving room for the opening
+//      buildings; kTreeClearRadius < d <= kTreeSparseRadius (5) keeps every
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::PruneTerrainTrees()
 {
-    static const int kTreeClearRadius  = 2;   // 出生点四周此距离内不放树
-    static const int kTreeSparseRadius = 5;   // 到此距离内做棋盘格稀疏
+    static const int kTreeClearRadius  = 2;   // no trees within this distance of a start point
+    static const int kTreeSparseRadius = 5;   // checkerboard thinning up to this distance
 
     const auto isTreeObject = [](const char* name) -> bool
     {
-        // 仅 TREE01..TREE25；TIBTRE01..03 前缀是 "TIBT"，不会命中。
+        // TREE01..TREE25 only; the TIBTRE01..03 prefix is "TIBT", so they never match.
         return name != nullptr
             && std::strncmp(name, "TREE", 4) == 0
             && name[4] >= '0' && name[4] <= '9';
@@ -1307,24 +1307,24 @@ void RandomMapGenerator::PruneTerrainTrees()
     const auto onBlockingTerrain = [&](MapCell* c) -> bool
     {
         if (c == nullptr)
-            return true;                       // 格不存在
+            return true;                       // the cell does not exist
         const int tile = c->IsoTileTypeIndex;
         if (tile == 0xFFFF)
-            return true;                       // 多格片覆盖格
+            return true;                       // covered by a multi-cell piece
         if (IsWaterTile(c))
-            return true;                       // 水面
+            return true;                       // water
         if (shoreTileIndex_ != -1
             && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40)
-            return true;                       // CliffSet 悬崖墙（40 宽）
+            return true;                       // a CliffSet wall (40 wide)
         if (waterCliffsIndex_ != -1
             && tile >= waterCliffsIndex_ && tile < waterCliffsIndex_ + 28)
-            return true;                       // WaterCliffs 水崖（28 宽）
-        return false;                          // 含坡：RampBase/CliffRamps/...
+            return true;                       // a WaterCliffs tile (28 wide)
+        return false;                          // a slope: RampBase / CliffRamps / ...
     };
 
     const auto nearStartTooClose = [&](int x, int y) -> int
     {
-        // 返回 0=保留，1=清空，2=棋盘稀疏（由调用方看 x+y 奇偶）。
+        // Returns 0 = keep, 1 = clear, 2 = checkerboard thinning (the caller looks at the x+y parity).
         int best = kTreeSparseRadius + 1;
         for (const StartingPointRecord& sp : startingPoints_)
         {
@@ -1337,7 +1337,7 @@ void RandomMapGenerator::PruneTerrainTrees()
 
     size_t removedTerrain = 0;
     size_t removedStart   = 0;
-    size_t removedBuilding = 0;   // [移植侧] 压在科技建筑地基上的地形对象
+    size_t removedBuilding = 0;   // [port side] terrain objects sitting on a tech-building foundation
 
     DiagLog("TREE-PRUNE-BASE water=%d shore=%d waterCliffs=%d",
             waterTileIndex_, shoreTileIndex_, waterCliffsIndex_);
@@ -1350,9 +1350,9 @@ void RandomMapGenerator::PruneTerrainTrees()
                 const int y = obj.coords.Y;
                 MapCell* c = CellExists(x, y) ? CellAt(x, y) : nullptr;
 
-                // [移植侧] 最高优先级：任何地形对象（树、TIBTRE 矿柱，不论
-                // 种类）都不允许压在科技建筑地基上。各生成阶段已有避让，这里
-                // 是写盘前的最后一道兜底。
+                // [port side] Highest priority: no terrain object of any kind (trees, TIBTRE
+                // ore columns) may sit on a tech-building foundation. Every generation stage
+                // avoids them already; this is the last safety net before the file is written.
                 if (c != nullptr
                     && (c->AltFlags & AltCellFlags_ContainsBuilding) != 0)
                 {
@@ -1364,7 +1364,7 @@ void RandomMapGenerator::PruneTerrainTrees()
                 }
 
                 if (!isTreeObject(obj.typeName))
-                    return false;               // 非树（矿树等）一律保留
+                    return false;               // not a tree (ore tree etc.): always keep
 
                 const int tileNow = c ? c->IsoTileTypeIndex : -1;
 
@@ -1376,7 +1376,7 @@ void RandomMapGenerator::PruneTerrainTrees()
                     return true;
                 }
 
-                // [TEMP DIAG] 视觉水/崖硬编码区间 vs 运行时基址判据对不上时打印。
+                // [TEMP DIAG] Printed when the hardcoded visual water/cliff ranges disagree
                 if ((tileNow >= 314 && tileNow <= 327)
                     || (tileNow >= 49 && tileNow <= 88))
                 {
@@ -1392,12 +1392,12 @@ void RandomMapGenerator::PruneTerrainTrees()
                 if (d <= kTreeClearRadius)
                 {
                     ++removedStart;
-                    return true;                // 出生点紧邻：清空
+                    return true;                // right next to a start point: clear
                 }
                 if (d <= kTreeSparseRadius && (((x + y) & 1) == 0))
                 {
                     ++removedStart;
-                    return true;                // 近圈：棋盘格稀疏一半
+                    return true;                // near ring: keep every other cell
                 }
                 return false;
             }),
@@ -1407,9 +1407,9 @@ void RandomMapGenerator::PruneTerrainTrees()
             removedTerrain, removedStart, removedBuilding,
             terrainObjects_.size());
 
-    // [移植侧] 最后兜底：科技建筑地基格上不允许残留任何 overlay（矿石、
-    // 碎石 LAT 等）。各生成阶段已直接避让，这一遍只清除漏网之鱼，并记一条
-    // 日志便于发现"避让失效"的路径。
+    // [port side] Final safety net: no overlay (ore, rubble LAT, ...) may be left
+    // on a tech-building foundation cell. The generation stages avoid them already;
+    // this pass clears the leftovers and logs one line, so a path whose avoidance
     if (cellSlots_ != nullptr)
     {
         int clearedOverlay = 0;

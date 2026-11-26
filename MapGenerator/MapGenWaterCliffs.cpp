@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenTiming.h"
 #include <algorithm>
@@ -1341,6 +1341,7 @@ void RandomMapGenerator::PlaceWaterCliffs(bool islandsOnly)
     using MapGenConnections::XY;
     if(!cellSlots_ || !workCells_ || !globalOptions_.cliffDensity || waterCliffsIndex_<0 || waterTileIndex_<0)return;
     const auto* art=TileCellAttrAt(waterCliffsIndex_,0);if(!art || !art->hasFrame)return;
+#if RMG_DEV
     wchar_t capturePath[32768]={};
     if(GetEnvironmentVariableW(L"RMG_CAPTURE_PRE_WATER",capturePath,static_cast<DWORD>(std::size(capturePath)))>0) {
         std::ofstream out(capturePath,std::ios::binary);
@@ -1362,6 +1363,7 @@ void RandomMapGenerator::PlaceWaterCliffs(bool islandsOnly)
         }
         std::printf("WATER-CAPTURE cells=%zu objects=%zu starts=%zu bridges=%zu binary=%d state=%d\n",cells.size(),terrainObjects_.size(),startingPoints_.size(),placedBridges_.size(),out.good()?1:0,state.good()?1:0);
     }
+#endif
     CellIterator scan;
     scan.Reset(cellSlots_, size_.mapWidth, slotStride_);
     bool hasWater = false;

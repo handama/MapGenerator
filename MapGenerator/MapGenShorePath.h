@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "MapGenHillSurface.h"
 #include "MapGenPathStyle.h"
 #include <algorithm>

@@ -1,23 +1,24 @@
-// ============================================================================
-// MapGenTerrainShape.cpp - ÒÆÖ²²à¡¸µØĞÎÕûĞÎ¡¹pass ÈİÆ÷£¨·ÇÔ­°æ£©
+ï»¿// ============================================================================
+    // MapGenTerrainShape.cpp - the port-side "terrain shaping" pass container (not vanilla)
 //
-// ÎªÊ²Ã´µ¥¶À¿ªÒ»¸ö·­Òëµ¥Ôª£ºMapGenRiver.cpp£¨200KB+£©Óë MapGenMakingSub.cpp
-// £¨210KB+£©ÒÑ¾­¹ıÔØ£¬¶øÕâÒ»Åú pass Ö®¼ä¹²ÏíÍ¬Ò»Ì×ÅĞ¶¨£¨×ø±ê¹şÏ£±äÌåÑ¡Ôñ¡¢
-// Âä¸ñÔ¤¼ì¡¢½Ó·ì²Ã¾ö¡¢ÖÕÌ¬Éó¼Æ£©¡£¼¯ÖĞÔÚÕâÀï¼È±ÜÃâ¼ÌĞøÅòÕÍ¼ÈÓĞÎÄ¼ş£¬Ò²ÈÃ
-// ¡¸ÄÄÒ»¶ÎÊÇĞÂ¼ÓµÄ¡¹Ò»Ä¿ÁËÈ»¡£¼ÈÓĞÎÄ¼şÖ»±£Áôµ÷ÓÃµã¡£
+    // Why a separate translation unit: MapGenRiver.cpp (200KB+) and MapGenMakingSub.cpp
+    // (210KB+) are already overloaded, and this batch of passes shares one set of decisions
+    // (coordinate-hash variant picking, placement pre-check, seam arbitration, final audit).
+    // Keeping them here avoids growing the existing files further and makes "which part is
+    // new" obvious at a glance. The existing files keep only the call sites.
 //
-// ±¾ÎÄ¼ş°üº¬£¨°´½ÓÈëË³Ğò£©£º
-//   CoordHash / PickVariant     È·¶¨ĞÔ±äÌåÑ¡Ôñ£¬Ìæ´ú roll % 3 / roll & 1
-//   CliffFootprintFits          Âä¸ñÔ¤¼ì£ºfootprint ²»µÃ¸²¸ÇË® / °¶Æ¬ / Ëû×å¸ñ
-//   ResolveTerrainSeams         ½Ó·ì²Ã¾ö£º²ĞÈ±ÑÂÆ¬ÕûÆ¬»ØÍË + Âã¸ñ²¹ÂÌµØ
-//   BuildCliffPlateaus          ¶à¿é¶à¼¶Ì¨µØ
-//   TrimUnwallableCliffRim      ¿ÉÆöÇ½±ß½çĞŞ¼ô£¨Ö»Ï÷Ò»È¦£©
-//   EnforceMaxLevelStep         ¸ß¶È²îÊÕÁ²µ½Ò»¼¶£¨4£©
-//   RoughenCliffEdges           ÑÂÏßÇúÕÛ£¨³¤Ö±¶Î²åÍ¹½Ç£©
-//   MeanderCoastline            °¶ÏßÇúÕÛ£¨Ğ¡º£Íå / áµ½Ç£©
-//   FinalTerrainAudit           ÖÕÌ¬µØĞÎÉó¼Æ£º°Ñ¹Û¸ĞÎÊÌâÁ¿»¯³É¿É±ÈÊı×Ö
+    // What this file contains (in the order it is wired in):
+    //   CoordHash / PickVariant     deterministic variant selection, replacing roll % 3 / roll & 1
+    //   CliffFootprintFits          placement pre-check: the footprint must not cover water / shore / another family
+    //   ResolveTerrainSeams         seam arbitration: roll back broken cliff pieces, green the bare cells
+    //   BuildCliffPlateaus          multi-block, multi-level plateaus
+    //   TrimUnwallableCliffRim      trim rims where no wall can be built (one ring only)
+    //   EnforceMaxLevelStep         collapse height differences to one level (4)
+    //   RoughenCliffEdges           roughen the cliff line (insert corners into long straight runs)
+    //   MeanderCoastline            meander the coastline (small bays / headlands)
+    //   FinalTerrainAudit           final terrain audit: turns the look into comparable numbers
 //
-// Ó²Ô¼Êø£ºÈÎºÎÅĞ¶¨¶¼²»ÏûºÄ rng_£¨Í¬ÖÖ×Ó±ØĞë¿É¸´ÏÖ£©£»ÑÂÆ¬ÓëË®ÃæµÄ¹ØÏµÖ»°´
+    // Hard rule: no decision consumes rng_ (the same seed must reproduce exactly).
 // Coastal cliffs use native WaterCliffs and shared CliffSet back/filler art.
 // ============================================================================
 
@@ -46,7 +47,7 @@ using namespace MapGenConnections;
 
 namespace
 {
-    // ¼Ò×åÇø¼äÅĞ¶¨£ºbase < 0 ±íÊ¾¸Ã×åÎ´¼ÓÔØ£¨È± theater INI£©£¬Ò»ÂÉ²»ËãÃüÖĞ¡£
+    // Family range test: base < 0 means the family is not loaded (theater INI missing), never a hit.
     inline bool InRange(int value, int base, int width)
     {
         return base >= 0 && value >= base && value < base + width;
@@ -61,44 +62,57 @@ namespace
         return static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
     }
 
-    // ·½Ïò±í£º0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW
+    // Direction table: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW
     const int kDirX[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     const int kDirY[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
 
-    // µ¥¸ñ½µ¼¶Æ¬£ºÈ«ÊÇ 1¡Á1£¬z=4 µÄÇ½Í·Æ¬ÓÅÏÈ¡£¶à¸ñÆ¬·Å²»ÏÂÊ±°´Õâ¸öË³ĞòÊÔ¡£
+    // Single-cell fallback pieces: all 1x1, the z=4 wall-top piece first. When a multi-cell piece
+    // does not fit, try them in this order.
     const int kCliffFallbackSlots[8] = { 38, 34, 33, 39, 40, 26, 29, 30 };
 
-    // ---- ÅÅÕÏ¿ª¹Ø£¨²»ĞèÒªÖØĞÂ±àÒë£©------------------------------------------
-    //   RMG_NOMEANDER=1        Ìø¹ı°¶ÏßÇúÕÛ
-    //   RMG_NOPLATEAU=1        Ìø¹ı ¶à¿éÌ¨µØ / ¿ÉÆöÇ½ĞŞ¼ô / Âä²îÊÕÁ² / ÑÂÏßÇúÕÛ
-    //   RMG_NOSEAMROLLBACK=1   Ìø¹ı½Ó·ì²Ã¾öÀïµÄ¡¸²ĞÈ±Æ¬ÕûÆ¬»ØÍË¡¹
-    // ÕâÈı¸ö pass ¶¼ÊôÓÚ¹Û¸Ğ¸ÄÔì£¬³ö´íÊ±ÓÃËüÃÇ°Ñ·¶Î§Ëõµ½×îĞ¡ÔÙ¶¨Î»¡£
+    // ---- troubleshooting switches (no rebuild needed) -------------------------
+    //   RMG_NOMEANDER=1        skip the coastline meander
+    //   RMG_NOPLATEAU=1        skip multi-block plateaus / wallable-rim trim / level collapse / cliff roughening
+    //   RMG_NOSEAMROLLBACK=1   skip the "roll back broken pieces" half of seam arbitration
+    // All three passes are cosmetic rework; when something looks wrong, use them to shrink the
+    // search space first.
     bool EnvFlagSet(const char* name)
     {
+#if RMG_DEV
         char buf[16] = {};
         const DWORD n = ::GetEnvironmentVariableA(name, buf, sizeof(buf));
         return n > 0 && buf[0] != '0';
+#else
+        (void)name;
+        return false;
+#endif
     }
 
-    // EnvFlagSet µÄ·´Òå£ºÏÔÊ½ÖÃ 0 ¹Ø±Õ£¨Ä¬ÈÏ¿ªÆô£©¡£
+    // The inverse of EnvFlagSet: an explicit 0 turns it off (on by default).
     bool EnvFlagOff(const char* name)
     {
+#if RMG_DEV
         char buf[16] = {};
         const DWORD n = ::GetEnvironmentVariableA(name, buf, sizeof(buf));
         return n > 0 && buf[0] == '0';
+#else
+        (void)name;
+        return false;
+#endif
     }
 }
 
 // ---------------------------------------------------------------------------
-// CoordHash - ÎŞ×´Ì¬×ø±ê¹şÏ£
+    // CoordHash - stateless coordinate hash
 //
-// ÎªÊ²Ã´²»ÓÃ rng_£º±äÌåÑ¡ÔñÔ­À´ÓÃ roll % 3 / roll & 1£¬ÊÇ´¿°×ÔëÉù ¡ª¡ª ÏàÁÚÁ½
-// ¸ñ¸÷×Ô¶ÀÁ¢ÖÀµã£¬ÓÚÊÇÍ¬Ò»´¦×ª½Ç»á±»·´¸´Ñ¡ÖĞÍ¬Ò»¸ö±äÌå£¨ÓÃ»§±¨µÄ¡¸×ª½Ç´óÁ¿
-// ÖØ¸´¡¹£©¡£¶øÈç¹û¸Ä³É¡¸ÓÃ rng_ ×öÈ·¶¨ĞÔÂÖ×ª¡¹£¬´ú¼ÛÊÇ³éÈ¡´ÎÊıÒ»±ä£¬ºóÃæËùÓĞ
-// ½×¶ÎµÄËæ»úĞòÁĞÈ«²¿´íÎ»£¬»Ø¹éÃæ²»¿É¿Ø¡£×ø±ê¹şÏ£Í¬Ê±Âú×ã¡¸Í¬¸ñºã¶¨¡¹¡¸¿É¸´ÏÖ¡¹
-// ¡¸²»¶¯ rng_¡¹Èı¸öÒªÇó¡£
+    // Why not rng_: variant selection used to use roll % 3 / roll & 1, pure white noise - two
+    // neighbouring cells roll independently, so the same corner is picked over and over (the
+    // "corners repeat a lot" the user reported). Switching to "use rng_ as a deterministic
+    // rotation" instead shifts every later stage's random sequence as soon as the draw count
+    // changes, with an uncontrollable regression surface. A coordinate hash satisfies all three
+    // requirements at once: constant per cell, reproducible, and no rng_ traffic.
 //
-// salt ÓÃÀ´Çø·ÖÓÃÍ¾£¨°¶Æ¬ / ÑÂÆ¬ / ¾ÀÕı / °¶ÏßÇúÕÛ¡­£©£¬»¥²»¸ÉÈÅ¡£
+    // salt separates the uses (shore piece / cliff piece / correction / coastline meander ...) so they never interfere.
 // ---------------------------------------------------------------------------
 uint32_t RandomMapGenerator::CoordHash(int x, int y, uint32_t salt)
 {
@@ -114,10 +128,10 @@ uint32_t RandomMapGenerator::CoordHash(int x, int y, uint32_t salt)
 }
 
 // ---------------------------------------------------------------------------
-// PickVariant - ÔÚ [base, base + count) ÀïÑ¡Ò»¸ö±äÌå£¬±Ü¿ª avoid1 / avoid2
+    // PickVariant - pick one variant from [base, base + count) while avoiding avoid1 / avoid2
 //
-// ÃüÖĞ±ÜÈÃÖµÊ±Ë³ĞòÇ°ÒÆ£¨È·¶¨ĞÔÖØÊÔ£©£¬Òò´ËÏàÁÚÒÑÆÌÆ¬²»»áÄÃµ½Í¬Ò»¸ö±äÌå£¬
-// ¶øÍ¬Ò»¸ñµÄ½á¹ûÓÀÔ¶Ò»ÖÂ¡£
+    // Hitting an avoided value steps forward (a deterministic retry), so neighbouring placed
+    // pieces never get the same variant and the result for one cell never changes.
 // ---------------------------------------------------------------------------
 int RandomMapGenerator::PickVariant(int base, int count, int avoid1, int avoid2,
                                     uint32_t hash)
@@ -138,15 +152,18 @@ int RandomMapGenerator::PickVariant(int base, int count, int avoid1, int avoid2,
 }
 
 // ============================================================================
-// CliffFootprintFits - Âä¸ñÔ¤¼ì£¨Î¨Ò»Ó²Ô¼Êø£©
+    // CliffFootprintFits - the placement pre-check (the only hard constraint)
 //
-// ÅĞ¾İÖ»ÓĞÈıÌõ£¬²»×öÈÎºÎÁÚ½Ó¾àÀëÏŞÖÆ£º
-//   1. footprint Ã¿Ò»¸ñ¶¼±ØĞë´æÔÚÓÚÁâĞÎÄÚ£»
-//   2. ²»µÃ¸Ç×¡Ë®¸ñ£¨PlaceIsoTile ¶ÔË®ÁãÈİÈÌ£¬Ó²´³Ö»»áÈÃÕûÆ¬°ëÍ¾·ÅÆú£©£»
-//   3. ²»µÃ¸Ç×¡°¶Æ¬×å¸ñ£¬Ò²²»µÃ¸Ç×¡ÆäËü·ÇÕ¼Î»¸ñ£¨Ëû×åÒÑÕ¼ÓÃ£©¡£
-// ÒÑ¾­ÊÇÑÂ×å¸ñµÄ¸ñ°´ PlaceIsoTile µÄÓïÒå¡¸Ìø¹ı¡¹£¬²»Ëã³åÍ»¡£
+    // Only three tests, no adjacency or distance limit at all:
+    //   1. every footprint cell must exist inside the diamond;
+    //   2. it must not cover a water cell (PlaceIsoTile tolerates no water - forcing it only
+    //      abandons the whole piece halfway);
+    //   3. it must not cover a shore-family cell or any other non-placeholder cell (already
+    //      taken by another family).
+    // Cells that already belong to a cliff family are "skipped" per PlaceIsoTile's semantics
+    // and do not count as a conflict.
 //
-// ÕâÕıÊÇ¡¸ÑÂ±Ú¿ÉÒÔÌù×Å°¶ÏßÍâ²àÂä¡¹µÄÊµÏÖ£ºÖ»ÒªÂä¸ñ¼¯ºÏ²»ÖØµş¾ÍĞĞ¡£
+    // This is exactly how "a cliff wall can sit just outside the shoreline" works: only the placed cell set must not overlap.
 // ============================================================================
 bool RandomMapGenerator::CliffFootprintFits(const MapCell* anchor, int slot, int baseLevel) const
 {
@@ -193,7 +210,7 @@ bool RandomMapGenerator::CliffFootprintFits(const MapCell* anchor, int slot, int
             const int y = ay + row;
             if (IsPendingPlateauWaterFootprint(x, y) || IsStartClearArea(x,y) || IsPrimaryIslandReliefReserved(x,y)) return false;
             if (!CellExists(x, y))
-                return false;               // ³ö½ç£º°ëÆ¬»áÂ¶ÔÚÍâÃæ
+    return false;               // out of bounds: half the piece would stick out
 
             const MapCell* c = GetCellAt(x, y);
             if (c == nullptr)
@@ -250,28 +267,33 @@ bool RandomMapGenerator::CliffFootprintFits(const MapCell* anchor, int slot, int
 }
 
 // ============================================================================
-// ResolveTerrainSeams - ½Ó·ì²Ã¾ö
+    // ResolveTerrainSeams - seam arbitration
 //
-// PlaceIsoTile µÄÓïÒåÊÇ¡¸Öğ¸ñĞ´£¬Óöµ½µÚÒ»¸ñĞ´²»½øÈ¥¾ÍÕûÆ¬·ÅÆú¡¹¡£¶à¸ñÑÂÆ¬
-// Òò´Ë¾­³£Ö»ÂäÁËÒ»°ë£ºÒÑ¾­Ğ´½øÈ¥µÄÇ½ÌåÁô×Å£¬Ê£ÏÂµÄ¸ñ×Ó¿Õ×Å ¡ª¡ª Õâ¾ÍÊÇÓÃ»§¿´µ½µÄ
-// ¡¸È±Ç½ / ´í×© / Âã¸ñ¡¹¡£ÊÂÇ°µÄ CliffFootprintFits ÒÑ¾­°Ñ´ó²¿·ÖÇé¿öÀ¹×¡£¬
-// Õâ¸ö pass ¸ºÔğÊÕÎ²£º
+    // PlaceIsoTile means "write cell by cell and abandon the whole piece at the first cell that
+    // does not fit". Multi-cell cliff pieces therefore often land only halfway: the wall cells
+    // already written stay, the rest stay empty - the "missing wall / wrong tile / bare cell"
+    // the user sees. CliffFootprintFits already catches most of it beforehand; this pass
+    // cleans up:
 //
-//   R1 ²ĞÈ±Æ¬£¨Í¬Ò»Æ¬µÄÂä¸ñÓĞµÄ³É¹¦ÓĞµÄÊ§°Ü£©ÕûÆ¬»ØÍË£º°ÑÒÑÂä¸ñ»Ö¸´³ÉÂãµØ£¬
-//      Level Ñ¹»Ø¸ÃÆ¬µÄ×îµÍ¼¶£¬ÈÃËü±ä³ÉÒ»¶ÎÃ»ÓĞÑÂÃæµÄ»ºÆÂ£¬¶ø²»ÊÇ°ë½ØÇ½¡£
-//   R2 Âã¸ñÌî²¹£ºÕ¼Î»¸ñÇÒ 8 ÁÚÒÑÓĞ ¡İ6 ¸ñ·ÇÕ¼Î»¡¢ÇÒ×ÔÉí²»°¤Ë® ¡ú ²¹ÂÌµØ¡£
-//      £¨°¤Ë®µÄÂã¸ñÁô¸ø FillGreenPlaceholders / °¶Ïß£¬±ÜÃâ°ÑÂÌµØÆÌµ½Ë®Ïß¡££©
+    //   R1 a broken piece (some cells of one piece succeeded, others failed) is rolled back
+    //      completely: the placed cells go back to bare ground and Level is pressed down to the
+    //      piece's lowest level, so it becomes a gentle slope with no cliff face instead of half
+    //      a wall.
+    //   R2 bare-cell fill: a placeholder cell with >= 6 non-placeholder cells among its 8
+    //      neighbours that does not touch water -> green ground.
+    //      (A bare cell touching water is left to FillGreenPlaceholders / the shoreline, so no
+    //      grass is laid onto the waterline.)
 //
-// ²»×ö¡¸±£ÁôÑÂÆ¬¡¢¸Ä°¶Æ¬¡¹µÄÂ·¾¶£º°¶Ïß±ØĞëÓëË®Â½±ß½çÁ¬Ğø¡£
+    // There is deliberately no "keep the cliff piece, move the shore piece" path: the shoreline has to stay continuous with the water-land boundary.
 // ============================================================================
 void RandomMapGenerator::ResolveTerrainSeams()
 {
     if (cellSlots_ == nullptr)
         return;
 
-    // ---- R1£º²ĞÈ±ÑÂÆ¬ÕûÆ¬»ØÍË ---------------------------------------------
-    // RMG_NOSEAMROLLBACK=1 ¿ÉÒÔÕûÌå¹ØµôÕâÒ»²½£¨»ØÍË»á¸Ä¶¯ÒÑÂä³ÉµÄÍßÆ¬£¬
-    // ÊôÓÚ·çÏÕ×î¸ßµÄÒ»²½£¬ÅÅÕÏÊ±ÓÅÏÈÅÅ³ıËü£©¡£
+    // ---- R1: roll a broken cliff piece back completely ---------------------
+    // RMG_NOSEAMROLLBACK=1 turns this step off wholesale (rolling back modifies tiles that were
+    // already placed - the riskiest step, so rule it out first when troubleshooting).
     const bool rollbackEnabled = !EnvFlagSet("RMG_NOSEAMROLLBACK");
 
     struct PieceKey { int16_t ox, oy; uint8_t slot; };
@@ -293,11 +315,14 @@ void RandomMapGenerator::ResolveTerrainSeams()
         }
 
         if (!(anyOk && anyBlocked))
-            continue;                       // ÍêÕûÂä³É / ÍêÈ«Ã»Âä£º²»´¦Àí
+    continue;                       // placed completely / not at all: nothing to do
 
-        // ±»¾ÜµÄ¸ñÏÖÔÚ³¤Ê²Ã´Ñù£¬¾ö¶¨ÕâÆ¬ÊÇÕæ²ĞÈ±»¹ÊÇ¡¸Õı³£µÄÖØµş¡¹¡£
-        //   * ÒÑ¾­ÊÇÑÂ×å¸ñ£¨±ğµÄÆ¬/RepairCliffPieces ¸ÄĞ´¹ı£©¡ú Õı³£ÖØµş£¬²»¶¯£»
-        //   * ÈÔÊÇÕ¼Î»¸ñ»òÂä³ÉÁË°¶Æ¬/Ë® ¡ú ÕâÆ¬ÔÚÕâÀïÈ·ÊµÈ±ÁËÒ»¿é£¬²Å»ØÍË¡£
+    // What the rejected cell looks like now decides whether the piece is really broken or just
+    // "normally overlapped".
+    //   * already a cliff-family cell (another piece / RepairCliffPieces rewrote it) -> normal
+    //     overlap, leave it alone;
+    //   * still a placeholder, or it became a shore piece / water -> the piece really is missing
+    //     a part here, and only then is it rolled back.
         bool genuineHole = false;
         for (size_t k = begin; k < i && !genuineHole; ++k)
         {
@@ -312,7 +337,7 @@ void RandomMapGenerator::ResolveTerrainSeams()
         if (!genuineHole)
             continue;
 
-        // ¸ÃÆ¬ÒÑÂä¸ñµÄ×îµÍ Level£º»ØÍËºóÕûÆ¬»Øµ½Õâ¸ö¸ß¶È£¬²»ÁôÌ¨½×¡£
+    // The lowest Level among the piece's placed cells: after the rollback the whole piece returns to that height, leaving no step.
         int lowest = 0x7FFFFFFF;
         for (size_t k = begin; k < i; ++k)
         {
@@ -332,8 +357,9 @@ void RandomMapGenerator::ResolveTerrainSeams()
             MapCell* c = GetCellAt(cliffStamps_[k].x, cliffStamps_[k].y);
             if (c == nullptr)
                 continue;
-            // Ö»ÇåÀí¡¸ÈÔÈ»ÊÇÕâÒ»Æ¬×Ô¼ºµÄ tile¡¹µÄ¸ñ£ººóĞøÆ¬ / RepairCliffPieces
-            // ¿ÉÄÜÒÑ¾­°ÑÄ³¸ñ¸ÄĞ´³É±ğµÄÑÂÆ¬£¬ÄÇÖÖ¸ñ²»ÄÜ¶¯£¬·ñÔò»á´ò´©±ğÈËµÄÇ½¡£
+    // Only clear cells that still carry this piece's own tile: later pieces / RepairCliffPieces may
+    // already have rewritten a cell into another cliff piece, and such a cell must not be touched
+    // or another wall would be punched through.
             if (c->IsoTileTypeIndex != shoreTileIndex_ + static_cast<int>(key.slot) - 1)
                 continue;
             c->IsoTileTypeIndex = (greenTileIndex_ >= 0) ? greenTileIndex_ : 0;
@@ -345,7 +371,7 @@ void RandomMapGenerator::ResolveTerrainSeams()
                 static_cast<int>(key.slot), key.ox, key.oy, lowest);
     }
 
-    // ---- R2£ºÂã¸ñÌî²¹ -----------------------------------------------------
+    // ---- R2: bare-cell fill -------------------------------------------------
     std::vector<MapCell*> fill;
     {
         CellIterator it;
@@ -370,7 +396,7 @@ void RandomMapGenerator::ResolveTerrainSeams()
                     ++nonPlaceholder;
             }
             if (nearWater || nonPlaceholder < 6)
-                continue;                   // Ë®ÏßÁô¸ø°¶Ïß´¦Àí
+    continue;                   // the waterline is left to the shoreline
             fill.push_back(cell);
         }
     }
@@ -533,10 +559,11 @@ bool RandomMapGenerator::RampHighlandConnected(const std::vector<MapCell*>& requ
 }
 
 // ============================================================================
-// BuildCliffPlateaus - ¶à¿é¶à¼¶Ì¨µØ
+    // BuildCliffPlateaus - multi-block, multi-level plateaus
 //
-// ×Ê¸ñ¿ìÕÕ¡¢ÍêÕûÕ¼µØ¸ôÀë¡¢Õû²ãÌá½»£»²ã¼ä±£ÁôÔ­°æÆÂ¼şËùĞèµÄÆ½µØ¡£
-// ÖÖ×ÓÅÅĞòÓëÂÖÀªÀ´×ÔÅäÖÃÅÉÉúµÄ×ø±ê¹şÏ££¬²»ÏûºÄ rng_¡£
+    // Eligibility snapshot, whole-footprint isolation, per-level commit; the flat ground the
+    // vanilla slope pieces need is kept between the levels. Seed ordering and outlines come from
+    // a hash of configuration-derived coordinates and never consume rng_.
 // ============================================================================
 void RandomMapGenerator::NormalizeTerrainDatum()
 {
@@ -953,10 +980,10 @@ bool RandomMapGenerator::BuildCliffPlateaus(bool allowBentBanks, bool reuseWater
         return false;
 
     const int terraces = (std::max)(1, (std::min)(globalOptions_.cliffTerraces, 3));
-    // ĞüÑÂÃÜ¶È£¨0..100£¬Ä¬ÈÏ 50£©+ Ãæ»ıËõ·Å£ºÒÔ 90x90 ¿É¼ûÃæ»ıÎª»ù×¼£¬
-    // cliffDensity=50 Ê±Î¬³Ö cliffMassifs µÄ»ù×¼ÊıÁ¿£»¸ü´óµÄµØÍ¼°´Ãæ»ı±ÈÀı
-    // Ôö¼ÓÊıÁ¿£¨180x180 Ô¼ 4 ±¶£©£¬²»³¬¹ı 90x90 µÄµØÍ¼±£³Ö»ù×¼ÊıÁ¿²»ËõË®¡£
-    // 0 = ²»Éú³ÉÈÎºÎÌ¨µØ£¨MakeRegions ²à»¹»áÌø¹ıÕûÌõĞüÑÂÁ´£©¡£
+    // Cliff density (0..100, default 50) plus area scaling: with a 90x90 visible area and
+    // cliffDensity=50 the base count of cliffMassifs is kept; larger maps get proportionally
+    // more (180x180 about 4x), maps no bigger than 90x90 never drop below the base count.
+    // 0 = no plateau at all (MakeRegions also skips the whole cliff chain).
     int density = globalOptions_.cliffDensity;
     if (density < 0) density = 0;
     if (density > 100) density = 100;
@@ -1142,8 +1169,9 @@ bool RandomMapGenerator::BuildCliffPlateaus(bool allowBentBanks, bool reuseWater
     std::vector<Massif> placed;
     int raised = 0;
     int basinWidth = 0, basinLayout = 0, basinExit = 0;
-    // ²ã¼¶½×Ìİ·º»¯£ºÈ«²ã¿éÔ¼Õ¼ 1/4£¬ÖĞ¼ä²ã¸÷Õ¼Ô¼ 1/6£¬ÆäÓàµ¥²ã¿é²¹×ã¡£
-    // want ½ÏĞ¡Ê±ÍË»¯Îª¾ÉĞĞÎª£¨1 È«²ã + 1 ´Î²ã + µ¥²ã²¹×ã£©¡£
+    // Level-staircase generalisation: the all-level block takes about 1/4, each middle level
+    // about 1/6, and single-level blocks fill the rest. With a small want it degrades to the old
+    // behaviour (1 all-level + 1 mid-level + single-level fill).
     std::vector<int> tierQuota(terraces + 1, 0);
     std::vector<int> tierPlaced(terraces + 1, 0);
     tierQuota[terraces] = (std::max)(1, want / 4);
@@ -1386,15 +1414,18 @@ bool RandomMapGenerator::BuildCliffPlateaus(bool allowBentBanks, bool reuseWater
 }
 
 // ============================================================================
-// TrimUnwallableCliffRim - ¿ÉÆöÇ½±ß½çĞŞ¼ô
+    // TrimUnwallableCliffRim - trim the rims where no wall can be built
 //
-// ÑÂ±ÚÖ»»á±»·ÅÔÚ¡¸µÍ¸ñ¡¹ÉÏ£¨CliffMask ÔÚµÍ¸ñ´¥·¢£©£¬¶ø PlaceCliffs Ö»´¦Àí
-// Õ¼Î»¸ñ¡£Òò´ËÈôÒ»¿é¸ßµØµÄ±ßÔµÍâ²àÊÇ°¶Æ¬ / Ë®£¨·ÇÕ¼Î»£©£¬ÄÇµÀÂä²î¾ÍÓÀÔ¶
-// ³¤²»³öÑÂÃæ ¡ª¡ª ±íÏÖÎª¡¸¸ßÌ¨Ğü¿Õ¡¢±ßÔµÈ±Ç½¡¹¡£
+    // A cliff face is only ever placed on the "lower cell" (CliffMask triggers on the lower
+    // cell), and PlaceCliffs only works on placeholder cells. So if the outside of a high
+    // ground's rim is a shore piece / water (non-placeholder), that drop can never grow a cliff
+    // face - which looks like "a floating plateau with a missing wall at the edge".
 //
-// Ë®°¶ÖÜÎ§Èı¸ñµÄÕ¼Î»¸ßµØÍË»Ø°¶¸ß£¬Îª×îÔ¶Éì³öÁ½¸ñµÄĞüÑÂ footprint
-// Áô³öµÍ²àÂä¸ñ¿Õ¼ä£»ÆäËü·ÇÕ¼Î»±ß½çÑØÓÃÏàÁÚ¸ß¸ñÍËÈÃ¡£Ë®°¶ÃÀÊõ²»¶¯¡£
-// ±ØĞëÔÚ½¨ region Ö®Ç°Ö´ĞĞ£»ºóĞøÌîÍİÓë¹Õ½ÇÌ§¸ß¹²ÓÃÍ¬Ò»°¶´øÉÏÏŞ¡£
+    // Placeholder high ground within three cells of a water shore is pushed back to the shore
+    // height, leaving room for the low-side cells a cliff footprint reaching two cells out
+    // needs; other non-placeholder boundaries keep using the neighbouring high cell's retreat.
+    // The water-shore art is untouched. Must run before the regions are built; the later
+    // depression fill and corner raising share the same shore-band ceiling.
 // ============================================================================
 int RandomMapGenerator::CoastalCliffClearance(int x, int y) const
 {
@@ -1562,11 +1593,12 @@ void RandomMapGenerator::TrimUnwallableCliffRim(const std::vector<MapCell*>* win
 }
 
 // ============================================================================
-// EnforceMaxLevelStep - ¸ß¶È²îÊÕÁ²
+    // EnforceMaxLevelStep - collapse height differences
 //
-// CliffMask Ö»ÈÏ¡¸ÁÚ¸ñÇ¡ºÃ¸ß 4¡¹¡£²î 8 µÄ±ß½ç¼È²»³öÑÂÃæÒ²²»³öÆÂµÀ£¬ÔÚµØÍ¼ÉÏ
-// ¾ÍÊÇÒ»¿éÃ»ÓĞÈÎºÎ¹ı¶ÉµÄ¸ßÌ¨¡£ÕâÀï°Ñ³¬¹ıÒ»¼¶µÄÂä²îÑ¹»Ø¡¸µÍ²à + 4¡¹£¬ÓÅÏÈ
-// ÏÂµ÷Õ¼Î»¸ñ£¨ÓĞÃÀÊõµÄ¸ñ²»¶¯£©¡£
+    // CliffMask only recognises "the neighbour is exactly 4 higher". A difference of 8 produces
+    // neither a cliff face nor a ramp - on the map it is a plateau with no transition at all.
+    // Anything beyond one level is pressed back to "lower side + 4", preferring to lower
+    // placeholder cells (cells with art are left alone).
 // ============================================================================
 void RandomMapGenerator::EnforceMaxLevelStep()
 {
@@ -1600,7 +1632,7 @@ void RandomMapGenerator::EnforceMaxLevelStep()
                 MapCell* hi = (a > b) ? cell : n;
                 const MapCell* lo = (a > b) ? n : cell;
                 if (!IsPlaceholderTile(hi) || IsReservedTerrainCorridor(CellX(hi),CellY(hi)))
-                    continue;                   // ÓĞÃÀÊõµÄ¸ñ²»¶¯
+    continue;                   // cells with art are left alone
                 hi->Level = lo->Level + 4;
                 ++fixed;
                 changed = true;
@@ -1615,18 +1647,22 @@ void RandomMapGenerator::EnforceMaxLevelStep()
 }
 
 // ============================================================================
-// SmoothCliffShape - ÑÂÏßÕûĞÎ£¨¼õÉÙ¹Õ½ÇÆ¬£©
+    // SmoothCliffShape - shape the cliff line (fewer corner pieces)
 //
-// ÎÊÌâ£ºÓÃ»§¿´µ½¡¸ĞüÑÂÆµ·±³öÏÖÖØ¸´ÑùÊ½£¬ÓÈÆä´óÁ¿¹Õ½Ç¡¹¡£
+    // Problem: the user sees "cliffs keep repeating the same styles, especially lots of corners".
 //
-// ¸ùÒò²»ÊÇ±äÌåÑ¡Ôñ£¨Êµ²âÍ¬ slot ×î³¤Á¬Ğø¶ÎÖ»ÓĞ 2£¬ËµÃ÷±äÌåÒÑ¾­ÔÚÂÖ»»£©£¬¶øÊÇ
-// **ÑÂÏßĞÎ×´**£ºµÈ¾à×©ÀïÑÂ±ÚÖ»Òª×ªÏò¾Í±ØĞëÓÃ×ª½ÇÆ¬£¬¶øÍÖÔ²Ì¨µØµÄ±ß½çÔÚÍßÆ¬
-// Íø¸ñÉÏÊÇ¾â³İ×´£¬ÓÚÊÇ¡¸×ª½Ç-×ª½Ç-Ö±-×ª½Ç¡¹ÃÜ¼¯³ÉÆ¬¡£
+    // The root cause is not variant selection (measured, the longest identical run on one slot is
+    // only 2, so the variants already rotate) but the **shape of the cliff line**: in an isometric
+    // tile set a cliff wall needs a corner piece whenever it turns, and the boundary of an
+    // elliptical plateau is jagged on the tile grid, so "corner-corner-straight-corner" comes out
+    // packed together.
 //
-// Ã¿ÂÖÖ»¸ÄÈıÃæÍ¬¸ß°üÎ§µÄ¸ñ£¬Éı½µÒ»¼¶£»Á½ÃæÏà½ÓµÄÕı³£×ª½Ç²»¶¯¡£
+    // Each round only changes cells surrounded by three same-height sides, by one level; a normal corner where two sides meet is left alone.
 //
-// ÂäµãÊØÎÀ£ºÖ»¶¯Õ¼Î»¸ñ£¨²»ÅöÒÑÓĞÃÀÊõµÄ¸ñ£©£¬ÇÒ²»ÅöË®/°¶Æ¬/ÑÂÆ¬/ÆÂµÀ 8 ÁÚµÄ¸ñ£¬
-// ÃâµÃÔì³ö¡¸µÍ²àĞ´²»ÁËÇ½¡¹µÄ±ßÔµ£¨ÄÇÖÖ±ßÔµ TrimUnwallableCliffRim »¹»áÔÙÏ÷Ò»´Î£©¡£
+    // Placement guard: only placeholder cells are moved (cells with art are never touched), and
+    // cells within the 8-neighbourhood of water / shore pieces / cliff pieces / ramps are skipped
+    // too, so no edge is created where the low side cannot hold a wall (TrimUnwallableCliffRim
+    // would trim it again anyway).
 // ============================================================================
 void RandomMapGenerator::SmoothCliffShape(const std::vector<MapCell*>* window)
 {
@@ -1803,7 +1839,11 @@ void RandomMapGenerator::VaryCliffRuns()
         }
         return coreGraphs.emplace(key,std::move(g)).first->second;
     };
+#if RMG_DEV
     char profileContour[4]={};const bool profile=GetEnvironmentVariableA("RMG_PROFILE_CONTOURS",profileContour,sizeof(profileContour))!=0;
+#else
+    const bool profile=false;
+#endif
     uint64_t contourTimes[6]={};int contourCalls[6]={};
     struct ContourTimer {uint64_t* times;int* calls;bool enabled;int stage=0;uint64_t tick=0;
         ContourTimer(uint64_t*t,int*c,bool on):times(t),calls(c),enabled(on){if(enabled){tick=GetTickCount64();++calls[0];}}
@@ -2621,19 +2661,21 @@ bool RandomMapGenerator::CliffLayoutFits(
 }
 
 // ============================================================================
-// PlaceLowBridges - µÍÇÅ£¨¸²¸ÇÎï 74..101£©
+    // PlaceLowBridges - low bridges (overlays 74..101)
 //
-// ÓÃ»§¿Ú¾¶£ºÒªµÄÊÇ¡¸Á½¶Ë²»ĞèÒªµØĞÎµÄ´¿¸²¸ÇÎïÇÅ¡¹£¬²»ÊÇ BridgeSet ¸ß¼ÜÇÅ¡£
-// Ô­°æÕâÌ×ÂëÔÚ `LinkSameLevelRegions` Àï£¨74+col%4 / 92 / 94 / 96 / 98 +
-// OverlayData£©£¬µ«ËüµÄ´¥·¢Ìõ¼şÌ«Õ­£º±ØĞëÍ¬Ò»Æ¬Ë®ÓòÍ¬Ê±°¤×ÅÁ½¸ö¹»´óµÄÍ¬¸ß³Ì
-// Â½Çø¡£ºÓÁ÷ÊÇÏ¸³¤Ë®Óò£¬Á½¶Ë³£³£ÊôÓÚÍ¬Ò»¸öÂ½Çø£¬ÓÚÊÇ¼¸ºõ¼û²»µ½ÇÅ¡£
+    // User's rule: what is wanted is a "pure overlay bridge that needs no terrain at either end",
+    // not the BridgeSet high bridges. Vanilla has this code in `LinkSameLevelRegions`
+    // (74+col%4 / 92 / 94 / 96 / 98 + OverlayData), but its trigger is far too narrow: one body
+    // of water must touch two reasonably large land regions at the same elevation at once. A
+    // river is a long thin body of water and both ends usually belong to the same land region,
+    // so a bridge is almost never seen.
 //
-// ÕâÀïÖ±½Ó°´¼¸ºÎÉ¨£ºÕÒ¿í¶È 1..3 µÄÕ­Ë®µÀ£¬Á½¶ËÊÇÍ¬¸ß³ÌµÄÆ½Ì¹Â½¸ñ£¬¾ÍÔÚË®Ãæ
-// ÉÏÆÌÒ»¶Î 3 ¸ñ¿íµÄ¸²¸ÇÎïÇÅ¡£
+    // So scan by geometry instead: find narrow channels 1..3 cells wide with flat land of equal
+    // elevation at both ends and lay a 3-cell-wide overlay bridge across the water.
 //
-// ¸²¸ÇÎï±àÂë£¨Óë LinkSameLevelRegions ÍêÈ«Ò»ÖÂ£¬¼û 0x58fb95 Ò»´ø£©£º
-//   ºáÏòÇÅ£¨¿çÊúÖ±Ë®µÀ£©£ºÊ×ÁĞ 94¡¢Ä©ÁĞ 92¡¢ÖĞ¼ä 74 + col % 4£¬OverlayData = ĞĞÆ«ÒÆ
-//   ×İÏòÇÅ£¨¿çË®Æ½Ë®µÀ£©£ºÊ×ĞĞ 96¡¢Ä©ĞĞ 98¡¢ÖĞ¼ä 83 + row % 4£¬OverlayData = ÁĞÆ«ÒÆ
+    // Overlay encoding (identical to LinkSameLevelRegions, see around 0x58fb95):
+    //   horizontal bridge (crossing a vertical channel): first column 94, last 92, middle 74 + col % 4, OverlayData = row offset
+    //   vertical bridge (crossing a horizontal channel):  first row 96,    last 98, middle 83 + row % 4, OverlayData = column offset
 // ============================================================================
 // Shortest land route between the three usable lanes at both bridge ends.
 // Diagonal movement costs one cell and cannot cut an impassable corner.
@@ -3042,7 +3084,7 @@ bool RandomMapGenerator::TryPlaceLowBridge(const LowBridgeSite& bridge, bool req
 }
 
 // ============================================================================
-// StraightRampAt - Ô­°æ Builder4..7 µÄµÈÖáÖ±´øÓëÍêÕûÁ½¶ËÆÂ¼ş
+    // StraightRampAt - vanilla Builder4..7's isometric straight bands with complete end pieces
 // ============================================================================
 int RandomMapGenerator::RampSpacing() const
 {
@@ -3995,8 +4037,13 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
     static thread_local bool finalRetry=false;
     if(!repairState.depth) {
         repairState.restarts=64;repairState.artRestarts=16;repairState.shoreStylePasses=0;repairState.styleShoreline=varyShoreline;repairState.shoreContoursSettled=false;repairState.artPhase=false;repairState.artChanged=false;repairState.artPrepared=false;repairState.search=36000;repairState.joinSearch=12000;repairState.clearanceSearch=6000;repairState.seen.clear();repairState.shoreTopologyIssues.clear();repairState.terminalBudgets.clear();
+#if RMG_DEV
         char flag[4]={};repairState.profile=GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",flag,sizeof(flag))!=0;
         repairState.proof=GetEnvironmentVariableA("RMG_QA_VERIFY_CONNECTIONS",flag,sizeof(flag))!=0;repairState.sceneValid=false;
+#else
+        repairState.profile=false;
+        repairState.proof=false;repairState.sceneValid=false;
+#endif
         repairState.started=GetTickCount64();repairState.auditMs=repairState.accessMs=repairState.copyMs=repairState.reverseMs=0;repairState.candidates=repairState.reverseVisits=repairState.localRejected=repairState.localCacheHits=repairState.unpaintedEdges=0;repairState.localMs=0;
     }
     const auto fingerprint=[&]() {
@@ -4891,8 +4938,10 @@ void RandomMapGenerator::RefineConnectedTiles(bool shore,bool placeLandmarks,int
         const auto styleStarted=GetTickCount64();MapGenShorePath::Stats stats;
         const int changed=MapGenShorePath::Refine(pieces,shapes,next,owned,eligible,commit,
             CoordHash(naturalShoreCode,config_.mapRngSeed,0x5A0AEu),&stats,controls);
+#if RMG_DEV
         char debug[4]={};if(GetEnvironmentVariableA("RMG_DEBUG_SHORE",debug,sizeof(debug)))
             std::printf("SHORE-STYLE g=%d arcs=%d goals=%d offsets=%d corners=%d runs=%d commits=%d accepted=%d lateral=%d reverse=%d ms=%llu clearance=%u\n",naturalShoreCode,stats.arcs,stats.goals,stats.offsets,stats.corners,stats.runs,stats.commits,stats.accepted,stats.lateral,stats.returns,GetTickCount64()-styleStarted,blockedPlacements);
+#endif
         DiagLog("LAKE-CONNECTED code=%d changes=%d delta=%d",naturalShoreCode,changed,naturalWaterDelta);
         return changed;
     };
@@ -6235,7 +6284,11 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
             preview.sand = IsGreenGroundTile(cell);
         }
     };
+#if RMG_DEV
     const bool prove = GetEnvironmentVariableA("RMG_QA_VERIFY_CONNECTIONS", nullptr, 0) != 0;
+#else
+    const bool prove = false;
+#endif
     const bool hasWaterWitness = plateauWaterContactsAssembled_ || riverFallWitness_.low >= 0;
     // Keep one whole draft for this search. Each trial writes only its
     // changed cells, and a rejection restores exactly those cells.
@@ -6646,6 +6699,7 @@ bool RandomMapGenerator::TryDecorativeTerrain(int x, int y, int kind, uint32_t s
             c.tile=entry.value.IsoTileTypeIndex;c.sub=entry.value.Height;c.level=entry.value.Level;c.ramp=entry.value.SlopeIndex;c.sand=IsGreenGroundTile(&entry.value);
         }
         ok=MapGenConnections::PreservesHardConstraints(before,after,MapGenConnections::Check(before),MapGenConnections::Check(after));
+#if RMG_DEV
         char verify[4]={};if(ok && GetEnvironmentVariableA("RMG_QA_VERIFY_CONNECTIONS",verify,sizeof(verify))) {
             auto prior=world;
             for(const auto& entry:saved) {
@@ -6655,6 +6709,7 @@ bool RandomMapGenerator::TryDecorativeTerrain(int x, int y, int kind, uint32_t s
                 ++RandomMapGenerator::s_connectionCheckFailures;std::printf("FAIL: local micro-contour preflight disagrees with full-map audit\n");ok=false;
             }
         }
+#endif
     }
     cliffGroundLevels_ = std::move(ground);
     rng_ = rng;
@@ -7229,29 +7284,32 @@ int RandomMapGenerator::PlaceRiverbankRamps()
 }
 
 #if 0
-        // ---- °´Ô­°æ builder µÄ¡¸Á½¶ÎÊ½¡¹¹¹ÔìÒ»ÌõÖ±ÆÂµÀ --------------------
+    // ---- build one straight ramp the way vanilla's builder does it, in two stages ----------
         //
-        // Ô­°æ builder µÄÆÂµÀ = ¢Ù°ÑÒ»´ó¿éµØĞÎÖØË¢³ÉµÍÇø¸ß¶È£¨×ö³öÆ½Ì¨£©
-        //                     + ¢ÚÔÚÆ½Ì¨ÉÏÆÌÆÂ´ø£¨Ã¿ÁĞÒ»¸öÆÂ¶È£¬ÖğÁĞ½µÒ»¼¶£©
-        //                     + ¢ÛÁ½¶Ë·Å slopeSetPieces ¶Ë¼ş
-        // Ö®ËùÒÔÔÚÔ­°æÀï¿´ÆğÀ´¡¸Å¤¡¹£¬ÊÇÒòÎªËüµÄ ¢Ù¢Ú ÊÇÑØÁ½Ìõ±ßÆÌµÄ£¨L ĞÎ£©¡£
-        // ÕâÀï±£ÁôÍ¬ÑùµÄ ¢Ù¢Ú£¬µ«Ö»ÑØ**Ò»Ìõ**·¨Ïß·½ÏòÆÌ£¬ÓÚÊÇÆÊÃæ¾ÍÊÇÖ±µÄ¡£
+    // Vanilla's builder ramp = 1) repaint a large patch of terrain to the low region's height
+    //                           (making a platform)
+    //                         + 2) lay slope bands on the platform (one grade per column, one
+    //                           level down per column)
+    //                         + 3) put slopeSetPieces end pieces at both ends
+    // What makes it look "twisted" in vanilla is that steps 1 and 2 follow two edges (an L
+    // shape). The same steps are kept here but follow **one** normal direction only, so the
+    // cross-section is straight.
         //
-        // È«²¿³£ÊıÈ¡×ÔÔ­°æ£¨²»ÊÇÎÒ±àµÄ£©£º
-        //   band C£¨sub_593AF0£©£ºSlopeIndex 4, tile = rampBase + 3,
+    // Every constant here comes from vanilla (not invented):
+        //   band Cï¼ˆsub_593AF0ï¼‰ï¼šSlopeIndex 4, tile = rampBase + 3,
         //                         Level = ownerLevel - n - 1
-        //   band B£¨sub_593AF0£©£ºSlopeIndex 1, tile = rampBase + 0
-        //   Ğ±ÂÊÓëÍßÆ¬µÄ¹ØÏµ£ºtile = rampBase + (slope - 1)£¨1/2/3/4 ¶ÔÓ¦
-        //                     ÏòÎ÷/Ïò¶«/Ïò±±/ÏòÄÏ£©
+        //   band Bï¼ˆsub_593AF0ï¼‰ï¼šSlopeIndex 1, tile = rampBase + 0
+    //   slope-to-tile relation: tile = rampBase + (slope - 1)   (1/2/3/4 = west/east/north/south)
         const int slope = (nx < 0) ? 1 : (nx > 0) ? 2 : (ny < 0) ? 3 : 4;
         const int bandTile = rampBaseIndex_ + (slope - 1);
 
-        const int tx = -ny;                        // ÑÂ±ÚÇĞÏò
+    const int tx = -ny;                        // cliff-wall tangent
         const int ty = nx;
 
-        // ·¨Ïß·½ÏòÏòÍâ kShelfLong ¸ñ¡¢ÇĞÏò ¡À2 ¸ñ£ºÕû¿éÏÈÑ¹³ÉµÍÇøÆ½Ì¨¡£
-        // ÕâÑùÆ½Ì¨Á½²àÓëÌ¨µØÖ®¼ä¾ÍÓĞÁËÒ»¼¶Âä²î£¬PlaceCliffs µÄ CliffMask
-        // »áÔÚÄÇÀï²¹ÉÏÑÂÃæ ¡ª¡ª Ò²¾ÍÊÇ¡¸ÆÂµÀÁ½²àµÄĞüÑÂ¡¹¡£
+    // kShelfLong cells out along the normal and +-2 along the tangent: the whole patch is first
+    // flattened to the low region's platform. That leaves a one-level drop between the platform
+    // and the plateau on both sides, and PlaceCliffs' CliffMask builds the cliff faces there -
+    // the "cliffs either side of the ramp".
         const int kShelfLong = 5;
         const int kShelfHalf = 2;
         const int kBandLong = 4;
@@ -7271,7 +7329,7 @@ int RandomMapGenerator::PlaceRiverbankRamps()
                 const MapCell* c = GetCellAt(px, py);
                 if (c == nullptr || IsWaterTile(c) || !IsPlaceholderTile(c))
                 {
-                    ok = false;                       // Æ½Ì¨±ØĞëÕû¿é¿ÉĞ´
+    ok = false;                       // the platform must be writable as a whole
                     break;
                 }
             }
@@ -7279,7 +7337,7 @@ int RandomMapGenerator::PlaceRiverbankRamps()
         if (!ok)
             continue;
 
-        // ¢Ù Æ½Ì¨
+    // 1) the platform
         for (int n = 1; n <= kShelfLong; ++n)
         {
             for (int t = -kShelfHalf; t <= kShelfHalf; ++t)
@@ -7296,7 +7354,7 @@ int RandomMapGenerator::PlaceRiverbankRamps()
             }
         }
 
-        // ¢Ú ÆÂ´ø£º3 ¸ñ¿í ¡Á 4 ¼¶£¬ÖğÁĞ½µÒ»¼¶
+    // 2) the slope band: 3 cells wide x 4 levels, one level down per column
         for (int n = 1; n <= kBandLong; ++n)
         {
             for (int t = -1; t <= 1; ++t)
@@ -7315,14 +7373,16 @@ int RandomMapGenerator::PlaceRiverbankRamps()
     }
     return false;
 }
-#endif   // ¾ÉµÄ¡¸Æ½Ì¨ + ×ÔÆÌÆÂ´ø¡¹ÊµÏÖ£¨ÒÑ·ÏÆú£º·½ÏòÓ³Éä´íÎó£©
+    #endif   // the old "platform + self-laid bands" implementation (abandoned: wrong direction mapping)
 
 // ============================================================================
-// PlaceStraightRamps - È«Í¼ÆÌÖ±ÆÂµÀ
+    // PlaceStraightRamps - lay straight ramps across the whole map
 //
-// Ö»¿´¼¸ºÎ£º¸ß¸ñ½ôÁÚµÍÒ»¸ñ£¨²î 4£©µÄÆ½µØ£¬¾ÍÔÚÄÇÀïÑØ·¨ÏßÆÌÒ»Ìõ 3 ¼¶¡¢3 ¸ñ¿í
-// µÄÖ±ÆÂ´ø¡£²»ÒÀÀµÇøÓòÁ¬Í¨£¬Òò´Ë¸²¸ÇËùÓĞÑÂÏß¶ø²»Ö»ÊÇ¹ÂÁ¢¸ßµØ¡£
-// ¼ä¾à¿ØÖÆ£ºÍ¬Ò»ÌõÑÂÏßÉÏÃ¿¸ô 8 ¸ñ×óÓÒ×î¶àÒ»Ìõ£¬±ÜÃâºı³ÉÒ»Æ¬¡£
+    // Geometry only: wherever a high flat cell has a neighbour exactly one level (4) lower, lay a
+    // 3-level, 3-cell-wide straight band along the normal. It does not depend on region
+    // connectivity, so it covers every cliff line instead of only the isolated plateaus.
+    // Spacing: at most one ramp per ~8 cells along the same cliff line, so they never smear
+    // together.
 // ============================================================================
 void RandomMapGenerator::PlaceStraightRamps()
 {
@@ -7460,25 +7520,29 @@ void RandomMapGenerator::PlaceStraightRamps()
 }
 
 // ============================================================================
-// ConnectRegions - ÇøÓòÁ¬Í¨£¨½öÄÚÂ½ / É½µØ£©
+    // ConnectRegions - region connectivity (inland / mountainous only)
 //
-// ±³¾°£ºÔ­°æµÄÆÂµÀÖ®ËùÒÔ¶à£¬ÊÇÒòÎª¡¸³öÉúµã±ØĞë±Ë´ËÂ½Â·¿É´ï¡¹ÕâÌõÍæ·¨Ô¼Êø
-// Ò»Ö±ÔÚ±Æ×ÅÉú³ÉÆ÷°ÑÇøÓòÁ¬ÆğÀ´¡£±¾ÏîÄ¿È¥µôÁË³öÉúµãÂß¼­£¬¾ÍÃ»ÓĞÈÎºÎ¶«Î÷ÍÆ¶¯
-// Á¬Í¨£¬ÆÂµÀÖ»ÄÜ¿¿ `CarveRegionRamps` ÅöÔËÆø£¨Ëü»¹ÒªÇó 13¡Á13 µÄÕû¿é¿ÕµØ£©¡£
+    // Background: vanilla has many ramps because the "start points must reach each other
+    // overland" gameplay constraint kept forcing the generator to connect the regions. This
+    // project removed the start-point logic, so nothing pushes connectivity any more and ramps
+    // rely on `CarveRegionRamps` happening to find a spot (it also needs a 13x13 clear area).
 //
-// ÕâÀï²¹ÉÏÄÇÌõÈ±Ê§µÄÑ¹Á¦£¬×ö·¨ÊÇ**ÓĞÕë¶ÔĞÔµØ±Æ³öÆÂµÀ**£º
-//   1. °´Ô­°æÆÂĞÍµÄ¹²Ïí±ß½Çµã¸ß¶ÈÇĞ·ÖÁ¬Í¨¿é£»
-//   2. ×î´óµÄÁ¬Í¨¿é×÷ÎªÖ÷¸É£»
-//   3. ÔÚ¡¸Ö÷¸É ? ¹ÂÁ¢¿é¡¹µÄ±ß½çÉÏÊÕ¼¯Ãªµã£ºÖ»È¡Ç¡ºÃ²îÒ»¼¶¡¢ÇÒ¸ß²àÄÇÒ»¸ñ
-//      ÊôÓÚ¹ÂÁ¢¿éµÄÎ»ÖÃ£¨CarveRampAt µÄÃªµãÓïÒå¾ÍÊÇ¸ßÇø±ß½ç¸ñ£©£»
-//   4. °´ÍêÕûÆÂµÀÕ¼µØÊÔÔ­°æÖ±´ø£¬³É¹¦ºó²Å¿Û¼õÁ¬Í¨¿éÅä¶î¡£
+    // That missing pressure is applied here, by **deliberately forcing ramps out**:
+    //   1. split into connected blocks by the height of the shared edge/corner points, as
+    //      vanilla's slope type does;
+    //   2. the largest connected block becomes the trunk;
+    //   3. collect anchors on the "trunk vs isolated block" boundary: only where the levels
+    //      differ by exactly one and the higher cell belongs to the isolated block (CarveRampAt's
+    //      anchor semantics are exactly a high-region boundary cell);
+    //   4. try vanilla's straight bands against the complete ramp footprint and only charge the
+    //      block's quota once one succeeds.
 //
-// ÎªÊ²Ã´²»ÊÇ¡¸°Ñ¸ß¸ñÏ÷Æ½×öÍ¨µÀ¡¹£º`PlaceCliffs` µÄ pass1 »áÅÜ `CliffPass`
-// ÌîÍİ£¬`(mask & 0x88) == 0x88`£¨Á½²à¶¼¸ß£©µÄ¸ñ»á±» `Level += 4` Ì§»ØÈ¥£¬
-// Ï÷³öÀ´µÄÍ¨µÀ¸ù±¾Áô²»×¡¡£ÆÂµÀÊÇÎ¨Ò»ÄÜ´©Í¸ CliffPass µÄÁ¬½Ó·½Ê½ ¡ª¡ª ËüĞ´µÄÊÇ
-// ÆÂµÀÃÀÊõ + SlopeIndex£¬²»ÊÇ¡¸°¼Ïİ¡¹¡£
+    // Why not "flatten the high cells into a passage": PlaceCliffs' pass1 runs CliffPass to fill
+    // depressions, and a cell with `(mask & 0x88) == 0x88` (high on both sides) is pushed back up
+    // with `Level += 4`, so a carved passage never survives. A ramp is the only connection that
+    // gets through CliffPass - it writes ramp art + SlopeIndex, not a "depression".
 //
-// ×î¶àÈıÂÖ£¬Ã¿¸öÁ¬Í¨¿éÃ¿ÂÖÖÁ¶à²¹Ò»Ìõ³É¹¦ÆÂµÀ¡£
+    // At most three rounds, each block gaining at most one successful ramp per round.
 // ============================================================================
 void RandomMapGenerator::ConnectRegions()
 {
@@ -7527,7 +7591,7 @@ void RandomMapGenerator::ConnectRegions()
 
     for (int round = 0; round < 3; ++round)
     {
-        // ---- 1. Á¬Í¨¿é ----------------------------------------------------
+    // ---- 1. connected blocks ------------------------------------------
         std::vector<int> compOf(total, -1);
         std::vector<int> compSize;
         std::vector<MapCell*> stack;
@@ -7574,7 +7638,7 @@ void RandomMapGenerator::ConnectRegions()
         }
 
         if (compSize.size() <= 1)
-            break;                                // ÒÑ¾­È«Á¬Í¨
+    break;                                // everything is connected already
 
         int mainId = 0;
         for (size_t i = 1; i < compSize.size(); ++i)
@@ -7667,7 +7731,7 @@ void RandomMapGenerator::ConnectRegions()
                 seenEdges, matchedAnchors, made, round);
 
         if (made == 0)
-            break;                                // ÕâÒ»ÂÖÒ»¸ö¶¼Ã»¿Ì³öÀ´£¬±ğ¿Õ×ª
+    break;                                // nothing was carved this round - do not spin
         cuts += made;
     }
 
@@ -7676,17 +7740,20 @@ void RandomMapGenerator::ConnectRegions()
 }
 
 // ============================================================================
-// EnsurePlateauReachability - Ì¨µØ¿É´ïĞÔ±£Ö¤
+    // EnsurePlateauReachability - guarantee the plateaus are reachable
 //
-// ConnectRegions Ö»¸ø ¡İ200 ¸ñµÄÁ¬Í¨¿éÇĞÍ¨µÀ£¬PlaceStraightRamps ÊÇ¸²¸ÇÄ¿±ê
-// Çı¶¯µÄÅä¶îÖÆ£¬¶¼²»±£Ö¤¡¸Ã¿¸ö¸ßµØÆ½µØ¿Ú´ü¶¼ÓĞµ½Íâ²¿µÍµØµÄÂ·¡¹¡ª¡ªĞ¡¿Ú´ü
-// £¨Èç seed 2026 µÄ 82 ¸ñ level-4 ¿Ú´ü£©»á±»ÑÂÇ½Î§ËÀ¡£
+    // ConnectRegions only carves passages for connected blocks of >= 200 cells, and
+    // PlaceStraightRamps is a quota system driven by a coverage target; neither guarantees that
+    // every flat pocket on a high area has a route out to the lower ground - small pockets (e.g.
+    // seed 2026's 82-cell level-4 pocket) end up walled in by cliffs.
 //
-// ÕâÀïÓÃÓëÖÕÌ¬Éó¼Æ²âÊÔ UnreachablePlateauCells ÍêÈ«ÏàÍ¬µÄ½Ç¸ßÅĞ¾İ´Ó»ù×¼Ãæ
-// ·ººé£»¶ÔÃ¿¸öÈÔ²»¿É´ïµÄÍ¬¸ßÆ½µØÁ¬Í¨¿é£¨´ó¿éÓÅÏÈ£©ÑØÆä±ßÔµ³¢ÊÔ
-// StraightRampAt£¨span 8¡ú12£©£¬¿ÌÍ¨ºóÖØËã£¬Ö±µ½È«²¿¿É´ï»òÔÙÎŞºÏ·¨Âäµã
-// £¨ºóÕß±ê¼Ç·ÅÆú£¬·ÀÖ¹ËÀÑ­»·£©¡£±ØĞëÔÚ PlaceCliffs Ö®Ç°ÔËĞĞ£º´ËÊ±»¹Ã»ÓĞ
-// ÑÂÆ¬£¬ĞÂ¿ÌµÄÆÂµÀÕÕ³£×ßÏÂÓÎµÄÂäÑÂ/ÇåÀíÊØÎÀ¡£
+    // Here a flood from the base plane uses exactly the same corner-height criterion as the final
+    // audit's UnreachablePlateauCells; for every same-height flat block still unreachable (largest
+    // first) StraightRampAt is tried along its edge (span 8 -> 12), and after a successful
+    // carving everything is recomputed until all are reachable or no legal site is left (the
+    // latter is marked as given up so it cannot loop forever). Must run before PlaceCliffs: at
+    // this point there are no cliff pieces yet, so a freshly carved ramp goes through the
+    // downstream cliff/cleanup guards as usual.
 // ============================================================================
 void RandomMapGenerator::EnsurePlateauReachability()
 {
@@ -7717,9 +7784,10 @@ void RandomMapGenerator::EnsurePlateauReachability()
             && !(c->IsoTileTypeIndex >= shoreTileIndex_
                  && c->IsoTileTypeIndex < shoreTileIndex_ + 40);
     };
-    // Ô¤²â PlaceCliffs ½«ÒªÆöÇ½µÄ¸ñ£ºÕ¼Î»Æ½¸ñÖ»ÒªÓĞÒ»¸ö 4 ÁÚÇ¡ºÃ¸ß 4£¬
-    // Ö®ºó¾Í»á±ä³ÉÑÂÃæ£¨CliffMask£©£¬²»ÄÜµ±×÷Í¨Â·¡£ÆÂµÀ¸ñ£¨SlopeIndex 1..4£©
-    // ÓÀÔ¶²»»á±»ÆöÇ½£¬ÈÔ°´¿ÉÍ¨ĞĞ´¦Àí¡ª¡ªÖÕÌ¬²âÊÔÕıÊÇÕâÑùÅĞµÄ¡£
+    // Predict the cells PlaceCliffs will wall: a flat placeholder cell with any of its 4
+    // neighbours exactly 4 higher becomes a cliff face (CliffMask) afterwards and cannot serve
+    // as a passage. Ramp cells (SlopeIndex 1..4) are never walled and stay walkable - which is
+    // exactly how the final test judges them.
     auto passable = [&](const MapCell* c) -> bool
     {
         if (!traversable(c))
@@ -7823,8 +7891,8 @@ void RandomMapGenerator::EnsurePlateauReachability()
     {
         reflow();
 
-        // ÊÕ¼¯²»¿É´ïµÄ¸ßµØÆ½µØÁ¬Í¨¿é£¨ÓëÖÕÌ¬²âÊÔÍ¬¿Ú¾¶£º¿ÉÓÃÇøÄÚ¡¢
-        // ·ÇÆÂ¼ş¶ËÍ·×°ÊÎ¸ñ£©£¬°´Ãæ»ı½µĞò´¦Àí¡£
+    // Collect the unreachable high-ground flat blocks (same criterion as the final test: inside
+    // the usable area, not a ramp end decoration) and handle them by descending area.
         std::vector<std::vector<MapCell*>> pockets;
         std::vector<uint8_t> seen(total, 0);
         CellIterator it;
@@ -7914,7 +7982,7 @@ void RandomMapGenerator::EnsurePlateauReachability()
             if (made) break;
         }
         if (made)
-            continue;               // ¿ÌÍ¨ÁË£ºÏÂÒ»ÂÖÖØËã¿É´ïĞÔ
+    continue;               // carved through: recompute reachability next round
 
         for (const auto& component : pockets)
         {
@@ -7928,7 +7996,7 @@ void RandomMapGenerator::EnsurePlateauReachability()
         }
         if (made) continue;
 
-        // ËùÓĞ¿Ú´ü¶¼Ã»ÓĞºÏ·¨Âäµã£º±ê¼Ç·ÅÆú²¢ÍË³ö£¬±ÜÃâËÀÑ­»·¡£
+    // No pocket has a legal site left: mark it as given up and stop, so this cannot loop forever.
         int strandedCells = 0;
         for (const auto& component : pockets)
         {
@@ -7957,14 +8025,16 @@ void RandomMapGenerator::EnsurePlateauReachability()
 }
 
 // ============================================================================
-// RoughenCliffEdges - ÑÂÏßÇúÕÛ
+    // RoughenCliffEdges - roughen the cliff line
 //
-// Ô­À´µÄÑÂÏß¾ÍÊÇ¡¸¸ß²î±ß½ç¡¹µÄÖ±½ÓÃè±ß£¬³¤Ö±¶ÎÒò´Ë·Ç³£Ö±¡£ÕâÀïÔÚ³¤Ö±
-// ±ß½çÉÏ°ÑÍâ²àµÍ¸ñÌ§¸ßÒ»¸ñ¸ß£¨+4£©£¬ĞÎ³ÉÍ¹³öµÄÑÂ½Ç£»Ö»Ì§²»½µ£¨PlaceCliffs
-// µÄ pass1 »áÔÙÅÜÒ»´Î CliffPass£¬Ö»Ì§²»»á±»Ëü·´ÊÉ£©¡£
+    // The cliff line used to be a direct outline of the "height boundary", so long runs came out
+    // very straight. Here every low cell outside a long straight boundary is raised one level (+4)
+    // to make a protruding cliff corner; cells are only raised, never lowered (PlaceCliffs' pass1
+    // runs CliffPass again, and raising is what survives it).
 //
-// ºòÑ¡µÄ¸½¼ÓÌõ¼ş²»ÊÇÀëË®¾àÀë£¬¶øÊÇ¡¸Ì§Íê»¹ÄÜÆöÇ½¡¹£ºĞÂ¸ñ²»ÄÜ°¤×ÅË®/°¶Æ¬£¬
-// ÇÒÌ§Íê 4 ÁÚ²î²»Ğí³¬¹ı 4¡£
+    // The extra condition on a candidate is not distance to water but "a wall can still be built
+    // afterwards": the new cell must not touch water / a shore piece, and after raising the 4-
+    // neighbour difference must not exceed 4.
 // ============================================================================
 void RandomMapGenerator::RoughenCliffEdges()
 {
@@ -7975,7 +8045,7 @@ void RandomMapGenerator::RoughenCliffEdges()
     if (rugged <= 0) return;
     if (rugged > 100) rugged = 100;
 
-    std::vector<std::pair<MapCell*, int>> raise;   // (¸ñ, Ì§ÉıÇ°µÄ Level)
+    std::vector<std::pair<MapCell*, int>> raise;   // (cell, Level before raising)
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -7988,8 +8058,9 @@ void RandomMapGenerator::RoughenCliffEdges()
             const int y = CellY(cell);
             const int lv = cell->Level;
 
-            // Ö»´¦Àí¡¸Ç¡ºÃ±ÈÍâ²à¸ßÒ»¼¶¡¹µÄÌ¨µØ±ßÔµ¸ñ¡£ÓÃÏà¶Ô¸ß¶ÈÅĞ¶Ï£¬
-            // ²»Ğ´ËÀ 4£ººÓ¹ÈË®ÃæÔÚ Level 4 µÄÍ¼ÉÏ 4 ²¢²»´ú±íÌ¨µØ¡£
+    // Only plateau edge cells exactly one level above the outside are handled. The test uses a
+    // relative height and never hardcodes 4: on a map whose river water sits at Level 4, 4 does
+    // not mean "plateau".
             const MapCell* ne = GetCellAt(x + 1, y);
             const MapCell* nw = GetCellAt(x - 1, y);
             const MapCell* nn = GetCellAt(x, y - 1);
@@ -8011,8 +8082,8 @@ void RandomMapGenerator::RoughenCliffEdges()
             if (!straightEW && !straightNS)
                 continue;
 
-            // ´¹Ö±·½ÏòÍâ²àµÄµÍ¸ñ£¨±È±¾¸ñµÍÒ»¼¶£©
-            const int cand[2] = { straightEW ? 0 : 2, straightEW ? 4 : 6 };  // N/S »ò E/W
+    // The low cell to the outside along the perpendicular
+    const int cand[2] = { straightEW ? 0 : 2, straightEW ? 4 : 6 };  // N/S or E/W
             for (int k = 0; k < 2; ++k)
             {
                 const int d = cand[k];
@@ -8021,7 +8092,7 @@ void RandomMapGenerator::RoughenCliffEdges()
                     || IsWaterTile(c))
                     continue;
 
-                // Ì§Íê±ØĞë»¹ÄÜÆöÇ½£º8 ÁÚ²»µÃÓĞË®Ãæ / °¶Æ¬
+    // A wall must still be buildable after raising: no water / shore piece among the 8 neighbours
                 bool blocked = false;
                 for (int dd = 0; dd < 8 && !blocked; ++dd)
                 {
@@ -8047,8 +8118,8 @@ void RandomMapGenerator::RoughenCliffEdges()
     {
         MapCell* c = item.first;
         if (c->Level != item.second)
-            continue;                            // ÒÑ±»±ğµÄÈÅ¶¯¸Ä¹ı
-        c->Level += 4;                           // Ïà¶ÔÌ§Éı£¬²»Ğ´ËÀ¾ø¶Ô¸ß¶È
+    continue;                            // already changed by another perturbation
+    c->Level += 4;                           // a relative raise, never an absolute height
         ++raised;
     }
     if (raised > 0)
@@ -8056,38 +8127,45 @@ void RandomMapGenerator::RoughenCliffEdges()
 }
 
 // ============================================================================
-// [ÒÑ³·»Ø ¡¤ ²»²ÎÓë±àÒë] °¶ÏßĞÎ×´¸ÄÔìÈı¼şÌ×
+    // [withdrawn - not compiled] the three-piece coastline reshaping
 //
-// MeanderCoastline / FillSmallWaterPockets / SmoothCoastShape ¶¼Ö±½Ó¸Ä¶¯Ë®Â½
-// ¹éÊô¡£°¶Æ¬×éÊÇ 2x2 / 2x3 µÄ¹Ì¶¨¼¸ºÎ£¨Ãªµã»¹Ö»ÄÜ³¯ +X/+Y Éú³¤£©£¬±ß½çÒ»±ä£¬
-// °¶Æ¬¾ÍÆÌ²»È«¡¢½Ó·ì±ä²î£¬Êµ²â¹Û¸ĞÃ÷ÏÔÁÓ»¯¡£ÕâÌõÂ·×ß²»Í¨£¬´úÂëÁôÔÚÕâÀïÖ»×÷
-// ¼ÇÂ¼£¬ÓÃ #if 0 ¹Øµô£¬²»ÔÙ²ÎÓëÈÎºÎÁ÷³Ì¡£
+    // MeanderCoastline / FillSmallWaterPockets / SmoothCoastShape all change water/land ownership
+    // directly. The shore pieces are fixed 2x2 / 2x3 geometry (their anchors can only grow toward
+    // +X/+Y), so as soon as the boundary moves the shore pieces cannot cover it, the seams get
+    // worse and the measured look degrades clearly. That path is a dead end; the code stays here
+    // as documentation only, switched off with #if 0 and outside every flow.
 //
-// ½áÂÛ£ºº£°¶Ïß±£³ÖÔ­°æÁ÷³Ì£»±¾ÂÖµÄ¸Ä¶¯·¶Î§Ö»ÔÚĞüÑÂ£¨¸ß³Ì³¡ / ÑÂÆ¬ÂäÎ»£©¡£
+    // Conclusion: the coastline keeps vanilla's flow; this round only changes cliffs (height field /
+    // cliff placement).
 // ============================================================================
 #if 0
 
 // ============================================================================
-// MeanderCoastline - °¶ÏßÇúÕÛ
+    // MeanderCoastline - meander the coastline
 //
-// Ö»ÔÚ¡¸ÆÌ°¶Ö®Ç°¡¹µ÷ÓÃ£ºÕâÊ±Ë®Â½±ß½ç»¹Ö»ÊÇ tile ²ãÃæµÄË®/Â½¼¯ºÏ£¬¸ÄĞÎ×´²»»á
-// ºÍÒÑÂäµÄ°¶Æ¬³åÍ»£¨ÕıÊÇÏÖ´æ½Ó·ì bug µÄ³ÉÒò£©¡£
+    // Only called "before the shore is laid": at that point the water/land boundary is still just
+    // a set of water/land tiles, so reshaping it cannot conflict with shore pieces already placed
+    // (which is exactly what causes the current seam bugs).
 //
-// Á½Ìõ¹æÔò£¬È«²¿»ùÓÚ×ø±ê¹şÏ££¬¸ÅÂÊÓÉ coastMeander ¿ØÖÆ£º
-//   ¿ĞÈë£º°¶ÉÏÂ½¸ñ£¨Ç¡ºÃ 1 ¸öÕı½»Ë®ÁÚ£¬ÇÒÁ½²à¶¼ÊÇÂ½£©¡ú ±äË®£¬ĞÎ³ÉĞ¡º£Íå£»
-//   Í¹³ö£ºË®ÀïË®¸ñ£¨Ç¡ºÃ 1 ¸öÕı½»Â½ÁÚ£©¡ú ±äÂ½£¬ĞÎ³ÉĞ¡áµ½Ç¡£
-// ¶şÕß¶¼Ö»¶¯Âã¸ñ£¨Õ¼Î»¸ñ£©£¬²»Åö°¶Æ¬ / ÑÂÆ¬ / ÆÂµÀ / Ê÷¡£
+    // Two rules, all based on the coordinate hash, the probability controlled by coastMeander:
+    //   nibble:  a land cell on the shore (exactly one orthogonal water neighbour, land on both
+    //            sides) -> water, forming a small bay;
+    //   protrude: a water cell in the water (exactly one orthogonal land neighbour) -> land,
+    //            forming a small headland.
+    // Both only touch bare (placeholder) cells - never a shore piece / cliff piece / ramp / tree.
 // ============================================================================
 void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
 {
-    (void)genCode;                     // ÓëË®ÌåµÄ generation code ÎŞ¹Ø£¬½öÎª½Ó¿ÚÒ»ÖÂ
+    (void)genCode;                     // unrelated to the water body's generation code, only for interface symmetry
     if (cellSlots_ == nullptr || EnvFlagSet("RMG_NOMEANDER"))
         return;
 
-    // [Ä¬ÈÏ¹Ø±Õ] °¶ÏßÇúÕÛ»áÔì³ö 1 ¸ñ¿íµÄË®Íå/áµ½Ç£¬¶ø°¶Æ¬×éÊÇ 2x2 / 2x3 µÄ
-    // ¹Ì¶¨¼¸ºÎ£¬ÕâÀàĞÎ×´±ØÈ»ÓĞÆ¬·Å²»ÏÂ¡£ËäÈ»ÆÌ°¶ÒÑ¾­¸Ä³ÉÖğ¸ñÈİ´í£¨²»ÔÙÈ«Í¼
-    // ÖĞÖ¹£©£¬Ê§°ÜµÄÄÇÒ»¸ñÈÔ»áÁôÏÂÈ±¿Ú£¬¹Û¸ĞÉÏ¾ÍÊÇ¡¸º£°¶ÓĞ»í¿Ú¡¹¡£
-    // ËùÒÔËüÄ¬ÈÏ¹Ø±Õ£¬È·ÈÏ»ù´¡µØĞÎÎÈ¶¨ºó¿ÉÓÃ RMG_MEANDER=1 ´ò¿ªÆÀ¹À¡£
+    // [off by default] The coastline meander creates 1-cell-wide bays / headlands, and the shore
+    // pieces are fixed 2x2 / 2x3 geometry, so such shapes always leave a piece that does not fit.
+    // Laying the shore is fault-tolerant per cell now (the whole map no longer aborts), but the
+    // failing cell still leaves a gap - visually a "hole in the coast".
+    // So it is off by default; once the base terrain is stable, RMG_MEANDER=1 turns it on for
+    // evaluation.
     if (!EnvFlagSet("RMG_MEANDER"))
         return;
 
@@ -8101,8 +8179,9 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
     if (waterTileIndex_ < 0)
         return;
 
-    // Ä¿±ê¸ñ + Ä¿±ê Level¡£Level ¾ø²»ÄÜĞ´ËÀ 0£ºÉ½µØ/ÄÚÂ½Í¼µÄºÓ¹È»á°ÑÕûÌõË®Ãæ
-    // Ì§µ½ Level 4£¬Ó²Ğ´ 0 »áÔÚË®±ßÔÒ³öÒ»È¦Éî¿Ó¡£ÕâÀïÒ»ÂÉÑØÓÃÏàÁÚ¸ñµÄ Level¡£
+    // Target cell + target Level. Level must never be hardcoded to 0: on mountain / inland maps a
+    // river valley lifts the whole water surface to Level 4, and forcing 0 would dig a ring of deep
+    // holes along the water. The neighbouring cell's Level is always reused here.
     std::vector<std::pair<MapCell*, int>> toWater;
     std::vector<std::pair<MapCell*, int>> toLand;
 
@@ -8111,7 +8190,8 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
         {
-            // ÒÑÉÏÃÀÊõµÄ¸ñÒ»ÂÉ²»¶¯£»´¿Ë®¸ñÔÊĞí¸Ä£¨áµ½Ç£©£¬µ«°¶Æ¬/ÑÂÆ¬²»Ëã¡£
+    // Cells that already carry art are never touched; pure water cells may change (headlands), but
+    // shore and cliff pieces are not water cells.
             const bool isWater = IsWaterTile(cell);
             if (!isWater && !IsPlaceholderTile(cell))
                 continue;
@@ -8119,7 +8199,7 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
             const int x = CellX(cell);
             const int y = CellY(cell);
             if (!CellExists(x - 2, y - 2) || !CellExists(x + 2, y + 2))
-                continue;                   // Ìù±ß½ç²»¶¯£¬±ÜÃâÇĞ³öÔ½½çÕ­Ìõ
+    continue;                   // leave the edge alone so no out-of-bounds sliver is cut
 
             int water4 = 0;
             int land4 = 0;
@@ -8144,7 +8224,8 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
 
             if (!isWater)
             {
-                // °¶ÉÏÂ½¸ñ£ºÇ¡ºÃÒ»¸öÕı½»Ë®ÁÚ£¬ÇÒ´¹Ö±·½ÏòÁ½²àÊÇÂ½ ¡ú Ö±°¶ÖĞ¶Î
+    // A land cell on the shore: exactly one orthogonal water neighbour and land on both sides of the
+    // perpendicular -> the middle of a straight bank
                 if (water4 != 1 || land4 != 3)
                     continue;
                 const uint32_t h = CoordHash(x, y, 0x2B71u);
@@ -8154,7 +8235,8 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
             }
             else
             {
-                // Ë®ÀïË®¸ñ£ºÇ¡ºÃÒ»¸öÕı½»Â½ÁÚ ¡ú áµ½Ç¼â¶Ë£¬¿ÉÌî³ÉÂ½
+    // A water cell in the water: exactly one orthogonal land neighbour -> the tip of a headland that
+    // can be filled to land
                 if (land4 != 1)
                     continue;
                 const uint32_t h = CoordHash(x, y, 0x2B71u);
@@ -8165,10 +8247,11 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
         }
     }
 
-    // ¸ÄË®Â½¹éÊôÊ±±ØĞëÍ¬²½Çåµô work ±ê¼Ç£¨data[14] = generation code¡¢
-    // data[15] = Õ¼ÓÃ±ê¼Ç£©¡£·ñÔòĞÂÉú³ÉµÄË®¸ñ»¹´ø×Å¾ÉÂ½µØµÄ genCode£¬Ëæºó
-    // BuildWaterShore µÄ FloodFill »á°ÑËüÅĞ³É¡¸ÍâÀ´Ë®ÌåÎÛÈ¾¡¹Ö±½Ó·µ»Ø false£¬
-    // Õû¸öÆÌ°¶ pass ±» `if (!ok) break` Ìø¹ı ¡ª¡ª ±íÏÖ¾ÍÊÇ¡¸º£°¶È«²¿ÏûÊ§¡¹¡£
+    // Changing water/land ownership must also clear the work markers (data[14] = generation code,
+    // data[15] = occupancy flag). Otherwise a freshly made water cell still carries the old land's
+    // genCode, and BuildWaterShore's FloodFill judges it "foreign water pollution" and returns
+    // false, so the whole shore pass is skipped by `if (!ok) break` - which looks like "the whole
+    // coastline disappeared".
     const int workSide = size_.workSide;
     auto clearMarks = [&](const MapCell* cell)
     {
@@ -8201,15 +8284,18 @@ void RandomMapGenerator::MeanderCoastline(int genCode, int amplitude)
 }
 
 // ============================================================================
-// FillSmallWaterPockets - Ìîµô·â±ÕµÄĞ¡Ë®ÌÁ
+    // FillSmallWaterPockets - fill in closed small ponds
 //
-// Ë®Á÷/Â½µØÉú³¤»áÔÚ´óÂ½ÄÚ²¿ÁôÏÂ¼¸Ê®¸ñµÄĞ¡Ë®Íİ¡£ËüÃÇµÄ°¶±ßÓëÖ÷Ë®Ìå¿¿µÃºÜ½ü£¬
-// ¶ø°¶Æ¬ÊÇ 2¡Á2 / 2¡Á3 µÄ¹Ì¶¨¼¸ºÎ¡¢Ãªµã»¹Ö»ÄÜ³¯ +X/+Y Éú³¤ ¡ª¡ª Á½Ì×°¶Æ¬ÔÚÍ¬Ò»Ìõ
-// Õ­´øÉÏ±ØÈ»ÇÀ¸ñ£¬ÇÀ²»¹ıµÄÄÇÒ»¸ñ¾Í¿Õ³öÀ´£¨ÓÃ»§¿´µ½µÄ¡¸Á½Æ¬Ë®ÔÚÒ»Æğ¡¹½Ó·ì£©¡£
+    // Water flow / land growth leaves small ponds of a few dozen cells inside the continent. Their
+    // shore lies very close to the main water body, and the shore pieces are fixed 2x2 / 2x3
+    // geometry whose anchors can only grow toward +X/+Y - so two sets of shore pieces inevitably
+    // fight over the same narrow band and the cell the loser needed stays empty (the "two pieces
+    // of water sitting together" seam the user sees).
 //
-// ÕâÀï²»×öÈÎºÎÆ´½ÓÄ§·¨£¬Ö±½Ó´Ó¼¸ºÎÉÏÏû³ı³åÍ»£º4 ÁÚÁ¬Í¨µØÕÒË®ÍÅ£¬**²»½Ó´¥
-// ÁâĞÎ±ß½ç**£¨¼´·â±Õ£©ÇÒ¸ñÊı <= maxCells µÄ£¬ÕûÍÅÌî³ÉÂ½µØ¡£´óµØÍ¼ÉÏµÄÖ÷Ë®Ìå
-// ÓëĞ¡ºşÖ»Òª¹»´ó¾Í±£Áô¡£
+    // No stitching magic here; the conflict is removed geometrically: 4-connected water groups that
+    // do **not touch the diamond boundary** (i.e. are closed) and have <= maxCells cells are
+    // filled with land as a whole. On a large map, the main water body and any lake that is big
+    // enough are kept.
 // ============================================================================
 void RandomMapGenerator::FillSmallWaterPockets(int maxCells)
 {
@@ -8254,7 +8340,7 @@ void RandomMapGenerator::FillSmallWaterPockets(int maxCells)
                 const int ny = cy + kDirY[d];
                 if (!CellExists(nx, ny))
                 {
-                    touchesEdge = true;          // ÓëÁâĞÎ±ß½çÏà½Ó = Ö÷Ë®Ìå
+    touchesEdge = true;          // touching the diamond boundary = the main water body
                     continue;
                 }
                 MapCell* n = GetCellAt(nx, ny);
@@ -8293,19 +8379,25 @@ void RandomMapGenerator::FillSmallWaterPockets(int maxCells)
 }
 
 // ============================================================================
-// SmoothCoastShape - °¶ÏßÕûĞÎ£¨¼õÉÙ¹Õ½ÇÆ¬£©
+    // SmoothCoastShape - shape the coastline (fewer corner pieces)
 //
-// ÓÃ»§µÄºËĞÄ¹Û¸ĞÎÊÌâ£º¡¸´óÁ¿¹Õ½ÇÀï¼ĞÒ»Á½¸öÖ±µÄ¡¹¡£Õâ²»ÊÇ±äÌåÖØ¸´£¬¶øÊÇ**±ß½ç
-// ĞÎ×´±¾Éí**£ºµÈ¾à×©ÀïĞ±Ïòº£°¶Ö»ÄÜÓÉÒ»´®×ª½ÇÆ¬×é³É¡£Ö»¸Ä±äÌåÑ¡Ôñ²»¿ÉÄÜ½â¾ö£¬
-// ±ØĞë°Ñ±ß½çÍÆ³É¡¸³¤Ö±¶Î + ÉÙÁ¿¸É¾»¹Õ½Ç¡¹¡£
+    // The user's core look problem: "a lot of corners with one or two straight pieces in between".
+    // This is not variant repetition but the **boundary shape itself**: in an isometric tile set a
+    // diagonal coast can only be built from a run of corner pieces. Changing variant selection
+    // cannot fix that; the boundary has to be pushed toward "long straight runs + a few clean
+    // corners".
 //
-// ÈıÌõ¹æÔò£¬ÅÜ 2 ÂÖ£¬È«²¿»ùÓÚ×ø±ê¹şÏ££¨²»ÏûºÄ rng_£©£º
-//   1. °¼¿ÚÌî³ä£º2¡Á2 ´°¿Ú 3 Â½ 1 Ë® ¡ú °ÑÄÇ¸ñË®Ìî³ÉÂ½£¨Ïû³ıÄÚ°¼Ğ¡È±¿Ú£©
-//   2. Í¹³İÏ÷Æ½£º2¡Á2 ´°¿Ú 1 Â½ 3 Ë® ¡ú °ÑÄÇ¸ñÂ½¸Ä³ÉË®£¨Ïû³ıÍâÍ¹Ğ¡¼â´Ì£©
-//      µ«Èô¸ÃÂ½¸ñÖ»ÓĞ 1 ¸öÂ½µØ 8 ÁÚÔòÌø¹ı£¬±ÜÃâÔì³ö¹ÂÁ¢µº
-//   3. Ò»¸ñ¿íµØÏ¿£ºÂ½¸ñÄÏ±±¶¼ÊÇË®¡¢»ò¶«Î÷¶¼ÊÇË® ¡ú ¸Ä³ÉË®£¬°ÑÁ½Æ¬Ë®²¢³ÉÒ»Æ¬
+    // Three rules, two rounds, all based on the coordinate hash (no rng_):
+    //   1. fill inlets: a 2x2 window with 3 land and 1 water -> turn that water cell into land
+    //      (removes small inward notches)
+    //   2. shave teeth: a 2x2 window with 1 land and 3 water -> turn that land cell into water
+    //      (removes small outward spikes); skipped when the land cell has only 1 land among its
+    //      8 neighbours, so no island is created
+    //   3. one-cell isthmus: a land cell with water to both north and south, or to both east and
+    //      west -> water, merging the two bodies
 //
-// ¸ÅÂÊ p = coastMeander/100£¬ËùÒÔÕâ¸ö²ÎÊıÏÖÔÚ¿ØÖÆµÄÊÇ¡¸º£°¶±»ÍÆÆ½µÄ³Ì¶È¡¹¡£
+    // Probability p = coastMeander/100, so this parameter now controls "how much the coast is
+    // flattened out".
 // ============================================================================
 void RandomMapGenerator::SmoothCoastShape()
 {
@@ -8337,7 +8429,7 @@ void RandomMapGenerator::SmoothCoastShape()
         std::vector<MapCell*> toWater;
         std::vector<MapCell*> toLand;
 
-        // ---- ¹æÔò 1 / 2£º2¡Á2 ´°¿Ú -----------------------------------------
+    // ---- rules 1 / 2: the 2x2 window --------------------------------------
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
         while (MapCell* cell = it.Next())
@@ -8367,14 +8459,14 @@ void RandomMapGenerator::SmoothCoastShape()
 
             if (waterCount == 1 && waterIdx >= 0)
             {
-                // °¼¿Ú£ºÌî³ÉÂ½¡£Ö»¶¯´¿Ë®¸ñ¡£
+    // Inlet: fill it to land. Only pure water cells are touched.
                 MapCell* w = const_cast<MapCell*>(win[waterIdx]);
                 if (IsWaterTile(w))
                     toLand.push_back(w);
             }
             else if (waterCount == 3 && landIdx >= 0)
             {
-                // Í¹³İ£ºÏ÷³ÉË®¡£ÏÈÈ·ÈÏËü²»»á±ä³É¹Âµº¡£
+    // Tooth: cut it to water. First make sure it does not become an island.
                 MapCell* l = const_cast<MapCell*>(win[landIdx]);
                 if (!IsPlaceholderTile(l) || IsWaterTile(l))
                     continue;
@@ -8387,12 +8479,12 @@ void RandomMapGenerator::SmoothCoastShape()
                         ++landN;
                 }
                 if (landN <= 1)
-                    continue;                   // »áÔì³ö¹Âµº£¬·ÅÆú
+    continue;                   // would create an island - give up
                 toWater.push_back(l);
             }
         }
 
-        // ---- ¹æÔò 3£ºÒ»¸ñ¿íµØÏ¿ ¡ú ²¢Ë® -------------------------------------
+    // ---- rule 3: a one-cell isthmus -> merge the two bodies -----------------
         {
             CellIterator it2;
             it2.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -8419,11 +8511,11 @@ void RandomMapGenerator::SmoothCoastShape()
             }
         }
 
-        // ---- Ó¦ÓÃ£¨ÏÈË®ºóÂ½£¬±ÜÃâ»¥Ïà¸ÉÈÅ£©---------------------------------
+    // ---- apply (water first, then land, so they cannot interfere) -----------
         for (MapCell* c : toWater)
         {
             if (c->IsoTileTypeIndex != 0 && !IsPlaceholderTile(c))
-                continue;                       // ÆÚ¼ä±»±ğµÄ¹æÔò¸Ä¹ı
+    continue;                       // changed by another rule meanwhile
             if (IsWaterTile(c))
                 continue;
             c->IsoTileTypeIndex = WaterFillTile();
@@ -8448,36 +8540,41 @@ void RandomMapGenerator::SmoothCoastShape()
         DiagLog("COAST-SHAPE cut=%d fill=%d p=%d", toWaterCount, toLandCount, p);
 }
 
-#endif   // [ÒÑ³·»Ø] °¶ÏßĞÎ×´¸ÄÔì
+    #endif   // [withdrawn] coastline reshaping
 
 // ============================================================================
-// [ÒÑ³·»Ø ¡¤ ²»²ÎÓë±àÒë] ÑÂÆ¬ÖØ½¨£¨Ô­°æ cliff_pieces.cpp µÄÌ°ĞÄ¸²¸Ç£©
+    // [withdrawn - not compiled] cliff piece rebuild (the greedy cover of vanilla's cliff_pieces.cpp)
 //
-// Ô­°æµÄÑÂÃæÍ¬ÑùÊÇ¡¸ÖØ¸´¹Õ½Ç¡¹¡ª¡ªËüÖ»ÊÇ°Ñ 1¡Á1 ×ª½Ç»»³É´óÄ£°å£¬²¢Ã»ÓĞ½â¾ö
-// ÓÃ»§¹ØĞÄµÄÖØ¸´ÎÊÌâ£»Êµ²âÌ×µ½±¾ÏîÄ¿ÉÏ»¹´òÂÒÁËÏÖÓĞÑÂÃæ¡£ÒÑÕû¶Î¹Ø±Õ¡£
-// Ô­°æÕæÕıÖµµÃ½è¼øµÄÊÇ**ÆÂµÀ**£¨placeCliffCornerComplexType1/2£©£¬²»ÊÇÑÂÆ¬¡£
+    // Vanilla's cliff faces repeat corners too - it just replaces 1x1 corners with big templates,
+    // which does not solve the repetition the user cares about; measured on this project it also
+    // disrupted the existing cliff faces, so the whole section is off.
+    // What is really worth borrowing from vanilla is the **ramps** (placeCliffCornerComplexType1/2),
+    // not the cliff pieces.
 // ============================================================================
 #if 0
 
 // ============================================================================
-// RebuildCliffTiles - ÑÂÆ¬ÖØ½¨£¨¶ÔÆë Topo-RA2 / Ô­°æ cliff_pieces.cpp£©
+    // RebuildCliffTiles - cliff piece rebuild (aligned with Topo-RA2 / vanilla's cliff_pieces.cpp)
 //
-// ÎªÊ²Ã´ĞèÒª£ºA Ô­±¾µÄÂäÑÂÊÇ¡¸CliffMask ¡ú if Á´ ¡ú Á¢¿Ì¶¨Ò»¸ö slot¡¹£¬Ò»ÌõÑÂÏß
-// Öğ¸ñ¶ÀÁ¢¾ö¶¨£¬½á¹û´óÁ¿ 1¡Á1 ×ª½ÇÆ¬£¨ÓÃ»§¿´µ½µÄ¡¸¹Õ½ÇÖØ¸´¡¹£©¡£Ô­°æÔò°ÑÕûÆ¬
-// ÑÂÇøµ±³ÉÒ»¸ö¸²¸ÇÎÊÌâ£º**ÓÅÏÈÓÃ×î´óµÄÄ£°å**£¬Ğ¡Æ¬Ö»ÔÚ¸Ç²»×¡Ê±¶µµ×¡£
+    // Why it is needed: A used to place cliffs as "CliffMask -> if chain -> pick a slot immediately",
+    // one cell at a time along a cliff line, which produces lots of 1x1 corner pieces (the "repeating
+    // corners" the user sees). Vanilla treats the whole cliff area as one covering problem:
+    // **prefer the largest template**, with small pieces only as a fallback where nothing bigger fits.
 //
-// Ëã·¨£¨Óë cliff_pieces.cpp µÄ rebuildCliffPieceTiles Ò»ÖÂ£©£º
-//   1. ÊÕ¼¯ËùÓĞ CliffSet ¸ñ£¨= Ô­°æÓïÒåÀïµÄ terrain == Cliff£©£»
-//   2. ¶ÔÃ¿¸ö Cliff ¸ñ¡¢Ã¿¸öÄ£°å¡¢Ä£°åÀïÃ¿¸öÓĞĞ§²Û£¬·´ÍÆÃªµã£¬Éú³ÉºòÑ¡£»
-//   3. ÆÀ·Ö = ²ÛÎ»Êı*240 + ÁÚ½ÓÒ»ÖÂ*36 - ÁÚ½ÓÈ±Ê§*18 + ¶¶¶¯(0..12)£»
-//      ºÏ·¨ĞÔµÄÓ²Ìõ¼ş£ºËùÓĞ²ÛÎ»¶¼ÔÚ½çÄÚ¡¢¶¼ÊÇ Cliff ¸ñ¡¢¶¼Î´±»Õ¼ÓÃ¡¢
-//      ÇÒ Level ¾«È·µÈÓÚ¡¸Ãªµã»ù×¼Ãæ + ¸Ã²Û z¡¹£»
-//   4. °´ ·ÖÊı½µĞò ¡ú anchor.y ¡ú anchor.x ¡ú tile ÎÈ¶¨ÅÅĞò£¬Ì°ĞÄÂäÆ¬£»
-//   5. Ê£Óà¸ñÓÃ 1¡Á1 ¶µµ×£¨µÍ²à 12/13/14£¬¸ß²à 26/29/30/33/34/38/39/40£©¡£
+    // The algorithm (identical to rebuildCliffPieceTiles in cliff_pieces.cpp):
+    //   1. collect every CliffSet cell (= terrain == Cliff in vanilla's semantics);
+    //   2. for every Cliff cell, every template and every valid slot in that template, back out the
+    //      anchor and build a candidate;
+    //   3. score = slots*240 + adjacent match*36 - adjacent miss*18 + jitter(0..12);
+    //      hard validity: every slot is inside the map, is a Cliff cell, is free, and its Level is
+    //      exactly "anchor base plane + that slot's z";
+    //   4. sort by score desc -> anchor.y -> anchor.x -> tile (fully deterministic) and place greedily;
+    //   5. cover the rest with 1x1 pieces (low side 12/13/14, high side 26/29/30/33/34/38/39/40).
 //
-// ¹Ø¼ü£ºÃªµã»ù×¼ÃæÈ¡¡¸±¾¸ñÓë 4 ÁÚ×îµÍ Level¡¹¡£ÑÂÆ¬Ğ´ÈëµÄ Level ÊÇÃªµã Level+z£¬
-// z=4 µÄ¸ñÒò´Ë±ÈµÍ²à¸ßÒ»¼¶ ¡ª¡ª ·´ÍÆÊ±ÕıºÃ»¹Ô­£¬²»»á¸Ä¶¯µØĞÎ¸ß¶È¡£
-// ¸²¸ÇÂÊ < 80% ÊÓÎªÊ§°Ü£¬Õû±í»Ø¹öµ½ÖØ½¨Ç°µÄ×´Ì¬¡£
+    // Key point: the anchor base plane is "the lowest Level among this cell and its 4 neighbours".
+    // A cliff piece writes Level = anchor Level + z, so a z=4 cell ends up one level above the low
+    // side - exactly what the back-out reconstructs, so terrain heights are never changed.
+    // A coverage below 80% counts as failure and the whole table is rolled back.
 // ============================================================================
 void RandomMapGenerator::RebuildCliffTiles()
 {
@@ -8495,7 +8592,7 @@ void RandomMapGenerator::RebuildCliffTiles()
     struct OldTile { int16_t x, y; int tile; int height; int level; };
     std::vector<OldTile> oldArt;
 
-    // ---- 1. ÊÕ¼¯ Cliff ¸ñ --------------------------------------------------
+    // ---- 1. collect the Cliff cells ----------------------------------------
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, stride);
@@ -8515,7 +8612,7 @@ void RandomMapGenerator::RebuildCliffTiles()
     if (oldArt.empty())
         return;
 
-    // »ù×¼Ãæ£º±¾¸ñÓë 4 ÁÚµÄ×îµÍ Level¡£ÑÂÆ¬Ãªµã×ÜÂäÔÚÕâ¸ö»ù×¼ÃæÉÏ¡£
+    // Base plane: the lowest Level among this cell and its 4 neighbours. A cliff anchor always sits on that plane.
     auto baseOf = [this](const MapCell* cell) -> int
     {
         int b = cell->Level;
@@ -8530,7 +8627,7 @@ void RandomMapGenerator::RebuildCliffTiles()
         return b;
     };
 
-    // ²ÛÎ»ÊÇ·ñ±»¸ÃÄ£°å¸²¸Ç£¨ÓÃÓÚÁÚ½ÓÒ»ÖÂ¶ÈÍ³¼Æ£©
+    // Whether the slot is covered by that template (for the adjacency-match count)
     auto coveredBy = [](const IsoFootprint* fp, int col, int row) -> bool
     {
         if (col < 0 || row < 0 || col >= fp->w || row >= fp->h)
@@ -8538,7 +8635,7 @@ void RandomMapGenerator::RebuildCliffTiles()
         return ((fp->mask >> (row * fp->w + col)) & 1ULL) != 0;
     };
 
-    // ---- 2. ºòÑ¡Éú³É ------------------------------------------------------
+    // ---- 2. candidate generation -------------------------------------------
     struct Cand
     {
         int score;
@@ -8556,7 +8653,7 @@ void RandomMapGenerator::RebuildCliffTiles()
             if (fp == nullptr || fp->w <= 0 || fp->h <= 0)
                 continue;
 
-            // ¸ÃÄ£°åµÄÓĞĞ§²Û£¨Ïà¶ÔÃªµã£©
+    // The template's valid slots (relative to the anchor)
             struct Slot { int col, row; int z; };
             Slot slots[24];
             int slotCount = 0;
@@ -8571,7 +8668,7 @@ void RandomMapGenerator::RebuildCliffTiles()
                 }
             }
 
-            // ÓÃ¡¸±¾¸ñÂäÔÚÄ£°åµÄÄÄ¸ö²Û¡¹·´ÍÆÃªµã£¬Ã¿¸ö²ÛÒ»´Î
+    // Back out the anchor from "which slot of the template this cell is", once per slot
             for (int k = 0; k < slotCount; ++k)
             {
                 const int ax = art.x - slots[k].col;
@@ -8581,7 +8678,7 @@ void RandomMapGenerator::RebuildCliffTiles()
                     continue;
                 const int base = baseOf(anchor);
 
-                // Ó²Ìõ¼ş£ºËùÓĞ²ÛÎ»¶¼ÊÇ Cliff ¸ñ¡¢Î´Õ¼ÓÃ¡¢¸ß¶È¾«È·Æ¥Åä
+    // Hard condition: every slot is a Cliff cell, free, with an exactly matching height
                 int used = 0;
                 bool ok = true;
                 for (int s = 0; s < slotCount && ok; ++s)
@@ -8599,8 +8696,8 @@ void RandomMapGenerator::RebuildCliffTiles()
                 if (!ok)
                     continue;
 
-                // ÁÚ½ÓÒ»ÖÂ¶È£º²ÛÎ» 4 ÁÚÊÇ Cliff ÇÒ±»±¾Ä£°å¸²¸Ç -> ¼Ó·Ö£¬
-                // ÊÇ Cliff µ«Ã»±»¸²¸Ç -> ¿Û·Ö£¨ÁôÏÂËéÆ¬£©¡£
+    // Adjacency match: a slot's 4-neighbour is Cliff and covered by this template -> points; is Cliff
+    // but not covered -> penalty (it leaves a fragment behind).
                 int contacts = 0;
                 int misses = 0;
                 for (int s = 0; s < slotCount; ++s)
@@ -8636,7 +8733,7 @@ void RandomMapGenerator::RebuildCliffTiles()
     if (cands.empty())
         return;
 
-    // ---- 3. ÅÅĞò£º·ÖÊı½µĞò ¡ú y ¡ú x ¡ú tile£¨ÍêÈ«È·¶¨£©---------------------
+    // ---- 3. sort: score desc -> y -> x -> tile (fully deterministic) --------
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b)
                      {
@@ -8646,7 +8743,7 @@ void RandomMapGenerator::RebuildCliffTiles()
                          return a.tile < b.tile;
                      });
 
-    // ---- 4. Ì°ĞÄÂäÆ¬ ------------------------------------------------------
+    // ---- 4. greedy placement ----------------------------------------------
     int covered = 0;
     for (const Cand& cand : cands)
     {
@@ -8692,8 +8789,8 @@ void RandomMapGenerator::RebuildCliffTiles()
             const int y = cand.ay + slots[s].row;
             MapCell* c = GetCellAt(x, y);
             c->IsoTileTypeIndex = shoreTileIndex_ + cand.tile - 1;
-            // ÑÂ/ÆÂÃÀÊõÃ¿Æ¬Ö»ÓĞÒ»¸ö TMP Ö¡£¬Height ±ØĞëÊÇ 0
-            // £¨¼û PlaceIsoTile Àï subCell µÄ´¦Àí£©¡£
+    // Cliff / ramp art has a single TMP frame per piece, so Height must be 0 (see the subCell
+    // handling in PlaceIsoTile).
             c->Height = 0;
             c->Level = base + slots[s].z;
             placed[static_cast<size_t>(y) * stride + x] = 1;
@@ -8701,7 +8798,7 @@ void RandomMapGenerator::RebuildCliffTiles()
         }
     }
 
-    // ---- 5. ¶µµ×£ºÎ´¸²¸ÇµÄ Cliff ¸ñÓÃ 1¡Á1 Æ¬ ------------------------------
+    // ---- 5. fallback: cover the remaining Cliff cells with 1x1 pieces -------
     static const int kLowSingles[3]  = { 12, 13, 14 };
     static const int kHighSingles[8] = { 26, 29, 30, 33, 34, 38, 39, 40 };
     int fallback = 0;
@@ -8725,7 +8822,7 @@ void RandomMapGenerator::RebuildCliffTiles()
         ++fallback;
     }
 
-    // ---- 6. ¸²¸ÇÂÊÊØÎÀ£ºµÍÓÚ 80% ÈÏÎªÖØ½¨Ê§°Ü£¬»Ø¹ö ------------------------
+    // ---- 6. coverage guard: below 80% the rebuild counts as failed, roll back -
     const int wanted = static_cast<int>(oldArt.size());
     if (covered * 5 < wanted * 4)
     {
@@ -8746,22 +8843,25 @@ void RandomMapGenerator::RebuildCliffTiles()
             covered, wanted, fallback);
 }
 
-#endif   // [ÒÑ³·»Ø] ÑÂÆ¬ÖØ½¨
+    #endif   // [withdrawn] cliff piece rebuild
 
 // ============================================================================
-// FinalTerrainAudit - ÖÕÌ¬µØĞÎÉó¼Æ
+    // FinalTerrainAudit - final terrain audit
 //
-// È«²¿Ö¸±ê¶¼´Ó×îÖÕ tile Íø¸ñÏßĞÔÉ¨³öÀ´£¨O(N)£©£¬²»ÒÀÀµÖĞ¼ä×´Ì¬¡£µÚÒ»ÂÖÖ»
-// ¶ÈÁ¿²»ĞŞµØĞÎ£ºÏÈÄÃµ½È±Ïİ»ùÏß£¬ºóĞøÃ¿Ò»²½¸ÄÔì¶¼ÄÜÓÃÍ¬Ò»×éÊı×Ö×öÇ°ºó¶ÔÕÕ¡£
+    // Every metric is a linear scan (O(N)) over the final tile grid and depends on no intermediate
+    // state. The first round only measures, it never repairs: take the defect baseline first, so
+    // every later change can be compared against the same numbers.
 //
-// ÅĞ¾İËµÃ÷£º
-//   * cliffAdjWater / cliffAdjShore ÊÇ¡¸8 ÁÚ¡¹´úÀíÅĞ¾İ£¬±ÈÕæÕıµÄ footprint
-//     ÖØµşÂÔ¿í£¨»á°ÑÏàÁÚµ«Ò²ºÏ·¨µÄ²¼¾Ö¼Ç³ÉÈ±Ïİ£©¡£ËüµÄÓÃÍ¾ÊÇÇ÷ÊÆ¶ÔÕÕ£¬
-//     ²»ÊÇÓ²ÃÅ¼÷ ¡ª¡ª Ó²ÃÅ¼÷£¨footprint ¼¶£©ÔÚ½Ó·ì²Ã¾ö½Ó½øÀ´Ö®ºóÔÙÍ³¼Æ¡£
-//   * levelStepOver4 Í³¼Æ 4 ÁÚ |¦¤Level| > 4 µÄ±ßÊı£ºCliffMask Ö»ÈÏ¡¸Ç¡ºÃ¸ß
-//     4¡¹£¬²î 8 µÄ±ß½ç¸ù±¾²»»á³öÑÂÃæ£¬Ö»ÄÜ¿¿ÕâÖÖ±ßÊı·¢ÏÖ¡£
-//   * longestCliffRun / longestShoreRun ÊÇÍ¬ tile ÑØ X / Y µÄ×î³¤Á¬Ğø¶Î£¬
-//     Ö±½Ó¶ÔÓ¦¡¸Í¬Ò»×ª½Ç·´¸´³öÏÖ¡¹µÄ¹Û¸Ğ¡£
+    // Criterion notes:
+    //   * cliffAdjWater / cliffAdjShore are "8-neighbour" proxy criteria, slightly wider than the real
+    //     footprint overlap (they count neighbouring but legal layouts as defects). They are there for
+    //     trend comparison, not as hard gates - the hard (footprint level) ones are counted once seam
+    //     arbitration is wired in.
+    //   * levelStepOver4 counts the edges whose 4-neighbour |dLevel| > 4: CliffMask only recognises
+    //     "exactly 4 higher", so a difference of 8 produces no cliff face at all, and only this count
+    //     can find it.
+    //   * longestCliffRun / longestShoreRun is the longest run of one tile along X / Y and maps
+    //     directly to the "same corner over and over" look.
 // ============================================================================
 MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
 {
@@ -8819,7 +8919,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
             v.code.c_str(),v.x,v.y,v.tile,v.otherTile,v.expected,v.actual,v.hard?1:0);
     }
 
-    // ---- ×åÅĞ¶¨£¨Óë IsCliffFamilyTile Í¬Ò»Ì×»ùÖ· + ¿í¶È£©------------------
+    // ---- family test (same base addresses + widths as IsCliffFamilyTile) ----
     const int shoreBase = shorePieces_;
     const int cliffBase = shoreTileIndex_;
     const int rampBase  = cliffRampsIndex_;
@@ -8841,9 +8941,10 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
     static const int kDx[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     static const int kDy[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
 
-    // Â¥ÌİÁ´Ö¸±ê£ºÍ¬ level µÄ turn ´°¿ÚÑØ¶Ô½Ç·½ÏòÁ¬Ğø³öÏÖ£¬¼´¡¸¹Õ½ÇÑÂÆ¬
-    // Á¬³ÉÒ»Æ¬¡¹µÄÁ¿»¯¡£ÖáÖ±ÑÂÏßÊÇ mask 5/10£¨²»ÈëÁ´£©£¬Ô²»¬ÂÖÀªµÄ¶Ô½Ç
-    // ×ßÏòºÜ¿ìÆ«Àë£¬Á´×ÔÈ»¶Ïµô£»Ö»ÓĞÕæÕıµÄ 45¡ã Â¥Ìİ±ß½çÄÜÁ¬³ö³¤Á´¡£
+    // Staircase-chain metric: same-level turn windows appear back to back along the diagonal, i.e. the
+    // quantified form of "corner cliff pieces packed together". An axis-aligned cliff line is mask
+    // 5/10 (never part of a chain), and a rounded outline leaves the diagonal direction quickly, so
+    // the chain breaks naturally; only a genuine 45-degree staircase boundary forms a long chain.
     auto windowMaskAt = [&](int wx, int wy, int level) -> int
     {
         const MapCell* w0 = GetCellAt(wx, wy);
@@ -8939,7 +9040,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
         }
     }
 
-    // 8 ÁÚÊÇ·ñº¬Ë® / º¬°¶Æ¬ / º¬ÑÂÆ¬¡£Ô½½ç¸ñÖ±½ÓÌø¹ı£¨²»µ±×÷Ë®£©¡£
+    // Whether the 8 neighbours contain water / a shore piece / a cliff piece. Out-of-bounds cells are skipped (not treated as water).
     auto anyNeighbour = [&](const MapCell* cell, int mode) -> bool
     {
         const int cx = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
@@ -8964,7 +9065,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
     int cliffSlotUsed[40] = {};
     int shoreVariantUsed[42] = {};
 
-    // ---- µÚÒ»±é£ºÖğ¸ñ¼ÆÊı -------------------------------------------------
+    // ---- first pass: per-cell counting ------------------------------------
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -8979,8 +9080,8 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
             if (isRamp(tile))                            ++st.rampCells;
             if (isWaterCliff(tile))                      ++st.waterCliffCells;
             if (IsPlaceholderTile(cell))                 ++st.bareCells;
-            // ×¢Òâ»ù×¼Ãæ£ºMapCell ³õÊ¼»¯Ê± Level = baseLevel_£¨4£©£¬ËùÒÔ¡¸µØÃæ¡¹
-            // ²»ÊÇ 0¡£Ì¨µØÃæ»ıÒª°´¡¸¸ßÓÚ»ù×¼Ãæ¡¹Í³¼Æ£¬·ñÔòÈ«Í¼¶¼ËãÌ¨µØ¡£
+    // Mind the base plane: MapCell starts with Level = baseLevel_ (4), so "ground" is not 0. Plateau
+    // area must be counted as "above the base plane", otherwise the whole map counts as plateau.
             if (cell->Level > baseLevel_)                ++st.highCells;
 
             if (isShore(tile))       ++shoreVariantUsed[tile - shoreBase];
@@ -8996,7 +9097,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
             if (isShore(tile) && anyNeighbour(cell, 2))
                 ++st.shoreAdjCliff;
 
-            // 4 ÁÚ¸ß¶È²î£¨Ö»¿´ E / S£¬±ÜÃâÃ¿Ìõ±ß¼ÇÁ½´Î£©
+    // 4-neighbour height difference (only E / S, so no edge is counted twice)
             const int cx = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
             const int cy = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
             static const int kEdgeX[2] = { 1, 0 };
@@ -9023,7 +9124,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
     for (int i = 0; i < 42; ++i)
         if (shoreVariantUsed[i] > 0) ++st.shoreVariantKinds;
 
-    // ---- µÚ¶ş±é£º×î³¤Í¬ tile Á¬Ğø¶Î£¨ÑØ +X Óë +Y£©-------------------------
+    // ---- second pass: longest run of one tile (along +X and +Y) ------------
     {
         CellIterator it;
         it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -9046,7 +9147,7 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
                 {
                     const MapCell* prev = CellAt(nx, ny);
                     if (prev != nullptr && prev->IsoTileTypeIndex == tile)
-                        continue;   // ²»ÊÇ¶ÎÊ×
+    continue;   // not the start of a run
                 }
 
                 int run = 0;
@@ -9068,10 +9169,10 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
         }
     }
 
-    // ---- µÚÈı±é£ºÌ¨µØÁ¬Í¨¿é£¨Level > 0 µÄ 4 ÁÚÁ¬Í¨¿é£©---------------------
+    // ---- third pass: plateau connected blocks (4-connected, Level > 0) -----
     {
-        // ²ÛÊı×éÊÇ [y * slotStride_ + x]£¬ËùÒÔÕû¿é³ß´çÊÇ slotRows_ * slotStride_£¬
-        // ²»ÄÜÖ»°´ mapWidth ¿ª£¨´óÍ¼»áÔ½½ç£©¡£
+    // The slot array is [y * slotStride_ + x], so the whole extent is slotRows_ * slotStride_ and
+    // must not be sized by mapWidth alone (large maps would run out of bounds).
         std::vector<uint8_t> seen(static_cast<size_t>(slotRows_)
                                   * static_cast<size_t>(slotStride_), 0);
         std::vector<MapCell*> stack;
@@ -9155,10 +9256,12 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
     st.fallbackPieces = cliffFallbackUsed_;
     st.seamFixes = seamFixes_;
 
-    // ---- Êä³ö --------------------------------------------------------------
-    // DiagLog Ä¬ÈÏ¹Ø±Õ£¨Í·ÎÄ¼şÀïÃ÷È·Ğ´ÁË£ºÆ½Ê±¿ªËü»áÍÏÂı²¢ÍùÓÎÏ·Ä¿Â¼¶ªÈÕÖ¾£©¡£
-    // µ«Éó¼ÆÖ»ÓĞÃ¿ÕÅÍ¼ 5 ĞĞ¡¢ÇÒÊÇºóĞøÃ¿Ò»²½¸ÄÔìµÄÑéÊÕÒÀ¾İ£¬ËùÒÔÕâÀïÁÙÊ±´ò¿ª
-    // Ò»´Î£¬Ğ´ÍêÁ¢¿Ì»Ö¸´£¬²»Ó°ÏìÆäËü pass ÓëÆäËüÈÕÖ¾¡£
+    // ---- output ------------------------------------------------------------
+    // DiagLog is off by default (the header says why: it slows generation down and drops a log into
+    // the game folder). The audit is only 5 lines per map and is the acceptance reference for every
+    // later change, so it is switched on for this one call and restored right after, leaving the
+    // other passes and logs untouched.
+#if RMG_DEV
     const bool diagWasEnabled = s_bDiagLogEnabled;
     s_bDiagLogEnabled = true;
 
@@ -9190,12 +9293,13 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
             st.cliffSlotKinds, st.shoreVariantKinds, st.longestCliffRun,
             st.longestShoreRun);
 
-    // Ó²ÃÅ¼÷£ºcliff-partial Óë watercliff ±ØĞëÎª 0£»ÆäÓàÎª¹Û¸ĞÖ¸±ê¡£
+    // Hard gates: cliff-partial and watercliff must be 0; the rest are look metrics.
     DiagLog("TERRAIN-AUDIT gate cliff-partial=%d watercliff=%d fallback=%d "
             "seam-fixes=%d fail=%d",
             st.cliffPartial, st.waterCliffCells, st.fallbackPieces,
             st.seamFixes, cliffPieceFail_);
 
     s_bDiagLogEnabled = diagWasEnabled;
+#endif
     return connections;
 }

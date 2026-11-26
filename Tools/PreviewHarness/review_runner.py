@@ -17,7 +17,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-EXE = ROOT / 'MapGenerator/Release/PreviewHarness/PreviewMaps.exe'
+# The window drives the shipped command-line tool; the harness is only used by
+# preview.ps1 and the QA scripts.
+EXE = ROOT / 'MapGenerator/Release/MapGeneratorCli.exe'
+THEATER_INI_DIR = ROOT / 'MapGenerator/相关INI'
+TILE_ART_DIR = ROOT / 'Release/MapGenerator-master/Tile资源'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 LAND_TYPES = ('inland', 'mountainous', 'archipelago', 'continent', 'team-continent')
 DENSITY_FIELDS = ('water', 'cliffs', 'connectivity', 'vegetation', 'ore', 'slopes', 'roads', 'highways')
@@ -203,13 +207,15 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
             else:
                 emit(index, 'generate', f'Generating seed {seed}')
                 args = [str(executable), '--out', str(folder), '--label', 'map', '--save-map',
-                        '--seed', str(seed), '--width', str(settings.width), '--height', str(settings.height),
+                        '--user-seed', str(seed), '--width', str(settings.width), '--height', str(settings.height),
                         '--land', settings.land, '--theater', 'temperate', '--water', str(settings.water),
                         '--cliffs', str(settings.cliffs), '--connectivity', str(settings.connectivity),
                         '--veg', str(settings.vegetation), '--ore', str(settings.ore),
                         '--slopes', str(settings.slopes), '--roads', str(settings.roads),
                         '--highways', str(settings.highways), '--tech', str(int(settings.tech)),
-                        '--players', str(settings.players), '--start-area', str(settings.starting_area)]
+                        '--players', str(settings.players), '--start-area', str(settings.starting_area),
+                        '--game-ini', str(THEATER_INI_DIR), '--tile-art', str(TILE_ART_DIR),
+                        '--state', str(state), '--json', str(folder / 'map.json')]
                 started = time.monotonic()
                 code = child(args, folder, 'generate')
                 generation_ms = round((time.monotonic() - started) * 1000)
@@ -231,7 +237,7 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
                         status = 'rejected'
                     generation_error = rejected or code != 0 or not state.is_file() or not map_file.is_file()
                     failure = next((line.partition(': ')[2] or line for line in log.splitlines()
-                                    if line.startswith(('FAIL ', 'ERROR '))), f'生成退出码 {code}')
+                                    if line.startswith(('FAIL ', 'ERROR ', 'RESULT failed'))), f'生成退出码 {code}')
                     if render_state.is_file():
                         emit(index, 'render', 'Rendering rejected state' if rejected else 'Rendering map')
                         classification = folder / 'classification.json'

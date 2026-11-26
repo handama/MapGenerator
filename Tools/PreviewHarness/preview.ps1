@@ -27,11 +27,14 @@
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Crop 120,100,25
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Mode normal
 #
+# Build: the generator is MapGenerator/MapGeneratorCli.vcxproj (Release, the
+# shipped tool) and the preview harness is PreviewHarness.vcxproj (QA). Both are
+# ordinary MSBuild projects; this script only runs them.
+#
 # Incremental behaviour: a hash of every MapGenerator/*.cpp/.h/.inl/.vcxproj,
 # PreviewMaps.cpp and this script is stored in PreviewHarness/build.sha256. Any
-# change (e.g. an edit to MapGen.h) triggers the MSBuild ClCompile + cl + link
-# chain automatically, so the generate command above is always "rebuild+run".
-# If PreviewMaps.exe is currently running (locked), the link step retries.
+# change (e.g. an edit to MapGen.h) triggers the two MSBuild builds first, so the
+# generate command above is always "rebuild+run".
 #
 # Requires: Visual Studio with the x86 MSVC toolchain (vswhere), Python 3 +
 # Pillow for rendering.
@@ -72,10 +75,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+$harnessProject = Join-Path $root 'MapGenerator/MapGenerator/PreviewHarness.vcxproj'
+$cliProject = Join-Path $root 'MapGenerator/MapGenerator/MapGeneratorCli.vcxproj'
+# QA build of the harness: same sources as the shipped tool, diagnostics on.
+$exe = Join-Path $root 'MapGenerator/Release/PreviewHarness/PreviewHarness.exe'
+$cliExe = Join-Path $root 'MapGenerator/Release/MapGeneratorCli.exe'
 $harness = Join-Path $root 'MapGenerator/Release/PreviewHarness'
-$exe = Join-Path $harness 'PreviewMaps.exe'
-$objDir = Join-Path $harness 'obj'
-$driverObj = Join-Path $harness 'PreviewMaps.obj'
 $driverSrc = Join-Path $PSScriptRoot 'PreviewMaps.cpp'
 $signatureFile = Join-Path $harness 'build.sha256'
 $renderer = Join-Path $PSScriptRoot 'preview_render.py'
@@ -91,83 +96,40 @@ function Get-BuildSignature {
     }) -join "`n"
 }
 
-function Build-Driver([bool]$force) {
-    New-Item -ItemType Directory -Path $harness -Force | Out-Null
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $lock = $null
-    while (!$lock) {
-        try {
-            $lock = [IO.File]::Open((Join-Path $harness 'build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-        } catch [IO.IOException] {
-            if ($timer.Elapsed.TotalSeconds -gt 180) { throw 'Another preview build has not released its lock.' }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-    try { Build-DriverUnderLock $force }
-    finally { $lock.Dispose() }
-}
-
-function Build-DriverUnderLock([bool]$force) {
-    $signature = "preview-native-o2-v1`n" + (Get-BuildSignature)
-    if (!$force -and (Test-Path $exe) -and (Test-Path $signatureFile) -and
-        [IO.File]::ReadAllText($signatureFile) -eq $signature) {
-        Write-Output 'PreviewMaps.exe is up to date (generator sources unchanged).'
-        return
-    }
-    $timer = [Diagnostics.Stopwatch]::StartNew()
+function Get-MSBuild {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     if (!(Test-Path $vswhere)) { throw 'vswhere.exe not found; install Visual Studio with the x86 C++ toolchain.' }
     $vs = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath
     if (!$vs) { throw 'Visual Studio with MSBuild was not found.' }
+    return Join-Path $vs 'MSBuild/Current/Bin/MSBuild.exe'
+}
 
-    New-Item -ItemType Directory -Force -Path $objDir | Out-Null
-    # Only the object files: ClCompile skips the GUI executable's link step.
-    Write-Output '--- MSBuild ClCompile (generator objects)'
-    & "$vs/MSBuild/Current/Bin/MSBuild.exe" (Join-Path $root 'MapGenerator/MapGenerator/MapGenerator.vcxproj') `
-        /t:ClCompile /m /p:Configuration=Release /p:Platform=Win32 /p:WholeProgramOptimization=false `
-        "/p:IntDir=$objDir/" /v:minimal /nologo
-    if ($LASTEXITCODE) { throw 'Generator compilation failed.' }
-
-    Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
-    Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x86 -host_arch=x64' | Out-Null
-    Push-Location $root
-    try {
-        Write-Output '--- cl PreviewMaps.cpp'
-        & cl /nologo /c /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /IMapGenerator/MapGenerator `
-            $driverSrc "/Fo$driverObj"
-        if ($LASTEXITCODE) { throw 'Preview driver compilation failed.' }
-        $projectPath = Join-Path $root 'MapGenerator/MapGenerator/MapGenerator.vcxproj'
-        $compileItems = Select-Xml -LiteralPath $projectPath -XPath '/msb:Project/msb:ItemGroup/msb:ClCompile[@Include]' -Namespace @{ msb = 'http://schemas.microsoft.com/developer/msbuild/2003' }
-        $objects = @(foreach ($item in $compileItems) {
-            $name = [IO.Path]::GetFileNameWithoutExtension($item.Node.GetAttribute('Include'))
-            if ($name -ne 'WinMain') { Join-Path $objDir "$name.obj" }
-        })
-        if ($objects.Count -lt 10) { throw 'Generator objects are missing; run the MSBuild step again.' }
-        Write-Output '--- link PreviewMaps.exe'
-        $linked = $false
-        for ($attempt = 1; $attempt -le 20 -and !$linked; ++$attempt) {
-            & link /nologo /INCREMENTAL:NO /OPT:REF /OPT:ICF "/OUT:$exe" $driverObj @objects `
-                gdiplus.lib ole32.lib user32.lib gdi32.lib
-            if ($LASTEXITCODE -eq 0) { $linked = $true }
-            else {
-                # A running PreviewMaps.exe keeps the image locked: wait for it.
-                Write-Output "link attempt $attempt failed (exe busy?), retrying in 3s..."
-                Start-Sleep -Seconds 3
-            }
-        }
-        if (!$linked) { throw 'Preview driver link failed (is PreviewMaps.exe still running?).' }
+function Build-Driver([bool]$force) {
+    New-Item -ItemType Directory -Path $harness -Force | Out-Null
+    $signature = "preview-msbuild-v2`n" + (Get-BuildSignature)
+    if (!$force -and (Test-Path $exe) -and (Test-Path $cliExe) -and (Test-Path $signatureFile) -and
+        [IO.File]::ReadAllText($signatureFile) -eq $signature) {
+        Write-Output 'The generator and the preview harness are up to date.'
+        return
     }
-    finally { Pop-Location }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $msbuild = Get-MSBuild
+    Write-Output '--- MSBuild MapGeneratorCli (Release)'
+    & $msbuild $cliProject /m /p:Configuration=Release /p:Platform=Win32 /v:minimal /nologo
+    if ($LASTEXITCODE) { throw 'Release build of MapGeneratorCli failed.' }
+    Write-Output '--- MSBuild PreviewHarness (QA)'
+    & $msbuild $harnessProject /m /p:Configuration=QA /p:Platform=Win32 /v:minimal /nologo
+    if ($LASTEXITCODE) { throw 'Preview harness build failed.' }
     [IO.File]::WriteAllText($signatureFile, $signature, [Text.UTF8Encoding]::new($false))
-    Write-Output ("Preview driver build: {0:N2}s" -f $timer.Elapsed.TotalSeconds)
+    Write-Output ("Preview tools built: {0:N2}s" -f $timer.Elapsed.TotalSeconds)
 }
 
 function Invoke-Preview([string[]]$arguments) {
     if (!$NoBuild) { Build-Driver $false }
-    if (!(Test-Path -LiteralPath $exe)) { throw "Build the preview driver first: $exe" }
-    Write-Output ("> PreviewMaps.exe " + ($arguments -join ' '))
+    if (!(Test-Path -LiteralPath $exe)) { throw "Build the preview harness first: $exe" }
+    Write-Output ("> PreviewHarness.exe " + ($arguments -join ' '))
     & $exe @arguments
-    if ($LASTEXITCODE) { throw "PreviewMaps.exe failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE) { throw "PreviewHarness.exe failed with exit code $LASTEXITCODE" }
 }
 
 function Invoke-Render([string]$state, [string]$png, [string]$crop, [string]$title, [string]$mode) {
@@ -198,6 +160,12 @@ if ($Render) {
     if (!(Test-Path -LiteralPath $state) -and (Test-Path -LiteralPath "$state.state")) { $state = "$state.state" }
     if (!(Test-Path -LiteralPath $state)) { throw "State file not found: $Render" }
     Invoke-Render $state $Png $Crop $Title $Mode
+    return
+}
+
+# ---- build only ------------------------------------------------------------
+if ($Build -and !$PSBoundParameters.ContainsKey('Seed') -and !$Batch -and !$Render) {
+    Build-Driver ([bool]$Force)
     return
 }
 

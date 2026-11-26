@@ -1,4 +1,4 @@
-    // Opt-in benchmark: the editor's stage order, with validation and state
+﻿    // Opt-in benchmark: the editor's stage order, with validation and state
     // serialization outside the generation timer. Run one process at a time.
     void CoastalPerformance()
     {

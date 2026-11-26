@@ -1,4 +1,4 @@
-    void RiverShoreStyleBudget()
+﻿    void RiverShoreStyleBudget()
     {
         auto map = std::make_unique<RandomMapGenerator>();
         auto cfg = Config(317, 0, 50, 51);

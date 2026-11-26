@@ -25,7 +25,7 @@ foreach($name in @('MapGenOrganicHills','MapGenTerrainShape')) {
     & cl /nologo /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /IMapGenerator/MapGenerator /c "$sourceDir/$name.cpp" "/Fo$out/Legacy$name.obj"
     if($LASTEXITCODE){throw "Baseline compilation failed: $name"}
 }
-$objects=@(Get-ChildItem MapGenerator/MapGenerator/Release/*.obj | Where-Object {$_.BaseName -notin @('WinMain','MapGenOrganicHills','MapGenTerrainShape')} | ForEach-Object FullName)
+$objects=@(Get-ChildItem MapGenerator/MapGenerator/QA-cli/Win32/*.obj | Where-Object {$_.BaseName -notin @('CliMain','MapGenOrganicHills','MapGenTerrainShape')} | ForEach-Object FullName)
 $driver=Join-Path $root 'MapGenerator/Release/TerrainQuality/TerrainQuality.obj'
 & link /nologo /LTCG "/OUT:$out/Legacy.exe" $driver "$out/LegacyMapGenOrganicHills.obj" "$out/LegacyMapGenTerrainShape.obj" @objects gdiplus.lib ole32.lib user32.lib gdi32.lib
 if($LASTEXITCODE){throw 'Baseline linking failed'}

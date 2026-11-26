@@ -557,6 +557,90 @@ std::string EncodeBase64(const std::vector<uint8_t>& data)
     return out;
 }
 
+// ---- SHA-1 (FIPS 180-1) ---------------------------------------------------
+// Only used for the [Digest] section SaveMap.cpp appends: the map's own SHA1,
+// base64'd, so FA2 and the game can tell an edited file from the saved one.
+uint32_t Sha1Rotl(uint32_t value, int bits)
+{
+    return (value << bits) | (value >> (32 - bits));
+}
+
+void Sha1Block(uint32_t h[5], const unsigned char* block)
+{
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i)
+    {
+        w[i] = (static_cast<uint32_t>(block[i * 4]) << 24)
+             | (static_cast<uint32_t>(block[i * 4 + 1]) << 16)
+             | (static_cast<uint32_t>(block[i * 4 + 2]) << 8)
+             | static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i)
+        w[i] = Sha1Rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+
+    uint32_t a = h[0];
+    uint32_t b = h[1];
+    uint32_t c = h[2];
+    uint32_t d = h[3];
+    uint32_t e = h[4];
+    for (int i = 0; i < 80; ++i)
+    {
+        uint32_t f = 0;
+        uint32_t k = 0;
+        if (i < 20)      { f = (b & c) | (~b & d);              k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d;                       k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d);     k = 0x8F1BBCDCu; }
+        else             { f = b ^ c ^ d;                       k = 0xCA62C1D6u; }
+        const uint32_t temp = Sha1Rotl(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = Sha1Rotl(b, 30);
+        b = a;
+        a = temp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+void Sha1(const void* data, size_t size, unsigned char out[20])
+{
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+
+    const unsigned char* bytes = static_cast<const unsigned char*>(data);
+    size_t left = size;
+    while (left >= 64)
+    {
+        Sha1Block(h, bytes);
+        bytes += 64;
+        left -= 64;
+    }
+
+    unsigned char block[128];
+    std::memset(block, 0, sizeof(block));
+    std::memcpy(block, bytes, left);
+    block[left] = 0x80;
+
+    size_t padded = (left >= 56) ? 128 : 64;
+    const uint64_t bits = static_cast<uint64_t>(size) * 8u;
+    for (int i = 0; i < 8; ++i)
+        block[padded - 1 - i] = static_cast<unsigned char>((bits >> (8 * i)) & 0xFF);
+
+    Sha1Block(h, block);
+    if (padded > 64)
+        Sha1Block(h, block + 64);
+
+    for (int i = 0; i < 5; ++i)
+    {
+        out[i * 4 + 0] = static_cast<unsigned char>((h[i] >> 24) & 0xFF);
+        out[i * 4 + 1] = static_cast<unsigned char>((h[i] >> 16) & 0xFF);
+        out[i * 4 + 2] = static_cast<unsigned char>((h[i] >> 8) & 0xFF);
+        out[i * 4 + 3] = static_cast<unsigned char>(h[i] & 0xFF);
+    }
+}
+
 // A packed blob becomes numbered 70-character INI lines (sub_526E80).
 void AppendPackedSection(std::string& text, const char* name,
                          const std::vector<uint8_t>& packed)
@@ -677,7 +761,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     dump += "; X Y tile bMapData bSubTile bHeight bMapData2 = Height Level LandType SlopeIndex Passability | hex\n";
 
     int cellCount = 0;
-    int foundationTilesStamped = 0;   // [port-only] 地基占位瓦替换计数
+    int foundationTilesStamped = 0;   // [port-only] foundation placeholder tiles replaced
     for (int y = 0; y < rows; ++y)
     {
         for (int x = 0; x < slotStride_; ++x)
@@ -897,6 +981,63 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     }
     text += "NumberStartingPoints=" + Int(config_.multiplayer ? static_cast<int>(startingPoints_.size()) : 0) + "\n\n";
 
+    // ---- [Preview] / [PreviewPack] ---------------------------------------
+    // FA2sp/Miscs/SaveMap.cpp: vanilla YR wants these two sections BEFORE [Map],
+    // which is why they are written here and not with the rest.
+    //
+    // [Preview] Size is the visible rect in the preview's own pixel space (two
+    // pixels per cell along X, one along Y), and [PreviewPack] is that rect of
+    // the preview image as an LZO1X stream, base64'd into 70-character lines -
+    // the exact shape SaveMap writes:
+    //     lb = mpL * 2 - 1        rb = (mpL + mpW) * 2 - 1
+    //     tb = mpT - 4            bb = mpT + mpH + 2 - 1
+    if (radarImage_.Empty())
+        ComputeRadarImage();
+
+    if (!radarImage_.Empty())
+    {
+        // The same LocalSize the [Map] section carries below: 2,5,width,height.
+        const int previewLocalLeft = 2;
+        const int previewLocalTop = 5;
+        const int previewLeft = previewLocalLeft * 2 - 1;
+        const int previewRight = (previewLocalLeft + size_.width) * 2 - 1;
+        const int previewTop = previewLocalTop - 4;
+        const int previewBottom = previewLocalTop + size_.height + 2 - 1;
+        const int previewWidth = previewRight - previewLeft + 1;
+        const int previewHeight = previewBottom - previewTop + 1;
+
+        std::vector<uint8_t> local;
+        if (previewWidth > 0 && previewHeight > 0)
+        {
+            local.reserve(static_cast<size_t>(previewWidth) * static_cast<size_t>(previewHeight) * 3u);
+            for (int y = 0; y < radarImage_.height; ++y)
+            {
+                if (y < previewTop || y > previewBottom)
+                    continue;
+                for (int x = 0; x < radarImage_.width; ++x)
+                {
+                    if (x < previewLeft || x > previewRight)
+                        continue;
+                    const uint32_t pixel = radarImage_.pixels[static_cast<size_t>(y)
+                        * static_cast<size_t>(radarImage_.width) + static_cast<size_t>(x)];
+                    local.push_back(static_cast<uint8_t>((pixel >> 16) & 0xFF));   // R
+                    local.push_back(static_cast<uint8_t>((pixel >> 8) & 0xFF));    // G
+                    local.push_back(static_cast<uint8_t>(pixel & 0xFF));           // B
+                }
+            }
+        }
+
+        std::vector<uint8_t> packed(local.size() + local.size() / 16 + 64 + 3);
+        unsigned packedSize = 0;
+        if (!local.empty())
+            packedSize = Lzo1xCompress(local.data(), local.size(), packed.data());
+        packed.resize(packedSize);
+
+        text += "[Preview]\n";
+        text += "Size=0,0," + Int(previewWidth) + "," + Int(previewHeight) + "\n\n";
+        AppendPackedSection(text, "PreviewPack", packed);
+    }
+
     text += "[Basic]\n";
     text += "Name=No name\n";
     // A multiplayer map carries no [Basic] Player key (the shipped .yrm files
@@ -1092,9 +1233,9 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
             const MapTerrainObject& t = terrainObjects_[i];
             if (!t.typeName)
                 continue;
-            // packed cell 与 [Waypoints] 一致：cellNum = X + 1000*Y，引擎
-            // PosToXY 按 x=num%1000、y=num/1000 还原。先前误写成 X*1000+Y，
-            // X/Y 转置使 FA2 把树读到镜像格（原本在陆地的树落进水里）。
+            // packed cell, the same convention as [Waypoints]: cellNum = X + 1000*Y, and the
+            // engine's PosToXY recovers x = num % 1000, y = num / 1000. It used to be written
+            // as X*1000 + Y; the transposed X/Y made FA2 read the trees onto the mirrored
             text += Int(t.coords.X + 1000 * t.coords.Y);
             text += '=';
             text += t.typeName;
@@ -1146,6 +1287,15 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
         text += '\n';
     }
 
+    // ---- [Digest]: the SHA1 of everything written above, exactly where
+    // SaveMap.cpp puts it - last, and built from the file's own bytes.
+    {
+        unsigned char hash[20];
+        Sha1(text.data(), text.size(), hash);
+        std::vector<uint8_t> digest(hash, hash + 20);
+        text += "[Digest]\n1=" + EncodeBase64(digest) + "\n";
+    }
+
     // ---- 6. write the map out ---------------------------------------------
     FILE* file = nullptr;
     if (_wfopen_s(&file, path, L"wb") != 0 || !file)
@@ -1157,8 +1307,8 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     // ---- 7. and the readable dump of the very same records ----------------
     // "<the map>.isopack5.txt". The pack in the .map is base64 of an LZO stream,
     // so per-cell heights cannot be eyeballed there; this file spells them out.
-    // 这是给开发期逐格核对用的转储，只在 Debug 下生成；Release（定义了
-    // NDEBUG）不写这个文件，使用者的输出文件夹里只留成品地图。
+    // A dump for cell-by-cell checking during development; only Debug writes it.
+    // Release (NDEBUG) leaves the user's output folder with the finished map only.
 #ifndef NDEBUG
     {
         std::wstring dumpPath(path);

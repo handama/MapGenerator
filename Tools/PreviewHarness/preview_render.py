@@ -47,7 +47,19 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parents[3]
+def project_root():
+    """<repo> for the scripts, and for the frozen window too.
+
+    MapGeneratorGUI.exe lives in <repo>/MapGenerator/Release, while a bundled
+    module's __file__ points into the extraction folder, so the two cases need
+    different anchors.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parents[2]
+    return Path(__file__).resolve().parents[3]
+
+
+ROOT = project_root()
 HARNESS_OUTPUT = ROOT / "MapGenerator/Release/PreviewHarness"
 TILE_ROOT = ROOT / "Release/MapGenerator-master/Tile资源"
 THEATER_TILE_FOLDERS = {"temperate": "温和", "snow": "雪地"}
@@ -418,13 +430,6 @@ def font(size):
     return ImageFont.load_default()
 
 
-def title_bar(image, text, bar_height=52, size=24):
-    canvas = Image.new("RGB", (image.width, image.height + bar_height), (24, 30, 34))
-    canvas.paste(image, (0, bar_height))
-    ImageDraw.Draw(canvas).text((14, 12), text, font=font(size), fill=(240, 240, 240))
-    return canvas
-
-
 def fit(image, max_width, max_height):
     if image.width <= max_width and image.height <= max_height:
         return image
@@ -519,7 +524,9 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), star
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
-def render_art(frame, cells, title, max_width, max_height, missing, crop=None, marks=None, audit_points=(), starting_areas=(), show_resources=False):
+def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, marks=None, audit_points=(), starting_areas=(), show_resources=False):
+    # `_title` is deliberately unused: the picture is the map alone, without a
+    # caption bar. The seed and settings are shown by whoever displays it.
     layers = []
     decks = []
     skipped = 0
@@ -562,7 +569,7 @@ def render_art(frame, cells, title, max_width, max_height, missing, crop=None, m
     else:
         image = fit(image, max_width, max_height)
     image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points, starting_areas, show_resources)
-    return title_bar(image, title), skipped
+    return image, skipped
 
 
 def draw_cell(draw, x, y, color, level=0, outline=None, width=0, offset=(0, 0)):
@@ -669,7 +676,9 @@ def draw_legend(image, counts, title, level_scale=False):
     return canvas
 
 
-def main():
+def main(argv=None):
+    """Render one .state file. `argv` defaults to the command line so the same
+    function serves the CLI and the window's in-process call."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path, help=".state dump written by PreviewMaps.exe")
     parser.add_argument("--png", type=Path, default=None, help="main PNG path")
@@ -689,7 +698,7 @@ def main():
     parser.add_argument("--mode", choices=("framework", "normal"), default="framework",
                         help="framework art (fa2extra overlay + NewMarbleMadness + HeightBase/"
                              "MMRampBase, default) or the ordinary theatre art (normal)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     state = args.state.resolve()
     width, height, base, cells = read_state(state)

@@ -123,12 +123,12 @@ void RandomMapGenerator::LoadOverlayTypes()
         return;
 
     overlayTypes_.reserve(names.size());
-    for (const auto& type : names)
+    for (size_t ovrIdx = 0; ovrIdx < names.size(); ++ovrIdx)
     {
-        const char* name = type.c_str();
+        const char* name = names[ovrIdx].c_str();
         overlayTypes_.emplace_back();
         OverlayTypeInfo& info = overlayTypes_.back();
-        info.name = type;
+        info.name = names[ovrIdx];
         info.present = true;
 
         char text[64] = "";
@@ -165,6 +165,36 @@ void RandomMapGenerator::LoadOverlayTypes()
         // LoadFromINI's fix-up: ore floors that claim Clear really are ore.
         if (info.tiberium && info.landType == 0)   // LandType_Clear
             info.landType = 5;                     // LandType_Tiberium
+
+        // ---- radar colour ----------------------------------------------
+        // The same read FA2sp's map preview does (SaveMap.cpp): the ore ranges
+        // take their colour from the per-tiberium "MinimapColor=" when that key
+        // exists, everything else from the overlay's own "RadarColor=".
+        const char* oreSection = nullptr;
+        if (ovrIdx >= 102 && ovrIdx <= 121)      // Riparius
+            oreSection = "Riparius";
+        else if (ovrIdx >= 27 && ovrIdx <= 38)   // Cruentus
+            oreSection = "Cruentus";
+        else if (ovrIdx >= 127 && ovrIdx <= 146) // Vinifera
+            oreSection = "Vinifera";
+        else if (ovrIdx >= 147 && ovrIdx <= 166) // Aboreus
+            oreSection = "Aboreus";
+
+        char radar[64] = "";
+        if (oreSection != nullptr)
+            RmReadString(oreSection, "MinimapColor", "", radar, sizeof(radar), path);
+        if (radar[0] == '\0')
+            RmReadString(name, "RadarColor", "", radar, sizeof(radar), path);
+        if (radar[0] != '\0')
+        {
+            int r = 0, g = 0, b = 0;
+            if (sscanf(radar, "%d,%d,%d", &r, &g, &b) == 3)
+            {
+                info.radarR = static_cast<unsigned char>(r < 0 ? 0 : (r > 255 ? 255 : r));
+                info.radarG = static_cast<unsigned char>(g < 0 ? 0 : (g > 255 ? 255 : g));
+                info.radarB = static_cast<unsigned char>(b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
+        }
     }
 
     // RulesClass::LoadFromINI reads this from [General] (0x66E7xx); the shipped
@@ -413,24 +443,10 @@ void RandomMapGenerator::LoadTileCellAttrs(int theater)
         slash[1] = L'\0';
 
     // ---- locate the theater INI ------------------------------------------
-    static const wchar_t* const kCandidates[] =
-    {
-        L"%s%s",                                       // next to the executable
-        L"%s..\\%s",
-        L"%s..\\..\\\u76f8\u5173INI\\%s",               // ...\<rules folder>
-    };
-    const wchar_t* const iniName =
-        (theater == 1) ? L"snowmd.ini" : L"temperatmd.ini";
-
+    // ResolveGameIni honors --game-ini (s_gameIniDir) and, under the editor, the
+    // host's INI source; its candidate list is the exe-relative fallback.
     wchar_t wini[MAX_PATH] = L"";
-    bool found = false;
-    for (int i = 0; i < 3 && !found; ++i)
-    {
-        swprintf_s(wini, kCandidates[i], wdir, iniName);
-        if (GetFileAttributesW(wini) != INVALID_FILE_ATTRIBUTES)
-            found = true;
-    }
-    if (!found)
+    if (!ResolveGameIni((theater == 1) ? L"snowmd.ini" : L"temperatmd.ini", wini, MAX_PATH))
         return;
 
     char iniPath[MAX_PATH];
@@ -452,9 +468,19 @@ void RandomMapGenerator::LoadTileCellAttrs(int theater)
     std::sort(sets.begin(), sets.end());
 
     // ---- the theater's art folder ----------------------------------------
+    // The CLI passes --tile-art (s_tileArtDir); without it the project's own
+    // tile-art tree two levels above the executable is used.
     wchar_t artDir[MAX_PATH];
-    swprintf_s(artDir, L"%s..\\..\\Tile\u8d44\u6e90\\%s\\", wdir,
-               (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c");
+    if (!s_tileArtDir.empty())
+    {
+        swprintf_s(artDir, L"%s%s\\", s_tileArtDir.c_str(),
+                   (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c");
+    }
+    else
+    {
+        swprintf_s(artDir, L"%s..\\..\\Tile\u8d44\u6e90\\%s\\", wdir,
+                   (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c");
+    }
     const wchar_t* const ext = (theater == 1) ? L"sno" : L"tem";
 
     // ---- one TMP per tile -------------------------------------------------

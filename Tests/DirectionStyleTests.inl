@@ -1,4 +1,4 @@
-    void DirectionStyleMetric()
+﻿    void DirectionStyleMetric()
     {
         using Point=std::pair<double,double>;
         const std::vector<Point> straight{{0,0},{25,0}};

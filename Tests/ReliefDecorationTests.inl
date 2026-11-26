@@ -1,4 +1,4 @@
-    void LowlandReliefBudget()
+﻿    void LowlandReliefBudget()
     {
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(123,0,100,78);
         cfg.overrideMapWidth=80;cfg.overrideMapHeight=120;cfg.SetEditorControls(83,37,false,100);

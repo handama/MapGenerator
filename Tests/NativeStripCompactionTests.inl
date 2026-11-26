@@ -1,4 +1,4 @@
-    void NativeStripCompaction()
+﻿    void NativeStripCompaction()
     {
         using namespace MapGenConnections;
         const auto output=std::filesystem::path("MapGenerator/Release/ShoreDiversityFeedback/Compaction");

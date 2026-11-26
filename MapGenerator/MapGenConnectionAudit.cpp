@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenConnectionAudit.h"
 #include "MapGenDryCliffPath.h"
@@ -3710,7 +3710,7 @@ namespace MapGenConnections
                 if(!was[index(at)] || !ProtectedUpperGround(before,a))continue;
                 while(n!=after.cells.end() && n->first<at)++n;
                 if(n==after.cells.end() || n->first!=at)continue;const auto& b=n->second;
-                if(SameLandSurface(a,b) && !now[index(at)]){RandomMapGenerator::DiagLog("ACCESS lost (%d,%d) level=%d",at.first,at.second,a.level);return false;}
+                if(SameLandSurface(a,b) && !now[index(at)]){DiagLog("ACCESS lost (%d,%d) level=%d",at.first,at.second,a.level);return false;}
             }
             return true;
         }
@@ -3720,7 +3720,7 @@ namespace MapGenConnections
             const auto& a=before.cells.at(at);
             const auto next=after.cells.find(at);if(next==after.cells.end())continue;
             const auto& b=next->second;
-            if(SameLandSurface(a,b) && !nowReachable.count(at)){RandomMapGenerator::DiagLog("ACCESS lost (%d,%d) level=%d",at.first,at.second,a.level);return false;}
+            if(SameLandSurface(a,b) && !nowReachable.count(at)){DiagLog("ACCESS lost (%d,%d) level=%d",at.first,at.second,a.level);return false;}
         }
         return true;
     }
@@ -4598,7 +4598,7 @@ namespace MapGenConnections
             scene = std::move(draft);
             result.after = std::move(proof);
             result.accepted += repair.accepted+closed;
-            if (closed) RandomMapGenerator::DiagLog("REGION-CLIFF-SEAM closed=%d window=(%d,%d)-(%d,%d)",
+            if (closed) DiagLog("REGION-CLIFF-SEAM closed=%d window=(%d,%d)-(%d,%d)",
                 closed,window.left,window.top,window.right,window.bottom);
         }
         result.budgetExhausted = result.after.HardErrors()
@@ -4632,8 +4632,10 @@ MapGenConnections::RepairResult RandomMapGenerator::RepairTerrainConnections(int
         result.after = result.before;
     }
     if (result.accepted) ApplyTerrainConnectionChanges(scene);
+#if RMG_DEV
     char profile[4]={};if(GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",profile,sizeof(profile)))
         std::printf("GENERIC-PROFILE ms=%llu before=%d after=%d accepted=%d candidates=%d\n",GetTickCount64()-started,result.before.HardErrors(),result.after.HardErrors(),result.accepted,result.candidates);
+#endif
     DiagLog("CONNECTION-REPAIR before=%d after=%d accepted=%d candidates=%d exhausted=%d",
         result.before.HardErrors(),result.after.HardErrors(),result.accepted,result.candidates,result.budgetExhausted?1:0);
     return result;

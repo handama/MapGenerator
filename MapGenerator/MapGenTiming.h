@@ -1,28 +1,45 @@
-#pragma once
+﻿#pragma once
+
+#include "MapGenDiag.h"
 
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <windows.h>
 
+// Per-stage / per-operation profiling. Compiled into a shipping build as an
+// inert shell: Enabled() and DetailEnabled() are compile-time false, so a
+// release run never formats a STEP-TIME line. See MapGenDiag.h.
 namespace MapGenTiming
 {
     inline bool Enabled()
     {
+#if RMG_DEV
         static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_STAGES", nullptr, 0) != 0;
         return enabled;
+#else
+        return false;
+#endif
     }
 
     inline bool DetailEnabled()
     {
+#if RMG_DEV
         static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_DETAIL", nullptr, 0) != 0;
         return enabled;
+#else
+        return false;
+#endif
     }
 
     inline int NextDetailId()
     {
+#if RMG_DEV
         static thread_local int id = 0;
         return DetailEnabled() ? ++id : 0;
+#else
+        return 0;
+#endif
     }
 
     // Each scope measures consecutive steps. Nested scopes may break down
@@ -38,12 +55,16 @@ namespace MapGenTiming
 
         void Mark(const char* step)
         {
+#if RMG_DEV
             if (!scope_) return;
             const auto now = Clock::now();
             const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(now - start_).count();
             std::printf("STEP-TIME scope=%s step=%s attempt=%d us=%lld\n",
                 scope_, step, attempt_, static_cast<long long>(microseconds));
             start_ = Clock::now();
+#else
+            (void)step;
+#endif
         }
 
     private:
@@ -72,6 +93,7 @@ namespace MapGenTiming
 
         ~Breakdown()
         {
+#if RMG_DEV
             if (!scope_) return;
             Pause();
             for (std::size_t step = 0; step < Count; ++step) {
@@ -80,6 +102,7 @@ namespace MapGenTiming
                 std::printf("STEP-TIME scope=%s step=%s attempt=%d us=%lld calls=%u\n",
                     scope_, labels_[step], attempt_, static_cast<long long>(us), calls_[step]);
             }
+#endif
         }
 
         void Begin(std::size_t step)

@@ -7,7 +7,6 @@
 // patch of land. Rivers and edge basins can supply a seed to the same heap
 // growth routine and tile their shoreline after the water bodies join.
 //
-// Full annotated walkthrough: sub_59C580_注释.md §6.1 - §6.7.
 // ============================================================================
 
 #include "pch.h"

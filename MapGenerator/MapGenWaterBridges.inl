@@ -1,4 +1,4 @@
-// Native WaterBridge01/02 are shallow ground crossings, independent of the
+﻿// Native WaterBridge01/02 are shallow ground crossings, independent of the
 // wood/road bridge overlays. Install their two complete banks as one edit.
 int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
 {

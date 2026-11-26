@@ -1,4 +1,4 @@
-    void WaterBridgeBankOpportunities()
+﻿    void WaterBridgeBankOpportunities()
     {
         using namespace MapGenConnections;using namespace MapGenWoodBridges;
         const auto wet=[](const Snapshot& scene,const Cell& c) {

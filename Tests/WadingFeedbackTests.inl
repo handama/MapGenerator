@@ -1,4 +1,4 @@
-    static double NativeDirectionExcess(const MapGenConnections::Snapshot& scene)
+﻿    static double NativeDirectionExcess(const MapGenConnections::Snapshot& scene)
     {
         double excess = 0;
         const auto audit = MapGenConnections::Check(scene);

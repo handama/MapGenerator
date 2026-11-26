@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "MapGenConnections.h"
 #include "MapGenHighwayGeometry.h"

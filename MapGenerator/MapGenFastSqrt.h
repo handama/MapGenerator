@@ -1,4 +1,4 @@
-// Auto-generated from gamemd.exe dword_8650BC (YRMath::sqrt @0x4CAC40 fast table).
+﻿// Auto-generated from gamemd.exe dword_8650BC (YRMath::sqrt @0x4CAC40 fast table).
 // 16384 uint32 mantissa-correction entries. Do NOT replace with std::sqrt:
 // this is a bit-manipulation approximation (worst rel err ~0.003%), and the
 // lake-growth heap priority (sub_59C920) depends on these exact values.

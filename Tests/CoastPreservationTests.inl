@@ -1,4 +1,4 @@
-    // A producer mark is provenance, not proof. Each coastal transaction
+﻿    // A producer mark is provenance, not proof. Each coastal transaction
     // must contain an actual complete native cliff contour on the wet datum.
     std::map<MapGenConnections::XY,std::set<int>> CoastalTransactionDatums(
         RandomMapGenerator& map,const MapGenConnections::Snapshot& scene,

@@ -369,3 +369,62 @@ FodyWeavers.xsd
 # Scratch area: temporary dumps, diagnostic scripts and generated maps.
 # Not part of the product, so keep it out of the repo.
 /temp/
+
+# ---------------------------------------------------------------------------
+# Compiled binaries
+#
+# Nothing under this repository is built into the tree and shipped from it, so
+# executables, import libraries and debug symbols must never be committed. The
+# two baseline driver executables that are still tracked under Tests/Fixtures
+# predate this rule and have to be untracked with `git rm --cached`.
+# *.obj / *.pdb / *.ilk are already listed with the Visual Studio section above.
+# ---------------------------------------------------------------------------
+*.exe
+*.dll
+*.lib
+*.exp
+
+# ---------------------------------------------------------------------------
+# Generator run artefacts
+#
+# A generation run may leave the finished map behind and nothing else. Files
+# below are frame dumps, per-stage snapshots and diagnostics of the port or of
+# a QA harness; they are recreated on demand and never edited by hand.
+# ---------------------------------------------------------------------------
+
+# The standalone tool's default output folder (generated maps + scratch scripts)
+/Mapoutput/
+
+# Connection-state dumps ("<stage>.state", "<label>.state"), per-stage map
+# snapshots and packed-record dumps
+*.state
+*.isopack5
+*.isopack5.txt
+
+# ... except the frozen layouts under Tests/Fixtures: those are the regression
+# corpus the QA workflow deliberately commits (see AGENTS.md), not run output.
+!Tests/Fixtures/**/*.state
+!Tests/Fixtures/**/*.bin
+
+# Per-run diagnostics written next to the output folder
+rmg_diag.log
+radar_preview.png
+seed_history.txt
+
+# Ad-hoc compile of the harness drivers (see Tools/PreviewHarness/preview.ps1)
+Tools/*.obj
+Tools/PreviewHarness/*.obj
+Tools/PreviewHarness/*.exe
+Tools/PreviewHarness/build.sha256
+Tools/PreviewHarness/build.lock
+
+# Per-configuration intermediate folders of the CLI project
+# (MapGeneratorCli.vcxproj sets IntDir to <Configuration>-cli\<Platform>\)
+*-cli/
+
+# Executable output of a direct (project-only) build
+/MapGenerator/QA/
+
+# Intermediate and output folders of PreviewHarness.vcxproj
+harness-*/
+MapGenerator/harness-*/

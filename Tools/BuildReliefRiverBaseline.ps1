@@ -32,7 +32,7 @@ foreach($name in $names) {
     & cl /nologo /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /IMapGenerator/MapGenerator /c "$source/$name.cpp" "/Fo$out/Legacy$name.obj"
     if($LASTEXITCODE){throw "Baseline compilation failed: $name"}
 }
-$objects=@(Get-ChildItem MapGenerator/MapGenerator/Release/*.obj | Where-Object {$_.BaseName -ne 'WinMain' -and $_.BaseName -notin $names} | ForEach-Object FullName)
+$objects=@(Get-ChildItem MapGenerator/MapGenerator/QA-cli/Win32/*.obj | Where-Object {$_.BaseName -ne 'CliMain' -and $_.BaseName -notin $names} | ForEach-Object FullName)
 $legacy=@($names | ForEach-Object {Join-Path $out "Legacy$_.obj"})
 & link /nologo /LTCG "/OUT:$out/Legacy.exe" "$root/MapGenerator/Release/TerrainQuality/TerrainQuality.obj" @legacy @objects gdiplus.lib ole32.lib user32.lib gdi32.lib
 if($LASTEXITCODE){throw 'Baseline linking failed'}

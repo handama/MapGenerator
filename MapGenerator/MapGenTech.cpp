@@ -172,9 +172,9 @@ void RandomMapGenerator::AddTechBuildings()
         int gaveUp = 0;
         int rWhy[7] = { 0, 0, 0, 0, 0, 0, 0 };
         int attemptsUsed = 0;
-        // [port-only] 两道：先要求 1 格平坦围裙（避开刻区域时已经雕好的悬崖
-        // 斜坡——实测 rmg_20261003_125504 的建筑虽地基平整，却紧贴 510/513
-        // 坡带）；100 次仍找不到再用原版只看地基的规则，保证不少放。
+        // [port-only] Two passes: the first requires a one-cell flat apron (avoiding the
+        // cliffs and ramps already carved when the area was stamped - the building in
+        // rmg_20261003_125504 had a flat foundation but sat right against the 510/513
         for (int apronPass = 0; apronPass < 1 && !placed; ++apronPass)
         {
             const int apron = 0; // Organic hill constraints shape the actual clearing.
@@ -214,7 +214,7 @@ void RandomMapGenerator::AddTechBuildings()
 
             // Fit test (0x5a97c1 - 0x5a987e): the same six clauses sub_595400
             // uses, over the type's W x H foundation at the sampled cell.
-            // [port-only] 第一道再加一圈平坦围裙；第二道退回原版口径。
+            // [port-only] The first pass also requires a flat apron; the second falls back to
             const int level = CellAt(coords.X, coords.Y)->Level; // 0x5a97c1
             if (FoundationFitsAtFlat(coords, level,type.width, type.height, apron)
                 && awayFromBeach(coords,type.width,type.height))

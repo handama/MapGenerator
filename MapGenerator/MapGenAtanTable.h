@@ -1,4 +1,4 @@
-// Auto-generated from gamemd.exe flt_8610B4 (sub_4CADE0 atan table).
+﻿// Auto-generated from gamemd.exe flt_8610B4 (sub_4CADE0 atan table).
 
 // 4097 float32 entries; do NOT regenerate with std::atan - the vanilla
 

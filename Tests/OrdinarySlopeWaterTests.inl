@@ -1,4 +1,4 @@
-    void OrdinarySlopeWaterEdges()
+﻿    void OrdinarySlopeWaterEdges()
     {
         using namespace MapGenConnections;
         auto map=std::make_unique<RandomMapGenerator>();auto cfg=Config(862388203u,0,100,60);

@@ -1,4 +1,4 @@
-    void EccentricTerraces()
+﻿    void EccentricTerraces()
     {
         auto map=std::make_unique<RandomMapGenerator>();Prepare(*map);
         constexpr int rx=65,ry=50,w=2*rx+3;

@@ -1,4 +1,4 @@
-    void MicroEdgeDecorations()
+﻿    void MicroEdgeDecorations()
     {
         const auto output=std::filesystem::path("MapGenerator/Release/DirectionFeedback/MicroEdgeDecorations");
         std::filesystem::create_directories(output);

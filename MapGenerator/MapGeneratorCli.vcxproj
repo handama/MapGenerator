@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    The command-line build of the terrain generator: one process, one map, one
+    .yrm file. The GUI (MapGenerator.vcxproj) is a front end that runs this
+    executable, so this project is the only place the generator itself is built.
+
+    Configurations
+      Release  the shipped tool. RMG_DIAGNOSTICS is NOT defined, so no
+               rmg_diag.log, no *.state dumps, no profiling output exists in
+               the binary at all.
+      QA       optimized objects used by the terrain tests and the preview
+               harness (Tools/*.ps1). Defines RMG_DIAGNOSTICS, so every
+               development switch of the port stays available there.
+      Debug    plain debug build with the same diagnostic switches.
+  -->
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>15.0</VCProjectVersion>
+    <ProjectGuid>{7B5C1E64-9A31-4C7D-8E2A-5D0F3B9C41A8}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>MapGeneratorCli</RootNamespace>
+    <WindowsTargetPlatformVersion Condition=" '$(WindowsTargetPlatformVersion)' == '' ">10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformMinVersion>10.0.18362.0</WindowsTargetPlatformMinVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="QA|Win32">
+      <Configuration>QA</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="QA|x64">
+      <Configuration>QA</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset Condition="'$(VisualStudioVersion)' == '16.0'">v142</PlatformToolset>
+    <PlatformToolset Condition="'$(VisualStudioVersion)' == '15.0'">v141</PlatformToolset>
+    <PlatformToolset Condition="'$(VisualStudioVersion)' == '14.0'">v140</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <LinkIncremental>true</LinkIncremental>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='QA'" Label="Configuration">
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="PropertySheet.props" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <!-- Keep the intermediate files away from MapGenerator.vcxproj's Release
+         folder: both projects compile the same translation units, and mixing
+         the two define sets in one directory would silently reuse objects. -->
+    <IntDir>$(ProjectDir)$(Configuration)-cli\$(Platform)\</IntDir>
+    <!-- Release always lands in the solution's Release\ folder, also when this
+         project is built on its own (the QA scripts do that). -->
+    <OutDir Condition="'$(Configuration)'=='Release'">$(ProjectDir)..\Release\</OutDir>
+    <OutDir Condition="'$(Configuration)'!='Release'">$(ProjectDir)$(Configuration)\</OutDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
+      <PreprocessorDefinitions>_CONSOLE;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level4</WarningLevel>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>%(AdditionalOptions) /permissive- /bigobj</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='Win32'">
+    <ClCompile>
+      <PreprocessorDefinitions>WIN32;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <PreprocessorDefinitions>_DEBUG;RMG_DIAGNOSTICS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='QA'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <PreprocessorDefinitions>NDEBUG;RMG_DIAGNOSTICS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="MapGen.h" />
+    <ClInclude Include="MapGenDiag.h" />
+    <ClInclude Include="MapGenControls.h" />
+    <ClInclude Include="MapGenConnectionAudit.h" />
+    <ClInclude Include="MapGenConnections.h" />
+    <ClInclude Include="MapGenTiming.h" />
+    <ClCompile Include="CliMain.cpp" />
+    <ClCompile Include="MapGen.cpp" />
+    <ClCompile Include="MapGenRiver.cpp" />
+    <ClCompile Include="MapGenLake.cpp" />
+    <ClCompile Include="MapGenRegion.cpp" />
+    <ClCompile Include="MapGenMaking.cpp" />
+    <ClCompile Include="MapGenMakingSub.cpp" />
+    <ClCompile Include="MapGenTerrainShape.cpp" />
+    <ClCompile Include="MapGenConnectionAudit.cpp" />
+    <ClCompile Include="MapGenRecalc.cpp" />
+    <ClCompile Include="MapGenStartpoint.cpp" />
+    <ClCompile Include="MapGenIslandLayout.cpp" />
+    <ClCompile Include="MapGenTech.cpp" />
+    <ClCompile Include="MapGenTiberium.cpp" />
+    <ClCompile Include="MapGenRoads.cpp" />
+    <ClCompile Include="MapGenHighways.cpp" />
+    <ClCompile Include="MapGenWoodBridges.cpp" />
+    <ClCompile Include="MapGenWaterCliffs.cpp" />
+    <ClCompile Include="MapGenCoastalCliffs.cpp" />
+    <ClCompile Include="MapGenHills.cpp" />
+    <ClCompile Include="MapGenOrganicHills.cpp" />
+    <ClCompile Include="MapGenLAT.cpp" />
+    <ClCompile Include="MapGenCleanup.cpp" />
+    <ClCompile Include="MapGenRadar.cpp" />
+    <ClCompile Include="MapGenDone.cpp" />
+    <ClCompile Include="MapGenPipeline.cpp" />
+    <ClCompile Include="MapGenMapFile.cpp" />
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="PropertySheet.props" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

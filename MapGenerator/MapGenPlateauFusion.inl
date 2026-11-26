@@ -1,4 +1,4 @@
-namespace
+﻿namespace
 {
     using namespace MapGenConnections;
 
@@ -313,6 +313,7 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
     using namespace MapGenConnections;
     if (ordinaryPlateauCells_.empty()) return;
     const int side = size_.workSide;
+#if RMG_DEV
     const auto save = [&](const wchar_t* stage) {
         if (!GetEnvironmentVariableW(L"RMG_CAPTURE_PLATEAU_FUSION", nullptr, 0)) return;
         const auto path = outputDir_ + L"plateau-fusion-" + std::to_wstring(config_.mapRngSeed) + L"-" + stage + L".state";
@@ -327,6 +328,10 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
                 << c.ramp << ' ' << c.locked << ' ' << mark << ' ' << c.overlay << ' ' << c.overlayData << '\n';
         }
     };
+#else
+    (void)side;
+    const auto save = [](const wchar_t*) {};
+#endif
     save(L"before");
     const auto ordinary = [&](XY at) {
         const auto* cell = GetCellAt(at.first, at.second);

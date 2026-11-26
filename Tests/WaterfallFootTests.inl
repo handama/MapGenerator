@@ -1,4 +1,4 @@
-    bool WaterfallFootHasValidRole(RandomMapGenerator& map,int x,int y)
+﻿    bool WaterfallFootHasValidRole(RandomMapGenerator& map,int x,int y)
     {
         using namespace MapGenConnections;
         const auto* cell=map.GetCellAt(x,y);if(!cell)return false;

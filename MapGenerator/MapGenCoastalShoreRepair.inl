@@ -1,4 +1,4 @@
-    // One cliff fit keeps the same source coast and theatre catalogue.
+﻿    // One cliff fit keeps the same source coast and theatre catalogue.
     // Different cliff contours can leave an identical blocked shore window.
     struct BackshoreSearch
     {
@@ -79,7 +79,7 @@
             if(back)goals.insert(at);
         }
         const auto allGoals=exposed;
-        RandomMapGenerator::DiagLog("BACK-RESTORE-SCOPE exposed=%zu shared-back=%zu",allGoals.size(),goals.size());
+        DiagLog("BACK-RESTORE-SCOPE exposed=%zu shared-back=%zu",allGoals.size(),goals.size());
         struct RepairGroup { std::vector<XY> cells; LandAccessWindow bounds; };
         std::vector<RepairGroup> repairs;
         while(!goals.empty()) {
@@ -112,7 +112,7 @@
                     if (art == scene.shapes.end() || !OpenWater(art->second)) continue;
                     *complete = false;
                     coast.unclosed = at;
-                    RandomMapGenerator::DiagLog("BACK-RESTORE no editable shore at=%d,%d", at.first, at.second);
+                    DiagLog("BACK-RESTORE no editable shore at=%d,%d", at.first, at.second);
                     return false;
                 }
             }
@@ -140,7 +140,7 @@
                 key = std::make_tuple(left, top, right, bottom, seed, group,
                                       requiredWet ? *requiredWet : std::set<XY>{}, std::move(cells));
                 if (coast.failedWindows.count(key)) {
-                    RandomMapGenerator::DiagLog("BACK-RESTORE repeated blocked footprint at=%d,%d", start.first, start.second);
+                    DiagLog("BACK-RESTORE repeated blocked footprint at=%d,%d", start.first, start.second);
                     continue;
                 }
             }
@@ -223,7 +223,7 @@
                 for(const auto& entry:trial.cells)merged.cells.at(entry.first)=entry.second;
                 after=Check(merged);
                 if(!PreservesHardConstraints(scene,merged,currentAudit,after) || !PreservesLandAccess(scene,merged))continue;
-                RandomMapGenerator::DiagLog("BACK-RESTORE accepted group=%zu root=%d,%d tile=%d attempts=%d flips=%d hard=%d/%d\n",group.size(),choice.p.x,choice.p.y,choice.p.tile,attempts,flips,currentAudit.HardErrors(),after.HardErrors());
+                DiagLog("BACK-RESTORE accepted group=%zu root=%d,%d tile=%d attempts=%d flips=%d hard=%d/%d\n",group.size(),choice.p.x,choice.p.y,choice.p.tile,attempts,flips,currentAudit.HardErrors(),after.HardErrors());
                 // The next group sees this accepted shore and its proof.
                 // Rejected replacements leave both untouched.
                 scene=std::move(merged);
@@ -237,7 +237,7 @@
                 if (coast.failedWindows.size() >= 64) coast.failedWindows.clear();
                 coast.failedWindows.insert(std::move(key));
             }
-            RandomMapGenerator::DiagLog("BACK-RESTORE group=%zu at=%d,%d choices=%zu attempts=%d accepted=%d\n",group.size(),start.first,start.second,choices.size(),attempts,accepted);
+            DiagLog("BACK-RESTORE group=%zu at=%d,%d choices=%zu attempts=%d accepted=%d\n",group.size(),start.first,start.second,choices.size(),attempts,accepted);
         }
         if(complete) {
             for (const auto at : allGoals) if (bareAt(scene, at)) {
@@ -323,7 +323,7 @@
                 if(expected!=-1 || ambiguous || witnesses<2){low=false;break;}
             }
             if(low && freshWitness) {
-                RandomMapGenerator::DiagLog("COAST-BACK-PLANE rejected isolated=%zu at=%d,%d upper=%d lower=%d",group.size(),start.first,start.second,top,top-4);
+                DiagLog("COAST-BACK-PLANE rejected isolated=%zu at=%d,%d upper=%d lower=%d",group.size(),start.first,start.second,top,top-4);
                 return false;
             }
         }

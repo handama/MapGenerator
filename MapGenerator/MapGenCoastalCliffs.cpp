@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenTiming.h"
 #include "MapGenDryCliffPath.h"
@@ -513,7 +513,7 @@ namespace
                 const auto art = before.shapes.find(old.tile);
                 if (e.second.locked || e.second.overlay >= 0 || art == before.shapes.end()
                     || (art->second.kind != Kind::Shore && !OpenWater(art->second))) {
-                    RandomMapGenerator::DiagLog("PLATEAU-CONTACT apron blocked at=%d,%d original=%d",
+                    DiagLog("PLATEAU-CONTACT apron blocked at=%d,%d original=%d",
                         at.first, at.second, old.tile);
                     return false;
                 }
@@ -527,7 +527,7 @@ namespace
         const auto proof = Check(trial);
         if (proof.HardErrors()) {
             for (const auto& issue : proof.issues) if (issue.hard)
-                RandomMapGenerator::DiagLog("PLATEAU-CONTACT apron rejected code=%s xy=%d,%d tile=%d",
+                DiagLog("PLATEAU-CONTACT apron rejected code=%s xy=%d,%d tile=%d",
                     issue.code.c_str(), issue.x, issue.y, issue.tile);
             return false;
         }
@@ -1212,14 +1212,14 @@ namespace
             const auto found = routes.find(std::get<0>(state));
             if (found != routes.end()) for (const auto id : found->second) add(id, state, trace, arrival.cost);
         }
-        RandomMapGenerator::DiagLog(
+        DiagLog(
             "PLATEAU-BEND-ARC side=%d projected=%d reversed=%d fitted=%d wet-before=%d wet-after=%d starts=%d guide-ports=%zu visits=%zu histories=%zu furthest=%d paths=%zu",
             contact.bank, projected, reversed, fitted, waterBefore, waterAfter, starts, distanceToEnd.size(), visits.size(),
             checkedHistories, furthest, paths.size());
         for (const auto& path : paths) {
             const auto& entry = arcs[path.front()].entry;
             const auto& exit = arcs[path.back()].exit;
-            RandomMapGenerator::DiagLog("PLATEAU-BEND-ARC terminals side=%d length=%zu in=(%d,%d,%d,%d) out=(%d,%d,%d,%d)",
+            DiagLog("PLATEAU-BEND-ARC terminals side=%d length=%zu in=(%d,%d,%d,%d) out=(%d,%d,%d,%d)",
                 contact.bank, path.size(), entry.x, entry.y, entry.dir, entry.side, exit.x, exit.y, exit.dir, exit.side);
         }
         return paths;
@@ -1390,7 +1390,7 @@ namespace
             room.footprint.insert(at);
             if (frame.terrain == 14) room.apron.insert(at);
             if (window.Allows(at, frame.terrain)) continue;
-            RandomMapGenerator::DiagLog("COAST-SHORE-ROOM port=%d,%d blocked=%d,%d shore=%d",
+            DiagLog("COAST-SHORE-ROOM port=%d,%d blocked=%d,%d shore=%d",
                 end.x, end.y, at.first, at.second, step.art->tile);
         }
         return room;
@@ -1547,7 +1547,7 @@ namespace
                 const auto proof = Check(trial);
                 const bool sealed = !proof.HardErrors() || (pendingRiverWalls && PreservesHardConstraints(scene, trial, audit, proof));
                 if(!sealed || !PreservesLandAccess(original,trial))continue;
-                if (!kit.tread.empty()) RandomMapGenerator::DiagLog("COAST-WIDE-RAMP at=%d,%d width=%zu",ax,ay,kit.tread.size()/4);
+                if (!kit.tread.empty()) DiagLog("COAST-WIDE-RAMP at=%d,%d width=%zu",ax,ay,kit.tread.size()/4);
                 scene=std::move(trial);return true;
             }
         }
@@ -2300,9 +2300,9 @@ namespace
             options.work->exhausted += budget < 0;
         }
         if(!joined) {
-            RandomMapGenerator::DiagLog("COAST-CONTACT-JOIN pending=%zu cleared=%zu budget=%d",pending.size(),clearedShores.size(),budget);
+            DiagLog("COAST-CONTACT-JOIN pending=%zu cleared=%zu budget=%d",pending.size(),clearedShores.size(),budget);
             if (bentBank) for (const auto& port : pending)
-                RandomMapGenerator::DiagLog("PLATEAU-BEND-SHORE open=(%d,%d,%d,%d) datum=%d", port.x, port.y, port.dir, port.side, port.datum);
+                DiagLog("PLATEAU-BEND-SHORE open=(%d,%d,%d,%d) datum=%d", port.x, port.y, port.dir, port.side, port.datum);
             if(options.failedAudit)options.failedAudit->issues=check.issues;
             return false;
         }
@@ -2526,7 +2526,7 @@ namespace
                             const int contactsLeft = count(after);
                             if (contactsLeft>=bestContacts || !PreservesHardConstraints(working,trial,prior,after)
                                 || !PreservesLandAccess(working,trial)) continue;
-                            RandomMapGenerator::DiagLog("COAST-CONTACTS level=%d at=%d,%d contacts=%d->%d",
+                            DiagLog("COAST-CONTACTS level=%d at=%d,%d contacts=%d->%d",
                                 datum,group.begin()->first,group.begin()->second,count(prior),contactsLeft);
                             if (!coupled) {
                                 working = std::move(trial);
@@ -4192,9 +4192,11 @@ bool RandomMapGenerator::CloseNativeCoastStyle(const MapGenConnections::Snapshot
     const bool coast=proof.Count("shore_port") || proof.Count("cliff_shore_clearance") || proof.Count("water_cliff_water_side")
         || proof.Count("land_cliff_water_side") || proof.Count("shore_land_side");
     if(!coast || coastBudget--<=0)return false;
+#if RMG_DEV
     if(coastBudget>=5 && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",nullptr,0))for(const auto& issue:proof.issues)if(issue.hard)
         std::printf("NATIVE-COAST-REJECT code=%s at=%d,%d tile=%d other=%d expected=%d actual=%d\n",
             issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile,issue.expected,issue.actual);
+#endif
     std::set<XY> fringe;
     for(const auto& p:prior.pieces)if(original.shapes.at(p.tile).kind==Kind::Shore)
         for(const auto& f:original.shapes.at(p.tile).frames)for(int yy=-2;yy<=2;++yy)for(int xx=-2;xx<=2;++xx)
@@ -6467,9 +6469,15 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
     }
     timing.Begin(CoastSnapshot);
     const int preferredRampKit = static_cast<int>(CoordHash(islandX, islandY, config_.mapRngSeed ^ 0x49534C44u) % 4);
+#if RMG_DEV
     char dedupProfile[4]={};const bool profileDedup=GetEnvironmentVariableA("RMG_PROFILE_COAST_DEDUP",dedupProfile,sizeof(dedupProfile))>0;
     char noDedup[4]={};const bool deduplicate=GetEnvironmentVariableA("RMG_COAST_NO_DEDUP",noDedup,sizeof(noDedup))==0;
     char noFast[4]={};const bool fastSearch=GetEnvironmentVariableA("RMG_COAST_NO_FAST",noFast,sizeof(noFast))==0;
+#else
+    const bool profileDedup=false;
+    const bool deduplicate=true;
+    const bool fastSearch=true;
+#endif
     auto original=bridgeDraft ? *bridgeDraft : CaptureTerrainConnections();
     if (contact) for (const auto& previous : plateauWaterContacts_) {
         if (previous.river == contact->river && previous.bank == contact->bank && previous.shore == contact->shore) continue;
@@ -6732,7 +6740,11 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
         // material continuations at the replaced cliff ports.
         bool materialChanged = false;
         if(!RestoreWetCliffFaces(stamped,addRamp ? nullptr : &checked,&materialChanged)){commitFailure=4;return false;}
+#if RMG_DEV
         wchar_t debugPath[32768]={};const bool captureFailure=islandTarget && GetEnvironmentVariableW(L"RMG_CAPTURE_ISLAND_SHORE_FAILURE",debugPath,static_cast<DWORD>(std::size(debugPath)))>0;
+#else
+        const bool captureFailure=false;
+#endif
         Snapshot unrepaired;if(captureFailure)unrepaired=stamped;
         timing.Begin(CoastBackshore);
         const bool riverBack = !narrowBank && contact && contact->river >= 0 && contact->bendStation < 0
@@ -6788,6 +6800,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
             }
         }
         if(!backshoreComplete){
+#if RMG_DEV
             static bool captured=false;
             if(captureFailure && !captured) {
                 const auto dump=[&](const Snapshot& local,const wchar_t* suffix) {
@@ -6802,12 +6815,14 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 };
                 dump(unrepaired,L"-before.state");dump(stamped,L"-after.state");captured=true;
             }
+#endif
             commitFailure=3;return false;
         }
         timing.Begin(CoastLocalProof);
         const auto finalProof=Check(stamped);
         if(!closesDraft(stamped, finalProof)){
             for(const auto& issue:finalProof.issues)if(issue.hard)DiagLog("COAST-COMMIT-AUDIT code=%s xy=%d,%d tile=%d other=%d",issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile);
+#if RMG_DEV
             static bool captured=false;
             if(captureFailure && !captured) {
                 const auto dump=[&](const Snapshot& local,const wchar_t* suffix) {
@@ -6821,6 +6836,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 };
                 dump(unrepaired,L"-proof-before.state");dump(stamped,L"-proof-after.state");captured=true;
             }
+#endif
             commitFailure=4;return false;
         }
         // An intact chain of ports can still leave a stretch of raw
@@ -7691,6 +7707,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     return false;
                 }
             }
+#if RMG_DEV
             char captureFlag[4]{};
             const bool captureBank = tracedBank
                 && GetEnvironmentVariableA("RMG_CAPTURE_BEND_FAILURE", captureFlag, sizeof(captureFlag)) != 0;
@@ -7707,6 +7724,11 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                         << " 0 " << cell.overlay << ' ' << cell.overlayData << '\n';
                 }
             };
+#else
+            const bool captureBank = false;
+            const bool captureJoint = false;
+            const auto saveJoint = [](const Snapshot&, const wchar_t*) {};
+#endif
             if (captureJoint) saveJoint(stamped, L"-before-join.state");
             timing.Begin(CoastDraftAudit);
             Audit failedJoin;
@@ -9108,6 +9130,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                 ? frontSeeds(root) : std::vector<FrontSeed>{};
             if(starts.empty())starts.push_back({{root.p},root.rank});
             else starts.push_back({{root.p},root.rank+1000});
+#if RMG_DEV
             wchar_t stepDirectory[32768]={};
             static bool capturedIslandSteps=false;
             if(islandTarget && !capturedIslandSteps
@@ -9194,6 +9217,7 @@ int RandomMapGenerator::BuildCoastalCliffs(int quota,int islandX,int islandY,int
                     capturedIslandSteps=true;
                 }
             }
+#endif
             int spent=0;
             for(size_t seedIndex=0;seedIndex<starts.size() && !committed;++seedIndex) {
                 const int remaining=phaseBudget-spent;if(remaining<=0)break;
@@ -9452,6 +9476,7 @@ bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout w
     const auto originalShoreStyle=shoreStyleCells_;
     // Optional immutable checkpoints separate raw lake growth, shoreline
     // stamping and shore recovery when diagnosing a rejected sea outline.
+#if RMG_DEV
     wchar_t seaCapture[32768]={};
     const bool captureSea=GetEnvironmentVariableW(L"RMG_CAPTURE_SEA_STAGES",seaCapture,static_cast<DWORD>(std::size(seaCapture)))>0;
     const auto saveSeaStage=[&](const char* stage,int attempt,const Snapshot* staged=nullptr) {
@@ -9468,6 +9493,10 @@ bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout w
                 <<(decorativeTerrain_.empty()?0:int(decorativeTerrain_[mark]))<<' '<<c.overlay<<' '<<c.overlayData<<'\n';
         }
     };
+#else
+    // A shipping build has no frame dumps at all; keep the call sites valid.
+    const auto saveSeaStage=[](const char*, int, const MapGenConnections::Snapshot* = nullptr) {};
+#endif
     saveSeaStage("original-rivers",-1,&original);
     const auto random=rng_;const int oldUsed=usedWaterCells_,seaCode=genCode_;const unsigned salt=config_.mapRngSeed^0x5EA100u;
     const int seaSide=CoordHash(land,globalOptions_.seed04C,salt)%4;
@@ -9698,6 +9727,7 @@ bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout w
             continue;
         }
         const auto proof=MapGenConnections::Check(scene);
+#if RMG_DEV
         if(!attempt && proof.HardErrors() && s_bDiagLogEnabled) {
             const auto save=[&](const Snapshot& s,const char* name) {
                 const std::string prefix=name;const std::wstring path=s_diagDir_+std::wstring(prefix.begin(),prefix.end())+std::to_wstring(config_.mapRngSeed)+L".state";
@@ -9708,6 +9738,7 @@ bool RandomMapGenerator::GenerateCoastalSea(int targetWater, InlandWaterLayout w
             save(scene,"native-sea-rejected-");auto before=original;
             save(before,"native-rivers-before-");
         }
+#endif
         for(const auto& i:proof.issues)if(i.hard)DiagLog("SEA-REJECT attempt=%d code=%s xy=%d,%d tile=%d other=%d",attempt,i.code.c_str(),i.x,i.y,i.tile,i.otherTile);
         int hard = proof.HardErrors();
         if (hard) {

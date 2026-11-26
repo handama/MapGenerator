@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenWoodBridges.h"
 #include <algorithm>
@@ -11,9 +11,13 @@ namespace
 {
     bool ElevatedBridgesDisabled()
     {
+#if RMG_DEV
         char disabled[16]{};
         GetEnvironmentVariableA("RMG_NOBRIDGE", disabled, sizeof(disabled));
         return disabled[0] && disabled[0] != '0';
+#else
+        return false;
+#endif
     }
 
     bool CanOverflySeaLane(const MapGenConnections::Snapshot& scene, const MapGenConnections::Cell& cell)
@@ -374,13 +378,19 @@ bool RandomMapGenerator::PlanWaterBridgeBanks(bool withRoads, BridgeBankMode mod
         || headBase < 0 || baseLevel_ + 4 > kMaxTerrainLevel || ElevatedBridgesDisabled()) return false;
     const int bridgeLimit=(std::max)(1,(size_.mapWidth*size_.mapHeight*config_.connectivity+249999)/250000);
     if(placedBridges_.size()>=static_cast<size_t>(bridgeLimit))return false;
+#if RMG_DEV
     char profileFlag[16]={};GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",profileFlag,sizeof(profileFlag));
+#else
+    const char profileFlag[16]={};
+#endif
     struct Profile {
         bool enabled;ULONGLONG started=GetTickCount64(),scanFinished=0,banks=0,detours=0;
         int offered=0,attempts=0;
         ~Profile() {
+#if RMG_DEV
             if(enabled)std::printf("WOOD-BANK-PROFILE scan-ms=%llu banks-ms=%llu detour-ms=%llu total-ms=%llu candidates=%d attempts=%d\n",
                 (scanFinished?scanFinished:GetTickCount64())-started,banks,detours,GetTickCount64()-started,offered,attempts);
+#endif
         }
     } profile{profileFlag[0] && profileFlag[0]!='0'};
     const auto source=CaptureTerrainConnections(!reserveOnly);

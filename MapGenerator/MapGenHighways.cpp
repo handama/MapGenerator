@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenHighwayGeometry.h"
 #include "MapGenWoodBridges.h"
@@ -524,7 +524,7 @@ namespace
         const auto runs = CliffStyleRuns(scene,audit);
         if (!runs.empty() || std::any_of(wet.begin(),wet.end(),[](int part) { return part > 1; })) {
             if (!runs.empty())
-                RandomMapGenerator::DiagLog("HIGHWAY-RELAY recipe length=%d rejected contour=%d,%d run=%.1f corners=%d",
+                DiagLog("HIGHWAY-RELAY recipe length=%d rejected contour=%d,%d run=%.1f corners=%d",
                     relay.length,runs.front().at.first,runs.front().at.second,runs.front().length,runs.front().repeatedCorners);
             relay = {};
             return;

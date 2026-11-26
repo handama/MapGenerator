@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "MapGen.h"
 #include "MapGenHighwayGeometry.h"
 #include "MapGenHillSurface.h"
@@ -611,7 +611,11 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         if(!changed)break;
     }
     DiagLog("HILL-RELIEF value=%d span=%.3f slopes=%d steep=%d target=%d moves=%d",config_.slopeDensity,reliefSpan,ordinary,steep,wantedSteep,adjustments);
+#if RMG_DEV
     char proofFlag[4]={};const bool proof=GetEnvironmentVariableA("RMG_QA_VERIFY_CONNECTIONS",proofFlag,sizeof(proofFlag))>0;
+#else
+    const bool proof=false;
+#endif
     auto originalScene=proof?CaptureTerrainConnections():MapGenConnections::Snapshot{};
     if(proof)for(const auto& s:cells)if(s.road && s.editable)originalScene.cells[{s.x,s.y}].locked=false;
     struct Saved {size_t cell;MapCell value;uint8_t decoration;};std::vector<Saved> saved;
@@ -675,6 +679,7 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
                 if(!b.locked || std::tie(a.tile,a.sub,a.level,a.ramp)!=std::tie(b.tile,b.sub,b.level,b.ramp))
                     std::printf("HILL-LOCK changed=(%d,%d) tile=%d/%d level=%d/%d slope=%d/%d locked=%d/%d\n",e.first.first,e.first.second,a.tile,b.tile,a.level,b.level,a.ramp,b.ramp,a.locked,b.locked);
             }
+#if RMG_DEV
             char directory[MAX_PATH]={};if(GetEnvironmentVariableA("RMG_HILL_FAILURE_DIR",directory,sizeof(directory))) {
                 const auto dump=[&](const MapGenConnections::Snapshot& scene,const char* suffix) {
                     const std::string name=std::string(directory)+"/"+std::to_string(config_.mapRngSeed)+suffix+".state";
@@ -685,6 +690,7 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
                 };
                 dump(originalScene,"-before");dump(after,"-rejected");
             }
+#endif
             for(const auto& entry:saved){const auto& s=cells[entry.cell];*s.cell=entry.value;if(!decorativeTerrain_.empty())decorativeTerrain_[s.x+side*s.y]=entry.decoration;}
         }
     }

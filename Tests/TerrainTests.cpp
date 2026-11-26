@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <cstdint>
 #include <cwctype>
 #include <cstddef>
@@ -1522,10 +1522,10 @@ struct TerrainTests
               "terrace separation includes close and wide sections rather than fixed concentric rings");
     }
 
-    // ---- [Phase1] 悬崖密度滑块与面积缩放 ---------------------------------
+    // ---- [Phase1] cliff density slider and area scaling --------------------
     void CliffDensityAndScale()
     {
-        // density 0：整条悬崖链（含原版跨地图悬崖）都不跑，纯平地。
+        // density 0: the whole cliff chain (including vanilla's cross-map cliffs) does not run - pure flat ground.
         {
             auto map = std::make_unique<RandomMapGenerator>();
             Check(map->GenerateMapBody(Config(2026, 0, 0)), "density-0 map init");
@@ -1537,7 +1537,7 @@ struct TerrainTests
             Check(st.plateauBlocks == 0, "cliff density zero raises no plateaus");
             Check(st.levelStepOver4 == 0, "cliff density zero keeps the field flat");
         }
-        // 面积缩放：同 seed、同密度，4 倍面积至少两倍台地数。
+        // area scaling: same seed, same density, 4x the area gives at least twice the plateau count.
         auto countBlocks = [this](uint32_t seed, int width, int height)
         {
             auto map = std::make_unique<RandomMapGenerator>();
@@ -1564,7 +1564,7 @@ struct TerrainTests
         std::printf("scale blocks(90x90)=%d blocks(180x180)=%d\n", blocksSmall, blocksLarge);
     }
 
-    // ---- [Phase1] 水量滑块配额 -------------------------------------------
+    // ---- [Phase1] water amount slider quota ---------------------------------
     void WaterQuota()
     {
         auto waterCellsAt = [&](int water, uint32_t seed)
@@ -1572,8 +1572,8 @@ struct TerrainTests
             auto map = std::make_unique<RandomMapGenerator>();
             LoadTheaterFixture(*map,0);
             Check(map->GenerateMapBody(Config(seed, 0, 50, water)), "water map init");
-            // 与 CMapGenBridge::Run 的分派一致：3/4 且水量非零才走特殊水域；
-            // 水量为零时保持 GenerateMapBody 的纯平地，不调用任何造水阶段。
+            // Matches CMapGenBridge::Run's dispatch: 3/4 with a non-zero water amount takes the special water
+            // type; a water amount of zero keeps GenerateMapBody's pure flat ground and calls no water stage.
             if (water > 0)
                 map->GenerateSpecialTerrain();
             map->FinalTerrainAudit();

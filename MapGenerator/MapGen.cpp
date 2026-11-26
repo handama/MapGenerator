@@ -15,18 +15,24 @@
 #include <strsafe.h>
 
 // ============================================================================
-// [TEMP DIAG] DiagLog - append one ASCII line to <输出目录>\rmg_diag.log.
-// 输出目录跟随界面选择（默认 exe 所在文件夹）；进程里还没生成过对象时静态
-// 目录为空，回退到 exe 所在文件夹。First call in the process truncates the
+// [TEMP DIAG] DiagLog - append one ASCII line to <output folder>\rmg_diag.log.
+// The folder follows the window's choice (the exe's folder by default); while no
+// object has been created yet in the process the static directory is empty, so it
 // file; GenerateMapBody also prints a banner so several GUI runs in one
 // process stay separable.
 // ============================================================================
+// The call sites use the DiagLog macro (MapGenDiag.h); undefine it so the
+// writer itself can be defined with the class-qualified name.
+#ifdef DiagLog
+#  undef DiagLog
+#endif
+
 void RandomMapGenerator::DiagLog(const char* fmt, ...)
 {
     if (!s_bDiagLogEnabled)
         return;
 
-    // 先取 exe 所在文件夹，作为静态目录为空时的回退。
+    // Take the exe folder first: the fallback used while the static directory is empty.
     wchar_t exeDir[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exeDir, MAX_PATH) == 0)
         return;
@@ -37,7 +43,7 @@ void RandomMapGenerator::DiagLog(const char* fmt, ...)
 
     const std::wstring dir =
         s_diagDir_.empty() ? std::wstring(exeDir) : s_diagDir_;
-    CreateDirectoryW(dir.c_str(), nullptr);   // 已存在时失败，忽略
+    CreateDirectoryW(dir.c_str(), nullptr);   // already exists -> fails, ignore
 
     wchar_t path[MAX_PATH] = {};
     if (dir.size() >= MAX_PATH - 16)
@@ -362,8 +368,8 @@ RandomMapGenerator::RandomMapGenerator()
     progressContext_ = nullptr;
     progressPercent_ = 0;
 
-    // 默认输出目录 = exe 所在文件夹（带结尾反斜杠）。界面不改的话，地图、
-    // 雷达图和诊断日志就直接落在 exe 旁边。
+    // Default output folder = the exe folder (with a trailing backslash). Unless the
+    // window changes it, maps, radar frames and the diagnostic log land next to the exe.
     {
         wchar_t modPath[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, modPath, MAX_PATH) != 0)
@@ -379,7 +385,7 @@ RandomMapGenerator::RandomMapGenerator()
     }
 }
 
-// 静态成员的实体定义（声明在 MapGen.h）。
+// Definitions of the static members (declared in MapGen.h).
 std::wstring RandomMapGenerator::s_diagDir_;
 
 // [FA2sp] Diagnostic logging is OFF by default - see MapGen.h.
@@ -391,6 +397,9 @@ bool RandomMapGenerator::s_bLoadRmgmdIni = false;
 
 // [FA2sp] Empty = look for the game INIs next to the executable.
 std::wstring RandomMapGenerator::s_gameIniDir;
+
+// [port] Empty = the tile art two levels above the executable.
+std::wstring RandomMapGenerator::s_tileArtDir;
 
 // [FA2sp] Single place that decides which copy of rulesmd.ini / artmd.ini /
 // temperatmd.ini the generator reads. Under the editor extension the host sets
@@ -507,8 +516,8 @@ void RmReadSectionNames(std::vector<std::string>& out, const char* path)
         out.push_back(name);
 }
 
-// 界面选定输出文件夹后、开始生成前调用：规整成带结尾反斜杠的绝对路径，
-// 目录不存在顺手建出来，并同步给静态 DiagLog。
+// Called after the window picks an output folder and before generation starts:
+// normalize to an absolute path with a trailing backslash, create the folder if
 void RandomMapGenerator::SetOutputDir(const std::wstring& dir)
 {
     outputDir_ = dir;
@@ -517,7 +526,7 @@ void RandomMapGenerator::SetOutputDir(const std::wstring& dir)
         const wchar_t last = outputDir_[outputDir_.size() - 1];
         if (last != L'\\' && last != L'/')
             outputDir_.push_back(L'\\');
-        CreateDirectoryW(outputDir_.c_str(), nullptr);   // 已存在会失败，忽略
+        CreateDirectoryW(outputDir_.c_str(), nullptr);   // already exists -> fails, ignore
     }
     s_diagDir_ = outputDir_;
 }
@@ -720,9 +729,9 @@ void RandomMapGenerator::FillWorkCoords()
 bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 {
     connectionRefineValid_[0]=connectionRefineValid_[1]=false;
-    // [地形整形] RMG_DIAG=1 打开全程诊断日志。默认关闭（会拖慢并写大文件），
-    // 但地形出问题时这一段日志能直接看出 SPEC / RIVER-TRY / LAKE-TRY /
-    // SHORE-PIECE-FAIL / PLATEAU / COAST-MEANDER 各阶段到底发生了什么。
+    // [terrain shaping] RMG_DIAG=1 turns the full diagnostic log on. Off by default
+    // (it slows generation down and writes a big file), but when terrain misbehaves
+    // that log shows exactly what happened in each stage: SPEC / RIVER-TRY /
     {
         char flag[8] = {};
         if (::GetEnvironmentVariableA("RMG_DIAG", flag, sizeof(flag)) > 0

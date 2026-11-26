@@ -1,4 +1,4 @@
-namespace
+﻿namespace
 {
     using namespace MapGenConnections;
 
@@ -402,11 +402,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         const auto check = Check(after);
         if (PreservesHardConstraints(before,after,Check(before),check)) return true;
         ++rejected[2];
+#if RMG_DEV
         if (rejected[2] <= 3 && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",nullptr,0)) {
             for (const auto& issue : check.issues) if (issue.hard)
                 std::printf("NATIVE-CLIFF-REJECT arc=%d,%d code=%s at=%d,%d expected=%d actual=%d\n",
                     start.x,start.y,issue.code.c_str(),issue.x,issue.y,issue.expected,issue.actual);
         }
+#endif
         return false;
     };
     const auto commit=[&](const std::vector<int>& ids,const std::vector<NativePiece>& path,const std::set<XY>& swept,Edit edit=Edit::Search) {
@@ -915,8 +917,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xC11FFu),&stats,control);
     }
     const int compacted = compactedBefore + (changed && !cornersOnly ? compact() : 0);
+#if RMG_DEV
     char profile[4]={};if(placedOnMap && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",profile,sizeof(profile)))
         std::printf("NATIVE-CLIFF-STYLE arcs=%d goals=%d style-reject=%d submits=%d accepted=%d rejected=%d,%d,%d,%d,%d ms=%llu\n",stats.arcs,stats.goals,stats.runs,stats.commits,changed,rejected[0],rejected[1],rejected[2],rejected[3],rejected[4],GetTickCount64()-started);
+#endif
     if(compacted)DiagLog("NATIVE-CLIFF-STRIPS compacted=%d",compacted);
     return changed+compacted;
 }
