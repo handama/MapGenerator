@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!--
     The command-line build of the terrain generator: one process, one map, one
@@ -95,13 +95,14 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)Fa2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
       <PreprocessorDefinitions>_CONSOLE;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalOptions>%(AdditionalOptions) /permissive- /bigobj</AdditionalOptions>
+      <AdditionalOptions>%(AdditionalOptions) /permissive- /bigobj /utf-8</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -174,7 +175,14 @@
     <ClCompile Include="MapGenOrganicHills.cpp" />
     <ClCompile Include="MapGenLAT.cpp" />
     <ClCompile Include="MapGenCleanup.cpp" />
-    <ClCompile Include="MapGenRadar.cpp" />
+    <ClCompile Include="MapGenRadar.cpp" />    <ClCompile Include="MapRenderEntry.cpp" />
+    <ClCompile Include="MapRenderAssets.cpp" />
+    <ClCompile Include="MapRenderLoad.cpp" />
+    <ClCompile Include="MapRenderBlit.cpp" />
+    <ClCompile Include="MapRenderPalette.cpp" />
+    <ClCompile Include="MapRenderDraw.cpp" />
+    <ClCompile Include="MapRenderPng.cpp" />
+
     <ClCompile Include="MapGenDone.cpp" />
     <ClCompile Include="MapGenPipeline.cpp" />
     <ClCompile Include="MapGenMapFile.cpp" />
@@ -188,4 +196,9 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <ItemGroup>
+    <ClCompile Include="Fa2\Host\ExtConfigs.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
 </Project>

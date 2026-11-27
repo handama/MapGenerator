@@ -17,7 +17,8 @@ namespace MapGeneratorGui
     /// One compact column of caption + field rows on the left (single column,
     /// 8 densities one per row), the preview and the batch list on the right.
     /// Every map is produced by MapGeneratorCli.exe; this window only collects
-    /// the arguments, reads the line protocol and shows the radar frame.
+    /// the arguments, reads the line protocol, and shows the isometric render of
+    /// the written map (the radar frame stands in when there is none).
     ///
     /// Design size is 490 x 516 logical pixels, i.e. the same footprint as the
     /// editor's own terrain dialog. One DPI factor multiplies fonts and fixed
@@ -1337,6 +1338,7 @@ namespace MapGeneratorGui
             if (index < 0 || index >= _folders.Length)
                 return null;
             var radar = Path.Combine(_folders[index], "radar.png");
+            var render = Path.Combine(_folders[index], "render.png");
             var map = Path.Combine(_folders[index], "map.yrm");
             return new MapOutcome
             {
@@ -1348,6 +1350,9 @@ namespace MapGeneratorGui
                     ? _rowSettings[index]
                     : _lastSettings,
                 RadarFile = File.Exists(radar) ? radar : "",
+                // Absent when the tool could not draw it, e.g. on a machine
+                // without the game data; the radar frame is shown instead.
+                RenderFile = File.Exists(render) ? render : "",
                 MapFile = File.Exists(map) ? map : ""
             };
         }
@@ -1404,9 +1409,15 @@ namespace MapGeneratorGui
             if (outcome == null)
                 return;
 
-            var path = outcome.RadarFile.Length > 0
-                ? outcome.RadarFile
-                : Path.Combine(outcome.Folder, "radar.png");
+            // The isometric render of the map, and the radar frame for a folder
+            // that has none (an older batch, or a render that could not be
+            // drawn). PictureBoxSizeMode.Zoom fits either one into the panel
+            // without changing the window's layout.
+            var path = outcome.RenderFile.Length > 0
+                ? outcome.RenderFile
+                : outcome.RadarFile.Length > 0
+                    ? outcome.RadarFile
+                    : Path.Combine(outcome.Folder, "radar.png");
             if (!File.Exists(path))
             {
                 SetStatus("种子 " + outcome.Seed + " · 暂无预览",

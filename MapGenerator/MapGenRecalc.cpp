@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // MapGenRecalc.cpp - the "RMG: Recalculating cell attributes" stage
 // (sub_598960 @ 0x598e1f - 0x598e9e) and the data layer it needs.
 //
@@ -420,6 +420,68 @@ void RandomMapGenerator::ParseTmpBuffer(std::vector<TileCellAttr>& out,
 }
 
 // ---------------------------------------------------------------------------
+// [FA2sp] FindTheatreArtDir - the fallback discovery for the tile-art tree.
+//
+// A packaged build keeps it at "<exe>\..\..\<art folder>\<theatre>", which the
+// candidate list in LoadTileCellAttrs tries first.  This repository instead
+// keeps one byte-identical copy inside per-study folders under Release\
+// ("<exe>\<study>\<art folder>" and "<exe>\<study>\<stage>\<art folder>"), so a
+// flag-free run has to look one and two levels down.  Nothing is created or
+// modified; a miss leaves the caller's default path in place.
+// ---------------------------------------------------------------------------
+static bool FindTheatreArtDir(const wchar_t* base, const wchar_t* theatre, wchar_t* out, size_t outSize)
+{
+    std::vector<std::wstring> level1;
+    {
+        wchar_t pattern[MAX_PATH];
+        if (swprintf_s(pattern, L"%s*", base) < 0)
+            return false;
+        WIN32_FIND_DATAW entry = {};
+        HANDLE find = FindFirstFileW(pattern, &entry);
+        if (find == INVALID_HANDLE_VALUE)
+            return false;
+        do
+        {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && entry.cFileName[0] != L'.')
+                level1.push_back(entry.cFileName);
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+    }
+    for (const std::wstring& name : level1)
+    {
+        if (swprintf_s(out, outSize, L"%s%s\\Tile\u8d44\u6e90\\%s\\", base, name.c_str(), theatre) < 0)
+            continue;
+        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
+            return true;
+    }
+    for (const std::wstring& name : level1)
+    {
+        std::vector<std::wstring> level2;
+        wchar_t pattern[MAX_PATH];
+        if (swprintf_s(pattern, L"%s%s\\*", base, name.c_str()) < 0)
+            continue;
+        WIN32_FIND_DATAW entry = {};
+        HANDLE find = FindFirstFileW(pattern, &entry);
+        if (find == INVALID_HANDLE_VALUE)
+            continue;
+        do
+        {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && entry.cFileName[0] != L'.')
+                level2.push_back(entry.cFileName);
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+        for (const std::wstring& stage : level2)
+        {
+            if (swprintf_s(out, outSize, L"%s%s\\%s\\Tile\u8d44\u6e90\\%s\\", base, name.c_str(),
+                           stage.c_str(), theatre) < 0)
+                continue;
+            if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
+                return true;
+        }
+    }
+    return false;
+}
+// ---------------------------------------------------------------------------
 // LoadTileCellAttrs - the port's stand-in for the tiles' TMP images.
 //
 // Vanilla keeps this inside IsometricTileTypeClass: every tile type points at a
@@ -478,8 +540,35 @@ void RandomMapGenerator::LoadTileCellAttrs(int theater)
     }
     else
     {
-        swprintf_s(artDir, L"%s..\\..\\Tile\u8d44\u6e90\\%s\\", wdir,
-                   (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c");
+        // [FA2sp] Packaged layouts first (two levels above the tool, then one,
+        // then next to it), then the repository''s own copies inside Release\.
+        // The first path that exists wins, so a layout that already resolved
+        // keeps exactly the same folder it resolved before.
+        const wchar_t* const theatre = (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c";
+        const wchar_t* const kArtCandidates[] =
+        {
+            L"%s..\\..\\Tile\u8d44\u6e90\\%s\\",
+            L"%s..\\Tile\u8d44\u6e90\\%s\\",
+            L"%sTile\u8d44\u6e90\\%s\\",
+            L"%s..\\..\\MapGenerator\\Tile\u8d44\u6e90\\%s\\",
+            L"%sMapGenerator\\Tile\u8d44\u6e90\\%s\\",
+        };
+        artDir[0] = L'\0';
+        for (const wchar_t* pattern : kArtCandidates)
+        {
+            wchar_t candidate[MAX_PATH];
+            if (swprintf_s(candidate, pattern, wdir, theatre) < 0)
+                continue;
+            if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES)
+            {
+                wcscpy_s(artDir, candidate);
+                break;
+            }
+        }
+        if (artDir[0] == L'\0' && !FindTheatreArtDir(wdir, theatre, artDir, MAX_PATH))
+        {
+            swprintf_s(artDir, L"%s..\\..\\Tile\u8d44\u6e90\\%s\\", wdir, theatre);
+        }
     }
     const wchar_t* const ext = (theater == 1) ? L"sno" : L"tem";
 

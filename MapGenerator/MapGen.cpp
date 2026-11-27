@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "MapGen.h"
 #include "MapGenHillSurface.h"
 #include "MapGenControls.h"
@@ -439,9 +439,17 @@ bool RandomMapGenerator::ResolveGameIni(const wchar_t* fileName, wchar_t* out,
         L"%s..\\%s",
         L"%s..\\..\\\u76f8\u5173INI\\%s",
         L"%s\u76f8\u5173INI\\%s",
+        // [FA2sp] This repository keeps the tool's own copies one level above
+        // the output folder (MapGenerator\<rules INI folder>) instead of at the
+        // repository root, and a build tree can sit one level deeper again.
+        // Appended, so every layout served by the four candidates above keeps
+        // resolving to exactly the same file it used before.
+        L"%s..\\\u76f8\u5173INI\\%s",
+        L"%sMapGenerator\\\u76f8\u5173INI\\%s",
+        L"%s..\\MapGenerator\\\u76f8\u5173INI\\%s",
     };
 
-    for (int i = 0; i < 4; ++i)
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i)
     {
         wchar_t path[MAX_PATH];
         if (swprintf_s(path, kCandidates[i], dir, fileName) < 0)

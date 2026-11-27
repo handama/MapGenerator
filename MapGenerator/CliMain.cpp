@@ -14,6 +14,8 @@
 //   PROGRESS <percent>                     only with --progress
 //   RADAR <path>                           only with --radar, after the frame
 //   OUT <path>                             the map file that was written
+//   PREVIEW <path>                         only with --render-preview, after
+//                                          the picture of that map was written
 //   STATS k=v [k=v ...]                    terrain counters and error totals
 //   RESULT ok|failed k=v [k=v ...]         always the last line
 //
@@ -45,6 +47,7 @@
 //                          is always written)
 //   --progress             emit PROGRESS records
 //   --radar <png>          write the radar frame to <png>
+//   --render-preview <png> render the map just written (Localsize) to <png>
 //   --help, --version
 // ============================================================================
 
@@ -65,6 +68,8 @@
 #include "MapGen.h"
 #include "MapGenControls.h"
 #include "MapGenStateDump.h"
+#include "MapRenderDraw.h"
+#include "MapRenderScene.h"
 
 namespace
 {
@@ -97,6 +102,22 @@ namespace
     std::string Narrow(const wchar_t* text)
     {
         return text ? Narrow(std::wstring(text)) : std::string();
+    }
+
+    // The renderer takes its data folders as narrow text and widens them with
+    // the ANSI code page, so a folder with Chinese characters has to leave here
+    // the same way - not in the protocol's UTF-8.
+    std::string NarrowAnsi(const std::wstring& text)
+    {
+        if (text.empty())
+            return {};
+        const int size = ::WideCharToMultiByte(CP_ACP, 0, text.c_str(),
+                                               static_cast<int>(text.size()),
+                                               nullptr, 0, nullptr, nullptr);
+        std::string result(static_cast<size_t>(size), '\0');
+        ::WideCharToMultiByte(CP_ACP, 0, text.c_str(), static_cast<int>(text.size()),
+                              result.data(), size, nullptr, nullptr);
+        return result;
     }
 
     // ---- options ----------------------------------------------------------
@@ -141,6 +162,16 @@ namespace
         std::wstring tileArt;      // empty = <exe>\..\..\tile art folder
         bool progress = false;
         std::wstring radar;        // empty = no picture
+
+    // ---- map renderer (FA2sp-faithful isometric render) --------------------
+    std::wstring renderMap;    // empty = no render
+    std::wstring renderPng;    // empty = next to the map
+    std::wstring gameRoot;     // game install holding ra2.mix
+    bool renderFullMap = false;
+    int renderLighting = 2;    // 0 current, 1 none, 2 normal, 3 storm, 4 dominator
+    int lamps = 0;             // --render-lamps: 0 off (reference default), 1 full, 2 ambient-half
+    // A preview of the map this run generates, drawn after the file is written.
+    std::wstring renderPreview;    // empty = no preview
         bool help = false;
         bool version = false;
     };
@@ -171,6 +202,7 @@ namespace
         L"  --save-map             accepted for the editor call shape; always writes\n"
         L"  --progress             emit PROGRESS records for a caller with a bar\n"
         L"  --radar <png>          also write the radar frame\n"
+        L"  --render-preview <png> also render the map that was just written\n"
         L"  --help, --version\n";
 
     bool ParseUInt32(const std::wstring& text, uint32_t& out)
@@ -280,6 +312,68 @@ namespace
                     error = L"--radar needs a PNG path";
                     return false;
                 }
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-preview"))
+            {
+                if (!value(i, options.renderPreview))
+                {
+                    error = L"--render-preview needs a PNG path";
+                    return false;
+                }
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-map"))
+            {
+                if (!value(i, options.renderMap))
+                {
+                    error = L"--render-map needs a .yrm/.map path";
+                    return false;
+                }
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-png"))
+            {
+                if (!value(i, options.renderPng))
+                {
+                    error = L"--render-png needs a PNG path";
+                    return false;
+                }
+            }
+            else if (EqualsIgnoreCase(arg, L"--game-root"))
+            {
+                if (!value(i, options.gameRoot))
+                {
+                    error = L"--game-root needs a folder";
+                    return false;
+                }
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-full"))
+            {
+                options.renderFullMap = true;
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-lighting"))            {
+                if (!value(i, text))
+                {
+                    error = L"--render-lighting needs current|none|normal|storm|dominator";
+                    return false;
+                }
+                if (EqualsIgnoreCase(text, L"none"))
+                    options.renderLighting = 1;
+                else if (EqualsIgnoreCase(text, L"current"))
+                    options.renderLighting = 0;
+                else if (EqualsIgnoreCase(text, L"storm"))
+                    options.renderLighting = 3;
+                else if (EqualsIgnoreCase(text, L"dominator"))
+                    options.renderLighting = 4;
+                else
+                    options.renderLighting = 2;
+            }
+            else if (EqualsIgnoreCase(arg, L"--render-lamps"))
+            {
+                if (!value(i, text))
+                {
+                    error = L"--render-lamps needs 0|1|2";
+                    return false;
+                }
+                options.lamps = _wtoi(text.c_str());
             }
             else if (EqualsIgnoreCase(arg, L"--type"))
             {
@@ -489,9 +583,19 @@ namespace
         return length ? std::wstring(buffer, length) : std::wstring();
     }
 
-    std::wstring TimestampName(MapType type)
+    // The folder holding MapGeneratorCli.exe - and, in the editor's layout, the
+    // FinalAlert2YR.dat + FinalAlert.ini + fa2extra.mix the renderer reads.
+    std::wstring ExeDirectory()
     {
-        SYSTEMTIME now = {};
+        wchar_t buffer[MAX_PATH] = {};
+        const DWORD length = ::GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+        std::wstring path = length ? std::wstring(buffer, length) : std::wstring();
+        const size_t slash = path.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    }
+
+    std::wstring TimestampName(MapType type)
+    {        SYSTEMTIME now = {};
         ::GetLocalTime(&now);
         wchar_t name[64] = {};
         swprintf_s(name, ARRAYSIZE(name), L"rmg_%04d%02d%02d_%02d%02d%02d%s",
@@ -536,6 +640,16 @@ namespace
         if (last == L'\\' || last == L'/')
             return directory + name;
         return directory + L"\\" + name;
+    }
+
+    // A secondary output (--radar, --render-preview) may name a folder that does
+    // not exist yet; the writers just open the file, so make it first.
+    void EnsureFileDirectory(const std::wstring& path)
+    {
+        const size_t slash = path.find_last_of(L"\\/");
+        if (slash == std::wstring::npos || slash == 0)
+            return;
+        MakeDirectory(path.substr(0, slash));
     }
 
     // out/map.state -> out/map-rejected.state, out/map.json -> out/map-rejected.audit.json
@@ -682,6 +796,45 @@ int wmain(int argc, wchar_t** argv)
     if (options.version)
     {
         Emit(std::string("VERSION ") + kProtocolVersion);
+        return 0;
+    }
+
+    // ---- map render mode ---------------------------------------------------
+    // Render an existing .yrm/.map exactly the way FA2sp's ddraw map renderer
+    // does.  Nothing of the generator runs here.
+    if (!options.renderMap.empty())
+    {
+        mrender::RenderOptions render;
+        render.mapPath = options.renderMap;
+        render.outputPng = options.renderPng;
+        if (render.outputPng.empty())
+        {
+            std::wstring png = options.renderMap;
+            const size_t dot = png.find_last_of(L'.');
+            const size_t slash = png.find_last_of(L"\\/");
+            if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash))
+                png = png.substr(0, dot);
+            render.outputPng = png + L".png";
+        }
+        render.exeDir = ExeDirectory();
+        render.gameRoot = options.gameRoot;
+        // Same explicit data folders as the generation path: a caller that
+        // points the tool at the generator's INI / tile-art folders keeps them for
+        // the picture instead of having to set up a game install. Empty = the
+        // renderer's own search.
+        render.iniDir = NarrowAnsi(options.gameIni);
+        render.tileArtDir = NarrowAnsi(options.tileArt);
+        render.fullMap = options.renderFullMap;
+        render.lighting = static_cast<mrender::RendererLighting>(options.renderLighting);
+        render.lamps = options.lamps;
+
+        std::string failure;
+        if (!mrender::RenderMapToPng(render, &failure))
+        {
+            Emit("ERROR render failed: " + failure);
+            return 1;
+        }
+        Emit("RENDER " + Narrow(render.outputPng));
         return 0;
     }
 
@@ -867,6 +1020,37 @@ int wmain(int argc, wchar_t** argv)
     }
 
     Emit("OUT " + Narrow(mapPath));
+
+    // Preview of the map that was just written: the same Localsize isometric
+    // picture the editor's renderer produces, for a caller that wants to show
+    // the map instead of just its radar frame. The map on disk is the input, so
+    // the picture always matches the file the caller receives. A failure here is
+    // a warning, never a failed generation: one unusable preview must not fail
+    // the whole batch it belongs to.
+    if (!options.renderPreview.empty())
+    {
+        EnsureFileDirectory(options.renderPreview);
+
+        mrender::RenderOptions render;
+        render.mapPath = mapPath;
+        render.outputPng = options.renderPreview;
+        render.exeDir = ExeDirectory();
+        render.gameRoot = options.gameRoot;      // empty = FinalAlert.ini decides
+        // The same data folders this generation run was given (the window always
+        // passes them, a shipped layout often does not): the picture then reads
+        // the theatre INIs and loose TMP art the map was built from instead of
+        // insisting on a game install. Empty = the renderer's own search.
+        render.iniDir = NarrowAnsi(options.gameIni);
+        render.tileArtDir = NarrowAnsi(options.tileArt);
+        render.fullMap = false;                  // Localsize, like the editor
+        render.lighting = mrender::RendererLighting::Normal;
+
+        std::string failure;
+        if (mrender::RenderMapToPng(render, &failure))
+            Emit("PREVIEW " + Narrow(render.outputPng));
+        else
+            Emit("WARN preview render failed: " + OneLine(failure));
+    }
 
     if (!options.statePath.empty())
     {

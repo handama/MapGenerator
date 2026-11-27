@@ -86,6 +86,8 @@ namespace MapGeneratorGui
         public string Folder = "";
         public string MapFile = "";
         public string RadarFile = "";
+        /// <summary>The isometric picture of the map, empty when it was not drawn.</summary>
+        public string RenderFile = "";
         public bool Succeeded;
         public string Status = "失败";
         public string Detail = "";
@@ -214,6 +216,10 @@ namespace MapGeneratorGui
             args.Append(" --start-area ").Append(settings.StartingArea);
             args.Append(" --progress");
             args.Append(" --radar \"").Append(Path.Combine(folder, "radar.png")).Append("\"");
+            // The picture the preview panel shows. The tool writes it after the
+            // map file and only warns when it cannot, so a batch never fails
+            // over an unavailable preview.
+            args.Append(" --render-preview \"").Append(Path.Combine(folder, "render.png")).Append("\"");
 
             var ini = Paths.GameIniDirectory();
             if (ini.Length > 0)
@@ -319,6 +325,11 @@ namespace MapGeneratorGui
             if (line.StartsWith("RADAR ", StringComparison.Ordinal))
             {
                 outcome.RadarFile = line.Substring(6).Trim();
+                return;
+            }
+            if (line.StartsWith("PREVIEW ", StringComparison.Ordinal))
+            {
+                outcome.RenderFile = line.Substring(8).Trim();
                 return;
             }
             if (line.StartsWith("STATS ", StringComparison.Ordinal))
