@@ -22,6 +22,7 @@
     struct FusionSearchStats
     {
         int routed = 0, pieceOverlap = 0, blockedFloor = 0, detachedFloor = 0, bestWidth = 0, audits = 0, wholeAudits = 0;
+        int repeatedAccessRejects = 0;
         std::string firstIssue;
     };
 
@@ -50,8 +51,10 @@
     bool StagePlateauFusion(const Snapshot& scene, const Audit& audit, const Contact& contact,
                             const std::set<XY>& coastalCore, IsInlandFloor isInlandFloor,
                             const PlateauWallCut& coast, const PlateauWallCut& inland,
-                            FusionAxis axis, const std::vector<int>& slots, unsigned seed,
-                            int requiredWidth, Snapshot& merged, std::vector<XY>& ground, int& width,
+                            FusionAxis axis, const DryCliffPalette& palette, unsigned seed,
+                            std::optional<XY>& lostUpperGround,
+                            int requiredWidth, Snapshot& merged, std::optional<Audit>& mergedProof,
+                            std::vector<XY>& ground, int& width,
                             FusionSearchStats& stats)
     {
         const int base = contact.datum, high = base + 4;
@@ -75,33 +78,60 @@
         int halo = 2;
         for (const auto& entry : scene.shapes)
             halo = (std::max)({halo, entry.second.width + 2, entry.second.height + 2});
-        const auto local = Crop(scene, left - halo, top - halo, right + halo, bottom + halo);
-        const auto localAudit = Check(local);
+        std::optional<Snapshot> local;
+        std::optional<Audit> localAudit;
         const auto tangent = [&](int x, int y) { return axis.Along(x, y); };
         const auto& lowerStart = coast.line.front();
         const auto& lowerEnd = inland.line.front();
         const auto& upperStart = coast.line.back();
         const auto& upperEnd = inland.line.back();
+        const int from = (std::max)(axis.Normal(lowerEnd), axis.Normal(upperEnd));
+        const int to = (std::min)(axis.Normal(lowerStart), axis.Normal(upperStart));
+        if (to - from <= 1) return false;
+        // A dry-only cut is sometimes offered far from the coastal floor.
+        // It cannot attach the coast if that floor has no original high
+        // cell on the coastal side of the splice's actual rectangle.
+        auto platform = coastalCore.lower_bound({left,top});
+        for (; platform != coastalCore.end() && platform->first <= right; ++platform) {
+            const auto [x,y] = *platform;
+            if (y < top || y > bottom || axis.Normal(x,y) < to) continue;
+            const auto cell = scene.cells.find(*platform);
+            if (cell != scene.cells.end() && cell->second.level == high && DryPlateauGround(scene,cell->second)) break;
+        }
+        if (platform == coastalCore.end() || platform->first > right) return false;
         const auto links = [&](int tile) { return MicroCliffLinks(scene.shapes.at(tile).slot); };
         const auto frames = [&](int tile) -> const std::vector<Frame>& { return scene.shapes.at(tile).frames; };
-        std::set<XY> firstPathCells;
+        // A splice revisits the same few frames while routing both sides.
+        // Memoize their static clearance in the crop. The occupancy bit
+        // belongs only to the current lower path and is cleared on unwind.
+        constexpr uint8_t Available = 1, Blocked = 2, UsedByLowerPath = 4;
+        const int frameStride = right-left+1;
+        const auto frameIndex = [&](XY at) {
+            return static_cast<size_t>(at.second-top)*frameStride+(at.first-left);
+        };
+        std::vector<uint8_t> frameState(static_cast<size_t>(frameStride)*(bottom-top+1));
         const auto fits = [&](int tile, int x, int y, int bandLow, int bandHigh) {
             for (const auto& f : frames(tile)) {
                 const XY at{x + f.x, y + f.y};
-                const auto it = scene.cells.find(at);
-                if (it == scene.cells.end() || it->second.locked || it->second.waterfallPlane
-                    || at.first < left || at.first > right || at.second < top || at.second > bottom
-                    || tangent(at.first, at.second) < bandLow || tangent(at.first, at.second) > bandHigh
-                    || firstPathCells.count(at)) return false;
-                if (!cleared.count(at) && (!DryPlateauGround(scene, it->second)
-                    || (it->second.level != base && it->second.level != high))) return false;
+                if (at.first < left || at.first > right || at.second < top || at.second > bottom
+                    || tangent(at.first, at.second) < bandLow || tangent(at.first, at.second) > bandHigh) return false;
+                auto& state = frameState[frameIndex(at)];
+                if (!state) {
+                    const auto it = scene.cells.find(at);
+                    const bool available = it != scene.cells.end() && !it->second.locked && !it->second.waterfallPlane
+                        && (cleared.count(at) || (DryPlateauGround(scene,it->second)
+                            && (it->second.level == base || it->second.level == high)));
+                    state = available ? Available : Blocked;
+                }
+                if (state != Available) return false;
             }
             return true;
         };
         const auto install = [&](const std::vector<DryCliffStep>& lower, const std::vector<DryCliffStep>& upper) {
             ++stats.routed;
             std::vector<Placement> added;
-            auto trial = local;
+            if (!local) local = Crop(scene, left - halo, top - halo, right + halo, bottom + halo);
+            auto trial = *local;
             std::set<XY> newFrames;
             for (const auto* steps : {&lower, &upper}) for (const auto& step : *steps) {
                 added.push_back({step.x, step.y, VisualVariant(scene, step.slot, step.x, step.y, seed), base, true});
@@ -209,26 +239,33 @@
                 return cell != staged.cells.end() && cell->second.level == high
                     && DryPlateauGround(staged, cell->second);
             };
-            std::set<XY> reached{joinedFloor.front()};
+            // The flood never leaves the splice rectangle. Index the same
+            // compact footprint used for the path's frame clearance.
+            std::vector<uint8_t> reached(frameState.size());
+            reached[frameIndex(joinedFloor.front())] = 1;
             std::vector<XY> queue{joinedFloor.front()};
             for (size_t i = 0; i < queue.size(); ++i) for (int d = 0; d < 4; ++d) {
                 const XY next{queue[i].first + DX[d], queue[i].second + DY[d]};
                 if (next.first < left || next.first > right || next.second < top || next.second > bottom) continue;
-                if (highFloor(next) && reached.insert(next).second) queue.push_back(next);
+                auto& visited = reached[frameIndex(next)];
+                if (!visited && highFloor(next)) {
+                    visited = 1;
+                    queue.push_back(next);
+                }
             }
             // A cut can be wide at both ends while the new wall paths pinch
             // together in the middle. Measure contiguous high floor on each
             // interior section of the splice before committing either path.
-            const int from = (std::max)(axis.Normal(lowerEnd), axis.Normal(upperEnd));
-            const int to = (std::min)(axis.Normal(lowerStart), axis.Normal(upperStart));
-            int minimumWidth = to - from > 1 ? (std::numeric_limits<int>::max)() : 0;
+            int minimumWidth = (std::numeric_limits<int>::max)();
             const int floorLow = (std::min)(axis.Along(lowerStart), axis.Along(lowerEnd)) - 2;
             const int floorHigh = (std::max)(axis.Along(upperStart), axis.Along(upperEnd)) + 2;
             for (int n = from + 1; n < to; ++n) {
                 int widest = 0, run = 0;
                 for (int a = floorLow; a <= floorHigh; ++a) {
                     const XY at = axis.x ? XY{n * axis.x, a} : XY{a, n * axis.y};
-                    run = reached.count(at) ? run + 1 : 0;
+                    const bool insideSplice = at.first >= left && at.first <= right
+                        && at.second >= top && at.second <= bottom;
+                    run = insideSplice && reached[frameIndex(at)] ? run + 1 : 0;
                     widest = (std::max)(widest, run);
                 }
                 minimumWidth = (std::min)(minimumWidth, widest);
@@ -242,7 +279,7 @@
             // unchanged high ground to establish the two attachments.
             bool reachesCoast = false;
             bool reachesInland = false;
-            for (const auto at : reached) {
+            for (const auto at : queue) {
                 const auto& old = scene.cells.at(at);
                 if (old.level != high || !DryPlateauGround(scene, old)) continue;
                 reachesCoast |= axis.Normal(at.first, at.second) >= to && coastalCore.count(at) != 0;
@@ -250,6 +287,13 @@
                 if (reachesCoast && reachesInland) break;
             }
             if (!reachesCoast || !reachesInland) { ++stats.detachedFloor; return false; }
+            // Different wall fits can cut off the same upper landing.
+            // Check that landing against the crop overlaid on the original
+            // terrain before paying for another whole-map proof.
+            if (lostUpperGround && StillLosesUpperGround(scene, staged, *lostUpperGround)) {
+                ++stats.repeatedAccessRejects;
+                return false;
+            }
             const auto accepts = [&](const Snapshot& before, const Snapshot& after, const Audit& prior, const Audit& proof) {
                 if (PreservesHardConstraints(before, after, prior, proof)) return true;
                 ++stats.audits;
@@ -266,13 +310,21 @@
                 }
                 return false;
             };
-            if (!accepts(local, staged, localAudit, Check(staged))) return false;
+            if (!localAudit) localAudit = Check(*local);
+            if (!accepts(*local, staged, *localAudit, Check(staged))) return false;
             auto whole = scene;
             for (const auto& entry : staged.cells) whole.cells.at(entry.first) = entry.second;
             ++stats.wholeAudits;
-            if (!accepts(scene, whole, audit, Check(whole))) return false;
-            if (!PreservesLandAccess(scene, whole)) { ++stats.audits; return false; }
+            auto proof = Check(whole);
+            if (!accepts(scene, whole, audit, proof)) return false;
+            std::optional<XY> lost;
+            if (!PreservesLandAccess(scene, whole, &lost)) {
+                ++stats.audits;
+                if (lost) lostUpperGround = lost;
+                return false;
+            }
             merged = std::move(whole);
+            mergedProof = std::move(proof);
             ground = std::move(joinedFloor);
             width = minimumWidth;
             return true;
@@ -288,20 +340,20 @@
         const int upperLength = routeLength(upperStart, upperEnd);
         // Prove the upper corridor before routing the lower one. Its static
         // guide stays a lower bound when a lower route reserves extra cells.
-        const auto upperGuide = BuildDryCliffGuide(upperGoal, slots, upperLength, links, fitsUpper);
+        const auto upperGuide = BuildDryCliffGuide(upperGoal, palette, upperLength, fitsUpper);
         if (!upperGuide.count(DryCliffPortKey(MicroEnd(upperStart)))) return false;
         int budget = 420;
-        return FindDryCliffPath(MicroEnd(lowerStart), MicroEnd(Across(lowerEnd)), slots,
-            routeLength(lowerStart, lowerEnd), budget, links, frames,
+        return FindDryCliffPath(MicroEnd(lowerStart), MicroEnd(Across(lowerEnd)), palette,
+            routeLength(lowerStart, lowerEnd), budget, frames,
             [&](int tile,int x,int y) { return fits(tile, x, y, lowerMin, lowerMax); },
             [&](const std::vector<DryCliffStep>& lower) {
-                firstPathCells.clear();
                 for (const auto& step : lower) for (const auto& f : frames(step.slot))
-                    firstPathCells.emplace(step.x + f.x, step.y + f.y);
-                const bool fused = FindDryCliffPath(MicroEnd(upperStart), upperGoal, slots,
-                    upperLength, budget, links, frames, fitsUpper,
+                    frameState[frameIndex({step.x+f.x,step.y+f.y})] = Available | UsedByLowerPath;
+                const bool fused = FindDryCliffPath(MicroEnd(upperStart), upperGoal, palette,
+                    upperLength, budget, frames, fitsUpper,
                     [&](const std::vector<DryCliffStep>& upper) { return install(lower, upper); }, &upperGuide);
-                firstPathCells.clear();
+                for (const auto& step : lower) for (const auto& f : frames(step.slot))
+                    frameState[frameIndex({step.x+f.x,step.y+f.y})] = Available;
                 return fused;
             });
     }
@@ -311,7 +363,7 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
                                                          std::vector<PlateauWaterContact>& contacts)
 {
     using namespace MapGenConnections;
-    if (ordinaryPlateauCells_.empty()) return;
+    if (ordinaryPlateauCells_.empty() && waterfallApron_.empty()) return;
     const int side = size_.workSide;
 #if RMG_DEV
     const auto save = [&](const wchar_t* stage) {
@@ -335,7 +387,15 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
     save(L"before");
     const auto ordinary = [&](XY at) {
         const auto* cell = GetCellAt(at.first, at.second);
-        return cell && ordinaryPlateauCells_[at.first + side * at.second];
+        if (!cell) return false;
+        const auto index = at.first + side * at.second;
+        if (!ordinaryPlateauCells_.empty() && ordinaryPlateauCells_[index]) return true;
+        // A waterfall's dry shelf can meet a separately fitted water
+        // cliff at the same datum. Only the outer dry wall is available
+        // to the splice; the mouth and both wet planes stay protected.
+        return IsReservedWaterfallApron(at.first,at.second) && IsPlaceholderTile(cell)
+            && cell->Level >= baseLevel_+4 && !cell->SlopeIndex
+            && (decorativeTerrain_.empty() || !(decorativeTerrain_[index] & 8));
     };
     std::vector<int> slots;
     std::set<std::vector<int>> geometries;
@@ -346,10 +406,14 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
         if (geometries.insert(MapGenPathStyle::NativeGeometry(shape.ports, shape.frames)).second)
             slots.push_back(tile);
     }
+    const DryCliffPalette palette(slots,[&](int tile) { return MicroCliffLinks(scene.shapes.at(tile).slot); });
+    std::optional<Audit> sceneProof;
+    std::optional<XY> lostUpperGround;
     for (auto& plan : contacts) {
         if (!plan.ordinaryWall.empty()) continue;
         const auto started = GetTickCount64();
-        const auto audit = Check(scene);
+        if (!sceneProof) sceneProof = Check(scene);
+        const auto& audit = *sceneProof;
         const auto coastalFrames = ContactWallFrames(scene, plan.wall);
         const std::set<XY> coastalCore(plan.dryCore.begin(), plan.dryCore.end());
         std::map<Key, std::pair<int,int>> ports;
@@ -378,12 +442,24 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
         };
         const FusionAxis axes[] = {{plan.intoX, plan.intoY}, {plan.intoY, plan.intoX},
             {-plan.intoY, -plan.intoX}, {-plan.intoX, -plan.intoY}};
-        struct Choice { FusionAxis axis; PlateauWallCut coast, inland; int rank; };
+        constexpr int alignmentLimit = 12;
+        struct Cut {
+            size_t trace, pieceCount;
+            Port first, last;
+            int alongLow, alongHigh;
+        };
+        std::array<std::vector<PlateauWallCut>,std::size(axes)> axisTraces;
+        std::array<std::array<std::vector<Cut>,2>,std::size(axes)> axisCuts;
+        struct Choice { size_t axis; const Cut* coast; const Cut* inland; int rank; size_t order; };
         std::vector<Choice> choices;
-        for (const auto axis : axes) {
+        std::vector<size_t> visited(audit.pieces.size());
+        size_t walk = 0;
+        for (size_t axisIndex = 0; axisIndex < std::size(axes); ++axisIndex) {
+            const auto axis = axes[axisIndex];
             const auto along = [&](Port p) { return axis.Along(p); };
             const auto normal = [&](Port p) { return axis.Normal(p); };
-            std::vector<PlateauWallCut> cuts[2];
+            auto& cuts = axisCuts[axisIndex];
+            auto& traces = axisTraces[axisIndex];
             for (size_t i = 0; i < audit.pieces.size(); ++i) {
                 if (!owner[i]) continue;
                 const auto& first = audit.pieces[i];
@@ -393,9 +469,11 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
                     if (owner[i] == 1 && depth(start) < 6) continue;
                     PlateauWallCut cut;
                     cut.line.push_back(start);
+                    auto& candidates = cuts[owner[i]-1];
+                    const auto previousCount = candidates.size();
+                    ++walk;
                     int id = static_cast<int>(i), entering = in, facing = 0;
-                    while (id >= 0 && owner[id] == owner[i]
-                           && std::find(cut.pieces.begin(), cut.pieces.end(), id) == cut.pieces.end()) {
+                    while (id >= 0 && owner[id] == owner[i] && visited[id] != walk) {
                         const auto& p = audit.pieces[id];
                         const auto& art = scene.shapes.at(p.tile);
                         const Port out = At(p, art.ports[entering ^ 1]);
@@ -405,103 +483,130 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
                         const int span = along(out) - along(start);
                         if ((owner[i] == 1 && depth(out) < 6) || span < -2
                             || std::abs(normal(out) - normal(start)) > 6 + (std::max)(0, span) / 3) break;
+                        visited[id] = walk;
                         cut.pieces.push_back(id);
                         cut.line.push_back(out);
                         facing += axis.HighSide(out) * (owner[i] == 1 ? 1 : -1);
-                        cut.alongLow = along(start); cut.alongHigh = along(out);
-                        if (cut.alongHigh - cut.alongLow >= MinimumCutSpan && facing > 0)
-                            cuts[owner[i]-1].push_back(cut);
+                        // All candidates from this start share the same trace.
+                        // Keep only endpoints until a cut is selected for fitting.
+                        if (span >= MinimumCutSpan && facing > 0)
+                            candidates.push_back({traces.size(),cut.pieces.size(),start,out,along(start),along(out)});
                         const auto next = ports.find(KeyOf(Across(out)));
                         if (next == ports.end()) break;
                         id = next->second.first;
                         entering = next->second.second;
                     }
+                    if (candidates.size() != previousCount) traces.push_back(std::move(cut));
                 }
             }
             DiagLog("PLATEAU-FUSION cut-axis=%d,%d coast=%zu inland=%zu", axis.x, axis.y, cuts[0].size(), cuts[1].size());
-            const auto consider = [&](const PlateauWallCut& c, const PlateauWallCut& i, int extraRank) {
+            const bool noCoastalCut = cuts[0].empty();
+            const auto consider = [&](const Cut& c, const Cut& i) {
                 if (&c == &i) return;
                 const int aligned = std::abs(c.alongLow - i.alongLow) + std::abs(c.alongHigh - i.alongHigh);
-                if (aligned > 12) return;
-                const int g0 = normal(c.line.front()) - normal(i.line.front());
-                const int g1 = normal(c.line.back()) - normal(i.line.back());
+                if (aligned > alignmentLimit) return;
+                const int g0 = normal(c.first) - normal(i.first);
+                const int g1 = normal(c.last) - normal(i.last);
                 if (g0 < 1 || g1 < 1 || g0 > 19 || g1 > 19) return;
                 const int width = (std::min)(c.alongHigh, i.alongHigh) - (std::max)(c.alongLow, i.alongLow);
-                const int setback = (std::max)(normal(i.line.front()), normal(i.line.back()));
-                if ((std::min)(normal(c.line.front()), normal(c.line.back())) <= setback) return;
+                const int setback = (std::max)(normal(i.first), normal(i.last));
+                if ((std::min)(normal(c.first), normal(c.last)) <= setback) return;
                 const auto pointsIntoGap = [&](Port p, int direction) { return axis.Normal(DX[p.dir], DY[p.dir]) == direction; };
-                const int suitableEnds = pointsIntoGap(c.line.front(), 1) + pointsIntoGap(c.line.back(), 1)
-                    + pointsIntoGap(i.line.front(), -1) + pointsIntoGap(i.line.back(), -1);
-                choices.push_back({axis, c, i,
-                    extraRank + (g0 + g1) * 5 + aligned * 7 - width * 13 - suitableEnds * 8});
+                const int suitableEnds = pointsIntoGap(c.first, 1) + pointsIntoGap(c.last, 1)
+                    + pointsIntoGap(i.first, -1) + pointsIntoGap(i.last, -1);
+                choices.push_back({axisIndex, &c, &i,
+                    (noCoastalCut ? 1000 : 0) + (g0 + g1) * 5 + aligned * 7 - width * 13 - suitableEnds * 8,
+                    choices.size()});
             };
-            for (size_t a = 0; a < cuts[0].size(); ++a) for (size_t b = 0; b < cuts[1].size(); ++b)
-                consider(cuts[0][a], cuts[1][b], 0);
-            if (cuts[0].empty()) {
-                // A river bank built only from dry cliff has no water-side wall
-                // to pair with, so its contact plateau can never be spliced
-                // back into the massif behind it.  Pair two inland cuts
-                // instead; ranked behind real coast/inland pairs.
-                for (size_t a = 0; a < cuts[1].size(); ++a) for (size_t b = 0; b < cuts[1].size(); ++b)
-                    consider(cuts[1][a], cuts[1][b], 1000);
+            const auto& inland = cuts[1];
+            std::map<int,std::vector<size_t>> byStart;
+            for (size_t i = 0; i < inland.size(); ++i) byStart[inland[i].alongLow].push_back(i);
+            // A dry-only contact can join two inland cuts. In either case
+            // preserve the survey's original order for tied scores.
+            std::vector<size_t> peers;
+            for (const auto& coast : cuts[noCoastalCut ? 1 : 0]) {
+                peers.clear();
+                for (auto start = byStart.lower_bound(coast.alongLow-alignmentLimit);
+                    start != byStart.end() && start->first <= coast.alongLow+alignmentLimit; ++start) {
+                    const int endRoom = alignmentLimit - std::abs(coast.alongLow-start->first);
+                    for (const size_t i : start->second)
+                        if (std::abs(coast.alongHigh-inland[i].alongHigh) <= endRoom) peers.push_back(i);
+                }
+                std::sort(peers.begin(),peers.end());
+                for (size_t i : peers) consider(coast,inland[i]);
             }
         }
         constexpr size_t attempts = 32;
         const auto shoulder = [](const Choice& choice) {
-            return (std::min)(choice.coast.alongHigh - choice.coast.alongLow,
-                choice.inland.alongHigh - choice.inland.alongLow);
+            return (std::min)(choice.coast->alongHigh - choice.coast->alongLow,
+                choice.inland->alongHigh - choice.inland->alongLow);
         };
-        std::stable_sort(choices.begin(), choices.end(), [&](const Choice& a, const Choice& b) {
-            const bool wideA = shoulder(a) >= MinimumFusionWidth - 1;
-            const bool wideB = shoulder(b) >= MinimumFusionWidth - 1;
-            return wideA != wideB ? wideA : a.rank < b.rank;
-        });
+        // Most of these cut pairs are never tried. Keep the same wide
+        // preference, score and original tie order without sorting the
+        // whole candidate list around every contact and ramp replay.
+        const auto later = [&](const Choice& a, const Choice& b) {
+            return std::make_tuple(shoulder(a) < MinimumFusionWidth - 1,a.rank,a.order)
+                > std::make_tuple(shoulder(b) < MinimumFusionWidth - 1,b.rank,b.order);
+        };
+        std::make_heap(choices.begin(),choices.end(),later);
         DiagLog("PLATEAU-FUSION river=%d shore=%d,%d cut-pairs=%zu", plan.river,
                 plan.shore.first, plan.shore.second, choices.size());
         int tried = 0;
         int widest = 0;
         std::map<std::pair<int,int>, int> narrowTries;
         Snapshot bestScene;
+        std::optional<Audit> bestProof;
         std::vector<XY> bestGround;
         std::vector<Placement> bestWall;
         FusionSearchStats stats;
         // Small changes in artistic end caps can enumerate the same two
         // connector lanes. Spread attempts across distinct lane positions.
         std::map<std::tuple<int, int, int, int, int, int>, int> lanes;
-        for (const auto& choice : choices) {
-            if (static_cast<size_t>(tried) >= attempts) break;
-            const auto& coast = choice.coast;
-            const auto& inland = choice.inland;
+        const auto materialize = [&](size_t axis, const Cut& cut) {
+            const auto& trace = axisTraces[axis][cut.trace];
+            return PlateauWallCut{{trace.pieces.begin(),trace.pieces.begin()+cut.pieceCount},
+                {trace.line.begin(),trace.line.begin()+cut.pieceCount+1},cut.alongLow,cut.alongHigh};
+        };
+        while (!choices.empty() && static_cast<size_t>(tried) < attempts) {
+            std::pop_heap(choices.begin(),choices.end(),later);
+            const auto choice = choices.back();
+            choices.pop_back();
+            const auto& coast = *choice.coast;
+            const auto& inland = *choice.inland;
             // A diagonal splice can be wider than the overlap between its
             // endpoints. Bound it by the full tangent interval of the two lanes.
             const int widestLane = (std::max)(coast.alongHigh, inland.alongHigh)
                 - (std::min)(coast.alongLow, inland.alongLow) + 5;
             if (widestLane <= widest) continue;
             const bool wideShoulders = shoulder(choice) >= MinimumFusionWidth - 1;
-            auto& axisAttempts = narrowTries[{choice.axis.x, choice.axis.y}];
+            const auto axis = axes[choice.axis];
+            auto& axisAttempts = narrowTries[{axis.x, axis.y}];
             if (!wideShoulders && axisAttempts >= 8) continue;
-            const auto lane = std::make_tuple(choice.axis.x, choice.axis.y,
+            const auto lane = std::make_tuple(axis.x, axis.y,
                 coast.alongLow / 2, coast.alongHigh / 2, inland.alongLow / 2, inland.alongHigh / 2);
             if (lanes[lane]++ >= 2) continue;
             ++tried;
             if (!wideShoulders) ++axisAttempts;
             Snapshot merged;
+            std::optional<Audit> mergedProof;
             std::vector<XY> ground;
             int width = 0;
             const int minimumWidth = wideShoulders ? 5 : MinimumSpliceWidth;
-            if (!StagePlateauFusion(scene, audit, plan, coastalCore, ordinary, coast, inland, choice.axis, slots, config_.mapRngSeed,
-                                    (std::max)(minimumWidth, widest + 1), merged, ground, width, stats)) continue;
+            const auto coastCut = materialize(choice.axis,coast);
+            const auto inlandCut = materialize(choice.axis,inland);
+            if (!StagePlateauFusion(scene, audit, plan, coastalCore, ordinary, coastCut, inlandCut, axis, palette, config_.mapRngSeed,
+                                    lostUpperGround, (std::max)(minimumWidth, widest + 1), merged, mergedProof, ground, width, stats)) continue;
             std::vector<Placement> retainedWall;
-            for (const auto& terminal : {inland.line.front(), inland.line.back()}) {
+            for (const auto& terminal : {inland.first, inland.last}) {
                 const auto retained = ports.find(KeyOf(Across(terminal)));
                 if (retained == ports.end()) continue;
                 const int id = retained->second.first;
-                if (owner[id] == 2 && std::find(inland.pieces.begin(), inland.pieces.end(), id) == inland.pieces.end())
+                if (owner[id] == 2 && std::find(inlandCut.pieces.begin(), inlandCut.pieces.end(), id) == inlandCut.pieces.end())
                     retainedWall.push_back(audit.pieces[id]);
             }
             if (retainedWall.empty()) continue;
             plan.ordinaryWall = std::move(retainedWall);
-            if (!CheckPlateauWaterContacts(merged, contacts) || !RiverFallChainIntact(merged)) {
+            if (!CheckPlateauWaterContacts(merged, contacts, nullptr, nullptr, &mergedProof) || !RiverFallChainIntact(merged)) {
                 DiagLog("PLATEAU-FUSION rejected water/ordinary-wall witness shore=%d,%d width=%d", plan.shore.first, plan.shore.second, width);
                 plan.ordinaryWall.clear();
                 continue;
@@ -510,6 +615,7 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
             plan.ordinaryWall.clear();
             bestGround = std::move(ground);
             bestScene = std::move(merged);
+            bestProof = std::move(mergedProof);
             widest = width;
         }
         if (widest) {
@@ -517,12 +623,14 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
             plan.mergedGround = std::move(bestGround);
             plan.fusionWidth = widest;
             scene = std::move(bestScene);
+            sceneProof = std::move(bestProof);
+            lostUpperGround.reset();
             DiagLog("PLATEAU-FUSION planned shore=%d,%d retained=%zu connected-floor=%zu width=%d", plan.shore.first,
                     plan.shore.second, plan.ordinaryWall.size(), plan.mergedGround.size(), plan.fusionWidth);
         }
-        if (tried) DiagLog("PLATEAU-FUSION search pairs=%d routed=%d overlap=%d blocked=%d detached=%d width=%d audit=%d whole=%d ms=%llu first=%s",
+        if (tried) DiagLog("PLATEAU-FUSION search pairs=%d routed=%d overlap=%d blocked=%d detached=%d width=%d audit=%d whole=%d access=%d ms=%llu first=%s",
             tried, stats.routed, stats.pieceOverlap, stats.blockedFloor, stats.detachedFloor, stats.bestWidth,
-            stats.audits, stats.wholeAudits, GetTickCount64() - started, stats.firstIssue.c_str());
+            stats.audits, stats.wholeAudits, stats.repeatedAccessRejects, GetTickCount64() - started, stats.firstIssue.c_str());
     }
     save(L"after");
 }

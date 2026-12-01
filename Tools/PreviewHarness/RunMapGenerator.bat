@@ -1,7 +1,6 @@
 @echo off
-rem 地图生成器 - opens the generator window. Needs Python 3 with Pillow; the
-rem first run also builds PreviewMaps.exe through preview.ps1, so it wants the
-rem x86 MSVC toolchain once.
+rem Opens the map review window. Requires Python 3 with Pillow and x86 MSVC
+rem to build PreviewHarness.exe through preview.ps1.
 setlocal
 cd /d "%~dp0"
 where pythonw.exe >nul 2>&1

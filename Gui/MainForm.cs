@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -15,31 +16,33 @@ namespace MapGeneratorGui
     /// 地图生成器 - the whole window.
     ///
     /// One compact column of caption + field rows on the left (single column,
-    /// 8 densities one per row), the preview and the batch list on the right.
+    /// one slider per row), the preview and the batch list on the right.
     /// Every map is produced by MapGeneratorCli.exe; this window only collects
-    /// the arguments, reads the line protocol, and shows the isometric render of
-    /// the written map (the radar frame stands in when there is none).
-    ///
-    /// Design size is 490 x 516 logical pixels, i.e. the same footprint as the
-    /// editor's own terrain dialog. One DPI factor multiplies fonts and fixed
-    /// sizes, and the process is DPI aware, so 150% is exactly 1.5x of that.
+    /// the arguments, reads the line protocol, and shows the map render.
     /// </summary>
     internal sealed class MainForm : Form
     {
         // Order matches the tool's sliders: ore, slopes, vegetation, roads,
-        // water, highways, cliffs, connectivity.
+        // water, highways, cliffs, connectivity, surface cover, wetness.
         private static readonly string[] SliderLabels =
         {
             "矿物密度", "坡度密度", "植被密度", "小路密度",
-            "水密度", "公路密度", "悬崖密度", "连通性"
+            "水密度", "公路密度", "悬崖密度", "连通性", "装饰地表", "湿润度"
         };
-        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100 };
+        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50 };
 
-        private static readonly string[] LandNames = { "内陆", "山地", "群岛", "大岛屿", "大岛屿群" };
+        private static readonly string[] LandNames = { "内陆", "群岛", "大岛屿", "组队岛屿", "随机" };
         private static readonly string[] LandValues =
-        {
-            "inland", "mountainous", "archipelago", "continent", "team-continent"
-        };
+            { "inland", "archipelago", "continent", "team-continent", MapSettings.RandomChoice };
+        // Keep the IDs saved in older INI files. ID 1 was Mountainous.
+        private static readonly int[] LandSettingIds = { 0, 2, 3, 4, 5 };
+        private static readonly string[] TheaterNames = { "温和", "雪地", "随机" };
+        private static readonly string[] TheaterValues = { "temperate", "snow", MapSettings.RandomChoice };
+        private static readonly string[] LightingNames = { "随机", "清晨", "下午", "黄昏", "夜晚" };
+        private static readonly string[] LightingValues = { MapSettings.RandomChoice, "morning", "afternoon", "dusk", "night" };
+
+        private const int MinMapDimension = 12;
+        private const int MapDimensionSumLimit = 512;
 
         // Fixed grid, in design pixels at 96 dpi. ONE size for both languages:
         // the caption column is as wide as the longest English caption
@@ -52,8 +55,9 @@ namespace MapGeneratorGui
 
         private TableLayoutPanel _settingsTable;
 
-        private ComboBox _land;
+        private ComboBox _land, _theater, _lighting;
         private NumericUpDown _width, _height;
+        private CheckBox _randomSize;
         private TextBox _seed;
         private Button _seedRoll;
         private CheckBox _randomSeed;
@@ -64,13 +68,16 @@ namespace MapGeneratorGui
         private readonly NumericUpDown[] _numbers = new NumericUpDown[SliderLabels.Length];
         private readonly CheckBox[] _randoms = new CheckBox[SliderLabels.Length];
         private CheckBox _tech, _allRandom;
-        private TextBox _output;
+        private ComboBox _renderSize;
+        private CheckBox _emphasizeOre, _markPlayers, _frameMode;
+        private TextBox _editorDirectory, _gameDirectory, _output;
+        private readonly System.Windows.Forms.Timer _settingsSaveTimer = new System.Windows.Forms.Timer { Interval = 250 };
         private Button _generate, _stop;
         private ProgressBar _progress;
-        private Label _status, _params;
+        private Label _status;
+        private readonly Label[] _mapInfoLines = new Label[3];
         private ListView _list;
         private PictureBox _preview;
-        private Button _openOutput, _openMap;
         private bool _fitted;
 
         // ---- language ---------------------------------------------------
@@ -80,12 +87,11 @@ namespace MapGeneratorGui
         private static readonly string[] SliderLabelsEn =
         {
             "Ore", "Slopes", "Vegetation", "Roads",
-            "Water", "Highways", "Cliffs", "Connectivity"
+            "Water", "Highways", "Cliffs", "Connectivity", "Surface cover", "Wetness"
         };
-        private static readonly string[] LandNamesEn =
-        {
-            "Inland", "Mountainous", "Archipelago", "Large island", "Island group"
-        };
+        private static readonly string[] LandNamesEn = { "Inland", "Archipelago", "Large island", "Team islands", "Random" };
+        private static readonly string[] TheaterNamesEn = { "Temperate", "Snow", "Random" };
+        private static readonly string[] LightingNamesEn = { "Random", "Morning", "Afternoon", "Dusk", "Night" };
 
         private sealed class TextPair
         {
@@ -105,7 +111,6 @@ namespace MapGeneratorGui
         private string _statusEn = "Ready";
         private MapOutcome[] _outcomes = new MapOutcome[0];
         private int[] _rowStates = new int[0];
-        private bool _sawFailure;
 
         private string L(string zh, string en)
         {
@@ -132,11 +137,13 @@ namespace MapGeneratorGui
         {
             if (_settings == null)
                 return;
-            if (_land.Items.Count > 0)
-                _land.SelectedIndex = Math.Min(Math.Max(_settings.Terrain, 0), _land.Items.Count - 1);
+            _land.SelectedIndex = Math.Max(0, Array.IndexOf(LandSettingIds, _settings.Terrain));
+            _theater.SelectedIndex = Math.Max(0, Array.IndexOf(TheaterValues, _settings.Theater));
+            _lighting.SelectedIndex = Math.Max(0, Array.IndexOf(LightingValues, _settings.TimeOfDay));
             _width.Value = Clamp(_settings.Width, _width);
             _height.Value = Clamp(_settings.Height, _height);
             _players.SelectedIndex = Math.Min(Math.Max(_settings.Players, 0), _players.Items.Count - 1);
+            _randomSize.Checked = _settings.RandomSize;
             _area.Value = Clamp(_settings.StartArea, _area);
             _tech.Checked = _settings.Tech;
             for (var i = 0; i < _randoms.Length; ++i)
@@ -155,14 +162,20 @@ namespace MapGeneratorGui
                 _syncing = false;
             }
             _randomSeed.Checked = _settings.RandomSeed;
-            if (!_settings.RandomSeed && _settings.Seed.Length > 0)
-                _seed.Text = _settings.Seed;
+            _seed.Text = _settings.Seed;
             _count.Value = Clamp(_settings.Count, _count);
             _workers.Value = Clamp(_settings.Workers, _workers);
-            if (_settings.Output.Length > 0)
+            _renderSize.SelectedIndex = _settings.FullMap ? 1 : 0;
+            _emphasizeOre.Checked = _settings.EmphasizeOre;
+            _markPlayers.Checked = _settings.MarkPlayers;
+            _frameMode.Checked = _settings.FrameMode;
+            _editorDirectory.Text = _settings.EditorDirectory;
+            _gameDirectory.Text = _settings.GameDirectory;
+            if (_settings.Output != null)
                 _output.Text = _settings.Output;
             UpdateDensityModes();
             UpdateSeedMode();
+            UpdateSizeMode();
         }
 
         private static decimal Clamp(int value, NumericUpDown box)
@@ -176,9 +189,13 @@ namespace MapGeneratorGui
             var settings = new GuiSettings
             {
                 Language = _english ? "en" : "zh",
-                Terrain = Math.Max(0, _land.SelectedIndex),
+                ShowDetailedWarnings = _settings.ShowDetailedWarnings,
+                Terrain = LandSettingIds[Math.Max(0, _land.SelectedIndex)],
+                Theater = TheaterValues[Math.Max(0, _theater.SelectedIndex)],
+                TimeOfDay = LightingValues[Math.Max(0, _lighting.SelectedIndex)],
                 Width = (int)_width.Value,
                 Height = (int)_height.Value,
+                RandomSize = _randomSize.Checked,
                 Players = Math.Max(0, _players.SelectedIndex),
                 StartArea = (int)_area.Value,
                 Tech = _tech.Checked,
@@ -187,6 +204,13 @@ namespace MapGeneratorGui
                 Seed = _seed.Text.Trim(),
                 Count = (int)_count.Value,
                 Workers = (int)_workers.Value,
+                FullMap = _renderSize.SelectedIndex == 1,
+                EmphasizeOre = _emphasizeOre.Checked,
+                MarkPlayers = _markPlayers.Checked,
+                FrameMode = _frameMode.Checked,
+                RenderFormat = _settings.RenderFormat,
+                EditorDirectory = _editorDirectory.Text.Trim(),
+                GameDirectory = _gameDirectory.Text.Trim(),
                 Output = _output.Text.Trim()
             };
             for (var i = 0; i < _randoms.Length; ++i)
@@ -197,11 +221,49 @@ namespace MapGeneratorGui
             return settings;
         }
 
+        private void WatchSettingsChanges()
+        {
+            if (!ConfigEnabled)
+                return;
+
+            _settingsSaveTimer.Tick += (sender, e) => SaveSettings();
+            foreach (var combo in new[] { _land, _theater, _lighting, _players, _renderSize })
+                combo.SelectedIndexChanged += QueueSettingsSave;
+            foreach (var number in new[] { _width, _height, _area, _count, _workers })
+                number.ValueChanged += QueueSettingsSave;
+            foreach (var number in _numbers)
+                number.ValueChanged += QueueSettingsSave;
+            foreach (var check in new[] { _tech, _allRandom, _randomSize, _randomSeed, _emphasizeOre, _markPlayers, _frameMode })
+                check.CheckedChanged += QueueSettingsSave;
+            foreach (var check in _randoms)
+                check.CheckedChanged += QueueSettingsSave;
+            foreach (var text in new[] { _seed, _editorDirectory, _gameDirectory, _output })
+                text.TextChanged += QueueSettingsSave;
+
+            if (!File.Exists(GuiSettings.DefaultPath))
+                SaveSettings();
+        }
+
+        private void QueueSettingsSave(object sender, EventArgs e)
+        {
+            _settingsSaveTimer.Stop();
+            _settingsSaveTimer.Start();
+        }
+
         private void SaveSettings()
         {
+            _settingsSaveTimer.Stop();
             if (!ConfigEnabled || _land == null)
                 return;
-            CollectSettings().Save(GuiSettings.DefaultPath);
+
+            try
+            {
+                CollectSettings().Save(GuiSettings.DefaultPath);
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+            {
+                SetStatus("无法保存配置。" + error.Message, "Could not save settings. " + error.Message);
+            }
         }
 
         private void ApplyLanguage()
@@ -226,31 +288,22 @@ namespace MapGeneratorGui
                     _list.ClientSize.Width - S(84 + 72 + 70));
             }
 
-            if (_land != null)
+            SetComboItems(_land, _english ? LandNamesEn : LandNames);
+            SetComboItems(_theater, _english ? TheaterNamesEn : TheaterNames);
+            SetComboItems(_lighting, _english ? LightingNamesEn : LightingNames);
+            if (_renderSize != null)
             {
-                var land = _land.SelectedIndex;
-                _land.BeginUpdate();
-                try
-                {
-                    _land.Items.Clear();
-                    _land.Items.AddRange(_english ? LandNamesEn : LandNames);
-                }
-                finally
-                {
-                    _land.EndUpdate();
-                }
-                _land.SelectedIndex = Math.Min(Math.Max(land, 0), _land.Items.Count - 1);
+                var fullMap = _renderSize.SelectedIndex == 1;
+                _renderSize.Items.Clear();
+                _renderSize.Items.AddRange(new[] { L("可视范围", "LocalSize"), L("全尺寸", "Full size") });
+                _renderSize.SelectedIndex = fullMap ? 1 : 0;
             }
 
             if (_status != null)
                 _status.Text = L(_statusZh, _statusEn);
 
 
-            var selected = SelectedOutcome();
-            if (_params != null)
-                _params.Text = selected != null
-                    ? Describe(selected.Settings, selected.Seed)
-                    : "";
+            UpdateMapInfo(SelectedOutcome());
             RefreshRows();
         }
 
@@ -261,17 +314,35 @@ namespace MapGeneratorGui
             SaveSettings();
         }
 
+        private static void SetComboItems(ComboBox combo, string[] items)
+        {
+            var selection = Math.Max(0, combo.SelectedIndex);
+            combo.BeginUpdate();
+            try
+            {
+                combo.Items.Clear();
+                combo.Items.AddRange(items);
+                combo.SelectedIndex = Math.Min(selection, items.Length - 1);
+            }
+            finally
+            {
+                combo.EndUpdate();
+            }
+        }
+
         private CancellationTokenSource _cancel;
         private volatile bool _busy;
         private int _total;
         private MapSettings _lastSettings;
         private MapSettings[] _rowSettings = new MapSettings[0];
         private int[] _percents = new int[0];
-        private string[] _folders = new string[0];
+        private string _batchFolder = "";
+        private string[] _mapNames = new string[0];
         private uint[] _seedValues = new uint[0];
 
         public MainForm()
         {
+            Disposed += (sender, e) => _settingsSaveTimer.Dispose();
             BuildUi();
         }
 
@@ -352,9 +423,14 @@ namespace MapGeneratorGui
 
         /// <summary>Checks the master checkbox really drives its eight children.</summary>
         /// <summary>Runs one map through the window itself and reports the row.</summary>
-        internal string SelfTestBatch(string folder)
+        internal string SelfTestBatch(string folder, MapSettings settings)
         {
             _output.Text = folder;
+            _editorDirectory.Text = settings.EditorDirectory;
+            _gameDirectory.Text = settings.GameDirectory;
+            _settings.RenderFormat = settings.RenderFormat;
+            _frameMode.Checked = true;
+            _renderSize.SelectedIndex = 1;
             _count.Value = 3;
             _workers.Value = 1;
             _randomSeed.Checked = true;
@@ -377,20 +453,19 @@ namespace MapGeneratorGui
                 Application.DoEvents();
                 if (i > 0)
                     text.Append(", ");
-                text.Append("{\"seed\": ").Append(Quote(row.Text));
-                text.Append(", \"state\": ").Append(Quote(row.SubItems.Count > 1 ? row.SubItems[1].Text : ""));
-                text.Append(", \"seconds\": ").Append(Quote(row.SubItems.Count > 2 ? row.SubItems[2].Text : ""));
-                text.Append(", \"detail\": ").Append(Quote(row.SubItems.Count > 3 ? row.SubItems[3].Text : ""));
-                text.Append(", \"params\": ").Append(Quote(_params.Text));
+                text.Append("{\"seed\": ").Append(SelfTest.Quote(row.Text));
+                text.Append(", \"state\": ").Append(SelfTest.Quote(row.SubItems.Count > 1 ? row.SubItems[1].Text : ""));
+                text.Append(", \"seconds\": ").Append(SelfTest.Quote(row.SubItems.Count > 2 ? row.SubItems[2].Text : ""));
+                text.Append(", \"detail\": ").Append(SelfTest.Quote(row.SubItems.Count > 3 ? row.SubItems[3].Text : ""));
+                var mapInfo = string.Join("\n", Array.ConvertAll(_mapInfoLines, line => line.Text));
+                text.Append(", \"params\": ").Append(SelfTest.Quote(mapInfo));
+                var outcome = _outcomes[i];
+                text.Append(", \"map\": ").Append(SelfTest.Quote(outcome != null ? outcome.MapFile : ""));
+                text.Append(", \"render\": ").Append(SelfTest.Quote(outcome != null ? outcome.RenderFile : ""));
                 text.Append("}");
             }
             text.Append("]}");
             return text.ToString();
-        }
-
-        private static string Quote(string value)
-        {
-            return "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
         }
 
         internal bool RandomToggleWorks()
@@ -453,7 +528,7 @@ namespace MapGeneratorGui
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(S(540), S(470));
-            ClientSize = new Size(S(680), S(548));
+            ClientSize = new Size(S(850), S(650));
 
             var root = new TableLayoutPanel
             {
@@ -461,7 +536,8 @@ namespace MapGeneratorGui
                 ColumnCount = 2,
                 RowCount = 1
             };
-            root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var leftWidth = S(CaptionWidth + ContentWidth + 8) + SystemInformation.VerticalScrollBarWidth;
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, leftWidth));
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             Controls.Add(root);
@@ -475,10 +551,9 @@ namespace MapGeneratorGui
             SetStatus(File.Exists(cli) ? "就绪" : "找不到 MapGeneratorCli.exe",
                       File.Exists(cli) ? "Ready" : "MapGeneratorCli.exe not found");
             _generate.Enabled = File.Exists(cli);
-            _openMap.Enabled = true;
-            _openOutput.Enabled = true;
             UpdateDensityModes();
             UpdateSeedMode();
+            WatchSettingsChanges();
         }
 
         private void ApplyDpi()
@@ -519,7 +594,8 @@ namespace MapGeneratorGui
                 RowCount = 0,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Margin = new Padding(S(6), S(6), S(2), S(2)),
+                Location = new Point(S(6), S(6)),
+                Margin = Padding.Empty,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left
             };
             // Absolute, never AutoSize: the caption column keeps one width for
@@ -527,18 +603,26 @@ namespace MapGeneratorGui
             // nothing shifts when the language changes.
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(CaptionWidth)));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            ((TableLayoutPanel)host).Controls.Add(table, 0, 0);
+            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+            scroll.Controls.Add(table);
+            ((TableLayoutPanel)host).Controls.Add(scroll, 0, 0);
             _settingsTable = table;
 
-            _land = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(132) };
-            _land.Items.AddRange(_english ? LandNamesEn : LandNames);
-            _land.SelectedIndex = 0;
+            _land = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
+            SetComboItems(_land, _english ? LandNamesEn : LandNames);
             AddRow(table, "地形", "Terrain", _land);
 
-            _width = MakeNumber(8, 486, 80, 56);
-            _height = MakeNumber(13, 252, 120, 56);
-            // Fixed strip, so its width is known before the land combo is sized.
-            var extent = new Panel { Size = new Size(S(133), S(23)), Margin = Padding.Empty };
+            _theater = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
+            SetComboItems(_theater, _english ? TheaterNamesEn : TheaterNames);
+            AddRow(table, "地图类型", "Theater", _theater);
+
+            _lighting = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
+            SetComboItems(_lighting, _english ? LightingNamesEn : LightingNames);
+            AddRow(table, "光照", "Lighting", _lighting);
+
+            _width = MakeNumber(MinMapDimension, MapDimensionSumLimit - 1 - MinMapDimension, 80, 56);
+            _height = MakeNumber(MinMapDimension, MapDimensionSumLimit - 1 - MinMapDimension, 120, 56);
+            var extent = new Panel { Size = new Size(S(ContentWidth), S(23)), Margin = Padding.Empty };
             _width.Location = new Point(0, 0);
             extent.Controls.Add(_width);
             extent.Controls.Add(new Label
@@ -548,9 +632,14 @@ namespace MapGeneratorGui
             });
             _height.Location = new Point(S(77), 0);
             extent.Controls.Add(_height);
+            _randomSize = Loc(new CheckBox
+            {
+                AutoSize = true,
+                Location = new Point(S(SliderWidth + NumberWidth + 6), S(3))
+            }, "随机", "Rnd");
+            _randomSize.CheckedChanged += (sender, e) => UpdateSizeMode();
+            extent.Controls.Add(_randomSize);
             AddRow(table, "尺寸", "Size", extent);
-            // The land combo ends exactly where the size row ends.
-            _land.Width = S(133);
 
             var seedStrip = new Panel { Size = new Size(S(ContentWidth), S(23)), AutoSize = false, Margin = Padding.Empty };
             _seed = new TextBox { Text = "0", Location = new Point(0, 0), Size = new Size(S(80), S(23)) };
@@ -637,59 +726,67 @@ namespace MapGeneratorGui
                 AddRow(table, SliderLabels[i], SliderLabelsEn[i], strip);
             }
 
-            _tech = Loc(new CheckBox { AutoSize = true, Margin = new Padding(0, S(3), S(12), 0) },
-                        "科技建筑", "Tech buildings");
-            _allRandom = Loc(new CheckBox { AutoSize = true, Margin = new Padding(0, S(3), 0, 0) },
-                             "全部随机", "Randomize all");
+            _tech = OptionCheckBox("科技建筑", "Tech buildings");
+            _allRandom = OptionCheckBox("全部随机", "Randomize all");
             _allRandom.CheckedChanged += OnAllRandomChanged;
-            var toggles = Flow();
-            toggles.Controls.Add(_tech);
-            toggles.Controls.Add(_allRandom);
-            AddRow(table, "", "", toggles);
 
-            AddRow(table, "输出", "Output", OutputRow());
+            _renderSize = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Font, Width = S(102) };
+            _renderSize.Items.AddRange(new[] { L("可视范围", "LocalSize"), L("全尺寸", "Full size") });
+            _renderSize.SelectedIndex = 0;
+            _frameMode = OptionCheckBox("框架模式", "Frame mode");
+            _emphasizeOre = OptionCheckBox("强调矿石", "Emphasize ore");
+            _markPlayers = OptionCheckBox("标记玩家位置", "Mark players");
 
+            var leftOptionWidth = Math.Max(_renderSize.Width, Math.Max(_tech.Width, _emphasizeOre.Width)) + S(8);
+            var rightOptionWidth = Math.Max(_allRandom.Width, Math.Max(_frameMode.Width, _markPlayers.Width));
+            var settingsColumn = ((TableLayoutPanel)host).ColumnStyles[0];
+            settingsColumn.Width = Math.Max(settingsColumn.Width, S(CaptionWidth + 8) + leftOptionWidth +
+                                                                  rightOptionWidth + SystemInformation.VerticalScrollBarWidth);
+            AddRow(table, "", "", OptionRow(_tech, _allRandom, leftOptionWidth, rightOptionWidth));
+            AddRow(table, "渲染范围", "Render size", OptionRow(_renderSize, _frameMode, leftOptionWidth, rightOptionWidth));
+            AddRow(table, "", "", OptionRow(_emphasizeOre, _markPlayers, leftOptionWidth, rightOptionWidth));
+
+            AddRow(table, "地编目录", "Editor folder",
+                   FolderRow(out _editorDirectory, "选择地编目录", "Choose the editor folder"));
+            AddRow(table, "游戏目录", "Game folder",
+                   FolderRow(out _gameDirectory, "选择游戏目录", "Choose the game folder"));
+            AddRow(table, "输出", "Output",
+                   FolderRow(out _output, "选择地图保存目录", "Choose the map folder"));
+
+            var buttonMargin = new Padding(0, 0, S(6), 0);
             _generate = Loc(new Button
             {
-                AutoSize = false, Size = new Size(S(120), S(25)), Margin = new Padding(0, 0, S(6), 0)
+                AutoSize = false, Size = new Size(S(70), S(25)), Margin = buttonMargin
             }, "生成", "Generate");
             _generate.Click += OnGenerate;
             _stop = Loc(new Button
             {
-                AutoSize = false, Size = new Size(S(120), S(25)), Enabled = false, Margin = Padding.Empty
+                AutoSize = false, Size = new Size(S(44), S(25)), Enabled = false, Margin = buttonMargin
             }, "停止", "Stop");
             _stop.Click += OnStop;
+
+            var openWidth = S(ContentWidth) - _generate.Width - _stop.Width - 2 * buttonMargin.Horizontal;
+            var openMap = Loc(new Button
+            {
+                AutoSize = false, Size = new Size(openWidth, S(25)), Margin = Padding.Empty
+            }, "打开地图目录", "Open map folder");
+            openMap.Click += OnOpenMap;
+
             var buttons = Flow();
             buttons.Controls.Add(_generate);
             buttons.Controls.Add(_stop);
+            buttons.Controls.Add(openMap);
             AddRow(table, "", "", buttons);
-
-            _openMap = Loc(new Button
-            {
-                AutoSize = false, Size = new Size(S(120), S(25)), Margin = new Padding(0, 0, S(6), 0)
-            }, "打开地图文件", "Open map");
-            _openMap.Click += OnOpenMap;
-            _openOutput = Loc(new Button
-            {
-                AutoSize = false, Size = new Size(S(120), S(25)), Margin = Padding.Empty
-            }, "打开输出目录", "Open output");
-            _openOutput.Click += OnOpenOutput;
-            var openFlow = Flow();
-            openFlow.Controls.Add(_openMap);
-            openFlow.Controls.Add(_openOutput);
-            AddRow(table, "", "", openFlow);
 
             _output.Text = Paths.DefaultOutputDirectory();
         }
 
         /// <summary>Path field and its button on one fixed-height strip, so the
         /// button is centred with the field instead of hanging above it.</summary>
-        private Control OutputRow()
+        private Control FolderRow(out TextBox field, string prompt, string promptEn)
         {
-            // Short path field with its button right beside it: the row does not
-            // stretch to the column width.
             var strip = new Panel { Size = new Size(S(ContentWidth), S(23)), Margin = Padding.Empty };
-            _output = new TextBox
+            var box = new TextBox
             {
                 Location = new Point(0, 0),
                 Size = new Size(S(ContentWidth - 26), S(23)),
@@ -702,8 +799,9 @@ namespace MapGeneratorGui
                 Location = new Point(S(ContentWidth - 24), 0),
                 Size = new Size(S(24), S(23))
             };
-            browse.Click += OnBrowse;
-            strip.Controls.Add(_output);
+            browse.Click += (sender, e) => BrowseFolder(box, L(prompt, promptEn));
+            field = box;
+            strip.Controls.Add(box);
             strip.Controls.Add(browse);
             return strip;
         }
@@ -713,7 +811,9 @@ namespace MapGeneratorGui
             var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(2), S(6), S(6), 0) };
             ((TableLayoutPanel)host).Controls.Add(panel, 1, 0);
 
-            var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6 };
+            const int firstMapInfoRow = 4;
+            var previewRow = firstMapInfoRow + _mapInfoLines.Length;
+            var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = previewRow + 1 };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             // Absolute: the title row holds the combo box, and an auto-sized row
             // measures shorter than the control, which clips its bottom border.
@@ -721,7 +821,8 @@ namespace MapGeneratorGui
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // progress
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // status
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(92))); // batch list, fixed
-            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // parameters of the selected map
+            for (var i = 0; i < _mapInfoLines.Length; ++i)
+                table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(18)));
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));    // preview, grows
             panel.Controls.Add(table);
 
@@ -791,6 +892,7 @@ namespace MapGeneratorGui
 
             _list = new ListView
             {
+                ShowItemToolTips = true,
                 Dock = DockStyle.Fill,
                 View = View.Details,
                 FullRowSelect = true,
@@ -806,15 +908,18 @@ namespace MapGeneratorGui
             _list.DoubleClick += OnOpenMap;
             table.Controls.Add(_list, 0, 3);
 
-            _params = new Label
+            for (var i = 0; i < _mapInfoLines.Length; ++i)
             {
-                Text = "",
-                AutoSize = false,
-                Dock = DockStyle.Fill,
-                Height = S(48),
-                Margin = new Padding(0, S(2), 0, S(2))
-            };
-            table.Controls.Add(_params, 0, 4);
+                var line = new Label
+                {
+                    AutoEllipsis = true,
+                    Dock = DockStyle.Fill,
+                    Margin = Padding.Empty,
+                    TextAlign = ContentAlignment.MiddleLeft
+                };
+                _mapInfoLines[i] = line;
+                table.Controls.Add(line, 0, firstMapInfoRow + i);
+            }
 
             _preview = new PictureBox
             {
@@ -824,7 +929,7 @@ namespace MapGeneratorGui
                 BackColor = SystemColors.Window,
                 Margin = new Padding(0, S(2), 0, S(6))
             };
-            table.Controls.Add(_preview, 0, 5);
+            table.Controls.Add(_preview, 0, previewRow);
         }
 
         private void AddSpanRow(TableLayoutPanel table, Control content)
@@ -848,6 +953,27 @@ namespace MapGeneratorGui
                 WrapContents = false,
                 Margin = Padding.Empty
             };
+        }
+
+        private CheckBox OptionCheckBox(string zh, string en)
+        {
+            var box = new CheckBox { Font = Font, Text = zh };
+            var chinese = box.GetPreferredSize(Size.Empty);
+            box.Text = en;
+            var english = box.GetPreferredSize(Size.Empty);
+            box.Size = new Size(Math.Max(chinese.Width, english.Width), Math.Max(chinese.Height, english.Height));
+            return Loc(box, zh, en);
+        }
+
+        private static Control OptionRow(Control left, Control right, int leftWidth, int rightWidth)
+        {
+            var height = Math.Max(left.Height, right.Height);
+            var row = new Panel { Size = new Size(leftWidth + rightWidth, height) };
+            left.Location = new Point(0, (height - left.Height) / 2);
+            right.Location = new Point(leftWidth, (height - right.Height) / 2);
+            row.Controls.Add(left);
+            row.Controls.Add(right);
+            return row;
         }
 
         private void AddRow(TableLayoutPanel table, string caption, string captionEn, Control content)
@@ -894,6 +1020,11 @@ namespace MapGeneratorGui
         {
             _seed.Enabled = !_randomSeed.Checked;
             _count.Enabled = _randomSeed.Checked;
+        }
+
+        private void UpdateSizeMode()
+        {
+            _width.Enabled = _height.Enabled = !_randomSize.Checked;
         }
 
         private void OnRollSeed(object sender, EventArgs e)
@@ -957,46 +1088,40 @@ namespace MapGeneratorGui
             }
         }
 
-        private void OnBrowse(object sender, EventArgs e)
+        private void BrowseFolder(TextBox box, string prompt)
         {
-            using (var dialog = new FolderBrowserDialog())
-            {
-                dialog.Description = L("选择地图保存目录", "Choose the map folder");
-                dialog.ShowNewFolderButton = true;
-                var current = _output.Text.Trim();
-                if (current.Length > 0 && Directory.Exists(current))
-                    dialog.SelectedPath = current;
-                if (dialog.ShowDialog(this) == DialogResult.OK)
-                    _output.Text = dialog.SelectedPath;
-            }
-        }
-
-        private void OnOpenOutput(object sender, EventArgs e)
-        {
-            var directory = _output.Text.Trim();
-            if (directory.Length == 0)
-                return;
             try
             {
-                Directory.CreateDirectory(directory);
-                System.Diagnostics.Process.Start(directory);
+                var selected = FolderPicker.Show(Handle, prompt, box.Text.Trim());
+                if (selected != null)
+                {
+                    box.Text = selected;
+                    SaveSettings();
+                }
             }
-            catch (Exception)
+            catch (COMException error)
             {
+                MessageBox.Show(this, error.Message, L("无法打开文件夹选择器", "Cannot open the folder picker"),
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         private void OnOpenMap(object sender, EventArgs e)
         {
             var outcome = SelectedOutcome();
-            if (outcome == null || outcome.MapFile.Length == 0 || !File.Exists(outcome.MapFile))
-            {
-                OnOpenOutput(sender, e);
-                return;
-            }
             try
             {
-                System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + outcome.MapFile + "\"");
+                if (outcome != null && File.Exists(outcome.MapFile))
+                {
+                    System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + outcome.MapFile + "\"");
+                    return;
+                }
+
+                var directory = _output.Text.Trim();
+                if (directory.Length == 0)
+                    return;
+                Directory.CreateDirectory(directory);
+                System.Diagnostics.Process.Start(directory);
             }
             catch (Exception)
             {
@@ -1013,11 +1138,13 @@ namespace MapGeneratorGui
 
             var width = (int)_width.Value;
             var height = (int)_height.Value;
-            if (width + 2 * height > 512)
+            var players = Math.Max(0, _players.SelectedIndex);
+            var randomSize = _randomSize.Checked;
+            if (!randomSize && width + height >= MapDimensionSumLimit)
             {
                 MessageBox.Show(this,
-                                L("宽加两倍高度最多 512 格，请调小地图尺寸。",
-                                  "Width plus twice the height must not exceed 512 cells; reduce the map size."),
+                                L("宽度和高度之和必须小于 512 格，请调小地图尺寸。",
+                                  "Width and height must add up to less than 512 cells. Reduce the map size."),
                                 L("参数无效", "Invalid settings"),
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -1030,12 +1157,31 @@ namespace MapGeneratorGui
                 return;
             }
 
+            var editor = _editorDirectory.Text.Trim();
+            var game = _gameDirectory.Text.Trim();
+            if (!Directory.Exists(editor) || !Directory.Exists(game))
+            {
+                MessageBox.Show(this, L("请选择有效的地编目录和游戏目录。", "Choose valid editor and game folders."),
+                                L("参数无效", "Invalid settings"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             var settings = new MapSettings
             {
+                EditorDirectory = Path.GetFullPath(editor),
+                GameDirectory = Path.GetFullPath(game),
+                FullMap = _renderSize.SelectedIndex == 1,
+                EmphasizeOre = _emphasizeOre.Checked,
+                MarkPlayers = _markPlayers.Checked,
+                FrameMode = _frameMode.Checked,
+                RenderFormat = _settings.RenderFormat,
                 Land = LandValues[Math.Max(0, _land.SelectedIndex)],
+                Theater = TheaterValues[Math.Max(0, _theater.SelectedIndex)],
+                TimeOfDay = LightingValues[Math.Max(0, _lighting.SelectedIndex)],
                 Width = width,
                 Height = height,
-                Players = Math.Max(0, _players.SelectedIndex),
+                RandomSize = randomSize,
+                Players = players,
                 StartingArea = (int)_area.Value,
                 Tech = _tech.Checked,
                 Ore = (int)_numbers[0].Value,
@@ -1045,7 +1191,9 @@ namespace MapGeneratorGui
                 Water = (int)_numbers[4].Value,
                 Highways = (int)_numbers[5].Value,
                 Cliffs = (int)_numbers[6].Value,
-                Connectivity = (int)_numbers[7].Value
+                Connectivity = (int)_numbers[7].Value,
+                SurfaceDensity = (int)_numbers[8].Value,
+                Wetness = (int)_numbers[9].Value
             };
             for (var i = 0; i < _randoms.Length; ++i)
                 settings.DensityRandom[i] = _randoms[i].Checked;
@@ -1084,10 +1232,15 @@ namespace MapGeneratorGui
             var root = _output.Text.Trim();
             if (root.Length == 0)
                 root = Paths.DefaultOutputDirectory();
-            var runFolder = Path.Combine(root, DateTime.Now.ToString("yyyyMMdd-HHmmss"));
             try
             {
+                root = Path.GetFullPath(root);
+                var timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                var runFolder = Path.Combine(root, timestamp);
+                for (var suffix = 2; Directory.Exists(runFolder) || File.Exists(runFolder); ++suffix)
+                    runFolder = Path.Combine(root, timestamp + "-" + suffix.ToString("00", CultureInfo.InvariantCulture));
                 Directory.CreateDirectory(runFolder);
+                _batchFolder = runFolder;
             }
             catch (Exception error)
             {
@@ -1097,19 +1250,19 @@ namespace MapGeneratorGui
                 return;
             }
             _output.Text = root;
+            SaveSettings();
 
             _list.Items.Clear();
             _lastSettings = settings;
             _rowSettings = new MapSettings[seeds.Count];
             _outcomes = new MapOutcome[seeds.Count];
             _rowStates = new int[seeds.Count];
-            _sawFailure = false;
             // Nothing is selected yet, so the parameter line stays empty until a
             // row of this batch is clicked.
-            _params.Text = "";
+            UpdateMapInfo(null);
             _total = seeds.Count;
             _percents = new int[_total];
-            _folders = new string[_total];
+            _mapNames = new string[_total];
             _seedValues = seeds.ToArray();
             for (var i = 0; i < _total; ++i)
             {
@@ -1118,7 +1271,8 @@ namespace MapGeneratorGui
                 item.SubItems.Add("—");
                 item.SubItems.Add("");
                 _list.Items.Add(item);
-                _folders[i] = Path.Combine(runFolder, (i + 1).ToString("0000") + "-seed-" + _seedValues[i]);
+                _mapNames[i] = (i + 1).ToString("0000", CultureInfo.InvariantCulture) + "-seed-" +
+                    _seedValues[i].ToString(CultureInfo.InvariantCulture);
             }
 
             _progress.Value = 0;
@@ -1127,7 +1281,6 @@ namespace MapGeneratorGui
             _cancel = new CancellationTokenSource();
             _generate.Enabled = false;
             _stop.Enabled = true;
-            _openOutput.Enabled = true;
 
             var workers = Math.Max(1, Math.Min((int)_workers.Value, _total));
             var queue = new ConcurrentQueue<int>();
@@ -1153,7 +1306,6 @@ namespace MapGeneratorGui
         private void WorkerLoop(MapSettings settings, ConcurrentQueue<int> queue)
         {
             var token = _cancel != null ? _cancel.Token : CancellationToken.None;
-            var rng = new Random(unchecked(Environment.TickCount * 31 + Thread.CurrentThread.ManagedThreadId));
             while (!token.IsCancellationRequested)
             {
                 int index;
@@ -1161,8 +1313,6 @@ namespace MapGeneratorGui
                     return;
 
                 var item = index;
-                var perMap = settings.AnyRandomDensity ? settings.WithRandomDensities(rng) : settings;
-
                 RunOnUi(() =>
                 {
                     if (item < _rowStates.Length)
@@ -1172,7 +1322,7 @@ namespace MapGeneratorGui
                 });
 
                 var text = new System.Text.StringBuilder();
-                var outcome = CliRunner.Run(_folders[item], _seedValues[item], perMap,
+                var outcome = CliRunner.Run(_batchFolder, _mapNames[item], _seedValues[item], settings,
                     percent => RunOnUi(() => OnProgress(item, percent)), text, token);
                 if (token.IsCancellationRequested)
                 {
@@ -1183,8 +1333,7 @@ namespace MapGeneratorGui
 
                 try
                 {
-                    Directory.CreateDirectory(outcome.Folder);
-                    File.WriteAllText(Path.Combine(outcome.Folder, "generate.log"), text.ToString());
+                    File.WriteAllText(Path.Combine(outcome.Folder, _mapNames[item] + ".log"), text.ToString());
                 }
                 catch (Exception)
                 {
@@ -1219,13 +1368,13 @@ namespace MapGeneratorGui
                 _outcomes[index] = outcome;
 
             var item = _list.Items[index];
-            item.ToolTipText = outcome.Detail;
             RenderRow(index, outcome);
 
             var took = FormatTime(outcome.Milliseconds);
             _percents[index] = 100;
             var done = 0;
             var failed = 0;
+            var fallback = 0;
             for (var i = 0; i < _rowStates.Length; ++i)
             {
                 if (_rowStates[i] != 2)
@@ -1233,17 +1382,19 @@ namespace MapGeneratorGui
                 ++done;
                 if (_outcomes[i] == null || !_outcomes[i].Succeeded)
                     ++failed;
+                else if (_settings.ShowDetailedWarnings && _outcomes[i].FallbackMode.Length > 0)
+                    ++fallback;
             }
             if (outcome.Succeeded)
             {
                 SetStatus("已完成 " + done + " / " + _total + " · " + took
-                          + (failed > 0 ? " · 未完成 " + failed : ""),
+                          + (failed > 0 ? " · 未完成 " + failed : "") + (fallback > 0 ? " · 保底 " + fallback : ""),
                           "Done " + done + " / " + _total + " · " + took
-                          + (failed > 0 ? " · " + failed + " incomplete" : ""));
+                          + (failed > 0 ? " · " + failed + " incomplete" : "")
+                          + (fallback > 0 ? " · " + fallback + " fallback" : ""));
             }
             else
             {
-                _sawFailure = true;
                 SetStatus("失败：" + (outcome.Detail.Length > 0 ? outcome.Detail : "未完成 " + failed + " / " + _total),
                           "Failed: " + (outcome.Detail.Length > 0 ? outcome.Detail : failed + " of " + _total + " incomplete"));
             }
@@ -1271,20 +1422,80 @@ namespace MapGeneratorGui
             if (outcome == null)
                 return;
 
+            var showWarnings = _settings.ShowDetailedWarnings;
             var stopped = outcome.Status == "已停止";
+            var fallback = showWarnings && outcome.FallbackMode.Length > 0 ? FallbackDescription(outcome) : "";
+            var shoreWarnings = showWarnings ? outcome.ShoreWarnings.Count : 0;
+            var cliffWarnings = showWarnings ? outcome.CliffWarnings.Count : 0;
+            var otherWarnings = showWarnings ? outcome.OtherQualityWarnings.Count : 0;
+            var terrainWarnings = shoreWarnings + cliffWarnings + otherWarnings;
+
+            var tooltip = showWarnings || !outcome.Succeeded ? outcome.Detail : "";
+            if (fallback.Length > 0)
+                tooltip = fallback + (tooltip.Length > 0 ? "\n" + tooltip : "");
+            if (shoreWarnings > 0)
+                tooltip = (tooltip.Length > 0 ? tooltip + "\n" : "") + string.Join("\n", outcome.ShoreWarnings);
+            if (cliffWarnings > 0)
+                tooltip = (tooltip.Length > 0 ? tooltip + "\n" : "") + string.Join("\n", outcome.CliffWarnings);
+            if (otherWarnings > 0)
+                tooltip = (tooltip.Length > 0 ? tooltip + "\n" : "") + string.Join("\n", outcome.OtherQualityWarnings);
+            item.ToolTipText = tooltip;
+
             item.SubItems[1].Text = outcome.Succeeded
-                ? L("完成", "Done")
+                ? (fallback.Length > 0 ? L("保底完成", "Fallback") : terrainWarnings > 0 ? L("有警告", "Warning") : L("完成", "Done"))
                 : stopped ? L("已停止", "Stopped")
                 : L("失败", "Failed") + " · " + ShortReason(outcome);
             item.SubItems[2].Text = FormatTime(outcome.Milliseconds);
-            item.SubItems[3].Text = outcome.Succeeded
-                ? (outcome.HardErrors > 0
-                    ? L("已保存", "Saved") + " · " + L("硬错误 ", "hard errors ") + outcome.HardErrors
-                    : L("已保存", "Saved"))
-                : outcome.Detail;
+            var result = item.SubItems[3];
+            result.Text = outcome.Succeeded ? L("已保存", "Saved") : outcome.Detail;
+            if (outcome.Succeeded && showWarnings)
+            {
+                if (fallback.Length > 0)
+                    result.Text = fallback + (outcome.RenderFile.Length == 0 ? L(" · 无预览", " · no preview") : "");
+                else if (outcome.HardErrors > 0)
+                    result.Text += L(" · 硬错误 ", " · hard errors ") + outcome.HardErrors;
+                else if (outcome.RenderFile.Length == 0)
+                    result.Text = L("地图已保存，渲染失败", "Map saved, render failed");
+                if (shoreWarnings > 0)
+                    result.Text += outcome.ShoreRepeatSlot > 0
+                        ? " · SH" + outcome.ShoreRepeatSlot + " ×" + outcome.ShoreRepeatLength
+                        : L(" · 水岸警告 ", " · shore warnings ") + shoreWarnings;
+                if (cliffWarnings > 0)
+                    result.Text += L(" · 悬崖警告 ", " · cliff warnings ") + cliffWarnings;
+                if (otherWarnings > 0)
+                    result.Text += L(" · 其他地形警告 ", " · other terrain warnings ") + otherWarnings;
+            }
             item.ForeColor = outcome.Succeeded
-                ? Color.ForestGreen
+                ? (fallback.Length > 0 || terrainWarnings > 0 ? Color.SaddleBrown : Color.ForestGreen)
                 : stopped ? SystemColors.GrayText : Color.Firebrick;
+        }
+
+        private string FallbackDescription(MapOutcome outcome)
+        {
+            string plan;
+            switch (outcome.FallbackMode)
+            {
+                case "alternate-water":
+                    plan = L("已换水系并保存", "Saved with a different water layout");
+                    break;
+                case "optional-highway":
+                    plan = L("已放宽主公路要求并保存", "Saved with an optional core highway");
+                    break;
+                case "smaller-starting-area":
+                    plan = L("已缩小出生区并保存", "Saved with smaller starting areas");
+                    break;
+                case "flat":
+                    plan = L("已保存平地保底图", "Saved a flat fallback map");
+                    if (outcome.FallbackStartArea == 0 && outcome.Settings.Players > 0)
+                        plan += L("，保留出生点", " with player waypoints");
+                    else if (outcome.FallbackStartArea.HasValue && outcome.FallbackStartArea.Value < outcome.Settings.StartingArea)
+                        plan += L("，出生区 ", " with start area ") + outcome.FallbackStartArea.Value + L(" 格", " cells");
+                    break;
+                default:
+                    plan = L("已保存保底图", "Saved a fallback map");
+                    break;
+            }
+            return outcome.FallbackReason.Length > 0 ? plan + " · " + outcome.FallbackReason : plan;
         }
 
         private void RefreshRows()
@@ -1308,10 +1519,23 @@ namespace MapGeneratorGui
             _generate.Enabled = true;
             _stop.Enabled = false;
             _progress.Value = _progress.Maximum;
-            if (_sawFailure)
+            if (_cancel != null && _cancel.IsCancellationRequested)
                 SetStatus("已停止", "Stopped");
             else
-                SetStatus(_statusZh + " · 全部结束", _statusEn + " · all finished");
+            {
+                var showWarnings = _settings.ShowDetailedWarnings;
+                var saved = 0;
+                var fallback = 0;
+                foreach (var outcome in _outcomes)
+                    if (outcome != null && outcome.Succeeded)
+                    {
+                        ++saved;
+                        if (showWarnings && outcome.FallbackMode.Length > 0) ++fallback;
+                    }
+                var failed = _total - saved;
+                SetStatus("已保存 " + saved + " / " + _total + (showWarnings ? " · 保底 " + fallback : "") + " · 失败 " + failed,
+                          "Saved " + saved + " / " + _total + (showWarnings ? " · " + fallback + " fallback" : "") + " · " + failed + " failed");
+            }
         }
 
         private void OnStop(object sender, EventArgs e)
@@ -1335,52 +1559,63 @@ namespace MapGeneratorGui
             if (_list.SelectedItems.Count == 0)
                 return null;
             var index = _list.SelectedItems[0].Index;
-            if (index < 0 || index >= _folders.Length)
+            if (index < 0 || index >= _mapNames.Length)
                 return null;
-            var radar = Path.Combine(_folders[index], "radar.png");
-            var render = Path.Combine(_folders[index], "render.png");
-            var map = Path.Combine(_folders[index], "map.yrm");
+            if (_outcomes[index] != null)
+                return _outcomes[index];
+            var stem = Path.Combine(_batchFolder, _mapNames[index]);
+            var render = _lastSettings.PreviewPath(stem);
+            var map = stem + ".yrm";
             return new MapOutcome
             {
                 Seed = _seedValues[index],
-                Folder = _folders[index],
+                Folder = _batchFolder,
                 // The densities this particular map was generated with, not the
                 // ones still sitting in the panel.
                 Settings = index < _rowSettings.Length && _rowSettings[index] != null
                     ? _rowSettings[index]
                     : _lastSettings,
-                RadarFile = File.Exists(radar) ? radar : "",
-                // Absent when the tool could not draw it, e.g. on a machine
-                // without the game data; the radar frame is shown instead.
                 RenderFile = File.Exists(render) ? render : "",
                 MapFile = File.Exists(map) ? map : ""
             };
         }
 
         /// <summary>Three short lines of the values a map was generated with.</summary>
-        private string Describe(MapSettings settings, long seed)
+        private void UpdateMapInfo(MapOutcome outcome)
         {
+            var settings = outcome?.Settings;
             if (settings == null)
-                return "";
+            {
+                foreach (var line in _mapInfoLines)
+                    line.Text = "";
+                return;
+            }
             var land = L("内陆", "Inland");
             var at = Array.IndexOf(LandValues, settings.Land);
             if (at >= 0 && at < LandNames.Length)
                 land = (_english ? LandNamesEn : LandNames)[at];
-            // Three short lines, so the whole line stays visible at 150 %.
-            var first = (seed >= 0 ? L("种子 ", "Seed ") + seed + " · " : "")
-                        + land + " " + settings.Width + "×" + settings.Height
-                        + " · " + settings.Players + L(" 人", " players")
-                        + L(" · 出生区 ", " · start area ") + settings.StartingArea
-                        + L(" · 科技 ", " · tech ") + (settings.Tech ? L("是", "yes") : L("否", "no"));
-            var second = L("矿物 ", "Ore ") + settings.Ore
-                         + L(" · 坡度 ", " · slopes ") + settings.Slopes
-                         + L(" · 植被 ", " · vegetation ") + settings.Vegetation
-                         + L(" · 小路 ", " · roads ") + settings.Roads;
-            var third = L("水 ", "Water ") + settings.Water
-                        + L(" · 公路 ", " · highways ") + settings.Highways
-                        + L(" · 悬崖 ", " · cliffs ") + settings.Cliffs
-                        + L(" · 连通 ", " · connectivity ") + settings.Connectivity;
-            return first + "\n" + second + "\n" + third;
+            var theater = (_english ? TheaterNamesEn : TheaterNames)[Math.Max(0, Array.IndexOf(TheaterValues, settings.Theater))];
+            var timeOfDay = string.IsNullOrEmpty(outcome.TimeOfDay) ? settings.TimeOfDay : outcome.TimeOfDay;
+            var lighting = (_english ? LightingNamesEn : LightingNames)[Math.Max(0, Array.IndexOf(LightingValues, timeOfDay))];
+            var dimensions = settings.RandomSize ? L("随机尺寸", "Random size") : settings.Width + "×" + settings.Height;
+            if (outcome.MapWidth > 0 && outcome.MapHeight > 0)
+                dimensions = outcome.MapWidth + "×" + outcome.MapHeight;
+            _mapInfoLines[0].Text = L("种子 ", "Seed ") + outcome.Seed + " · "
+                + theater + " " + land + " " + dimensions
+                + " · " + lighting
+                + " · " + settings.Players + L(" 人", " players")
+                + L(" · 出生区 ", " · start area ") + settings.StartingArea;
+            _mapInfoLines[1].Text = L("矿物 ", "Ore ") + settings.Ore
+                + L(" · 坡度 ", " · slopes ") + settings.Slopes
+                + L(" · 植被 ", " · vegetation ") + settings.Vegetation
+                + L(" · 小路 ", " · roads ") + settings.Roads
+                + L(" · 水 ", " · water ") + settings.Water
+                + L(" · 科技 ", " · tech ") + (settings.Tech ? L("是", "yes") : L("否", "no"));
+            _mapInfoLines[2].Text = L("公路 ", "Highways ") + settings.Highways
+                + L(" · 悬崖 ", " · cliffs ") + settings.Cliffs
+                + L(" · 连通 ", " · connectivity ") + settings.Connectivity
+                + L(" · 装饰地表 ", " · surface cover ") + settings.SurfaceDensity
+                + L(" · 湿润度 ", " · wetness ") + settings.Wetness;
         }
 
         /// <summary>Short form of the failure for the state cell.</summary>
@@ -1399,7 +1634,7 @@ namespace MapGeneratorGui
 
         private void ShowPreview(MapOutcome outcome)
         {
-            _params.Text = outcome != null ? Describe(outcome.Settings, outcome.Seed) : "";
+            UpdateMapInfo(outcome);
             if (_preview.Image != null)
             {
                 var old = _preview.Image;
@@ -1409,19 +1644,12 @@ namespace MapGeneratorGui
             if (outcome == null)
                 return;
 
-            // The isometric render of the map, and the radar frame for a folder
-            // that has none (an older batch, or a render that could not be
-            // drawn). PictureBoxSizeMode.Zoom fits either one into the panel
-            // without changing the window's layout.
-            var path = outcome.RenderFile.Length > 0
-                ? outcome.RenderFile
-                : outcome.RadarFile.Length > 0
-                    ? outcome.RadarFile
-                    : Path.Combine(outcome.Folder, "radar.png");
+            var path = outcome.RenderFile;
             if (!File.Exists(path))
             {
-                SetStatus("种子 " + outcome.Seed + " · 暂无预览",
-                          "Seed " + outcome.Seed + " · no preview yet");
+                if (_settings.ShowDetailedWarnings && outcome.Succeeded)
+                    SetStatus("种子 " + outcome.Seed + " · 暂无预览",
+                              "Seed " + outcome.Seed + " · no preview yet");
                 return;
             }
             try
@@ -1432,8 +1660,9 @@ namespace MapGeneratorGui
             }
             catch (Exception error)
             {
-                SetStatus("读取预览失败：" + error.Message,
-                          "Failed to load the preview: " + error.Message);
+                if (_settings.ShowDetailedWarnings && outcome.Succeeded)
+                    SetStatus("读取预览失败：" + error.Message,
+                              "Failed to load the preview: " + error.Message);
             }
         }
 
@@ -1463,10 +1692,15 @@ namespace MapGeneratorGui
             {
                 _fitted = true;
                 PerformLayout();
-                var needed = Math.Max(MinimumSize.Height,
-                                      _settingsTable.PreferredSize.Height + _settingsTable.Margin.Vertical + S(6));
+                var working = Screen.FromControl(this).WorkingArea;
+                var maxHeight = working.Height - (Height - ClientSize.Height) - S(16);
+                var needed = Math.Min(maxHeight, _settingsTable.PreferredSize.Height + S(12));
                 if (needed > S(120) && needed != ClientSize.Height)
+                {
                     ClientSize = new Size(ClientSize.Width, needed);
+                    if (Bottom > working.Bottom)
+                        Top = Math.Max(working.Top, working.Bottom - Height);
+                }
             }
         }
 

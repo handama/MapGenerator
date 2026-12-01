@@ -24,5 +24,13 @@
       148
     ],
     "fixture_sha256": "a95476a4c42408ad0142a57e4216a13bd6af798fdc9d90a2c57c95f417952da3"
+  },
+  {
+    "fixture": "747585375-cliff-strip-original.state",
+    "kind": "unchanged local crop decoded from the original saved temperate map at (225,113)",
+    "source": "MapGenerator\\Release\\Maps\\20261129-124024\\0002-seed-747585375.yrm",
+    "source_sha256": "a0d5448dc2c114cda1266fd7d817788892f1f370599fc6ce8b9c9b4ccba3b651",
+    "bounds": [213, 101, 237, 125],
+    "fixture_sha256": "346c750ff4b5504e97b49fd6eb7cbb6c85b622d72bb1577fafb07e364c41802b"
   }
 ]

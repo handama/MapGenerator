@@ -2,7 +2,7 @@
 #undef min
 #undef max
 // ============================================================================
-// MapRenderDraw.cpp - DrawSceneToPng, the FA2sp draw pipeline (ddraw path).
+// MapRenderDraw.cpp - DrawScene, the FA2sp draw pipeline (ddraw path).
 //
 // Port of FA2sp\Ext\CIsoView\Body.DrawObjects.cpp:DrawMap for the map-render
 // mode only: no selection, no celltags / waypoints / annotations, no paste
@@ -14,7 +14,7 @@
 //   loop2  smudges (bottom pass)
 //   loop3  objects + shadow mask collection (see the report for what is not
 //          covered), then compose + DrawShadowMask
-//   loop4  redrawn tiles + smudges + overlays (bridge lift) + terrain objects +
+//   loop4  redrawn tiles + tunnel animations + smudges + overlays (bridge lift) + terrain objects +
 //          building diamond strips + units + aircraft + infantry (2..0)
 //   tail   alpha images
 //
@@ -25,11 +25,15 @@
 
 #include "MapRenderDraw.h"
 
+#include "MapGenBridgeTiles.h"
 #include "MapRenderAssets.h"
 #include "MapRenderBlit.h"
 #include "MapRenderIni.h"
 #include "MapRenderPalette.h"
 #include "MapRenderPng.h"
+
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +43,9 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -79,6 +85,16 @@ int LightingModeFor(RendererLighting lighting)
 // ---------------------------------------------------------------------------
 // Screen projection: CIsoView::MapCoord2ScreenCoord_Flat / _Height.
 // ---------------------------------------------------------------------------
+std::wstring DiagnosticsPath(const wchar_t* file)
+{
+    wchar_t module[MAX_PATH] = {};
+    const DWORD length = ::GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH)
+        return file;
+    const std::wstring path(module, length);
+    return path.substr(0, path.find_last_of(L"\\/") + 1) + file;
+}
+
 inline int ScreenX(int x, int y, int wph)
 {
     return 30 * (y + wph - x);
@@ -153,7 +169,7 @@ CropRect ComputeCrop(const MapModel& map, bool fullMap)
     // that into the draw offsets puts the whole scene, objects included, where
     // the reference image has it.
     crop.drawOffsetX = startPointX + 1;
-    crop.drawOffsetY = startPointY - 15;
+    crop.drawOffsetY = startPointY - (crop.fullMap ? 0 : 15);
     return crop;
 }
 
@@ -190,14 +206,14 @@ std::string ImageIdOf(const IniFile& ini, const std::string& section)
 // ---------------------------------------------------------------------------
 // CncVxlRenderText.dll - the editor's own voxel rasteriser (FA2sp loads it the
 // same way through VoxelDrawer). Bound at runtime so the CLI project does not
-// need a new import library; the search order is exeDir, the repo Release and
-// the Supplementary folder, matching where the DLL ships.
-// ---------------------------------------------------------------------------
+// need a new import library. The DLL is shipped beside the CLI.
 struct VoxelApi
 {
     void* (__stdcall* malloc)(unsigned int) = nullptr;
     void (__stdcall* free)(void*) = nullptr;
     void (__stdcall* create)() = nullptr;
+    void (__stdcall* setMaxFacing)(unsigned int) = nullptr;
+    void (__stdcall* setLightingSource)(float, float, float) = nullptr;
     bool (__stdcall* loadVpl)(const unsigned char*) = nullptr;
     bool (__stdcall* loadVxl)(const unsigned char*) = nullptr;
     bool (__stdcall* loadHva)(const unsigned char*) = nullptr;
@@ -227,23 +243,8 @@ VoxelApi& VoxelDll()
     if (slash != std::wstring::npos)
         dir.resize(slash);
 
-    const std::wstring candidates[] = { dir + L"\\CncVxlRenderText.dll",
-                                        dir + L"\\..\\..\\Release\\CncVxlRenderText.dll",
-                                        dir + L"\\..\\..\\..\\Release\\CncVxlRenderText.dll",
-                                        dir + L"\\..\\..\\Supplementary\\CncVxlRenderText.dll" };
-    HMODULE module = nullptr;
-    DWORD lastError = 0;
-    for (const std::wstring& candidate : candidates)
-    {
-        // LoadLibrary does not normalise "..", so resolve the path first.
-        wchar_t full[MAX_PATH] = L"";
-        if (::GetFullPathNameW(candidate.c_str(), MAX_PATH, full, nullptr) == 0)
-            continue;
-        module = ::LoadLibraryW(full);
-        if (module != nullptr)
-            break;
-        lastError = ::GetLastError();
-    }
+    const std::wstring dll = dir + L"\\CncVxlRenderText.dll";
+    const HMODULE module = ::LoadLibraryW(dll.c_str());
     if (module == nullptr)
     {
         static bool warned = false;
@@ -252,7 +253,7 @@ VoxelApi& VoxelDll()
             warned = true;
             char buffer[64] = "";
             std::snprintf(buffer, sizeof(buffer), "voxel dll load failed (%lu)\n",
-                          static_cast<unsigned long>(lastError));
+                          static_cast<unsigned long>(::GetLastError()));
             ::OutputDebugStringA(buffer);
         }
         return api;
@@ -273,6 +274,8 @@ VoxelApi& VoxelDll()
     bind(api.malloc, "CncImgMalloc", 4);
     bind(api.free, "CncImgFree", 4);
     bind(api.create, "CncImgCreate", 0);
+    bind(api.setMaxFacing, "CncImgSetMaxFacing", 4);
+    bind(api.setLightingSource, "CncImgSetLightingSource", 12);
     bind(api.loadVpl, "CncImgLoadVPLFile", 4);
     bind(api.loadVxl, "CncImgLoadVXLFile", 4);
     bind(api.loadHva, "CncImgLoadHVAFile", 4);
@@ -285,16 +288,11 @@ VoxelApi& VoxelDll()
     bind(api.clearVxl, "CncImgClearCurrentVXL", 0);
 
     api.ready = api.malloc != nullptr && api.free != nullptr && api.create != nullptr &&
+                api.setMaxFacing != nullptr && api.setLightingSource != nullptr &&
                 api.loadVpl != nullptr && api.loadVxl != nullptr && api.loadHva != nullptr &&
                 api.prepare != nullptr && api.getImageFrame != nullptr &&
                 api.getImageData != nullptr;
     return api;
-}
-
-std::string ArtImageIdFor(const IniFile& rules, const IniFile& art, const std::string& id)
-{
-    const std::string artId = ImageIdOf(rules, id);
-    return ImageIdOf(art, artId);
 }
 
 const Palette* UnitFallbackPalette()
@@ -445,12 +443,382 @@ void TrimImageEdges(IndexedImage& image)
     image = std::move(trimmed);
 }
 
-// Splits one building image into its Width+Height-1 diamond strips
-// (CLoadingExt::ClipAndLoadBuilding + ClipImageHorizontal).
-void SplitBuildingStrips(const IndexedImage& full, int buildingWidth, int buildingHeight,
+struct ShapeLayer
+{
+    IndexedImage image;
+    int x = 0;
+    int y = 0;
+    int zAdjust = 0;
+    bool main = false;
+    uint8_t opacity = 255;
+    bool remapable = true;
+};
+
+int ColorDistance(const Bgr& first, const Bgr& second)
+{
+    const int r = first.R - second.R;
+    const int g = first.G - second.G;
+    const int b = first.B - second.B;
+    return r * r + g * g + b * b;
+}
+
+std::unique_ptr<Palette> MixAnimationPalette(const Palette& body, const Palette& animation)
+{
+    auto result = std::make_unique<Palette>();
+    std::copy_n(body.Data + 16, 16, result->Data + 16);
+    struct Color
+    {
+        Bgr value;
+        int count;
+        float hue;
+    };
+    std::vector<Color> colors;
+    for (const Palette* source : {&body, &animation})
+    {
+        for (int index = 1; index < 256; ++index)
+        {
+            if (index >= 16 && index < 32)
+                continue;
+            const auto& pixel = source->Data[index];
+            const auto match = std::find_if(colors.begin(), colors.end(), [&](const Color& color) {
+                return ColorDistance(pixel, color.value) <= 9;
+            });
+            if (match != colors.end())
+            {
+                ++match->count;
+                continue;
+            }
+            const float r = pixel.R / 255.f;
+            const float g = pixel.G / 255.f;
+            const float b = pixel.B / 255.f;
+            const float high = std::max({r, g, b});
+            const float delta = high - std::min({r, g, b});
+            float hue = 0;
+            if (delta > 0.0001f)
+            {
+                if (high == r)
+                    hue = std::fmod((g - b) / delta, 6.f);
+                else if (high == g)
+                    hue = (b - r) / delta + 2.f;
+                else
+                    hue = (r - g) / delta + 4.f;
+                hue *= 60.f;
+                if (hue < 0)
+                    hue += 360.f;
+            }
+            colors.push_back({pixel, 1, hue});
+        }
+    }
+    std::sort(colors.begin(), colors.end(), [](const Color& a, const Color& b) { return a.hue < b.hue; });
+    int weight = 0;
+    for (const auto& color : colors)
+        weight += color.count;
+
+    size_t color = 0;
+    int prior = 0, index = 1;
+    for (int i = 0; i < 224; ++i)
+    {
+        const int threshold = weight * i / 224;
+        while (color + 1 < colors.size() && prior + colors[color].count <= threshold)
+            prior += colors[color++].count;
+        if (index == 16)
+            index = 32;
+        result->Data[index++] = colors[color].value;
+    }
+    return result;
+}
+
+void RemapAnimationPalette(IndexedImage& image, const Palette& oldPalette, const Palette& palette, bool remapable)
+{
+    std::array<uint8_t, 256> lookup{};
+    for (int i = 1; i < 256; ++i)
+    {
+        if (remapable && i >= 16 && i < 32)
+        {
+            lookup[i] = static_cast<uint8_t>(i);
+            continue;
+        }
+        int nearest = INT_MAX;
+        for (int j = 1; j < 256; ++j)
+        {
+            if (j >= 16 && j < 32)
+                continue;
+            const int distance = ColorDistance(oldPalette.Data[i], palette.Data[j]);
+            if (distance < nearest)
+            {
+                nearest = distance;
+                lookup[i] = static_cast<uint8_t>(j);
+            }
+        }
+    }
+    for (auto& pixel : image.pixels)
+        pixel = lookup[pixel];
+    image.palette = &palette;
+}
+
+IndexedImage UnionShapeLayers(std::vector<ShapeLayer>& layers, const Palette* palette, bool sort, bool shadow)
+{
+    IndexedImage out;
+    out.palette = palette;
+    if (layers.empty())
+        return out;
+    const bool translucent = !shadow && std::any_of(layers.begin(), layers.end(),
+        [](const ShapeLayer& layer) { return layer.opacity != 255 || !layer.image.opacity.empty(); });
+    if (layers.size() == 1 && layers.front().x == 0 && layers.front().y == 0)
+    {
+        out = std::move(layers.front().image);
+        out.palette = palette;
+        if (translucent && out.opacity.empty())
+            out.opacity.assign(out.pixels.size(), layers.front().opacity);
+        return out;
+    }
+
+    int width = 0, height = 0;
+    for (const auto& layer : layers)
+    {
+        width = std::max(width, layer.image.fullWidth + 2 * std::abs(layer.x));
+        height = std::max(height, layer.image.fullHeight + 2 * std::abs(layer.y));
+    }
+    if (width > INT16_MAX || height > INT16_MAX)
+        return out;
+    out.fullWidth = static_cast<int16_t>(width);
+    out.fullHeight = static_cast<int16_t>(height);
+    out.pixels.assign(static_cast<size_t>(width) * height, 0);
+    if (translucent)
+        out.opacity.assign(out.pixels.size(), 0);
+
+    const auto bottom = [](const ShapeLayer& layer) {
+        return layer.image.empty ? -1 : layer.image.validY + layer.image.validHeight - 1;
+    };
+    if (sort && std::any_of(layers.begin(), layers.end(), [](const ShapeLayer& layer) { return layer.main; }))
+    {
+        std::sort(layers.begin(), layers.end(), [&](const ShapeLayer& first, const ShapeLayer& second) {
+            const int a = bottom(first) - first.zAdjust;
+            const int b = bottom(second) - second.zAdjust;
+            return a == b ? first.main < second.main : a < b;
+        });
+    }
+
+    bool lastRemapable = true;
+    for (const auto& layer : layers)
+    {
+        const auto& image = layer.image;
+        const int left = width / 2 - image.fullWidth / 2 + layer.x;
+        const int top = height / 2 - image.fullHeight / 2 + layer.y;
+        for (int y = 0; y < image.fullHeight; ++y)
+        {
+            for (int x = 0; x < image.fullWidth; ++x)
+            {
+                const size_t src = static_cast<size_t>(y) * image.fullWidth + x;
+                const uint8_t pixel = image.pixels[src];
+                if (!pixel)
+                    continue;
+                const size_t index = static_cast<size_t>(y + top) * width + x + left;
+                auto& dst = out.pixels[index];
+                const uint8_t opacity = image.opacity.empty() ? layer.opacity : image.opacity[src];
+                if (translucent)
+                    out.opacity[index] = static_cast<uint8_t>(opacity + out.opacity[index] * (255 - opacity) / 255);
+                if (shadow || !dst || opacity == 255)
+                {
+                    dst = pixel;
+                    continue;
+                }
+                const bool srcPlayer = layer.remapable && pixel >= 16 && pixel <= 31;
+                const bool dstPlayer = lastRemapable && dst >= 16 && dst <= 31;
+                const float alpha = opacity / 255.0f;
+                if (srcPlayer && dstPlayer)
+                    dst = static_cast<uint8_t>(std::clamp(static_cast<int>((1.f - alpha) * dst + alpha * pixel + 0.5f), 16, 31));
+                else if (srcPlayer)
+                    dst = pixel;
+                else if (!dstPlayer && palette)
+                {
+                    const auto& bg = palette->Data[dst];
+                    const auto& fg = palette->Data[pixel];
+                    const float r = (1.f - alpha) * bg.R + alpha * fg.R;
+                    const float g = (1.f - alpha) * bg.G + alpha * fg.G;
+                    const float b = (1.f - alpha) * bg.B + alpha * fg.B;
+                    double nearest = 1e30;
+                    for (int k = 0; k < 256; ++k)
+                    {
+                        if (k >= 16 && k <= 31)
+                            continue;
+                        const double dr = r - palette->Data[k].R;
+                        const double dg = g - palette->Data[k].G;
+                        const double db = b - palette->Data[k].B;
+                        const double distance = dr * dr + dg * dg + db * db;
+                        if (distance < nearest)
+                        {
+                            nearest = distance;
+                            dst = static_cast<uint8_t>(k);
+                        }
+                    }
+                }
+            }
+        }
+        lastRemapable = layer.remapable;
+    }
+    out.Rebuild();
+    return out;
+}
+
+// CLoadingExt::VXL_Add composites on a fixed 256 x 256 plane.
+void AddVoxelPart(IndexedImage& destination, const std::shared_ptr<const IndexedImage>& source, int dx, int dy)
+{
+    if (!source)
+        return;
+    for (int y = source->validY; y < source->validY + source->validHeight; ++y)
+    {
+        if (y + dy < 0 || y + dy >= destination.fullHeight)
+            continue;
+        const auto& range = source->ranges[y];
+        for (int x = range.First; x <= range.Last; ++x)
+        {
+            const uint8_t pixel = source->pixels[static_cast<size_t>(y) * source->fullWidth + x];
+            if (pixel && x + dx >= 0 && x + dx < destination.fullWidth)
+                destination.pixels[static_cast<size_t>(y + dy) * destination.fullWidth + x + dx] = pixel;
+        }
+    }
+}
+
+int VoxelTilt(int rampType)
+{
+    constexpr int tilts[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8, 9, 10, 11, 12};
+    return rampType >= 0 && rampType < static_cast<int>(std::size(tilts)) ? tilts[rampType] : 0;
+}
+
+std::pair<float, float> VoxelTiltAngles(int tilt)
+{
+    constexpr int directions[] = {0, 4, 6, 0, 2, 5, 7, 1, 3, 5, 7, 1, 3};
+    if (tilt == 0)
+        return {};
+    const float angle = tilt < 5 ? 0.387597f : tilt < 9 ? 0.281035f : 0.523599f;
+    return {angle, (3.1415927f / 4.0f) * directions[tilt]};
+}
+
+// The vehicle turret transform in Matrix3D rotates the FLH offset before
+// applying the terrain tilt and projecting onto the voxel plane.
+std::pair<int, int> VehicleTurretOffset(int f, int l, int h, int facing, int facings, int tilt)
+{
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double scale = 30.0 * 1.4142135623730951 / 256.0;
+    const double angle = ((facing * (32 / facings) + 16) % 32) * (2.0 * pi / 32.0);
+    double x = (-f * std::cos(angle) - l * std::sin(angle)) * scale;
+    double y = (-f * std::sin(angle) + l * std::cos(angle)) * scale;
+    double z = h * scale;
+    if (tilt)
+    {
+        const auto [inclination, direction] = VoxelTiltAngles(tilt);
+        const double c = std::cos(static_cast<double>(inclination));
+        const double s = std::sin(static_cast<double>(inclination));
+        const double cx = std::cos(static_cast<double>(direction));
+        const double cy = std::sin(static_cast<double>(direction));
+        const double projected = x * cx + y * cy;
+        const double diff = projected * (c - 1.0) + z * s;
+        x += diff * cx;
+        y += diff * cy;
+        z = z * c - projected * s;
+    }
+    return {static_cast<int>(std::floor((x - y) * 0.7071067811865476)),
+        static_cast<int>(std::floor((x + y) * 0.3535533905932738 - z * 0.8660254037844386))};
+}
+
+struct Foundation
+{
+    int width = 1;
+    int height = 1;
+    int realWidth = 1;
+    int realHeight = 1;
+    std::vector<std::pair<int, int>> occupied;
+    std::vector<std::pair<int, int>> bottom;
+};
+
+// CMapDataExt::ProcessBuildingType stores the foundation in art coordinates,
+// then switches the axes for BottomCoords and the occupied map cells.
+Foundation ReadFoundation(const IniFile& art, const std::string& id, const std::string& artId)
+{
+    Foundation result;
+    std::string size = Upper(art.String(artId, "Foundation", "1x1"));
+    const bool customArt = size == "CUSTOM";
+    if (!customArt)
+        size = Upper(art.String(id, "Foundation", size));
+    if (size == "CUSTOM")
+    {
+        const auto& section = customArt ? artId : id;
+        result.width = result.realWidth = std::clamp(art.Int(section, "Foundation.X", 1), 1, 256);
+        result.height = result.realHeight = std::clamp(art.Int(section, "Foundation.Y", 1), 1, 256);
+        for (int i = 0; i < result.width * result.height; ++i)
+        {
+            const auto* value = art.Get(section, "Foundation." + std::to_string(i));
+            if (!value)
+                break;
+            int x = 0, y = 0;
+            sscanf_s(value->c_str(), "%d,%d", &x, &y);
+            result.occupied.emplace_back(y, x);
+        }
+    }
+    else if (size == "3X3REFINERY")
+    {
+        result.width = result.height = result.realWidth = result.realHeight = 3;
+        result.occupied = {{0,0}, {0,1}, {0,2}, {1,0}, {1,1}, {2,0}, {2,1}, {2,2}};
+    }
+    else
+    {
+        int width = 1, height = 1;
+        if (sscanf_s(size.c_str(), "%dX%d", &width, &height) == 2)
+        {
+            result.width = std::clamp(width, 1, 256);
+            result.height = std::clamp(height, 1, 256);
+            result.realWidth = width == 0 ? 0 : result.width;
+            result.realHeight = height == 0 ? 0 : result.height;
+        }
+    }
+
+    const bool custom = !result.occupied.empty();
+    if (!custom)
+        for (int y = 0; y < result.width; ++y)
+            for (int x = 0; x < result.height; ++x)
+                result.occupied.emplace_back(x, y);
+    const auto bottomCell = [&](int column) -> std::pair<int, int> {
+        if (column < result.width)
+            return {result.height - 1, column};
+        return {result.height + result.width - 2 - column, result.width - 1};
+    };
+    for (int column = 0; column < result.width + result.height - 1; ++column)
+    {
+        auto cell = bottomCell(column);
+        if (custom)
+        {
+            int search = column;
+            for (;;)
+            {
+                if (std::find(result.occupied.begin(), result.occupied.end(), cell) != result.occupied.end())
+                    break;
+                if (cell.first > 0 && cell.second > 0)
+                {
+                    --cell.first;
+                    --cell.second;
+                }
+                else
+                {
+                    if (search == result.width)
+                        break;
+                    if (search < result.width)
+                        cell = {result.height - 1, ++search};
+                    else
+                        cell = bottomCell(--search);
+                }
+            }
+        }
+        result.bottom.push_back(cell);
+    }
+    return result;
+}
+
+// CLoadingExt::ClipAndLoadBuilding.
+void SplitBuildingStrips(const IndexedImage& full, const Foundation& foundation,
                          std::vector<IndexedImage>& out)
 {
-    const int parts = std::max(1, buildingWidth + buildingHeight - 1);
+    const int parts = static_cast<int>(foundation.bottom.size());
     out.clear();
     if (parts == 1 || full.fullWidth <= 0 || full.fullHeight <= 0)
     {
@@ -460,13 +828,11 @@ void SplitBuildingStrips(const IndexedImage& full, int buildingWidth, int buildi
         return;
     }
 
-    const int bottomIdx = buildingWidth - 1;
+    const int bottomIdx = foundation.width - 1;
     int left = 0;
     for (int i = 0; i < parts; ++i)
     {
-        // DataExt.BottomCoords[i]
-        const int coordX = i < buildingWidth ? buildingHeight - 1 : buildingHeight + buildingWidth - 2 - i;
-        const int coordY = i < buildingWidth ? i : buildingWidth - 1;
+        const auto [coordX, coordY] = foundation.bottom[i];
         int right = (coordY - coordX) * 30 + full.fullWidth / 2;
         if (i >= bottomIdx)
             right += 30;
@@ -483,7 +849,7 @@ void SplitBuildingStrips(const IndexedImage& full, int buildingWidth, int buildi
         strip.pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(full.fullHeight), 0);
         if (!full.opacity.empty())
             strip.opacity.assign(static_cast<size_t>(width) * static_cast<size_t>(full.fullHeight), 0);
-        for (int y = 0; y < full.fullHeight; ++y)
+        for (int y = 0; width > 0 && y < full.fullHeight; ++y)
         {
             const uint8_t* src = full.pixels.data() + static_cast<size_t>(y) * full.fullWidth + stripLeft;
             std::memcpy(strip.pixels.data() + static_cast<size_t>(y) * width, src, static_cast<size_t>(width));
@@ -504,43 +870,61 @@ void SplitBuildingStrips(const IndexedImage& full, int buildingWidth, int buildi
     }
 }
 
-// Art `Foundation=` -> footprint. Custom (non-rectangular) foundations are not
-// in the model and fall back to 1x1 - a documented fidelity gap.
-void FoundationSize(const IniFile& art, const std::string& artId, int& width, int& height)
-{
-    width = 1;
-    height = 1;
-    const std::string foundation = art.String(artId, "Foundation", "1x1");
-    const size_t sep = foundation.find('x');
-    if (sep == std::string::npos)
-        return;
-    const int w = std::atoi(foundation.substr(0, sep).c_str());
-    const int h = std::atoi(foundation.substr(sep + 1).c_str());
-    if (w > 0 && h > 0)
-    {
-        width = w;
-        height = h;
-    }
-}
-
-// DataExt.Width / Height: FA2sp fills the foundation as Height x Width.
-void BuildingDims(const IniFile& art, const std::string& artId, int& width, int& height)
-{
-    FoundationSize(art, artId, height, width);
-}
-
 // ---------------------------------------------------------------------------
 // Overlay type data (`[OverlayTypes]` order + art flags).
 // ---------------------------------------------------------------------------
 struct OverlayInfo
 {
     std::string id;
+    std::string artId;
+    std::string file;
+    std::string cellAnim;
+    const Palette* palette = nullptr;
+    int frameCount = 0;
+    int displayLimit = 0;
+    bool loaded = false;
     bool wall = false;
     bool veins = false;
     bool crate = false;
     bool tiberium = false;
     bool railRoad = false;
+    Rgb radarColor;
 };
+
+struct OverlayFrame
+{
+    std::shared_ptr<const IndexedImage> body;
+    std::shared_ptr<const IndexedImage> shadow;
+    const Palette* palette = nullptr;
+};
+
+const char* OreSection(int overlay)
+{
+    if (overlay >= 102 && overlay <= 121)
+        return "Riparius";
+    if (overlay >= 27 && overlay <= 38)
+        return "Cruentus";
+    if (overlay >= 127 && overlay <= 146)
+        return "Vinifera";
+    if (overlay >= 147 && overlay <= 166)
+        return "Aboreus";
+    return nullptr;
+}
+
+bool IsFrameworkBridge(int overlay)
+{
+    return MapGenBridgeTiles::High(overlay) ||
+           (MapGenBridgeTiles::Low(overlay) && !MapGenBridgeTiles::LowGap(overlay));
+}
+
+Rgb ParseRgb(const std::string& text, Rgb fallback = {})
+{
+    int r = 0, g = 0, b = 0;
+    if (sscanf_s(text.c_str(), "%d , %d , %d", &r, &g, &b) != 3)
+        return fallback;
+    return {static_cast<uint8_t>(std::clamp(r, 0, 255)), static_cast<uint8_t>(std::clamp(g, 0, 255)),
+            static_cast<uint8_t>(std::clamp(b, 0, 255))};
+}
 
 // CIsoView::GetOverlayDrawOffset.
 int GetOverlayDrawOffset(const OverlayInfo* info, int overlay, int overlayData)
@@ -614,20 +998,25 @@ int GetRampExtraHeight(int rampType)
 }
 
 // Renderer::Infantry::OffsetInfantrySubcell.
-void OffsetInfantrySubcell(int& x, int& y, int subcell)
+void OffsetInfantrySubcell(int& x, int& y, int subcell, int rampType)
 {
+    int side = 3;
     switch (subcell)
     {
-    case 0: x += 0;   y += 0;  break;
-    case 1: x += 15;  y += 8;  break;
-    case 2: x += -15; y += 8;  break;
-    case 3: x += 7;   y += 15; break;
-    case 4: x += -7;  y += 15; break;
-    case 5: x += 0;   y += 0;  break;
-    case 6: x += 15;  y += 23; break;
-    case 7: x += -15; y += 23; break;
-    default: break;
+    case 2: x += 15; y += 15; side = 1; break;
+    case 3: x -= 15; y += 15; break;
+    case 4: y += 22; side = 2; break;
+    default: y += 15; break;
     }
+    static constexpr uint8_t sides[15][4] = {
+        {0,1,1,0}, {0,0,1,1}, {1,0,0,1}, {1,1,0,0}, {0,0,1,0},
+        {0,0,0,1}, {1,0,0,0}, {0,1,0,0}, {0,1,1,1}, {1,0,1,1},
+        {1,1,0,1}, {1,1,1,0}, {0,1,2,1}, {1,0,1,2}, {2,1,0,1},
+    };
+    if (rampType >= 13)
+        y -= 7;
+    if (rampType >= 1 && rampType <= 15)
+        y -= 15 * sides[rampType - 1][side] / 2;
 }
 
 const char* SafeOverlayName(const std::string& value)
@@ -657,6 +1046,15 @@ struct PendingBuildingPart
     std::string id;
     int drawX = 0;
     int drawY = 0;
+    int anchorX = 0;
+    bool hasFire = false;
+};
+
+struct PendingInsignia
+{
+    std::shared_ptr<const IndexedImage> image;
+    int x = 0, y = 0;
+    uint8_t alpha = 255;
 };
 
 // ---------------------------------------------------------------------------
@@ -677,6 +1075,8 @@ private:
     void LoadIni();
     void ReadTheaterConfig();
     void BuildLamps();
+    void LoadDamageFires();
+    std::string FinalLoopAnimation(std::string animation) const;
     void ClearFramebuffer();
     void ProbeTmpCandidates();
 
@@ -688,23 +1088,36 @@ private:
     const Palette* TileSetPalette(int tileSet);
 
     void BuildVisibleCells();
+    void DrawFramework();
+    bool DrawFrameworkAnnotations(std::string* error);
+    void SetOreEmphasis(const Cell& cell);
+    void SetTerrainEmphasis(const VisibleCell& info);
     void Loop1Tiles();
+    void RedrawTileExtras();
     void Loop2Smudges();
     void Loop3Shadows();
     void Loop4Objects();
+    void DrawTunnelTileAnimation(const VisibleCell& info);
     void DrawAlphaImages();
+    void QueueInsignia(const std::string& id, int x, int y, int rank, bool translucent = false);
+    void DrawInsignias();
 
     void DrawSmudge(int x, int y, const std::string& id, const VisibleCell& info);
     void DrawTerrainObject(int x, int y, const std::string& id, bool shadow, const VisibleCell& info);
     void CollectBuildingParts(const BuildingRecord& building, const Cell& cell);
+    void DrawDamageFires(const PendingBuildingPart& part, const Cell& cell);
+    std::pair<IndexedImage, IndexedImage> LoadBuildingLayers(
+        const std::string& id, const std::string& artId, int status,
+        const std::string& file, int frame, int facing, int facings, const Palette* basePalette);
     void DrawUnit(int x, int y, const UnitRecord& unit, const Cell& cell, const VisibleCell& info,
                   bool shadow);
     void DrawInfantry(int x, int y, const InfantryRecord& infantry, const Cell& cell,
                       const VisibleCell& info, bool shadow);
     void DrawAircraft(int x, int y, const UnitRecord& aircraft, const Cell& cell,
                       const VisibleCell& info, bool shadow);
-    void DrawOverlay(int cellX, int cellY, int overlay, int overlayData, int screenX, int screenY,
-                     bool shadow, const VisibleCell& info);
+    void LoadOverlayArt(int index, OverlayInfo& info);
+    const OverlayFrame& LoadOverlayFrame(int index, int frame, OverlayInfo& info);
+    void DrawOverlay(int cellX, int cellY, const Cell& cell, int screenX, int screenY, bool shadow);
     void DrawImage(int x, int y, const std::shared_ptr<const IndexedImage>& image,
                    const Palette* basePalette, Bgr houseColor, int extraLightType, bool remap,
                    uint8_t alpha, const std::vector<int8_t>* overlapMask);
@@ -720,8 +1133,10 @@ private:
                                                        const Palette* palette);
     void MaskObjectShadow(int drawX, int drawY, const IndexedImage& image, int cellHeight,
                           std::vector<uint8_t>& mask);
-    std::shared_ptr<const IndexedImage> RenderVoxel(const std::string& imageId, int nFacing,
-                                                    bool shadow);
+    std::shared_ptr<const IndexedImage> RenderVoxel(const std::string& imageId, int facing, int facings,
+                                                    bool shadow, bool mainBody, int fireAngle = 0, int tilt = 0);
+    std::shared_ptr<const IndexedImage> LoadVehicleImage(const std::string& id, int rawFacing,
+                                                        int rampType, bool shadow, const Palette*& palette);
     void SetBlitTag(const char* kind, const std::string& id);
     void RecordBlit(int x, int y, int width, int height);
     void RecordShadow(int x, int y, int width, int height);
@@ -749,6 +1164,7 @@ private:
     std::vector<uint8_t>& framebuffer_;
 
     IniFile rules_;
+    IniFile editor_;
     IniFile art_;
 
     char theaterLetter_ = 'T';
@@ -758,6 +1174,7 @@ private:
     int woodBridgeSet_ = -10;
     std::set<int> redrawExtraTileSets_;
     std::set<int> noHeightRedrawTileSets_;
+    std::set<std::string> ignoredObjects_;
 
     std::unique_ptr<PaletteManager> palettes_;
     std::unique_ptr<BlitContext> ctx_;
@@ -779,8 +1196,12 @@ private:
     std::vector<std::pair<int, int>> redrawCoords_;
     std::unordered_map<int, std::vector<PendingBuildingPart>> buildingParts_;
     std::vector<std::pair<std::pair<int, int>, std::shared_ptr<const IndexedImage>>> alphaImages_;
+    std::vector<PendingInsignia> insignias_;
+    std::vector<std::shared_ptr<const IndexedImage>> damageFireFrames_;
+    std::vector<std::unique_ptr<Palette>> animationPalettes_;
 
     std::vector<OverlayInfo> overlays_;
+    std::unordered_map<uint32_t, OverlayFrame> overlayFrames_;
     std::unordered_map<std::string, const Palette*> paletteCache_;
     std::unordered_map<std::string, std::shared_ptr<const IndexedImage>> imageCache_;
     std::unordered_map<std::string, int> frameCountCache_;
@@ -826,7 +1247,6 @@ private:
     int64_t overlaysDrawn_ = 0;
     int64_t overlaysSkipped_ = 0;
     int64_t debugObjectLines_ = 0;
-    int64_t debugOverlayLines_ = 0;
 };
 
 SceneRenderer::SceneRenderer(const MapScene& scene, const RenderOptions& options, CropRect crop,
@@ -839,6 +1259,7 @@ void SceneRenderer::LoadIni()
 {
     rules_.Parse(scene_.rulesIni);
     art_.Parse(scene_.artIni);
+    editor_.Parse(scene_.faDataIni);
 
     theaterLetter_ = TheaterSuffixLetter(scene_.map.theater);
     if (theaterLetter_ == 0)
@@ -849,27 +1270,23 @@ void SceneRenderer::LoadIni()
         theater = "UBN";
     theaterSuffix_ = theater.substr(0, std::min<size_t>(3, theater.size()));
 
-    // The model has no per-map `[OverlayTypes]` table; the rules section order
-    // is the overlay index (Variables::RulesMap.ParseIndicies).
-    if (const auto* entries = rules_.Entries("OverlayTypes"))
+    overlays_.reserve(scene_.overlayTypes.size());
+    for (const auto& id : scene_.overlayTypes)
     {
-        overlays_.reserve(entries->size());
-        for (const auto& entry : *entries)
-        {
-            OverlayInfo info;
-            info.id = entry.second;
-            // FA2sp trims the trailing " (n)" index suffix.
-            const size_t paren = info.id.find(" (");
-            if (paren != std::string::npos)
-                info.id = info.id.substr(0, paren);
-            const std::string artId = rules_.String(info.id, "Image", info.id);
-            info.wall = rules_.Bool(info.id, "Wall") || art_.Bool(artId, "Wall");
-            info.veins = rules_.Bool(info.id, "IsVeins") || art_.Bool(artId, "IsVeins");
-            info.crate = art_.Bool(artId, "Crate");
-            info.tiberium = rules_.Bool(info.id, "Tiberium") || art_.Bool(artId, "Tiberium");
-            info.railRoad = art_.Bool(artId, "RailRoad");
-            overlays_.push_back(std::move(info));
-        }
+        OverlayInfo info;
+        info.id = id;
+        info.artId = ImageIdOf(rules_, info.id);
+        info.wall = rules_.Bool(info.id, "Wall");
+        info.veins = rules_.Bool(info.id, "IsVeins");
+        info.crate = rules_.Bool(info.id, "Crate");
+        info.tiberium = rules_.Bool(info.id, "Tiberium");
+        const std::string name = Upper(rules_.String(info.id, "Name"));
+        info.railRoad = rules_.String(info.id, "Land") == "Railroad" ||
+            name.find("TRACK") != std::string::npos || name.find("RAIL") != std::string::npos;
+        if (const char* mineral = OreSection(static_cast<int>(overlays_.size())))
+            info.radarColor = ParseRgb(rules_.String(mineral, "MinimapColor",
+                                                    rules_.String(info.id, "RadarColor")));
+        overlays_.push_back(std::move(info));
     }
 }
 
@@ -880,35 +1297,26 @@ void SceneRenderer::ReadTheaterConfig()
     // `[General] BridgeSet / WoodBridgeSet`. These live outside the shared data
     // model, so they are read through the public asset interface and degrade to
     // "no such tile set" when the file is unavailable.
-    AssetLayer& assets = AssetLayer::Get();
-
-    std::string theaterIni;
-    if (assets.ReadIni(scene_.map.theater + "md.ini", theaterIni, true))
+    bridgeSet_ = scene_.bridgeSet;
+    woodBridgeSet_ = scene_.woodBridgeSet;
+    if (const auto* entries = editor_.Entries("RedrawExtraTileSets" + theaterSuffix_))
+        for (const auto& entry : *entries)
+            redrawExtraTileSets_.insert(std::atoi(entry.second.c_str()));
+    if (const auto* entries = editor_.Entries("NoExtraHeightRedrawTileSets" + theaterSuffix_))
+        for (const auto& entry : *entries)
+            noHeightRedrawTileSets_.insert(std::atoi(entry.second.c_str()));
+    if (options_.ignoreObjects)
     {
-        IniFile ini;
-        ini.Parse(theaterIni);
-        bridgeSet_ = ini.Int("General", "BridgeSet", -10);
-        woodBridgeSet_ = ini.Int("General", "WoodBridgeSet", -10);
-    }
-
-    std::string fadata;
-    if (assets.ReadIni("fadata.ini", fadata, false))
-    {
-        IniFile ini;
-        ini.Parse(fadata);
-        if (const auto* entries = ini.Entries("RedrawExtraTileSets" + theaterSuffix_))
-            for (const auto& entry : *entries)
-                redrawExtraTileSets_.insert(std::atoi(entry.second.c_str()));
-        if (const auto* entries = ini.Entries("NoExtraHeightRedrawTileSets" + theaterSuffix_))
-            for (const auto& entry : *entries)
-                noHeightRedrawTileSets_.insert(std::atoi(entry.second.c_str()));
+        const std::string name = "MapRendererIgnoreObjects";
+        for (const auto& section : {name, name + theaterSuffix_})
+            if (const auto* entries = editor_.Entries(section))
+                for (const auto& entry : *entries)
+                    ignoredObjects_.insert(entry.second);
     }
 }
 
 void SceneRenderer::BuildLamps()
 {
-    // LightingSourceTint::CalculateMapLamps input: every powered-on structure
-    // whose rules LightIntensity is non-zero.
     std::vector<LampSource> sources;
     if (palettes_->LightingEnabled())
     {
@@ -916,24 +1324,14 @@ void SceneRenderer::BuildLamps()
         {
             if (!building.poweredOn)
                 continue;
-            const float intensity = static_cast<float>(rules_.Double(building.typeId, "LightIntensity", 0.0));
-            if (std::fabs(intensity) <= 0.001f)
+            const auto type = scene_.buildingLighting.find(building.typeId);
+            if (type == scene_.buildingLighting.end() || !type->second.lamp.Emits())
                 continue;
 
-            LampSource source;
-            source.lightIntensity = intensity;
-            source.lightVisibility = rules_.Int(building.typeId, "LightVisibility", 5000);
-            source.lightRedTint = static_cast<float>(rules_.Double(building.typeId, "LightRedTint", 1.0));
-            source.lightGreenTint = static_cast<float>(rules_.Double(building.typeId, "LightGreenTint", 1.0));
-            source.lightBlueTint = static_cast<float>(rules_.Double(building.typeId, "LightBlueTint", 1.0));
-
-            int width = 1;
-            int height = 1;
-            const std::string artId = rules_.String(building.typeId, "Image", building.typeId);
-            BuildingDims(art_, artId, width, height);
-            source.centerX = static_cast<float>(building.x) + height / 2.0f - 0.5f;
-            source.centerY = static_cast<float>(building.y) + width / 2.0f - 0.5f;
-            sources.push_back(source);
+            const auto artId = ImageIdOf(rules_, building.typeId);
+            const auto foundation = ReadFoundation(art_, building.typeId, artId);
+            sources.push_back(MapLighting::PlaceLamp(type->second.lamp, building.x, building.y,
+                                                         foundation.realWidth, foundation.realHeight));
         }
     }
 
@@ -969,11 +1367,11 @@ void SceneRenderer::BuildLamps()
                  "tint=(%.3f,%.3f,%.3f)\n",
                  si, static_cast<double>(source.centerX),
                  static_cast<double>(source.centerY),
-                 static_cast<double>(source.lightIntensity),
-                 static_cast<int>(source.lightVisibility),
-                 static_cast<double>(source.lightRedTint),
-                 static_cast<double>(source.lightGreenTint),
-                 static_cast<double>(source.lightBlueTint));
+                 static_cast<double>(source.lamp.intensity),
+                 static_cast<int>(source.lamp.visibility),
+                 static_cast<double>(source.lamp.tint.red),
+                 static_cast<double>(source.lamp.tint.green),
+                 static_cast<double>(source.lamp.tint.blue));
             }
         }
 
@@ -986,18 +1384,18 @@ void SceneRenderer::BuildLamps()
             int cx = -1;
             int cy = -1;
             if (std::sscanf(item.c_str(), "%d,%d", &cx, &cy) == 2 && cx >= 0 && cy >= 0 &&
-                cx < scene_.map.width && cy < scene_.map.height)
+                cx < scene_.map.wph && cy < scene_.map.wph)
             {
                 const size_t index = static_cast<size_t>(cx) +
                                      static_cast<size_t>(cy) * static_cast<size_t>(scene_.map.wph);
                 const float ambient = index < lamps.size() ? lamps[index].ambient : 0.0f;
-                float bestDistance = -1.0f;
+                double bestDistance = -1.0;
                 const LampSource* best = nullptr;
                 for (const LampSource& source : sources)
                 {
-                    const float dx = static_cast<float>(cx) - source.centerX;
-                    const float dy = static_cast<float>(cy) - source.centerY;
-                    const float distance = dx * dx + dy * dy;
+                    const double dx = cx - source.centerX;
+                    const double dy = cy - source.centerY;
+                    const double distance = dx * dx + dy * dy;
                     if (best == nullptr || distance < bestDistance)
                     {
                         bestDistance = distance;
@@ -1010,30 +1408,17 @@ void SceneRenderer::BuildLamps()
                          best != nullptr ? static_cast<double>(best->centerX) : 0.0,
                          best != nullptr ? static_cast<double>(best->centerY) : 0.0,
                          static_cast<double>(bestDistance),
-                         best != nullptr ? static_cast<int>(best->lightVisibility) : 0,
-                         best != nullptr ? static_cast<double>(best->lightIntensity) : 0.0);
+                         best != nullptr ? static_cast<int>(best->lamp.visibility) : 0,
+                         best != nullptr ? static_cast<double>(best->lamp.intensity) : 0.0);
             }
             if (end == std::string::npos)
                 break;
             start = end + 1;
         }
     }
-    // The map lamps are computed but not applied by default: the reference
-    // export has ambient-only lighting (a zeroed lamp table), because FA2sp's
-    // setLighting() only runs CalculateMapLamps when the mode actually changes.
-    // RMG_RENDER_LAMPS=0|1|2 selects off / full / ambient-half; the
-    // --render-lamps CLI option overrides the environment when it is set.
-    int lampMode = options_.lamps;
-    if (lampMode < 0 || lampMode > 2)
-        lampMode = 0;
-    if (const char* value = std::getenv("RMG_RENDER_LAMPS"))
-        if (options_.lamps == 0)
-            lampMode = std::atoi(value);
-    if (lampMode <= 0)
-    {
-        lampMode = 0;
+    const int lampMode = std::max(0, options_.lamps);
+    if (lampMode == 0)
         lamps.clear();
-    }
     palettes_->SetLampMode(lampMode);
     palettes_->SetLamps(std::move(lamps), scene_.map.wph);
 }
@@ -1085,8 +1470,15 @@ void SceneRenderer::ProbeTmpCandidates()
 
 void SceneRenderer::ClearFramebuffer()
 {
-    // DrawMap clears the back buffer to RGB(0,0,0) in map-render mode.
-    std::memset(framebuffer_.data(), 0, framebuffer_.size());
+    if (!options_.frameMode)
+    {
+        // DrawMap clears the back buffer to black for normal exports.
+        std::memset(framebuffer_.data(), 0, framebuffer_.size());
+        return;
+    }
+    constexpr uint8_t background[] = {38, 34, 28, 0};
+    for (size_t i = 0; i < framebuffer_.size(); i += sizeof(background))
+        std::memcpy(framebuffer_.data() + i, background, sizeof(background));
 }
 
 const TileType* SceneRenderer::TileAt(int index) const
@@ -1160,7 +1552,7 @@ const Palette* SceneRenderer::TileSetPalette(int tileSet)
 
 bool SceneRenderer::Run(std::string* error)
 {
-    (void)error;
+    InitAlphaTable();
     recordObjects_ = std::getenv("RMG_RENDER_OBJECTS") != nullptr;
     if (const char* indexDump = std::getenv("RMG_RENDER_INDEXDUMP"))
         indexDumpId_ = indexDump;
@@ -1170,10 +1562,14 @@ bool SceneRenderer::Run(std::string* error)
     OpenDebugLog();
     LoadIni();
     ReadTheaterConfig();
+    if (!options_.frameMode)
+        LoadDamageFires();
 
     palettes_ = std::make_unique<PaletteManager>(scene_.map.lighting, scene_.rules,
-                                                 LightingModeFor(options_.lighting));
-    BuildLamps();
+        LightingModeFor(options_.frameMode ? RendererLighting::None : options_.lighting),
+        editor_.Bool("ExtConfigs", "LightingPreview.MultUnitColor"));
+    if (!options_.frameMode)
+        BuildLamps();
 
     ctx_ = std::make_unique<BlitContext>();
     ctx_->fb.pixels = framebuffer_.data();
@@ -1188,12 +1584,20 @@ bool SceneRenderer::Run(std::string* error)
     ctx_->boundary.height = crop_.outputH;
     ctx_->boundary.pitch = crop_.outputW * 4;
     ctx_->palettes = palettes_.get();
-    ctx_->preciseDepth = true;      // ExtConfigs::PreciseDepthCalculation = yes
+    ctx_->preciseDepth = editor_.Bool("ExtConfigs", "PreciseDepthCalculation", true);
     ctx_->lighting = palettes_->LightingEnabled();
     ctx_->renderingMap = true;
     ctx_->renderCurrentLayers = options_.currentLayers;
+    ctx_->playerColor = ParseRgb(editor_.String("ExtConfigs", "PlayerLocation.Color"), {255, 0, 0});
 
     ClearFramebuffer();
+    BuildVisibleCells();
+
+    if (options_.frameMode)
+    {
+        DrawFramework();
+        return DrawFrameworkAnnotations(error);
+    }
 
     const size_t maskSize = static_cast<size_t>(crop_.outputW) * static_cast<size_t>(crop_.outputH);
     objectOverlapMask_.assign(maskSize, static_cast<int8_t>(CHAR_MIN));
@@ -1206,12 +1610,28 @@ bool SceneRenderer::Run(std::string* error)
     if (recordHeights_)
         heightMap_.assign(static_cast<size_t>(crop_.outputW) * crop_.outputH, 0);
 
-    BuildVisibleCells();
+    const auto logPixel = [&](const char* pass) {
+        if (tileDumpX_ < 0 || tileDumpX_ >= crop_.outputW ||
+            tileDumpY_ < 0 || tileDumpY_ >= crop_.outputH)
+            return;
+        const auto index = static_cast<size_t>(tileDumpY_) * crop_.outputW + tileDumpX_;
+        const auto* pixel = framebuffer_.data() + index * 4;
+        DebugLog("[pixel] %s rgb=(%u,%u,%u) shadow=%u height=%d\n",
+                 pass, pixel[2], pixel[1], pixel[0], shadowMask_[index], cellHeightMask_[index]);
+    };
     Loop1Tiles();
+    logPixel("terrain");
+    RedrawTileExtras();
+    logPixel("extra");
     Loop2Smudges();
+    logPixel("smudges");
     Loop3Shadows();
+    logPixel("shadows");
     Loop4Objects();
+    logPixel("objects");
     DrawAlphaImages();
+    logPixel("alpha");
+    DrawInsignias();
 
     if (!missingImages_.empty())
     {
@@ -1239,7 +1659,7 @@ bool SceneRenderer::Run(std::string* error)
 // in painter order, next to maprender.log, for offline diff attribution.
 void SceneRenderer::DumpBlitRecords() const
 {
-    const std::wstring path = options_.exeDir + L"\\maprender_objects.txt";
+    const std::wstring path = DiagnosticsPath(L"maprender_objects.txt");
     std::FILE* file = nullptr;
     if (::_wfopen_s(&file, path.c_str(), L"wb") != 0 || file == nullptr)
         return;
@@ -1253,7 +1673,7 @@ void SceneRenderer::DumpBlitRecords() const
     // Shadows mask a whole object at once and are composed into a separate
     // layer, so they are scored as an overlapping kind rather than owning
     // pixels against the bodies.
-    const std::wstring shadowPath = options_.exeDir + L"\\maprender_shadows.txt";
+    const std::wstring shadowPath = DiagnosticsPath(L"maprender_shadows.txt");
     std::FILE* shadowFile = nullptr;
     if (::_wfopen_s(&shadowFile, shadowPath.c_str(), L"wb") != 0 || shadowFile == nullptr)
         return;
@@ -1359,14 +1779,16 @@ void SceneRenderer::BuildVisibleCells()
     visibleCells_.clear();
     for (int xPlusY = tlX + tlY - kExtraBorder; xPlusY < brX + brY + kExtraBorderBottom; ++xPlusY)
     {
-        for (int x = 0; x < xPlusY; ++x)
+        for (int column = 0; column < xPlusY; ++column)
         {
+            const int x = options_.frameMode ? xPlusY - column - 1 : column;
             const int y = xPlusY - x;
             if (!isCoordInWindow(x, y) || !map.IsCoordInMap(x, y))
                 continue;
             const Cell* cell = map.At(x, y);
             if (cell == nullptr)
                 continue;
+            const_cast<Cell*>(cell)->flag.redrawTerrain = 0;
 
             VisibleCell info;
             info.x = x;
@@ -1382,6 +1804,209 @@ void SceneRenderer::BuildVisibleCells()
     }
 }
 
+struct FrameworkVisual
+{
+    const TileBlock* block = nullptr;
+    const Palette* palette = nullptr;
+    int tileSet = 0;
+};
+
+FrameworkVisual FrameworkArtAt(const MapScene& scene, const Cell& cell)
+{
+    const auto& tiles = scene.tiles.tiles;
+    const auto& starts = scene.tiles.tileSetStarts;
+    const auto frameIndex = [&](int set, int offset) {
+        if (set < 0 || static_cast<size_t>(set + 1) >= starts.size())
+            return -1;
+        const int index = starts[set] + offset;
+        return index < starts[set + 1] ? index : -1;
+    };
+
+    const int tileIndex = cell.IsoTileTypeIndex();
+    const auto& tile = tiles[tileIndex >= 0 && static_cast<size_t>(tileIndex) < tiles.size() ? tileIndex : 0];
+    const auto* original = cell.tileSubIndex < tile.blocks.size() ? &tile.blocks[cell.tileSubIndex] : nullptr;
+    int index = tile.frameModeIndex >= 0 ? tile.frameModeIndex : static_cast<int>(&tile - tiles.data());
+    int sub = cell.tileSubIndex;
+    if (tile.frameByHeight)
+    {
+        const int ramp = original ? original->rampType : 0;
+        index = ramp ? frameIndex(scene.rampFrameSet, ramp - 1)
+                     : frameIndex(scene.heightFrameSet, std::min<int>(cell.height, 14));
+        sub = 0;
+    }
+    if (index >= 0 && static_cast<size_t>(index) < scene.frameworkTiles.size())
+    {
+        const auto& frame = scene.frameworkTiles[index];
+        if (static_cast<size_t>(sub) < frame.blocks.size() && frame.blocks[sub].hasValidImage)
+            return {&frame.blocks[sub], tile.frameByHeight ? scene.heightFramePalette : frame.palette, tile.tileSet};
+    }
+    // Game tiles without framework art keep their original shape.
+    return {original, scene.tiles.PaletteForSet(tile.tileSet), tile.tileSet};
+}
+
+CropRect FitFrameworkCrop(const MapScene& scene, CropRect crop)
+{
+    const auto& map = scene.map;
+    int left = INT_MAX, top = INT_MAX;
+    int right = INT_MIN, bottom = INT_MIN;
+    for (int y = 1; y < map.wph; ++y)
+        for (int x = 1; x < map.wph; ++x)
+        {
+            if (!map.IsCoordInMap(x, y))
+                continue;
+            const auto* cell = map.At(x, y);
+            const auto* tile = FrameworkArtAt(scene, *cell).block;
+            if (!tile || !tile->hasValidImage)
+                continue;
+            const int px = ScreenX(x, y, map.wph) + 1 + tile->xMinusExX;
+            const int py = 15 * (x + y - cell->height) - 29 + tile->yMinusExY;
+            left = std::min(left, px);
+            top = std::min(top, py);
+            right = std::max(right, px + tile->blockWidth);
+            bottom = std::max(bottom, py + tile->blockHeight);
+        }
+    if (right > left && bottom > top)
+    {
+        crop.drawOffsetX = left;
+        crop.drawOffsetY = top;
+        crop.outputW = right - left;
+        crop.outputH = bottom - top;
+    }
+    return crop;
+}
+
+void SceneRenderer::DrawFramework()
+{
+    for (const auto& info : visibleCells_)
+    {
+        const auto& cell = *info.cell;
+        const auto [block, palette, tileSet] = FrameworkArtAt(scene_, cell);
+        if (block && block->hasValidImage)
+            BlitTerrain(*ctx_, info.screenX - 60 + block->xMinusExX,
+                        info.screenY - 30 + block->yMinusExY, *block, palette, 255,
+                        nullptr, nullptr, cell.height, nullptr, tileSet, nullptr);
+    }
+
+    // Bridge decks form part of the terrain audit and sit over the TMP art.
+    for (const auto& info : visibleCells_)
+        if (IsFrameworkBridge(info.cell->overlay))
+            DrawOverlay(info.x, info.y, *info.cell, info.screenX, info.screenY, false);
+}
+
+bool SceneRenderer::DrawFrameworkAnnotations(std::string* error)
+{
+    using namespace Gdiplus;
+    GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    if (GdiplusStartup(&token, &input, nullptr) != Ok)
+    {
+        if (error)
+            *error = "could not initialize framework annotations";
+        return false;
+    }
+    {
+        Bitmap bitmap(ctx_->fb.width, ctx_->fb.height, ctx_->fb.pitch, PixelFormat32bppRGB, ctx_->fb.pixels);
+        Graphics graphics(&bitmap);
+        graphics.SetSmoothingMode(SmoothingModeNone);
+        const auto diamond = [](int x, int y) {
+            return std::array<Point, 4>{{{x + 30, y}, {x + 60, y + 15}, {x + 30, y + 30}, {x, y + 15}}};
+        };
+
+        for (const auto& info : visibleCells_)
+        {
+            const int ore = info.cell->overlay;
+            if (!OreSection(ore))
+                continue;
+            const BYTE alpha = static_cast<BYTE>(65 + 14 * std::min<int>(11, info.cell->overlayData));
+            const Color color = ore >= 27 && ore <= 38 ? Color(alpha, 239, 118, 226) : Color(alpha, 255, 186, 30);
+            const SolidBrush brush(color);
+            const auto points = diamond(info.screenX + 1, info.screenY - 29);
+            graphics.FillPolygon(&brush, points.data(), static_cast<INT>(points.size()));
+        }
+
+        const auto& map = scene_.map;
+        const Rgb teamColors[] = {{111, 235, 249}, {111, 235, 249}, {255, 185, 100}, {190, 147, 255}, {117, 239, 157}};
+        const int stepX[] = {-1, 0, 1, 0};
+        const int stepY[] = {0, 1, 0, -1};
+        for (size_t i = 0; i < scene_.playerRegions.size(); ++i)
+        {
+            const auto& player = scene_.playerRegions[i];
+            if (player.x < 0)
+                continue;
+            const Rgb ink = teamColors[player.team >= 0 && player.team <= 4 ? player.team : 0];
+            const SolidBrush fill(Color(35, ink.R, ink.G, ink.B));
+            const Pen border(Color(255, ink.R, ink.G, ink.B), 2.0f);
+            std::vector<std::pair<Point, Point>> edges;
+            for (const auto& info : visibleCells_)
+            {
+                if (!player.cells.count(info.pos))
+                    continue;
+                const auto points = diamond(info.screenX + 1, info.screenY - 29);
+                if (!OreSection(info.cell->overlay))
+                    graphics.FillPolygon(&fill, points.data(), static_cast<INT>(points.size()));
+                for (int edge = 0; edge < 4; ++edge)
+                {
+                    const int nx = info.x + stepX[edge], ny = info.y + stepY[edge];
+                    if (!map.At(nx, ny) || !player.cells.count(map.CoordIndex(nx, ny)))
+                        edges.emplace_back(points[edge], points[(edge + 1) % 4]);
+                }
+            }
+            for (const auto& [first, last] : edges)
+                graphics.DrawLine(&border, first, last);
+
+            const auto* cell = map.At(player.x, player.y);
+            if (!cell)
+                continue;
+            const int x = ScreenX(player.x, player.y, map.wph) - crop_.drawOffsetX + 31;
+            const int y = 15 * (player.x + player.y - cell->height) - crop_.drawOffsetY - 53;
+            std::wstring label = L"P" + std::to_wstring(i + 1);
+            if (player.team > 0)
+                label += L" T" + std::to_wstring(player.team);
+            GraphicsPath text;
+            StringFormat align;
+            align.SetAlignment(StringAlignmentCenter);
+            text.AddString(label.c_str(), -1, FontFamily::GenericSansSerif(), FontStyleRegular, 26.0f,
+                           PointF(static_cast<REAL>(x), static_cast<REAL>(y)), &align);
+            Pen outline(Color(255, 24, 32, 41), 4.0f);
+            outline.SetLineJoin(LineJoinRound);
+            const SolidBrush foreground(Color(255, 250, 250, 250));
+            graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+            graphics.DrawPath(&outline, &text);
+            graphics.FillPath(&foreground, &text);
+            graphics.SetSmoothingMode(SmoothingModeNone);
+        }
+    }
+    GdiplusShutdown(token);
+    return true;
+}
+
+void SceneRenderer::SetOreEmphasis(const Cell& cell)
+{
+    ctx_->oreOpacity = 255;
+    if (!options_.markOres || options_.frameMode || !OreSection(cell.overlay))
+        return;
+    if (const auto* overlay = OverlayAt(cell.overlay))
+    {
+        constexpr uint8_t opacity[] = {177, 166, 154, 143, 131, 119, 108, 96, 85, 73, 61, 50, 38};
+        ctx_->oreColor = overlay->radarColor;
+        ctx_->oreOpacity = opacity[std::min<size_t>(cell.overlayData, std::size(opacity) - 1)];
+    }
+}
+
+void SceneRenderer::SetTerrainEmphasis(const VisibleCell& info)
+{
+    SetOreEmphasis(*info.cell);
+    if (!options_.markStartPositions)
+        return;
+    const auto& players = scene_.playerRegions;
+    const auto count = std::count_if(players.begin(), players.end(), [&](const auto& player) {
+        return player.x >= 0 && info.x >= player.x - 1 && info.x <= player.x + 2 &&
+               info.y >= player.y - 1 && info.y <= player.y + 2;
+    });
+    constexpr uint8_t opacity[] = {255, 105, 90, 75, 60, 45, 30, 15, 0};
+    ctx_->playerOpacity = opacity[count];
+}
+
 void SceneRenderer::Loop1Tiles()
 {
     const MapModel& map = scene_.map;
@@ -1393,8 +2018,6 @@ void SceneRenderer::Loop1Tiles()
         ctx_->currentCell.x = static_cast<short>(info.x);
         ctx_->currentCell.y = static_cast<short>(info.y);
         ctx_->currentCell.height = static_cast<short>(cell.height);
-
-        cell.flag.redrawTerrain = 0;
 
         if (cell.IsoTileTypeIndex() >= static_cast<int>(scene_.tiles.tiles.size()) &&
             cell.tileIndex != 0xFFFF)
@@ -1440,22 +2063,24 @@ void SceneRenderer::Loop1Tiles()
         // RedrawTerrain: a tall tile pokes into the cells north of it.
         for (int i = 1; i <= 2 + virtualHeight - cell.height + cell.height / 2; ++i)
         {
-            const Cell* blocked = map.At(info.x - i, info.y - i);
-            if (blocked == nullptr)
+            if (!map.IsCoordInMap(info.x - i, info.y - i))
                 continue;
+            const Cell* blocked = map.At(info.x - i, info.y - i);
             if (virtualHeight - blocked->height >= 2 * i ||
                 (i == 1 && blocked->flag.redrawTerrain && virtualHeight > blocked->height))
                 cell.flag.redrawTerrain = 1;
         }
         for (int i = 0; i <= 2 + virtualHeight - cell.height + cell.height / 2; ++i)
         {
-            if (const Cell* blocked = map.At(info.x - i - 1, info.y - i))
+            if (map.IsCoordInMap(info.x - i - 1, info.y - i))
             {
+                const Cell* blocked = map.At(info.x - i - 1, info.y - i);
                 if (blocked->flag.redrawTerrain && virtualHeight - blocked->height >= 2 * std::max(1, i))
                     cell.flag.redrawTerrain = 1;
             }
-            if (const Cell* blocked = map.At(info.x - i, info.y - i - 1))
+            if (map.IsCoordInMap(info.x - i, info.y - i - 1))
             {
+                const Cell* blocked = map.At(info.x - i, info.y - i - 1);
                 if (blocked->flag.redrawTerrain && virtualHeight - blocked->height >= 2 * std::max(1, i))
                     cell.flag.redrawTerrain = 1;
             }
@@ -1565,6 +2190,7 @@ for (int ndy = -1; ndy <= 1; ++ndy)
                             tileDumpX_ = -1;
                     }
                 }
+                SetTerrainEmphasis(info);
                 BlitTerrain(*ctx_, x + subTile->xMinusExX, y + subTile->yMinusExY, *subTile, pal,
                             IsCellHidden(cell) ? 128 : 255, nullptr, nullptr, cell.height,
                             &cellHeightMask_, tileSetOri, nullptr);
@@ -1599,6 +2225,8 @@ for (int ndy = -1; ndy <= 1; ++ndy)
             // extra art would be hidden by it.
             for (int i = 1; i <= 2; ++i)
             {
+                if (!map.IsCoordInMap(info.x + i, info.y + i))
+                    continue;
                 const Cell* nextCell = map.At(info.x + i, info.y + i);
                 if (nextCell == nullptr || nextCell->flag.redrawTerrain)
                     continue;
@@ -1625,9 +2253,9 @@ for (int ndy = -1; ndy <= 1; ++ndy)
                                                    { info.x + i + j, info.y + i + j + 1 } };
                         for (const auto& coord : coords)
                         {
-                            const Cell* nextNext = map.At(coord[0], coord[1]);
-                            if (nextNext == nullptr)
+                            if (!map.IsCoordInMap(coord[0], coord[1]))
                                 continue;
+                            const Cell* nextNext = map.At(coord[0], coord[1]);
                             if (nextNext->height - nextCell->height >= 2 * j ||
                                 (j == 1 && nextNext->height > nextCell->height))
                                 const_cast<Cell*>(nextNext)->flag.redrawTerrain = 1;
@@ -1662,6 +2290,30 @@ for (int ndy = -1; ndy <= 1; ++ndy)
     }
 }
 
+void SceneRenderer::RedrawTileExtras()
+{
+    for (const auto& [x, y] : redrawCoords_)
+    {
+        const auto* cell = scene_.map.At(x, y);
+        if (!cell)
+            continue;
+        const auto* tile = TileAt(cell->IsoTileTypeIndex());
+        if (!tile)
+            continue;
+        if (cell->flag.altIndex && !tile->altTypes.empty())
+            tile = tile->altTypes[std::min<size_t>(cell->flag.altIndex, tile->altTypes.size()) - 1].get();
+        const auto* block = BlockAt(*tile, cell->tileSubIndex);
+        if (!block || !block->extraImage)
+            continue;
+        const auto index = coordToIndex_[static_cast<size_t>(x) * scene_.map.wph + y];
+        const auto& info = visibleCells_[index];
+        ctx_->currentCell = {static_cast<short>(x), static_cast<short>(y), static_cast<short>(cell->height)};
+        BlitSHPTransparent(*ctx_, info.screenX - 30 + block->extraX, info.screenY + block->extraY,
+                           *block->extraImage, TileSetPalette(tile->tileSet), IsCellHidden(*cell) ? 128 : 255,
+                           {}, -10, false, nullptr);
+    }
+}
+
 void SceneRenderer::Loop2Smudges()
 {
     for (const VisibleCell& info : visibleCells_)
@@ -1680,11 +2332,7 @@ void SceneRenderer::Loop2Smudges()
 
 void SceneRenderer::Loop3Shadows()
 {
-    // ExtConfigs::InGameDisplay_Shadow is on by default, so the shadow layer
-    // always runs. See the report about the shadow frame indices: they need the
-    // SHP frame count, which the shared model does not expose yet, so every
-    // MaskShadowPixels call below is disabled (the mask stays empty and
-    // DrawShadowMask changes nothing).
+    const bool showShadows = editor_.Bool("ExtConfigs", "InGameDisplay.Shadow", true);
     for (const VisibleCell& info : visibleCells_)
     {
         const Cell& cell = *info.cell;
@@ -1699,30 +2347,27 @@ void SceneRenderer::Loop3Shadows()
                 CollectBuildingParts(building, cell);
         }
 
-        // FA2sp keeps three separate masks (shadowMask_Building_Infantry /
-        // _Terrain / _Overlay) and sums them into shadowMask (Body.DrawObjects
-        // 2605-2607), so terrain and overlay shadows are real. Measured here:
-        // dropping both costs 0.92 pp, dropping only the overlay one changes
-        // nothing on this map.
+        if (!showShadows)
+            continue;
+        for (int infantry : cell.infantry)
+            if (infantry >= 0 && infantry < static_cast<int>(scene_.map.infantry.size()))
+                DrawInfantry(info.screenX, info.screenY, scene_.map.infantry[infantry], cell, info, true);
+        if (cell.unit >= 0 && cell.unit < static_cast<int>(scene_.map.units.size()))
+            DrawUnit(info.screenX, info.screenY, scene_.map.units[cell.unit], cell, info, true);
         if (cell.terrain >= 0 && cell.terrain < static_cast<int>(scene_.map.terrains.size()))
             DrawTerrainObject(info.screenX, info.screenY,
                               scene_.map.terrains[static_cast<size_t>(cell.terrain)].typeId, true, info);
-        if (cell.overlay != 0xFF)
-            DrawOverlay(info.x, info.y, cell.overlay, cell.overlayData, info.screenX, info.screenY, true,
-                        info);
-        if (cell.unit >= 0 && cell.unit < static_cast<int>(scene_.map.units.size()))
-            DrawUnit(info.screenX, info.screenY, scene_.map.units[static_cast<size_t>(cell.unit)], cell,
-                     info, true);
+        if (cell.overlay != Cell::NoOverlay)
+            DrawOverlay(info.x, info.y, cell, info.screenX, info.screenY, true);
     }
+    if (!showShadows)
+        return;
 
     for (size_t i = 0; i < shadowMask_.size(); ++i)
     {
         shadowMask_[i] = static_cast<uint8_t>(shadowMask_[i] + shadowMaskBuildingInfantry_[i]);
         shadowMask_[i] = static_cast<uint8_t>(shadowMask_[i] + shadowMaskTerrain_[i]);
         shadowMask_[i] = static_cast<uint8_t>(shadowMask_[i] + shadowMaskOverlay_[i]);
-        // Measured A/B: clamping the composed sum to 1 costs 0.07 pp, so
-        // overlapping shadows really do accumulate darker (FA2sp sums the three
-        // masks into shadowMask at Body.DrawObjects.cpp:2605-2607).
     }
     // RMG_RENDER_SHADOWMASK=1 dumps the composed mask so the shadow layer can be
     // compared per pixel against the reference instead of by sprite rectangles.
@@ -1764,12 +2409,18 @@ void SceneRenderer::Loop4Objects()
                     const Palette* pal = TileSetPalette(tile->tileSet);
                     const int height = cell.height +
                                        (subTile->yMinusExY < 0 ? ((subTile->yMinusExY + 15) / -30) : 0);
+                    SetTerrainEmphasis(info);
                     BlitTerrain(*ctx_, x1 + subTile->xMinusExX, y1 + subTile->yMinusExY, *subTile, pal,
                                 IsCellHidden(cell) ? 128 : 255, &shadowMask_, &shadowHeightMask_,
                                 static_cast<uint8_t>(height), nullptr, tileSetOri, &objectOverlapMask_);
+                    if (subTile->extraImage && redrawExtraTileSets_.count(tileSetOri))
+                        BlitSHPTransparent(*ctx_, x1 + 30 + subTile->extraX, y1 + 30 + subTile->extraY,
+                            *subTile->extraImage, pal, IsCellHidden(cell) ? 128 : 255, {}, -10, false, nullptr);
                 }
             }
         }
+
+        DrawTunnelTileAnimation(info);
 
         // --- smudges under a redrawn tile ---
         if (cell.flag.redrawTerrain && cell.smudge >= 0 &&
@@ -1780,9 +2431,13 @@ void SceneRenderer::Loop4Objects()
         }
 
         // --- overlays ---
-        if (cell.overlay != 0xFF)
-            DrawOverlay(info.x, info.y, cell.overlay, cell.overlayData, info.screenX, info.screenY,
-                        false, info);
+        if (const auto* next = scene_.map.At(info.x + 1, info.y + 1))
+            if (IsBridgeOverlay(next->overlay))
+                DrawOverlay(info.x + 1, info.y + 1, *next, info.screenX,
+                            info.screenY + 30 - (next->height - cell.height) * 15, false);
+        if (cell.overlay != Cell::NoOverlay && !IsBridgeOverlay(cell.overlay))
+            DrawOverlay(info.x, info.y, cell, info.screenX, info.screenY, false);
+        ctx_->currentCell = {static_cast<short>(info.x), static_cast<short>(info.y), static_cast<short>(cell.height)};
 
         // --- terrain objects ---
         if (cell.terrain >= 0 && cell.terrain < static_cast<int>(scene_.map.terrains.size()))
@@ -1808,6 +2463,8 @@ void SceneRenderer::Loop4Objects()
                 RecordBlit(part.drawX + 31, destY - 29, part.image->fullWidth,
                            part.image->fullHeight);
                 BlitSHPTransparent_Building(*ctx_, part.drawX, destY, *part.image, part.palette, 255);
+                if (part.hasFire)
+                    DrawDamageFires(part, cell);
             }
         }
         ctx_->currentCell.x = static_cast<short>(info.x);
@@ -1834,6 +2491,94 @@ void SceneRenderer::Loop4Objects()
     }
 }
 
+void SceneRenderer::DrawTunnelTileAnimation(const VisibleCell& info)
+{
+    const int tileIndex = info.cell->IsoTileTypeIndex();
+    const auto it = scene_.tunnelTileAnimations.find(tileIndex);
+    if (it == scene_.tunnelTileAnimations.end() || it->second.attachedSubTile != info.cell->tileSubIndex)
+        return;
+
+    const auto& animation = it->second;
+    const auto customPalette = art_.Bool(animation.name, "TheaterPalette", true)
+        ? std::string{} : art_.String(animation.name, "CustomPalette", "anim.pal");
+    const Palette* palette = customPalette.empty()
+        ? TileSetPalette(TileAt(tileIndex)->tileSet) : PaletteByName(customPalette);
+    const auto image = LoadShp(animation.name + TheaterFileExtension(theaterLetter_), 0, palette);
+    if (!image)
+        return;
+
+    const int x = info.screenX - image->fullWidth / 2 + animation.xOffset +
+        art_.Int(animation.name, "XDrawOffset");
+    const int y = info.screenY - image->fullHeight / 2 + animation.yOffset +
+        art_.Int(animation.name, "YDrawOffset") + 15;
+    SetBlitTag("tileanim", animation.name);
+    const short cellHeight = ctx_->currentCell.height;
+    ctx_->currentCell.height = static_cast<short>(cellHeight + MapLighting::TunnelTileAnimHeightOffset);
+    DrawImage(x, y, image, palette, {}, -10, false, IsCellHidden(*info.cell) ? 128 : 255, nullptr);
+    ctx_->currentCell.height = cellHeight;
+}
+
+std::string SceneRenderer::FinalLoopAnimation(std::string animation) const
+{
+    std::set<std::string> visited;
+    while (art_.Int(animation, "LoopCount", 1) >= 0)
+    {
+        const auto next = art_.String(animation, "Next");
+        if (next.empty())
+            break;
+        if (!visited.insert(next).second)
+            return *visited.begin();
+        animation = next;
+    }
+    return animation;
+}
+
+void SceneRenderer::LoadDamageFires()
+{
+    auto& assets = AssetLayer::Get();
+    const auto* palette = assets.LoadPalette("anim.pal");
+    if (!palette)
+        return;
+    std::istringstream types(rules_.String("General", "DamageFireTypes"));
+    for (std::string type; std::getline(types, type, ',');)
+    {
+        const auto first = type.find_first_not_of(" \t");
+        if (first == std::string::npos)
+            continue;
+        const auto animation = FinalLoopAnimation(type.substr(first, type.find_last_not_of(" \t") - first + 1));
+        const auto artId = art_.String(animation, "Image", animation);
+        const auto file = artId + ".shp";
+        const int frames = ShpFrameCount(file);
+        const int end = std::min(frames, art_.Int(artId, "LoopEnd", frames));
+        for (int frame = art_.Int(artId, "LoopStart", 0); frame < end; ++frame)
+            if (auto image = assets.LoadShpFrame(file, frame, palette); image && image->Valid())
+                damageFireFrames_.push_back(std::move(image));
+    }
+}
+
+void SceneRenderer::DrawDamageFires(const PendingBuildingPart& part, const Cell& cell)
+{
+    if (damageFireFrames_.empty())
+        return;
+
+    static thread_local std::mt19937 random(std::random_device{}());
+    for (size_t i = 0; i < cell.damagedFires.size(); ++i)
+    {
+        const auto offset = art_.String(part.id, "DamageFireOffset" + std::to_string(i));
+        int x, y;
+        if (sscanf_s(offset.c_str(), "%d,%d", &x, &y) != 2)
+            break;
+        int frame = cell.damagedFires[i];
+        if (options_.statePath.empty())
+            frame = std::uniform_int_distribution<int>(0, static_cast<int>(damageFireFrames_.size()) - 1)(random);
+        if (frame < 0 || frame >= static_cast<int>(damageFireFrames_.size()))
+            break;
+        const auto& fire = damageFireFrames_[frame];
+        BlitSHPTransparent(*ctx_, part.anchorX - fire->fullWidth / 2 + x, part.drawY - fire->fullHeight / 2 + y,
+                           *fire, nullptr, 255, {}, -100, false, nullptr);
+    }
+}
+
 void SceneRenderer::DrawAlphaImages()
 {
     for (const auto& entry : alphaImages_)
@@ -1845,6 +2590,41 @@ void SceneRenderer::DrawAlphaImages()
     alphaImages_.clear();
 }
 
+void SceneRenderer::QueueInsignia(const std::string& id, int x, int y, int rank, bool translucent)
+{
+    const char* rankName = rank >= 200 ? "Elite" : rank >= 100 ? "Veteran" : "Rookie";
+    auto file = rules_.String(id, std::string("Insignia.") + rankName);
+    int index;
+    if (file.empty())
+    {
+        if (rank < 100)
+            return;
+        file = "pips";
+        index = rank >= 200 ? 15 : 14;
+    }
+    else
+        index = rules_.Int(id, std::string("InsigniaFrame.") + rankName, rules_.Int(id, "InsigniaFrame"));
+    const auto* palette = AssetLayer::Get().LoadPalette("palette.pal");
+    if (!palette)
+        return;
+    if (auto image = LoadShp(file + ".shp", index, palette))
+    {
+        x += 10 - image->fullWidth / 2;
+        y += 21 - image->fullHeight / 2;
+        insignias_.push_back({std::move(image), x, y, static_cast<uint8_t>(translucent ? 128 : 255)});
+    }
+}
+
+void SceneRenderer::DrawInsignias()
+{
+    for (const auto& item : insignias_)
+    {
+        SetBlitTag("insignia", "");
+        DrawImage(item.x, item.y, item.image, item.image->palette, {}, -100, false, item.alpha, nullptr);
+    }
+    insignias_.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Image loading
 // ---------------------------------------------------------------------------
@@ -1854,6 +2634,8 @@ std::shared_ptr<const IndexedImage> SceneRenderer::LoadShp(const std::string& fi
     std::string key = file;
     key += '#';
     key += std::to_string(frame);
+    key += '#';
+    key += std::to_string(reinterpret_cast<uintptr_t>(palette));
     const auto cached = imageCache_.find(key);
     if (cached != imageCache_.end())
         return cached->second;
@@ -1941,7 +2723,7 @@ void SceneRenderer::DumpMaskPgm(const char* name, const std::vector<uint8_t>& ma
     const int height = crop_.outputH;
     if (static_cast<size_t>(width) * static_cast<size_t>(height) > mask.size())
         return;
-    const std::wstring path = options_.exeDir + L"\\" + std::wstring(name, name + std::strlen(name));
+    const std::wstring path = DiagnosticsPath(std::wstring(name, name + std::strlen(name)).c_str());
     std::FILE* file = nullptr;
     if (::_wfopen_s(&file, path.c_str(), L"wb") != 0 || file == nullptr)
         return;
@@ -1959,7 +2741,7 @@ void SceneRenderer::DumpIndexImage(const std::string& artId, int drawX, int draw
 {
     if (indexDumpCount_ >= 8)
         return;
-    const std::wstring stem = options_.exeDir + L"\\maprender_index";
+    const std::wstring stem = DiagnosticsPath(L"maprender_index");
     const std::wstring pgmPath =
         stem + L"_" + std::to_wstring(indexDumpCount_) + L".pgm";
     std::FILE* pgm = nullptr;
@@ -1970,7 +2752,7 @@ void SceneRenderer::DumpIndexImage(const std::string& artId, int drawX, int draw
     std::fwrite(image.pixels.data(), 1, image.pixels.size(), pgm);
     std::fclose(pgm);
 
-    const std::wstring textPath = options_.exeDir + L"\\maprender_index.txt";
+    const std::wstring textPath = DiagnosticsPath(L"maprender_index.txt");
     std::FILE* text = nullptr;
     if (::_wfopen_s(&text, textPath.c_str(), indexDumpCount_ == 0 ? L"wb" : L"ab") != 0 ||
         text == nullptr)
@@ -2028,9 +2810,11 @@ void SceneRenderer::QueueAlphaImage(int x, int y, const std::shared_ptr<const In
 // ---------------------------------------------------------------------------
 void SceneRenderer::DrawSmudge(int x, int y, const std::string& id, const VisibleCell& info)
 {
+    if (ignoredObjects_.count(id))
+        return;
     const std::string artId = ImageIdOf(rules_, id);
     const std::string imageId = ImageIdOf(art_, artId);
-    const Palette* palette = BasePalette(artId, "iso");
+    const Palette* palette = PaletteByName(art_.String(artId, "Palette", "iso"));
     std::shared_ptr<const IndexedImage> image = LoadObjectShp(imageId, 0, palette, false);
     if (!image)
     {
@@ -2048,6 +2832,8 @@ void SceneRenderer::DrawSmudge(int x, int y, const std::string& id, const Visibl
 void SceneRenderer::DrawTerrainObject(int x, int y, const std::string& id, bool shadow,
                                       const VisibleCell& info)
 {
+    if (ignoredObjects_.count(id))
+        return;
     const int rampType = RampType(scene_.tiles, info.cell->IsoTileTypeIndex(), info.cell->tileSubIndex);
     y += GetRampYOffset(rampType);
     SetBlitTag("terrain", id);   // also tags the shadow record below
@@ -2057,19 +2843,13 @@ void SceneRenderer::DrawTerrainObject(int x, int y, const std::string& id, bool 
     const bool customPalette = art_.Get(artId, "Palette") != nullptr;
     const bool tiberiumTree = rules_.Bool(id, "SpawnsTiberium");
     const int extraLightType = tiberiumTree ? 6 : (customPalette ? 5 : -1);
-    const Palette* palette = BasePalette(artId, "iso");
+    const Palette* palette = PaletteByName(art_.String(artId, "Palette", tiberiumTree ? "unitsno.pal" : "iso"));
 
     if (shadow)
     {
         // Shadow frame, same dest position as the body (MaskShadowPixels adds
         // the blitter's own offsets).
         const std::string file = ResolveObjectShpFile(imageId, false);
-        // Shadow presence: !rules.NoShadow && art.Shadow (default true).
-        if (rules_.Bool(id, "NoShadow") || !art_.Bool(artId, "Shadow", true))
-        {
-            ++shadowSkippedNoFlag_;
-            return;
-        }
         if (const std::shared_ptr<const IndexedImage> shadowImage = LoadShadowFrame(file, 0, palette))
         {
             ++shadowMaskedTerrain_;
@@ -2124,10 +2904,14 @@ void SceneRenderer::DrawTerrainObject(int x, int y, const std::string& id, bool 
         ++debugObjectLines_;
     }
 
-    // Alpha image (smoke / glow) is queued for the tail pass when the model can
-    // name it; LoadAlphaImage needs the art's AlphaImage key.
-    if (art_.Bool(artId, "AlphaImage"))
-        QueueAlphaImage(x - image->fullWidth / 2, y - image->fullHeight / 2, nullptr);
+    if (editor_.Bool("ExtConfigs", "InGameDisplay.AlphaImage", true))
+    {
+        const auto file = rules_.String(id, "AlphaImage");
+        if (!file.empty())
+            if (const auto alpha = LoadShp(file + ".shp", 0, PaletteByName("iso")))
+                QueueAlphaImage(x - alpha->fullWidth / 2,
+                    y - alpha->fullHeight / 2 + (tiberiumTree ? 0 : 12), alpha);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2289,14 +3073,9 @@ void SceneRenderer::MaskObjectShadow(int drawX, int drawY, const IndexedImage& i
                      static_cast<uint8_t>(cellHeight), ctx_->preciseDepth);
 }
 
-// Voxel vehicle image, exactly the CLoadingExt::LoadVehicleOrAircraft recipe:
-//   actFacing = (facing + facings - 2 * facings / 8) % facings
-//   nIndex    = actFacing * 4                    (ExtConfigs::ExtFacings off)
-//   PrepareVXLCache(nIndex, 0, 0, 0, 0, VanillaShadow, tilt, 0/0 tilt dir)
-//   Get[Shadow]ImageFrame -> rect, Get[Shadow]ImageData -> 8-bit indices
-//   paste the rect into a 256x256 canvas (CLoadingExt::VXL_Add/VXL_GetAndClear)
-std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(const std::string& imageId, int nFacing,
-                                                              bool shadow)
+// VoxelDrawer::GetImageData followed by the fixed VXL_Add canvas.
+std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(
+    const std::string& imageId, int facing, int facings, bool shadow, bool mainBody, int fireAngle, int tilt)
 {
     VoxelApi& api = VoxelDll();
     if (!api.ready)
@@ -2321,19 +3100,24 @@ std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(const std::string
         if (AssetLayer::Get().ReadFile("voxels.vpl", bytes) && !bytes.empty())
         {
             api.create();
+            api.setMaxFacing(32);
+            float x = 0.05f, y = 1.0f, z = 0.2f;
+            const auto light = editor_.String("ExtConfigs", "LightingSource", "0.05,1,0.2");
+            sscanf_s(light.c_str(), "%f,%f,%f", &x, &y, &z);
+            api.setLightingSource(x, y, z);
             api.loadVpl(bytes.data());
         }
     }
 
-    const std::string key = imageId + "#" + std::to_string(nFacing) + (shadow ? "#s" : "#b");
+    const unsigned int index = static_cast<unsigned int>(facing * (32 / facings));
+    const bool vanillaShadow = mainBody && !editor_.Bool("ExtConfigs", "InGameDisplay.Shadow.OnGround");
+    const std::string key = imageId + "#" + std::to_string(index) + "#" + std::to_string(fireAngle) +
+        (shadow ? "#s" : "#b") + (vanillaShadow ? "#v" : "#g") + std::to_string(tilt);
     const auto cached = voxelCache_.find(key);
     if (cached != voxelCache_.end())
         return cached->second;
 
-    constexpr int kFacings = 8;    // ExtConfigs::ExtFacings off
     constexpr int kCanvas = 256;   // VXL_GetAndClear's 0x100 x 0x100 plane
-    const int actFacing = ((nFacing % kFacings) + kFacings - 2 * kFacings / 8) % kFacings;
-    const unsigned int index = static_cast<unsigned int>(actFacing) * 4;
 
     std::vector<uint8_t> vxlBytes;
     std::vector<uint8_t> hvaBytes;
@@ -2355,9 +3139,12 @@ std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(const std::string
         return nullptr;
     }
 
-    // VanillaShadow: FA2sp passes mainBody && !InGameDisplay_Shadow_OnGround, and
-    // that FAData switch is absent here, so it is true.
-    api.prepare(index, 0, 0, 0, 0, true, 0.0f, 0.0f);
+    const auto [angle, direction] = VoxelTiltAngles(tilt);
+    if (!api.prepare(index, 0, 0, 0, fireAngle, vanillaShadow, angle, direction))
+    {
+        voxelCache_.emplace(key, nullptr);
+        return nullptr;
+    }
 
     int width = 0;
     int height = 0;
@@ -2412,7 +3199,7 @@ std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(const std::string
             if (pixel != 0)
                 ++nonZero;
         DebugLog("[draw] voxel %-10s facing=%d actFacing=%d index=%u %dx%d+%d+%d nz=%d shadow=%d vanilla=%d\n",
-                 imageId.c_str(), nFacing, actFacing, index, width, height, offsetX, offsetY, nonZero,
+                 imageId.c_str(), facing, facings, index, width, height, offsetX, offsetY, nonZero,
                  shadow ? 1 : 0);
         ++debugObjectLines_;
     }
@@ -2424,25 +3211,227 @@ std::shared_ptr<const IndexedImage> SceneRenderer::RenderVoxel(const std::string
 // ---------------------------------------------------------------------------
 // Buildings
 // ---------------------------------------------------------------------------
+std::pair<IndexedImage, IndexedImage> SceneRenderer::LoadBuildingLayers(
+    const std::string& id, const std::string& artId, int status,
+    const std::string& file, int frame, int facing, int facings, const Palette* basePalette)
+{
+    std::vector<ShapeLayer> layers, shadows;
+    auto& assets = AssetLayer::Get();
+    const Palette* mixed = nullptr;
+    const bool hasShadow = editor_.Bool("ExtConfigs", "InGameDisplay.Shadow", true) &&
+                           !rules_.Bool(id, "NoShadow") && art_.Bool(artId, "Shadow", true);
+    const auto addLayer = [&](const std::string& name, int index, int x, int y, int zAdjust,
+                              bool main, bool shadow, uint8_t opacity, const Palette* custom) {
+        const int count = ShpFrameCount(name);
+        if (!count)
+            return;
+        if (index < 0 || index >= count)
+            index = 0;
+        if (auto image = assets.LoadShpFrame(name, index, custom ? custom : basePalette); image && image->Valid())
+        {
+            layers.push_back({*image, x, y, zAdjust, main, opacity, !custom});
+            auto& latest = layers.back().image;
+            if (custom && !mixed && basePalette)
+            {
+                auto palette = MixAnimationPalette(*basePalette, *custom);
+                mixed = palette.get();
+                animationPalettes_.push_back(std::move(palette));
+                for (size_t i = 0; i + 1 < layers.size(); ++i)
+                    RemapAnimationPalette(layers[i].image, *basePalette, *mixed, true);
+                RemapAnimationPalette(latest, *custom, *mixed, false);
+            }
+            else if (mixed)
+                RemapAnimationPalette(latest, custom ? *custom : *basePalette, *mixed, true);
+        }
+        if (shadow && hasShadow)
+            if (auto image = assets.LoadShpFrame(name, index + count / 2, basePalette); image && image->Valid())
+                shadows.push_back({*image, x, y});
+    };
+    const auto addAnimation = [&](const std::string& animation, int index, int x, int y, int zAdjust,
+                                   bool shadow, bool bib, const Palette* custom) {
+        const auto stem = ImageIdOf(art_, animation);
+        const auto location = Upper(assets.Locate(stem + ".shp").source);
+        const bool newTheater = bib || art_.Bool(stem, "NewTheater", art_.Bool(animation, "NewTheater")) ||
+            location.find("RA2MD.MIX") != std::string::npos || location.find("RA2.MIX") != std::string::npos;
+        const auto name = ResolveObjectShpFile(stem, newTheater, newTheater);
+        const int opacity = std::clamp(255 - art_.Int(animation, "Translucency") * 256 / 100, 0, 255);
+        addLayer(name, index, x, y, zAdjust, false, shadow, static_cast<uint8_t>(opacity), custom);
+    };
+
+    const auto bib = art_.String(artId, "BibShape");
+    if (status != kGbinRubble && !bib.empty())
+        addAnimation(bib, status == kGbinDamaged ? 1 : 0, 0, 0, 1000000000, true, true, nullptr);
+
+    const int count = ShpFrameCount(file);
+    const bool powerUp = !rules_.String(id, "PowersUpBuilding").empty();
+    if (frame >= (powerUp ? count : count / 2))
+        frame = 0;
+    addLayer(file, frame, 0, 0, 0, true, true, 255, nullptr);
+
+    if (status != kGbinRubble)
+    {
+        static constexpr std::pair<const char*, const char*> keys[] = {
+            {"IdleAnim", "IgnoreIdleAnim"}, {"ActiveAnim", "IgnoreActiveAnim1"},
+            {"ActiveAnimTwo", "IgnoreActiveAnim2"}, {"ActiveAnimThree", "IgnoreActiveAnim3"},
+            {"ActiveAnimFour", "IgnoreActiveAnim4"}, {"SuperAnim", "IgnoreSuperAnim1"},
+            {"SuperAnimTwo", "IgnoreSuperAnim2"}, {"SuperAnimThree", "IgnoreSuperAnim3"},
+            {"SuperAnimFour", "IgnoreSuperAnim4"},
+        };
+        for (const auto& [baseKey, ignoreSection] : keys)
+        {
+            if (editor_.Bool(ignoreSection, id))
+                continue;
+            const std::string key(baseKey);
+            auto anim = art_.String(artId, key);
+            if (status == kGbinDamaged)
+                anim = art_.String(artId, key + "Damaged", anim);
+            if (status == kGbinGarrisonDamaged)
+                anim = art_.String(artId, key + "Damaged");
+            if (anim.empty())
+                continue;
+            anim = FinalLoopAnimation(std::move(anim));
+            int x = art_.Int(anim, "XDrawOffset"), y = art_.Int(anim, "YDrawOffset");
+            if (key == "IdleAnim" || key.find("ActiveAnim") != std::string::npos)
+            {
+                x += art_.Int(artId, key + "X");
+                y += art_.Int(artId, key + "Y");
+            }
+            const Palette* custom = nullptr;
+            if (!art_.Bool(anim, "ShouldUseCellDrawer", true))
+                custom = assets.LoadPalette(FullPaletteName(art_.String(anim, "CustomPalette", "anim.pal"), theaterLetter_));
+            addAnimation(anim, art_.Int(anim, "LoopStart"), x, y, art_.Int(artId, key + "ZAdjust"),
+                         art_.Bool(anim, "Shadow"), false, custom);
+        }
+    }
+
+    const bool adjustAnimations = editor_.Bool("ExtConfigs", "InGameDisplay.AnimAdjust", true);
+    const Palette* palette = mixed ? mixed : basePalette;
+    auto body = UnionShapeLayers(layers, palette, adjustAnimations, false);
+    auto shadow = UnionShapeLayers(shadows, basePalette, false, true);
+    if (status == kGbinRubble || !(rules_.Bool(id, "TurretAnimIsVoxel") || rules_.Bool(id, "Turret")))
+        return {std::move(body), std::move(shadow)};
+
+    const bool damaged = status == kGbinDamaged;
+    const auto turretKey = damaged && rules_.Get(id, "TurretAnimDamaged") ? "TurretAnimDamaged" : "TurretAnim";
+    const auto name = rules_.String(id, turretKey, id + "TUR");
+    const int x = rules_.Int(id, "TurretAnimX");
+    const int y = rules_.Int(id, "TurretAnimY");
+    const int voxelFacing = (facings + 5 * facings / 8 - facing) % facings;
+    const int front = (facings + 7 * facings / 8 - facing) % facings;
+    const bool barrelInFront = front >= facings / 8 && front < 5 * facings / 8;
+    const int fireAngle = rules_.Int(id, "FireAngle", 10);
+    layers.clear();
+    shadows.clear();
+    if (body.Valid())
+        layers.push_back({std::move(body)});
+    if (shadow.Valid())
+        shadows.push_back({std::move(shadow)});
+
+    if (rules_.Bool(id, "TurretAnimIsVoxel"))
+    {
+        auto barrelName = Upper(name);
+        if (barrelName.size() >= 3 && barrelName.compare(barrelName.size() - 3, 3, "TUR") == 0)
+            barrelName.replace(barrelName.size() - 3, 3, "BARL");
+        else
+            barrelName = id + "BARL";
+        const auto barrel = RenderVoxel(barrelName, voxelFacing, facings, false, true, fireAngle);
+        const int turretAngle = barrel || Upper(name).find("TUR") != std::string::npos ? 0 : fireAngle;
+        if (const auto turret = RenderVoxel(name, voxelFacing, facings, false, true, turretAngle))
+        {
+            IndexedImage combined;
+            combined.fullWidth = combined.fullHeight = 256;
+            combined.pixels.assign(256 * 256, 0);
+            const auto offsetKey = std::to_string((15 - facing * 8 / facings) % 8);
+            const auto add = [&](const auto& part, const char* section) {
+                AddVoxelPart(combined, part, editor_.Int(section, id + "X" + offsetKey),
+                    editor_.Int(section, id + "Y" + offsetKey));
+            };
+            if (barrelInFront)
+                add(turret, "BuildingVoxelTurretsRA2");
+            add(barrel, "BuildingVoxelBarrelsRA2");
+            if (!barrelInFront)
+                add(turret, "BuildingVoxelTurretsRA2");
+            combined.Rebuild();
+            layers.push_back({std::move(combined), x, y});
+        }
+    }
+    else
+    {
+        const auto barrel = rules_.Bool(id, "BarrelAnimIsVoxel")
+            ? RenderVoxel(rules_.String(id, "VoxelBarrelFile"), voxelFacing, facings, false, true, fireAngle) : nullptr;
+        if (barrel && !barrelInFront)
+            layers.push_back({*barrel, x, y});
+        const int artFacings = art_.Int(name, "Facings", 32);
+        const int idle = rules_.Int(id, "TurretAnim.IdleFrames", 1);
+        const int index = art_.Int(name, "LoopStart") + facing * artFacings / facings * idle;
+        addAnimation(name, index, x, y, 0, art_.Bool(name, "Shadow", true), false, nullptr);
+        if (barrel && barrelInFront)
+            layers.push_back({*barrel, x, y});
+    }
+    return {UnionShapeLayers(layers, palette, false, false), UnionShapeLayers(shadows, basePalette, false, true)};
+}
+
 void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const Cell& cell)
 {
     const std::string id = building.typeId;
-    if (options_.ignoreObjects && rules_.Bool(id, "InvisibleInGame"))
+    if (ignoredObjects_.count(id))
     {
         ++buildingsSkipped_;
         return;
     }
 
     const std::string artId = ImageIdOf(rules_, id);
+    const bool turret = rules_.Bool(id, "Turret") || rules_.Bool(id, "TurretAnimIsVoxel");
+    const int facingCount = turret ? (editor_.Bool("ExtConfigs", "ExtFacings") ? 32 : 8) : 1;
+    const auto foundation = ReadFoundation(art_, id, artId);
+    const int rampType = RampType(scene_.tiles, cell.IsoTileTypeIndex(), cell.tileSubIndex);
+    const int x1 = ScreenX(building.x, building.y, scene_.map.wph) - crop_.drawOffsetX;
+    int y1 = 15 * (building.x + building.y) - 15 * cell.height - crop_.drawOffsetY;
+    y1 += GetRampYOffset(rampType);
+    if (building.poweredOn && editor_.Bool("ExtConfigs", "InGameDisplay.AlphaImage", true))
+    {
+        const auto alphaName = rules_.String(id, "AlphaImage");
+        if (!alphaName.empty())
+        {
+            const auto alphaFile = alphaName + ".shp";
+            const int frames = ShpFrameCount(alphaFile);
+            int alphaFacings = 1;
+            while (alphaFacings < 256 && alphaFacings * 2 <= frames)
+                alphaFacings *= 2;
+            const int facing = static_cast<uint8_t>(building.facing) * facingCount / 256;
+            const int index = facing * alphaFacings / facingCount;
+            if (const auto alpha = LoadShp(alphaFile, index, PaletteByName("iso")))
+                QueueAlphaImage(x1 - alpha->fullWidth / 2 + (foundation.realWidth - foundation.realHeight) * 15,
+                    y1 - alpha->fullHeight / 2 + (foundation.realWidth + foundation.realHeight) * 15 / 2, alpha);
+        }
+    }
+
+    const auto type = scene_.buildingLighting.find(id);
+    const bool hidden = type != scene_.buildingLighting.end() ? type->second.invisibleInGame
+                                                             : rules_.Bool(id, "InvisibleInGame");
+    if (hidden && !options_.invisibleInGame)
+    {
+        ++buildingsSkipped_;
+        return;
+    }
+
     const bool isTerrainPalette = art_.Bool(artId, "TerrainPalette");
     const bool wall = rules_.Bool(id, "Wall");
     const bool gate = rules_.Bool(id, "Gate");
     const int loopStart = art_.Int(artId, "LoopStart", 0);
     const int techLevel = rules_.Int(id, "TechLevel");
     const bool bunker = rules_.Bool(id, "CanOccupyFire");
-    const bool turret = rules_.Bool(id, "Turret") || rules_.Bool(id, "TurretAnimIsVoxel");
-    const int facingCount = turret ? 8 : 1;
-
+    bool preOccupied = false;
+    if (rules_.Bool(id, "CanBeOccupied"))
+    {
+        const auto payload = rules_.String(id, "InitialPayload.Types");
+        const auto first = IniFile::Upper(payload.substr(0, payload.find(',')));
+        if (!first.empty())
+            if (const auto* types = rules_.Entries("InfantryTypes"))
+                preOccupied = std::any_of(types->begin(), types->end(), [&first](const auto& entry) {
+                    return IniFile::Upper(entry.second) == first;
+                });
+    }
     int nFacing = 0;
     if (facingCount > 1)
     {
@@ -2474,21 +3463,18 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
     }
 
     // Frame per state (CLoadingExt::LoadBuilding_Normal/_Damaged/_Rubble).
-    int normalFrame = gate ? 0 : loopStart;
+    const int normalFrame = gate ? 0 : loopStart + (preOccupied ? 2 : 0);
     int frame = normalFrame;
     std::string paletteName = art_.String(artId, "Palette", isTerrainPalette ? "iso" : "unit");
     switch (status)
     {
     case kGbinDamaged:
         frame = gate ? art_.Int(artId, "GateStages", 0) + 1
-                     : (wall ? loopStart - 1 : loopStart + 1 + (bunker && techLevel > -1 ? 2 : 0));
+                     : loopStart + 1 + (preOccupied && techLevel > -1 ? 2 : 0) - (wall ? 1 : 0);
         break;
     case kGbinRubble:
         frame = loopStart + 3;
         paletteName = art_.String(artId, "RubblePalette", "iso");
-        break;
-    case kGbinGarrisonDamaged:
-        frame = loopStart + 2;
         break;
     default:
         frame = normalFrame;
@@ -2502,22 +3488,11 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
     // CLoadingExt::GetBuildingFileID: art Image=, then the theatre letter, then
     // the generic letter, then the plain name.
     const std::string imageId = ImageIdOf(art_, artId);
-    const Palette* basePalette = PaletteByName(paletteName);
-
-    std::string file;
-    int frameUsed = frame;
-    std::shared_ptr<const IndexedImage> image =
-        LoadObjectImage(imageId, frame, basePalette, true, &file, &frameUsed, true);
-    frame = frameUsed;
-    if (!image && status != kGbinNormal)
-    {
-        // Damaged / rubble frames do not exist for every building (the editor
-        // clamps them to the normal frame as well); fall back to the body.
-        image = LoadObjectImage(imageId, normalFrame, basePalette, true, &file, &frameUsed, true);
-        frame = frameUsed;
-        status = kGbinNormal;
-    }
-    if (!image)
+    const std::string file = ResolveObjectShpFile(imageId, true, true);
+    auto [trimmed, trimmedShadow] = LoadBuildingLayers(id, artId, status, file, frame,
+        nFacing, facingCount, PaletteByName(paletteName));
+    const Palette* basePalette = trimmed.palette;
+    if (!trimmed.Valid())
     {
         ++buildingsSkipped_;
         DebugLog("[draw] building %s (%d,%d) status %d frame %d: no image (id %s)\n", id.c_str(),
@@ -2525,28 +3500,10 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
         return;
     }
 
-    IndexedImage trimmed = *image;
     TrimImageEdges(trimmed);
 
-    int width = 1;
-    int height = 1;
-    BuildingDims(art_, artId, width, height);
-
     std::vector<IndexedImage> strips;
-    SplitBuildingStrips(trimmed, width, height, strips);
-
-    // Shadow strips: the shadow frame has the same geometry, so it is clipped
-    // the same way and masked at the same draw position (loop 3, under
-    // everything loop 4 draws).
-    std::vector<IndexedImage> shadowStrips;
-    const bool shadowEnabled = !rules_.Bool(id, "NoShadow") && art_.Bool(artId, "Shadow", true);
-    if (shadowEnabled)
-        if (const std::shared_ptr<const IndexedImage> shadow = LoadShadowFrame(file, frame, basePalette))
-    {
-        IndexedImage trimmedShadow = *shadow;
-        TrimImageEdges(trimmedShadow);
-        SplitBuildingStrips(trimmedShadow, width, height, shadowStrips);
-    }
+    SplitBuildingStrips(trimmed, foundation, strips);
 
     const Bgr houseColor = ToBgr(building.house);
     // DrawBuilding: GetObjectPalette(clips[0]->pPalette, color,
@@ -2610,10 +3567,13 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
             }
         }
     }
-    const int rampType = RampType(scene_.tiles, cell.IsoTileTypeIndex(), cell.tileSubIndex);
-    const int x1 = ScreenX(building.x, building.y, scene_.map.wph) - crop_.drawOffsetX;
-    int y1 = 15 * (building.x + building.y) - 15 * cell.height - crop_.drawOffsetY;
-    y1 += GetRampYOffset(rampType);
+    QueueInsignia(id, x1, y1 + (foundation.width + foundation.height - 2) * 15 / 2, 0);
+    if (trimmedShadow.Visible())
+    {
+        TrimImageEdges(trimmedShadow);
+        MaskObjectShadow(x1 - trimmedShadow.fullWidth / 2, y1 - trimmedShadow.fullHeight / 2,
+                         trimmedShadow, cell.height, shadowMaskBuildingInfantry_);
+    }
 
     int nonZero = 0;
     for (uint8_t pixel : trimmed.pixels)
@@ -2638,15 +3598,25 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
         ++debugObjectLines_;
     }
 
+    bool objectsOnFoundation = false;
+    for (const auto& [dx, dy] : foundation.occupied)
+    {
+        if (const auto* occupied = scene_.map.At(building.x + dx, building.y + dy))
+            if (occupied->unit >= 0 || occupied->aircraft >= 0 || occupied->infantry[0] >= 0 ||
+                occupied->infantry[1] >= 0 || occupied->infantry[2] >= 0)
+            {
+                objectsOnFoundation = true;
+                break;
+            }
+    }
     for (size_t i = 0; i < strips.size(); ++i)
     {
         const int index = static_cast<int>(i);
-        const int coordX = index < width ? height - 1 : height + width - 2 - index;
-        const int coordY = index < width ? index : width - 1;
+        const auto [coordX, coordY] = foundation.bottom[i];
         const int targetX = building.x + coordX;
         const int targetY = building.y + coordY;
         int targetPos = scene_.map.CoordIndex(building.x, building.y);
-        if (scene_.map.IsCoordInMap(targetX, targetY) && scene_.map.At(targetX, targetY) != nullptr)
+        if (!objectsOnFoundation && scene_.map.IsCoordInMap(targetX, targetY))
             targetPos = scene_.map.CoordIndex(targetX, targetY);
 
         PendingBuildingPart part;
@@ -2655,297 +3625,451 @@ void SceneRenderer::CollectBuildingParts(const BuildingRecord& building, const C
         part.id = artId;
         part.drawX = x1 - part.image->clip.fullWidth / 2 + part.image->clip.leftOffset;
         part.drawY = y1;
+        part.anchorX = x1;
+        part.hasFire = index == foundation.width - 1 && status == kGbinDamaged &&
+                       (!bunker || techLevel < 0 || strength < conditionRed);
         buildingParts_[targetPos].push_back(std::move(part));
         ++buildingStripsQueued_;
 
-        if (i < shadowStrips.size() && shadowEnabled)
-        {
-            const IndexedImage& shadowStrip = shadowStrips[i];
-            MaskObjectShadow(x1 - shadowStrip.clip.fullWidth / 2 + shadowStrip.clip.leftOffset,
-                             y1 - shadowStrip.fullHeight / 2, shadowStrip, cell.height,
-                             shadowMaskBuildingInfantry_);
-        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Units
 // ---------------------------------------------------------------------------
+std::shared_ptr<const IndexedImage> SceneRenderer::LoadVehicleImage(
+    const std::string& id, int rawFacing, int rampType, bool shadow, const Palette*& palette)
+{
+    if (shadow && rules_.Bool(id, "NoShadow"))
+        return nullptr;
+    const auto artId = ImageIdOf(rules_, id);
+    const auto imageId = rules_.Bool("General", "ArtImageSwap") ? ImageIdOf(art_, artId) : artId;
+    palette = PaletteByName(art_.String(artId, "Palette", "unit"));
+    const bool extended = editor_.Bool("ExtConfigs", "ExtFacings");
+    const bool hasTurret = rules_.Bool(id, "Turret");
+    if (!art_.Bool(artId, "Voxel"))
+    {
+        int facings = std::clamp(art_.Int(artId, "Facings", 8), 1, 256);
+        facings = facings < 8 ? 1 : (facings + 7) / 8 * 8;
+        const int targetFacings = (extended || facings == 1) ? facings : 8;
+        const int rotation = editor_.Int("ExtConfigs", "SHPVehicle.FacingOffset", 1) * targetFacings / 8;
+        const int initial = static_cast<uint8_t>(rawFacing) * targetFacings / 256;
+        const int turned = (initial + rotation % targetFacings + targetFacings) % targetFacings;
+        const bool standing = art_.Get(artId, "StandingFrames") != nullptr;
+        const int walkFrames = art_.Int(artId, "WalkFrames", 1);
+        const int start = art_.Int(artId, standing ? "StartStandFrame" : "StartWalkFrame");
+        const int step = standing ? art_.Int(artId, "StandingFrames", 1) : walkFrames;
+        const int index = start + (turned * facings / targetFacings) * step;
+        const std::string file = imageId + ".shp";
+        auto image = shadow ? LoadShadowFrame(file, index, palette) : LoadShp(file, index, palette);
+        if (!hasTurret)
+            return image;
+        const auto separate = imageId + "tur.shp";
+        const bool separateTurret = AssetLayer::Get().HasFile(separate);
+        const std::string& turretFile = separateTurret ? separate : file;
+        const int turretIndex = turned * 32 / targetFacings + (separateTurret ? 0 : facings * walkFrames);
+        auto turret = shadow ? LoadShadowFrame(turretFile, turretIndex, palette)
+                             : LoadShp(turretFile, turretIndex, palette);
+        if (!turret)
+            return image;
+        std::vector<ShapeLayer> layers;
+        if (image)
+            layers.push_back({*image});
+        layers.push_back({*turret});
+        return std::make_shared<const IndexedImage>(UnionShapeLayers(layers, palette, false, shadow));
+    }
+
+    const int facings = extended ? 32 : 8;
+    const int facing = static_cast<uint8_t>(rawFacing) * facings / 256;
+    const int actualFacing = (facing + facings - 2 * facings / 8) % facings;
+    const int tilt = editor_.Bool("ExtConfigs", "ExtTilts") ? VoxelTilt(rampType) : 0;
+    auto body = RenderVoxel(imageId, actualFacing, facings, shadow, true, 0, tilt);
+    const bool turretShadow = art_.Bool(artId, "TurretShadow", rules_.Bool("AudioVisual", "DrawTurretShadow"));
+    if (!hasTurret || (shadow && !turretShadow))
+        return body;
+
+    const std::string key = "vehicle#" + id + "#" + std::to_string(facing) + "#" + std::to_string(tilt) +
+        (shadow ? "#s" : "#b");
+    auto [entry, inserted] = voxelCache_.try_emplace(key, nullptr);
+    if (!inserted)
+        return entry->second;
+    auto& cached = entry->second;
+    const int fireAngle = rules_.Int(id, "FireAngle", 10);
+    auto turret = RenderVoxel(imageId + "tur", actualFacing, facings, shadow, !shadow, 0, tilt);
+    auto barrel = RenderVoxel(imageId + "barl", actualFacing, facings, shadow, !shadow, fireAngle, tilt);
+    if (!turret && !barrel)
+        return cached = body;
+
+    auto combined = std::make_shared<IndexedImage>();
+    if (body)
+        *combined = *body;
+    else
+    {
+        combined->fullWidth = combined->fullHeight = 256;
+        combined->pixels.assign(256 * 256, 0);
+    }
+    const auto suffix = std::to_string(facing);
+    const int turretX = editor_.Int("VehicleVoxelTurretsRA2", id + "X" + suffix);
+    const int turretY = editor_.Int("VehicleVoxelTurretsRA2", id + "Y" + suffix);
+    const int barrelX = editor_.Int("VehicleVoxelBarrelsRA2", id + "X" + suffix);
+    const int barrelY = editor_.Int("VehicleVoxelBarrelsRA2", id + "Y" + suffix);
+    const bool barrelInFront = art_.Bool(artId, "BarrelOverTurret") ||
+        (facing >= facings / 8 && facing < 5 * facings / 8);
+    const int turretCount = 1 + std::clamp(art_.Int(artId, "ExtraTurretCount"), 0, 64);
+    const int barrelCount = std::clamp(art_.Int(artId, "ExtraBarrelCount"), 0, 64);
+    for (int i = 0; i < turretCount; ++i)
+    {
+        int f = 0, l = 0, h = 0;
+        const auto offsetKey = i == 0 ? std::string("TurretOffset") : "ExtraTurretOffset" + std::to_string(i - 1);
+        const auto offset = art_.String(artId, offsetKey);
+        sscanf_s(offset.c_str(), "%d,%d,%d", &f, &l, &h);
+        const auto [tx, ty] = VehicleTurretOffset(f, l, h, actualFacing, facings, tilt);
+        if (barrelInFront)
+            AddVoxelPart(*combined, turret, tx + turretX, ty + turretY);
+        if (barrel)
+        {
+            for (int j = 0; j <= barrelCount; ++j)
+            {
+                const auto barrelKey = j == 0 ? std::string("BarrelOffset") : "ExtraBarrelOffset" + std::to_string(j - 1);
+                const auto [bx, by] = VehicleTurretOffset(f, l + art_.Int(artId, barrelKey), h,
+                    actualFacing, facings, tilt);
+                AddVoxelPart(*combined, barrel, bx + barrelX, by + barrelY);
+            }
+        }
+        if (!barrelInFront)
+            AddVoxelPart(*combined, turret, tx + turretX, ty + turretY);
+    }
+    combined->Rebuild();
+    cached = combined;
+    return combined;
+}
+
 void SceneRenderer::DrawUnit(int x, int y, const UnitRecord& unit, const Cell& cell,
                              const VisibleCell& info, bool shadow)
 {
+    const auto& id = unit.typeId;
+    if (ignoredObjects_.count(id))
+        return;
+    const bool cloakable = rules_.Bool(id, "Cloakable") &&
+        (!options_.currentLayers || editor_.Bool("ExtConfigs", "InGameDisplay.Cloakable"));
+    if (shadow && cloakable)
+        return;
     const int rampType = RampType(scene_.tiles, cell.IsoTileTypeIndex(), cell.tileSubIndex);
     y += GetRampYOffset(rampType);
-
-    const std::string artId = ImageIdOf(rules_, unit.typeId);
-    const std::string imageId = ArtImageIdFor(rules_, art_, unit.typeId);
-    if (imageId.empty())
-        return;
-    const int facingCount = std::max(1, art_.Int(artId, "Facings", 8));
-    const int nFacing = (unit.facing * facingCount / 256) % facingCount;
-
-    // Voxel vehicles go through CncVxlRenderText.dll (the same rasteriser the
-    // editor uses) instead of the SHP path. The DLL output is a 256x256 canvas
-    // whose centre is the cell anchor, exactly like CLoadingExt's VXL_Add /
-    // VXL_GetAndClear pair, so the draw offset is FullWidth/2 = 128.
-    if (art_.Bool(artId, "Voxel"))
+    const int land = LandType(cell.IsoTileTypeIndex(), cell.tileSubIndex);
+    const bool water = editor_.Bool("ExtConfigs", "InGameDisplay.Water", true) &&
+        (land == 9 || land == 10) && unit.isAboveGround != "1";
+    std::string alternate;
+    if (water)
+        alternate = rules_.String(id, "WaterImage");
+    if (editor_.Bool("ExtConfigs", "InGameDisplay.Damage", true))
     {
-        if (shadow && rules_.Bool(unit.typeId, "NoShadow"))
-            return;
-        const std::shared_ptr<const IndexedImage> image = RenderVoxel(imageId, nFacing, shadow);
-        if (!image)
-            return;
-        if (shadow)
-        {
-            MaskObjectShadow(x - image->fullWidth / 2, y - image->fullHeight / 2 + 15, *image,
-                             cell.height, shadowMaskBuildingInfantry_);
-            return;
-        }
-        const int lift = unit.isAboveGround == "1" ? 60 : 0;
-        SetBlitTag("unit", imageId);
-        DrawImage(x - image->fullWidth / 2, y - image->fullHeight / 2 + 15 - lift, image,
-                  BasePalette(artId, "unit"), ToBgr(unit.house), 0, true, 255,
-                  info.aroundRedrawCell ? &objectOverlapMask_ : nullptr);
-        return;
+        if (unit.health < static_cast<int>((scene_.rules.conditionRed + 0.001f) * 256))
+            alternate = rules_.String(id, water ? "WaterImage.ConditionRed" : "Image.ConditionRed");
+        else if (unit.health < static_cast<int>((scene_.rules.conditionYellow + 0.001f) * 256))
+            alternate = rules_.String(id, water ? "WaterImage.ConditionYellow" : "Image.ConditionYellow");
     }
+    if (unit.status == "Unload" && editor_.Bool("ExtConfigs", "InGameDisplay.Deploy", true))
+        alternate = rules_.String(id, "UnloadingClass");
 
-    if (shadow)
-        return;   // shadow frame index not available, see the report
-
-    std::shared_ptr<const IndexedImage> image = LoadObjectImage(
-        imageId, nFacing, BasePalette(artId, "unit"), true, nullptr, nullptr, true);
+    const auto locomotor = rules_.String(id, "Locomotor");
+    const bool hover = rules_.String(id, "SpeedType") == "Hover" &&
+        (locomotor == "Hover" || locomotor == "{4A582742-9839-11d1-B709-00A024DDAFD1}");
+    const Palette* palette = nullptr;
+    const auto& type = alternate.empty() ? id : alternate;
+    const auto image = LoadVehicleImage(type, unit.facing, !shadow && hover ? 0 : rampType, shadow, palette);
     if (!image)
         return;
 
-    const int lift = unit.isAboveGround == "1" ? 60 : 0;
-    SetBlitTag("unit", imageId);
-    DrawImage(x - image->fullWidth / 2, y - image->fullHeight / 2 + 15 - lift, image,
-              BasePalette(artId, "unit"), ToBgr(unit.house), 0, true, 255,
+    const bool bridge = editor_.Bool("ExtConfigs", "InGameDisplay.Bridge", true) && unit.isAboveGround == "1";
+    const int hovering = !shadow && hover && editor_.Bool("ExtConfigs", "InGameDisplay.Hover", true) ? 10 : 0;
+    if (!shadow)
+        QueueInsignia(id, x, y - (bridge ? 60 : 0) - hovering, unit.veterancy);
+    x -= image->fullWidth / 2;
+    y += 15 - image->fullHeight / 2 - (bridge ? 60 : 0) - hovering;
+    SetBlitTag("unit", type);
+    if (shadow)
+    {
+        static const Palette shadowPalette{};
+        DrawImage(x, y, image, &shadowPalette, {}, -200, false, 128, nullptr);
+        return;
+    }
+    DrawImage(x, y, image, palette, ToBgr(unit.house), 0, true, cloakable ? 128 : 255,
               info.aroundRedrawCell ? &objectOverlapMask_ : nullptr);
 }
 
 void SceneRenderer::DrawInfantry(int x, int y, const InfantryRecord& infantry, const Cell& cell,
                                  const VisibleCell& info, bool shadow)
 {
+    const auto& id = infantry.typeId;
+    if (ignoredObjects_.count(id))
+        return;
+    const bool cloakable = rules_.Bool(id, "Cloakable") &&
+        (!options_.currentLayers || editor_.Bool("ExtConfigs", "InGameDisplay.Cloakable"));
+    if (shadow && cloakable)
+        return;
     const int rampType = RampType(scene_.tiles, cell.IsoTileTypeIndex(), cell.tileSubIndex);
     const int nFacing = 7 - (infantry.facing / 32) % 8;
 
-    const std::string artId = ImageIdOf(rules_, infantry.typeId);
-    std::string imageId = ImageIdOf(art_, artId);
-    if (rules_.Bool(infantry.typeId, "AlternateTheaterArt"))
+    const std::string artId = ImageIdOf(rules_, id);
+    std::string imageId = rules_.Bool("General", "ArtImageSwap") ? ImageIdOf(art_, artId) : artId;
+    if (rules_.Bool(id, "AlternateTheaterArt") ||
+        (theaterLetter_ == 'A' && rules_.Bool(id, "AlternateArcticArt")))
         imageId += theaterLetter_;
+    if (!art_.HasSection(imageId))
+        imageId = artId;
 
-    const std::string sequence = art_.String(imageId, "Sequence", "");
-    const std::string guard = art_.String(sequence, "Guard", "0,1,1");
+    const std::string sequence = art_.String(imageId, "Sequence");
+    const int land = LandType(cell.IsoTileTypeIndex(), cell.tileSubIndex);
+    const bool swim = editor_.Bool("ExtConfigs", "InGameDisplay.Water", true) &&
+        (land == 9 || land == 10) && infantry.isAboveGround != "1" &&
+        rules_.String(id, "MovementZone") == "AmphibiousDestroyer" && art_.Get(sequence, "Swim");
+    const bool deployed = editor_.Bool("ExtConfigs", "InGameDisplay.Deploy", true) &&
+        infantry.status == "Unload" && rules_.Bool(id, "Deployer") && art_.Get(sequence, "Deployed");
+    const std::string frames = art_.String(sequence, swim ? "Swim" : deployed ? "Deployed" : "Guard", "0,1,1");
     int frameStart = 0;
     int frameCount = 1;
     int frameStep = 1;
-    sscanf_s(guard.c_str(), "%d,%d,%d", &frameStart, &frameCount, &frameStep);
-    (void)frameCount;
+    sscanf_s(frames.c_str(), "%d,%d,%d", &frameStart, &frameCount, &frameStep);
     const int frame = frameStart + nFacing * frameStep;
-if (debugLog_ != nullptr && debugObjectLines_ < 400)
-{
-    DebugLog("[draw] infantry %-10s art=%-10s seq=%s guard=%s facing=%d frame=%d\n",
-             infantry.typeId.c_str(), imageId.c_str(), sequence.c_str(), guard.c_str(), nFacing,
-             frame);
-    ++debugObjectLines_;
-}
-
-    if (shadow)
-        return;   // shadow frame index not available, see the report
-
-    const Palette* palette = BasePalette(artId, "unit");
-    std::shared_ptr<const IndexedImage> image =
-        LoadObjectImage(imageId, frame, palette, true, nullptr, nullptr, true);
-    if (debugLog_ != nullptr && debugObjectLines_ < 400)
-    {
-        int nonZero = 0;
-        if (image)
-            for (uint8_t px : image->pixels)
-                if (px != 0)
-                    ++nonZero;
-        DebugLog("[draw] infantry %-10s loaded=%d %dx%d nz=%d frame=%d pal=%s\n",
-                 infantry.typeId.c_str(), image ? 1 : 0,
-                 image ? image->fullWidth : 0, image ? image->fullHeight : 0, nonZero, frame,
-                 palette != nullptr ? "ok" : "null");
-        ++debugObjectLines_;
-    }
+    if (shadow && !swim && rules_.Bool(id, "NoShadow"))
+        return;
+    const Palette* palette = PaletteByName(art_.String(artId, "Palette", "unit"));
+    const std::string file = imageId + ".shp";
+    const auto image = shadow ? LoadShadowFrame(file, frame, palette) : LoadShp(file, frame, palette);
     if (!image)
         return;
 
-    int x1 = x;
-    int y1 = y;
-    OffsetInfantrySubcell(x1, y1, infantry.subCell);
-    if (infantry.isAboveGround == "1")
-        y1 -= 60;
-
-    const bool infantryRemap = art_.Bool(artId, "Remapable", true);
+    OffsetInfantrySubcell(x, y, infantry.subCell, rampType);
+    const bool onBridge = editor_.Bool("ExtConfigs", "InGameDisplay.Bridge", true) &&
+        infantry.isAboveGround == "1";
+    if (onBridge)
+        y -= 60;
+    if (!shadow)
+        QueueInsignia(id, x - 5, y - 19, infantry.veterancy);
+    x -= image->fullWidth / 2;
+    y -= image->fullHeight / 2;
     SetBlitTag("infantry", imageId);
-    DrawImage(x1 - image->fullWidth / 2, y1 - image->fullHeight / 2 + 15, image, palette,
-              ToBgr(infantry.house), 1, infantryRemap, 255,
+    if (shadow)
+    {
+        MaskObjectShadow(x, y, *image, cell.height, shadowMaskBuildingInfantry_);
+        return;
+    }
+    const short height = ctx_->currentCell.height;
+    if (onBridge)
+        ctx_->currentCell.height = static_cast<short>(std::min(14, height + 4));
+    DrawImage(x, y, image, palette, ToBgr(infantry.house), 1, true, cloakable ? 128 : 255,
               info.aroundRedrawCell ? &objectOverlapMask_ : nullptr);
-    (void)rampType;
+    ctx_->currentCell.height = height;
 }
 
 void SceneRenderer::DrawAircraft(int x, int y, const UnitRecord& aircraft, const Cell& cell,
                                  const VisibleCell& info, bool shadow)
 {
+    const auto& id = aircraft.typeId;
+    if (shadow || ignoredObjects_.count(id))
+        return;
     const int rampType = RampType(scene_.tiles, cell.IsoTileTypeIndex(), cell.tileSubIndex);
     y += GetRampYOffset(rampType);
-
-    const std::string artId = ImageIdOf(rules_, aircraft.typeId);
-    const std::string imageId = ArtImageIdFor(rules_, art_, aircraft.typeId);
-    if (imageId.empty())
-        return;
-    const int facingCount = std::max(1, art_.Int(artId, "Facings", 8));
-    const int nFacing = (aircraft.facing * facingCount / 256) % facingCount;
-
-    if (shadow)
-        return;
-
-    const Palette* palette = BasePalette(artId, "unit");
-    std::shared_ptr<const IndexedImage> image =
-        LoadObjectImage(imageId, nFacing, palette, true, nullptr, nullptr, true);
-
+    std::string alternate;
+    if (editor_.Bool("ExtConfigs", "InGameDisplay.Damage", true))
+    {
+        if (aircraft.health < static_cast<int>((scene_.rules.conditionRed + 0.001f) * 256))
+            alternate = rules_.String(id, "Image.ConditionRed");
+        else if (aircraft.health < static_cast<int>((scene_.rules.conditionYellow + 0.001f) * 256))
+            alternate = rules_.String(id, "Image.ConditionYellow");
+    }
+    const auto& type = alternate.empty() ? id : alternate;
+    const Palette* palette = nullptr;
+    const auto image = LoadVehicleImage(type, aircraft.facing, rampType, false, palette);
     if (!image)
         return;
 
-    SetBlitTag("aircraft", imageId);
+    const bool cloakable = rules_.Bool(id, "Cloakable") &&
+        (!options_.currentLayers || editor_.Bool("ExtConfigs", "InGameDisplay.Cloakable"));
+    QueueInsignia(id, x, y, aircraft.veterancy);
+    SetBlitTag("aircraft", type);
     DrawImage(x - image->fullWidth / 2, y - image->fullHeight / 2 + 15, image, palette,
-              ToBgr(aircraft.house), 2, true, 255,
-              info.aroundRedrawCell ? &objectOverlapMask_ : nullptr);}
+              ToBgr(aircraft.house), 2, true, cloakable ? 128 : 255,
+              info.aroundRedrawCell ? &objectOverlapMask_ : nullptr);
+}
 
 // ---------------------------------------------------------------------------
 // Overlays
 // ---------------------------------------------------------------------------
-void SceneRenderer::DrawOverlay(int cellX, int cellY, int overlay, int overlayData, int screenX,
-                                int screenY, bool shadow, const VisibleCell& info)
+void SceneRenderer::LoadOverlayArt(int index, OverlayInfo& info)
 {
-    const OverlayInfo* overlayInfo = OverlayAt(overlay);
-    if (overlayInfo == nullptr || overlayInfo->id.empty())
-        return;
-    if (options_.ignoreObjects && rules_.Bool(overlayInfo->id, "IsRubble"))
-        return;
-
-    const std::string artId = ImageIdOf(rules_, overlayInfo->id);
-    const bool isOreOverlay = overlayInfo->tiberium;
-
-    if (shadow)
-    {
-        if (IsBridgeOverlay(overlay))
-            return;
-        const Palette* baseForShadow = BasePalette(artId, "iso");
-        if (rules_.Bool(overlayInfo->id, "NoShadow") || !art_.Bool(artId, "Shadow", true))
-            return;
-        const std::string file = ResolveObjectShpFile(artId, false);
-        if (const std::shared_ptr<const IndexedImage> shadowImage =
-                LoadShadowFrame(file, overlayData, baseForShadow))
-        {
-            const int y1 = screenY + GetOverlayDrawOffset(overlayInfo, overlay, overlayData);
-            MaskObjectShadow(screenX - shadowImage->fullWidth / 2,
-                             y1 - shadowImage->fullHeight / 2, *shadowImage, info.cell->height,
-                             shadowMaskOverlay_);
-        }
-        return;
-    }
-
-    // CLoadingExt::LoadOverlay decides the base palette *before* loading the
-    // art, and it depends on how the file resolves:
-    //   * "{ArtID}{theatreExtension}" found -> iso{SUFFIX}.pal
-    //   * only "{ArtID}.shp" found          -> unit{SUFFIX}.pal
-    //   * Tiberium / veins / veinhole       -> temperat.pal (and no lighting)
+    // CLoadingExt::LoadOverlay selects both the file and its palette from
+    // the search result. A fallback to another theater also changes the palette.
+    info.loaded = true;
     AssetLayer& assets = AssetLayer::Get();
-    const char* theatreExtension = TheaterFileExtension(theaterLetter_);
-    const bool hasTheatreArt = assets.HasFile(artId + theatreExtension);
-    const bool oreLike = isOreOverlay || overlayInfo->veins ||
-                         rules_.Bool(overlayInfo->id, "IsVeinholeMonster");
-    std::string baseName = "iso";
-    if (oreLike)
-        baseName = "temperat";
-    else if (!hasTheatreArt && assets.HasFile(artId + ".shp"))
-        baseName = "unit";
-    const Palette* palette = PaletteByName(baseName);
-    std::shared_ptr<const IndexedImage> image = LoadObjectShp(artId, overlayData, palette, false);
-    if (!image)
+    constexpr std::string_view theaterOrder = "TAUNLD";
+    const auto find = [&](const std::string& candidate) {
+        if (info.file.empty() && assets.HasFile(candidate))
+            info.file = candidate;
+    };
+    char paletteTheater = theaterLetter_;
+    std::string paletteName = "iso";
+    find(info.artId + TheaterFileExtension(theaterLetter_));
+    if (info.file.empty())
     {
-        ++overlaysSkipped_;
-        if (debugObjectLines_ < 60)
+        const std::string plain = info.artId + ".shp";
+        paletteName = "unit";
+        if (info.artId.size() < 2)
+            find(plain);
+        else
         {
-            DebugLog("[draw] overlay %-12s art=%-12s data=%d: no image\n", overlayInfo->id.c_str(),
-                     artId.c_str(), overlayData);
-            ++debugObjectLines_;
+            const bool ares = editor_.Bool("ExtConfigs", "NewTheaterType", true);
+            find(SetTheaterLetter(plain, theaterLetter_, false, ares));
+            find(SetTheaterLetter(plain, theaterLetter_, true));
+            find(plain);
+            if (!editor_.Bool("ExtConfigs", "UseStrictNewTheater"))
+            {
+                std::string fallback = plain;
+                for (char letter : theaterOrder)
+                {
+                    fallback[1] = letter;
+                    find(fallback);
+                }
+            }
         }
+    }
+    for (char letter : theaterOrder)
+    {
+        if (!info.file.empty())
+            break;
+        find(info.artId + TheaterFileExtension(letter));
+        paletteName = "iso";
+        paletteTheater = letter;
+    }
+    if (info.file.empty())
         return;
-    }
 
-    // The palette is resolved here (not inside the blitter) so the ore / veins
-    // rule can skip lighting, exactly like PalettesManager::GetOverlayPalette.
-    const Palette* litPalette = palettes_->GetOverlayPalette(
-        palette,
-        CellLocation{ static_cast<short>(cellX), static_cast<short>(cellY),
-                      static_cast<short>(info.cell->height) },
-        overlay, oreLike);
-    if (debugOverlayLines_ < 400)
+    const bool orePalette = info.tiberium || info.veins || rules_.Bool(info.id, "IsVeinholeMonster");
+    info.palette = assets.LoadPalette(orePalette ? "temperat.pal" : FullPaletteName(paletteName, paletteTheater));
+    const auto custom = art_.String(info.id, "Palette");
+    if (!custom.empty())
+        if (const Palette* palette = assets.LoadPalette(FullPaletteName(custom, theaterLetter_)))
+            info.palette = palette;
+    if (!info.palette)
+        info.palette = UnitFallbackPalette();
+
+    const int hostLimit = std::clamp(editor_.Int("ExtConfigs", "OverlayDataLimit", 60), 1, 256);
+    const int ruleLimit = rules_.Int(info.id, "OverlayDisplayLimit", hostLimit);
+    const int displayLimit = editor_.Int("OverlayDisplayLimit", std::to_string(index), ruleLimit);
+    info.frameCount = ShpFrameCount(info.file);
+    info.displayLimit = std::min({info.frameCount, hostLimit, displayLimit});
+    if (!info.wall)
     {
-        // Overlay base palette check: CLoadingExt::LoadOverlay wants
-        // iso{SUFFIX}.pal (temperat.pal for ore), and GetOverlayPalette then
-        // resets 16..31, applies lighting and tints (nothing at all for ore).
-        DebugLog("[draw] overlay %-12s data=%d frame=%d %dx%d pal=%s ext=%d base1=(%d,%d,%d) lit1=(%d,%d,%d) "
-                 "base8=(%d,%d,%d) lit8=(%d,%d,%d) ore=%d\n",
-                 overlayInfo->id.c_str(), overlayData, overlayData, image->fullWidth,
-                 image->fullHeight, baseName.c_str(), hasTheatreArt ? 1 : 0,
-                 palette->Data[1].R, palette->Data[1].G, palette->Data[1].B, litPalette->Data[1].R,
-                 litPalette->Data[1].G, litPalette->Data[1].B, palette->Data[8].R,
-                 palette->Data[8].G, palette->Data[8].B, litPalette->Data[8].R,
-                 litPalette->Data[8].G, litPalette->Data[8].B, oreLike ? 1 : 0);
-        ++debugOverlayLines_;
+        const auto cellAnim = rules_.String(info.id, "CellAnim");
+        if (!cellAnim.empty())
+            info.cellAnim = ImageIdOf(art_, cellAnim);
     }
-
-    const bool bridge = IsBridgeOverlay(overlay);
-    int x1 = screenX;
-    int y1 = screenY;
-    y1 += GetOverlayDrawOffset(overlayInfo, overlay, overlayData);
-
-    int drawCellX = cellX;
-    int drawCellY = cellY;
-    int drawHeight = info.cell->height;
-    if (bridge)
-    {
-        // Body.DrawObjects.cpp:2829-2851 draws the overlay belonging to cell N
-        // at (x_{N-1}, y_{N-1} + 30) - i.e. at N's own screen position - lifted
-        // by (Height(N) - Height(N.west-south neighbour)) * 15. There is no extra
-        // +30 shift of the art: the +30 in FA2sp is what converts the
-        // preceding cell's y into this cell's y.
-        const Cell* prevCell = scene_.map.At(cellX - 1, cellY - 1);
-        if (prevCell != nullptr)
-            y1 -= (info.cell->height - prevCell->height) * 15;
-        drawCellX = cellX;
-        drawCellY = cellY;
-        drawHeight = info.cell->height;
-    }
-
-    ctx_->currentCell.x = static_cast<short>(drawCellX);
-    ctx_->currentCell.y = static_cast<short>(drawCellY);
-    ctx_->currentCell.height = static_cast<short>(drawHeight);
-    SetBlitTag("overlay", artId);
-    DrawImage(x1 - image->fullWidth / 2, y1 - image->fullHeight / 2, image, litPalette, Bgr{},
-              -200, false, 255, nullptr);
-    ++overlaysDrawn_;
-    if (debugObjectLines_ < 60)
-    {
-        DebugLog("[draw] overlay %-12s art=%-12s data=%d %dx%d draw=(%d,%d) cell=(%d,%d) bridge=%d ore=%d\n",
-                 overlayInfo->id.c_str(), artId.c_str(), overlayData, image->fullWidth,
-                 image->fullHeight, x1 - image->fullWidth / 2, y1 - image->fullHeight / 2, cellX, cellY,
-                 bridge ? 1 : 0, isOreOverlay ? 1 : 0);
-        ++debugOverlayLines_;
-    }
-    ctx_->currentCell.x = static_cast<short>(cellX);
-    ctx_->currentCell.y = static_cast<short>(cellY);
-    ctx_->currentCell.height = static_cast<short>(info.cell->height);
+    DebugLog("[draw] overlay %-12s file=%s pal=%s frames=%d/%d\n",
+             info.id.c_str(), info.file.c_str(), paletteName.c_str(), info.displayLimit, info.frameCount);
 }
 
-// CLoadingExt::GetVehicleOrAircraftFileID / GetTerrainOrSmudgeFileID - see
-// ArtImageIdFor above.
+const OverlayFrame& SceneRenderer::LoadOverlayFrame(int index, int frame, OverlayInfo& info)
+{
+    auto [entry, inserted] = overlayFrames_.try_emplace(static_cast<uint32_t>(index) * 256u + frame);
+    auto& result = entry->second;
+    if (!inserted)
+        return result;
+    if (!info.loaded)
+        LoadOverlayArt(index, info);
+    auto& assets = AssetLayer::Get();
+    if (frame >= info.displayLimit ||
+        (frame >= info.frameCount / 2 && !editor_.Bool("Debug", "IgnoreSHPImageHeadUnused") &&
+            !assets.IsShpFrameMarked(info.file, frame)))
+        return result;
+
+    result.palette = info.palette;
+    result.body = LoadShp(info.file, frame, info.palette);
+    const bool shadows = editor_.Bool("ExtConfigs", "InGameDisplay.Shadow", true);
+    if (shadows && frame < info.frameCount / 2)
+        result.shadow = LoadShp(info.file, frame + info.frameCount / 2, info.palette);
+    if (info.cellAnim.empty())
+        return result;
+
+    const auto& anim = info.cellAnim;
+    const std::string animFile = ResolveObjectShpFile(ImageIdOf(art_, anim), art_.Bool(anim, "NewTheater"), true);
+    const int count = ShpFrameCount(animFile);
+    if (count == 0)
+        return result;
+    int animFrame = art_.Int(anim, "LoopStart");
+    if (animFrame < 0 || animFrame >= count)
+        animFrame = 0;
+    const auto paletteName = info.tiberium ? std::string("unit") : art_.String(anim, "CustomPalette", "anim.pal");
+    if (const Palette* palette = assets.LoadPalette(FullPaletteName(paletteName, theaterLetter_)))
+        result.palette = palette;
+
+    const int x = art_.Int(anim, "XDrawOffset");
+    const int y = art_.Int(anim, "YDrawOffset") + 60 - GetOverlayDrawOffset(&info, index, frame);
+    const auto combine = [&](const std::shared_ptr<const IndexedImage>& shape, int number, bool shadow) {
+        std::vector<ShapeLayer> layers;
+        if (shape)
+        {
+            layers.push_back({*shape});
+            if (!shadow && result.palette != info.palette)
+                RemapAnimationPalette(layers.back().image, *info.palette, *result.palette, false);
+        }
+        if (auto animation = LoadShp(animFile, number, result.palette))
+            layers.push_back({*animation, x, y});
+        return std::make_shared<const IndexedImage>(UnionShapeLayers(layers, result.palette, false, shadow));
+    };
+    result.body = combine(result.body, animFrame, false);
+    result.shadow = shadows && art_.Bool(anim, "Shadow")
+        ? combine(result.shadow, animFrame + count / 2, true) : nullptr;
+    return result;
+}
+
+void SceneRenderer::DrawOverlay(int cellX, int cellY, const Cell& cell, int screenX, int screenY, bool shadow)
+{
+    const int overlay = cell.overlay;
+    const int data = cell.overlayData;
+    if (overlay >= static_cast<int>(overlays_.size()))
+        return;
+    auto& info = overlays_[overlay];
+    if (info.id.empty() || (!options_.frameMode &&
+        (ignoredObjects_.count(info.id) || (!options_.invisibleInGame && (rules_.Bool(info.id, "IsRubble") ||
+            overlay == 100 || overlay == 101 || overlay == 231 || overlay == 232)))))
+        return;
+
+    OverlayFrame frame;
+    if (options_.frameMode)
+    {
+        if (!info.loaded)
+            LoadOverlayArt(overlay, info);
+        frame.palette = info.palette;
+        if (data < info.frameCount)
+            frame.body = LoadShp(info.file, data, frame.palette);
+    }
+    else
+        frame = LoadOverlayFrame(overlay, data, info);
+    const auto& shape = shadow ? frame.shadow : frame.body;
+    if (!shape || !shape->Visible())
+    {
+        if (!shadow)
+            ++overlaysSkipped_;
+        return;
+    }
+    const int x = screenX - shape->fullWidth / 2;
+    const int y = screenY + GetOverlayDrawOffset(&info, overlay, data) - shape->fullHeight / 2;
+    SetBlitTag("overlay", info.artId);
+    if (shadow)
+    {
+        MaskObjectShadow(x, y, *shape, cell.height, shadowMaskOverlay_);
+        return;
+    }
+    const bool ore = OreSection(overlay) != nullptr;
+    ctx_->currentCell = {static_cast<short>(cellX), static_cast<short>(cellY), static_cast<short>(cell.height)};
+    const Palette* palette = palettes_->GetOverlayPalette(frame.palette, ctx_->currentCell, overlay, ore);
+    if (ore)
+        SetOreEmphasis(cell);
+    DrawImage(x, y, shape, palette, Bgr{}, ore && ctx_->oreOpacity != 255 ? 500 + overlay : -200,
+              false, 255, nullptr);
+    ++overlaysDrawn_;
+}
 
 // ===========================================================================
 // Self test (RMG_RENDER_SELFTEST=1)
@@ -3214,7 +4338,7 @@ bool RunSelfTest(const std::wstring& path, std::string* error)
     const bool cropFull = checkCrop(4, 4, 1, 1, 4, 4, 240, 135, true);
     const bool allOk = ok && cropA && cropB && cropFull;
     std::string writeError;
-    const bool written = WritePng(path, crop.outputW, crop.outputH, framebuffer.data(), &writeError);
+    const bool written = WriteRenderImage(path, crop.outputW, crop.outputH, framebuffer.data(), crop.outputW * 4, true, &writeError);
     std::printf("SELFTEST png: %s (%dx%d)%s%s\n", written ? "ok" : "FAILED", crop.outputW, crop.outputH,
                 written ? "" : " - ", written ? "" : writeError.c_str());
     std::printf("SELFTEST %s\n", (allOk && written) ? "PASS" : "FAIL");
@@ -3225,7 +4349,7 @@ bool RunSelfTest(const std::wstring& path, std::string* error)
 
 // The env-var hook exists because the data half may not load a map yet: the
 // CLI still has to be able to run the pixels-out half end to end. It only fires
-// when RMG_RENDER_SELFTEST=1 and nothing has been written by DrawSceneToPng.
+// when RMG_RENDER_SELFTEST=1 and nothing has been written by DrawScene.
 struct SelfTestHook
 {
     ~SelfTestHook()
@@ -3245,9 +4369,9 @@ SelfTestHook g_selfTestHook;
 }   // namespace
 
 // ===========================================================================
-// DrawSceneToPng - the public entry point (MapRenderDraw.h).
+// DrawScene - the public entry point (MapRenderDraw.h).
 // ===========================================================================
-bool DrawSceneToPng(const MapScene& scene, const RenderOptions& options, std::string* error)
+bool DrawScene(const MapScene& scene, const RenderOptions& options, std::string* error)
 {
     if (error != nullptr)
         error->clear();
@@ -3256,7 +4380,7 @@ bool DrawSceneToPng(const MapScene& scene, const RenderOptions& options, std::st
     {
         // Gate for the pixels-out half before the data half can load a map.
         SelfTest().wrote = true;
-        return RunSelfTest(options.outputPng, error);
+        return RunSelfTest(options.outputPath, error);
     }
 
     if (scene.map.width <= 0 || scene.map.height <= 0 || scene.map.wph <= 0)
@@ -3266,27 +4390,37 @@ bool DrawSceneToPng(const MapScene& scene, const RenderOptions& options, std::st
         return false;
     }
 
-    const CropRect crop = ComputeCrop(scene.map, options.fullMap);
+    CropRect crop = ComputeCrop(scene.map, options.fullMap);
+    if (options.frameMode && crop.fullMap && !scene.tiles.tiles.empty())
+        crop = FitFrameworkCrop(scene, crop);
     if (crop.outputW <= 0 || crop.outputH <= 0)
     {
         if (error != nullptr)
             *error = "invalid output dimensions";
         return false;
     }
-    if (options.outputPng.empty())
+    if (options.outputPath.empty())
     {
         if (error != nullptr)
             *error = "no output path";
         return false;
     }
 
-    std::vector<uint8_t> framebuffer(static_cast<size_t>(crop.outputW) * static_cast<size_t>(crop.outputH) * 4,
-                                     0);
-    SceneRenderer renderer(scene, options, crop, framebuffer);
+    // The export crop is inside a rendered viewport. Leave its first row and
+    // column inside the surface to preserve DirectDraw's left/top clipping.
+    CropRect surface = crop;
+    ++surface.outputW;
+    ++surface.outputH;
+    --surface.drawOffsetX;
+    --surface.drawOffsetY;
+    const int pitch = surface.outputW * 4;
+    std::vector<uint8_t> framebuffer(static_cast<size_t>(pitch) * surface.outputH, 0);
+    SceneRenderer renderer(scene, options, surface, framebuffer);
     if (!renderer.Run(error))
         return false;
 
-    return WritePng(options.outputPng, crop.outputW, crop.outputH, framebuffer.data(), error);
+    return WriteRenderImage(options.outputPath, crop.outputW, crop.outputH, framebuffer.data() + pitch + 4,
+                            pitch, options.lossless, error);
 }
 
 }   // namespace mrender

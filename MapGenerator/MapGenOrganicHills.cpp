@@ -139,7 +139,7 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     if(!microOnly)PrepareOrganicBuildingFlats();
     // Old frozen inputs predate the separate start mask. Reconstruct their
     // existing protected flood from its marks, not from a new rectangle.
-    if(startHillFlats_.empty() && !startingPoints_.empty()) {
+    if(startHillFlats_.empty() && startAreaMask_.empty() && !startingPoints_.empty()) {
         startHillFlats_.assign(area,0);
         for(const auto& start:startingPoints_) {
             struct Point {int distance,x,y;bool operator<(const Point& b)const{return distance>b.distance;}};
@@ -158,6 +158,15 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     }
     std::vector<uint8_t> beach(area,0),cliffFlats(area,0),bridgeFlats(area,0);
     auto coastAndBridges = CaptureTerrainConnections();
+    std::set<XY> crestRoutes;
+    if (!primaryIslandRelief_.empty()) {
+        std::set<int> surveyed;
+        for (const auto& start : startingPoints_) {
+            const int island = SourceIslandAt({start.coords.X, start.coords.Y}, 0);
+            if (!island || primaryIslandRelief_[island] == IslandRelief::Flat || !surveyed.insert(island).second) continue;
+            MeasurePrimaryIslandRamps(coastAndBridges, island, true, nullptr, &crestRoutes);
+        }
+    }
     // Pin all three landing lanes. A wooden bridge can leave one unused
     // by its two-cell trail, while a highway uses the whole apron.
     for(const auto& bank:MapGenConnections::RoadBridgeLandings(coastAndBridges))if(bank.direct)for(int lane=-1;lane<=1;++lane) {
@@ -171,7 +180,7 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     for (const auto& entry : MapGenConnections::ShoreBeachCells(coastAndBridges,nullptr,nullptr,
         MapGenConnections::ShoreApronUse::PreserveGrade))
         beach[entry.first.first + side * entry.first.second] = 1;
-    const auto bridgeViewLimits = MapGenConnections::BridgeViewHeightLimits(coastAndBridges);
+    const auto viewLimits = MapGenConnections::TerrainViewHeightLimits(coastAndBridges);
     CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);
     while(const auto* c=it.Next()) {
         const int slot=c->IsoTileTypeIndex-shoreTileIndex_+1;
@@ -206,13 +215,15 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         const bool paved = flexiblePavement || pavedGrade;
         const bool road = paved || IsDirtRoadTile(c);
         const bool fixedPavement = pavedGrade || (!paved && (IsPavedRoadTile(c) || IsPavedRoadEndTile(c)));
-        // Use the same reservations the structural audit verifies.
-        // Flexible road art can change grade, except on protected landings.
-        const bool locked = coastAndBridges.cells.at({x,y}).locked;
+        // Wheel routes can usually follow a graded surface. The routes to
+        // starting cliff exits must stay at crest level all the way there.
+        const auto& surface = coastAndBridges.cells.at({x,y});
+        const bool locked = surface.locked && !surface.reservedLandRoute;
         bool editable=((!paved && IsMorphableTile(c->IsoTileTypeIndex)) || (road && !microOnly && !slope)) && !fixedPavement
             && !IsBigRampPiece(c) && !IsShoreTile(c) && c->OverlayTypeIndex<0
             && !(c->AltFlags&AltCellFlags_ContainsBuilding) && !objects.count({x,y}) && !IsStartClearArea(x,y)
-            && (road || !locked) && !IsWoodBridgeLanding(x,y) && !protectedLandRouteCells_.count({x,y})
+            && (road || !locked) && !IsWoodBridgeLanding(x,y) && !crestRoutes.count({x,y})
+            && !(decor & MapGenConnections::LakeIslandShoreMark)
             && !beach[index] && !cliffFlats[index] && !bridgeFlats[index] && !IsHighWoodBridgeClearance(x,y)
             && (startHillFlats_.empty() || !startHillFlats_[index])
             && (hillFlatLevels_.empty() || hillFlatLevels_[index]<0)
@@ -354,6 +365,10 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     const double reliefSpan=2.0+2.0*amount;
     const int heightBudget=2+static_cast<int>(std::floor(amount*2.0+.5));
     const double detailScale=24/(1+5*amount+.65*std::pow(std::sin(3.141592653589793*amount),4));
+    const double groundSpan = std::sqrt(size_.VisibleCellCount() / 2.0);
+    const double contourDetail = microOnly ? 0.0 : std::clamp((groundSpan - 96.0) / 60.0, 0.0, 1.0);
+    const double bendSpan = std::clamp(1.45 * detailScale, 10.0, 21.0);
+    const double edgeSpan = std::clamp(.64 * detailScale, 5.0, 9.0);
     std::vector<int> reliefMin(vertices.size()),reliefMax(vertices.size());
     std::vector<uint8_t> cornerTreads(vertices.size(),0);
     if (!microOnly && !primaryIslandCornerTreads_.empty())
@@ -396,8 +411,21 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         const double wy=v.x*sn+v.y*cs+5*Noise(v.x/31.0,v.y/31.0,seed^0x52B1u);
         const double broad=Noise(wx/(64-34*amount),wy/(64-34*amount),seed^0xBB31u);
         const double middle=Noise(wx/(38-28*amount),wy/(38-28*amount),seed^0xA57u);
-        const double detail=Noise(wx/detailScale,wy/detailScale,seed);
-        const double field=(std::max)(-2.0,(std::min)(2.0,5.8*(.40*broad+.30*middle+.30*detail)));
+        double edgeX = wx, edgeY = wy;
+        if (contourDetail > 0.0) {
+            // Bend the slope contours at two fixed cell scales within each
+            // hill. The broad relief and the height budget still set its rise.
+            const auto displace = [&](uint32_t salt) {
+                return contourDetail * (.86 * bendSpan * Noise(wx/bendSpan, wy/bendSpan, salt)
+                    + .68 * edgeSpan * Noise(wx/edgeSpan, wy/edgeSpan, salt ^ 0x5C53u));
+            };
+            edgeX += displace(seed ^ 0x5B879u);
+            edgeY += displace(seed ^ 0xA64D3u);
+        }
+        const double contourMiddle = contourDetail > 0.0
+            ? Noise(edgeX/(38-28*amount),edgeY/(38-28*amount),seed^0xA57u) : middle;
+        const double detail=Noise(edgeX/detailScale,edgeY/detailScale,seed);
+        const double field=(std::max)(-2.0,(std::min)(2.0,5.8*(.40*broad+.30*contourMiddle+.30*detail)));
         const double hotspot=Noise(wx/(18-10*amount),wy/(18-10*amount),seed^0xD31Fu);
         const double rarePeak=amount*amount*(std::abs(hotspot)>.24?(std::min)(2.0,(std::abs(hotspot)-.24)*6.0):0.0);
         reliefMin[i]=(std::max)(0,v.original-heightBudget);
@@ -428,14 +456,14 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
             v.target = std::abs(v.target);
     }
     std::vector<int> limitedVertices;
-    for (const auto& limit : bridgeViewLimits) {
+    for (const auto& limit : viewLimits) {
         const int cell = at[limit.first.first + side * limit.first.second];
         if (cell < 0 || !cells[cell].editable) continue;
         const auto& corners = cells[cell].z;
         const int lowCorner = static_cast<int>(std::min_element(corners.begin(), corners.end()) - corners.begin());
         const int vertex = mapped[cell * 4 + lowCorner];
         // A cell stores the level of its lowest corner. Capping one such
-        // corner keeps the bridge visible while allowing the others to slope.
+        // corner keeps the target visible while allowing the others to slope.
         if (reliefMax[vertex] <= limit.second) continue;
         reliefMax[vertex] = limit.second;
         limitedVertices.push_back(vertex);
@@ -446,6 +474,37 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     for(size_t v=0;v<vertices.size();++v)if(microVertices[v] && vertices[v].fixed<0) {
         auto& p=vertices[v];const double direction=p.original>=kMaxTerrainLevel?-1.0:1.0;
         p.target=p.original+direction*(.45+1.5*amount+.8*amount*Noise(p.x/3.0,p.y/3.0,seed^0xC11FFu));
+    }
+    if (!startingPoints_.empty()) {
+        // Use the same connected corners as the hill solver. Fade the
+        // target amplitude over the ground surrounding each base, so an
+        // irregular starting plot does not show up as a hard slope edge.
+        constexpr uint8_t blendReach = 9;
+        std::vector<uint8_t> distance(vertices.size(),blendReach);
+        std::vector<int> nearby;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (!IsStartClearArea(cells[i].x,cells[i].y)) continue;
+            for (int corner = 0; corner < 4; ++corner) {
+                const int id = mapped[i*4+corner];
+                if (distance[id] == 0) continue;
+                distance[id] = 0;
+                nearby.push_back(id);
+            }
+        }
+        for (size_t i = 0; i < nearby.size(); ++i) {
+            const int id = nearby[i];
+            const uint8_t next = distance[id]+1;
+            for (const int peer : vertices[id].adjacent) if (next < distance[peer]) {
+                distance[peer] = next;
+                nearby.push_back(peer);
+            }
+            auto& vertex = vertices[id];
+            if (vertex.fixed >= 0) continue;
+            const double width = 3.5 + 3.5*amount + 1.3*Noise(vertex.x/12.0,vertex.y/12.0,seed ^ 0x5A72Fu);
+            const double t = (std::min)(1.0,distance[id]/width);
+            const double weight = t*t*(3.0-2.0*t);
+            vertex.target = vertex.original + (vertex.target-vertex.original)*weight;
+        }
     }
     std::vector<int> order(vertices.size());std::iota(order.begin(),order.end(),0);
     std::sort(order.begin(),order.end(),[&](int a,int b){return Hash(vertices[a].x,vertices[a].y,seed^0xED6Eu)<Hash(vertices[b].x,vertices[b].y,seed^0xED6Eu);});
@@ -617,8 +676,13 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     const bool proof=false;
 #endif
     auto originalScene=proof?CaptureTerrainConnections():MapGenConnections::Snapshot{};
-    if(proof)for(const auto& s:cells)if(s.road && s.editable)originalScene.cells[{s.x,s.y}].locked=false;
+    if(proof)for(const auto& s:cells)if(s.editable)originalScene.cells.at({s.x,s.y}).locked=false;
     struct Saved {size_t cell;MapCell value;uint8_t decoration;};std::vector<Saved> saved;
+    const auto restore = [&](const Saved& entry) {
+        const auto& s = cells[entry.cell];
+        *s.cell = entry.value;
+        if (!decorativeTerrain_.empty()) decorativeTerrain_[s.x + side * s.y] = entry.decoration;
+    };
     int slopes=0;
     for(size_t i=0;i<cells.size();++i) {
         const auto& s=cells[i];if(!s.editable || rejected[component[mapped[i*4]]])continue;
@@ -663,13 +727,10 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         }
         if(!legal)rejected[component[mapped[entry.cell*4]]]=1;
     }
-    for(const auto& entry:saved)if(rejected[component[mapped[entry.cell*4]]]) {
-        const auto& s=cells[entry.cell];*s.cell=entry.value;
-        if(!decorativeTerrain_.empty())decorativeTerrain_[s.x+side*s.y]=entry.decoration;
-    }
+    for(const auto& entry:saved)if(rejected[component[mapped[entry.cell*4]]]) restore(entry);
     if(proof) {
         auto after=CaptureTerrainConnections();
-        if(proof)for(const auto& s:cells)if(s.road && s.editable)after.cells[{s.x,s.y}].locked=false;
+        for(const auto& s:cells)if(s.editable)after.cells.at({s.x,s.y}).locked=false;
         const auto priorAudit=MapGenConnections::Check(originalScene),afterAudit=MapGenConnections::Check(after);
         if(!MapGenConnections::PreservesHardConstraints(originalScene,after,priorAudit,afterAudit)) {
             ++s_connectionCheckFailures;std::printf("FAIL: organic surface preflight disagrees with complete-map validation\n");
@@ -691,7 +752,7 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
                 dump(originalScene,"-before");dump(after,"-rejected");
             }
 #endif
-            for(const auto& entry:saved){const auto& s=cells[entry.cell];*s.cell=entry.value;if(!decorativeTerrain_.empty())decorativeTerrain_[s.x+side*s.y]=entry.decoration;}
+            for(const auto& entry:saved)restore(entry);
         }
     }
     const auto pavedGrades = std::count_if(saved.begin(), saved.end(), [&](const Saved& original) {

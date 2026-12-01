@@ -38,6 +38,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,19 @@
 
 namespace mrender
 {
+std::string PathToUtf8(std::wstring_view path)
+{
+    if (path.empty())
+        return {};
+    const int wideLength = static_cast<int>(path.size());
+    const int length = ::WideCharToMultiByte(CP_UTF8, 0, path.data(), wideLength, nullptr, 0, nullptr, nullptr);
+    if (length == 0)
+        return {};
+    std::string text(static_cast<size_t>(length), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, path.data(), wideLength, text.data(), length, nullptr, nullptr);
+    return text;
+}
+
 namespace
 {
 // ---------------------------------------------------------------------------
@@ -183,14 +197,6 @@ bool FileExists(const std::wstring& path)
 {
     const DWORD attributes = ::GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
-uint64_t FileSize(const std::wstring& path)
-{
-    WIN32_FILE_ATTRIBUTE_DATA data = {};
-    if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
-        return 0;
-    return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
 }
 
 bool ReadWholeLooseFile(const std::wstring& path, std::vector<uint8_t>& out)
@@ -578,6 +584,7 @@ struct Archive
     std::string path;      // ANSI copy for logging
     std::wstring wpath;    // the real (possibly Chinese) path
     std::string label;     // "game/RA2.MIX" or "game/ra2.mix::isourb.mix"
+    bool editor = false;
     uint64_t base = 0;     // absolute offset of the archive inside wpath
     uint32_t dataStart = 0;
     uint32_t size = 0;     // archive byte length
@@ -837,6 +844,32 @@ bool IsTheaterIniName(const std::string& base)
     return false;
 }
 
+template<typename ReadInclude>
+void ApplyIniIncludes(IniDoc& document, std::string_view section, ReadInclude readInclude)
+{
+    std::unordered_set<std::string> visited;
+    auto pending = document.Items(section);
+    for (size_t i = 0; i < pending.size(); ++i)
+    {
+        std::string file = pending[i].second;
+        file.resize(std::min(file.size(), file.find(';')));
+        const size_t first = file.find_first_not_of(" \t");
+        if (first == std::string::npos)
+            continue;
+        file = file.substr(first, file.find_last_not_of(" \t") - first + 1);
+        if (!visited.insert(UpperAscii(file)).second)
+            continue;
+        std::string text;
+        if (!readInclude(file, text))
+            continue;
+        IniDoc next;
+        next.Parse(text);
+        const auto children = next.Items(section);
+        pending.insert(pending.end(), children.begin(), children.end());
+        document.MergeOver(next);
+    }
+}
+
 // The INIs FA2sp applies its fa2extra_<name> companion to (Hooks.INI.cpp:753).
 bool IsFa2ExtraTarget(const std::string& base)
 {
@@ -1021,72 +1054,16 @@ struct AssetLayer::Impl
 {
     std::wstring exeDir;
     std::wstring gameRoot;
-    // First-chance directories (empty == disabled).  tileArtSubdirs caches the
-    // theatre art folders of the generator tree (the temperate one and the
-    std::wstring iniDir;
-    std::wstring tileArtDir;
-    std::vector<std::wstring> tileArtSubdirs;
-    int iniOverrideHits = 0;
-    int tmpOverrideHits = 0;
-    int overrideLogBudget = 40;
-
-    // Looks `leaf` up in the override directories.  Returns the full path and,
-    // when `label` is given, a "<source>/<name>" label for the diagnostics.
-    std::wstring FindInOverrides(const std::wstring& leaf, std::wstring* label)
-    {
-        if (!iniDir.empty())
-        {
-            const std::wstring candidate = iniDir + L"\\" + leaf;
-            if (FileExists(candidate))
-            {
-                ++iniOverrideHits;
-                if (label)
-                    *label = L"iniDir/" + leaf;
-                if (overrideLogBudget > 0)
-                {
-                    --overrideLogBudget;
-                    DebugLog("[assets] iniDir hit %s", NarrowAscii(candidate).c_str());
-                }
-                return candidate;
-            }
-        }
-        if (!tileArtDir.empty())
-        {
-            for (const std::wstring& sub : tileArtSubdirs)
-            {
-                const std::wstring candidate = tileArtDir + L"\\" + sub + L"\\" + leaf;
-                if (FileExists(candidate))
-                {
-                    ++tmpOverrideHits;
-                    if (label)
-                        *label = L"tileArt/" + sub + L"/" + leaf;
-                    if (overrideLogBudget > 0)
-                    {
-                        --overrideLogBudget;
-                        DebugLog("[assets] tileArt hit %s", NarrowAscii(candidate).c_str());
-                    }
-                    return candidate;
-                }
-            }
-            const std::wstring candidate = tileArtDir + L"\\" + leaf;
-            if (FileExists(candidate))
-            {
-                ++tmpOverrideHits;
-                if (label)
-                    *label = L"tileArt/" + leaf;
-                if (overrideLogBudget > 0)
-                {
-                    --overrideLogBudget;
-                    DebugLog("[assets] tileArt hit %s", NarrowAscii(candidate).c_str());
-                }
-                return candidate;
-            }
-        }
-        return std::wstring();
-    }
-
+    std::vector<std::wstring> extraDirectories;
+    std::vector<std::wstring> editorDirectories;
+    std::unordered_set<std::string> ignoredMixes;
+    std::unordered_map<std::string, std::vector<std::string>> nestedMixes;
+    std::string editorIni;
+    bool allowIniIncludes = false;
+    bool aresIncludes = false;
     std::vector<std::unique_ptr<Archive>> archives;
     std::unordered_map<uint32_t, FindLocation> index;   // id -> first archive that has it
+    std::unordered_map<uint32_t, FindLocation> editorIndex;
     std::unordered_map<std::string, std::unique_ptr<Palette>> palettes;
     std::unordered_map<std::string, std::shared_ptr<IndexedImage>> shpFrames;
 
@@ -1244,15 +1221,22 @@ struct AssetLayer::Impl
     {
         const uint32_t archiveIndex = static_cast<uint32_t>(archives.size() - 1);
         for (uint32_t i = 0; i < archive.entries.size(); ++i)
-            index.emplace(archive.entries[i].id, FindLocation{ archiveIndex, i });
+        {
+            const auto id = archive.entries[i].id;
+            const FindLocation location{archiveIndex, i};
+            index.emplace(id, location);
+            if (archive.editor)
+                editorIndex.emplace(id, location);
+        }
     }
 
-    bool AddTopArchive(const std::wstring& path, const std::string& label, std::string* error)
+    bool AddTopArchive(const std::wstring& path, const std::string& label, std::string* error, bool editor)
     {
         auto archive = std::make_unique<Archive>();
         archive->wpath = path;
-        archive->path = NarrowAscii(path);
+        archive->path = PathToUtf8(path);
         archive->label = label;
+        archive->editor = editor;
         archive->base = 0;
         FILE* file = nullptr;
         if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || !file)
@@ -1284,6 +1268,7 @@ struct AssetLayer::Impl
         archive->wpath = parent.wpath;
         archive->path = parent.path;
         archive->label = label;
+        archive->editor = parent.editor;
         archive->base = parent.base + parent.dataStart + entry.offset;
         archive->size = entry.size;
         if (archive->size < 6)
@@ -1302,20 +1287,41 @@ struct AssetLayer::Impl
     // CLoadingExt::InitMixFilesFix's LoadMixFile(name, 0): a loose file wins,
     // otherwise the name is looked up in the archives opened so far (that is
     // how ra2.mix::isourb.mix and friends get opened).
-    bool AddByName(const std::string& name)
+    void LoadRegisteredChildren(const std::string& name, Archive& parent)
     {
-        const std::wstring loose = gameRoot + L"\\" + Widen(name);
-        if (FileExists(loose))
+        const auto children = nestedMixes.find(UpperAscii(BaseName(name)));
+        if (children == nestedMixes.end())
+            return;
+        for (const std::string& child : children->second)
         {
-            std::string error;
-            if (AddTopArchive(loose, "game/" + name, &error))
-            {
-                DebugLog("[assets] %-28s loose", name.c_str());
-                return true;
-            }
-            DebugLog("[assets] %-28s FAILED loose (%s)", name.c_str(), error.c_str());
+            const uint32_t id = MixNameId(BaseName(child));
+            const auto entry = std::find_if(parent.entries.begin(), parent.entries.end(),
+                [id](const MixEntry& item) { return item.id == id; });
+            if (entry != parent.entries.end() && AddNestedArchive(parent, *entry, parent.label + "::" + child, nullptr))
+                LoadRegisteredChildren(child, *archives.back());
+        }
+    }
+
+    bool AddRegisteredMix(const std::wstring& path, const std::string& name, const std::string& label,
+                          bool editor = false)
+    {
+        std::string error;
+        if (!AddTopArchive(path, label, &error, editor))
+        {
+            DebugLog("[assets] %s failed: %s", label.c_str(), error.c_str());
             return false;
         }
+        LoadRegisteredChildren(name, *archives.back());
+        return true;
+    }
+
+    bool AddByName(const std::string& name)
+    {
+        if (ignoredMixes.count(UpperAscii(name)))
+            return false;
+        const std::wstring loose = gameRoot + L"\\" + Widen(name);
+        if (FileExists(loose))
+            return AddRegisteredMix(loose, name, "game/" + name);
         const uint32_t id = MixNameId(name);
         for (size_t a = 0; a < archives.size(); ++a)
         {
@@ -1329,6 +1335,7 @@ struct AssetLayer::Impl
                 if (AddNestedArchive(archive, entry, label, &error))
                 {
                     DebugLog("[assets] %-28s nested in %s", name.c_str(), archive.label.c_str());
+                    LoadRegisteredChildren(name, *archives.back());
                     return true;
                 }
                 DebugLog("[assets] %-28s FAILED nested (%s)", name.c_str(), error.c_str());
@@ -1350,10 +1357,7 @@ struct AssetLayer::Impl
             if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
                                           FILE_ATTRIBUTE_TEMPORARY)) != 0)
                 continue;
-            std::string name = NarrowAscii(data.cFileName);
-            std::string error;
-            if (AddTopArchive(gameRoot + L"\\" + data.cFileName, "game/" + name, &error))
-                DebugLog("[assets] %-28s loose(glob)", name.c_str());
+            AddByName(NarrowAscii(data.cFileName));
         } while (::FindNextFileW(handle, &data));
         ::FindClose(handle);
     }
@@ -1367,10 +1371,11 @@ struct AssetLayer::Impl
                       out.data(), entry.size);
     }
 
-    FindLocation LocateId(uint32_t id) const
+    FindLocation LocateId(uint32_t id, AssetSource source = AssetSource::Default) const
     {
-        const auto it = index.find(id);
-        return it == index.end() ? FindLocation{ 0xFFFFFFFFu, 0 } : it->second;
+        const auto& lookup = source == AssetSource::Editor ? editorIndex : index;
+        const auto it = lookup.find(id);
+        return it == lookup.end() ? FindLocation{ 0xFFFFFFFFu, 0 } : it->second;
     }
 };
 
@@ -1387,70 +1392,31 @@ AssetLayer::AssetLayer()
 
 AssetLayer::~AssetLayer() = default;
 
-namespace
+bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameRoot, std::string* error)
 {
-// The renderer normally sits next to FinalAlert2YR.dat, which is also the folder
-// holding FinalAlert.ini and the FA2sp-only archives (fa2extra.mix,
-// marble.mix).  When it is built into MapGenerator\Release instead (the CLI's
-// own folder), fall back to the repository layout's <root>\Release so the same
-// asset stack is used as the editor's.
-std::wstring ResolveAssetRoot(const std::wstring& exeDir)
-{
-    auto hasAssets = [](const std::wstring& dir) {
-        return FileExists(dir + L"\\fa2extra.mix") || FileExists(dir + L"\\FinalAlert.ini");
-    };
-    if (hasAssets(exeDir))
-        return exeDir;
-    std::wstring path = exeDir;
-    for (int i = 0; i < 2; ++i)
-    {
-        const size_t slash = path.find_last_of(L"\\/");
-        if (slash == std::wstring::npos)
-            return exeDir;
-        path.resize(slash);
-    }
-    path = TrimTrailingSlash(path) + L"\\Release";
-    return hasAssets(path) ? path : exeDir;
-}
-}   // namespace
-
-bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameRoot, std::string* error,
-                           const std::wstring& iniDir, const std::wstring& tileArtDir)
-{
-    impl_->exeDir = TrimTrailingSlash(ResolveAssetRoot(exeDir));
+    impl_->exeDir = TrimTrailingSlash(exeDir);
     impl_->gameRoot = TrimTrailingSlash(gameRoot);
     impl_->archives.clear();
     impl_->index.clear();
+    impl_->editorIndex.clear();
+    impl_->editorDirectories.clear();
     impl_->palettes.clear();
     impl_->shpFrames.clear();
+    impl_->extraDirectories.clear();
+    impl_->ignoredMixes.clear();
+    impl_->nestedMixes.clear();
+    missing_.clear();
 
-    // First-chance directories (empty disables them).  The theatre sub-directory
-    // list is cached so a lookup only costs one GetFileAttributesW per folder.
-    impl_->iniDir = TrimTrailingSlash(iniDir);
-    impl_->tileArtDir = TrimTrailingSlash(tileArtDir);
-    impl_->tileArtSubdirs.clear();
-    impl_->iniOverrideHits = 0;
-    impl_->tmpOverrideHits = 0;
-    impl_->overrideLogBudget = 40;
-    if (!impl_->tileArtDir.empty())
+    auto directoryExists = [](const std::wstring& dir) {
+        const DWORD attr = ::GetFileAttributesW((dir + L"\\.").c_str());
+        return !dir.empty() && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    if (!directoryExists(impl_->exeDir))
     {
-        WIN32_FIND_DATAW entry = {};
-        HANDLE find = ::FindFirstFileW((impl_->tileArtDir + L"\\*").c_str(), &entry);
-        if (find != INVALID_HANDLE_VALUE)
-        {
-            do
-            {
-                if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && entry.cFileName[0] != L'.')
-                    impl_->tileArtSubdirs.push_back(entry.cFileName);
-            } while (::FindNextFileW(find, &entry));
-            ::FindClose(find);
-        }
+        if (error)
+            *error = "editor directory does not exist (pass --fa2-root)";
+        return false;
     }
-    if (!impl_->iniDir.empty())
-        DebugLog("[assets] iniDir=%s", NarrowAscii(impl_->iniDir).c_str());
-    if (!impl_->tileArtDir.empty())
-        DebugLog("[assets] tileArtDir=%s subdirs=%u", NarrowAscii(impl_->tileArtDir).c_str(),
-                 static_cast<unsigned>(impl_->tileArtSubdirs.size()));
 
     if (impl_->gameRoot.empty())
     {
@@ -1483,20 +1449,86 @@ bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameR
             *error = "asset game root is empty (pass --game-root or set [TS] Exe in FinalAlert.ini)";
         return false;
     }
-    DebugLog("[assets] exeDir=%s", impl_->exeDir.empty() ? "?" : NarrowAscii(impl_->exeDir).c_str());
-    DebugLog("[assets] gameRoot=%s", NarrowAscii(impl_->gameRoot).c_str());
-
-    // ---- CLoadingExt::InitMixFilesFix order (Body.cpp:74-647) --------------
+    if (!directoryExists(impl_->gameRoot))
     {
-        std::string extraError;
-        if (!impl_->AddTopArchive(impl_->exeDir + L"\\fa2extra.mix", "Release/fa2extra.mix", &extraError))
-            DebugLog("[assets] fa2extra.mix failed: %s", extraError.c_str());
+        if (error)
+            *error = "game directory does not exist (check --game-root or FinalAlert.ini)";
+        return false;
     }
+    DebugLog("[assets] exeDir=%s", impl_->exeDir.empty() ? "?" : PathToUtf8(impl_->exeDir).c_str());
+    DebugLog("[assets] gameRoot=%s", PathToUtf8(impl_->gameRoot).c_str());
+
+    std::string text;
+    IniDoc faData;
+    if (ReadAnsiTextFile(impl_->exeDir + L"\\FAData.ini", text))
+    {
+        faData.Parse(text);
+        ApplyIniIncludes(faData, "Include", [&](const std::string& file, std::string& contents) {
+            return ReadAnsiTextFile(impl_->exeDir + L"\\" + AnsiToWide(file), contents);
+        });
+    }
+    if (ReadAnsiTextFile(impl_->exeDir + L"\\FinalAlert.ini", text))
+    {
+        IniDoc alert;
+        alert.Parse(text);
+        for (const char* key : {"ExtFacings", "ExtTilts", "PreciseDepthCalculation", "UseStrictNewTheater",
+            "NewTheaterType", "InGameDisplay.Shadow", "InGameDisplay.Shadow.OnGround", "InGameDisplay.Deploy",
+            "InGameDisplay.Water", "InGameDisplay.Bridge", "InGameDisplay.Cloakable", "InGameDisplay.Damage",
+            "InGameDisplay.RemapableOverlay", "InGameDisplay.AnimAdjust", "InGameDisplay.Hover",
+            "InGameDisplay.AlphaImage", "LightingPreview.MultUnitColor"})
+        {
+            const auto value = alert.Get("Options", key);
+            if (!value.empty())
+                faData.Set("ExtConfigs", key, value);
+        }
+    }
+    impl_->editorIni = faData.Text();
+    auto configValue = [](std::string_view value) {
+        value = value.substr(0, value.find(';'));
+        const size_t first = value.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return std::string();
+        const size_t last = value.find_last_not_of(" \t");
+        return std::string(value.substr(first, last - first + 1));
+    };
+    auto configRoot = [&](const std::string& raw) -> const std::wstring& {
+        const auto value = UpperAscii(configValue(raw));
+        return (value == "1" || value == "YES" || value == "TRUE") ? impl_->exeDir : impl_->gameRoot;
+    };
+    const auto flag = [&](const char* key) {
+        const auto value = UpperAscii(configValue(faData.Get("ExtConfigs", key)));
+        return value == "YES" || value == "TRUE" || value == "1";
+    };
+    impl_->allowIniIncludes = flag("AllowIncludes");
+    impl_->aresIncludes = flag("IncludeType");
+    for (const auto& item : faData.Items("IgnoredMixes"))
+        impl_->ignoredMixes.insert(UpperAscii(configValue(item.second)));
+    for (const auto& item : faData.Items("NestedMixes"))
+        impl_->nestedMixes[UpperAscii(BaseName(configValue(item.second)))].push_back(item.first);
+    for (const auto& item : faData.Items("ExtraDirectories"))
+    {
+        const auto& root = configRoot(item.second);
+        const auto path = root + L"\\" + AnsiToWide(item.first);
+        impl_->extraDirectories.push_back(path);
+        if (&root == &impl_->exeDir)
+            impl_->editorDirectories.push_back(path);
+    }
+    for (const auto& item : faData.Items("ExtraMixes"))
+    {
+        const auto& root = configRoot(item.second);
+        impl_->AddRegisteredMix(root + L"\\" + AnsiToWide(item.first), item.first, item.first,
+                                &root == &impl_->exeDir);
+    }
+
+    // CLoadingExt::InitMixFilesFix order for the extended MIX loader.
+    if (!impl_->ignoredMixes.count("FA2EXTRA.MIX"))
+        impl_->AddRegisteredMix(impl_->exeDir + L"\\fa2extra.mix", "fa2extra.mix", "editor/fa2extra.mix", true);
+    const std::string mixExtension = configValue(faData.Get("Filenames", "MixExtension", "MD"));
     for (int i = 99; i >= 0; --i)
     {
-        char name[32];
-        sprintf_s(name, "EXPANDMD%02d.MIX", i);
-        impl_->AddByName(name);
+        char number[3];
+        sprintf_s(number, "%02d", i);
+        impl_->AddByName("EXPAND" + mixExtension + number + ".MIX");
     }
     impl_->AddByName("RA2MD.MIX");
     impl_->AddByName("RA2.MIX");
@@ -1512,14 +1544,9 @@ bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameR
     impl_->AddByName("ISOGENMD.MIX");
     impl_->AddByName("ISOGEN.MIX");
     impl_->AddByName("CONQUER.MIX");
-    {
-        std::string marbleError;
-        if (!impl_->AddTopArchive(impl_->exeDir + L"\\MARBLE.MIX", "Release/marble.mix", &marbleError))
-        {
-            DebugLog("[assets] marble.mix failed: %s", marbleError.c_str());
-            impl_->AddByName("MARBLE.MIX");
-        }
-    }
+    if (!impl_->ignoredMixes.count("MARBLE.MIX") &&
+        !impl_->AddRegisteredMix(impl_->exeDir + L"\\MARBLE.MIX", "MARBLE.MIX", "editor/marble.mix", true))
+        impl_->AddByName("MARBLE.MIX");
     static const char* kTheaterMix[] = {
         "TEMPERATMD.MIX", "ISOTEMMD.MIX", "TEMPERAT.MIX", "ISOTEMP.MIX", "TEM.MIX",
         "SNOWMD.MIX", "ISOSNOMD.MIX", "SNOW.MIX", "ISOSNOW.MIX", "ISOSNO.MIX", "SNO.MIX",
@@ -1534,12 +1561,12 @@ bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameR
     impl_->AddByName("AUDIOMD.MIX");
     impl_->AddByName("LANGUAGE.MIX");
     impl_->AddByName("AUDIO.MIX");
-    impl_->AddByName("THEMEMD.MIX");
+    impl_->AddByName("THEME" + mixExtension + ".MIX");
 
     if (impl_->archives.empty())
     {
         if (error)
-            *error = "no MIX archive could be opened (game root: " + NarrowAscii(impl_->gameRoot) + ")";
+            *error = "no MIX archive could be opened (game root: " + PathToUtf8(impl_->gameRoot) + ")";
         return false;
     }
     DebugLog("[assets] archives=%u indexed ids=%u", static_cast<unsigned>(impl_->archives.size()),
@@ -1554,43 +1581,41 @@ bool AssetLayer::Configure(const std::wstring& exeDir, const std::wstring& gameR
     return true;
 }
 
-bool AssetLayer::ReadFile(std::string_view name, std::vector<uint8_t>& out)
+bool AssetLayer::ReadFile(std::string_view name, std::vector<uint8_t>& out, AssetSource source)
 {
     out.clear();
     const std::string text(name);
     if (text.empty())
         return false;
 
-    // 0. Caller-supplied first-chance directories (the generator tree's INI
-    // and tile-art folders): a file that exists there wins over the stack.
+    const std::wstring leaf = Widen(text);
+    if (source == AssetSource::Editor)
     {
-        std::wstring label;
-        const std::wstring overridePath = impl_->FindInOverrides(Widen(text), &label);
-        if (!overridePath.empty() && ReadWholeLooseFile(overridePath, out))
+        if (ReadWholeLooseFile(impl_->exeDir + L"\\" + leaf, out))
+            return true;
+        for (const auto& dir : impl_->editorDirectories)
+            if (ReadWholeLooseFile(dir + L"\\" + leaf, out))
+                return true;
+    }
+    else
+    {
+        for (const auto& dir : impl_->extraDirectories)
+            if (ReadWholeLooseFile(dir + L"\\" + leaf, out))
+                return true;
+        if (ReadWholeLooseFile(impl_->gameRoot + L"\\" + leaf, out))
             return true;
     }
-    // 1. Resources\HighPriority (under the executable).
-    if (ReadWholeLooseFile(impl_->exeDir + L"\\Resources\\HighPriority\\" + Widen(text), out))
-        return true;
-    // 2. The game root (loose file).
-    if (ReadWholeLooseFile(impl_->gameRoot + L"\\" + Widen(text), out))
-        return true;
-    // 3. The merged MIX index - basename only, exactly like ReadWholeFile.
     const std::string base = BaseName(text);
     if (!base.empty())
     {
-        const FindLocation found = impl_->LocateId(MixNameId(base));
-        if (found.archive != 0xFFFFFFFFu && found.archive < impl_->archives.size())
+        const FindLocation found = impl_->LocateId(MixNameId(base), source);
+        if (found.archive < impl_->archives.size())
         {
             Archive& archive = *impl_->archives[found.archive];
             if (found.entry < archive.entries.size() && impl_->ReadRange(archive, archive.entries[found.entry], out))
                 return true;
         }
     }
-    // 4. Resources\LowPriority.
-    if (ReadWholeLooseFile(impl_->exeDir + L"\\Resources\\LowPriority\\" + Widen(text), out))
-        return true;
-
     missing_.push_back(base.empty() ? text : base);
     lastError_ = "asset not found: " + text;
     return false;
@@ -1602,7 +1627,7 @@ bool AssetLayer::ReadIni(std::string_view name, std::string& out, bool applyExtr
     if (!ReadFile(name, raw))
         return false;
     std::string text(raw.begin(), raw.end());
-    if (!applyExtra)
+    if (!applyExtra && !impl_->allowIniIncludes)
     {
         out = std::move(text);
         return true;
@@ -1614,26 +1639,33 @@ bool AssetLayer::ReadIni(std::string_view name, std::string& out, bool applyExtr
     const std::string source = Locate(name).source;
     DebugLog("[assets] ini %s (%u bytes) from %s", base.c_str(), static_cast<unsigned>(raw.size()),
              source.c_str());
-    if (!IsFa2ExtraTarget(base))
-    {
-        out = std::move(text);
-        return true;
-    }
-
     IniDoc document;
     document.Parse(text);
+    const auto includes = [&](IniDoc& ini) {
+        if (impl_->allowIniIncludes)
+            ApplyIniIncludes(ini, impl_->aresIncludes ? "$Include" : "#include",
+                [&](const std::string& file, std::string& contents) {
+                    std::vector<uint8_t> bytes;
+                    if (!ReadFile(file, bytes))
+                        return false;
+                    contents.assign(bytes.begin(), bytes.end());
+                    return true;
+                });
+    };
+    includes(document);
     std::vector<uint8_t> extraRaw;
     bool hasOverlay = false;
     std::string overlaySource;
-    if (ReadFile("fa2extra_" + base, extraRaw))
+    if (applyExtra && IsFa2ExtraTarget(base) && ReadFile("fa2extra_" + base, extraRaw, AssetSource::Editor))
     {
         IniDoc extra;
         extra.Parse(std::string(extraRaw.begin(), extraRaw.end()));
+        includes(extra);
         document.MergeOver(extra);
         hasOverlay = true;
         overlaySource = Locate("fa2extra_" + base).source;
     }
-    if (IsTheaterIniName(base))
+    if (applyExtra && IsTheaterIniName(base))
         document.ApplyNewMarbleMadness();
     out = document.Text();
     if (hasOverlay)
@@ -1643,15 +1675,15 @@ bool AssetLayer::ReadIni(std::string_view name, std::string& out, bool applyExtr
     return true;
 }
 
-const Palette* AssetLayer::LoadPalette(std::string_view name)
+const Palette* AssetLayer::LoadPalette(std::string_view name, AssetSource source)
 {
-    const std::string key = UpperAscii(name);
+    const std::string key = (source == AssetSource::Editor ? "editor/" : "") + UpperAscii(name);
     const auto it = impl_->palettes.find(key);
     if (it != impl_->palettes.end())
         return it->second.get();
 
     std::vector<uint8_t> raw;
-    if (!ReadFile(name, raw) || raw.size() < 768)
+    if (!ReadFile(name, raw, source) || raw.size() < 768)
     {
         lastError_ = "palette not found or truncated: " + std::string(name);
         return nullptr;
@@ -1682,7 +1714,7 @@ bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlock
 }
 
 bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlocks, int* blocksX, int* blocksY,
-                         std::string* error)
+                         std::string* error, AssetSource source)
 {
     outBlocks.clear();
     if (blocksX)
@@ -1691,7 +1723,7 @@ bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlock
         *blocksY = 0;
 
     std::vector<uint8_t> data;
-    if (!ReadFile(name, data))
+    if (!ReadFile(name, data, source))
     {
         if (error)
             *error = "TMP not found: " + std::string(name);
@@ -1709,7 +1741,7 @@ bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlock
     const int32_t blockWidth = S32(&data[8]);
     const int32_t blockHeight = S32(&data[12]);
     if (cblocksX <= 0 || cblocksY <= 0 || blockWidth <= 0 || blockHeight <= 0 ||
-        cblocksX * cblocksY > 1024 || blockWidth > 512 || blockHeight > 512)
+        static_cast<int64_t>(cblocksX) * cblocksY > 1024 || blockWidth > 512 || blockHeight > 512)
     {
         if (error)
             *error = "TMP header implausible: " + std::string(name);
@@ -1758,7 +1790,8 @@ bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlock
         const int col = static_cast<int>(index % static_cast<size_t>(cblocksX));
         const int row = static_cast<int>(index / static_cast<size_t>(cblocksX));
 
-        const bool hasExtra = (frameFlags & 1u) != 0 && extraWidth > 0 && extraHeight > 0;
+        const bool hasExtra = (frameFlags & 1u) != 0 && extraWidth > 0 && extraHeight > 0 &&
+                              extraWidth <= 1024 && extraHeight <= 1024;
         int addedX = 0;
         int addedY = 0;
         int canvasWidth = blockWidth;
@@ -1818,6 +1851,16 @@ bool AssetLayer::LoadTmp(std::string_view name, std::vector<TileBlock>& outBlock
             if (extraStart + extraBytes <= data.size() - static_cast<size_t>(frameOffset))
             {
                 const uint8_t* extra = frame + extraStart;
+                auto extraImage = std::make_shared<IndexedImage>();
+                extraImage->fullWidth = extraWidth;
+                extraImage->fullHeight = extraHeight;
+                extraImage->pixels.assign(extra, extra + extraBytes);
+                extraImage->Rebuild();
+                block.extraImage = std::move(extraImage);
+                block.extraX = extraX - headerX;
+                block.extraY = extraY - headerY;
+                // The DirectDraw tile block uses the composed raster and also
+                // keeps the original extra raster for the separate redraw pass.
                 for (int y = 0; y < extraHeight; ++y)
                 {
                     const int target = y + extraTop;
@@ -1974,6 +2017,15 @@ int AssetLayer::ShpFrameCount(std::string_view name)
     return count;
 }
 
+bool AssetLayer::IsShpFrameMarked(std::string_view name, int frame)
+{
+    std::vector<uint8_t> data;
+    if (frame < 0 || !ReadFile(name, data) || data.size() < 8 || frame >= U16(&data[6]))
+        return false;
+    const size_t offset = 8 + static_cast<size_t>(frame) * 24;
+    return offset + 24 <= data.size() && U32(&data[offset + 12]) != 0;
+}
+
 int AssetLayer::TmpBlockCount(std::string_view name)
 {
     std::vector<uint8_t> data;
@@ -1984,29 +2036,6 @@ int AssetLayer::TmpBlockCount(std::string_view name)
     if (columns <= 0 || rows <= 0 || columns > 64 || rows > 64)
         return 0;
     return static_cast<int>(columns * rows);
-}
-
-std::string AssetLayer::OverrideSummary() const
-{
-    if (impl_->iniDir.empty() && impl_->tileArtDir.empty())
-        return std::string();
-    std::string summary;
-    if (!impl_->iniDir.empty())
-    {
-        summary += "iniDir hits ";
-        summary += std::to_string(impl_->iniOverrideHits);
-    }
-    if (!impl_->tileArtDir.empty())
-    {
-        if (!summary.empty())
-            summary += ", ";
-        summary += "tileArt hits ";
-        summary += std::to_string(impl_->tmpOverrideHits);
-        summary += " (";
-        summary += std::to_string(impl_->tileArtSubdirs.size());
-        summary += " subdirs)";
-    }
-    return summary;
 }
 
 bool AssetLayer::HasFile(std::string_view name)
@@ -2024,22 +2053,15 @@ AssetLayer::FileInfo AssetLayer::Locate(std::string_view name)
     FileInfo info;
     const std::string text(name);
     const std::string base = BaseName(text);
+    for (const auto& directory : impl_->extraDirectories)
     {
-        std::wstring label;
-        const std::wstring overridePath = impl_->FindInOverrides(Widen(text), &label);
-        if (!overridePath.empty())
+        const std::wstring candidate = directory + L"\\" + AnsiToWide(text);
+        if (FileExists(candidate))
         {
             info.found = true;
-            info.source = NarrowAscii(label);
-            info.size = static_cast<uint32_t>(FileSize(overridePath));
+            info.source = PathToUtf8(candidate);
             return info;
         }
-    }
-    if (FileExists(impl_->exeDir + L"\\Resources\\HighPriority\\" + Widen(text)))
-    {
-        info.found = true;
-        info.source = "Resources/HighPriority/" + text;
-        return info;
     }
     if (FileExists(impl_->gameRoot + L"\\" + Widen(text)))
     {
@@ -2053,19 +2075,10 @@ AssetLayer::FileInfo AssetLayer::Locate(std::string_view name)
         const Archive& archive = *impl_->archives[found.archive];
         if (found.entry < archive.entries.size())
         {
-            const MixEntry& entry = archive.entries[found.entry];
             info.found = true;
             info.source = archive.label;
-            info.offset = archive.base + archive.dataStart + entry.offset;
-            info.size = entry.size;
             return info;
         }
-    }
-    if (FileExists(impl_->exeDir + L"\\Resources\\LowPriority\\" + Widen(text)))
-    {
-        info.found = true;
-        info.source = "Resources/LowPriority/" + text;
-        return info;
     }
     return info;
 }
@@ -2077,22 +2090,12 @@ void AssetLayer::DumpDiagnostics(const std::wstring& path, const std::vector<std
         return;
     fprintf(file, "# MapRender asset stack (%u archives, %u ids)\n", static_cast<unsigned>(impl_->archives.size()),
             static_cast<unsigned>(impl_->index.size()));
-    fprintf(file, "# exeDir=%s\n", NarrowAscii(impl_->exeDir).c_str());
-    fprintf(file, "# gameRoot=%s\n", NarrowAscii(impl_->gameRoot).c_str());
-    if (!impl_->iniDir.empty() || !impl_->tileArtDir.empty())
-    {
-        fprintf(file, "# iniDir=%s\n", NarrowAscii(impl_->iniDir).c_str());
-        fprintf(file, "# tileArtDir=%s\n", NarrowAscii(impl_->tileArtDir).c_str());
-        const std::string summary = OverrideSummary();
-        if (!summary.empty())
-            fprintf(file, "# overrides: %s\n", summary.c_str());
-    }
+    fprintf(file, "# exeDir=%s\n", PathToUtf8(impl_->exeDir).c_str());
+    fprintf(file, "# gameRoot=%s\n", PathToUtf8(impl_->gameRoot).c_str());
     for (size_t i = 0; i < impl_->archives.size(); ++i)
     {
         const Archive& archive = *impl_->archives[i];
-        fprintf(file, "ARCHIVE %02u\t%s\t%u\t%d\t0x%08X\t%I64u\n", static_cast<unsigned>(i + 1),
-                archive.label.c_str(), static_cast<unsigned>(archive.entries.size()),
-                static_cast<int>(archive.header), archive.flags, archive.base);
+        fprintf(file, "ARCHIVE %02u\t%s\n", static_cast<unsigned>(i + 1), archive.label.c_str());
     }
     for (const std::string& name : names)
     {
@@ -2100,8 +2103,7 @@ void AssetLayer::DumpDiagnostics(const std::wstring& path, const std::vector<std
         if (!info.found)
             fprintf(file, "MISS\t%s\n", name.c_str());
         else
-            fprintf(file, "HIT\t%s\t%s\t%u\t%I64u\n", name.c_str(), info.source.c_str(),
-                    static_cast<unsigned>(info.size), info.offset);
+            fprintf(file, "HIT\t%s\t%s\n", name.c_str(), info.source.c_str());
     }
     fclose(file);
 }
@@ -2114,6 +2116,21 @@ const std::wstring& AssetLayer::GameRoot() const
 const std::wstring& AssetLayer::AssetRoot() const
 {
     return impl_->exeDir;
+}
+
+const std::string& AssetLayer::EditorIni() const
+{
+    return impl_->editorIni;
+}
+
+std::string MergeRenderIni(std::string_view base, std::string_view overrides)
+{
+    IniDoc document;
+    document.Parse(base);
+    IniDoc patch;
+    patch.Parse(overrides);
+    document.MergeOver(patch);
+    return document.Text();
 }
 
 // ===========================================================================
@@ -2201,7 +2218,7 @@ std::string FullPaletteName(std::string name, char theaterLetter)
     return name;
 }
 
-std::string SetTheaterLetter(const std::string& id, char theaterLetter, bool generic)
+std::string SetTheaterLetter(const std::string& id, char theaterLetter, bool generic, bool ares)
 {
     std::string out = id;
     if (out.size() < 2)
@@ -2213,7 +2230,8 @@ std::string SetTheaterLetter(const std::string& id, char theaterLetter, bool gen
     }
     const char first = static_cast<char>(::toupper(static_cast<unsigned char>(out[0])));
     const char second = static_cast<char>(::toupper(static_cast<unsigned char>(out[1])) & ~0x20);
-    if (first == 'G' || first == 'N' || first == 'C' || first == 'Y')
+    if (ares ? std::isalpha(static_cast<unsigned char>(first)) != 0
+             : first == 'G' || first == 'N' || first == 'C' || first == 'Y')
     {
         if (second == 'A' || second == 'T')
             out[1] = theaterLetter;

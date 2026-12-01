@@ -22,6 +22,7 @@ public:
     void Parse(std::string_view text)
     {
         sections_.clear();
+        sectionNames_.clear();
         lookup_.clear();
         std::string section;
         size_t pos = 0;
@@ -50,6 +51,7 @@ public:
                 {
                     lookup_[key] = sections_.size();
                     sections_.push_back(Section{ section, {} });
+                    sectionNames_.push_back(section);
                 }
                 continue;
             }
@@ -171,7 +173,7 @@ private:
     }
 
     std::vector<Section> sections_;
-    std::vector<std::string> sectionNames_;   // unused, reserved
+    std::vector<std::string> sectionNames_;
     std::unordered_map<std::string, size_t> lookup_;
 };
 

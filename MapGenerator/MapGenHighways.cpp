@@ -1,11 +1,15 @@
 ﻿#include "pch.h"
 #include "MapGen.h"
+#include "MapGenDryCliffPath.h"
 #include "MapGenHighwayGeometry.h"
+#include "MapGenShorePath.h"
+#include "MapGenTiming.h"
 #include "MapGenWoodBridges.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <queue>
 
 namespace
 {
@@ -167,6 +171,12 @@ namespace
                 }
                 if (next == legs.size()) return 0;
             }
+            return SmallerSide(std::move(points));
+        }
+
+        double SmallerSide(std::vector<XY> points) const
+        {
+            if (points.size() < 2) return 0;
             for (auto& xy : points) xy = {xy.first - xy.second, xy.first + xy.second};
             const int l = left-1, r = right+1, t = top-1, b = bottom+1;
             const auto extend = [&](XY at, XY toward) {
@@ -235,6 +245,19 @@ namespace
             if (ramp > 0 && ramp <= 4 && ramp%2 == (alongX ? 1 : 0)) return true;
         }
         return false;
+    }
+
+    bool HighwayEndFacesCliff(const Snapshot& scene, bool alongX, int line, int station, int direction)
+    {
+        int blocked = 0;
+        for (int lane = -1; lane <= 1; ++lane) {
+            const auto cell = scene.cells.find(OnLine(alongX,station+direction,line+lane));
+            if (cell == scene.cells.end()) continue;
+            const auto art = scene.shapes.find(cell->second.tile);
+            if (art != scene.shapes.end() && (art->second.kind == Kind::Cliff || art->second.kind == Kind::WaterCliff))
+                blocked += lane == 0 ? 2 : 1;
+        }
+        return blocked >= 2;
     }
 
     template<typename Ground, typename Present>
@@ -346,11 +369,28 @@ namespace
         return true;
     }
 
+    template<class AllowsCell>
+    bool StagePavedLowDeck(Snapshot& scene, XY origin, bool alongX, int length, const AllowsCell& allowsCell)
+    {
+        const int first = alongX ? origin.first : origin.second;
+        for (int row = 0; row <= length; ++row) for (int lane = 0; lane < 3; ++lane) {
+            const XY at{origin.first + (alongX ? row : lane), origin.second + (alongX ? lane : row)};
+            auto found = scene.cells.find(at);
+            if (found == scene.cells.end() || found->second.overlay >= 0 || !allowsCell(at, found->second)) return false;
+            auto& cell = found->second;
+            cell.overlay = MapGenBridgeTiles::LowOverlay(alongX, first, row, length, true);
+            cell.overlayData = lane;
+            cell.locked = true;
+        }
+        return true;
+    }
+
     struct LakeRelay
     {
         int length;
         RoadEdits cells;
         std::set<XY> collar;
+        int first = 0, last = 0;
     };
 
     bool AddRelayImage(LakeRelay& relay, const ShapeCatalogue& family, bool alongX, int tile, int station, int lane, int level = 0)
@@ -364,10 +404,13 @@ namespace
         return true;
     }
 
-    void ReserveRelayCollar(LakeRelay& relay)
+    void ReserveRelayCollar(LakeRelay& relay, bool alongX)
     {
         for (auto& edit : relay.cells) {
             edit.second.builtIsland = true;
+            const int station = alongX ? edit.first.first : edit.first.second;
+            relay.first = (std::min)(relay.first,station);
+            relay.last = (std::max)(relay.last,station);
             for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
                 relay.collar.emplace(edit.first.first+x,edit.first.second+y);
         }
@@ -430,7 +473,7 @@ namespace
             for (int lane = first+1; lane < last; ++lane)
                 relay.cells.emplace(OnLine(alongX, station, lane), Cell{0,0,4});
         }
-        ReserveRelayCollar(relay);
+        ReserveRelayCollar(relay,alongX);
         return relay;
     }
 
@@ -487,12 +530,12 @@ namespace
             {-4,-3,-2},{-4,-3,-2,2,3},{-4,-3,-2,2}};
         for (int row = 0; row < 7; ++row) for (int lane : floor[row])
             relay.cells.emplace(OnLine(alongX,row+2,lane), Cell{0,0,4});
-        ReserveRelayCollar(relay);
+        ReserveRelayCollar(relay,alongX);
         return relay;
     }
 
     template<typename Refine>
-    void ProveRelayContour(LakeRelay& relay, const Snapshot& world, const Refine& refine)
+    void ProveRelayContour(LakeRelay& relay, const Snapshot& world, bool alongX, const Refine& refine)
     {
         if (relay.cells.empty()) return;
         const int water = WaterFillTile(world);
@@ -533,13 +576,307 @@ namespace
         relay.collar.clear();
         for (const auto& cell : scene.cells)
             if (cell.second.tile != water || cell.second.level != 0) relay.cells.insert(cell);
-        ReserveRelayCollar(relay);
+        ReserveRelayCollar(relay,alongX);
+    }
+
+    template<class WaterRoom, class Hash>
+    LakeRelay GrowLakeRelayContour(const Snapshot& scene, const LakeRelay& layout, bool alongX,
+                                   XY origin, const WaterRoom& waterRoom, const Hash& hash)
+    {
+        const int water = WaterFillTile(scene);
+        if (water < 0) return {};
+        using MapGenShorePath::DX;
+        using MapGenShorePath::DY;
+        using MapGenShorePath::Point;
+        const auto station = [=](XY at) { return alongX ? at.first : at.second; };
+        const auto lane = [=](XY at) { return alongX ? at.second : at.first; };
+        const auto clearsWater = [&](XY at) {
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+                if (!waterRoom({origin.first+at.first+x,origin.second+at.second+y})) return false;
+            return true;
+        };
+        const auto isDeck = [&](XY at) {
+            return std::abs(lane(at)) <= 1 && (station(at) <= 1 || station(at) >= layout.length);
+        };
+
+        RoadEdits fixed;
+        std::map<XY,int> heads;
+        std::set<std::tuple<int,int,int>> walls;
+        for (const auto& [at,cell] : layout.cells) {
+            if (cell.ramp) return {};
+            const auto art = scene.shapes.find(cell.tile);
+            if (scene.roadShapes.count(cell.tile)) fixed.emplace(at,cell);
+            if (art == scene.shapes.end() || art->second.ports.size() != 2) continue;
+            const auto& shape = art->second;
+            if (shape.kind == Kind::HighBridge || shape.kind == Kind::Cliff || shape.kind == Kind::WaterCliff) {
+                const auto frame = std::find_if(shape.frames.begin(),shape.frames.end(),
+                    [&](const Frame& part) { return part.sub == cell.sub; });
+                if (frame == shape.frames.end()) return {};
+                const XY anchor{at.first-frame->x,at.second-frame->y};
+                if (shape.kind == Kind::HighBridge) {
+                    heads.emplace(anchor,cell.tile);
+                    fixed.emplace(at,cell);
+                } else walls.emplace(anchor.first,anchor.second,cell.tile);
+            }
+        }
+        if (heads.size() != 2) return {};
+        std::array<std::array<MicroCliffEnd,2>,2> terminals{};
+        size_t end = 0;
+        for (const auto& [at,tile] : heads) {
+            const auto& ports = scene.shapes.at(tile).ports;
+            if (ports.size() != 2) return {};
+            auto& pair = terminals[end++];
+            for (size_t i = 0; i < pair.size(); ++i) {
+                const auto& p = ports[i];
+                pair[i] = {at.first+p.x,at.second+p.y,p.dir,p.side};
+            }
+            if (lane({pair[0].x,pair[0].y}) > lane({pair[1].x,pair[1].y})) std::swap(pair[0],pair[1]);
+        }
+        std::vector<int> slots;
+        for (const auto& [tile,shape] : scene.shapes) {
+            if (shape.ports.size() != 2 || shape.slot < 1) continue;
+            if ((shape.kind == Kind::Cliff && shape.slot >= 23 && shape.slot <= 40)
+                || (shape.kind == Kind::WaterCliff && shape.slot <= 22)) slots.push_back(tile);
+        }
+        const auto links = [&](int tile) {
+            const auto& p = scene.shapes.at(tile).ports;
+            return MicroCliffLink{{{p[0].x,p[0].y,p[0].dir,p[0].side},{p[1].x,p[1].y,p[1].dir,p[1].side}}};
+        };
+        const auto frames = [&](int tile) -> const std::vector<Frame>& { return scene.shapes.at(tile).frames; };
+        const auto vertex = [](MicroCliffEnd p) -> Point { return {p.x+.5*DX[p.dir],p.y+.5*DY[p.dir]}; };
+        const auto opposite = [](MicroCliffEnd p) -> MicroCliffEnd {
+            return {p.x+DX[p.dir],p.y+DY[p.dir],p.dir^2,p.side};
+        };
+        std::map<decltype(DryCliffPortKey({})),DryCliffStep> oldEnds;
+        for (const auto& [x,y,tile] : walls) {
+            const auto ends = links(tile);
+            for (int in = 0; in < 2; ++in) {
+                auto at = ends.ends[in];
+                at.x += x;
+                at.y += y;
+                oldEnds.emplace(DryCliffPortKey(at),DryCliffStep{tile,in,x,y});
+            }
+        }
+        const auto originalFlank = [&](MicroCliffEnd start,MicroCliffEnd goal) {
+            std::vector<DryCliffStep> path;
+            auto at = opposite(start);
+            while (DryCliffPortKey(at) != DryCliffPortKey(goal)) {
+                const auto match = oldEnds.find(DryCliffPortKey(at));
+                if (match == oldEnds.end() || path.size() >= walls.size()) return std::vector<DryCliffStep>{};
+                const auto& piece = match->second;
+                path.push_back(piece);
+                auto end = links(piece.slot).ends[piece.in^1];
+                end.x += piece.x;
+                end.y += piece.y;
+                at = opposite(end);
+            }
+            return path;
+        };
+        auto draft = Crop(scene,0,0,-1,-1);
+        draft.mapWidth = draft.mapHeight = draft.baseLevel = 0;
+        draft.terrainObjects.reset();
+        draft.foundations.clear();
+        draft.bridgeRepairHuts.clear();
+
+        constexpr int Room = 11;
+        const auto insideDraft = [&](XY at) {
+            return station(at) >= -6 && station(at) <= layout.length + 6 && std::abs(lane(at)) <= Room + 3;
+        };
+        const auto isCliff = [&](int tile) {
+            const auto shape = scene.shapes.find(tile);
+            return shape != scene.shapes.end()
+                && (shape->second.kind == Kind::Cliff || shape->second.kind == Kind::WaterCliff);
+        };
+        // The floor, water fill and fixed bridge parts normally contribute
+        // no cliff images. If a catalogue does, use the stamped draft.
+        const bool outlineOwnsCliffs = !isCliff(0) && std::none_of(fixed.begin(), fixed.end(),
+            [&](const auto& entry) { return isCliff(entry.second.tile); });
+        std::array<std::vector<Placement>, 2> flankCliffs;
+        std::array<bool, 2> completeFlanks{};
+        Audit outlineCliffs;
+        CliffStyleScorer outlineStyle;
+        LakeRelay contour{layout.length,{},{}};
+        std::array<std::vector<Point>,2> sides;
+        auto images = fixed;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            // Each flank has its own peak and extent. The native
+            // bridgehead ports fix the ends of both curves.
+            std::stable_sort(slots.begin(),slots.end(),[&](int a,int b) {
+                return hash(a,attempt) < hash(b,attempt);
+            });
+            const DryCliffPalette palette(slots,links);
+            const int depthLimit = layout.length + 16;
+            int budget = 2400;
+            // Each flank has a fixed curve and water room for this attempt.
+            // Test cells once even when many image footprints cover them.
+            constexpr int flankWidth = Room - 1;
+            std::array<std::vector<int8_t>, 2> allowed;
+            for (auto& flank : allowed) flank.assign((layout.length + 5) * flankWidth, -1);
+            std::optional<DryCliffGuide> rightGuide;
+            bool leftBlocksRight = false;
+            const auto fill = [&] {
+                // Whole, disjoint cliff images already have the same native
+                // ports as the future draft. Check style before filling the
+                // polygon and scanning its water and ground cells.
+                if (outlineOwnsCliffs && completeFlanks[0] && completeFlanks[1]) {
+                    outlineCliffs.pieces = flankCliffs[0];
+                    outlineCliffs.pieces.insert(outlineCliffs.pieces.end(), flankCliffs[1].begin(), flankCliffs[1].end());
+                    // Match the image anchor order used by the full audit.
+                    std::sort(outlineCliffs.pieces.begin(), outlineCliffs.pieces.end(), [](const Placement& a, const Placement& b) {
+                        return std::tie(a.x, a.y, a.tile) < std::tie(b.x, b.y, b.tile);
+                    });
+                    if (!outlineStyle.Score(draft, outlineCliffs).empty()) return false;
+                }
+                auto outline = sides[0];
+                outline.insert(outline.end(),sides[1].rbegin(),sides[1].rend());
+                auto result = images;
+                for (int i = -3; i <= layout.length+3; ++i) for (int w = -Room; w <= Room; ++w) {
+                    const XY at = OnLine(alongX,i,w);
+                    if (images.count(at) || !MapGenShorePath::Inside(outline,at.first,at.second)) continue;
+                    if (isDeck(at) || !clearsWater(at)) return false;
+                    result.emplace(at,Cell{0,0,4});
+                }
+                TerrainCells::Entries patch;
+                for (int i = -6; i <= layout.length+6; ++i) for (int w = -Room-3; w <= Room+3; ++w) {
+                    const XY at = OnLine(alongX,i,w);
+                    const auto cell = result.find(at);
+                    patch.emplace_back(at,cell == result.end() ? Cell{water} : cell->second);
+                }
+                draft.cells.Assign(std::move(patch));
+                const auto proof = Check(draft);
+                if (std::any_of(proof.issues.begin(),proof.issues.end(),[](const Issue& e) {
+                    return e.hard && e.code != "wood_bridge_deck";
+                }) || !CliffStyleRuns(draft,proof).empty()) return false;
+                const auto wet = LabelWaterSurface(draft,0);
+                if (std::any_of(wet.begin(),wet.end(),[](int part) { return part > 1; })) return false;
+                if (result.size() == layout.cells.size() && std::equal(result.begin(),result.end(),layout.cells.begin(),
+                    [](const auto& a,const auto& b) {
+                        return a.first == b.first && std::tie(a.second.tile,a.second.sub,a.second.level)
+                            == std::tie(b.second.tile,b.second.sub,b.second.level);
+                    })) return false;
+                contour.cells = std::move(result);
+                return true;
+            };
+            const auto solve = [&](const auto& self,int flank) -> bool {
+                if (flank == 2) return fill();
+                const auto start = terminals[0][flank], goal = terminals[1][flank];
+                const auto shape = hash(flank,attempt+41);
+                const double peak = .32 + ((shape>>5)%37)*.01;
+                const double width = attempt < 4 ? 1.5 + (shape%6)*.75 : .5 + (shape%6)*.35;
+                const auto fits = [&](int tile,int x,int y) {
+                    return std::all_of(frames(tile).begin(),frames(tile).end(),[&](const Frame& part) {
+                        const XY at{x+part.x,y+part.y};
+                        const int i = station(at), w = flank ? lane(at) : -lane(at);
+                        if (i < -2 || i > layout.length + 2 || w < 2 || w > Room) return false;
+                        auto& cell = allowed[flank][(i + 2) * flankWidth + w - 2];
+                        if (cell < 0) {
+                            const double t = std::clamp((i-1.0)/(layout.length-1),0.0,1.0);
+                            const double rise = t < peak ? t/peak : (1-t)/(1-peak);
+                            const double profile = 3.25 + width*rise;
+                            cell = w >= profile-1.55 && w <= profile+2.35
+                                && !fixed.count(at) && clearsWater(at);
+                        }
+                        return cell && (!flank || !leftBlocksRight || !images.count(at));
+                    });
+                };
+                const auto store = [&](const std::vector<DryCliffStep>& path) {
+                    for (const auto& piece : path) for (const auto& part : frames(piece.slot)) {
+                        const XY at{piece.x+part.x,piece.y+part.y};
+                        if (images.count(at)) return false;
+                    }
+                    auto& side = sides[flank];
+                    side.clear();
+                    side.push_back(vertex(start));
+                    std::vector<XY> added;
+                    auto& cliffs = flankCliffs[flank];
+                    cliffs.clear();
+                    bool complete = true;
+                    for (const auto& piece : path) {
+                        const auto& art = scene.shapes.at(piece.slot);
+                        cliffs.push_back({piece.x, piece.y, piece.slot, 0});
+                        complete &= art.width > 0 && !art.frames.empty();
+                        for (const auto& part : art.frames) {
+                            const XY at{piece.x+part.x,piece.y+part.y};
+                            const auto inserted = images.emplace(at,Cell{piece.slot,part.sub,part.z,part.ramp}).second;
+                            complete &= inserted && insideDraft(at);
+                            added.push_back(at);
+                        }
+                        auto port = links(piece.slot).ends[piece.in^1];
+                        port.x += piece.x;
+                        port.y += piece.y;
+                        side.push_back(vertex(port));
+                    }
+                    side.push_back(vertex(goal));
+                    completeFlanks[flank] = complete;
+                    // A searched left flank stays at lane <= -2. A retained
+                    // flank may cross into the right flank's allowed cells.
+                    if (!flank) leftBlocksRight = std::any_of(added.begin(), added.end(),
+                        [&](XY at) { return lane(at) >= 2; });
+                    const bool accepted = self(self,flank+1);
+                    for (const auto at : added) images.erase(at);
+                    return accepted;
+                };
+                // When the lake only has room on one side, keep the
+                // opposite native wall and grow the free flank in place.
+                if (attempt >= 4 && flank == (attempt%2)) {
+                    const auto retained = originalFlank(start,goal);
+                    if (!retained.empty()) return store(retained);
+                }
+                if (budget <= 0) return false;
+                // When the chosen left outline cannot occupy any eligible
+                // right cell, retry the right search with the same exact guide.
+                const DryCliffGuide* guide = nullptr;
+                if (flank && !leftBlocksRight) {
+                    if (!rightGuide) rightGuide = BuildDryCliffGuide(goal, palette, depthLimit, fits);
+                    guide = &*rightGuide;
+                }
+                return FindDryCliffPath(opposite(start), goal, palette, depthLimit, budget, frames, fits, store, guide);
+            };
+            if (solve(solve,0)) {
+                ReserveRelayCollar(contour,alongX);
+                return contour;
+            }
+        }
+        return {};
     }
 
     struct LakeSpan { int first, last; };
     struct LakeRelaySite { int station, recipe; };
     struct LakeSpans { std::vector<LakeSpan> spans; std::vector<LakeRelaySite> relays; };
-    using LakeRelayRecipes = std::array<LakeRelay,3>;
+    using LakeRelayRecipes = std::array<LakeRelay,4>;
+
+    struct PlacedLakeRelay {
+        XY origin;
+        const LakeRelay* layout;
+        bool alongX, vary;
+        LakeRelay outline{};
+        const LakeRelay& Art() const { return outline.cells.empty() ? *layout : outline; }
+    };
+
+    template<class WaterRoom, class Hash>
+    void ShapePlacedLakeRelays(const Snapshot& scene, std::vector<PlacedLakeRelay>& islands,
+                               const WaterRoom& waterRoom, const Hash& hash)
+    {
+        std::map<XY,int> reserved;
+        const auto reserve = [&](const PlacedLakeRelay& island,int change) {
+            for (const auto [x,y] : island.Art().collar)
+                reserved[{island.origin.first+x,island.origin.second+y}] += change;
+        };
+        for (const auto& island : islands) reserve(island,1);
+        for (auto& island : islands) {
+            if (!island.vary) continue;
+            MapGenTiming::Steps timing("water-highway-relay",MapGenTiming::NextDetailId());
+            reserve(island,-1);
+            const auto siteSeed = hash(island.origin.first,island.origin.second,0x271AEu);
+            island.outline = GrowLakeRelayContour(scene,*island.layout,island.alongX,island.origin,
+                [&](XY at) {
+                    const auto other = reserved.find(at);
+                    return (other == reserved.end() || !other->second) && waterRoom(at);
+                },[&](int x,int y) { return hash(x,y,siteSeed); });
+            reserve(island,1);
+            timing.Mark(island.outline.cells.empty() ? "existing-outline" : "generated-outline");
+        }
+    }
 
     LakeRelayRecipes LakeRelayArt(const Snapshot& scene, int cliff, int wetCliff, int bridge, int road, bool alongX)
     {
@@ -555,7 +892,7 @@ namespace
         constexpr int MinSpan = 8;
         if (last-first+1 < MinSpan) return {};
         if (last-first+1 <= MaxSpan) return {{{first,last}}, {}};
-        std::vector<std::array<bool,3>> candidates(last-first+1);
+        std::vector<std::array<bool,std::tuple_size<LakeRelayRecipes>::value>> candidates(last-first+1);
         for (int station = first+MinSpan; station <= last-MinSpan; ++station)
             for (size_t i = 0; i < islands.size(); ++i)
                 candidates[station-first][i] = !islands[i].cells.empty() && fits(station,islands[i]);
@@ -584,6 +921,8 @@ namespace
                     if (!tail.spans) continue;
                     const int cost = tail.cost+variation(start,span,static_cast<int>(i));
                     for (size_t prior = 0; prior < options.size(); ++prior) {
+                        if (prior != NoIsland && islands[prior].length+2+span+islands[i].first-islands[prior].last < 3)
+                            continue;
                         // Reuse a silhouette only if other footprints would
                         // cost too much in bridge spacing or span count.
                         const int shapeCost = cost+(prior == i ? 180 : 0);
@@ -679,13 +1018,124 @@ struct RandomMapGenerator::HighwayRelayLibrary
     std::array<LakeRelayRecipes,2> straight;
 };
 
-RandomMapGenerator::HighwayRelayLibrary RandomMapGenerator::PrepareHighwayRelays(const Snapshot& scene) const
+RandomMapGenerator::HighwayRelayLibrary RandomMapGenerator::PrepareHighwayRelays(const Snapshot& scene)
 {
     HighwayRelayLibrary library;
+    const auto shelvedRelay = [&](bool alongX) -> LakeRelay {
+        const int water = MapGenConnections::WaterFillTile(scene);
+        if (water < 0 || !TileCellHasFrame(rampBaseIndex_,0)) return {};
+        const auto seed = CoordHash(alongX,0,config_.mapRngSeed ^ 0x103A7u);
+        const XY origin{50,50};
+        const auto at = [&](int station,int lane) {
+            const auto xy = OnLine(alongX,station,lane);
+            return XY{origin.first+xy.first,origin.second+xy.second};
+        };
+        std::array<int,7> rejected{};
+        for (int choice = 0; choice < 5; ++choice) {
+            const int length = 9+static_cast<int>(CoordHash(choice,2,seed)%3);
+            Snapshot terrain = Crop(scene,0,0,-1,-1);
+            terrain.mapWidth = terrain.mapHeight = terrain.baseLevel = 0;
+            terrain.terrainObjects.reset();
+            terrain.foundations.clear();
+            terrain.bridgeRepairHuts.clear();
+            TerrainCells::Entries cells;
+            for (int x = origin.first-24; x <= origin.first+length+24; ++x)
+                for (int y = origin.second-24; y <= origin.second+length+24; ++y)
+                    cells.emplace_back(XY{x,y},Cell{water});
+            terrain.cells.Assign(std::move(cells));
+            const int bankSide = (CoordHash(choice,6,seed)&1) ? 1 : -1;
+            const auto center = at(length/2,bankSide*(2+choice%3));
+            if (!GrowConnectedMicro(center.first,center.second,2,CoordHash(choice,1,seed),280,false,nullptr,true,&terrain)) {
+                ++rejected[0];
+                continue;
+            }
+            const auto firstApron = at(0,0);
+            RoadEdits plateau;
+            if (!BuildDryCliffTerrace(terrain,alongX,length,plateau,-1,&firstApron,0,-1,false,true)) {
+                ++rejected[1];
+                continue;
+            }
+            ApplyHighwayBank(terrain,plateau,firstApron,0);
+            if (Check(terrain).HardErrors()) { ++rejected[2]; continue; }
+
+            Snapshot ramped;
+            XY lowLanding{};
+            for (int sign : {bankSide,-bankSide}) {
+                const CellStruct downhill{static_cast<int16_t>(alongX ? 0 : sign),static_cast<int16_t>(alongX ? sign : 0)};
+                for (int offset : {0,-1,1}) for (int lane = 3; lane <= 7 && ramped.cells.empty(); ++lane) {
+                    const auto crest = at(length/2+offset,sign*lane);
+                    const auto foot = at(length/2+offset,sign*(lane+5));
+                    if (terrain.cells.at(crest).level != 4 || terrain.cells.at(foot).level != 0
+                        || terrain.shapes.count(terrain.cells.at(foot).tile)) continue;
+                    if (StageHighwayDescent(terrain,crest,downhill,1,ramped,true)) lowLanding = foot;
+                }
+                if (!ramped.cells.empty()) break;
+            }
+            if (ramped.cells.empty()) { ++rejected[3]; continue; }
+            const WheelNetwork slopeAccess(ramped,{},false,false);
+            if (slopeAccess.Component(firstApron) < 0 || slopeAccess.Component(firstApron) != slopeAccess.Component(lowLanding)) {
+                ++rejected[4];
+                continue;
+            }
+
+            const auto heads = SurveyElevatedBridges(ramped,Check(ramped),true,false);
+            std::vector<const ElevatedBridgeSite*> ends;
+            for (int end : {0,1}) {
+                const int direction = (alongX ? 0 : 2)+1-end;
+                const auto& port = MapGenWoodBridges::Heads[direction];
+                const int apron = end ? length : 0;
+                const auto expected = at(apron+(end ? 1 : -2),-2);
+                const auto head = std::find_if(heads.sites.begin(),heads.sites.end(),[&](const ElevatedBridgeSite& site) {
+                    return site.direction == direction && site.head.x == expected.first && site.head.y == expected.second
+                        && site.head.tile == bridgeSetIndex_+port.slot-1;
+                });
+                if (head != heads.sites.end()) ends.push_back(&*head);
+            }
+            Snapshot finished;
+            if (ends.size() != 2 || !StageElevatedHeads(ramped,ends,finished)) { ++rejected[5]; continue; }
+            RoadEdits paving;
+            bool fits = true;
+            for (int i = 0; i <= length && fits; ++i) {
+                for (int lane = -1; lane <= 1; ++lane) {
+                    const auto& cell = finished.cells.at(at(i,lane));
+                    fits &= cell.level == 4 && !cell.ramp && !finished.shapes.count(cell.tile);
+                }
+                if (fits) fits = StampHighwayImage(finished,paving,pavedRoadsIndex_+!alongX,at(i,-1),4,false);
+            }
+            if (!fits) { ++rejected[6]; continue; }
+            for (const auto& [xy,cell] : paving) finished.cells.at(xy) = cell;
+            auto proof = Check(finished);
+            // This detached island gets its two decks from the lake crossing
+            // transaction. Every other native seam must already close here.
+            const auto invalidSeam = [&] {
+                return std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& error) {
+                    return error.hard && error.code != "wood_bridge_deck";
+                });
+            };
+            if (invalidSeam() != proof.issues.end()) RepairElevatedBridgeShoulders(finished,proof,ends);
+            if (const auto issue = invalidSeam(); issue != proof.issues.end()) {
+                DiagLog("HIGHWAY-RELAY shelf seam axis=%c %s at=%d,%d",alongX ? 'X' : 'Y',issue->code.c_str(),issue->x,issue->y);
+                ++rejected[6];
+                continue;
+            }
+            const auto firstHead = at(-2,0);
+            LakeRelay result{length+3,{}, {}};
+            for (const auto& [xy,cell] : finished.cells) if (cell.tile != water || cell.level != 0)
+                result.cells.emplace(XY{xy.first-firstHead.first,xy.second-firstHead.second},cell);
+            ReserveRelayCollar(result,alongX);
+            DiagLog("HIGHWAY-RELAY shelf recipe axis=%c length=%d cells=%zu",alongX ? 'X' : 'Y',length,result.cells.size());
+            return result;
+        }
+        DiagLog("HIGHWAY-RELAY shelf tests axis=%c shore=%d crest=%d joints=%d ramp=%d wheels=%d heads=%d pave=%d",
+            alongX ? 'X' : 'Y',rejected[0],rejected[1],rejected[2],rejected[3],rejected[4],rejected[5],rejected[6]);
+        return {};
+    };
     for (bool alongX : {false,true}) {
         auto& recipes = library.straight[alongX];
         recipes = LakeRelayArt(scene,shoreTileIndex_,waterCliffsIndex_,bridgeSetIndex_,pavedRoadsIndex_,alongX);
-        for (auto& relay : recipes) ProveRelayContour(relay,scene,[&](Snapshot& draft,Audit& proof) {
+        if (config_.connectivity && (CoordHash(alongX,1,config_.mapRngSeed ^ 0x103A7u)&3) != 0)
+            recipes.back() = shelvedRelay(alongX);
+        for (auto& relay : recipes) ProveRelayContour(relay,scene,alongX,[&](Snapshot& draft,Audit& proof) {
             RefineCliffContours(draft,proof,CliffContourPass::Repair);
         });
     }
@@ -709,6 +1159,10 @@ bool RandomMapGenerator::ClearHighwayCliffShoulders(const std::set<XY>& tread)
             const auto* bank = GetCellAt(atBank.first,atBank.second);
             if (!bank || bank->Level <= land->Level || bank->SlopeIndex || tread.count(atBank)) continue;
             const bool canCoverTread = std::abs(x) <= 1 && std::abs(y) <= 1;
+            if (highwayTerrainReservation_.count(atBank)) {
+                if (canCoverTread) return false;
+                continue;
+            }
             if (bank->Level != land->Level+4 || !IsPlaceholderTile(bank) || IsWaterTile(bank)
                 || bank->OverlayTypeIndex >= 0 || IsPendingPlateauWaterPathBlocked(atBank.first,atBank.second)) {
                 if (canCoverTread) return false;
@@ -751,53 +1205,6 @@ bool RandomMapGenerator::ClearHighwayCliffShoulders(const std::set<XY>& tread)
     }
     DiagLog("HIGHWAY-ALIGNMENT cliff-shoulder cells=%zu",cuts.size());
     rampTransactions_.push_back(std::move(transaction));
-    return true;
-}
-
-bool RandomMapGenerator::PaveStraightHighway(bool alongX, int line, int datum, bool graded)
-{
-    const auto scene = CaptureTerrainConnections();
-    const auto shore = HighwayShoreLevels(scene,size_.workSide);
-    RoadEdits road;
-    RoadSurface prior;
-    int low = datum, high = datum;
-    for (int station = 1; station < size_.workSide-1; ++station) {
-        RoadSurface row;
-        for (int lane = -1; lane <= 1; ++lane) {
-            const auto at = OnLine(alongX,station,line+lane);
-            if (OutsideMap(scene,at)) continue;
-            const auto& cell = scene.cells.at(at);
-            if ((!graded && (cell.level != datum || cell.ramp))
-                || (graded && !highwayTerrainReservation_.count(at))
-                || cell.ramp > 4 || (cell.ramp && cell.ramp%2 != (alongX ? 1 : 0))
-                || cell.overlay >= 0 || scene.shapes.count(cell.tile)
-                || scene.roadShapes.count(cell.tile)
-                || HighwayNeedsShoreSetback(cell.level,shore[at.first+size_.workSide*at.second])) {
-                if (graded) DiagLog("HIGHWAY-CORE reserved pavement blocked at=%d,%d tile=%d level=%d ramp=%d",
-                    at.first,at.second,cell.tile,cell.level,cell.ramp);
-                return false;
-            }
-            if (row.level >= 0 && (row.level != cell.level || row.slope != cell.ramp)) return false;
-            row = {cell.level,cell.ramp};
-        }
-        if (row.level < 0) continue;
-        if (!row.Follows(prior)) return false;
-        const int tile = row.slope ? pavedRoadSlopesIndex_+row.slope-1 : pavedRoadsIndex_+!alongX;
-        if (!StampHighwayImage(scene,road,tile,OnLine(alongX,station,line-1),row.level,true)) return false;
-        low = (std::min)({low,row.Entry(),row.Exit()});
-        high = (std::max)({high,row.Entry(),row.Exit()});
-        prior = row;
-    }
-    if (road.empty() || (graded && high-low < 4)) return false;
-    for (const auto& entry : road) {
-        const auto at = entry.first;
-        auto* cell = GetCellAt(at.first,at.second);
-        cell->IsoTileTypeIndex = entry.second.tile;
-        cell->Height = static_cast<uint8_t>(entry.second.sub);
-        cell->Level = entry.second.level;
-        cell->SlopeIndex = static_cast<uint8_t>(entry.second.ramp);
-        WorkAt(at.first,at.second).Byte(69) = 1;
-    }
     return true;
 }
 
@@ -915,615 +1322,9 @@ bool RandomMapGenerator::StageBridgeSupport(Snapshot& scene, const Placement& he
     return true;
 }
 
-void RandomMapGenerator::ReserveDryHighwayBridgeBanks()
-{
-    if (!NeedsHighwayCliffCrossing() || regionStageAttempt_ || designCoreCliffCrossing_
-        || bridgeSetIndex_ < 0 || dryHighwayBridgeCenter_.first >= 0 || !elevatedHighwayGuides_.empty()) return;
-    const int side = size_.workSide;
-    const HighwayCoverage coverage(size_);
-    // Survey the ordinary height field once. A bank can grow toward the
-    // gap, but its back belongs to the same large plateau as before.
-    std::vector<int8_t> level(static_cast<size_t>(side)*side,-1);
-    CellIterator cells;
-    cells.Reset(cellSlots_,size_.mapWidth,slotStride_);
-    while (const auto* cell = cells.Next()) {
-        const XY at{cell->MapCoords&0xffff,static_cast<int>(static_cast<uint32_t>(cell->MapCoords)>>16)};
-        if (IsPlaceholderTile(cell) && !cell->SlopeIndex && cell->OverlayTypeIndex < 0
-            && !IsPendingPlateauWaterPathBlocked(at.first,at.second) && !highwayTerrainReservation_.count(at))
-            level[at.first+side*at.second] = static_cast<int8_t>(cell->Level);
-    }
-    const auto read = [&](bool alongX, int line, int station) -> int {
-        if (line <= 0 || line >= side-1 || station <= 0 || station >= side-1) return -1;
-        const auto at = OnLine(alongX,station,line);
-        return level[at.first+side*at.second];
-    };
-    struct Gap { bool alongX; int line, first, last, datum, rank; };
-    std::vector<Gap> gaps;
-    constexpr int MinGap = 7, MaxGap = MapGenWoodBridges::MaxOverlayCells-4;
-    for (bool alongX : {true,false}) for (int line = 6; line < side-6; ++line) {
-        for (int first = 12; first < side-12; ++first) {
-            const int datum = read(alongX,line,first);
-            if (datum < 0 || read(alongX,line,first-1) != datum+4) continue;
-            int end = first+1;
-            while (end-first <= MaxGap && read(alongX,line,end) == datum) ++end;
-            if (end-first < MinGap || end-first > MaxGap || read(alongX,line,end) != datum+4
-                || coverage.Depth(alongX,line,first,end) < coverage.interior/2) continue;
-            bool clear = true;
-            for (int row = first; row < end && clear; ++row)
-                for (int lane : {-1,1}) if (read(alongX,line+lane,row) != datum) { clear = false; break; }
-            if (!clear) continue;
-            int support = 0;
-            for (const int direction : {-1,1}) {
-                const int crest = direction < 0 ? first-1 : end;
-                int natural = 0;
-                for (int depth = 2; depth <= 9; ++depth) for (int lane = -4; lane <= 4; ++lane)
-                    natural += read(alongX,line+lane,crest+depth*direction) == datum+4;
-                if (natural < 44) { clear = false; break; }
-                support += natural;
-            }
-            if (!clear) continue;
-            const int rank = support*3 + coverage.Depth(alongX,line,first,end)*4
-                - std::abs(end-first-13)*6 + static_cast<int>(CoordHash(first,line,config_.mapRngSeed)%35);
-            gaps.push_back({alongX,line,first,end-1,datum,rank});
-            first = end-1;
-        }
-    }
-    std::stable_sort(gaps.begin(),gaps.end(),[](const Gap& a,const Gap& b) { return a.rank > b.rank; });
-    int attempted = 0;
-    for (const auto& gap : gaps) {
-        if (++attempted > 12) break;
-        std::map<XY,int> formation;
-        bool fits = true;
-        for (int direction : {-1,1}) {
-            const int crest = direction < 0 ? gap.first-1 : gap.last+1;
-            for (int row = -2; row <= 5 && fits; ++row) {
-                const int station = crest+direction*row;
-                // Keep at least one extra cell at each end of the head for
-                // the side joints, with room to join the inland plateau.
-                const int radius = MapGenWoodBridges::HeadWidth/2+(row > 0 ? 2 : 1);
-                for (int lane = -radius; lane <= radius; ++lane) {
-                    const auto at = OnLine(gap.alongX,station,gap.line+lane);
-                    const int before = read(gap.alongX,gap.line+lane,station);
-                    const int height = gap.datum+(row >= 0 ? 4 : 0);
-                    if ((before != gap.datum && before != gap.datum+4)
-                        || (row >= 0 && CoastalCliffLevelLimit(at.first,at.second) < height)) { fits = false; break; }
-                    formation.emplace(at,height);
-                }
-            }
-        }
-        if (!fits) continue;
-        std::vector<std::pair<MapCell*,int>> edits;
-        for (const auto& entry : formation) {
-            auto* cell = GetCellAt(entry.first.first,entry.first.second);
-            if (cell->Level != entry.second) edits.emplace_back(cell,entry.second);
-        }
-        if (!RepairCliffLayout(edits) || !std::all_of(edits.begin(),edits.end(),[&](const auto& edit) {
-            const auto coords = static_cast<uint32_t>(edit.first->MapCoords);
-            return formation.count({static_cast<int>(coords&0xffff),static_cast<int>(coords>>16)}) != 0;
-        })) continue;
-        for (const auto& edit : edits) edit.first->Level = edit.second;
-        for (const auto& entry : formation) dryHighwayBridgeBanks_.insert(entry.first);
-        dryHighwayBridgeCenter_ = OnLine(gap.alongX,(gap.first+gap.last)/2,gap.line);
-        DiagLog("HIGHWAY-DRY-BANKS reserved at=%d,%d span=%d changed=%zu candidates=%zu",
-            dryHighwayBridgeCenter_.first,dryHighwayBridgeCenter_.second,gap.last-gap.first+1,edits.size(),gaps.size());
-        return;
-    }
-    if (!gaps.empty()) DiagLog("HIGHWAY-DRY-BANKS no compatible formation candidates=%zu",gaps.size());
-}
-
-bool RandomMapGenerator::PlanCoreHighwayPlateau(const HighwayGuide& guide, int datum,
-    std::map<XY,int>& formation, std::array<CoreHighwayRamp, 2>& ramps)
-{
-    // A recovery alignment goes over an ordinary dry massif. Shape the body
-    // with the usual contour generator and reserve only the two ramp mouths
-    // and the road crossing from later changes to the height field.
-    const int high = datum + 4;
-    if (high > kMaxTerrainLevel) return false;
-    const int middle = (guide.first+guide.last)/2;
-    const uint32_t seed = CoordHash(guide.line,middle,config_.mapRngSeed ^ 0x572D2u);
-    const auto flat = [&](XY at) {
-        const auto* cell = GetCellAt(at.first,at.second);
-        return cell && IsPlaceholderTile(cell) && !cell->SlopeIndex && cell->OverlayTypeIndex < 0
-            && (cell->Level == datum || cell->Level == high)
-            && !IsPendingPlateauWaterPathBlocked(at.first,at.second);
-    };
-    const auto coordinates = [](XY at) {
-        return CellStruct{static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)};
-    };
-    int rampBlocked = 0, plateauBlocked = 0, contourBlocked = 0;
-    for (int n = 0; n <= 14; ++n) {
-        const int center = middle + ((n+1)/2)*5*(n%2 ? -1 : 1);
-        const uint32_t shape = CoordHash(center,guide.line,seed);
-        const int half = 9 + static_cast<int>(shape % 5);
-        const int first = center-half, last = center+half+static_cast<int>((shape >> 9)%5);
-        if (first < guide.first+13 || last > guide.last-13) continue;
-        const int radius = 16 + static_cast<int>((shape >> 16)%5);
-        const int offset = static_cast<int>((shape >> 24)%7)-3;
-        const auto position = [&, center](int station, int lane) {
-            return OnLine(guide.alongX,center+station,guide.line+lane);
-        };
-        bool fits = true;
-        for (int end : {-1,1}) {
-            const auto crest = OnLine(guide.alongX,end < 0 ? first : last,guide.line);
-            if (rejectedHighwayGradeSites_.count(crest)) { fits = false; break; }
-            const int dx = guide.alongX ? end : 0, dy = guide.alongX ? 0 : end;
-            int x, y, width, height;
-            RampBuilderBlockRect(crest.first,crest.second,dx,dy,4,x,y,width,height);
-            for (int row = y-1; fits && row <= y+height; ++row)
-                for (int col = x-1; fits && col <= x+width; ++col)
-                    fits = flat({col,row}) && IsWithinUsableArea(coordinates({col,row}),true);
-            ramps[end > 0] = {coordinates(crest),coordinates({dx,dy})};
-        }
-        if (!fits) { ++rampBlocked; continue; }
-
-        auto heights = formation;
-        std::vector<std::pair<MapCell*,int>> highGround;
-        const auto contour = PlateauContour(radius,radius,1,shape);
-        const int stride = 2*radius+3;
-        for (int s = -radius; fits && s <= radius; ++s) for (int lane = -radius-3; lane <= radius+3; ++lane) {
-            const int lateral = lane-offset;
-            // The ramp wings must close against a whole straight cliff
-            // beyond the road shoulders, before the plateau can turn.
-            const bool core = std::abs(lane) <= 9;
-            const bool top = core ? s >= first-center && s <= last-center
-                : std::abs(lateral) <= radius && contour[s+radius+1+(lateral+radius+1)*stride] != 0;
-            if (!top && !core) continue;
-            const auto at = position(s,lane);
-            if (!flat(at) || (top && CoastalCliffLevelLimit(at.first,at.second) < high)) {
-                // Optional lobes can meet a bay. Keep the native approach
-                // rows intact and let the normal contour check trim the rest.
-                if (!core) continue;
-                fits = false;
-                break;
-            }
-            heights[at] = top ? high : datum;
-            if (top) highGround.emplace_back(GetCellAt(at.first,at.second),high);
-        }
-        if (!fits) { ++plateauBlocked; continue; }
-
-        // Apply the same shape and width checks used by an ordinary plateau.
-        // A shore or an uphill level beyond the mouth invalidates this site.
-        std::vector<std::pair<MapCell*,int>> proposed;
-        for (const auto& entry : heights) {
-            const auto at = entry.first;
-            auto* cell = GetCellAt(at.first,at.second);
-            if (cell->Level != entry.second) proposed.emplace_back(cell,entry.second);
-        }
-        if (!PlateauWidthFits(highGround) || !RepairCliffLayout(proposed)) { ++contourBlocked; continue; }
-        for (const auto& entry : proposed) {
-            const auto packed = static_cast<uint32_t>(entry.first->MapCoords);
-            heights[{static_cast<int>(packed & 0xffff),static_cast<int>(packed >> 16)}] = entry.second;
-        }
-        formation = std::move(heights);
-        return true;
-    }
-    if (designCoreCliffCrossing_ && guide.openFirst && guide.openLast)
-        DiagLog("HIGHWAY-CORE grade rejected axis=%c line=%d datum=%d ramps=%d plateau=%d contour=%d",
-            guide.alongX ? 'X' : 'Y',guide.line,datum,rampBlocked,plateauBlocked,contourBlocked);
-    return false;
-}
-
-void RandomMapGenerator::ReserveCoreHighway(bool nativeRidgeOnly)
-{
-    if (!RequiresCoreHighway() || !TileCellHasFrame(pavedRoadsIndex_,0)
-        || !TileCellHasFrame(pavedRoadEndsIndex_,0)) return;
-
-    const int side = size_.workSide, datum = baseLevel_;
-    const bool cliffCrossing = NeedsHighwayCliffCrossing();
-    const auto scene = CaptureTerrainConnections();
-    const auto built = FindBalancedHighway(scene);
-    if (built.Balanced()) {
-        protectPavedHighwayShoulders_ = true;
-        // Keep enough level ground for a native cliff's foot and the
-        // green shoulder between the cliff and the paved lanes.
-        constexpr int shoulderWidth = 5;
-        int lowered = 0;
-        for (const auto at : built.centerline)
-            for (int y = -shoulderWidth; y <= shoulderWidth; ++y)
-            for (int x = -shoulderWidth; x <= shoulderWidth; ++x) {
-                const XY shoulder{at.first+x,at.second+y};
-                const auto cell = scene.cells.find(shoulder);
-                if (cell == scene.cells.end() || scene.shapes.count(cell->second.tile)
-                    || !highwayTerrainReservation_.insert(shoulder).second) continue;
-                // Region seeding can already have lifted a band of ground
-                // beside the installed road. Cut it back before cliff art
-                // consumes the flat cells that would close its ports.
-                auto* ground = GetCellAt(shoulder.first,shoulder.second);
-                const int roadLevel = scene.cells.at(at).level;
-                if (elevatedHighwayGuides_.empty() && ground->Level > roadLevel && !scene.roadShapes.count(cell->second.tile)) {
-                    ground->Level = roadLevel;
-                    ++lowered;
-                }
-            }
-        DiagLog("HIGHWAY-CORE protected formation cells=%zu lowered=%d",highwayTerrainReservation_.size(),lowered);
-        return;
-    }
-    const auto index = [side](XY at) { return at.first + side * at.second; };
-    const auto present = [&](XY at) { return !OutsideMap(scene, at); };
-    const auto shore = HighwayShoreLevels(scene, side);
-    std::vector<uint8_t> editable(shore.size()), raised(shore.size());
-    for (const auto& entry : scene.cells) {
-        const auto at = entry.first;
-        const auto& cell = entry.second;
-        if (cell.locked || cell.overlay >= 0 || cell.ramp || scene.shapes.count(cell.tile)
-            || scene.roadShapes.count(cell.tile) || IsPendingPlateauWaterPathBlocked(at.first, at.second)) continue;
-        editable[index(at)] = 1;
-        raised[index(at)] = cell.level != datum;
-    }
-    const auto dry = [&](XY at, bool apron = false) {
-        return present(at) && editable[index(at)]
-            && (apron || !HighwayNeedsShoreSetback(datum, shore[index(at)]));
-    };
-    const auto ground = [&](XY at) { return dry(at) ? RoadSurface{datum,0} : RoadSurface{}; };
-    const auto row = [&](bool alongX, int line, int station) {
-        return HighwayRow(alongX,line,station,ground).Flat();
-    };
-    const auto lows = SurveyLowBridges();
-    std::map<std::tuple<bool,int,int>, Bridge> passages;
-    for (size_t i = 0; i < lows.size(); ++i) {
-        const auto& low = lows[i];
-        if (low.level != datum) continue;
-        const bool alongX = low.dx != 0;
-        const int line = (alongX ? low.y : low.x) + 1;
-        const int start = alongX ? low.x : low.y;
-        const Bridge bridge{alongX,false,line,start-1,start+low.length+1,datum,1,i};
-        const auto port = [&](bool alongX, int line, int station, bool apron) {
-            return HighwayRow(alongX,line,station,[&](XY at) {
-                return dry(at,apron) ? RoadSurface{datum,0} : RoadSurface{};
-            });
-        };
-        if (!BridgeApronsFit(bridge,port)) continue;
-        const auto apron = OnLine(alongX,bridge.first,line-1);
-        const int crossing = bridge.last-bridge.first;
-        const int detour = BridgeLandDistance(apron.first,apron.second,alongX,!alongX,crossing,
-            crossing+LowHighwayBridgeSaving-1);
-        // At this stage a cheap bypass is already visible. Do not reserve
-        // a whole road around a bridge that would later fail its benefit test.
-        if (detour != -1) continue;
-        auto existing = passages.emplace(std::make_tuple(alongX,line,bridge.first),bridge);
-        if (!existing.second && bridge.last < existing.first->second.last) existing.first->second = bridge;
-    }
-
-    // Survey complete three-cell rows at the formation level. A straight
-    // low span can join two such runs without flattening the riverbed.
-    std::vector<Corridor> runs;
-    for (bool alongX : {false,true}) for (int line = 2; line < side-2; ++line) {
-        int first = -1, last = -1;
-        std::vector<int> bridges;
-        const auto finish = [&] {
-            if (first >= 0 && last - first >= 6) {
-                const bool openFirst = HighwayEdgeReach(alongX,line,first,-1,datum,ground,present) >= 0;
-                const bool openLast = HighwayEdgeReach(alongX,line,last,1,datum,ground,present) >= 0;
-                runs.push_back({alongX,line,first,last,0,0,openFirst,openLast,bridges});
-            }
-            first = last = -1;
-            bridges.clear();
-        };
-        for (int station = 1; station < side-1; ++station) {
-            const auto bridge = passages.find({alongX,line,station});
-            if (first >= 0 && station - first >= BridgeApron && bridge != passages.end()) {
-                bridges.push_back(static_cast<int>(bridge->second.source));
-                station = last = bridge->second.last;
-                continue;
-            }
-            if (!row(alongX,line,station)) { finish(); continue; }
-            if (first < 0) first = station;
-            last = station;
-        }
-        finish();
-    }
-    const HighwayCoverage coverage(size_);
-    struct RidgeRecipe {
-        RoadEdits cells;
-        int first, last, left, right;
-    };
-    struct RidgeSite { const RidgeRecipe* recipe; bool alongX; int line, crest; };
-    std::array<std::vector<RidgeRecipe>,2> recipes;
-    std::array<std::vector<std::vector<RidgeSite>>,2> ridgeSites;
-    if (cliffCrossing) {
-        // A summed dry-plane mask lets every road leg ask for a complete
-        // ramp-and-wall footprint before junction combinations are ranked.
-        const int stride = side+1;
-        std::vector<int> blocked(static_cast<size_t>(stride)*stride);
-        for (int y = 0; y < side; ++y) for (int x = 0, sum = 0; x < side; ++x) {
-            sum += !dry({x,y}) || raised[index({x,y})];
-            blocked[x+1+(y+1)*stride] = blocked[x+1+y*stride]+sum;
-        }
-        const auto fits = [&](XY first, XY last) {
-            if (first.first < 0 || first.second < 0 || last.first >= side || last.second >= side) return false;
-            const auto at = [&](int x, int y) { return blocked[x+y*stride]; };
-            return at(last.first+1,last.second+1)+at(first.first,first.second)
-                == at(first.first,last.second+1)+at(last.first+1,first.second);
-        };
-        for (bool alongX : {false,true}) {
-            auto& sites = ridgeSites[alongX];
-            sites.resize(side);
-            for (int length : {8,12}) {
-                // Keep the two extra wall rows beside the native ramp. The
-                // ordinary contour still runs across the rest of this massif.
-                constexpr int wallRoom = 3;
-                RidgeRecipe recipe{{},-4-wallRoom,length+4+wallRoom,0,0};
-                if (!BuildDryCliffTerrace(scene,alongX,length,recipe.cells)) continue;
-                for (const auto& entry : recipe.cells) {
-                    const auto at = entry.first;
-                    const int lane = alongX ? at.second : at.first;
-                    recipe.left = (std::min)(recipe.left,lane-wallRoom);
-                    recipe.right = (std::max)(recipe.right,lane+wallRoom);
-                }
-                recipes[alongX].push_back(std::move(recipe));
-            }
-            for (const auto& run : runs) {
-                if (run.alongX != alongX) continue;
-                for (int crest = run.first+9; crest <= run.last-9; ++crest)
-                    for (const auto& recipe : recipes[alongX]) {
-                        const auto first = OnLine(alongX,crest+recipe.first,run.line+recipe.left);
-                        const auto last = OnLine(alongX,crest+recipe.last,run.line+recipe.right);
-                        if (crest+recipe.last <= run.last-3 && fits(first,last))
-                            sites[run.line].push_back({&recipe,alongX,run.line,crest});
-                    }
-            }
-        }
-    }
-    const auto ridgeFor = [&](const std::vector<Corridor>& legs) -> const RidgeSite* {
-        if (!cliffCrossing) return nullptr;
-        const RidgeSite* match = nullptr;
-        int best = 0;
-        for (const auto& leg : legs) for (const auto& site : ridgeSites[leg.alongX][leg.line]) {
-            if (site.crest+site.recipe->first < leg.first+3 || site.crest+site.recipe->last > leg.last-3) continue;
-            const auto origin = OnLine(site.alongX,site.crest,site.line);
-            if (std::any_of(rejectedHighwayGradeSites_.begin(),rejectedHighwayGradeSites_.end(),[&](XY rejected) {
-                return std::abs(origin.first-rejected.first) <= 6 && std::abs(origin.second-rejected.second) <= 6;
-            })) continue;
-            const int score = leg.Size()+site.recipe->last-std::abs(2*site.crest-leg.first-leg.last)/3;
-            if (score > best) { best = score; match = &site; }
-        }
-        return match;
-    };
-    struct Route { std::vector<Corridor> legs; int cost; const RidgeSite* ridge; };
-    std::vector<Route> routes;
-    const uint32_t salt = config_.mapRngSeed ^ 0x6CA9B3u;
-    const auto offer = [&](std::vector<Corridor> legs) {
-        const auto ridge = ridgeFor(legs);
-        if (nativeRidgeOnly && !ridge) return;
-        const double share = coverage.SmallerSide(legs);
-        if (share < .30) return;
-        int length = 1-static_cast<int>(legs.size());
-        int cost = 0;
-        for (auto& leg : legs) {
-            length += leg.Size();
-            leg.bridges.erase(std::remove_if(leg.bridges.begin(),leg.bridges.end(),[&](int id) {
-                const auto& bridge = lows[id];
-                const int start = leg.alongX ? bridge.x : bridge.y;
-                return start + bridge.length < leg.first || start > leg.last;
-            }),leg.bridges.end());
-            for (int id : leg.bridges) {
-                const auto& bridge = lows[id];
-                const int start = leg.alongX ? bridge.x : bridge.y;
-                if (start-leg.first < BridgeApron || leg.last-start-bridge.length < BridgeApron) return;
-            }
-            for (int station = leg.first; station <= leg.last; ++station)
-                cost += raised[index(OnLine(leg.alongX,station,leg.line))];
-        }
-        const int bends = static_cast<int>(legs.size())-1;
-        if (length < bends * CellsPerBend + 2) return;
-        cost = 3*cost + bends*18 + static_cast<int>((.5-share)*220);
-        cost += CoordHash(legs[0].line,legs.back().line,salt)%13;
-        routes.push_back({std::move(legs),cost,ridge});
-    };
-    const auto flatCorner = [&](XY at) {
-        for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x)
-            if (!dry({at.first+x, at.second+y})) return false;
-        return true;
-    };
-    const auto offerBentRoutes = [&] {
-        for (const auto& middle : runs) {
-            std::vector<Corridor> ends;
-            for (const auto& edge : runs) {
-                if ((!edge.openFirst && !edge.openLast) || edge.alongX == middle.alongX
-                    || edge.line < middle.first || edge.line > middle.last
-                    || middle.line < edge.first || middle.line > edge.last) continue;
-                if (!flatCorner(OnLine(middle.alongX,edge.line,middle.line))) continue;
-                for (bool first : {false,true}) {
-                    if (!(first ? edge.openFirst : edge.openLast)) continue;
-                    auto end = edge;
-                    if (!TrimAtCrossing(end,middle,first)) continue;
-                    ends.push_back(end);
-                    for (bool low : {false,true}) {
-                        if (!(low ? middle.openFirst : middle.openLast)) continue;
-                        auto leg = middle;
-                        if (TrimAtCrossing(leg,end,low)) offer({leg,end});
-                    }
-                }
-            }
-            for (const auto& a : ends) for (const auto& b : ends) {
-                if (a.line+6 > b.line) continue;
-                auto leg = middle;
-                if (TrimAtCrossing(leg,a,false) && TrimAtCrossing(leg,b,true)) offer({a,leg,b});
-            }
-        }
-    };
-    const auto fitFormation = [&] {
-        std::stable_sort(routes.begin(),routes.end(),[](const Route& a,const Route& b) { return a.cost < b.cost; });
-        const auto flatApproaches = [&](const Route& route) {
-            return std::all_of(route.legs.begin(),route.legs.end(),[&](const Corridor& leg) {
-                for (int station = leg.first; station <= leg.last; ++station)
-                    for (int lane = -1; lane <= 1; ++lane)
-                        if (raised[index(OnLine(leg.alongX,station,leg.line+lane))]) return false;
-                return true;
-            });
-        };
-        for (const auto& route : routes) {
-            if (!route.ridge) continue;
-            const auto& ridge = *route.ridge;
-            // The corridor is reserved, but only the ridge changes heights
-            // or tiles. A second shelf on the approach needs its own grade.
-            if (!flatApproaches(route)) continue;
-            const auto origin = OnLine(ridge.alongX,ridge.crest,ridge.line);
-            const auto first = OnLine(ridge.alongX,ridge.crest+ridge.recipe->first,ridge.line+ridge.recipe->left);
-            const auto last = OnLine(ridge.alongX,ridge.crest+ridge.recipe->last,ridge.line+ridge.recipe->right);
-            const bool canRelocate = std::any_of(routes.begin(),routes.end(),[&](const Route& other) {
-                if (!other.ridge) return false;
-                const auto at = OnLine(other.ridge->alongX,other.ridge->crest,other.ridge->line);
-                return (std::abs(at.first-origin.first) > 6 || std::abs(at.second-origin.second) > 6)
-                    && flatApproaches(other);
-            });
-            coreHighwayRidge_ = {origin,first.first,first.second,last.first,last.second,canRelocate};
-            if (decorativeTerrain_.empty()) decorativeTerrain_.resize(static_cast<size_t>(side)*side);
-            for (const auto& entry : ridge.recipe->cells) {
-                const auto offset = entry.first;
-                const auto& art = entry.second;
-                const XY at{origin.first+offset.first,origin.second+offset.second};
-                auto* cell = GetCellAt(at.first,at.second);
-                cell->IsoTileTypeIndex = art.tile;
-                cell->Height = static_cast<uint8_t>(art.sub);
-                cell->Level = datum+art.level;
-                cell->SlopeIndex = art.ramp;
-                decorativeTerrain_[index(at)] |= 32;
-                WorkAt(at.first,at.second).Byte(69) = 1;
-            }
-            for (int station = ridge.crest+ridge.recipe->first; station <= ridge.crest+ridge.recipe->last; ++station)
-                for (int lane = ridge.recipe->left; lane <= ridge.recipe->right; ++lane)
-                    highwayTerrainReservation_.insert(OnLine(ridge.alongX,station,ridge.line+lane));
-            for (const auto& leg : route.legs) {
-                highwayGuides_.push_back({leg.alongX,leg.line,leg.first,leg.last,leg.openFirst,leg.openLast});
-                for (int station = leg.first-2; station <= leg.last+2; ++station) for (int lane = -2; lane <= 2; ++lane) {
-                    const auto at = OnLine(leg.alongX,station,leg.line+lane);
-                    if (dry(at,true)) highwayTerrainReservation_.insert(at);
-                }
-            }
-            protectPavedHighwayShoulders_ = true;
-            DiagLog("HIGHWAY-RIDGE reserved axis=%c crest=%d,%d native-cells=%zu route-legs=%zu",
-                ridge.alongX?'X':'Y',origin.first,origin.second,ridge.recipe->cells.size(),route.legs.size());
-            return true;
-        }
-        if (nativeRidgeOnly) return false;
-        int crossingCandidates = 0;
-        for (const auto& route : routes) {
-            if (cliffCrossing && ++crossingCandidates > 24) break;
-            // A native corner projects beyond the height edge. Reserve two
-            // extra rows for the wider corner and toe beside a graded road.
-            const int shoulder = cliffCrossing ? 5 : 3;
-            std::map<XY,int> formation;
-            for (const auto& leg : route.legs) {
-                // The physical boundary clips every lateral row at a
-                // different station. Carry the full shoulder to that
-                // boundary so the last corner has a native mate.
-                const int edgeReach = cliffCrossing ? shoulder+1 : 2;
-                const int from = leg.first - (leg.openFirst ? edgeReach : 0);
-                const int to = leg.last + (leg.openLast ? edgeReach : 0);
-                for (int station = from; station <= to; ++station) {
-                    for (int lane = -shoulder; lane <= shoulder; ++lane) {
-                        const auto at = OnLine(leg.alongX,station,leg.line+lane);
-                        if (!dry(at,true)) continue;
-                        const int level = datum + (std::abs(lane) == shoulder ? 4 : 0);
-                        auto inserted = formation.emplace(at,level);
-                        if (!inserted.second) inserted.first->second = (std::min)(level,inserted.first->second);
-                    }
-                }
-            }
-            for (auto& edit : formation)
-                edit.second = (std::min)(edit.second,scene.cells.at(edit.first).level);
-            std::array<CoreHighwayRamp,2> ramps{};
-            if (cliffCrossing && std::none_of(route.legs.begin(),route.legs.end(),[&](const Corridor& leg) {
-                return PlanCoreHighwayPlateau({leg.alongX,leg.line,leg.first,leg.last,leg.openFirst,leg.openLast},
-                    datum,formation,ramps);
-            })) continue;
-            const auto fits = [&](const auto& entry) {
-                const auto at = entry.first;
-                for (int d : {North,East,South,West}) {
-                    const XY other{at.first+MapGenRoads::DX[d],at.second+MapGenRoads::DY[d]};
-                    const auto cell = scene.cells.find(other);
-                    if (cell == scene.cells.end()) continue;
-                    const auto cut = formation.find(other);
-                    const int next = cut == formation.end() ? cell->second.level : cut->second;
-                    if (std::abs(next-entry.second) > 4) return false;
-                }
-                return true;
-            };
-            if (!std::all_of(formation.begin(),formation.end(),fits)) continue;
-            int cut = 0, raised = 0;
-            for (const auto& edit : formation) {
-                const auto at = edit.first;
-                auto* cell = GetCellAt(at.first,at.second);
-                cut += cell->Level > edit.second;
-                raised += cell->Level < edit.second;
-                cell->Level = edit.second;
-                highwayTerrainReservation_.insert(at);
-            }
-            for (const auto& leg : route.legs)
-                highwayGuides_.push_back({leg.alongX,leg.line,leg.first,leg.last,leg.openFirst,leg.openLast});
-            const auto& first = route.legs.front();
-            // A fully dry alignment can be paved while all of its
-            // neighbors are still in the height field.
-            if (cliffCrossing) {
-                coreHighwayRamps_ = ramps;
-                protectPavedHighwayShoulders_ = true;
-                DiagLog("HIGHWAY-CORE cliff approaches=(%d,%d),(%d,%d) raised=%d",ramps[0].crest.X,ramps[0].crest.Y,
-                    ramps[1].crest.X,ramps[1].crest.Y,raised);
-            } else if (route.legs.size() == 1 && first.bridges.empty())
-                PaveStraightHighway(first.alongX,first.line,datum);
-            DiagLog("HIGHWAY-CORE reserved legs=%zu cut=%d formation=%zu survey=%zu",
-                route.legs.size(),cut,formation.size(),routes.size());
-            return true;
-        }
-        return false;
-    };
-    // A straight formation has no junction pads to fit. Try it first
-    // before considering the combinations of perpendicular approaches.
-    for (const auto& run : runs)
-        if (run.openFirst && run.openLast) offer({run});
-    if (fitFormation()) return;
-    routes.clear();
-    offerBentRoutes();
-    if (!fitFormation()) DiagLog("HIGHWAY-CORE no grade formation routes=%zu",routes.size());
-}
-
-bool RandomMapGenerator::FitPlannedHighwayRamps()
-{
-    if (!coreHighwayRamps_[0].crest.X) return false;
-    const auto random = rng_;
-    const auto preview = foundationPreview_;
-    const int building = currentBuildingType_;
-    const size_t transactions = rampTransactions_.size(), placed = placedRamps_.size();
-    const bool required = requiredRamp_;
-    requiredRamp_ = true;
-    // The reservation belongs to this road. Ordinary ramps must keep out,
-    // but the native builder needs access to both reserved approaches.
-    auto reservation = std::move(highwayTerrainReservation_);
-    highwayTerrainReservation_.clear();
-    const bool built = std::all_of(coreHighwayRamps_.begin(),coreHighwayRamps_.end(),[&](const CoreHighwayRamp& ramp) {
-        auto* cell = GetCellAt(ramp.crest.X,ramp.crest.Y);
-        auto* owner = FindRegionById(WorkAt(ramp.crest.X,ramp.crest.Y).data[14]);
-        const bool made = StraightRampAt(owner,cell,-1,false,8,ramp.downhill)
-            || RepairRampApproach(owner,cell,-1,ramp.downhill);
-        if (!made) rejectedHighwayGradeSites_.emplace(ramp.crest.X,ramp.crest.Y);
-        DiagLog("HIGHWAY-CORE fit cliff ramp at=%d,%d built=%d",ramp.crest.X,ramp.crest.Y,made);
-        return made;
-    });
-    highwayTerrainReservation_ = std::move(reservation);
-    requiredRamp_ = required;
-    if (built) return true;
-
-    for (size_t i = rampTransactions_.size(); i > transactions; --i)
-        for (const auto& old : rampTransactions_[i-1].before) {
-            const int x = old.cell.MapCoords & 0xffff, y = static_cast<uint32_t>(old.cell.MapCoords) >> 16;
-            *GetCellAt(x,y) = old.cell;
-            WorkAt(x,y) = old.work;
-        }
-    rampTransactions_.resize(transactions);
-    placedRamps_.resize(placed);
-    rng_ = random;
-    foundationPreview_ = preview;
-    currentBuildingType_ = building;
-    highwayGuides_.clear();
-    highwayTerrainReservation_.clear();
-    protectPavedHighwayShoulders_ = false;
-    return false;
-}
-
 void RandomMapGenerator::PlanHighwayRamps()
 {
-    if (FitPlannedHighwayRamps() || !highwayGuides_.empty() || protectPavedHighwayShoulders_) return;
+    if (!highwayGuides_.empty() || protectPavedHighwayShoulders_) return;
     const bool needsCliff = NeedsHighwayCliffCrossing();
     const int density = MapGenControls::Percent(config_.highwayDensity);
     const uint32_t seed = CoordHash(size_.width, size_.height, config_.mapRngSeed ^ 0x9526u);
@@ -1706,15 +1507,22 @@ void RandomMapGenerator::PlanHighwayRamps()
                 ++crossings;
             }
         }
-        if (used.empty() || used.size() > 4 || !exits || depth < coverage.interior
+        constexpr size_t MaximumGrades = 2 * (kMaxTerrainLevel / 4);
+        if (used.empty() || used.size() > MaximumGrades || !exits || depth < coverage.interior
             || length < (std::max)(coverage.interior+10, (static_cast<int>(legs.size())-1)*CellsPerBend)) return;
         const int span = HighwayEndpointSpan(legs);
         if (exits == 2 && (span < 2*coverage.interior || length > span+2*coverage.interior)) return;
         const int reshapes = static_cast<int>(std::count_if(used.begin(), used.end(), [&](int id) { return !grades[id].direct; }));
         const bool core = density > 50 && exits == 2 && coverage.SmallerSide(legs) >= .30;
-        if (needsCliff && !core) return;
+        int bottom = kMaxTerrainLevel, top = 0;
+        for (int id : used) {
+            const int high = read(grades[id].high).level;
+            bottom = (std::min)(bottom,high-4);
+            top = (std::max)(top,high);
+        }
+        const int climbs = static_cast<int>(used.size());
         routes.push_back({std::move(legs), std::move(used),
-            core*20000+exits*2000+length*5+span*8+depth*18+crossings*180-reshapes*25});
+            core*20000+exits*2500+length*5+span*8+depth*18+climbs*190+(top-bottom)*95+crossings*180-reshapes*25});
     };
 
     const auto cornerFits = [&](const Corridor& a,const Corridor& b) {
@@ -1746,7 +1554,7 @@ void RandomMapGenerator::PlanHighwayRamps()
     for (const auto& a : runs) {
         const auto& center = a.corridor;
         if (!a.grades.empty()) offer({center},a.grades);
-        if ((!needsCliff && quota < 2) || (a.grades.empty() && center.bridges.empty())) continue;
+        if ((islands && !needsCliff && quota < 2) || (a.grades.empty() && center.bridges.empty())) continue;
         const auto edges = edgeApproaches(center);
         for (const auto& edge : edges) {
             for (bool keepFirst : {true, false}) {
@@ -1757,7 +1565,7 @@ void RandomMapGenerator::PlanHighwayRamps()
                 offer({leg,edge.leg},needed);
             }
         }
-        if (!needsCliff && quota < 3) continue;
+        if (islands && !needsCliff && quota < 3) continue;
         for (const auto& first : edges) for (const auto& last : edges) {
             if (last.leg.line-first.leg.line < coverage.interior) continue;
             auto leg = center;
@@ -1775,12 +1583,30 @@ void RandomMapGenerator::PlanHighwayRamps()
 
     // Apply a route's selected cuts together. Record the native builder's
     // local writes so that an unusable descent rolls back the ascent too.
+    int acceptedRoutes = 0;
+    size_t transactionsTried = 0;
+    const auto hasRoom = [&](const Route& proposal) {
+        return std::none_of(proposal.legs.begin(),proposal.legs.end(),[&](const Corridor& leg) {
+            return std::any_of(highwayGuides_.begin(),highwayGuides_.end(),[&](const HighwayGuide& guide) {
+                if (leg.alongX == guide.alongX) {
+                    const bool overlaps = leg.first <= guide.last+1 && guide.first <= leg.last+1;
+                    return CrowdsParallelHighway(leg,guide) || (overlaps && std::abs(leg.line-guide.line) < HighwayWidth);
+                }
+                if (guide.line < leg.first+4 || guide.line > leg.last-4
+                    || leg.line < guide.first+4 || leg.line > guide.last-4) return false;
+                return !cornerFits(leg,{guide.alongX,guide.line,guide.first,guide.last,0,0,guide.openFirst,guide.openLast,{}});
+            });
+        });
+    };
     std::set<std::vector<int>> attempted;
     std::set<int> rejectedGrades;
     for (const auto& route : routes) {
-        if (attempted.size() >= 8 || rejectedGrades.size() >= 16) break;
+        if (acceptedRoutes >= quota || transactionsTried >= static_cast<size_t>(8+3*(quota-1))
+            || rejectedGrades.size() >= static_cast<size_t>(16+2*(quota-1))) break;
+        if (!hasRoom(route)) continue;
         if (std::any_of(route.grades.begin(),route.grades.end(),[&](int id) { return rejectedGrades.count(id) != 0; })) continue;
         if (!attempted.insert(route.grades).second) continue;
+        ++transactionsTried;
         std::map<XY, RampCellBackup> previous;
         const auto rng = rng_;
         const auto foundation = foundationPreview_;
@@ -1791,15 +1617,17 @@ void RandomMapGenerator::PlanHighwayRamps()
         for (int id : route.grades) {
             const auto& g = grades[id];
             bool overlaps = false;
+            bool reserved = false;
             for (int y = g.y-1; y <= g.y+g.height; ++y) for (int x = g.x-1; x <= g.x+g.width; ++x) {
                 const auto* cell = GetCellAt(x,y);
                 if (cell) previous.emplace(XY{x,y},RampCellBackup{*cell,WorkAt(x,y)});
                 overlaps |= edited.count({x,y}) != 0;
+                reserved |= highwayTerrainReservation_.count({x,y}) != 0;
             }
             auto* owner = FindRegionById(g.owner);
             auto* cell = GetCellAt(g.high.first,g.high.second);
-            if ((g.direct && StraightRampAt(owner,cell,g.target,false,8,g.downhill))
-                || RepairRampApproach(owner,cell,g.target,g.downhill)) {
+            if (!reserved && ((g.direct && StraightRampAt(owner,cell,g.target,false,8,g.downhill))
+                || RepairRampApproach(owner,cell,g.target,g.downhill))) {
                 for (const auto& saved : rampTransactions_.back().before)
                     edited.emplace(saved.cell.MapCoords&0xffff,static_cast<uint32_t>(saved.cell.MapCoords)>>16);
                 continue;
@@ -1822,6 +1650,7 @@ void RandomMapGenerator::PlanHighwayRamps()
             });
         };
         const auto acceptTread = [&](const Route& proposal) {
+            if (!hasRoom(proposal)) return false;
             std::set<XY> tread;
             for (const auto& c : proposal.legs) {
                 RoadSurface prior;
@@ -1838,9 +1667,9 @@ void RandomMapGenerator::PlanHighwayRamps()
                 highwayTerrainReservation_.insert(tread.begin(),tread.end());
             }
             for (const auto& c : proposal.legs) {
-                highwayGuides_.push_back({c.alongX,c.line,c.first,c.last,c.openFirst,c.openLast});
-                DiagLog("HIGHWAY-ALIGNMENT axis=%c line=%d stations=%d..%d exits=%d",
-                    c.alongX ? 'X' : 'Y',c.line,c.first,c.last,c.openFirst+c.openLast);
+                highwayGuides_.push_back({c.alongX,c.line,c.first,c.last,c.openFirst,c.openLast,acceptedRoutes});
+                DiagLog("HIGHWAY-ALIGNMENT axis=%c line=%d stations=%d..%d exits=%d route=%d",
+                    c.alongX ? 'X' : 'Y',c.line,c.first,c.last,c.openFirst+c.openLast,acceptedRoutes);
             }
             for (int id : proposal.grades) {
                 const auto& g = grades[id];
@@ -1849,6 +1678,7 @@ void RandomMapGenerator::PlanHighwayRamps()
             }
             return true;
         };
+        bool accepted = false;
         if (built) {
             // Two alignments can share the same grades and turn at different
             // stations. Check those shoulders before cutting another ramp.
@@ -1856,8 +1686,12 @@ void RandomMapGenerator::PlanHighwayRamps()
             for (const auto& candidate : routes) {
                 if (candidate.grades != route.grades) continue;
                 if (checked++ == 12) break;
-                if (acceptTread(candidate)) return;
+                if (acceptTread(candidate)) { accepted = true; break; }
             }
+        }
+        if (accepted) {
+            ++acceptedRoutes;
+            continue;
         }
         for (const auto& saved : previous) {
             const auto& at = saved.first;
@@ -1900,98 +1734,258 @@ std::vector<uint8_t> RandomMapGenerator::PendingWaterfallWallRoom(const Snapshot
     return room;
 }
 
-bool RandomMapGenerator::PlaceDryHighwayWithBanks()
+void RandomMapGenerator::ProtectEngineeredHighwayTerrain(const Snapshot& formed)
 {
-    if (waterAmount_ >= 70 || !NeedsHighwayCliffCrossing() || bridgeSetIndex_ < 0
-        || !ElevatedBridgeBankRows()) return false;
-    const uint32_t seed = CoordHash(size_.width,size_.height,config_.mapRngSeed ^ 0x37B5u);
-    // Leave other maps to the ordinary plateau and valley survey. An
-    // engineered viaduct is one of the possible core routes at high density.
-    if (!designCoreCliffCrossing_ && seed%100 >= static_cast<unsigned>(config_.highwayDensity/2)) return false;
-
-    const auto scene = CaptureTerrainConnections();
-    const int side = size_.workSide, datum = baseLevel_;
-    const HighwayCoverage coverage(size_);
-    const auto shores = HighwayShoreLevels(scene,side);
-    const auto wallRoom = PendingWaterfallWallRoom(scene);
-    std::vector<uint8_t> flat(shores.size(),0);
-    for (const auto& entry : scene.cells) {
-        const auto at = entry.first;
-        const auto& cell = entry.second;
-        const auto index = at.first+side*at.second;
-        if (cell.level == datum && !cell.locked && !cell.ramp && cell.overlay < 0 && !cell.waterfallPlane
-            && !scene.shapes.count(cell.tile) && !scene.roadShapes.count(cell.tile)
-            && (wallRoom.empty() || !wallRoom[index]) && !HighwayNeedsShoreSetback(datum,shores[index])) flat[index] = 1;
+    const int side = size_.workSide;
+    if (decorativeTerrain_.empty()) decorativeTerrain_.resize(static_cast<size_t>(side)*side);
+    for (const auto& [at,next] : formed.cells) {
+        const auto* old = GetCellAt(at.first,at.second);
+        if (old->IsoTileTypeIndex == next.tile && old->Height == next.sub
+            && old->Level == next.level && old->SlopeIndex == next.ramp) continue;
+        decorativeTerrain_[at.first+side*at.second] |= 32;
+        WorkAt(at.first,at.second).Byte(69) = 1;
+        highwayTerrainReservation_.insert(at);
+        const auto shape = formed.shapes.find(next.tile);
+        const bool nativeBank = shape != formed.shapes.end()
+            && (shape->second.kind == Kind::Cliff || shape->second.kind == Kind::WaterCliff
+                || shape->second.kind == Kind::Ramp || shape->second.kind == Kind::HighBridge);
+        const bool roadGrade = broadLake_ && next.ramp && formed.roadShapes.count(next.tile);
+        if (!nativeBank && !roadGrade) continue;
+        // Preserve the adjacent floor when ordinary relief grows to the
+        // engineered cliff, ramp or bridgehead after the road is fitted.
+        const int landing = broadLake_ ? 5 : 2;
+        for (int dy = -landing; dy <= landing; ++dy) for (int dx = -landing; dx <= landing; ++dx) {
+            const XY neighbor{at.first+dx,at.second+dy};
+            const auto cell = formed.cells.find(neighbor);
+            if (cell != formed.cells.end() && (broadLake_ || cell->second.level == next.level) && !cell->second.ramp
+                && !formed.shapes.count(cell->second.tile)) highwayTerrainReservation_.insert(neighbor);
+        }
     }
-    const auto present = [&](XY at) { return !OutsideMap(scene,at); };
-    const auto dry = [&](XY at) {
-        return at.first >= 0 && at.first < side && at.second >= 0 && at.second < side
-            && flat[at.first+side*at.second];
+}
+
+bool RandomMapGenerator::StageDryValleyRelay(const MapGenConnections::Snapshot& scene,
+    const ElevatedBridgeSite& first, const ElevatedBridgeSite& last, int preferredBendStation,
+    MapGenConnections::Snapshot& staged, std::array<MapGenConnections::XY,2>& centers) const
+{
+    using namespace MapGenWoodBridges;
+    if (bridgeSetIndex_ < 0 || pavedRoadsIndex_ < 0 || first.head.datum != last.head.datum
+        || first.direction < 0 || first.direction >= 4 || last.direction < 0 || last.direction >= 4) return false;
+
+    constexpr int MinDeck = 3, MinCrest = 7, MaxCrest = 54;
+    constexpr int ApronGap = HeadWidth;
+    constexpr std::array<XY,4> directions{{{1,0},{0,1},{-1,0},{0,-1}}};
+    constexpr std::array<int,4> portDirections{{East,South,West,North}};
+    const auto shift = [&](XY at,int direction,int distance = 1) -> XY {
+        const auto [dx,dy] = directions[direction];
+        return {at.first+dx*distance,at.second+dy*distance};
     };
-    const auto ground = [&](XY at) { return dry(at) ? RoadSurface{datum,0} : RoadSurface{}; };
-    const auto roadRow = [&](bool alongX, int line, int station) { return HighwayRow(alongX,line,station,ground); };
-    struct Alignment { bool alongX; int line, first, last, rank; };
-    std::vector<Alignment> alignments;
-    for (bool alongX : {false,true}) for (int line = 5; line < side-5; ++line) {
-        int first = 1;
-        while (first < side-1 && !roadRow(alongX,line,first).Flat()) ++first;
-        if (first >= side-1 || HighwayEdgeReach(alongX,line,first,-1,datum,ground,present) < 0) continue;
-        const auto exit = FollowHighwayGround(alongX,line,first,1,roadRow,ground,present);
-        if (!exit.Open() || exit.station-first < 54) continue;
-        const double share = coverage.SmallerSide({{alongX,line,first,exit.station,0,0,true,true,{}}});
-        if (share < .31) continue;
-        const int rank = static_cast<int>(share*200)+static_cast<int>(CoordHash(line,first,seed)%51);
-        alignments.push_back({alongX,line,first,exit.station,rank});
-    }
-    std::stable_sort(alignments.begin(),alignments.end(),[](const Alignment& a, const Alignment& b) { return a.rank > b.rank; });
-    if (alignments.empty()) {
-        DiagLog("HIGHWAY-DRY-BRIDGE no through alignment on the dry plane");
-        return false;
-    }
+    const auto forward = [&](XY a,XY b,int direction) {
+        const auto [dx,dy] = directions[direction];
+        return dx*(b.first-a.first)+dy*(b.second-a.second);
+    };
+    const auto station = [](XY at,bool alongX) { return alongX ? at.first : at.second; };
+    const auto line = [&](XY at,bool alongX) { return station(at,!alongX); };
+    const auto travelDirection = [](const Head& head) { return (head.dx == 0) + (head.dx+head.dy < 0 ? 2 : 0); };
+    const auto& nearHead = Heads[first.direction];
+    const auto& farHead = Heads[last.direction];
+    const XY firstApron = ApproachCell(nearHead,first.head.x,first.head.y,0,0);
+    const XY lastApron = ApproachCell(farHead,last.head.x,last.head.y,0,0);
+    const int enter = travelDirection(nearHead), leave = travelDirection(farHead)^2;
+    const bool alongX = enter%2 == 0;
+    const int datum = first.head.datum;
 
-    struct Support { RoadEdits cells; int length = 0; };
-    std::array<std::array<Support,2>,2> arts;
-    for (bool alongX : {false,true}) for (int end = 0; end < 2; ++end) {
-        auto& support = arts[alongX][end];
-        support.length = 5+static_cast<int>(CoordHash(alongX,end,seed)%7);
-        if (!BuildDryCliffTerrace(scene,alongX,support.length,support.cells,1-end)) {
-            support.length = 8;
-            if (!BuildDryCliffTerrace(scene,alongX,support.length,support.cells,1-end)) support.cells.clear();
-        }
-    }
-    int fitted = 0;
-    for (const auto& route : alignments) {
-        const auto& firstBank = arts[route.alongX][0];
-        const auto& lastBank = arts[route.alongX][1];
-        if (firstBank.cells.empty() || lastBank.cells.empty()) continue;
-        const int mid = (route.first+route.last)/2;
-        const int length = 8+static_cast<int>(CoordHash(route.line,mid,seed)%13);
-        const auto position = [&](int station) { return OnLine(route.alongX,station,route.line); };
-        const auto fits = [&](const Support& support, XY origin) {
-            return std::all_of(support.cells.begin(),support.cells.end(),[&](const RoadEdits::value_type& cell) {
-                return dry({origin.first+cell.first.first,origin.second+cell.first.second});
-            });
-        };
-        // Lay out the cliff heads and both downhill approaches on the same
-        // surveyed through road. The space below the deck stays at its datum.
-        for (int offset : {0,-9,9,-18,18}) {
-            const int first = mid+offset-length/2, last = first+length-1;
-            const XY start = position(first-3-firstBank.length), finish = position(last+3);
-            if (!fits(firstBank,start) || !fits(lastBank,finish)) continue;
-            auto draft = scene;
-            ApplyHighwayBank(draft,firstBank.cells,start,datum);
-            ApplyHighwayBank(draft,lastBank.cells,finish,datum);
-            const HighwayBridgePlan plan{draft,scene,{{route.alongX,route.line,first,last}},true};
-            if (PlacePreferredElevatedHighway(nullptr,&plan)) {
-                DiagLog("HIGHWAY-DRY-BRIDGE planned axis=%c line=%d stations=%d..%d",
-                    route.alongX ? 'X' : 'Y',route.line,first,last);
-                return true;
+    struct Alignment {
+        std::array<XY,4> points;
+        std::array<int,3> headings;
+        int bends;
+    };
+    std::vector<Alignment> alignments;
+    if (enter == leave) {
+        const int length = forward(firstApron,lastApron,enter);
+        if (length <= 0) return false;
+        const int lateral = line(lastApron,alongX)-line(firstApron,alongX);
+        if (!lateral) {
+            if (length < 2*ApronGap+2*MinDeck+MinCrest) return false;
+            alignments.push_back({{firstApron,lastApron},{enter},0});
+        } else {
+            const int across = (alongX ? 1 : 0)+(lateral < 0 ? 2 : 0);
+            const int requested = (preferredBendStation-station(firstApron,alongX))*(enter < 2 ? 1 : -1);
+            const std::array<int,4> elbowStations{{requested,length/2,length/4,length*3/4}};
+            for (auto it = elbowStations.begin(); it != elbowStations.end(); ++it) {
+                const int offset = *it;
+                if (offset <= 0 || offset >= length || std::find(elbowStations.begin(),it,offset) != it) continue;
+                const auto elbow = shift(firstApron,enter,offset);
+                alignments.push_back({{firstApron,elbow,shift(elbow,across,std::abs(lateral)),lastApron},{enter,across,leave},2});
             }
-            if (++fitted == 6) break;
         }
-        if (fitted == 6) break;
+    } else if (enter%2 != leave%2) {
+        const XY elbow = alongX ? XY{lastApron.first,firstApron.second} : XY{firstApron.first,lastApron.second};
+        alignments.push_back({{firstApron,elbow,lastApron},{enter,leave},1});
     }
-    DiagLog("HIGHWAY-DRY-BRIDGE no paired supports alignments=%zu fitted=%d",alignments.size(),fitted);
+    if (alignments.empty()) return false;
+
+    const auto clearFloor = [&](const Snapshot& ground,XY at) {
+        const auto cell = ground.cells.find(at);
+        if (cell == ground.cells.end() || cell->second.level != datum || cell->second.locked
+            || cell->second.ramp || cell->second.waterfallPlane || cell->second.overlay >= 0
+            || ground.shapes.count(cell->second.tile) || ground.roadShapes.count(cell->second.tile)
+            || IsStartBuildingApron(at.first,at.second)
+            || (ground.terrainObjects && ground.terrainObjects->count(at))) return false;
+        const auto* frame = TileCellAttrAt(cell->second.tile,cell->second.sub);
+        return frame && frame->hasFrame && !frame->rampType
+            && (ground.wheelLandMask & (1u << LandTypeFromTerrainType(frame->terrainType)));
+    };
+    const auto deckRow = [&](XY apron,int direction,int row) {
+        const auto center = shift(apron,direction,row+3);
+        std::array<XY,3> lanes{};
+        for (int lane = -1; lane <= 1; ++lane)
+            lanes[lane+1] = shift(center,(direction+1)%4,lane);
+        return lanes;
+    };
+    const std::vector<const ElevatedBridgeSite*> outsideHeads{&first,&last};
+    Snapshot bankTerrain;
+    if (!StageElevatedHeads(scene,outsideHeads,bankTerrain)) return false;
+    const auto reach = [&](XY apron,int direction,int headTile) {
+        int length = 0;
+        for (; length < MaxOverlayCells; ++length) {
+            const auto lanes = deckRow(apron,direction,length);
+            if (!std::all_of(lanes.begin(),lanes.end(),[&](XY at) {
+                const auto c = bankTerrain.cells.find(at);
+                // The first deck row can share the low toe of its native
+                // head. At this point the old cliff has a complete replacement.
+                if (!length && c != bankTerrain.cells.end() && c->second.tile == headTile)
+                    return c->second.level == datum && !c->second.locked && !c->second.ramp && c->second.overlay < 0;
+                return clearFloor(bankTerrain,at);
+            })) break;
+        }
+        return length;
+    };
+    const int reachA = reach(firstApron,enter,first.head.tile), reachB = reach(lastApron,leave^2,last.head.tile);
+    if (reachA < MinDeck || reachB < MinDeck) return false;
+
+    const auto innerHead = [&](const ElevatedBridgeSite& site,XY apron) {
+        const auto& art = Heads[site.direction^1];
+        return Placement{apron.first-art.entryX,apron.second-art.entryY,bridgeSetIndex_+art.slot-1,datum};
+    };
+    for (const auto& alignment : alignments) {
+        const auto& [points,headings,bends] = alignment;
+        std::array<int,3> legs{};
+        for (int i = 0; i <= bends; ++i)
+            legs[i] = forward(points[i],points[i+1],headings[i]);
+        if (std::any_of(legs.begin(),legs.begin()+bends+1,[](int length) { return length <= 0; })) continue;
+        const int width = std::accumulate(legs.begin(),legs.end(),0);
+        const int firstReach = bends ? (std::min)(reachA,legs[0]-ApronGap-4) : reachA;
+        const int lastReach = bends ? (std::min)(reachB,legs[bends]-ApronGap-4) : reachB;
+        if (firstReach < MinDeck || lastReach < MinDeck) continue;
+
+        constexpr int MaxShelfFits = 3;
+        int shelfFits = 0;
+        const int shortest = (std::max)(MinCrest,width-2*ApronGap-firstReach-lastReach);
+        const int longest = (std::min)(MaxCrest,width-2*ApronGap-2*MinDeck);
+        for (int crestLength = shortest; crestLength <= longest && shelfFits < MaxShelfFits; ++crestLength) {
+            const int deckRows = width-2*ApronGap-crestLength;
+            const int lo = (std::max)(MinDeck,deckRows-lastReach);
+            const int hi = (std::min)(firstReach,deckRows-MinDeck);
+            if (lo > hi) continue;
+            const int nominal = std::clamp(deckRows/2,lo,hi);
+            const int maxOffset = (std::max)(nominal-lo,hi-nominal);
+            for (int offset = 0; offset <= maxOffset && shelfFits < MaxShelfFits; ++offset) {
+                for (int sign : {-1,1}) {
+                    if ((!offset && sign > 0) || shelfFits >= MaxShelfFits) continue;
+                    const int lenA = nominal+offset*sign, lenB = deckRows-lenA;
+                    if (lenA < lo || lenA > hi) continue;
+
+                    const auto mouthA = shift(firstApron,enter,lenA+ApronGap);
+                    const auto mouthB = shift(lastApron,leave^2,lenB+ApronGap);
+                    RoadEdits pavement;
+                    const auto straight = [&](XY from,XY to,int heading) {
+                        const int length = forward(from,to,heading);
+                        const bool x = heading%2 == 0;
+                        if (length < 0 || line(from,x) != line(to,x)) return false;
+                        for (int i = 0; i <= length; ++i) {
+                            const auto at = shift(from,heading,i);
+                            if (!StampHighwayImage(scene,pavement,pavedRoadsIndex_+!x,shift(at,x ? 3 : 2),datum+4,false))
+                                return false;
+                        }
+                        return true;
+                    };
+                    const auto fitPavement = [&] {
+                        auto next = mouthA;
+                        for (int turn = 0; turn < bends; ++turn) {
+                            const int back = headings[turn]^2, ahead = headings[turn+1];
+                            const auto& bend = Pieces[HighwayBendSlot(back == 0 || ahead == 0,back == 1 || ahead == 1)];
+                            const auto pivot = points[turn+1];
+                            const XY origin{pivot.first-bend.centerX,pivot.second-bend.centerY};
+                            const auto& in = bend.road[bend.road[0].direction == portDirections[back] ? 0 : 1];
+                            const auto& out = bend.road[bend.road[0].direction == portDirections[ahead] ? 0 : 1];
+                            if (!straight(next,shift({origin.first+in.x,origin.second+in.y},back),headings[turn])
+                                || !StampHighwayImage(scene,pavement,pavedRoadsIndex_+bend.slot,origin,datum+4,false))
+                                return false;
+                            next = shift({origin.first+out.x,origin.second+out.y},ahead);
+                        }
+                        return straight(next,mouthB,headings[bends]);
+                    };
+                    if (!fitPavement()) continue;
+                    std::vector<XY> crest;
+                    crest.reserve(pavement.size());
+                    for (const auto& edit : pavement) {
+                        if (!clearFloor(scene,edit.first)) break;
+                        crest.push_back(edit.first);
+                    }
+                    if (crest.size() != pavement.size()) continue;
+
+                    std::set<XY> deck;
+                    for (int i = 0; i < lenA; ++i) {
+                        const auto row = deckRow(firstApron,enter,i);
+                        deck.insert(row.begin(),row.end());
+                    }
+                    for (int i = 0; i < lenB; ++i) {
+                        const auto row = deckRow(lastApron,leave^2,i);
+                        deck.insert(row.begin(),row.end());
+                    }
+                    if (deck.size() != static_cast<size_t>(3*deckRows)) continue;
+                    ++shelfFits;
+                    RoadEdits shelf;
+                    if (!BuildDryHighwayRelayShelf(scene,{innerHead(first,mouthA),innerHead(last,mouthB)},
+                        crest,deck,shelf)) continue;
+
+                    // Preserve the outside banks. Only the bridgeheads may
+                    // replace their original cliff frames.
+                    if (std::any_of(shelf.begin(),shelf.end(),[&](const auto& edit) {
+                        const auto& old = scene.cells.at(edit.first);
+                        const auto& placed = bankTerrain.cells.at(edit.first);
+                        return std::tie(old.tile,old.sub,old.level,old.ramp) != std::tie(placed.tile,placed.sub,placed.level,placed.ramp);
+                    })) continue;
+                    Snapshot trial = bankTerrain;
+                    ApplyHighwayBank(trial,shelf,{0,0},0);
+                    const auto layDeck = [&](XY apron,int direction,int length) {
+                        const auto start = shift(apron,direction,direction < 2 ? 3 : length+2);
+                        return StageElevatedDeck(trial,start,direction%2 == 0,length,datum,true);
+                    };
+                    if (!layDeck(firstApron,enter,lenA) || !layDeck(lastApron,leave^2,lenB)) continue;
+                    for (const auto& [at,cell] : pavement) trial.cells.at(at) = cell;
+
+                    auto proof = Check(trial);
+                    if (proof.Count("cliff_port") || proof.Count("unpainted_height_edge"))
+                        RepairElevatedBridgeShoulders(trial,proof,outsideHeads);
+                    // The original route supplies the two paved approaches.
+                    const auto failure = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& issue) {
+                        return issue.hard && issue.code != "road_port" && issue.code != "highway_bridge_approach";
+                    });
+                    if (failure != proof.issues.end()) {
+                        DiagLog("HIGHWAY-DRY-RELAY local proof %s at=%d,%d",failure->code.c_str(),failure->x,failure->y);
+                        continue;
+                    }
+                    centers = {{shift(firstApron,enter,3+lenA/2),shift(lastApron,leave^2,3+lenB/2)}};
+                    staged = std::move(trial);
+                    DiagLog("HIGHWAY-DRY-RELAY staged outer=%d,%d..%d,%d shelf=%d,%d..%d,%d spans=%d,%d grade=%d bends=%d crest=%d",
+                        firstApron.first,firstApron.second,lastApron.first,lastApron.second,mouthA.first,mouthA.second,mouthB.first,mouthB.second,
+                        lenA,lenB,datum+4,bends,crestLength);
+                    return true;
+                }
+            }
+        }
+    }
     return false;
 }
 
@@ -2338,7 +2332,7 @@ bool RandomMapGenerator::PlaceWetHighwayWithBanks()
     }
     const auto plan = [&](const Crossing& candidate, bool nativeOnly) {
         auto draft = scene;
-        HighwayBridgePlan engineered{draft,scene,{},false,&relayLibrary};
+        HighwayBridgePlan engineered{draft,scene,{},&relayLibrary};
         for (const auto& wet : candidate.spans) {
             auto span = wet.run;
             int built = 0;
@@ -2389,8 +2383,839 @@ bool RandomMapGenerator::PlaceWetHighwayWithBanks()
     return false;
 }
 
+bool RandomMapGenerator::PlacePlannedHighway(const Snapshot& original, const ElevatedBridgeSurvey& survey,
+    const HighwayOpenEnd* openEnd, bool additionalCrossing, bool requireCore)
+{
+    const bool canLeaveMap = AllowsHighwayMapExit();
+    if (pavedRoadSlopesIndex_ < 0 || (!openEnd && !canLeaveMap)) return false;
+    const bool canReplaceValley = config_.connectivity && globalOptions_.cliffDensity;
+    enum { BuildGraph, Search, Rank, FitGrades, FitPaving, Verify, Commit };
+    constexpr const char* Steps[] = {"build-graph","search","rank","fit-grades","fit-paving","verify","commit"};
+    MapGenTiming::Breakdown timing(openEnd ? "highway-extension" : "highway-plan",
+        MapGenTiming::NextDetailId(),Steps);
+    timing.Begin(BuildGraph);
+
+    Snapshot uncapped;
+    if (openEnd) {
+        uncapped = original;
+        const auto& cap = Pieces[21 + openEnd->tile - pavedRoadEndsIndex_];
+        const XY origin{openEnd->at.first-cap.centerX,openEnd->at.second-cap.centerY};
+        for (const auto& frame : original.roadShapes.at(openEnd->tile).frames) {
+            auto& cell = uncapped.cells.at({origin.first+frame.x,origin.second+frame.y});
+            if (cell.tile != openEnd->tile || cell.sub != frame.sub) return false;
+            cell.tile = 0;
+            cell.sub = 0;
+            cell.locked = false;
+        }
+    }
+    const auto& scene = openEnd ? uncapped : original;
+
+    const HighwayCoverage coverage(size_);
+    constexpr std::array<XY,4> directions{{{1,0},{0,1},{-1,0},{0,-1}}};
+    const auto move = [&](XY at, int direction, int distance = 1) -> XY {
+        const auto [dx,dy] = directions[direction];
+        return {at.first+dx*distance,at.second+dy*distance};
+    };
+    struct Crossing {
+        const ElevatedBridgeLayout* span;
+        XY first, last;
+        int direction, lastDirection, level;
+        bool Water() const { return span && span->water; }
+    };
+    std::vector<Crossing> crossings;
+    for (const auto& span : survey.layouts) {
+        using namespace MapGenWoodBridges;
+        const auto& a = survey.sites[span.a];
+        const auto& b = survey.sites[span.b];
+        const auto& end = Heads[a.direction];
+        const auto first = ApproachCell(end,a.head.x,a.head.y,0,0);
+        const auto last = ApproachCell(Heads[b.direction],b.head.x,b.head.y,0,0);
+        const bool alongX = end.dx != 0;
+        const int depth = coverage.Depth(alongX,alongX ? first.second : first.first,
+            alongX ? first.first : first.second,alongX ? last.first : last.second);
+        if (openEnd || depth >= coverage.interior/2) crossings.push_back({&span,first,last,!alongX,2+!alongX,a.head.datum+4});
+    }
+    if (!requireCore && !openEnd && !additionalCrossing && std::none_of(crossings.begin(),crossings.end(),[](const Crossing& crossing) {
+        return !crossing.Water();
+    })) return false;
+
+    const int side = size_.workSide;
+    const int count = side*side;
+    const auto inside = [&](XY at) { return at.first >= 0 && at.second >= 0 && at.first < side && at.second < side; };
+    const auto index = [=](XY at) { return at.first+side*at.second; };
+    const auto node = [&](XY at, int direction) { return index(at)*4+direction; };
+    const auto point = [=](int n) -> XY { return {(n/4)%side,n/4/side}; };
+    std::vector<const Cell*> cells(count,nullptr);
+    for (const auto& [at,cell] : scene.cells) cells[index(at)] = &cell;
+    const auto cellAt = [&](XY at) -> const Cell* { return inside(at) ? cells[index(at)] : nullptr; };
+    const auto present = [&](XY at) { return cellAt(at) != nullptr; };
+    const auto shore = HighwayShoreLevels(scene,side);
+    const auto readGround = [&](XY at,const Cell& cell) -> RoadSurface {
+        if (cell.locked || cell.overlay >= 0 || scene.shapes.count(cell.tile) || scene.roadShapes.count(cell.tile)
+            || IsStartBuildingApron(at.first,at.second)
+            || (scene.terrainObjects && scene.terrainObjects->count(at))
+            || HighwayNeedsShoreSetback(cell.level,shore[index(at)])) return {};
+        const auto* frame = TileCellAttrAt(cell.tile,cell.sub);
+        if (!frame || !frame->hasFrame || frame->rampType > 4
+            || !(scene.wheelLandMask & (1u << LandTypeFromTerrainType(frame->terrainType)))) return {};
+        return {cell.level,frame->rampType};
+    };
+    std::vector<RoadSurface> ground(count);
+    for (const auto& [at,cell] : scene.cells) ground[index(at)] = readGround(at,cell);
+    const auto surface = [&](XY at) { return inside(at) ? ground[index(at)] : RoadSurface{}; };
+    std::array<std::vector<uint8_t>,2> parallelRoom{{std::vector<uint8_t>(count),std::vector<uint8_t>(count)}};
+    if (additionalCrossing) for (const auto& run : HighwayCenterlineRuns(scene)) {
+        constexpr int clearance = HighwayWidth+ParallelClearCells;
+        auto& blocked = parallelRoom[!run.alongX];
+        for (int lane = -clearance+1; lane < clearance; ++lane) {
+            if (!lane) continue;
+            for (int i = run.first; i <= run.last; ++i) {
+                const auto at = OnLine(run.alongX,i,run.line+lane);
+                if (inside(at)) blocked[index(at)] = 1;
+            }
+        }
+    }
+    std::array<std::vector<RoadSurface>,2> rows{{std::vector<RoadSurface>(count),std::vector<RoadSurface>(count)}};
+    for (const auto& [at,cell] : scene.cells) for (int axis : {0,1}) {
+        const auto i = index(at);
+        if (!parallelRoom[axis][i])
+            rows[axis][i] = HighwayRow(axis == 0,axis ? at.first : at.second,axis ? at.second : at.first,surface);
+    }
+    const auto row = [&](XY at,int direction) {
+        return inside(at) ? rows[direction%2][index(at)] : RoadSurface{};
+    };
+
+    struct Opening {
+        XY upper;
+        int direction, length;
+        bool available = true;
+    };
+    struct Corner { XY origin; int tile, level; };
+    struct Transfer { int to, cost, feature; }; // Nonnegative feature is a ramp, below -1 is a corner.
+    std::vector<Opening> openings;
+    std::vector<Corner> corners;
+    std::vector<std::vector<Transfer>> links(count*4);
+    std::array<std::vector<int>,4> entries;
+    for (const auto& [at,cell] : scene.cells) {
+        const auto [x,y] = at;
+        const std::array<int,4> depth{{x-y-coverage.left,coverage.right-x+y,x+y-coverage.top,coverage.bottom-x-y}};
+        const auto nearest = std::min_element(depth.begin(),depth.end());
+        for (int d = 0; d < 4; ++d) {
+            const auto here = row(at,d);
+            if (!here.Flat()) continue;
+            const bool alongX = d%2 == 0;
+            const int line = alongX ? y : x, station = alongX ? x : y;
+            const int sign = alongX ? directions[d].first : directions[d].second;
+            if (canLeaveMap && (openEnd || requireCore || here.level == scene.baseLevel) && *nearest < 5
+                && HighwayEdgeReach(alongX,line,station,-sign,here.level,surface,present) >= 0) {
+                const int edge = static_cast<int>(nearest-depth.begin());
+                const auto [dx,dy] = directions[d];
+                const int inward = edge < 2 ? dx-dy : dx+dy;
+                if (inward == (edge%2 == 0 ? 1 : -1)) entries[edge].push_back(node(at,d));
+            }
+
+            // Each turn jumps from one full road row to the next. The
+            // native bend image owns the space between those rows.
+            for (int delta : {1,3}) {
+                const int next = (d+delta)%4;
+                const int in = (d+2)%4;
+                const auto& piece = Pieces[HighwayBendSlot(in == 0 || next == 0,in == 1 || next == 1)];
+                const XY origin{x-piece.centerX,y-piece.centerY};
+                const auto beforeTurn = (in+1)%4*2;
+                const auto& inPort = piece.road[piece.road[0].direction == beforeTurn ? 0 : 1];
+                const auto& outPort = piece.road[piece.road[0].direction == beforeTurn ? 1 : 0];
+                const auto first = move({origin.first+inPort.x,origin.second+inPort.y},in);
+                const auto last = move({origin.first+outPort.x,origin.second+outPort.y},next);
+                if (row(first,d).level != here.level || !row(first,d).Flat()
+                    || row(last,next).level != here.level || !row(last,next).Flat()) continue;
+                const int tile = pavedRoadsIndex_+piece.slot;
+                const auto art = scene.roadShapes.find(tile);
+                if (art == scene.roadShapes.end() || !std::all_of(art->second.frames.begin(),art->second.frames.end(),
+                    [&](const Frame& f) {
+                        const auto base = surface({origin.first+f.x,origin.second+f.y});
+                        return base.Flat() && base.level == here.level;
+                    })) continue;
+                links[node(first,d)].push_back({node(last,next),CellsPerBend+4,-2-static_cast<int>(corners.size())});
+                corners.push_back({origin,tile,here.level});
+            }
+
+            if (here.level < 4 || row(move(at,d,-1),d).level != here.level) continue;
+            bool wall = false;
+            for (int length = 1; length <= 8; ++length) {
+                const auto next = move(at,d,length);
+                const auto nextRow = row(next,d);
+                if (length >= 5 && wall && nextRow.Flat() && nextRow.level == here.level-4
+                    && row(move(next,d),d).Flat() && row(move(next,d),d).level == nextRow.level) {
+                    const int id = static_cast<int>(openings.size());
+                    // Among equivalent routes, prefer openings that need
+                    // fewer rows rebuilt beyond the native four-step ramp.
+                    const int cost = length + (openEnd || additionalCrossing ? 7 : 2*CellsPerBend)
+                        + (requireCore ? length-5 : 0);
+                    links[node(at,d)].push_back({node(next,d),cost,id});
+                    links[node(next,(d+2)%4)].push_back({node(at,(d+2)%4),cost,id});
+                    openings.push_back({at,d,length});
+                    break;
+                }
+                bool fits = true;
+                for (int lane = -1; lane <= 1; ++lane) {
+                    const auto* c = cellAt(move(next,(d+1)%4,lane));
+                    if (!c || c->locked || c->overlay >= 0 || c->waterfallPlane
+                        || c->level < here.level-4 || c->level > here.level) {
+                        fits = false;
+                        break;
+                    }
+                    const auto art = scene.shapes.find(c->tile);
+                    if (art == scene.shapes.end()) continue;
+                    if (art->second.kind != Kind::Cliff && art->second.kind != Kind::Ramp) {
+                        fits = false;
+                        break;
+                    }
+                    wall = true;
+                }
+                if (!fits) break;
+            }
+        }
+    }
+
+    // Other surveyed decks are available along either approach. A route can
+    // cross successive valleys when the native bridgeheads fit on its line.
+    const int bridgeFeature = static_cast<int>(openings.size());
+    for (size_t id = 0; id < crossings.size(); ++id) {
+        const auto& deck = crossings[id];
+        const int d = deck.direction;
+        const auto a = row(deck.first,d), b = row(deck.last,d);
+        if (!a.Flat() || !b.Flat() || a.level != deck.level || b.level != deck.level) continue;
+        const int cost = deck.span->length + 4;
+        const int feature = bridgeFeature + static_cast<int>(id);
+        links[node(deck.first,d)].push_back({node(deck.last,d),cost,feature});
+        links[node(deck.last,d+2)].push_back({node(deck.first,d+2),cost,feature});
+    }
+    // Search from all eligible entries of each map side at once.
+    struct PathCell { int distance, prior, feature, crossings, bends, mountain; };
+    using Path = std::vector<std::pair<int,int>>;
+    constexpr int Unreachable = 10000000;
+    std::array<std::vector<PathCell>,4> paths;
+    const auto search = [&](size_t edge) {
+        auto& path = paths[edge];
+        path.assign(count*4,{Unreachable,-1,-1,0,0,0});
+        using Visit = std::pair<int,int>;
+        std::priority_queue<Visit,std::vector<Visit>,std::greater<Visit>> queue;
+        const auto enter = [&](int start) {
+            path[start].distance = 0;
+            queue.emplace(0,start);
+        };
+        if (openEnd) enter(node(openEnd->at,openEnd->direction));
+        else for (int start : entries[edge]) enter(start);
+        while (!queue.empty()) {
+            const auto [distance,current] = queue.top();
+            queue.pop();
+            if (path[current].distance != distance) continue;
+            const auto relax = [&](int to,int cost,int feature) {
+                if (path[to].distance <= distance+cost) return;
+                const bool crossesGrade = feature >= 0 || (feature == -1 && row(point(to),to%4).slope);
+                const bool mountain = feature >= 0 && (feature < bridgeFeature || !crossings[feature-bridgeFeature].Water());
+                path[to] = {distance+cost,current,feature,
+                    path[current].crossings+crossesGrade,path[current].bends+(feature < -1),path[current].mountain+mountain};
+                queue.emplace(distance+cost,to);
+            };
+            const int d = current%4;
+            const auto at = point(current);
+            const auto forward = move(at,d);
+            if (row(forward,d).Follows(row(at,d),d < 2 ? 1 : -1)) relax(node(forward,d),1,-1);
+            for (const auto& link : links[current])
+                if (link.feature < 0 || link.feature >= bridgeFeature || openings[link.feature].available)
+                    relax(link.to,link.cost,link.feature);
+        }
+    };
+    const auto approach = [&](int edge,int endpoint) {
+        Path result;
+        for (int n = endpoint; n >= 0; n = paths[edge][n].prior)
+            result.emplace_back(n,paths[edge][n].feature);
+        std::reverse(result.begin(),result.end());
+        return result;
+    };
+    struct Route {
+        size_t crossing;
+        int edge, score;
+        int target = -1, clip = -1, lastEdge = -1;
+    };
+    std::set<std::pair<size_t,int>> rejected;
+    std::set<int> rejectedEnds;
+    std::map<int,TerrainCells::Entries> rampFits;
+    // An incomplete native image has both a missing frame and a survivor
+    // that identifies the original owner. Keep those exact witnesses for
+    // subsequent drafts without scanning the rest of the map again.
+    std::set<std::tuple<XY, XY, int, int, int>> incompleteImages;
+    std::set<std::tuple<XY,XY,int>> unfittedRelays;
+    const auto endNode = [&](const Crossing& span,bool farEnd) {
+        return farEnd ? node(span.last,span.lastDirection) : node(span.first,span.direction);
+    };
+    // These are mouths for the exact slopes in the selected route. A
+    // continuation from an existing cap can traverse the same dry valley.
+    std::map<std::tuple<XY,int,int>,const ElevatedBridgeSite*> dryHeads;
+    if (canReplaceValley) for (const auto& site : survey.sites) {
+        if (site.direction >= 4) continue;
+        const auto& head = MapGenWoodBridges::Heads[site.direction];
+        const auto at = MapGenWoodBridges::ApproachCell(head,site.head.x,site.head.y,0,0);
+        const int direction = (head.dx == 0) + (head.dx+head.dy < 0 ? 2 : 0);
+        dryHeads.emplace(std::make_tuple(at,direction,site.head.datum+4),&site);
+    }
+    constexpr int RelayFeature = (std::numeric_limits<int>::max)();
+    struct ValleyTrial {
+        Snapshot terrain;
+        Path road;
+        std::array<XY,2> centers;
+        XY a, b;
+        int arm, bends;
+    };
+    const auto isOpening = [&](int feature) { return feature >= 0 && feature < bridgeFeature; };
+    const auto substituteValley = [&](const Path& path,int arm,int failedOpening) -> std::optional<ValleyTrial> {
+        if (dryHeads.empty()) return {};
+        const auto height = [&](size_t i) { return row(point(path[i].first),path[i].first%4).level; };
+        const auto at = [&](size_t i) { return point(path[i].first); };
+        struct Cut { size_t high, low; int direction, feature, length; };
+        const auto cutAt = [&](size_t i,bool down) -> std::optional<Cut> {
+            if (i+1 >= path.size() || !row(at(i),path[i].first%4).Flat()) return {};
+            const int feature = path[i+1].second;
+            if (isOpening(feature)) {
+                const auto& cut = openings[feature];
+                const size_t high = down ? i : i+1, low = down ? i+1 : i;
+                if (cut.upper == at(high) && height(high) == height(low)+4)
+                    return Cut{high,low,cut.direction,feature,cut.length};
+                return {};
+            }
+            // Existing terrain ramps arrive as ordinary graph steps. The
+            // same four consecutive slope rows define the original cut.
+            constexpr size_t GradeRows = 4;
+            const int direction = path[i].first%4;
+            if (i+GradeRows+1 >= path.size()) return {};
+            for (size_t step = 1; step <= GradeRows; ++step) {
+                if (path[i+step].second != -1 || path[i+step].first%4 != direction || !row(at(i+step),direction).slope)
+                    return {};
+            }
+            const size_t end = i+GradeRows+1;
+            const size_t high = down ? i : end, low = down ? end : i;
+            if (path[end].second != -1 || !row(at(end),direction).Flat() || height(high) != height(low)+4) return {};
+            return Cut{high,low,down ? direction : direction^2,-1,1};
+        };
+        struct Mouth { size_t rowIndex; int towardValley; const ElevatedBridgeSite* site; };
+        const auto headFor = [&](const Cut& cut,int side) {
+            const auto index = cut.high;
+            const XY start = at(index);
+            const int level = height(index);
+            const int alongRoad = side < 0 ? cut.direction : cut.direction^2;
+            for (int distance = 0; distance <= BridgeApron; ++distance) {
+                const auto offset = static_cast<ptrdiff_t>(index)+side*distance;
+                if (offset < 0 || static_cast<size_t>(offset) >= path.size()) break;
+                const size_t i = static_cast<size_t>(offset);
+                if (at(i) != move(start,cut.direction,-distance) || height(i) != level
+                    || path[i].first%4 != alongRoad) break;
+                const auto head = dryHeads.find({at(i),cut.direction,level});
+                if (head != dryHeads.end()) return Mouth{i,0,head->second};
+            }
+            // A ramp kit can start several flat rows before its cliff.
+            // Restore those rows along the planned line up to the actual mouth.
+            for (int distance = 1; distance < cut.length; ++distance) {
+                const auto apron = move(start,cut.direction,distance);
+                const auto floor = row(apron,alongRoad);
+                if (!floor.Flat() || floor.level != level) break;
+                const auto head = dryHeads.find({apron,cut.direction,level});
+                if (head != dryHeads.end()) return Mouth{index,distance,head->second};
+            }
+            return Mouth{index,0,nullptr};
+        };
+        for (size_t i = 0; i+1 < path.size(); ++i) {
+            const auto down = cutAt(i,true);
+            if (!down) continue;
+            size_t j = down->low;
+            while (j+1 < path.size() && path[j+1].second < 0 && height(j+1) == height(down->low)
+                && row(at(j+1),path[j+1].first%4).Flat()) ++j;
+            const auto up = cutAt(j,false);
+            if (!up || height(up->high) != height(down->high)
+                || (failedOpening >= 0 && down->feature != failedOpening && up->feature != failedOpening)) continue;
+            const auto [a,apronA,headA] = headFor(*down,-1);
+            const auto [b,apronB,headB] = headFor(*up,1);
+            if (!headA || !headB) {
+                DiagLog("HIGHWAY-VALLEY planned cuts at=%d,%d..%d,%d missing-native-mouth=%d,%d",
+                    at(down->high).first,at(down->high).second,at(up->high).first,at(up->high).second,!headA,!headB);
+                continue;
+            }
+            const int direction = down->direction;
+            const int out = up->direction^2;
+            const auto start = move(at(a),direction,apronA), finish = move(at(b),out^2,apronB);
+            DiagLog("HIGHWAY-VALLEY planned dip outer=%d,%d..%d,%d low=%d down=%d up=%d",
+                start.first,start.second,finish.first,finish.second,height(down->low),down->feature,up->feature);
+            if (failedOpening < 0) {
+                const auto [left,right] = (std::minmax)(start,finish);
+                const auto salt = CoordHash(right.first,right.second,config_.mapRngSeed ^ 0x4D1A95u);
+                if (CoordHash(left.first,left.second,salt)%3 != 0) {
+                    DiagLog("HIGHWAY-VALLEY keeping slopes at=%d,%d..%d,%d choice=seeded",
+                        start.first,start.second,finish.first,finish.second);
+                    continue;
+                }
+            }
+            const bool x = direction%2 == 0;
+            int bendStation = -1;
+            if (direction == out) for (size_t k = down->low+1; k <= j; ++k) {
+                if ((path[k].first%2 == 0) == x) continue;
+                bendStation = x ? at(k).first : at(k).second;
+                break;
+            }
+            const bool shifted = x ? start.second != finish.second : start.first != finish.first;
+            const int bends = direction%2 != out%2 ? 1 : direction == out && shifted ? 2 : 0;
+            ValleyTrial trial{{},{},{},start,finish,arm,bends};
+            const auto key = std::make_tuple(start,finish,bendStation);
+            if (unfittedRelays.count(key)) continue;
+            if (!StageDryValleyRelay(scene,*headA,*headB,bendStation,trial.terrain,trial.centers)) {
+                unfittedRelays.insert(key);
+                DiagLog("HIGHWAY-VALLEY no relay fit at=%d,%d..%d,%d",start.first,start.second,finish.first,finish.second);
+                continue;
+            }
+            trial.road.insert(trial.road.end(),path.begin(),path.begin()+a+1);
+            for (int step = 1; step <= apronA; ++step)
+                trial.road.emplace_back(node(move(at(a),direction,step),direction),-1);
+            trial.road.emplace_back(node(finish,out),RelayFeature);
+            for (int step = 1; step <= apronB; ++step)
+                trial.road.emplace_back(node(move(finish,out,step),out),-1);
+            trial.road.insert(trial.road.end(),path.begin()+b+1,path.end());
+            return trial;
+        }
+        return {};
+    };
+    const auto findVariant = [&](const Path& first,const Path& last,int failedOpening) {
+        auto variant = substituteValley(first,0,failedOpening);
+        if (variant) return variant;
+        return substituteValley(last,1,failedOpening);
+    };
+    const auto fitRoute = [&](const auto& self,const Route& route,const Path& firstPath,const Path& lastPath,
+        const ValleyTrial* variant,int& missingOpening,bool gradeFallback) -> bool {
+        const bool singlePath = openEnd || additionalCrossing || requireCore;
+        const auto* crossing = singlePath ? nullptr : &crossings[route.crossing];
+        timing.Begin(FitGrades);
+        const auto& first = variant && variant->arm == 0 ? variant->road : firstPath;
+        const auto& last = variant && variant->arm == 1 ? variant->road : lastPath;
+        const auto distance = [](XY a,XY b) { return std::abs(a.first-b.first)+std::abs(a.second-b.second); };
+        int length = crossing ? distance(crossing->first,crossing->last)+1 : 1;
+        int bends = variant ? variant->bends : 0;
+        for (const auto* path : {&first,&last}) for (size_t i = 1; i < path->size(); ++i) {
+            length += distance(point((*path)[i-1].first),point((*path)[i].first));
+            bends += (*path)[i].second < -1;
+        }
+        if (!openEnd && (length < bends*CellsPerBend
+            || (!additionalCrossing && length < 2*coverage.interior))) return false;
+        std::vector<size_t> usedDecks;
+        if (crossing) usedDecks.push_back(route.crossing);
+        std::vector<int> needed;
+        for (const auto* path : {&first,&last}) for (const auto& [n,feature] : *path) {
+            if (feature == RelayFeature) continue;
+            if (feature >= bridgeFeature) {
+                const size_t id = feature-bridgeFeature;
+                if (std::find(usedDecks.begin(),usedDecks.end(),id) != usedDecks.end()) return false;
+                usedDecks.push_back(id);
+            } else if (feature >= 0 && std::find(needed.begin(),needed.end(),feature) == needed.end()) {
+                needed.push_back(feature);
+            }
+        }
+        Snapshot graded;
+        const Snapshot* supports = variant ? &variant->terrain : &scene;
+        for (int id : needed) {
+            const auto& opening = openings[id];
+            if (!opening.available) {
+                missingOpening = id;
+                return false;
+            }
+            auto fit = rampFits.find(id);
+            if (fit == rampFits.end()) {
+                const auto [dx,dy] = directions[opening.direction];
+                Snapshot verified;
+                TerrainCells::Entries patch;
+                if (!StageHighwayDescent(scene,opening.upper,{static_cast<int16_t>(dx),static_cast<int16_t>(dy)},
+                    opening.length-5,verified,true,&patch)) {
+                    missingOpening = id;
+                    return false;
+                }
+                fit = rampFits.emplace(id,std::move(patch)).first;
+            }
+            if (supports != &graded) {
+                graded = *supports;
+                supports = &graded;
+            }
+            for (const auto& [at,cell] : fit->second) {
+                if (variant) {
+                    const auto& valley = variant->terrain.cells.at(at);
+                    const auto& old = scene.cells.at(at);
+                    if (std::tie(valley.tile,valley.sub,valley.level,valley.ramp,valley.overlay)
+                        != std::tie(old.tile,old.sub,old.level,old.ramp,old.overlay)) return false;
+                }
+                graded.cells.at(at) = cell;
+            }
+        }
+
+        timing.Begin(FitPaving);
+        std::vector<const ElevatedBridgeSite*> heads;
+        for (size_t id : usedDecks) {
+            heads.push_back(&survey.sites[crossings[id].span->a]);
+            heads.push_back(&survey.sites[crossings[id].span->b]);
+        }
+        Snapshot draft;
+        if (heads.empty()) draft = *supports;
+        else if (!StageElevatedHeads(*supports,heads,draft)) return false;
+        for (size_t id : usedDecks) {
+            const auto& span = crossings[id];
+            const auto& a = survey.sites[span.span->a];
+            if (!StageElevatedDeck(draft,{a.head.x+2,a.head.y+2},span.direction == 0,span.span->length,a.head.datum,true))
+                return false;
+        }
+        RoadEdits paving;
+        const auto groundAfter = [&](XY at) -> RoadSurface {
+            const auto c = supports->cells.find(at);
+            return c == supports->cells.end() ? RoadSurface{} : readGround(at,c->second);
+        };
+        const auto pave = [&](XY at,int d,RoadSurface level,bool clip, bool end = false) {
+            constexpr int ends[] = {0,3,2,1};
+            const int tile = end ? pavedRoadEndsIndex_+ends[d]
+                : level.slope ? pavedRoadSlopesIndex_+level.slope-1 : pavedRoadsIndex_+d%2;
+            return level.level >= 0 && StampHighwayImage(draft,paving,tile,
+                {at.first-(d%2),at.second-(1-d%2)},level.level,clip);
+        };
+        const auto terrainRow = [&](XY at,int d) {
+            return HighwayRow(d%2 == 0,d%2 ? at.first : at.second,d%2 ? at.second : at.first,groundAfter);
+        };
+        const auto paveApproach = [&](const Path& path) {
+            for (size_t i = 0; i < path.size(); ++i) {
+                const int n = path[i].first, feature = path[i].second, d = n%4;
+                const auto at = point(n);
+                const auto land = terrainRow(at,d);
+                if (feature == RelayFeature) {
+                    const int prior = path[i-1].first;
+                    const auto start = terrainRow(point(prior),prior%4);
+                    if (!start.Flat() || !land.Flat() || start.level != land.level) return false;
+                } else if (feature >= bridgeFeature) {
+                    if (!land.Flat() || land.level != crossings[feature-bridgeFeature].level) return false;
+                } else if (feature >= 0) {
+                    const auto& opening = openings[feature];
+                    const auto start = point(path[i-1].first);
+                    auto prior = terrainRow(start,d);
+                    for (int step = 1; step < opening.length; ++step) {
+                        const auto in = move(start,d,step);
+                        const auto next = terrainRow(in,d);
+                        if (!next.Follows(prior,d < 2 ? 1 : -1) || !pave(in,d,next,false)) return false;
+                        prior = next;
+                    }
+                    if (!land.Follows(prior,d < 2 ? 1 : -1)) return false;
+                } else if (feature < -1) {
+                    const auto& turn = corners[-2-feature];
+                    const auto& art = scene.roadShapes.at(turn.tile);
+                    if (!std::all_of(art.frames.begin(),art.frames.end(),[&](const Frame& frame) {
+                        const auto base = groundAfter({turn.origin.first+frame.x,turn.origin.second+frame.y});
+                        return base.Flat() && base.level == turn.level;
+                    }) || !StampHighwayImage(draft,paving,turn.tile,turn.origin,turn.level,false)) return false;
+                } else if (i && !land.Follows(terrainRow(point(path[i-1].first),d),d < 2 ? 1 : -1)) return false;
+                const bool finalRow = singlePath && i+1 == path.size();
+                if (!pave(at,d,land,false,finalRow && route.clip < 0)) return false;
+                if (finalRow) for (int step = 1; step <= route.clip; ++step)
+                    if (!pave(move(at,d,step),d,land,true)) return false;
+                if (!openEnd && !i) {
+                    const int sign = d < 2 ? 1 : -1;
+                    const int clip = HighwayEdgeReach(d%2 == 0,d%2 ? at.first : at.second,
+                        d%2 ? at.second : at.first,-sign,land.level,groundAfter,present);
+                    if (clip < 0) return false;
+                    for (int step = 1; step <= clip; ++step)
+                        if (!pave(move(at,d,-step),d,land,true)) return false;
+                }
+            }
+            return true;
+        };
+        if (!paveApproach(first) || !paveApproach(last)) {
+            DiagLog("HIGHWAY-PLAN approach footprint rejected");
+            return false;
+        }
+        for (const auto& [at,cell] : paving) draft.cells.at(at) = cell;
+        timing.Begin(Verify);
+        const auto shoulderCanEdit = [&](XY at) {
+            return std::any_of(heads.begin(), heads.end(), [&](const auto* site) {
+                const auto& head = site->head;
+                const auto& art = draft.shapes.at(head.tile);
+                constexpr int room = MapGenWoodBridges::ShoulderRepairMargin;
+                return at.first >= head.x - room && at.first <= head.x + art.width + room
+                    && at.second >= head.y - room && at.second <= head.y + art.height + room;
+            });
+        };
+        for (const auto& [missing, survivor, tile, expectedSub, survivingSub] : incompleteImages) {
+            const auto& gap = draft.cells.at(missing);
+            const auto& frame = draft.cells.at(survivor);
+            if (frame.tile == tile && frame.sub == survivingSub && (gap.tile != tile || gap.sub != expectedSub)
+                && !shoulderCanEdit(missing) && !shoulderCanEdit(survivor)) {
+                DiagLog("HIGHWAY-PLAN reused incomplete image at=%d,%d", missing.first, missing.second);
+                return false;
+            }
+        }
+        std::optional<Audit> proof{Check(draft)};
+        if (proof->HardErrors() && !heads.empty()) RepairElevatedBridgeShoulders(draft,*proof,heads);
+        const auto spacing = proof->HardErrors() ? Issue{} : HighwaySpacingIssue(draft);
+        if (proof->HardErrors() || !spacing.code.empty() || !WaterLandformsIntact(draft,&proof)
+            || !PreservesLandAccess(original,draft)) {
+            for (const auto& issue : proof->issues) {
+                if (!issue.hard || issue.code != "incomplete_image" || issue.piece < 0) continue;
+                const auto& owner = proof->pieces[issue.piece];
+                const XY missing{issue.x, issue.y};
+                for (const auto& frame : draft.shapes.at(owner.tile).frames) {
+                    const XY at{owner.x + frame.x, owner.y + frame.y};
+                    const auto cell = draft.cells.find(at);
+                    if (cell == draft.cells.end() || cell->second.tile != owner.tile || cell->second.sub != frame.sub)
+                        continue;
+                    incompleteImages.emplace(missing, at, owner.tile, issue.expected, frame.sub);
+                    break;
+                }
+            }
+            const auto failure = std::find_if(proof->issues.begin(),proof->issues.end(),
+                [](const Issue& issue) { return issue.hard; });
+            if (failure != proof->issues.end()) DiagLog("HIGHWAY-PLAN rejected %s at=%d,%d",
+                failure->code.c_str(),failure->x,failure->y);
+            else if (!spacing.code.empty()) DiagLog("HIGHWAY-PLAN rejected %s at=%d,%d",
+                spacing.code.c_str(),spacing.x,spacing.y);
+            return false;
+        }
+        const auto start = point(first.front().first), finish = point(singlePath ? route.target : last.front().first);
+        const WheelNetwork travel(draft,OccupiedLandCells(draft),false,false);
+        const int component = travel.Component(start);
+        if (component < 0 || travel.Component(finish) != component || std::any_of(usedDecks.begin(),usedDecks.end(),[&](size_t id) {
+            const auto& span = crossings[id];
+            return travel.Component(span.first) != component || travel.Component(span.last) != component;
+        }) || (variant && (travel.Component(variant->a) != component || travel.Component(variant->b) != component)))
+            return false;
+        const auto division = requireCore ? FindBalancedHighway(draft,true) : HighwayDivision{};
+        if (requireCore && !division.Balanced()) return false;
+        // Finish proving the ordinary route before selecting its local
+        // alternative. A failed optional fit leaves this route available.
+        if (!variant && canReplaceValley) if (auto option = findVariant(firstPath,lastPath,-1)) {
+            int unplaced = -1;
+            if (self(self,route,firstPath,lastPath,&*option,unplaced,false)) return true;
+        }
+        timing.Begin(Commit);
+        ApplyTerrainConnectionChanges(draft);
+        for (const auto& [at,cell] : draft.cells) {
+            const auto& prior = original.cells.at(at);
+            if (variant && draft.roadShapes.count(cell.tile)
+                && std::tie(prior.tile,prior.sub) != std::tie(cell.tile,cell.sub)) {
+                protectedLandRouteCells_.insert(at);
+                WorkAt(at.first,at.second).Byte(69) = 1;
+            }
+            if (cell.overlay == prior.overlay && cell.overlayData == prior.overlayData) continue;
+            auto* live = GetCellAt(at.first,at.second);
+            live->OverlayTypeIndex = cell.overlay;
+            live->OverlayData = static_cast<uint8_t>(cell.overlayData);
+            WorkAt(at.first,at.second).Byte(69) = 1;
+        }
+        for (size_t id : usedDecks) {
+            const auto& span = crossings[id];
+            const auto& head = survey.sites[span.span->a].head;
+            const auto center = move({head.x+2,head.y+2},span.direction,span.span->length/2);
+            placedBridges_.push_back({static_cast<int16_t>(center.first),static_cast<int16_t>(center.second)});
+            DiagLog("HIGHWAY-PLAN deck apron=%d,%d..%d,%d rows=%d water=%d river-valley=%d",
+                span.first.first,span.first.second,span.last.first,span.last.second,span.span->length,
+                span.span->water,span.span->banks.first != nullptr);
+        }
+        if (variant) {
+            for (const auto at : variant->centers)
+                placedBridges_.push_back({static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)});
+            for (const auto& ends : BridgeRepairSpans(draft)) {
+                const auto a = ends[0].center, b = ends[1].center;
+                if (std::any_of(variant->centers.begin(),variant->centers.end(),[&](XY at) {
+                    return at.first >= (std::min)(a.first,b.first) && at.first <= (std::max)(a.first,b.first)
+                        && at.second >= (std::min)(a.second,b.second) && at.second <= (std::max)(a.second,b.second);
+                })) {
+                    protectedLandRouteCells_.insert(a);
+                    protectedLandRouteCells_.insert(b);
+                }
+            }
+            DiagLog("HIGHWAY-DRY-RELAY built outer=%d,%d..%d,%d bends=%d choice=%s core=%d",
+                variant->a.first,variant->a.second,variant->b.first,variant->b.second,variant->bends,
+                gradeFallback ? "unavailable-slope" : "seeded", requireCore);
+        }
+        if (requireCore) protectedLandRouteCells_.insert(division.centerline.begin(),division.centerline.end());
+        ProtectWoodBridgeLandings();
+        for (const auto& [at,cell] : paving) {
+            protectedLandRouteCells_.insert(at);
+            WorkAt(at.first,at.second).Byte(69) = 1;
+        }
+        for (const auto* site : heads) protectedLandRouteCells_.insert(
+            WoodBridgeRepairEnd(site->head,MapGenWoodBridges::Heads[site->direction]).center);
+        if (!openEnd) for (const auto* path : {&first,&last}) {
+            for (size_t i = 0; i < path->size();) {
+                size_t end = i+1;
+                const int d = (*path)[i].first%4;
+                while (end < path->size() && (*path)[end].second >= -1
+                    && (*path)[end].second != RelayFeature) ++end;
+                const auto from = point((*path)[i].first), to = point((*path)[end-1].first);
+                const bool xAxis = d%2 == 0;
+                const int begin = xAxis ? from.first : from.second, stop = xAxis ? to.first : to.second;
+                const bool open = i == 0;
+                elevatedHighwayGuides_.push_back({xAxis,xAxis ? from.second : from.first,
+                    (std::min)(begin,stop),(std::max)(begin,stop),open && d < 2,open && d >= 2});
+                i = end;
+            }
+        }
+        if (requireCore) DiagLog("HIGHWAY-CORE planned start=%d,%d end=%d,%d openings=%zu spans=%zu relay=%d area=%d,%d",
+            start.first,start.second,finish.first,finish.second,needed.size(),usedDecks.size(),variant != nullptr,
+            division.smaller,division.larger);
+        else if (singlePath) DiagLog("HIGHWAY-CONTINUE start=%d,%d end=%d,%d exit=%d openings=%zu spans=%zu length=%d bends=%d",
+            start.first,start.second,finish.first,finish.second,route.clip >= 0,needed.size(),usedDecks.size(),length,bends);
+        else DiagLog("HIGHWAY-PLAN native dry crossing start=%d,%d end=%d,%d apron=%d,%d..%d,%d deck=%d rows=%d openings=%zu spans=%zu",
+            start.first,start.second,finish.first,finish.second,crossing->first.first,crossing->first.second,
+            crossing->last.first,crossing->last.second,crossing->level,crossing->span->length,needed.size(),usedDecks.size());
+        for (int id : needed) {
+            const auto& opening = openings[id];
+            const auto lower = move(opening.upper,opening.direction,opening.length);
+            DiagLog("HIGHWAY-PLAN accepted opening upper=%d,%d lower=%d,%d",
+                opening.upper.first,opening.upper.second,lower.first,lower.second);
+        }
+        return true;
+    };
+
+    struct Fallback { Route route; Path first, last; int missing; };
+    std::vector<Fallback> fallbacks;
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        timing.Begin(Search);
+        for (size_t edge = 0; edge < (openEnd ? 1 : paths.size()); ++edge) {
+            const auto& path = paths[edge];
+            // Disabling an opening cannot shorten a route. A search tree
+            // that never chose one of the removed openings is still valid.
+            if (path.empty() || std::any_of(path.begin(),path.end(),[&](const PathCell& cell) {
+                return cell.feature >= 0 && cell.feature < bridgeFeature && !openings[cell.feature].available;
+            })) search(edge);
+        }
+        timing.Begin(Rank);
+        std::vector<Route> routes;
+        if (requireCore) {
+            std::map<std::tuple<int,int,int>,Route> endpoints;
+            for (int edge = 0; edge < 4; ++edge) for (int farEdge = 0; farEdge < 4; ++farEdge) {
+                if (edge == farEdge) continue;
+                for (int entry : entries[farEdge]) {
+                    const XY at = point(entry);
+                    const int direction = (entry%4)^2;
+                    const int target = node(at,direction);
+                    const auto& end = paths[edge][target];
+                    if (end.distance >= Unreachable || (!end.mountain && end.crossings < 4)
+                        || rejectedEnds.count(target*4+edge)) continue;
+                    const auto path = approach(edge,target);
+                    if (path.size() < 2) continue;
+                    std::vector<XY> line;
+                    for (const auto& step : path) {
+                        const auto next = point(step.first);
+                        if (!line.empty() && next.first != line.back().first && next.second != line.back().second) {
+                            const auto last = line.back();
+                            line.push_back(step.first%2 ? XY{next.first,last.second} : XY{last.first,next.second});
+                        }
+                        line.push_back(next);
+                    }
+                    const double share = coverage.SmallerSide(std::move(line));
+                    if (share < .27) continue;
+                    const int station = farEdge < 2 ? at.first+at.second : at.first-at.second+size_.mapWidth;
+                    const auto key = std::make_tuple(edge,farEdge,station/(2*BridgeApron));
+                    const int score = end.distance+static_cast<int>((.5-share)*coverage.interior*2);
+                    const auto found = endpoints.find(key);
+                    if (found != endpoints.end() && found->second.score <= score) continue;
+                    const bool x = direction%2 == 0;
+                    const int sign = direction < 2 ? 1 : -1;
+                    const int clip = HighwayEdgeReach(x,x ? at.second : at.first,x ? at.first : at.second,sign,
+                        row(at,direction).level,surface,present);
+                    if (clip >= 0) endpoints.insert_or_assign(key,Route{0,edge,score,target,clip,farEdge});
+                }
+            }
+            for (const auto& [key,route] : endpoints) routes.push_back(route);
+        } else if (openEnd || additionalCrossing) {
+            std::map<std::tuple<int,int,int,bool,int>,Route> endpoints;
+            for (const auto& [at,cell] : scene.cells) for (int direction = 0; direction < 4; ++direction) {
+                if (!row(at,direction).Flat()) continue;
+                const int target = node(at,direction);
+                const int sign = direction < 2 ? 1 : -1;
+                const int clip = canLeaveMap ? HighwayEdgeReach(direction%2 == 0,direction%2 ? at.first : at.second,
+                    direction%2 ? at.second : at.first,sign,cell.level,surface,present) : -1;
+                const int u = at.first-at.second, v=at.first+at.second;
+                const int depth[4] = {u-coverage.left,coverage.right-u,v-coverage.top,coverage.bottom-v};
+                for (int edge = 0; edge < (openEnd ? 1 : 4); ++edge) {
+                    const auto& path = paths[edge][target];
+                    if (path.distance >= Unreachable || rejectedEnds.count(target*4+edge)) continue;
+                    int forward = depth[edge];
+                    if (openEnd) {
+                        const auto [dx,dy] = directions[openEnd->direction];
+                        forward = (at.first-openEnd->at.first)*dx + (at.second-openEnd->at.second)*dy;
+                        const int span = std::abs(at.first-openEnd->at.first)+std::abs(at.second-openEnd->at.second);
+                        if (forward < 1 || span < BridgeApron || (clip < 0 && (!path.crossings || span < 2*BridgeApron))) continue;
+                    } else if (!path.mountain || forward < coverage.interior) continue;
+                    const int score = clip >= 0 ? path.distance - 25000 - 18*path.crossings
+                        : path.distance - 4*forward - 20*path.crossings;
+                    const auto key = std::make_tuple(at.first/8,at.second/8,direction,clip >= 0,edge);
+                    const auto current = endpoints.find(key);
+                    if (current == endpoints.end() || score < current->second.score)
+                        endpoints.insert_or_assign(key,Route{0,edge,score,target,clip});
+                }
+            }
+            for (const auto& [key,route] : endpoints) routes.push_back(route);
+        } else for (size_t i = 0; i < crossings.size(); ++i) {
+            const auto& span = crossings[i];
+            if (span.Water()) continue;
+            for (int edge = 0; edge < 4; ++edge) {
+                const int a = paths[edge][endNode(span,false)].distance;
+                if (a >= Unreachable) continue;
+                for (int lastEdge = 0; lastEdge < 4; ++lastEdge) {
+                    if (lastEdge != (edge^1)
+                        || rejected.count({i,edge*4+lastEdge})) continue;
+                    const int b = paths[lastEdge][endNode(span,true)].distance;
+                    if (b >= Unreachable) continue;
+                    const int adjacentPenalty = lastEdge != (edge^1) ? coverage.interior : 0;
+                    routes.push_back({i,edge,a+b-75*(span.level-scene.baseLevel)+adjacentPenalty,-1,-1,lastEdge});
+                }
+            }
+        }
+        std::stable_sort(routes.begin(),routes.end(),[](const Route& a,const Route& b) { return a.score < b.score; });
+        bool recalculate = false;
+        int inspected = 0;
+        for (const auto& route : routes) {
+            if (++inspected > (openEnd || additionalCrossing ? 16 : 8)) break;
+            const bool singlePath = openEnd || additionalCrossing || requireCore;
+            const auto* crossing = singlePath ? nullptr : &crossings[route.crossing];
+            const auto firstPath = approach(route.edge,singlePath ? route.target : endNode(*crossing,false));
+            const auto lastPath = singlePath ? Path{} : approach(route.lastEdge,endNode(*crossing,true));
+            int missing = -1;
+            if (fitRoute(fitRoute,route,firstPath,lastPath,nullptr,missing,false)) return true;
+            if (missing >= 0) {
+                if (canReplaceValley && openEnd) {
+                    fallbacks.push_back({route,firstPath,lastPath,missing});
+                } else if (canReplaceValley) {
+                    if (auto retry = findVariant(firstPath,lastPath,missing)) {
+                        int other = -1;
+                        if (fitRoute(fitRoute,route,firstPath,lastPath,&*retry,other,true)) return true;
+                    }
+                }
+                auto& opening = openings[missing];
+                if (opening.available) {
+                    opening.available = false;
+                    DiagLog("HIGHWAY-PLAN opening unavailable at=%d,%d dir=%d length=%d",
+                        opening.upper.first,opening.upper.second,opening.direction,opening.length);
+                    recalculate = true;
+                }
+                continue;
+            }
+            if (singlePath) rejectedEnds.insert(route.target*4+route.edge);
+            else rejected.emplace(route.crossing,route.edge*4+route.lastEdge);
+        }
+        if (!recalculate) break;
+    }
+    // A continuation can have several alignments. An unbuildable earlier
+    // slope should not outrank one whose ordinary alignment is already viable.
+    for (const auto& fallback : fallbacks) {
+        if (auto retry = findVariant(fallback.first,fallback.last,fallback.missing)) {
+            int other = -1;
+            if (fitRoute(fitRoute,fallback.route,fallback.first,fallback.last,&*retry,other,true)) return true;
+        }
+    }
+    return false;
+}
+
 bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing, const HighwayBridgePlan* engineered,
-    HighwayBridgePreview* preview)
+    HighwayBridgePreview* preview, bool dryOnly)
 {
     const int density = MapGenControls::Percent(config_.highwayDensity);
     const uint32_t seed = CoordHash(size_.width, size_.height, config_.mapRngSeed ^ 0x9526u);
@@ -2398,12 +3223,12 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
     const bool localTermini = UsesIslandWaterLayout(config_.landType);
     const bool allowMapExit = AllowsHighwayMapExit();
     const bool wantsIslandSplit = PrefersIslandHighwaySplit() && !engineered && !plannedCrossing && !preview;
-    const bool allowLake = allowMapExit && !plannedCrossing && !waterSourceCodes_.empty()
-        && (engineered ? !engineered->dry : seaWaterCode_ >= 0 || !lakeSourceCodes_.empty());
+    const bool allowLake = !dryOnly && allowMapExit && !plannedCrossing && !waterSourceCodes_.empty()
+        && (engineered || seaWaterCode_ >= 0 || !lakeSourceCodes_.empty());
     // Island-specific termini do not disable native spans. The shared
     // survey enforces the connectivity policy for each pair of landings.
-    const bool allowNativeSpan = config_.connectivity && (engineered ? engineered->dry
-        : plannedCrossing || (density > 50 && globalOptions_.cliffDensity));
+    const bool allowNativeSpan = !engineered && config_.connectivity
+        && (plannedCrossing || (globalOptions_.cliffDensity && (!localTermini || density > 50)));
     if (!density || !quota || config_.editorSelection[0]
         || (!allowLake && !allowNativeSpan)
         || bridgeSetIndex_ < 0 || shoreTileIndex_ < 0 || waterCliffsIndex_ < 0
@@ -2430,19 +3255,26 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         return false;
     }
     const auto survey = SurveyElevatedBridges(scene, before, true, allowNativeSpan);
+    const bool plansDryRoute = !localTermini && !engineered && !plannedCrossing && !preview;
+    if (plansDryRoute && !GetWaterAmount() && NeedsHighwayCliffCrossing()
+        && PlacePlannedHighway(scene,survey,nullptr,false,true)) return true;
     if (survey.sites.empty() || (!allowLake && survey.layouts.empty())) {
         if (engineered) DiagLog("HIGHWAY-ENGINEERED no matching bridge art sites=%zu pairs=%zu",survey.sites.size(),survey.layouts.size());
         return false;
     }
+    bool surveyedDryRoute = plansDryRoute && !allowLake;
+    if (surveyedDryRoute && PlacePlannedHighway(scene,survey)) return true;
     const auto banks = engineered ? BridgeBankAreas(Snapshot{}) : MeasureBridgeBanks(scene);
     const HighwayCoverage coverage(size_);
     const auto present = [&](XY at) { return scene.cells.count(at) != 0; };
     const Snapshot* approachTerrain = &scene;
+    RoadEdits plannedAprons;
     const int workSide = size_.workSide;
     const auto shoreLevels = HighwayShoreLevels(scene, workSide);
     const auto ground = [&](XY at) -> RoadSurface {
         const auto c = approachTerrain->cells.find(at);
-        if (c == approachTerrain->cells.end() || c->second.locked || scene.shapes.count(c->second.tile)) return {};
+        if (c == approachTerrain->cells.end() || (c->second.locked && !plannedAprons.count(at))
+            || scene.shapes.count(c->second.tile)) return {};
         const int shore = shoreLevels[at.first + workSide * at.second];
         // The dry cut can lower the road toward an unchanged beach. Match
         // the final shore clearance using the proposed road level.
@@ -2498,11 +3330,29 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         if (!allowMapExit) end.clip = -1;
         return ApproachLeg{alongX,line,first,direction,end};
     };
-    const auto findDryExit = [&](Bank& bank, std::vector<ApproachLeg>* cutApproaches = nullptr) {
+    const auto findDryExit = [&](Bank& bank, std::vector<ApproachLeg>* cutApproaches = nullptr,
+                                 bool keepGradedShelf = false, bool extendSearch = false) {
         if (bank.Open()) return;
-        int best = 0;
+        const auto start = bank.legs.front();
+        // A partial route that crossed a grade can continue from that shelf.
+        const auto rank = [&](const ApproachLeg& leg, int length, int grades, int bends) {
+            if (!leg.end.Open()) {
+                if (!keepGradedShelf || !grades) return 0;
+                return 20 + 2 * (std::min)(grades,12) + (std::min)(leg.Length(),24) - 5*bends;
+            }
+            return 2000 + 18*(std::min)(grades,12) - 70*bends - length;
+        };
+        int best = rank(start, start.Length(), start.end.grades, 0);
         std::vector<ApproachLeg> committed;
         std::vector<Junction> turns;
+        struct Extension {
+            ApproachLeg next;
+            std::vector<ApproachLeg> legs;
+            std::vector<Junction> turns;
+            int priority;
+        };
+        std::vector<Extension> extensions;
+        std::set<std::tuple<bool,int,int,int>> queued;
         const auto search = [&](const auto& self, const ApproachLeg& leg) -> void {
             int grades = 0;
             const int towardDock = leg.alongX ? (leg.direction < 0 ? East : West) : (leg.direction < 0 ? South : North);
@@ -2511,9 +3361,8 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                 if (!land.Flat()) { ++grades; continue; }
                 const auto center = OnLine(leg.alongX,station,leg.line);
                 for (const int direction : {-1,1}) {
-                    // A second corner returns to the original heading on
-                    // an offset alignment. Do not turn back toward the lake.
-                    if (!turns.empty() && direction != -bank.direction) continue;
+                    // Keep moving away from the bridge on its original axis.
+                    if (!turns.empty() && leg.alongX != bank.alongX && direction != -bank.direction) continue;
                     const int slot = HighwayBendSlot((leg.alongX ? -leg.direction : direction) > 0,
                         (leg.alongX ? direction : -leg.direction) > 0);
                     const auto art = scene.roadShapes.find(pavedRoadsIndex_+slot);
@@ -2535,37 +3384,55 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                     const auto edge = dryLeg(!leg.alongX,station,exit,direction);
                     committed.push_back({leg.alongX,leg.line,leg.first,leg.direction,{entry,-1,grades}});
                     turns.push_back({center,land.level,&bend});
-                    if (edge.end.Open()) {
-                        int length = edge.Length(), slopeRows = edge.end.grades;
-                        for (const auto& beforeTurn : committed) {
-                            length += beforeTurn.Length();
-                            slopeRows += beforeTurn.end.grades;
-                        }
-                        const int rank = 500+(slopeRows ? 110 : 0)-70*static_cast<int>(turns.size())-length;
-                        if (rank > best) {
-                            best = rank;
-                            bank.legs = committed;
-                            bank.legs.push_back(edge);
-                            bank.turns = turns;
-                        }
-                    } else if (turns.size() == 1) {
+                    int length = edge.Length(), slopeRows = edge.end.grades;
+                    for (const auto& beforeTurn : committed) {
+                        length += beforeTurn.Length();
+                        slopeRows += beforeTurn.end.grades;
+                    }
+                    const int score = rank(edge,length,slopeRows,static_cast<int>(turns.size()));
+                    if (score > best) {
+                        best = score;
+                        bank.legs = committed;
+                        bank.legs.push_back(edge);
+                        bank.turns = turns;
+                    }
+                    if (!edge.end.Open() && turns.size() == 1) {
                         if (cutApproaches) cutApproaches->push_back(edge);
                         self(self,edge);
+                    } else if (extendSearch && !bank.Open() && !edge.end.Open() && turns.size() < 4
+                        && edge.Length() >= BridgeApron
+                        && queued.emplace(edge.alongX,edge.line,edge.first,edge.direction).second) {
+                        // Shortlist bends near an exit. The available road
+                        // frames still decide where a corner actually fits.
+                        const auto at = OnLine(edge.alongX,edge.end.station,edge.line);
+                        const int u = at.first-at.second, v = at.first+at.second;
+                        const int depth = (std::min)({u-coverage.left,coverage.right-u,v-coverage.top,coverage.bottom-v});
+                        extensions.push_back({edge,committed,turns,4*depth+length-3*slopeRows});
                     }
                     committed.pop_back();
                     turns.pop_back();
                 }
             }
         };
-        // Keep the original cap available if no native through route fits.
-        const auto start = bank.legs.front();
         search(search,start);
+        // Only shortlisted dry bridge approaches reach this bounded search.
+        // Lower terraces may need another bend after their next ramp.
+        for (int checked = 0; checked < 24 && !extensions.empty() && !bank.Open(); ++checked) {
+            const auto next = std::min_element(extensions.begin(),extensions.end(),
+                [](const Extension& a,const Extension& b) { return a.priority < b.priority; });
+            auto choice = std::move(*next);
+            extensions.erase(next);
+            committed = std::move(choice.legs);
+            turns = std::move(choice.turns);
+            search(search,choice.next);
+        }
     };
     std::vector<Bank> landings;
     std::vector<int> landingFor(survey.sites.size(), -1);
     std::vector<bool> pairedSite(survey.sites.size(), false);
     std::vector<bool> valleySite(survey.sites.size(), false);
     const auto usesPlannedSite = [&](const ElevatedBridgeLayout& layout) {
+        if (dryOnly && layout.water) return false;
         if (preview) {
             const auto& first = survey.sites[layout.a].head;
             const auto& last = survey.sites[layout.b].head;
@@ -2578,10 +3445,6 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         const auto& h = MapGenWoodBridges::Heads[start.direction];
         const XY center{start.head.x+2+h.dx*layout.length/2, start.head.y+2+h.dy*layout.length/2};
         return std::abs(center.first-plannedCrossing->first) + std::abs(center.second-plannedCrossing->second) <= 2;
-    };
-    const auto usesDryFormation = [&](XY at) {
-        return dryHighwayBridgeCenter_.first >= 0
-            && std::abs(at.first-dryHighwayBridgeCenter_.first) + std::abs(at.second-dryHighwayBridgeCenter_.second) <= 4;
     };
     for (const auto& layout : survey.layouts) if (usesPlannedSite(layout)) {
         pairedSite[layout.a] = true;
@@ -2723,21 +3586,19 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         if (!usesPlannedSite(layout) || landingFor[layout.a] < 0 || landingFor[layout.b] < 0) continue;
         const auto& first = landings[landingFor[layout.a]];
         const auto& last = landings[landingFor[layout.b]];
-        if (engineered && layout.water) continue;
-        const auto middle = OnLine(first.alongX,(first.dock+last.dock)/2,first.line);
-        const bool formedDryBank = !layout.water && usesDryFormation(middle);
+        const bool drySpan = !layout.water;
         // The retained river cliffs can carry short shelves. Their final
         // approaches are fitted below, before deciding which roads to keep.
-        if (layout.banks.first || formedDryBank) {
+        if (layout.banks.first || drySpan) {
             if (first.Length() < BridgeApron || last.Length() < BridgeApron) continue;
         } else if (!offersMainApproach(&first) || !offersMainApproach(&last)) continue;
         const int depth = coverage.Depth(first.alongX,first.line,first.apron,last.apron);
         if (!localTermini && depth < coverage.interior/2 && !layout.banks.first && !plannedCrossing) continue;
         const auto start = OnLine(first.alongX,first.apron,first.line-1);
         const int crossing = last.apron-first.apron;
-        // Reserved dry banks connect two full upper landings at grade.
-        // Even a short detour below them requires two separate descents.
-        const int saving = formedDryBank ? 5 : MapGenControls::ElevatedHighwayMinimumSaving;
+        // A native dry span can keep the main road high even when an
+        // ordinary ground route can descend and take the valley floor.
+        const int saving = drySpan ? 5 : MapGenControls::ElevatedHighwayMinimumSaving;
         const int limit = crossing+static_cast<int>(saving)-1;
         const auto finish = OnLine(last.alongX,last.apron,last.line-1);
         const int detour = engineered ? LandTravelDistance(scene,{start},{finish},{},limit)
@@ -2745,7 +3606,7 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         if (detour != -1) continue;
         Alignment a{&first,&last,first.alongX,first.line,first.dock,last.dock,first.native->head.datum,
             approach(&first) + approach(&last) + depth*16 + layout.water*12};
-        if (formedDryBank) a.rank += 480;
+        if (drySpan) a.rank += 160 * (std::max)(0,(a.datum + 4 - scene.baseLevel) / 4);
         a.native = &layout;
         alignments.push_back(a);
     }
@@ -2906,11 +3767,22 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
     const auto spansIsland = [](const Alignment& a) {
         return !a.firstBank && !a.lastBank && !a.branch && !a.connections.empty();
     };
+    const auto majorWaterLink = [&](const Alignment& a) {
+        return allowLake && !a.native && exits(a)
+            && a.last - a.first + 1 > MapGenWoodBridges::MaxOverlayCells;
+    };
     std::stable_sort(alignments.begin(),alignments.end(),[&](const Alignment& a, const Alignment& b) {
         if (wantsIslandSplit && spansIsland(a) != spansIsland(b)) return spansIsland(a);
         const bool valleyA = a.native && a.native->banks.first;
         const bool valleyB = b.native && b.native->banks.first;
         if (valleyA != valleyB) return valleyA;
+        if (majorWaterLink(a) != majorWaterLink(b)) return majorWaterLink(a);
+        if (!localTermini && !plannedCrossing && !preview) {
+            const bool dryA = a.native && !a.native->water;
+            const bool dryB = b.native && !b.native->water;
+            if (dryA != dryB) return dryA;
+            if (dryA && a.datum != b.datum) return a.datum > b.datum;
+        }
         if (bool(a.native) != bool(b.native)) return !a.native;
         if (exits(a) != exits(b)) return exits(a) > exits(b);
         if (bankCount(a) != bankCount(b)) return bankCount(a) > bankCount(b);
@@ -2927,32 +3799,42 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
     DiagLog("HIGHWAY-LAKE sites=%zu landings=%zu alignments=%zu paired=%td junctions=%td turns=%td",
         survey.sites.size(),landings.size(),alignments.size(),paired,branched,bent);
 
-    std::array<std::set<std::tuple<bool,int,int,LakeNode,bool>>,5> triedLines;
-    std::set<std::tuple<int,int,int,int>> failedDescents;
+    std::array<std::set<std::tuple<bool,int,int,LakeNode,bool>>,5 + kMaxTerrainLevel/4 + 1> triedLines;
+    std::map<std::tuple<bool,int,int,int,int>,LakeSpans> spanPlans;
     for (const auto& route : alignments) {
+        if (plansDryRoute && !surveyedDryRoute && !majorWaterLink(route) && !(route.native && route.native->banks.first)) {
+            surveyedDryRoute = true;
+            if (PlacePlannedHighway(scene,survey)) return true;
+        }
+        plannedAprons.clear();
         const bool drySpan = route.native && !route.native->water;
-        auto& tried = triedLines[route.native ? 4 : bankCount(route)];
-        const int approachKey = route.native ? route.first/4 : route.branch ? route.branch->line/3 : 0;
-        if (tried.size() == 8 || !tried.emplace(route.alongX,route.line,
+        const int dryTier = std::clamp((route.datum + 4 - scene.baseLevel)/4,0,kMaxTerrainLevel/4);
+        auto& tried = triedLines[drySpan ? 5 + dryTier : route.native ? 4 : bankCount(route)];
+        const int approachKey = drySpan ? route.first/8 : route.native ? route.first/4
+            : route.branch ? route.branch->line/3 : 0;
+        const int lineKey = drySpan ? route.line/4 : route.line;
+        if (tried.size() == 8 || !tried.emplace(route.alongX,lineKey,
             approachKey,route.node,!route.connections.empty()).second) continue;
         struct Deck { bool alongX; int line; LakeSpan span; bool openFirst, openLast; };
-        struct Island { XY origin; const LakeRelay* art; };
         std::vector<Deck> decks;
-        std::vector<Island> islands;
+        std::vector<PlacedLakeRelay> islands;
         const auto append = [&](bool alongX, int line, int first, int last, bool openFirst, bool openLast) {
             const auto& relays = relayArts[alongX];
-            const auto leg = PlanLakeSpans(first,last,relays,[&](int station, const LakeRelay& island) {
-                // A complete water collar preserves navigation around the island.
-                return fitsIsland(island,OnLine(alongX,station,line),route.datum);
-            }, [&](int station, int span, int recipe) {
-                const int target = 10+static_cast<int>(CoordHash(station/7,line,seed)%20);
-                const int gap = span-target;
-                return gap*gap + static_cast<int>(CoordHash(station,line,seed+recipe)%77);
-            });
+            const auto [plan, inserted] = spanPlans.try_emplace({alongX,line,first,last,route.datum});
+            if (inserted)
+                plan->second = PlanLakeSpans(first,last,relays,[&](int station, const LakeRelay& island) {
+                    // A complete water collar preserves navigation around the island.
+                    return fitsIsland(island,OnLine(alongX,station,line),route.datum);
+                }, [&](int station, int span, int recipe) {
+                    const int target = 10+static_cast<int>(CoordHash(station/7,line,seed)%20);
+                    const int gap = span-target;
+                    return gap*gap + static_cast<int>(CoordHash(station,line,seed+recipe)%77);
+                });
+            const auto& leg = plan->second;
             for (const auto& span : leg.spans)
                 decks.push_back({alongX,line,span,openFirst && span.first == first,openLast && span.last == last});
             for (const auto& relay : leg.relays)
-                islands.push_back({OnLine(alongX,relay.station,line),&relays[relay.recipe]});
+                islands.push_back({OnLine(alongX,relay.station,line),&relays[relay.recipe],alongX,true});
             return !leg.spans.empty();
         };
         bool connected = false;
@@ -2963,7 +3845,7 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             const int node = branch->line-JunctionBranchStation;
             const auto& art = route.node == LakeNode::Tee ? tees
                 : route.node == LakeNode::TurnFromFirst ? firstTurns : lastTurns;
-            islands.push_back({OnLine(route.alongX,node,route.line),&art[route.alongX]});
+            islands.push_back({OnLine(route.alongX,node,route.line),&art[route.alongX],route.alongX,false});
             connected = (route.node == LakeNode::TurnFromLast || append(route.alongX,route.line,route.first,node-1,!route.firstBank,false))
                 && (route.node == LakeNode::TurnFromFirst || append(route.alongX,route.line,node+JunctionLength+2,route.last,false,!route.lastBank))
                 && append(branch->alongX,branch->line,route.line+JunctionBranchDock,branch->dock,false,false);
@@ -2988,9 +3870,103 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         }
         std::array<const Bank*,3> roadBanks{{route.firstBank,route.lastBank,route.branch}};
         std::array<Bank,3> gradedBanks{};
+        std::vector<const ElevatedBridgeSite*> sites;
+        for (const auto* bank : roadBanks) if (bank) sites.push_back(bank->native);
+        for (const auto& connection : route.connections) {
+            sites.push_back(connection.exit->native);
+            sites.push_back(connection.entry->native);
+        }
+        Snapshot bankTerrain;
+        if (!StageElevatedHeads(scene,sites,bankTerrain)) continue;
+        ShapePlacedLakeRelays(scene,islands,[&](XY at) { return cleanWater(at,route.datum); },
+            [&](int x,int y,uint32_t salt) { return CoordHash(x,y,seed ^ salt); });
+        for (const auto& island : islands) for (const auto& edit : island.Art().cells) {
+            auto cell = edit.second;
+            cell.level += route.datum;
+            bankTerrain.cells.at({island.origin.first+edit.first.first,island.origin.second+edit.first.second}) = cell;
+        }
+        const bool bridgeFits = std::all_of(decks.begin(), decks.end(), [&](const Deck& deck) {
+            const auto& span = deck.span;
+            return StageElevatedDeck(bankTerrain,OnLine(deck.alongX,span.first,deck.line),deck.alongX,
+                span.last-span.first+1,route.datum,true,deck.openFirst,deck.openLast);
+        });
+        if (!bridgeFits) continue;
+        // Fit grades against the complete deck and heads so the native
+        // wall returns must close with the bridge already in place.
+        approachTerrain = &bankTerrain;
+        const auto paveRoadBanks = [&](RoadEdits& roads, bool apronsOnly = false) {
+            const auto endTile = [&](const ApproachLeg& leg) {
+                // The end image has one port facing back toward the road.
+                return pavedRoadEndsIndex_ + (leg.alongX
+                    ? (leg.direction > 0 ? 0 : 2) : (leg.direction > 0 ? 3 : 1));
+            };
+            const auto paveApproach = [&](const ApproachLeg& leg, int cap) {
+                const auto [alongX,line,first,direction,end] = leg;
+                const int last = end.Last(direction);
+                for (int station = first;; station += direction) {
+                    const bool clip = (station-end.station)*direction > 0;
+                    const auto land = row(alongX,line,clip ? end.station : station);
+                    int tile = land.slope ? pavedRoadSlopesIndex_+land.slope-1 : pavedRoadsIndex_+!alongX;
+                    if (station == last && cap >= 0) tile = cap;
+                    if (land.level < 0 || !StampHighwayImage(*approachTerrain,roads,tile,
+                        OnLine(alongX,station,line-1),land.level,clip)) return false;
+                    if (station == last) return true;
+                }
+            };
+            for (const auto& connection : route.connections) {
+                const auto leg = connector(connection.exit,connection.entry);
+                if (!leg.direction || !paveApproach(leg,-1)) return false;
+            }
+            for (const auto* bank : roadBanks) {
+                if (!bank) continue;
+                if (apronsOnly) {
+                    auto leg = bank->legs.front();
+                    leg.end = {leg.first + leg.direction*(BridgeApron - 1), -1, 0};
+                    if (!paveApproach(leg,endTile(leg))) return false;
+                    continue;
+                }
+                for (size_t i = 0; i < bank->legs.size(); ++i) {
+                    const auto& leg = bank->legs[i];
+                    const int cap = bank->Open() || i+1 != bank->legs.size() ? -1 : endTile(leg);
+                    if (!paveApproach(leg,cap)) return false;
+                }
+                for (const auto& turn : bank->turns) {
+                    const XY origin{turn.center.first-turn.piece->centerX,turn.center.second-turn.piece->centerY};
+                    if (!StampHighwayImage(*approachTerrain,roads,pavedRoadsIndex_+turn.piece->slot,
+                        origin,turn.level,false)) return false;
+                }
+            }
+            return true;
+        };
+        const bool needsWetBankGrade = !drySpan && !localTermini && pavedRoadSlopesIndex_ >= 0
+            && std::any_of(roadBanks.begin(),roadBanks.end(),[&](const Bank* bank) {
+                return bank && !bank->Open();
+            });
+        if (needsWetBankGrade) {
+            // Close the deck with the required paved apron on each head.
+            // These rows stay reserved while the open end is graded and
+            // extended, then the continuation replaces the temporary cap.
+            RoadEdits previewRoads;
+            if (paveRoadBanks(previewRoads,true)) {
+                auto closedBanks = bankTerrain;
+                for (const auto& edit : previewRoads) closedBanks.cells.at(edit.first) = edit.second;
+                auto audit = Check(closedBanks);
+                if (!closesHighway(closedBanks,audit)) RepairElevatedBridgeShoulders(closedBanks,audit,sites);
+                if (closesHighway(closedBanks,audit)) {
+                    bankTerrain = std::move(closedBanks);
+                    plannedAprons = std::move(previewRoads);
+                    DiagLog("HIGHWAY-LAKE closed shoulders before grading axis=%c line=%d",route.alongX ? 'X' : 'Y',route.line);
+                } else if (s_bDiagLogEnabled) {
+                    const auto issue = std::find_if(audit.issues.begin(),audit.issues.end(),[](const Issue& i) { return i.hard; });
+                    if (issue != audit.issues.end()) DiagLog("HIGHWAY-LAKE apron rejected axis=%c line=%d code=%s at=%d,%d",
+                        route.alongX ? 'X' : 'Y',route.line,issue->code.c_str(),issue->x,issue->y);
+                }
+            }
+        }
+        std::set<std::tuple<int,int,int,int,int>> failedDescents;
         int bridgeLength = 0;
         for (const auto& deck : decks) bridgeLength += deck.span.last - deck.span.first + 1;
-        for (const auto& island : islands) bridgeLength += island.art->length;
+        for (const auto& island : islands) bridgeLength += island.Art().length;
         for (const auto& connection : route.connections) bridgeLength += connection.entry->apron-connection.exit->apron+1;
         const int bridgeTurns = route.node == LakeNode::TurnFromFirst || route.node == LakeNode::TurnFromLast;
         const auto withinBendBudget = [&](const Bank* replaced, const Bank* alternative) {
@@ -3004,52 +3980,52 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             return length >= turns * CellsPerBend;
         };
         Snapshot gradedTerrain;
-        if (!localTermini && pavedRoadSlopesIndex_ >= 0) for (size_t i = 0; i < roadBanks.size(); ++i) {
+        const auto fitNextGrade = [&](size_t i) {
             const auto* bank = roadBanks[i];
-            if (!bank || bank->Open()) continue;
-            const auto& leg = bank->legs.front();
+            if (!bank || bank->Open()) return false;
+            const auto entrance = bank->legs.front();
+            const auto leg = bank->legs.back();
             const int level = row(leg.alongX,leg.line,leg.end.station).level;
-            const auto tryDescent = [&](const ApproachLeg& cut, int station, int line, int landingRows) {
-                const CellStruct downhill{static_cast<int16_t>(cut.alongX ? cut.direction : 0),
-                    static_cast<int16_t>(cut.alongX ? 0 : cut.direction)};
+            const auto tryGrade = [&](const ApproachLeg& cut, int station, int line, int direction, int landingRows) {
+                const CellStruct downhill{static_cast<int16_t>(cut.alongX ? direction : 0),
+                    static_cast<int16_t>(cut.alongX ? 0 : direction)};
                 const XY start = OnLine(cut.alongX,station,line);
-                const auto key = std::make_tuple(start.first,start.second,downhill.X,downhill.Y);
-                if (approachTerrain == &scene && failedDescents.count(key)) return false;
+                const auto key = std::make_tuple(start.first,start.second,downhill.X,downhill.Y,landingRows);
+                if (failedDescents.count(key)) return false;
                 Snapshot proposal;
                 if (!StageHighwayDescent(*approachTerrain,start,downhill,landingRows,proposal,true)) {
-                    if (approachTerrain == &scene) failedDescents.insert(key);
+                    failedDescents.insert(key);
                     return false;
                 }
                 const auto* prior = approachTerrain;
                 approachTerrain = &proposal;
                 auto fitting = *bank;
-                fitting.legs = {dryLeg(leg.alongX,leg.line,leg.first,leg.direction)};
-                findDryExit(fitting);
+                fitting.legs = {dryLeg(entrance.alongX,entrance.line,entrance.first,entrance.direction)};
+                fitting.turns.clear();
+                findDryExit(fitting,nullptr,true,drySpan);
                 approachTerrain = prior;
-                const auto& terminal = fitting.legs.back();
-                // The native span can run down to a useful inland approach
-                // even if it reaches the rest of the network after paving.
-                const bool extendsInland = route.native && !drySpan && fitting.Length() >= bank->Length()+8
-                    && !HighwayEndFacesRamp(proposal,terminal.alongX,terminal.line,terminal.end.station,terminal.direction);
-                if ((!fitting.Open() && !extendsInland) || fitting.Grades() <= bank->Grades()
+                if ((!fitting.Open() && fitting.Length() < bank->Length()+6) || fitting.Grades() <= bank->Grades()
                     || !withinBendBudget(bank, &fitting)) return false;
-                // A dry cut can sever the native wall connecting a valley to
-                // its inland plateau. Reject that cut while other exits are
-                // still available, before spending the bridge transaction.
-                if (route.native && route.native->banks.first && !WaterLandformsIntact(proposal)) return false;
                 gradedTerrain = std::move(proposal);
                 approachTerrain = &gradedTerrain;
+                failedDescents.clear();
                 gradedBanks[i] = std::move(fitting);
                 roadBanks[i] = &gradedBanks[i];
                 DiagLog("HIGHWAY-DESCENT fitted at=%d,%d dir=%d,%d",start.first,start.second,downhill.X,downhill.Y);
                 return true;
             };
-            const auto findLanding = [&](const ApproachLeg& cut, int station, int line, int high) {
+            struct GradeApproach { int upper, downhill, landingRows; };
+            const auto findGrade = [&](const ApproachLeg& cut, int station, int line, int level,
+                                       std::array<GradeApproach,4>& options) {
+                size_t count = 0;
                 for (int rows = 0; rows < 4; ++rows) {
-                    const auto lower = row(cut.alongX,line,station+(5+rows)*cut.direction);
-                    if (lower.Flat() && lower.level == high-4) return rows;
+                    const int otherStation = station+(5+rows)*cut.direction;
+                    const auto other = row(cut.alongX,line,otherStation);
+                    if (!other.Flat()) continue;
+                    if (other.level == level-4) options[count++] = {station,cut.direction,rows};
+                    else if (other.level == level+4) options[count++] = {otherStation,-cut.direction,rows};
                 }
-                return -1;
+                return count;
             };
             // Try the current axis first. An offset leaves room for both
             // native corners when a wet wall pins one side of the cut.
@@ -3067,23 +4043,26 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                     if ((station-leg.first)*leg.direction < BridgeApron || (offset == 0 && retreat < 0)) continue;
                     const auto upper = row(leg.alongX,line,station);
                     if (!upper.Flat() || upper.level != level) continue;
-                    const int landingRows = findLanding(leg,station,line,level);
-                    if (landingRows < 0) continue;
-                    ++candidates;
-                    if ((fitted = tryDescent(leg,station,line,landingRows)) || candidates >= 12) break;
+                    std::array<GradeApproach,4> options;
+                    const auto count = findGrade(leg,station,line,level,options);
+                    for (size_t g = 0; g < count && candidates < 12 && !fitted; ++g) {
+                        const auto& grade = options[g];
+                        ++candidates;
+                        fitted = tryGrade(leg,grade.upper,line,grade.downhill,grade.landingRows);
+                    }
+                    if (fitted || candidates >= 12) break;
                 }
             }
-            if (fitted) continue;
+            if (fitted) return true;
 
             // A bridge may land near the tip of a narrow plateau. Look for
             // its exit on the side of the plateau as well as straight ahead.
-            // Only fit a new ramp after proving that its lower road can reach
-            // the boundary. The normal road matcher rechecks the entire
-            // approach, including the corner, on the staged terrain.
             auto surveyBank = *bank;
             std::vector<ApproachLeg> sides;
+            // Start at the original mouth so a cut and its turn are tested
+            // as part of the complete approach back to the bridge.
             findDryExit(surveyBank,&sides);
-            struct SideCut { const ApproachLeg* road; int station, landingRows, reach; };
+            struct SideCut { const ApproachLeg* road; GradeApproach grade; int reach; };
             std::vector<SideCut> sideCuts;
             for (const auto& side : sides) {
                 const auto high = row(side.alongX,side.line,side.end.station);
@@ -3092,28 +4071,44 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                     if ((station-side.first)*side.direction < 0) break;
                     const auto upper = row(side.alongX,side.line,station);
                     if (!upper.Flat() || upper.level != high.level) continue;
-                    const int landing = findLanding(side,station,side.line,high.level);
-                    if (landing < 0) continue;
-                    const auto exit = dryLeg(side.alongX,side.line,station+(5+landing)*side.direction,side.direction);
-                    if (exit.end.Open()) sideCuts.push_back({&side,station,landing,exit.Length()});
+                    std::array<GradeApproach,4> options;
+                    const auto count = findGrade(side,station,side.line,high.level,options);
+                    for (size_t g = 0; g < count; ++g) {
+                        const auto& grade = options[g];
+                        const auto exit = dryLeg(side.alongX,side.line,station+(5+grade.landingRows)*side.direction,side.direction);
+                        if (exit.end.Open() || exit.Length() >= BridgeApron)
+                            sideCuts.push_back({&side,grade,exit.Length()});
+                    }
                 }
             }
             std::stable_sort(sideCuts.begin(),sideCuts.end(),[](const SideCut& a, const SideCut& b) {
-                return a.reach != b.reach ? a.reach > b.reach : a.landingRows < b.landingRows;
+                return a.reach != b.reach ? a.reach > b.reach : a.grade.landingRows < b.grade.landingRows;
             });
             for (size_t j = 0; j < sideCuts.size() && j < 8; ++j) {
                 const auto& cut = sideCuts[j];
-                if (tryDescent(*cut.road,cut.station,cut.road->line,cut.landingRows)) break;
+                if (tryGrade(*cut.road,cut.grade.upper,cut.road->line,cut.grade.downhill,cut.grade.landingRows)) return true;
+            }
+            return false;
+        };
+        if (drySpan && !localTermini) for (size_t i = 0; i < 2; ++i) {
+            if (roadBanks[i]->Open()) continue;
+            auto approach = *roadBanks[i];
+            findDryExit(approach,nullptr,false,true);
+            if (approach.Open() && withinBendBudget(roadBanks[i],&approach)) {
+                gradedBanks[i] = std::move(approach);
+                roadBanks[i] = &gradedBanks[i];
             }
         }
+        if (!localTermini && pavedRoadSlopesIndex_ >= 0) for (size_t i = 0; i < roadBanks.size(); ++i) {
+            // Each accepted cut reaches the edge or extends the paved shelf.
+            while (fitNextGrade(i)) {}
+        }
 
-        // A cap on an open plateau is a possible minor terminus. A cap at
-        // an incompatible ramp is an unfinished approach. Reject that
-        // alignment now so a nearby exit or a smaller junction can win.
-        const auto stopsAtRamp = [&](const Bank& bank) {
+        const auto stopsAtCliff = [&](const Bank& bank) {
             if (bank.Open()) return false;
             const auto& leg = bank.legs.back();
-            return HighwayEndFacesRamp(*approachTerrain,leg.alongX,leg.line,leg.end.station,leg.direction);
+            return HighwayEndFacesRamp(*approachTerrain,leg.alongX,leg.line,leg.end.station,leg.direction)
+                || (!localTermini && HighwayEndFacesCliff(*approachTerrain,leg.alongX,leg.line,leg.end.station,leg.direction));
         };
         if (route.native && !drySpan && !withinBendBudget(nullptr, nullptr)) {
             // A close cliff exit can force several bends onto a short road.
@@ -3126,19 +4121,19 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                 const auto& leg = bank->legs.front();
                 straight.legs = {dryLeg(leg.alongX, leg.line, leg.first, leg.direction)};
                 straight.turns.clear();
-                if (!offersMainApproach(&straight) || stopsAtRamp(straight)) continue;
+                if (!offersMainApproach(&straight) || stopsAtCliff(straight)) continue;
                 gradedBanks[i] = std::move(straight);
                 roadBanks[i] = &gradedBanks[i];
                 if (withinBendBudget(nullptr, nullptr)) break;
             }
         }
         const auto unfinished = std::find_if(roadBanks.begin(),roadBanks.end(),[&](const Bank* bank) {
-            return bank && stopsAtRamp(*bank);
+            return bank && stopsAtCliff(*bank);
         });
         if (unfinished != roadBanks.end()) {
             const auto& leg = (*unfinished)->legs.back();
             const auto cap = OnLine(leg.alongX,leg.end.station,leg.line);
-            DiagLog("HIGHWAY-LAKE approach ends at a ramp at=%d,%d",cap.first,cap.second);
+            DiagLog("HIGHWAY-LAKE approach ends at a cliff or ramp at=%d,%d",cap.first,cap.second);
             approachTerrain = &scene;
             continue;
         }
@@ -3164,68 +4159,15 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             route.alongX ? 'X' : 'Y',route.line,route.first,route.last,
             route.firstBank != nullptr,route.lastBank != nullptr,route.branch != nullptr,islands.size());
 
-        std::vector<const ElevatedBridgeSite*> sites;
         RoadEdits roads;
-        bool fits = true;
-        const auto paveApproach = [&](bool alongX, int line, int first, int direction, const RoadEnd& end, int cap) {
-            const int last = end.Last(direction);
-            for (int station = first;; station += direction) {
-                const bool clip = (station-end.station)*direction > 0;
-                const auto land = row(alongX,line,clip ? end.station : station);
-                int tile = land.slope ? pavedRoadSlopesIndex_+land.slope-1 : pavedRoadsIndex_+!alongX;
-                if (station == last && cap >= 0) tile = cap;
-                if (land.level < 0 || !StampHighwayImage(*approachTerrain,roads,tile,OnLine(alongX,station,line-1),land.level,clip)) return false;
-                if (station == last) return true;
-            }
-        };
-        const auto addHead = [&](const Bank& bank) {
-            sites.push_back(bank.native);
-        };
-        for (const auto& connection : route.connections) {
-            const auto leg = connector(connection.exit,connection.entry);
-            if (!leg.direction || !paveApproach(leg.alongX,leg.line,leg.first,leg.direction,leg.end,-1)) {
-                fits = false;
-                break;
-            }
-            addHead(*connection.exit);
-            addHead(*connection.entry);
-        }
-        for (const auto* bank : roadBanks) {
-            if (!bank) continue;
-            addHead(*bank);
-            const int cap = bank->Open() ? -1 : pavedRoadEndsIndex_+(bank->alongX
-                ? (bank->direction > 0 ? 2 : 0) : (bank->direction > 0 ? 1 : 3));
-            for (const auto& leg : bank->legs) {
-                if (!paveApproach(leg.alongX,leg.line,leg.first,leg.direction,leg.end,cap)) { fits = false; break; }
-            }
-            for (const auto& turn : bank->turns) {
-                const XY origin{turn.center.first-turn.piece->centerX,turn.center.second-turn.piece->centerY};
-                if (!StampHighwayImage(*approachTerrain,roads,pavedRoadsIndex_+turn.piece->slot,origin,turn.level,false)) { fits = false; break; }
-            }
-            if (!fits) break;
-        }
-        Snapshot trial;
-        const bool headsFit = fits && StageElevatedHeads(*approachTerrain,sites,trial);
+        const bool fits = paveRoadBanks(roads);
+        Snapshot trial = std::move(approachTerrain == &bankTerrain ? bankTerrain : gradedTerrain);
         approachTerrain = &scene;
-        if (!headsFit) {
+        if (!fits) {
             DiagLog("HIGHWAY-LAKE bank footprint rejected axis=%c line=%d paving=%d",route.alongX ? 'X' : 'Y',route.line,fits);
             continue;
         }
         for (const auto& edit : roads) trial.cells.at(edit.first) = edit.second;
-        for (const auto& island : islands) for (const auto& edit : island.art->cells) {
-            auto cell = edit.second;
-            cell.level += route.datum;
-            trial.cells.at({island.origin.first+edit.first.first,island.origin.second+edit.first.second}) = cell;
-        }
-        for (const auto& deck : decks) {
-            const auto& span = deck.span;
-            if (!StageElevatedDeck(trial,OnLine(deck.alongX,span.first,deck.line),deck.alongX,span.last-span.first+1,route.datum,true,
-                deck.openFirst,deck.openLast)) { fits = false; break; }
-        }
-        if (!fits) {
-            DiagLog("HIGHWAY-LAKE deck rejected axis=%c line=%d",route.alongX ? 'X' : 'Y',route.line);
-            continue;
-        }
         auto proof = Check(trial);
         if (!closesHighway(trial,proof)) RepairElevatedBridgeShoulders(trial,proof,sites);
         const bool intact = closesHighway(trial,proof) && WaterLandformsIntact(trial);
@@ -3239,8 +4181,8 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
         }
         const auto styleRuns = CliffStyleRuns(trial,proof);
         const auto repeated = std::find_if(styleRuns.begin(),styleRuns.end(),[&](const CliffStyleRun& run) {
-            return std::any_of(islands.begin(),islands.end(),[&](const Island& island) {
-                return island.art->collar.count({run.at.first-island.origin.first,run.at.second-island.origin.second}) != 0;
+            return std::any_of(islands.begin(),islands.end(),[&](const PlacedLakeRelay& island) {
+                return island.Art().collar.count({run.at.first-island.origin.first,run.at.second-island.origin.second}) != 0;
             });
         });
         if (repeated != styleRuns.end()) {
@@ -3265,6 +4207,19 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             ++piers;
         }
         if (!HighwaySpacingIssue(trial).code.empty()) continue;
+        const bool dryThrough = drySpan && !localTermini;
+        if (dryThrough) {
+            const WheelNetwork travel(trial,OccupiedLandCells(trial));
+            const auto* first = roadBanks[0];
+            const auto* last = roadBanks[1];
+            const int component = travel.Component(OnLine(first->alongX,first->apron,first->line));
+            const auto reachesExit = [&](const Bank& bank) {
+                const auto& leg = bank.legs.back();
+                return travel.Component(OnLine(leg.alongX,leg.end.station,leg.line)) == component;
+            };
+            if (component < 0 || travel.Component(OnLine(last->alongX,last->apron,last->line)) != component
+                || !reachesExit(*first) || !reachesExit(*last)) continue;
+        }
         if (wantsIslandSplit && spansIsland(route) && !FindBalancedHighway(trial).Balanced()) continue;
         if (engineered && !FindBalancedHighway(trial,NeedsHighwayCliffCrossing()).Balanced()) {
             DiagLog("HIGHWAY-LAKE engineered banks do not give a through route axis=%c line=%d",
@@ -3295,47 +4250,17 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             preview->terrain = std::move(trial);
             return true;
         }
-        if (engineered && !primaryIslandIds_.empty() && config_.playerCount > 0 && startingAreas_.empty()) {
-            // A paved grade can consume the only full building area on a
-            // small source island. Prove and reserve all starts on this
-            // draft, while another alignment can still be considered.
+        if (engineered && (broadLake_ || !primaryIslandIds_.empty())
+            && config_.playerCount > 0 && startingAreas_.empty()) {
+            // Prove the actual start footprints before committing a route
+            // that occupies otherwise usable terrain.
             CreateStartingPoints(&trial);
             if (startingAreas_.size() != static_cast<size_t>(config_.playerCount)) {
                 DiagLog("HIGHWAY-LAKE route leaves no starting area axis=%c line=%d",route.alongX ? 'X' : 'Y',route.line);
                 continue;
             }
         }
-        if (engineered) {
-            // Preserve the complete native wall and its lower shoulders when
-            // ordinary relief is fitted after the engineered crossing.
-            if (decorativeTerrain_.empty()) decorativeTerrain_.resize(static_cast<size_t>(workSide)*workSide);
-            for (const auto& entry : trial.cells) {
-                const auto at = entry.first;
-                const auto* old = GetCellAt(at.first,at.second);
-                const auto& next = entry.second;
-                if (old->IsoTileTypeIndex == next.tile && old->Height == next.sub
-                    && old->Level == next.level && old->SlopeIndex == next.ramp) continue;
-                decorativeTerrain_[at.first+size_.workSide*at.second] |= 32;
-                WorkAt(at.first,at.second).Byte(69) = 1;
-                highwayTerrainReservation_.insert(at);
-                const auto shape = trial.shapes.find(next.tile);
-                if (shape == trial.shapes.end()
-                    || (shape->second.kind != Kind::Cliff && shape->second.kind != Kind::WaterCliff
-                        && shape->second.kind != Kind::Ramp && shape->second.kind != Kind::HighBridge)) continue;
-                // The native image owns the adjacent floor on both grades.
-                // Keep that small collar level when the ordinary terrain
-                // grows to meet the formation's already finished edges.
-                constexpr int wallLanding = 2;
-                for (int dy = -wallLanding; dy <= wallLanding; ++dy)
-                    for (int dx = -wallLanding; dx <= wallLanding; ++dx) {
-                        const XY neighbor{at.first+dx,at.second+dy};
-                        const auto cell = trial.cells.find(neighbor);
-                        if (cell != trial.cells.end() && cell->second.level == next.level && !cell->second.ramp
-                            && !trial.shapes.count(cell->second.tile))
-                            highwayTerrainReservation_.insert(neighbor);
-                    }
-            }
-        }
+        if (engineered) ProtectEngineeredHighwayTerrain(trial);
         ApplyTerrainConnectionChanges(trial);
         for (const auto& edit : trial.cells) {
             const auto& cell = edit.second;
@@ -3349,15 +4274,29 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             if (cell.builtIsland) decorativeTerrain_[x+size_.workSide*y] |= WaterCliffIslandMark;
             if (cell.builtIsland || cell.overlay != prior.overlay || roads.count(edit.first)) WorkAt(x,y).Byte(69) = 1;
         }
+        const bool throughLake = !route.native && bankCount(route) >= 2;
         for (const auto& deck : decks) {
             const auto& span = deck.span;
             const auto center = OnLine(deck.alongX,(span.first+span.last)/2,deck.line);
             placedBridges_.push_back({static_cast<int16_t>(center.first),static_cast<int16_t>(center.second)});
+            if (throughLake && !deck.openFirst && !deck.openLast) {
+                protectedLandRouteCells_.insert(OnLine(deck.alongX,span.first-2,deck.line));
+                protectedLandRouteCells_.insert(OnLine(deck.alongX,span.last+2,deck.line));
+            }
             if (route.native) DiagLog("HIGHWAY-BRIDGE axis=%c line=%d stations=%d..%d elevated=1 water=%d valley=%d",
                 deck.alongX ? 'X' : 'Y',deck.line,span.first,span.last,route.native->water,route.native->banks.first != nullptr);
             else DiagLog("HIGHWAY-LAKE span axis=%c line=%d stations=%d..%d",deck.alongX ? 'X' : 'Y',deck.line,span.first,span.last);
         }
         ProtectWoodBridgeLandings();
+        if (dryThrough) {
+            for (const auto& road : roads) protectedLandRouteCells_.insert(road.first);
+            for (const auto* site : sites) {
+                const auto& facing = MapGenWoodBridges::Heads[site->direction];
+                protectedLandRouteCells_.insert(WoodBridgeRepairEnd(site->head,facing).center);
+            }
+            DiagLog("HIGHWAY-NATIVE dry crossing datum=%d first-wall-pieces=%zu last-wall-pieces=%zu",
+                route.datum,roadBanks[0]->native->removed.size(),roadBanks[1]->native->removed.size());
+        }
         const auto* firstBank = roadBanks[0];
         const auto* lastBank = roadBanks[1];
         const int inlandFirst = firstBank ? firstBank->legs.front().end.station : route.first;
@@ -3381,8 +4320,8 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
                 bank->alongX ? 'X' : 'Y',bank->line,bank->apron,bank->Open(),bank->turns.size(),bank->Grades());
         }
         for (const auto& island : islands)
-            DiagLog("HIGHWAY-LAKE relay at=%d,%d length=%d footprint=%zu",island.origin.first,island.origin.second,
-                island.art->length,island.art->cells.size());
+            DiagLog("HIGHWAY-LAKE relay at=%d,%d length=%d footprint=%zu generated-contour=%d",
+                island.origin.first,island.origin.second,island.Art().length,island.Art().cells.size(),!island.outline.cells.empty());
         for (const auto& connection : route.connections)
             DiagLog("HIGHWAY-LAKE dry connection axis=%c line=%d aprons=%d..%d",
                 route.alongX ? 'X' : 'Y',route.line,connection.exit->apron,connection.entry->apron);
@@ -3391,7 +4330,7 @@ bool RandomMapGenerator::PlacePreferredElevatedHighway(const XY* plannedCrossing
             route.alongX ? 'X' : 'Y',route.line,inlandFirst,inlandLast,decks.size(),islands.size(),piers,waterExits,bankCount(route));
         return true;
     }
-    return false;
+    return plansDryRoute && !surveyedDryRoute && PlacePlannedHighway(scene,survey);
 }
 
 void RandomMapGenerator::PlaceHighways()
@@ -3401,17 +4340,29 @@ void RandomMapGenerator::PlaceHighways()
     const auto& selection = config_.editorSelection;
     const bool allowMapExit = !selection[0] && AllowsHighwayMapExit();
     const uint32_t seed = CoordHash(size_.width, size_.height, config_.mapRngSeed ^ 0x9526u);
+    const bool localTermini = UsesIslandWaterLayout(config_.landType);
+    const int requestedRoads = HighwayQuota(size_.width,size_.height,density,seed);
+    int preferredRoute = elevatedHighwayGuides_.empty() ? 0 : 1;
+    const bool unresolvedDryCore = preferredRoute && !GetWaterAmount() && NeedsHighwayCliffCrossing()
+        && !FindBalancedHighway(CaptureTerrainConnections(),true).Balanced();
+    if (preferredRoute && !unresolvedDryCore && !localTermini && allowMapExit && globalOptions_.cliffDensity) {
+        while (preferredRoute < requestedRoads) {
+            const auto terrain = CaptureTerrainConnections();
+            const auto proof = Check(terrain);
+            if (proof.HardErrors() || !PlacePlannedHighway(terrain,SurveyElevatedBridges(terrain,proof,true),nullptr,true)) break;
+            ++preferredRoute;
+        }
+    }
     const auto scene = CaptureTerrainConnections();
     const auto before = Check(scene);
     if (before.HardErrors()) return;
-    const bool localTermini = UsesIslandWaterLayout(config_.landType);
     const bool needsCliff = NeedsHighwayCliffCrossing();
     const bool choosesCore = RequiresCoreHighway() || PrefersIslandHighwaySplit();
-    const bool needsCore = choosesCore && !FindBalancedHighway(scene,needsCliff).Balanced();
+    const bool needsCore = unresolvedDryCore
+        || (choosesCore && elevatedHighwayGuides_.empty() && !FindBalancedHighway(scene,needsCliff).Balanced());
     if (localTermini) DiagLog("ISLAND-HIGHWAY policy roll=%u edge=%d split=%d",
         IslandHighwayRoll(),AllowsHighwayMapExit(),PrefersIslandHighwaySplit());
-    const int quota = (std::max)(needsCore ? 1 : 0,
-        HighwayQuota(size_.width,size_.height,density,seed)-static_cast<int>(elevatedHighwayGuides_.size()));
+    const int quota = (std::max)(needsCore ? 1 : 0, requestedRoads-preferredRoute);
     auto islandRoutes = localTermini && !selection[0] ? WheelNetwork(scene,OccupiedLandCells(scene))
         : WheelNetwork(Snapshot{});
     const auto islandTargets = localTermini ? IslandConnectionTargets(scene,islandRoutes) : std::vector<std::vector<XY>>{};
@@ -3500,11 +4451,8 @@ void RandomMapGenerator::PlaceHighways()
         const int crossing = b.last-b.first;
         // An elevated span earns part of its value by keeping a planned
         // highway at grade. The low crossing still needs the full saving.
-        const auto middle = OnLine(b.alongX,(b.first+b.last)/2,b.line);
-        const bool formedDryBank = b.elevated && !b.water && dryHighwayBridgeCenter_.first >= 0
-            && std::abs(middle.first-dryHighwayBridgeCenter_.first) + std::abs(middle.second-dryHighwayBridgeCenter_.second) <= 4;
         const int minimumSaving = !b.elevated ? LowHighwayBridgeSaving
-            : formedDryBank ? 5 : MapGenControls::ElevatedHighwayMinimumSaving;
+            : b.water ? MapGenControls::ElevatedHighwayMinimumSaving : 5;
         const int distance = BridgeLandDistance(apron.first,apron.second,b.alongX,!b.alongX,crossing,crossing+minimumSaving-1);
         const bool useful = distance == -1;
         benefit[id] = useful;
@@ -3626,14 +4574,14 @@ void RandomMapGenerator::PlaceHighways()
         for (size_t i = 0; i < available.size(); ++i) {
             const auto& c = available[i];
             if (c.openFirst && c.openLast) continue;
-            if ((needsCliff && needsCore) || std::any_of(c.bridges.begin(), c.bridges.end(), [&](int id) { return bridges[id].elevated; }))
+            if (globalOptions_.cliffDensity > 0 || std::any_of(c.bridges.begin(), c.bridges.end(), [&](int id) { return bridges[id].elevated; }))
                 shortlist.push_back(i);
         }
         std::stable_sort(shortlist.begin(), shortlist.end(), [&](size_t a, size_t b) {
             return available[a].rank > available[b].rank;
         });
         constexpr int FirstLanding = 5, LastLanding = 8;
-        int budget = 4;
+        int budget = (std::max)(4,2*quota);
         std::set<std::tuple<bool,int,int,int>> tried;
         const auto present = [&](XY at) { return scene.cells.count(at) != 0; };
         const auto canJoinApproach = [&](const Corridor& route, int landing, int direction, const RoadEnd& end) {
@@ -3826,10 +4774,12 @@ void RandomMapGenerator::PlaceHighways()
     };
 
     std::vector<Corridor> chosen;
+    std::vector<size_t> routeStarts;
     std::vector<Junction> nodes;
-    const auto add = [&](const std::vector<Corridor>& route, bool mainRoad = false, bool islandLink = false) {
+    const auto room = [&]() { return static_cast<int>(routeStarts.size()) < quota; };
+    const auto add = [&](const std::vector<Corridor>& route, bool requiredLink = false) {
         const size_t previousSize = chosen.size();
-        if (!islandLink && (!mainRoad || previousSize) && previousSize+route.size() > static_cast<size_t>(quota)) return false;
+        if (route.empty() || (!requiredLink && !room())) return false;
         if (std::any_of(route.begin(),route.end(),[&](const Corridor& c) {
             return std::any_of(installedRoads.begin(),installedRoads.end(),[&](const HighwayRun& built) {
                 return CrowdsParallelHighway(c,built);
@@ -3838,11 +4788,26 @@ void RandomMapGenerator::PlaceHighways()
         chosen.insert(chosen.end(),route.begin(),route.end());
         if (junctions(chosen,nodes) && std::all_of(route.begin(),route.end(),[&](const Corridor& c) {
             return std::all_of(c.bridges.begin(),c.bridges.end(),usefulBridge);
-        })) return true;
+        })) {
+            routeStarts.push_back(previousSize);
+            return true;
+        }
         chosen.resize(previousSize);
         return false;
     };
-    const auto room = [&]() { return static_cast<int>(chosen.size()) < quota; };
+    const auto removeRoute = [&](size_t leg) {
+        const auto after = std::upper_bound(routeStarts.begin(),routeStarts.end(),leg);
+        const auto first = std::prev(after);
+        const size_t last = after == routeStarts.end() ? chosen.size() : *after;
+        const size_t count = last-*first;
+        chosen.erase(chosen.begin()+*first,chosen.begin()+last);
+        for (auto next = after; next != routeStarts.end(); ++next) *next -= count;
+        routeStarts.erase(first);
+    };
+    const auto keepRoutes = [&](size_t legs) {
+        chosen.resize(legs);
+        routeStarts.erase(std::lower_bound(routeStarts.begin(),routeStarts.end(),legs),routeStarts.end());
+    };
     const auto elevatedCrossing = [&](const Corridor& c) {
         return std::any_of(c.bridges.begin(), c.bridges.end(), [&](int id) { return bridges[id].elevated; });
     };
@@ -3857,7 +4822,7 @@ void RandomMapGenerator::PlaceHighways()
         int caps, exits, slopes, piers;
         size_t elevated;
     };
-    const auto stage = [&](int& failed) -> std::unique_ptr<HighwayDraft> {
+    const auto stage = [&](int& failed, bool requireCore = false) -> std::unique_ptr<HighwayDraft> {
         if (!junctions(chosen,nodes)) return {};
         auto trial = scene;
         for (const auto& route : chosen)
@@ -3867,8 +4832,13 @@ void RandomMapGenerator::PlaceHighways()
         const auto stamp = [&](int tile, XY origin, int level, bool clip) {
             const auto art = trial.roadShapes.find(tile);
             return art != trial.roadShapes.end()
-                && std::none_of(art->second.frames.begin(),art->second.frames.end(),[&](const Frame& f) {
-                    return IsStartBuildingApron(origin.first+f.x,origin.second+f.y);
+                && std::all_of(art->second.frames.begin(),art->second.frames.end(),[&](const Frame& f) {
+                    const XY at{origin.first+f.x,origin.second+f.y};
+                    if (IsStartBuildingApron(at.first,at.second)) return false;
+                    const auto cell = trial.cells.find(at);
+                    if (cell == trial.cells.end()) return clip && OutsideMap(trial,at);
+                    return !trial.shapes.count(cell->second.tile)
+                        && cell->second.level == level+f.z && cell->second.ramp == f.ramp;
                 })
                 && StampHighwayImage(trial,roads,tile,origin,level,clip);
         };
@@ -3916,7 +4886,6 @@ void RandomMapGenerator::PlaceHighways()
                 return std::abs(center.first-old.first) < 14 && std::abs(center.second-old.second) < 14;
             });
             if (overlap) { failed = id; break; }
-            const int dx = b.alongX, dy = 1-dx;
             if (b.elevated) {
                 const auto& p = highs.layouts[b.source];
                 const auto& a = highs.sites[p.a];
@@ -3930,11 +4899,9 @@ void RandomMapGenerator::PlaceHighways()
                 elevated.push_back(id);
             } else {
                 const auto& low = lows[b.source];
-                for (int station = 0; station <= low.length; ++station) for (int lane = 0; lane < 3; ++lane) {
-                    const XY at{low.x+dx*station+dy*lane, low.y+dy*station+dx*lane};
-                    auto& cell = trial.cells.at(at);
-                    if (cell.overlay >= 0) { failed = id; break; }
-                    if (cell.locked && !highwayTerrainReservation_.count(at)) {
+                const bool fitted = StagePavedLowDeck(trial, {low.x, low.y}, b.alongX, low.length,
+                    [&](XY at, const Cell& cell) {
+                        if (!cell.locked || highwayTerrainReservation_.count(at)) return true;
                         // These two reservations preserve the underlying water
                         // or wheel surface. A low overlay leaves its TMP intact.
                         const auto mark = index(at);
@@ -3942,19 +4909,12 @@ void RandomMapGenerator::PlaceHighways()
                         const bool seaLane = mark < islandSeaLanes_.size() && islandSeaLanes_[mark]
                             && IsWaterTile(live);
                         const bool islandRoute = localTermini && protectedLandRouteCells_.count(at);
-                        if (!(seaLane || islandRoute) || IsHighWoodBridgeClearance(at.first,at.second)
-                            || IsWoodBridgeLanding(at.first,at.second) || IsStartClearArea(at.first,at.second)
-                            || (live->AltFlags & AltCellFlags_ContainsBuilding)
-                            || (scene.terrainObjects && scene.terrainObjects->count(at))) {
-                            failed = id;
-                            break;
-                        }
-                    }
-                    cell.overlay = MapGenBridgeTiles::LowOverlay(b.alongX, b.alongX ? low.x : low.y, station, low.length, true);
-                    cell.overlayData = lane;
-                    cell.locked = true;
-                }
-                if (failed >= 0) break;
+                        return (seaLane || islandRoute) && !IsHighWoodBridgeClearance(at.first,at.second)
+                            && !IsWoodBridgeLanding(at.first,at.second) && !IsStartClearArea(at.first,at.second)
+                            && !(live->AltFlags & AltCellFlags_ContainsBuilding)
+                            && !(scene.terrainObjects && scene.terrainObjects->count(at));
+                    });
+                if (!fitted) { failed = id; break; }
             }
             crossings.push_back(center);
         }
@@ -3971,7 +4931,7 @@ void RandomMapGenerator::PlaceHighways()
                 return std::tie(a.tile,a.sub,a.level,a.ramp,a.overlay,a.overlayData)
                     == std::tie(b.tile,b.sub,b.level,b.ramp,b.overlay,b.overlayData);
             });
-            const bool crossedCliff = !needsCliff || !needsCore || FindBalancedHighway(trial,true).Balanced();
+            const bool crossedCliff = !requireCore || !needsCliff || FindBalancedHighway(trial,true).Balanced();
             if (confined && crossedCliff && NoNewHardIssues(before, audit) && WaterLandformsIntact(trial)
                 && HighwaySpacingIssue(trial).code.empty()
                 && (elevated.empty() || PreservesLandAccess(scene, trial))) {
@@ -4020,8 +4980,9 @@ void RandomMapGenerator::PlaceHighways()
             DiagLog("HIGHWAY-ROUTE axis=%c line=%d stations=%d..%d open=%d,%d fitted-grade=%d",
                 c.alongX ? 'X' : 'Y',c.line,c.first,c.last,c.openFirst,c.openLast,c.grade>=0);
         const auto bends = std::count_if(nodes.begin(), nodes.end(), [](const Junction& j) { return IsBend(*j.piece); });
-        DiagLog("HIGHWAYS density=%d quota=%d corridors=%zu junctions=%zu bends=%zu exits=%d caps=%d slopes=%d bridges=%zu elevated=%zu piers=%d",
-            density, quota, chosen.size(), nodes.size()-bends, bends, draft.exits, draft.caps, draft.slopes, draft.crossings.size(), draft.elevated, draft.piers);
+        DiagLog("HIGHWAYS density=%d quota=%d preferred=%d routes=%zu corridors=%zu junctions=%zu bends=%zu exits=%d caps=%d slopes=%d bridges=%zu elevated=%zu piers=%d",
+            density, quota, preferredRoute, routeStarts.size(), chosen.size(), nodes.size()-bends, bends, draft.exits,
+            draft.caps, draft.slopes, draft.crossings.size(), draft.elevated, draft.piers);
     };
 
     std::unique_ptr<HighwayDraft> islandDraft;
@@ -4109,7 +5070,7 @@ void RandomMapGenerator::PlaceHighways()
         while (missingIslandLinks) {
             bool improved = false;
             for (const auto& route : candidates) {
-                if (!joinsTargets(route) || !add({route},false,true)) continue;
+                if (!joinsTargets(route) || !add({route},true)) continue;
                 int failed = -1;
                 if (auto draft = stage(failed)) {
                     auto network = WheelNetwork(draft->terrain,OccupiedLandCells(draft->terrain));
@@ -4122,13 +5083,14 @@ void RandomMapGenerator::PlaceHighways()
                         break;
                     }
                 }
-                chosen.pop_back();
+                removeRoute(chosen.size()-1);
             }
             if (!improved) break;
         }
         DiagLog("ISLAND-HIGHWAYS required=%d remaining=%d corridors=%zu",initialMissing,missingIslandLinks,chosen.size());
     }
-    const size_t islandRoads = chosen.size();
+    size_t protectedRoads = chosen.size();
+    std::unique_ptr<HighwayDraft> throughDraft;
 
     if (selection[0]) {
         // A selection needs complete caps inside the paste footprint.
@@ -4142,7 +5104,11 @@ void RandomMapGenerator::PlaceHighways()
         // still supports the entire route and both entrances.
         std::vector<Corridor> reserved;
         int entrances = 0;
+        const auto coreGuides = std::count_if(highwayGuides_.begin(),highwayGuides_.end(),[](const HighwayGuide& guide) {
+            return guide.route == 0;
+        });
         for (const auto& guide : highwayGuides_) {
+            if (guide.route != 0) continue;
             const auto source = std::find_if(available.begin(),available.end(),[&](const Corridor& c) {
                 return c.grade < 0 && c.alongX == guide.alongX && c.line == guide.line && c.first <= guide.first && c.last >= guide.last
                     && (!guide.openFirst || c.openFirst) && (!guide.openLast || c.openLast);
@@ -4167,11 +5133,13 @@ void RandomMapGenerator::PlaceHighways()
             std::vector<Corridor> legs;
             int rank;
             bool core;
+            bool terrainCrossing;
         };
         std::vector<Alignment> alignments;
         const auto offer = [&](std::vector<Corridor> legs) {
             int length = 1-static_cast<int>(legs.size()), depth = 0, features = 0, slopes = 0;
             std::vector<XY> crossings;
+            int dryBridges = 0;
             for (auto& c : legs) {
                 length += c.Size();
                 depth = (std::max)(depth, coverage.Depth(c));
@@ -4182,6 +5150,7 @@ void RandomMapGenerator::PlaceHighways()
                 features += (std::min)(8,c.grades)*55;
                 for (int id : c.bridges) {
                     const auto& b = bridges[id];
+                    dryBridges += b.elevated && !b.water;
                     const auto at = OnLine(b.alongX,(b.first+b.last)/2,b.line);
                     if (std::any_of(crossings.begin(),crossings.end(),[&](XY other) {
                         return std::abs(at.first-other.first) < 14 && std::abs(at.second-other.second) < 14;
@@ -4200,7 +5169,9 @@ void RandomMapGenerator::PlaceHighways()
             if (depth < coverage.interior || length < (std::max)(minimum, turns*CellsPerBend-2)
                 || span < 2*coverage.interior || length > span+2*coverage.interior) return;
             const bool core = needsCore && (!needsCliff || slopes >= 4) && coverage.SmallerSide(legs) >= .30;
-            alignments.push_back({std::move(legs),length*7+span*8+depth*15+features-turns*60,core});
+            const bool terrainCrossing = slopes >= 4 || dryBridges;
+            alignments.push_back({std::move(legs),length*7+span*8+depth*15+features+slopes*16+dryBridges*180-turns*60,
+                core,terrainCrossing});
         };
         std::array<std::vector<const Corridor*>,2> approaches;
         for (const auto& c : available) {
@@ -4214,12 +5185,12 @@ void RandomMapGenerator::PlaceHighways()
                 if (trim(leg,across,keepFirst)) use(leg);
             }
         };
-        if (quota >= 2 || needsCore) for (const auto* x : approaches[1]) for (const auto* y : approaches[0]) {
+        if (quota >= 2 || needsCore || !localTermini) for (const auto* x : approaches[1]) for (const auto* y : approaches[0]) {
             edgeLegs(*x,*y,[&](const Corridor& b) {
                 edgeLegs(b,*x,[&](const Corridor& a) { offer({a,b}); });
             });
         }
-        if (quota >= 3 || needsCore) for (const auto& middle : available) {
+        if (quota >= 3 || needsCore || !localTermini) for (const auto& middle : available) {
             if (!needsCore && middle.bridges.empty() && middle.grades < 4) continue;
             std::vector<Corridor> edges;
             for (const auto* a : approaches[!middle.alongX]) {
@@ -4233,26 +5204,62 @@ void RandomMapGenerator::PlaceHighways()
             }
         }
         std::stable_sort(alignments.begin(),alignments.end(),[](const Alignment& a,const Alignment& b) {
-            return std::tie(a.core,a.rank) > std::tie(b.core,b.rank);
+            return std::tie(a.core,a.terrainCrossing,a.rank) > std::tie(b.core,b.terrainCrossing,b.rank);
         });
+        // Stage the complete graded route before spending quota on local
+        // branches. A bad ramp or landing can lose to the next alignment.
+        int checkedCrossings = 0;
         for (const auto& route : alignments) {
-            if (!route.core || add(route.legs, true)) break;
+            if (!route.core && (!route.terrainCrossing || needsCore)) break;
+            if (localTermini) {
+                if (add(route.legs)) break;
+                continue;
+            }
+            if (checkedCrossings == 8) break;
+            if (!add(route.legs)) continue;
+            ++checkedCrossings;
+            int failed = -1;
+            throughDraft = stage(failed,route.core);
+            if (throughDraft) {
+                protectedRoads = chosen.size();
+                break;
+            }
+            keepRoutes(protectedRoads);
         }
-        if (chosen.empty() && needsCore && entrances == 2 && reserved.size() == highwayGuides_.size()
-            && coverage.SmallerSide(reserved) >= .30 && add(reserved, true))
+        // An ordinary route can cross a cliff as well. Prove each new
+        // corridor against the routes already accepted, including its
+        // native slopes and any shared junction. Keep that proof if a
+        // later alignment fails.
+        int optionalChecks = (std::max)(12,4*quota);
+        const auto appendChecked = [&](const std::vector<Corridor>& route,bool mustDivide = false) {
+            if (localTermini) return add(route);
+            if (!optionalChecks || !add(route)) return false;
+            --optionalChecks;
+            int failed = -1;
+            auto proof = stage(failed,mustDivide);
+            if (!proof) {
+                keepRoutes(protectedRoads);
+                return false;
+            }
+            throughDraft = std::move(proof);
+            protectedRoads = chosen.size();
+            return true;
+        };
+        if (chosen.empty() && needsCore && entrances == 2 && reserved.size() == static_cast<size_t>(coreGuides)
+            && coverage.SmallerSide(reserved) >= .30 && appendChecked(reserved,true))
             DiagLog("HIGHWAY-RESERVATION balanced legs=%zu",reserved.size());
         // Optional bridge corridors still use the normal density quota
         // after the route that divides the map has had first choice.
         if (chosen.empty()) for (const auto& route : alignments) {
-            if (std::any_of(route.legs.begin(), route.legs.end(), elevatedCrossing) && add(route.legs)) break;
+            if (std::any_of(route.legs.begin(), route.legs.end(), elevatedCrossing) && appendChecked(route.legs)) break;
         }
-        if (chosen.empty() && entrances == 2 && reserved.size() == highwayGuides_.size()) {
-            const bool accepted = add(reserved);
+        if (chosen.empty() && entrances == 2 && reserved.size() == static_cast<size_t>(coreGuides)) {
+            const bool accepted = appendChecked(reserved);
             DiagLog("HIGHWAY-RESERVATION legs=%zu accepted=%d",reserved.size(),accepted);
         }
         for (const auto& route : alignments) {
             if (!room()) break;
-            add(route.legs);
+            appendChecked(route.legs);
         }
 
         // Connect real entrances or bridge crossings to the chosen network
@@ -4264,7 +5271,7 @@ void RandomMapGenerator::PlaceHighways()
             for (const auto& other : existing) {
                 auto branch = c;
                 if (trim(branch,other,branch.openFirst) && (branch.Size() >= minimum || !branch.bridges.empty())
-                    && add({branch})) break;
+                    && appendChecked({branch})) break;
             }
         }
         for (const auto& c : available) {
@@ -4277,7 +5284,7 @@ void RandomMapGenerator::PlaceHighways()
                     if (first.line >= last.line) continue;
                     auto connector = c;
                     if (!trim(connector,first,false) || !trim(connector,last,true) || connector.bridges.empty()) continue;
-                    if (add({connector})) { connected = true; break; }
+                    if (appendChecked({connector})) { connected = true; break; }
                 }
                 if (connected) break;
             }
@@ -4288,7 +5295,7 @@ void RandomMapGenerator::PlaceHighways()
         for (const auto& c : available) {
             if (!room()) break;
             const int cappedMinimum = localTermini && !c.bridges.empty() ? 13 : minimum;
-            if ((c.openFirst && c.openLast) || c.Size() < cappedMinimum || c.grade >= 0) continue;
+            if ((c.openFirst && c.openLast) || c.Size() < cappedMinimum) continue;
             if (!localTermini && (c.openFirst == c.openLast || coverage.Depth(c) < coverage.interior)) continue;
             if (!localTermini && std::any_of(c.bridges.begin(),c.bridges.end(),[&](int id) {
                 return bridges[id].elevated && !bridges[id].water;
@@ -4296,13 +5303,13 @@ void RandomMapGenerator::PlaceHighways()
             if (!chosen.empty() && c.bridges.empty() && c.grades < 4) continue;
             if ((!c.openFirst && HighwayEndFacesRamp(scene,c.alongX,c.line,c.first,-1))
                 || (!c.openLast && HighwayEndFacesRamp(scene,c.alongX,c.line,c.last,1))) continue;
-            if (add({c})) break;
+            if (appendChecked({c})) break;
         }
     }
     if (chosen.empty()) return;
 
     // A rejected optional road must leave the proved island links intact.
-    for (int attempt = 0; attempt < 3 && chosen.size() > islandRoads; ++attempt) {
+    for (int attempt = 0; attempt < 3 && chosen.size() > protectedRoads; ++attempt) {
         int failed = -1;
         const auto draft = stage(failed);
         if (draft &&
@@ -4310,25 +5317,19 @@ void RandomMapGenerator::PlaceHighways()
             commit(*draft);
             return;
         }
-        if (failed < 0) chosen.pop_back();
+        if (failed < 0) removeRoute(chosen.size()-1);
         else {
             const auto route = std::find_if(chosen.begin(), chosen.end(), [&](const Corridor& c) {
                 return std::find(c.bridges.begin(), c.bridges.end(), failed) != c.bridges.end();
             });
-            if (route == chosen.end() || static_cast<size_t>(route-chosen.begin()) < islandRoads) break;
-            chosen.erase(route);
+            if (route == chosen.end() || static_cast<size_t>(route-chosen.begin()) < protectedRoads) break;
+            removeRoute(static_cast<size_t>(route-chosen.begin()));
         }
-        // Removing one arm can leave an interior cap at its original junction.
-        // Drop those dependent branches if they no longer meet the network.
-        if (!localTermini)
-            chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [](const Corridor& c) {
-                return !c.openFirst && !c.openLast && c.bridges.empty() && c.grades < 4;
-            }), chosen.end());
     }
-    if (islandDraft) {
-        chosen.resize(islandRoads);
+    if (throughDraft || islandDraft) {
+        keepRoutes(protectedRoads);
         junctions(chosen,nodes);
-        commit(*islandDraft);
+        commit(throughDraft ? *throughDraft : *islandDraft);
         return;
     }
     DiagLog("HIGHWAYS density=%d quota=%d corridors=0 surveyed=%zu crossings=%zu",
@@ -4353,6 +5354,7 @@ void RandomMapGenerator::JoinHighwayApproaches()
         caps.push_back({alongX,alongX ? center.second : center.first,alongX ? center.first : center.second,
             port.direction == West || port.direction == North ? 1 : -1,cell.level,cell.tile});
     }
+    if (caps.empty()) return;
     const auto center = [](const Cap& cap) { return OnLine(cap.alongX,cap.station,cap.line); };
     const auto live = [&](const Cap& cap) { return scene.cells.at(center(cap)).tile == cap.tile; };
     const auto gap = [](XY a, XY b) { return std::abs(a.first-b.first)+std::abs(a.second-b.second); };
@@ -4394,8 +5396,14 @@ void RandomMapGenerator::JoinHighwayApproaches()
             moves.emplace_back(i,best);
         }
         const auto proof = Check(connected);
-        if (proof.HardErrors() || !HighwaySpacingIssue(connected).code.empty()
-            || !PreservesLandAccess(scene,connected) || !WaterLandformsIntact(connected)) return false;
+        const auto failure = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& issue) { return issue.hard; });
+        const auto spacing = failure == proof.issues.end() ? HighwaySpacingIssue(connected) : Issue{};
+        if (failure != proof.issues.end() || !spacing.code.empty()) {
+            const auto& issue = failure == proof.issues.end() ? spacing : *failure;
+            DiagLog("HIGHWAY-MERGE rejected %s at=%d,%d",issue.code.c_str(),issue.x,issue.y);
+            return false;
+        }
+        if (!PreservesLandAccess(scene,connected) || !WaterLandformsIntact(connected)) return false;
         ApplyTerrainConnectionChanges(connected);
         for (const auto& move : moves) {
             auto& start = startingPoints_[move.first];
@@ -4416,27 +5424,44 @@ void RandomMapGenerator::JoinHighwayApproaches()
         links.push_back({i,j,length});
     }
     std::stable_sort(links.begin(),links.end(),[](const EndLink& a, const EndLink& b) { return a.length < b.length; });
-    const auto runs = links.empty() ? std::vector<HighwayRun>{} : HighwayCenterlineRuns(scene);
+    const auto runs = HighwayCenterlineRuns(scene);
     const auto armLength = [&](const Cap& cap) {
         for (const auto& run : runs)
             if (run.alongX == cap.alongX && run.line == cap.line && run.first <= cap.station && cap.station <= run.last)
                 return cap.direction > 0 ? cap.station-run.first : run.last-cap.station;
         return 0;
     };
-    const auto shore = links.empty() ? std::vector<int8_t>{} : HighwayShoreLevels(scene,size_.workSide);
-    const auto fitLink = [&](const Cap& first, const Cap& last, const std::vector<XY>& route) {
-        if (route.size() > 2 && gap(route.front(),route.back())+armLength(first)+armLength(last)
+    const auto shore = HighwayShoreLevels(scene,size_.workSide);
+    const auto fitLink = [&](const Cap& first, const Cap& last, const std::vector<XY>& route,
+        int junctionTile = -1, int walkDistance = -1) {
+        if (walkDistance < 0 && route.size() > 2 && gap(route.front(),route.back())+armLength(first)+armLength(last)
             < static_cast<int>(route.size()-2)*CellsPerBend) return false;
-        const auto isCapCell = [](const Cap& cap, XY p, const Cell& cell) {
-            const int station = cap.alongX ? p.first : p.second, lane = cap.alongX ? p.second : p.first;
-            return cell.tile == cap.tile && station == cap.station && std::abs(lane-cap.line) <= 1;
+        RoadEdits cleared;
+        const auto openCap = [&](const Cap& cap, XY start) {
+            const int station = cap.alongX ? start.first : start.second;
+            const int retreat = (cap.station-station)*cap.direction;
+            for (int row = 0; row <= retreat; ++row) for (int lane = -1; lane <= 1; ++lane) {
+                const auto at = OnLine(cap.alongX,cap.station-row*cap.direction,cap.line+lane);
+                const auto prior = scene.cells.find(at);
+                const int tile = row ? pavedRoadsIndex_+!cap.alongX : cap.tile;
+                if (prior == scene.cells.end() || prior->second.tile != tile || prior->second.level != cap.level
+                    || prior->second.ramp || prior->second.overlay >= 0) return false;
+                auto ground = prior->second;
+                ground.tile = ground.sub = 0;
+                ground.locked = false;
+                if (!cleared.emplace(at,ground).second) return false;
+            }
+            return true;
         };
+        if (!openCap(first,route.front()) || (junctionTile < 0 && !openCap(last,route.back()))) return false;
+        const auto target = route.back();
         const auto ground = [&](XY at) -> RoadSurface {
             const auto found = scene.cells.find(at);
             if (found == scene.cells.end()) return {};
             const auto& cell = found->second;
             if (cell.overlay >= 0 || cell.ramp > 4 || scene.shapes.count(cell.tile)) return {};
-            if (isCapCell(first,at,cell) || isCapCell(last,at,cell)) return {cell.level,0};
+            if (cleared.count(at) || (junctionTile >= 0 && cell.tile == last.tile
+                && std::abs(at.first-target.first) <= 1 && std::abs(at.second-target.second) <= 1)) return {cell.level,0};
             const auto* frame = TileCellAttrAt(cell.tile,cell.sub);
             if ((cell.locked && !IsStartClearArea(at.first,at.second)) || !frame || !frame->hasFrame
                 || frame->rampType > 4 || scene.roadShapes.count(cell.tile)
@@ -4447,6 +5472,8 @@ void RandomMapGenerator::JoinHighwayApproaches()
             return {cell.level,frame->rampType};
         };
         RoadEdits paving;
+        if (junctionTile >= 0 && !StampHighwayImage(scene,paving,junctionTile,
+            {target.first-1,target.second-1},last.level,false)) return false;
         for (size_t n = 1; n+1 < route.size(); ++n) {
             const auto at = route[n];
             const auto floor = ground(at);
@@ -4486,10 +5513,15 @@ void RandomMapGenerator::JoinHighwayApproaches()
         // The exact image footprints settle the short joint. Compare the
         // final scene as well so it cannot damage an existing bridge or lane.
         auto connected = scene;
+        for (const auto& [at,cell] : cleared) connected.cells.at(at) = cell;
         if (!joinPaving(connected,paving)) return false;
+        for (const auto& [at,cell] : cleared)
+            if (!paving.count(at)) WorkAt(at.first,at.second).Byte(69) = 0;
         scene = std::move(connected);
         const auto a = route.front(), b = route.back();
-        DiagLog("HIGHWAY-LINK from=%d,%d to=%d,%d bends=%zu cells=%zu",a.first,a.second,b.first,b.second,route.size()-2,paving.size());
+        if (walkDistance >= 0) DiagLog("HIGHWAY-NEAR-LINK cap=%d,%d target=%d,%d walk=%d bends=%zu cells=%zu",
+            center(first).first,center(first).second,b.first,b.second,walkDistance,route.size()-2,paving.size());
+        else DiagLog("HIGHWAY-LINK from=%d,%d to=%d,%d bends=%zu cells=%zu",a.first,a.second,b.first,b.second,route.size()-2,paving.size());
         return true;
     };
     const auto projectsForward = [](const Cap& cap, XY at) {
@@ -4532,7 +5564,7 @@ void RandomMapGenerator::JoinHighwayApproaches()
         const int tee = cap.alongX ? (cap.direction > 0 ? 6 : 8) : (cap.direction > 0 ? 7 : 5);
         const CellStruct downhill{static_cast<int16_t>(cap.alongX ? cap.direction : 0),
             static_cast<int16_t>(cap.alongX ? 0 : cap.direction)};
-        const auto join = [&](int distance, int level, int back) {
+        const auto join = [&](int distance, int level, int back, int junctionTile) {
             DiagLog("HIGHWAY-MERGE evaluate cap=%d,%d distance=%d drop=%d back=%d",pos(0).first,pos(0).second,
                 distance,cap.level-level,back);
             auto terrain = scene;
@@ -4591,36 +5623,589 @@ void RandomMapGenerator::JoinHighwayApproaches()
             }
             const auto target = pos(distance);
             if (!RoadSurface{level,0}.Follows(previous,cap.direction)
-                || !StampHighwayImage(terrain,paving,pavedRoadsIndex_+tee,{target.first-1,target.second-1},level,false)) return false;
+                || !StampHighwayImage(terrain,paving,junctionTile,{target.first-1,target.second-1},level,false)) return false;
             if (!joinPaving(terrain,paving)) return false;
             scene = std::move(terrain);
             DiagLog("HIGHWAY-MERGE cap=%d,%d junction=%d,%d drop=%d",pos(0).first,pos(0).second,
                 target.first,target.second,cap.level-level);
             return true;
         };
-        for (int distance = 3; distance <= 14; ++distance) {
+        // The closest legal stop is immediately before the first of the
+        // through road's three lanes, two cells from the junction center.
+        for (int distance = 2; distance <= 14; ++distance) {
             const auto target = scene.cells.find(pos(distance));
             if (target == scene.cells.end()) break;
-            if (target->second.tile != cross || !AllowsIslandCrossing(pos(0),target->first)) continue;
+            const int tile = target->second.tile;
+            const int slot = tile-pavedRoadsIndex_;
+            const bool existingJunction = slot >= 2 && slot <= 8;
+            if ((tile != cross && !existingJunction) || !AllowsIslandCrossing(pos(0),target->first)) continue;
             const int level = target->second.level;
             bool flatJunction = true;
             for (int row = -1; row <= 1; ++row) for (int lane = -1; lane <= 1; ++lane) {
                 const auto cell = scene.cells.find(pos(distance+row,lane));
-                flatJunction &= cell != scene.cells.end() && cell->second.tile == cross && cell->second.level == level;
+                flatJunction &= cell != scene.cells.end() && cell->second.tile == tile
+                    && cell->second.level == level && !cell->second.ramp && cell->second.overlay < 0;
             }
             // A three-lane road appears first at its shoulder. Only the
             // middle row has room for every frame of the native junction.
             if (!flatJunction) continue;
+            int junctionTile = pavedRoadsIndex_+tee;
+            if (existingJunction) {
+                const auto& piece = Pieces[slot];
+                const int incoming = Pieces[21+cap.tile-pavedRoadEndsIndex_].road.front().direction;
+                const bool alreadyConnected = std::any_of(piece.road.begin(),piece.road.begin()+piece.roadCount,
+                    [&](const MapGenHighways::Port& port) { return port.direction == incoming; });
+                junctionTile = alreadyConnected ? tile : pavedRoadsIndex_+2;
+            }
             for (const int back : {0,-1,1,2,3}) {
                 if (back && cap.level != level+4) break;
                 const auto crest = scene.cells.find(pos(-back));
                 if (crest == scene.cells.end() || crest->second.level != cap.level || crest->second.ramp
                     || (back > 0 && crest->second.tile != straight)) continue;
-                if (join(distance,level,back)) break;
+                if (join(distance,level,back,junctionTile)) break;
             }
             break;
         }
     }
+
+    // A cap may be close to a road without facing a free junction row.
+    // First measure actual wheel travel. Then fit complete native images,
+    // including a short offset or a turn starting inside the old approach.
+    constexpr int FitRoom = 4;
+    const auto occupied = OccupiedLandCells(scene);
+    const auto decks = OverlayBridgeTravelSurfaces(scene);
+    struct NearTarget { Cap end; int junction, walk; };
+    const auto nearTargets = [&](const Cap& cap) {
+        const auto from = center(cap);
+        const auto distances = LandTravelDistances(scene,from,occupied,NearHighwayJoinSteps,decks);
+        std::map<std::pair<XY,int>,NearTarget> matches;
+        const auto offer = [&](const Cap& target,int junction,int walk) {
+            const auto at = center(target);
+            if (!AllowsIslandCrossing(from,at)) return;
+            const auto key = std::make_pair(at,(target.alongX ? 0 : 2)+(target.direction < 0));
+            const auto [found,added] = matches.emplace(key,NearTarget{target,junction,walk});
+            if (!added) found->second.walk = (std::min)(found->second.walk,walk);
+        };
+        for (const auto& other : caps) {
+            if (center(other) == from || !live(other)) continue;
+            for (int lane = -1; lane <= 1; ++lane) {
+                const auto distance = distances.find(OnLine(other.alongX,other.station,other.line+lane));
+                if (distance != distances.end()) offer(other,-1,distance->second);
+            }
+        }
+        for (const auto& [hit,walk] : distances) {
+            if (!walk) continue;
+            const auto& cell = scene.cells.at(hit);
+            const int slot = cell.tile-pavedRoadsIndex_;
+            if (!(slot == 0 || slot == 1 || (slot >= 5 && slot <= 8))) continue;
+            const auto& piece = Pieces[slot];
+            const auto& frames = scene.roadShapes.at(cell.tile).frames;
+            const auto frame = std::find_if(frames.begin(),frames.end(),[&](const Frame& f) { return f.sub == cell.sub; });
+            if (frame == frames.end()) continue;
+            const XY seen{hit.first-frame->x+piece.centerX,hit.second-frame->y+piece.centerY};
+            const bool roadAlongX = slot == 0 || slot == 5 || slot == 7;
+            const int line = roadAlongX ? seen.second : seen.first;
+            const int station = roadAlongX ? seen.first : seen.second;
+            if (roadAlongX == cap.alongX && line == cap.line && std::any_of(runs.begin(),runs.end(),[&](const HighwayRun& run) {
+                return run.alongX == roadAlongX && run.line == line
+                    && (std::min)(station,cap.station) >= run.first && (std::max)(station,cap.station) <= run.last;
+            })) continue;
+
+            const auto sameRoad = [&](XY at) {
+                const auto c = scene.cells.find(at);
+                return c != scene.cells.end() && c->second.tile == cell.tile && c->second.level == cell.level
+                    && !c->second.ramp && c->second.overlay < 0;
+            };
+            constexpr int offsets[] = {0,1,-1,2,-2,3,-3,4,-4};
+            for (const int shift : offsets) {
+                if (slot >= 5 && shift) break;
+                const auto at = OnLine(roadAlongX,station+shift,line);
+                bool clear = true;
+                for (int s = (std::min)(station,station+shift-1); s <= (std::max)(station,station+shift+1); ++s)
+                    for (int lane = -1; lane <= 1; ++lane) clear &= sameRoad(OnLine(roadAlongX,s,line+lane));
+                if (!clear) continue;
+                for (const int direction : {-1,1}) {
+                    const int tee = roadAlongX ? (direction > 0 ? 5 : 7) : (direction > 0 ? 8 : 6);
+                    if (slot >= 5 && (slot == tee || (slot%2 != tee%2))) continue;
+                    const bool alongX = !roadAlongX;
+                    offer({alongX,alongX ? at.second : at.first,alongX ? at.first : at.second,direction,
+                        cell.level,cell.tile},pavedRoadsIndex_+(slot >= 5 ? 2 : tee),walk);
+                }
+            }
+        }
+        std::vector<NearTarget> result;
+        for (const auto& match : matches) result.push_back(match.second);
+        std::stable_sort(result.begin(),result.end(),[&](const NearTarget& a,const NearTarget& b) {
+            return std::make_pair(a.walk,gap(from,center(a.end))) < std::make_pair(b.walk,gap(from,center(b.end)));
+        });
+        return result;
+    };
+    const auto tryNear = [&](const Cap& cap,const NearTarget& target) {
+        const auto shifted = [&](Cap end,int back) { end.station -= back*end.direction; return end; };
+        for (int total = 0; total <= FitRoom+(target.junction < 0 ? FitRoom : 0); ++total) {
+            for (int back = (std::max)(0,total-FitRoom); back <= (std::min)(total,FitRoom); ++back) {
+                if (target.junction >= 0 && back != total) continue;
+                const auto first = shifted(cap,back), last = shifted(target.end,total-back);
+                const auto a = center(first), b = center(last);
+                const auto fit = [&](const std::vector<XY>& route) {
+                    return fitLink(cap,target.end,route,target.junction,target.walk);
+                };
+                if (first.alongX != last.alongX) {
+                    const auto bend = OnLine(first.alongX,last.line,first.line);
+                    if (projectsForward(first,bend) && projectsForward(last,bend) && fit({a,bend,b})) return true;
+                    continue;
+                }
+                if (first.line == last.line) {
+                    if (first.direction != last.direction && projectsForward(first,b) && fit({a,b})) return true;
+                    continue;
+                }
+                const int middle = (first.station+last.station)/2;
+                const int reach = std::abs(first.station-last.station)/2+FitRoom;
+                for (int offset = 0; offset <= 2*reach; ++offset) {
+                    const int station = middle+(offset%2 ? (offset+1)/2 : -offset/2);
+                    const auto u = OnLine(first.alongX,station,first.line), v = OnLine(last.alongX,station,last.line);
+                    if (projectsForward(first,u) && projectsForward(last,v) && fit({a,u,v,b})) return true;
+                }
+            }
+        }
+        return false;
+    };
+    bool joined = false;
+    do {
+        joined = false;
+        for (const auto& cap : caps) {
+            if (!live(cap)) continue;
+            const auto targets = nearTargets(cap);
+            for (const auto& target : targets) {
+                if (!tryNear(cap,target)) continue;
+                joined = true;
+                break;
+            }
+            if (live(cap) && !targets.empty()) DiagLog("HIGHWAY-NEAR-LINK open cap=%d,%d target=%d,%d walk=%d fits=0 candidates=%zu",
+                center(cap).first,center(cap).second,center(targets.front().end).first,center(targets.front().end).second,
+                targets.front().walk,targets.size());
+        }
+    } while (joined);
+}
+
+bool RandomMapGenerator::ContinueHighwayOverLowBridge(const Snapshot& scene, const HighwayOpenEnd& end)
+{
+    const auto sites = SurveyLowBridges(true, LowBridgeApproach::Paved, nullptr, nullptr, &end);
+    if (sites.empty()) return false;
+    const bool alongX = end.direction % 2 == 0;
+    const int sign = end.direction < 2 ? 1 : -1;
+    const int line = alongX ? end.at.second : end.at.first;
+    const int start = alongX ? end.at.first : end.at.second;
+    const int level = scene.cells.at(end.at).level;
+    const int straight = pavedRoadsIndex_ + !alongX, crossing = pavedRoadsIndex_ + alongX;
+    const int tee = alongX ? (sign > 0 ? 6 : 8) : (sign > 0 ? 7 : 5);
+    const auto at = [&](int row, int lane = 0) { return OnLine(alongX, row, line + lane); };
+    const auto flatLand = [&](XY at) {
+        const auto found = scene.cells.find(at);
+        if (found == scene.cells.end()) return false;
+        const auto& cell = found->second;
+        const auto* live = GetCellAt(at.first, at.second);
+        if (!live || cell.level != level || cell.ramp || cell.overlay >= 0 || cell.waterfallPlane
+            || (live->AltFlags & AltCellFlags_ContainsBuilding) || IsStartBuildingApron(at.first, at.second)) return false;
+        if (cell.tile == end.tile && (alongX ? at.first : at.second) == start) return true;
+        if (cell.locked || scene.shapes.count(cell.tile) || scene.roadShapes.count(cell.tile)
+            || (scene.terrainObjects && scene.terrainObjects->count(at))) return false;
+        const auto* f = TileCellAttrAt(cell.tile, cell.sub);
+        return f && f->hasFrame && (scene.wheelLandMask & (1u << LandTypeFromTerrainType(f->terrainType)));
+    };
+    const auto stampRow = [&](RoadEdits& paving, int row) {
+        for (int lane = -1; lane <= 1; ++lane) if (!flatLand(at(row, lane))) return false;
+        return StampHighwayImage(scene, paving, straight, at(row, -1), level, false);
+    };
+    for (const auto& site : sites) {
+        if (site.level != level) continue;
+        const int first = alongX ? site.x : site.y, last = first + site.length;
+        const int nearBank = sign > 0 ? first : last, farBank = sign > 0 ? last : first;
+        RoadEdits paving;
+        bool fits = true;
+        for (int row = start; row != nearBank && fits; row += sign) fits = stampRow(paving, row);
+        if (!fits) continue;
+        // Match a real road across the river before modifying either bank.
+        // The search follows the cap bearing and the same three-lane tread.
+        int junction = farBank;
+        for (int offset = 1; offset <= BridgeApron + 14; ++offset) {
+            const int row = farBank + offset * sign;
+            const auto hit = scene.cells.find(at(row));
+            if (hit == scene.cells.end()) break;
+            if (hit->second.tile == crossing) {
+                bool complete = offset >= BridgeApron;
+                for (int step = 0; step < 3 && complete; ++step) for (int lane = -1; lane <= 1; ++lane) {
+                    const auto member = scene.cells.find(at(row + step * sign, lane));
+                    complete &= member != scene.cells.end() && member->second.tile == crossing
+                        && member->second.level == level && !member->second.ramp && member->second.overlay < 0;
+                }
+                if (complete) junction = row + sign;
+                break;
+            }
+            if (!stampRow(paving, row)) break;
+        }
+        if (junction == farBank || !StampHighwayImage(scene, paving, pavedRoadsIndex_ + tee,
+                {at(junction).first - 1, at(junction).second - 1}, level, false)) continue;
+        auto connected = scene;
+        for (const auto& [point, cell] : paving) connected.cells.at(point) = cell;
+        if (!StagePavedLowDeck(connected, {site.x, site.y}, alongX, site.length, [&](XY point, const Cell& cell) {
+            return !cell.locked || (IsWetSurface(scene, cell) && !IsHighWoodBridgeClearance(point.first, point.second));
+        })) continue;
+        const auto proof = Check(connected);
+        if (proof.HardErrors() || !HighwaySpacingIssue(connected).code.empty()
+            || !WaterLandformsIntact(connected) || !PreservesLandAccess(scene, connected)) continue;
+        ApplyTerrainConnectionChanges(connected);
+        for (const auto& edit : paving) {
+            const auto [x,y] = edit.first;
+            protectedLandRouteCells_.insert(edit.first);
+            WorkAt(x,y).Byte(69) = 1;
+        }
+        for (int row = first; row <= last; ++row) for (int lane = -1; lane <= 1; ++lane) {
+            const auto xy = at(row, lane);
+            const auto& surface = connected.cells.at(xy);
+            auto* cell = GetCellAt(xy.first, xy.second);
+            cell->OverlayTypeIndex = surface.overlay;
+            cell->OverlayData = static_cast<uint8_t>(surface.overlayData);
+            WorkAt(xy.first, xy.second).Byte(69) = 1;
+        }
+        const auto [x,y] = at((first + last) / 2);
+        placedBridges_.push_back({static_cast<int16_t>(x), static_cast<int16_t>(y)});
+        ProtectWoodBridgeLandings();
+        DiagLog("HIGHWAY-LOW-CONTINUE start=%d,%d junction=%d,%d deck=%d..%d",
+            end.at.first,end.at.second,at(junction).first,at(junction).second,first,last);
+        return true;
+    }
+    return false;
+}
+
+bool RandomMapGenerator::ContinueHighwayOverWater(const Snapshot& scene, const ElevatedBridgeSurvey& survey,
+    const HighwayOpenEnd& end)
+{
+    using MapGenWoodBridges::ApproachCell;
+    using MapGenWoodBridges::Heads;
+    if (!config_.connectivity) return false;
+    if (ContinueHighwayOverLowBridge(scene, end)) return true;
+    if (waterCliffsIndex_ < 0) return false;
+    const bool alongX = end.direction % 2 == 0;
+    const int sign = end.direction < 2 ? 1 : -1;
+    const int line = alongX ? end.at.second : end.at.first;
+    const int start = alongX ? end.at.first : end.at.second;
+    const auto at = [&](int station, int lane = 0) { return OnLine(alongX,station,line+lane); };
+    const auto station = [&](XY cell) { return alongX ? cell.first : cell.second; };
+    const auto entry = [&](const ElevatedBridgeSite& site) {
+        return ApproachCell(Heads[site.direction],site.head.x,site.head.y,0,0);
+    };
+    const auto faces = [&](const ElevatedBridgeSite& site,int direction) {
+        const auto& facing = Heads[site.direction];
+        const auto apron = entry(site);
+        return (facing.dx != 0) == alongX && facing.dx+facing.dy == direction && apron == at(station(apron));
+    };
+    std::vector<const ElevatedBridgeSite*> nearHeads;
+    for (const auto& site : survey.sites) {
+        const int distance = (station(entry(site))-start)*sign;
+        if (distance >= 0 && distance <= 3*BridgeApron && faces(site,sign)
+            && site.head.datum+4 == scene.cells.at(end.at).level) nearHeads.push_back(&site);
+    }
+    std::vector<ElevatedBridgeSite> adjustedHeads;
+    if (nearHeads.empty()) {
+        const int datum = scene.cells.at(end.at).level-4;
+        const auto water = scene.cells.find(at(start+8*sign));
+        if (datum < 0 || water == scene.cells.end() || !IsWetSurface(scene,water->second))
+            return false;
+        const auto surveyArea = Crop(scene,end.at.first-12,end.at.second-12,end.at.first+12,end.at.second+12);
+        const auto native = Check(surveyArea);
+        const int dryDirection = (alongX ? 0 : 2)+(sign < 0);
+        const int wetDirection = sign > 0 ? (alongX ? 4 : 5) : dryDirection;
+        const int variants = dryDirection == wetDirection ? 1 : 2;
+        for (int variant = 0; variant < variants; ++variant) for (int offset : {0,1,2}) {
+            const int direction = variant ? wetDirection : dryDirection;
+            const auto& facing = Heads[direction];
+            const int headTile = bridgeSetIndex_+facing.slot-1;
+            const auto art = scene.shapes.find(headTile);
+            if (art == scene.shapes.end()) continue;
+            const auto apron = at(start+offset*sign);
+            const XY origin{apron.first-facing.entryX,apron.second-facing.entryY};
+            std::set<XY> footprint;
+            bool clear = true;
+            for (const auto& frame : art->second.frames) {
+                const XY xy{origin.first+frame.x,origin.second+frame.y};
+                const auto found = scene.cells.find(xy);
+                if (found == scene.cells.end() || found->second.locked || found->second.overlay >= 0
+                    || found->second.ramp || found->second.waterfallPlane || scene.roadShapes.count(found->second.tile)) {
+                    clear = false;
+                    break;
+                }
+                footprint.insert(xy);
+            }
+            if (!clear) continue;
+            ElevatedBridgeSite cut{{origin.first,origin.second,headTile,datum,true},direction,{},{}};
+            for (const auto& image : native.pieces) {
+                const auto& shape = scene.shapes.at(image.tile);
+                if (!std::any_of(shape.frames.begin(),shape.frames.end(),[&](const Frame& frame) {
+                    return footprint.count({image.x+frame.x,image.y+frame.y}) != 0;
+                })) continue;
+                if (shape.kind == Kind::Water) continue;
+                if (!image.complete || image.datum != datum || (shape.kind != Kind::Shore
+                    && shape.kind != Kind::Cliff && shape.kind != Kind::WaterCliff)) {
+                    clear = false;
+                    break;
+                }
+                cut.removed.push_back(image);
+            }
+            if (clear && !cut.removed.empty()) adjustedHeads.push_back(std::move(cut));
+        }
+        for (const auto& cut : adjustedHeads) nearHeads.push_back(&cut);
+    }
+    if (nearHeads.empty()) return false;
+    std::sort(nearHeads.begin(),nearHeads.end(),[&](const auto* a,const auto* b) {
+        return (station(entry(*a))-station(entry(*b)))*sign < 0;
+    });
+    std::optional<HighwayRelayLibrary> relays;
+    const int side = size_.workSide;
+    const auto present = [&](XY cell) { return scene.cells.count(cell) != 0; };
+    for (const auto* nearHead : nearHeads) {
+        const int datum = nearHead->head.datum, nearApron = station(entry(*nearHead)), nearDock = nearApron+3*sign;
+        const bool newHead = std::any_of(adjustedHeads.begin(),adjustedHeads.end(),[&](const ElevatedBridgeSite& site) {
+            return nearHead == &site;
+        });
+        const auto ordinaryWater = [&](XY point) {
+            const auto cell = scene.cells.find(point);
+            if (cell == scene.cells.end() || cell->second.level != datum || cell->second.locked
+                || cell->second.overlay >= 0 || cell->second.waterfallPlane) return false;
+            const auto art = scene.shapes.find(cell->second.tile);
+            return art != scene.shapes.end() && art->second.kind == Kind::Water && art->second.frames.size() == 1
+                && art->second.slot != 7 && art->second.slot != 8 && art->second.slot != 14;
+        };
+        int water = 0, firstLand = -1, dry = 0;
+        for (int i = nearDock; present(at(i)); i += sign) {
+            water += ordinaryWater(at(i));
+            const auto& cell = scene.cells.at(at(i));
+            const bool clearLand = cell.level == datum && !cell.ramp && !cell.locked && cell.overlay < 0
+                && !scene.shapes.count(cell.tile) && !scene.roadShapes.count(cell.tile);
+            dry = clearLand ? dry+1 : 0;
+            if (dry == BridgeApron && water >= 8) {
+                firstLand = i-sign*(BridgeApron-1);
+                break;
+            }
+            if (cell.level > datum && water >= 8) break;
+        }
+        DiagLog("HIGHWAY-WATER-CONTINUE survey cap=%d,%d apron=%d shore=%d water=%d local-head=%d",
+            end.at.first,end.at.second,nearApron,firstLand,water,newHead);
+        const auto tryCrossing = [&](const Snapshot& ground, const ElevatedBridgeSite& farHead, bool addedGrade) {
+            const int farApron = station(entry(farHead)), farDock = farApron-3*sign;
+            const int length = (farDock-nearDock)*sign+1;
+            const auto reject = [&]([[maybe_unused]] const char* reason) {
+                DiagLog("HIGHWAY-WATER-CONTINUE rejected %s near=%d far=%d length=%d",reason,nearApron,farApron,length);
+                return false;
+            };
+            if (length < 8 || !AllowsIslandCrossing(end.at,entry(farHead))) return false;
+            int spanWater = 0;
+            for (int i = nearDock; i != farDock+sign; i += sign) spanWater += ordinaryWater(at(i));
+            if (spanWater < 8 || spanWater*2 < length) return false;
+            const int first = (std::min)(nearDock,farDock), last = (std::max)(nearDock,farDock);
+            LakeSpans chain{{{first,last}}, {}};
+            if (length > MapGenWoodBridges::MaxOverlayCells) {
+                if (!relays) relays = PrepareHighwayRelays(scene);
+                chain = PlanLakeSpans(first,last,relays->straight[alongX],[&](int i,const LakeRelay& island) {
+                    const auto origin = at(i);
+                    return std::all_of(island.collar.begin(),island.collar.end(),[&](XY xy) {
+                        return ordinaryWater({origin.first+xy.first,origin.second+xy.second});
+                    });
+                },[&](int i,int size,int recipe) {
+                    return std::abs(size-22)*3 + static_cast<int>(CoordHash(i,line,config_.mapRngSeed+recipe)%37);
+                });
+            }
+            if (chain.spans.empty()) return reject("relay fit");
+            Snapshot trial;
+            const std::vector<const ElevatedBridgeSite*> heads{nearHead,&farHead};
+            if (!StageElevatedHeads(ground,heads,trial)) return reject("heads");
+            if (newHead) for (const auto& removed : nearHead->removed) {
+                const auto& shape = scene.shapes.at(removed.tile);
+                for (const auto& frame : shape.frames) {
+                    const XY xy{removed.x+frame.x,removed.y+frame.y};
+                    auto& cell = trial.cells.at(xy);
+                    if (cell.tile != 0 || cell.level != datum || !IsWetSurface(scene,scene.cells.at(xy))) continue;
+                    cell.tile = MapGenConnections::WaterFillTile(scene);
+                }
+            }
+            std::vector<PlacedLakeRelay> islands;
+            for (const auto& relay : chain.relays)
+                islands.push_back({at(relay.station),&relays->straight[alongX][relay.recipe],alongX,true});
+            ShapePlacedLakeRelays(scene,islands,ordinaryWater,
+                [&](int x,int y,uint32_t salt) { return CoordHash(x,y,config_.mapRngSeed ^ salt); });
+            for (const auto& island : islands) {
+                for (const auto& [xy,proposed] : island.Art().cells) {
+                    auto cell = proposed;
+                    cell.level += datum;
+                    trial.cells.at({island.origin.first+xy.first,island.origin.second+xy.second}) = cell;
+                }
+            }
+            if (!std::all_of(chain.spans.begin(),chain.spans.end(),[&](const LakeSpan& span) {
+                return StageElevatedDeck(trial,at(span.first),alongX,span.last-span.first+1,datum,true);
+            })) return reject("deck");
+
+            const auto shores = HighwayShoreLevels(trial,side);
+            const auto surface = [&](XY point) -> RoadSurface {
+                const auto cell = trial.cells.find(point);
+                if (cell == trial.cells.end()) return {};
+                const auto& c = cell->second;
+                const bool replacingCap = station(point) == start && c.tile == end.tile;
+                if (c.overlay >= 0 || IsStartBuildingApron(point.first,point.second)
+                    || trial.shapes.count(c.tile) || (!replacingCap && (c.locked || trial.roadShapes.count(c.tile)))
+                    || HighwayNeedsShoreSetback(c.level,shores[point.first+side*point.second])) return {};
+                const auto* f = TileCellAttrAt(c.tile,c.sub);
+                if (!f || !f->hasFrame || c.ramp > 4
+                    || !(trial.wheelLandMask & (1u << LandTypeFromTerrainType(f->terrainType)))) return {};
+                return {c.level,c.ramp};
+            };
+            const auto row = [&](bool axis,int rowLine,int i) { return HighwayRow(axis,rowLine,i,surface); };
+            const auto landing = FollowHighwayGround(alongX,line,farApron,sign,row,surface,present);
+            const int stop = landing.Last(sign);
+            const auto finish = at(landing.station);
+            if (!row(alongX,line,farApron).Flat() || (landing.station-farApron)*sign+1 < BridgeApron
+                || (addedGrade && (landing.grades < 4 || trial.cells.at(finish).level != datum))
+                || (!landing.Open() && HighwayEndFacesRamp(trial,alongX,line,landing.station,sign))) return reject("landing");
+
+            RoadEdits paving;
+            const int straight = pavedRoadsIndex_+!alongX;
+            RoadSurface previous{datum+4,0};
+            for (int i = start; i != nearApron+sign; i += sign) {
+                const auto strip = row(alongX,line,i);
+                if (!strip.Flat() || strip.level != datum+4
+                    || !StampHighwayImage(trial,paving,straight,at(i,-1),strip.level,false)) return reject("departure paving");
+            }
+            for (int i = farApron; i != stop+sign; i += sign) {
+                const bool clip = (i-landing.station)*sign > 0;
+                const auto strip = row(alongX,line,clip ? landing.station : i);
+                const int tile = !landing.Open() && i == stop ? end.tile
+                    : strip.slope ? pavedRoadSlopesIndex_+strip.slope-1 : straight;
+                if (!strip.Follows(previous,sign) || !StampHighwayImage(trial,paving,tile,at(i,-1),strip.level,clip))
+                    return reject("arrival paving");
+                previous = strip;
+            }
+            for (const auto& [xy,c] : paving) trial.cells.at(xy) = c;
+            auto proof = Check(trial);
+            if (proof.HardErrors()) RepairElevatedBridgeShoulders(trial,proof,heads);
+            if (newHead && proof.HardErrors()) {
+                const int x = nearHead->head.x, y = nearHead->head.y;
+                const auto before = Crop(scene,x-12,y-12,x+12,y+12);
+                auto shoulders = Crop(trial,x-12,y-12,x+12,y+12);
+                int budget = 2;
+                CloseNativeCoastStyle(before,shoulders,budget);
+                const auto fixed = Repair(shoulders,192,12,RepairScope::All).after;
+                if (fixed.HardErrors() < Check(Crop(trial,x-12,y-12,x+12,y+12)).HardErrors()) {
+                    for (const auto& [xy,cell] : shoulders.cells) trial.cells.at(xy) = cell;
+                    proof = Check(trial);
+                }
+            }
+            if (proof.HardErrors()) {
+                for (const auto& issue : proof.issues) if (issue.hard)
+                    DiagLog("HIGHWAY-WATER-CONTINUE seam near=%d far=%d %s at=%d,%d tile=%d other=%d",
+                        nearApron,farApron,issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile);
+                return reject("native seam");
+            }
+            if (!WaterLandformsIntact(trial) || !PreservesLandAccess(scene,trial)) return reject("access");
+            if (!HighwaySpacingIssue(trial).code.empty()) return reject("spacing");
+            const WheelNetwork wheels(trial,OccupiedLandCells(trial),false,false);
+            if (wheels.Component(end.at) < 0 || wheels.Component(end.at) != wheels.Component(finish)) return reject("wheel links");
+
+            const auto markSize = static_cast<size_t>(side)*side;
+            if (decorativeTerrain_.size() < markSize) decorativeTerrain_.resize(markSize,0);
+            ApplyTerrainConnectionChanges(trial);
+            for (const auto& [xy,now] : trial.cells) {
+                const auto& old = scene.cells.at(xy);
+                if (now.overlay != old.overlay || now.overlayData != old.overlayData) {
+                    auto* live = GetCellAt(xy.first,xy.second);
+                    live->OverlayTypeIndex = now.overlay;
+                    live->OverlayData = static_cast<uint8_t>(now.overlayData);
+                    WorkAt(xy.first,xy.second).Byte(69) = 1;
+                }
+                if (now.builtIsland && !old.builtIsland)
+                    decorativeTerrain_[xy.first+side*xy.second] |= WaterCliffIslandMark;
+            }
+            for (const auto& [xy,cell] : paving) {
+                protectedLandRouteCells_.insert(xy);
+                WorkAt(xy.first,xy.second).Byte(69) = 1;
+            }
+            for (const auto& span : chain.spans) {
+                const auto middle = at((span.first+span.last)/2);
+                placedBridges_.push_back({static_cast<int16_t>(middle.first),static_cast<int16_t>(middle.second)});
+                protectedLandRouteCells_.insert(at(span.first-2));
+                protectedLandRouteCells_.insert(at(span.last+2));
+                DiagLog("HIGHWAY-LAKE span axis=%c line=%d stations=%d..%d",alongX ? 'X' : 'Y',line,span.first,span.last);
+            }
+            ProtectWoodBridgeLandings();
+            DiagLog("HIGHWAY-WATER-CONTINUE start=%d,%d end=%d,%d spans=%zu relays=%zu bank-grade=%d",
+                end.at.first,end.at.second,finish.first,finish.second,chain.spans.size(),chain.relays.size(),addedGrade);
+            return true;
+        };
+        for (const auto& farHead : survey.sites)
+            if (farHead.head.datum == datum && faces(farHead,-sign) && (station(entry(farHead))-nearDock)*sign >= 8
+                && tryCrossing(scene,farHead,false)) return true;
+
+        if (firstLand < 0) continue;
+        const int direction = (alongX ? 0 : 2) + (sign > 0);
+        const auto& facing = Heads[direction];
+        const int headTile = bridgeSetIndex_+facing.slot-1;
+        int terraces = 0, mouths = 0;
+        for (int setback : {5,9,13,17,21}) for (int crest : {7,9}) {
+            const int farApron = firstLand+setback*sign;
+            const auto landing = at(farApron);
+            const auto startOfCrest = at(farApron-(sign < 0 ? crest : 0));
+            RoadEdits formation;
+            auto bank = scene;
+            bank.baseLevel = datum;
+            if (!BuildDryCliffTerrace(bank,alongX,crest,formation,sign < 0,&startOfCrest,0,headTile)) continue;
+            ++terraces;
+            bank.baseLevel = scene.baseLevel;
+            ApplyHighwayBank(bank,formation,startOfCrest,datum);
+            const XY head{landing.first-facing.entryX,landing.second-facing.entryY};
+            const auto local = Crop(bank,head.first-8,head.second-8,head.first+8,head.second+8);
+            const auto fitted = SurveyElevatedBridges(local,Check(local),true,false);
+            for (const auto& farHead : fitted.sites) {
+                if (farHead.head.x != head.first || farHead.head.y != head.second || farHead.head.tile != headTile) continue;
+                ++mouths;
+                if (tryCrossing(bank,farHead,true)) return true;
+            }
+        }
+        DiagLog("HIGHWAY-WATER-CONTINUE no legal onward crossing cap=%d,%d nearHead=%d first-land=%d water=%d terraces=%d mouths=%d",
+            end.at.first,end.at.second,nearApron,firstLand,water,terraces,mouths);
+    }
+    return false;
+}
+
+void RandomMapGenerator::ExtendHighwayEnds()
+{
+    if (config_.editorSelection[0] || !config_.highwayDensity || pavedRoadEndsIndex_ < 0 || pavedRoadSlopesIndex_ < 0)
+        return;
+    auto scene = CaptureTerrainConnections();
+    std::vector<HighwayOpenEnd> ends;
+    std::set<std::pair<XY,int>> seen;
+    const auto surveyEnds = [&] {
+        for (const auto& [origin,cell] : scene.cells) {
+            if (cell.sub || !InSet(cell.tile,pavedRoadEndsIndex_,4)) continue;
+            const auto& cap = Pieces[21+cell.tile-pavedRoadEndsIndex_];
+            const XY at{origin.first+cap.centerX,origin.second+cap.centerY};
+            const auto direction = (cap.road.front().direction / 2 + 1) % 4;
+            const auto center = scene.cells.find(at);
+            if (center != scene.cells.end() && center->second.tile == cell.tile && seen.emplace(at,direction).second)
+                ends.push_back({at,direction,cell.tile});
+        }
+    };
+    surveyEnds();
+    if (ends.empty()) return;
+    auto survey = SurveyElevatedBridges(scene,Check(scene),true);
+    bool extended = false;
+    for (size_t i = 0; i < ends.size(); ++i) {
+        const auto end = ends[i];
+        if (scene.cells.at(end.at).tile != end.tile) continue;
+        if (!ContinueHighwayOverWater(scene,survey,end) && !PlacePlannedHighway(scene,survey,&end)) continue;
+        extended = true;
+        scene = CaptureTerrainConnections();
+        survey = SurveyElevatedBridges(scene,Check(scene),true);
+        surveyEnds();
+    }
+    if (extended) JoinHighwayApproaches();
 }
 
 void RandomMapGenerator::JoinHighwayTrails()

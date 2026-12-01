@@ -8,8 +8,7 @@
     files Tools/PreviewHarness/preview_render.py reads: the ".state" dump, the
     report JSON, optional stage snapshots and the .yrm.
 
-    The window itself (map_review.py) talks to MapGeneratorCli.exe, not to this
-    tool. This one exists for batch/stage/render work and for the QA scripts.
+    The map review window (map_review.py) uses this harness for QA output.
 
     Configurations match MapGeneratorCli.vcxproj: Release (no diagnostics),
     QA (RMG_DIAGNOSTICS, what preview.ps1 builds), Debug.
@@ -89,11 +88,8 @@
          reuse objects across configurations. -->
     <IntDir>$(ProjectDir)harness-$(Configuration)\$(Platform)\</IntDir>
     <TargetName>PreviewHarness</TargetName>
-    <!-- A test tool: it lives in its own folder under Release\, next to the
-
-         preview.ps1 outputs, never beside the two shipped executables. -->
-
-    <OutDir>$(ProjectDir)..\Release\PreviewHarness\</OutDir>
+    <!-- Use a distinct executable path for each configuration and platform. -->
+    <OutDir>$(ProjectDir)..\Release\PreviewHarness\$(Configuration)\$(Platform)\</OutDir>
 
   </PropertyGroup>
   <ItemDefinitionGroup>

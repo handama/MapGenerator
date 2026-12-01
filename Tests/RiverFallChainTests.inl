@@ -35,11 +35,13 @@
     bool CompleteFrozenRiverMouth(const RandomMapGenerator& map, const MapGenConnections::Audit& audit,
         const FrozenRiverFall::Site& site, int datum)
     {
-        constexpr int slots[] = {4, 3, 3, 1};
-        for (int i = 0; i < 4; ++i) {
-            const int tile = map.waterFamily4Base_[site.family] + slots[i] - 1;
+        // The eight-cell opening uses two-cell caps on either side of
+        // single, wide and single body images.
+        constexpr std::pair<int, int> images[] = {{0, 4}, {2, 2}, {3, 3}, {5, 2}, {6, 1}};
+        for (const auto [offset, slot] : images) {
+            const int tile = map.waterFamily4Base_[site.family] + slot - 1;
             const bool found = std::any_of(audit.pieces.begin(), audit.pieces.end(), [&](const auto& piece) {
-                return piece.complete && piece.x == site.x && piece.y == site.y + 2 * i
+                return piece.complete && piece.x == site.x && piece.y == site.y + offset
                     && piece.datum == datum && piece.tile == tile;
             });
             if (!found) return false;
@@ -193,7 +195,7 @@
             const auto audit = MapGenConnections::Check(scene);
             Check(CompleteFrozenRiverMouth(*map, audit, upper, z + 4) && CompleteFrozenRiverMouth(*map, audit, lower, z)
                 && audit.Count("waterfall_body") == 0,
-                "each mouth has its full native cap-body-body-cap assembly at the intended datum");
+                "each mouth has its full native cap and body assembly at the intended datum");
             CheckFrozenRiverFallRouteEdits(*map, scene);
 
             map->waterAmount_ = 60;

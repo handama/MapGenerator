@@ -428,7 +428,9 @@ bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
     if (seedX >= 0x8000) seedX -= 0x10000;
     if (seedY >= 0x8000) seedY -= 0x10000;
 
-    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode));
+    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode), budgeted);
+    const bool broadSeaLobe = !standalone && targetArea > 0 && target >= 1200 && waterAmount_ >= 80;
+    const double seaLobeWeight = .36 + ((lakeShape.seed >> 4) % 23) * .01;
 
     nodes.emplace_back();                                 // vanilla Block[0]
     LakeNode* seedNode = &nodes.back();
@@ -493,10 +495,13 @@ bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
                 // Budgeted lakes grow along the shape's coherent arms. A
                 // small random offset roughens the bank without rewarding
                 // younger frontier cells for projecting narrow fingers.
-                // Seeded outlets and edge lobes keep the legacy distance
-                // and heap order, including the game's approximate sqrt.
-                const double distance = standalone ? lakeShape.Distance(dx, dy)
+                // A broad sea grows from several edge lobes. Let each use
+                // its own seeded profile before they meet, so the joint
+                // coast keeps bays of different shapes and lengths.
+                double distance = standalone ? lakeShape.Distance(dx, dy)
                     : MapGenFastSqrt::Sqrt(static_cast<double>(dx * dx + dy * dy));
+                if (broadSeaLobe) distance = distance * (1-seaLobeWeight)
+                    + lakeShape.ProfileDistance(dx,dy) * seaLobeWeight;
                 const float priority = static_cast<float>(budgeted ? distance + 1.25 * randUnit
                     : 10.0 * randUnit + 0.5 * distance - static_cast<double>(0.02f) * expanded);
 

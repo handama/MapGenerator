@@ -7,10 +7,14 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace MapGenWoodBridges { struct Head; }
@@ -50,6 +54,7 @@ namespace MapGenConnections
     // block and share the coordinate index until the set of cells changes.
     // Sparse and hand-authored snapshots can still use binary lookup.
     class TerrainCells {
+        struct CoordinateIndex;
     public:
         using Entry = std::pair<XY, Cell>;
         using Entries = std::vector<Entry>;
@@ -80,6 +85,17 @@ namespace MapGenConnections
         // Bulk capture and crops supply unique coordinates. A fixture that
         // edits coordinates may use the ordinary insertion interface.
         void Assign(Entries entries);
+        class CoordinateLayout {
+            friend class TerrainCells;
+            std::shared_ptr<const CoordinateIndex> index_;
+        };
+        CoordinateLayout Layout() const { CoordinateLayout layout; layout.index_ = index_; return layout; }
+        // The caller retains the map's original X/Y order. Coordinate
+        // changes go through Assign or the insertion and erase methods.
+        void AssignInLayout(Entries entries, const CoordinateLayout& layout) {
+            entries_ = std::move(entries);
+            index_ = layout.index_;
+        }
         void clear() { entries_.clear(); index_.reset(); }
         std::pair<iterator, bool> emplace(XY key, Cell cell) {
             const auto offset = lower_bound(key) - begin();
@@ -117,7 +133,7 @@ namespace MapGenConnections
                 const unsigned x = static_cast<unsigned>(at.first) - index_->left;
                 const unsigned y = static_cast<unsigned>(at.second) - index_->top;
                 if (x >= index_->width || y >= index_->height) return size();
-                const int found = index_->slots[x + index_->width * y];
+                const int found = index_->slots[y + index_->height * x];
                 return found < 0 ? size() : static_cast<size_t>(found);
             }
             const auto item = lower_bound(at);
@@ -138,30 +154,105 @@ namespace MapGenConnections
         auto begin() const { return Read().begin(); }
         auto end() const { return Read().end(); }
         auto rbegin() const { return Read().rbegin(); }
-        auto find(int tile) const { return Read().find(tile); }
-        auto count(int tile) const { return Read().count(tile); }
+        const_iterator find(int tile) const {
+            const auto index = static_cast<unsigned>(tile);
+            if (storage_ && index < storage_->byTile.size()) return storage_->byTile[index];
+            return Read().find(tile);
+        }
+        size_t count(int tile) const { return find(tile) == end() ? 0 : 1; }
         bool contains(int tile) const { return count(tile) != 0; }
         auto size() const { return Read().size(); }
         bool empty() const { return Read().empty(); }
-        const Shape& at(int tile) const { return Read().at(tile); }
-        Shape& operator[](int tile) { return Write()[tile]; }
-        void clear() { shapes_.reset(); }
-        void emplace(int tile, const Shape& shape) { Write().emplace(tile, shape); }
+        bool SharesStorageWith(const ShapeCatalogue& other) const { return storage_ == other.storage_; }
+        const Shape& at(int tile) const {
+            const auto found = find(tile);
+            if (found == end()) throw std::out_of_range("terrain shape");
+            return found->second;
+        }
+        Shape& operator[](int tile) {
+            auto& storage = Write();
+            const auto [entry, inserted] = storage.shapes.try_emplace(tile);
+            if (inserted) storage.Index(entry);
+            return entry->second;
+        }
+        void clear() { storage_.reset(); }
+        void emplace(int tile, const Shape& shape) {
+            auto& storage = Write();
+            const auto [entry, inserted] = storage.shapes.emplace(tile, shape);
+            if (inserted) storage.Index(entry);
+        }
     private:
+        struct Storage {
+            Shapes shapes;
+            std::vector<const_iterator> byTile;
+            Storage() = default;
+            Storage(const Storage& other) : shapes(other.shapes), byTile(other.byTile.size(), shapes.end()) {
+                for (auto entry = shapes.begin(); entry != shapes.end(); ++entry)
+                    Index(entry);
+            }
+            void Index(const_iterator entry) {
+                // Preserve ordered iteration and stable node addresses. The
+                // native catalogue's small tile IDs also get direct lookup.
+                constexpr unsigned indexedTiles = 4096;
+                const auto tile = static_cast<unsigned>(entry->first);
+                if (tile >= indexedTiles) return;
+                if (tile >= byTile.size()) byTile.resize(tile + 1, shapes.end());
+                byTile[tile] = entry;
+            }
+        };
         const Shapes& Read() const {
             static const Shapes empty;
-            return shapes_ ? *shapes_ : empty;
+            return storage_ ? storage_->shapes : empty;
         }
-        Shapes& Write() {
-            if (!shapes_) shapes_ = std::make_shared<Shapes>();
-            else if (shapes_.use_count() != 1) shapes_ = std::make_shared<Shapes>(*shapes_);
-            return *shapes_;
+        Storage& Write() {
+            if (!storage_) storage_ = std::make_shared<Storage>();
+            else if (storage_.use_count() != 1) storage_ = std::make_shared<Storage>(*storage_);
+            return *storage_;
         }
-        std::shared_ptr<Shapes> shapes_;
+        std::shared_ptr<Storage> storage_;
     };
 
-    using SurfaceRamps=std::map<std::pair<int,int>,int>;
-    using SurfaceTerrains=std::map<std::pair<int,int>,int>;
+    class SurfaceMetadata {
+        using Values = std::map<XY,int>;
+        static constexpr unsigned CommonTileLimit = 4096, CommonFrameLimit = 16;
+    public:
+        SurfaceMetadata() = default;
+        SurfaceMetadata(std::initializer_list<Values::value_type> entries) : values_(entries) {}
+        auto begin() const { return values_.begin(); }
+        auto end() const { return values_.end(); }
+        int& operator[](XY at) {
+            common_.clear();
+            return values_[at];
+        }
+        void IndexCommonFrames() {
+            unsigned size = 0;
+            for (const auto& [at,value] : values_)
+                if (static_cast<unsigned>(at.first) < CommonTileLimit && static_cast<unsigned>(at.second) < CommonFrameLimit)
+                    size = (std::max)(size,static_cast<unsigned>(at.first)+1);
+            common_.assign(size,{});
+            for (const auto& [at,value] : values_) {
+                if (static_cast<unsigned>(at.first) >= size || static_cast<unsigned>(at.second) >= CommonFrameLimit) continue;
+                common_[at.first][at.second] = value >= 0 && value <= 255 ? static_cast<uint16_t>(value+1) : ReadSparse;
+            }
+        }
+        int Read(int tile, int frame, int missing = -1) const {
+            if (static_cast<unsigned>(tile) < common_.size() && static_cast<unsigned>(frame) < CommonFrameLimit) {
+                const auto value = common_[tile][frame];
+                if (value != ReadSparse) return value ? value-1 : missing;
+            }
+            const auto found = values_.find({tile,frame});
+            return found == values_.end() ? missing : found->second;
+        }
+    private:
+        // Shared and immutable after a theatre load. Native terrain uses
+        // small tile/frame numbers. Keep sparse entries for sentinels and
+        // large or hand-authored images, and preserve ordered iteration.
+        static constexpr uint16_t ReadSparse = 257;
+        Values values_;
+        std::vector<std::array<uint16_t,CommonFrameLimit>> common_;
+    };
+    using SurfaceRamps = SurfaceMetadata;
+    using SurfaceTerrains = SurfaceMetadata;
     struct Snapshot {
         TerrainCells cells;
         ShapeCatalogue shapes;
@@ -171,6 +262,7 @@ namespace MapGenConnections
         std::shared_ptr<const SurfaceTerrains> surfaceTerrains;
         std::vector<std::vector<XY>> foundations;
         std::vector<XY> bridgeRepairHuts;
+        std::vector<XY> startingPoints;
         std::shared_ptr<const std::set<XY>> terrainObjects;
         std::vector<uint8_t> wheelBlockedOverlays;
         // The default is the temperate fixture rules; live captures use their loaded INI.
@@ -218,14 +310,23 @@ namespace MapGenConnections
     std::pair<int, int> RampEdgeLevels(int level, int ramp, int direction);
     bool HasUnpaintedHeightEdge(const Snapshot& scene, XY at);
 
-    constexpr int BridgeViewDistance = 7;
+    constexpr int TerrainViewDistance = 7;
+    constexpr int StartingViewRadius = 2;
+
+    template<typename Visit>
+    void ForEachStartingViewCell(XY center, const Visit& visit)
+    {
+        for (int dy = -StartingViewRadius; dy <= StartingViewRadius; ++dy)
+            for (int dx = -StartingViewRadius; dx <= StartingViewRadius; ++dx)
+                visit(XY{center.first + dx, center.second + dy});
+    }
 
     // Terrain height at (x+n,y+n) covers the target once it reaches level+2n.
     // HeightAt returns -1 for cells outside the map or the audited window.
     template<typename HeightAt>
-    bool BridgeViewBlocked(XY at, int level, const HeightAt& heightAt, XY* obstruction = nullptr)
+    bool TerrainViewBlocked(XY at, int level, const HeightAt& heightAt, XY* obstruction = nullptr)
     {
-        for (int n = 1; n <= BridgeViewDistance; ++n) {
+        for (int n = 1; n <= TerrainViewDistance; ++n) {
             const XY next{at.first + n, at.second + n};
             if (heightAt(next) < level + 2 * n) continue;
             if (obstruction) *obstruction = next;
@@ -234,8 +335,10 @@ namespace MapGenConnections
         return false;
     }
 
-    bool BridgeViewBlocked(const Snapshot& scene, XY at, int level, XY* obstruction = nullptr);
-    std::map<XY, int> BridgeViewHeightLimits(const Snapshot& scene);
+    bool TerrainViewBlocked(const Snapshot& scene, XY at, int level, XY* obstruction = nullptr);
+    bool StartingViewBlocked(const Snapshot& scene, XY center, XY* hidden = nullptr);
+    bool HighBridgeObjectAt(const Snapshot& scene, XY at);
+    std::map<XY, int> TerrainViewHeightLimits(const Snapshot& scene);
 
     // Cells that need an apron between an ordinary cliff and a shore, keyed
     // by the plane of the relevant face. The planner and the audit use the
@@ -278,6 +381,7 @@ namespace MapGenConnections
     BridgeRepairEnd WoodBridgeRepairEnd(const Placement& head, const MapGenWoodBridges::Head& facing);
     std::vector<BridgeRepairEnd> BridgeRepairEnds(const Snapshot& scene);
     std::vector<std::array<BridgeRepairEnd, 2>> BridgeRepairSpans(const Snapshot& scene);
+    std::set<XY> ElevatedBridgeRelayFloors(const Snapshot& scene);
     std::array<XY, 12> BridgeRepairHutSites(const BridgeRepairEnd& end);
     std::set<XY> BridgeRepairObstacles(const Snapshot& scene);
     bool BridgeRepairHutGround(const Snapshot& scene, XY at);
@@ -301,6 +405,11 @@ namespace MapGenConnections
         int Count(const char* code) const;
         std::string Json() const;
     };
+    struct NativeStraightStrip { int narrow = 0, wide = 0, dx = 0, dy = 0; };
+    NativeStraightStrip StraightStrip(Kind kind, int slot);
+    bool RepeatsWideStripArt(const Snapshot& scene, const Placement& piece);
+    bool ReframeNativeStrip(Snapshot& draft, std::initializer_list<Placement> from,
+                            std::initializer_list<Placement> to, bool preservesReservation = false);
     struct HighwayDivision {
         int smaller = 0, larger = 0, bends = 0;
         std::vector<XY> centerline;
@@ -314,7 +423,7 @@ namespace MapGenConnections
     HighwayDivision MeasureHighwayDivision(const Snapshot& scene, const std::vector<XY>& centerline, int bends);
     HighwayDivision FindBalancedHighway(const Snapshot& scene, bool requireCliff = false);
     std::vector<MapGenHighways::HighwayRun> HighwayCenterlineRuns(const Snapshot& scene);
-    Issue HighwaySpacingIssue(const Snapshot& scene);
+    Issue HighwaySpacingIssue(const Snapshot& scene, std::array<MapGenHighways::HighwayRun,2>* conflict = nullptr);
     struct CliffStyleRun {
         XY at;
         double length, limit;
@@ -322,19 +431,50 @@ namespace MapGenConnections
         bool repeatedCorners = false;
         bool repeatedPattern = false;
         double directionPenalty = 0;
+        bool horizontalWetRepeat = false;
+        bool horizontalDryRepeat = false;
+        bool acrossRamps = false;
+        // Every editable wall piece in the joined direction. The warning
+        // still has one location, while fitting can use either ramp flank.
+        std::vector<XY> rampFlanks;
+        bool broadHeading = false;
+        bool mediumHeading = false;
     };
     // Trace complete native port chains, including wet/dry transitions and
     // shared backs. Direction, consecutive geometry and repeating motifs
     // are measured independently of the texture variants.
     std::vector<CliffStyleRun> CliffStyleRuns(const Snapshot& scene, const Audit& audit);
+    std::vector<CliffStyleRun> CliffStyleRuns(const Snapshot& scene);
+    struct CliffFloorPocket { XY anchor; int area; };
+    std::optional<CliffFloorPocket> TinyEnclosedCliffFloor(const Snapshot& scene, XY at);
+    // Reuse scores between terrain trials using the same native art catalogue.
+    // The current audit still determines the complete chains and their order.
+    class CliffStyleScorer {
+    public:
+        explicit CliffStyleScorer(bool publishedLimits = false) : publishedLimits_(publishedLimits) {}
+        std::vector<CliffStyleRun> Score(const Snapshot& scene, const Audit& audit);
+    private:
+        using PieceKey = std::tuple<int,int,int,int>;
+        struct Chain {
+            std::vector<std::pair<PieceKey, uint8_t>> pieces;
+            std::vector<std::pair<double,double>> line;
+            std::vector<CliffStyleRun> runs;
+            size_t lastSeen = 0;
+            bool closed = false;
+        };
+        std::map<PieceKey, Chain> chains_;
+        size_t revision_ = 0;
+        bool publishedLimits_;
+    };
     void AuditCliffStyle(const Snapshot& scene, Audit& audit);
     struct ShoreStyleRun {
         XY at;
         double length, limit;
         bool repeatedGeometry, repeatedCorners = false, repeatedDirection = false;
         double directionPenalty = 0;
+        bool narrowReturn = false;
     };
-    std::vector<ShoreStyleRun> ShoreStyleRuns(const Snapshot& scene, const Audit& audit);
+    std::vector<ShoreStyleRun> ShoreStyleRuns(const Snapshot& scene, const Audit& audit, bool published = false);
     void AuditShoreStyle(const Snapshot& scene, Audit& audit);
     std::vector<std::vector<Placement>> ClosedNativeShoreRings(const Snapshot& scene, const Audit& audit);
     enum class RepairScope { All, Cliffs, Shores };
@@ -354,6 +494,8 @@ namespace MapGenConnections
     // A lower shore can terminate against specific high frames of a back wall.
     bool ShoreCanEndAtBack(const Shape& shape, const Placement& wall, const Port& shore);
     Audit Check(const Snapshot& scene);
+    std::set<std::tuple<int,int,int>> UnmatchedCliffPorts(const Snapshot& scene);
+    bool HasHardTerrainIssues(const Snapshot& scene);
     bool RefitIslandRampShore(Snapshot& scene, const Audit& before, unsigned seed);
     std::vector<Placement> IslandShelfBend(const Snapshot& scene, int shoreBase, int straightSlot,
         Port first, int length, int offset);
@@ -370,7 +512,13 @@ namespace MapGenConnections
     int FillUnsupportedShoreIslands(Snapshot& scene,const Audit* known=nullptr);
     // Complete pond rings stranded in the sea, or a land-facing shore branch
     // trapped between back cliffs. Keep legal islands and real ponds intact.
-    struct ShoreArtifact {std::vector<Placement> pieces;std::vector<XY> ground;bool water=false;};
+    struct ShoreArtifact {
+        std::vector<Placement> pieces;
+        std::vector<XY> ground;
+        bool water = false;
+        std::vector<Placement> cliffTransitions;
+    };
+    std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene);
     std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene,const Audit& audit);
     int RepairMisplacedShoreComponents(Snapshot& scene,const Audit* known=nullptr);
     // Stage land behind fully dry shore frames; preserve reef images and locks.
@@ -382,6 +530,7 @@ namespace MapGenConnections
     bool CloseDryCliffSeam(Snapshot& scene, Audit& audit, int datum, bool allowMapExit = false);
     bool ClosesChangedImages(const Snapshot& before,const Snapshot& after,const Audit& audit);
     bool PreservesHardConstraints(const Snapshot& before,const Snapshot& after,const Audit& prior,const Audit& next);
+    bool PreservesCliffDraft(const Snapshot& before, const Snapshot& after, const Audit& prior, bool closeCliff);
     // Both snapshots include the surrounding map. Original cells outside the
     // selection are locked in both, so ports can be checked across the seam.
     bool ValidateSelectionTerrain(const Snapshot& before, const Snapshot& after, Issue& failure);
@@ -401,10 +550,11 @@ namespace MapGenConnections
     bool StageElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum, bool paved,
                            bool openFirst = false, bool openLast = false);
     int RepairUnbankedMapEdge(Snapshot& scene);
-    // Generation and state replays carry the water-cliff island footprint.
+    // Generation and state replays carry the fitted native island edges.
+    constexpr uint8_t LakeIslandShoreMark = 4;
     constexpr uint8_t WaterCliffIslandMark = 16;
     constexpr bool IsBuiltIslandMark(int decoration) {
-        return (decoration & WaterCliffIslandMark) || (decoration & 3) == 3;
+        return (decoration & (LakeIslandShoreMark | WaterCliffIslandMark)) || (decoration & 3) == 3;
     }
     void AuditIslandShoreCell(const Snapshot& scene, XY at, const Cell& ground, Audit& audit);
     // Native rock frames cover flat clear ground one or two diagonal cells behind.
@@ -413,8 +563,8 @@ namespace MapGenConnections
     // itself. Every edge has two matching surface vertices.
     std::map<XY, XY> LandRouteParents(const Snapshot& scene, XY origin,
                                      const std::set<XY>& occupied = {});
-    // Project bridge overlays into flat travel surfaces. The terrain below
-    // the deck keeps its original material and height.
+    // Project intact and broken bridges as complete flat travel surfaces.
+    // The terrain below the deck keeps its original material and height.
     std::map<XY, Cell> OverlayBridgeTravelSurfaces(const Snapshot& scene);
     // Shortest travel in cells between two landings. Returns -1 when no
     // route exists within maxSteps and -2 for missing walkable landings.
@@ -422,18 +572,21 @@ namespace MapGenConnections
     int LandTravelDistance(const Snapshot& scene, const std::vector<XY>& from,
                            const std::vector<XY>& to, const std::set<XY>& occupied, int maxSteps = -1,
                            const std::map<XY, Cell>& bridgeDecks = {});
+    std::map<XY, int> LandTravelDistances(const Snapshot& scene, XY from,
+        const std::set<XY>& occupied, int maxSteps, const std::map<XY, Cell>& bridgeDecks = {});
     // The terrain beneath an elevated bridge and the deck above it are
     // separate wheel surfaces. Keep both when measuring island connections.
     class WheelNetwork {
     public:
-        explicit WheelNetwork(const Snapshot& scene, const std::set<XY>& occupied = {}, bool keepTravelEdges = false);
+        explicit WheelNetwork(const Snapshot& scene, const std::set<XY>& occupied = {}, bool keepTravelEdges = false,
+                              bool includeRepairableBridges = true);
         int Component(XY at) const;
 
         struct RouteTree {
             std::vector<int> distance;
             std::vector<int> parent;
         };
-        RouteTree RoutesFrom(XY origin) const;
+        RouteTree RoutesFrom(XY origin, const std::set<XY>& preferAvoid = {}) const;
         int DistanceAt(const RouteTree& routes, XY at) const;
         void ReserveRoute(const RouteTree& routes, XY target, std::set<XY>& reserved) const;
     private:
@@ -453,12 +606,17 @@ namespace MapGenConnections
         int Area(XY at) const;
         bool Supports(XY at) const { return Area(at) >= Minimum; }
         bool SupportsWoodBridge(XY at) const;
+        void ReserveRoutes(const Snapshot& scene, const std::vector<XY>& origins, const std::vector<XY>& destinations,
+                           std::set<XY>& reserved) const;
     private:
         std::map<XY, int> components_;
         std::vector<bool> builtIslands_;
         std::vector<int> sizes_;
     };
-    bool PreservesLandAccess(const Snapshot& before,const Snapshot& after);
+    bool PreservesLandAccess(const Snapshot& before, const Snapshot& after, std::optional<XY>* lostUpperGround = nullptr);
+    // A witness from the last failed whole-map proof is valid until the
+    // original scene changes. The draft is a crop with the same cells.
+    bool StillLosesUpperGround(const Snapshot& before, const Snapshot& draft, XY witness);
     // A patch may use every walkable cell on its edge as an exit. Failure
     // even with those exits means a previously reachable upper cell is lost.
     struct LandAccessWindow {
@@ -466,6 +624,11 @@ namespace MapGenConnections
         bool Contains(XY at) const;
         bool Edge(XY at) const;
     };
+    enum class LocalLandAccess { Preserved, Broken, NeedsWholeMap };
+    // Both scenes must include the edit window plus five cells of original
+    // context, or the actual map edge where it falls within that margin.
+    LocalLandAccess CheckLocalLandAccess(const Snapshot& before, const Snapshot& after, LandAccessWindow edited);
+    bool PreservesLandAccess(const Snapshot& before, const Snapshot& after, LandAccessWindow edited);
     std::set<XY> ReachableUpperGround(const Snapshot& scene);
     bool PreservesLocalLandAccess(const Snapshot& before, const Snapshot& after,
                                   const std::set<XY>& reachableUpperGround, LandAccessWindow window);
@@ -475,6 +638,10 @@ namespace MapGenConnections
                           const std::vector<Placement>& added,Snapshot& staged);
     // Finite, deterministic transactions. Accept only a strict hard-error
     // decrease, with no increase in any other hard constraint category.
-    RepairResult Repair(Snapshot& scene,int candidateBudget=128,int commitBudget=8,RepairScope scope=RepairScope::All);
-    RepairResult RepairRegionWindows(Snapshot& scene, int candidateBudget, int commitBudget, RepairScope scope);
+    RepairResult Repair(Snapshot& scene,int candidateBudget=128,int commitBudget=8,RepairScope scope=RepairScope::All,
+        bool proveWaterfallApron = false);
+    class RegionRepairMemo;
+    std::shared_ptr<RegionRepairMemo> MakeRegionRepairMemo();
+    RepairResult RepairRegionWindows(Snapshot& scene, int candidateBudget, int commitBudget, RepairScope scope,
+        bool proveWaterfallApron = false, RegionRepairMemo* memo = nullptr);
 }

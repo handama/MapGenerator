@@ -44,6 +44,7 @@
 #include "MapGen.h"
 #include "MapGenConnectionAudit.h"
 #include "MapGenConnections.h"
+#include "MapGenLighting.h"
 
 namespace fs = std::filesystem;
 
@@ -696,7 +697,7 @@ namespace
     void WriteJson(const fs::path& file, const MapSpec& spec, RandomMapGenerator& map,
                    const MapStats& stats, const MapGenConnections::Audit& audit,
                    const std::vector<FamilyRange>& families,
-                   uint32_t globalSeed, uint32_t mapSeed, int terrainAttempt,
+                   uint32_t globalSeed, uint32_t mapSeed, int terrainAttempt, const MapFallbackInfo& fallback,
                    uint64_t loadMs, uint64_t generateMs, uint64_t totalMs)
     {
         using namespace MapGenConnections;
@@ -708,6 +709,11 @@ namespace
         out << "  \"global_seed\": " << globalSeed << ",\n";
         out << "  \"map_seed\": " << mapSeed << ",\n";
         out << "  \"terrain_attempt\": " << terrainAttempt << ",\n";
+        if (fallback.mode != MapFallbackMode::None)
+            out << "  \"fallback\": {\"mode\": \"" << MapFallbackModeName(fallback.mode)
+                << "\", \"stage\": \"" << MapGenerationStageName(fallback.rejectedStage)
+                << "\", \"hard_errors\": " << fallback.hardErrors
+                << ", \"reason\": \"" << JsonEscape(fallback.reason) << "\"},\n";
         out << "  \"params\": {\"water\": " << spec.water << ", \"cliffs\": " << spec.cliffs
             << ", \"width\": " << spec.width << ", \"height\": " << spec.height
             << ", \"connectivity\": " << spec.connectivity
@@ -855,7 +861,6 @@ namespace
 
         cfg.landType = kLandTypes.at(spec.land);
         cfg.theater = spec.theater == "snow" ? 1 : 0;
-        cfg.timeOfDay = 1;
         cfg.sizeSlider = 1;         // unused: overrideMapWidth/Height replace it
         cfg.playerCount = spec.players;
         cfg.startingArea = spec.startingArea;
@@ -868,6 +873,7 @@ namespace
         cfg.randomSeed = static_cast<uint32_t>(cfg.global.seed04C);
         cfg.mapRngSeed = derivedMapSeed;
         cfg.waterAmount = cfg.global.waterAmount;
+        cfg.timeOfDay = MapGenLighting::RollTimeOfDay(cfg.mapRngSeed, cfg.randomSeed);
 
         // ---- [Phase1] host slider overrides (bridge lines 206-217) --------
         cfg.global.cliffDensity = std::clamp(spec.cliffs, 0, 100);
@@ -945,7 +951,9 @@ namespace
             return false;
 
         StageTrace trace{spec, outDir, GetTickCount64()};
-        const auto generation = map->GenerateMap(cfg, {&assets.ramps, ObserveStage, &trace});
+        MapGenerationOptions generationOptions{&assets.ramps, ObserveStage, &trace};
+        generationOptions.allowFallbackResize = true;
+        const auto generation = map->GenerateMap(cfg, generationOptions);
         if (!generation.Succeeded())
         {
             error = Wide(std::string(MapGenerationStageName(generation.stage)) + ": " + generation.reason);
@@ -981,6 +989,9 @@ namespace
         if (generation.terrainAttempt)
             Print("  terrain recovery attempt=" + std::to_string(generation.terrainAttempt)
                 + " map_seed=" + std::to_string(result.mapSeed));
+        if (generation.fallback.mode != MapFallbackMode::None)
+            Print(std::string("  fallback mode=") + MapFallbackModeName(generation.fallback.mode)
+                + " reason=" + generation.fallback.reason);
         result.generateMs = GetTickCount64() - trace.generateStarted;
 
         // ---- final outputs -------------------------------------------------
@@ -1008,7 +1019,7 @@ namespace
         result.stats.hardErrors = generation.audit.HardErrors();
         result.totalMs = GetTickCount64() - totalStarted;
         WriteJson(outDir / Wide(spec.label + ".json"), spec, *map, result.stats, generation.audit,
-                  FamilyRanges(*map), result.globalSeed, result.mapSeed, generation.terrainAttempt,
+                  FamilyRanges(*map), result.globalSeed, result.mapSeed, generation.terrainAttempt, generation.fallback,
                   result.loadMs, result.generateMs, result.totalMs);
         {
             std::ostringstream o;

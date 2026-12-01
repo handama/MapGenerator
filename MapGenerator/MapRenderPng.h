@@ -15,6 +15,7 @@
 
 namespace mrender
 {
-// `pixels` is a 32bpp B,G,R,X surface, row-major, pitch = width * 4.
-bool WritePng(const std::wstring& path, int width, int height, const uint8_t* pixels, std::string* error);
+// `pixels` starts at the first included pixel of a 32bpp B,G,R,X surface.
+bool WriteRenderImage(const std::wstring& path, int width, int height, const uint8_t* pixels, int pitch,
+                      bool lossless, std::string* error);
 }   // namespace mrender

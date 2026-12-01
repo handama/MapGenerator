@@ -214,7 +214,7 @@ void BlitTerrainImpl(BlitContext& ctx, int x, int y, const TileBlock& subTile, c
                 c.R = static_cast<uint8_t>(alphaBlendTable[c.R][oreOpacity] + alphaBlendTable[oreColor.R][255 - oreOpacity]);
             }
 
-            if (player && playerOpacity > 0 && playerColor != nullptr)
+            if (player && playerColor != nullptr)
             {
                 c.B = static_cast<uint8_t>(alphaBlendTable[c.B][playerOpacity] + alphaBlendTable[playerColor->B][255 - playerOpacity]);
                 c.G = static_cast<uint8_t>(alphaBlendTable[c.G][playerOpacity] + alphaBlendTable[playerColor->G][255 - playerOpacity]);
@@ -261,9 +261,7 @@ void BlitTerrain(BlitContext& ctx, int x, int y, const TileBlock& subTile, const
         const int maskWidth = ctx.window.right - winLeft;
         const int maskHeight = ctx.window.bottom - winTop;
         const bool extraDepth = subTile.yMinusExY < 0;
-        // TileBlockExt::ExtraSize.y is not carried by the model; a block is a
-        // 60x30 canvas plus extra rows, so this is the exact remainder.
-        const int extraSizeY = std::max(0, sheight - 30);
+        const int extraSizeY = subTile.extraImage ? subTile.extraImage->fullHeight : 0;
         const bool extraDepth2 = subTile.yMinusExY + extraSizeY <= 15;
         const int add = static_cast<int>(height) * 30;
         for (int row = 0; row < sheight; ++row)
@@ -309,43 +307,32 @@ void BlitTerrain(BlitContext& ctx, int x, int y, const TileBlock& subTile, const
                 yOffset = std::min(15, yOffset);
                 const int offset = (-subTile.yMinusExY - 15 - row);
                 int base = -yOffset + (extraDepth ? (offset + 30) : 0) + (extraDepth2 ? 30 : 0) - 2;
-                base = std::clamp(base, 0, 255);
-                const int value = base + add;
+                const int value = static_cast<int8_t>(std::clamp(base, 0, 255)) + add;
                 dstPtr[i] = value > 0 ? value : 0;
             }
         }
     }
 
     const Palette* newPal = pal;
-    Bgr dummyColor;
     if (ctx.lighting && ctx.palettes != nullptr)
-        newPal = ctx.palettes->GetObjectPalette(pal, dummyColor, false, ctx.currentCell);
+        newPal = ctx.palettes->GetObjectPalette(pal, {}, false, ctx.currentCell);
     if (newPal == nullptr)
         return;
 
-    // Editor-only overlays (multi selection, ore / start position emphasis) are
-    // all disabled for the map renderer, exactly like RenderingMap without
-    // RenderCurrentLayers.
     const bool multiSelected = false;
-    const bool isEmphasizingOre = false;
-    const bool isEmphasizingPlayer = false;
-    const Rgb oreColor;
-    const uint8_t oreOpacity = 0;
     const Rgb* selColor = nullptr;
-    const Rgb* playerColor = nullptr;
-    const uint8_t playerOpacity = 0;
 
     const bool flatToGround = false;   // ExtConfigs::FlatToGroundHideExtra && FlatToGround
     const bool doMaskShadow = mask != nullptr && heightMask != nullptr;
     const bool doAlphaBlend = alpha < 255;
     const bool doMultiSel = multiSelected && (!ctx.renderingMap || ctx.renderCurrentLayers);
-    const bool doOre = isEmphasizingOre;
-    const bool doPlayer = isEmphasizingPlayer;
+    const bool doOre = ctx.oreOpacity != 255;
+    const bool doPlayer = ctx.playerOpacity != 255;
     const bool doObjectOverlap = objectOverlapMask != nullptr;
 
     BlitTerrainImpl(ctx, x, y, subTile, newPal, alpha, mask, heightMask, height, objectOverlapMask,
                     flatToGround, doMaskShadow, doAlphaBlend, doMultiSel, doOre, doPlayer,
-                    doObjectOverlap, selColor, playerOpacity, playerColor, oreColor, oreOpacity);
+                    doObjectOverlap, selColor, ctx.playerOpacity, &ctx.playerColor, ctx.oreColor, ctx.oreOpacity);
 }
 
 void BlitSHPTransparent(BlitContext& ctx, int x, int y, const IndexedImage& pd, const Palette* newPal,
@@ -402,9 +389,8 @@ void BlitSHPTransparent(BlitContext& ctx, int x, int y, const IndexedImage& pd, 
     if (newPal == nullptr)
         newPal = pd.palette;
 
-    // Editor-only emphasis paths stay off (RenderingMap, no current layers).
     const bool isMultiSelected = false;
-    const bool isEmphasizingOre = false;
+    const bool isEmphasizingOre = extraLightType >= 500 && ctx.oreOpacity != 255;
 
     Bgr houseBGR = houseColor;
 
@@ -412,10 +398,7 @@ void BlitSHPTransparent(BlitContext& ctx, int x, int y, const IndexedImage& pd, 
     {
         if (extraLightType >= 500)
         {
-            // FA2sp's GetOverlayPalette skips lighting for ore overlays; the
-            // ore index ranges are engine data this model does not carry, so the
-            // non-ore branch is used (see the report).
-            newPal = ctx.palettes->GetOverlayPalette(newPal, ctx.currentCell, extraLightType - 500, false);
+            newPal = ctx.palettes->GetOverlayPalette(newPal, ctx.currentCell, extraLightType - 500, isEmphasizingOre);
         }
         else if (extraLightType > -100)
         {
@@ -493,7 +476,10 @@ void BlitSHPTransparent(BlitContext& ctx, int x, int y, const IndexedImage& pd, 
 
             if (doOre)
             {
-                // Unreachable in the map renderer; kept so the structure matches.
+                const uint8_t weight = ctx.oreOpacity;
+                c.B = static_cast<uint8_t>(alphaBlendTable[c.B][weight] + alphaBlendTable[ctx.oreColor.B][255 - weight]);
+                c.G = static_cast<uint8_t>(alphaBlendTable[c.G][weight] + alphaBlendTable[ctx.oreColor.G][255 - weight]);
+                c.R = static_cast<uint8_t>(alphaBlendTable[c.R][weight] + alphaBlendTable[ctx.oreColor.R][255 - weight]);
             }
 
             std::memcpy(destPtr, &c, BPP);

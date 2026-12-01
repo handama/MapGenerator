@@ -1,9 +1,100 @@
 ﻿#pragma once
+#include "MapGenLandformOutline.h"
+#include "MapGenHillSurface.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace MapGenLakes {
+class Bank {
+    struct Fold {
+        double x, y, nx, ny, reach;
+        bool bay;
+        MapGenLandformOutline::Bend shape;
+    };
+    std::vector<Fold> folds_;
+    double datum_ = 0.0, strength_ = 0.0;
+    unsigned seed_ = 0;
+
+public:
+    template<class Field>
+    void Fit(int area, unsigned seed, const Field& field) {
+        constexpr double Pi = 3.141592653589793;
+        const double radius = std::sqrt(area / Pi);
+        strength_ = std::clamp((radius - 9.0) / 9.0, 0.0, 1.0);
+        if (strength_ < .27) return;
+        seed_ = seed;
+
+        const auto ray = [&](double nx, double ny, double level) {
+            double lo = 0, hi = 4.0 * radius;
+            for (int i = 0; i < 11; ++i) {
+                const double mid = (lo + hi) * .5;
+                if (field(mid * nx, mid * ny) <= level) lo = mid;
+                else hi = mid;
+            }
+            return (lo + hi) * .5;
+        };
+        // Estimate the contour enclosing the target area so folds straddle
+        // its bank, even on the long arms of an asymmetric lake.
+        constexpr int Rays = 32;
+        std::array<std::pair<double, double>, Rays> normals;
+        for (int i = 0; i < Rays; ++i) {
+            const double angle = 2 * Pi * i / Rays;
+            normals[i] = {std::cos(angle), std::sin(angle)};
+        }
+        double lo = field(0, 0), hi = radius;
+        for (int i = 0; i < 10; ++i) {
+            const double middle = (lo + hi) * .5;
+            double volume = 0;
+            for (const auto& n : normals) {
+                const double reach = ray(n.first, n.second, middle);
+                volume += reach * reach;
+            }
+            if (volume * Pi / Rays < area) lo = middle;
+            else hi = middle;
+        }
+        datum_ = (lo + hi) * .5;
+
+        const double room = std::clamp((radius-20.0)/22.0,0.0,1.0);
+        const int count = std::clamp(static_cast<int>(2 * Pi * radius / (24.0+8.0*room)), 2, 24);
+        const double phase = 2 * Pi * (seed % 101) / 101;
+        for (int i = 0; i < count; ++i) {
+            const auto rank = MapGenHills::Hash(i, count, seed);
+            const double angle = phase + 2 * Pi * (i + .22 * (rank % 13) / 12.0) / count;
+            const double nx = std::cos(angle), ny = std::sin(angle);
+            const double reach = ray(nx, ny, datum_);
+            const double x = nx * reach, y = ny * reach;
+            const double dx = field(x + 1, y) - field(x - 1, y);
+            const double dy = field(x, y + 1) - field(x, y - 1);
+            const double normal = std::hypot(dx, dy);
+            if (normal < .01) continue;
+            const bool bay = (i + seed) % 3 != 1;
+            const double depth = (6.7 + ((rank >> 8) % 6)) * (.66 + .34 * strength_)
+                * (1.0+room*(.16+.045*((rank>>22)%8)));
+            const double width = (2.9 + ((rank >> 16) % 6) * .21) * (.79 + .21 * strength_)
+                * (1.0+room*(.18+.05*((rank>>5)%7)));
+            const MapGenLandformOutline::Bend shape(depth,width,rank);
+            folds_.push_back({x,y,dx/normal,dy/normal,(std::max)(17.0,shape.Extent()+1.0),bay,shape});
+        }
+    }
+
+    double Distance(double x, double y, double base) const {
+        if (folds_.empty()) return base;
+        double distance = base - datum_;
+        for (const auto& fold : folds_) {
+            const double dx = x - fold.x, dy = y - fold.y;
+            if (std::abs(dx) > fold.reach || std::abs(dy) > fold.reach) continue;
+            const double u = -dx * fold.ny + dy * fold.nx;
+            const double v = (dx * fold.nx + dy * fold.ny) * (fold.bay ? -1 : 1);
+            const double change = fold.shape.Distance(u, v);
+            distance = fold.bay ? (std::max)(distance, -change) : (std::min)(distance, change);
+        }
+        return datum_ + distance + MapGenLandformOutline::BankDetail(x, y, strength_, seed_);
+    }
+};
+
 // A connected skeleton supplies the large-scale shape. Frontier noise alone
 // only roughens a circle, regardless of the lake's requested area.
 struct Shape {
@@ -11,8 +102,9 @@ struct Shape {
     std::vector<Arm> arms;
     double radius, cosine, sine;
     unsigned seed;
+    Bank bank;
 
-    Shape(int area, unsigned salt) : radius(std::sqrt(area / 3.141592653589793)), seed(salt) {
+    Shape(int area, unsigned salt, bool sculpt) : radius(std::sqrt(area / 3.141592653589793)), seed(salt) {
         const double angle = (salt % 6283) * .001;
         cosine = std::cos(angle); sine = std::sin(angle);
         const auto add = [&](double x, double y, double r) { arms.push_back({x, y, r}); };
@@ -24,9 +116,10 @@ struct Shape {
         case 4: add(-1.25, -.65, .52); add(1.2, .75, .7); add(-.5, 1.1, .4); break;
         default: add(-.85, -1.15, .7); add(1.35, -.25, .48); add(.45, 1.1, .72); break;
         }
+        if (sculpt) bank.Fit(area, salt, [&](double x, double y) { return ProfileDistance(x, y); });
     }
 
-    double Distance(int dx, int dy) const {
+    double ProfileDistance(double dx, double dy) const {
         const double x = (dx * cosine + dy * sine) / radius;
         const double y = (-dx * sine + dy * cosine) / radius;
         const double center = .28;
@@ -40,5 +133,7 @@ struct Shape {
         const double phase = (seed >> 20) * .017;
         return radius * (best + .09 * std::sin(x * 2.1 + phase) * std::sin(y * 2.7 - phase));
     }
+
+    double Distance(int dx, int dy) const { return bank.Distance(dx, dy, ProfileDistance(dx, dy)); }
 };
 }

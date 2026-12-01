@@ -17,11 +17,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-# The window drives the shipped command-line tool; the harness is only used by
-# preview.ps1 and the QA scripts.
-EXE = ROOT / 'MapGenerator/Release/MapGeneratorCli.exe'
-THEATER_INI_DIR = ROOT / 'MapGenerator/相关INI'
-TILE_ART_DIR = ROOT / 'Release/MapGenerator-master/Tile资源'
+# Reviews use the QA harness for per-map diagnostics and tile-family metadata.
+EXE = ROOT / 'MapGenerator/Release/PreviewHarness/QA/Win32/PreviewHarness.exe'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 LAND_TYPES = ('inland', 'mountainous', 'archipelago', 'continent', 'team-continent')
 DENSITY_FIELDS = ('water', 'cliffs', 'connectivity', 'vegetation', 'ore', 'slopes', 'roads', 'highways')
@@ -88,6 +85,9 @@ def _contour_style_notice(report: Path) -> tuple[str, list[str]]:
     labels = {
         'cliff_direction_run': ('同向长崖', 'Cliff length', '格'),
         'cliff_sustained_direction': ('崖线走势近直', 'Cliff direction score', '%'),
+        'cliff_broad_heading': ('崖线整体近直或呈单一弧线', 'Long straight or smooth cliff', '格'),
+        'cliff_medium_heading': ('中段崖线整体近直', 'Nearly straight cliff reach', '格'),
+        'cliff_tiny_enclosed_floor': ('悬崖封出过小凹坑', 'Enclosed cliff floor', '格'),
         'cliff_geometry_run': ('连续同形崖', 'Repeated cliff shape', '片'),
         'shore_pattern_run': ('周期重复岸线', 'Repeated shore pattern', '格'),
         'shore_direction_run': ('同向长岸', 'Shore length', '格'),
@@ -95,6 +95,8 @@ def _contour_style_notice(report: Path) -> tuple[str, list[str]]:
         'cliff_pattern_run': ('周期重复崖线', 'Repeated cliff pattern', '格'),
         'shore_geometry_run': ('连续同形岸', 'Repeated shore shape', '片'),
         'cliff_corner_repeat': ('周期重复崖角', 'Repeated cliff corner pair', '组'),
+        'cliff_horizontal_repeat': ('重复横向崖面', 'Repeated horizontal cliff face', '片'),
+        'cliff_water_horizontal_repeat': ('重复横向水崖', 'Repeated horizontal water cliff face', '片'),
         'shore_corner_repeat': ('周期重复岸角', 'Repeated shore corner pair', '组'),
     }
     try:
@@ -207,15 +209,13 @@ def run_batch(settings, seeds, workers, output, emit, stop, *, random_fields=(),
             else:
                 emit(index, 'generate', f'Generating seed {seed}')
                 args = [str(executable), '--out', str(folder), '--label', 'map', '--save-map',
-                        '--user-seed', str(seed), '--width', str(settings.width), '--height', str(settings.height),
+                        '--seed', str(seed), '--width', str(settings.width), '--height', str(settings.height),
                         '--land', settings.land, '--theater', 'temperate', '--water', str(settings.water),
                         '--cliffs', str(settings.cliffs), '--connectivity', str(settings.connectivity),
                         '--veg', str(settings.vegetation), '--ore', str(settings.ore),
                         '--slopes', str(settings.slopes), '--roads', str(settings.roads),
                         '--highways', str(settings.highways), '--tech', str(int(settings.tech)),
-                        '--players', str(settings.players), '--start-area', str(settings.starting_area),
-                        '--game-ini', str(THEATER_INI_DIR), '--tile-art', str(TILE_ART_DIR),
-                        '--state', str(state), '--json', str(folder / 'map.json')]
+                        '--players', str(settings.players), '--start-area', str(settings.starting_area)]
                 started = time.monotonic()
                 code = child(args, folder, 'generate')
                 generation_ms = round((time.monotonic() - started) * 1000)

@@ -8,32 +8,45 @@ namespace MapGeneratorGui
     /// <summary>
     /// The window's own INI: the language, the parameter panel and the batch
     /// rows, stored next to the executable as MapGeneratorGUI.ini so the next
-    /// start continues with the same values. Read and write errors are ignored:
-    /// a missing or broken file simply means "defaults".
+    /// start continues with the same values. Missing values use defaults.
     /// </summary>
     internal sealed class GuiSettings
     {
-        /// <summary>Keys in the order the eight density sliders are created in.</summary>
+        internal const int DensityCount = 10;
+
+        /// <summary>Keys in the order the density sliders are created in.</summary>
         private static readonly string[] DensityNames =
         {
-            "Ore", "Slopes", "Vegetation", "Roads", "Water", "Highways", "Cliffs", "Connectivity"
+            "Ore", "Slopes", "Vegetation", "Roads", "Water", "Highways", "Cliffs", "Connectivity",
+            "SurfaceDensity", "Wetness"
         };
 
         public string Language = "zh";
+        public bool ShowDetailedWarnings;
         public int Terrain;
+        public string Theater = "temperate";
+        public string TimeOfDay = MapSettings.RandomChoice;
         public int Width = 80;
         public int Height = 120;
+        public bool RandomSize;
         public int Players = 4;
         public int StartArea = 400;
         public bool Tech;
-        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100 };
-        public bool[] Random = new bool[8];
+        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50 };
+        public bool[] Random = new bool[DensityCount];
         public bool AllRandom;
         public bool RandomSeed = true;
         public string Seed = "0";
         public int Count = 1;
         public int Workers = 1;
-        public string Output = "";
+        public bool FullMap;
+        public bool EmphasizeOre;
+        public bool MarkPlayers;
+        public bool FrameMode;
+        public string RenderFormat = "jpg";
+        public string EditorDirectory = "";
+        public string GameDirectory = "";
+        public string Output;
 
         public static string DefaultPath
         {
@@ -78,15 +91,19 @@ namespace MapGeneratorGui
         {
             var text = new StringBuilder();
             text.Append("; MapGeneratorGUI - the window's own settings.\r\n");
-            text.Append("; Written when the window closes; delete it for the defaults.\r\n\r\n");
+            text.Append("; Saved automatically when settings change.\r\n\r\n");
 
             text.Append("[Window]\r\n");
-            text.Append("Language=").Append(Language == "en" ? "en" : "zh").Append("\r\n\r\n");
+            text.Append("Language=").Append(Language == "en" ? "en" : "zh").Append("\r\n");
+            text.Append("ShowDetailedWarnings=").Append(ShowDetailedWarnings ? "true" : "false").Append("\r\n\r\n");
 
             text.Append("[Map]\r\n");
             text.Append("Terrain=").Append(Terrain).Append("\r\n");
+            text.Append("Theater=").Append(Theater).Append("\r\n");
+            text.Append("Lighting=").Append(TimeOfDay).Append("\r\n");
             text.Append("Width=").Append(Width).Append("\r\n");
             text.Append("Height=").Append(Height).Append("\r\n");
+            text.Append("RandomSize=").Append(RandomSize ? 1 : 0).Append("\r\n");
             text.Append("Players=").Append(Players).Append("\r\n");
             text.Append("StartArea=").Append(StartArea).Append("\r\n");
             text.Append("Tech=").Append(Tech ? 1 : 0).Append("\r\n\r\n");
@@ -107,18 +124,40 @@ namespace MapGeneratorGui
             text.Append("Count=").Append(Count).Append("\r\n");
             text.Append("Workers=").Append(Workers).Append("\r\n\r\n");
 
+            text.Append("[Render]\r\n");
+            text.Append("FullMap=").Append(FullMap ? 1 : 0).Append("\r\n");
+            text.Append("EmphasizeOre=").Append(EmphasizeOre ? 1 : 0).Append("\r\n");
+            text.Append("MarkPlayers=").Append(MarkPlayers ? 1 : 0).Append("\r\n");
+            text.Append("FrameMode=").Append(FrameMode ? 1 : 0).Append("\r\n");
+            text.Append("Format=").Append(RenderFormat).Append("\r\n\r\n");
+
+            text.Append("[Assets]\r\n");
+            text.Append("Editor=").Append(EditorDirectory).Append("\r\n");
+            text.Append("Game=").Append(GameDirectory).Append("\r\n\r\n");
+
             text.Append("[Output]\r\n");
             text.Append("Folder=").Append(Output ?? "").Append("\r\n");
 
+            var destination = Path.GetFullPath(path);
+            var folder = Path.GetDirectoryName(destination);
+            Directory.CreateDirectory(folder);
+            var temporary = Path.Combine(folder, Path.GetRandomFileName());
+            var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             try
             {
-                var folder = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(folder))
-                    Directory.CreateDirectory(folder);
-                File.WriteAllText(path, text.ToString(), new UTF8Encoding(false));
+                using (stream)
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                    writer.Write(text.ToString());
+
+                if (File.Exists(destination))
+                    File.Replace(temporary, destination, null);
+                else
+                    File.Move(temporary, destination);
             }
-            catch (Exception)
+            finally
             {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
             }
         }
 
@@ -128,16 +167,27 @@ namespace MapGeneratorGui
             {
                 if (key.Equals("Language", StringComparison.OrdinalIgnoreCase))
                     Language = value.Equals("en", StringComparison.OrdinalIgnoreCase) ? "en" : "zh";
+                else if (key.Equals("ShowDetailedWarnings", StringComparison.OrdinalIgnoreCase))
+                    ShowDetailedWarnings = Flag(value);
                 return;
             }
             if (section.Equals("Map", StringComparison.OrdinalIgnoreCase))
             {
                 if (key.Equals("Terrain", StringComparison.OrdinalIgnoreCase))
                     Terrain = Int(value, Terrain);
+                else if (key.Equals("Theater", StringComparison.OrdinalIgnoreCase))
+                {
+                    var theater = value.ToLowerInvariant();
+                    Theater = theater == "snow" || theater == MapSettings.RandomChoice ? theater : "temperate";
+                }
+                else if (key.Equals("Lighting", StringComparison.OrdinalIgnoreCase))
+                    TimeOfDay = value.ToLowerInvariant();
                 else if (key.Equals("Width", StringComparison.OrdinalIgnoreCase))
                     Width = Int(value, Width);
                 else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase))
                     Height = Int(value, Height);
+                else if (key.Equals("RandomSize", StringComparison.OrdinalIgnoreCase))
+                    RandomSize = Flag(value);
                 else if (key.Equals("Players", StringComparison.OrdinalIgnoreCase))
                     Players = Int(value, Players);
                 else if (key.Equals("StartArea", StringComparison.OrdinalIgnoreCase))
@@ -162,7 +212,7 @@ namespace MapGeneratorGui
                     AllRandom = Flag(value);
                 else if (key.Equals("RandomSeed", StringComparison.OrdinalIgnoreCase))
                     RandomSeed = Flag(value);
-                else if (key.Equals("Seed", StringComparison.OrdinalIgnoreCase) && value.Length > 0)
+                else if (key.Equals("Seed", StringComparison.OrdinalIgnoreCase))
                     Seed = value;
                 return;
             }
@@ -172,6 +222,28 @@ namespace MapGeneratorGui
                     Count = Int(value, Count);
                 else if (key.Equals("Workers", StringComparison.OrdinalIgnoreCase))
                     Workers = Int(value, Workers);
+                return;
+            }
+            if (section.Equals("Render", StringComparison.OrdinalIgnoreCase))
+            {
+                if (key.Equals("FullMap", StringComparison.OrdinalIgnoreCase))
+                    FullMap = Flag(value);
+                else if (key.Equals("EmphasizeOre", StringComparison.OrdinalIgnoreCase))
+                    EmphasizeOre = Flag(value);
+                else if (key.Equals("MarkPlayers", StringComparison.OrdinalIgnoreCase))
+                    MarkPlayers = Flag(value);
+                else if (key.Equals("FrameMode", StringComparison.OrdinalIgnoreCase))
+                    FrameMode = Flag(value);
+                else if (key.Equals("Format", StringComparison.OrdinalIgnoreCase))
+                    RenderFormat = value.Equals("png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpg";
+                return;
+            }
+            if (section.Equals("Assets", StringComparison.OrdinalIgnoreCase))
+            {
+                if (key.Equals("Editor", StringComparison.OrdinalIgnoreCase))
+                    EditorDirectory = value;
+                else if (key.Equals("Game", StringComparison.OrdinalIgnoreCase))
+                    GameDirectory = value;
                 return;
             }
             if (section.Equals("Output", StringComparison.OrdinalIgnoreCase) &&

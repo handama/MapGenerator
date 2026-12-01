@@ -1,4 +1,4 @@
-﻿// Native island rings measured from complete, audited temperate layouts.
+// Native island rings measured from complete, audited temperate layouts.
 // Coordinates are local to the upper-left corner of the plan. C/W/S/R
 // identify cliff, wet cliff, shore and ramp slots in the active theatre.
 // The floor rows describe only uncovered cells: H is the upper floor,
@@ -34,7 +34,7 @@ static const IslandRecipe raisedIslandRecipes[] = {
         "...HHHHHHHHHHHH.......", ".....HHHHHHHHH..b.....", "......HHHHH....b......",
         "........HH....bb......", ".........H..bb........", "......................",
         "......................", "......................", "......................",
-    }},
+    }, {8,7,9,6,10,11}},
     // s1714244698, Water70, origin (88, 136).
     {IslandSide::South, {
         { 7,  0, S, 24}, { 9,  0, S, 20}, {10,  0, S, 20}, {11,  0, S, 18},
@@ -123,30 +123,6 @@ static const IslandRecipe raisedIslandRecipes[] = {
         "....HHHHHHHHHHHH..bb....", "..HHHHHHHHHHHHHH...b....", "..HHH..HH..33..H..b.....",
         "..HH.......22....bb.....", "..H..bb....11...bb......", "....bbbbb..00..bbb......",
         "........bbbbbbb.........", "........bbbbb...........", "........................",
-        "........................", "........................", "........................",
-    }, {9,8,10}, 2},
-    // The reference reflected across the map axes using matching TMP frames and ports.
-    {IslandSide::East, {
-        {12,  1, C, 27}, {14,  1, C, 23}, {16,  1, W, 21}, { 6,  3, C, 28},
-        { 8,  3, C, 23}, {10,  3, C, 23}, {12,  3, C, 33}, {16,  3, C, 34},
-        {17,  3, W, 25}, {15,  4, C,  9}, {18,  4, S,  9}, { 6,  5, C, 35},
-        {14,  5, C, 34}, {14,  6, C, 19}, {18,  6, S, 35}, {20,  6, S, 15},
-        { 5,  7, C, 31}, { 1,  8, C, 27}, { 3,  8, C, 23}, {14,  8, R,  4},
-        {20,  8, S,  9}, { 1, 10, W,  1}, {20, 10, S,  9}, { 3, 11, C, 39},
-        { 3, 12, C, 35}, {20, 12, S, 12}, {14, 13, R,  3}, {19, 13, S, 13},
-        { 3, 14, W,  1}, { 5, 15, C, 39}, {18, 15, S, 13}, { 5, 16, W,  1},
-        {12, 16, C, 34}, {13, 16, C, 39}, {14, 16, C,  9}, { 7, 17, W,  3},
-        {11, 17, C,  9}, {13, 17, C,  2}, {18, 17, S, 12}, { 9, 18, C, 39},
-        {10, 18, C, 34}, {16, 18, S,  6}, {18, 18, S,  7}, { 9, 19, W,  2},
-        {10, 19, W, 24}, {14, 19, S,  6}, {11, 20, S,  1}, {13, 20, S,  4},
-    }, {
-        "........................", "........................", ".............HHHH.......",
-        ".............HHH........", "........HHHHHHH..b......", ".......HHHHHHH..bb......",
-        ".......HHHHHHH..bb......", ".......HHHHHHHH..b......", "......HHHHHHHHH..bbb....",
-        "..HHHHHHHHHHHH....bb....", "..HHHHHHHHHHHH....bb....", "....HHHHHHHHHH3210bb....",
-        "....HHHHHHHHHH3210bb....", "....HHHHHHHHHH....b.....", "....HHHHHHHHHH....b.....",
-        "......HHHHHHHHH..b......", "......HHHHHH....bb......", "........HHH....bbb......",
-        "............b.bb........", "...........bbb..........", "........................",
         "........................", "........................", "........................",
     }, {9,8,10}, 2},
     // s3728115481, Water90, origin (126, 141).

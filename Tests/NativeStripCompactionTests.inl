@@ -57,6 +57,28 @@
         Check(map->GenerateMapBody(cfg), "the six-cell strip uses the actual native theater");
         const auto theater = map->CaptureTerrainConnections();
         constexpr int datum = 2;
+        {
+            Snapshot bank;
+            bank.shapes = theater.shapes;
+            const int shore = map->shorePieces_;
+            const Placement first{100,120,shore+11,datum,true};
+            const Placement second{100,121,shore+11,datum,true};
+            for (const auto& piece : {first,second})
+                for (const auto& frame : bank.shapes.at(piece.tile).frames)
+                    bank.cells[{piece.x+frame.x,piece.y+frame.y}] = {piece.tile,frame.sub,datum+frame.z,frame.ramp};
+            auto& deck = bank.cells.at({101,121});
+            deck.overlay = MapGenBridgeTiles::PavedHighX;
+            deck.overlayData = 2;
+            deck.locked = true;
+            Check(!ReframeNativeStrip(bank,{first,second},{{100,120,shore+8,datum,true}},false),
+                "ordinary strip fitting cannot change a reserved bridge bank");
+            bool merged = false;
+            for (int tile = shore+8; tile <= shore+10 && !merged; ++tile)
+                merged = ReframeNativeStrip(bank,{first,second},{{100,120,tile,datum,true}},true);
+            Check(merged && deck.locked && deck.overlay == MapGenBridgeTiles::PavedHighX
+                && deck.overlayData == 2 && deck.level == datum,
+                "surface-equivalent shoreline art preserves a raised highway deck and its frame");
+        }
         ForCells(*map, [&](MapCell* cell, int x, int) {
             cell->IsoTileTypeIndex = map->clearTileIndex_;
             cell->Height = cell->SlopeIndex = 0;

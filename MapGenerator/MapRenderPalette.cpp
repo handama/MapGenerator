@@ -4,9 +4,8 @@
 // ============================================================================
 // MapRenderPalette.cpp - lighting, palette remap and house colour.
 //
-// Port of FA2sp\Miscs\Palettes.cpp for the software drawing path. The
-// quantisations (mult = int(clamp(...) * 256), dst = (src * mult) >> 8) are what
-// makes the output match the editor pixel for pixel, so they are kept verbatim.
+// The scene supplies RGB gains. The software palette cache stores each gain
+// in 1/256 steps and applies it with (src * mult) >> 8.
 // ============================================================================
 
 #include "MapRenderPalette.h"
@@ -159,58 +158,25 @@ size_t PaletteManager::KeyHash::operator()(const Key& key) const noexcept
     return h;
 }
 
-PaletteManager::PaletteManager(const Lighting& lighting, const ObjectRules& rules, int lightingMode)
-    : lighting_(lighting), rules_(rules), lightingMode_(lightingMode)
+PaletteManager::PaletteManager(const Lighting& lighting, const ObjectRules& rules, int lightingMode,
+                               bool tintUnitColor)
+    : lighting_(lighting), rules_(rules), lightingMode_(lightingMode), tintUnitColor_(tintUnitColor)
 {
 }
 
 PaletteManager::Mults PaletteManager::AdjustLighting(CellLocation location, bool tint, int extraLightType) const
 {
-    // LightingPalette::AdjustLighting
-    const LampTint lamp = ApplyLamp(location.x, location.y);
-    Mults out;
-    if (extraLightType != 6)
-        out.ambient = lighting_.ambient + lamp.ambient - lighting_.ground + lighting_.level * location.height;
-    else
-        out.ambient = lighting_.ambient - lighting_.ground + lighting_.level * location.height;
-
-    if (extraLightType == 0)
-        out.ambient += rules_.extraUnitLight;
-    else if (extraLightType == 1)
-        out.ambient += rules_.extraInfantryLight;
-    else if (extraLightType == 2)
-        out.ambient += rules_.extraAircraftLight;
-
-    // Diagnostic: RMG_RENDER_AMBIENT_BIAS adds a constant to the ambient so the
-    // global brightness can be swept against the reference without rebuilding.
-    if (const char* bias = std::getenv("RMG_RENDER_AMBIENT_BIAS"))
-        out.ambient += static_cast<float>(std::atof(bias));
-
-    if (tint)
+    float extraLight = 0.0f;
+    switch (extraLightType)
     {
-        if (extraLightType >= 0 && extraLightType != 4)
-        {
-            // Lamps do not tint unit / infantry / aircraft / building RGB.
-            out.red = lighting_.red;
-            out.green = lighting_.green;
-            out.blue = lighting_.blue;
-        }
-        else
-        {
-            // Lamp colour enters in relative form: a neutral Light*Tint of 1.0
-            // contributes nothing, so only the ambient term lights the cell.
-            out.red = lighting_.red + lamp.red;
-            out.green = lighting_.green + lamp.green;
-            out.blue = lighting_.blue + lamp.blue;
-        }
+    case 0: extraLight = rules_.extraUnitLight; break;
+    case 1: extraLight = rules_.extraInfantryLight; break;
+    case 2: extraLight = rules_.extraAircraftLight; break;
     }
-    else
-    {
-        out.red = 1.0f;
-        out.green = 1.0f;
-        out.blue = 1.0f;
-    }
-    return out;
+
+    return MapLighting::EvaluateCell(lighting_.ambient, lighting_.ground, lighting_.level,
+        location.height, {lighting_.red, lighting_.green, lighting_.blue},
+        ApplyLamp(location.x, location.y), tint, extraLightType, extraLight, lightingMode_ == 31001);
 }
 
 const Bgr* PaletteManager::RemapableColors(Bgr color)
@@ -248,21 +214,14 @@ const Bgr* PaletteManager::RemapableColors(Bgr color)
     return cache.data();
 }
 
-const Palette* PaletteManager::GetOrCreate(const Palette* origin, const Bgr* remapped, float rMult,
-                                           float gMult, float bMult, float ambient, bool isObject,
-                                           uint8_t r, uint8_t g, uint8_t b)
+const Palette* PaletteManager::GetOrCreate(const Palette* origin, const Bgr* remapped, const Mults& mults,
+                                           bool isObject, uint8_t r, uint8_t g, uint8_t b)
 {
-    // PaletteCache::GetOrCreate. The key stores the quantised multipliers, so
-    // two calls that look different but quantise the same share one palette.
-    const float rf = std::clamp(rMult * ambient, 0.0f, 2.0f);
-    const float gf = std::clamp(gMult * ambient, 0.0f, 2.0f);
-    const float bf = std::clamp(bMult * ambient, 0.0f, 2.0f);
-
     Key key;
     key.origin = origin;
-    key.r = static_cast<uint16_t>(rf * 256.0f);
-    key.g = static_cast<uint16_t>(gf * 256.0f);
-    key.b = static_cast<uint16_t>(bf * 256.0f);
+    key.r = static_cast<uint16_t>(std::clamp(mults.red, 0.0f, 2.0f) * 256.0f);
+    key.g = static_cast<uint16_t>(std::clamp(mults.green, 0.0f, 2.0f) * 256.0f);
+    key.b = static_cast<uint16_t>(std::clamp(mults.blue, 0.0f, 2.0f) * 256.0f);
     key.isObject = static_cast<uint8_t>(isObject);
     key.colorR = r;
     key.colorG = g;
@@ -322,8 +281,7 @@ const Palette* PaletteManager::Lookup(const Palette* origin, const Bgr& color, b
         base = origin->Data;
     }
 
-    return GetOrCreate(origin, base, mults.red, mults.green, mults.blue, mults.ambient, isObject,
-                       color.R, color.G, color.B);
+    return GetOrCreate(origin, base, mults, isObject, color.R, color.G, color.B);
 }
 
 const Palette* PaletteManager::GetPalette(const Palette* origin, Bgr color, bool remap)
@@ -348,14 +306,7 @@ const Palette* PaletteManager::GetObjectPalette(const Palette* origin, Bgr color
         isopal = false;
     }
 
-    bool tintRGB = true;
-    // Normal lighting does not tint unit RGB.
-    if (remap && lightingMode_ == 31001 && extraLightType != 4)
-        tintRGB = false;
-    else if (lightingMode_ == 31001 && extraLightType == 5)
-        tintRGB = false;
-    else if (extraLightType == 6)
-        tintRGB = false;
+    const bool tintRGB = MapLighting::TintObject(remap, extraLightType, lightingMode_ == 31001, tintUnitColor_);
 
     Mults mults;
     if (lighting_.enabled)
@@ -416,60 +367,21 @@ LampTint PaletteManager::ApplyLamp(int x, int y) const
 void PaletteManager::CalculateMapLamps(const std::vector<LampSource>& sources, int width, int height,
                                        int wph, int lightingMode, std::vector<LampTint>& out)
 {
-    // LightingSourceTint::CalculateMapLamps
-    constexpr float TOLERANCE = 0.001f;
-    (void)TOLERANCE;
-
     out.assign(static_cast<size_t>(wph) * static_cast<size_t>(wph), LampTint{});
+    if (sources.empty())
+        return;
 
-    for (int x = 0; x < wph; ++x)
+    const bool gameLighting = lightingMode == 31001;
+    for (int y = 0; y < wph; ++y)
     {
-        for (int y = 0; y < wph; ++y)
+        for (int x = 0; x < wph; ++x)
         {
             if (!IsCoordInMap(x, y, width, height))
                 continue;
-            LampTint& ret = out[static_cast<size_t>(x) + static_cast<size_t>(y) * static_cast<size_t>(wph)];
-            ret.red = 0.0f;
-            ret.green = 0.0f;
-            ret.blue = 0.0f;
-            ret.ambient = 0.0f;
-            ret.effectSum = 0.0f;
 
-            for (const LampSource& ls : sources)
-            {
-                const float sqX = (x - ls.centerX) * (x - ls.centerX);
-                const float sqY = (y - ls.centerY) * (y - ls.centerY);
-                const float distanceSquare = sqX + sqY;
-
-                if ((0 < ls.lightVisibility) &&
-                    (distanceSquare * 65536 < static_cast<float>(ls.lightVisibility) * ls.lightVisibility))
-                {
-                    const float distUnits = 256.0f * std::sqrt(distanceSquare);
-                    const float lsEffect = (ls.lightVisibility > distUnits)
-                                               ? (ls.lightVisibility - distUnits) / ls.lightVisibility
-                                               : 0.0f;
-                    switch (lightingMode)
-                    {
-                    case 31002:   // lightning storm: colour does not apply
-                    case 31003:   // dominator: colour does not apply
-                    {
-                        float maxTint = 0.0f;
-                        if (ls.lightRedTint > maxTint) maxTint = ls.lightRedTint;
-                        if (ls.lightBlueTint > maxTint) maxTint = ls.lightBlueTint;
-                        if (ls.lightGreenTint > maxTint) maxTint = ls.lightGreenTint;
-                        ret.ambient += lsEffect * (maxTint * 0.5f + ls.lightIntensity);
-                        break;
-                    }
-                    default:
-                        ret.ambient += lsEffect * ls.lightIntensity;
-                        ret.red += lsEffect * ls.lightRedTint;
-                        ret.blue += lsEffect * ls.lightBlueTint;
-                        ret.green += lsEffect * ls.lightGreenTint;
-                        ret.effectSum += lsEffect;
-                        break;
-                    }
-                }
-            }
+            auto& sum = out[static_cast<size_t>(x) + static_cast<size_t>(y) * static_cast<size_t>(wph)];
+            for (const auto& source : sources)
+                MapLighting::AccumulateLamp(sum, source, x, y, gameLighting);
         }
     }
 }

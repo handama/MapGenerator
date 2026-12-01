@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -9,10 +10,16 @@ namespace MapGeneratorGui
     /// <summary>The controls the window collects, in the CLI's vocabulary.</summary>
     internal sealed class MapSettings
     {
-        /// <summary>Densities the window rolls per map instead of using the value.</summary>
-        public readonly bool[] DensityRandom = new bool[8];
+        public const string RandomChoice = "random";
 
-        public bool AnyRandomDensity
+        // Each entry represents a 20% chance.
+        private static readonly string[] RandomLandChoices =
+            { "inland", "inland", "archipelago", "continent", "team-continent" };
+
+        /// <summary>Densities the window rolls per map instead of using the value.</summary>
+        public readonly bool[] DensityRandom = new bool[GuiSettings.DensityCount];
+
+        private bool AnyRandomDensity
         {
             get
             {
@@ -25,13 +32,22 @@ namespace MapGeneratorGui
             }
         }
 
-        public MapSettings WithRandomDensities(Random rng)
+        public MapSettings ForSeed(uint seed)
         {
+            var randomLand = Land == RandomChoice;
+            var randomTheater = Theater == RandomChoice;
+            var randomDensity = AnyRandomDensity;
+            if (!randomLand && !randomTheater && !randomDensity)
+                return this;
+
             var copy = new MapSettings
             {
                 Land = Land,
+                Theater = Theater,
+                TimeOfDay = TimeOfDay,
                 Width = Width,
                 Height = Height,
+                RandomSize = RandomSize,
                 Water = Water,
                 Cliffs = Cliffs,
                 Connectivity = Connectivity,
@@ -40,17 +56,43 @@ namespace MapGeneratorGui
                 Slopes = Slopes,
                 Roads = Roads,
                 Highways = Highways,
+                SurfaceDensity = SurfaceDensity,
+                Wetness = Wetness,
                 Tech = Tech,
                 Players = Players,
-                StartingArea = StartingArea
+                StartingArea = StartingArea,
+                FullMap = FullMap,
+                EmphasizeOre = EmphasizeOre,
+                MarkPlayers = MarkPlayers,
+                FrameMode = FrameMode,
+                RenderFormat = RenderFormat,
+                EditorDirectory = EditorDirectory,
+                GameDirectory = GameDirectory
             };
             Array.Copy(DensityRandom, copy.DensityRandom, DensityRandom.Length);
+            // Seed each dropdown separately from the density rolls.
+            if (randomLand)
+            {
+                var landRng = new Random(unchecked((int)(seed ^ 0x6C616E64u)));
+                copy.Land = RandomLandChoices[landRng.Next(RandomLandChoices.Length)];
+            }
+            if (randomTheater)
+            {
+                var theaterRng = new Random(unchecked((int)(seed ^ 0x74686561u)));
+                copy.Theater = theaterRng.Next(2) == 0 ? "temperate" : "snow";
+            }
+            if (!randomDensity)
+                return copy;
+
             var values = new[] { copy.Ore, copy.Slopes, copy.Vegetation, copy.Roads,
-                                 copy.Water, copy.Highways, copy.Cliffs, copy.Connectivity };
+                                 copy.Water, copy.Highways, copy.Cliffs, copy.Connectivity,
+                                 copy.SurfaceDensity, copy.Wetness };
+            var rng = new Random(unchecked((int)seed));
             for (var i = 0; i < values.Length; ++i)
             {
+                int rolled = rng.Next(0, 101);
                 if (DensityRandom[i])
-                    values[i] = rng.Next(0, 101);
+                    values[i] = rolled;
             }
             copy.Ore = values[0];
             copy.Slopes = values[1];
@@ -60,12 +102,17 @@ namespace MapGeneratorGui
             copy.Highways = values[5];
             copy.Cliffs = values[6];
             copy.Connectivity = values[7];
+            copy.SurfaceDensity = values[8];
+            copy.Wetness = values[9];
             return copy;
         }
 
         public string Land = "inland";
+        public string Theater = "temperate";
+        public string TimeOfDay = RandomChoice;
         public int Width = 80;
         public int Height = 120;
+        public bool RandomSize;
         public int Water = 31;
         public int Cliffs = 100;
         public int Connectivity = 100;
@@ -74,9 +121,23 @@ namespace MapGeneratorGui
         public int Slopes = 83;
         public int Roads = 100;
         public int Highways;
+        public int SurfaceDensity = 50;
+        public int Wetness = 50;
         public bool Tech;
         public int Players = 4;
         public int StartingArea = 400;
+        public bool FullMap;
+        public bool EmphasizeOre;
+        public bool MarkPlayers;
+        public bool FrameMode;
+        public string RenderFormat = "jpg";
+        public string EditorDirectory = "";
+        public string GameDirectory = "";
+
+        public string PreviewPath(string stem)
+        {
+            return stem + "." + RenderFormat;
+        }
     }
 
     internal sealed class MapOutcome
@@ -85,30 +146,31 @@ namespace MapGeneratorGui
         public MapSettings Settings;
         public string Folder = "";
         public string MapFile = "";
-        public string RadarFile = "";
         /// <summary>The isometric picture of the map, empty when it was not drawn.</summary>
         public string RenderFile = "";
         public bool Succeeded;
         public string Status = "失败";
         public string Detail = "";
+        public readonly List<string> ShoreWarnings = new List<string>();
+        public readonly List<string> CliffWarnings = new List<string>();
+        public readonly List<string> OtherQualityWarnings = new List<string>();
+        public int ShoreRepeatSlot, ShoreRepeatLength;
+        public string FallbackMode = "";
+        public string FallbackReason = "";
+        public int? FallbackStartArea;
+        public int? ExitCode;
         public long Milliseconds;
         public int HardErrors;
         public string Terrain = "";
+        public string TimeOfDay = "";
+        public int MapWidth, MapHeight;
     }
 
-    /// <summary>
-    /// Where the tool and its data live. The build tree puts the window in
-    /// MapGenerator\Release\, a shipped copy has the data next to the exe, and
-    /// both are found from the executable's own folder.
-    /// </summary>
     internal static class Paths
     {
-        private const string RuleFolder = "\u76f8\u5173INI";     // 相关INI
-        private const string TileFolder = "Tile\u8d44\u6e90";     // Tile资源
-
         public static string ExeDirectory
         {
-            get { return AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'); }
+            get { return AppDomain.CurrentDomain.BaseDirectory; }
         }
 
         public static string CliExecutable
@@ -116,74 +178,8 @@ namespace MapGeneratorGui
             get { return Path.Combine(ExeDirectory, "MapGeneratorCli.exe"); }
         }
 
-        public static string RepositoryRoot()
-        {
-            var directory = new DirectoryInfo(ExeDirectory);
-            for (var depth = 0; depth < 4 && directory != null; ++depth, directory = directory.Parent)
-            {
-                var candidate = Path.Combine(directory.FullName, "MapGenerator", RuleFolder);
-                if (Directory.Exists(candidate))
-                    return directory.FullName;
-            }
-            return null;
-        }
-
-        public static string GameIniDirectory()
-        {
-            var root = RepositoryRoot();
-            if (root != null)
-                return Path.Combine(root, "MapGenerator", RuleFolder);
-
-            var beside = Path.Combine(ExeDirectory, RuleFolder);
-            if (Directory.Exists(beside))
-                return beside;
-
-            var parent = Path.GetDirectoryName(ExeDirectory);
-            if (parent != null)
-            {
-                var one = Path.Combine(parent, RuleFolder);
-                if (Directory.Exists(one))
-                    return one;
-                var grand = Path.GetDirectoryName(parent);
-                if (grand != null)
-                {
-                    var two = Path.Combine(grand, RuleFolder);
-                    if (Directory.Exists(two))
-                        return two;
-                }
-            }
-            return "";
-        }
-
-        public static string TileArtDirectory()
-        {
-            var root = RepositoryRoot();
-            if (root != null)
-            {
-                var art = Path.Combine(root, "Release", "MapGenerator-master", TileFolder);
-                if (Directory.Exists(art))
-                    return art;
-            }
-
-            var parent = Path.GetDirectoryName(ExeDirectory);
-            if (parent != null)
-            {
-                var grand = Path.GetDirectoryName(parent);
-                if (grand != null)
-                {
-                    var shipped = Path.Combine(grand, TileFolder);
-                    if (Directory.Exists(shipped))
-                        return shipped;
-                }
-            }
-            return "";
-        }
-
         public static string DefaultOutputDirectory()
         {
-            var root = RepositoryRoot();
-            if (root != null)
-                return Path.Combine(root, "MapGenerator", "Release", "Maps");
             return Path.Combine(ExeDirectory, "Maps");
         }
     }
@@ -194,15 +190,22 @@ namespace MapGeneratorGui
     /// </summary>
     internal static class CliRunner
     {
-        public static string BuildArguments(string folder, uint seed, MapSettings settings)
+        public static string BuildArguments(string folder, string stem, uint seed, MapSettings settings)
         {
             var args = new StringBuilder();
-            args.Append("--out \"").Append(folder).Append("\" --label map");
+            args.Append("--out ").Append(QuotePath(folder)).Append(" --label ").Append(QuotePath(stem));
             args.Append(" --user-seed ").Append(seed);
-            args.Append(" --width ").Append(settings.Width);
-            args.Append(" --height ").Append(settings.Height);
+            if (settings.RandomSize)
+                args.Append(" --random-size");
+            else
+            {
+                args.Append(" --width ").Append(settings.Width);
+                args.Append(" --height ").Append(settings.Height);
+            }
             args.Append(" --land ").Append(settings.Land);
-            args.Append(" --theater temperate");
+            args.Append(" --theater ").Append(settings.Theater);
+            if (settings.TimeOfDay != MapSettings.RandomChoice)
+                args.Append(" --time ").Append(settings.TimeOfDay);
             args.Append(" --water ").Append(settings.Water);
             args.Append(" --cliffs ").Append(settings.Cliffs);
             args.Append(" --connectivity ").Append(settings.Connectivity);
@@ -211,37 +214,38 @@ namespace MapGeneratorGui
             args.Append(" --slopes ").Append(settings.Slopes);
             args.Append(" --roads ").Append(settings.Roads);
             args.Append(" --highways ").Append(settings.Highways);
+            args.Append(" --surface-density ").Append(settings.SurfaceDensity);
+            args.Append(" --wetness ").Append(settings.Wetness);
             args.Append(" --tech ").Append(settings.Tech ? 1 : 0);
             args.Append(" --players ").Append(settings.Players);
             args.Append(" --start-area ").Append(settings.StartingArea);
             args.Append(" --progress");
-            args.Append(" --radar \"").Append(Path.Combine(folder, "radar.png")).Append("\"");
-            // The picture the preview panel shows. The tool writes it after the
-            // map file and only warns when it cannot, so a batch never fails
-            // over an unavailable preview.
-            args.Append(" --render-preview \"").Append(Path.Combine(folder, "render.png")).Append("\"");
-
-            var ini = Paths.GameIniDirectory();
-            if (ini.Length > 0)
-                args.Append(" --game-ini \"").Append(ini).Append("\"");
-            var tiles = Paths.TileArtDirectory();
-            if (tiles.Length > 0)
-                args.Append(" --tile-art \"").Append(tiles).Append("\"");
+            args.Append(" --render-preview ").Append(QuotePath(settings.PreviewPath(Path.Combine(folder, stem))));
+            args.Append(settings.FullMap ? " --render-size full" : " --render-size localsize");
+            if (settings.EmphasizeOre)
+                args.Append(" --emphasize-ore");
+            if (settings.MarkPlayers)
+                args.Append(" --mark-players");
+            if (settings.FrameMode)
+                args.Append(" --frame-mode");
+            args.Append(" --fa2-root ").Append(QuotePath(settings.EditorDirectory));
+            args.Append(" --game-root ").Append(QuotePath(settings.GameDirectory));
             return args.ToString();
         }
 
-        public static MapOutcome Run(string folder, uint seed, MapSettings settings,
+        private static string QuotePath(string value)
+        {
+            var trailingBackslashes = value.Length - value.TrimEnd('\\').Length;
+            return "\"" + value + new string('\\', trailingBackslashes) + "\"";
+        }
+
+        public static MapOutcome Run(string folder, string stem, uint seed, MapSettings settings,
                                      Action<int> progress, StringBuilder log, CancellationToken token)
         {
+            settings = settings.ForSeed(seed);
             var outcome = new MapOutcome { Seed = seed, Folder = folder, Settings = settings };
-            if (!File.Exists(Paths.CliExecutable))
-            {
-                outcome.Detail = "找不到 " + Paths.CliExecutable;
-                return outcome;
-            }
-
-            Directory.CreateDirectory(folder);
-            var startInfo = new ProcessStartInfo(Paths.CliExecutable, BuildArguments(folder, seed, settings))
+            var arguments = BuildArguments(folder, stem, seed, settings);
+            var startInfo = new ProcessStartInfo(Paths.CliExecutable, arguments)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -251,10 +255,20 @@ namespace MapGeneratorGui
                 StandardErrorEncoding = Encoding.UTF8,
                 WorkingDirectory = Paths.ExeDirectory
             };
+            if (log != null)
+            {
+                log.AppendLine("WORKDIR " + QuotePath(startInfo.WorkingDirectory));
+                log.AppendLine("COMMAND " + QuotePath(startInfo.FileName) + " " + arguments);
+                log.AppendLine("STARTED at=" + DateTimeOffset.Now.ToString("O"));
+            }
 
             var watch = Stopwatch.StartNew();
+            var processStarted = false;
             try
             {
+                if (!File.Exists(startInfo.FileName))
+                    throw new FileNotFoundException("找不到 " + startInfo.FileName);
+                Directory.CreateDirectory(folder);
                 using (var process = new Process())
                 {
                     process.StartInfo = startInfo;
@@ -265,16 +279,18 @@ namespace MapGeneratorGui
                         // Progress records drive the bar; they are not worth a
                         // line in the per-map log file.
                         if (log != null && !e.Data.StartsWith("PROGRESS ", StringComparison.Ordinal))
-                            log.AppendLine(e.Data);
+                            lock (log)
+                                log.AppendLine(e.Data);
                         Interpret(e.Data, outcome, progress);
                     };
                     process.ErrorDataReceived += (sender, e) =>
                     {
                         if (e.Data != null && log != null)
-                            log.AppendLine("stderr: " + e.Data);
+                            lock (log)
+                                log.AppendLine("stderr: " + e.Data);
                     };
 
-                    process.Start();
+                    processStarted = process.Start();
                     process.BeginOutputReadLine();
                     process.BeginErrorReadLine();
 
@@ -293,6 +309,9 @@ namespace MapGeneratorGui
                         process.WaitForExit();
                     }
 
+                    outcome.ExitCode = process.ExitCode;
+                    if (process.ExitCode != 0)
+                        outcome.Succeeded = false;
                     if (!outcome.Succeeded && outcome.Detail.Length == 0)
                         outcome.Detail = "生成退出码 " + process.ExitCode;
                 }
@@ -302,9 +321,22 @@ namespace MapGeneratorGui
                 outcome.Succeeded = false;
                 outcome.Status = "失败";
                 outcome.Detail = error.GetType().Name + ": " + error.Message;
+                if (log != null)
+                    lock (log)
+                        log.AppendLine("ERROR " + outcome.Detail);
             }
-
-            outcome.Milliseconds = watch.ElapsedMilliseconds;
+            finally
+            {
+                outcome.Milliseconds = watch.ElapsedMilliseconds;
+                if (log != null)
+                {
+                    var exit = outcome.ExitCode.HasValue ? outcome.ExitCode.Value.ToString()
+                        : processStarted ? "unknown" : "not-started";
+                    lock (log)
+                        log.AppendLine("PROCESS exit=" + exit + " elapsed-ms=" + outcome.Milliseconds
+                                       + " finished-at=" + DateTimeOffset.Now.ToString("O"));
+                }
+            }
             return outcome;
         }
 
@@ -317,19 +349,61 @@ namespace MapGeneratorGui
                     progress(percent);
                 return;
             }
+            if (line.StartsWith("PARAM land=", StringComparison.Ordinal))
+            {
+                outcome.TimeOfDay = Value(line, " time=");
+                return;
+            }
             if (line.StartsWith("OUT ", StringComparison.Ordinal))
             {
                 outcome.MapFile = line.Substring(4).Trim();
                 return;
             }
-            if (line.StartsWith("RADAR ", StringComparison.Ordinal))
-            {
-                outcome.RadarFile = line.Substring(6).Trim();
-                return;
-            }
             if (line.StartsWith("PREVIEW ", StringComparison.Ordinal))
             {
                 outcome.RenderFile = line.Substring(8).Trim();
+                return;
+            }
+            if (line.StartsWith("WARN preview render failed: ", StringComparison.Ordinal))
+            {
+                outcome.Detail = line.Substring("WARN preview render failed: ".Length);
+                return;
+            }
+            const string cliffWarning = "WARN cliff-quality ";
+            if (line.StartsWith(cliffWarning, StringComparison.Ordinal))
+            {
+                outcome.CliffWarnings.Add(line.Substring(cliffWarning.Length));
+                return;
+            }
+            const string otherQualityWarning = "WARN terrain-quality ";
+            if (line.StartsWith(otherQualityWarning, StringComparison.Ordinal))
+            {
+                outcome.OtherQualityWarnings.Add(line.Substring(otherQualityWarning.Length));
+                return;
+            }
+            const string shoreWarning = "WARN shore-quality ";
+            if (line.StartsWith(shoreWarning, StringComparison.Ordinal))
+            {
+                outcome.ShoreWarnings.Add(line.Substring(shoreWarning.Length));
+                int slot, length;
+                if (Value(line, "code=") == "shore_geometry_run"
+                    && int.TryParse(Value(line, "slot="), out slot) && slot > 0
+                    && int.TryParse(Value(line, "actual="), out length) && length > outcome.ShoreRepeatLength)
+                {
+                    outcome.ShoreRepeatSlot = slot;
+                    outcome.ShoreRepeatLength = length;
+                }
+                return;
+            }
+            if (line.StartsWith("FALLBACK ", StringComparison.Ordinal))
+            {
+                outcome.FallbackMode = Value(line, "mode=");
+                int area;
+                if (int.TryParse(Value(line, "start-area="), out area))
+                    outcome.FallbackStartArea = area;
+                var start = line.IndexOf(" reason=", StringComparison.Ordinal);
+                if (start >= 0)
+                    outcome.FallbackReason = line.Substring(start + " reason=".Length);
                 return;
             }
             if (line.StartsWith("STATS ", StringComparison.Ordinal))
@@ -345,6 +419,8 @@ namespace MapGeneratorGui
                 outcome.Succeeded = true;
                 outcome.Status = "完成";
                 outcome.Terrain = Value(line, "terrain=");
+                int.TryParse(Value(line, "width="), out outcome.MapWidth);
+                int.TryParse(Value(line, "height="), out outcome.MapHeight);
                 return;
             }
             if (line.StartsWith("RESULT failed", StringComparison.Ordinal))

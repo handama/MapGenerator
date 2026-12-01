@@ -2,7 +2,7 @@
 #undef min
 #undef max
 // ============================================================================
-// MapRenderPng.cpp - PNG encoder.
+// GDI+ image export with the same JPEG quality as the editor.
 //
 // The renderer's framebuffer is 32bpp B,G,R,X (see MapRenderBlit.h). GDI+'s
 // 24bpp RGB bitmap keeps the same B,G,R byte order in memory, so the only work
@@ -48,11 +48,12 @@ bool GetEncoderClsid(const wchar_t* mime, CLSID* clsid)
 }
 }   // namespace
 
-bool WritePng(const std::wstring& path, int width, int height, const uint8_t* pixels, std::string* error)
+bool WriteRenderImage(const std::wstring& path, int width, int height, const uint8_t* pixels, int pitch,
+                      bool lossless, std::string* error)
 {
     if (error != nullptr)
         error->clear();
-    if (width <= 0 || height <= 0 || pixels == nullptr)
+    if (width <= 0 || height <= 0 || pixels == nullptr || pitch / 4 < width)
     {
         if (error != nullptr)
             *error = "invalid image dimensions";
@@ -64,7 +65,7 @@ bool WritePng(const std::wstring& path, int width, int height, const uint8_t* pi
     std::vector<BYTE> rows(static_cast<size_t>(stride) * static_cast<size_t>(height), 0);
     for (int y = 0; y < height; ++y)
     {
-        const uint8_t* src = pixels + static_cast<size_t>(y) * static_cast<size_t>(width) * 4;
+        const uint8_t* src = pixels + static_cast<size_t>(y) * pitch;
         BYTE* dst = rows.data() + static_cast<size_t>(y) * static_cast<size_t>(stride);
         for (int x = 0; x < width; ++x)
         {
@@ -89,10 +90,17 @@ bool WritePng(const std::wstring& path, int width, int height, const uint8_t* pi
     {
         Gdiplus::Bitmap bitmap(width, height, stride, PixelFormat24bppRGB, rows.data());
         CLSID encoder = {};
-        if (bitmap.GetLastStatus() == Gdiplus::Ok && GetEncoderClsid(L"image/png", &encoder))
-            saved = bitmap.Save(path.c_str(), &encoder, nullptr) == Gdiplus::Ok;
+        ULONG quality = 80;
+        Gdiplus::EncoderParameters parameters{};
+        parameters.Count = 1;
+        parameters.Parameter[0].Guid = Gdiplus::EncoderQuality;
+        parameters.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+        parameters.Parameter[0].NumberOfValues = 1;
+        parameters.Parameter[0].Value = &quality;
+        if (bitmap.GetLastStatus() == Gdiplus::Ok && GetEncoderClsid(lossless ? L"image/png" : L"image/jpeg", &encoder))
+            saved = bitmap.Save(path.c_str(), &encoder, lossless ? nullptr : &parameters) == Gdiplus::Ok;
         if (!saved && error != nullptr)
-            *error = "GDI+ PNG save failed";
+            *error = lossless ? "GDI+ PNG save failed" : "GDI+ JPEG save failed";
     }
 
     Gdiplus::GdiplusShutdown(token);

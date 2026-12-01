@@ -454,6 +454,7 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
             {
                 const int handOver = workCells_[cx + side * cy].data[14]; // vanilla v34
                 const int handLevel = CellAt(cx, cy)->Level;              // 0x58cd6d
+                const int targetLevel = handLevel != -1 ? handLevel : baseLevel_;
 
                 CellIterator it;                     // 0x58cd79
                 it.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -466,11 +467,10 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = handOver;           // 0x58cdbf
                     w.Byte(75) = 0;                  // 0x58cdc2
-                    if (keepsTerrain(x,y)) continue;
+                    if (keepsTerrain(x,y) || targetLevel > RegionViewHeightLimit(x,y)) continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cdc6
                     c->Height = 0;                   // 0x58cdc9
-                    c->Level = (handLevel != -1) ? handLevel     // 0x58cddd
-                                                 : baseLevel_;   // ::Level = this[195]
+                    c->Level = targetLevel;               // 0x58cddd
                 }
                 return nullptr;                      // LABEL_63 (0x58cc9f)
             }
@@ -507,6 +507,7 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                     continue;
 
                 const int nbLevel = neighbour->Level;                  // 0x58cbea
+                const int targetLevel = nbLevel != -1 ? nbLevel : baseLevel_;
                 handedOver = true;                   // 0x58cc6e
 
                 CellIterator it;                     // 0x58cbf6
@@ -520,11 +521,10 @@ MapRegion* RandomMapGenerator::BuildRegionFromCell(MapCell* cell)
                         continue;
                     w.data[14] = -1;                 // 0x58cc39
                     w.Byte(75) = 0;                  // 0x58cc3c
-                    if (keepsTerrain(x,y)) continue;
+                    if (keepsTerrain(x,y) || targetLevel > RegionViewHeightLimit(x,y)) continue;
                     c->IsoTileTypeIndex = 0;         // 0x58cc40
                     c->Height = 0;                   // 0x58cc43
-                    c->Level = (nbLevel != -1) ? nbLevel         // 0x58cc56
-                                               : baseLevel_;     // ::Level = this[195]
+                    c->Level = targetLevel;               // 0x58cc56
                 }
             }
 

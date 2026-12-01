@@ -10,26 +10,19 @@
 #include <cmath>
 #include <cwchar>
 #include <cstdio>
+#include <numeric>
 #include <set>
 #include <windows.h>
 #include <strsafe.h>
 
 // ============================================================================
-// [TEMP DIAG] DiagLog - append one ASCII line to <output folder>\rmg_diag.log.
-// The folder follows the window's choice (the exe's folder by default); while no
-// object has been created yet in the process the static directory is empty, so it
-// file; GenerateMapBody also prints a banner so several GUI runs in one
-// process stay separable.
+// Diagnostic output follows the chosen output directory, falling back to
+// the executable folder before the generator has an output path.
 // ============================================================================
-// The call sites use the DiagLog macro (MapGenDiag.h); undefine it so the
-// writer itself can be defined with the class-qualified name.
-#ifdef DiagLog
-#  undef DiagLog
-#endif
-
-void RandomMapGenerator::DiagLog(const char* fmt, ...)
+#if RMG_DEV
+void MapGenDiag::Write(const char* fmt, ...)
 {
-    if (!s_bDiagLogEnabled)
+    if (!RandomMapGenerator::s_bDiagLogEnabled)
         return;
 
     // Take the exe folder first: the fallback used while the static directory is empty.
@@ -41,8 +34,8 @@ void RandomMapGenerator::DiagLog(const char* fmt, ...)
         return;
     slash[1] = L'\0';
 
-    const std::wstring dir =
-        s_diagDir_.empty() ? std::wstring(exeDir) : s_diagDir_;
+    const auto& output = RandomMapGenerator::s_diagDir_;
+    const std::wstring dir = output.empty() ? std::wstring(exeDir) : output;
     CreateDirectoryW(dir.c_str(), nullptr);   // already exists -> fails, ignore
 
     wchar_t path[MAX_PATH] = {};
@@ -66,6 +59,7 @@ void RandomMapGenerator::DiagLog(const char* fmt, ...)
     fputc('\n', fp);
     fclose(fp);
 }
+#endif
 
 // ============================================================================
 // Size interpolation tables (players 2-8, index 0-6)
@@ -398,12 +392,7 @@ bool RandomMapGenerator::s_bLoadRmgmdIni = false;
 // [FA2sp] Empty = look for the game INIs next to the executable.
 std::wstring RandomMapGenerator::s_gameIniDir;
 
-// [port] Empty = the tile art two levels above the executable.
-std::wstring RandomMapGenerator::s_tileArtDir;
-
-// [FA2sp] Single place that decides which copy of rulesmd.ini / artmd.ini /
-// temperatmd.ini the generator reads. Under the editor extension the host sets
-// s_gameIniDir to the game folder, which is exactly where FA2 loaded them from.
+// Disk lookup is used by the diagnostic harness with loose INIs.
 bool RandomMapGenerator::ResolveGameIni(const wchar_t* fileName, wchar_t* out,
                                         int outSize)
 {
@@ -431,35 +420,12 @@ bool RandomMapGenerator::ResolveGameIni(const wchar_t* fileName, wchar_t* out,
             slash[1] = L'\0';
     }
 
-    // "\u76f8\u5173INI" is the rules-INI folder's name, escaped so this source
-    // file stays pure ASCII.
-    static const wchar_t* const kCandidates[] =
-    {
-        L"%s%s",                                    // the folder itself
-        L"%s..\\%s",
-        L"%s..\\..\\\u76f8\u5173INI\\%s",
-        L"%s\u76f8\u5173INI\\%s",
-        // [FA2sp] This repository keeps the tool's own copies one level above
-        // the output folder (MapGenerator\<rules INI folder>) instead of at the
-        // repository root, and a build tree can sit one level deeper again.
-        // Appended, so every layout served by the four candidates above keeps
-        // resolving to exactly the same file it used before.
-        L"%s..\\\u76f8\u5173INI\\%s",
-        L"%sMapGenerator\\\u76f8\u5173INI\\%s",
-        L"%s..\\MapGenerator\\\u76f8\u5173INI\\%s",
-    };
-
-    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i)
-    {
-        wchar_t path[MAX_PATH];
-        if (swprintf_s(path, kCandidates[i], dir, fileName) < 0)
-            continue;
-        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-        {
-            wcsncpy_s(out, static_cast<size_t>(outSize), path, _TRUNCATE);
-            return true;
-        }
-    }
+    if (swprintf_s(out, static_cast<size_t>(outSize), L"%s%s", dir, fileName) < 0)
+        return false;
+    const DWORD attributes = GetFileAttributesW(out);
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return true;
+    out[0] = L'\0';
     return false;
 }
 
@@ -599,6 +565,8 @@ MapSizeResult RandomMapGenerator::CalcMapSize(const MapGenConfig& cfg) const
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::InitCells()
 {
+    terrainCaptureOrder_.clear();
+    terrainCaptureLayout_ = {};
     delete[] cellPool_;
     delete[] cellSlots_;
     cellPool_ = nullptr;
@@ -692,7 +660,7 @@ void RandomMapGenerator::InitWorkArray()
     startingPoints_.clear();
     startingAreas_.clear();
     startAreaMask_.clear();
-    startingResourceBudget_ = {};
+    startingResourceBudgets_ = {};
     wildResourceBudget_ = {};
     resourceOwners_.clear();
     resourceApproaches_.clear();
@@ -737,15 +705,18 @@ void RandomMapGenerator::FillWorkCoords()
 bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 {
     connectionRefineValid_[0]=connectionRefineValid_[1]=false;
+    cliffDraftMemo_.reset();
     // [terrain shaping] RMG_DIAG=1 turns the full diagnostic log on. Off by default
     // (it slows generation down and writes a big file), but when terrain misbehaves
     // that log shows exactly what happened in each stage: SPEC / RIVER-TRY /
+#if RMG_DEV
     {
         char flag[8] = {};
         if (::GetEnvironmentVariableA("RMG_DIAG", flag, sizeof(flag)) > 0
             && flag[0] != '0')
             s_bDiagLogEnabled = true;
     }
+#endif
 
     DiagLog("==== MAP BODY START ====");
     config_ = cfg;
@@ -754,6 +725,8 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     startingTeams_.clear();
     config_.connectivity = (std::max)(0,(std::min)(100,cfg.connectivity));
     config_.slopeDensity = MapGenControls::Percent(cfg.slopeDensity);
+    config_.surfaceDensity = MapGenControls::Percent(cfg.surfaceDensity);
+    config_.wetness = MapGenControls::Percent(cfg.wetness);
     if(config_.effectiveVegetation>=0)config_.effectiveVegetation=(std::min)(100.0,config_.effectiveVegetation);
     globalOptions_ = cfg.global;
     terrainAudit_ = TerrainAuditStats{};
@@ -780,13 +753,16 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     waterfallApron_.clear();
     riverCourses_.clear();
     tributaryCourses_.clear();
+    riverOpenWater_.clear();
     riverFallWitness_ = {};
     woodBridgeLandings_.clear();
     waterSourceCodes_.clear();
     sourceIslandLabels_.clear();
     sourceIslandSizes_.clear();
+    primaryIslandFootprint_ = {};
     primaryIslandSeeds_.clear();
     primaryIslandIds_.clear();
+    teamIslandPlayers_.clear();
     islandTeamMasks_.clear();
     requiredIslandBridges_ = {};
     islandBridgeReservations_.clear();
@@ -795,6 +771,9 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     primaryIslandReliefCells_.clear();
     primaryIslandCornerTreads_.clear();
     islandSeaLanes_.clear();
+    plateauSeaPassages_.clear();
+    plannedIslandBayWater_.clear();
+    plannedIslandBayBanks_.clear();
     lakeSourceCodes_.clear();
     seaWaterCode_ = -1;
     plateauWaterContactCells_.clear();
@@ -805,6 +784,9 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     plateauWaterContactsAssembled_ = false;
     beforeRegions_ = {};
     regionStageAttempt_ = 0;
+    fixedWaterReservationRejected_ = false;
+    dryCliffProfile_ = DryCliffProfile::Ridge;
+    triedDryCliffRidge_ = false;
     hillSurfaceMetadata_.reset();surfaceTerrainMetadata_.reset();hillSurfaceMetadataHash_=0;
     placedBridges_.clear();
     elevatedHighwayGuides_.clear();
@@ -819,8 +801,11 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     requiredRamp_ = false;
     cliffGroundLevels_.clear();
     decorativeTerrain_.clear();
+    offshoreIslandFloors_.clear();
+    playableLakeIslands_.clear();
     broadLake_ = false;
     decorativeHighlands_ = decorativePits_ = decorativeIslands_ = 0;
+    decorativePitOutlines_.clear();
 
     // Water amount (this[19]): rolled by the caller, same as vanilla rolls
     // it in the dialog layer (sub_597260) before generation starts.
@@ -838,14 +823,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 
     if (cfg.overrideMapWidth > 0 && cfg.overrideMapHeight > 0)
     {
-        // [FA2sp] Explicit extent (sub-region painting). Keep the same
-        // W' = W + 4 / H' = H + 12 relationship CalcMapSize produces, so the
-        // rest of the pipeline sees a perfectly ordinary map.
-        size_.mapWidth = cfg.overrideMapWidth;
-        size_.mapHeight = cfg.overrideMapHeight;
-        size_.width = size_.mapWidth - 4;
-        size_.height = size_.mapHeight - 12;
-        size_.workSide = size_.mapWidth + size_.mapHeight + 1;
+        size_ = MapSizeResult::FromExtent(cfg.overrideMapWidth, cfg.overrideMapHeight);
     }
     else
     {
@@ -910,13 +888,22 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 //   5 (0x59a794) reset both work marks to -1, drop the island list;
 //   6 (0x59a884) green the bare land that touches a shore tile.
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::GenerateTerrain()
+void RandomMapGenerator::GenerateTerrain(std::optional<uint32_t> requestedSeed)
 {
     // Segment 1: flood with water
+    primaryIslandFootprint_ = {};
     CellIterator it;
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
-    while (MapCell* cell = it.Next())
+    while (MapCell* cell = it.Next()) {
         cell->IsoTileTypeIndex = WaterFillTile();
+        const auto coords = static_cast<uint32_t>(cell->MapCoords);
+        const MapGenConnections::XY at{static_cast<int>(coords&0xFFFF),static_cast<int>(coords>>16)};
+        primaryIslandFootprint_.visibleCells += PrimaryIslandEdgeDistance(at) > 0;
+    }
+    const int low = primaryIslandFootprint_.MinimumCells();
+    const int high = primaryIslandFootprint_.MaximumCells();
+    const auto roll = CoordHash(size_.width,size_.height,requestedSeed.value_or(config_.mapRngSeed) ^ 0xB387E12u);
+    primaryIslandFootprint_.targetCells = low <= high ? low + static_cast<int>(roll % (high-low+1)) : high;
 
     // Segment 2: land type dispatch (generator bodies pending)
     switch (config_.landType)
@@ -928,7 +915,7 @@ void RandomMapGenerator::GenerateTerrain()
         GenerateContinent();
         break;
     case RmLandType::TeamContinent:
-        GenerateTeamContinent();
+        GenerateTeamContinent(requestedSeed.value_or(config_.mapRngSeed));
         break;
     default:
         break;
@@ -951,17 +938,29 @@ void RandomMapGenerator::GenerateTerrain()
                 break;
             }
         }
-        if (allPlaceholder)
+        if (allPlaceholder && primaryIslandFootprint_.cells < high) {
             cell->IsoTileTypeIndex = 0;                          // 0x59a768
+            ++primaryIslandFootprint_.cells;
+        }
     }
 
     // The river survey uses the dry island masks before native shores occupy the banks.
     RecordSourceIslands();
     GenerateIslandRivers();
     PlanIslandShorePassages();
+    DiagLog("PRIMARY-ISLAND-FOOTPRINT cells=%d target=%d visible=%d",
+        primaryIslandFootprint_.cells,primaryIslandFootprint_.targetCells,primaryIslandFootprint_.visibleCells);
 
     // Trace the settled island silhouettes after their rivers and capes.
     BuildWaterShore(0, 0);
+    ReserveIslandEdgeWater();
+    // A new river can introduce repeats after the raw coast has been
+    // planned. Give the new banks an early fitting pass before the
+    // beach collar and the later terraces compete for the same ground.
+    if (size_.VisibleCellCount() >= 40000
+        && (config_.landType == RmLandType::Continent || config_.landType == RmLandType::TeamContinent)
+        && !riverChannelMask_.empty())
+        RefineConnectedTiles(true, false, 0, true, true, ShoreStyleSearch::CrowdedCoastExamples);
     // Retain sea and river provenance for the same coastal planner used on
     // inland maps. The source grid is captured before region IDs reuse it.
     seaWaterCode_ = ++genCode_;
@@ -1024,6 +1023,39 @@ void RandomMapGenerator::ClearWorkOccupancy()
 static const int kVisibleOffsetX = 2;
 static const int kVisibleOffsetY = 5;
 
+MapGenConnections::XY RandomMapGenerator::ProjectPrimaryIslandCell(MapGenConnections::XY at) const
+{
+    return {at.first-at.second+size_.mapWidth-1-2*kVisibleOffsetX,
+        at.first+at.second-size_.mapWidth-1-2*kVisibleOffsetY};
+}
+
+int RandomMapGenerator::PrimaryIslandEdgeDistance(MapGenConnections::XY at) const
+{
+    const auto [u,v] = ProjectPrimaryIslandCell(at);
+    return (std::min)({u,v,2*size_.width-u,2*size_.height-v});
+}
+
+std::vector<int> RandomMapGenerator::AllocatePrimaryIslandLand(const std::vector<int>& weights,
+    const std::vector<int>& coreRoom) const
+{
+    const int reserved = std::accumulate(coreRoom.begin(),coreRoom.end(),0);
+    const int budget = (std::min)(primaryIslandFootprint_.MaximumCells(),(std::max)(primaryIslandFootprint_.targetCells,reserved));
+    const bool fitsCores = reserved <= budget;
+    const int extra = fitsCores ? budget-reserved : budget;
+    const auto& shares = fitsCores ? weights : coreRoom;
+    const int totalWeight = std::accumulate(shares.begin(),shares.end(),0);
+    std::vector<int> areas(weights.size());
+    int64_t prefix = 0;
+    int assigned = 0;
+    for (size_t i = 0; i < areas.size(); ++i) {
+        const int part = static_cast<int>((prefix+shares[i])*extra/totalWeight);
+        areas[i] = (fitsCores ? coreRoom[i] : 0) + part-assigned;
+        prefix += shares[i];
+        assigned = part;
+    }
+    return areas;
+}
+
 // ---------------------------------------------------------------------------
 // Land type generators - all three implemented.
 // ---------------------------------------------------------------------------
@@ -1040,7 +1072,30 @@ void RandomMapGenerator::GenerateArchipelago()
     std::vector<MapRectTag> blocks;
     DivideIslandSeedAreas(blocks,islandCount,visible);
     ClearWorkOccupancy();
-    if (blocks.size() == static_cast<size_t>(islandCount) && GrowArchipelagoMasses(visible,blocks)) return;
+    const auto clearDraft = [&] {
+        if (!primaryIslandFootprint_.cells) return;
+        CellIterator cells;
+        cells.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while (auto* cell = cells.Next()) cell->IsoTileTypeIndex = WaterFillTile();
+        primaryIslandFootprint_.cells = 0;
+        primaryIslandSeeds_.clear();
+    };
+    uint16_t pressure = 0;
+    for (unsigned attempt = 0; attempt < 4 && blocks.size() == static_cast<size_t>(islandCount); ++attempt) {
+        uint16_t conflict = 0;
+        if (GrowArchipelagoMasses(visible,blocks,attempt,pressure,conflict)) return;
+        clearDraft();
+        pressure |= conflict;
+        if (!pressure) break;
+        // First move the affected seed centers inside the current parcels.
+        // If that cannot separate them, survey a different parcel layout.
+        if (attempt >= 1 && attempt < 3) {
+            blocks.clear();
+            DivideIslandSeedAreas(blocks,islandCount,visible);
+            pressure = static_cast<uint16_t>((1u<<islandCount)-1);
+        }
+    }
+    if (pressure) return;
 
     // Use the compact allocator when a very small map or a large requested
     // base cannot fit the independent cores and their sea channels.
@@ -1051,7 +1106,8 @@ void RandomMapGenerator::GenerateArchipelago()
     int family = static_cast<int>(familyOrder % 8);
     const int familyStep = 2 * static_cast<int>((familyOrder >> 8) % 4) + 1;
 
-    for (auto rect : blocks) {
+    std::vector<int> weights, coreRoom;
+    for (auto& rect : blocks) {
         const auto salt = CoordHash(rect.X,rect.Y,config_.mapRngSeed ^ 0x2912u);
         const int trimLimit = players >= 5 ? 2 : 5;
         const int trimX = static_cast<int>(salt%trimLimit);
@@ -1064,22 +1120,21 @@ void RandomMapGenerator::GenerateArchipelago()
             rect.Height -= trimY;
             rect.Y += (salt&128) ? trimY : 0;
         }
-        if (rect.Width < 5 || rect.Height < 5) continue;
+        const int room = (std::max)(1,2*rect.Width*rect.Height);
+        const double variation = rect.Width >= 5 && rect.Height >= 5 ? .90+.20*rng_.Unit() : 1.0;
+        weights.push_back((std::max)(1,static_cast<int>(room*variation)));
+        coreRoom.push_back(players ? static_cast<int>((std::min)(2LL*config_.startingArea+180,static_cast<long long>(room))) : 0);
+    }
+    const auto budgets = AllocatePrimaryIslandLand(weights,coreRoom);
+    const int total = std::accumulate(budgets.begin(),budgets.end(),0);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& rect = blocks[i];
+        if (rect.Width < 5 || rect.Height < 5 || !budgets[i]) continue;
         const int centreX = rect.X+rect.Width/2+rect.Height/2+rect.Y+1;
         const int centreY = rect.Y+size_.mapWidth+rect.Height/2-rect.Width/2-rect.X;
         const int packed = centreX | (centreY<<16);
-        const double water = (1-waterAmount_*.01);
-        const double variation = rng_.Unit();
-        // Leave bays and channels outside the body early. Saturating the
-        // growth zone flattens the coast along the rectangular boundaries.
-        const double scale = .60 + .08*water + .15*variation;
-        const int budget = F2I64(scale*2.0*rect.Width*rect.Height);
-        // Keep a broad flat core for the requested footprint; the noise
-        // on the contour supplies the bays and unequal capes outside it.
-        const int64_t core = players ? 2LL*config_.startingArea+180 : 0LL;
-        const int room = 2*rect.Width*rect.Height;
-        const int area = (std::max)(budget,static_cast<int>((std::min)(core,static_cast<int64_t>(room))));
-        const int seed = GrowIslandMass(rect,packed,area,family);
+        const int minimum = static_cast<int>((int64_t{primaryIslandFootprint_.MinimumCells()}*budgets[i]+total-1)/total);
+        const int seed = GrowIslandMass(rect,packed,budgets[i],minimum,family);
         family = (family + familyStep) % 8;
         if (seed) primaryIslandSeeds_.emplace_back(seed&0xFFFF,static_cast<uint32_t>(seed)>>16);
     }
@@ -1101,6 +1156,14 @@ void RandomMapGenerator::DivideIslandSeedAreas(std::vector<MapRectTag>& blocks, 
     const uint32_t seed = rng_.Next();
     const bool roomy = static_cast<int64_t>(rect.Width)*rect.Height
         >= static_cast<int64_t>(count)*(minimumCore+5)*(minimumCore+5);
+    const bool teamContinent = config_.landType == RmLandType::TeamContinent;
+    const auto teamBlockSkew = [](const MapRectTag& block, int islands) {
+        // Estimate a parcel after the remaining cuts. The team block needs
+        // room across the shore as well as along it for two starting plots.
+        const int across = (std::min)(block.Width, block.Height);
+        const int along = (std::max)(block.Width, block.Height) / islands;
+        return 120 * std::abs(along - across) / (along + across);
+    };
     const auto layout = [&](const auto& self, const MapRectTag& area, int islands) -> void {
         if (islands == 1) {
             blocks.push_back({area.X+2,area.Y+2,area.Width-4,area.Height-4});
@@ -1126,7 +1189,8 @@ void RandomMapGenerator::DivideIslandSeedAreas(std::vector<MapRectTag>& blocks, 
                         % static_cast<unsigned>(2*bias+1)) - bias;
                     const int proportional = length*n/islands;
                     const int mismatch = std::abs(offset-proportional-offsetShift);
-                    const int axisPenalty = (std::max)(0,cross-length) / 5;
+                    const int axisPenalty = teamContinent ? teamBlockSkew(first,n) + teamBlockSkew(last,islands-n)
+                        : (std::max)(0,cross-length) / 5;
                     const int jitter = CoordHash(area.X+offset,area.Y+n,salt)%21;
                     const int rank = 3*mismatch + std::abs(offset-proportional) + axisPenalty + jitter;
                     if (!best.count || rank < best.rank) best = {first,last,n,rank};
@@ -1147,84 +1211,76 @@ void RandomMapGenerator::GenerateContinent()
     genCode_ = 1;
     ClearWorkOccupancy();
 
-    const double total = 2.0*size_.mapWidth*(size_.mapHeight+4);
-    const double target = .50-waterAmount_*.0005;
-    const int budget = F2I64(total*target);
+    const int64_t startCapacity = 2LL*config_.playerCount*config_.startingArea;
+    const int budget = static_cast<int>((std::min)(int64_t{primaryIslandFootprint_.MaximumCells()},
+        (std::max)(int64_t{primaryIslandFootprint_.targetCells},startCapacity)));
     const int centre = size_.mapHeight/2+size_.mapWidth/2;
     const int centrePacked = (centre+1) | (centre<<16);
     const MapRectTag bounds{kVisibleOffsetX+1,kVisibleOffsetY+1,size_.width-2,size_.height-2};
-    const int seed = GrowIslandMass(bounds,centrePacked,budget);
+    const int seed = GrowIslandMass(bounds,centrePacked,budget,primaryIslandFootprint_.MinimumCells());
     if (seed) primaryIslandSeeds_.emplace_back(seed&0xFFFF, static_cast<uint32_t>(seed)>>16);
 }
 
 // ---------------------------------------------------------------------------
-// GenerateTeamContinent - Two independent land budgets for the two groups of starts.
-void RandomMapGenerator::GenerateTeamContinent()
+// GenerateTeamContinent - One primary island for each team of starts.
+void RandomMapGenerator::GenerateTeamContinent(uint32_t requestedSeed)
 {
-    genCode_ = 1;                                       // 0x59b200
+    genCode_ = 1;
+    const int players = config_.playerCount;
+    // Hold the team sizes fixed when a terrain retry uses a different map seed.
+    const bool smallerTeams = (CoordHash(players,0,requestedSeed ^ 0x7EA15A1u) & 1u) != 0;
+    if (smallerTeams && players == 3) {
+        teamIslandPlayers_ = {1,1,1};
+    } else if (smallerTeams && players >= 5) {
+        teamIslandPlayers_.assign(players/2,2);
+        if (players%2) teamIslandPlayers_.push_back(1);
+    } else {
+        teamIslandPlayers_ = {(players+1)/2,players/2};
+    }
 
-    // Total cell budget of the diamond (sub_42B1F0 @ 0x42b1f0).
-    const double total = static_cast<double>(2 * size_.mapWidth *
-                                             (size_.mapHeight + 4));
-    const double water = static_cast<double>(waterAmount_);           // 0x59b03c
-    // Team continents keep less land than a single continent: 0.20 down to 0.15.
-    const double baseline = (1.0-water*.01)*(.20-.15)+.15;
-    // The two landmasses still own separate halves. Give their initial
-    // coast enough interior for the requested flat areas and room around
-    // them for relief, access, and a river mouth.
-    const double capacity = config_.playerCount > 0
-        ? static_cast<double>((config_.playerCount+1)/2) * config_.startingArea * 2.0 / total : 0.0;
-    // Leave room for deep bays and a sea lane between the two growth zones.
-    // Base capacity still raises the budget when the starts need more land.
-    const double target = (std::min)(.37,baseline+.85*capacity);
+    const size_t islandCount = teamIslandPlayers_.size();
+    std::vector<int> coreRoom;
+    for (const int members : teamIslandPlayers_) {
+        coreRoom.push_back(static_cast<int>((std::min)(2LL*members*config_.startingArea,
+            static_cast<long long>(primaryIslandFootprint_.MaximumCells()))));
+    }
+    const auto budgets = AllocatePrimaryIslandLand(std::vector<int>(islandCount,1),coreRoom);
+    const int total = std::accumulate(budgets.begin(),budgets.end(),0);
+    if (!total) return;
 
-    ClearWorkOccupancy();                               // 0x59b043
-
-    // Coin flip: two horizontal bands (top / bottom) or two vertical bands.
-    MapRectTag half[2];                                 // v40, then X/Y/W_1/H_1
-    const double roll =
-        static_cast<double>(static_cast<uint32_t>(rng_.Next())) * kUnitScale;
-    bool horizontalBands = roll >= 0.5;
-    if (startingDistribution_ == MapGenControls::StartDistribution::Teams) {
-        const size_t split = startingLayoutTargets_.size()/2;
-        int dx = 0, dy = 0;
-        for (size_t i = 0; i < split; ++i) {
-            dx += startingLayoutTargets_[i].first-startingLayoutTargets_[i+split].first;
-            dy += startingLayoutTargets_[i].second-startingLayoutTargets_[i+split].second;
+    ClearWorkOccupancy();
+    const MapRectTag visible{kVisibleOffsetX,kVisibleOffsetY,size_.width,size_.height};
+    std::vector<MapRectTag> blocks;
+    TeamIslandChannel channel;
+    if (islandCount == 2) {
+        // The rectangles size the island profiles. The shared channel
+        // supplies their actual facing edges when the land grows.
+        const bool horizontal = rng_.Unit() >= .5;
+        auto first = visible, last = visible;
+        if (horizontal) {
+            first.Height = last.Height = visible.Height/2-1;
+            last.Y += visible.Height/2+1;
+        } else {
+            first.Width = last.Width = visible.Width/2-1;
+            last.X += visible.Width/2+1;
         }
-        horizontalBands = std::abs(dx+dy) > std::abs(dx-dy);
-    }
-    if (horizontalBands)
-    {
-        half[0].X      = kVisibleOffsetX;                // v40[0]
-        half[0].Y      = kVisibleOffsetY;                // v40[1]
-        half[0].Width  = size_.width;                    // 0x59b06d
-        half[0].Height = size_.height / 2 - 1;           // 0x59b071
-        half[1].X      = half[0].X;
-        half[1].Y      = size_.height / 2 + kVisibleOffsetY + 1;   // 0x59b079
-        half[1].Width  = half[0].Width;
-        half[1].Height = half[0].Height;
-    }
-    else
-    {
-        half[0].X      = kVisibleOffsetX;                // v40[0]
-        half[0].Y      = kVisibleOffsetY;                // v40[1]
-        half[0].Width  = size_.width / 2 - 1;            // 0x59b08c
-        half[0].Height = size_.height;                   // 0x59b088
-        half[1].X      = size_.width / 2 + kVisibleOffsetX + 1;    // 0x59b095
-        half[1].Y      = half[0].Y;
-        half[1].Width  = half[0].Width;
-        half[1].Height = half[0].Height;
+        blocks = {first,last};
+        channel = PlanTeamIslandChannel(visible,horizontal);
+    } else {
+        DivideIslandSeedAreas(blocks,static_cast<int>(islandCount),visible);
+        if (blocks.size() != islandCount) return;
     }
 
     const unsigned shapeRoll = CoordHash(size_.mapWidth,size_.mapHeight,config_.mapRngSeed ^ 0xB7715u);
-    for (int i = 0; i < 2; ++i) {
-        const auto& bounds = half[i];
+    for (size_t i = 0; i < islandCount; ++i) {
+        const auto& bounds = blocks[i];
         const int centreX = bounds.X+bounds.Height/2+bounds.Width/2+bounds.Y+1;
         const int centreY = bounds.Y+size_.mapWidth+bounds.Height/2-bounds.Width/2-bounds.X;
         const int center = centreX | (centreY<<16);
         const int family = static_cast<int>((shapeRoll+i*(1+2*((shapeRoll>>8)%4)))%8);
-        const int seed = GrowIslandMass(bounds,center,F2I64(total*target),family);
+        const int minimum = static_cast<int>((int64_t{primaryIslandFootprint_.MinimumCells()}*budgets[i]+total-1)/total);
+        const int seed = GrowIslandMass(bounds,center,budgets[i],minimum,family,
+            channel.banks.empty() ? nullptr : &channel,i != 0);
         if (seed) primaryIslandSeeds_.emplace_back(seed&0xFFFF, static_cast<uint32_t>(seed)>>16);
     }
 }
@@ -1277,6 +1333,8 @@ void RandomMapGenerator::GenerateHighDensityWater(int water, bool allowWaterfall
         && GenerateBroadLake(targetWater, basin == 0, basinSeed)) return;
     const int landTarget = 2 + CoordHash(config_.mapRngSeed, globalOptions_.seed04C, 0xD1A1DEu) % 3;
     const int riverQuota = landTarget - 1;
+    const int reach = (size_.width + size_.height) * 2 / 3;
+    const int branchBudget = static_cast<int>(targetWater * MapGenControls::RiverTributaryShare(reach) / riverQuota);
     ++genCode_;
 
     struct SavedCell { MapCell* cell; MapCell terrain; WorkCell work; };
@@ -1294,9 +1352,11 @@ void RandomMapGenerator::GenerateHighDensityWater(int water, bool allowWaterfall
         }
         const int oldCode = genCode_, oldUsed = usedWaterCells_, oldDatum = baseLevel_;
         RiverCourse course;
-        std::vector<MapGenConnections::XY> branch;
+        std::vector<std::vector<MapGenConnections::XY>> branches;
         int start = 0;
-        const bool carved = GenerateRiver(&start, 0.0, false, &course.stations, &branch, &course.outlet);
+        const int tributaryLimit = (std::max)(0, landTarget - landMasses - 1);
+        const bool carved = GenerateRiver(&start, 0.0, &course.stations, &branches, &course.outlet,
+            0, nullptr, nullptr, branchBudget, tributaryLimit);
         const int remainingLand = carved ? CountLandMasses() : landMasses;
         if (!carved || remainingLand <= landMasses || remainingLand > landTarget) {
             for (const auto& saved : checkpoint) {
@@ -1314,7 +1374,7 @@ void RandomMapGenerator::GenerateHighDensityWater(int water, bool allowWaterfall
         ++plannedRiverPaths_;
         landMasses = remainingLand;
         riverCourses_.push_back(std::move(course));
-        if (!branch.empty()) tributaryCourses_.push_back(std::move(branch));
+        for (auto& branch : branches) tributaryCourses_.push_back(std::move(branch));
         if (landMasses >= landTarget) break;
     }
     RecordRiverShores(layout);
@@ -1362,6 +1422,10 @@ void RandomMapGenerator::GenerateSpecialTerrain(bool allowWaterfalls)
     const int tolerance = (std::max)(18, cellCount_ / 600);
     const int shortSide = (std::min)(size_.width, size_.height);
     const int reach = (std::max)(40, (size_.width + size_.height) * 2 / 3);
+    const double branchShare = MapGenControls::RiverTributaryShare(reach);
+    // A roomy watershed can afford a separate lake. Hold its share of the
+    // water until after the channel network has claimed its shore aprons.
+    const int riverTarget = target - static_cast<int>(target * branchShare * .42);
     const int widthLimit = (std::min)({18, (std::max)(3, shortSide / 4), 3 + water / 5});
     // Each new course needs its own riverbed, shore frames, and dry banks.
     const int maxCourses = (std::max)(1, shortSide / 24);
@@ -1395,25 +1459,37 @@ void RandomMapGenerator::GenerateSpecialTerrain(bool allowWaterfalls)
         naturalShoreCodes_.resize(checkpoint.shoreCodes);
     };
     save();
+    const bool needsCrossings = NeedsInlandConnections();
+    const auto crossesWater = [&] {
+        if (!needsCrossings) return true;
+        // Shore pieces are already fitted. Test native bridge landings
+        // while this water course can still be exchanged independently.
+        const auto scene = CaptureTerrainConnections(false);
+        return SelectRequiredIslandBridges(scene).connected;
+    };
 
     int riverAttempts = 0;
-    while (plannedRiverPaths_ < maxCourses && target - wet > tolerance) {
-        const int remaining = target - wet;
+    while (plannedRiverPaths_ < maxCourses && riverTarget - wet > tolerance) {
+        const int remaining = riverTarget - wet;
         // Allocate width while routing the course, before placing native
         // shores. A later course takes only the remaining allowance.
-        const int preferred = (std::max)(1, (std::min)(widthLimit, (remaining + reach / 2) / reach));
-        const int maxRiverWet = target + tolerance;
+        const int wholeWidth = std::clamp((remaining + reach / 2) / reach, 1, widthLimit);
+        const int preferred = MapGenControls::WideRiver(wholeWidth) && !MapGenControls::NarrowRivers(water)
+            ? wholeWidth - static_cast<int>(std::lround(wholeWidth * branchShare)) : wholeWidth;
+        const int branchBudget = static_cast<int>(remaining * branchShare);
+        const int maxRiverWet = riverTarget + tolerance;
         int widthCeiling = preferred;
         bool accepted = false;
         for (int attempt = 0; attempt < 18 && !accepted; ++attempt) {
             const int width = (std::max)(1, (std::min)(widthCeiling,
                 preferred - (attempt / 6) * (std::max)(1, preferred / 4)));
             RiverCourse course;
-            std::vector<MapGenConnections::XY> branch;
+            std::vector<std::vector<MapGenConnections::XY>> branches;
             int start = 0;
             ++riverAttempts;
-            const bool carved = GenerateRiver(&start, 0.0, false, &course.stations, &branch, &course.outlet, width,
-                plannedRiverPaths_ == 0 ? &course.bridgeReach : nullptr);
+            const bool surveyCrossing = plannedRiverPaths_ == 0 || NeedsInlandConnections();
+            const bool carved = GenerateRiver(&start, 0.0, &course.stations, &branches, &course.outlet, width,
+                surveyCrossing ? &course.bridgeReach : nullptr, nullptr, branchBudget);
             const int measured = carved ? CountInlandWetCells() : wet;
             if (measured <= wet || measured > maxRiverWet) {
                 if (measured > maxRiverWet && width > 1 && !MapGenControls::NarrowRivers(water)) {
@@ -1425,12 +1501,17 @@ void RandomMapGenerator::GenerateSpecialTerrain(bool allowWaterfalls)
                 restore();
                 continue;
             }
-            DiagLog("WATER-BUDGET river width=%d wet=%d gain=%d target=%d", width, measured, measured - wet, target);
+            if (!crossesWater()) {
+                DiagLog("WATER-BUDGET river width=%d wet=%d declined=no-connected-banks", width, measured);
+                restore();
+                continue;
+            }
+            DiagLog("WATER-BUDGET river width=%d wet=%d gain=%d target=%d", width, measured, measured - wet, riverTarget);
             wet = measured;
             ++genCode_;
             ++plannedRiverPaths_;
             riverCourses_.push_back(std::move(course));
-            if (!branch.empty()) tributaryCourses_.push_back(std::move(branch));
+            for (auto& branch : branches) tributaryCourses_.push_back(std::move(branch));
             accepted = true;
             save();
         }
@@ -1454,7 +1535,7 @@ void RandomMapGenerator::GenerateSpecialTerrain(bool allowWaterfalls)
         ++lakeAttempts;
         const bool placed = GenerateLake(0, area, nullptr, lakeAttempts * 0x9E3779B9u);
         const int measured = placed ? CountInlandWetCells() : wet;
-        if (measured <= wet || measured > target + tolerance) {
+        if (measured <= wet || measured > target + tolerance || !crossesWater()) {
             DiagLog("WATER-BUDGET lake declined core=%d gain=%d remaining=%d", area, measured - wet, remaining);
             nextArea = measured > wet ? static_cast<int>(static_cast<int64_t>(area) * remaining / (measured - wet)) : 0;
             restore();
@@ -1717,10 +1798,8 @@ static void ReadNameList(const char* path, const char* key, std::vector<std::str
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::ReInitMapData()
 {
-    // [FA2sp] No RMGMD.INI: the host dialog owns these three groups
-    // (RMGMinimumTiberium / RMGMaximumTiberium / MaxTrees / vegetation range).
-    // Everything else in RMGSettings only fed SaveMapFile's [Lighting] block,
-    // which the editor integration does not write.
+    // [FA2sp] The host dialog supplies its own ore, tree and vegetation settings
+    // and bypasses RMGMD.INI.
     //
     // Do NOT re-seed the defaults here: the constructor already did, and the
     // host calls SetSettings() BEFORE GenerateMapBody(), so resetting would
@@ -1731,24 +1810,23 @@ bool RandomMapGenerator::ReInitMapData()
         return false;
     }
 
-    // RMGMD.INI next to the executable (vanilla: game directory)
-    wchar_t wdir[MAX_PATH];
-    GetModuleFileNameW(nullptr, wdir, MAX_PATH);
-    wchar_t* slash = wcsrchr(wdir, L'\\');
-    if (slash)
-        slash[1] = L'\0';
-    wchar_t wpath[MAX_PATH];
-    swprintf_s(wpath, L"%sRMGMD.INI", wdir);
+    // Keep the preloaded settings and any slider overrides applied by the caller.
+    if (s_iniSource && iniLoaded_)
+        return true;
 
-    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES)
-    {
-        // File missing: keep built-in defaults (vanilla never hits this path)
-        iniLoaded_ = false;
+    wchar_t wpath[MAX_PATH] = L"";
+    if (!ResolveGameIni(L"RMGMD.INI", wpath, MAX_PATH))
         return false;
-    }
-
     char path[MAX_PATH];
     WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, MAX_PATH, nullptr, nullptr);
+
+    if (s_iniSource)
+    {
+        std::vector<std::string> sections;
+        RmReadSectionNames(sections, path);
+        if (sections.empty())
+            return false;
+    }
 
     settings_.LevelLightSettings.clear();
     settings_.TemperateAmbientLight.clear();

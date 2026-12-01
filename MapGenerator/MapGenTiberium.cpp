@@ -16,6 +16,10 @@ namespace
     constexpr XY Cardinal[] = {{0,-1},{1,0},{0,1},{-1,0}};
     constexpr char OrePillar[] = "TIBTRE01";
     constexpr int SharedRouteTolerance = 8;
+    constexpr int MaximumWildFields = 4;
+    constexpr int MaximumStartingPillars = 6;
+    constexpr int OffshoreGemChance = 40;
+    constexpr size_t MinimumOffshoreGemCells = 4;
 
     int OwnerCount(unsigned owners)
     {
@@ -26,13 +30,6 @@ namespace
 
     int MinimumOutsideMultiplier(int players) { return players <= 4 ? 2 : 1; }
     int MinimumWildOreFieldValue(int mainOreValue) { return (mainOreValue * 2 + 4) / 5; }
-
-    // Two-cell spacing leaves a continuous ore floor between the supports.
-    constexpr XY PillarOffsets[][6] = {
-        {{0,0},{2,0},{-2,0},{1,2},{-1,2},{0,-2}},
-        {{0,0},{1,2},{3,1},{-2,1},{0,-2},{-2,-1}},
-        {{0,0},{-2,1},{1,-2},{2,1},{-1,3},{-2,-1}}
-    };
 
     XY Offset(XY at, XY delta)
     {
@@ -54,41 +51,174 @@ namespace
 
     struct FieldFootprint {
         std::vector<XY> cells;
-        // Index of each pillar and the prefix length that covers all eight
-        // neighbours. A cramped site can still take a complete smaller field.
-        std::vector<std::pair<size_t,size_t>> pillars;
+        int pillarLimit = 0;
+        uint32_t salt = 0;
+        // For each cell, the first prefix containing its complete 3x3 ring.
+        std::vector<size_t> interiorAt;
+        std::vector<uint8_t> pillarCapacity;
+        std::map<XY, size_t> position;
 
-        int PillarCount(size_t prefix) const
+        int PillarCount(size_t prefix) const { return pillarCapacity.empty() ? 0 : pillarCapacity[prefix]; }
+        bool Contains(XY at, size_t prefix) const
         {
-            return static_cast<int>(std::count_if(pillars.begin(),pillars.end(),[&](const auto& pillar) {
-                return pillar.second <= prefix;
-            }));
+            const auto found = position.find(at);
+            return found != position.end() && found->second <= prefix;
         }
+
+        void IndexInterior()
+        {
+            if (!pillarLimit) return;
+            const size_t absent = cells.size() + 1;
+            interiorAt.assign(cells.size(), absent);
+            pillarCapacity.assign(absent, 0);
+            position.clear();
+            for (size_t i = 0; i < cells.size(); ++i) position.emplace(cells[i], i + 1);
+            std::vector<std::array<int, 4>> activated(absent);
+            for (size_t i = 0; i < cells.size(); ++i) {
+                size_t ring = 0;
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                    const auto found = position.find(Offset(cells[i], {dx, dy}));
+                    ring = (std::max)(ring, found == position.end() ? absent : found->second);
+                }
+                interiorAt[i] = ring;
+                if (ring != absent) ++activated[ring][Parity(cells[i])];
+            }
+            // A parity class guarantees one ore cell between its pillars.
+            // Count feasible pillars for pricing before fitting the plots.
+            std::array<int, 4> eligible{};
+            for (size_t prefix = 1; prefix < absent; ++prefix) {
+                for (size_t phase = 0; phase < eligible.size(); ++phase)
+                    eligible[phase] += activated[prefix][phase];
+                pillarCapacity[prefix] = static_cast<uint8_t>((std::min)(pillarLimit,
+                    *std::max_element(eligible.begin(), eligible.end())));
+            }
+        }
+
+        std::vector<size_t> DistributePillars(size_t prefix) const
+        {
+            const int wanted = PillarCount(prefix);
+            if (!wanted) return {};
+            std::array<std::vector<size_t>, 4> separated;
+            std::vector<size_t> interior;
+            std::vector<int> outerGaps(prefix);
+            for (size_t i = 0; i < prefix; ++i) {
+                if (interiorAt[i] > prefix) continue;
+                interior.push_back(i);
+                separated[Parity(cells[i])].push_back(i);
+                for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx)
+                    outerGaps[i] += !Contains(Offset(cells[i], {dx, dy}), prefix);
+            }
+            const auto& initial = *std::max_element(separated.begin(), separated.end(), [](const auto& a, const auto& b) {
+                return a.size() < b.size();
+            });
+            const auto squared = [](XY a, XY b) {
+                const int dx = a.first - b.first, dy = a.second - b.second;
+                return dx * dx + dy * dy;
+            };
+            std::vector<size_t> chosen{initial[salt % initial.size()]};
+            while (chosen.size() < static_cast<size_t>(wanted)) {
+                const auto distance = [&](size_t c) {
+                    int nearest = (std::numeric_limits<int>::max)();
+                    for (const auto mark : chosen) nearest = (std::min)(nearest, squared(cells[c], cells[mark]));
+                    return nearest;
+                };
+                chosen.push_back(*std::max_element(initial.begin(), initial.end(), [&](size_t a, size_t b) {
+                    return distance(a) < distance(b);
+                }));
+            }
+
+            // Assign the field's interior to the nearest pillars. Excluding
+            // the outer ring keeps a long edge from pulling pillars outward.
+            struct Cluster { int x = 0, y = 0, count = 0; };
+            for (int round = 0; round < 8; ++round) {
+                std::vector<Cluster> clusters(chosen.size());
+                for (const auto i : interior) {
+                    const auto nearest = std::min_element(chosen.begin(), chosen.end(), [&](size_t a, size_t b) {
+                        return squared(cells[i], cells[a]) < squared(cells[i], cells[b]);
+                    });
+                    auto& cluster = clusters[nearest - chosen.begin()];
+                    cluster.x += cells[i].first;
+                    cluster.y += cells[i].second;
+                    ++cluster.count;
+                }
+                bool moved = false;
+                for (size_t p = 0; p < chosen.size(); ++p) {
+                    const auto& cluster = clusters[p];
+                    const double x = static_cast<double>(cluster.x) / cluster.count;
+                    const double y = static_cast<double>(cluster.y) / cluster.count;
+                    const auto score = [&](size_t c) {
+                        const double dx = cells[c].first - x, dy = cells[c].second - y;
+                        return dx * dx + dy * dy + outerGaps[c] * .08;
+                    };
+                    size_t best = chosen[p];
+                    double bestScore = score(best);
+                    for (const auto c : interior) {
+                        const double scoreAt = score(c);
+                        if (scoreAt >= bestScore) continue;
+                        bool clear = true;
+                        for (size_t other = 0; other < chosen.size(); ++other) {
+                            if (other == p) continue;
+                            const auto at = cells[chosen[other]];
+                            if (std::abs(at.first - cells[c].first) <= 1 && std::abs(at.second - cells[c].second) <= 1) {
+                                clear = false;
+                                break;
+                            }
+                        }
+                        if (clear) {
+                            best = c;
+                            bestScore = scoreAt;
+                        }
+                    }
+                    moved |= chosen[p] != best;
+                    chosen[p] = best;
+                }
+                if (!moved) break;
+            }
+            return chosen;
+        }
+
+    private:
+        static int Parity(XY at) { return (at.first & 1) + 2 * (at.second & 1); }
     };
 
     template<class Allows>
-    void GrowField(FieldFootprint& shape, int count, uint32_t salt, Allows allows)
+    void GrowField(FieldFootprint& shape, int count, uint32_t salt, Allows allows, int crossAxisBias = 0)
     {
         if (shape.cells.size() >= static_cast<size_t>(count)) return;
         using Site = std::pair<int,XY>;
         std::priority_queue<Site,std::vector<Site>,std::greater<Site>> frontier;
         std::set<XY> visited(shape.cells.begin(),shape.cells.end());
         const int radius = (std::max)(3,static_cast<int>(std::sqrt(count/3.14159)));
-        const auto cape = TurnOffset({radius*2/3,1},salt & 7);
-        const auto shoulder = TurnOffset({-radius/2,-radius/3},(salt >> 4) & 7);
-        const int xWeight = 10 + (salt % 5), yWeight = 10 + ((salt>>8) % 5);
+        const auto cape = TurnOffset({radius*4/5, radius/4},salt & 7);
+        const auto shoulder = TurnOffset({-radius*2/3, radius/2},(salt >> 4) & 7);
+        const int xWeight = 8 + (salt % 8), yWeight = 10 + ((salt>>8) % 10) + crossAxisBias;
+        const int diagonalBias = static_cast<int>((salt >> 16) % 13) - 6;
         const auto cost = [&](XY at, XY origin) {
             const int x = at.first-origin.first, y = at.second-origin.second;
-            return x*x*xWeight+y*y*yWeight;
+            return x*x*xWeight + y*y*yWeight + x*y*diagonalBias;
+        };
+        const int pitch = (std::max)(2, radius / 2);
+        const auto edgeNoise = [&](XY at) {
+            const int x = at.first, y = at.second;
+            const int latticeX = (x < 0 ? x + 1 - pitch : x) / pitch;
+            const int latticeY = (y < 0 ? y + 1 - pitch : y) / pitch;
+            const int dx = x - latticeX * pitch, dy = y - latticeY * pitch;
+            const auto grain = [&](int px, int py) {
+                return static_cast<int>(RandomMapGenerator::CoordHash(px, py, salt ^ 0x5F21u) % 17);
+            };
+            const int top = (pitch - dx) * grain(latticeX, latticeY) + dx * grain(latticeX + 1, latticeY);
+            const int bottom = (pitch - dx) * grain(latticeX, latticeY + 1) + dx * grain(latticeX + 1, latticeY + 1);
+            return static_cast<int>(static_cast<int64_t>(top * (pitch - dy) + bottom * dy) * radius * radius
+                / (4 * pitch * pitch));
         };
         const auto offerNeighbors = [&](XY at) {
             for (XY direction : Cardinal) {
                 const auto next = Offset(at,direction);
                 if (!visited.insert(next).second || !allows(next)) continue;
                 const int x = next.first, y = next.second;
-                const int edge = static_cast<int>(RandomMapGenerator::CoordHash(x,y,salt)%57) * (radius/3);
-                const int lobe = (std::min)(cost(next,cape)+4*radius*radius, cost(next,shoulder)+5*radius*radius);
-                frontier.emplace((std::min)(cost(next,{0,0}),lobe)+edge,next);
+                const int grain = static_cast<int>(RandomMapGenerator::CoordHash(x,y,salt)%29) * (std::max)(1,radius/3);
+                const int lobe = (std::min)(cost(next,cape)+2*radius*radius, cost(next,shoulder)+3*radius*radius);
+                frontier.emplace((std::min)(cost(next,{0,0}),lobe)+edgeNoise(next)+grain,next);
             }
         };
         for (const auto at : shape.cells) offerNeighbors(at);
@@ -100,38 +230,42 @@ namespace
         }
     }
 
-    // The core completes each pillar ring before growing the irregular
-    // edge. One footprint keeps native smoothed values equal across owners.
-    FieldFootprint FieldShape(int deposits, int pillars, uint32_t salt)
+    // Give a small supported field one complete ring. Larger fitted fields
+    // choose pillar positions from their own interiors after all trimming.
+    FieldFootprint FieldShape(int deposits, int pillars, uint32_t salt, int crossAxisBias = 0, bool leaveGaps = false)
     {
-        FieldFootprint shape{{{0,0}},{}};
-        std::set<XY> used{{0,0}};
-        const auto append = [&](XY at) {
-            if (used.insert(at).second) shape.cells.push_back(at);
-        };
-        const auto& pillarLayout = PillarOffsets[salt%std::size(PillarOffsets)];
-        for (int p = 0; p < pillars; ++p) {
-            const auto center = pillarLayout[p];
-            const auto position = p ? shape.cells.size() : 0;
-            append(center);
-            for (const auto step : Cardinal) append(Offset(center,step));
-            for (int y : {-1,1}) for (int x : {-1,1}) append(Offset(center,{x,y}));
-            shape.pillars.emplace_back(position,shape.cells.size());
+        FieldFootprint shape;
+        shape.cells.emplace_back(0, 0);
+        shape.pillarLimit = pillars;
+        shape.salt = salt;
+        if (pillars) {
+            for (const auto step : Cardinal) shape.cells.push_back(step);
+            for (int y : {-1,1}) for (int x : {-1,1}) shape.cells.emplace_back(x, y);
         }
-        GrowField(shape,deposits+pillars,salt,[](XY) { return true; });
+        const int radius = (std::max)(3, static_cast<int>(std::sqrt((deposits + pillars) / 3.14159)));
+        const auto firstGap = TurnOffset({radius*2/3, radius/3}, salt & 7);
+        const auto secondGap = TurnOffset({-radius/2, -radius/2}, salt & 7);
+        GrowField(shape, deposits + pillars, salt, [&](XY at) {
+            if (!leaveGaps || (std::abs(at.first) <= 1 && std::abs(at.second) <= 1)) return true;
+            const auto insideGap = [&](XY center, int breadth) {
+                const int x = at.first - center.first, y = at.second - center.second;
+                return x*x + 2*y*y <= breadth;
+            };
+            if (insideGap(firstGap, radius >= 7 ? 6 : 2) || insideGap(secondGap, radius >= 6 ? 4 : 1)) return false;
+            const int distance = (std::max)(std::abs(at.first), std::abs(at.second));
+            return distance > radius || RandomMapGenerator::CoordHash(at.first, at.second, salt ^ 0xA133u) % 19 != 0;
+        }, crossAxisBias);
+        shape.IndexInterior();
         return shape;
     }
 
-    int SmoothedData(const RandomMapGenerator& map, XY at, const std::set<XY>& pillars)
+    int SmoothedData(const RandomMapGenerator& map, XY at)
     {
         int neighbors = 0;
         for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
             const auto adjacent = Offset(at,{dx,dy});
             const auto* cell = map.GetCellAt(adjacent.first,adjacent.second);
-            // Keep the ore under the pillar in the smoothing footprint only.
-            // Its overlay and price are absent from the exported map.
-            neighbors += (cell && MapGenOre::OverlayKind(cell->OverlayTypeIndex) != ResourceKind::None)
-                || pillars.count(adjacent);
+            neighbors += cell && MapGenOre::OverlayKind(cell->OverlayTypeIndex) != ResourceKind::None;
         }
         return MapGenOre::SmoothData(neighbors);
     }
@@ -156,18 +290,17 @@ namespace
         size_t count = 0;
         size_t minimumCount = 2;
         int minimumValue = 0;
-        int Value() const { return values[count]; }
+        std::vector<size_t> pillars;
+        int value = 0;
     };
 
-    // Price each possible prefix using the same 3x3 smoothing as a real
-    // field. Pillar centers contribute to that stencil once their ring fits.
+    // Price the prefix with the pillar's own ore removed. This is an upper
+    // bound until the neighbouring frames have been smoothed around the hole.
     std::vector<int> FieldValues(const FieldFootprint& shape, int unitValue)
     {
         std::map<XY,size_t> placed;
         std::vector<int> values(shape.cells.size()+1), neighbors(shape.cells.size(),1);
-        std::vector<bool> pillars(shape.cells.size());
         int data = 0;
-        auto pillar = shape.pillars.begin();
         for (size_t i = 0; i < shape.cells.size(); ++i) {
             const auto at = shape.cells[i];
             for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
@@ -175,52 +308,71 @@ namespace
                 if (other == placed.end()) continue;
                 const auto peer = other->second;
                 const int previous = neighbors[peer]++;
-                if (!pillars[peer]) data += MapGenOre::SmoothData(previous+1)-MapGenOre::SmoothData(previous);
+                data += MapGenOre::SmoothData(previous+1)-MapGenOre::SmoothData(previous);
                 ++neighbors[i];
             }
             placed.emplace(at,i);
             data += MapGenOre::SmoothData(neighbors[i]);
-            if (pillar != shape.pillars.end() && pillar->second == i+1) {
-                pillars[pillar->first] = true;
-                data -= MapGenOre::SmoothData(neighbors[pillar->first]);
-                ++pillar;
-            }
-            values[i+1] = data*unitValue;
+            values[i+1] = (data - shape.PillarCount(i+1) * MapGenOre::SmoothData(9)) * unitValue;
         }
         return values;
     }
 
-    size_t AffordablePrefix(const std::vector<int>& values, size_t limit, int price,
-        size_t minimumCount = 2, int minimumValue = 1)
+    struct FieldPrice {
+        size_t count = 0;
+        int value = 0;
+        std::vector<size_t> pillars;
+    };
+
+    FieldPrice AffordablePrefix(const FieldFootprint& shape, const std::vector<int>& values, int unitValue,
+        size_t limit, int price, size_t minimumCount, int minimumValue)
     {
-        // A prefix which makes room for another pillar can lose its
-        // previous center's price, so compare values instead of lengths.
-        size_t best = 0;
-        for (size_t i = minimumCount; i <= limit; ++i)
-            if (values[i] >= minimumValue && values[i] <= price && values[i] >= values[best]) best = i;
-        return values[best] > 0 ? best : 0;
+        FieldPrice best;
+        for (size_t count = limit; count >= minimumCount; --count) {
+            int value = values[count];
+            // Removing a pillar can lower each of eight neighbouring frames
+            // by at most two. Skip prefixes that cannot match the price.
+            if (value < minimumValue || value <= best.value
+                || value - 16 * shape.PillarCount(count) * unitValue > price) continue;
+            auto pillars = shape.DistributePillars(count);
+            std::map<XY, int> holesNear;
+            for (const auto pillar : pillars)
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+                    if (dx || dy) ++holesNear[Offset(shape.cells[pillar], {dx, dy})];
+            for (const auto& entry : holesNear) {
+                int neighbors = 0;
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+                    neighbors += shape.Contains(Offset(entry.first, {dx, dy}), count);
+                value -= (MapGenOre::SmoothData(neighbors) - MapGenOre::SmoothData(neighbors - entry.second)) * unitValue;
+            }
+            if (value >= minimumValue && value <= price && value > best.value)
+                best = {count, value, std::move(pillars)};
+        }
+        return best;
     }
 
-    struct OreCell {
+    struct MineralCell {
+        ResourceKind kind;
         uint8_t owners;
         bool atBase;
         bool pillar;
         int value;
     };
 
-    struct OreField {
+    struct MineralField {
         XY at;
+        ResourceKind kind;
         uint8_t owners;
         bool atBase;
         int value = 0, cells = 0, pillars = 0;
     };
 
-    std::vector<OreField> SurveyOreFields(std::map<XY,OreCell>& unvisited)
+    std::vector<MineralField> SurveyMineralFields(std::map<XY,MineralCell>& unvisited)
     {
-        std::vector<OreField> fields;
+        std::vector<MineralField> fields;
         while (!unvisited.empty()) {
             const auto first = unvisited.begin();
-            OreField field{first->first,first->second.owners,first->second.atBase};
+            MineralField field{first->first,first->second.kind,first->second.owners,first->second.atBase};
             std::vector<XY> walk;
             const auto take = [&](auto cell) {
                 walk.push_back(cell->first);
@@ -232,7 +384,8 @@ namespace
             take(first);
             for (size_t i = 0; i < walk.size(); ++i) for (const auto step : Cardinal) {
                 const auto peer = unvisited.find(Offset(walk[i],step));
-                if (peer != unvisited.end() && peer->second.owners == field.owners && peer->second.atBase == field.atBase)
+                if (peer != unvisited.end() && peer->second.kind == field.kind
+                    && peer->second.owners == field.owners && peer->second.atBase == field.atBase)
                     take(peer);
             }
             if (field.cells) fields.push_back(field);
@@ -246,7 +399,7 @@ int RandomMapGenerator::OreBudget() const
     return settings_.MinTiberium + (settings_.MaxTiberium-settings_.MinTiberium)*config_.oreDensity/5;
 }
 
-void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceReservations)
+void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surfaceReservations)
 {
     const int budget = OreBudget();
     if (!workCells_ || budget <= 0 || ToTiberiumIdx(102) < 0 || ToTiberiumIdx(27) < 0) return;
@@ -258,6 +411,7 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
     const uint32_t salt = CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0x07E711u);
     const auto scene = CaptureTerrainConnections();
     const auto occupied = OccupiedLandCells(scene);
+    const auto beach = ShoreBeachCells(scene);
     const auto makeRoutes = [&](const WheelNetwork& routes) {
         std::vector<WheelNetwork::RouteTree> trees;
         for (const auto& start : startingPoints_)
@@ -275,6 +429,7 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
     };
     std::vector<Ground> ground(static_cast<size_t>(side)*side);
     std::vector<std::vector<FieldSite>> sites(neutral+1);
+    std::map<int,int> offshoreGroups;
     resourceOwners_.assign(ground.size(),0);
     const auto within = [side](XY at) {
         return at.first >= 0 && at.first < side && at.second >= 0 && at.second < side;
@@ -290,12 +445,19 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
         if (!cell || cell->SlopeIndex || cell->OverlayTypeIndex >= 0 || occupied.count(at)
             || (cell->AltFlags & AltCellFlags_ContainsBuilding) || !IsWithinUsableArea(coords,true)
             || !(IsPlaceholderTile(cell) || IsGreenGroundTile(cell))
-            || IsWoodBridgeLanding(x,y) || IsHighWoodBridgeClearance(x,y) || IsStartExpansionArea(x,y)
-            || (surfaceReservations && surfaceReservations->count(at))) continue;
+            || IsWoodBridgeLanding(x,y) || IsHighBridgeObjectClearance(x,y) || IsStartExpansionArea(x,y)
+            || (surfaceReservations && surfaceReservations->count(at))
+            || beach.count(at) || MapGenConnections::IsCliffBackCovered(scene,at)
+            || MapGenConnections::TerrainViewBlocked(scene, at, cell->Level)) continue;
 
         const int id = index(at);
         int group = neutral, rank = 0;
-        if (players) {
+        const auto offshore = entry.second.builtIsland ? offshoreIslandFloors_.find(at) : offshoreIslandFloors_.end();
+        if (offshore != offshoreIslandFloors_.end()) {
+            const auto [slot, added] = offshoreGroups.try_emplace(offshore->second,static_cast<int>(sites.size()));
+            if (added) sites.emplace_back();
+            group = slot->second;
+        } else if (players) {
             const int owner = IsStartClearArea(x,y) ? startAreaMask_[id]-1 : -1;
             if (owner >= 0) {
                 const auto start = startingPoints_[owner].coords;
@@ -391,26 +553,33 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
     const auto planFields = [&](int first, int groups, int wanted, ResourceKind kind, int pillars,
         uint32_t shapeSeed, int priceLimit = (std::numeric_limits<int>::max)(), int minimumValue = 1) {
         if (wanted < 2) return 0;
+        const int unit = unitValue(kind);
         auto shape = FieldShape(wanted,pillars,shapeSeed);
-        auto values = FieldValues(shape,unitValue(kind));
+        auto values = FieldValues(shape,unit);
         const bool wildOre = players && first == wildFirst && kind == ResourceKind::Ore;
-        if (wildOre && shape.pillars.empty()) return 0;
-        const size_t minimumCount = wildOre ? shape.pillars.front().second : 2;
-        const size_t desired = AffordablePrefix(values,shape.cells.size(),priceLimit,minimumCount,minimumValue);
+        const bool islandOre = first > neutral && kind == ResourceKind::Ore;
+        if ((wildOre || islandOre) && !pillars) return 0;
+        const size_t minimumCount = wildOre || islandOre ? 9 : (first > neutral ? MinimumOffshoreGemCells : 2);
+        const size_t desired = AffordablePrefix(shape,values,unit,shape.cells.size(),priceLimit,minimumCount,minimumValue).count;
         if (!desired) return 0;
-        size_t common = desired;
-        std::vector<Plot> plots;
-        for (int i = 0; i < groups; ++i) {
-            const int group = first+i;
-            auto plot = fitField(sites[group],shape.cells,wildOre ? desired : common,[&](int id) {
-                return ground[id].group == group && !ground[id].ownerBoundary;
-            });
-            common = (std::min)(common,plot.cells.size());
-            if (common < minimumCount) return 0;
-            plot.owners = first == neutral ? 0 : static_cast<uint8_t>(1u<<i);
-            plots.push_back(std::move(plot));
-        }
-        if (kind == ResourceKind::Ore && players) {
+        const auto fitPlots = [&](const FieldFootprint& footprint, size_t target) {
+            size_t common = target;
+            std::vector<Plot> plots;
+            for (int i = 0; i < groups; ++i) {
+                const int group = first+i;
+                auto plot = fitField(sites[group],footprint.cells,wildOre ? target : common,[&](int id) {
+                    return ground[id].group == group && !ground[id].ownerBoundary;
+                });
+                common = (std::min)(common,plot.cells.size());
+                if (common < minimumCount) return std::pair{size_t{0},std::vector<Plot>{}};
+                plot.owners = first >= neutral ? 0 : static_cast<uint8_t>(1u<<i);
+                plots.push_back(std::move(plot));
+            }
+            return std::pair{common,std::move(plots)};
+        };
+        auto [common,plots] = fitPlots(shape,desired);
+        if (!common) return 0;
+        if (kind == ResourceKind::Ore && players && !islandOre) {
             const int fittedPillars = shape.PillarCount(common);
             const int target = wildOre ? static_cast<int>(desired)
                 : fittedPillars + static_cast<int>(std::lround((common-fittedPillars)*oreScale));
@@ -419,7 +588,6 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
                 // Skip obstructed offsets so a single rock or slope does
                 // not end growth on the open sides of a mine.
                 shape.cells.resize(common);
-                shape.pillars.resize(fittedPillars);
                 GrowField(shape,target,shapeSeed,[&](XY offset) {
                     for (size_t i = 0; i < plots.size(); ++i) {
                         const XY anchor = plots[i].cells.front();
@@ -438,41 +606,139 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
                         plot.cells.push_back(Offset(anchor,TurnOffset(shape.cells[i],plot.orientation)));
                 }
                 common = shape.cells.size();
-                values = FieldValues(shape,unitValue(kind));
+                shape.IndexInterior();
+                if (first == baseFirst && common < static_cast<size_t>(target)) {
+                    // A compact core can fit while its expanded shape hits the
+                    // build apron or a road. Try a longer footprint using the
+                    // same candidate sites, before reserving any cells.
+                    auto longer = FieldShape(target-fittedPillars,pillars,shapeSeed,16);
+                    auto [length,alternate] = fitPlots(longer,longer.cells.size());
+                    if (length > common && longer.PillarCount(length) >= fittedPillars) {
+                        common = length;
+                        shape = std::move(longer);
+                        plots = std::move(alternate);
+                    }
+                }
+                values = FieldValues(shape,unit);
             }
         }
-        common = AffordablePrefix(values,common,priceLimit,minimumCount,minimumValue);
-        if (!common) return 0;
-        for (const auto& plot : plots) reserve(plot,common,1);
-        fields.push_back({kind,std::move(shape),std::move(values),std::move(plots),common,minimumCount,minimumValue});
-        return fields.back().Value();
+        auto priced = AffordablePrefix(shape,values,unit,common,priceLimit,minimumCount,minimumValue);
+        if (!priced.count || (islandOre && priced.pillars.empty())) return 0;
+
+        const bool atBase = players && first == baseFirst;
+        const int solidCount = static_cast<int>(priced.count);
+        const bool extraSpace = !atBase && solidCount >= (pillars ? 24 : 15)
+            && std::all_of(sites.begin()+first, sites.begin()+first+groups, [&](const auto& group) {
+                return group.size() >= 2 * priced.count;
+            });
+        if (extraSpace) {
+            const int expanded = solidCount + (std::max)(8, solidCount/4);
+            auto sparse = FieldShape(expanded-pillars, pillars, shapeSeed ^ 0x6319u, 0, true);
+            auto [space, candidates] = fitPlots(sparse, sparse.cells.size());
+            if (space >= priced.count) {
+                auto sparseValues = FieldValues(sparse, unit);
+                const int lowerValue = (std::max)(minimumValue, priced.value - (std::max)(unit*3, priced.value/20));
+                const int upperValue = (std::min)(priceLimit, priced.value + (std::max)(unit*4, priced.value/35));
+                auto trial = AffordablePrefix(sparse,sparseValues,unit,space,upperValue,minimumCount,lowerValue);
+                if (trial.count && trial.pillars.size() >= priced.pillars.size()) {
+                    DiagLog("RESOURCE-SPARSE base=0 kind=%d compact=%d sparse=%zu value=%d/%d",
+                        static_cast<int>(kind),solidCount,trial.count,priced.value,trial.value);
+                    shape = std::move(sparse);
+                    values = std::move(sparseValues);
+                    plots = std::move(candidates);
+                    priced = std::move(trial);
+                }
+            }
+        }
+        for (const auto& plot : plots) reserve(plot,priced.count,1);
+        fields.push_back({kind,std::move(shape),std::move(values),std::move(plots),priced.count,minimumCount,minimumValue,
+            std::move(priced.pillars),priced.value});
+        return priced.value;
     };
     const auto sum = [&](size_t first, size_t last) {
         int total = 0;
-        for (size_t i = first; i < last; ++i) total += fields[i].Value();
+        for (size_t i = first; i < last; ++i) total += fields[i].value;
         return total;
     };
     const auto trim = [&](size_t first, size_t last, int budget) {
         for (size_t i = first; i < last; ++i) {
             auto& field = fields[i];
-            const size_t count = AffordablePrefix(field.values,field.count,budget,field.minimumCount,field.minimumValue);
+            auto priced = AffordablePrefix(field.footprint,field.values,unitValue(field.kind),field.count,
+                budget,field.minimumCount,field.minimumValue);
             for (const auto& plot : field.plots) {
                 reserve(plot,field.count,-1);
-                reserve(plot,count,1);
+                reserve(plot,priced.count,1);
             }
-            field.count = count;
-            budget -= field.Value();
+            field.count = priced.count;
+            field.pillars = std::move(priced.pillars);
+            field.value = priced.value;
+            budget -= field.value;
         }
     };
 
+    const auto varyStartingFields = [&](size_t end) {
+        int spareCells = area * 3 / 10;
+        for (size_t i = 0; i < end; ++i) spareCells -= static_cast<int>(fields[i].count);
+        if (spareCells <= 3) return;
+        std::vector<int> remaining(players, spareCells);
+        std::vector<FieldDraft> variants;
+        for (size_t i = 0; i < end; ++i) {
+            auto& field = fields[i];
+            const int pillars = static_cast<int>(field.pillars.size());
+            const int compact = static_cast<int>(field.count);
+            if (compact < (pillars ? 24 : 15)) continue;
+            const int unit = unitValue(field.kind);
+            for (size_t owner = 0; owner < field.plots.size(); ++owner) {
+                const int group = baseFirst + static_cast<int>(owner);
+                if (remaining[owner] <= 3 || sites[group].size() < 2 * field.count) continue;
+                const auto start = startingPoints_[owner].coords;
+                const auto roll = CoordHash(start.X, start.Y, salt ^ 0xC9B31u);
+                if (roll % 2 != 0) continue;
+
+                auto& plot = field.plots[owner];
+                reserve(plot, field.count, -1);
+                const int expanded = compact + (std::min)(remaining[owner], (std::max)(8, compact / 4));
+                for (uint32_t attempt = 0; attempt < 8; ++attempt) {
+                    const auto seed = CoordHash(start.X, start.Y, (field.footprint.salt ^ 0x6319u) + 193u * attempt);
+                    auto sparse = FieldShape(expanded - pillars, pillars, seed, 0, true);
+                    auto values = FieldValues(sparse, unit);
+                    // Spread the same smoothed value and keep every pillar.
+                    auto price = AffordablePrefix(sparse, values, unit, sparse.cells.size(), field.value,
+                        field.count + 1, field.value);
+                    if (!price.count || price.pillars.size() != field.pillars.size()) continue;
+                    auto replacement = fitField(sites[group], sparse.cells, price.count, [&](int id) {
+                        return ground[id].group == group && !ground[id].ownerBoundary;
+                    });
+                    if (replacement.cells.size() != price.count) continue;
+                    replacement.owners = plot.owners;
+                    reserve(replacement, price.count, 1);
+                    remaining[owner] -= static_cast<int>(price.count) - compact;
+                    DiagLog("RESOURCE-START-SPARSE player=%zu kind=%d compact=%d sparse=%zu value=%d",
+                        owner, static_cast<int>(field.kind), compact, price.count, price.value);
+                    variants.push_back({field.kind, std::move(sparse), std::move(values), {},
+                        price.count, field.minimumCount, field.minimumValue, std::move(price.pillars), price.value});
+                    variants.back().plots.push_back(std::move(replacement));
+                    plot.cells.clear();
+                    break;
+                }
+                if (!plot.cells.empty()) reserve(plot, field.count, 1);
+            }
+            field.plots.erase(std::remove_if(field.plots.begin(), field.plots.end(), [](const Plot& plot) {
+                return plot.cells.empty();
+            }), field.plots.end());
+        }
+        for (auto& variant : variants) fields.push_back(std::move(variant));
+    };
+
     const double density = (std::min)(1.0,budget/2750.0);
-    const int startingPillars = static_cast<int>(std::lround(density*std::size(PillarOffsets[0])));
+    const int startingPillars = static_cast<int>(std::lround(density*MaximumStartingPillars));
     const int wildPillars = static_cast<int>(std::lround(density*4));
     const auto gemCount = [density](int total) {
         const int count = static_cast<int>(std::lround(total*(.08+.25*density)));
         return count < 2 ? 0 : (std::min)(count,total-2);
     };
     size_t sharedField = size_t(-1);
+    int wildFieldCount = 0;
     if (players > 0) {
         const int minerals = (std::max)(2,static_cast<int>(std::lround(area*.31*density)));
         const int gems = gemCount(minerals);
@@ -482,7 +748,9 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
         const int baseValue = sum(0,wildStart);
         const int minimum = MinimumOutsideMultiplier(players);
         const int goal = (minimum+1)*baseValue;
-        const int gemGoal = static_cast<int>(std::lround(goal*(.18+.32*density)));
+        // The larger main mine raises the wild budget too. Put a slightly
+        // larger share into gems so wild ore can stay in a few fields.
+        const int gemGoal = static_cast<int>(std::lround(goal*(.20+.37*density)));
         int wildValue = 0;
 
         // Spend the existing pillar quota on one or two full ore fields.
@@ -503,12 +771,13 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
                 (salt ^ 0x7001u)+193u*i,limit,fieldFloor);
             if (!placed) continue;
             wildValue += placed;
-            remainingPillars -= fields.back().footprint.PillarCount(fields.back().count);
+            remainingPillars -= static_cast<int>(fields.back().pillars.size());
         }
 
         // Gem fields absorb the rest of the wild budget without creating
         // tiny ore fields. Keep one compact field available for sharing.
-        if (players > 1 && density >= .20 && gemGoal > 0) {
+        if (players > 1 && density >= .20 && gemGoal > 0
+            && fields.size()-wildStart+1 < MaximumWildFields) {
             const size_t slot = fields.size();
             const int placed = planFields(wildFirst,players,9,ResourceKind::Gems,0,salt ^ 0xBC4Au,
                 (std::min)(gemGoal,goal-wildValue));
@@ -516,14 +785,15 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
             wildValue += placed;
         }
 
-        for (unsigned section = 0; wildValue < goal && section < 16; ++section) {
-            const int placed = planFields(wildFirst,players,48,ResourceKind::Gems,0,
-                (salt ^ 0x9B27u)+193u*section,goal-wildValue);
+        const int valuePerGemCell = (std::max)(1,unitValue(ResourceKind::Gems)*8);
+        for (unsigned section = 0; wildValue < goal && fields.size()-wildStart < MaximumWildFields; ++section) {
+            const int missing = goal-wildValue;
+            const int wanted = (std::max)(2,missing/valuePerGemCell+6);
+            const int floor = wildValue >= minimum*baseValue ? (std::max)(1,baseValue/10) : 1;
+            const int placed = planFields(wildFirst,players,wanted,ResourceKind::Gems,0,
+                (salt ^ 0x9B27u)+193u*section,missing,floor);
             if (!placed) break;
             wildValue += placed;
-            // Once only tiny fragments fit, the remaining pockets are
-            // better left as ordinary land.
-            if (section >= 10 && wildValue >= minimum*baseValue) break;
         }
         if (wildValue < minimum*baseValue) {
             trim(0,wildStart,wildValue/minimum);
@@ -534,6 +804,8 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
             if (sum(wildStart,fields.size()) < minimum*fittedBase) trim(0,fields.size(),0);
             DiagLog("RESOURCE-CAPACITY base=%d fitted=%d wild=%d",baseValue,sum(0,wildStart),sum(wildStart,fields.size()));
         }
+        for (size_t i = wildStart; i < fields.size(); ++i) wildFieldCount += fields[i].count != 0;
+        varyStartingFields(wildStart);
     } else {
         const int count = (std::min)(6,(std::max)(2,size_.width*size_.height/1950));
         const int minerals = (std::max)(2*count,budget/7);
@@ -544,10 +816,28 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
         planFields(neutral,1,gems,ResourceKind::Gems,0,salt ^ 0x3021u);
     }
 
+    // Island deposits belong to the contestable terrain rather than to any
+    // player's starting or mainland resource allotment.
+    const int offshoreGemCells = (std::max)(static_cast<int>(MinimumOffshoreGemCells),2+static_cast<int>(std::lround(6*density)));
+    for (const auto& [island, group] : offshoreGroups) {
+        const auto roll = CoordHash(island,0,salt ^ 0x4E85Du);
+        const bool lake = playableLakeIslands_.count(island) != 0;
+        if (!lake && (roll%100 >= OffshoreGemChance || sites[group].size() < MinimumOffshoreGemCells)) continue;
+        const int cells = lake ? std::clamp(static_cast<int>(sites[group].size() / 12), 8, 24) : offshoreGemCells;
+        const int value = planFields(group, 1, cells, ResourceKind::Gems, 0, roll);
+        if (!value) continue;
+        const auto gems = fields.back().count;
+        DiagLog("RESOURCE-OFFSHORE island=%d gems=%zu value=%d", island, gems, value);
+        // Leave room for a complete 3x3 ore ring around one regenerating
+        // pillar. A small island keeps its gems when the ring cannot fit.
+        if (lake && gems >= 12 && (roll >> 9) % 4 == 0)
+            planFields(group, 1, 8, ResourceKind::Ore, 1, roll ^ 0xAB03u);
+    }
+
     auto oreOccupied = occupied;
-    for (const auto& field : fields) for (const auto& pillar : field.footprint.pillars) {
-        if (pillar.second > field.count) break;
-        for (const auto& plot : field.plots) oreOccupied.insert(plot.cells[pillar.first]);
+    for (const auto& field : fields) {
+        for (const auto pillar : field.pillars)
+            for (const auto& plot : field.plots) oreOccupied.insert(plot.cells[pillar]);
     }
 
     // Price a shared field once. A group of n players gets n equivalent
@@ -584,7 +874,9 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
         }
         std::vector<uint8_t> groups;
         for (auto& entry : sharedSites) {
-            if (entry.second.size() < field.count*OwnerCount(entry.first)) continue;
+            const int owners = OwnerCount(entry.first);
+            // Every physical plot counts for every owner who can share it.
+            if (wildFieldCount+owners-1 > MaximumWildFields || entry.second.size() < field.count*owners) continue;
             rankSites(entry.second);
             groups.push_back(entry.first);
         }
@@ -620,22 +912,18 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
     }
 
     std::vector<XY> deposits;
-    std::set<XY> pillarCells;
     for (const auto& field : fields) {
         if (!field.count) continue;
         const int family = field.kind == ResourceKind::Ore ? 102 : 27;
         std::vector<bool> pillars(field.count);
-        for (const auto& pillar : field.footprint.pillars)
-            if (pillar.second <= field.count) pillars[pillar.first] = true;
+        for (const auto pillar : field.pillars) pillars[pillar] = true;
         for (const auto& plot : field.plots) {
             for (size_t i = 0; i < field.count; ++i) {
                 const auto at = plot.cells[i];
                 resourceOwners_[index(at)] = plot.owners;
                 const int x = at.first, y = at.second;
                 if (pillars[i]) {
-                    pillarCells.insert(at);
                     terrainObjects_.emplace_back(CellStruct{static_cast<int16_t>(x),static_cast<int16_t>(y)},OrePillar);
-                    if (surfaceReservations) surfaceReservations->insert(at);
                 } else {
                     auto* cell = GetCellAt(x,y);
                     const int image = family + CoordHash(x,y,salt)%12;
@@ -647,18 +935,93 @@ void RandomMapGenerator::AddTiberium(std::set<MapGenConnections::XY>* surfaceRes
             const auto member = std::find(pillars.begin(),pillars.end(),false);
             const auto at = plot.cells[member-pillars.begin()];
             resourceApproaches_.emplace_back(at,plot.owners);
-            if (surfaceReservations)
-                for (int i = 0; i < players; ++i) if (plot.owners & (1u<<i))
-                    routes.ReserveRoute(travel[i],at,*surfaceReservations);
         }
     }
     for (const auto at : deposits)
-        GetCellAt(at.first,at.second)->OverlayData = static_cast<uint8_t>(SmoothedData(*this,at,pillarCells));
+        GetCellAt(at.first,at.second)->OverlayData = static_cast<uint8_t>(SmoothedData(*this,at));
 
     if (!players) return;
     const auto plans = MeasureResourceBudgets();
-    startingResourceBudget_ = plans.front()[0];
+    for (size_t i = 0; i < plans.size(); ++i) startingResourceBudgets_[i] = plans[i][0];
     wildResourceBudget_ = plans.front()[1];
+}
+
+void RandomMapGenerator::PaintMineralGround(const std::map<MapGenConnections::XY, int>& shoreBeach)
+{
+    const int density = MapGenControls::Percent(config_.surfaceDensity);
+    if (!cellSlots_ || OreBudget() <= 0 || density == 0) return;
+    const int wetness = MapGenControls::Percent(config_.wetness);
+
+    // GreenTile is sand in Temperate and ice in Snow. SandTile is rocky
+    // grass or dirty snow. RoughTile is the theater's darker grass.
+    const auto available = [&](int plain, int transition) {
+        return transition >= 0 && CanUseGroundDecoration(plain, transition) ? plain : -1;
+    };
+    const int sandOrIce = available(greenTileIndex_, clearToGreenLatIndex_);
+    const int rockyGround = available(sandTileIndex_, clearToSandLatIndex_);
+    const int darkGrass = available(roughTileIndex_, clearToRoughLatIndex_);
+    if (sandOrIce < 0 && rockyGround < 0 && darkGrass < 0) return;
+
+    constexpr int reach = 4;
+    struct Distance {
+        uint8_t ore;
+        uint8_t gems;
+    };
+    const auto stride = static_cast<size_t>(slotStride_);
+    std::vector<Distance> minerals(stride * slotRows_, {reach + 1, reach + 1});
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (const auto* cell = cells.Next()) {
+        const auto kind = MapGenOre::OverlayKind(cell->OverlayTypeIndex);
+        if (kind != ResourceKind::Ore && kind != ResourceKind::Gems) continue;
+        const int x = cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+        for (int dy = -reach; dy <= reach; ++dy) {
+            const int span = reach - std::abs(dy);
+            for (int dx = -span; dx <= span; ++dx) {
+                const int nx = x + dx, ny = y + dy;
+                const auto* neighbor = GetCellAt(nx, ny);
+                if (!neighbor || neighbor->Level != cell->Level) continue;
+                auto& mark = minerals[nx + stride * ny];
+                auto& distance = kind == ResourceKind::Ore ? mark.ore : mark.gems;
+                distance = (std::min)(distance, static_cast<uint8_t>(std::abs(dx) + std::abs(dy)));
+            }
+        }
+    }
+
+    // Broad noise varies how much ground the local patches cover.
+    // Mineral distance fades their influence into the surrounding ground.
+    const uint32_t seed = config_.mapRngSeed ^ 0x0A78E5u;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (auto* cell = cells.Next()) {
+        if (cell->IsoTileTypeIndex != 0 || cell->SlopeIndex || cell->Height
+            || (cell->AltFlags & AltCellFlags_ContainsBuilding)) continue;
+        const int x = cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+        const auto& mark = minerals[x + stride * y];
+        const int distance = (std::min)(mark.ore, mark.gems);
+        if (distance > reach || (distance != 0 && cell->OverlayTypeIndex >= 0)) continue;
+
+        const int contour = ShapeNoise(x, y, 5, seed)
+            + ShapeNoise(x, y, 4, seed ^ 0x59E13u) / 3
+            + ShapeNoise(x, y, 15, seed ^ 0xA5077u) / 2;
+        if (contour + 2 * (density - 50) < 14 * distance || shoreBeach.count({x, y}) || IsCliffBackCovered(cell)
+            || IsHighWoodBridgeClearance(x, y) || IsWoodBridgeLanding(x, y)) continue;
+
+        const bool ore = mark.ore < mark.gems || (mark.ore == mark.gems && ShapeNoise(x, y, 7, seed ^ 0x2F5Eu) < 0);
+        const int darkCutoff = ore ? 128 - 2 * (std::max)(0, wetness - 50)
+                                   : -129 + 2 * (std::max)(0, 50 - wetness);
+        int tile = -1;
+        if (darkGrass >= 0 && ShapeNoise(x, y, 9, seed ^ 0x37D2u) > darkCutoff)
+            tile = darkGrass;
+        else {
+            const bool sandy = ShapeNoise(x, y, 11, seed ^ 0x09B13u) < 0;
+            tile = sandy ? sandOrIce : rockyGround;
+            if (tile < 0) tile = sandy ? rockyGround : sandOrIce;
+            if (tile < 0) tile = darkGrass;
+        }
+        if (tile >= 0) cell->IsoTileTypeIndex = tile;
+    }
 }
 
 std::vector<RandomMapGenerator::PlayerResourceBudget> RandomMapGenerator::MeasureResourceBudgets() const
@@ -723,6 +1086,75 @@ bool RandomMapGenerator::PreservesSharedResourceRoutes(const MapGenConnections::
     return true;
 }
 
+bool RandomMapGenerator::RefitSharedResources(const MapGenConnections::Snapshot& scene)
+{
+    if (PreservesSharedResourceRoutes(scene, OccupiedLandCells(scene))) return false;
+
+    // Relief and highway work can move the equidistant corridor after ore
+    // planning. Refit the deposits without disturbing the settled terrain.
+    struct Deposit {
+        MapCell* cell;
+        int overlay;
+        int data;
+    };
+    std::vector<Deposit> originalDeposits;
+    for (const auto& [at, value] : scene.cells) {
+        if (MapGenOre::OverlayKind(value.overlay) == ResourceKind::None) continue;
+        auto* cell = GetCellAt(at.first, at.second);
+        originalDeposits.push_back({cell, cell->OverlayTypeIndex, cell->OverlayData});
+        cell->OverlayTypeIndex = -1;
+        cell->OverlayData = 0;
+    }
+    const auto originalObjects = terrainObjects_;
+    const auto originalStarting = startingResourceBudgets_;
+    const auto originalWild = wildResourceBudget_;
+    auto originalOwners = std::move(resourceOwners_);
+    auto originalApproaches = std::move(resourceApproaches_);
+    resourceApproaches_.clear();
+    startingResourceBudgets_ = {};
+    wildResourceBudget_ = {};
+    terrainObjects_.erase(std::remove_if(terrainObjects_.begin(), terrainObjects_.end(), IsOrePillar),
+        terrainObjects_.end());
+
+    AddTiberium(&protectedLandRouteCells_);
+    const auto updated = CaptureTerrainConnections();
+    std::vector<MapGenConnections::Issue> issues;
+    AuditResources(updated, issues);
+    // Different legal field outlines can have different occupancies after
+    // smoothing. Keep the starting yields and pillar counts. At the same
+    // ore setting a wild refit may add up to one full ore cell of value.
+    const bool sameStartingYield = std::equal(startingResourceBudgets_.begin(), startingResourceBudgets_.end(),
+        originalStarting.begin(), [](const auto& next, const auto& prior) {
+            return std::tie(next[1], next[3], next[4]) == std::tie(prior[1], prior[3], prior[4]);
+        });
+    const int wildValueChange = (wildResourceBudget_[1] - originalWild[1]) * settings_.OreValuePerUnit
+        + (wildResourceBudget_[3] - originalWild[3]) * settings_.GemValuePerUnit;
+    const int fullOreCell = MapGenOre::SmoothData(9) * settings_.OreValuePerUnit;
+    if (issues.empty() && sameStartingYield && wildResourceBudget_[4] == originalWild[4]
+        && wildValueChange >= 0 && wildValueChange <= fullOreCell) {
+        DiagLog("RESOURCE-REFIT accepted on settled terrain");
+        return true;
+    }
+
+    for (const auto& [at, value] : updated.cells) {
+        if (MapGenOre::OverlayKind(value.overlay) == ResourceKind::None) continue;
+        auto* cell = GetCellAt(at.first, at.second);
+        cell->OverlayTypeIndex = -1;
+        cell->OverlayData = 0;
+    }
+    for (const auto& deposit : originalDeposits) {
+        deposit.cell->OverlayTypeIndex = deposit.overlay;
+        deposit.cell->OverlayData = deposit.data;
+    }
+    terrainObjects_ = originalObjects;
+    startingResourceBudgets_ = originalStarting;
+    wildResourceBudget_ = originalWild;
+    resourceOwners_ = std::move(originalOwners);
+    resourceApproaches_ = std::move(originalApproaches);
+    DiagLog("RESOURCE-REFIT rejected issues=%zu", issues.size());
+    return false;
+}
+
 void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene,
     std::vector<MapGenConnections::Issue>& issues) const
 {
@@ -730,7 +1162,7 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
     const auto budget = MeasureResourceBudgets();
     const size_t groupCount = startingTeams_.empty() ? budget.size()
         : *std::max_element(startingTeams_.begin(),startingTeams_.end());
-    struct GroupBudget { PlayerResourceBudget resources{}; XY anchor{}; int members = 0; };
+    struct GroupBudget { PlayerResourceBudget resources{}, expected{}; XY anchor{}; int members = 0; };
     std::vector<GroupBudget> groups(groupCount);
     const auto value = [&](const std::array<int,5>& totals) {
         return totals[1]*settings_.OreValuePerUnit+totals[3]*settings_.GemValuePerUnit;
@@ -740,8 +1172,13 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
         const auto start = startingPoints_[i].coords;
         auto& group = groups[startingTeams_.empty() ? i : startingTeams_[i]-1];
         if (!group.members++) group.anchor = {start.X,start.Y};
-        for (size_t band = 0; band < 2; ++band) for (size_t j = 0; j < 5; ++j)
-            group.resources[band][j] += budget[i][band][j];
+        for (size_t j = 0; j < 5; ++j) {
+            group.resources[0][j] += budget[i][0][j];
+            group.resources[1][j] += budget[i][1][j];
+            // The starting styles can cover different areas at equal value.
+            group.expected[0][j] += (j == 0 || j == 2 ? startingResourceBudgets_[i] : startingResourceBudgets_.front())[j];
+            group.expected[1][j] += wildResourceBudget_[j];
+        }
         const int base = value(budget[i][0]), wild = value(budget[i][1]);
         if (wild < minimum*base || wild > (minimum+2)*base)
             issues.push_back({"resource_wild_ratio",start.X,start.Y,-1,-1,minimum*base,wild});
@@ -750,16 +1187,15 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
     }
     for (size_t i = 0; i < groups.size(); ++i) {
         const auto& group = groups[i];
-        const auto check = [&](const std::array<int,5>& actual,const std::array<int,5>& perPlayer,const char* code) {
+        const auto check = [&](const std::array<int,5>& actual,const std::array<int,5>& expected,const char* code) {
             for (size_t j = 0; j < actual.size(); ++j) {
-                const int expected = perPlayer[j]*group.members;
-                if (actual[j] == expected) continue;
-                issues.push_back({code,group.anchor.first,group.anchor.second,-1,-1,expected,actual[j]});
+                if (actual[j] == expected[j]) continue;
+                issues.push_back({code,group.anchor.first,group.anchor.second,-1,-1,expected[j],actual[j]});
                 break;
             }
         };
-        check(group.resources[0],startingResourceBudget_,"starting_area_resources");
-        check(group.resources[1],wildResourceBudget_,"nearby_resources");
+        check(group.resources[0],group.expected[0],"starting_area_resources");
+        check(group.resources[1],group.expected[1],"nearby_resources");
         if (!startingTeams_.empty()) DiagLog("RESOURCE-TEAM id=%zu players=%d base=%d wild=%d",i+1,group.members,
             value(group.resources[0]),value(group.resources[1]));
     }
@@ -769,41 +1205,52 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
         const XY at{object.coords.X,object.coords.Y};
         if (!pillars.insert(at).second) issues.push_back({"ore_pillar_spacing",at.first,at.second});
     }
+    std::set<int> islandPillars;
+    for (const auto& at : pillars) {
+        const auto floor = offshoreIslandFloors_.find(at);
+        if (floor != offshoreIslandFloors_.end()) islandPillars.insert(floor->second);
+    }
 
-    std::map<XY,OreCell> ore;
-    const auto recordOre = [&](XY at, int amount, bool pillar) {
+    std::map<XY,MineralCell> minerals;
+    const auto recordMineral = [&](XY at, ResourceKind kind, int amount, bool pillar) {
         if (budget.empty()) return;
         const uint8_t owners = resourceOwners_[at.first+size_.workSide*at.second];
-        if (owners) ore.emplace(at,OreCell{owners,IsStartClearArea(at.first,at.second),pillar,
-            amount*settings_.OreValuePerUnit});
+        const bool atBase = IsStartClearArea(at.first,at.second) && !IsStartExpansionArea(at.first,at.second);
+        const int unitValue = kind == ResourceKind::Ore ? settings_.OreValuePerUnit : settings_.GemValuePerUnit;
+        if (owners) minerals.emplace(at,MineralCell{kind,owners,atBase,pillar,amount*unitValue});
     };
     if (!resourceOwners_.empty()) for (const auto& entry : scene.cells) {
         const auto at = entry.first;
         const auto& cell = entry.second;
         const auto kind = MapGenOre::OverlayKind(cell.overlay);
         if (kind == ResourceKind::None) continue;
-        const int expected = SmoothedData(*this,at,pillars);
+        const int expected = SmoothedData(*this,at);
         if (cell.overlayData != expected)
             issues.push_back({"resource_smoothing",at.first,at.second,cell.overlay,-1,expected,cell.overlayData});
-        if (!budget.empty() && !resourceOwners_[at.first+size_.workSide*at.second])
+        const auto island = offshoreIslandFloors_.find(at);
+        const bool islandDeposit = cell.builtIsland && island != offshoreIslandFloors_.end()
+            && (kind == ResourceKind::Gems || (kind == ResourceKind::Ore && islandPillars.count(island->second)));
+        if (!budget.empty() && !resourceOwners_[at.first+size_.workSide*at.second] && !islandDeposit)
             issues.push_back({"resource_unassigned",at.first,at.second});
-        if (kind == ResourceKind::Ore) recordOre(at,cell.overlayData,false);
+        if (kind == ResourceKind::Ore || kind == ResourceKind::Gems) {
+            if (cell.ramp || scene.shapes.count(cell.tile))
+                issues.push_back({"resource_on_slope_or_structure",at.first,at.second,cell.tile});
+            recordMineral(at,kind,cell.overlayData,false);
+        }
     }
 
     if (!resourceApproaches_.empty()) {
         const auto occupied = OccupiedLandCells(scene);
-        const WheelNetwork wheel(scene,occupied);
+        const WheelNetwork wheel(scene, occupied);
         for (const auto& approach : resourceApproaches_) {
-            const auto at = approach.first;
-            const auto owners = approach.second;
-            const int component = wheel.Component(at);
-            for (size_t i = 0; i < budget.size(); ++i) if (owners & (1u<<i)) {
+            const int component = wheel.Component(approach.first);
+            for (size_t i = 0; i < startingPoints_.size(); ++i) if (approach.second & (1u << i)) {
                 const auto start = startingPoints_[i].coords;
-                if (component < 0 || wheel.Component({start.X,start.Y}) != component)
-                    issues.push_back({"resource_access",at.first,at.second});
+                if (component < 0 || wheel.Component({start.X, start.Y}) != component)
+                    issues.push_back({"resource_access", approach.first.first, approach.first.second});
             }
         }
-        if (!PreservesSharedResourceRoutes(scene,occupied)) issues.push_back({"resource_shared_distance"});
+        if (!PreservesSharedResourceRoutes(scene, occupied)) issues.push_back({"resource_shared_distance"});
     }
 
     for (const auto at : pillars) {
@@ -819,28 +1266,31 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
         }
         if (!interior) issues.push_back({"ore_pillar_interior",at.first,at.second});
         if (!separated) issues.push_back({"ore_pillar_spacing",at.first,at.second});
-        if (!resourceOwners_.empty() && cell) recordOre(at,0,true);
+        if (!resourceOwners_.empty() && cell) recordMineral(at,ResourceKind::Ore,0,true);
     }
 
     // Audit the connected fields after terrain decoration, using their
     // real owners and ignoring the ore price hidden under each pillar.
-    const auto fields = SurveyOreFields(ore);
+    const auto fields = SurveyMineralFields(minerals);
     std::vector<int> mainOre(budget.size());
-    for (const auto& field : fields) if (field.atBase)
+    for (const auto& field : fields) if (field.atBase && field.kind == ResourceKind::Ore)
         for (size_t i = 0; i < budget.size(); ++i) if (field.owners & (1u<<i))
             mainOre[i] = (std::max)(mainOre[i],field.value);
-    struct Coverage { int fields = 0, supported = 0; int64_t value = 0, supportedValue = 0; };
+    struct Coverage { int outsideFields = 0, oreFields = 0, supported = 0; int64_t value = 0, supportedValue = 0; };
     std::vector<Coverage> coverage(budget.size());
     for (const auto& field : fields) {
-        DiagLog("RESOURCE-ORE-FIELD at=%d,%d owners=%u base=%d cells=%d value=%d pillars=%d",
-            field.at.first,field.at.second,static_cast<unsigned>(field.owners),field.atBase,field.cells,field.value,field.pillars);
+        DiagLog("RESOURCE-%s-FIELD at=%d,%d owners=%u base=%d cells=%d value=%d pillars=%d",
+            field.kind == ResourceKind::Ore ? "ORE" : "GEM",field.at.first,field.at.second,
+            static_cast<unsigned>(field.owners),field.atBase,field.cells,field.value,field.pillars);
         if (field.atBase) continue;
         for (size_t i = 0; i < budget.size(); ++i) if (field.owners & (1u<<i)) {
-            const int minimum = MinimumWildOreFieldValue(mainOre[i]);
-            if (field.value < minimum)
-                issues.push_back({"wild_ore_field_value",field.at.first,field.at.second,-1,-1,minimum,field.value});
             auto& covered = coverage[i];
-            ++covered.fields;
+            ++covered.outsideFields;
+            if (field.kind != ResourceKind::Ore) continue;
+            const int fieldFloor = MinimumWildOreFieldValue(mainOre[i]);
+            if (field.value < fieldFloor)
+                issues.push_back({"wild_ore_field_value",field.at.first,field.at.second,-1,-1,fieldFloor,field.value});
+            ++covered.oreFields;
             covered.value += field.value;
             if (field.pillars) {
                 ++covered.supported;
@@ -849,11 +1299,14 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
         }
     }
     for (size_t i = 0; i < budget.size(); ++i) {
-        const auto& ore = coverage[i];
-        if (ore.supported*5 < ore.fields*4 || ore.supportedValue*5 < ore.value*4) {
-            const auto& at = startingPoints_[i].coords;
-            const int percent = ore.value ? static_cast<int>(ore.supportedValue*100/ore.value) : 0;
-            issues.push_back({"wild_ore_pillars",at.X,at.Y,-1,-1,80,(std::min)(percent,ore.supported*100/ore.fields)});
+        const auto& report = coverage[i];
+        const auto& at = startingPoints_[i].coords;
+        if (report.outsideFields > MaximumWildFields || (!report.outsideFields && value(budget[i][0]) > 0))
+            issues.push_back({"wild_resource_field_count",at.X,at.Y,-1,-1,
+                report.outsideFields ? MaximumWildFields : 1,report.outsideFields});
+        if (report.supported*5 < report.oreFields*4 || report.supportedValue*5 < report.value*4) {
+            const int percent = report.value ? static_cast<int>(report.supportedValue*100/report.value) : 0;
+            issues.push_back({"wild_ore_pillars",at.X,at.Y,-1,-1,80,(std::min)(percent,report.supported*100/report.oreFields)});
         }
     }
 }

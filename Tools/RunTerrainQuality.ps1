@@ -24,8 +24,10 @@ $directories += @([regex]::Matches($source, '"MapGenerator"\s*/\s*"Release"\s*/\
 foreach ($directory in ($directories | Sort-Object -Unique)) {
     New-Item -ItemType Directory -Path (Join-Path $root "MapGenerator/Release/$directory") -Force | Out-Null
 }
-$generatorInputs = @(Get-ChildItem MapGenerator/MapGenerator -File -Recurse |
-    Where-Object { $_.Extension -in '.cpp', '.h', '.inl', '.vcxproj', '.props' })
+$projectPath = Join-Path $root 'MapGenerator/MapGenerator/PreviewHarness.vcxproj'
+$generatorInputs = @(Get-ChildItem MapGenerator/MapGenerator -File |
+    Where-Object { $_.Name -like 'MapGen*' -and $_.Extension -in '.cpp', '.h', '.inl' })
+$generatorInputs += Get-Item $projectPath, MapGenerator/MapGenerator/pch.h, MapGenerator/MapGenerator/pch.cpp, MapGenerator/MapGenerator/PropertySheet.props
 $testInputs = @((Get-Item $sourcePath)) + @($generatorInputs | Where-Object { $_.Extension -eq '.h' })
 $testInputs += Get-ChildItem MapGenerator/Tests -File -Recurse | Where-Object { $_.Extension -in '.inl', '.h' }
 function Get-SourceSignature($Files) {
@@ -55,9 +57,8 @@ if ($Build -or !(Test-Path $driver) -or !(Test-Path $signaturePath) -or [IO.File
     if (!$vs) { throw 'Visual Studio 2022 with the x86 C++ toolchain is required.' }
     # Keep optimized QA objects separate from the release application's /GL
     # objects. Ordinary native objects link in seconds without whole-program
-    # code generation, and ClCompile skips the unused GUI executable.
-    $objectDir = Join-Path $out 'obj/'
-    $projectPath = Join-Path $root 'MapGenerator/MapGenerator/MapGeneratorCli.vcxproj'
+    # code generation. The harness has its own intermediates and needs no link step.
+    $objectDir = Join-Path $out 'preview-harness-obj/'
     & "$vs/MSBuild/Current/Bin/MSBuild.exe" $projectPath /t:ClCompile /m /p:Configuration=QA /p:Platform=Win32 /p:WholeProgramOptimization=false "/p:IntDir=$objectDir" /v:minimal /nologo
     if ($LASTEXITCODE) { throw 'Generator compilation failed.' }
     Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
@@ -66,7 +67,7 @@ if ($Build -or !(Test-Path $driver) -or !(Test-Path $signaturePath) -or [IO.File
     $compileItems = Select-Xml -LiteralPath $projectPath -XPath '/msb:Project/msb:ItemGroup/msb:ClCompile[@Include]' -Namespace @{ msb = 'http://schemas.microsoft.com/developer/msbuild/2003' }
     $objects = @(foreach ($item in $compileItems) {
         $name = [IO.Path]::GetFileNameWithoutExtension($item.Node.GetAttribute('Include'))
-        if ($name -ne 'CliMain') { Join-Path $objectDir "$name.obj" }
+        if ($name -ne 'PreviewMaps') { Join-Path $objectDir "$name.obj" }
     })
     if ($Build -or !(Test-Path $testObject) -or !(Test-Path $testSignaturePath) -or [IO.File]::ReadAllText($testSignaturePath) -ne $testSignature) {
         & cl /nologo /c /EHsc /std:c++17 /utf-8 /MD /O2 /W4 /DRMG_DIAGNOSTICS /IMapGenerator/MapGenerator $sourcePath "/Fo$testObject"

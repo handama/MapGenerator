@@ -25,7 +25,9 @@ namespace MapGeneratorGui
             if (args.Length > 0 && args[0] == "--selftest")
             {
                 var folder = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "rmg_gui_selftest");
-                return SelfTest.Run(folder);
+                var settings = GuiSettings.Load(GuiSettings.DefaultPath);
+                return SelfTest.Run(Path.GetFullPath(folder), args.Length > 2 ? args[2] : settings.EditorDirectory,
+                                    args.Length > 3 ? args[3] : settings.GameDirectory, settings.RenderFormat);
             }
 
             // Layout diagnostics: build the window, lay it out and write the
@@ -122,48 +124,62 @@ namespace MapGeneratorGui
 
     internal static class SelfTest
     {
-        public static int Run(string folder)
+        public static int Run(string folder, string editorDirectory, string gameDirectory, string renderFormat)
         {
             // The self test places its own outputs; it must not touch the INI.
             MainForm.ConfigEnabled = false;
-            var settings = new MapSettings();
+            var settings = new MapSettings
+            {
+                EditorDirectory = editorDirectory,
+                GameDirectory = gameDirectory,
+                RenderFormat = renderFormat,
+                Players = 2,
+                Cliffs = 50,
+                Connectivity = 70,
+                Vegetation = 35,
+                Ore = 40,
+                Slopes = 60,
+                Roads = 20
+            };
             const int seed = 1689300408;
             var log = new StringBuilder();
-            var outcome = CliRunner.Run(folder, seed, settings, null, log, System.Threading.CancellationToken.None);
+            var outcome = CliRunner.Run(folder, "0001-seed-" + seed, seed, settings, null, log,
+                                        System.Threading.CancellationToken.None);
             var report = new StringBuilder();
             report.Append("{\n");
             report.Append("  \"cli\": ").Append(Quote(Paths.CliExecutable)).Append(",\n");
-            report.Append("  \"ini\": ").Append(Quote(Paths.GameIniDirectory())).Append(",\n");
-            report.Append("  \"tiles\": ").Append(Quote(Paths.TileArtDirectory())).Append(",\n");
+            report.Append("  \"editor\": ").Append(Quote(editorDirectory)).Append(",\n");
+            report.Append("  \"game\": ").Append(Quote(gameDirectory)).Append(",\n");
             report.Append("  \"seed\": ").Append(seed).Append(",\n");
             report.Append("  \"ok\": ").Append(outcome.Succeeded ? "true" : "false").Append(",\n");
             report.Append("  \"status\": ").Append(Quote(outcome.Status)).Append(",\n");
             report.Append("  \"detail\": ").Append(Quote(outcome.Detail)).Append(",\n");
             report.Append("  \"map\": ").Append(Quote(outcome.MapFile ?? "")).Append(",\n");
-            report.Append("  \"radar\": ").Append(Quote(outcome.RadarFile ?? "")).Append(",\n");
+            report.Append("  \"render\": ").Append(Quote(outcome.RenderFile)).Append(",\n");
             report.Append("  \"ms\": ").Append(outcome.Milliseconds).Append(",\n");
             report.Append("  \"log\": ").Append(Quote(log.ToString())).Append(",\n");
 
             // Drive the window once, so the batch table and the parameter line
             // are part of the self test too.
-            string window;
-            using (var form = new MainForm())
-            {
-                form.Show();
-                Application.DoEvents();
-                window = form.SelfTestBatch(Path.Combine(folder, "window"));
-                form.Close();
-            }
+            var window = "{\"ran\": false}";
+            if (Directory.Exists(editorDirectory) && Directory.Exists(gameDirectory))
+                using (var form = new MainForm())
+                {
+                    form.Show();
+                    Application.DoEvents();
+                    window = form.SelfTestBatch(Path.Combine(folder, "window"), settings);
+                    form.Close();
+                }
             report.Append("  \"window\": ").Append(window).Append("\n");
             report.Append("}\n");
             Directory.CreateDirectory(folder);
             File.WriteAllText(Path.Combine(folder, "selftest.json"), report.ToString(), new UTF8Encoding(false));
             // Same log the window writes per map: progress records are dropped.
             File.WriteAllText(Path.Combine(folder, "generate.log"), log.ToString(), new UTF8Encoding(false));
-            return outcome.Succeeded ? 0 : 1;
+            return outcome.Succeeded && File.Exists(outcome.RenderFile) ? 0 : 1;
         }
 
-        private static string Quote(string text)
+        internal static string Quote(string text)
         {
             var builder = new StringBuilder("\"");
             foreach (var c in text ?? string.Empty)

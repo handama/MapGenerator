@@ -669,7 +669,7 @@
         for (int attempt = 0; attempt < 12; ++attempt) {
             RandomMapGenerator::RiverCourse course;
             int start = 0;
-            if (!map.GenerateRiver(&start, 0.0, false, &course.stations, nullptr, &course.outlet))
+            if (!map.GenerateRiver(&start, 0.0, &course.stations, nullptr, &course.outlet))
                 continue;
             ++map.genCode_;
             map.riverCourses_.push_back(std::move(course));

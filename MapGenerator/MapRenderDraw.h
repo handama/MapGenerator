@@ -14,12 +14,12 @@
 
 namespace mrender
 {
-// Renders `scene` per `options` and writes `options.outputPng`.
+// Renders `scene` per `options` and writes `options.outputPath`.
 // The image is `width*2`-free: the size comes from the LocalSize / full-map
 // crop maths, i.e. exactly what CFinalSunDlg::renderMap computes.
-bool DrawSceneToPng(const MapScene& scene, const RenderOptions& options, std::string* error);
+bool DrawScene(const MapScene& scene, const RenderOptions& options, std::string* error);
 
 // Convenience: load + draw.  Implemented in the loader/draw pair.
-bool RenderMapToPng(const RenderOptions& options, std::string* error);
+bool RenderMap(const RenderOptions& options, std::string* error);
 
 }   // namespace mrender

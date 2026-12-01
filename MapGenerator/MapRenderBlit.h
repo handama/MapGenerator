@@ -79,8 +79,9 @@ struct BlitContext
     // Renderer state: always "map render" for this tool, current layers off.
     bool renderingMap = true;
     bool renderCurrentLayers = false;
-    bool renderEmphasizeOres = false;
-    bool renderMarkStartings = false;
+    Rgb oreColor, playerColor;
+    uint8_t oreOpacity = 255;       // base-pixel weight, 255 disables the tint
+    uint8_t playerOpacity = 255;
 
     // Diagnostics: images / tile blocks the draw side had to skip.
     int64_t skippedImages = 0;

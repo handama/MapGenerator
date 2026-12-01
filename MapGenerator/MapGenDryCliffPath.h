@@ -3,9 +3,12 @@
 #include "MapGenConnections.h"
 #include <algorithm>
 #include <array>
-#include <map>
+#include <cstdint>
+#include <functional>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace MapGenConnections
@@ -17,7 +20,18 @@ namespace MapGenConnections
     {
         return std::make_tuple(end.x, end.y, end.dir, end.side);
     }
-    using DryCliffGuide = std::map<decltype(DryCliffPortKey({})), int>;
+    using DryCliffKey = decltype(DryCliffPortKey({}));
+    struct DryCliffPortHash {
+        size_t operator()(const DryCliffKey& key) const {
+            const auto [x,y,dir,side] = key;
+            return uint32_t(x)*73856093u ^ uint32_t(y)*19349663u
+                ^ uint32_t(dir)*83492791u ^ uint32_t(side)*2654435761u;
+        }
+    };
+    // A guide is only queried by exact native port. The frontier vector
+    // still fixes traversal order, and the hash table compares the complete
+    // coordinate, direction and side on collisions.
+    using DryCliffGuide = std::unordered_map<DryCliffKey,int,DryCliffPortHash>;
 
     // Both directions of the search use the same native port index. A
     // frontier port only visits pieces capable of joining it, in tile order.
@@ -58,11 +72,12 @@ namespace MapGenConnections
     {
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
         DryCliffGuide distance;
-        std::vector<MicroCliffEnd> queue{goal};
+        distance.reserve(static_cast<size_t>(1+8*std::clamp(depthLimit,0,128)));
+        struct Frontier { MicroCliffEnd port; int cost; };
+        std::vector<Frontier> queue{{goal,0}};
         distance.emplace(DryCliffPortKey(goal), 0);
         for (size_t i = 0; i < queue.size(); ++i) {
-            const auto at = queue[i];
-            const int cost = distance.at(DryCliffPortKey(at));
+            const auto [at,cost] = queue[i];
             if (cost >= depthLimit) continue;
             for (const auto& turn : palette.Before(at)) {
                 const int x = at.x + dx[at.dir] - turn.exit.x, y = at.y + dy[at.dir] - turn.exit.y;
@@ -74,7 +89,7 @@ namespace MapGenConnections
                 // distance. A second footprint cannot improve that guide.
                 if (distance.count(key) || !fits(turn.slot, x, y)) continue;
                 distance.emplace(key, cost + 1);
-                queue.push_back(before);
+                queue.push_back({before,cost+1});
             }
         }
         return distance;
@@ -90,7 +105,8 @@ namespace MapGenConnections
     template<class Frames, class Fits, class Accept>
     bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const DryCliffPalette& palette,
                          int depthLimit, int& budget, Frames frames, Fits fits, Accept accept,
-                         const DryCliffGuide* guide = nullptr)
+                         const DryCliffGuide* guide = nullptr,
+                         const std::function<int(MicroCliffEnd)>& rimDistance = {}, int rimSlack = 0)
     {
         if (budget <= 0) return false;
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
@@ -107,15 +123,24 @@ namespace MapGenConnections
         if (first == distance.end()) return false;
         std::vector<DryCliffStep> path;
         std::set<std::pair<int, int>> occupied;
-        std::set<decltype(key(goal))> visited;
-        int limit = first->second;
-        const auto solve = [&](const auto& self, MicroCliffEnd at, int depth) -> bool {
+        std::unordered_set<DryCliffKey,DryCliffPortHash> visited;
+        struct Choice { DryCliffStep step; MicroCliffEnd next; int remaining, deviation; };
+        struct SearchFrame {
+            MicroCliffEnd at;
+            std::vector<Choice> choices;
+            size_t nextChoice = 0;
+        };
+        // Island contours can need hundreds of images between two ramp
+        // mouths. Keep depth and sibling choices off the Win32 call stack.
+        std::vector<SearchFrame> search;
+        int limit = first->second + (std::min)(rimSlack, (std::max)(0,depthLimit-first->second));
+        const auto enter = [&](MicroCliffEnd at) -> bool {
             if (budget <= 0) return false;
             --budget;
             if (key(at) == key(goal)) return accept(path);
+            const int depth = static_cast<int>(path.size());
             const auto cost = distance.find(key(at));
             if (cost == distance.end() || depth + cost->second > limit || !visited.insert(key(at)).second) return false;
-            struct Choice { DryCliffStep step; MicroCliffEnd next; int remaining; };
             std::vector<Choice> choices;
             for (const auto& turn : palette.Entering(at)) {
                 const DryCliffStep step{turn.slot,turn.in,at.x-turn.entry.x,at.y-turn.entry.y};
@@ -127,24 +152,45 @@ namespace MapGenConnections
                 if (std::any_of(footprint.begin(), footprint.end(), [&](const auto& f) {
                     return occupied.count({step.x + f.x, step.y + f.y}) != 0;
                 })) continue;
-                choices.push_back({step, next, remaining->second});
+                choices.push_back({step, next, remaining->second, rimDistance ? rimDistance(next) : 0});
             }
-            std::stable_sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
-                return a.remaining < b.remaining;
+            std::stable_sort(choices.begin(), choices.end(), [rimSlack](const Choice& a, const Choice& b) {
+                // A shaped rim may cost a few more native pieces than its
+                // chord. A caller can allow that margin on a visible arc.
+                if (rimSlack) {
+                    const int costA = a.remaining + 3 * a.deviation;
+                    const int costB = b.remaining + 3 * b.deviation;
+                    if (costA != costB) return costA < costB;
+                }
+                return std::tie(a.remaining,a.deviation) < std::tie(b.remaining,b.deviation);
             });
-            for (const auto& choice : choices) {
+            search.push_back({at, std::move(choices)});
+            return false;
+        };
+        const auto leaveStep = [&] {
+            const auto& step = path.back();
+            for (const auto& f : frames(step.slot)) occupied.erase({step.x + f.x, step.y + f.y});
+            path.pop_back();
+        };
+        for (; limit <= depthLimit && budget > 0; ++limit) {
+            if (enter(start)) return true;
+            while (!search.empty()) {
+                auto& frame = search.back();
+                if (budget <= 0 || frame.nextChoice == frame.choices.size()) {
+                    visited.erase(key(frame.at));
+                    search.pop_back();
+                    if (!path.empty()) leaveStep();
+                    continue;
+                }
+                const auto choice = frame.choices[frame.nextChoice++];
                 const auto& step = choice.step;
                 path.push_back(step);
                 for (const auto& f : frames(step.slot)) occupied.emplace(step.x + f.x, step.y + f.y);
-                if (self(self, choice.next, depth + 1)) return true;
-                for (const auto& f : frames(step.slot)) occupied.erase({step.x + f.x, step.y + f.y});
-                path.pop_back();
+                const auto depth = search.size();
+                if (enter(choice.next)) return true;
+                if (search.size() == depth) leaveStep();
             }
-            visited.erase(key(at));
-            return false;
-        };
-        for (; limit <= depthLimit && budget > 0; ++limit)
-            if (solve(solve, start, 0)) return true;
+        }
         return false;
     }
 

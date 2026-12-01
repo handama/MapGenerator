@@ -524,7 +524,8 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), star
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
-def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, marks=None, audit_points=(), starting_areas=(), show_resources=False):
+def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, marks=None,
+               audit_points=(), starting_areas=(), show_resources=False, *, frame_mode=True):
     # `_title` is deliberately unused: the picture is the map alone, without a
     # caption bar. The seed and settings are shown by whoever displays it.
     layers = []
@@ -541,6 +542,8 @@ def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, 
         for picture, mask, dx, dy in pieces:
             layers.append((picture, mask, ox + dx, oy + dy))
         overlay = cell["overlay"]
+        if frame_mode and overlay in (100, 101, 231, 232):
+            continue
         if overlay in (24, 25, 237, 238) or 74 <= overlay <= 101 or 205 <= overlay <= 232:
             try:
                 deck = frame.bridge_overlay_frame(overlay, cell["overlay_data"])
@@ -842,7 +845,7 @@ def main(argv=None):
     art, skipped = render_art(frame, cells, title, args.max_width, args.max_height,
                               missing, crop, marks=marks, audit_points=audit_points,
                               starting_areas=info.get("starting_areas", ()) if args.show_start_areas else (),
-                              show_resources=args.show_start_areas)
+                              show_resources=args.show_start_areas, frame_mode=args.mode == "framework")
     art.save(png)
     print(f"art       {png}  ({art.width}x{art.height}, {len(cells)} cells, {skipped} cells without TMP)")
 

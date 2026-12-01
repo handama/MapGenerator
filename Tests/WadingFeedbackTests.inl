@@ -2,8 +2,12 @@
     {
         double excess = 0;
         const auto audit = MapGenConnections::Check(scene);
-        for (const auto& run : MapGenConnections::CliffStyleRuns(scene, audit))
-            if (!run.repeatedGeometry && !run.repeatedCorners) excess += run.length - run.limit;
+        for (const auto& run : MapGenConnections::CliffStyleRuns(scene, audit)) {
+            // A repeating turn may change direction at every piece. Its
+            // pattern length is measured separately from a straight run.
+            if (!run.repeatedGeometry && !run.repeatedCorners && !run.repeatedPattern && !run.directionPenalty
+                && !run.horizontalWetRepeat && !run.horizontalDryRepeat) excess += run.length - run.limit;
+        }
         return excess;
     }
 

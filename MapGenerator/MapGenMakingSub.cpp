@@ -939,13 +939,7 @@ void RandomMapGenerator::ReseedRegions()
     {
         // These passes propose dry height edits against the same water and
         // waterfall layout. Reuse its clearance for all contour trials.
-        std::vector<int> coastLimits(workCount, kMaxTerrainLevel + 1);
-        struct CoastCache {
-            std::vector<int>*& active;
-            std::vector<int>* previous;
-            ~CoastCache() { active = previous; }
-        } cache{coastalCliffLimitCache_, coastalCliffLimitCache_};
-        coastalCliffLimitCache_ = &coastLimits;
+        CoastalCliffSurvey coast(*this);
         if (plannedRiverbankExits_ == 0) VaryRiverbankCliffs();
         ShapeRiverbankCliffs();
         VaryCliffRuns();

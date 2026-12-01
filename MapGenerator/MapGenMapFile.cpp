@@ -73,6 +73,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenLighting.h"
 
 #include <algorithm>
 #include <cmath>
@@ -351,15 +352,22 @@ unsigned Lzo1xCompress(const uint8_t* in, size_t inLen, uint8_t* out)
 #undef LZO_D_INDEX2
 #undef LZO_PDIFF
 
-void AppendPack5Section(std::vector<uint8_t>& out, const uint8_t* data, size_t size)
+// IsoMapPack5 and PreviewPack use the same framed LZO blocks.
+std::vector<uint8_t> PackLzoBlocks(const std::vector<uint8_t>& data)
 {
-    std::vector<uint8_t> payload(size + size / 16 + 64 + 3);
-    const unsigned compressed = Lzo1xCompress(data, size, payload.data());
-    payload.resize(compressed);
+    constexpr size_t blockSize = 8192;
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> payload(blockSize + blockSize / 16 + 64 + 3);
+    for (size_t offset = 0; offset < data.size(); offset += blockSize)
+    {
+        const size_t size = (std::min)(blockSize, data.size() - offset);
+        const unsigned compressed = Lzo1xCompress(data.data() + offset, size, payload.data());
 
-    PutU16(out, compressed);                              // size_in
-    PutU16(out, static_cast<unsigned>(size));             // size_out
-    out.insert(out.end(), payload.begin(), payload.end());
+        PutU16(out, compressed);                          // size_in
+        PutU16(out, static_cast<unsigned>(size));         // size_out
+        out.insert(out.end(), payload.begin(), payload.begin() + compressed);
+    }
+    return out;
 }
 
 // ---- format 80: one OverlayPack / OverlayDataPack section -----------------
@@ -678,14 +686,6 @@ std::string Real(double v)
     return buf;
 }
 
-// One entry of the RMG's per-time-of-day light lists, as a 0..1 factor.
-double LightFactor(const std::vector<int>& list, int index, double fallback)
-{
-    if (index < 0 || index >= static_cast<int>(list.size()))
-        return fallback;
-    return static_cast<double>(list[index]) / 100.0;
-}
-
 // FA2's MapCode.cpp calcXPos / calcYPos. The multiplayer [Header] block stores
 // the starting points and the map rect in the engine's flat "iso pixel" space,
 // not in cells:
@@ -721,7 +721,7 @@ static int HeaderY(int x, int y)
 // next to the executable. Everything is read from the generator's own state:
 // the cells (cellSlots_), the three object ledgers and the rolled settings.
 // ---------------------------------------------------------------------------
-bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
+bool RandomMapGenerator::SaveMapFile(const wchar_t* path, const MapExportParameters* parameters)
 {
     if (!path)
         return false;
@@ -761,6 +761,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     dump += "; X Y tile bMapData bSubTile bHeight bMapData2 = Height Level LandType SlopeIndex Passability | hex\n";
 
     int cellCount = 0;
+    int highestHeight = 0;
     int foundationTilesStamped = 0;   // [port-only] foundation placeholder tiles replaced
     for (int y = 0; y < rows; ++y)
     {
@@ -813,6 +814,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
             record[9] = static_cast<uint8_t>(cell->Level);                   // +9 Level
             record[10] = 0;                                                  // +10 IsIceGrowthAllowed
 
+            highestHeight = (std::max)(highestHeight, static_cast<int>(record[9]));
             iso.insert(iso.end(), record, record + 11);
             ++cellCount;
 
@@ -836,9 +838,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     DiagLog("SAVE-FILE clearTileIndex=%d foundation placeholder cells stamped=%d",
             clearTileIndex_, foundationTilesStamped);
 
-    std::vector<uint8_t> isoPack;
-    for (size_t off = 0; off < iso.size(); off += 8192)
-        AppendPack5Section(isoPack, &iso[off], std::min<size_t>(8192, iso.size() - off));
+    const std::vector<uint8_t> isoPack = PackLzoBlocks(iso);
 
     // ---- 2. [OverlayPack] / [OverlayDataPack]: 512 x 512, X + 512 * Y -----
     const size_t kGridSize = 512u * 512u;
@@ -888,16 +888,16 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     // Height field. Cells outside the diamond have no slot entry and read as
     // height 0, exactly like FA2's GetHeightAt on an empty cell. A single-player
     // map carries no rectangle, so this runs for the multiplayer layout only.
+    constexpr int localLeft = 2;
+    constexpr int localTop = 5;
+    const int localWidth = size_.width;
+    const int localHeight = size_.height;
     int headerStartX = 0;
     int headerStartY = 0;
     int headerWidth = 0;
     int headerHeight = 0;
     if (config_.multiplayer)
     {
-        const int localLeft = 2;                        // [Map] LocalSize left
-        const int localTop = 5;                         // [Map] LocalSize top
-        const int localWidth = size_.width;             // [Map] LocalSize width
-        const int localHeight = size_.height;           // [Map] LocalSize height
         const int playWidth = size_.mapWidth;           // [Map] Size width
         const int isoSize = size_.mapWidth + size_.mapHeight;
 
@@ -943,11 +943,40 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     // ---- 3. the text -------------------------------------------------------
     const int timeOfDay = config_.timeOfDay;
     const bool snow = (config_.theater != 0);
+    const auto lighting = MapGenLighting::Generate(config_.mapRngSeed, config_.randomSeed,
+                                                   timeOfDay, snow, highestHeight);
+    if (!lighting)
+        return false;
 
     std::string text;
-    text += "; Generated by the MapGenerator random map generator (RMG port)\n";
-    text += "; IsoMapPack5 / OverlayPack / OverlayDataPack follow the engine's\n";
-    text += "; own save path (MapClass writer sub_4AD7E0).\n\n";
+    text += "; Generated by the MapGenerator made by handama & yaoyaojiang\n";
+    text += "; MapSeed=" + std::to_string(config_.mapRngSeed);
+    if (parameters)
+    {
+        text += " GlobalSeed=" + std::to_string(parameters->globalSeed);
+        if (parameters->useUserSeed)
+            text += " UserSeed=" + std::to_string(parameters->userSeed);
+    }
+    static constexpr const char* lands[] = {"archipelago", "continent", "team-continent", "inland", "mountain"};
+    static constexpr const char* times[] = {"morning", "afternoon", "dusk", "night"};
+    text += "\n; Theater=";
+    text += snow ? "snow" : "temperate";
+    text += std::string(" Land=") + lands[std::clamp(static_cast<int>(config_.landType), 0, 4)]
+        + " Time=" + times[std::clamp(timeOfDay, 0, 3)] + " Width=" + Int(size_.mapWidth)
+        + " Height=" + Int(size_.mapHeight) + " Type=" + (config_.multiplayer ? "multi" : "single");
+    text += "\n; Players=" + Int(config_.playerCount) + " StartArea=" + Int(config_.startingArea)
+        + " Tech=" + Int(config_.withTechBuildings) + " Water=" + Int(config_.global.waterAmount)
+        + " Cliffs=" + Int(config_.global.cliffDensity) + " Connectivity=" + Int(config_.connectivity)
+        + " Slopes=" + Int(config_.slopeDensity)
+        + " Roads=" + Int(config_.roadDensity) + " Highways=" + Int(config_.highwayDensity);
+    if (parameters && parameters->vegetationPercent >= 0)
+        text += " Vegetation=" + Int(parameters->vegetationPercent);
+    text += " EffectiveVegetation=" + Real(VegetationPercent());
+    if (parameters && parameters->orePercent >= 0)
+        text += " Ore=" + Int(parameters->orePercent);
+    else
+        text += " OreLevel=" + Int(config_.oreDensity);
+    text += "\n\n";
 
     text += "[Header]\n";
     if (config_.multiplayer)
@@ -982,70 +1011,53 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     text += "NumberStartingPoints=" + Int(config_.multiplayer ? static_cast<int>(startingPoints_.size()) : 0) + "\n\n";
 
     // ---- [Preview] / [PreviewPack] ---------------------------------------
-    // FA2sp/Miscs/SaveMap.cpp: vanilla YR wants these two sections BEFORE [Map],
-    // which is why they are written here and not with the rest.
-    //
-    // [Preview] Size is the visible rect in the preview's own pixel space (two
-    // pixels per cell along X, one along Y), and [PreviewPack] is that rect of
-    // the preview image as an LZO1X stream, base64'd into 70-character lines -
-    // the exact shape SaveMap writes:
-    //     lb = mpL * 2 - 1        rb = (mpL + mpW) * 2 - 1
-    //     tb = mpT - 4            bb = mpT + mpH + 2 - 1
+    // Vanilla YR reads these sections before [Map]. Match the editor's
+    // SaveMap.cpp crop and its block-compressed, top-down RGB data.
     if (radarImage_.Empty())
         ComputeRadarImage();
 
     if (!radarImage_.Empty())
     {
-        // The same LocalSize the [Map] section carries below: 2,5,width,height.
-        const int previewLocalLeft = 2;
-        const int previewLocalTop = 5;
-        const int previewLeft = previewLocalLeft * 2 - 1;
-        const int previewRight = (previewLocalLeft + size_.width) * 2 - 1;
-        const int previewTop = previewLocalTop - 4;
-        const int previewBottom = previewLocalTop + size_.height + 2 - 1;
-        const int previewWidth = previewRight - previewLeft + 1;
-        const int previewHeight = previewBottom - previewTop + 1;
-
-        std::vector<uint8_t> local;
-        if (previewWidth > 0 && previewHeight > 0)
+        const int previewLeft = localLeft * 2 - 1;
+        const int previewTop = localTop - 4;
+        const int previewWidth = localWidth * 2 + 1;
+        const int previewHeight = localHeight + 6;
+        const size_t rowBytes = static_cast<size_t>(previewWidth) * 3;
+        // Keep the full crop when a short map's radar image ends before it.
+        std::vector<uint8_t> local(rowBytes * previewHeight, 0);
+        const int copyWidth = (std::min)(previewWidth, radarImage_.width - previewLeft);
+        const int copyHeight = (std::min)(previewHeight, radarImage_.height - previewTop);
+        for (int y = 0; y < copyHeight; ++y)
         {
-            local.reserve(static_cast<size_t>(previewWidth) * static_cast<size_t>(previewHeight) * 3u);
-            for (int y = 0; y < radarImage_.height; ++y)
+            const size_t sourceRow = static_cast<size_t>(y + previewTop) * radarImage_.width + previewLeft;
+            auto* rgb = local.data() + static_cast<size_t>(y) * rowBytes;
+            for (int x = 0; x < copyWidth; ++x)
             {
-                if (y < previewTop || y > previewBottom)
-                    continue;
-                for (int x = 0; x < radarImage_.width; ++x)
-                {
-                    if (x < previewLeft || x > previewRight)
-                        continue;
-                    const uint32_t pixel = radarImage_.pixels[static_cast<size_t>(y)
-                        * static_cast<size_t>(radarImage_.width) + static_cast<size_t>(x)];
-                    local.push_back(static_cast<uint8_t>((pixel >> 16) & 0xFF));   // R
-                    local.push_back(static_cast<uint8_t>((pixel >> 8) & 0xFF));    // G
-                    local.push_back(static_cast<uint8_t>(pixel & 0xFF));           // B
-                }
+                const uint32_t pixel = radarImage_.pixels[sourceRow + x];
+                *rgb++ = static_cast<uint8_t>(pixel >> 16); // R
+                *rgb++ = static_cast<uint8_t>(pixel >> 8);  // G
+                *rgb++ = static_cast<uint8_t>(pixel);       // B
             }
         }
 
-        std::vector<uint8_t> packed(local.size() + local.size() / 16 + 64 + 3);
-        unsigned packedSize = 0;
-        if (!local.empty())
-            packedSize = Lzo1xCompress(local.data(), local.size(), packed.data());
-        packed.resize(packedSize);
-
         text += "[Preview]\n";
         text += "Size=0,0," + Int(previewWidth) + "," + Int(previewHeight) + "\n\n";
-        AppendPackedSection(text, "PreviewPack", packed);
+        AppendPackedSection(text, "PreviewPack", PackLzoBlocks(local));
     }
 
+    const auto seed = parameters ? parameters->userSeed : config_.mapRngSeed;
     text += "[Basic]\n";
-    text += "Name=No name\n";
+    text += "Name=Random map " + std::to_string(seed) + "\n";
+    text += "Author=MapGenerator made by handama & yaoyaojiang\n";
     // A multiplayer map carries no [Basic] Player key (the shipped .yrm files
     // have none); the single-player layout names the player's house there.
     if (!config_.multiplayer)
         text += "Player=Neutral House\n";
     text += "Percent=0\n";
-    text += "GameMode=standard\n";
+    text += "GameMode=standard";
+    if (config_.landType == RmLandType::Archipelago || config_.landType == RmLandType::TeamContinent)
+        text += ", navalwar";
+    text += '\n';
     // HomeCell / AltHomeCell are the single-player spawn cells. Multiplayer maps
     // take their starts from [Header] Waypoint1..8 instead and keep the shipped
     // maps' placeholders (98 / 99).
@@ -1093,22 +1105,33 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
     text += snow ? "SNOW" : "TEMPERATE";
     text += "\n";
     // [Map] LocalSize is the visible rect, i.e. the port's VisibleRect.
-    text += "LocalSize=2,5," + Int(size_.width) + "," + Int(size_.height) + "\n\n";
+    text += "LocalSize=" + Int(localLeft) + "," + Int(localTop) + ","
+        + Int(localWidth) + "," + Int(localHeight) + "\n\n";
 
+    const auto lightValue = [](int units) {
+        return Real(static_cast<double>(units) / MapGenLighting::Scale);
+    };
     text += "[Lighting]\n";
-    text += "Ambient=" + Real(LightFactor(snow ? settings_.SnowAmbientLight
-                                            : settings_.TemperateAmbientLight,
-                                        timeOfDay, 1.0)) + "\n";
-    text += "Red=" + Real(LightFactor(snow ? settings_.SnowAmbientRed
-                                          : settings_.TemperateAmbientRed,
-                                      timeOfDay, 1.0)) + "\n";
-    text += "Green=" + Real(LightFactor(snow ? settings_.SnowAmbientGreen
-                                            : settings_.TemperateAmbientGreen,
-                                        timeOfDay, 1.0)) + "\n";
-    text += "Blue=" + Real(LightFactor(snow ? settings_.SnowAmbientBlue
-                                           : settings_.TemperateAmbientBlue,
-                                       timeOfDay, 1.0)) + "\n";
-    text += "Level=" + Real(LightFactor(settings_.LevelLightSettings, timeOfDay, 0.0)) + "\n\n";
+    text += "Red=" + lightValue(lighting->red) + "\n";
+    text += "Blue=" + lightValue(lighting->blue) + "\n";
+    text += "Green=" + lightValue(lighting->green) + "\n";
+    text += "Level=" + lightValue(lighting->level) + "\n";
+    text += "Ground=" + lightValue(MapGenLighting::Ground) + "\n";
+    text += "IonRed=0.850000\n";
+    text += "Ambient=" + lightValue(lighting->ambient) + "\n";
+    text += "IonBlue=1.140000\n"
+            "IonGreen=0.800000\n"
+            "IonLevel=0.032000\n"
+            "IonGround=0.000000\n"
+            "IonAmbient=0.500000\n"
+            "DominatorRed=0.850000\n"
+            "DominatorBlue=0.300000\n"
+            "DominatorGreen=0.200000\n"
+            "DominatorLevel=0.000000\n"
+            "DominatorGround=0.000000\n"
+            "DominatorAmbient=1.500000\n"
+            "NukeAmbientChangeRate=1.500000\n"
+            "DominatorAmbientChangeRate=0.009000\n\n";
 
     // ---- 4. the three packed sections -------------------------------------
     AppendPackedSection(text, "IsoMapPack5", isoPack);
@@ -1219,6 +1242,35 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path)
         text += "[Waypoints]\n";
         for (const auto& sp : startingPoints_) {
             text += Int(sp.index) + "=" + Int(sp.coords.X + 1000 * sp.coords.Y) + "\n";
+        }
+        text += '\n';
+    }
+
+    // Preserve the generated footprint for a later framework render. Store
+    // adjacent cells in a row as short INI records in map-file coordinates.
+    if (!startingAreas_.empty())
+    {
+        text += "[MapGeneratorPlayerRegions]\n";
+        int run = 0;
+        for (size_t i = 0; i < startingAreas_.size() && i < startingPoints_.size(); ++i)
+        {
+            const auto& start = startingPoints_[i].coords;
+            const std::string player = Int(startingPoints_[i].index);
+            const int team = i < startingTeams_.size() ? startingTeams_[i] : 0;
+            text += "Start" + player + "=" + Int(start.X) + "," + Int(start.Y) + "," + Int(team) + "\n";
+            auto cells = startingAreas_[i];
+            std::sort(cells.begin(), cells.end());
+            for (size_t first = 0; first < cells.size();)
+            {
+                const auto [x, y] = cells[first];
+                size_t end = first + 1;
+                while (end < cells.size() && cells[end].first == x &&
+                       cells[end].second == y + static_cast<int>(end - first))
+                    ++end;
+                text += Int(run++) + "=" + player + "," + Int(x) + "," + Int(y)
+                    + "," + Int(static_cast<int>(end - first)) + "\n";
+                first = end;
+            }
         }
         text += '\n';
     }

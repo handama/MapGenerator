@@ -68,7 +68,7 @@ int RandomMapGenerator::PlaceWaterBridges(MapGenConnections::Snapshot& scene)
         for (int depth : {1,2}) for (int lane : {-1,2})
             fits &= WetAt(scene,at(lane,depth),datum);
         if (fits) for (int depth : {1, 2}) for (int lane : {0, 1})
-            fits &= !MapGenConnections::BridgeViewBlocked(scene, at(lane, depth), datum);
+            fits &= !MapGenConnections::TerrainViewBlocked(scene, at(lane, depth), datum);
         if (fits) sites.push_back({{x,y,waterBridgeIndex_+axis,datum,true},reclaimedOpen,narrowed,CoordHash(x,y,config_.mapRngSeed^0xF04Du)});
     }
     std::stable_sort(sites.begin(),sites.end(),[](const Site& a,const Site& b) {

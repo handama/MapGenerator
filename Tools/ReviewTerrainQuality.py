@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,20 @@ from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CONTOUR_CAPTIONS = {
+    "direction_run": "straight run",
+    "sustained_direction": "direction score %",
+    "broad_heading": "long straight or smooth arc",
+    "medium_heading": "nearly straight cliff reach",
+    "tiny_enclosed_floor": "enclosed cliff floor",
+    "pattern_run": "repeated pattern",
+    "geometry_run": "repeated shape",
+    "corner_repeat": "repeated corner pairs",
+    "strip_repeat": "repeated strip",
+    "narrow_return": "narrow return depth",
+    "water_horizontal_repeat": "repeated water cliff",
+    "horizontal_repeat": "repeated dry cliff",
+}
 
 
 def assets():
@@ -143,33 +158,29 @@ def main():
         if "hard_errors" not in audit:
             continue
         style = inspect(dump, paths, first, ramps, links)
-        direction = max((issue for issue in audit.get("issues", ())
-                         if issue["code"] in ("cliff_direction_run", "shore_direction_run")),
-                        key=lambda issue: issue["actual"], default=None)
-        sustained = max((issue for issue in audit.get("issues", ())
-                         if issue["code"] in ("cliff_sustained_direction", "shore_sustained_direction")),
-                        key=lambda issue: issue["actual"], default=None)
-        corners = max((issue for issue in audit.get("issues", ()) if issue["code"] in
-                       ("cliff_corner_repeat", "shore_corner_repeat")),
-                      key=lambda issue: issue["actual"], default=None)
+        warnings = [issue for issue in audit.get("issues", ())
+                    if issue["code"].startswith(("shore_", "cliff_"))
+                    and issue["code"].split("_", 1)[1] in CONTOUR_CAPTIONS]
         caption = f"{dump.stem} | hard={audit['hard_errors']} | run={style['same_tile_run_across_caps']}"
-        if corners:
-            style["focus"] = [corners["x"], corners["y"]]
-            style[corners["code"]] = corners
-            caption += f" | corner pairs={corners['actual']}/{corners['expected']}"
-        elif direction:
-            style["focus"] = [direction["x"], direction["y"]]
-            style[direction["code"]] = direction
-            caption += f" | direction={direction['actual']}/{direction['expected']}"
-        elif sustained:
-            style["focus"] = [sustained["x"], sustained["y"]]
-            caption += f" | direction score={sustained['actual']}/{sustained['expected']}%"
-        if sustained:
-            style[sustained["code"]] = sustained
-        record = {"map": dump.name, "hard_errors": audit["hard_errors"], **style, "dump_sha256": hashlib.sha256(dump.read_bytes()).hexdigest()}
-        records.append(record)
-        x, y = style["focus"]
-        pictures.append(renderer.view(dump, x, y, 8, caption, [(x, y)]))
+        samples = []
+        for domain in ("shore", "cliff"):
+            issue = max((entry for entry in warnings if entry["code"].startswith(domain + "_")),
+                        key=lambda entry: (entry["actual"] / max(1, entry["expected"]), entry["actual"]),
+                        default=None)
+            if issue:
+                samples.append(issue)
+                x, y = issue["x"], issue["y"]
+                label = CONTOUR_CAPTIONS[issue["code"].split("_", 1)[1]]
+                detail = f"{caption} | {domain} {label} {issue['actual']}/{issue['expected']}"
+                pictures.append(renderer.view(dump, x, y, 8, detail, [(x, y)]))
+        if samples:
+            style["focus"] = [samples[0]["x"], samples[0]["y"]]
+        else:
+            x, y = style["focus"]
+            pictures.append(renderer.view(dump, x, y, 8, caption, [(x, y)]))
+        records.append({"map": dump.name, "hard_errors": audit["hard_errors"], **style,
+                        "contour_warning_counts": dict(Counter(issue["code"] for issue in warnings)),
+                        "contour_samples": samples, "dump_sha256": hashlib.sha256(dump.read_bytes()).hexdigest()})
     if not records:
         raise SystemExit("No complete-map audit outputs were found.")
     sheet = Image.new("RGB", (920 * 4, 610 * ((len(pictures) + 3) // 4)), (28, 34, 38))

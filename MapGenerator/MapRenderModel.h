@@ -14,6 +14,7 @@
 // the renderer design note under docs/ for the derivation and the pixel-exactness invariants.
 // ============================================================================
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -99,6 +100,8 @@ public:
     bool hasValidImage = false;
     std::shared_ptr<std::vector<uint8_t>> image;   // BlockWidth * BlockHeight
     std::shared_ptr<std::vector<ValidRange>> ranges;
+    std::shared_ptr<IndexedImage> extraImage;
+    int extraX = 0, extraY = 0;
 
     int16_t blockWidth = 0, blockHeight = 0;
     int16_t xMinusExX = 0, yMinusExY = 0;
@@ -121,6 +124,7 @@ struct TileType
     bool isHidden = false;
     int nonMarbleMadness = 0;
     int frameModeIndex = -1;       // 0xFFFF == none
+    bool frameByHeight = false;
 
     std::vector<std::shared_ptr<TileType>> altTypes;
 };
@@ -149,6 +153,8 @@ struct BaseNode
 
 struct Cell
 {
+    static constexpr uint16_t NoOverlay = 0xFFFF;
+
     int16_t unit = -1;
     int16_t infantry[3] = { -1, -1, -1 };
     int16_t aircraft = -1;
@@ -158,7 +164,7 @@ struct Cell
     int16_t waypoint = -1;
     int16_t cellTag = -1;
 
-    uint8_t overlay = 0xFF;        // 0xFF == none (engine keeps 0xFFFF in NewOverlay)
+    uint16_t overlay = NoOverlay;
     uint8_t overlayData = 0;
 
     uint16_t tileIndex = 0;
@@ -176,6 +182,7 @@ struct Cell
         uint8_t altIndex : 4;
     } flag;
 
+    std::array<int16_t, 8> damagedFires = { -1, -1, -1, -1, -1, -1, -1, -1 };
     BaseNode baseNode;
 
     // Full absolute tile index the engine keeps in IsoTileTypeIndex.
@@ -337,22 +344,11 @@ enum class RendererLighting : int
 struct RenderOptions
 {
     std::wstring mapPath;        // input .yrm / .map
-    std::wstring outputPng;      // output
-    std::wstring exeDir;         // FinalAlert2YR.dat's folder (asset root)
-    std::wstring gameRoot;       // game install (ra2.mix's folder); empty = from FinalAlert.ini
-
-    // Optional first-chance asset directories for callers whose data lives next
-    // to the generator instead of in the game install (the RMG tree keeps
-    // rulesmd/temperatmd.ini in MapGenerator\ (the INI folder) and the loose TMPs in
-    // MapGenerator\ (the tile-art folder)).  Empty => unchanged behaviour.
-    // UTF-8/ANSI narrow paths, matching how the CLI parses its arguments.
-    std::string iniDir;          // theatre/rules INIs and their fa2extra_ overlays
-    std::string tileArtDir;      // TMP art root; sub-directories are searched too
-    // Explicit FAData.ini override (--fa2-data).  Empty => the fixed search
-    // order in LoadMapScene: gameRoot, exeDir, ..\..\Supplementary, asset root.
-    std::string fa2Data;
-
+    std::wstring outputPath;
+    std::wstring statePath;      // optional replay of the editor's loaded cell state
+    bool lossless = false;       // PNG for the DirectDraw regression
     bool fullMap = false;               // RenderFullMap (false == Localsize)
+    bool frameMode = false;
     RendererLighting lighting = RendererLighting::Normal;
     bool currentLayers = false;         // RenderCurrentLayers
     bool invisibleInGame = false;       // RenderInvisibleInGame
@@ -363,9 +359,7 @@ struct RenderOptions
 
     int progressPort = 0;               // optional PROGRESS sink, unused for now
 
-    // RenderLamps: 0 = no lamp tint (the reference export's state, see
-    // the design note), 1 = full lamp tint, 2 = ambient-only at half strength.
-    int lamps = 0;
+    int lamps = 1;             // full lamp tint for a fresh Normal export
 };
 
 // The [Lighting] values a given renderer preset uses (FA2sp

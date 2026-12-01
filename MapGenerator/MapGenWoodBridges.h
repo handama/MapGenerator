@@ -10,6 +10,8 @@ namespace MapGenWoodBridges
     inline bool Overlay(int type) {return type==OverlayX || type==OverlayY;}
     constexpr int HeadWidth = 5;
     constexpr int RoadHalfWidth = 1;
+    // Includes the dry and wet shoulder kits as well as the local seam fit.
+    constexpr int ShoulderRepairMargin = 9;
     struct Head {int slot,dx,dy,entryX,entryY;};
     constexpr Head Heads[]={{1,1,0,-1,2},{3,-1,0,2,2},{4,0,1,2,-1},{6,0,-1,2,2},
                             {2,1,0,-1,2},{5,0,1,2,-1}};

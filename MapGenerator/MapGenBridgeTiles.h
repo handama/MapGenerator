@@ -8,6 +8,7 @@ namespace MapGenBridgeTiles
     constexpr int PavedHighY = 25;
     constexpr int PavedLowShift = 131;
     constexpr int LowMaximumWater = 16;
+    constexpr int HighDeckObjectOffset = 2;
     constexpr int ApproachRows(bool paved) { return paved ? 3 : 1; }
     constexpr int PavedPierOffset(bool alongX) { return alongX ? 6 : 11; }
     constexpr bool PavedPier(int offset) { return offset == PavedPierOffset(true) || offset == PavedPierOffset(false); }
@@ -23,6 +24,17 @@ namespace MapGenBridgeTiles
     constexpr bool PavedLow(int overlay) { return overlay >= 205 && overlay <= 232; }
     constexpr bool Low(int overlay) { return (overlay >= 74 && overlay <= 101) || PavedLow(overlay); }
     constexpr int WoodLow(int overlay) { return PavedLow(overlay) ? overlay - PavedLowShift : overlay; }
+    constexpr bool LowGap(int overlay) { return WoodLow(overlay) == 100 || WoodLow(overlay) == 101; }
+    constexpr bool LowAlongX(int overlay)
+    {
+        const int slot = WoodLow(overlay);
+        return slot < 83 || (slot >= 92 && slot <= 95) || slot == 100;
+    }
+    constexpr bool IntactLowDeck(int overlay, bool alongX, bool paved)
+    {
+        const int first = (alongX ? 74 : 83) + (paved ? PavedLowShift : 0);
+        return overlay >= first && overlay < first + 4;
+    }
     constexpr int LowEnd(int overlay)
     {
         const int slot = WoodLow(overlay);
@@ -38,6 +50,33 @@ namespace MapGenBridgeTiles
     constexpr bool HighY(int overlay) { return overlay == WoodHighY || overlay == PavedHighY; }
     constexpr bool High(int overlay) { return HighX(overlay) || HighY(overlay); }
     constexpr bool PavedHigh(int overlay) { return overlay == PavedHighX || overlay == PavedHighY; }
+    constexpr int HighOverlay(bool alongX, bool paved)
+    {
+        return paved ? (alongX ? PavedHighX : PavedHighY) : (alongX ? WoodHighX : WoodHighY);
+    }
+    constexpr int IntactHighFrame(bool alongX) { return alongX ? 0 : 9; }
+
+    struct DamageArt { int nearEnd, middle, farEnd; };
+
+    // Native overlay IDs and frames, in increasing map X or Y order.
+    constexpr DamageArt LowDamage(bool alongX, bool paved, bool broken)
+    {
+        const auto art = alongX ? (broken ? DamageArt{82, 100, 81} : DamageArt{79, 80, 78})
+                                : (broken ? DamageArt{90, 101, 91} : DamageArt{87, 89, 88});
+        const int shift = paved ? PavedLowShift : 0;
+        return {art.nearEnd + shift, art.middle + shift, art.farEnd + shift};
+    }
+    constexpr int LowDamageFrame(int overlay, int lane)
+    {
+        // The outermost lane reuses frame zero on the two transitions and
+        // on the damaged deck. A collapsed row still has three distinct frames.
+        return lane == 1 && !LowGap(overlay) ? 0 : lane + 1;
+    }
+    constexpr DamageArt HighDamage(bool alongX, bool broken)
+    {
+        return alongX ? (broken ? DamageArt{8, -1, 7} : DamageArt{5, 6, 4})
+                      : (broken ? DamageArt{16, -1, 17} : DamageArt{13, 15, 14});
+    }
 
     template<class OverlayAt>
     bool UnderHighDeck(int x, int y, const OverlayAt& overlayAt)
@@ -46,6 +85,13 @@ namespace MapGenBridgeTiles
         for (int lane = -1; lane <= 1; ++lane)
             if (HighX(overlayAt(x,y+lane)) || HighY(overlayAt(x+lane,y))) return true;
         return false;
+    }
+
+    template<class OverlayAt>
+    bool HighDeckObjectClearance(int x, int y, const OverlayAt& overlayAt)
+    {
+        return High(overlayAt(x + HighDeckObjectOffset, y + HighDeckObjectOffset))
+            || UnderHighDeck(x, y, overlayAt);
     }
 
     constexpr int ToPaved(int overlay)

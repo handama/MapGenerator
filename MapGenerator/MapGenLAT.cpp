@@ -102,17 +102,226 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <set>
 
-// ---------------------------------------------------------------------------
-// The stage body - the four calls of sub_598960's slice, in order.
-// ---------------------------------------------------------------------------
-void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::XY>& reserved)
+namespace
 {
-    PrepareLATDensities();
-    ScatterLATBlobs(reserved);
-    ResetLATDensityFields();
-    ScatterRocks(reserved);
+    bool IsGroundDecorationTile(int tile, int plain, int transition)
+    {
+        return (plain >= 0 && tile == plain)
+            || (transition >= 0 && tile >= transition && tile < transition + 16);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decorative ground on the settled terrain.
+// ---------------------------------------------------------------------------
+void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::XY>& reserved,
+                                               const std::set<MapGenConnections::XY>& groundRoutes)
+{
+    const int density = MapGenControls::Percent(config_.surfaceDensity);
+    if (!cellSlots_ || !workCells_ || density == 0) return;
+
+    const uint32_t salt = CoordHash(config_.mapRngSeed, globalOptions_.seed04C, 0x5A2FA9u);
+    constexpr double unit = 1.0 / 4294967296.0;
+    const double seedChance = .00060 * density + .000004 * std::pow((std::max)(0, density - 50), 2);
+    struct PatchSeed {
+        MapCell* cell;
+        uint32_t order;
+    };
+    std::vector<PatchSeed> seeds;
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (auto* cell = cells.Next()) {
+        const int x = cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+        auto& work = WorkAt(x, y);
+        work.data[15] = 0;
+        const uint32_t order = CoordHash(x, y, salt);
+        if (order * unit >= seedChance || !IsPlaceholderTile(cell) || cell->Height || cell->SlopeIndex
+            || cell->OverlayTypeIndex >= 0 || (cell->AltFlags & AltCellFlags_ContainsBuilding)) continue;
+        if (!groundRoutes.count({x, y})
+            && (reserved.count({x, y}) || (work.Byte(69) && !CanDecorateCoastalFloor(x, y)))) continue;
+        seeds.push_back({cell, order});
+    }
+
+    const bool rough = clearToRoughLatIndex_ >= 0 && CanUseGroundDecoration(roughTileIndex_, clearToRoughLatIndex_);
+    const bool sand = clearToSandLatIndex_ >= 0 && CanUseGroundDecoration(sandTileIndex_, clearToSandLatIndex_);
+    const bool green = clearToGreenLatIndex_ >= 0 && CanUseGroundDecoration(greenTileIndex_, clearToGreenLatIndex_);
+    // Increasing density adds seeds after the existing ones. Each seed has
+    // its own area and outline, regardless of density or material.
+    std::sort(seeds.begin(), seeds.end(), [](const PatchSeed& a, const PatchSeed& b) {
+        return a.order == b.order ? a.cell->MapCoords < b.cell->MapCoords : a.order < b.order;
+    });
+    for (const auto& seed : seeds) {
+        if (!IsPlaceholderTile(seed.cell)) continue;
+        const int x = seed.cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(seed.cell->MapCoords) >> 16;
+        const int tile = GroundDecorationTile(CoordHash(x, y, salt ^ 0xA7109u));
+        if (!((rough && tile == roughTileIndex_) || (sand && tile == sandTileIndex_)
+            || (green && tile == greenTileIndex_))) continue;
+        const double areaRoll = CoordHash(x, y, salt ^ 0xB106u) * unit;
+        const int count = static_cast<int>(std::lround(30.0 * .3 * std::pow(10.0, areaRoll)));
+        PlaceBlob(seed.cell, tile, count, x + y * slotStride_, false, reserved, false, groundRoutes,
+                  CoordHash(x, y, salt ^ 0x0A7111u));
+    }
+
+    PaintConcreteDecoration(reserved, groundRoutes);
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (auto* cell = cells.Next())
+        SetupLAT(cell);
+}
+
+int RandomMapGenerator::GroundDecorationTile(uint32_t choice) const
+{
+    const int wetness = MapGenControls::Percent(config_.wetness);
+    const int dark = wetness <= 50 ? 12 + 46 * wetness / 50 : 58 + 30 * (wetness - 50) / 50;
+    const int roll = static_cast<int>(choice % 100);
+    if (roll < dark) return roughTileIndex_;
+    // SandTile is rocky ground in Temperate and dirty ground in Snow.
+    // GreenTile supplies Temperate sand and Snow ice.
+    return roll < dark + 2 * (100 - dark) / 5 ? sandTileIndex_ : greenTileIndex_;
+}
+
+void RandomMapGenerator::PaintConcreteDecoration(const std::set<MapGenConnections::XY>& reserved,
+                                                 const std::set<MapGenConnections::XY>& groundRoutes)
+{
+    const double chance = MapGenControls::PavementChance(config_.surfaceDensity);
+    if (chance == 0 || clearToPaveLatIndex_ < 0) return;
+    const auto& clear = GroundTypeFor(TileCellLandType(0, 0));
+    bool canCoverRoutes = clear.buildable && !groundRoutes.empty();
+    const auto buildable = [&](int tile) {
+        if (!TileCellHasFrame(tile, 0) || TileCellRampType(tile, 0)) return false;
+        const auto& ground = GroundTypeFor(TileCellLandType(tile, 0));
+        canCoverRoutes = canCoverRoutes && std::equal(std::begin(clear.cost), std::end(clear.cost),
+            std::begin(ground.cost), [](float before, float after) {
+                return after >= before && (after > .01f) == (before > .01f);
+            });
+        return ground.buildable && ground.cost[2] > .01f;
+    };
+    if (!buildable(paveTileIndex_)) return;
+    for (int mask = 1; mask <= 15; ++mask)
+        if (!buildable(clearToPaveLatIndex_ + mask)) return;
+
+    constexpr double unit = 1.0 / 4294967296.0;
+    const uint32_t salt = config_.mapRngSeed ^ 0xC04CE7Eu;
+    const auto scatter = [&](CellStruct anchor, int width, int height, bool tech) {
+        // Roll once per site. Its shape uses separate seed bits, so changing
+        // the slider cannot resize a patch that is present at both settings.
+        const auto* center = GetCellAt(anchor.X, anchor.Y);
+        if (!center || CoordHash(anchor.X, anchor.Y, salt ^ 0x652D1u) * unit >= chance) return;
+        const int right = anchor.X + width - 1;
+        const int bottom = anchor.Y + height - 1;
+        const uint32_t profile = CoordHash(anchor.X, anchor.Y, salt ^ 0x6C351u);
+        const double scale = (tech ? .56 : .68) + .68 * CoordHash(width, height, profile) * unit;
+        const double angle = 6.283185307179586 * CoordHash(anchor.Y, anchor.X, profile ^ 0x7716u) * unit;
+        const double alongX = std::cos(angle), alongY = std::sin(angle);
+        const double length = (tech ? 2.33 : 2.60) * scale;
+        const double breadth = (tech ? 1.15 : 1.82) * scale;
+        const double reachBias = (tech ? .95 : 1.25) * (2 * CoordHash(width, anchor.X, profile ^ 0x36D1u) * unit - 1);
+        const double sideBias = .38 * (2 * CoordHash(height, anchor.Y, profile ^ 0x431Bu) * unit - 1);
+        const int padding = static_cast<int>(std::ceil(1.43 * length + std::hypot(reachBias, sideBias)));
+        for (int y = anchor.Y - padding; y <= bottom + padding; ++y) {
+            for (int x = anchor.X - padding; x <= right + padding; ++x) {
+                const int dx = x - std::clamp(x, static_cast<int>(anchor.X), right);
+                const int dy = y - std::clamp(y, static_cast<int>(anchor.Y), bottom);
+                const bool footprint = dx == 0 && dy == 0;
+                if (!footprint) {
+                    const double u = (dx * alongX + dy * alongY - reachBias) / length;
+                    const double v = (dy * alongX - dx * alongY - sideBias) / breadth;
+                    const double edge = .70 * ShapeNoise(x, y, 3, profile) / 128.0
+                        + .32 * (2 * CoordHash(x, y, profile ^ 0x416u) * unit - 1);
+                    if (u * u + v * v > 1 + edge) continue;
+                }
+                auto* cell = GetCellAt(x, y);
+                if (!cell || cell->Level != center->Level || cell->Height || cell->SlopeIndex
+                    || cell->OverlayTypeIndex >= 0) continue;
+                const bool foundation = tech && footprint;
+                if (!foundation && ((cell->AltFlags & AltCellFlags_ContainsBuilding)
+                    || (reserved.count({x, y}) && !(canCoverRoutes && groundRoutes.count({x, y}))))) continue;
+                if (IsCliffBackCovered(cell) || IsWoodBridgeLanding(x, y) || IsHighWoodBridgeClearance(x, y))
+                    continue;
+                const int tile = cell->IsoTileTypeIndex;
+                if (!IsPlaceholderTile(cell)
+                    && !IsGroundDecorationTile(tile, roughTileIndex_, clearToRoughLatIndex_)
+                    && !IsGroundDecorationTile(tile, sandTileIndex_, clearToSandLatIndex_)
+                    && !IsGroundDecorationTile(tile, greenTileIndex_, clearToGreenLatIndex_)) continue;
+                cell->IsoTileTypeIndex = paveTileIndex_;
+            }
+        }
+    };
+    for (const auto& start : startingPoints_)
+        scatter(start.coords, 2, 2, false);
+    for (const auto& structure : structures_) {
+        if (structure.purpose != MapStructurePurpose::NeutralTech || !structure.typeName) continue;
+        const auto type = std::find_if(neutralTechBuildings_.begin(), neutralTechBuildings_.end(),
+            [&](const auto& tech) { return !_stricmp(tech.name, structure.typeName); });
+        if (type != neutralTechBuildings_.end())
+            scatter(structure.coords, type->width, type->height, true);
+    }
+}
+
+std::array<std::array<int, 5>, 2> RandomMapGenerator::GroundRockOverlays() const
+{
+    static constexpr const char* names[2][5] = {
+        {"TROCK01", "TROCK02", "TROCK03", "TROCK04", "TROCK05"},
+        {"SROCK01", "SROCK02", "SROCK03", "SROCK04", "SROCK05"}
+    };
+    std::array<std::array<int, 5>, 2> rocks;
+    for (size_t group = 0; group < rocks.size(); ++group) {
+        for (size_t variant = 0; variant < rocks[group].size(); ++variant) {
+            const auto found = std::find_if(overlayTypes_.begin(), overlayTypes_.end(), [&](const auto& type) {
+                return type.isARock && !_stricmp(type.name.c_str(), names[group][variant]);
+            });
+            const auto index = found - overlayTypes_.begin();
+            rocks[group][variant] = found != overlayTypes_.end() && index < 255 ? static_cast<int>(index) : -1;
+        }
+    }
+    return rocks;
+}
+
+int RandomMapGenerator::SurfaceRockWeight(const MapCell* cell) const
+{
+    if (cell->SlopeIndex) return 0;
+    const int tile = cell->IsoTileTypeIndex;
+    if (ShoreSlot(tile)) {
+        const auto* frame = TileCellAttrAt(tile, cell->Height);
+        return frame && frame->hasFrame && frame->terrainType == 14 ? 13 : 0;
+    }
+    if (cell->Height) return 0;
+    if (IsGroundDecorationTile(tile, sandTileIndex_, clearToSandLatIndex_))
+        return config_.theater == 0 ? 20 : 10;
+    return IsPlaceholderTile(cell) || IsGroundDecorationTile(tile, roughTileIndex_, clearToRoughLatIndex_)
+        || IsGroundDecorationTile(tile, greenTileIndex_, clearToGreenLatIndex_) ? 10 : 0;
+}
+
+void RandomMapGenerator::ScatterSurfaceRocks(const std::set<MapGenConnections::XY>& reserved)
+{
+    std::vector<int> rocks;
+    for (const auto& group : GroundRockOverlays())
+        for (int rock : group)
+            if (rock >= 0) rocks.push_back(rock);
+    if (rocks.empty()) return;
+
+    const uint32_t salt = config_.mapRngSeed ^ 0x20C75u;
+    CellIterator cells;
+    cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
+    while (auto* cell = cells.Next()) {
+        const int x = cell->MapCoords & 0xffff;
+        const int y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+        // A clear cell has 10 chances in 4000. Shore rough and Temperate
+        // gravel use 13 and 20 chances respectively.
+        const int roll = CoordHash(x, y, salt) % 4000;
+        if (roll >= 20 || roll >= SurfaceRockWeight(cell) || cell->OverlayTypeIndex >= 0
+            || (cell->AltFlags & AltCellFlags_ContainsBuilding) || reserved.count({x, y})
+            || IsStartClearArea(x, y) || IsWoodBridgeLanding(x, y) || IsHighBridgeObjectClearance(x, y)
+            || std::any_of(terrainObjects_.begin(), terrainObjects_.end(), [&](const auto& object) {
+                return object.coords.X == x && object.coords.Y == y;
+            })) continue;
+        cell->OverlayTypeIndex = rocks[CoordHash(x, y, salt ^ 0x2AC7u) % rocks.size()];
+        cell->OverlayData = 0;
+    }
 }
 
 void RandomMapGenerator::EnsureShoreBeach()
@@ -287,13 +496,37 @@ bool RandomMapGenerator::CanDecorateCoastalFloor(int x,int y) const
     return true;
 }
 
-void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& reserved)
+bool RandomMapGenerator::CanUseGroundDecoration(int plain, int transition) const
+{
+    const auto& clear = GroundTypeFor(TileCellLandType(0, 0));
+    const auto matchesClear = [&](int tile) {
+        if (!TileCellHasFrame(tile, 0) || TileCellRampType(tile, 0)) return false;
+        const auto& painted = GroundTypeFor(TileCellLandType(tile, 0));
+        return painted.buildable == clear.buildable
+            && std::equal(std::begin(clear.cost), std::end(clear.cost), std::begin(painted.cost));
+    };
+    if (!matchesClear(plain)) return false;
+    for (int mask = 1; transition >= 0 && mask <= 15; ++mask)
+        if (!matchesClear(transition + mask)) return false;
+    return true;
+}
+
+void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& reserved,
+                                         const std::set<MapGenConnections::XY>& groundRoutes)
 {
     if (cellSlots_ == nullptr || workCells_ == nullptr)
         return;
 
     const int side = size_.workSide;
-    const int slotCount = side * side;
+
+    const std::set<MapGenConnections::XY> noRoutes;
+    const auto routesFor = [&](int tile, int transition) -> const std::set<MapGenConnections::XY>& {
+        return !groundRoutes.empty() && CanUseGroundDecoration(tile, transition) ? groundRoutes : noRoutes;
+    };
+    const auto& roughRoutes = routesFor(roughTileIndex_, clearToRoughLatIndex_);
+    const auto& sandRoutes = routesFor(sandTileIndex_, clearToSandLatIndex_);
+    const auto& greenRoutes = routesFor(greenTileIndex_, clearToGreenLatIndex_);
+    const bool paintRoutes = !roughRoutes.empty() || !sandRoutes.empty() || !greenRoutes.empty();
 
     // One raw-uniform draw in [0, 1): the vanilla's
     // `Randomizer::Random * 2.328306437080797e-10`.
@@ -341,7 +574,8 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
     // The clipped Gaussian + PlaceBlob every branch ends with (0x5a3c92 -
     // 0x5a3d3a, 0x5a3d6d - 0x5a3e16, 0x5a3e49 - 0x5a3ef7): span 20 / centre n,
     // replaced by 38 / 42 when the window would not fit, clipped to [4, 80].
-    const auto placeBlob = [&](MapCell* cell, int tileIndex, int centre, int slot)
+    const auto placeBlob = [&](MapCell* cell, int tileIndex, int centre, int slot,
+                               const std::set<MapGenConnections::XY>& routes)
     {
         double span = 20.0;
         double mean = static_cast<double>(centre);
@@ -356,7 +590,7 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
             size = rng_.Gaussian() * span + mean;
         }
         while (size < 4.0 || size > 80.0);
-        PlaceBlob(cell, tileIndex, F2I64(size), slot, false, reserved);
+        PlaceBlob(cell, tileIndex, F2I64(size), slot, false, reserved, false, routes);
     };
 
     // ---- 3. the LAT pass (0x5a3bea - 0x5a3f0a) ----------------------------
@@ -389,12 +623,13 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
 
             // 0x5a3c47: placeholder tile, flat, no overlay, no object and not
             // hill-protected.
+            const bool route = paintRoutes && groundRoutes.count({x,y});
             if (!IsPlaceholderTile(cell)
                 || cell->SlopeIndex != 0
                 || cell->OverlayTypeIndex != -1
                 || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0
-                || reserved.count({x,y})
-                || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
+                || (!route && (reserved.count({x,y})
+                    || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))))
                 continue;
 
             const int slot = x + (y * slotStride_);                // 0x5a3c67
@@ -404,16 +639,16 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
                 if (uniform() >= density28)               // 0x5a3d63
                 {
                     if (uniform() < density20)            // 0x5a3e3f
-                        placeBlob(cell, greenTileIndex_, countGreen, slot);
+                        placeBlob(cell, greenTileIndex_, countGreen, slot, greenRoutes);
                 }
                 else
                 {
-                    placeBlob(cell, sandTileIndex_, countSand, slot);
+                    placeBlob(cell, sandTileIndex_, countSand, slot, sandRoutes);
                 }
             }
             else
             {
-                placeBlob(cell, roughTileIndex_, countRough, slot);
+                placeBlob(cell, roughTileIndex_, countRough, slot, roughRoutes);
             }
         }
     }
@@ -447,7 +682,8 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
             const int tile=(CoordHash(seed%side,seed/side,config_.mapRngSeed)&1u)?roughTileIndex_:sandTileIndex_;
             if (TileCellHasFrame(tile,0)) {
                 const int count = (std::min)(24,(std::max)(4,static_cast<int>(floor.size())/5));
-                PlaceBlob(GetCellAt(seed%side,seed/side),tile,count,seed,false,reserved);
+                const auto& routes = tile == roughTileIndex_ ? roughRoutes : sandRoutes;
+                PlaceBlob(GetCellAt(seed%side,seed/side),tile,count,seed,false,reserved,false,routes);
             }
         }
     }
@@ -463,6 +699,15 @@ void RandomMapGenerator::ScatterLATBlobs(const std::set<MapGenConnections::XY>& 
     // ---- 5. the green patch loop ------------------------------------------
     PlaceGreenPatches();                                  // 0x5a3f6c - 0x5a40bd
 
+    ScatterSurfaceOverlays(reserved);
+}
+
+void RandomMapGenerator::ScatterSurfaceOverlays(const std::set<MapGenConnections::XY>& reserved)
+{
+    const int slotCount = size_.workSide * size_.workSide;
+    const auto uniform = [&]() {
+        return static_cast<double>(static_cast<uint32_t>(rng_.Next())) * kUnitScale;
+    };
     // ---- 6. the overlay tail (0x5a40df - 0x5a4271) ------------------------
     // m = sub_42B1F0() / 200 = 2 * W * (H + 4) / 200, then at most n successful
     // plantings (n uniform in [0, m]) out of at most 5 * n attempts.
@@ -707,12 +952,16 @@ void RandomMapGenerator::PlaceGreenPatches()
     }
 }
 
-void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& reserved)
+void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& reserved,
+                                      const std::set<MapGenConnections::XY>& groundRoutes)
 {
     if (cellSlots_ == nullptr || workCells_ == nullptr)
         return;
 
     const int side = size_.workSide;
+    const std::set<MapGenConnections::XY> noRoutes;
+    const auto& routes = !groundRoutes.empty() && CanUseGroundDecoration(roughTileIndex_, clearToRoughLatIndex_)
+        ? groundRoutes : noRoutes;
 
     const auto uniform = [&]() -> double
     {
@@ -747,8 +996,9 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
 
             if (!IsPlaceholderTile(cell))                   // 0x5a4328
                 continue;
-            if (cell->SlopeIndex != 0 || reserved.count({x,y})
-                || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))
+            const bool route = routes.count({x,y}) != 0;
+            if (cell->SlopeIndex != 0 || (!route && (reserved.count({x,y})
+                || (w.Byte(69) != 0 && !CanDecorateCoastalFloor(x,y)))))
                 continue;
             // [port side] A rock seed is never picked inside the 6x6 start-point clearing.
             if (IsStartClearArea(x, y))
@@ -779,7 +1029,7 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
             // since +0x3C is cleared per call and only compared for equality.
             PlaceBlob(cell, roughTileIndex_, F2I64(size),
                       cell->MapCoords + (static_cast<int>(y) << 9), false, reserved,
-                      /*avoidStartClear=*/true);   // [port side] rocks avoid the start points
+                      /*avoidStartClear=*/true, routes);
         }
     }
 
@@ -813,7 +1063,9 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                                    int slotIndex, bool allowLatToLat,
-                                   const std::set<MapGenConnections::XY>& reserved, bool avoidStartClear)
+                                   const std::set<MapGenConnections::XY>& reserved, bool avoidStartClear,
+                                   const std::set<MapGenConnections::XY>& groundRoutes,
+                                   std::optional<uint32_t> patchSeed)
 {
     if (cell == nullptr || count <= 0)
         return;
@@ -885,7 +1137,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
     const int16_t seedX = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int16_t seedY = static_cast<int16_t>(
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
-    if (reserved.count({seedX,seedY})) return;
+    if (reserved.count({seedX,seedY}) && !groundRoutes.count({seedX,seedY})) return;
     const bool coastalFloor=CanDecorateCoastalFloor(seedX,seedY);
 
     int nextNode = 0;
@@ -938,19 +1190,17 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                 continue;
             if ((nb->AltFlags & AltCellFlags_ContainsBuilding) != 0)
                 continue;                               // FirstObject (+0xE4)
-            // The same reservations that kept the seed off the shore and
-            // cliff backs must also bound the expanding paint frontier.
-            if (reserved.count({nx,ny})) continue;
-            if(coastalFloor && (nb->Level!=cell->Level || nb->SlopeIndex
-                || (WorkAt(nx,ny).Byte(69) && !CanDecorateCoastalFloor(nx,ny))))continue;
+            const bool route = groundRoutes.count({nx,ny}) != 0;
+            if (reserved.count({nx,ny}) && !route) continue;
+            if ((coastalFloor || patchSeed) && (nb->Level != cell->Level || nb->SlopeIndex
+                || (patchSeed && nb->Height)
+                || (WorkAt(nx, ny).Byte(69) && !route && !CanDecorateCoastalFloor(nx, ny)))) continue;
 
             const double dx = static_cast<double>(seedX - nx);
             const double dy = static_cast<double>(seedY - ny);
             const double distance = std::sqrt(dx * dx + dy * dy);   // 0x5a4e67
-            const float key = static_cast<float>(
-                distance
-                + static_cast<double>(static_cast<uint32_t>(rng_.Next()))
-                      * 5.0 * kUnitScale);              // 0x5a4ea2
+            const uint32_t jitter = patchSeed ? CoordHash(nx, ny, *patchSeed) : static_cast<uint32_t>(rng_.Next());
+            const float key = static_cast<float>(distance + jitter * 5.0 * kUnitScale);
 
             pool[nextNode].packed = nb->MapCoords;      // 0x5a4e2f
             pool[nextNode].priority = key;
@@ -1011,10 +1261,12 @@ double RandomMapGenerator::TreeDensityMultiplier(const MapCell* cell,uint32_t) c
 {
     if(!cell || IsWaterTile(cell) || IsCliffFamilyTile(cell) || IsDirtRoadTile(cell)
         || IsPavedRoadTile(cell) || IsPavedRoadEndTile(cell)
-        || IsHighWoodBridgeClearance(cell->MapCoords&0xffff,static_cast<uint32_t>(cell->MapCoords)>>16))return 0;
+        || IsHighBridgeObjectClearance(cell->MapCoords&0xffff,static_cast<uint32_t>(cell->MapCoords)>>16))return 0;
     const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
     if (IsWoodBridgeLanding(x,y)) return 0;
     const int tile=cell->IsoTileTypeIndex;
+    if (tile == paveTileIndex_ || (clearToPaveLatIndex_ >= 0
+        && tile >= clearToPaveLatIndex_ && tile < clearToPaveLatIndex_ + 16)) return 0;
     const bool ordinarySlope=(rampBaseIndex_>=0 && tile>=rampBaseIndex_ && tile<rampBaseIndex_+18)
         || (rampSmoothIndex_>=0 && tile>=rampSmoothIndex_ && tile<rampSmoothIndex_+12);
     if(ordinarySlope) {
@@ -1074,11 +1326,19 @@ void RandomMapGenerator::RebuildVegetation(const std::set<MapGenConnections::XY>
     double groveSum=0;
     treeShoreDistance_.assign(static_cast<size_t>(side)*side,3);
     std::vector<uint8_t> occupied(treeShoreDistance_.size(),0);
+    constexpr int maxFeather = 10;
+    std::vector<uint8_t> startDistance(occupied.size(), maxFeather);
+    std::vector<int> fringe;
     CellIterator it;it.Reset(cellSlots_,size_.mapWidth,slotStride_);int cellCount=0;
     while(const auto* c=it.Next()) {
         ++cellCount;
         const int cx=static_cast<int16_t>(c->MapCoords&0xffff),cy=static_cast<uint32_t>(c->MapCoords)>>16;
         groveSum+=1.0+ShapeNoise(cx,cy,10,salt^0x71EEu)/256.0;
+        if (IsStartClearArea(cx, cy)) {
+            const int index = cx + side * cy;
+            startDistance[index] = 0;
+            fringe.push_back(index);
+        }
         if(!IsShoreTile(c) || !TileCellHasFrame(c->IsoTileTypeIndex,c->Height))continue;
         const int x=static_cast<int16_t>(c->MapCoords&0xffff),y=static_cast<uint32_t>(c->MapCoords)>>16;
         for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx) {
@@ -1095,6 +1355,22 @@ void RandomMapGenerator::RebuildVegetation(const std::set<MapGenConnections::XY>
         if(used)return true;used=1;return false;
     }),terrainObjects_.end());
     if(VegetationPercent()<=0 || !cellCount)return;
+    for (size_t i = 0; i < fringe.size(); ++i) {
+        const int index = fringe[i];
+        const int next = startDistance[index] + 1;
+        if (next >= maxFeather) continue;
+        const int x = index % side, y = index / side;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= side || ny >= side) continue;
+                const int neighbor = nx + side * ny;
+                if (startDistance[neighbor] <= next) continue;
+                startDistance[neighbor] = static_cast<uint8_t>(next);
+                fringe.push_back(neighbor);
+            }
+        }
+    }
     // The old budget ran twice. The new maximum offers 7.5 times that budget
     // on default ground, without multiplying the LAT ground-cover densities.
     const double fullBudget=15.0*(config_.sizeSlider*0.1+0.7)*settings_.MaxTrees;
@@ -1104,12 +1380,17 @@ void RandomMapGenerator::RebuildVegetation(const std::set<MapGenConnections::XY>
     while(auto* c=it.Next()) {
         const int x=static_cast<int16_t>(c->MapCoords&0xffff),y=static_cast<uint32_t>(c->MapCoords)>>16,index=x+side*y;
         if(occupied[index] || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
-            || IsStartClearArea(x,y) || reserved.count({x,y}))continue;
+            || startDistance[index] == 0 || reserved.count({x,y}))continue;
         const uint32_t hash=CoordHash(x,y,salt);
         const double multiplier=TreeDensityMultiplier(c,hash);
         // Smooth variation makes groves while keeping the same surface ratios.
         const double grove=(1.0+ShapeNoise(x,y,10,salt^0x71EEu)/256.0)*groveScale;
-        const double chance=(std::min)(0.6,base*grove)*multiplier;
+        double chance=(std::min)(0.6,base*grove)*multiplier;
+        if (startDistance[index] < maxFeather) {
+            const double feather = 7.0 + ShapeNoise(x, y, 9, salt ^ 0x57A27u) / 48.0;
+            const double t = (std::min)(1.0, startDistance[index] / feather);
+            chance *= t * t * (3.0 - 2.0 * t);
+        }
         if(hash/4294967296.0>=chance)continue;
         const char* type=TreeTypeForCell(c,CoordHash(x,y,salt^0x7A9Eu));if(!type)continue;
         terrainObjects_.emplace_back(CellStruct{static_cast<int16_t>(x),static_cast<int16_t>(y)},type);

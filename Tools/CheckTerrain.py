@@ -215,6 +215,22 @@ def map_cells(path, *, include_bridge_repair_huts=False):
             line += f" 0 0 {kind} {data}"
         lines.append(line)
     if include_bridge_repair_huts:
+        # The generator records player anchors even in single-player exports.
+        # Older multiplayer maps use only the ordinary numbered waypoints.
+        if ini.has_section("MapGeneratorPlayerRegions"):
+            for key, value in ini["MapGeneratorPlayerRegions"].items():
+                if key.startswith("start") and key[5:].isdigit():
+                    x, y, *_ = map(int, value.split(","))
+                    lines.append(f"# starting-point {x} {y}")
+        elif ini.has_section("Waypoints"):
+            players = ini.getint("Header", "NumberStartingPoints", fallback=0)
+            if not players and ini.getboolean("Basic", "MultiplayerOnly", fallback=False):
+                players = 8
+            for player in range(min(players, 8)):
+                value = ini.getint("Waypoints", str(player), fallback=None)
+                if value is not None:
+                    y, x = divmod(value, 1000)
+                    lines.append(f"# starting-point {x} {y}")
         structures = ini["Structures"].values() if ini.has_section("Structures") else ()
         for value in structures:
             fields = [field.strip() for field in value.split(",")]
@@ -222,8 +238,10 @@ def map_cells(path, *, include_bridge_repair_huts=False):
                 raise ValueError("invalid structure record")
             # Structure fields 3 and 4 use the same order as IsoMapPack5.
             x, y = int(fields[3]), int(fields[4])
-            kind = "bridge-repair-hut" if fields[1].upper() == "CABHUT" else "wheel-obstacle"
-            lines.append(f"# {kind} {x} {y}")
+            if fields[1].upper() == "CABHUT":
+                lines.append(f"# bridge-repair-hut {x} {y}")
+            else:
+                lines.append(f"# building {x} {y} {fields[1]}")
         if ini.has_section("Terrain"):
             for index in ini["Terrain"]:
                 y, x = divmod(int(index), 1000)
@@ -242,7 +260,7 @@ def main():
     parser.add_argument("--tile-dir", type=Path)
     parser.add_argument("--ramp-dir", type=Path, default=root / "Release/Resources/HighPriority")
     args = parser.parse_args()
-    exe = root / "MapGenerator/Release/TerrainConnectionCheck.exe"
+    exe = root / "MapGenerator/Release/Tests/TerrainConnectionCheck.exe"
     if not exe.exists():
         parser.error("Run MapGenerator/Tools/BuildConnectionCheck.ps1 first")
     ini_dir = args.ini_dir or next(p for p in (root / "MapGenerator").iterdir() if (p / "temperatmd.ini").exists())

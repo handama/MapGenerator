@@ -35,12 +35,17 @@
 #include "MapRenderScene.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -108,34 +113,6 @@ std::wstring DiagnosticsPath(const wchar_t* name)
 // ---------------------------------------------------------------------------
 // Reads
 // ---------------------------------------------------------------------------
-// Narrow (ANSI) path -> wide.  RenderOptions carries the generator's own data
-// folders as narrow strings because that is how the CLI parses arguments.
-std::wstring WidenPath(const std::string& text)
-{
-    if (text.empty())
-        return std::wstring();
-    const int length = ::MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, nullptr, 0);
-    if (length <= 1)
-        return std::wstring();
-    std::vector<wchar_t> buffer(static_cast<size_t>(length));
-    if (::MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, buffer.data(), length) != length)
-        return std::wstring();
-    return std::wstring(buffer.data(), buffer.size() - 1);
-}
-
-// Wide path -> narrow for the log (the opposite of WidenPath above).
-std::string NarrowPath(const std::wstring& text)
-{
-    if (text.empty())
-        return std::string();
-    const int length = ::WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (length <= 1)
-        return std::string();
-    std::string out(static_cast<size_t>(length - 1), '\0');
-    ::WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, &out[0], length, nullptr, nullptr);
-    return out;
-}
-
 bool ReadWholeFileAt(const std::wstring& path, std::vector<uint8_t>& out)
 {
     out.clear();
@@ -518,7 +495,7 @@ bool DecodeOverlayPlane(const std::vector<uint8_t>& packed, std::vector<uint8_t>
         out.insert(out.end(), block.begin(), block.end());
         pos += compressed;
     }
-    return out.size() == 512u * 512u;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +544,72 @@ void ParseIntList(std::string_view text, int* values, int count)
         if (comma == std::string_view::npos)
             break;
         start = comma + 1;
+    }
+}
+
+void ReadPlayerRegions(const IniFile& ini, MapScene& scene)
+{
+    const bool multiplayer = ini.Bool("Basic", "MultiplayerOnly") ||
+                             ini.Int("Header", "NumberStartingPoints") > 0;
+    constexpr const char* section = "MapGeneratorPlayerRegions";
+    auto& players = scene.playerRegions;
+    const auto& map = scene.map;
+    std::array<bool, 8> useSavedRegions{};
+    for (size_t i = 0; i < players.size(); ++i)
+    {
+        auto& player = players[i];
+        const auto number = std::to_string(i);
+        int start[3] = {-1, -1, 0};
+        if (const auto* value = ini.Get(section, "Start" + number))
+            ParseIntList(*value, start, 3);
+        useSavedRegions[i] = start[0] >= 0 && start[1] >= 0;
+        if (multiplayer)
+        {
+            const int waypoint = ini.Int("Waypoints", number, -1);
+            if (waypoint < 0)
+                continue;
+            const int fileX = waypoint % 1000, fileY = waypoint / 1000;
+            useSavedRegions[i] = useSavedRegions[i] && start[0] == fileX && start[1] == fileY;
+            start[0] = fileX;
+            start[1] = fileY;
+        }
+        if (map.IsCoordInMap(start[1], start[0]))
+        {
+            player.x = start[1]; // File (x,y) -> editor (y,x), as in IsoMapPack5.
+            player.y = start[0];
+            player.team = useSavedRegions[i] ? start[2] : 0;
+        }
+    }
+
+    if (const auto* entries = ini.Entries(section))
+        for (const auto& [key, value] : *entries)
+        {
+            if (key.empty() || !std::isdigit(static_cast<unsigned char>(key.front())))
+                continue;
+            int run[4] = {-1, -1, -1, 0};
+            ParseIntList(value, run, 4);
+            const auto [index, fileX, fileY, count] = run;
+            if (index < 0 || index >= static_cast<int>(players.size()) ||
+                fileX <= 0 || fileX >= map.wph || fileY <= 0 || fileY >= map.wph ||
+                count <= 0 || count > map.wph - fileY)
+                continue;
+            auto& player = players[static_cast<size_t>(index)];
+            if (player.x < 0 || !useSavedRegions[static_cast<size_t>(index)])
+                continue;
+            for (int x = fileY; x < fileY + count; ++x)
+                if (map.IsCoordInMap(x, fileX))
+                    player.cells.insert(map.CoordIndex(x, fileX));
+        }
+
+    for (auto& player : players)
+    {
+        // A waypoint without a matching saved footprint uses the editor's 4x4 area.
+        if (player.x < 0 || !player.cells.empty())
+            continue;
+        for (int x = player.x - 1; x <= player.x + 2; ++x)
+            for (int y = player.y - 1; y <= player.y + 2; ++y)
+                if (map.IsCoordInMap(x, y))
+                    player.cells.insert(map.CoordIndex(x, y));
     }
 }
 
@@ -680,7 +723,8 @@ struct TileSetInfo
     bool allowTiberium = false;
     bool allowToPlace = true;
     bool morphable = false;
-    int marbleSet = 0;
+    int marbleSet = -1;
+    bool frameByHeight = false;
 };
 
 std::string Format(const char* format, int value)
@@ -698,12 +742,13 @@ bool IsTrueValue(const std::string& value)
 // Loads "{base}{NN}{ext}" with the Westwood fallbacks.  `resolved` receives the
 // name that actually loaded; `letter` is the theatre file letter.
 bool LoadTileFile(AssetLayer& assets, const std::string& base, char theaterLetter, bool newUrban,
-                  std::vector<TileBlock>& blocks, int* blocksX, int* blocksY, std::string& resolved)
+                  std::vector<TileBlock>& blocks, int* blocksX, int* blocksY, std::string& resolved,
+                  AssetSource source = AssetSource::Default)
 {
     const std::string extension = TheaterFileExtension(theaterLetter);
     std::string error;
     std::string candidate = base + extension;
-    if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error))
+    if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error, source))
     {
         resolved = candidate;
         return true;
@@ -711,14 +756,14 @@ bool LoadTileFile(AssetLayer& assets, const std::string& base, char theaterLette
     if (newUrban)
     {
         candidate = base + ".urb";
-        if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error))
+        if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error, source))
         {
             resolved = candidate;
             return true;
         }
     }
     candidate = base + ".tem";
-    if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error))
+    if (assets.LoadTmp(candidate, blocks, blocksX, blocksY, &error, source))
     {
         resolved = candidate;
         return true;
@@ -771,6 +816,103 @@ Lighting PickLighting(const Lighting& source, RendererLighting which)
 // ---------------------------------------------------------------------------
 // LoadMapScene
 // ---------------------------------------------------------------------------
+static bool InitializeTileVariants(const RenderOptions& options, MapScene& scene, std::string* error)
+{
+    auto& map = scene.map;
+    const auto isBridge = [&scene](size_t tileIndex) {
+        if (tileIndex >= scene.tiles.tiles.size())
+            return false;
+        const int set = scene.tiles.tiles[tileIndex].tileSet;
+        return set >= 0 && (set == scene.bridgeSet || set == scene.woodBridgeSet);
+    };
+    if (options.statePath.empty())
+    {
+        std::mt19937 random(std::random_device{}());
+        for (int x = 1; x < map.wph; ++x)
+        {
+            for (int y = 1; y < map.wph; ++y)
+            {
+                if (!map.IsCoordInMap(x, y))
+                    continue;
+                auto& cell = *map.At(x, y);
+                const uint32_t index = cell.IsoTileTypeIndex();
+                if (index >= scene.tiles.tiles.size())
+                    continue;
+                if (isBridge(index))
+                {
+                    cell.flag.altIndex = 0;
+                    continue;
+                }
+                const auto& tile = scene.tiles.tiles[index];
+                const int variants = std::min(15, static_cast<int>(tile.altTypes.size()));
+                if (variants)
+                    cell.flag.altIndex = std::uniform_int_distribution<int>(0, variants)(random);
+            }
+        }
+        return true;
+    }
+
+    auto fail = [error](const std::string& reason) {
+        if (error)
+            *error = "render state: " + reason;
+        return false;
+    };
+    std::ifstream state{std::filesystem::path(options.statePath)};
+    std::string magic;
+    int version, width, height;
+    if (!(state >> magic >> version >> width >> height) || magic != "FA2SP_RENDER_STATE" ||
+        (version != 1 && version != 2))
+        return fail("unsupported state header");
+    if (width != map.width || height != map.height)
+        return fail("dimensions do not match the input map");
+
+    state.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+    std::vector<bool> replayed(map.cells.size());
+    std::string line;
+    for (int row = 2; std::getline(state, line); ++row)
+    {
+        const auto fields = SplitFields(line);
+        if (fields.size() != (version == 2 ? 14u : 6u))
+            return fail("invalid cell on line " + std::to_string(row));
+        std::array<int, 14> values{};
+        for (size_t field = 0; field < fields.size(); ++field)
+        {
+            const std::string_view value = fields[field];
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), values[field]);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+                return fail("invalid integer on line " + std::to_string(row));
+        }
+        const int x = values[0], y = values[1], tile = values[2], sub = values[3], level = values[4], alt = values[5];
+        auto* cell = map.At(x, y);
+        if (!cell || !map.IsCoordInMap(x, y) || alt < 0 || alt > 15)
+            return fail("invalid cell state on line " + std::to_string(row));
+        const auto index = map.CoordIndex(x, y);
+        if (replayed[index])
+            return fail("duplicate cell on line " + std::to_string(row));
+        const auto tileIndex = cell->IsoTileTypeIndex();
+        const auto loadedTile = tileIndex == 0xFFFF ? 0 : tileIndex;
+        if (loadedTile != tile || cell->tileSubIndex != sub || cell->height != level)
+            return fail("input map differs at (" + std::to_string(x) + "," + std::to_string(y) + ")");
+        cell->flag.altIndex = static_cast<uint8_t>(isBridge(static_cast<size_t>(tileIndex)) ? 0 : alt);
+        if (version == 2)
+        {
+            for (size_t fire = 0; fire < cell->damagedFires.size(); ++fire)
+            {
+                const int value = values[6 + fire];
+                if (value < -1 || value > INT16_MAX)
+                    return fail("invalid fire index on line " + std::to_string(row));
+                cell->damagedFires[fire] = static_cast<int16_t>(value);
+            }
+        }
+        replayed[index] = true;
+    }
+    for (int x = 1; x < map.wph; ++x)
+        for (int y = 1; y < map.wph; ++y)
+            if (map.IsCoordInMap(x, y) && !replayed[map.CoordIndex(x, y)])
+                return fail("missing cell (" + std::to_string(x) + "," + std::to_string(y) + ")");
+    return true;
+}
+
 bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* error)
 {
     auto fail = [error](const char* message) {
@@ -780,23 +922,11 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
     };
 
     AssetLayer& assets = AssetLayer::Get();
-    std::string configureError;
-    // The generator keeps its own copies of the rules/theatre INIs and the loose
-    // TMP art; those folders are consulted before the game stack when given.
-    if (!assets.Configure(options.exeDir, options.gameRoot, &configureError, WidenPath(options.iniDir),
-                          WidenPath(options.tileArtDir)))
-    {
-        if (error)
-            *error = "asset layer: " + configureError;
-        return false;
-    }
-
     // ---- 1. the map text ------------------------------------------------
     std::vector<uint8_t> mapBytes;
     if (!options.mapPath.empty() && !ReadWholeFileAt(options.mapPath, mapBytes))
     {
-        // A map name that resolves through the asset layer (HighPriority, game
-        // root, then the MIX stack) still works after the loose-file attempt.
+        // Try a MIX member when the input is an asset name.
         const wchar_t* slash = wcsrchr(options.mapPath.c_str(), L'\\');
         std::string name;
         for (const wchar_t* p = slash ? slash + 1 : options.mapPath.c_str(); *p; ++p)
@@ -816,7 +946,7 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
     ParseIntList(mapIni.String("Map", "Size"), size, 4);
     scene.map.width = size[2];
     scene.map.height = size[3];
-    if (scene.map.width <= 0 || scene.map.height <= 0 || scene.map.width > 256 || scene.map.height > 256)
+    if (scene.map.width <= 0 || scene.map.height <= 0 || scene.map.width > 512 - scene.map.height)
         return fail("[Map] Size is missing or out of range");
     int localSize[4] = { 0, 0, 0, 0 };
     if (!mapIni.String("Map", "LocalSize").empty())
@@ -835,6 +965,9 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
     scene.map.theater = mapIni.String("Map", "Theater", "TEMPERATE");
     scene.map.wph = scene.map.width + scene.map.height;
     scene.map.cells.assign(static_cast<size_t>(scene.map.wph) * static_cast<size_t>(scene.map.wph), Cell{});
+
+    if (options.frameMode || options.markStartPositions)
+        ReadPlayerRegions(mapIni, scene);
 
     char theaterLetter = TheaterSuffixLetter(scene.map.theater);
 
@@ -944,23 +1077,23 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
                               DecodeOverlayPlane(packedTypes, overlay);
         const bool hasData = ReadPackedSection(mapIni, "OverlayDataPack", packedData) &&
                              DecodeOverlayPlane(packedData, overlayData);
+        const bool extended = mapIni.Int("Basic", "NewINIFormat", 4) > 4;
+        const size_t pitch = scene.map.wph >= 512 ? 1024 : 512;
         int count = 0;
-        int histogram[4] = { 0, 0, 0, 0 };
-        for (int fileX = 0; fileX < 512; ++fileX)
+        for (int x = 0; x < scene.map.wph; ++x)
         {
-            for (int fileY = 0; fileY < 512; ++fileY)
+            for (int y = 0; y < scene.map.wph; ++y)
             {
-                const size_t fileIndex = static_cast<size_t>(fileX) + 512u * static_cast<size_t>(fileY);
-                const uint8_t type = hasTypes ? overlay[fileIndex] : 0xFF;
-                if (type == 0xFF)
-                    continue;
-                Cell* cell = scene.map.At(fileY, fileX);
-                if (!cell)
-                    continue;
+                const size_t fileIndex = static_cast<size_t>(x) * pitch + y;
+                uint16_t type = Cell::NoOverlay;
+                if (hasTypes && extended && fileIndex * 2 + 1 < overlay.size())
+                    type = static_cast<uint16_t>(overlay[fileIndex * 2] | (overlay[fileIndex * 2 + 1] << 8));
+                if (hasTypes && !extended && fileIndex < overlay.size() && overlay[fileIndex] != 0xFF)
+                    type = overlay[fileIndex];
+                Cell* cell = scene.map.At(x, y);
                 cell->overlay = type;
-                cell->overlayData = hasData ? overlayData[fileIndex] : 0;
-                ++count;
-                histogram[type >> 6]++;
+                cell->overlayData = hasData && fileIndex < overlayData.size() ? overlayData[fileIndex] : 0;
+                count += type != Cell::NoOverlay;
             }
         }
         uint32_t overlayHash = 2166136261u;
@@ -971,8 +1104,8 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             overlayHash ^= cell.overlayData;
             overlayHash *= 16777619u;
         }
-        Log("[map] overlay cells: %d (types by high bits: %d/%d/%d/%d), plane size %u/%u, overlay hash 0x%08X", count,
-            histogram[0], histogram[1], histogram[2], histogram[3], static_cast<unsigned>(overlay.size()),
+        Log("[map] overlay cells: %d, plane size %u/%u, overlay hash 0x%08X", count,
+            static_cast<unsigned>(overlay.size()),
             static_cast<unsigned>(overlayData.size()), overlayHash);
     }
 
@@ -997,7 +1130,8 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
         light.dominatorAmbient = static_cast<float>(mapIni.Double("Lighting", "DominatorAmbient", 1.0));
         light.dominatorGround = static_cast<float>(mapIni.Double("Lighting", "DominatorGround", 0.008));
         light.dominatorLevel = static_cast<float>(mapIni.Double("Lighting", "DominatorLevel", 0.087));
-        light.enabled = options.lighting != RendererLighting::None && options.lighting != RendererLighting::Current;
+        light.enabled = !options.frameMode && options.lighting != RendererLighting::None &&
+                        options.lighting != RendererLighting::Current;
         Log("[map] lighting Normal R/G/B=%.4f/%.4f/%.4f Ambient=%.4f Ground=%.4f Level=%.4f (enabled=%d)",
             light.red, light.green, light.blue, light.ambient, light.ground, light.level, light.enabled ? 1 : 0);
     }
@@ -1007,11 +1141,21 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
     // id: CLoadingExt::GetArtID is rules[ID].Image ?: ID, and every art lookup
     // (Sequence/Guard/Shadow/Remapable/Palette/...) uses that id.  Image= on an
     // art section only names the SHP/VXL stem (GetBuildingFileID).
-    IniFile rulesIni;
+    IniFile baseRules;
     if (assets.ReadIni("rulesmd.ini", scene.rulesIni, true))
-        rulesIni.Parse(scene.rulesIni);
+        baseRules.Parse(scene.rulesIni);
     else
         Log("[map] rulesmd.ini not found");
+    // RulesMap collects list entries by value, keeping first encounter order.
+    std::unordered_set<std::string> overlayNames;
+    for (const IniFile* ini : {&baseRules, &mapIni})
+        if (const auto* entries = ini->Entries("OverlayTypes"))
+            for (const auto& entry : *entries)
+                if (overlayNames.insert(entry.second).second)
+                    scene.overlayTypes.push_back(entry.second);
+    scene.rulesIni = MergeRenderIni(scene.rulesIni, mapText);
+    IniFile rulesIni;
+    rulesIni.Parse(scene.rulesIni);
     if (!assets.ReadIni("artmd.ini", scene.artIni, true))
     {
         scene.artIni.clear();
@@ -1025,52 +1169,11 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
         static_cast<unsigned>(scene.artIni.size()));
 
     // ---- 7. FAData.ini and the object records ---------------------------
-    // FAData.ini holds [ExtConfigs], [Colors] and the voxel-turret tables.
-    // FA2sp owns exactly one copy next to FinalAlert2YR.dat, but this tree has
-    // several, so the search order is fixed and every hit is logged with its
-    // path and size (a wrong FAData silently changes every file-name lookup).
+    scene.faDataIni = assets.EditorIni();
     IniFile fadata;
-    {
-        std::wstring fadataPath;
-        std::string fadataText;
-        std::vector<uint8_t> raw;
-        const std::wstring candidates[] = {
-            WidenPath(options.fa2Data),
-            assets.GameRoot() + L"\\FAData.ini",
-            options.exeDir + L"\\FAData.ini",
-            options.exeDir + L"\\..\\..\\Supplementary\\FAData.ini",
-            assets.AssetRoot() + L"\\..\\Supplementary\\FAData.ini",
-            assets.AssetRoot() + L"\\FAData.ini",
-        };
-        for (const std::wstring& candidate : candidates)
-        {
-            if (candidate.empty())
-                continue;
-            if (ReadWholeFileAt(candidate, raw) && !raw.empty())
-            {
-                fadataPath = candidate;
-                fadataText.assign(raw.begin(), raw.end());
-                break;
-            }
-        }
-        if (!fadataPath.empty())
-        {
-            fadata.Parse(fadataText);
-            ExtConfigs::Load(fadata);
-            Log("[assets] fadata %s (%u bytes)", NarrowPath(fadataPath).c_str(),
-                static_cast<unsigned>(raw.size()));
-            Log("[assets] extconfigs OverlayDataLimit=%d UseStrictNewTheater=%d NewTheaterType=%d",
-                ExtConfigs::OverlayDataLimit, ExtConfigs::UseStrictNewTheater ? 1 : 0,
-                ExtConfigs::NewTheaterType ? 1 : 0);
-            Log("[assets] extconfigs ArtImageSwap=%d InGameDisplay.Shadow=%d HideNoRubbleBuilding=%d ExtFacings=%d",
-                ExtConfigs::ArtImageSwap ? 1 : 0, ExtConfigs::InGameDisplay_Shadow ? 1 : 0,
-                ExtConfigs::HideNoRubbleBuilding ? 1 : 0, ExtConfigs::ExtFacings ? 1 : 0);
-        }
-        else
-        {
-            Log("[assets] fadata not found (searched 6 locations); ExtConfigs defaults in use");
-        }
-    }
+    fadata.Parse(scene.faDataIni);
+    ExtConfigs::Load(fadata);
+    Log("[assets] editor INI from %s, %zu bytes", PathToUtf8(assets.AssetRoot()).c_str(), scene.faDataIni.size());
 
     HouseColors colors;
     colors.Build(&rulesIni, &fadata);
@@ -1089,6 +1192,21 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
                 continue;
             BuildingRecord record;
             record.typeId = fields[1];
+            auto [type, inserted] = scene.buildingLighting.try_emplace(record.typeId);
+            if (inserted)
+            {
+                const auto& id = record.typeId;
+                const auto read = [&](const IniFile& ini, const char* key) -> const char* {
+                    const auto value = ini.Get(id, key);
+                    return value ? value->c_str() : nullptr;
+                };
+                type->second.lamp = MapLighting::ReadLamp(
+                    [&](const char* key) { return read(baseRules, key); },
+                    [&](const char* key) { return read(mapIni, key); },
+                    mapIni.HasSection(id), options.lighting == RendererLighting::Normal);
+                type->second.invisibleInGame =
+                    baseRules.Bool(id, "InvisibleInGame") || mapIni.Bool(id, "InvisibleInGame");
+            }
             record.strength = FieldInt(fields, 2, 256);
             record.y = FieldInt(fields, 3);
             record.x = FieldInt(fields, 4);
@@ -1327,6 +1445,21 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             Log("[tiles] ISO palette %s missing", isoPalette.c_str());
 
         const int waterSet = theater.Int("General", "WaterSet", -1);
+        std::unordered_set<int> flatSets;
+        if (options.frameMode)
+        {
+            scene.heightFrameSet = theater.Int("General", "HeightBase", -1);
+            scene.rampFrameSet = theater.Int("General", "MMRampBase", -1);
+            scene.heightFramePalette = assets.LoadPalette("marble.pal", AssetSource::Editor);
+            if (!scene.heightFramePalette)
+                return fail("framework palette marble.pal is missing from the editor directory");
+            for (const char* name : {"ClearTile", "RoughTile", "SandTile", "GreenTile", "PaveTile",
+                                     "MiscPaveTile", "ClearToRoughLat", "ClearToSandLat",
+                                     "ClearToGreenLat", "ClearToPaveLat"})
+                flatSets.insert(theater.Int("General", name, -1));
+        }
+        scene.bridgeSet = theater.Int("General", "BridgeSet", -10);
+        scene.woodBridgeSet = theater.Int("General", "WoodBridgeSet", -10);
 
         // Pass 1: count, flags, starts; pass 2: load the tiles; pass 3:
         // MarbleMadness.  CLoading::InitTMPs does the same three walks.
@@ -1345,7 +1478,11 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             info.morphable = IsTrueValue(theater.String(section, "Morphable"));
             info.allowToPlace = IniFile::Upper(theater.String(section, "AllowToPlace")) != "NO";
             info.nonMarbleMadness = theater.Int(section, "NonMarbleMadness", 0);
-            info.marbleSet = theater.Int(section, "MarbleMadness", 0);
+            info.marbleSet = theater.Int(section, "MarbleMadness", -1);
+            const auto length = info.fileName.size();
+            const bool lat = length >= 3 && _stricmp(info.fileName.c_str() + length - 3, "LAT") == 0;
+            info.frameByHeight = info.marbleSet < 0 &&
+                (flatSets.count(i) || theater.Bool(section, "Morphable") || lat);
             const std::string customPalette = theater.String(section, "CustomPalette");
             if (customPalette.empty())
                 info.paletteName = isoPalette;
@@ -1367,6 +1504,8 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             if (!palette)
                 Log("[tiles] set %u palette %s missing", static_cast<unsigned>(setIndex), info.paletteName.c_str());
 
+            const Palette* framePalette = options.frameMode
+                ? assets.LoadPalette(info.paletteName, AssetSource::Editor) : nullptr;
             for (int local = 1; local <= info.tilesInSet; ++local)
             {
                 const std::string base = info.fileName + Format("%02d", local);
@@ -1380,6 +1519,14 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
                 type.allowToPlace = info.allowToPlace ? 1 : 0;
                 type.morphable = info.morphable ? 1 : 0;
                 type.nonMarbleMadness = info.nonMarbleMadness;
+                type.frameByHeight = info.frameByHeight;
+                if (options.frameMode)
+                {
+                    auto& frame = scene.frameworkTiles.emplace_back();
+                    if (LoadTileFile(assets, base, theaterLetter, newUrban, frame.blocks,
+                                     nullptr, nullptr, resolved, AssetSource::Editor))
+                        frame.palette = framePalette ? framePalette : palette;
+                }
 
                 if (LoadTileFile(assets, base, theaterLetter, newUrban, blocks, &blocksX, &blocksY, resolved))
                 {
@@ -1431,6 +1578,36 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
         }
         scene.tiles.tileSetStarts.push_back(static_cast<int>(scene.tiles.tiles.size()));
 
+        if (!options.frameMode)
+        {
+            // The editor resolves the animation section using SetName before fa2extra renames it.
+            IniFile baseTheater;
+            std::string baseText;
+            if (assets.ReadIni(iniName, baseText, false))
+                baseTheater.Parse(baseText);
+            for (const char* key : MapLighting::TunnelTileSetKeys)
+            {
+                const int tileSet = theater.Int("General", key, -1);
+                if (tileSet < 0 || tileSet >= static_cast<int>(sets.size()))
+                    continue;
+                const std::string section = Format("TileSet%04d", tileSet);
+                const std::string animationSection =
+                    baseTheater.String(section, "SetName", theater.String(section, "SetName"));
+                const int start = scene.tiles.tileSetStarts[tileSet];
+                const int end = scene.tiles.tileSetStarts[tileSet + 1];
+                for (int tile = start; tile < end; ++tile)
+                {
+                    const std::string prefix = Format("Tile%02d", tile - start + 1);
+                    auto name = theater.String(animationSection, prefix + "Anim");
+                    if (!name.empty())
+                        scene.tunnelTileAnimations.emplace(tile, TunnelTileAnimation{std::move(name),
+                            theater.Int(animationSection, prefix + "AttachesTo"),
+                            theater.Int(animationSection, prefix + "XOffset"),
+                            theater.Int(animationSection, prefix + "YOffset")});
+                }
+            }
+        }
+
         // Pass 3: MarbleMadness (TILEDATA::wMarbleGround in the editor).
         const int tileCount = static_cast<int>(scene.tiles.tiles.size());
         for (size_t setIndex = 0; setIndex < sets.size(); ++setIndex)
@@ -1444,7 +1621,8 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             {
                 if (tile < 0 || tile >= tileCount)
                     continue;
-                if (marbleSet > 0 && marbleSet + 1 < static_cast<int>(scene.tiles.tileSetStarts.size()))
+                if (marbleSet >= 0 && marbleSet + 1 < static_cast<int>(scene.tiles.tileSetStarts.size())
+                    && tile - start < sets[static_cast<size_t>(marbleSet)].tilesInSet)
                     scene.tiles.tiles[static_cast<size_t>(tile)].frameModeIndex =
                         scene.tiles.tileSetStarts[static_cast<size_t>(marbleSet)] + (tile - start);
                 else
@@ -1452,11 +1630,6 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             }
         }
 
-        {
-            const std::string summary = assets.OverrideSummary();
-            if (!summary.empty())
-                Log("[assets] overrides: %s", summary.c_str());
-        }
         Log("[tiles] ini=%s sets=%u tiles=%d resolved=%u missing=%u", iniName.c_str(),
             static_cast<unsigned>(sets.size()), scene.tiles.TileDataCount(),
             static_cast<unsigned>(resolvedTiles.size()), static_cast<unsigned>(missingTiles.size()));
@@ -1472,7 +1645,7 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
 
     if (scene.tiles.tiles.empty())
         return fail("the theatre tile table is empty");
-    return true;
+    return options.frameMode || InitializeTileVariants(options, scene, error);
 }
 
 }   // namespace mrender

@@ -2,17 +2,14 @@
 // ============================================================================
 // MapRenderPalette.h - lighting / palette remap / house colour.
 //
-// Port of FA2sp\Miscs\Palettes.cpp for the ddraw drawing path:
-//   * LightingPalette::AdjustLighting / RemapColors / TintColors
-//   * PalettesManager::GetPalette / GetObjectPalette / GetOverlayPalette
-//   * PaletteCache::GetOrCreate (the mult = int(clamp(mult*ambient,0,2)*256)
-//     quantisation and the (src*mult)>>8 blend are part of the output)
-//   * LightingSourceTint::CalculateMapLamps (per-cell lamp accumulation)
+// MapRenderLighting.h evaluates the scene's light. This manager caches the
+// resulting palettes using the software blitter's 1/256 multipliers.
 //
 // Palettes handed out here are owned by the manager and stay valid until it is
 // destroyed, which is what the blit context relies on.
 // ============================================================================
 
+#include "MapRenderLighting.h"
 #include "MapRenderModel.h"
 
 #include <array>
@@ -31,30 +28,8 @@ struct CellLocation
     short height = 0;
 };
 
-// LightingSourceTint (one cell's accumulated lamp tint).
-struct LampTint
-{
-    float red = 0.0f;
-    float green = 0.0f;
-    float blue = 0.0f;
-    float ambient = 0.0f;
-    // Sum of the per-light falloff weights, so the colour cast can be applied in
-    // relative form: a neutral Light*Tint of 1.0 contributes nothing, which is
-    // what FA2sp's additive form gets wrong for the AmbientLight houses.
-    float effectSum = 0.0f;
-};
-
-// One light-emitting building as CalculateMapLamps sees it.
-struct LampSource
-{
-    float centerX = 0.0f;
-    float centerY = 0.0f;
-    int lightVisibility = 5000;
-    float lightIntensity = 0.0f;
-    float lightRedTint = 1.0f;
-    float lightGreenTint = 1.0f;
-    float lightBlueTint = 1.0f;
-};
+using MapLighting::LampSource;
+using MapLighting::LampTint;
 
 class PaletteManager
 {
@@ -63,7 +38,7 @@ public:
     // 31001 normal, 31002 lightning storm, 31003 dominator).  The FA2sp
     // renderer dialog's Normal/LightningStorm/Dominator options call
     // setLighting() with exactly these values.
-    PaletteManager(const Lighting& lighting, const ObjectRules& rules, int lightingMode);
+    PaletteManager(const Lighting& lighting, const ObjectRules& rules, int lightingMode, bool tintUnitColor);
 
     bool LightingEnabled() const { return lighting_.enabled; }
     int LightingMode() const { return lightingMode_; }
@@ -85,10 +60,8 @@ public:
     // Lamp table (CMapDataExt::CellDataExts[i].Lighting), indexed like the map
     // cell array: x + y * wph.
     void SetLamps(std::vector<LampTint>&& lamps, int wph);
-    // Map-lamp application mode (FA2sp leaves CellDataExts[].Lighting zero
-    // unless CalculateMapLamps ran for the current lighting mode, so the
-    // reference exports can be lamp-free):
-    //   0 = off (default), 1 = full tint, 2 = ambient half-strength, no RGB tint.
+    // Map-lamp application mode. Use full tint for default exports.
+    // 0 = off, 1 = full tint, 2 = diagnostic half ambient without RGB tint.
     void SetLampMode(int mode) { lampMode_ = mode; }
     int LampMode() const { return lampMode_; }
     LampTint ApplyLamp(int x, int y) const;
@@ -97,10 +70,6 @@ public:
     // wph x wph grid; cells outside the map diamond stay zero.
     static void CalculateMapLamps(const std::vector<LampSource>& sources, int width, int height, int wph,
                                   int lightingMode, std::vector<LampTint>& out);
-
-    // PaletteCache::GetOrCreate - exposed so the self test can check it.
-    const Palette* GetOrCreate(const Palette* origin, const Bgr* remapped, float rMult, float gMult,
-                               float bMult, float ambient, bool isObject, uint8_t r, uint8_t g, uint8_t b);
 
     // PaletteCache::CalculatedRemapableColors (indices 16..31 of a house colour).
     const Bgr* RemapableColors(Bgr color);
@@ -126,14 +95,9 @@ private:
         size_t operator()(const Key& key) const noexcept;
     };
 
-    // AdjustLighting: computes the ambient multiplier and the RGB multipliers.
-    struct Mults
-    {
-        float red = 1.0f;
-        float green = 1.0f;
-        float blue = 1.0f;
-        float ambient = 1.0f;
-    };
+    using Mults = MapLighting::Rgb;
+    const Palette* GetOrCreate(const Palette* origin, const Bgr* remapped, const Mults& mults,
+                              bool isObject, uint8_t r, uint8_t g, uint8_t b);
     Mults AdjustLighting(CellLocation location, bool tint, int extraLightType) const;
 
     const Palette* Lookup(const Palette* origin, const Bgr& color, bool remap, const Mults& mults,
@@ -142,6 +106,7 @@ private:
     Lighting lighting_;
     ObjectRules rules_;
     int lightingMode_ = 31001;
+    bool tintUnitColor_ = false;
 
     std::unordered_map<Key, std::unique_ptr<Palette>, KeyHash> cache_;
     std::unordered_map<uint32_t, std::array<Bgr, 16>> remapCache_;

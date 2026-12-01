@@ -1,4 +1,5 @@
 ﻿#include <windows.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -50,23 +51,43 @@ struct TerrainConnectionTool
         MapGenConfig cfg{};cfg.theater=theater;cfg.overrideMapWidth=width;cfg.overrideMapHeight=height;
         cfg.global=map->RollGlobalOptions(123);cfg.mapRngSeed=123;
         if(!map->GenerateMapBody(cfg))return 2;
+        map->LoadGroundTypes();
+        map->LoadOverlayTypes();
+        map->LoadNeutralTechBuildings();
         auto scene=map->CaptureTerrainConnections();
         scene.baseLevel=datum;
         scene.bridgeRepairHuts.clear();
         for(auto& entry:scene.cells)entry.second={0,0,datum,0,false,false};
         std::set<MapGenConnections::XY> seen;
         std::set<MapGenConnections::XY> wheelObstacles;
+        std::vector<std::string> buildingRecords;
         while(std::getline(input,line)) {
             if(line.empty())continue;
             if(line[0]=='#') {
                 std::istringstream comment(line);
                 std::string hash,kind,extra;
                 comment>>hash>>kind;
-                if(hash=="#" && (kind=="bridge-repair-hut" || kind=="wheel-obstacle")) {
+                if(hash=="#" && (kind=="bridge-repair-hut" || kind=="wheel-obstacle" || kind=="building" || kind=="starting-point")) {
                     int x,y;
-                    if(!(comment>>x>>y) || (comment>>extra) || !map->GetCellAt(x,y))return 2;
-                    if (kind == "bridge-repair-hut") scene.bridgeRepairHuts.emplace_back(x,y);
-                    else wheelObstacles.emplace(x,y);
+                    if (!(comment >> x >> y) || !map->GetCellAt(x,y)) return 2;
+                    if (kind == "building") {
+                        std::string name;
+                        if (!(comment >> name) || (comment >> extra)) return 2;
+                        const auto type = std::find_if(map->neutralTechBuildings_.begin(), map->neutralTechBuildings_.end(),
+                            [&](const auto& b) { return !_stricmp(b.name, name.c_str()); });
+                        const int foundationWidth = type == map->neutralTechBuildings_.end() ? 1 : type->width;
+                        const int foundationHeight = type == map->neutralTechBuildings_.end() ? 1 : type->height;
+                        auto& foundation = scene.foundations.emplace_back();
+                        for (int row = 0; row < foundationHeight; ++row)
+                            for (int col = 0; col < foundationWidth; ++col)
+                                if (map->GetCellAt(x + col, y + row)) foundation.emplace_back(x + col, y + row);
+                        if (argc > 7) buildingRecords.push_back(line);
+                    } else {
+                        if (comment >> extra) return 2;
+                        if (kind == "bridge-repair-hut") scene.bridgeRepairHuts.emplace_back(x,y);
+                        else if (kind == "starting-point") scene.startingPoints.emplace_back(x,y);
+                        else wheelObstacles.emplace(x,y);
+                    }
                 }
                 continue;
             }
@@ -90,8 +111,14 @@ struct TerrainConnectionTool
             result=MapGenConnections::Repair(scene).after;
             std::ofstream repaired(argv[7]);repaired<<width<<' '<<height<<' '<<datum<<'\n';
             for(const auto& hut:scene.bridgeRepairHuts)repaired<<"# bridge-repair-hut "<<hut.first<<' '<<hut.second<<'\n';
+            for (const auto& start : scene.startingPoints) repaired << "# starting-point " << start.first << ' ' << start.second << '\n';
+            for (const auto& record : buildingRecords) repaired << record << '\n';
             for(const auto& at:wheelObstacles)repaired<<"# wheel-obstacle "<<at.first<<' '<<at.second<<'\n';
-            for(const auto& entry:scene.cells){const auto& c=entry.second;repaired<<entry.first.first<<' '<<entry.first.second<<' '<<c.tile<<' '<<c.sub<<' '<<c.level<<' '<<c.ramp<<' '<<(c.locked?1:0)<<'\n';}
+            for (const auto& entry : scene.cells) {
+                const auto& c = entry.second;
+                repaired << entry.first.first << ' ' << entry.first.second << ' ' << c.tile << ' ' << c.sub << ' '
+                    << c.level << ' ' << c.ramp << ' ' << c.locked << " 0 " << c.overlay << ' ' << c.overlayData << '\n';
+            }
             if(!repaired)return 2;
         }
         MapGenConnections::AuditBridgeRepairHuts(scene, result);

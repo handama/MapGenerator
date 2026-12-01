@@ -1,273 +1,560 @@
-﻿// ============================================================================
-// MapGenTech.cpp - the "RMG: Adding tech buildings" stage
-// (sub_598960 @ 0x598EBF - 0x598EE4) and its body sub_5A95B0.
-//
-// The stage slice is a single gated call:
-//
-//     0x598EBF  push "RMG: Adding tech buildings\n", nullsub_1    debug print
-//     0x598EC9  eax = this[0x3C]                 ; landType
-//     0x598ECF  if (eax != 0)                    ; 0 = Archipelago: the only skip
-//     0x598ED5      sub_5A95B0(this)
-//     0x598EDA  if (psub_48D1D0) psub_48D1D0()   ; UI / session callback, not ported
-//
-// Full annotated walkthrough: 598EBF_AddingTechBuildings.c and 5A95B0.c in the
-// decompile folder.
-//
-// sub_5A95B0 has two entirely different paths:
-//
-//   Branch A - landType == 2 (TeamContinent)
-//       Draw a round count n in {0,1,2}:
-//           n = F2I64(Random() * dbl_7ED8C0), dbl_7ED8C0 = 3 * kUnitScale,
-//           reject while n > 2.
-//       Then run the whole region list n times, handing every region whose
-//       startingPoints (+0x20) is > 0 to sub_595400 (GiveRegionATechBuilding).
-//
-//   Branch B - any other land type (0/1/3/4, i.e. also the Inland / Mountainous
-//              maps this project targets)
-//       Draw a building count n in {0,1,2,3,4}:
-//           n = F2I64(Random() * 5 * kUnitScale), reject while n > 4.
-//       Then per building: draw a type from RulesClass::NeutralTechBuildings
-//       (one draw, reject > count-1) and try up to 100 times to find a spot
-//       anywhere on the map:
-//           sample a work slot (one draw each) -> skip the slots outside the
-//           diamond (packed coords (0,0)) -> the cell must carry no own tile ->
-//           take its Level -> every foundation cell must pass the six-clause
-//           test of FoundationFitsAt -> place. The sampling stops after 200
-//           examined cells and then runs the fit test on the (0,0) cell, which
-//           can never pass.
-//
-// Route B: the port has no live object system, so a successful placement is
-// recorded through RecordPlacedBuilding (a MapStructure plus
-// AltCellFlags_ContainsBuilding on every foundation cell). Two things have no
-// counterpart: the owner lookup (HouseClass::FindByCountryIndex of "Neutral" -
-// the record keeps the fixed name) and Unlimbo's world coordinates (the .map
-// [Structures] section stores the cell, which MapStructure keeps).
-//
-// RNG: one draw for the count, one per building for its type, one per sampled
-// work slot. Nothing else in this stage draws.
-// ============================================================================
-
 #include "pch.h"
 #include "MapGen.h"
 
-// ---------------------------------------------------------------------------
-// sub_5A95B0 (0x5A95B0 - 0x5A9915)
-// ---------------------------------------------------------------------------
+#include <bitset>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <tuple>
+
+namespace
+{
+    using namespace MapGenConnections;
+
+    constexpr int MaxPlayers = MapGenControls::MaximumPlayers;
+    constexpr int MaxTechScore = 10;
+    constexpr int MaxAreaBonus = 2;
+    constexpr int MaxSlotsPerGroup = MaxPlayers + MaxAreaBonus + 1;
+    constexpr int MaxPrivateScore = MaxSlotsPerGroup * MaxTechScore;
+    constexpr int ScoreUnits = 840; // LCM of 1 through 8, so shared scores stay exact.
+    constexpr int SharedRouteTolerance = 8;
+    constexpr double OffshoreDistanceTolerance = 8.0;
+    constexpr double OffshoreRelativeTolerance = 0.30;
+    constexpr int NoRoute = (std::numeric_limits<int>::max)();
+    constexpr std::array<const char*, 4> UniqueTechTypes{"CASLAB", "CAAIRP", "CAMACH", "CATHOSP"};
+    constexpr unsigned UnlimitedTechBucket = 0;
+    constexpr unsigned UniqueTechMask = (1u << UniqueTechTypes.size()) - 1;
+
+    unsigned TechTypeBucket(const char* name)
+    {
+        for (unsigned i = 0; i < UniqueTechTypes.size(); ++i)
+            if (!_stricmp(name, UniqueTechTypes[i])) return i + 1;
+        return UnlimitedTechBucket;
+    }
+
+    unsigned TechTypeBit(unsigned bucket)
+    {
+        return bucket == UnlimitedTechBucket ? 0 : 1u << (bucket - 1);
+    }
+
+    struct TechSite {
+        XY at{};
+        const NeutralTechBuilding* type = nullptr;
+        int rank = 0;
+        uint32_t tie = 0;
+        unsigned players = 0;
+        bool offshore = false;
+        bool bridgeRelay = false;
+        unsigned typeBucket = UnlimitedTechBucket;
+    };
+
+    using SitesByScore = std::array<std::vector<TechSite>, MaxTechScore + 1>;
+    using ScoreOptions = std::bitset<MaxPrivateScore + 1>;
+    using SlotOptions = std::bitset<MaxSlotsPerGroup + 1>;
+    using PlayerSlots = std::array<int, MaxPlayers>;
+    using ScoresBySlotCount = std::array<ScoreOptions, MaxSlotsPerGroup + 1>;
+
+    std::array<XY, 4> TechApproaches(XY at, const NeutralTechBuilding& type)
+    {
+        const int midX = at.first + (type.width - 1) / 2;
+        const int midY = at.second + (type.height - 1) / 2;
+        return {{{at.first - 1, midY}, {at.first + type.width, midY},
+            {midX, at.second - 1}, {midX, at.second + type.height}}};
+    }
+
+    bool SitesTooClose(const TechSite& a, const TechSite& b)
+    {
+        constexpr int gap = 2;
+        return a.at.first < b.at.first + b.type->width + gap
+            && b.at.first < a.at.first + a.type->width + gap
+            && a.at.second < b.at.second + b.type->height + gap
+            && b.at.second < a.at.second + a.type->height + gap;
+    }
+
+    int CountPlayers(unsigned players)
+    {
+        return static_cast<int>(std::bitset<MaxPlayers>{players}.count());
+    }
+
+    bool CanScore(const ScoreOptions& options, int minimum, int maximum)
+    {
+        for (int score = (std::max)(0, minimum); score <= (std::min)(MaxPrivateScore, maximum); ++score)
+            if (options[score]) return true;
+        return false;
+    }
+
+    bool AssignIslandSlots(const std::vector<unsigned>& groups, int quota, unsigned islandPlayers,
+        const std::array<SlotOptions, MaxPlayers>& allowed, PlayerSlots& slots)
+    {
+        for (const unsigned group : groups) {
+            std::vector<int> members;
+            for (int p = 0; p < MaxPlayers; ++p)
+                if (group & (1u << p)) members.push_back(p);
+            // Every team that can contest the island spends one slot, even
+            // when several of its players share the building's points.
+            int remaining = quota - ((group & islandPlayers) != 0);
+            std::array<SlotOptions, MaxPlayers + 1> totals{};
+            totals[members.size()].set(0);
+            for (size_t i = members.size(); i-- > 0;)
+                for (int count = 0; count <= remaining; ++count)
+                    if (allowed[members[i]][count]) totals[i] |= totals[i + 1] << count;
+            if (!totals[0][remaining]) return false;
+
+            for (size_t i = 0; i < members.size(); ++i) {
+                const int playersLeft = static_cast<int>(members.size() - i);
+                const int ideal = (remaining + playersLeft - 1) / playersLeft;
+                int chosen = -1;
+                for (int count = 0; count <= remaining; ++count) {
+                    if (!allowed[members[i]][count] || !totals[i + 1][remaining - count]) continue;
+                    if (chosen < 0 || std::abs(count - ideal) < std::abs(chosen - ideal))
+                        chosen = count;
+                }
+                slots[members[i]] = chosen;
+                remaining -= chosen;
+            }
+        }
+        return true;
+    }
+
+    bool SiteRank(const TechSite& a, const TechSite& b)
+    {
+        return std::tuple{!a.bridgeRelay, a.rank, a.tie} < std::tuple{!b.bridgeRelay, b.rank, b.tie};
+    }
+}
+
 void RandomMapGenerator::AddTechBuildings()
 {
-    if (workCells_ == nullptr || !config_.withTechBuildings)
-        return;
+    using namespace MapGenConnections;
+    if (!workCells_ || !config_.withTechBuildings || neutralTechBuildings_.empty()) return;
 
-    const int landType = static_cast<int>(config_.landType);   // 0x5a95b6
+    const int players = static_cast<int>(startingPoints_.size());
+    std::vector<unsigned> groups(players);
+    for (int p = 0; p < players; ++p)
+        groups[startingTeams_.empty() ? p : startingTeams_[p] - 1] |= 1u << p;
+    groups.erase(std::remove(groups.begin(), groups.end(), 0), groups.end());
 
-    // A placed technology building uses the same foundation checks on
-    // every land layout.
-    int count;
-    do
-    {
-        count = F2I64(static_cast<double>(rng_.Next())
-                      * (5.0 * kUnitScale));                   // 0x5a9665
-    }
-    while (count > 4);                                         // 0x5a966d
+    const int side = size_.workSide;
+    const auto index = [side](XY at) { return at.first + side * at.second; };
+    const uint32_t salt = CoordHash(config_.mapRngSeed, globalOptions_.seed04C, 0x5AE7u);
+    const int areaBonus = (std::min)(MaxAreaBonus,
+        (size_.VisibleCellCount() + static_cast<int>(salt % 5001)) / 28000);
+    const int privateDistance = static_cast<int>(std::sqrt(config_.startingArea)) + 8;
+    const auto scene = CaptureTerrainConnections();
+    const auto beach = ShoreBeachCells(scene);
+    const auto occupied = OccupiedLandCells(scene);
+    const auto bridgeRelayFloors = ElevatedBridgeRelayFloors(scene);
 
-    // Deviation: with no type list there is nothing to draw. The vanilla would
-    // index Items[0] of an empty list; the shipped rulesmd.ini always has the
-    // list. The count draw above is kept so the RNG stays aligned.
-    if (neutralTechBuildings_.empty())
-    {
-        DiagLog("TECH-DIAG enter landType=%d types=0 (list empty, returning)",
-                landType);
-        return;
-    }
-
-    // ---- [TECH-DIAG] temporary instrumentation: read-only, no behaviour ----
-    DiagLog("TECH-DIAG enter landType=%d countDrawn=%d types=%d",
-            landType, count, static_cast<int>(neutralTechBuildings_.size()));
-    for (size_t ti = 0; ti < neutralTechBuildings_.size(); ++ti)
-        DiagLog("TECH-DIAG type[%d]=%s %dx%d", static_cast<int>(ti),
-                neutralTechBuildings_[ti].name,
-                neutralTechBuildings_[ti].width,
-                neutralTechBuildings_[ti].height);
-    {
-        int nPH = 0, nPHSlope = 0, nWater = 0, nOther = 0;
-        for (int sy = 0; sy < size_.workSide; ++sy)
-        {
-            for (int sx = 0; sx < size_.workSide; ++sx)
-            {
-                const int packed =
-                    workCells_[sx + size_.workSide * sy].MapCoords();
-                if (packed == 0)
-                    continue;
-                const CellStruct cc{
-                    static_cast<int16_t>(packed & 0xFFFF),
-                    static_cast<int16_t>(static_cast<uint32_t>(packed) >> 16) };
-                if (!IsWithinUsableArea(cc, true))
-                    continue;
-                const MapCell* c = CellAt(cc.X, cc.Y);
-                const int t = c->IsoTileTypeIndex;
-                if (t == 0 || t == 0xFFFF)
-                {
-                    if (c->SlopeIndex != 0) ++nPHSlope; else ++nPH;
-                }
-                else if (IsWaterTile(c)) ++nWater;
-                else ++nOther;
+    using Distances = std::array<int, MaxPlayers>;
+    std::vector<Distances> distances;
+    if (players) {
+        Distances unreachable;
+        unreachable.fill(NoRoute);
+        distances.assign(static_cast<size_t>(side) * side, unreachable);
+        const WheelNetwork wheel(scene, occupied, true);
+        for (int p = 0; p < players; ++p) {
+            const auto start = startingPoints_[p].coords;
+            const auto travel = wheel.RoutesFrom({start.X, start.Y});
+            for (const auto& [at, cell] : scene.cells) {
+                if (cell.ramp) continue;
+                const int steps = wheel.DistanceAt(travel, at);
+                if (steps >= 0) distances[index(at)][p] = steps;
             }
         }
-        DiagLog("TECH-DIAG usable cells: phFlat=%d phSlope=%d water=%d other=%d",
-                nPH, nPHSlope, nWater, nOther);
+    }
 
-        for (size_t a = 0; a < neutralTechBuildings_.size(); ++a)
-        {
-            const NeutralTechBuilding& tt = neutralTechBuildings_[a];
-            int fits = 0;
-            for (int sy = 0; sy < size_.workSide; ++sy)
-            {
-                for (int sx = 0; sx < size_.workSide; ++sx)
-                {
-                    const int packed =
-                        workCells_[sx + size_.workSide * sy].MapCoords();
-                    if (packed == 0)
-                        continue;
-                    const CellStruct cc{
-                        static_cast<int16_t>(packed & 0xFFFF),
-                        static_cast<int16_t>(static_cast<uint32_t>(packed) >> 16) };
-                    const MapCell* c = CellAt(cc.X, cc.Y);
-                    if (!IsPlaceholderTile(c) || c->SlopeIndex != 0)
-                        continue;
-                    if (FoundationFitsAt(cc, c->Level, tt.width, tt.height))
-                        ++fits;
+    std::vector<int> openGround(static_cast<size_t>(side) * side, -1);
+    for (const auto& [at, cell] : scene.cells) {
+        const bool relay = !bridgeRelayFloors.empty() && bridgeRelayFloors.count(at);
+        if (cell.tile != 0 && cell.tile != 0xffff && !(relay && cell.sand)) continue;
+        // The relay roof is locked against terrain edits. Its building sites
+        // still need to avoid actual objects, shoulders and protected routes.
+        if ((!cell.locked || (relay && !occupied.count(at))) && !cell.ramp && !beach.count(at)
+            && !MapGenConnections::IsCliffBackCovered(scene, at) && !MapGenConnections::TerrainViewBlocked(scene, at, cell.level))
+            openGround[index(at)] = cell.level;
+    }
+
+    std::vector<SitesByScore> sites(1u << players);
+    using IslandChoices = std::array<std::optional<TechSite>, UniqueTechTypes.size() + 1>;
+    std::vector<std::array<IslandChoices, MaxTechScore + 1>> islandSites(1u << players);
+    std::array<std::array<std::bitset<MaxTechScore + 1>, UniqueTechTypes.size() + 1>, MaxPlayers> privateScores;
+    std::vector<unsigned> typeBuckets;
+    typeBuckets.reserve(neutralTechBuildings_.size());
+    for (const auto& type : neutralTechBuildings_) typeBuckets.push_back(TechTypeBucket(type.name));
+    for (const auto& [at, cell] : scene.cells) {
+        if (openGround[index(at)] < 0) continue;
+        const CellStruct base{static_cast<int16_t>(at.first), static_cast<int16_t>(at.second)};
+        const auto island = offshoreIslandFloors_.find(at);
+        const int offshoreId = island == offshoreIslandFloors_.end() ? 0 : island->second;
+        const bool bridgeRelay = !offshoreId && !bridgeRelayFloors.empty() && bridgeRelayFloors.count(at);
+        for (const auto& type : neutralTechBuildings_) {
+            if (type.width <= 0 || type.height <= 0 || type.width > side - at.first || type.height > side - at.second
+                || type.score <= 0 || type.score > MaxTechScore) continue;
+            bool clear = true;
+            for (int dy = 0; dy < type.height && clear; ++dy)
+                for (int dx = 0; dx < type.width && clear; ++dx)
+                    clear = openGround[index({at.first + dx, at.second + dy})] == cell.level;
+            if (!clear || !FoundationFitsAt(base, cell.level, type.width, type.height, offshoreId,
+                    bridgeRelay ? &bridgeRelayFloors : nullptr)) continue;
+
+            const auto typeIndex = static_cast<size_t>(&type - neutralTechBuildings_.data());
+            TechSite candidate{at, &type, 0, CoordHash(at.first, at.second, salt ^ static_cast<uint32_t>(typeIndex))};
+            candidate.bridgeRelay = bridgeRelay;
+            candidate.typeBucket = typeBuckets[typeIndex];
+            if (offshoreId) {
+                // Measure from the foundation center. The closest players
+                // can contest the island and share its points.
+                const double x = at.first + (type.width - 1) * 0.5;
+                const double y = at.second + (type.height - 1) * 0.5;
+                std::array<double, MaxPlayers> direct{};
+                for (int p = 0; p < players; ++p) {
+                    const auto start = startingPoints_[p].coords;
+                    direct[p] = std::hypot(x - start.X, y - start.Y);
                 }
+                const double closest = players ? *std::min_element(direct.begin(), direct.begin() + players) : 0.0;
+                const double tolerance = (std::min)(OffshoreDistanceTolerance, OffshoreRelativeTolerance * closest);
+                double farthest = closest;
+                for (int p = 0; p < players; ++p) {
+                    if (direct[p] - closest > tolerance) continue;
+                    candidate.players |= 1u << p;
+                    farthest = (std::max)(farthest, direct[p]);
+                }
+                candidate.offshore = true;
+                candidate.rank = static_cast<int>(std::lround(12.0 * (farthest - closest)
+                    + std::abs(closest - privateDistance)));
+                auto& best = islandSites[candidate.players][type.score][candidate.typeBucket];
+                if (!best || SiteRank(candidate, *best)) best = candidate;
+                continue;
             }
-            DiagLog("TECH-DIAG feasible anchors %s %dx%d = %d",
-                    tt.name, tt.width, tt.height, fits);
+
+            Distances steps;
+            steps.fill(NoRoute);
+            if (players) for (const auto approach : TechApproaches(at, type)) {
+                const auto edge = scene.cells.find(approach);
+                if (edge == scene.cells.end() || edge->second.level != cell.level) continue;
+                for (int p = 0; p < players; ++p)
+                    steps[p] = (std::min)(steps[p], distances[index(approach)][p]);
+            }
+            if (!players) {
+                sites[0][type.score].push_back(candidate);
+                continue;
+            }
+            const auto nearest = std::min_element(steps.begin(), steps.begin() + players);
+            if (*nearest == NoRoute) continue;
+            const int p = static_cast<int>(nearest - steps.begin());
+            unsigned closePlayers = 0;
+            int farthest = *nearest;
+            int next = NoRoute;
+            for (int i = 0; i < players; ++i) {
+                if (i != p) next = (std::min)(next, steps[i]);
+                if (steps[i] - *nearest > SharedRouteTolerance - 2) continue;
+                closePlayers |= 1u << i;
+                farthest = (std::max)(farthest, steps[i]);
+            }
+            const int jitter = static_cast<int>(candidate.tie % 11);
+            if (next > *nearest) {
+                candidate.players = 1u << p;
+                candidate.rank = 3 * std::abs(*nearest - privateDistance)
+                    + (std::max)(0, SharedRouteTolerance + *nearest - next) * 5 + jitter;
+                sites[candidate.players][type.score].push_back(candidate);
+                privateScores[p][candidate.typeBucket].set(type.score);
+            }
+            // One contest can fill one slot in each participating group.
+            if (CountPlayers(closePlayers) > 1 && std::none_of(groups.begin(), groups.end(),
+                [closePlayers](unsigned group) { return CountPlayers(group & closePlayers) > 1; })) {
+                candidate.players = closePlayers;
+                candidate.rank = 12 * (farthest - *nearest) + std::abs(*nearest - privateDistance) + jitter;
+                sites[closePlayers][type.score].push_back(candidate);
+            }
         }
     }
 
-    const auto beach = MapGenConnections::ShoreBeachCells(CaptureTerrainConnections());
-    const auto awayFromBeach = [&](CellStruct at, int width, int height) {
-        for (int dy = 0; dy < height; ++dy)
-            for (int dx = 0; dx < width; ++dx)
-                if (beach.count({at.X+dx,at.Y+dy})) return false;
-        return true;
+    std::vector<const TechSite*> shared;
+    for (auto& byScore : sites) for (auto& list : byScore) {
+        if (list.empty()) continue;
+        std::sort(list.begin(), list.end(), SiteRank);
+        if (CountPlayers(list.front().players) > 1) {
+            // Two equally scored buildings can consume different per-player
+            // allowances. Keep the best shared site for each allowance.
+            std::array<bool, UniqueTechTypes.size() + 1> seen{};
+            for (const auto& site : list) if (!seen[site.typeBucket]) {
+                shared.push_back(&site);
+                seen[site.typeBucket] = true;
+            }
+        }
+    }
+    std::sort(shared.begin(), shared.end(), [](const auto* a, const auto* b) { return SiteRank(*a, *b); });
+
+    std::vector<const TechSite*> islands;
+    for (const auto& byScore : islandSites)
+        for (const auto& byType : byScore)
+            for (const auto& site : byType)
+                if (site) islands.push_back(&*site);
+    const auto islandRank = [&](const TechSite* site) {
+        const int contenders = static_cast<int>(std::count_if(groups.begin(), groups.end(),
+            [&](unsigned group) { return (group & site->players) != 0; }));
+        return std::tuple{-contenders, site->rank, site->tie};
     };
-    for (int k = 0; k < count; ++k)                            // 0x5a9908
-    {
-        // One draw for the building type (0x5a9690 - 0x5a96fd). In the vanilla
-        // this is also where the BuildingClass is allocated and constructed.
-        const int typeCount = static_cast<int>(neutralTechBuildings_.size());
-        int typeIndex;
-        do
-        {
-            typeIndex = F2I64(static_cast<double>(rng_.Next())
-                              * static_cast<double>(typeCount) * kUnitScale);
-        }
-        while (typeIndex > typeCount - 1);                     // 0x5a96df
+    std::sort(islands.begin(), islands.end(), [&](const auto* a, const auto* b) { return islandRank(a) < islandRank(b); });
 
-        const NeutralTechBuilding& type =
-            neutralTechBuildings_[static_cast<size_t>(typeIndex)];
+    std::vector<const TechSite*> plan;
+    const auto clearOfPlan = [&](const TechSite& site) {
+        return std::none_of(plan.begin(), plan.end(), [&](const auto* placed) { return SitesTooClose(site, *placed); });
+    };
 
-        bool placed = false;                                   // v22
-        // [TECH-DIAG] failure bookkeeping - 1 object, 2 not-placeholder,
-        // 3 level, 4 rock, 5 usable area, 6 work byte +69.
-        int gaveUp = 0;
-        int rWhy[7] = { 0, 0, 0, 0, 0, 0, 0 };
-        int attemptsUsed = 0;
-        // [port-only] Two passes: the first requires a one-cell flat apron (avoiding the
-        // cliffs and ramps already carved when the area was stamped - the building in
-        // rmg_20261003_125504 had a flat foundation but sat right against the 510/513
-        for (int apronPass = 0; apronPass < 1 && !placed; ++apronPass)
-        {
-            const int apron = 0; // Organic hill constraints shape the actual clearing.
-        for (int attempt = 0; attempt < 100 && !placed; ++attempt) // 0x5a9718
-        {
-            ++attemptsUsed;
-            // Sampling (0x5a9726 - 0x5a9786). `examined` is the vanilla's n200:
-            // a per-attempt counter of the cells looked at. It is capped at 200,
-            // and on overflow the vanilla gives up with coords (0,0) and still
-            // runs the fit test - which fails, the (0,0) cell being outside the
-            // diamond.
-            const int slotCount = size_.workSide * size_.workSide;
-            CellStruct coords{ 0, 0 };
-            int examined = 0;                                  // n200
-            bool timedOut = false;                            // [TECH-DIAG]
-            for (;;)
-            {
-                const int slot = rng_.RandomFloatRange(0, slotCount - 1); // 0x5a973a
-                const int packed = workCells_[slot].MapCoords();          // 0x5a976f
-                if (packed == 0)                               // (0,0) slot: no cell
-                    continue;                                  // 0x5a9750
-                ++examined;                                    // 0x5a9765
-                coords = CellStruct{
-                    static_cast<int16_t>(packed & 0xFFFF),
-                    static_cast<int16_t>((uint32_t)packed >> 16) };
-                if (examined > 200)                            // 0x5a9773
-                {
-                    coords = CellStruct{ 0, 0 };               // 0x5a979e
-                    timedOut = true;                          // [TECH-DIAG]
+    const auto findSite = [&](unsigned mask, int score, const auto& fitsScoreBand) -> const TechSite* {
+        const auto& list = sites[mask][score];
+        const auto site = std::find_if(list.begin(), list.end(), [&](const auto& site) {
+            return fitsScoreBand(site) && clearOfPlan(site);
+        });
+        return site == list.end() ? nullptr : &*site;
+    };
+
+    std::array<int, MaxTechScore> scoreOrder{};
+    std::iota(scoreOrder.begin(), scoreOrder.end(), 1);
+    std::sort(scoreOrder.begin(), scoreOrder.end(), [salt](int a, int b) {
+        return CoordHash(a, 0, salt) < CoordHash(b, 0, salt);
+    });
+
+    if (!players) {
+        if (!islands.empty()) plan.push_back(islands.front());
+        for (int i = 0; i < 1 + areaBonus; ++i)
+            for (const int score : scoreOrder)
+                if (const auto* site = findSite(0, score, [](const TechSite&) { return true; })) {
+                    plan.push_back(site);
                     break;
                 }
-                if (IsPlaceholderTile(CellAt(coords.X, coords.Y))) // 0x5a9786
-                    break;
-            }
-            if (timedOut)
-                ++gaveUp;
+    } else {
+        int minimumQuota = 0;
+        for (const unsigned group : groups)
+            minimumQuota = (std::max)(minimumQuota, CountPlayers(group));
+        const int areaQuota = minimumQuota + areaBonus;
+        const int largestQuota = areaQuota + !islands.empty();
 
-            // Fit test (0x5a97c1 - 0x5a987e): the same six clauses sub_595400
-            // uses, over the type's W x H foundation at the sampled cell.
-            // [port-only] The first pass also requires a flat apron; the second falls back to
-            const int level = CellAt(coords.X, coords.Y)->Level; // 0x5a97c1
-            if (FoundationFitsAtFlat(coords, level,type.width, type.height, apron)
-                && awayFromBeach(coords,type.width,type.height))
-            {
-                // Vanilla Unlimbos here and answers 1 (0x5a98c2 / 0x5a98cc).
-                if (apron == 0)
-                    DiagLog("TECH-DIAG building fell back to foundation-only rule: %s",
-                            type.name);
-                RecordPlacedBuilding(coords, type.name,
-                                     type.width, type.height);
-                placed = true;
-                rWhy[0]++;                                    // [TECH-DIAG]
+        // Index by player, unused unique types, then remaining building slots.
+        // Unlimited types can fill any number of slots. For a unique type,
+        // take it at most once by extending the table that excludes its bit.
+        std::array<std::array<ScoresBySlotCount, UniqueTechMask + 1>, MaxPlayers> possible{};
+        for (int p = 0; p < players; ++p) {
+            auto& player = possible[p];
+            player[0][0].set(0);
+            for (int count = 1; count <= largestQuota; ++count)
+                for (const int score : scoreOrder)
+                    if (privateScores[p][UnlimitedTechBucket][score])
+                        player[0][count] |= player[0][count - 1] << score;
+            for (unsigned bucket = 1; bucket <= UniqueTechTypes.size(); ++bucket) {
+                const unsigned bit = TechTypeBit(bucket);
+                for (unsigned mask = 0; mask < bit; ++mask) {
+                    auto& withType = player[mask | bit];
+                    withType = player[mask];
+                    for (int count = 1; count <= largestQuota; ++count)
+                        for (const int score : scoreOrder)
+                            if (privateScores[p][bucket][score])
+                                withType[count] |= player[mask][count - 1] << score;
+                }
             }
-            else
-            {
-                // [TECH-DIAG] classify why the foundation was rejected.
-                int why = 0;
-                for (int row = 0; row < type.height && why == 0; ++row)
-                {
-                    for (int col = 0; col < type.width; ++col)
-                    {
-                        const int16_t fx =
-                            static_cast<int16_t>(coords.X + col);
-                        const int16_t fy =
-                            static_cast<int16_t>(coords.Y + row);
-                        const MapCell* fc = CellAt(fx, fy);
-                        if ((fc->AltFlags & AltCellFlags_ContainsBuilding) != 0)
-                        { why = 1; break; }
-                        if (!IsPlaceholderTile(fc))            { why = 2; break; }
-                        if (fc->Level != level)                { why = 3; break; }
-                        if (fc->LandType == 3)                 { why = 4; break; }
-                        if (!IsWithinUsableArea(CellStruct{ fx, fy }, true))
-                                                               { why = 5; break; }
-                        if (workCells_[fx + size_.workSide * fy].Byte(69) != 0)
-                                                               { why = 6; break; }
+        }
+
+        const auto draft = [&](PlayerSlots slots, const TechSite* fixed, int quota = 0) {
+            const bool offshore = fixed && fixed->offshore;
+            std::array<int, MaxPlayers> credit{};
+            std::array<unsigned, MaxPlayers> unusedTypes;
+            unusedTypes.fill(UniqueTechMask);
+            if (fixed) {
+                const int share = ScoreUnits * fixed->type->score / CountPlayers(fixed->players);
+                for (int p = 0; p < players; ++p) if (fixed->players & (1u << p)) {
+                    if (!offshore) --slots[p];
+                    credit[p] = share;
+                    // Every credited player spends this allowance, including
+                    // players sharing a contested or offshore building.
+                    unusedTypes[p] &= ~TechTypeBit(fixed->typeBucket);
+                }
+            }
+
+            // The lower end of a feasible band is an attainable score.
+            // Try bands in seed order to vary the types across maps.
+            std::vector<int> scores;
+            for (int p = 0; p < players; ++p) {
+                const auto& player = possible[p][unusedTypes[p]];
+                ScoreOptions reachable = player[slots[p]];
+                if (offshore)
+                    for (int count = 1; count <= quota; ++count)
+                        reachable |= player[count];
+                const int limit = (offshore ? quota : slots[p]) * MaxTechScore;
+                for (int score = 0; score <= limit; ++score)
+                    if (reachable[score]) scores.push_back(credit[p] + score * ScoreUnits);
+            }
+            std::sort(scores.begin(), scores.end(), [salt](int a, int b) {
+                return std::pair{CoordHash(a, 1, salt), a} < std::pair{CoordHash(b, 1, salt), b};
+            });
+            scores.erase(std::unique(scores.begin(), scores.end()), scores.end());
+
+            for (const int lower : scores) {
+                const int upper = 13 * lower / 10;
+                PlayerSlots remaining = slots;
+                std::array<int, MaxPlayers> minimum{}, maximum{};
+                std::array<SlotOptions, MaxPlayers> allowed{};
+                bool complete = true;
+                for (int p = 0; p < players && complete; ++p) {
+                    minimum[p] = (std::max)(0, lower - credit[p] + ScoreUnits - 1) / ScoreUnits;
+                    maximum[p] = (upper - credit[p]) / ScoreUnits;
+                    if (upper < credit[p]) {
+                        complete = false;
+                        break;
+                    }
+                    if (offshore) {
+                        for (int count = 0; count <= quota; ++count)
+                            if (CanScore(possible[p][unusedTypes[p]][count], minimum[p], maximum[p])) allowed[p].set(count);
+                        complete = allowed[p].any();
+                    } else {
+                        complete = CanScore(possible[p][unusedTypes[p]][slots[p]], minimum[p], maximum[p]);
                     }
                 }
-                ++rWhy[why];
+                if (!complete || (offshore && !AssignIslandSlots(groups, quota, fixed->players, allowed, remaining))) continue;
+
+                plan.clear();
+                if (fixed) plan.push_back(fixed);
+                for (int p = 0; p < players && complete; ++p) {
+                    int lo = minimum[p], hi = maximum[p];
+                    unsigned available = unusedTypes[p];
+                    for (int count = remaining[p]; count > 0; --count) {
+                        const TechSite* site = nullptr;
+                        for (const int score : scoreOrder) {
+                            if (!CanScore(possible[p][available][count - 1], lo - score, hi - score)) continue;
+                            site = findSite(1u << p, score, [&](const TechSite& candidate) {
+                                const unsigned bit = TechTypeBit(candidate.typeBucket);
+                                return (!bit || (available & bit))
+                                    && CanScore(possible[p][available & ~bit][count - 1], lo - score, hi - score);
+                            });
+                            if (site) break;
+                        }
+                        if (!site) {
+                            complete = false;
+                            break;
+                        }
+                        plan.push_back(site);
+                        available &= ~TechTypeBit(site->typeBucket);
+                        lo -= site->type->score;
+                        hi -= site->type->score;
+                    }
+                }
+                if (complete) return true;
             }
-        }
-        }
+            plan.clear();
+            return false;
+        };
 
-        DiagLog("TECH-DIAG building k=%d idx=%d %s %dx%d placed=%d attempts=%d "
-                "gaveUp=%d why[ok=%d obj=%d tile=%d lvl=%d rock=%d area=%d mark=%d]",
-                k, typeIndex, type.name, type.width, type.height,
-                placed ? 1 : 0, attemptsUsed, gaveUp,
-                rWhy[0], rWhy[1], rWhy[2], rWhy[3], rWhy[4], rWhy[5], rWhy[6]);
+        const auto tryIsland = [&](int quota) {
+            return std::any_of(islands.begin(), islands.end(), [&](const auto* site) { return draft({}, site, quota); });
+        };
+        bool placedIsland = false;
+        for (int quota = areaQuota; quota >= minimumQuota && !placedIsland; --quota)
+            placedIsland = tryIsland(quota);
+        // A team sharing an island among several of its players can need
+        // one extra slot per group to keep every player's totals comparable.
+        if (!placedIsland && !islands.empty()) placedIsland = tryIsland(largestQuota);
 
-        // A failed run leaves nothing behind: the vanilla deletes the
-        // BuildingClass (0x5a98fc), the port never created one. The type was
-        // drawn before the attempts either way.
+        for (int quota = areaQuota; quota >= minimumQuota && !placedIsland; --quota) {
+            PlayerSlots slots{};
+            for (const unsigned group : groups) {
+                std::vector<int> members;
+                for (int p = 0; p < players; ++p)
+                    if (group & (1u << p)) members.push_back(p);
+                const size_t offset = salt % members.size();
+                for (int i = 0; i < quota; ++i) ++slots[members[(offset + i) % members.size()]];
+            }
+
+            const bool preferContest = salt % 3 != 0;
+            if (!preferContest && draft(slots, nullptr)) break;
+            if (std::any_of(shared.begin(), shared.end(), [&](const auto* contest) {
+                return draft(slots, contest);
+            })) break;
+            if (preferContest && draft(slots, nullptr)) break;
+        }
     }
 
-    DiagLog("TECH-DIAG branchB done, structures on ledger=%d",
-            static_cast<int>(structures_.size()));
+    std::array<int, MaxPlayers> playerScores{};
+    std::vector<int> groupCounts(groups.size());
+    for (const auto* site : plan) {
+        const auto& type = *site->type;
+        const auto [x, y] = site->at;
+        RecordPlacedBuilding({static_cast<int16_t>(x), static_cast<int16_t>(y)}, type.name, type.width, type.height);
+        structures_.back().techPlayers = static_cast<uint8_t>(site->players);
+        if (!site->offshore) {
+            for (const auto at : TechApproaches(site->at, type)) {
+                const auto edge = scene.cells.find(at);
+                if (edge != scene.cells.end() && !edge->second.ramp && edge->second.level == CellAt(x, y)->Level)
+                    WorkAt(at.first, at.second).Byte(69) = 1;
+            }
+        }
+        DiagLog("TECH-PLACED type=%s at=%d,%d players=%u score=%d offshore=%d relay=%d",
+            type.name, x, y, site->players, type.score, site->offshore, site->bridgeRelay);
+        for (int p = 0; p < players; ++p)
+            if (site->players & (1u << p)) playerScores[p] += ScoreUnits * type.score / CountPlayers(site->players);
+        for (size_t group = 0; group < groups.size(); ++group)
+            if (groups[group] & site->players) ++groupCounts[group];
+    }
+    for (int p = 0; p < players; ++p)
+        DiagLog("TECH-PLAYER id=%d score=%.3f", p, static_cast<double>(playerScores[p]) / ScoreUnits);
+    for (size_t group = 0; group < groups.size(); ++group)
+        DiagLog("TECH-GROUP players=%u buildings=%d", groups[group], groupCounts[group]);
+}
+
+void RandomMapGenerator::CheckTechAccess(const MapGenConnections::Snapshot& scene, const std::set<XY>& occupied,
+    std::vector<Issue>& issues, std::set<XY>* reserved) const
+{
+    std::array<unsigned, UniqueTechTypes.size() + 1> creditedPlayers{};
+    for (const auto& structure : structures_) {
+        if (!structure.techPlayers) continue;
+        const unsigned bucket = TechTypeBucket(structure.typeName);
+        if (bucket == UnlimitedTechBucket) continue;
+        if (creditedPlayers[bucket] & structure.techPlayers)
+            issues.push_back({"tech_player_type_limit", structure.coords.X, structure.coords.Y, -1, -1, 1, 2});
+        creditedPlayers[bucket] |= structure.techPlayers;
+    }
+    const auto onLand = [&](const MapStructure& structure) {
+        return structure.techPlayers && !offshoreIslandFloors_.count({structure.coords.X, structure.coords.Y});
+    };
+    if (std::none_of(structures_.begin(), structures_.end(), onLand)) return;
+
+    const WheelNetwork wheel(scene, occupied, true);
+    std::vector<WheelNetwork::RouteTree> routes;
+    for (const auto& start : startingPoints_)
+        routes.push_back(wheel.RoutesFrom({start.coords.X, start.coords.Y}));
+    for (const auto& structure : structures_) {
+        if (!onLand(structure)) continue;
+        const XY at{structure.coords.X, structure.coords.Y};
+        const auto type = std::find_if(neutralTechBuildings_.begin(), neutralTechBuildings_.end(),
+            [&](const auto& entry) { return !_stricmp(entry.name, structure.typeName); });
+        const auto base = scene.cells.find(at);
+        if (type == neutralTechBuildings_.end() || base == scene.cells.end()) continue;
+        int nearest = NoRoute, farthest = 0;
+        for (size_t p = 0; p < routes.size(); ++p) {
+            if (!(structure.techPlayers & (1u << p))) continue;
+            int steps = NoRoute;
+            XY access{};
+            for (const auto approach : TechApproaches(at, *type)) {
+                const auto edge = scene.cells.find(approach);
+                if (edge == scene.cells.end() || edge->second.ramp || edge->second.level != base->second.level) continue;
+                const int distance = wheel.DistanceAt(routes[p], approach);
+                if (distance < 0 || distance >= steps) continue;
+                steps = distance;
+                access = approach;
+            }
+            if (steps == NoRoute) {
+                Issue warning{"tech_access", at.first, at.second};
+                warning.hard = false;
+                issues.push_back(std::move(warning));
+                continue;
+            }
+            nearest = (std::min)(nearest, steps);
+            farthest = (std::max)(farthest, steps);
+            if (reserved) wheel.ReserveRoute(routes[p], access, *reserved);
+        }
+        if (farthest - nearest > SharedRouteTolerance) {
+            Issue warning{"tech_shared_distance", at.first, at.second, -1, -1,
+                SharedRouteTolerance, farthest - nearest};
+            warning.hard = false;
+            issues.push_back(std::move(warning));
+        }
+    }
 }

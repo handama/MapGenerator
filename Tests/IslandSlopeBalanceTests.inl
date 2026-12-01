@@ -92,6 +92,23 @@
         Check(corner.MeetsWidth() && !corner.spread && !corner.MeetsDistribution(),
             "outlets on different faces can still be clustered around one corner");
 
+        auto crest = catalogue;
+        TerrainCells::Entries crestCells;
+        for (int x = 90; x <= 100; ++x) for (int y = 90; y <= 96; ++y) {
+            if (x == 95 && y != 90 && y != 96) continue;
+            const int level = crest.baseLevel + (x == 95 && y == 90 ? 3 : 4);
+            crestCells.push_back({{x,y}, Cell{0,0,level}});
+        }
+        crest.cells.Assign(std::move(crestCells));
+        const BridgeBankAreas highGround(crest, [&](XY at) {
+            return crest.cells.at(at).level >= crest.baseLevel + 4;
+        });
+        std::set<XY> pinned;
+        highGround.ReserveRoutes(crest, {{91,91}}, {{99,91}}, pinned);
+        Check(pinned.count({91,91}) && pinned.count({99,91}) && pinned.count({95,96})
+            && !pinned.count({95,90}) && !pinned.count({90,95}),
+            "the reserved ramp approach stays on the crest and leaves surrounding ground editable");
+
         auto bent = catalogue;
         RandomMapGenerator::PrimaryIslandDraft draft;
         draft.island = 1;
@@ -161,10 +178,19 @@
         const int smallCount = map->PlaceNativeIslands(4, false);
         const auto scene = map->CaptureTerrainConnections();
         const auto proof = MapGenConnections::Check(scene);
+        CheckShoreIslandOutlines(*map,scene,4);
         const bool narrow = std::any_of(proof.pieces.begin(), proof.pieces.end(), [&](const Placement& piece) {
             const auto& shape = scene.shapes.at(piece.tile);
             return shape.kind == Kind::Shore && (shape.width == 1 || shape.height == 1);
         });
         Check(smallCount == 4 && map->decorativeIslands_ == 4 && narrow && proof.HardErrors() == 0,
             "the open-water field also accepts four complete small shore islands");
+
+        map->RefineConnectedTiles(true,false,0,true);
+        const auto styled = map->CaptureTerrainConnections();
+        CheckShoreIslandOutlines(*map,styled,4);
+        Check(std::all_of(scene.cells.begin(),scene.cells.end(),[&](const auto& entry) {
+            return !entry.second.builtIsland
+                || IsDryIslandCell(scene,entry.second) == IsDryIslandCell(styled,styled.cells.at(entry.first));
+        }),"shoreline styling preserves the dry footprint of placed small islands");
     }

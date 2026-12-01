@@ -27,13 +27,12 @@
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Crop 120,100,25
 #   ./MapGenerator/Tools/PreviewHarness/preview.ps1 -Render out/demo.state -Mode normal
 #
-# Build: the generator is MapGenerator/MapGeneratorCli.vcxproj (Release, the
-# shipped tool) and the preview harness is PreviewHarness.vcxproj (QA). Both are
-# ordinary MSBuild projects; this script only runs them.
+# The script builds PreviewHarness.vcxproj in QA configuration for stage dumps
+# and per-map diagnostics.
 #
 # Incremental behaviour: a hash of every MapGenerator/*.cpp/.h/.inl/.vcxproj,
 # PreviewMaps.cpp and this script is stored in PreviewHarness/build.sha256. Any
-# change (e.g. an edit to MapGen.h) triggers the two MSBuild builds first, so the
+# change (e.g. an edit to MapGen.h) triggers the MSBuild build first, so the
 # generate command above is always "rebuild+run".
 #
 # Requires: Visual Studio with the x86 MSVC toolchain (vswhere), Python 3 +
@@ -76,19 +75,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $harnessProject = Join-Path $root 'MapGenerator/MapGenerator/PreviewHarness.vcxproj'
-$cliProject = Join-Path $root 'MapGenerator/MapGenerator/MapGeneratorCli.vcxproj'
 # QA build of the harness: same sources as the shipped tool, diagnostics on.
-$exe = Join-Path $root 'MapGenerator/Release/PreviewHarness/PreviewHarness.exe'
-$cliExe = Join-Path $root 'MapGenerator/Release/MapGeneratorCli.exe'
 $harness = Join-Path $root 'MapGenerator/Release/PreviewHarness'
+$exe = Join-Path $harness 'QA/Win32/PreviewHarness.exe'
 $driverSrc = Join-Path $PSScriptRoot 'PreviewMaps.cpp'
 $signatureFile = Join-Path $harness 'build.sha256'
 $renderer = Join-Path $PSScriptRoot 'preview_render.py'
 
 function Get-BuildSignature {
     $inputs = @()
-    $inputs += Get-ChildItem -LiteralPath (Join-Path $root 'MapGenerator/MapGenerator') -File -Recurse |
-        Where-Object { $_.Extension -in '.cpp', '.h', '.inl', '.vcxproj', '.props' }
+    $inputs += Get-ChildItem -LiteralPath (Join-Path $root 'MapGenerator/MapGenerator') -File |
+        Where-Object { ($_.Name -like 'MapGen*' -and $_.Extension -in '.cpp', '.h', '.inl') -or
+            $_.Name -in 'pch.h', 'pch.cpp', 'PreviewHarness.vcxproj', 'PropertySheet.props' }
     $inputs += Get-Item -LiteralPath $driverSrc
     $inputs += Get-Item -LiteralPath $PSCommandPath
     ($inputs | Sort-Object FullName -Unique | ForEach-Object {
@@ -106,17 +104,14 @@ function Get-MSBuild {
 
 function Build-Driver([bool]$force) {
     New-Item -ItemType Directory -Path $harness -Force | Out-Null
-    $signature = "preview-msbuild-v2`n" + (Get-BuildSignature)
-    if (!$force -and (Test-Path $exe) -and (Test-Path $cliExe) -and (Test-Path $signatureFile) -and
+    $signature = "preview-msbuild-v3`n" + (Get-BuildSignature)
+    if (!$force -and (Test-Path $exe) -and (Test-Path $signatureFile) -and
         [IO.File]::ReadAllText($signatureFile) -eq $signature) {
-        Write-Output 'The generator and the preview harness are up to date.'
+        Write-Output 'The preview harness is up to date.'
         return
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $msbuild = Get-MSBuild
-    Write-Output '--- MSBuild MapGeneratorCli (Release)'
-    & $msbuild $cliProject /m /p:Configuration=Release /p:Platform=Win32 /v:minimal /nologo
-    if ($LASTEXITCODE) { throw 'Release build of MapGeneratorCli failed.' }
     Write-Output '--- MSBuild PreviewHarness (QA)'
     & $msbuild $harnessProject /m /p:Configuration=QA /p:Platform=Win32 /v:minimal /nologo
     if ($LASTEXITCODE) { throw 'Preview harness build failed.' }

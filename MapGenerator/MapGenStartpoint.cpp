@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <intrin.h>
 #include <queue>
 #include <windows.h>
 
@@ -777,7 +778,7 @@ void RandomMapGenerator::PlanStartingDistribution(uint32_t seed)
     using namespace MapGenControls;
     using MapGenConnections::XY;
     const int players = config_.playerCount;
-    if (players < 2 || config_.editorSelection[0]) return;
+    if (players < 2 || config_.editorSelection[0] || config_.landType == RmLandType::TeamContinent) return;
     const auto salt = CoordHash(players,0,seed ^ 0x5EA171u);
     startingDistribution_ = StartingDistribution(players,salt%100);
     const int teamCount = StartingTeamCount(startingDistribution_,players);
@@ -968,17 +969,48 @@ std::vector<uint8_t> RandomMapGenerator::SpatialStartingTeams(const std::vector<
 bool RandomMapGenerator::NeedsTeamConnections() const
 {
     return config_.connectivity > 50 && !config_.editorSelection[0]
-        && MapGenControls::StartingTeamCount(startingDistribution_,config_.playerCount) > 0;
+        && (config_.landType == RmLandType::TeamContinent ? config_.playerCount >= 2
+            : MapGenControls::StartingTeamCount(startingDistribution_,config_.playerCount) > 0);
 }
 
-void RandomMapGenerator::CreateStartingPoints(const MapGenConnections::Snapshot* proposedTerrain)
+RandomMapGenerator::StartingAreaPlan RandomMapGenerator::FitStartingAreas(
+    const MapGenConnections::Snapshot& scene, bool allowSmallerStartingAreas)
+{
+    auto plan = DraftStartingAreas(scene);
+    if (!plan.anchors.empty() || !allowSmallerStartingAreas || !config_.playerCount) return plan;
+
+    const int requested = config_.startingArea;
+    const int minimum = MapGenControls::MinimumStartingArea;
+    const int capacity = cellCount_ / config_.playerCount;
+    if (requested <= minimum || capacity < minimum) return plan;
+    // Retry the same surface and team assignments with smaller equal plots.
+    // Try small reductions first and keep the proof from the first full fit.
+    const int ceiling = (std::min)(requested - 1, capacity);
+    int previous = requested;
+    for (int percent : {95, 90, 80, 70, 60, 45, 30, 15, 0}) {
+        const int area = std::clamp(static_cast<int>(static_cast<int64_t>(requested) * percent / 100), minimum, ceiling);
+        if (area == previous) continue;
+        previous = area;
+        config_.startingArea = area;
+        plan = DraftStartingAreas(scene);
+        if (!plan.anchors.empty()) {
+            DiagLog("START-AREA recovery requested=%d fitted=%d players=%d", requested, area, config_.playerCount);
+            return plan;
+        }
+    }
+    config_.startingArea = requested;
+    return {};
+}
+
+void RandomMapGenerator::CreateStartingPoints(const MapGenConnections::Snapshot* proposedTerrain,
+    bool allowSmallerStartingAreas)
 {
     if (!cellSlots_ || !workCells_ || !startingAreas_.empty() || config_.playerCount == 0) return;
     const auto live = proposedTerrain ? MapGenConnections::Snapshot{} : CaptureTerrainConnections();
     const auto& scene = proposedTerrain ? *proposedTerrain : live;
-    auto plan = DraftStartingAreas(scene);
+    auto plan = FitStartingAreas(scene, allowSmallerStartingAreas);
     if (plan.anchors.empty()) return;
-    if (UsesIslandTeams()) plan.teams = ChooseIslandTeams(scene,plan.anchors);
+    if (plan.teams.empty() && UsesIslandTeams()) plan.teams = ChooseIslandTeams(scene,plan.anchors);
     CommitStartingAreas(std::move(plan),scene);
 }
 
@@ -997,7 +1029,7 @@ void RandomMapGenerator::PreferRaisedStartingPoints()
     if (plan.anchors.size() != startingAreas_.size()
         || std::none_of(plan.anchors.begin(),plan.anchors.end(),[&](const auto& at) { return reachable.count(at); })) return;
     plan.teams = SpatialStartingTeams(plan.anchors);
-    if (NeedsTeamConnections()) {
+    if (NeedsTeamConnections() || NeedsInlandConnections()) {
         const MapGenConnections::WheelNetwork wheel(scene,OccupiedLandCells(scene));
         for (const auto& group : IslandConnectionTargets(scene,wheel,&plan)) {
             if (group.empty()) continue;
@@ -1011,7 +1043,8 @@ void RandomMapGenerator::PreferRaisedStartingPoints()
 
 RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     const MapGenConnections::Snapshot& scene, const std::vector<int>& requestedSlots,
-    const std::vector<IslandRelief>& relief, const std::set<MapGenConnections::XY>* preferredCenters)
+    const std::vector<IslandRelief>& relief, const std::set<MapGenConnections::XY>* preferredCenters,
+    const std::vector<MapGenConnections::XY>* raisedCells)
 {
     using MapGenConnections::XY;
     const int area = config_.startingArea, players = config_.playerCount;
@@ -1019,26 +1052,101 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
         || area < MapGenControls::MinimumStartingArea || area > cellCount_ / players) return {};
     const int side = size_.workSide;
     const int crestArea = MapGenControls::StartingCrestArea(area);
-    const auto index = [side](XY at) { return at.first + side * at.second; };
     const auto& selection = config_.editorSelection;
-    std::vector<int8_t> floor(static_cast<size_t>(side) * side, -1);
+    const bool needsInlandLinks = NeedsInlandConnections();
+    const bool keepInlandBridgeApproaches = needsInlandLinks && !islandBridgeReservations_.empty();
+    const bool leaveFallCliffFeet = startingAreas_.empty() && !UsesIslandWaterLayout(config_.landType)
+        && !waterfallApron_.empty();
+    const bool onlyRaisedPlots = !requestedSlots.empty() && !relief.empty()
+        && std::all_of(requestedSlots.begin(),requestedSlots.end(),[&](int source) {
+            return source > 0 && relief[source] != IslandRelief::Flat;
+        });
+    int scratchLeft = 0, scratchTop = 0, scratchRight = side-1, scratchBottom = side-1;
+    if (onlyRaisedPlots && raisedCells) {
+        if (raisedCells->empty()) return {};
+        scratchLeft = scratchTop = side-1;
+        scratchRight = scratchBottom = 0;
+        for (const auto at : *raisedCells) {
+            scratchLeft = (std::min)(scratchLeft,at.first);
+            scratchTop = (std::min)(scratchTop,at.second);
+            scratchRight = (std::max)(scratchRight,at.first);
+            scratchBottom = (std::max)(scratchBottom,at.second);
+        }
+        // A translated crest lists all cells eligible for the upper
+        // floor. Use local rows for the packer's scratch data, with room
+        // for its 5x5 views, apron and one neighbour past a row's end.
+        // The height projection still reads the real map beyond this box.
+        constexpr int padding = kStartClearOuter+2;
+        scratchLeft = (std::max)(0,scratchLeft-padding);
+        scratchTop = (std::max)(0,scratchTop-padding);
+        scratchRight = (std::min)(side-1,scratchRight+padding);
+        scratchBottom = (std::min)(side-1,scratchBottom+padding);
+    }
+    const int columns = scratchRight-scratchLeft+1, scratchRows = scratchBottom-scratchTop+1;
+    const auto index = [&](XY at) { return at.first-scratchLeft + columns*(at.second-scratchTop); };
+    std::vector<int8_t> floor(static_cast<size_t>(columns)*scratchRows,-1);
     std::vector<uint8_t> pavement(floor.size());
-    for (const auto& entry : scene.cells) {
-        const auto at = entry.first;
-        const auto& cell = entry.second;
+    // Adjacent anchors share most of their 5x5 view cells. Cache the view
+    // of those cells and the final clearance of each anchor for this draft.
+    enum class ClearanceStatus : uint8_t { Unknown, Clear, Blocked };
+    std::vector<ClearanceStatus> cellView(floor.size());
+    std::vector<ClearanceStatus> anchorClearance(floor.size());
+    std::vector<XY> buildable;
+    bool hasPavement = false;
+    MapGenConnections::LandAccessWindow floorBounds{side,side,0,0};
+    const auto surveyFloor = [&](XY at, const MapGenConnections::Cell& cell) {
+        // A raised-only survey never anchors or expands a plot at another
+        // level. Avoid interpreting all the low shore and water images.
+        if (onlyRaisedPlots && cell.level != baseLevel_+4) return;
         if (selection[0] && (at.first < selection[0] || at.second < selection[1]
-            || at.first > selection[2] || at.second > selection[3])) continue;
+            || at.first > selection[2] || at.second > selection[3])) return;
         const CellStruct coords{static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)};
         const bool road = scene.roadShapes.count(cell.tile) != 0;
         if (!IsWithinUsableArea(coords,true) || (cell.locked && !road) || cell.overlay >= 0
-            || !IsBuildableStartingSurface(scene,cell)) continue;
+            || (keepInlandBridgeApproaches && islandBridgeReservations_.count(at))
+            || !IsBuildableStartingSurface(scene,cell)) return;
+        if (leaveFallCliffFeet && !road) {
+            // A raised waterfall bank is already part of the heightfield.
+            // Leave two cells below its dry edge for the native wall. The
+            // plot search can use other ground of the same level and size.
+            for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+                const int x = at.first + dx, y = at.second + dy;
+                if (!IsReservedWaterfallApron(x, y)) continue;
+                const auto* high = GetCellAt(x, y);
+                if (high && high->Level == cell.level + 4 && !high->SlopeIndex
+                    && (IsPlaceholderTile(high) || IsGreenGroundTile(high))) return;
+            }
+        }
         const int source = relief.empty() ? 0 : SourceIslandAt(at,0);
-        if (source && relief[source] != IslandRelief::Flat && cell.level != baseLevel_+4) continue;
+        if (source && relief[source] != IslandRelief::Flat && cell.level != baseLevel_+4) return;
         floor[index(at)] = static_cast<int8_t>(cell.level);
         pavement[index(at)] = road;
+        buildable.push_back(at);
+        hasPavement |= road;
+        floorBounds.left = (std::min)(floorBounds.left,at.first);
+        floorBounds.top = (std::min)(floorBounds.top,at.second);
+        floorBounds.right = (std::max)(floorBounds.right,at.first);
+        floorBounds.bottom = (std::max)(floorBounds.bottom,at.second);
+    };
+    if (onlyRaisedPlots && raisedCells) {
+        // A translated template supplies every possible raised cell in
+        // coordinate order, including the original raised floor. Recheck
+        // the live tile, locks and grade in case the pose repainted it.
+        for (const auto at : *raisedCells) {
+            const auto found = scene.cells.find(at);
+            if (found != scene.cells.end()) surveyFloor(at,found->second);
+        }
+    } else {
+        for (const auto& [at,cell] : scene.cells) surveyFloor(at,cell);
     }
+    if (buildable.empty() || (onlyRaisedPlots && buildable.size() < requestedSlots.size()*crestArea)) return {};
+    floorBounds.left = (std::max)(floorBounds.left,1);
+    floorBounds.top = (std::max)(floorBounds.top,1);
+    floorBounds.right = (std::min)(floorBounds.right,side-2);
+    floorBounds.bottom = (std::min)(floorBounds.bottom,side-2);
     const auto level = [&](XY at) {
         if (at.first < 1 || at.first >= side-1 || at.second < 1 || at.second >= side-1) return -1;
+        if (at.first < scratchLeft || at.first > scratchRight || at.second < scratchTop || at.second > scratchBottom) return -1;
         return static_cast<int>(floor[index(at)]);
     };
     constexpr XY cardinal[] = {{1,0},{-1,0},{0,1},{0,-1}};
@@ -1047,8 +1155,7 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     std::vector<XY> frontier;
     // A single distance transform ranks the centers. The exact footprint
     // and its height are still checked before it reserves any cells.
-    for (const auto& entry : scene.cells) {
-        const auto at = entry.first;
+    for (const auto at : buildable) {
         const int datum = level(at);
         if (datum < 0) continue;
         if (std::any_of(std::begin(cardinal), std::end(cardinal), [&](XY d) { return level(add(at,d)) != datum; })) {
@@ -1068,6 +1175,35 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
             frontier.push_back(next);
         }
     }
+
+    const auto clearAnchor = [&](XY anchor) {
+        auto& status = anchorClearance[index(anchor)];
+        if (status != ClearanceStatus::Unknown) return status == ClearanceStatus::Clear;
+        // A level road can occupy the rim of a plot. Its full building
+        // apron has to stay clear of pavement, independently of who owns it.
+        if (hasPavement) {
+            for (int dy = -kStartClearOuter; dy <= kStartClearOuter+1; ++dy)
+                for (int dx = -kStartClearOuter; dx <= kStartClearOuter+1; ++dx) {
+                    if (!pavement[index({anchor.first+dx,anchor.second+dy})]) continue;
+                    status = ClearanceStatus::Blocked;
+                    return false;
+                }
+        }
+        status = ClearanceStatus::Clear;
+        MapGenConnections::ForEachStartingViewCell(anchor,[&](XY at) {
+            if (status == ClearanceStatus::Blocked) return;
+            auto& view = cellView[index(at)];
+            if (view == ClearanceStatus::Unknown) {
+                // Read the actual grade even in the corners of the 5x5.
+                // Distance to the buildable floor only ranked the anchor.
+                const auto cell = scene.cells.find(at);
+                view = cell != scene.cells.end() && MapGenConnections::TerrainViewBlocked(scene,at,cell->second.level)
+                    ? ClearanceStatus::Blocked : ClearanceStatus::Clear;
+            }
+            if (view == ClearanceStatus::Blocked) status = ClearanceStatus::Blocked;
+        });
+        return status == ClearanceStatus::Clear;
+    };
 
     std::vector<uint8_t> raisedRoom;
     if (preferredCenters) {
@@ -1096,9 +1232,12 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     // The squared-distance order supplies an exact, connected footprint.
     // A few slight stretches fit curved shores without giving players long
     // strips of ground. Every shape includes the same level central apron.
-    const int radius = static_cast<int>(std::ceil(std::sqrt(area))) + 1;
-    std::vector<std::vector<XY>> footprints;
-    for (int direction : {-1,0,1,2,3}) {
+    const int radius = MapGenControls::StartingPlotTemplateRadius(area);
+    struct TemplateRow { int x, y, length; };
+    static thread_local int footprintArea = 0;
+    static thread_local std::array<std::vector<XY>,5> footprints;
+    static thread_local std::array<std::vector<TemplateRow>,5> footprintRows;
+    if (area != footprintArea) for (int direction : {-1,0,1,2,3}) {
         const auto rank = [&](XY at) {
             const int x = 2*at.first-1, y = 2*at.second-1;
             if (std::abs(x) <= 2*kStartClearOuter+1 && std::abs(y) <= 2*kStartClearOuter+1) return -1;
@@ -1109,48 +1248,213 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
             const int across = direction == 2 ? x-y : x+y;
             return along*along+2*across*across;
         };
-        std::vector<XY> offsets;
+        auto& offsets = footprints[direction+1];
+        offsets.clear();
         for (int dy = -radius; dy <= radius+1; ++dy)
             for (int dx = -radius; dx <= radius+1; ++dx) offsets.emplace_back(dx,dy);
         const auto less = [&](XY a,XY b) { return std::make_pair(rank(a),a) < std::make_pair(rank(b),b); };
         std::partial_sort(offsets.begin(),offsets.begin()+area,offsets.end(),less);
         offsets.resize(area);
-        footprints.push_back(std::move(offsets));
+        auto byRow = offsets;
+        std::sort(byRow.begin(),byRow.end(),[](XY a, XY b) {
+            return std::tie(a.second,a.first) < std::tie(b.second,b.first);
+        });
+        auto& rows = footprintRows[direction+1];
+        rows.clear();
+        for (const auto& [x,y] : byRow) {
+            if (!rows.empty() && rows.back().y == y && rows.back().x + rows.back().length == x)
+                ++rows.back().length;
+            else rows.push_back({x,y,1});
+        }
     }
+    footprintArea = area;
     StartingAreaPlan plan;
-    auto& mask = plan.mask;
-    mask.resize(floor.size());
-    std::vector<uint32_t> visited;
-    uint32_t visit = 0;
-    const auto growFloor = [&](XY origin, int plotSize, int searchRadius, std::vector<XY>& cells) {
+    std::vector<uint8_t> mask(floor.size());
+    // The template fitting pass queries whole contiguous rows. Their
+    // terrain grade is immutable in this draft and the reservation bits
+    // change only when an entire player plot has been placed.
+    std::vector<uint16_t> flatSpan(floor.size());
+    // The survey inherits the snapshot's increasing X/Y order. Walking it
+    // backwards visits each east neighbour first without scanning the sea
+    // or the lower ground for every translated crest.
+    for (auto cell = buildable.rbegin(); cell != buildable.rend(); ++cell) {
+        if (level(*cell) < 0) continue;
+        const int at = index(*cell);
+        flatSpan[at] = static_cast<uint16_t>(1 + (floor[at] == floor[at+1] ? flatSpan[at+1] : 0));
+    }
+    const int reservationPitch = (columns+63)/64;
+    std::vector<uint64_t> reservedRows(static_cast<size_t>(reservationPitch)*scratchRows);
+    const auto rowIsFree = [&](int x, int y, int length) {
+        x -= scratchLeft;
+        y -= scratchTop;
+        while (length > 0) {
+            const int bit = x%64;
+            const int count = (std::min)(length,64-bit);
+            const uint64_t bits = (~uint64_t{0} >> (64-count)) << bit;
+            if (reservedRows[x/64+y*reservationPitch] & bits) return false;
+            x += count;
+            length -= count;
+        }
+        return true;
+    };
+    const auto fitsTemplate = [&](XY origin, const std::vector<TemplateRow>& shape) {
         const int datum = level(origin);
+        return std::all_of(shape.begin(),shape.end(),[&](const TemplateRow& row) {
+            const XY at{origin.first+row.x,origin.second+row.y};
+            return level(at) == datum && flatSpan[index(at)] >= row.length
+                && rowIsFree(at.first,at.second,row.length);
+        });
+    };
+    const int searchRadius = MapGenControls::StartingPlotGrowRadius(area);
+    constexpr int wordBits = 32, frontierWords = 64;
+    const int windowSide = 2*searchRadius+2;
+    const bool compactWindow = windowSide*windowSide <= frontierWords*wordBits;
+    const int rankedDistance = (2*searchRadius+1)*(2*searchRadius+1);
+    struct GrowthOrder {
+        int radius = -1;
+        std::vector<XY> offsets;
+        std::vector<uint16_t> ranks;
+    };
+    static thread_local GrowthOrder growthOrder;
+    if (compactWindow && growthOrder.radius != searchRadius) {
+        // An elastic plot always orders the same offsets by distance, X
+        // and Y around its center. Rank them once for this plot size.
+        GrowthOrder ranked;
+        ranked.radius = searchRadius;
+        ranked.offsets.reserve(static_cast<size_t>(windowSide)*windowSide);
+        for (int dx = -searchRadius; dx <= searchRadius+1; ++dx)
+            for (int dy = -searchRadius; dy <= searchRadius+1; ++dy)
+                ranked.offsets.emplace_back(dx,dy);
+        const auto distanceRank = [](XY at) {
+            const int dx = 2*at.first-1, dy = 2*at.second-1;
+            return std::make_pair(dx*dx+dy*dy,at);
+        };
+        std::sort(ranked.offsets.begin(),ranked.offsets.end(),[&](XY a, XY b) {
+            return distanceRank(a) < distanceRank(b);
+        });
+        ranked.ranks.resize(ranked.offsets.size());
+        for (size_t i = 0; i < ranked.offsets.size(); ++i) {
+            const auto [dx,dy] = ranked.offsets[i];
+            ranked.ranks[dx+searchRadius+(dy+searchRadius)*windowSide] = static_cast<uint16_t>(i);
+        }
+        growthOrder = std::move(ranked);
+    }
+    const auto firstBit = [](uint32_t word) {
+        unsigned long bit;
+        _BitScanForward(&bit,word);
+        return static_cast<int>(bit);
+    };
+    std::vector<uint32_t> visited;
+    std::vector<uint64_t> growthFrontier;
+    uint32_t visit = 0;
+    const auto growFloor = [&](XY origin, int plotSize, int reach, std::vector<XY>& cells) {
+        const int datum = level(origin);
+        const int originIndex = index(origin);
+        const int firstX = (std::max)({1,scratchLeft,origin.first-reach})-origin.first;
+        const int lastX = (std::min)({side-2,scratchRight,origin.first+reach+1})-origin.first;
+        const int firstY = (std::max)({1,scratchTop,origin.second-reach})-origin.second;
+        const int lastY = (std::min)({side-2,scratchBottom,origin.second+reach+1})-origin.second;
         if (visited.empty()) visited.resize(floor.size());
         ++visit;
-        using Neighbor = std::pair<int,XY>;
-        std::priority_queue<Neighbor,std::vector<Neighbor>,std::greater<Neighbor>> next;
+        growthFrontier.clear();
+        const bool boundedRanks = compactWindow && reach == searchRadius;
+        // The compact grower fits entirely in the ranked window. The
+        // larger crest apron also uses these bits for its nearby cells.
+        // Farther cells use the heap so an irregular crest can still grow
+        // across its full level floor. Every ranked cell precedes every
+        // heap cell by distance, even when a detour exposes a nearer cell.
+        std::array<uint32_t,frontierWords> pending{};
+        std::array<uint32_t,frontierWords/wordBits> nonempty{};
+        constexpr auto farther = std::greater<uint64_t>{};
         const auto offer = [&](XY at) {
             const int x = at.first-origin.first, y = at.second-origin.second;
-            if (x < -searchRadius || x > searchRadius+1 || y < -searchRadius || y > searchRadius+1
-                || level(at) != datum || mask[index(at)] || visited[index(at)] == visit) return;
-            visited[index(at)] = visit;
+            // The survey bounds and terrain are fixed for this growth.
+            // Record blocked cells too, so each neighbour needs one grade
+            // and reservation check even when several paths reach it.
+            if (x < firstX || x > lastX || y < firstY || y > lastY) return;
+            const int cell = originIndex+x+columns*y;
+            if (visited[cell] == visit) return;
+            visited[cell] = visit;
+            if (floor[cell] != datum || mask[cell]) return;
             const int dx = 2*x-1, dy = 2*y-1;
-            next.emplace(dx*dx+dy*dy,at);
+            const int distance = dx*dx+dy*dy;
+            if (boundedRanks || (compactWindow && distance <= rankedDistance)) {
+                const int rank = growthOrder.ranks[x+searchRadius+(y+searchRadius)*windowSide];
+                const int word = rank/wordBits;
+                pending[word] |= uint32_t{1} << (rank%wordBits);
+                nonempty[word/wordBits] |= uint32_t{1} << (word%wordBits);
+                return;
+            }
+            // Map coordinates fit in two 16-bit fields. Store distance,
+            // X and Y in priority order so equal distances keep the same
+            // coordinate tie-breaker. Reuse the heap between base surveys.
+            const auto rank = (uint64_t{static_cast<uint32_t>(distance)} << 32)
+                | (uint64_t{static_cast<uint32_t>(at.first)} << 16) | static_cast<uint32_t>(at.second);
+            growthFrontier.push_back(rank);
+            std::push_heap(growthFrontier.begin(),growthFrontier.end(),farther);
+        };
+        const auto takeNearest = [&]() -> XY {
+            if (nonempty[0] | nonempty[1]) {
+                const int group = nonempty[0] ? 0 : 1;
+                const int word = group*wordBits + firstBit(nonempty[group]);
+                const int rank = word*wordBits + firstBit(pending[word]);
+                pending[word] &= pending[word]-1;
+                if (!pending[word]) nonempty[group] &= nonempty[group]-1;
+                return add(origin,growthOrder.offsets[rank]);
+            }
+            std::pop_heap(growthFrontier.begin(),growthFrontier.end(),farther);
+            const auto packed = static_cast<uint32_t>(growthFrontier.back());
+            growthFrontier.pop_back();
+            return {static_cast<int>(packed >> 16),static_cast<int>(packed & 0xffff)};
         };
         for (const auto at : cells) visited[index(at)] = visit;
         for (const auto at : cells) for (const auto delta : cardinal) offer(add(at,delta));
-        while (!next.empty() && cells.size() < static_cast<size_t>(plotSize)) {
-            const auto at = next.top().second;
-            next.pop();
+        while (((nonempty[0] | nonempty[1]) || !growthFrontier.empty())
+            && cells.size() < static_cast<size_t>(plotSize)) {
+            const XY at = takeNearest();
             cells.push_back(at);
             for (const auto delta : cardinal) offer(add(at,delta));
         }
         return cells.size() == static_cast<size_t>(plotSize);
     };
-    const int searchRadius = static_cast<int>(std::ceil(std::sqrt(area)*.68));
+    std::vector<int> openFloor;
+    bool capacityCurrent = false;
+    const auto coastHasCapacity = [&](XY origin) {
+        const int pitch = floorBounds.right-floorBounds.left+2;
+        const int rows = floorBounds.bottom-floorBounds.top+2;
+        if (!capacityCurrent) {
+            // Cells beyond the buildable bounds contribute zero. A narrow
+            // raised shelf only needs a prefix sum over its own footprint
+            // bounds, even when it is tested in many poses on a large map.
+            openFloor.resize(static_cast<size_t>(pitch)*rows);
+            for (int y = 1; y < rows; ++y) {
+                int sum = 0;
+                int at = index({floorBounds.left,floorBounds.top+y-1});
+                for (int x = 1; x < pitch; ++x, ++at) {
+                    sum += floor[at] >= 0 && !mask[at];
+                    openFloor[x+y*pitch] = sum + openFloor[x+(y-1)*pitch];
+                }
+            }
+            capacityCurrent = true;
+        }
+        // Include both the bounded growth and its fixed central seed.
+        static_assert(MapGenControls::MinimumStartingArea <= kStartClearSize*kStartClearSize);
+        const int reach = (std::max)(searchRadius,kStartClearOuter);
+        const int x = origin.first-floorBounds.left, y = origin.second-floorBounds.top;
+        const int left = (std::max)(0,x-reach);
+        const int right = (std::min)(pitch-1,x+reach+2);
+        const int top = (std::max)(0,y-reach);
+        const int bottom = (std::min)(rows-1,y+reach+2);
+        // Counting other grades can only overestimate the local space.
+        // A failing window cannot grow the requested connected base.
+        return openFloor[right+bottom*pitch] - openFloor[left+bottom*pitch]
+            - openFloor[right+top*pitch] + openFloor[left+top*pitch] >= area;
+    };
     const auto fitCoastalArea = [&](XY origin, std::vector<XY>& cells) {
         // The apron seeds the contiguous plot. Water and beach can sit
         // inside its outline without contributing to its area.
         cells.clear();
+        if (!coastHasCapacity(origin)) return false;
         const int datum = level(origin);
         const auto& core = footprints.front();
         for (int i = 0; i < MapGenControls::MinimumStartingArea; ++i) {
@@ -1171,7 +1475,7 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
             xy += x*y;
         }
         const double a = xx-xSum*xSum/area, b = yy-ySum*ySum/area, c = xy-xSum*ySum/area;
-        return std::hypot(xSum,ySum) <= area*searchRadius*.30
+        return std::hypot(xSum,ySum) <= area*searchRadius*MapGenControls::StartingPlotCenterTolerance
             && std::hypot(a-b,2*c) <= (a+b)*.36;
     };
     struct StartingAreaDraft {
@@ -1180,74 +1484,136 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     };
     constexpr int TemplateAttempts = 3;
     const bool islandLayout = UsesIslandWaterLayout(config_.landType);
+    std::vector<int> freeFloorSize;
+    struct FloorRun { int left, right, y; };
+    std::vector<FloorRun> component;
+    const auto roomOnGrade = [&](XY origin) {
+        const int datum = level(origin), first = index(origin);
+        if (!freeFloorSize[first]) {
+            component.clear();
+            const auto isFree = [&](int x, int y) {
+                const XY at{x,y};
+                if (level(at) != datum) return false;
+                const int cell = index(at);
+                return !mask[cell] && !freeFloorSize[cell];
+            };
+            int cells = 0;
+            const auto rememberRun = [&](int x, int y) {
+                int left = x, right = x;
+                while (isFree(left-1,y)) --left;
+                while (isFree(right+1,y)) ++right;
+                const int length = right-left+1;
+                std::fill_n(freeFloorSize.begin()+index({left,y}),length,-1);
+                cells += length;
+                component.push_back({left,right,y});
+                return right;
+            };
+            // Same-grade plots connect by the four sides of a cell. Walk
+            // contiguous row segments and visit their overlapping rows.
+            // Wide crests then need one frontier entry per run of cells.
+            rememberRun(origin.first,origin.second);
+            for (size_t i = 0; i < component.size(); ++i) {
+                const auto run = component[i];
+                for (const int y : {run.y-1,run.y+1})
+                    for (int x = run.left; x <= run.right; ++x)
+                        if (isFree(x,y)) x = rememberRun(x,y);
+            }
+            for (const auto run : component)
+                std::fill_n(freeFloorSize.begin()+index({run.left,run.y}),run.right-run.left+1,cells);
+        }
+        return freeFloorSize[first];
+    };
     const auto pack = [&](const std::vector<XY>& points, int count, int plotSize, const std::vector<XY>& targets) {
         std::vector<StartingAreaDraft> best;
         if (plotSize > cellCount_/count) return best;
+        // Depth and seeded tie-breaking are fixed for a packing order.
+        // Each new plot only adds one distance to the nearest-plot score.
+        struct Rank { int fixedScore, separation; };
+        std::vector<Rank> ranks(points.size());
+        const int distanceWeight = targets.empty() ? 16
+            : islandLayout && startingDistribution_ == MapGenControls::StartDistribution::Spread ? 2 : 8;
         for (int attempt = 0; attempt <= TemplateAttempts && static_cast<int>(best.size()) < count; ++attempt) {
             std::vector<StartingAreaDraft> draft;
-            std::fill(mask.begin(),mask.end(),0);
+            std::fill(mask.begin(),mask.end(),uint8_t{0});
+            std::fill(reservedRows.begin(),reservedRows.end(),uint64_t{0});
+            capacityCurrent = false;
+            // Edge-first packing can leave room for another full footprint.
+            const bool edgeFirst = attempt >= 2;
+            const int depthWeight = edgeFirst ? -2 : attempt == 1 ? 8 : 3;
+            const int targetWeight = (attempt == 0 ? 2 : 4)-static_cast<int>(islandLayout);
+            const int comfortLimit = targets.empty() || islandLayout ? (radius*3)/5+1 : radius;
+            const unsigned randomRange = edgeFirst || targets.empty() ? 6*radius : radius;
             for (int player = 0; player < count; ++player) {
-                const auto score = [&](XY at) {
-                    int separation = draft.empty() ? 0 : StartDistanceSquared(at,draft.front().anchor);
-                    for (const auto& old : draft) separation = (std::min)(separation,StartDistanceSquared(at,old.anchor));
-                    const int depth = (std::min)(radius,clearance[index(at)]);
-                    const auto random = CoordHash(at.first,at.second,config_.mapRngSeed ^ (0xA55E11u + attempt));
-                    // Edge-first packing can leave room for another full
-                    // footprint on the same island once the best core is taken.
-                    const bool edgeFirst = attempt >= 2;
-                    const int depthWeight = edgeFirst ? -2 : attempt == 1 ? 8 : 3;
-                    // Targeted layouts already prove every plot below. Once
-                    // a candidate has a good apron, lean toward its target
-                    // instead of pulling it toward the depth maximum.
-                    const int comfort = targets.empty() || islandLayout ? (std::min)(depth,(radius*3)/5+1) : depth;
-                    const int distanceWeight = targets.empty() ? 16
-                        : islandLayout && startingDistribution_ == MapGenControls::StartDistribution::Spread ? 2 : 8;
-                    const int targetWeight = (attempt == 0 ? 2 : 4)-static_cast<int>(islandLayout);
-                    const int targetPenalty = targets.empty() || attempt == TemplateAttempts ? 0
-                        : StartDistanceSquared(at,targets[player])/targetWeight;
-                    return comfort*comfort*depthWeight + (std::min)(separation,16*area)/distanceWeight
-                        + static_cast<int>(random%static_cast<unsigned>(edgeFirst || targets.empty() ? 6*radius : radius))
-                        - targetPenalty;
-                };
-                std::vector<std::pair<int,XY>> candidates;
+                freeFloorSize.clear();
+                if (onlyRaisedPlots && plotSize > area) {
+                    // A plot must fit on one connected, unreserved grade.
+                    // Sum the capacity of the remaining crests before
+                    // ranking centers. If an early plot has divided the
+                    // available floor into small pieces, this packing order
+                    // cannot finish. Other orders still get their full try.
+                    freeFloorSize.resize(floor.size());
+                    int capacity = 0;
+                    for (const auto at : points) {
+                        if (mask[index(at)] || freeFloorSize[index(at)]) continue;
+                        capacity += roomOnGrade(at) / plotSize;
+                        if (capacity >= count-player) break;
+                    }
+                    if (capacity < count-player) break;
+                }
                 const auto preferred = [&](XY at) {
                     return preferredCenters && raisedRoom[index(at)] == 2 && preferredCenters->count(at);
                 };
-                for (const auto at : points) {
-                    if (mask[index(at)] || (preferredCenters && level(at) > scene.baseLevel && !preferred(at))) continue;
-                    candidates.emplace_back(score(at),at);
+                using Candidate = std::pair<int,XY>;
+                std::vector<Candidate> candidates;
+                candidates.reserve(points.size());
+                for (size_t i = 0; i < points.size(); ++i) {
+                    const auto at = points[i];
+                    const int cell = index(at);
+                    if (mask[cell] || anchorClearance[cell] == ClearanceStatus::Blocked
+                        || (preferredCenters && level(at) > scene.baseLevel && !preferred(at))) continue;
+                    auto& rank = ranks[i];
+                    if (player == 0) {
+                        const int comfort = (std::min)(comfortLimit,clearance[cell]);
+                        const auto random = CoordHash(at.first,at.second,config_.mapRngSeed ^ (0xA55E11u + attempt));
+                        rank = {comfort*comfort*depthWeight + static_cast<int>(random%randomRange),16*area};
+                    } else {
+                        rank.separation = (std::min)(rank.separation,StartDistanceSquared(at,draft.back().anchor));
+                    }
+                    const int targetPenalty = targets.empty() || attempt == TemplateAttempts ? 0
+                        : StartDistanceSquared(at,targets[player])/targetWeight;
+                    const int separation = player == 0 ? 0 : rank.separation/distanceWeight;
+                    // A reachable crest competes with the other full plots.
+                    // Keep its preference within the seeded ranking rather
+                    // than assigning the first player to a raised position.
+                    const int crestPreference = preferred(at) ? radius : 0;
+                    candidates.emplace_back(rank.fixedScore + separation - targetPenalty + crestPreference,at);
                 }
-                std::sort(candidates.begin(),candidates.end(),std::greater<>{});
-                if (preferredCenters && player == 0)
-                    std::stable_partition(candidates.begin(),candidates.end(),[&](const auto& candidate) {
-                        return preferred(candidate.second);
-                    });
-                const auto fit = [&](XY origin, const auto& shape) {
-                    const int datum = level(origin);
-                    return std::all_of(shape.begin(),shape.end(),[&](XY offset) {
-                        const auto at = add(origin,offset);
-                        return level(at) == datum && !mask[index(at)];
-                    });
-                };
+                // Visit the same descending ranks, without sorting every
+                // unused center when an early candidate fits the land.
+                std::make_heap(candidates.begin(),candidates.end());
                 std::vector<XY> cells;
                 cells.reserve(plotSize);
-                for (const auto& candidate : candidates) {
-                    const auto at = candidate.second;
-                    // Level pavement is usable at the edge of a base. Keep
-                    // the building apron clear and leave the road out of the
-                    // ore budget, as for the rest of the generated network.
-                    bool clearApron = true;
-                    for (int dy = -kStartClearOuter; dy <= kStartClearOuter+1 && clearApron; ++dy)
-                        for (int dx = -kStartClearOuter; dx <= kStartClearOuter+1; ++dx)
-                            if (pavement[index({at.first+dx,at.second+dy})]) { clearApron = false; break; }
-                    if (!clearApron) continue;
+                while (!candidates.empty()) {
+                    std::pop_heap(candidates.begin(),candidates.end());
+                    const auto at = candidates.back().second;
+                    candidates.pop_back();
+                    if (!clearAnchor(at)) continue;
+                    const int reservedArea = preferred(at) ? crestArea : plotSize;
+                    if (reservedArea > area) {
+                        // After another player takes a plot, a narrow crest
+                        // can split into several fragments. Measure each
+                        // remaining component once for this player instead
+                        // of growing the same undersized fragment per anchor.
+                        if (freeFloorSize.empty()) freeFloorSize.resize(floor.size());
+                        if (roomOnGrade(at) < reservedArea) continue;
+                    }
                     if (attempt == TemplateAttempts) {
                         if (!fitCoastalArea(at,cells)) continue;
                     } else {
-                        const auto shape = std::find_if(footprints.begin(),footprints.end(),
-                            [&](const auto& offsets) { return fit(at,offsets); });
-                        if (shape != footprints.end()) {
-                            for (const auto offset : *shape) cells.push_back(add(at,offset));
+                        const auto shape = std::find_if(footprintRows.begin(),footprintRows.end(),
+                            [&](const auto& rows) { return fitsTemplate(at,rows); });
+                        if (shape != footprintRows.end()) {
+                            for (const auto offset : footprints[shape-footprintRows.begin()]) cells.push_back(add(at,offset));
                         } else {
                             // Use the same compact grower as a coastal base
                             // for an irregular but sufficiently wide crest.
@@ -1259,12 +1625,16 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
                     }
                     // Keep the compact base shape and reserve additional
                     // same-grade ground around it on a raised island.
-                    const int reservedArea = preferred(at) ? crestArea : plotSize;
                     if (reservedArea > area && !growFloor(at,reservedArea,side,cells)) {
                         cells.clear();
                         continue;
                     }
-                    for (const auto point : cells) mask[index(point)] = 1;
+                    for (const auto point : cells) {
+                        mask[index(point)] = 1;
+                        const int column = point.first-scratchLeft, row = point.second-scratchTop;
+                        reservedRows[column/64+row*reservationPitch] |= uint64_t{1} << (column%64);
+                    }
+                    capacityCurrent = false;
                     draft.push_back({at,std::move(cells)});
                     break;
                 }
@@ -1278,14 +1648,21 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     const bool teamContinent = config_.landType == RmLandType::TeamContinent;
     auto slots = requestedSlots;
     if (slots.empty() && (archipelago || teamContinent) && !sourceIslandLabels_.empty()) {
-        const size_t expected = archipelago ? static_cast<size_t>(players) : 2;
+        const size_t expected = archipelago ? static_cast<size_t>(players) : teamIslandPlayers_.size();
         if (primaryIslandIds_.size() != expected) {
             DiagLog("START-AREA expected=%zu distinct primary islands found=%zu",expected,primaryIslandIds_.size());
             return {};
         }
         for (size_t i = 0; i < expected; ++i) {
-            const int count = archipelago ? 1 : i == 0 ? (players+1)/2 : players/2;
+            const int count = archipelago ? 1 : teamIslandPlayers_[i];
             slots.insert(slots.end(),count,primaryIslandIds_[i]);
+        }
+    }
+    if (teamContinent) {
+        for (const int island : slots) {
+            const auto id = std::find(primaryIslandIds_.begin(),primaryIslandIds_.end(),island);
+            if (id == primaryIslandIds_.end()) return {};
+            plan.teams.push_back(static_cast<uint8_t>(id-primaryIslandIds_.begin()+1));
         }
     }
 
@@ -1295,6 +1672,50 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
         if (draft.size() != static_cast<size_t>(players)) {
             DiagLog("START-AREA capacity requested=%d area=%d fitted=%zu",players,area,draft.size());
             return {};
+        }
+        if (!islandLayout && !preferredCenters && waterAmount_ && (NeedsTeamConnections() || needsInlandLinks)) {
+            StartingAreaPlan proposed;
+            for (const auto& plot : draft) proposed.anchors.push_back(plot.anchor);
+            proposed.teams = SpatialStartingTeams(proposed.anchors);
+            const MapGenConnections::WheelNetwork wheel(scene, {}, false, !needsInlandLinks);
+            const auto groups = IslandConnectionTargets(scene, wheel, &proposed);
+            const bool split = std::any_of(groups.begin(), groups.end(), [&](const auto& group) {
+                if (group.size() < 2) return false;
+                const int component = wheel.Component(group.front());
+                return component < 0 || std::any_of(group.begin() + 1, group.end(),
+                    [&](XY at) { return wheel.Component(at) != component; });
+            });
+            if (split) {
+                proposed.mask = mask;
+                for (const auto& plot : draft) proposed.areas.push_back(plot.cells);
+                if (!SelectRequiredIslandBridges(scene, true, &proposed).connected) {
+                    // Replace isolated plots while all full-size candidates are
+                    // still available. Inland plots must reach the main banks
+                    // as well as each other.
+                    std::set<int> bankComponents;
+                    if (needsInlandLinks) {
+                        const StartingAreaPlan noStarts;
+                        const auto banks = IslandConnectionTargets(scene, wheel, &noStarts);
+                        for (const auto at : banks.front()) bankComponents.insert(wheel.Component(at));
+                    }
+                    std::map<int, std::vector<XY>> connectedCenters;
+                    for (const auto at : centers) {
+                        const int component = wheel.Component(at);
+                        if (component >= 0 && (bankComponents.empty()
+                            || (bankComponents.size() == 1 && bankComponents.count(component))))
+                            connectedCenters[component].push_back(at);
+                    }
+                    const auto main = std::max_element(connectedCenters.begin(), connectedCenters.end(),
+                        [](const auto& a, const auto& b) { return a.second.size() < b.second.size(); });
+                    if (main != connectedCenters.end()) {
+                        auto connected = pack(main->second, players, area, startingLayoutTargets_);
+                        if (connected.size() == draft.size()) {
+                            DiagLog("START-AREA inland plots repacked on wheel component=%d", main->first);
+                            draft = std::move(connected);
+                        }
+                    }
+                }
+            }
         }
     } else {
         // Parallel vectors keep the final waypoint order even when several
@@ -1353,6 +1774,14 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
                 const XY next{at.first+dx,at.second+dy};
                 if (level(next) == level(at) && !mask[index(next)]) mask[index(next)] = kStartTerrainShoulder;
             }
+    // Successful callers receive the usual world-indexed reservation map.
+    // Rejected poses never allocate or clear its outer rows.
+    if (columns == side && scratchRows == side) plan.mask = std::move(mask);
+    else {
+        plan.mask.resize(static_cast<size_t>(side)*side);
+        for (int row = 0; row < scratchRows; ++row)
+            std::copy_n(mask.begin()+row*columns,columns,plan.mask.begin()+scratchLeft+(scratchTop+row)*side);
+    }
     return plan;
 }
 
@@ -1371,6 +1800,8 @@ void RandomMapGenerator::CommitStartingAreas(StartingAreaPlan plan, const MapGen
         startingPoints_.emplace_back(i,coords);
         DiagLog("START-AREA player=%d xyz=%d,%d,%d cells=%zu team=%d",i,at.first,at.second,
             scene.cells.at(at).level,startingAreas_[i].size(),startingTeams_.empty() ? 0 : startingTeams_[i]);
+        if (IsReservedWaterfallApron(at.first,at.second) && scene.cells.at(at).level > scene.baseLevel)
+            DiagLog("WATERFALL-START player=%d center=%d,%d cells=%zu",i,at.first,at.second,startingAreas_[i].size());
     }
 }
 
@@ -1393,8 +1824,7 @@ void RandomMapGenerator::CommitStartingAreas(StartingAreaPlan plan, const MapGen
 //      share is F2I64(running / total * budget + 0.5) minus what is already
 //      spent (subtracting the integer spent commutes with the truncation), and
 //      the last region takes the remainder so no point is lost to rounding;
-//   6. stamps each region's cells (sub_594870) and, when n3 == 0, coin-flips an
-//      extra point into every region that ended up with a zero share.
+//   6. stamps each region's cells (sub_594870).
 //
 // Always answers true.
 // ---------------------------------------------------------------------------
@@ -1867,23 +2297,7 @@ bool RandomMapGenerator::SelectStartingPointRegions()
         startpointRelaxedMove_ = false;
     }
 
-    // ---- 9. the zero-share fallback (0x5953xx) ----------------------------
-    // When n3 == 0 every region that ended up with no point gets one more chance
-    // on a coin flip. n3 is 1..3 here (never 0), so this is unreachable from the
-    // dialog path - the branch is kept so the shape matches.
-    if (n3 == 0)
-    {
-        for (size_t i = 0; i < selected.size(); ++i)
-        {
-            if (selected[i]->startingPoints == 0
-                && rng_.Unit() < 0.5)
-            {
-                GiveRegionATechBuilding(selected[i]);   // sub_595400
-            }
-        }
-    }
-
-    // ---- 10. start-point connectivity guarantee (port customisation, CreateHills untouched) --
+    // ---- 9. start-point connectivity guarantee (port customisation, CreateHills untouched) --
     // The allocation above may place players in different regions; even at the same movement
     // cost they may not be adjacent in the 8-neighbour equal-height sense (other cell classes
     // in between). Right after placement the current height field is checked: every start
@@ -3555,30 +3969,7 @@ static bool FindGameIni(const wchar_t* fileName, char* out, int outSize)
 }
 
 // ---------------------------------------------------------------------------
-// LoadNeutralTechBuildings - RulesClass::NeutralTechBuildings (rules INI
-// [AI]) plus each type's foundation.
-//
-// The rules key is a comma-separated list of [BuildingTypes] names. NOTE the
-// section: although it is a RulesClass member, Westwood reads this list from
-// the [AI] section, not [General] - the shipped rulesmd.ini (and D:\Ra2's)
-// carries the only copy at [AI] NeutralTechBuildings, with no General-side key
-// at all. Reading it from [General] answers the empty default and the tech
-// stage silently places nothing.
-//
-// The size comes from the ART INI, because that is where
-// BuildingTypeClass::LoadFromINI
-// reads "Foundation" (INI_Art, 0x461225 - 0x46125d, twice: once from the
-// entry's own section and once from the section its Image= names, keeping
-// whichever answered). The value is a name from the 22-entry table at 0x81B9D8
-// ("1x1" .. "3x3Refinery" .. "6x4", plus a final "0x0"), which pairs one to one
-// with the width / height tables at 0x8192B8 / 0x819310; the port only needs
-// the two numbers, so it parses "WxH" directly.
-//
-// A type whose art has no Foundation= keeps 1x1, which is what the engine's
-// Foundation_1x1 default means for the shipped rules (none of the six declares
-// the key in rulesmd.ini - it is an art key). All six do declare it in
-// artmd.ini: CAOILD 2x2, CAPOWR 2x2, CAMACH 3x3, CAAIRP 3x3, CAOUTP 4x3,
-// CATHOSP/CAHOSP 6x4.
+// Read the rules' neutral tech list and each entry's art foundation.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::LoadNeutralTechBuildings()
 {
@@ -3586,34 +3977,33 @@ void RandomMapGenerator::LoadNeutralTechBuildings()
 
     char rulesPath[MAX_PATH];
     if (!FindGameIni(L"rulesmd.ini", rulesPath, MAX_PATH))
-    {
-        DiagLog("TECH-DIAG LoadNeutral: rulesmd.ini NOT FOUND by FindGameIni");
         return;
-    }
-    DiagLog("TECH-DIAG LoadNeutral: rules path='%s'", rulesPath);
 
     char list[512] = "";
-    RmReadString("AI", "NeutralTechBuildings", "",
-                             list, sizeof(list), rulesPath);
-    DiagLog("TECH-DIAG LoadNeutral: raw list='%s' len=%d",
-            list, static_cast<int>(strlen(list)));
-    if (list[0] == '\0')
-        return;
+    RmReadString("AI", "NeutralTechBuildings", "", list, sizeof(list), rulesPath);
+    list[strcspn(list, ";")] = '\0';
 
     char artPath[MAX_PATH];
     const bool haveArt = FindGameIni(L"artmd.ini", artPath, MAX_PATH);
-    DiagLog("TECH-DIAG LoadNeutral: artmd.ini found=%d path='%s'",
-            haveArt ? 1 : 0, haveArt ? artPath : "(none)");
 
-    char* context = nullptr;
-    for (const char* name = strtok_s(list, ",", &context); name != nullptr;
-         name = strtok_s(nullptr, ",", &context))
-    {
-        while (*name == ' ' || *name == '\t')
-            ++name;
+    constexpr struct { const char* name; int score, width, height; } standard[] = {
+        {"CAMACH", 10, 3, 3}, {"CAOUTP", 3, 4, 3}, {"CATHOSP", 8, 6, 4},
+        {"CAAIRP", 6, 3, 3}, {"CAOILD", 6, 2, 2}, {"CASLAB", 8, 3, 3},
+        {"CAPOWR", 4, 2, 2}
+    };
+    const auto addType = [&](const char* name) {
+        if (!*name || std::any_of(neutralTechBuildings_.begin(), neutralTechBuildings_.end(),
+            [&](const auto& type) { return !_stricmp(name, type.name); })) return;
 
         NeutralTechBuilding entry;
         strncpy_s(entry.name, name, _TRUNCATE);
+        for (const auto& type : standard) {
+            if (_stricmp(name, type.name)) continue;
+            entry.score = type.score;
+            entry.width = type.width;
+            entry.height = type.height;
+            break;
+        }
 
         if (haveArt)
         {
@@ -3640,13 +4030,22 @@ void RandomMapGenerator::LoadNeutralTechBuildings()
         }
 
         neutralTechBuildings_.push_back(entry);
-        DiagLog("TECH-DIAG LoadNeutral: entry[%d]='%s' %dx%d",
-                static_cast<int>(neutralTechBuildings_.size()) - 1,
-                entry.name, entry.width, entry.height);
+        DiagLog("TECH-TYPE name=%s score=%d foundation=%dx%d",
+            entry.name, entry.score, entry.width, entry.height);
+    };
+
+    char* context = nullptr;
+    for (char* name = strtok_s(list, ",", &context); name; name = strtok_s(nullptr, ",", &context)) {
+        name += strspn(name, " \t");
+        name[strcspn(name, " \t")] = '\0';
+        addType(name);
     }
 
-    DiagLog("TECH-DIAG LoadNeutral: total entries=%d",
-            static_cast<int>(neutralTechBuildings_.size()));
+    // The stock rules define the capturable lab outside the AI's list.
+    char capturable[16];
+    RmReadString("CASLAB", "Capturable", "", capturable, sizeof(capturable), rulesPath);
+    if (!_stricmp(capturable, "yes") || !_stricmp(capturable, "true"))
+        addType("CASLAB");
 }
 
 // ---------------------------------------------------------------------------
@@ -3710,97 +4109,6 @@ void RandomMapGenerator::LoadMultiplayerHouses()
 }
 
 // ---------------------------------------------------------------------------
-// sub_595400 (0x595400 - 0x59567F) - the zero-share fallback.
-//
-// Full body in 595400.c (decompile folder). It runs for every selected region
-// whose budget share came out 0, but only when the global n3 == 0 (see
-// SelectStartingPointRegions) - n3 is 1..3 on the dialog path, so in practice
-// this never runs; it is ported so the shape matches.
-//
-//   1. house = HouseClass::FindByCountryIndex(FindIndexOfName("Neutral"))
-//      and one BuildingClass is created for a RANDOM entry of
-//      RulesClass::NeutralTechBuildings - one draw, F2I64(Random() * count *
-//      kUnitScale) with the usual "> count-1" rejection.
-//
-//   2. Up to 100 attempts. Each attempt draws one cell of the region (same
-//      formula, one draw), takes that cell's Level, and walks the building
-//      type's foundation: every foundation cell must be free of objects, carry
-//      a placeholder tile, sit on the anchor's Level, not be Rock, be inside
-//      the usable area and have a clear work byte +69. The first cell that
-//      passes is where the building goes:
-//          Unlimbo({ x * 256 + 128, y * 256 + 128, 0 }, DirType_North)
-//      and the routine answers 1. Any failing cell ends the attempt.
-//
-//   3. All 100 attempts failed -> the building is deleted and 0 is answered.
-//      (The caller ignores the answer.)
-//
-// Route B again: instead of the live BuildingClass the port appends a
-// MapStructure and marks the foundation cells (RecordPlacedBuilding), which is
-// the part of Unlimbo the next fit test observes (vanilla sees it through the
-// cell's object chain).
-//
-// Deviation: when the rules INI (or its [General] list) is missing the port has
-// no type to draw, so it answers 0 WITHOUT consuming the type draw. The shipped
-// rulesmd.ini always has the list.
-// ---------------------------------------------------------------------------
-bool RandomMapGenerator::GiveRegionATechBuilding(MapRegion* region)
-{
-    if (region == nullptr || workCells_ == nullptr)
-        return false;
-    if (region->cells.empty() || neutralTechBuildings_.empty())
-        return false;
-
-    // ---- 1. the type (0x595451 - 0x5954a6) --------------------------------
-    const int typeCount = static_cast<int>(neutralTechBuildings_.size());
-    int typeIndex;
-    do
-    {
-        typeIndex = F2I64(static_cast<double>(rng_.Next())
-                          * static_cast<double>(typeCount) * kUnitScale);
-    }
-    while (typeIndex > typeCount - 1);
-
-    const NeutralTechBuilding& type = neutralTechBuildings_[
-        static_cast<size_t>(typeIndex)];
-
-    // ---- 2. up to 100 attempts (0x5954bb - 0x595647) ----------------------
-    // [port-only] First require a one-cell flat apron (avoiding the cliff slopes that already
-    // exist when the area is carved); if 100 attempts fail, fall back to vanilla's
-    // foundation-only rule so no building is dropped.
-    const int cellCount = static_cast<int>(region->cells.size());
-    for (int pass = 0; pass < 1; ++pass)
-    {
-        const int apron = 0; // Foundation flatness is the placement requirement.
-        for (int attempt = 0; attempt < 100; ++attempt)
-        {
-            int index;
-            do
-            {
-                index = F2I64(static_cast<double>(rng_.Next())
-                              * static_cast<double>(cellCount) * kUnitScale);
-            }
-            while (index > cellCount - 1);
-
-            const CellStruct cell = region->cells[static_cast<size_t>(index)];
-            const int level = CellAt(cell.X, cell.Y)->Level;      // 0x595522
-
-            if (!FoundationFitsAtFlat(cell, level,
-                                      type.width, type.height, apron))
-                continue;
-
-            // The vanilla Unlimbos here (0x595608 - 0x595633) and answers 1.
-            if (apron == 0)
-                DiagLog("TECH-DIAG region site fell back to foundation-only rule (%s)",
-                        type.name);
-            RecordPlacedBuilding(cell, type.name, type.width, type.height);
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// ---------------------------------------------------------------------------
 // The foundation fit test of sub_595400's inner loop (0x595548 - 0x5955e5).
 //
 // The vanilla walks the cell list BuildingTypeClass::GetFoundationData answers
@@ -3826,7 +4134,7 @@ bool RandomMapGenerator::GiveRegionATechBuilding(MapRegion* region)
 //     field, so they do not belong in this test.
 // ---------------------------------------------------------------------------
 bool RandomMapGenerator::FoundationFitsAt(CellStruct base, int level,
-                                          int width, int height)
+    int width, int height, int offshoreIsland, const std::set<MapGenConnections::XY>* bridgeRelayFloor)
 {
     const int side = size_.workSide;
 
@@ -3837,10 +4145,11 @@ bool RandomMapGenerator::FoundationFitsAt(CellStruct base, int level,
             const int16_t x = static_cast<int16_t>(base.X + col);
             const int16_t y = static_cast<int16_t>(base.Y + row);
 
-            MapCell* cell = CellAt(x, y);
-            if ((cell->AltFlags & AltCellFlags_ContainsBuilding) != 0 || IsStartClearArea(x,y))
+            const MapCell* cell = GetCellAt(x, y);
+            if (!cell || (cell->AltFlags & AltCellFlags_ContainsBuilding) != 0 || IsStartClearArea(x,y)
+                || IsHighBridgeObjectClearance(x, y))
                 return false;
-            if (!IsPlaceholderTile(cell))                 // 0x5955a6 sub_486380
+            if (!IsPlaceholderTile(cell) && !(bridgeRelayFloor && IsGreenGroundTile(cell)))
                 return false;
             if (cell->Level != level)                     // 0x5955b5
                 return false;
@@ -3848,7 +4157,16 @@ bool RandomMapGenerator::FoundationFitsAt(CellStruct base, int level,
                 return false;
             if (!IsWithinUsableArea(CellStruct{ x, y }, true))   // 0x5955c8
                 return false;
-            if (workCells_[x + side * y].Byte(69) != 0)   // 0x5955d6
+            if (bridgeRelayFloor) {
+                const MapGenConnections::XY at{x, y};
+                if (!bridgeRelayFloor->count(at) || cell->SlopeIndex || cell->OverlayTypeIndex >= 0
+                    || IsWoodBridgeLanding(x, y) || protectedLandRouteCells_.count(at)) return false;
+            } else if (offshoreIsland) {
+                // These cells were marked to preserve the native island during terrain edits.
+                const auto floor = offshoreIslandFloors_.find({x,y});
+                if (floor == offshoreIslandFloors_.end() || floor->second != offshoreIsland
+                    || cell->SlopeIndex || cell->OverlayTypeIndex >= 0) return false;
+            } else if (workCells_[x + side * y].Byte(69) != 0)   // 0x5955d6
                 return false;
         }
     }
@@ -3856,54 +4174,7 @@ bool RandomMapGenerator::FoundationFitsAt(CellStruct base, int level,
 }
 
 // ---------------------------------------------------------------------------
-// FoundationFitsAtFlat [port-only]
-//
-// Vanilla fit on the foundation itself, plus every cell of an apron around it
-// must be in the diamond, flat, land-walkable and at the same Level. Region
-// ramps / cliff facades are slope tiles (SlopeIndex != 0) or non-walkable, so
-// a building site wedged right against an existing ramp is rejected here.
-// Already-tiled FLAT ground (the region body fills many cells with real clear
-// textures, e.g. tiles 131/140) is accepted - only the tile kind matters, not
-// whether it is still the placeholder. The usable-area / Rock / +69 / object
-// clauses stay scoped to the foundation itself.
-// ---------------------------------------------------------------------------
-bool RandomMapGenerator::FoundationFitsAtFlat(CellStruct base, int level,
-                                               int width, int height, int apron)
-{
-    if (apron <= 0)
-        return FoundationFitsAt(base, level, width, height);
-
-    if (!FoundationFitsAt(base, level, width, height))
-        return false;
-
-    for (int row = base.Y - apron; row < base.Y + height + apron; ++row)
-    {
-        for (int col = base.X - apron; col < base.X + width + apron; ++col)
-        {
-            if (col >= base.X && col < base.X + width
-                && row >= base.Y && row < base.Y + height)
-                continue;                       // foundation: tested above
-
-            const int16_t x = static_cast<int16_t>(col);
-            const int16_t y = static_cast<int16_t>(row);
-            if (!CellExists(x, y))
-                return false;
-            const MapCell* ring = CellAt(x, y);
-            // Same elevation, no ramp tile, and land (plain or beach) only:
-            // water / impassable cliff facades / outside cells keep the
-            // building art away from slopes and shorelines.
-            if (ring->Level != level || ring->SlopeIndex != 0)
-                return false;
-            if (ring->Passability != PassabilityType_Passable
-                && ring->Passability != PassabilityType_Beach)
-                return false;
-        }
-    }
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Route B placement shared by sub_595400 and sub_5A95B0.
+// Record a neutral tech building and reserve its full foundation.
 //
 // Vanilla ends a successful placement with Unlimbo, which threads the new
 // BuildingClass onto the object chain of EVERY foundation cell - that is what

@@ -323,49 +323,7 @@ bool RandomMapGenerator::TileCellImageInfo(int tile, int cell, int* cellsInX,
 }
 
 // ---------------------------------------------------------------------------
-// ParseTmpInto - read one TMP file into `out`, one entry per cell.
-//
-// Layout (see TileCellAttr):
-//     +0   int32 CellsInX          +16  int32 offset[CellsInX * CellsInY]
-//     +4   int32 CellsInY          extra[+36] dword flags
-//     +8   int32 cellWidth         extra[+41] byte terrain type
-//     +12  int32 cellHeight        extra[+42] byte ramp type
-// Any failure leaves `out` empty, which the helpers read as "no image".
-// ---------------------------------------------------------------------------
-static void ParseTmpInto(std::vector<TileCellAttr>& out, const wchar_t* path)
-{
-    out.clear();
-
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return;
-
-    LARGE_INTEGER size;
-    if (!GetFileSizeEx(file, &size)
-        || size.QuadPart < 16 || size.QuadPart > 16 * 1024 * 1024)
-    {
-        CloseHandle(file);
-        return;
-    }
-
-    std::vector<unsigned char> data(static_cast<size_t>(size.QuadPart));
-    DWORD got = 0;
-    const bool ok = ReadFile(file, data.data(),
-                             static_cast<DWORD>(data.size()), &got, nullptr) != 0;
-    CloseHandle(file);
-    if (!ok || got != data.size())
-        return;
-
-    RandomMapGenerator::ParseTmpBuffer(out, data.data(),
-                                       static_cast<int>(data.size()));
-}
-
-// ---------------------------------------------------------------------------
-// [FA2sp] ParseTmpBuffer - the same parser, but the bytes come from the caller
-// instead of a file on disk. The editor extension extracts the TMP out of the
-// game MIX (isotem.mix / isosno.mix) and hands the buffer over, so the header
-// layout lives in exactly one place.
+// Parse the TMP cell attributes shared by the editor and the CLI.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::ParseTmpBuffer(std::vector<TileCellAttr>& out,
                                         const unsigned char* base, int size)
@@ -420,189 +378,42 @@ void RandomMapGenerator::ParseTmpBuffer(std::vector<TileCellAttr>& out,
 }
 
 // ---------------------------------------------------------------------------
-// [FA2sp] FindTheatreArtDir - the fallback discovery for the tile-art tree.
-//
-// A packaged build keeps it at "<exe>\..\..\<art folder>\<theatre>", which the
-// candidate list in LoadTileCellAttrs tries first.  This repository instead
-// keeps one byte-identical copy inside per-study folders under Release\
-// ("<exe>\<study>\<art folder>" and "<exe>\<study>\<stage>\<art folder>"), so a
-// flag-free run has to look one and two levels down.  Nothing is created or
-// modified; a miss leaves the caller's default path in place.
-// ---------------------------------------------------------------------------
-static bool FindTheatreArtDir(const wchar_t* base, const wchar_t* theatre, wchar_t* out, size_t outSize)
-{
-    std::vector<std::wstring> level1;
-    {
-        wchar_t pattern[MAX_PATH];
-        if (swprintf_s(pattern, L"%s*", base) < 0)
-            return false;
-        WIN32_FIND_DATAW entry = {};
-        HANDLE find = FindFirstFileW(pattern, &entry);
-        if (find == INVALID_HANDLE_VALUE)
-            return false;
-        do
-        {
-            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && entry.cFileName[0] != L'.')
-                level1.push_back(entry.cFileName);
-        } while (FindNextFileW(find, &entry));
-        FindClose(find);
-    }
-    for (const std::wstring& name : level1)
-    {
-        if (swprintf_s(out, outSize, L"%s%s\\Tile\u8d44\u6e90\\%s\\", base, name.c_str(), theatre) < 0)
-            continue;
-        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
-            return true;
-    }
-    for (const std::wstring& name : level1)
-    {
-        std::vector<std::wstring> level2;
-        wchar_t pattern[MAX_PATH];
-        if (swprintf_s(pattern, L"%s%s\\*", base, name.c_str()) < 0)
-            continue;
-        WIN32_FIND_DATAW entry = {};
-        HANDLE find = FindFirstFileW(pattern, &entry);
-        if (find == INVALID_HANDLE_VALUE)
-            continue;
-        do
-        {
-            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && entry.cFileName[0] != L'.')
-                level2.push_back(entry.cFileName);
-        } while (FindNextFileW(find, &entry));
-        FindClose(find);
-        for (const std::wstring& stage : level2)
-        {
-            if (swprintf_s(out, outSize, L"%s%s\\%s\\Tile\u8d44\u6e90\\%s\\", base, name.c_str(),
-                           stage.c_str(), theatre) < 0)
-                continue;
-            if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
-                return true;
-        }
-    }
-    return false;
-}
-// ---------------------------------------------------------------------------
-// LoadTileCellAttrs - the port's stand-in for the tiles' TMP images.
-//
-// Vanilla keeps this inside IsometricTileTypeClass: every tile type points at a
-// .tem / .sno file and GetImage() reads it on demand. The port has no tile
-// objects, so it walks the theater INI's tile sets - the same [TileSetNNNN]
-// walk LoadTheaterTiles performs - derives each tile's file name from the set's
-// FileName plus the tile's position inside the set, and parses the TMP itself.
-//
-// The art sits under the project's tile-art folder, two levels above the
-// executable: "温和" (temperate) for theater 0, "雪地" (snow) for theater 1.
-// Tiles whose file is missing keep an empty entry, which reads as "no image".
+// Read each tile template in theater INI order to match LoadTheaterTiles.
 // ---------------------------------------------------------------------------
 void RandomMapGenerator::LoadTileCellAttrs(int theater)
 {
     tileCellAttrs_.clear();
-
-    wchar_t wdir[MAX_PATH];
-    GetModuleFileNameW(nullptr, wdir, MAX_PATH);
-    wchar_t* slash = wcsrchr(wdir, L'\\');
-    if (slash)
-        slash[1] = L'\0';
-
-    // ---- locate the theater INI ------------------------------------------
-    // ResolveGameIni honors --game-ini (s_gameIniDir) and, under the editor, the
-    // host's INI source; its candidate list is the exe-relative fallback.
-    wchar_t wini[MAX_PATH] = L"";
-    if (!ResolveGameIni((theater == 1) ? L"snowmd.ini" : L"temperatmd.ini", wini, MAX_PATH))
+    if (!s_iniSource)
         return;
 
-    char iniPath[MAX_PATH];
-    WideCharToMultiByte(CP_ACP, 0, wini, -1, iniPath, MAX_PATH, nullptr, nullptr);
-
-    // ---- [TileSetNNNN] sections in numeric order -------------------------
-    std::vector<std::pair<int, int> > sets;            // (section, TilesInSet)
-    {
-        std::vector<std::string> names;
-        RmReadSectionNames(names, iniPath);
-        for (const std::string& name : names)
-        {
-            if (_strnicmp(name.c_str(), "TileSet", 7) != 0)
-                continue;
-            const int tiles = RmReadInt(name.c_str(), "TilesInSet", 0, iniPath);
-            sets.push_back(std::make_pair(std::atoi(name.c_str() + 7), tiles));
-        }
-    }
+    const char* ini = theater == 1 ? "snowmd.ini" : "temperatmd.ini";
+    const char* extension = theater == 1 ? "sno" : "tem";
+    std::vector<std::string> sections;
+    RmReadSectionNames(sections, ini);
+    std::vector<int> sets;
+    for (const auto& section : sections)
+        if (_strnicmp(section.c_str(), "TileSet", 7) == 0)
+            sets.push_back(std::atoi(section.c_str() + 7));
     std::sort(sets.begin(), sets.end());
 
-    // ---- the theater's art folder ----------------------------------------
-    // The CLI passes --tile-art (s_tileArtDir); without it the project's own
-    // tile-art tree two levels above the executable is used.
-    wchar_t artDir[MAX_PATH];
-    if (!s_tileArtDir.empty())
+    std::vector<uint8_t> data;
+    for (int set : sets)
     {
-        swprintf_s(artDir, L"%s%s\\", s_tileArtDir.c_str(),
-                   (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c");
-    }
-    else
-    {
-        // [FA2sp] Packaged layouts first (two levels above the tool, then one,
-        // then next to it), then the repository''s own copies inside Release\.
-        // The first path that exists wins, so a layout that already resolved
-        // keeps exactly the same folder it resolved before.
-        const wchar_t* const theatre = (theater == 1) ? L"\u96ea\u5730" : L"\u6e29\u548c";
-        const wchar_t* const kArtCandidates[] =
-        {
-            L"%s..\\..\\Tile\u8d44\u6e90\\%s\\",
-            L"%s..\\Tile\u8d44\u6e90\\%s\\",
-            L"%sTile\u8d44\u6e90\\%s\\",
-            L"%s..\\..\\MapGenerator\\Tile\u8d44\u6e90\\%s\\",
-            L"%sMapGenerator\\Tile\u8d44\u6e90\\%s\\",
-        };
-        artDir[0] = L'\0';
-        for (const wchar_t* pattern : kArtCandidates)
-        {
-            wchar_t candidate[MAX_PATH];
-            if (swprintf_s(candidate, pattern, wdir, theatre) < 0)
-                continue;
-            if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES)
-            {
-                wcscpy_s(artDir, candidate);
-                break;
-            }
-        }
-        if (artDir[0] == L'\0' && !FindTheatreArtDir(wdir, theatre, artDir, MAX_PATH))
-        {
-            swprintf_s(artDir, L"%s..\\..\\Tile\u8d44\u6e90\\%s\\", wdir, theatre);
-        }
-    }
-    const wchar_t* const ext = (theater == 1) ? L"sno" : L"tem";
-
-    // ---- one TMP per tile -------------------------------------------------
-    int running = 0;
-    for (size_t i = 0; i < sets.size(); ++i)
-    {
-        const int tilesInSet = sets[i].second;
-        if (tilesInSet <= 0)
-            continue;
-
-        if (static_cast<int>(tileCellAttrs_.size()) < running + tilesInSet)
-            tileCellAttrs_.resize(static_cast<size_t>(running + tilesInSet));
-
         char section[32];
-        sprintf_s(section, "TileSet%04d", sets[i].first);
-        char fileName[64] = "";
-        RmReadString(section, "FileName", "", fileName,
-                                 sizeof(fileName), iniPath);
-
-        if (fileName[0] != '\0')
+        sprintf_s(section, "TileSet%04d", set);
+        const int count = RmReadInt(section, "TilesInSet", 0, ini);
+        char base[64] = "";
+        RmReadString(section, "FileName", "", base, sizeof(base), ini);
+        for (int tile = 1; tile <= count; ++tile)
         {
-            wchar_t wname[64];
-            MultiByteToWideChar(CP_ACP, 0, fileName, -1, wname, 64);
-
-            for (int k = 0; k < tilesInSet; ++k)
-            {
-                wchar_t wfile[MAX_PATH];
-                swprintf_s(wfile, L"%s%s%02d.%s", artDir, wname, k + 1, ext);
-                ParseTmpInto(tileCellAttrs_[static_cast<size_t>(running + k)],
-                             wfile);
-            }
+            auto& attrs = tileCellAttrs_.emplace_back();
+            if (base[0] == '\0')
+                continue;
+            char name[96];
+            sprintf_s(name, "%s%02d.%s", base, tile, extension);
+            if (s_iniSource->ReadTileFile(name, data))
+                ParseTmpBuffer(attrs, data.data(), static_cast<int>(data.size()));
         }
-        running += tilesInSet;
     }
 }
 

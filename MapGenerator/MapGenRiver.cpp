@@ -1,8 +1,7 @@
-﻿// ============================================================================
+// ============================================================================
 // MapGenRiver.cpp - river / water-body subsystem of the random map generator
 //
-// Everything in this file was moved verbatim out of MapGen.cpp; the addresses
-// in the comments are the vanilla RMG routines each function replicates.
+// Legacy addresses identify the original routines used by the generator.
 //
 //   GenerateRiver        sub_59D510   river carving + post-processing chain
 //   RollbackRiver        LABEL_151    failed-river rollback
@@ -32,6 +31,7 @@
 #include "MapGenControls.h"
 #include "MapGenTiming.h"
 #include "MapGenConnections.h"
+#include "MapGenLandformOutline.h"
 #include "MapGenWoodBridges.h"
 
 using namespace MapGenConnections;
@@ -43,6 +43,25 @@ using namespace MapGenConnections;
 #include <algorithm>
 #include <map>
 #include <set>
+#include <tuple>
+
+double RandomMapGenerator::RiverProfileVariation(double station, int period, uint32_t seed)
+{
+    const int sample = static_cast<int>(station / period);
+    const auto offset = [&](int index) { return static_cast<int>(CoordHash(index, 0, seed) % 5) - 2; };
+    const double t = (station - sample * period) / period;
+    const double blend = t * t * (3 - 2 * t);
+    return offset(sample) * (1 - blend) + offset(sample + 1) * blend;
+}
+
+double RandomMapGenerator::RiverPoolVariation(double station, double width, uint32_t seed)
+{
+    const int period = 17 + seed % 9;
+    const int phase = (seed >> 12) % period;
+    const double sweep = RiverProfileVariation(station + phase, period, seed);
+    const double detail = RiverProfileVariation(station, 7, seed ^ 0x61D7u);
+    return sweep * (std::min)(2.35, width * .21) + detail * .25;
+}
 
 // ---------------------------------------------------------------------------
 // GenerateRiver - sub_59D510 river carving (one attempt). Implemented:
@@ -50,36 +69,51 @@ using namespace MapGenConnections;
 // (0x59d541 - 0x59d925) + the main-loop skeleton: step (1) center diamond
 // check, step (2) cross-section carving with generation-code stamping /
 // pollution, step (3) river-mouth delta trigger, step (4) center advance,
-// step (5) tributary fork (1% roll each step, gaussian angle in
-// [theta+pi/6, theta+5pi/6], recursive call whose return value overwrites
-// the alive flag), step (6) angle jitter (steps > 5, gaussian sigma pi/10
+// and step (6) angle jitter (steps > 5, gaussian sigma pi/10
 // rejection-clamped into theta0 +/- pi/2), step (7) width jitter (gaussian
 // sigma 0.5 clamped into the fixed [w0-w0/2, w0+w0/2] window, w0 >= 2
 // only), step (8) the 0.5% natural-termination roll
 // (0x59d9a3 - 0x59e18d). Post-loop: exit gates + terminal lake (0x59e1a2
 // - 0x59e235) and the whole tail (0x59e241 - 0x59e52d): four smoothing
 // passes, lakeshore ring expansion, shore tile correction, the mountainous
-// canyon branch, the finish expansion and the rollback - implemented. Both of
-// the canyon's primitives (FindCandidateCenter / ExpandWaterBody) have landed,
-// so the whole tail consumes RNG exactly as vanilla does.
+// canyon branch, the finish expansion and the rollback. Tributaries join the
+// completed trunk before the shared native shore pass.
 //   §5.2 start + initial angle (automatic mode: random edge, gaussian angle)
 //   §5.3 river width / target length parameters
 //   §5.4 main loop (per-step: carve cross-section, delta trigger, advance,
-//        tributary fork, angle/width jitter, natural termination)
+//        angle/width jitter, natural termination)
 //   §5.5 exit conditions + terminal lake
 //   §5.6 top-level post-processing (smoothing, outer ring, shore tiles)
 //   §5.7 mountainous canyon lift
 //   §5.8 success path / §5.9 failure rollback
 // ---------------------------------------------------------------------------
+namespace
+{
+    constexpr double LastFallProgress = 2.0 / 3.0;
+
+    std::vector<double> RiverDistance(const std::vector<XY>& course)
+    {
+        std::vector<double> distance(course.size());
+        for (size_t i = 1; i < course.size(); ++i)
+            distance[i] = distance[i-1] + std::hypot(course[i].first-course[i-1].first,
+                course[i].second-course[i-1].second);
+        return distance;
+    }
+}
+
 MapGenConnections::XY RandomMapGenerator::ReserveRiverBridgeReach(const std::vector<MapGenConnections::XY>& course)
 {
     using MapGenConnections::XY;
     // Reserve one short crossing reach before shoreline ownership exists.
     // The wider sections and bends in the rest of the river stay available
     // to the normal valley and waterfall planners.
-    constexpr int HalfReach = 5, MaxAddedWater = 16, BankRoom = 7;
+    constexpr int MaximumHalfReach = 5;
+    const bool required = NeedsInlandConnections();
+    const int halfReach = required ? 3 : MaximumHalfReach;
+    const int maxAddedWater = required ? 22 : 16;
+    const int bankRoom = required ? 5 : 7;
     XY crossing{-1, -1};
-    std::vector<XY> best;
+    std::vector<XY> best, bestReclaimed;
     unsigned bestRank = (std::numeric_limits<unsigned>::max)();
     const auto river = [&](XY at) {
         return CellExists(at.first, at.second) && WorkAt(at.first, at.second).data[14] == genCode_;
@@ -97,49 +131,75 @@ MapGenConnections::XY RandomMapGenerator::ReserveRiverBridgeReach(const std::vec
         const auto at = [alongX, line](int step, int across) {
             return alongX ? XY{line + step, across} : XY{across, line + step};
         };
-        std::array<int, 2 * HalfReach + 1> lower{}, upper{};
+        std::array<int, 2 * MaximumHalfReach + 1> lower{}, upper{};
         int left = normal, right = normal;
         bool fits = true;
-        for (int step = -HalfReach; step <= HalfReach && fits; ++step) {
+        for (int step = -halfReach; step <= halfReach && fits; ++step) {
             int anchor = normal;
-            if (!river(at(step, anchor))) {
-                if (river(at(step, normal - 1))) --anchor;
-                else if (river(at(step, normal + 1))) ++anchor;
-                else { fits = false; break; }
+            const int drift = required ? 3 : 1;
+            for (int offset = 1; !river(at(step,anchor)) && offset <= drift; ++offset) {
+                if (river(at(step,normal-offset))) anchor = normal-offset;
+                else if (river(at(step,normal+offset))) anchor = normal+offset;
             }
+            if (!river(at(step,anchor))) { fits = false; break; }
             int low = anchor, high = anchor;
             while (low > normal - 15 && river(at(step, low - 1))) --low;
             while (high < normal + 15 && river(at(step, high + 1))) ++high;
-            lower[step + HalfReach] = low;
-            upper[step + HalfReach] = high;
+            lower[step + halfReach] = low;
+            upper[step + halfReach] = high;
             left = (std::min)(left, low);
             right = (std::max)(right, high);
         }
         if (!fits || right - left > 24) continue;
+        // The native low bridge also spans the two wet shore transitions.
+        // Keep that room in the raw bed where a dry route is required.
+        const int bridgeBed = MapGenBridgeTiles::LowMaximumWater - 5;
+        const bool narrow = required && right - left > bridgeBed;
+        if (narrow) {
+            int cost = (std::numeric_limits<int>::max)();
+            int bestLeft = left;
+            for (int bank = (std::max)(left,normal - bridgeBed); bank <= (std::min)(normal,right - bridgeBed); ++bank) {
+                int changed = 0;
+                for (int i = 0; i <= 2 * halfReach; ++i)
+                    changed += std::abs(bank - lower[i]) + std::abs(bank + bridgeBed - upper[i]);
+                if (changed < cost) { cost = changed; bestLeft = bank; }
+            }
+            left = bestLeft;
+            right = bestLeft + bridgeBed;
+        }
         if (right - left < 2) { --left; ++right; }
 
-        std::vector<XY> added;
-        for (int step = -HalfReach; step <= HalfReach && fits; ++step) {
-            const int low = lower[step + HalfReach], high = upper[step + HalfReach];
+        std::vector<XY> added, reclaimed;
+        for (int step = -halfReach; step <= halfReach && fits; ++step) {
+            const int low = lower[step + halfReach], high = upper[step + halfReach];
             // Taper the outer row on each end of the straight shore.
-            const int inset = std::abs(step) == HalfReach;
-            if (low - left > 2 + inset || right - high > 2 + inset) { fits = false; break; }
-            const int start = (std::min)(low, left + inset), end = (std::max)(high, right - inset);
+            const int inset = std::abs(step) == halfReach;
+            const int shoulder = (required ? 3 : 2) + inset;
+            if (low - left > shoulder || right - high > shoulder) { fits = false; break; }
+            const int start = narrow ? left - inset : (std::min)(low, left + inset);
+            const int end = narrow ? right + inset : (std::max)(high, right - inset);
+            if (narrow && (start - low > 4 || high - end > 4)) { fits = false; break; }
+            for (int across = low; across < start; ++across) reclaimed.push_back(at(step, across));
+            for (int across = end + 1; across <= high; ++across) reclaimed.push_back(at(step, across));
             for (int across = start; across <= end; ++across) {
                 const auto xy = at(step, across);
                 if (river(xy)) continue;
                 if (!free(xy)) { fits = false; break; }
                 added.push_back(xy);
             }
-            for (int offset = 1; offset <= BankRoom && fits; ++offset)
-                fits = free(at(step, start - offset)) && free(at(step, end + offset));
+            const auto clearBank = [&](int across) {
+                return (narrow && across >= low && across <= high) || free(at(step, across));
+            };
+            for (int offset = 1; offset <= bankRoom && fits; ++offset)
+                fits = clearBank(start - offset) && clearBank(end + offset);
         }
-        if (!fits || added.size() > MaxAddedWater) continue;
-        const unsigned rank = static_cast<unsigned>(added.size()) * 16
+        if (!fits || added.size() + reclaimed.size() > static_cast<size_t>(maxAddedWater)) continue;
+        const unsigned rank = static_cast<unsigned>(added.size() + reclaimed.size()) * 16
             + CoordHash(center.first, center.second, config_.mapRngSeed ^ 0xAD319u) % 64;
         if (rank < bestRank) {
             bestRank = rank;
             best = std::move(added);
+            bestReclaimed = std::move(reclaimed);
             crossing = at(0, (left + right) / 2);
         }
     }
@@ -149,9 +209,145 @@ MapGenConnections::XY RandomMapGenerator::ReserveRiverBridgeReach(const std::vec
         cell->IsoTileTypeIndex = WaterFillTile();
         cell->Height = 0;
     }
+    for (const auto xy : bestReclaimed) {
+        auto* cell = GetCellAt(xy.first, xy.second);
+        WorkAt(xy.first, xy.second).data[14] = 0;
+        cell->IsoTileTypeIndex = 0;
+        cell->Height = 0;
+    }
     if (crossing.first >= 0)
-        DiagLog("RIVER bridge reach at=%d,%d widened=%zu", crossing.first, crossing.second, best.size());
+        DiagLog("RIVER bridge reach at=%d,%d widened=%zu narrowed=%zu", crossing.first, crossing.second, best.size(), bestReclaimed.size());
     return crossing;
+}
+
+void RandomMapGenerator::CarveRiverTributaries(const std::vector<XY>& trunk, int width, int budget,
+    int limit, XY protectedCrossing, std::vector<std::vector<XY>>& branches)
+{
+    const int span = (std::min)(size_.mapWidth, size_.mapHeight);
+    const int minimumChord = (std::max)(45, span / 3);
+    const int padding = (std::max)(20, minimumChord / 3);
+    if (limit <= 0 || budget < minimumChord * 4 || trunk.size() <= 2 * static_cast<size_t>(padding)) return;
+
+    const uint32_t salt = CoordHash(trunk.front().first, trunk.front().second, config_.mapRngSeed ^ 0x54524942u);
+    const int mapWidth = size_.mapWidth, mapHeight = size_.mapHeight;
+    struct Inlet { XY at; int edge; };
+    std::vector<Inlet> inlets;
+    constexpr XY inward[] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
+    for (int edge = 0; edge < 4; ++edge) {
+        const int reach = edge % 2 ? mapHeight : mapWidth - (edge == 2);
+        const int margin = std::clamp(reach / 7, 7, 18);
+        for (int i = margin + static_cast<int>(CoordHash(edge, reach, salt) % 8); i < reach - margin; i += 8) {
+            const XY at = edge == 0 ? XY{i + 1, mapWidth - i}
+                : edge == 1 ? XY{mapWidth + i, i + 1}
+                : edge == 2 ? XY{mapHeight + i + 1, mapWidth + mapHeight - i - 1}
+                            : XY{i + 1, mapWidth + i};
+            const auto* cell = GetCellAt(at.first, at.second);
+            if (cell && IsPlaceholderTile(cell) && WorkAt(at.first, at.second).data[14] == 0)
+                inlets.push_back({at, edge});
+        }
+    }
+
+    const auto distance = [](XY a, XY b) { return std::hypot(a.first - b.first, a.second - b.second); };
+    const auto trunkWater = [&](XY at) {
+        const auto* cell = GetCellAt(at.first, at.second);
+        return cell && IsWaterTile(cell) && WorkAt(at.first, at.second).data[14] == genCode_;
+    };
+    struct Reach {
+        Inlet inlet;
+        size_t junction;
+        double length, rank;
+        uint32_t seed;
+    };
+    std::vector<Reach> candidates;
+    for (size_t i = padding; i + padding < trunk.size(); i += 7) {
+        const auto join = trunk[i];
+        if (!trunkWater(join) || !IsWithinUsableArea(
+                {static_cast<int16_t>(join.first), static_cast<int16_t>(join.second)}, true)
+            || (protectedCrossing.first >= 0 && distance(join, protectedCrossing) < 28)) continue;
+        const auto before = trunk[i - 5], after = trunk[i + 5];
+        const double heading = distance(before, after);
+        if (heading < 5) continue;
+        const double tx = (after.first - before.first) / heading, ty = (after.second - before.second) / heading;
+        for (const auto& inlet : inlets) {
+            const double length = distance(inlet.at, join);
+            if (length < minimumChord || length * 4.0 > budget) continue;
+            const double ux = (join.first - inlet.at.first) / length, uy = (join.second - inlet.at.second) / length;
+            const double across = tx * uy - ty * ux, along = tx * ux + ty * uy;
+            if (std::abs(across) < .40 || along < -.25
+                || ux * inward[inlet.edge].first + uy * inward[inlet.edge].second < .38) continue;
+            const uint32_t seed = CoordHash(inlet.at.first, inlet.at.second, salt ^ static_cast<uint32_t>(i));
+            const double rank = std::abs(along - .55) * 19 + std::abs(length - 1.55 * minimumChord) * .10
+                + (seed % 100) * .075;
+            candidates.push_back({inlet, i, length, rank, seed});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Reach& a, const Reach& b) {
+        return std::tie(a.rank, a.seed, a.junction, a.inlet.at)
+            < std::tie(b.rank, b.seed, b.junction, b.inlet.at);
+    });
+
+    const auto trunkRng = rng_;
+    constexpr int maximumSurveys = 64;
+    int surveys = 0;
+    for (const auto& plan : candidates) {
+        if (branches.size() >= static_cast<size_t>((std::min)(limit, 2)) || budget < minimumChord * 4) break;
+        if (plan.length * 4 > budget) continue;
+        const XY target = trunk[plan.junction], inlet = plan.inlet.at;
+        if (std::any_of(branches.begin(), branches.end(), [&](const auto& branch) {
+            return distance(target, branch.back()) < minimumChord * .70 || distance(inlet, branch.front()) < minimumChord * .75;
+        })) continue;
+        if (++surveys > maximumSurveys) break;
+
+        const RiverConfluence confluence{trunk, plan.junction, protectedCrossing, minimumChord,
+            static_cast<int>(std::ceil(plan.length * 2.25)), budget};
+        const double angle = std::atan2(inlet.second - target.second, target.first - inlet.first);
+        int start = inlet.first | (inlet.second << 16);
+        std::vector<XY> stations;
+        const int oldWet = usedWaterCells_;
+        rng_.Seed(plan.seed);
+        if (!GenerateRiver(&start, angle, &stations, nullptr, nullptr, width, nullptr, nullptr, 0, 0, &confluence)) continue;
+        const int wet = usedWaterCells_ - oldWet;
+        budget -= wet + static_cast<int>(stations.size() / 2);
+        const XY join = stations.back();
+        DiagLog("RIVER-TRIBUTARY g=%d edge=%d inlet=(%d,%d) joint=(%d,%d) chord=%.1f stations=%zu new-wet=%d engine=river",
+            genCode_, plan.inlet.edge, inlet.first, inlet.second, join.first, join.second,
+            distance(inlet, join), stations.size(), wet);
+        branches.push_back(std::move(stations));
+    }
+    rng_ = trunkRng;
+}
+
+bool RandomMapGenerator::RiverTributariesIntact(const std::vector<std::vector<XY>>& branches) const
+{
+    const int side = size_.workSide;
+    constexpr XY steps[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+    for (const auto& course : branches) {
+        if (course.empty()) return false;
+        const auto inlet = course.front(), joint = course.back();
+        if (!IsRiverFallWater(GetCellAt(inlet.first, inlet.second))
+            || !IsRiverFallWater(GetCellAt(joint.first, joint.second))) return false;
+
+        // Follow the actual native wet subtiles in a corridor about the
+        // planned course. A coincidental path through other water is not a
+        // substitute for the branch's own bed.
+        std::vector<uint8_t> wet(static_cast<size_t>(side) * side, 0);
+        for (const auto& at : course) for (int dy = -3; dy <= 3; ++dy)
+        for (int dx = -3; dx <= 3; ++dx) {
+            const int x = at.first + dx, y = at.second + dy;
+            if (IsRiverFallWater(GetCellAt(x, y))) wet[x + side * y] = 1;
+        }
+
+        std::vector<XY> pending{inlet};
+        wet[inlet.first + side * inlet.second] = 2;
+        for (size_t i = 0; i < pending.size(); ++i) for (const auto& step : steps) {
+            const int x = pending[i].first + step.first, y = pending[i].second + step.second;
+            if (x < 0 || y < 0 || x >= side || y >= side || wet[x + side * y] != 1) continue;
+            wet[x + side * y] = 2;
+            pending.emplace_back(x, y);
+        }
+        if (wet[joint.first + side * joint.second] != 2) return false;
+    }
+    return true;
 }
 
 // Survey wide chords through each sufficiently large island. The same
@@ -232,17 +428,38 @@ void RandomMapGenerator::GenerateIslandRivers()
     std::stable_sort(sites.begin(),sites.end(),[](const CoastSite& a,const CoastSite& b) {
         return std::tie(a.islandArea,a.rank) > std::tie(b.islandArea,b.rank);
     });
+    // Keep the original sea for all river proposals. A pond enclosed in
+    // the island or another river's newly cut mouth is not an ocean exit.
+    std::vector<uint8_t> openSea(island.size());
+    std::vector<XY> sea;
     cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (const auto* cell = cells.Next()) {
         const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
         WorkAt(x,y).data[14] = 0;
+        const XY at{x,y};
+        if (IsWaterTile(cell) && std::any_of(std::begin(directions),std::end(directions),[&](XY d) {
+            const auto next = advance(at,d);
+            return !GetCellAt(next.first,next.second);
+        })) {
+            openSea[index(at)] = 1;
+            sea.push_back(at);
+        }
+    }
+    for (size_t i = 0; i < sea.size(); ++i) for (const auto d : directions) {
+        const auto next = advance(sea[i],d);
+        const auto* cell = GetCellAt(next.first,next.second);
+        if (!cell || openSea[index(next)] || !IsWaterTile(cell)) continue;
+        openSea[index(next)] = 1;
+        sea.push_back(next);
     }
     std::set<int> usedIslands;
     std::vector<XY> tried;
     const int quota = 1 + (waterAmount_ >= 65);
+    const auto originalRandom = rng_;
     for (const auto& site : sites) {
         if (plannedRiverPaths_ >= quota || tried.size() >= 8) break;
-        if (usedIslands.count(site.island) || std::any_of(tried.begin(),tried.end(),[&](XY at) {
+        if (!openSea[index(advance(site.inlet,site.direction,-1))] || usedIslands.count(site.island)
+            || std::any_of(tried.begin(),tried.end(),[&](XY at) {
             return std::abs(at.first-site.inlet.first) + std::abs(at.second-site.inlet.second) < 8;
         })) continue;
         tried.push_back(site.inlet);
@@ -251,12 +468,17 @@ void RandomMapGenerator::GenerateIslandRivers()
         const double angle = std::atan2(-site.direction.second, site.direction.first);
         RiverCourse course;
         const int width = (std::min)(8,3+waterAmount_/17);
-        if (!GenerateRiver(&start,angle,false,&course.stations,nullptr,&course.outlet,width,nullptr,site.length)) continue;
-        DiagLog("ISLAND-RIVER island=%d stations=%zu width=%d",site.island,course.stations.size(),width);
+        const IslandRiverBoundary boundary{island,openSea,site.island,(std::max)(36,site.length/3),2*site.length+24};
+        // A failed shoreline approach should not advance the random stream
+        // for the later cliffs, roads or bases.
+        rng_.Seed(CoordHash(site.inlet.first,site.inlet.second,config_.mapRngSeed ^ 0x610A1u));
+        if (!GenerateRiver(&start, angle, &course.stations, nullptr, &course.outlet, width, nullptr, &boundary)) continue;
+        DiagLog("ISLAND-RIVER island=%d stations=%zu width=%d trials=%zu",site.island,course.stations.size(),width,tried.size());
         riverCourses_.push_back(std::move(course));
         usedIslands.insert(site.island);
         ++plannedRiverPaths_;
     }
+    rng_ = originalRandom;
     if (plannedRiverPaths_ == 0) return;
     riverChannelMask_.resize(island.size(),0);
     cells.Reset(cellSlots_, size_.mapWidth, slotStride_);
@@ -267,29 +489,24 @@ void RandomMapGenerator::GenerateIslandRivers()
 }
 
 bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
-                                       bool isTributary, std::vector<MapGenConnections::XY>* course,
-                                       std::vector<MapGenConnections::XY>* branch, RiverOutlet* outlet, int plannedWidth,
-                                       MapGenConnections::XY* bridgeReach, int coastalReach)
+                                       std::vector<MapGenConnections::XY>* course,
+                                       std::vector<std::vector<XY>>* branches, RiverOutlet* outlet, int plannedWidth,
+                                       MapGenConnections::XY* bridgeReach, const IslandRiverBoundary* islandBoundary, int branchBudget,
+                                       int tributaryLimit, const RiverConfluence* confluence)
 {
     int start;     // packed start cell, low16 = X, high16 = Y
     double angle;  // current flow direction theta (radians)
 
-    // Entry snapshot of the tributary flag (vanilla v78, cached 0x59d520
-    // before any branch): the 5.6 post-processing gate reads THIS value,
-    // not the live parameter - a main river demoted by forking a
-    // tributary still gets the full post-processing, only true tributary
-    // recursions skip it.
-    const bool enteredAsTributary = isTributary;
-    const bool budgetedTrunk = plannedWidth > 0 && !enteredAsTributary;
-    const bool optionalTributary = plannedWidth > 0 && enteredAsTributary;
+    const bool budgetedCourse = plannedWidth > 0;
+    const bool plannedTributaries = branches && course && !islandBoundary && tributaryLimit > 0 && branchBudget >= 180;
     const bool deferWaterfall = course != nullptr;
 
     if (*startXY != 0)
     {
-        // Specified-start branch (tributary recursion, 0x59d7f3): take the
+        // Specified-start branch (0x59d7f3): take the
         // given start cell and angle verbatim, no RNG consumed here.
         // (Vanilla also tests a2[2]; the top-level call passes a zeroed
-        // start struct and tributary calls always pass an on-map cell, so
+        // start struct and surveyed inlets pass an on-map cell, so
         // "*startXY != 0" alone reproduces both vanilla branches.)
         start = *startXY;
         angle = initialAngle;
@@ -370,56 +587,69 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         maxWidthF = 1.0;
     const int maxWidth = (int)maxWidthF;  // F2I64 truncation
     const bool narrowRiver = MapGenControls::NarrowRivers(waterAmount_);
-    const bool budgetedForks = budgetedTrunk && !narrowRiver;
-    const bool narrowMainReach = narrowRiver && course && !enteredAsTributary;
-    // On maps with room for both banks, give the main river a sustained
-    // reach wide enough for a cliff toe and a continuous channel.
-    const bool broadMainReach = !coastalReach && !enteredAsTributary && course && globalOptions_.cliffDensity > 0
-        && waterAmount_ >= 40 && size_.mapWidth * size_.mapHeight >= 13000;
+    const bool narrowMainReach = narrowRiver && course;
+    // Survey the usable banks along the approach to a broad reach. A long
+    // thin map can have less room for it than a compact map of the same area.
+    const auto roomForBroadApproach = [&] {
+        const double dx = std::cos(angle), dy = -std::sin(angle);
+        const int x = start & 0xffff, y = static_cast<uint32_t>(start) >> 16;
+        const int halfWidth = (std::max)(5, plannedWidth / 2) + 10;
+        for (int step = 22; step <= 58; step += 6)
+            for (int bank : {-1, 1}) {
+                const int px = x + static_cast<int>(std::lround(dx * step - dy * bank * halfWidth));
+                const int py = y + static_cast<int>(std::lround(dy * step + dx * bank * halfWidth));
+                const auto* cell = GetCellAt(px,py);
+                if (!cell || IsWaterTile(cell)
+                    || !IsWithinUsableArea({static_cast<int16_t>(px),static_cast<int16_t>(py)},true)) return false;
+            }
+        return true;
+    };
+    const bool broadMainReach = course && globalOptions_.cliffDensity > 0
+        && waterAmount_ >= 40 && roomForBroadApproach();
     const int narrowWidth = 2 + waterAmount_ / 15;
-    const int width = plannedWidth > 0 ? plannedWidth
+    const int nominalWidth = plannedWidth > 0 ? plannedWidth
         : narrowMainReach ? rng_.RandomFloatRange(narrowWidth, narrowWidth + 1)
         : broadMainReach ? rng_.RandomFloatRange(9, (std::max)(12, maxWidth))
         : rng_.RandomFloatRange(1, maxWidth);
-    const bool variableNarrowReach = !coastalReach && narrowMainReach && narrowWidth >= 3;
+    const int width = plannedTributaries && plannedWidth == 0 && nominalWidth > 5 ? nominalWidth - 1 : nominalWidth;
+    const bool variableNarrowReach = narrowMainReach && narrowWidth >= 3;
     const uint32_t widthSeed = CoordHash(start & 0xffff, static_cast<uint32_t>(start) >> 16,
         config_.mapRngSeed ^ 0x76F301Bu);
     const bool wideProfile = MapGenControls::WideRiver(plannedWidth);
-    const int widePeriod = 17 + widthSeed % 9;
-    const auto widthVariation = [](int step, int period, uint32_t seed) {
-        const int sample = step / period;
-        const auto offset = [&](int index) { return static_cast<int>(CoordHash(index, 0, seed) % 5) - 2; };
-        const double t = static_cast<double>(step % period) / period;
-        const double blend = t * t * (3 - 2 * t);
-        return offset(sample) * (1 - blend) + offset(sample + 1) * blend;
-    };
+    const bool unevenPoolSpacing = wideProfile && !islandBoundary && !confluence && course
+        && waterAmount_ < 65 && size_.VisibleCellCount() >= 40000 && NeedsInlandConnections();
+    constexpr int ReachStart = 11, BendStart = 30, BendLength = 20, ReachEnd = 73;
+    double reachTurn = 0;
     const auto sectionWidth = [&](int step, double current) {
         if (!variableNarrowReach && !plannedWidth) return current;
         // Wide pools and constrictions persist for several sections. A
         // smaller, shorter variation keeps their slopes from repeating.
         if (wideProfile) {
-            const int phase = (widthSeed >> 12) % widePeriod;
-            const double sweep = widthVariation(step + phase, widePeriod, widthSeed);
-            const double detail = widthVariation(step, 7, widthSeed ^ 0x61D7u);
-            return (std::max)(5.0, width + sweep * (std::min)(2.35, width * .21) + detail * .25);
+            // Use the original cross-sections until the turn has been
+            // surveyed. Extra pool cuts on a turning corridor can leave
+            // narrow returns where the inner bank already changes course.
+            const bool varySpacing = unevenPoolSpacing && (!broadMainReach || (step > ReachStart && !reachTurn));
+            const double station = varySpacing ? (std::max)(0.0, step
+                + 4 * RiverProfileVariation(step, 27, widthSeed ^ 0x7B8D1u)) : step;
+            return (std::max)(5.0, width + RiverPoolVariation(station,width,widthSeed));
         }
-        const double variation = widthVariation(step, 11, widthSeed);
+        const double variation = RiverProfileVariation(step, 11, widthSeed);
         if (plannedWidth)
             return (std::max)(1.0, width + variation * (std::min)(.75, width * .15));
         return (std::max)(2.0, width + variation + (current - width) * .25);
     };
-    const int minimumLength = optionalTributary ? 24 : 40;
+    constexpr int minimumLength = 40;
 
     // ---- Target length in [35, 125] cells (0x59d901 - 0x59d925) ----
     // Vanilla multiplies by the pre-folded constant 91 * kUnitScale
     // (2.118758857743526e-08); (rand * 91) * kUnitScale here is identical
     // except for a possible 1-ulp difference that cannot flip F2I64.
-    const int targetLength = coastalReach ? coastalReach : rng_.RandomFloatRange(35, 125);
+    const int targetLength = islandBoundary ? islandBoundary->maximumSteps : rng_.RandomFloatRange(35, 125);
 
     // [TEMP DIAG] resolved start and parameters for this attempt.
-    DiagLog("RIVER g=%d start=(%d,%d) angle=%.3f width=%d target=%d tributary=%d",
+    DiagLog("RIVER g=%d start=(%d,%d) angle=%.3f width=%d target=%d%s",
             genCode_, start & 0xFFFF, static_cast<uint32_t>(start) >> 16,
-            angle, width, targetLength, static_cast<int>(isTributary));
+            angle, width, targetLength, confluence ? " confluence" : "");
 
     // ---- Pre-loop state (0x59d940 - 0x59d9a3) ----
     const double theta0 = angle;  // vanilla `number`: the initial flow angle;
@@ -450,38 +680,97 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     int minSection = width, maxSection = width;
     double termRand = 1.0;   // number_5: natural-termination random
     double reachAngle = angle;
-    double reachTurn = 0;
+    double reachDrift = 0;
     bool guidedNarrowReach = false;
-    constexpr int ReachStart = 11, BendStart = 30, BendLength = 20, ReachEnd = 73;
     constexpr double QuarterTurn = 1.5707963267948966;
-    const auto reachHeading = [&](int step, double turn) {
-        const int elapsed = (std::max)(0, (std::min)(BendLength, step - BendStart));
-        return reachAngle + turn * elapsed / BendLength;
+    const double detailWeight = std::clamp((static_cast<double>(size_.VisibleCellCount()) - 20000.0) / 24000.0, 0.0, 1.0);
+    const bool variedBroadReach = broadMainReach && detailWeight >= .5;
+    const int bendStart = variedBroadReach ? BendStart - 3 - static_cast<int>((widthSeed >> 7) % 6) : BendStart;
+    const int bendLength = variedBroadReach ? BendLength + static_cast<int>((widthSeed >> 16) % 8) : BendLength;
+    const int driftLength = std::clamp(4 * width, 24, ReachEnd - bendStart);
+    const double bendSplit = .33 + ((widthSeed >> 4) % 33) * .01;
+    const double secondBend = .45 + ((widthSeed >> 21) % 40) * .01;
+    const auto reachHeading = [&](int step, double turn, double drift = 0.0) {
+        const int elapsed = (std::max)(0, (std::min)(bendLength, step - bendStart));
+        const double t = std::clamp(static_cast<double>(step - bendStart) / driftLength, 0.0, 1.0);
+        if (variedBroadReach) {
+            // Shorten the straight approach to the turn. The surveyed
+            // widening and narrowing can now sit on different shoulders
+            // while the engineered reach keeps its end headings.
+            const double u = static_cast<double>(elapsed) / bendLength;
+            const double turnProgress = u * (.35 + .65 * u * (3 - 2*u));
+            const bool beforeShoulder = t <= bendSplit;
+            const double phase = beforeShoulder ? t / bendSplit : (t - bendSplit) / (1 - bendSplit);
+            const double lobe = 4 * phase * (1 - phase);
+            return reachAngle + turn * turnProgress + drift * lobe * (beforeShoulder ? 1 : -secondBend);
+        }
+        // The second harmonic has the same anchored end headings as the
+        // long bend and adds local curvature without consuming RNG draws.
+        return reachAngle + turn * elapsed / BendLength
+            + drift * (std::sin(4 * QuarterTurn * t) + .35 * detailWeight * std::sin(8 * QuarterTurn * t));
     };
-    const auto roomForBentReach = [&](double turn) {
-        if (reachAngle + turn < angleLo || reachAngle + turn > angleHi) return false;
+    const auto roomForBentReach = [&](double turn, double drift = 0.0) {
+        if (reachAngle + turn - std::abs(drift) < angleLo || reachAngle + turn + std::abs(drift) > angleHi)
+            return false;
         double x = cx, y = cy;
         // Check the water corridor plus enough adjoining ground to fit the
         // native upper banks. The first few approach cells are at the rim.
         for (int step = ReachStart; step < ReachEnd; ++step) {
             const int section = wideProfile ? static_cast<int>(sectionWidth(step, width) + .5) : width;
             const int bankMargin = section / 2 + 12;
-            const double heading = reachHeading(step, turn);
+            const double heading = reachHeading(step, turn, drift);
+            if (detailWeight > 0.0 && (heading < angleLo || heading > angleHi)) return false;
             const double dx = std::cos(heading), dy = std::sin(heading);
-            if (step >= BendStart - 8) for (int side : {-1, 1}) {
+            if (step >= bendStart - 8) for (int side : {-1, 1}) {
                 const int sx = F2I64(x + side * bankMargin * dy);
                 const int sy = F2I64(y + side * bankMargin * dx);
                 if (!CellExists(sx, sy)
                     || !IsWithinUsableArea({static_cast<int16_t>(sx), static_cast<int16_t>(sy)}, true)) return false;
+                // The added drift must have dry banks, not merely fall
+                // inside the playable diamond. Existing turn fits keep their
+                // original survey and fallback behavior.
+                if (detailWeight > 0.0 && drift != 0.0 && IsWaterTile(GetCellAt(sx, sy))) return false;
             }
             x += dx;
             y -= dy;
         }
         return true;
     };
+    // A locally surveyed offset for broad budgeted rivers that could not
+    // reserve the long guided reach. The macro walk and its RNG stay intact.
+    double localBend = 0.0;
+    const bool localBroadBends = detailWeight > 0.0 && plannedWidth >= 8
+        && !islandBoundary && course && !narrowRiver && !broadMainReach;
+    // The tighter channel has little excess width for a bank to bend on
+    // its own. After the native approach, give that centerline room to turn.
+    const bool narrowTransit = !islandBoundary && !confluence && course && plannedWidth >= 4 && width <= 7
+        && waterAmount_ < 40 && detailWeight > .5 && NeedsInlandConnections() && !NeedsHighwayCliffCrossing();
+    const bool varyAfterApproach = narrowTransit || (unevenPoolSpacing && broadMainReach && width <= 10
+        && NeedsHighwayCliffCrossing());
+    int sweepStart = 0, sweepLength = 0, sweepSide = 1;
     struct DraftCell { MapCell* cell; int tile; int frame; };
-    std::vector<DraftCell> tributaryWrites;
+    std::vector<DraftCell> draftWrites;
+    const bool draft = islandBoundary || confluence;
+    // The new bed has a temporary mark so an unsuccessful confluence can
+    // be undone without affecting the trunk or an earlier tributary.
+    const int activeCode = genCode_ + (confluence != nullptr);
     bool reachedOuterWater = false;
+    bool joinedTrunk = false;
+    const XY inlet{start & 0xffff, static_cast<uint32_t>(start) >> 16};
+    const XY target = confluence ? confluence->trunk[confluence->station] : XY{};
+    const int joinRadius = (std::max)(15, width * 2);
+    const auto distanceSquared = [](XY a, XY b) {
+        const int dx = a.first - b.first, dy = a.second - b.second;
+        return dx * dx + dy * dy;
+    };
+    const int side = size_.workSide;
+    const auto isOpenSea = [&](int x, int y) {
+        return x >= 0 && x < side && y >= 0 && y < side && islandBoundary->openSea[x + side*y];
+    };
+    const auto nearConfluence = [&](XY at) {
+        const int reach = joinRadius + (std::max)(3, width);
+        return distanceSquared(at, target) <= reach * reach;
+    };
     int    deltaCount = 0;   // v83 (init 0x59d537): river-mouth deltas placed
                              // by this river - the trigger caps it at 1; the
                              // post-loop phases read it too (canyon / rollback
@@ -490,25 +779,109 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     // ---- Main loop (0x59d9a3 - 0x59e18d): all steps (1) - (8) implemented ----
     do
     {
+        if (confluence && steps == confluence->maximumSteps) break;
         // (1) Center diamond check (0x59d9a3 - 0x59da03): the center cell
         //     (F2I64(cx), F2I64(cy)) must be a valid diamond cell; the four
         //     asm branches (x+y <= W', |x-y| >= W' twice, x+y > W'+2H') plus
         //     the alive test all jump past the loop.
         if (!CellExists(F2I64(cx), F2I64(cy)) || !alive)
             break;
-        if (coastalReach) {
+        if (islandBoundary) {
+            if (steps == islandBoundary->maximumSteps) break;
             const int x = F2I64(cx), y = F2I64(cy);
             if (IsWaterTile(GetCellAt(x, y)) && WorkAt(x, y).data[14] != genCode_) {
-                reachedOuterWater = WorkAt(x, y).data[14] == 0;
+                const int chord = islandBoundary->minimumChord;
+                reachedOuterWater = isOpenSea(x,y) && distanceSquared(inlet,{x,y}) >= chord*chord;
                 break;
             }
-            if (steps > coastalReach + 16) break;
         }
 
+        const double macroX = cx, macroY = cy;
+        double localX = 0.0, localY = 0.0;
+        if (varyAfterApproach && steps >= (std::max)(narrowTransit ? 32 : ReachEnd + 8, sweepStart + sweepLength + 6)
+            && course->size() >= 8) {
+            const bool alongX = std::abs(std::cos(angle)) >= std::abs(std::sin(angle));
+            const auto lateral = [alongX](XY at) { return alongX ? at.second : at.first; };
+            const auto recent = course->end() - 8;
+            const auto [lo, hi] = std::minmax_element(recent, course->end(),
+                [&](XY a, XY b) { return lateral(a) < lateral(b); });
+            if (lateral(*hi) - lateral(*lo) <= 1) {
+                // Put a sweep in a measured straight reach beyond the
+                // engineered crossing. Its length and side come from this
+                // part of the bed rather than an alternating cycle.
+                const auto rank = CoordHash(steps, width, widthSeed);
+                sweepStart = steps;
+                sweepLength = 17 + static_cast<int>(rank % 13);
+                sweepSide = rank & 0x40u ? 1 : -1;
+            }
+        }
+        const bool sweeping = varyAfterApproach && sweepLength && steps < sweepStart + sweepLength;
+        if ((localBroadBends && steps >= 12) || sweeping || (varyAfterApproach && localBend != 0)) {
+            // Survey both banks plus the maximum displacement before moving
+            // the section. A short bounded taper avoids sudden jumps when a
+            // previously clear corridor reaches water or the playable rim.
+            const double nx = std::sin(angle), ny = std::cos(angle);
+            const int margin = width / 2 + (confluence ? 5 : narrowTransit ? 7 : 10);
+            bool room = true;
+            for (int side : {-1, 1}) for (int extra : {0, 2}) {
+                const int x = F2I64(cx + side * (margin + extra) * nx);
+                const int y = F2I64(cy + side * (margin + extra) * ny);
+                const auto* cell = GetCellAt(x, y);
+                if (!cell || !IsWithinUsableArea({static_cast<int16_t>(x),static_cast<int16_t>(y)},true)
+                    || (IsWaterTile(cell) && WorkAt(x,y).data[14] != activeCode)) room = false;
+            }
+            const int period = sweeping ? sweepLength : confluence ? 26 : 32;
+            const double t = sweeping ? static_cast<double>(steps - sweepStart) / period
+                : static_cast<double>((steps - 12) % period) / period;
+            const double envelope = std::sin(3.141592653589793 * t);
+            const double detail = std::sin(2.0 * 3.141592653589793 * t);
+            const int sign = sweeping ? sweepSide : ((steps - 12) / period + (widthSeed & 1)) % 2 ? 1 : -1;
+            const double amplitude = sweeping ? 2.6 : confluence ? 1.9 : 1.5;
+            const double target = room && (sweeping || localBroadBends)
+                ? sign * detailWeight * amplitude * envelope * envelope * (1.0 + .3 * detail) : 0.0;
+            localBend += std::clamp(target - localBend, -.2, .2);
+            localX = localBend * nx;
+            localY = localBend * ny;
+            const int shiftedX = F2I64(cx + localX), shiftedY = F2I64(cy + localY);
+            const auto* shifted = GetCellAt(shiftedX, shiftedY);
+            if (!shifted || (IsWaterTile(shifted) && WorkAt(shiftedX,shiftedY).data[14] != activeCode)) {
+                localBend = localX = localY = 0.0;
+            }
+            cx += localX;
+            cy += localY;
+        }
+        const XY stationCell{F2I64(cx), F2I64(cy)};
         if (course) {
-            const MapGenConnections::XY center{F2I64(cx), F2I64(cy)};
-            if (course->empty() || course->back() != center)
-                course->push_back(center);
+            if (course->empty() || course->back() != stationCell)
+                course->push_back(stationCell);
+        }
+        if (confluence) {
+            const auto crossing = confluence->bridgeReach;
+            if (crossing.first >= 0 && distanceSquared(stationCell, crossing) < 13 * 13) break;
+            if (nearConfluence(stationCell) && WorkAt(stationCell.first, stationCell.second).data[14] == genCode_
+                && IsWaterTile(GetCellAt(stationCell.first, stationCell.second))) {
+                const auto& trunk = confluence->trunk;
+                const size_t station = confluence->station;
+                const size_t span = 2 * joinRadius;
+                size_t nearest = trunk.size();
+                int best = 5;
+                for (size_t i = station > span ? station - span : 0;
+                    i < (std::min)(station + span + 1, trunk.size()); ++i) {
+                    const XY joint = trunk[i];
+                    const int distance = distanceSquared(stationCell, joint);
+                    if (distance >= best || distanceSquared(joint, target) > joinRadius * joinRadius
+                        || distanceSquared(inlet, joint) < confluence->minimumChord * confluence->minimumChord) continue;
+                    const auto* cell = GetCellAt(joint.first, joint.second);
+                    if (!cell || !IsWaterTile(cell) || WorkAt(joint.first, joint.second).data[14] != genCode_) continue;
+                    nearest = i;
+                    best = distance;
+                }
+                if (nearest != trunk.size()) {
+                    if (course->back() != trunk[nearest]) course->push_back(trunk[nearest]);
+                    joinedTrunk = true;
+                    break;
+                }
+            }
         }
 
         // (2) Cross-section carve (0x59da10 - 0x59dc93): one row of cells
@@ -523,6 +896,7 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         double sinT = std::sin(angle);
         double cosT = std::cos(angle);
         int count = F2I64(sectionWidth(steps, curWidth) + 0.5);
+        if (islandBoundary && width <= 5 && steps < 8) count += steps < 4 ? 4 : 2;
         if (wideProfile) {
             minSection = steps == 0 ? count : (std::min)(minSection, count);
             maxSection = steps == 0 ? count : (std::max)(maxSection, count);
@@ -573,23 +947,24 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
                 }
                 else
                 {
-                    carve = (mark == genCode_);   // own pass: re-carve
+                    carve = (mark == activeCode);   // own pass: re-carve
                 }
                 // The initial island shoreline has not been tiled yet. A
                 // river section may overlap the sea at its mouth.
-                const bool atSea = coastalReach && mark == 0 && IsWaterTile(cell);
+                const bool atSea = islandBoundary && mark == 0 && isOpenSea(X,Y);
+                const bool atTrunk = confluence && mark == genCode_ && IsWaterTile(cell) && nearConfluence(stationCell);
 
-                if (carve)
+                if (carve && (!islandBoundary || islandBoundary->landOwner[X + side*Y] == islandBoundary->island))
                 {
                     // 0x59dbad - 0x59dc10: stamp the generation code,
                     // flatten and set the water base tile
-                    if ((optionalTributary || coastalReach) && mark == 0)
-                        tributaryWrites.push_back({cell, cell->IsoTileTypeIndex, cell->Height});
-                    wc.data[14] = genCode_;
+                    if (draft && mark == 0)
+                        draftWrites.push_back({cell, cell->IsoTileTypeIndex, cell->Height});
+                    wc.data[14] = activeCode;
                     cell->Height = 0;
                     cell->IsoTileTypeIndex = WaterFillTile();
                 }
-                else if (!atSea)
+                else if (!atSea && !atTrunk)
                 {
                     // 0x59dc12: the mark belongs to another (older) water
                     // pass -> pollution; the whole attempt fails, but the
@@ -607,6 +982,8 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
             if (F2I64(py) != Y) yCollinear = false;   // 0x59dc4b-5f: y step
                                                       // crossed a boundary
         }
+        if (confluence && draftWrites.size() + course->size() / 2 > static_cast<size_t>(confluence->waterBudget))
+            break;
 
         // Post-section collinearity resolve (0x59dc7d - 0x59dca1): the flag
         // on the section's dominant axis is always dropped - |sinT| >=
@@ -629,7 +1006,7 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         // Recorded production courses defer waterfalls until their source
         // and outlet can both be checked on the completed water surface.
         if (!deferWaterfall && MapGenControls::AllowsWaterfalls(globalOptions_.cliffDensity)
-            && !narrowRiver && !isTributary && (xCollinear || yCollinear) && deltaCount < 1)
+            && !narrowRiver && (xCollinear || yCollinear) && deltaCount < 1)
         {
             // Angle-drift gate (0x59dccb - 0x59dcf6): the drift is truncated
             // to an integer first, then compared against pi/4 - an integer
@@ -680,80 +1057,15 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         //     failure jumps land exactly here, and when a delta fired this
         //     step the advance adds on top of the 12-cell mouth jump
         //     GenerateDelta applied through the cx/cy pointers.
+        if (localBroadBends) {
+            cx = macroX;
+            cy = macroY;
+        }
         cx += cosT;
         cy -= sinT;
 
-        // (5) Tributary fork (0x59de44 - 0x59dfa2). The Random() roll is
-        //     consumed EVERY step, before the 1% gate (asm 0x59de44: the
-        //     call precedes all four tests) - that keeps the stream aligned
-        //     even on steps where every gate fails. Gates, in asm order:
-        //     roll < 0.01, river still alive, not a tributary, no delta
-        //     placed yet (asm 0x59de60 - 0x59de92: zero-extended fild,
-        //     fmul dbl_7ED898, fcomp 0.01 - no boundary ambiguity).
-        double forkRoll = rng_.Unit();
-        if (!coastalReach && forkRoll < 0.01 && alive && !isTributary && deltaCount == 0
-            && (!budgetedForks || (width >= 4 && steps >= 20)))
-        {
-            // Demote this river (asm 0x59dea5: a4 = 1): after one fork it
-            // can neither fork again nor place a delta, and the pending
-            // post-loop phases will treat it as non-top-level.
-            isTributary = true;
-
-            // Branch angle window (asm 0x59de98 - 0x59dee4), all constants
-            // read from the binary:
-            //   center = theta + pi/2    (dbl_7E2820 = 1.5707963267948966)
-            //   lo     = theta + pi/6    (dbl_7EDA28 = 0.5235987755982988)
-            //   hi     = theta + 5*pi/6  (dbl_7EDA08 = 2.6179938779914944)
-            //   sigma  = pi/6            (inline 0x3FE0C152382D7365)
-            // The window is centered on theta + pi/2: the tributary leaves
-            // the main channel at a right-ish angle (60..120 degrees off
-            // the current flow, always the same rotational side).
-            double branchCenter = angle + 1.5707963267948966;
-            double branchLo     = angle + 0.5235987755982988;
-            double branchHi     = angle + 2.6179938779914944;
-            double branchSigma  = 0.5235987755982988;
-
-            // Degenerate-window fallback (asm 0x59dee8 - 0x59df34):
-            // recenter on the midpoint, sigma = half-width. Unreachable
-            // here (pi/6 < pi/3) but kept verbatim.
-            if (branchCenter - branchSigma > branchHi
-                || branchCenter + branchSigma < branchLo)
-            {
-                branchSigma = (branchHi - branchLo) * 0.5;
-                branchCenter = branchSigma + branchLo;
-            }
-
-            // Gaussian rejection sampling (asm 0x59df38 - 0x59df6c) - the
-            // same nested do-while shape as the automatic-mode angle.
-            double branchAngle;
-            do
-            {
-                do
-                {
-                    branchAngle = rng_.Gaussian() * branchSigma + branchCenter;
-                } while (branchAngle < branchLo);
-            } while (branchAngle > branchHi);
-
-            // Tributary start (asm 0x59df6e - 0x59df89): F2I64 of the raw
-            // post-walk section coordinates - one full step PAST the last
-            // carved cell (the delta trigger instead uses px - sinT, the
-            // last carved cell itself). Packed through 16-bit words, so an
-            // off-map start keeps its sign bits and fails the callee's
-            // diamond check.
-            int branchStart = (F2I64(px) & 0xFFFF) | ((F2I64(py) & 0xFFFF) << 16);
-
-            // The legacy walk tied the fork's success to that of the main
-            // river. On a budgeted course the fork shares the native shore
-            // pass when it fits, and the trunk survives when it has no room.
-            const bool forked = GenerateRiver(&branchStart, branchAngle, true, branch, nullptr, nullptr,
-                budgetedForks ? (std::min)(3, width / 3) : 0);
-            if (!forked && branch) branch->clear();
-            if (!budgetedForks) alive = forked;
-            DiagLog("RIVER-FORK step=%d start=(%d,%d) angle=%.3f result=%d",
-                    steps, branchStart & 0xFFFF,
-                    static_cast<uint32_t>(branchStart) >> 16,
-                    branchAngle, static_cast<int>(forked));
-        }
+        // Keep the trunk's jitter in step with the original river walk.
+        rng_.Unit();
 
         // (6) Angle jitter (0x59dfab - 0x59e084): once more than 5 cells
         //     have been advanced, every step adds a gaussian delta to the
@@ -790,7 +1102,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
                 } while (jitter < relLo);
             } while (jitter > relHi);
             angle += jitter;   // 0x59e084
-            if (coastalReach) angle += (theta0 - angle) * .42;
         }
 
         // Fit a sustained reach between native shore headings. A wide reach
@@ -798,7 +1109,10 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         if ((broadMainReach || variableNarrowReach) && steps == ReachStart) {
             const double cardinal = std::round(angle / QuarterTurn) * QuarterTurn;
             reachAngle = (std::max)(angleLo, (std::min)(angleHi, cardinal));
-            guidedNarrowReach = variableNarrowReach && globalOptions_.cliffDensity > 0
+            // Align a real inland valley for its ramps and crossings. A
+            // one- or two-cell budget remainder and an island outlet can
+            // keep the natural heading without reserving a long straight.
+            guidedNarrowReach = variableNarrowReach && width >= 3 && !islandBoundary && globalOptions_.cliffDensity > 0
                 && reachAngle == cardinal && roomForBentReach(0);
             if (guidedNarrowReach)
                 DiagLog("RIVER narrow valley reach start=(%d,%d) heading=%.3f", F2I64(cx), F2I64(cy), cardinal);
@@ -812,9 +1126,15 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
                 if (reachTurn) DiagLog("RIVER planned bend start=(%d,%d) from=%.3f to=%.3f width=%d",
                     F2I64(cx), F2I64(cy), reachAngle, reachAngle + reachTurn, width);
             }
+            if ((broadMainReach || (guidedNarrowReach && detailWeight > 0.0)) && !reachTurn) {
+                const double preferred = (bendRank & 1 ? 1.0 : -1.0) * (0.31 + (bendRank >> 8) % 13 / 100.0)
+                    * (broadMainReach ? 1.0 : detailWeight);
+                if (roomForBentReach(0, preferred)) reachDrift = preferred;
+                else if (roomForBentReach(0, -preferred)) reachDrift = -preferred;
+            }
         }
         if ((broadMainReach || guidedNarrowReach) && steps >= ReachStart && steps < ReachEnd)
-            angle += (reachHeading(steps, reachTurn) - angle) * (steps < 16 ? 0.65 : 0.99);
+            angle += (reachHeading(steps, reachTurn, reachDrift) - angle) * (steps < 16 ? 0.65 : 0.99);
 
         // (7) Width jitter (0x59e08f - 0x59e15c): the same gaussian-window
         //     scheme with sigma = 0.5 around the CURRENT width, clamped by
@@ -856,7 +1176,7 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         //     would hang on Generate.
         termRand = rng_.Unit();
         ++steps;
-    } while (budgetedTrunk || termRand >= 0.005 || ((broadMainReach || guidedNarrowReach) && steps <= ReachEnd)
+    } while (budgetedCourse || termRand >= 0.005 || ((broadMainReach || guidedNarrowReach) && steps <= ReachEnd)
         || (narrowMainReach && steps < minimumLength));
 
     // [TEMP DIAG] main loop exited: advanced cells, live flag, last 0.5% roll.
@@ -874,24 +1194,66 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     if (steps < minimumLength)
         alive = false;   // 0x59e1ad
 
-    if (optionalTributary || coastalReach) {
-        // Each branch owns only its newly carved ground. The island's
-        // channel must reach the sea before the common shore pass paints it.
-        if (coastalReach) {
-            alive = alive && reachedOuterWater;
-            if (alive && outlet) *outlet = {{F2I64(cx), F2I64(cy)}, false};
-        }
-        if (!alive) {
-            for (const auto& write : tributaryWrites) {
+    if (draft) {
+        alive = alive && (confluence ? joinedTrunk : reachedOuterWater);
+        if (alive && islandBoundary) {
+            const XY mouth{F2I64(cx), F2I64(cy)};
+            const auto nearMouth = [&](XY at, XY end) {
+                return (std::max)(std::abs(at.first - end.first),std::abs(at.second - end.second)) <= width + 5;
+            };
+            bool openInlet = false, openOutlet = false;
+            for (const auto& write : draftWrites) {
                 const int x = write.cell->MapCoords & 0xffff;
                 const int y = static_cast<uint32_t>(write.cell->MapCoords) >> 16;
-                WorkAt(x, y).data[14] = 0;
+                const bool touchesSea = isOpenSea(x-1,y) || isOpenSea(x+1,y) || isOpenSea(x,y-1) || isOpenSea(x,y+1);
+                const bool nearSea = touchesSea || isOpenSea(x-2,y) || isOpenSea(x+2,y)
+                    || isOpenSea(x,y-2) || isOpenSea(x,y+2);
+                if (!nearSea) continue;
+                const bool atInlet = nearMouth({x,y},inlet), atOutlet = nearMouth({x,y},mouth);
+                // The shared river walk may turn toward any coast. Leave a
+                // continuous collar between the channel and adjoining sea.
+                if (!atInlet && !atOutlet) { alive = false; break; }
+                openInlet |= atInlet && touchesSea;
+                openOutlet |= atOutlet && touchesSea;
+            }
+            alive &= openInlet && openOutlet;
+        }
+        if (islandBoundary) DiagLog("ISLAND-RIVER-DRAFT steps=%d sea-exit=%d bed=%zu accepted=%d",
+            steps,static_cast<int>(reachedOuterWater),draftWrites.size(),static_cast<int>(alive));
+        if (alive && outlet) *outlet = {{F2I64(cx), F2I64(cy)}, false};
+        if (alive && islandBoundary && course && course->size() >= 55) {
+            // Survey the long bank in the raw bed. Keep both sea mouths
+            // and shape the dry/wet mask before native shoreline fitting.
+            const auto wet = [&](XY at) {
+                const auto* cell = GetCellAt(at.first, at.second);
+                return cell && IsWaterTile(cell) && WorkAt(at.first, at.second).data[14] == activeCode;
+            };
+            const auto dry = [&](XY at) {
+                const auto* cell = GetCellAt(at.first, at.second);
+                return cell && IsPlaceholderTile(cell) && !WorkAt(at.first, at.second).data[14]
+                    && islandBoundary->landOwner[at.first + side * at.second] == islandBoundary->island;
+            };
+            const auto pools = MapGenLandformOutline::PlanRiverBankPools({course},
+                {inlet,{F2I64(cx),F2I64(cy)}},width,10,22,widthSeed,wet,dry,CoordHash,2,true);
+            const int water = WaterFillTile();
+            for (const auto at : pools) {
+                auto* cell = GetCellAt(at.first, at.second);
+                WorkAt(at.first, at.second).data[14] = activeCode;
+                cell->IsoTileTypeIndex = water;
+                cell->Height = 0;
+            }
+            if (!pools.empty()) DiagLog("ISLAND-RIVER-BANK-PLAN generation=%d cells=%zu",genCode_,pools.size());
+        }
+        for (const auto& write : draftWrites) {
+            const int x = write.cell->MapCoords & 0xffff;
+            const int y = static_cast<uint32_t>(write.cell->MapCoords) >> 16;
+            if (confluence || !alive) WorkAt(x, y).data[14] = alive ? genCode_ : 0;
+            if (!alive) {
                 write.cell->IsoTileTypeIndex = write.tile;
                 write.cell->Height = write.frame;
             }
-        } else {
-            usedWaterCells_ += steps;
         }
+        if (alive) usedWaterCells_ += confluence ? static_cast<int>(draftWrites.size()) : steps;
         return alive;
     }
 
@@ -924,13 +1286,62 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         *outlet = {course->back(), false};
 
     // ---- 5.6 Top-level post-processing (0x59e241 - 0x59e307) ----
-    // Three-stage pipeline, top-level rivers only (entry-snapshot gate,
-    // see enteredAsTributary above), and only while still alive.
-    if (!enteredAsTributary && alive)
+    // Three-stage pipeline for the completed inland river network.
+    if (alive)
     {
-        if (bridgeReach && course && budgetedTrunk && globalOptions_.cliffDensity >= 75
-            && ElevatedBridgeBankRows() > 0)
+        const bool inlandLinks = NeedsInlandConnections();
+        std::vector<XY> crossings;
+        if (bridgeReach && course && budgetedCourse
+            && (inlandLinks || (globalOptions_.cliffDensity >= 75 && ElevatedBridgeBankRows() > 0))) {
             *bridgeReach = ReserveRiverBridgeReach(*course);
+            if (bridgeReach->first >= 0) crossings.push_back(*bridgeReach);
+        }
+        if (plannedTributaries)
+            CarveRiverTributaries(*course, width, branchBudget, tributaryLimit,
+                bridgeReach ? *bridgeReach : XY{-1, -1}, *branches);
+        if (inlandLinks && branches)
+            for (const auto& branch : *branches) {
+                const auto crossing = ReserveRiverBridgeReach(branch);
+                if (crossing.first >= 0) crossings.push_back(crossing);
+            }
+        // Keep the transverse bridge's surveyed banks. A wide, long
+        // course still has room beyond those approaches for uneven pools.
+        const bool pavedCrossing = NeedsHighwayCliffCrossing();
+        const bool longBanks = !reachTurn && plannedWidth >= 8 && course && course->size() >= 200
+            && waterAmount_ >= 45 && waterAmount_ < 65 && size_.VisibleCellCount() >= 40000;
+        const bool protectedCrossing = longBanks && !crossings.empty();
+        if (plannedWidth >= 6 && course && branches && detailWeight >= .5 && (!pavedCrossing || protectedCrossing)) {
+            const int water = WaterFillTile();
+            const auto wet = [&](XY at) {
+                const auto* cell = GetCellAt(at.first,at.second);
+                return cell && cell->IsoTileTypeIndex == water && WorkAt(at.first,at.second).data[14] == genCode_;
+            };
+            const auto dry = [&](XY at) {
+                const auto* cell = GetCellAt(at.first,at.second);
+                return cell && IsPlaceholderTile(cell) && !WorkAt(at.first,at.second).data[14]
+                    && IsWithinUsableArea({static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)},true);
+            };
+            std::vector<const std::vector<XY>*> courses{course};
+            for (const auto& branch : *branches) courses.push_back(&branch);
+            const bool longWideRiver = inlandLinks && waterAmount_ >= 60 && waterAmount_ < 70
+                && size_.VisibleCellCount() >= 40000 && course->size() >= 180;
+            // On smaller water budgets the main course can still be long.
+            // Follow its stepped banks when there is dry room for a pool.
+            const bool steppedBank = inlandLinks && !pavedCrossing && !reachTurn && waterAmount_ < 40
+                && size_.VisibleCellCount() >= 40000 && course->size() >= 160;
+            const int landing = pavedCrossing ? 9 : inlandLinks ? 3 : 5;
+            const int reach = longWideRiver ? 22 : longBanks ? 14 : 16;
+            const int drift = longWideRiver || steppedBank ? 2 : longBanks ? 3 : 0;
+            const auto pools = MapGenLandformOutline::PlanRiverBankPools(courses,crossings,width,
+                landing,reach,widthSeed,wet,dry,CoordHash,drift);
+            for (const auto at : pools) {
+                auto* cell = GetCellAt(at.first,at.second);
+                WorkAt(at.first,at.second).data[14] = genCode_;
+                cell->IsoTileTypeIndex = water;
+                cell->Height = 0;
+            }
+            if (!pools.empty()) DiagLog("RIVER-BANK-POOLS generation=%d wet-cells=%zu",genCode_,pools.size());
+        }
         // Stage 1 - four full-map smoothing passes (0x59e267): repairs the
         // water cells stamped with the current generation code; failure
         // kills the river.
@@ -981,7 +1392,6 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     //   v74[0]      canyon flag (the slot also carries the river-mouth Y)
     //   v83         deltaCount
     //   v73         alive
-    //   v78 = a4    enteredAsTributary
     //   this[195]   baseLevel_
     //   this[193]   usedWaterCells_
     //   n0x7D_1     steps
@@ -993,7 +1403,7 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
     // map (cross-referenced with the "first river wins" rule).
     const bool canyonGate = (deltaCount != 0 || !alive || baseLevel_ != 4);
 
-    if (!canyonGate && !enteredAsTributary)
+    if (!canyonGate)
     {
         // 0x59e358: one main-RNG draw normalised to [0,1) - the asm is
         // Random() * 1/(2^32-1), i.e. R250Random::Unit().
@@ -1032,55 +1442,14 @@ bool RandomMapGenerator::GenerateRiver(int* startXY, double initialAngle,
         }
     }
 
-    // LABEL_138 (0x59e482) - both of its entry edges (the blocked gate and the
-    // canyon attempt) are top-level only. A tributary reaches LABEL_142/143
-    // instead, and one whose gate passed goes straight to LABEL_147.
-    if (!enteredAsTributary)
-    {
-        // LABEL_142 when dead: v64 = (deltaCount <= 0) -> LABEL_143 -> LABEL_147
-        // -> LABEL_151, i.e. always a rollback for a dead top-level river.
-        if (!alive)
-            return RollbackRiver(genCode_, deltaCount);
-
-        // 0x59e484: v64 = (v83 <= 0).
-        if (deltaCount == 0)
-        {
-            // 0x59e490: riverside expansion, skipped when the canyon just ran.
-            if (!canyonLifted)
-            {
-                alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 0, 0);
-                if (!alive)
-                    return RollbackRiver(genCode_, deltaCount);  // LABEL_146/147
-            }
-        }
-        else
-        {
-            // 0x59e4f7: delta present, so the ring is lifted by baseLevel_.
-            alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 1, baseLevel_);
-            if (!alive)
-                return RollbackRiver(genCode_, deltaCount);
-        }
-    }
-    else if (canyonGate)
-    {
-        // LABEL_142/143 for a tributary. deltaCount is always 0 here - the
-        // delta trigger (0x59dcfc) is trunk-only - so this normally stops at
-        // LABEL_147 with no expansion; the branch below keeps the delta case
-        // 1:1 anyway.
-        if (!alive)
-            return RollbackRiver(genCode_, deltaCount);      // LABEL_151
-        if (deltaCount > 0)
-        {
-            alive = ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, 1, baseLevel_);
-            if (!alive)
-                return RollbackRiver(genCode_, deltaCount);
-        }
-    }
-    // else: tributary with a passing gate -> LABEL_147 directly.
-
-    // LABEL_147 (0x59e508) - budget tail.
     if (!alive)
         return RollbackRiver(genCode_, deltaCount);
+    if (!canyonLifted && !ExpandWaterBody(genCode_, 2, 0, 0, 512, 512, deltaCount > 0, deltaCount > 0 ? baseLevel_ : 0))
+        return RollbackRiver(genCode_, deltaCount);
+    if (branches && !RiverTributariesIntact(*branches)) {
+        DiagLog("RIVER-TRIBUTARY shore split g=%d count=%zu", genCode_, branches->size());
+        return RollbackRiver(genCode_, deltaCount);
+    }
     if (canyonLifted)
         baseLevel_ += 4;                                    // 0x59e512
     usedWaterCells_ += steps;                               // 0x59e525
@@ -1802,10 +2171,13 @@ bool RandomMapGenerator::BuildWaterfallMouth(int x, int y, int family, int inter
     const auto opening = [&](int start, int span) {
         const int end = start + span - 2;
         stamp(waterfall + (horizontal ? 0 : 3), start, 0, low);
+        // Each alternating pair covers three cells. Start with the single on
+        // spans that need one extra cell between the caps.
+        int length = (span - 4) % 3 == 1 ? 1 : 2;
         for (int u = start + 2; u < end;) {
-            const int length = (std::min)(2, end - u);
             stamp(waterfall + length, u, 0, low);
             u += length;
+            length = 3 - length;
         }
         stamp(waterfall + (horizontal ? 3 : 0), end, 0, low);
     };
@@ -2083,11 +2455,19 @@ bool RandomMapGenerator::BuildWaterfallMouth(int x, int y, int family, int inter
 // Add a modest number of falls at real narrow river necks. Removing the
 // proposed cross-section must disconnect two water reaches; lifting a small
 // upstream reach cannot introduce a height seam in a still-connected lake.
-int RandomMapGenerator::UpstreamBankRadius(int x,int y,int bank,uint32_t seed) const
+int RandomMapGenerator::UpstreamBankRadius(int x,int y,int bank,uint32_t seed,int aboveMouth) const
 {
     const uint32_t salt = seed ^ (bank ? 0xB417u : 0x61A5u);
     const int noise = ShapeNoise(x, y, 15, salt) + ShapeNoise(x, y, 31, salt ^ 0x72Bu) / 3;
-    return (std::max)(3, (std::min)(15, 8 + noise / 13));
+    // Keep the mouth's bearing surface and vary the optional shelf beyond
+    // it. The same profile supplies the single fall and the chain planner.
+    const auto roll = CoordHash(bank,17,seed);
+    const int first = 9+static_cast<int>((roll>>11)%8);
+    const int length = 19+static_cast<int>((roll>>17)%17);
+    const int depth = 4+static_cast<int>((roll>>25)%5);
+    const MapGenLandformOutline::BankProfile profile(roll);
+    const int fold = static_cast<int>(std::lround(depth*profile.At(static_cast<double>(aboveMouth-first)/length)));
+    return std::clamp(8+noise/13+(roll&1 ? fold : -fold),3,15);
 }
 
 bool RandomMapGenerator::IsRiverFallWater(const MapCell* cell) const
@@ -2098,11 +2478,17 @@ bool RandomMapGenerator::IsRiverFallWater(const MapCell* cell) const
     return IsShoreTile(cell) && frame && (frame->terrainType == 9 || frame->terrainType == 10);
 }
 
-bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt, RiverFallPlan& plan, const RiverCourse* course)
+bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt, RiverFallPlan& plan,
+    const RiverCourse* course, bool longReach)
 {
     if (course && (course->stations.empty() || course->outlet.at.first < 0)) return false;
     const int side = size_.workSide;
     const int x = site.x, y = site.y, width = site.width, family = site.family;
+    const auto reject = [&]([[maybe_unused]] const char* reason) {
+        if (longReach && course)
+            DiagLog("WATERFALL-SITE origin=%d,%d width=%d family=%d rejected=%s",x,y,width,family,reason);
+        return false;
+    };
     const bool horizontal = family >= 2, front = (family % 2) == 0;
     const int depth = front ? 4 : 2;
     const auto point = [&](int u, int v) {
@@ -2117,37 +2503,48 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
         if(!c || c->Level!=low || c->SlopeIndex || IsCliffFamilyTile(c) || IsRampArtCell(c)
             || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
             || (!IsPlaceholderTile(c) && !IsGreenGroundTile(c) && !IsWaterTile(c) && !IsShoreTile(c))
-            || c->IsoTileTypeIndex==waterTileIndex_+6 || c->IsoTileTypeIndex==waterTileIndex_+7 || c->IsoTileTypeIndex==waterTileIndex_+13){valid=false;break;}
+            || c->IsoTileTypeIndex==waterTileIndex_+6 || c->IsoTileTypeIndex==waterTileIndex_+7 || c->IsoTileTypeIndex==waterTileIndex_+13)
+            return reject("occupied-mouth");
         if (v < 0 || v >= depth) {
             // A broad river can flare or pinch before and after the crest.
             // The wet-route proof below still requires a complete cut
             // between the upstream and downstream reaches at this site.
-            const int margin = dividedMouth ? (v == -1 || v == depth ? 1 : 2) : 0;
+            const int margin = longReach ? (std::min)(3,(width-3)/3)
+                : dividedMouth ? (v == -1 || v == depth ? 1 : 2) : 0;
             const bool wet = IsRiverFallWater(c);
             if ((u >= 1 + margin && u < width - 1 - margin && !wet)
                 || ((u < -margin || u >= width + margin) && wet)) {
-                valid = false;
-                break;
+                return reject("uneven-mouth");
             }
         }
     }
     if (!valid) return false;
-    const int inletLane = dividedMouth ? 2 : 1;
+    // A bend near a downstream mouth can shift the wet shoulder by a few
+    // cells. The central lanes still carry both reaches. The flood and
+    // the native joins must prove the whole crossing after this survey.
+    const int inletLane = longReach ? width/2 : dividedMouth ? 2 : 1;
     const auto highSeed = point(inletLane, front ? -1 : depth);
     const auto lowSeed = point(inletLane, front ? depth : -1);
+    if (longReach && (!IsRiverFallWater(GetCellAt(highSeed.X,highSeed.Y))
+        || !IsRiverFallWater(GetCellAt(lowSeed.X,lowSeed.Y)))) return reject("dry-approach");
     const auto inside=[&](int cx,int cy) {
         const int u=(horizontal?cx-x:cy-y),v=(horizontal?cy-y:cx-x);
         return u>=0 && u<width && v>=0 && v<depth;
     };
     constexpr CellStruct neighbors[] = {{1,0},{0,1},{-1,0},{0,-1}};
+    // Keep a volumetric limit on a lifted reach. Scale it with the distance
+    // a river can travel across the board and with its measured neck width.
+    const int lengthBudget = size_.mapWidth + size_.mapHeight;
+    const size_t reachLimit = longReach ? (std::max)(1500,
+        (std::min)(static_cast<int>(cellCount_ / 8), lengthBudget * (std::min)(20, width + 3))) : 1500;
     const auto withinEndpoint = [](CellStruct at, XY end, int radius) {
         return std::abs(end.first - at.X) <= radius && std::abs(end.second - at.Y) <= radius;
     };
     bool edgeInlet = false;
     std::vector<uint8_t> seen(static_cast<size_t>(side)*side,0);std::vector<CellStruct> reach{highSeed};seen[highSeed.X+side*highSeed.Y]=1;
     for(size_t n=0;n<reach.size() && valid;++n) {
-        if(reach.size()>1500){valid=false;break;}
-        const auto p=reach[n];if(p.X==lowSeed.X && p.Y==lowSeed.Y){valid=false;break;}
+        if (reach.size() > reachLimit) return reject("reach-area");
+        const auto p=reach[n];if(p.X==lowSeed.X && p.Y==lowSeed.Y) return reject("water-bypass");
         for(const auto d : neighbors) {
             const int cx=p.X+d.X,cy=p.Y+d.Y;const auto*c=GetCellAt(cx,cy);
             if (!c) {
@@ -2159,7 +2556,7 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
             const int id=cx+side*cy;if(!seen[id]){seen[id]=1;reach.push_back({static_cast<int16_t>(cx),static_cast<int16_t>(cy)});}
         }
     }
-    if (!valid || reach.size() < 18) return false;
+    if (!valid || reach.size() < 18) return reject("upstream-reach");
     if (course) {
         if (!edgeInlet) {
             DiagLog("WATERFALL rejected origin=(%d,%d) family=%d reason=inland-inlet", x, y, family);
@@ -2213,6 +2610,24 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
     // along-channel support leaves the narrow places between wider reaches.
     std::set<XY> raised, extensions;
     std::vector<uint8_t> bankRadii(static_cast<size_t>(side) * side * 2, 255);
+    // Many upstream wet cells offer the same dry bank cell. Cache whether
+    // that cell has room for the cliff foot beside a separate lower shore.
+    std::vector<int8_t> lowerShoreRoom(longReach ? static_cast<size_t>(side)*side : 0,-1);
+    const auto clearBank = [&](int x, int y) {
+        auto& clear = lowerShoreRoom[x+side*y];
+        if (clear >= 0) return clear != 0;
+        constexpr int room = MapGenControls::WaterfallBankClearance;
+        for (int dy = -room; dy <= room; ++dy) for (int dx = -room; dx <= room; ++dx) {
+            const int px = x+dx, py = y+dy;
+            const auto* other = GetCellAt(px,py);
+            if (!other || inside(px,py) || (!IsWaterTile(other) && !IsShoreTile(other))) continue;
+            if (seen[px+side*py] || upstreamShore(px,py,other)) continue;
+            clear = 0;
+            return false;
+        }
+        clear = 1;
+        return true;
+    };
     for (const auto& p : reach) {
         if (!valid) break;
         for (int along = -apronAtMouth; along <= apronAtMouth && valid; ++along) {
@@ -2233,7 +2648,7 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
                 auto& cached = bankRadii[cx + side * cy + bank * side * side];
                 if (cached == 255) {
                     const int blend = (std::max)(0, (std::min)(8, fromMouth - 6));
-                    const int setback = UpstreamBankRadius(cx, cy, bank, bankSeed);
+                    const int setback = UpstreamBankRadius(cx,cy,bank,bankSeed,pastMouth);
                     cached = static_cast<uint8_t>(apronAtMouth + (setback - apronAtMouth) * blend / 8);
                 }
                 const int distance = (std::max)(std::abs(across), std::abs(along));
@@ -2246,9 +2661,10 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
                     && c->OverlayTypeIndex < 0 && !(c->AltFlags & AltCellFlags_ContainsBuilding)
                     && (IsPlaceholderTile(c) || IsGreenGroundTile(c) || wet || shore);
                 if (!available) {
-                    if (required) { valid = false; break; }
+                    if (required && (!longReach || mouth)) { valid = false; break; }
                     continue;
                 }
+                if (longReach && !mouth && !wet && !shore && !clearBank(cx,cy)) continue;
                 (required ? raised : extensions).emplace(cx, cy);
             }
         }
@@ -2265,19 +2681,27 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
             // A native cliff foot and the low shore's beach collar both
             // need space. Clip the optional dry bank before raising it.
             constexpr int room = MapGenControls::WaterfallBankClearance;
+            constexpr int stackedRoom = 2 * (room + 1);
+            // A later lift still needs room for the first wall. Use the
+            // lower water plane as the guide for both feet while the dry
+            // part of the upper bank can still retreat.
+            const int margin = low > baseLevel_ ? stackedRoom : room;
             bool clear = true;
-            for (int dy = -room; dy <= room && clear; ++dy) for (int dx = -room; dx <= room; ++dx) {
+            for (int dy = -margin; dy <= margin && clear; ++dy) for (int dx = -margin; dx <= margin; ++dx) {
                 const int px = next.first + dx, py = next.second + dy;
                 const auto* other = GetCellAt(px, py);
-                if (other && !inside(px, py) && (IsWaterTile(other) || IsShoreTile(other))
-                    && !seen[px + side * py] && !upstreamShore(px, py, other)) { clear = false; break; }
+                if (!other || inside(px,py) || (!IsWaterTile(other) && !IsShoreTile(other))) continue;
+                const bool withinFoot = std::abs(dx) <= room && std::abs(dy) <= room;
+                if ((!withinFoot && other->Level >= low) || seen[px + side * py] || upstreamShore(px,py,other)) continue;
+                clear = false;
+                break;
             }
             if (!clear) continue;
             raised.insert(next);
             shelf.push_back(next);
         }
     }
-    if (!valid) return false;
+    if (!valid) return reject("bank-room");
     // Finish complete shore images belonging to the upstream water reach.
     const auto current=raised;
     for(const auto&xy:current) {
@@ -2290,7 +2714,7 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
             if(!inside(ax+xx,ay+yy))raised.emplace(ax+xx,ay+yy);
         }
     }
-    if (!valid) return false;
+    if (!valid) return reject("shore-height");
     plan.low = low;
     plan.inlet = {highSeed.X, highSeed.Y};
     plan.outlet = {lowSeed.X, lowSeed.Y};
@@ -2301,12 +2725,275 @@ bool RandomMapGenerator::PlanRiverFall(const RiverFallSite& site, uint32_t salt,
     return true;
 }
 
-bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const RiverFallSite& lower, uint32_t salt)
+void RandomMapGenerator::PlanRiverFallHighland(const RiverFallSite& site, RiverFallPlan& plan,
+    const RiverCourse& course, uint32_t salt)
+{
+    const auto& path = course.stations;
+    const XY center{site.x + (site.family >= 2 ? site.width/2 : 0),
+        site.y + (site.family < 2 ? site.width/2 : 0)};
+    const auto distance = [](XY a, XY b) { return std::abs(a.first-b.first)+std::abs(a.second-b.second); };
+    const auto mouth = std::min_element(path.begin(),path.end(),[&](XY a, XY b) {
+        return distance(a,center) < distance(b,center);
+    });
+    if (mouth == path.end() || distance(*mouth,center) > 3 || mouth-path.begin() < 58) return;
+    const int side = size_.workSide;
+    const int scale = std::clamp((std::min)(size_.mapWidth,size_.mapHeight)/10,10,23);
+    const auto seed = CoordHash(site.x,site.y,salt ^ 0xAE554u);
+    std::set<XY> apron(plan.raised.begin(),plan.raised.end());
+    // Coast clearance is a property of this draft. Surveying another
+    // cross-section or the noisy outline can reuse the same dry-cell test.
+    std::vector<int8_t> room(static_cast<size_t>(side)*side,-1);
+    const auto canRaise = [&](XY at) {
+        const auto [x,y] = at;
+        const auto* cell = GetCellAt(x,y);
+        if (!cell || (cell->Level != plan.low && (cell->Level != plan.low+4 || !apron.count(at)))
+            || cell->SlopeIndex || cell->OverlayTypeIndex >= 0
+            || (cell->AltFlags & AltCellFlags_ContainsBuilding)
+            || (!IsPlaceholderTile(cell) && !IsGreenGroundTile(cell))) return false;
+        auto& clear = room[x+side*y];
+        if (clear >= 0) return clear != 0;
+        clear = 0;
+        if (!IsWithinUsableArea({static_cast<int16_t>(x),static_cast<int16_t>(y)},true)
+            || (course.bridgeReach.first >= 0 && distance(at,course.bridgeReach) < 19)) return false;
+        constexpr int clearance = MapGenControls::WaterfallBankClearance;
+        for (int dy = -clearance; dy <= clearance; ++dy) for (int dx = -clearance; dx <= clearance; ++dx) {
+            const XY neighbor{x+dx,y+dy};
+            const auto* peer = GetCellAt(neighbor.first,neighbor.second);
+            if (peer && (IsWaterTile(peer) || IsShoreTile(peer)) && peer->Level <= plan.low && !apron.count(neighbor))
+                return false;
+        }
+        clear = 1;
+        return true;
+    };
+    struct Candidate {
+        XY center;
+        int rx, ry, rank;
+        uint32_t seed;
+    };
+    std::vector<Candidate> candidates;
+    for (auto station = path.begin()+20+seed%8; mouth-station > 23; station += 9) {
+        if (!std::binary_search(plan.upstream.begin(),plan.upstream.end(),*station)) continue;
+        const bool alongX = std::abs((station+5)->first-(station-5)->first) >= std::abs((station+5)->second-(station-5)->second);
+        for (int bank : {-1,1}) {
+            const auto at = [&](int across) {
+                return XY{station->first + (alongX ? 0 : bank*across),station->second + (alongX ? bank*across : 0)};
+            };
+            int dry = 3;
+            while (dry <= 22 && !canRaise(at(dry))) ++dry;
+            if (dry > 22 || !apron.count(at(dry))) continue;
+            int width = dry;
+            while (width < dry + 2*scale+8 && canRaise(at(width+1))) ++width;
+            if (width-dry < scale+11) continue;
+            const auto shapeSeed = CoordHash(station->first,station->second,seed ^ (bank > 0 ? 0xBC803u : 0x7D541u));
+            const int outward = std::clamp(scale+static_cast<int>(shapeSeed%7)-3,10,(width-dry)/2+4);
+            const int along = scale+static_cast<int>((shapeSeed>>7)%11)-4;
+            const XY peak = at(dry+outward-5);
+            const int rank = width-dry + static_cast<int>((shapeSeed>>16)%21);
+            candidates.push_back({peak,alongX ? along : outward,alongX ? outward : along,rank,shapeSeed});
+        }
+    }
+    std::stable_sort(candidates.begin(),candidates.end(),[](const Candidate& a, const Candidate& b) {
+        return a.rank > b.rank;
+    });
+    // Most of the shelf remains near the water. One or two wider areas
+    // follow their own height contour and share a broad join with it.
+    const size_t limit = mouth-path.begin() >= 165 && seed%3 != 0 ? 2 : 1;
+    std::vector<XY> addedCenters;
+    size_t surveyed = 0;
+    for (const auto& c : candidates) {
+        if (std::any_of(addedCenters.begin(),addedCenters.end(),[&](XY at) { return distance(at,c.center) < 47; })) continue;
+        if (++surveyed > 7) break;
+        const auto field = PlateauContour(c.rx,c.ry,1,c.seed,MassifProfile::DetailedPlateau,true);
+        const int stride = 2*c.rx+3;
+        std::set<XY> land;
+        size_t planned = 0;
+        for (int dy = -c.ry; dy <= c.ry; ++dy) for (int dx = -c.rx; dx <= c.rx; ++dx) {
+            if (!field[dx+c.rx+1+stride*(dy+c.ry+1)]) continue;
+            ++planned;
+            const XY at{c.center.first+dx,c.center.second+dy};
+            if (canRaise(at)) land.insert(at);
+        }
+        if (land.size()*100 < planned*76 || !land.erase(c.center)) continue;
+        std::vector<XY> floor{c.center};
+        size_t shared = 0;
+        for (size_t i = 0; i < floor.size(); ++i) {
+            const auto [x,y] = floor[i];
+            shared += apron.count(floor[i]);
+            for (const XY next : {XY{x-1,y},XY{x+1,y},XY{x,y-1},XY{x,y+1}})
+                if (land.erase(next)) floor.push_back(next);
+        }
+        if (shared < 56 || floor.size()-shared < 180) continue;
+        std::vector<std::pair<MapCell*,int>> grade;
+        for (const auto at : floor) grade.emplace_back(GetCellAt(at.first,at.second),plan.low+4);
+        if (!PlateauWidthFits(grade)) continue;
+        // The mouth has already fitted. Raise only the new dry floor so
+        // the finished shore's low-side art keeps its native elevations.
+        for (const auto at : floor)
+            if (apron.insert(at).second) GetCellAt(at.first,at.second)->Level = plan.low+4;
+        addedCenters.push_back(c.center);
+        DiagLog("WATERFALL-HIGHLAND origin=%d,%d center=%d,%d added=%zu shared=%zu",site.x,site.y,
+            c.center.first,c.center.second,floor.size()-shared,shared);
+        if (addedCenters.size() >= limit) break;
+    }
+    if (!addedCenters.empty()) plan.raised.assign(apron.begin(),apron.end());
+}
+
+std::vector<MapGenConnections::XY> RandomMapGenerator::PlanRiverFallShoulders(
+    const RiverFallSite& site, int low, uint32_t salt)
+{
+    const bool acrossX = site.family >= 2;
+    const bool front = site.family % 2 == 0;
+    constexpr XY neighbors[] = {{1,0},{0,1},{-1,0},{0,-1}};
+    const auto point = [&](int across, int downstream) {
+        const int along = front ? 2 + downstream : -downstream;
+        return XY{site.x + (acrossX ? across : along), site.y + (acrossX ? along : across)};
+    };
+    const auto dryGround = [&](const MapCell* cell) {
+        return cell && !cell->SlopeIndex && cell->OverlayTypeIndex < 0
+            && !(cell->AltFlags & AltCellFlags_ContainsBuilding)
+            && (IsPlaceholderTile(cell) || IsGreenGroundTile(cell));
+    };
+    const auto highGround = [&](XY at) {
+        const auto* cell = GetCellAt(at.first, at.second);
+        return dryGround(cell) && cell->Level == low + 4;
+    };
+    const auto fits = [&](XY at) {
+        const auto [x,y] = at;
+        const auto* cell = GetCellAt(x,y);
+        if (!dryGround(cell) || cell->Level != low
+            || !IsWithinUsableArea({static_cast<int16_t>(x),static_cast<int16_t>(y)}, true)
+            || (!decorativeTerrain_.empty() && (decorativeTerrain_[x + size_.workSide*y] & 8))) return false;
+        // Reserve the whole toe of the dry wall and the beach beyond it.
+        // At a two-storey bank there must also be room for the lower foot.
+        constexpr int room = MapGenControls::WaterfallBankClearance;
+        for (int dy = -room; dy <= room; ++dy) for (int dx = -room; dx <= room; ++dx) {
+            const int px = x+dx, py = y+dy;
+            const auto* neighbor = GetCellAt(px,py);
+            if (!neighbor || neighbor->Level < low
+                || (neighbor->Level == low && (IsWaterTile(neighbor) || IsShoreTile(neighbor)))) return false;
+            // The mouth's dry toe can use the next two cells beyond its
+            // authored apron. Keep the extension out of that fit window.
+            if (std::abs(dx) < room && std::abs(dy) < room && neighbor->Level == low
+                && !decorativeTerrain_.empty() && (decorativeTerrain_[px + size_.workSide*py] & 8)) return false;
+        }
+        return true;
+    };
+    const int board = (std::min)(size_.mapWidth, size_.mapHeight);
+    const uint32_t rank = CoordHash(site.x, site.y, salt ^ 0xF41A6u);
+    struct Shoulder {
+        std::vector<XY> cells;
+        int forward = 0;
+        bool right = false;
+    };
+    std::array<Shoulder,2> shoulders;
+    for (int bank = 0; bank < 2; ++bank) {
+        const bool right = ((rank + bank) & 1) != 0;
+        const int bankSign = right ? 1 : -1;
+        const int rim = right ? site.width - 1 : 0;
+        const auto grain = CoordHash(bankSign, site.family, rank);
+        const int reach = (std::min)(board / 5, 14 + static_cast<int>(grain % 19));
+        if (reach < 10) continue;
+        const int width = 9 + static_cast<int>((grain >> 13) % 11);
+        const MapGenLandformOutline::BankProfile outline(grain);
+        constexpr int first = -14;
+        int shore = 0;
+        std::map<XY,int> candidates;
+        for (int d = first; d <= reach; ++d) {
+            if (d >= 3) {
+                // Follow the near bank at the lower datum. A bounded
+                // search stops another channel from pulling the shelf away.
+                const auto wetAt = [&](int lane) {
+                    const auto [x,y] = point(rim + bankSign*lane,d);
+                    const auto* cell = GetCellAt(x,y);
+                    return cell && cell->Level == low && IsRiverFallWater(cell);
+                };
+                constexpr int probe = 5;
+                int edge = shore;
+                while (edge > shore-probe && !wetAt(edge)) --edge;
+                if (wetAt(edge)) {
+                    while (edge < shore+probe && wetAt(edge+1)) ++edge;
+                    shore = std::clamp(edge,shore-2,shore+2);
+                }
+            }
+            // The inner face turns along the lower bank. Coherent noise
+            // shapes the outer face independently of the river.
+            constexpr int toe = MapGenControls::WaterfallBankClearance + 1;
+            const int inner = (std::max)(d < 6 ? toe+2 : 2,shore+toe);
+            const double advance = static_cast<double>(d-first)/(reach-first+1);
+            const double uneven = MapGenLandformOutline::BankNoise(d/10.0,.63,grain ^ 0x5E17u);
+            const int breadth = static_cast<int>(std::lround(5*(1-advance)
+                + (width+7*uneven)*outline.At(advance)));
+            for (int u = inner; u < inner + breadth; ++u) {
+                const auto at = point(rim + bankSign*u,d);
+                if (fits(at)) candidates.emplace(at,d);
+            }
+        }
+        const auto covered = [&](XY at) { return candidates.count(at) || highGround(at); };
+        std::vector<XY> connected;
+        std::set<XY> open;
+        for (const auto& [at,d] : candidates) {
+            const auto [x,y] = at;
+            bool backed = false;
+            for (int dx : {-1,1}) for (int dy : {-1,1})
+                backed |= covered({x+dx,y}) && covered({x,y+dy}) && covered({x+dx,y+dy});
+            if (!backed) continue;
+            const bool attached = std::any_of(std::begin(neighbors), std::end(neighbors), [&](XY step) {
+                return highGround({x+step.first,y+step.second});
+            });
+            if (attached) connected.push_back(at);
+            else open.insert(at);
+        }
+        int forward = 0;
+        for (size_t i = 0; i < connected.size(); ++i) {
+            const auto [x,y] = connected[i];
+            forward = (std::max)(forward,candidates.at(connected[i]));
+            for (const auto [dx,dy] : neighbors) {
+                const XY at{x+dx,y+dy};
+                if (open.erase(at)) connected.push_back(at);
+            }
+        }
+        if (forward < 6 || connected.size() < 30) continue;
+        std::vector<std::pair<MapCell*,int>> footprint;
+        for (const auto& at : connected)
+            footprint.emplace_back(GetCellAt(at.first,at.second),low+4);
+        if (!RepairCliffLayout(footprint)) continue;
+        // Filling a re-entrant corner must leave the same water and cap
+        // clearance as the original contour.
+        if (std::any_of(footprint.begin()+connected.size(),footprint.end(),[&](const auto& edit) {
+            const auto packed = static_cast<uint32_t>(edit.first->MapCoords);
+            return !fits({packed & 0xffff,packed >> 16});
+        })) continue;
+        auto& shoulder = shoulders[bank];
+        shoulder.forward = forward;
+        shoulder.right = right;
+        for (const auto& edit : footprint) {
+            const auto packed = static_cast<uint32_t>(edit.first->MapCoords);
+            shoulder.cells.emplace_back(packed & 0xffff, packed >> 16);
+        }
+    }
+    // Both banks have independent footprints. Clear room on one side
+    // should still produce a shoulder when the other is boxed in by water.
+    const bool bothBanks = (rank >> 4) % 4 != 0;
+    const auto score = [](const Shoulder& bank) { return bank.cells.size() + 4 * bank.forward; };
+    if (!bothBanks && score(shoulders[0]) < score(shoulders[1])) std::swap(shoulders[0],shoulders[1]);
+    std::vector<XY> apron;
+    for (size_t i = 0; i < (bothBanks ? 2u : 1u); ++i) {
+        const auto& bank = shoulders[i];
+        if (bank.cells.empty()) continue;
+        apron.insert(apron.end(),bank.cells.begin(),bank.cells.end());
+        DiagLog("WATERFALL-SHOULDER origin=%d,%d bank=%d downstream=%d dry=%zu",
+            site.x,site.y,bank.right,bank.forward,bank.cells.size());
+    }
+    return apron;
+}
+
+bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const RiverFallSite& lower,
+    uint32_t salt, bool longReach, const RiverCourse* plannedCourse)
 {
     using MapGenConnections::XY;
     if (std::abs(upper.x - lower.x) + std::abs(upper.y - lower.y) < 22) return false;
     RiverFallPlan head, foot;
-    if (!PlanRiverFall(upper, salt, head) || !PlanRiverFall(lower, salt, foot)
+    if (!PlanRiverFall(upper, salt, head, nullptr, longReach) || !PlanRiverFall(lower, salt, foot, nullptr, longReach)
         || head.low != foot.low || foot.low + 8 > kMaxTerrainLevel) return false;
     if (!std::includes(foot.upstream.begin(), foot.upstream.end(), head.upstream.begin(), head.upstream.end())
         || !std::binary_search(foot.upstream.begin(), foot.upstream.end(), head.outlet)
@@ -2372,7 +3059,7 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
         restore();
         return false;
     }
-    if (!PlanRiverFall(upper, salt, head) || head.low != foot.low + 4 || !stamp(upper, head, headDivider)) {
+    if (!PlanRiverFall(upper, salt, head, nullptr, longReach) || head.low != foot.low + 4 || !stamp(upper, head, headDivider)) {
         DiagLog("WATERFALL-CHAIN rejected upper shelf at=%d,%d", upper.x, upper.y);
         restore();
         return false;
@@ -2409,6 +3096,7 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
             return false;
         }
     }
+    if (plannedCourse && longReach) PlanRiverFallHighland(lower,foot,*plannedCourse,salt);
     std::set<XY> upperRim(head.raised.begin(), head.raised.end());
     const std::vector<XY>* course = nullptr;
     size_t upperStation = 0, lowerStation = 0;
@@ -2439,8 +3127,9 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
     }
     const auto widenBanks = [&](std::set<XY>& shelf, const RiverFallSite& site, const RiverFallPlan& plan,
                                 size_t first, size_t mouth, int alternateLevel) {
-        const uint32_t bankSeed = CoordHash(site.x, site.y, salt ^ 0xF411u);
-        for (size_t distance = 8; distance <= 42 && distance <= mouth - first; ++distance) {
+        const uint32_t bankSeed = CoordHash(site.x,site.y,salt ^ static_cast<uint32_t>(site.family));
+        constexpr size_t span = 42;
+        for (size_t distance = 8; distance <= span && distance <= mouth - first; ++distance) {
             const auto i = mouth - distance;
             const auto& at = (*course)[i];
             const auto* water = GetCellAt(at.first, at.second);
@@ -2451,10 +3140,10 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
             const bool alongY = std::abs(after.second - before.second) > std::abs(after.first - before.first);
             // Leave the mouth wings fixed and use the same tapered profile
             // on the exposed upper bank and between successive drops.
-            const int taper = (std::min)({8, static_cast<int>(distance) - 7, 43 - static_cast<int>(distance),
+            const int taper = (std::min)({8, static_cast<int>(distance) - 7, static_cast<int>(span + 1 - distance),
                                         static_cast<int>(i - first) + 1});
             for (int sign : {-1, 1}) {
-                const int setback = UpstreamBankRadius(at.first, at.second, sign > 0, bankSeed);
+                const int setback = UpstreamBankRadius(at.first,at.second,sign>0,bankSeed,static_cast<int>(distance));
                 const int limit = 6 + taper * (setback + 5) / 8;
                 for (int lateral = 1; lateral <= limit; ++lateral) {
                     const XY bank{at.first + (alongY ? sign * lateral : 0), at.second + (alongY ? 0 : sign * lateral)};
@@ -2462,6 +3151,7 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
                     if (std::binary_search(plan.upstream.begin(), plan.upstream.end(), bank) || shelf.count(bank)) continue;
                     if (!dryApronCell(bank, plan.low) && !dryApronCell(bank, alternateLevel)) break;
                     if (lowerShoreWithin(bank, plan.low, bankRoom)) break;
+                    if (alternateLevel < plan.low && lowerShoreWithin(bank, alternateLevel, twoTierRoom)) break;
                     shelf.insert(bank);
                 }
             }
@@ -2511,6 +3201,33 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
         ++it;
     }
 
+    const auto mouthApron = [&](XY at) {
+        return !decorativeTerrain_.empty() && (decorativeTerrain_[at.first + size_.workSide * at.second] & 8);
+    };
+    // Where the lower bank has already clipped the middle shelf, keep the
+    // optional dry crest two cells back. The two cliff faces need separate
+    // feet. The raised water and the fitted waterfall mouths stay in place.
+    for (const auto at : upperRim) {
+        if (!dryApronCell(at, head.low + 4) || mouthApron(at)) continue;
+        bool nearLowFloor = false;
+        for (int dy = -2; dy <= 2 && !nearLowFloor; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+            const auto* c = GetCellAt(at.first + dx, at.second + dy);
+            if (c && c->Level == foot.low) { nearLowFloor = true; break; }
+        }
+        if (nearLowFloor) GetCellAt(at.first, at.second)->Level = head.low;
+    }
+    // The mouths already fix their bearing rows. Commit the planned dry
+    // branches to the same early height field before any outer cliff pieces
+    // or routes are fitted around it.
+    for (const auto& at : PlanRiverFallShoulders(lower, foot.low, salt)) {
+        GetCellAt(at.first,at.second)->Level = foot.low + 4;
+        middleShelf.insert(at);
+    }
+    for (const auto& at : PlanRiverFallShoulders(upper, head.low, salt)) {
+        GetCellAt(at.first,at.second)->Level = head.low + 4;
+        upperRim.insert(at);
+    }
+    constexpr XY adjacent[] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
     const auto wetReach = [&](XY start, int level) {
         const auto* cell = GetCellAt(start.first, start.second);
         if (!IsRiverFallWater(cell) || (level >= 0 && cell->Level != level)) return std::set<XY>{};
@@ -2535,6 +3252,63 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
         restore();
         return false;
     }
+
+    // Closing the native mouths can leave green filler on both sides of a
+    // dry height step. The wall placer works on bare ground. Reopen only
+    // the marked filler beside such a step so it can carry the full wall.
+    std::set<XY> cliffBeds;
+    for (const auto& [site, datum] : {std::pair{upper, head.low}, std::pair{lower, foot.low}}) {
+        const bool acrossX = site.family >= 2;
+        const auto point = [&](int across, int along) {
+            return XY{site.x + (acrossX ? across : along), site.y + (acrossX ? along : across)};
+        };
+        for (const int slot : {1, 4}) {
+            // Align the dry filler with the cap's real cliff port. The
+            // provisional mouth cut can put the first dry foot one row too
+            // far downriver, leaving two walls that meet without a match.
+            const auto port = MapGenConnections::WaterfallCliffEnd(site.family, slot);
+            const auto cap = point((acrossX ? slot == 1 : slot == 4) ? 0 : site.width - 2, 0);
+            const auto step = adjacent[port.dir];
+            const int highSign = port.side == 1 ? -1 : 1;
+            const XY high{port.dir % 2 ? 0 : highSign, port.dir % 2 ? highSign : 0};
+            for (int distance = 1; distance <= 2; ++distance) {
+                const XY at{cap.first + port.x + step.first * distance, cap.second + port.y + step.second * distance};
+                const XY crest{at.first + high.first, at.second + high.second};
+                const XY toe{at.first - high.first, at.second - high.second};
+                const auto* center = GetCellAt(at.first, at.second);
+                if (!center || !IsGreenGroundTile(center) || !mouthApron(at)
+                    || !dryApronCell(at, datum + 4) || !dryApronCell(crest, datum + 4)
+                    || !dryApronCell(toe, datum)) break;
+                GetCellAt(at.first, at.second)->Level = datum;
+                cliffBeds.insert(at);
+                const auto* ground = GetCellAt(toe.first, toe.second);
+                if (IsGreenGroundTile(ground) && mouthApron(toe)) cliffBeds.insert(toe);
+            }
+        }
+        for (int across = -3; across < site.width + 3; ++across) {
+            for (int along = -2; along <= 5; ++along) {
+                const XY at = point(across, along);
+                const auto* cell = GetCellAt(at.first, at.second);
+                if (!cell || !mouthApron(at) || !IsGreenGroundTile(cell)) continue;
+                const bool needsFoot = std::any_of(std::begin(adjacent), std::end(adjacent), [&](XY offset) {
+                    const XY next{at.first + offset.first, at.second + offset.second};
+                    const auto* high = GetCellAt(next.first, next.second);
+                    return high && high->Level == cell->Level + 4 && mouthApron(next) && IsGreenGroundTile(high);
+                });
+                if (!needsFoot) continue;
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                    const XY floor{at.first + dx, at.second + dy};
+                    const auto* filler = GetCellAt(floor.first, floor.second);
+                    if (filler && mouthApron(floor) && IsGreenGroundTile(filler)
+                        && (filler->Level == cell->Level || filler->Level == cell->Level + 4))
+                        cliffBeds.insert(floor);
+                }
+            }
+        }
+    }
+    for (const auto at : cliffBeds) GetCellAt(at.first, at.second)->IsoTileTypeIndex = 0;
+    if (!cliffBeds.empty()) DiagLog("WATERFALL-CHAIN bare cliff footing cells=%zu", cliffBeds.size());
+
     if (waterfallApron_.empty()) waterfallApron_.resize(static_cast<size_t>(size_.workSide) * size_.workSide, 0);
     for (const auto& at : foot.raised)
         waterfallApron_[at.first + size_.workSide * at.second] = 1;
@@ -2583,14 +3357,27 @@ int RandomMapGenerator::AddRiverWaterfalls()
     std::sort(candidates.begin(),candidates.end(),[](const RiverFallSite& a,const RiverFallSite& b){return a.rank<b.rank;});
     const size_t noCourse = riverCourses_.size();
     std::vector<size_t> alignedCourse(candidates.size(), noCourse);
-    std::map<std::pair<size_t, size_t>, RiverFallPlan> plans;
-    const auto prepare = [&](size_t site, size_t river) -> const RiverFallPlan& {
-        const auto key = std::make_pair(site, river);
+    std::vector<double> courseProgress(candidates.size());
+    std::vector<double> courseTarget(riverCourses_.size());
+    std::vector<double> courseLength(riverCourses_.size());
+    const double longCourseMinimum = (std::max)(105.0,.80*(std::min)(size_.mapWidth,size_.mapHeight));
+    struct Chain {
+        size_t upper, lower;
+        double headProgress, footProgress;
+        bool turns;
+        double score;
+        unsigned rank;
+        bool longReach = false;
+    };
+    std::vector<std::vector<Chain>> riverPairs(riverCourses_.size());
+    std::map<std::tuple<size_t, size_t, bool>, RiverFallPlan> plans;
+    const auto prepare = [&](size_t site, size_t river, bool longReach = false) -> const RiverFallPlan& {
+        const auto key = std::make_tuple(site, river, longReach);
         const auto previous = plans.find(key);
         if (previous != plans.end()) return previous->second;
         RiverFallPlan plan;
         const auto* course = &riverCourses_[river];
-        if (!PlanRiverFall(candidates[site], salt, plan, course)) plan.upstream.clear();
+        if (!PlanRiverFall(candidates[site], salt, plan, course, longReach)) plan.upstream.clear();
         return plans.emplace(key, std::move(plan)).first->second;
     };
     // The course orders both single and multiple falls. A geometrically
@@ -2605,6 +3392,18 @@ int RandomMapGenerator::AddRiverWaterfalls()
         struct Mouth { size_t station; size_t site; };
         std::vector<Mouth> mouths;
         std::set<std::pair<size_t, int>> offered;
+        if (course.size() < 9) continue;
+        const auto traveled = RiverDistance(course);
+        if (traveled.back() <= 0) continue;
+        courseLength[river] = traveled.back();
+        const auto progress = [&](size_t station) { return traveled[station] / traveled.back(); };
+        const auto profile = CoordHash(static_cast<int>(river), static_cast<int>(course.size()), salt);
+        // Sample a landing along the actual river, including the far end
+        // of the eligible two-thirds. A long winding river is not capped
+        // by the straight-line width of the map.
+        const double target = (profile & 3) == 0 ? LastFallProgress
+            : .35 + ((profile >> 12) % 31) / 100.0;
+        courseTarget[river] = target;
         for (size_t candidate = 0; candidate < candidates.size(); ++candidate) {
             const auto& site = candidates[candidate];
             const bool horizontal = site.family >= 2;
@@ -2623,12 +3422,15 @@ int RandomMapGenerator::AddRiverWaterfalls()
             const int along = horizontal ? course[station + 4].second - course[station - 4].second
                                          : course[station + 4].first - course[station - 4].first;
             if (front ? along < 4 : along > -4) continue;
-            if (alignedCourse[candidate] == noCourse) alignedCourse[candidate] = river;
+            if (progress(station) > LastFallProgress) continue;
+            if (alignedCourse[candidate] == noCourse) {
+                alignedCourse[candidate] = river;
+                courseProgress[candidate] = progress(station);
+            }
             if (offered.emplace(station, site.family).second) mouths.push_back({station, candidate});
         }
         if (baseLevel_ > kMaxTerrainLevel - 8) continue;
-        struct Chain { size_t upper, lower; bool turns; unsigned rank; };
-        std::vector<Chain> pairs;
+        auto& pairs = riverPairs[river];
         for (const auto& lower : mouths) {
             for (const auto& upper : mouths) {
                 const auto& head = candidates[upper.site];
@@ -2637,48 +3439,92 @@ int RandomMapGenerator::AddRiverWaterfalls()
                 if (!turns && !allowStraightFalls) continue;
                 if (lower.station < upper.station + (turns ? 24 : 28)
                     || std::abs(head.x - foot.x) + std::abs(head.y - foot.y) < 22) continue;
-                pairs.push_back({upper.site, lower.site, turns, CoordHash(head.rank, foot.rank, salt)});
+                const auto rank = CoordHash(head.rank, foot.rank, salt);
+                const double headProgress = progress(upper.station);
+                const double footProgress = progress(lower.station);
+                const double score = std::abs(footProgress-target) + .38 * std::abs(headProgress-target*.63)
+                    + (turns ? 0 : .055);
+                pairs.push_back({upper.site,lower.site,headProgress,footProgress,turns,score,rank});
             }
         }
         std::stable_sort(pairs.begin(), pairs.end(), [](const Chain& a, const Chain& b) {
             return a.turns != b.turns ? a.turns : a.rank < b.rank;
         });
-        int tried = 0;
-        for (const auto& pair : pairs) {
-            const auto& upper = prepare(pair.upper, river);
-            const auto& lower = prepare(pair.lower, river);
-            if (upper.upstream.empty() || lower.upstream.empty() || upper.low != lower.low
-                || !std::includes(lower.upstream.begin(), lower.upstream.end(), upper.upstream.begin(), upper.upstream.end())
-                || !std::binary_search(lower.upstream.begin(), lower.upstream.end(), upper.outlet)
-                || std::binary_search(upper.upstream.begin(), upper.upstream.end(), lower.inlet)) continue;
-            if (++tried > 8) break;
-            const auto& head = candidates[pair.upper];
-            const auto& foot = candidates[pair.lower];
-            DiagLog("WATERFALL-PAIR heads=%d,%d/%d and %d,%d/%d turns=%d", head.x, head.y, head.family,
-                foot.x, foot.y, foot.family, pair.turns);
-            if (BuildRiverFallChain(head, foot, salt)) return 2;
+        // Offer separated downstream reaches before the normal ranked
+        // search. Two almost identical necks don't both take this priority.
+        size_t promoted = 0;
+        for (; promoted < 3 && promoted < pairs.size(); ++promoted) {
+            auto best = pairs.end();
+            for (auto candidate = pairs.begin()+promoted; candidate != pairs.end(); ++candidate) {
+                if (candidate->footProgress < .39) continue;
+                if (std::any_of(pairs.begin(),pairs.begin()+promoted,[&](const Chain& prior) {
+                    return std::abs(candidate->footProgress-prior.footProgress)*traveled.back() < 12
+                        && std::abs(candidate->headProgress-prior.headProgress)*traveled.back() < 23;
+                })) continue;
+                if (best == pairs.end() || std::tie(candidate->score,candidate->rank) < std::tie(best->score,best->rank))
+                    best = candidate;
+            }
+            if (best == pairs.end()) break;
+            best->longReach = true;
+            std::rotate(pairs.begin()+promoted,best,best+1);
         }
-        DiagLog("WATERFALL-PAIR candidates=%zu sites=%zu tried=%d", pairs.size(), plans.size(), tried);
+        DiagLog("WATERFALL-SURVEY river=%zu stations=%zu mouths=%zu downstream-pairs=%zu target=%.3f",
+            river,course.size(),mouths.size(),promoted,target);
     }
-    if (!allowStraightFalls) return 0;
+    const auto placeChains = [&](bool downstream, bool longCourse) {
+        for (size_t river = 0; river < riverPairs.size(); ++river) {
+            if (downstream && longCourse != (courseLength[river] >= longCourseMinimum)) continue;
+            const bool extend = downstream && longCourse;
+            const auto& pairs = riverPairs[river];
+            int tried = 0;
+            for (const auto& pair : pairs) {
+                if (pair.longReach != downstream) continue;
+                const auto& lower = prepare(pair.lower,river,extend);
+                if (lower.upstream.empty()) continue;
+                const auto& upper = prepare(pair.upper,river,extend);
+                if (upper.upstream.empty() || upper.low != lower.low
+                    || !std::includes(lower.upstream.begin(),lower.upstream.end(),upper.upstream.begin(),upper.upstream.end())
+                    || !std::binary_search(lower.upstream.begin(),lower.upstream.end(),upper.outlet)
+                    || std::binary_search(upper.upstream.begin(),upper.upstream.end(),lower.inlet)) continue;
+                if (++tried > 8) break;
+                if (!BuildRiverFallChain(candidates[pair.upper],candidates[pair.lower],salt,extend,&riverCourses_[river])) continue;
+                DiagLog("WATERFALL-COURSE river=%zu upper=%.3f lower=%.3f target=%.3f length=%.1f lower-cells=%.1f",
+                    river,pair.headProgress,pair.footProgress,courseTarget[river],courseLength[river],pair.footProgress*courseLength[river]);
+                return true;
+            }
+            if (!pairs.empty()) DiagLog("WATERFALL-PAIR river=%zu downstream=%d candidates=%zu sites=%zu tried=%d",
+                river,downstream,pairs.size(),plans.size(),tried);
+        }
+        return false;
+    };
+    if (placeChains(true,true)) return 2;
     std::vector<CellStruct> origins;
     it.Reset(cellSlots_,size_.mapWidth,slotStride_);
     while(const auto*c=it.Next())if(!c->Height)for(int family=0;family<4;++family)
         if(c->IsoTileTypeIndex==waterFamily4Base_[family])origins.push_back({static_cast<int16_t>(c->MapCoords&0xFFFF),static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords)>>16)});
     const int existing=static_cast<int>(origins.size());int made=existing,lifted=0;
     const int quota=(std::min)(2,1+size_.mapWidth*size_.mapHeight/20000);
-    for (size_t site = 0; site < candidates.size(); ++site) {
-        if (made >= quota) break;
-        if (alignedCourse[site] == noCourse) continue;
+    std::vector<size_t> singles;
+    for (size_t site = 0; site < candidates.size(); ++site)
+        if (alignedCourse[site] != noCourse) singles.push_back(site);
+    std::stable_sort(singles.begin(),singles.end(),[&](size_t a,size_t b) {
+        const auto priority = [&](size_t index) {
+            const double at = courseProgress[index];
+            return std::make_tuple(at < .39, at < .39 ? 0.0 : std::abs(at-courseTarget[alignedCourse[index]]),
+                candidates[index].rank);
+        };
+        return priority(a) < priority(b);
+    });
+    const auto placeSingle = [&](size_t site, bool extend) {
         const auto& candidate = candidates[site];
         const int x = candidate.x, y = candidate.y;
         if (std::any_of(origins.begin(), origins.end(), [&](const CellStruct& old) {
             return std::abs(old.X - x) + std::abs(old.Y - y) < 45;
-        })) continue;
+        })) return false;
         // Once a fall changes the common datum, subsequent sites must be
         // prepared against the new shore and water layout.
-        const auto& plan = prepare(site, alignedCourse[site]);
-        if (plan.upstream.empty()) continue;
+        auto plan = prepare(site,alignedCourse[site],extend);
+        if (plan.upstream.empty()) return false;
         ++lifted;
         const auto& raised = plan.raised;
         const int low = plan.low;
@@ -2687,7 +3533,7 @@ int RandomMapGenerator::AddRiverWaterfalls()
         const std::vector<WorkCell> oldWork(workCells_,workCells_+side*side);const auto oldMarks=decorativeTerrain_;
         const auto restore=[&](){for(const auto&p:old)*p.first=p.second;std::copy(oldWork.begin(),oldWork.end(),workCells_);decorativeTerrain_=oldMarks;};
         for(const auto&xy:raised)GetCellAt(xy.first,xy.second)->Level=low+4;
-        if (!BuildRiverFallMouth(candidate, low)) { restore(); continue; }
+        if (!BuildRiverFallMouth(candidate, low)) { restore(); return false; }
         // The rest of the upstream apron obeys normal coastal clearance. Only
         // the assembled, verified waterfall joins can meet a lower shore.
         bool valid = true;
@@ -2702,11 +3548,38 @@ int RandomMapGenerator::AddRiverWaterfalls()
             }
             if(!valid)break;
         }
-        if(!valid){restore();continue;}
+        if(!valid){restore();return false;}
+        if (extend) PlanRiverFallHighland(candidate,plan,riverCourses_[alignedCourse[site]],salt);
         if(waterfallApron_.empty())waterfallApron_.assign(static_cast<size_t>(side)*side,0);
         for(const auto&xy:raised)waterfallApron_[xy.first+side*xy.second]=1;
+        for (const auto& at : PlanRiverFallShoulders(candidate, low, salt)) {
+            GetCellAt(at.first,at.second)->Level = low + 4;
+            waterfallApron_[at.first + side * at.second] = 1;
+        }
         origins.push_back({static_cast<int16_t>(x),static_cast<int16_t>(y)});++made;
+        [[maybe_unused]] const size_t river = alignedCourse[site];
+        DiagLog("WATERFALL-COURSE river=%zu single=%.3f target=%.3f length=%.1f lower-cells=%.1f",river,
+            courseProgress[site],courseTarget[river],courseLength[river],courseProgress[site]*courseLength[river]);
         plans.clear();
+        return true;
+    };
+    // A single mouth near the end of the eligible reach can lift an entire
+    // main reach. Only give it priority over a complete chain if it reaches
+    // the last part of the two-thirds window. Shorter sites still enter the
+    // ordinary selection below.
+    constexpr double lateSingleProgress = .60;
+    int longProposals = 0;
+    for (const size_t site : singles) {
+        if (made >= quota) break;
+        if (courseLength[alignedCourse[site]] < longCourseMinimum || courseProgress[site] < lateSingleProgress) continue;
+        if (++longProposals > 7) break;
+        if (placeSingle(site,true)) return 1;
+    }
+    if (placeChains(true,false) || placeChains(false,false)) return 2;
+    if (!allowStraightFalls) return 0;
+    for (const size_t site : singles) {
+        if (made >= quota) break;
+        placeSingle(site,false);
     }
     DiagLog("WATERFALL-PLAN candidates=%zu lifted=%d made=%d", candidates.size(), lifted, made - existing);
     return made - existing;
@@ -3634,6 +4507,34 @@ bool RandomMapGenerator::SelectShoreTile(MapCell* cell, int mode, int genCode, i
     const CellStruct target{
         static_cast<int16_t>(cellX + pull.X),
         static_cast<int16_t>(cellY + pull.Y) };
+    if (mode == 2 && isolateBody && genCode > 0 && shorePieces_ >= 0) {
+        // The corner pass may replace provisional straight shore frames.
+        // Two corners on the same bank can also share cells. Keep the first
+        // corner if this one cannot replace its entire visible image.
+        const auto& next = *FootprintForTile(currentBuildingType_);
+        for (int frame = 0; frame < next.w * next.h; ++frame) {
+            if (!(next.mask & (1ULL << frame))) continue;
+            const int x = target.X + frame % next.w, y = target.Y + frame / next.w;
+            const auto* previous = GetCellAt(x,y);
+            if (!previous || WorkAt(x,y).data[14] != genCode) continue;
+            const int slot = previous->IsoTileTypeIndex - shorePieces_;
+            // The second pass uses variants 5 to 8, 13 to 16, 21 to 24,
+            // and 29 to 32 in SelectShoreTile's one-based numbering.
+            if (slot < 0 || slot >= 32 || slot % 8 < 4) continue;
+            const auto& old = *FootprintForTile(previous->IsoTileTypeIndex);
+            const int ox = x - previous->Height % old.w, oy = y - previous->Height / old.w;
+            for (int i = 0; i < old.w * old.h; ++i) {
+                if (!(old.mask & (1ULL << i))) continue;
+                const int xx = ox + i % old.w, yy = oy + i / old.w;
+                const int dx = xx - target.X, dy = yy - target.Y;
+                if (dx >= 0 && dx < next.w && dy >= 0 && dy < next.h
+                    && (next.mask & (1ULL << (dx + dy * next.w)))) continue;
+                const auto* remaining = GetCellAt(xx,yy);
+                if (remaining && remaining->IsoTileTypeIndex == previous->IsoTileTypeIndex
+                    && remaining->Height == i) return true;
+            }
+        }
+    }
     SetFoundationCenter(target);
 
     bool placed = true;
@@ -5185,7 +6086,151 @@ void RandomMapGenerator::DecorateWaterTiles()
             && !(cell->AltFlags & AltCellFlags_ContainsBuilding);
     };
 
+    using MapGenConnections::XY;
+    constexpr std::array<int, 3> reefSlots{7, 8, 14};
+    constexpr std::array<XY, 4> steps{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+    struct ReefFrame { int x, y, sub; };
+    struct ReefImage { int tile, width, height; std::vector<ReefFrame> frames; };
+    std::vector<ReefImage> images;
+    for (int slot : reefSlots) {
+        const int tile = waterTileIndex_ + slot - 1;
+        const auto* first = TileCellAttrAt(tile, 0);
+        if (!first || first->cellsInX < 1 || first->cellsInY < 1 || first->cellsInX * first->cellsInY > 256) continue;
+        ReefImage image{tile, first->cellsInX, first->cellsInY, {}};
+        bool flat = true;
+        for (int sub = 0; sub < image.width * image.height; ++sub) {
+            const auto* frame = TileCellAttrAt(tile, sub);
+            if (!frame || !frame->hasFrame) continue;
+            flat &= !frame->rampType && !frame->heightOffset;
+            image.frames.push_back({sub % image.width, sub / image.width, sub});
+        }
+        if (flat && !image.frames.empty()) images.push_back(std::move(image));
+    }
+
+    const int side = size_.workSide;
+    const auto reefWater = [&](int x, int y, int level) {
+        if (!plainAt(x, y, level)) return false;
+        const size_t index = x + side * y;
+        const auto* cell = GetCellAt(x, y);
+        return cell->OverlayTypeIndex < 0 && !IsHighWoodBridgeClearance(x, y)
+            && (index >= islandSeaLanes_.size() || !islandSeaLanes_[index])
+            && (index >= decorativeTerrain_.size() || !(decorativeTerrain_[index] & 8));
+    };
+    const auto leavesWaterRoute = [&](int x, int y, int level, const ReefImage& image) {
+        // Slots 7/8/14 are rock to naval units. The water that touched the
+        // footprint must still be able to pass around it at the same level.
+        constexpr int margin = 2;
+        const int width = image.width + 2 * margin, height = image.height + 2 * margin;
+        std::vector<uint8_t> water(width * height);
+        for (int dy = 0; dy < height; ++dy) for (int dx = 0; dx < width; ++dx) {
+            const auto* cell = GetCellAt(x + dx - margin, y + dy - margin);
+            if (!cell || cell->Level != level || cell->SlopeIndex || MapGenBridgeTiles::Low(cell->OverlayTypeIndex)) continue;
+            const auto* frame = TileCellAttrAt(cell->IsoTileTypeIndex, cell->Height);
+            water[dx + width * dy] = frame && frame->hasFrame && LandTypeFromTerrainType(frame->terrainType) == 2;
+        }
+        for (const auto& frame : image.frames) water[frame.x + margin + width * (frame.y + margin)] = 0;
+        std::vector<int> contacts;
+        for (const auto& frame : image.frames) for (const auto step : steps) {
+            const int at = frame.x + margin + step.first + width * (frame.y + margin + step.second);
+            if (water[at]) contacts.push_back(at);
+        }
+        if (contacts.empty()) return false;
+        std::vector<int> reached{contacts.front()};
+        water[reached.front()] = 2;
+        for (size_t i = 0; i < reached.size(); ++i) for (const auto step : steps) {
+            const int nx = reached[i] % width + step.first, ny = reached[i] / width + step.second;
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+            const int at = nx + width * ny;
+            if (water[at] != 1) continue;
+            reached.push_back(at);
+            water[at] = 2;
+        }
+        return std::all_of(contacts.begin(), contacts.end(), [&](int at) { return water[at] == 2; });
+    };
+
+    constexpr int neighborRadius = 30;
+    constexpr int mixedGap = 5;
+    struct Reef { int slot, sameGap; size_t neighbors = 0; std::vector<XY> cells; };
+    // A pair respects the larger spacing draw, regardless of placement order.
+    const auto sameGap = [](XY anchor, int slot) {
+        return 25 + static_cast<int>(CoordHash(anchor.first, anchor.second, 0x82CC98u + slot) % 16);
+    };
+    const auto distanceSquared = [](const std::vector<XY>& a, const std::vector<XY>& b) {
+        int closest = (std::numeric_limits<int>::max)();
+        for (const auto p : a) for (const auto q : b) {
+            const int dx = p.first - q.first, dy = p.second - q.second;
+            closest = (std::min)(closest, dx * dx + dy * dy);
+        }
+        return closest;
+    };
+    std::vector<Reef> reefs;
+    std::vector<std::pair<uint32_t, XY>> candidates;
     CellIterator it;
+    if (!images.empty()) {
+        std::map<std::tuple<int, int, int>, size_t> existing;
+        it.Reset(cellSlots_, size_.mapWidth, slotStride_);
+        while (const auto* cell = it.Next()) {
+            const int x = cell->MapCoords & 0xffff, y = static_cast<uint32_t>(cell->MapCoords) >> 16;
+            const int slot = cell->IsoTileTypeIndex - waterTileIndex_ + 1;
+            if (std::find(reefSlots.begin(), reefSlots.end(), slot) != reefSlots.end()) {
+                const auto* frame = TileCellAttrAt(cell->IsoTileTypeIndex, cell->Height);
+                const int width = frame ? (std::max)(1, frame->cellsInX) : 1;
+                const XY anchor{x - cell->Height % width, y - cell->Height / width};
+                const auto [entry, added] = existing.try_emplace({slot, anchor.first, anchor.second}, reefs.size());
+                if (added) reefs.push_back({slot, sameGap(anchor, slot), 0, {}});
+                reefs[entry->second].cells.emplace_back(x, y);
+            } else if (reefWater(x, y, cell->Level)) {
+                candidates.emplace_back(CoordHash(x, y, config_.mapRngSeed ^ 0x7EF318u), XY{x, y});
+            }
+        }
+        for (size_t i = 0; i < reefs.size(); ++i) for (size_t j = 0; j < i; ++j)
+            if (distanceSquared(reefs[i].cells, reefs[j].cells) <= neighborRadius * neighborRadius) {
+                ++reefs[i].neighbors;
+                ++reefs[j].neighbors;
+            }
+        std::sort(candidates.begin(), candidates.end());
+        for (const auto& [rank, at] : candidates) {
+            const auto [x, y] = at;
+            const int level = GetCellAt(x, y)->Level;
+            if (!reefWater(x, y, level)) continue;
+            for (size_t i = 0; i < images.size(); ++i) {
+                const auto& image = images[(rank + i) % images.size()];
+                if (!std::all_of(image.frames.begin(), image.frames.end(), [&](const ReefFrame& frame) {
+                    return reefWater(x + frame.x, y + frame.y, level);
+                })) continue;
+                const int slot = image.tile - waterTileIndex_ + 1;
+                Reef reef{slot, sameGap(at, slot), 0, {}};
+                for (const auto& frame : image.frames) reef.cells.emplace_back(x + frame.x, y + frame.y);
+                std::array<size_t, 2> nearby{};
+                const auto fitsSpacing = [&]() {
+                    for (size_t j = 0; j < reefs.size(); ++j) {
+                        const auto& prior = reefs[j];
+                        const int distance = distanceSquared(reef.cells, prior.cells);
+                        const int required = (std::max)(reef.sameGap, prior.sameGap);
+                        if (slot == prior.slot ? distance <= required * required : distance < mixedGap * mixedGap) return false;
+                        if (distance > neighborRadius * neighborRadius) continue;
+                        // Enforce the cap on the new reef and on each reef
+                        // that would gain it as a neighbor.
+                        if (reef.neighbors == nearby.size() || prior.neighbors >= nearby.size()) return false;
+                        nearby[reef.neighbors++] = j;
+                    }
+                    return true;
+                };
+                if (!fitsSpacing() || !leavesWaterRoute(x, y, level, image)) continue;
+                for (const auto& frame : image.frames) {
+                    auto* cell = GetCellAt(x + frame.x, y + frame.y);
+                    cell->IsoTileTypeIndex = image.tile;
+                    cell->Height = static_cast<uint8_t>(frame.sub);
+                }
+                for (size_t j = 0; j < reef.neighbors; ++j) ++reefs[nearby[j]].neighbors;
+                DiagLog("WATER-REEF slot=%d at=%d,%d level=%d frames=%zu same-gap=%d neighbors=%zu",
+                    slot, x, y, level, image.frames.size(), reef.sameGap, reef.neighbors);
+                reefs.push_back(std::move(reef));
+                break;
+            }
+        }
+    }
+
     it.Reset(cellSlots_, size_.mapWidth, slotStride_);
     while (auto* cell = it.Next())
     {

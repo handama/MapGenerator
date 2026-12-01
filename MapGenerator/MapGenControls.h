@@ -1,8 +1,13 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cmath>
+
 namespace MapGenControls
 {
     constexpr int DefaultStartingArea = 400;
+    constexpr int DefaultSurfaceDensity = 50;
+    constexpr int DefaultWetness = 50;
     constexpr int MinimumStartingArea = 36;
     constexpr int MaximumPlayers = 8;
     enum class StartDistribution { Random, Spread, Teams, Pairs };
@@ -29,14 +34,33 @@ namespace MapGenControls
     }
     constexpr double SpreadDistance(int players) { return players == 2 ? .5 : .4; }
     constexpr int StartingCrestArea(int area) { return area + (area+4)/5; }
+    inline int StartingPlotGrowRadius(int area) { return static_cast<int>(std::ceil(std::sqrt(area)*.68)); }
+    inline int StartingPlotTemplateRadius(int area) { return static_cast<int>(std::ceil(std::sqrt(area)))+1; }
+    constexpr double StartingPlotCenterTolerance = .30;
+    inline double StartingPlotCenterOffsetBound(int area)
+    {
+        // The fixed templates rank cells symmetrically around the center.
+        // Only the last tied ring can leave unpaired cells. Its quadratic
+        // score has at most two solutions per column, of which at most one
+        // per opposing pair contributes to the center shift.
+        const int radius = StartingPlotTemplateRadius(area);
+        const double templateBound = (2*radius+2)*std::sqrt(2.0)*(radius+.5)/area;
+        return (std::max)(templateBound,StartingPlotGrowRadius(area)*StartingPlotCenterTolerance);
+    }
     constexpr int StartingIslandExits(int crestArea)
     {
         const int extra = (crestArea-500)/275;
         return 2+(extra < 0 ? 0 : extra > 6 ? 6 : extra);
     }
     constexpr int Percent(int value) { return value<0?0:value>100?100:value; }
+    inline double PavementChance(int density)
+    {
+        const int value = Percent(density);
+        return value == 100 ? 1.0 : std::log1p(.09 * value) / std::log(10.0);
+    }
     constexpr bool NarrowRivers(int value) { return value > 0 && value < 40; }
     constexpr bool WideRiver(int width) { return width > 7; }
+    inline double RiverTributaryShare(int reach) { return std::clamp((reach - 144) * .002, 0.0, .23); }
     constexpr bool AllowsWaterfalls(int cliffDensity) { return cliffDensity >= 20; }
     constexpr int WaterfallBankClearance = 3;
     constexpr int ElevatedHighwayMinimumSaving = 10;

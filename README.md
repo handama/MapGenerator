@@ -2,36 +2,34 @@
 
 The terrain generator behind FA2sp's "Map Generator" tab.
 
-`Release\` ships exactly two executables:
+`Release\` contains the two executables and can also hold the voxel renderer DLL.
 
 | File | What it is |
 | --- | --- |
 | `MapGeneratorCli.exe` | the generator: one map per run, `.yrm`/`.map` out, line protocol (see [docs/CliProtocol.md](docs/CliProtocol.md)) |
-| `MapGeneratorGUI.exe` | the window (地图生成器). Windows Forms, .NET Framework 4.8 (Windows 7 SP1 and newer). It starts `MapGeneratorCli.exe` once per map and shows the radar frame the tool wrote. |
-
-Nothing else belongs in `Release\`. The folders under it are development
-output: `PreviewHarness\`, `Tests\`, `TerrainQuality\`, `MapReview\`, the `*QA`
-folders and `Maps\` (the window's default output).
+| `MapGeneratorGUI.exe` | the window (地图生成器). Windows Forms, .NET Framework 4.8 (Windows 7 SP1 and newer). It starts the CLI once per map and shows the rendered image. |
+| `CncVxlRenderText.dll` | voxel renderer loaded from the CLI directory |
 
 ## The window
 
 `MapGeneratorGUI.exe` is plain Windows Forms: system colours, system font, no
 custom theme.
 
-- It generates nothing itself. 生成 starts `MapGeneratorCli.exe` once per map
-  and reads the line protocol; the preview is the radar frame the tool wrote
-  (`--radar`).
-- The layout is built from `TableLayoutPanel`s and one DPI factor
-  (`Graphics.DpiX / 96`): 100% and 150% scaling look the same, and nothing is
-  placed by absolute pixel coordinates. Labels never clip, because every row is
-  sized by its content.
-- Each run gets its own folder; `generate.log` beside the map holds the tool's
-  records without the `PROGRESS` lines.
+- Select the FA2sp editor directory and the game directory. Choose LocalSize or
+  full size, and turn on ore emphasis, player markers or framework mode.
+- Each batch saves to `Maps\YYYYMMDD-HHMMSS\` by default. Each stem, such as
+  `0001-seed-1183377201`, identifies the map, render and generation log.
+
+The window exports JPG by default. To export PNG, set `Format=png` in the
+`[Render]` section of `MapGeneratorGUI.ini` beside the executable.
+
+Set `ShowDetailedWarnings=true` in `[Window]` to see generation and preview
+warnings. The default is `false`, which reports saved maps as successful.
 
 Two headless modes are useful when checking a build:
 
 ```bat
-MapGeneratorGUI.exe --selftest <dir>   :: generate one map, write selftest.json
+MapGeneratorGUI.exe --selftest <output> <editor> <game>
 MapGeneratorGUI.exe --ui-report <file> :: write DPI, sizes and whether the settings column fits
 ```
 
@@ -45,22 +43,14 @@ msbuild MapGenerator.sln /p:Configuration=Release /p:Platform=x86
 | --- | --- |
 | `MapGenerator\MapGeneratorCli.vcxproj` | `Release\MapGeneratorCli.exe` |
 | `Gui\MapGeneratorGUI.csproj` | `Release\MapGeneratorGUI.exe` (needs the .NET Framework 4.8 targeting pack) |
-| `MapGenerator\PreviewHarness.vcxproj` | `Release\PreviewHarness\PreviewHarness.exe` (test tool) |
+| `MapGenerator\PreviewHarness.vcxproj` | `Release\PreviewHarness\QA\Win32\PreviewHarness.exe` (test tool) |
 
 The two native projects compile the same `MapGen*.cpp` sources; intermediate
 files stay in their own folders (`Release-cli\`, `harness-Release\`).
 
-A distribution of the command-line tool is `MapGeneratorCli.exe` plus:
-
-- `rmgmd.ini`, `rulesmd.ini`, `artmd.ini`, `temperatmd.ini`, `snowmd.ini`
-  (see `相关INI\`) next to it, and
-- `Tile资源\` two levels above it (`<exe>\..\..\Tile资源\`).
-
-`MapGeneratorGUI.exe` looks for `MapGeneratorCli.exe` next to itself. When it
-runs from this repository it finds `相关INI` and the tile art through
-`Release\MapGenerator-master\Tile资源`; a shipped copy expects `相关INI` beside
-the executables and `Tile资源` two levels up, exactly like the command-line
-tool.
+For voxel previews, place `CncVxlRenderText.dll` beside `MapGeneratorCli.exe`.
+To copy the DLL during a build, pass its path as `/p:CncVxlRenderDll=...`.
+See the [CLI protocol](docs/CliProtocol.md) for directory and render options.
 
 ## Configurations
 
@@ -76,7 +66,7 @@ switches set — the call sites are gone, not just disabled. The single switch i
 
 ## Development tools (not part of the release)
 
-- `Release\PreviewHarness\PreviewHarness.exe` — the batch/stage driver behind
+- `Release\PreviewHarness\QA\Win32\PreviewHarness.exe` — the batch/stage driver behind
   `preview.ps1`: generates with diagnostics on and writes the `.state` dumps
   `preview_render.py` reads.
 - `Release\Tests\TerrainTests.exe` — the terrain regression suite, built by

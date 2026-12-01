@@ -73,7 +73,7 @@
 // ---------------------------------------------------------------------------
 // The stage body - sub_5A35F0 (0x5A35F0 - 0x5A38B0).
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::PlanLandStructure()
+void RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
 {
     MapGenTiming::Steps timing("land-structure");
     ProtectWoodBridgeLandings();
@@ -96,8 +96,10 @@ void RandomMapGenerator::PlanLandStructure()
     timing.Mark("bridge-repair-huts");
     // Ordinary slopes share actual surface vertices. Cliff faces keep their
     // anchors, rather than reserving a full ring of flat neighbouring cells.
-    GenerateOrganicHills();
-    timing.Mark("organic-relief");
+    if (includeOrganicRelief) {
+        GenerateOrganicHills();
+        timing.Mark("organic-relief");
+    }
     // The former riding-wall cleanup assumed a flat cliff apron. Exact
     // shared vertices now admit direct ordinary slopes without deleting art.
 }

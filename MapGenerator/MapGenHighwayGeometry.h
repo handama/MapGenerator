@@ -12,6 +12,7 @@ namespace MapGenHighways
     constexpr int CellsPerBend = 30;
     constexpr int HighwayWidth = 3;
     constexpr int ParallelClearCells = 20;
+    constexpr int NearHighwayJoinSteps = 9;
     constexpr int MinimumDamageSpacing = 30;
     constexpr int MaximumDamageSpacing = 100;
     constexpr int DamagedRoadSlot(bool alongX) { return alongX ? 11 : 14; }
