@@ -19,7 +19,7 @@ LAND_TYPES = {
     "大岛屿群": "team-continent",
 }
 SLIDERS = (
-    ("矿物密度", "ore"), ("坡度密度", "slopes"),
+    ("矿物密度", "ore"), ("斜坡密度", "slopes"),
     ("植被密度", "vegetation"), ("小路密度", "roads"),
     ("水密度", "water"), ("公路密度", "highways"),
     ("悬崖密度", "cliffs"), ("连通性", "connectivity"),

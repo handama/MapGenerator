@@ -88,3 +88,44 @@
         unchanged(reference,"a fully protected coast cannot change terrain, work, marker bits or RNG");
         for(const auto& saved:flags)saved.first->AltFlags=static_cast<decltype(saved.first->AltFlags)>(saved.second);
     }
+
+
+    void ShoreBeachBackWall0031()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(4265091635u, 0, 100, 24);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 200;
+        cfg.landType = RmLandType::Inland;
+        LoadTheaterFixture(*map, 0);
+        const bool ready = map->GenerateMapBody(cfg);
+        Check(ready, "the original shore and back-wall crop initializes");
+        if (!ready) return;
+        LoadRampAttrs(*map);
+        const std::filesystem::path fixture("MapGenerator/Tests/Fixtures/WaterCliffs");
+        const auto blockedWaterSides = [](const Audit& audit) {
+            return std::count_if(audit.issues.begin(), audit.issues.end(), [](const auto& issue) {
+                return issue.hard && issue.code == "shore_water_side"
+                    && issue.y == 54 && issue.x >= 219 && issue.x <= 221;
+            });
+        };
+        ReplayConnectionState(*map, fixture / "2538479048-ensure-shore-beach.state", true, true);
+        Check(blockedWaterSides(CheckScene(map->CaptureTerrainConnections())) == 3,
+            "the immutable beach-painted terrain still exposes the three blocked native water faces");
+        ReplayConnectionState(*map, fixture / "2538479048-finish-native-art.state", true, true);
+        auto before = map->CaptureTerrainConnections();
+        Check(blockedWaterSides(CheckScene(before)) == 0,
+            "the actual three shore faces are valid before beach painting");
+        const auto beach = ShoreBeachCells(before);
+        const auto grades = ShoreBeachCells(before, nullptr, nullptr, ShoreApronUse::PreserveGrade);
+        map->EnsureShoreBeach(beach, &before);
+        auto after = map->CaptureTerrainConnections();
+        for (const XY at : {XY{219,55}, XY{220,55}, XY{221,55}}) {
+            Check(grades.count(at) && !beach.count(at) && after.cells.at(at).tile == 0 && before.cells.at(at).tile == 0,
+                "the original native back-wall filler stays clear in both the live map and the painting snapshot");
+        }
+        Check(after.cells.at({211,49}).tile != 0,
+            "the actual visible dry beach next to the blocked water faces still receives LAT");
+        Check(blockedWaterSides(CheckScene(after)) == 0,
+            "the real beach paint pass preserves all three original water faces");
+    }

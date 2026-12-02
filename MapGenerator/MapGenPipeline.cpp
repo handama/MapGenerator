@@ -565,6 +565,16 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             tileCellAttrs_.resize(first + count);
         std::copy_n(slopes.begin(), count, tileCellAttrs_.begin() + first);
     }
+    // Every snapshot in this generation uses the same theater and rules.
+    // Install the catalogue after the host's slope overrides. Keep it scoped
+    // to this attempt so a later map or standalone editor edit sees new art.
+    const auto catalogue = CaptureTerrainCatalogue();
+    struct CatalogueScope {
+        const MapGenConnections::Snapshot*& active;
+        const MapGenConnections::Snapshot* previous;
+        ~CatalogueScope() { active = previous; }
+    } scope{activeTerrainCatalogue_,activeTerrainCatalogue_};
+    activeTerrainCatalogue_ = &catalogue;
     completed(MapGenerationStage::Initialize);
     timing.Mark("initialize");
 
@@ -604,6 +614,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             PlaceRequiredIslandBridges(false, BridgeRepairHutTiming::AfterRoads);
     }
     PrepareWaterShores();
+    if (waterAmount_ || islandLayout)
+        RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
     ReportProgress(55);
     ReportProgress(60);
     completed(MapGenerationStage::ShorePreparation);
@@ -654,7 +666,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     // Both the shore witnesses and the primary road belong to the layout.
     // Check them before starts, terrain detail and vegetation use the map.
     const bool checkSpacing = cfg.highwayDensity > 0 && !cfg.editorSelection[0];
-    if (checkSpacing || plateauWaterContactsAssembled_ || riverFallWitness_.low >= 0)
+    if (checkSpacing || plateauWaterContactsAssembled_ || riverFallWitness_.low >= 0 || !earlyContourPatches_.empty())
     {
         const auto scene = CaptureTerrainConnections();
         const auto spacing = checkSpacing ? HighwaySpacingIssue(scene) : Issue{};
@@ -776,18 +788,31 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     completed(MapGenerationStage::StartingContent);
     timing.Mark("tech-buildings");
 
-    PlanLandStructure(false);
-    timing.Mark("plan-land-structure");
+    // Test only the sparse footprint of accepted banks, immediately after
+    // each writer. A failure retains the first writer's name and location
+    // for the existing layout retry. Timing and terrain use the same name.
+    Audit lostContours;
+    const auto structureIntact = [&](const char* stage, Issue lost = {}) {
+        timing.Mark(stage);
+        if (lost.code.empty()) lost = CheckPlannedContours(stage);
+        if (lost.code.empty()) return true;
+        lostContours.issues.push_back(std::move(lost));
+        recordAuditRejection(MapGenerationStage::Hills,lostContours);
+        return false;
+    };
+    if (!structureIntact("plan-land-structure", PlanLandStructure(false)))
+        return rejectStructure(std::move(lostContours));
     if (OreBudget() > 0)
         AddTiberium(&protectedLandRouteCells_);
     timing.Mark("ore");
     GenerateOrganicHills();
-    timing.Mark("organic-relief");
-    if (!planDry)
-        AddDecorativeTerrain(); // Retry small landforms on the settled relief.
-    timing.Mark("late-decoration");
+    if (!structureIntact("organic-relief")) return rejectStructure(std::move(lostContours));
+    if (!planDry) {
+        if (!structureIntact("late-decoration", AddDecorativeTerrain()))
+            return rejectStructure(std::move(lostContours));
+    }
     GenerateOrganicHills(true);
-    timing.Mark("decorative-relief");
+    if (!structureIntact("decorative-relief")) return rejectStructure(std::move(lostContours));
     // The placement proofs cover new landforms and ramps. Reopen structural
     // joins only if relief left an actual defect, then finish native style.
     {
@@ -796,23 +821,25 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         if (audit.HardErrors()) RefineConnectedTiles(false,true,0,false,true);
     }
     RefineCliffContours(CliffContourPass::Finish);
+    ShapeCliffRampDirections();
+    RefineCliffContours(CliffContourPass::CliffDirection);
     // Cliff shaping is the last relief edit. Survey the finished native
     // shore before freezing its dry collar for the surface pass.
     if (!planDry) {
         const auto coast = CaptureTerrainConnections();
         if (!ShoreStyleRuns(coast,Check(coast)).empty()) RefineConnectedTiles(true,false,0,true,true);
     }
-    timing.Mark("finish-native-art");
+    // Cliffs, bridges and scenic shoreline edits can expose new stretches.
+    // Fit those final banks while their beach and decoration are still free.
+    if (waterAmount_ || islandLayout)
+        RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
+    if (!structureIntact("finish-native-art")) return rejectStructure(std::move(lostContours));
     PlaceHighwayDamage();
     timing.Mark("highway-damage");
 
     auto landPlan = CaptureTerrainConnections();
     const auto beach = ShoreBeachCells(landPlan);
-    if (!beach.empty())
-    {
-        EnsureShoreBeach(beach);
-        landPlan = CaptureTerrainConnections();
-    }
+    EnsureShoreBeach(beach,&landPlan);
     if (!resourceApproaches_.empty() && RefitSharedResources(landPlan))
         landPlan = CaptureTerrainConnections();
     auto reserved = protectedLandRouteCells_;

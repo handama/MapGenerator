@@ -34,7 +34,8 @@ MapGeneratorCli [options]
 | `--ore <name\|n>` | `low`, `medium`, `high`, `max`, or the slider's percent `0` … `100` | `medium` |
 | `--water`, `--cliffs`, `--connectivity`, `--veg`, `--slopes`, `--roads`, `--highways <0…100>` | editor sliders; omitted = the value the seed rolled | rolled |
 | `--surface-density <0…100>` | natural surface coverage and the logarithmic chance of a concrete patch at each start or tech building | `50` |
-| `--wetness <0…100>` | balance between dark grass and drier surfaces | `50` |
+| `--wetness <0…100>` | relative frequency and mean area of dark grass and drier surface patches | `50` |
+| `--terrain-wave <0…100>` | integer shape control. Each 20-cell reach samples the input within ±20% and clamps it to 0–100. Cliffs map to 0.30–1.00 and water margins to 0.50–1.00. Ordinary hill relief uses slope density. Surface paint retains its own seeded size and shape. | `100` |
 | `--tech <0\|1>` | tech buildings on or off | rolled |
 | `--start-area <n>` | starting area in cells, raised to the 36-cell minimum when `--players` is not 0 | `400` |
 | `--highway <n>` | shorthand for `--highways` | `50` |

@@ -7,6 +7,7 @@ from pathlib import Path
 import argparse
 import base64
 import configparser
+import json
 import struct
 import subprocess
 import sys
@@ -256,6 +257,14 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--theater", choices=("temperate", "snow"), default="temperate", help="for TXT inputs")
     parser.add_argument("--repair-snapshot", type=Path, help="write a repaired TXT copy; never modify the map")
+    parser.add_argument("--contour-fit", action="store_true",
+                        help="review long lines/arcs (40+), compound turns and native repetitions; also retain 10..30-cell observations")
+    parser.add_argument("--contour-min-score", type=float, default=None, metavar="0..100",
+                        help="include representative geometric matches at or above this score (default 80)")
+    parser.add_argument("--contour-preview", type=Path, metavar="PNG",
+                        help="draw examples from the report, including fitted models and native traces")
+    parser.add_argument("--compare-contour-state", type=Path, metavar="EARLIER.state",
+                        help="measure which edges of each final fit were already present in an earlier state of the same run")
     parser.add_argument("--ini-dir", type=Path)
     parser.add_argument("--tile-dir", type=Path)
     parser.add_argument("--ramp-dir", type=Path, default=root / "Release/Resources/HighPriority")
@@ -267,8 +276,13 @@ def main():
     theater, text = (map_cells(args.map, include_bridge_repair_huts=True) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
-    if args.report.resolve() == args.map.resolve() or (args.repair_snapshot and args.repair_snapshot.resolve() in (args.map.resolve(), args.report.resolve())):
-        parser.error("Input, report and repaired snapshot must use different paths")
+    files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview, args.compare_contour_state) if p]
+    if len(set(files)) != len(files):
+        parser.error("Input and each output must use different paths")
+    if args.contour_min_score is not None and not 0 <= args.contour_min_score <= 100:
+        parser.error("Contour score must be between 0 and 100")
+    if args.compare_contour_state and any(p.suffix.lower() not in (".state", ".txt") for p in (args.map,args.compare_contour_state)):
+        parser.error("Use two native state snapshots; they record the datum before and after the map-wide height shift")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     if args.repair_snapshot:
         args.repair_snapshot.parent.mkdir(parents=True, exist_ok=True)
@@ -278,12 +292,56 @@ def main():
         command = [exe, ini_dir, tile_dir, args.ramp_dir, str(int(theater)), snapshot, args.report]
         if args.repair_snapshot:
             command.append(args.repair_snapshot)
-        return subprocess.run(list(map(str, command)), check=False).returncode
+        fit = args.contour_fit or args.contour_min_score is not None or args.contour_preview is not None or args.compare_contour_state
+        if fit:
+            from ContourFits import DEFAULT_THRESHOLD, review
+            paths_file = Path(temp) / "native-contours.json"
+            command[1:1] = ["--contour-paths", paths_file]
+        status = subprocess.run(list(map(str, command)), check=False).returncode
+        if fit and not paths_file.exists():
+            raise ValueError("Native contour export failed. Rebuild with MapGenerator/Tools/BuildConnectionCheck.ps1 and check the input.")
+        if fit and status in (0, 1):
+            paths = json.loads(paths_file.read_text(encoding="utf-8"))
+            if any(p["kind"] == "cliff" and "ramp_spans" not in p for p in paths):
+                raise ValueError("The native checker predates ramp contours. Run MapGenerator/Tools/BuildConnectionCheck.ps1.")
+            result = review(paths, DEFAULT_THRESHOLD if args.contour_min_score is None else args.contour_min_score)
+            if args.compare_contour_state:
+                from ContourFits import compare_stage
+                with args.compare_contour_state.open(encoding="utf-8-sig") as source:
+                    prior_size = tuple(map(int, source.readline().split()))
+                current_size = tuple(map(int, text.split("\n",1)[0].split()))
+                if len(prior_size)!=3 or len(current_size)!=3 or prior_size[:2] != current_size[:2]:
+                    raise ValueError("Contour comparison requires two state headers with matching map dimensions")
+                earlier_file = Path(temp)/"prior-contours.json"
+                earlier_report = Path(temp)/"prior-hard-audit.json"
+                prior_command = [exe, "--contour-paths", earlier_file, ini_dir, tile_dir, args.ramp_dir,
+                                 str(int(theater)), args.compare_contour_state, earlier_report]
+                prior_status = subprocess.run(list(map(str, prior_command)), check=False).returncode
+                if prior_status not in (0,1) or not earlier_file.exists():
+                    raise ValueError("Could not export native paths for the earlier contour state")
+                earlier = json.loads(earlier_file.read_text(encoding="utf-8"))
+                result["compared_state"] = str(args.compare_contour_state)
+                result["prior_geometry"] = compare_stage(earlier,paths,result["matches"],prior_size[2],current_size[2])
+                result["prior_actionable_geometry"] = compare_stage(earlier,paths,result["actionable"],prior_size[2],current_size[2])
+            report = json.loads(args.report.read_text(encoding="utf-8"))
+            report["contour_fit"] = result
+            args.report.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":"))+"\n", encoding="utf-8")
+            if args.contour_preview:
+                from ContourFits import preview
+                label = args.map.parent.name if args.map.stem.lower() == "final" else args.map.stem
+                preview(paths, result, args.contour_preview, label)
+            ramp_hits = sum(bool(m["ramp_ids"]) for m in result["matches"])
+            axis_hits = sum(bool(m["axis_kind"]) for m in result["matches"])
+            print(f"Contour fits: {len(result['actionable'])} actionable sites, severity {result['actionable_total_severity']}; "
+                  f"{len(result['matches'])} representative observations on {len(paths)} native chains; "
+                  f"{len(result['ramps'])} ramp crossings, {ramp_hits} matches touch ramps; "
+                  f"{axis_hits} exact map-axis observations")
+        return status
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, KeyError, configparser.Error, StopIteration) as error:
+    except (OSError, ValueError, KeyError, ImportError, configparser.Error, StopIteration) as error:
         print(f"terrain-check: {error}", file=sys.stderr)
         raise SystemExit(2)

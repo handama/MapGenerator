@@ -58,6 +58,7 @@ namespace MapGeneratorGui
                 Highways = Highways,
                 SurfaceDensity = SurfaceDensity,
                 Wetness = Wetness,
+                TerrainWave = TerrainWave,
                 Tech = Tech,
                 Players = Players,
                 StartingArea = StartingArea,
@@ -86,7 +87,7 @@ namespace MapGeneratorGui
 
             var values = new[] { copy.Ore, copy.Slopes, copy.Vegetation, copy.Roads,
                                  copy.Water, copy.Highways, copy.Cliffs, copy.Connectivity,
-                                 copy.SurfaceDensity, copy.Wetness };
+                                 copy.SurfaceDensity, copy.Wetness, copy.TerrainWave };
             var rng = new Random(unchecked((int)seed));
             for (var i = 0; i < values.Length; ++i)
             {
@@ -104,6 +105,7 @@ namespace MapGeneratorGui
             copy.Connectivity = values[7];
             copy.SurfaceDensity = values[8];
             copy.Wetness = values[9];
+            copy.TerrainWave = values[10];
             return copy;
         }
 
@@ -123,6 +125,7 @@ namespace MapGeneratorGui
         public int Highways;
         public int SurfaceDensity = 50;
         public int Wetness = 50;
+        public int TerrainWave = 100;
         public bool Tech;
         public int Players = 4;
         public int StartingArea = 400;
@@ -216,6 +219,7 @@ namespace MapGeneratorGui
             args.Append(" --highways ").Append(settings.Highways);
             args.Append(" --surface-density ").Append(settings.SurfaceDensity);
             args.Append(" --wetness ").Append(settings.Wetness);
+            args.Append(" --terrain-wave ").Append(settings.TerrainWave);
             args.Append(" --tech ").Append(settings.Tech ? 1 : 0);
             args.Append(" --players ").Append(settings.Players);
             args.Append(" --start-area ").Append(settings.StartingArea);

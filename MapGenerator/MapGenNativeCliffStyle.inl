@@ -164,11 +164,15 @@ int RandomMapGenerator::RefineCliffContours(bool repairOnly)
 int RandomMapGenerator::RefineCliffContours(CliffContourPass pass)
 {
     using namespace MapGenConnections;
-    if(!cellSlots_ || !globalOptions_.cliffDensity)return 0;
+    if(!cellSlots_ || (!globalOptions_.cliffDensity && pass!=CliffContourPass::CliffDirection
+        && pass!=CliffContourPass::ShoreDirection))return 0;
     auto scene = CaptureTerrainConnections();
     auto audit = Check(scene);
+    const auto initial=pass==CliffContourPass::BeforeRoads ? std::optional<Snapshot>(scene) : std::nullopt;
     const int changed = RefineCliffContours(scene, audit, pass, {}, !audit.HardErrors());
     if (!changed) return 0;
+    if(!ContourPatchRegression(scene,earlyContourPatches_).code.empty()) return 0;
+    if(initial) RecordContourPatches(*initial,scene,Domain::Cliff,earlyContourPatches_);
     for (const auto& entry : scene.cells) {
         auto* cell = GetCellAt(entry.first.first,entry.first.second);
         const auto& next = entry.second;
@@ -186,9 +190,12 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
 {
     const bool repairOnly = pass != CliffContourPass::Vary;
     const bool cornersOnly = pass == CliffContourPass::CornerRepeats;
+    const bool cliffDirection = pass == CliffContourPass::CliffDirection;
+    const bool shoreDirection = pass == CliffContourPass::ShoreDirection || cliffDirection;
     const bool finishedMap = pass == CliffContourPass::Finish;
     const bool beforeRoads = pass == CliffContourPass::BeforeRoads;
     const bool publishedStyle = finishedMap || beforeRoads;
+    const double gain = config_.CliffWave();
     // Native island recipes use a self-contained canvas. The map-wide
     // river and valley witnesses only apply after that canvas is placed.
     const bool placedOnMap = scene.mapWidth > 0 && scene.mapHeight > 0;
@@ -196,7 +203,24 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     // Exact compaction can remove repeats without changing the contour.
     // Run it even on short walls and again after edits that add new strips.
     const auto compact = [&] { return CompactNativeStrips(scene,audit,config_.mapRngSeed); };
-    const int compactedBefore = cornersOnly || beforeRoads ? 0 : compact();
+    const int compactedBefore = cornersOnly || beforeRoads || shoreDirection ? 0 : compact();
+    if (gain == 0. && !shoreDirection) return compactedBefore;
+    const auto shorelineScore = [&](const std::vector<NativeDirectionRun>& runs, bool wetOnly) {
+        double excess = 0.;
+        for (const auto& run : runs)
+            if (!wetOnly || cliffDirection || IncludesWetCliff(scene,run))
+                excess += run.length-WaterShoreDirectionLimit;
+        return excess;
+    };
+    RampFlankPairs fixedCrossings;
+    const auto directionRuns=[&](const Snapshot& current,const Audit& pieces,RampFlankPairs* crossings) {
+        return cliffDirection ? CliffDirectionRuns(current,pieces,crossings) : WaterShoreDirectionRuns(current,pieces,false);
+    };
+    auto shoreRuns = shoreDirection ? directionRuns(scene,audit,&fixedCrossings) : std::vector<NativeDirectionRun>{};
+    if (shoreDirection && shorelineScore(shoreRuns,true) <= 0.) return 0;
+    // On a wet cliff the same tile can participate in two different paths.
+    // Cache the other inventory until a successful wet change invalidates it.
+    std::optional<double> otherDirectionDebt;
     const auto measureExcess=[](const std::vector<CliffStyleRun>& runs) {
         double total=0;
         for (const auto& run : runs)
@@ -217,6 +241,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     // The exact small-to-large corner replacement has its own eligibility.
     CliffStyleScorer styleScorer(publishedStyle);
     auto styleRuns = styleScorer.Score(scene, audit);
+    // Scenic relief and new ramp mouths may complete a pair of long arms
+    // that did not yet exist at road-planning time. Reuse the existing
+    // finishing pass to inspect the actual wall after those additions.
+    const bool surveyContours=publishedStyle && placedOnMap;
     const auto longStraight = [](const CliffStyleRun& run) {
         return run.acrossRamps || run.directionPenalty
             || (!run.repeatedGeometry && !run.repeatedCorners && !run.repeatedPattern
@@ -250,7 +278,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         const auto& art = scene.shapes.at(p.tile);
         return p.complete && (art.kind == Kind::Cliff || art.kind == Kind::WaterCliff) && (art.slot == 2 || art.slot == 22);
     });
-    if ((cornersOnly && !remainingCorners) || (repairOnly && !repairStyleRuns && !tryCornerSizes))
+    if ((cornersOnly && !remainingCorners) || (repairOnly && !repairStyleRuns && !tryCornerSizes && !surveyContours && !shoreDirection))
         return compactedBefore;
     const auto wet=[&](const Cell& c) {
         const auto s=scene.shapes.find(c.tile);if(s==scene.shapes.end())return false;
@@ -269,11 +297,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         std::vector<Frame> frames;
         std::array<int,2> cliffPorts;
         int tile=0,geometry=0;
+        int w=0,h=0;
         bool editable=false;
     };
     struct NativePiece {int x,y,slot,base;};
     std::vector<NativeShape> shapes(1);std::map<int,int> slots;
     MapGenShorePath::Controls control;control.cliffs=true;control.maxChanges=24;
+    control.terrainWave=config_.CliffWaveProfile();
     control.totalBudget=18000;control.arcBudget=600;control.maxDeviation=5.0;
     control.maxDirectionRun=MapGenPathStyle::NativeCliffDirectionLimit;
     control.maxGeometryRun=MapGenPathStyle::NativeCliffGeometryLimit;
@@ -296,6 +326,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         const int slot=static_cast<int>(shapes.size());slots[entry.first]=slot;
         NativeShape shape;shape.tile=entry.first;shape.frames=s.frames;
         shape.cliffPorts=cliffPorts;
+        shape.w=s.width;shape.h=s.height;
         shape.editable=s.ports.size()==2;
         std::vector<int> signature{static_cast<int>(s.kind)};
         for(int e=0;e<2;++e) {
@@ -322,7 +353,9 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         // The published scorer joins collinear walls across the native
         // ramp flanks. These fixed images survive every cliff edit and
         // must also be present in the incremental style proof.
-        if (slots.count(piece.tile) || (publishedStyle && scene.shapes.at(piece.tile).kind == Kind::Ramp))
+        const auto& art=scene.shapes.at(piece.tile);
+        if (art.kind==Kind::Ramp || std::any_of(art.ports.begin(),art.ports.end(),
+                [](const Port& port) {return port.domain==Domain::Cliff;}))
             cliffImages.pieces.push_back(piece);
     }
     std::sort(cliffImages.pieces.begin(), cliffImages.pieces.end(), [&](const Placement& a, const Placement& b) {
@@ -355,7 +388,8 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             if (art.width < 1) continue;
             const bool complete = std::all_of(art.frames.begin(),art.frames.end(),[&](const Frame& frame) {
                 const auto cell = trial.cells.find({image->x+frame.x,image->y+frame.y});
-                return cell == trial.cells.end() || (cell->second.tile == image->tile && cell->second.sub == frame.sub
+                return cell == trial.cells.end() ? OutsideMap(trial,{image->x+frame.x,image->y+frame.y})
+                    : (cell->second.tile == image->tile && cell->second.sub == frame.sub
                     && cell->second.level == image->datum+frame.z && cell->second.ramp == frame.ramp);
             });
             if (complete) replacements.emplace(key,*image);
@@ -434,6 +468,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         const auto fixed = fixedEnds.find(mateKey(pieces[id],end));
         return fixed != fixedEnds.end() && fixed->second.first->kind == Kind::Ramp;
     };
+    control.meetsRamp=meetsRamp;
     const auto next=[&](int id,int e) {
         const auto& shape=shapes[pieces[id].slot];
         const auto found=ports.find(mateKey(pieces[id],e));
@@ -474,7 +509,8 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         if(!freeCell(at))return false;
         const auto& c=scene.cells.at(at);const auto s=scene.shapes.find(c.tile);
         return old.count(at) || (s==scene.shapes.end() && !scene.roadShapes.count(c.tile))
-            || (s!=scene.shapes.end() && s->second.kind==Kind::Water && s->second.slot>=9 && s->second.slot<=13);
+            || (s!=scene.shapes.end() && s->second.kind==Kind::Water
+                && ((s->second.slot>=9 && s->second.slot<=13) || (shoreDirection && s->second.slot<=6)));
     };
     control.placementFits=[&](int slot,int x,int y,const std::set<XY>&) {
         const auto& shape=scene.shapes.at(shapes[slot].tile);
@@ -557,7 +593,8 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         return kind == Kind::Water || kind == Kind::Shore
             || ((kind == Kind::Cliff || kind == Kind::WaterCliff) && slots.count(cell.tile) != 0);
     };
-    const auto commit=[&](const std::vector<int>& ids,const std::vector<NativePiece>& path,const std::set<XY>& swept,Edit edit=Edit::Search) {
+    const auto commit=[&](const std::vector<int>& ids,const std::vector<NativePiece>& path,const std::set<XY>& swept,
+                          Edit edit=Edit::Search,bool macroImproved=false) {
         const Timing::Step measured(timing, DraftArc);
         const int base=path.front().base;std::set<XY> old,used,area=swept;
         for(int id:ids)for(const auto& f:shapes[pieces[id].slot].frames)old.emplace(pieces[id].x+f.x,pieces[id].y+f.y);
@@ -569,6 +606,24 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             area.insert(at);
             if(edit==Edit::Search)for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)area.emplace(at.first+xx,at.second+yy);
         }
+        std::set<XY> wetDonor;
+        if (shoreDirection) for (const auto at : used) {
+            const auto& cell = scene.cells.at(at);
+            const auto found = scene.shapes.find(cell.tile);
+            if (found == scene.shapes.end() || found->second.kind != Kind::Water || found->second.slot > 6) continue;
+            const auto frame = std::find_if(found->second.frames.begin(),found->second.frames.end(),
+                [&](const Frame& f) { return f.sub == cell.sub; });
+            if (frame == found->second.frames.end()) return false;
+            for (const auto& f : found->second.frames) {
+                const XY peer{at.first-frame->x+f.x,at.second-frame->y+f.y};
+                if (!eligible(peer,old)) return false;
+                const auto& original = scene.cells.at(peer);
+                if (original.tile != cell.tile || original.sub != f.sub || original.level != cell.level-frame->z+f.z)
+                    return false;
+                if (!used.count(peer)) wetDonor.insert(peer);
+            }
+        }
+        area.insert(wetDonor.begin(),wetDonor.end());
         bool touchesWater = false;
         for (const auto at : old) for (int d=0;d<4 && !touchesWater;++d) {
             const auto cell=scene.cells.find({at.first+MapGenShorePath::DX[d],at.second+MapGenShorePath::DY[d]});
@@ -600,6 +655,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         for(const auto at:area) {
             if(used.count(at) || !eligible(at,old))continue;
             const auto& original=scene.cells.at(at);
+            if (wetDonor.count(at)) {
+                auto& cell = draft.cells.at(at);
+                cell.tile = WaterFillTile();
+                cell.sub = cell.ramp = 0;
+                cell.sand = false;
+                continue;
+            }
             if(original.level!=base && original.level!=base+4){++rejected[0];return false;}
             if (edit==Edit::WetShoulder || edit==Edit::WetCornerSize) {
                 // These native splices still cover the full height edge.
@@ -704,6 +766,28 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         // Native ports alone cannot see a bare stretch of bank. A visual
         // cliff edit must close the ground-to-water edge before it lands.
         if (!PreservesShoreCoverage(scene,trial,area)) { ++rejected[2]; return false; }
+        std::optional<Audit> shoreProof;
+        std::vector<NativeDirectionRun> nextShoreRuns;
+        if (shoreDirection) {
+            shoreProof = Check(trial);
+            RampFlankPairs retained;
+            nextShoreRuns = directionRuns(trial,*shoreProof,&retained);
+            if(cliffDirection && retained!=fixedCrossings) return false;
+            if (shorelineScore(nextShoreRuns,true)+1e-6 >= shorelineScore(shoreRuns,true)
+                || shorelineScore(nextShoreRuns,false)+1e-6 >= shorelineScore(shoreRuns,false)) return false;
+            const bool mixed=std::any_of(ids.begin(),ids.end(),[&](int id) {
+                return scene.shapes.at(shapes[pieces[id].slot].tile).kind==Kind::WaterCliff;
+            }) || std::any_of(path.begin(),path.end(),[&](const NativePiece& p) {
+                return scene.shapes.at(shapes[p.slot].tile).kind==Kind::WaterCliff;
+            });
+            if(mixed) {
+                const auto debt=[&](const Snapshot& s,const Audit& a) {
+                    return shorelineScore(cliffDirection ? WaterShoreDirectionRuns(s,a,false) : CliffDirectionRuns(s,a),false);
+                };
+                if(!otherDirectionDebt) otherDirectionDebt=debt(scene,audit);
+                if(debt(trial,*shoreProof)>*otherDirectionDebt+1e-7) return false;
+            }
+        }
         Audit nextImages;
         auto nextRuns = [&] {
             const Timing::Step measuredStyle(timing, ScoreStyle);
@@ -720,10 +804,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         // repeat at its join. Reject both before traversing the water body.
         const bool exactFinishedCorner = finishedMap && (edit == Edit::CornerSize || edit == Edit::WetCornerSize);
         const bool fewerWarnings = publishedStyle && nextRuns.size() < styleRuns.size();
-        if ((publishedStyle && nextRuns.size() > styleRuns.size())
+        if (!shoreDirection && ((!macroImproved && publishedStyle && nextRuns.size() > styleRuns.size())
             || nextWetRepeats > remainingWetRepeats || nextDryRepeats > remainingDryRepeats
-            || nextCorners > remainingCorners || (cornersOnly && nextCorners == remainingCorners)) return false;
-        if (!fewerWarnings && (nextExcess > remainingExcess + 1e-7
+            || nextCorners > remainingCorners || (cornersOnly && nextCorners == remainingCorners))) return false;
+        if (!shoreDirection && !macroImproved && !fewerWarnings && (nextExcess > remainingExcess + 1e-7
             || (repairStyleRuns && !exactFinishedCorner && nextExcess >= remainingExcess - 1e-7))) return false;
         if (accepts && !accepts(trial)) return false;
 
@@ -802,21 +886,21 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         // A tile edit can touch a water-facing cliff without moving the wet
         // surface. Its local proof and the grouped whole-map check are enough
         // to verify that case. Changing the water grid still gets an immediate proof.
-        const bool defer = groupCliffAudits
+        const bool defer = groupCliffAudits && !shoreDirection
             && std::all_of(changes.begin(), changes.end(), [&](const CellChange& change) {
                 const auto at = std::get<0>(change);
                 return groupableCliffCell(scene.cells.at(at)) && groupableCliffCell(trial.cells.at(at))
                     && keepsWaterCell(change);
             });
         if (!defer) {
-            std::optional<Audit> fullProof;
+            std::optional<Audit> fullProof = std::move(shoreProof);
             std::map<int,std::vector<int>> trialWaterComponents;
             bool sameWater = true;
             if (placedOnMap) {
                 const Timing::Step measuredFeatures(timing, ProveWaterFeatures);
                 sameWater = std::all_of(changes.begin(),changes.end(),keepsWaterCell);
                 auto& labels = sameWater ? retainedWaterComponents : trialWaterComponents;
-                if (!WaterLandformsIntact(trial,&fullProof,&labels)) { ++rejected[4]; return false; }
+                if (!WaterLandformsIntact(trial,&fullProof,&labels,&nextImages.pieces)) { ++rejected[4]; return false; }
             }
             const Timing::Step measuredProof(timing, AuditWhole);
             auto after = fullProof ? std::move(*fullProof) : Check(trial);
@@ -841,6 +925,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         remainingWetRepeats = nextWetRepeats;
         remainingDryRepeats = nextDryRepeats;
         styleRuns = std::move(nextRuns);
+        if (shoreDirection) {
+            shoreRuns = std::move(nextShoreRuns);
+            otherDirectionDebt.reset();
+        }
         cliffImages = std::move(nextImages);
         examinedEdits.clear();
         localWindows.clear();
@@ -1088,6 +1176,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         for(const auto& step:arc)line.push_back(point(absolutePort(step.first,step.second^1)));
         return line;
     };
+    const auto fitsWave = [&](const Arc& old,const Arc& proposed) {
+        if (gain == 1.) return true;
+        const auto before=points(old),after=points(proposed);
+        const double limit=gain*control.maxDeviation;
+        return MapGenShorePath::WithinDeviation(before,after,limit)
+            && MapGenShorePath::WithinDeviation(after,before,limit);
+    };
     const auto spliceExampleTurns=[&](int limit) {
         // Use the limited splice passes on the worst measured runs first.
         // A long dry wall becomes harder to move once the adjacent slopes
@@ -1221,6 +1316,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
                         step.first.y+=start.y-origin.y;
                         step.first.base=piece.base;
                     }
+                    if (!fitsWave(removed,replacement)) continue;
                     if(!rampStraight && excess(replacement)>(repairStyleRuns?(std::max)(1e-7,beforeExcess-1e-7):1e-7))continue;
                     auto polygon=oldLine;
                     const auto newLine=points(replacement);
@@ -1255,6 +1351,8 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         int changes = 0;
         for (const auto& candidate : starts) {
             if (changes >= limit || remainingExcess <= 1e-7) break;
+            const auto& part=pieces[candidate.id];
+            if (gain < 1. && !MapGenLandformOutline::WaveSite(CoordHash(part.x,part.y,config_.mapRngSeed),gain)) continue;
             if (tryAnchor(candidate,0) || tryAnchor(candidate,1)) ++changes;
         }
         return changes;
@@ -1276,12 +1374,16 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         for (int root=0;root<static_cast<int>(pieces.size());++root) {
             const auto& a=pieces[root];
             if (landSlot(root)!=smallSlot || !holds(a)) continue;
+            if (gain < 1. && !MapGenLandformOutline::WaveSite(CoordHash(a.x,a.y,config_.mapRngSeed),gain)) continue;
             std::vector<int> ids{root};
+            Arc old;
+            if (gain < 1.) old.emplace_back(a,direction^1);
             auto following=next(root,direction);
             while (following.first>=0 && ids.size()<8) {
                 const int id=following.first, slot=landSlot(id);
                 if (!holds(pieces[id]) || (!isStrip(slot) && slot!=cap && slot!=smallSlot)) break;
                 ids.push_back(id);
+                if (gain < 1.) old.emplace_back(pieces[id],following.second);
                 if (slot==smallSlot) break;
                 following=next(id,following.second^1);
             }
@@ -1300,6 +1402,11 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             const int lastExit = path.size() == 1 || vertical ? 1 : 0;
             if (!sameEnd(absolutePort(a,direction^1), absolutePort(path.front(),0))
                 || !sameEnd(absolutePort(b,following.second^1), absolutePort(path.back(),lastExit))) continue;
+            if (gain < 1.) {
+                Arc proposed;
+                for (size_t i=0;i<path.size();++i) proposed.emplace_back(path[i],i ? lastExit^1 : 0);
+                if (!fitsWave(old,proposed)) continue;
+            }
             if (!commit(ids,path,{},wetWall ? Edit::WetCornerSize : Edit::CornerSize)) continue;
             ++merged;
             // Complete finishes can use the same index for disjoint motifs.
@@ -1308,6 +1415,126 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         }
         return merged;
     };
+    if (shoreDirection) {
+        std::vector<int> palette;
+        std::vector<int> dryPalette;
+        for (int slot : control.slots) {
+            const auto& art = scene.shapes.at(shapes[slot].tile);
+            if(art.kind==Kind::Cliff) dryPalette.push_back(slot);
+            if (cliffDirection || art.kind == Kind::WaterCliff || art.slot == 34 || std::all_of(art.ports.begin(),art.ports.end(),[](const Port& p) {
+                return p.side == 2;
+            })) palette.push_back(slot);
+        }
+        if (palette.empty()) return 0;
+        int fitted = 0;
+        for (;;) {
+            rebuildPaths();
+            std::map<std::tuple<int,int,int,int>,int> byImage;
+            for (int id = 0; id < static_cast<int>(pieces.size()); ++id) {
+                const auto& p = pieces[id];
+                byImage.emplace(std::make_tuple(p.x,p.y,shapes[p.slot].tile,p.base),id);
+            }
+            bool changed = false;
+            for (const auto run : shoreRuns) {
+                if (!cliffDirection && !IncludesWetCliff(scene,run)) continue;
+                using Link=std::pair<int,int>;
+                const auto linkAt=[&](size_t index)->std::optional<Link> {
+                    const auto& step = run.steps[index];
+                    const auto& p = step.piece;
+                    const auto found = byImage.find(std::make_tuple(p.x,p.y,p.tile,p.datum));
+                    if ((cliffDirection && !step.replaceable) || found == byImage.end() || !holds(pieces[found->second]))
+                        return {};
+                    const auto& shape = shapes[pieces[found->second].slot];
+                    const int enter = step.enterPort == shape.cliffPorts[0] ? 0 : 1;
+                    if (step.enterPort != shape.cliffPorts[enter] || step.exitPort != shape.cliffPorts[enter^1]) return {};
+                    return Link{found->second,enter};
+                };
+                int attempts = 0, fittedFootprints = 0;
+                const auto publish = [&](const std::vector<int>& removed,const std::vector<NativePiece>& added) {
+                    ++attempts;
+                    if (!cliffDirection && std::none_of(added.begin(),added.end(),[&](const auto& p) {
+                        return scene.shapes.at(shapes[p.slot].tile).kind == Kind::WaterCliff;
+                    })) return false;
+                    for (const auto& p : added) if (!control.placementFits(p.slot,p.x,p.y,{})) return false;
+                    ++fittedFootprints;
+                    const bool editsWet=std::any_of(removed.begin(),removed.end(),[&](int id) {
+                        return scene.shapes.at(shapes[pieces[id].slot].tile).kind==Kind::WaterCliff;
+                    });
+                    return (editsWet && commit(removed,added,{},Edit::WetShoulder))
+                        || commit(removed,added,{},Edit::Search);
+                };
+                const auto seed = CoordHash(run.at.first,run.at.second,config_.mapRngSeed);
+                const bool dryCliff=cliffDirection && !IncludesWetCliff(scene,run);
+                const auto& materials=dryCliff ? dryPalette : palette;
+                if(materials.empty()) continue;
+                const auto materialFits=[&](int slot,int x,int y){return control.placementFits(slot,x,y,{});};
+                struct Partial {std::vector<int> old; std::vector<NativePiece> path; double debt;};
+                std::vector<Partial> partial;
+                std::function<void(const std::vector<int>&,const std::vector<NativePiece>&,double)> savePartial;
+                if(cliffDirection) savePartial=[&](const auto& ids,const auto& path,double debt) {
+                    // Try clean exits from both flanks before accepting a
+                    // shallow detour that could lock a seven-cell remainder.
+                    // Keep only a few fallbacks; every one gets the same full
+                    // material, access and complete native direction checks.
+                    const auto place=std::upper_bound(partial.begin(),partial.end(),debt,
+                        [](double d,const Partial& p){return d<p.debt;});
+                    if(place==partial.end() && partial.size()>=4) return;
+                    partial.insert(place,{ids,path,debt});
+                    if(partial.size()>4) partial.pop_back();
+                };
+                // A fixed ramp can split a long line into two editable walls.
+                // Try both. A single straight wall picture sometimes shares
+                // its only legal detour with the native corner just outside
+                // the measured line. Include that corner while keeping the
+                // two external ports and the fixed tread in the proof.
+                for(size_t cursor=0;cursor<run.steps.size() && !changed;) {
+                    const size_t first=cursor;
+                    std::vector<Link> chain;
+                    while(cursor<run.steps.size()) {
+                        const auto link=linkAt(cursor);
+                        if(!link) break;
+                        chain.push_back(*link);
+                        ++cursor;
+                    }
+                    const auto end=cursor++;
+                    if(chain.empty()) continue;
+                    const auto previous=first ? std::optional<XY>(run.start) : std::nullopt;
+                    const auto following=end<run.steps.size() ? std::optional<XY>(run.end) : std::nullopt;
+                    for(int width=1;width<=static_cast<int>(chain.size()) && !changed;++width)
+                        for(int start=0;start+width<=static_cast<int>(chain.size()) && !changed;++start)
+                            changed=MapGenShorePath::BendStraightShore(pieces,shapes,chain,start,width,
+                                WaterShoreDirectionLimit,seed,previous,following,eligible,publish,materials,materialFits,savePartial);
+                    if(changed || !cliffDirection) continue;
+                    const auto extend=[&](bool front) {
+                        const auto [id,in]=front ? chain.front() : chain.back();
+                        const auto peer=next(id,front ? in : in^1);
+                        if(peer.first<0 || !holds(pieces[peer.first]) || std::any_of(chain.begin(),chain.end(),
+                            [&](const Link& p){return p.first==peer.first;})) return;
+                        if(front) chain.insert(chain.begin(),{peer.first,peer.second^1});
+                        else chain.push_back(peer);
+                    };
+                    for(int extra=0;extra<3 && !changed;++extra) {
+                        const auto bare=chain.size();
+                        if(!previous) extend(true);
+                        if(!following) extend(false);
+                        if(chain.size()==bare) break;
+                        changed=MapGenShorePath::BendStraightShore(pieces,shapes,chain,0,static_cast<int>(chain.size()),
+                            WaterShoreDirectionLimit,seed,previous,following,eligible,publish,materials,materialFits,savePartial);
+                    }
+                }
+                for(const auto& fallback:partial) {
+                    if(changed) break;
+                    changed=publish(fallback.old,fallback.path);
+                }
+                DiagLog("WET-SHORE-LIMIT reach=%d,%d length=%.3f fit=%d paths=%d footprints=%d rejected=%d,%d,%d,%d,%d",
+                    run.at.first,run.at.second,run.length,changed,attempts,fittedFootprints,
+                    rejected[0],rejected[1],rejected[2],rejected[3],rejected[4]);
+                if (changed) break;
+            }
+            if (!changed) return fitted;
+            ++fitted;
+        }
+    }
     const auto started=GetTickCount64();MapGenShorePath::Stats stats;
     const auto needsSplice = [&] { return remainingExcess>1e-7 && (!cornersOnly || remainingCorners); };
     int largerCorners=0;
@@ -1337,8 +1564,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     }
     if(cornerChanges)DiagLog("NATIVE-CLIFF-CORNERS spliced=%d",cornerChanges);
     int changed=cornerChanges;
-    if ((!beforeRoads || fitInlandStraights || fitCrowdedRim || fitIslandRampSpans) && !cornersOnly
-        && ((!repairOnly && !repairStyleRuns) || remainingExcess>1e-7)) {
+    // Earlier native corner edits may already have changed the body next to
+    // a ramp. Trace the current images, including its fixed flanks, once.
+    if(surveyContours) control.macroSites=MacroContourSites(scene,cliffImages,Domain::Cliff);
+    const auto& macroSites=control.macroSites;
+    control.repairStyleRuns=repairStyleRuns || !macroSites.empty();
+    if ((!beforeRoads || !macroSites.empty() || fitInlandStraights || fitCrowdedRim || fitIslandRampSpans) && !cornersOnly
+        && ((!repairOnly && !repairStyleRuns) || remainingExcess>1e-7 || !macroSites.empty())) {
         timing.Begin(SearchArcs);
         rebuildPaths();
         if (crowdedMainland || crowdedWalls) {
@@ -1360,15 +1592,21 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
                 excess = (std::max)(excess,run.length-run.limit);
             }
         }
-        if (fitInlandStraights || fitCrowdedRim || fitIslandRampSpans) {
+        if (!macroSites.empty() || fitInlandStraights || fitCrowdedRim || fitIslandRampSpans) {
             // Survey measured windows while the native walls still have
             // space around ramps and future road approaches.
             control.maxChanges = 8;
             control.totalBudget = 8000;
         }
-        if (!repairStyleRuns || !control.styleAnchors.empty())
-            changed+=MapGenShorePath::Refine(pieces,shapes,next,holds,eligible,commit,
+        if (!repairStyleRuns || !control.styleAnchors.empty() || !macroSites.empty()) {
+            const auto fit=[&](const auto& ids,const auto& path,const auto& swept,bool macroImproved) {
+                if(!commit(ids,path,swept,Edit::Search,macroImproved)) return false;
+                if(!macroSites.empty()) MapGenShorePath::PublishSplice(pieces,shapes,ports,ids,path);
+                return true;
+            };
+            changed+=MapGenShorePath::Refine(pieces,shapes,next,holds,eligible,fit,
                 CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0xC11FFu),&stats,control);
+        }
     }
     if (finishedMap) {
         timing.Begin(MergeTurns);
@@ -1427,6 +1665,8 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         }
     }
     if (deferredEdits) DiagLog("NATIVE-CLIFF grouped edits=%d", deferredEdits);
+    if(stats.surveyedSites) DiagLog("CONTOUR-CATALOGUE cliff windows=%d improving=%d accepted=%d sites=%d editable=%d clipped=%d",
+        stats.catalogueWindows,stats.catalogueChoices,stats.catalogueAccepted,stats.surveyedSites,stats.editableWindows,stats.clippedWindows);
     const int compacted = compactedBefore + (changed && !cornersOnly && !beforeRoads ? compact() : 0);
 #if RMG_DEV
     char profile[4]={};if(placedOnMap && GetEnvironmentVariableA("RMG_PROFILE_CONNECTIONS",profile,sizeof(profile)))

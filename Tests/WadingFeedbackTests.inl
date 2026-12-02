@@ -469,9 +469,12 @@
             Check(!StageReplacement(reserved, {}, cliff, trial), "the same C39 cannot take the reserved landing");
         }
         for (const auto& at : map->protectedLandRouteCells_) {
-            const size_t index = at.first + map->size_.workSide * at.second;
-            Check(map->startHillFlats_[index] && map->WorkAt(at.first, at.second).Byte(69),
-                "the retained bank path is protected from relief and occupied decoration");
+            // Bank routes have their own reservation; startHillFlats_ is the
+            // optional starting-area mask and is not initialized by this
+            // fixture. Check the actual snapshot and work-cell protections.
+            Check(reserved.cells.at(at).locked && map->WorkAt(at.first, at.second).Byte(69)
+                  && map->WorkAt(at.first, at.second).Byte(71),
+                "the retained bank path is reserved against terrain and decoration");
         }
         map->RebuildVegetation(map->protectedLandRouteCells_);
         const auto finished = map->CaptureTerrainConnections();

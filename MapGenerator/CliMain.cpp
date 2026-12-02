@@ -40,6 +40,7 @@
 //   --ore <low|medium|high|max | 0..100>
 //   --water --cliffs --connectivity --veg --slopes --roads --highways <0..100>
 //   --surface-density --wetness <0..100>
+//   --terrain-wave <0..100>  optional terrain shape and relief variation
 //   --tech <0|1>
 //   --start-area <cells>   minimum 36 unless --players is 0
 //   --user-seed <n>        one editor-style seed -> global and map seeds
@@ -150,6 +151,7 @@ namespace
         int highways = -1;
         int surfaceDensity = MapGenControls::DefaultSurfaceDensity;
         int wetness = MapGenControls::DefaultWetness;
+        int terrainWavePercent = MapGenControls::DefaultTerrainWavePercent;
         int tech = -1;             // 0/1, -1 = leave
         int orePercent = -1;       // 0..100 when --ore was a number
 
@@ -197,6 +199,7 @@ namespace
         L"  --ore <name|0..100>    low | medium | high | max, or the slider's percent\n"
         L"  --water --cliffs --connectivity --veg --slopes --roads --highways <0..100>\n"
         L"  --surface-density --wetness <0..100> (default: 50 each)\n"
+        L"  --terrain-wave <0..100> shape and relief variation (default: 100)\n"
         L"  --tech <0|1>\n"
         L"  --start-area <cells>   minimum 36 unless --players is 0\n"
         L"  --user-seed <n>        one seed -> the global and map seeds (editor style)\n"
@@ -587,7 +590,8 @@ namespace
                      || EqualsIgnoreCase(arg, L"--connectivity") || EqualsIgnoreCase(arg, L"--veg")
                      || EqualsIgnoreCase(arg, L"--vegetation") || EqualsIgnoreCase(arg, L"--slopes")
                      || EqualsIgnoreCase(arg, L"--roads") || EqualsIgnoreCase(arg, L"--highways")
-                     || EqualsIgnoreCase(arg, L"--surface-density") || EqualsIgnoreCase(arg, L"--wetness"))
+                     || EqualsIgnoreCase(arg, L"--surface-density") || EqualsIgnoreCase(arg, L"--wetness")
+                     || EqualsIgnoreCase(arg, L"--terrain-wave"))
             {
                 int* target = EqualsIgnoreCase(arg, L"--water") ? &options.water
                     : EqualsIgnoreCase(arg, L"--cliffs") ? &options.cliffs
@@ -598,7 +602,8 @@ namespace
                     : EqualsIgnoreCase(arg, L"--roads") ? &options.roads
                     : EqualsIgnoreCase(arg, L"--highways") ? &options.highways
                     : EqualsIgnoreCase(arg, L"--surface-density") ? &options.surfaceDensity
-                    : &options.wetness;
+                    : EqualsIgnoreCase(arg, L"--wetness") ? &options.wetness
+                    : &options.terrainWavePercent;
                 if (!value(i, text) || !ParseInt(text, *target) || *target < 0 || *target > 100)
                 {
                     error = arg + L" takes 0 to 100";
@@ -923,6 +928,10 @@ namespace
             << ", \"roads\": " << options.roads
             << ", \"highways\": " << config.highwayDensity
             << ", \"surface_density\": " << config.surfaceDensity << ", \"wetness\": " << config.wetness
+            << ", \"terrain_wave\": " << config.terrainWavePercent / 100.
+            << ", \"terrain_wave_percent\": " << config.terrainWavePercent
+            << ", \"cliff_wave\": " << config.CliffWave()
+            << ", \"water_wave\": " << config.WaterWave()
             << ", \"tech\": " << (options.tech == 0 ? "false" : "true")
             << ", \"start_area\": " << options.startArea
             << ", \"multiplayer\": " << (options.type == MapType::Multi ? "true" : "false")
@@ -1259,6 +1268,7 @@ int wmain(int argc, wchar_t** argv)
         config.highwayDensity = MapGenControls::Percent(options.highways);
     config.surfaceDensity = options.surfaceDensity;
     config.wetness = options.wetness;
+    config.terrainWavePercent = options.terrainWavePercent;
     if (options.water >= 0)
     {
         config.waterAmount = MapGenControls::Percent(options.water);
@@ -1310,6 +1320,7 @@ int wmain(int argc, wchar_t** argv)
              + " effective-veg=" + std::to_string(config.effectiveVegetation >= 0 ? config.effectiveVegetation : config.global.vegetation)
              + " roads=" + std::to_string(config.roadDensity) + " slopes=" + std::to_string(config.slopeDensity)
              + " surface-density=" + std::to_string(config.surfaceDensity) + " wetness=" + std::to_string(config.wetness)
+             + " terrain-wave=" + std::to_string(config.terrainWavePercent)
              + " tech=" + std::to_string(config.withTechBuildings ? 1 : 0));
         Emit("PARAM seed=" + std::to_string(seed) + " map-seed=" + std::to_string(options.mapSeed)
              + " user-seed=" + std::to_string(userSeed));

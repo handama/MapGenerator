@@ -7,12 +7,12 @@
         static constexpr uint32_t salt = 0xFA115u;
     };
 
-    std::unique_ptr<RandomMapGenerator> MakeFrozenRiverFall()
+    std::unique_ptr<RandomMapGenerator> MakeFrozenRiverFall(int board = 80)
     {
         using F = FrozenRiverFall;
         auto map = std::make_unique<RandomMapGenerator>();
         auto cfg = Config(123u, 0, 100, 50);
-        cfg.overrideMapWidth = cfg.overrideMapHeight = 80;
+        cfg.overrideMapWidth = cfg.overrideMapHeight = board;
         cfg.roadDensity = 0;
         LoadTheaterFixture(*map, 0);
         const bool ready = map->GenerateMapBody(cfg) && map->waterTileIndex_ >= 0 && map->waterFamily4Base_[0] >= 0;
@@ -22,7 +22,10 @@
         map->genCode_ = 1;
         // Frozen six-cell wet strip flowing in +X. Both mouths use the
         // four-cell-deep native family-0 layout.
+        const int offset = (board - 80) / 2;
         ForCells(*map, [&](MapCell* cell, int x, int y) {
+            x -= offset;
+            y -= offset;
             const bool water = x >= F::firstX && x <= F::lastX && y > F::bankY && y < F::bankY + F::width - 1;
             cell->IsoTileTypeIndex = water ? map->waterTileIndex_ + 8 : 0;
             cell->Level = F::z;
@@ -161,8 +164,63 @@
         std::ofstream(output / "turning-river.json") << audit.Json();
     }
 
+    void CheckFrozenWideRiverFall()
+    {
+        using F = FrozenRiverFall;
+        using MapGenConnections::XY;
+        constexpr int board = 200, offset = (board - 80) / 2;
+        constexpr F::Site site{F::upper.x + offset, F::upper.y + offset, F::width, F::upper.family};
+        auto map = MakeFrozenRiverFall(board);
+        if (!map) return;
+
+        RandomMapGenerator::RiverFallPlan plan;
+        const bool surveyed = map->PlanRiverFall(site, plan);
+        Check(surveyed, "the broad dry fixture preserves the native site survey");
+        if (!surveyed) return;
+        for (const auto at : plan.raised)
+            map->GetCellAt(at.first, at.second)->Level = plan.low + 4;
+        const bool stamped = map->BuildRiverFallMouth(site, plan.low);
+        Check(stamped, "the broad dry fixture constructs the native mouth");
+        if (!stamped) return;
+
+        // Leave a low gap between the bearing area and an existing broad
+        // deck. The contour has to make a real same-level dry connection.
+        constexpr XY terrace{site.x - 28, site.y + 33};
+        for (int y = terrace.second - 16; y <= terrace.second + 16; ++y)
+            for (int x = terrace.first - 14; x <= terrace.first + 14; ++x)
+                map->GetCellAt(x, y)->Level = plan.low + 4;
+        const auto reachesTerrace = [&](const auto& bearing) {
+            const auto highDry = [&](XY at) {
+                const auto* cell = map->GetCellAt(at.first, at.second);
+                return cell && cell->Level == plan.low + 4
+                    && (map->IsPlaceholderTile(cell) || map->IsGreenGroundTile(cell));
+            };
+            std::vector<XY> floor;
+            std::set<XY> seen;
+            for (const auto at : bearing)
+                if (highDry(at) && seen.insert(at).second) floor.push_back(at);
+            for (size_t i = 0; i < floor.size(); ++i) {
+                if (floor[i] == terrace) return true;
+                for (const XY step : {XY{1,0}, XY{-1,0}, XY{0,1}, XY{0,-1}}) {
+                    const XY at{floor[i].first + step.first, floor[i].second + step.second};
+                    if (highDry(at) && seen.insert(at).second) floor.push_back(at);
+                }
+            }
+            return false;
+        };
+        const auto bearing = plan.raised;
+        Check(!reachesTerrace(bearing), "the former highland starts detached at the same elevation");
+        map->ExtendRiverFallHighland(site, plan, nullptr, F::salt);
+        const auto added = plan.raised.size() - bearing.size();
+        const bool joined = reachesTerrace(bearing);
+        Check(added >= 2300, "the waterfall grows a dry landform on the scale of a normal large plateau");
+        Check(joined, "the broad waterfall landform and neighbouring deck have a continuous dry floor");
+        std::printf("WATERFALL-HIGHLAND-WIDE required=%zu added=%zu joined=%d\n", bearing.size(), added, joined);
+    }
+
     void RiverFallChain()
     {
+        CheckFrozenWideRiverFall();
         using F = FrozenRiverFall;
         using Site = F::Site;
         using Plan = RandomMapGenerator::RiverFallPlan;
@@ -197,6 +255,23 @@
                 && audit.Count("waterfall_body") == 0,
                 "each mouth has its full native cap and body assembly at the intended datum");
             CheckFrozenRiverFallRouteEdits(*map, scene);
+
+            auto island = MakeFrozenRiverFall();
+            if (island) {
+                const int side = island->size_.workSide;
+                island->sourceIslandLabels_.assign(static_cast<size_t>(side) * side, 1);
+                RandomMapGenerator::RiverCourse islandCourse;
+                islandCourse.islandSource = true;
+                for (int x = F::firstX; x <= F::lastX; ++x) islandCourse.stations.emplace_back(x, centerY);
+                const bool islandBuilt = island->BuildRiverFallChain(upper, lower, salt, false, &islandCourse);
+                const auto islandScene = island->CaptureTerrainConnections();
+                Check(islandBuilt && island->RiverFallChainIntact(islandScene),
+                    "independent island banks preserve both native mouths and three wet reaches");
+                Check(std::equal(islandScene.cells.begin(), islandScene.cells.end(), scene.cells.begin(),
+                    [](const auto& left, const auto& right) {
+                        return left.first == right.first && left.second.level == right.second.level;
+                    }), "island and inland waterfalls share the same shelf in identical dry terrain");
+            }
 
             map->waterAmount_ = 60;
             map->InitRegions();
@@ -249,14 +324,21 @@
             return blocked->BuildWaterfallMouth(site.x, site.y, site.family, site.width - 4, plan.low, blocked->genCode_);
         };
         Plan head, foot;
-        const bool initiallyPlanned = blocked->PlanRiverFall(upper, salt, head) && blocked->PlanRiverFall(lower, salt, foot)
+        const bool initiallyPlanned = blocked->PlanRiverFall(upper, head) && blocked->PlanRiverFall(lower, foot)
             && head.low == z && foot.low == z;
         Check(initiallyPlanned, "both sites pass initial planning with the second-mouth object present");
         if (!initiallyPlanned) return;
+        // Reserve both the upstream crest and the flat approach on the
+        // middle plane as the chain does before it commits the lower fall.
+        std::set<MapGenConnections::XY> bearing(foot.raised.begin(), foot.raised.end());
+        bearing.insert(head.raised.begin(), head.raised.end());
+        for (int x = upper.x - 3; x < upper.x + depth + 3; ++x)
+            for (int y = upper.y - 3; y < upper.y + upper.width + 3; ++y) bearing.emplace(x, y);
+        foot.raised.assign(bearing.begin(), bearing.end());
         const bool firstStamped = stamp(lower, foot);
         Check(firstStamped, "the downstream mouth installs before the second-mouth collision");
         if (!firstStamped) return;
-        const bool replanned = blocked->PlanRiverFall(upper, salt, head) && head.low == z + 4;
+        const bool replanned = blocked->PlanRiverFall(upper, head) && head.low == z + 4;
         Check(replanned, "the upstream site still plans on the raised middle plane");
         if (replanned) Check(!stamp(upper, head), "the second native mouth stamp encounters the terrain object");
     }

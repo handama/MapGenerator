@@ -17,6 +17,7 @@
 #include <iterator>
 #include "MapGen.h"
 #include "MapGenContourPath.h"
+#include "MapGenLandformOutline.h"
 #include "MapGenConnections.h"
 #include "MapGenControls.h"
 #include "MapGenBridgeTiles.h"
@@ -552,6 +553,33 @@ struct TerrainTests
             "native shore placement preserves each boundary-to-trunk water course");
     }
 
+    void NativeShoreSilhouette()
+    {
+        using XY = MapGenConnections::XY;
+        std::vector<XY> dry;
+        // These masks are the final dry TMP frames from seed 2550711517.
+        // Translate away from (0,0) to exercise map coordinates as well.
+        const auto load = [&](std::initializer_list<const char*> rows) {
+            dry.clear();
+            int y = 0;
+            for (const char* row : rows) {
+                for (int x = 0; row[x]; ++x)
+                    if (row[x]=='#') dry.emplace_back(58+x,209+y);
+                ++y;
+            }
+        };
+        load({"############","############","...#########","...#########","...#########"});
+        Check(MapGenLandformOutline::FitsTwoRectangles(dry,58,209,12,5),
+            "the frozen 51-cell shore is exactly two rectangles");
+        dry.emplace_back(59,211);
+        Check(!MapGenLandformOutline::FitsTwoRectangles(dry,58,209,12,5)
+            && MapGenLandformOutline::FitsTwoRectangles(dry,58,209,12,5,1),
+            "a one-cell spur changes exact coverage but keeps the simple silhouette");
+        load({"....##..","....####","....####","..######","..######","####..##","####....","##......"});
+        Check(!MapGenLandformOutline::FitsTwoRectangles(dry,58,209,8,8,2),
+            "the 34-cell replacement shore keeps distinct bends at map scale");
+    }
+
     void CheckShoreIslandOutlines(const RandomMapGenerator& map, const MapGenConnections::Snapshot& scene, int expected)
     {
         using namespace MapGenConnections;
@@ -579,6 +607,9 @@ struct TerrainTests
             }
             ++islands;
             const int width = high.first-low.first+1, height = high.second-low.second+1;
+            if (island.size() >= 12)
+                Check(!MapGenLandformOutline::FitsTwoRectangles(island,low.first,low.second,width,height,static_cast<int>(island.size()/16)),
+                    "two rectangles cannot cover almost the entire decorative dry shore");
             if (island.size() != static_cast<size_t>(width*height)) continue;
             constexpr int corner[2][2] = {{23,15},{31,7}};
             Check(width == 2 && height == 2 && std::all_of(island.begin(),island.end(),[&](XY at) {
@@ -807,6 +838,11 @@ struct TerrainTests
                 const CellStruct base{static_cast<int16_t>(at.first), static_cast<int16_t>(at.second)};
                 return map->FoundationFitsAt(base, map->CellAt(base.X, base.Y)->Level, tech.width, tech.height, island);
         });
+        if (!hasFoundation) {
+            WriteConnectionState(*map,"MapGenerator/Release/TerrainQuality/offshore-foundation-rejected.state");
+            std::printf("OFFSHORE-FLOOR registered=%zu foundation=%dx%d\n",
+                map->offshoreIslandFloors_.size(),tech.width,tech.height);
+        }
         Check(hasFoundation,"a flat island interior accepts an entire tech foundation");
         map->AddTechBuildings();
 
@@ -1847,7 +1883,7 @@ struct TerrainTests
                 if (c && map->StraightRampAt(map->FindRegionById(1),c,0,true)) eligible.push_back(t);
             }
             Check(eligible.size() > 50, "long cliff fixture spans more than fifty legal anchor cells");
-            map->PlaceStraightRamps();
+            map->PlaceCliffRamps();
             std::vector<int> openings;
             for (int t : eligible)
             {
@@ -2526,6 +2562,10 @@ struct TerrainTests
                     "stronger mid-scale bends conserve the planned cliff footprint");
                 accentedOutlines += changed >= static_cast<int>(requested / 20);
                 const auto stock = map->PlateauElevations(prior,radius,radius,2,0,salt,false);
+                const auto fitted=map->PlateauElevations(accented,radius,radius,2,0,salt,false);
+                Check(std::equal(fitted.begin(),fitted.end(),accented.begin(),
+                    [](int level,int depth) {return (level>=0)==(depth>0);}),
+                    "placing upper shelves preserves the complete surveyed lower footprint and its bays");
                 const auto terraces = map->PlateauElevations(prior,radius,radius,2,0,salt,false,nullptr,ridge);
                 const auto footprint = [](int level) { return level >= 0; };
                 Check(std::count_if(stock.begin(),stock.end(),footprint) ==
@@ -3176,6 +3216,428 @@ struct TerrainTests
         }
     }
 
+    void LongCliffRoutes()
+    {
+        auto map=std::make_unique<RandomMapGenerator>();
+        Prepare(*map,20261202u);
+        LoadTheaterFixture(*map,0);
+        map->baseLevel_=0;
+        map->config_.connectivity=100;
+        const int x=map->size_.mapWidth,y=map->size_.mapHeight;
+        map->regions_.clear();
+        map->regionIdCounter_=0;
+        ForCells(*map,[&](MapCell* cell,int cx,int cy) {
+            const int layer=cx<x-36 ? 0 : cx<x-9 ? 1 : cx<x+26 ? 2 : 3;
+            cell->IsoTileTypeIndex=0;
+            cell->Height=cell->SlopeIndex=0;
+            cell->Level=4*layer;
+            cell->OverlayTypeIndex=-1;
+            map->WorkAt(cx,cy).data[14]=layer;
+        });
+        int id=0;
+        for (int dx : {-41,-20,0,32}) {
+            const auto* region=map->CreateRegionRecord(map->GetCellAt(x+dx,y)->MapCoords);
+            Check(region && region->id==id++,"the fixture has one changed height per connected plane");
+        }
+        map->config_.slopeDensity=0;
+        const auto original=Fingerprint(*map);
+        map->PlaceLongCliffRoutes();
+        Check(Fingerprint(*map)==original && map->rampTransactions_.empty(),
+            "zero slope density leaves the existing surfaces alone");
+        map->config_.slopeDensity=100;
+        map->PlaceLongCliffRoutes();
+        Check(map->rampTransactions_.size()==1 && map->placedRamps_.size()==3,
+            "three separate four-level native slopes can make one twelve-level route");
+        if (map->rampTransactions_.empty()) return;
+        const auto& route=map->rampTransactions_.front();
+        Check(route.level==12 && route.linked.size()==2 && !route.landings.empty(),
+            "the grade keeps its real connecting landings and rolls back as one unit");
+        Check(std::all_of(route.landings.begin(),route.landings.end(),[&](auto at) {
+            const auto* cell=map->GetCellAt(at.first,at.second);
+            return cell && (cell->Level==4 || cell->Level==8) && cell->SlopeIndex==0;
+        }),"the intermediate route traverses intact landings on the real terrain");
+    }
+
+    void EarlyContourPlan()
+    {
+        std::set<double> amplitudes,frequencies;
+        for (uint32_t seed=1;seed<=64;++seed) {
+            const MapGenLandformOutline::LocalVariation profile(seed),repeat(seed);
+            for (int station : {0,20,40,60,80}) {
+                const auto local=profile.At(station),fixed=repeat.At(station);
+                Check(local.amplitude>=0. && local.amplitude<=1. && local.frequency>=0. && local.frequency<=1.,
+                    "both local contour multipliers stay in the zero-to-one interval");
+                Check(local.amplitude==fixed.amplitude && local.frequency==fixed.frequency && local.phase==fixed.phase,
+                    "the same segment keeps both controls and phase in a replay");
+                amplitudes.insert(local.amplitude);
+                frequencies.insert(local.frequency);
+            }
+        }
+        Check(amplitudes.size()>300 && frequencies.size()>300 && amplitudes!=frequencies
+            && *amplitudes.begin()<.10 && *frequencies.begin()<.10,
+            "amplitude and frequency are independent draws and include quiet and slow reaches");
+        {
+            using MapGenLandformOutline::LocalVariation;
+            const LocalVariation profile(20261202u),closed(20261202u,93.75);
+            const LocalVariation quiet(20261202u,93.75,0.),half(20261202u,93.75,.5);
+            for (double station : {-20.,0.,17.75,20.,60.,93.75,125.}) {
+                const auto full=closed.At(station),mid=half.At(station),off=quiet.At(station);
+                Check(mid.amplitude==full.amplitude*.5 && mid.frequency==full.frequency*.5 && mid.phase==full.phase*.5,
+                    "the map wave setting scales local amplitude, rate and accumulated phase together");
+                Check(off.amplitude==0. && off.frequency==0. && off.phase==0.,
+                    "zero map wave disables the local waveform");
+            }
+            const MapGenLandformOutline::LandformWarp noWarp(40.,150.,20261202u,0.);
+            Check(noWarp.At(8.,-22.)==std::make_pair(8.,-22.),
+                "zero map wave disables all material-coordinate shifts");
+            constexpr double step=.0001;
+            for (int i=-3;i<=5;++i) {
+                const double station=i*LocalVariation::Spacing;
+                const auto left=profile.At(station-step),at=profile.At(station),right=profile.At(station+step);
+                Check(left.phase<=at.phase && at.phase<=right.phase
+                    && std::abs((right.phase-left.phase)/(2*step)-at.frequency)<1e-7
+                    && std::abs(left.amplitude-right.amplitude)<1e-7,
+                    "both sides of a twenty-cell knot meet while the local rate advances the phase");
+                if (i>=0) {
+                    const auto peer=profile.At(station+LocalVariation::Spacing);
+                    const auto middle=profile.At(station+10.);
+                    Check(at.amplitude!=peer.amplitude && at.frequency!=peer.frequency,
+                        "successive reaches on a single contour draw new multipliers");
+                    Check(at.gain==middle.gain && middle.amplitude>=at.amplitude && middle.frequency>=at.frequency,
+                        "a short accent stays inside its twenty-cell slider interval");
+                    std::printf("CONTOUR-VARIATION station=%.0f amplitude=%.3f frequency=%.3f\n",
+                        station,at.amplitude,at.frequency);
+                }
+            }
+            const auto start=closed.At(0.),end=closed.At(93.75);
+            bool briefChange=false,sustainedChange=false;
+            for(int seed=1;seed<=12;++seed) {
+                const LocalVariation bank(seed);
+                int busy=0;
+                for(int s=-120;s<160;++s) {
+                    const auto here=bank.At(s),left=bank.At(s-step),right=bank.At(s+step);
+                    Check(std::abs((right.phase-left.phase)/(2.*step)-here.frequency)<3e-6
+                        && here.amplitude<=here.gain+1e-8 && here.frequency<=here.gain+1e-8,
+                        "both continuous bands and local accents obey the gain and integrated rate");
+                    busy=here.amplitude>.68 && here.frequency>.68 ? busy+1 : 0;
+                    sustainedChange|=busy>=24;
+                    const auto before=bank.At(s-6),after=bank.At(s+6);
+                    briefChange|=before.amplitude<.3 && after.amplitude<.3 && here.amplitude>.62
+                        && std::abs(before.course-after.course)>.25;
+                }
+            }
+            Check(briefChange && sustainedChange,"short offsets and continuously active terrain both occur");
+            Check(start.course==end.course && std::abs(closed.At(93.75-step).course-end.course)<1e-5,
+                "a continuing lateral offset closes at the physical start of an island");
+            const auto after=closed.At(93.75+step),before=closed.At(93.75-step);
+            Check(start.amplitude==end.amplitude && start.frequency==end.frequency
+                && std::abs((after.phase-before.phase)/(2*step)-start.frequency)<1e-7,
+                "multipliers match across the join of a closed contour and phase remains continuous");
+        }
+        using namespace MapGenConnections;
+        const auto risk = [](const std::vector<MapGenMacroContour::Point>& path) {
+            double worst=0;
+            MapGenMacroContour::Survey(path,false,[&](double,double,double r) {worst=(std::max)(worst,r);});
+            return worst;
+        };
+        Check(risk({{0,0},{10,0}})==0 && risk({{0,0},{30,0}})==0
+            && risk({{0,0},{48,0}})>2.5,
+            "isolated short models are observations; a long straight ranks on its full length");
+        Check(risk({{0,0},{19,0},{20,-1},{30,-1}})>.95
+            && risk({{0,0},{9,0},{10,-1},{19,-1}})==0,
+            "a small offset between two traced long arms does not reset their length");
+        Check(risk({{0,0},{10,0},{10,10}})>.32,
+            "two short arms sharing a right angle qualify as one planning site");
+        Check(risk({{0,0},{10,0},{10,30}})>1.1,
+            "an unequal-arm elbow uses the full span of both arms for priority");
+        bool displacedPivot=false;
+        MapGenMacroContour::SurveyStations({{0,0},{13,0},{13,15}},false,
+            [&](double x,double y,int span,double strength,double station) {
+                if(span>=24 && strength>.45 && std::hypot(x-13,y)<1.5 && std::abs(station-13)<1.5)
+                    displacedPivot=true;
+            });
+        Check(displacedPivot,"unequal arms identify their shared native vertex between the fixed window fractions");
+        // A native bank starts just 9.5 smoothed cells before the bend. Its
+        // first arm and the return arm have nonuniform port spacing. The
+        // nearest integer station misses the high-confidence shared turn.
+        std::vector<MapGenMacroContour::Point> clippedBank{{0,0},{-.5,.5},{-1.5,2.5},{-3,4},
+            {-3.5,4.5},{-5,6},{-5.5,6.5},{-5.5,8.5},{-4.5,10.5},{-4.5,11.5},
+            {-3.5,13.5},{-3.5,14.5},{-3.5,16.5},{-3,17},{-2,17}};
+        for(int direction=0;direction<2;++direction) {
+            bool boundaryCorner=false;
+            MapGenMacroContour::SurveyStations(clippedBank,false,[&](double x,double y,int span,double strength,double) {
+                if(span>=19 && strength>.37 && std::hypot(x+5.4,y-7.6)<.5) boundaryCorner=true;
+            });
+            Check(boundaryCorner,"an open end retains a confirmed half-cell corner in both traversal directions");
+            std::reverse(clippedBank.begin(),clippedBank.end());
+        }
+        std::vector<MapGenMacroContour::Point> arc;
+        for (int i=0;i<=64;++i) arc.emplace_back(20*std::cos(i*.025),20*std::sin(i*.025));
+        Check(risk(arc)==0,"a local thirty-two cell circular bend is ordinary terrain");
+        arc.clear();
+        for(int i=0;i<=100;++i) arc.emplace_back(30*std::cos(i*.023),30*std::sin(i*.023));
+        Check(risk(arc)>4.,"a sustained circular sweep is measured beyond thirty cells");
+        // The excursion adds arc length and can shift the second shoulder in
+        // distance-parameter space. Only a return to the same geometric
+        // support should qualify; parallel steps and lasting turns must not.
+        for(bool circular:{false,true}) for(int width:{4,6,8}) for(int after:{0,1,2}) {
+            using MapGenMacroContour::Vector;
+            const auto base=[&](double s,double offset)->Vector {
+                if(!circular) return {s,offset};
+                return {(30-offset)*std::sin(s/30),30-(30-offset)*std::cos(s/30)};
+            };
+            const int left=width==4?15:width==6?19:25,right=width==4?15:width==6?23:27;
+            std::vector<MapGenMacroContour::Point> trace;
+            for(int i=-2*left;i<=2*(width+right);++i) {
+                const double s=i*.5,f=std::clamp(s/width,0.,1.),u=3.141592653589793*f;
+                const double bump=2.65*std::pow(std::sin(u),2)*(1.+.22*std::sin(2*u));
+                auto p=base(s,bump+(after==1?2.3*f:0.));
+                if(after==2 && s>width) p=base(width,0)+(p-base(width,0))*std::polar(1.,.43);
+                trace.emplace_back(p.real(),p.imag());
+            }
+            for(int direction=0;direction<2;++direction) {
+                Check((risk(trace)>1.)==(after==0),
+                    "long shoulders must resume the same line or circle beyond a brief local excursion");
+                std::reverse(trace.begin(),trace.end());
+            }
+        }
+        std::vector<MapGenMacroContour::Point> gradual{{0,0},{12,0}};
+        for(int i=1;i<=32;++i) {
+            const double turn=i*1.5707963267948966/32.;
+            gradual.emplace_back(12.+9.*std::sin(turn),9.-9.*std::cos(turn));
+        }
+        gradual.emplace_back(21,21);
+        Check(risk(gradual)==0,"a smooth quarter-turn connecting two straight arms is retained");
+        std::vector<MapGenMacroContour::Point> teeth{{0,0},{6,0},{10,4},{16,4},{20,8}};
+        Check(risk(teeth)==0,"two short angular steps do not establish a repeated cadence");
+        teeth.insert(teeth.end(),{{26,8},{30,12}});
+        Check(risk(teeth)>1.25,"three translated short motifs are one substantial reach");
+        Check(!MapGenMacroContour::PlausibleFit(.842,50) && MapGenMacroContour::PlausibleFit(.36,20),
+            "a long weak fit cannot outrank a convincing shorter model");
+        {
+            // Nine equal-distance samples on a ten-cell shore. Its first
+            // shoulder turns, while most of the strip follows a shallow line.
+            // The independent all-station fit is 84/100 on the original chain.
+            using MapGenMacroContour::Vector;
+            const std::array<Vector,9> shoulder{{{0,0},{.91,-.85},{2.06,-1.21},{3.19,-.69},
+                {4.36,-.28},{5.61,-.23},{6.86,-.26},{8.11,-.27},{9.32,0}}};
+            Check(MapGenMacroContour::SimpleRisk(shoulder,10)>.72,
+                "a varying native shoulder still fits the overall straight bank");
+            auto meander=shoulder;
+            for(size_t i=0;i<meander.size();++i)
+                meander[i]={double(i),2.*std::sin(i*1.22)};
+            Check(MapGenMacroContour::SimpleRisk(meander,10)<.65,
+                "a reach that changes its bearing repeatedly has a low single-curve fit");
+        }
+        {
+            using namespace MapGenMacroContour;
+            const std::vector<MapGenMacroContour::Point> straight{{0,0},{20,0},{40,0}};
+            const auto centered=Measure(straight,[](double,double) {return true;});
+            const auto entire=MeasureEdit({},straight,{20,0});
+            const auto remote=MeasureEdit({},straight,{20,20});
+            Check(std::abs(centered.peak-entire.peak)<1e-8 && entire.centralPeak>0
+                && remote.centralPeak==0 && remote.peak==entire.peak,
+                "the full affected reach is measured separately from the original defect center");
+            const NativeChain ramp{{{0,0},{4,0},{6,2},{8,2},{10,0},{14,0},{20,0}},false};
+            const std::vector<MapGenMacroContour::Point> reverseStrip{{14,0},{10,0}};
+            const auto location=Locate(ramp,reverseStrip);
+            const auto surrounding=Context(ramp,location).With(reverseStrip);
+            Check(location.reversed && std::equal(surrounding.begin(),surrounding.end(),ramp.points.rbegin(),ramp.points.rend()),
+                "a replacement can score the true middle tread and opposite flank in reverse order");
+            NativeChain ring{{{0,0},{8,0},{8,8},{0,8}},true};
+            const std::vector<MapGenMacroContour::Point> old{{8,0},{0,0},{0,8}}, revised{{8,0},{4,-2},{-2,3},{0,8}};
+            const auto seam=Locate(ring,old);
+            Check(seam.first==3 && seam.reversed && Context(ring,seam).closed,"a ring seam retains closed-loop context");
+            Replace(ring,seam,revised);
+            Check(Locate(ring,old).first<0 && Locate(ring,revised).first>=0 && ring.points.size()==5,
+                "the next proposal reads the accepted geometry across the original seam");
+            Check(Locate(ring,{{8,1},{0,1},{0,9}}).first<0,"nearby parallel coordinates cannot borrow this chain");
+        }
+
+        // These edits have identical area and identical boundary pixels. A
+        // boundary-only comparison would miss the isolated upper island or
+        // the changed connection between two outlets on the crop boundary.
+        std::vector<uint8_t> mask(49);
+        for(int x=0;x<7;++x) mask[21+x]=1;
+        const auto connected=MapGenContours::RimConnectivity(mask,7,7);
+        auto cut=mask;
+        cut[24]=0;cut[10]=1;
+        Check(connected!=MapGenContours::RimConnectivity(cut,7,7),
+            "equal area cannot hide a broken path across the edited band");
+        std::vector<uint8_t> noIsland(49),island=noIsland;
+        island[24]=1;
+        Check(MapGenContours::RimConnectivity(noIsland,7,7)!=MapGenContours::RimConnectivity(island,7,7),
+            "a new component completely inside a crop must be visible to the topology proof");
+
+        // The movable join is expressed in map cells. The two sides must face
+        // each other across the same edge and agree on the wet/high side.
+        // Off-origin endpoints catch accidental absolute sample coordinates.
+        struct Port { int x,y,dir,side; };
+        {
+            MapGenShorePath::SpliceHistory history;
+            const MapGenShorePath::Arc old{{0,1,2},{0,1,0},0};
+            history.Record(old,{{0,0},{1,0},{6,0},{8,0}},{{0,0},{1,0},{4,0},{8,0}},{1,0,1},3);
+            Check(history.Current(1,1)==std::make_pair(4,0) && history.Current(0,1)==std::make_pair(3,0),
+                "each original station follows its actual length and entry direction through a live splice");
+            const MapGenShorePath::Arc reverse{{5,4},{0,1},0};
+            history.Record(reverse,{{8,0},{4,0},{1,0}},{{8,0},{3,0},{1,0}},{1,0},6);
+            Check(history.Current(1,1)==std::make_pair(7,1) && history.Current(1,0)==std::make_pair(7,0),
+                "a queued neighbour can traverse two newly fitted paths in either direction");
+        }
+        {
+            using namespace MapGenShorePath;
+            struct Piece {int x,y,slot,base;};
+            struct Tile {int tile;};
+            std::vector<Piece> pieces;
+            auto chain=std::make_shared<MapGenMacroContour::NativeChain>();
+            ChangedNativeEdges changed;
+            for(int i=0;i<=20;++i) {
+                chain->points.emplace_back(i*2.,0.);
+                if(i<20) pieces.push_back({i*2,0,0,4});
+                if(i>6 && i<14) changed[chain.get()][EdgeKey({(i-1)*2.,0.},{i*2.,0.})]=i-1;
+            }
+            std::vector<MapGenMacroContour::NativeSite> sites{{{0,0},1.,{},chain}};
+            const auto next=[&](int id,int end) {
+                const int peer=id+(end?1:-1);
+                return std::make_pair(peer>=0 && peer<20 ? peer : -1,end^1);
+            };
+            auto offers=ChangedWindows(sites,changed,pieces,std::array<Tile,1>{{{75}}},next,SpliceHistory{},42);
+            Check(!offers.empty() && changed.empty() && sites.size()>1,
+                "a newly fitted native strip that is still straight can produce a current, connected window");
+            Check(std::all_of(sites.begin()+1,sites.end(),[](const auto& site) {
+                return site.center.first>=12 && site.center.first<=26;
+            }),"an untouched straight elsewhere on the same bank does not enter the second survey");
+        }
+        const Port start{100,100,3,1}, middle{106,100,3,1}, end{112,100,1,1};
+        const Port exitPort{105,102,1,1}, entryPort{106,102,3,1};
+        MapGenShorePath::Motifs samples;
+        samples[MapGenShorePath::MotifBetween(start,exitPort,false)]={{{0,0,1,0},{4,2,2,1}}};
+        const auto lastHalf=MapGenShorePath::MotifBetween(entryPort,end,false);
+        samples[lastHalf]={{{0,0,3,0},{4,-2,4,1}}};
+        const auto whole=MapGenShorePath::MotifBetween(start,end,false);
+        const auto joined=MapGenShorePath::JoinObservedPaths(MapGenShorePath::ObservedJoints(samples),start,middle,end,1);
+        const auto match=joined.find(whole);
+        // Both halves have the same external port states. They also fit
+        // in the opposite order, on the other side of the original bank.
+        Check(match!=joined.end() && match->second.size()==2
+            && std::any_of(match->second.begin(),match->second.end(),[](const auto& path) {
+                return path.size()==4 && path[2].x==6 && path[2].y==2 && path[3].x==10 && path[3].y==0;
+            }) && std::any_of(match->second.begin(),match->second.end(),[](const auto& path) {
+                return path.size()==4 && path[2].x==7 && path[2].y==-2 && path[3].x==11 && path[3].y==0;
+            }),
+            "two native half paths meet at a displaced joint with translated origins");
+        const auto unblocked=MapGenShorePath::JoinObservedPaths(MapGenShorePath::ObservedJoints(samples),
+            start,middle,end,1,4.,[](const auto&,int dx,int dy) {
+                return dx>0 && dy>0 ? std::numeric_limits<double>::infinity() : 0.;
+            });
+        const auto placed=unblocked.find(whole);
+        Check(placed!=unblocked.end() && placed->second.size()==1 && placed->second[0][2].y==-2,
+            "a blocked native half leaves the compatible shoulder on the other side available");
+        auto wrong=entryPort;
+        wrong.side=2;
+        samples[MapGenShorePath::MotifBetween(wrong,end,false)]=samples.at(lastHalf);
+        samples.erase(lastHalf);
+        const auto mismatch=MapGenShorePath::JoinObservedPaths(MapGenShorePath::ObservedJoints(samples),start,middle,end,1);
+        const auto incompatible=mismatch.find(whole);
+        Check(incompatible==mismatch.end() || incompatible->second.empty(),
+            "a matching joint position with an incompatible side cannot be joined");
+        // A bend can turn through another native side and move its joint
+        // along the chord as well as across it. Both outer ports stay fixed.
+        const Port turnedExit{107,103,0,2}, turnedEntry{107,102,2,2};
+        samples.clear();
+        samples[MapGenShorePath::MotifBetween(start,turnedExit,false)]={{{0,0,1,0}}};
+        samples[MapGenShorePath::MotifBetween(turnedEntry,end,false)]={{{0,0,3,0}}};
+        const auto oblique=MapGenShorePath::JoinObservedPaths(MapGenShorePath::ObservedJoints(samples),start,middle,end,1);
+        const auto turns=oblique.find(whole);
+        Check(turns!=oblique.end() && turns->second.size()==1 && turns->second[0][1].x==7
+            && turns->second[0][1].y==2,"derive the interior joint from reachable native strips");
+
+        Snapshot initial;
+        Shape water; water.kind=Kind::Water; initial.shapes[1]=water;
+        for(int x=0;x<8;++x) initial.cells[{x,0}]={};
+        auto plan=initial;
+        for(int x=0;x<3;++x) plan.cells.at({x,0}).tile=1;
+        for(int x=4;x<8;++x) plan.cells.at({x,0}).level=4;
+        std::vector<ContourPatch> patches;
+        RecordContourPatches(initial,plan,Domain::Shore,patches);
+        RecordContourPatches(initial,plan,Domain::Cliff,patches);
+        Check(patches.size()==2,"separate shore and cliff edits retain independent support");
+        auto road=plan;
+        road.cells.at({0,0}).tile=0;
+        road.cells.at({5,0}).level=2;
+        road.cells.at({5,0}).ramp=1;
+        Check(ContourPatchRegression(road,patches).code.empty(),"a local landing and a half-height ramp can fit the plan");
+        road.cells.at({1,0}).tile=0;
+        const auto violation=ContourPatchRegression(road,patches);
+        Check(violation.code=="contour_patch_lost" && violation.actual==1 && violation.expected==2,
+            "filling a surveyed bay fails even when a different landform still survives");
+        auto shifted=plan;
+        shifted.baseLevel+=2;
+        for(auto& e:shifted.cells) e.second.level+=2;
+        Check(ContourPatchRegression(shifted,patches).code.empty(),"moving the entire map datum preserves a corrected shoulder");
+        Check(!ContourPatchRegression(initial,patches).code.empty(),"replaying the superseded terrain fails final acceptance");
+        auto flattened=plan;
+        for(int x=4;x<8;++x) flattened.cells.at({x,0}).level=2;
+        Check(!ContourPatchRegression(flattened,patches).code.empty(),"a flat middle plane erases the entire cliff");
+    }
+
+    void HistoricalRampPairs()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        LoadTheaterFixture(*map,0);
+        Prepare(*map,913);
+        const auto catalogue = map->CaptureTerrainConnections();
+        const auto checkPair = [&](const auto& parts, bool offset, int roadSlope=0, int roadStation=0) {
+            auto scene = Crop(catalogue,0,0,-1,-1);
+            scene.mapWidth = scene.mapHeight = 0;
+            const auto stamp = [&](int x,int y,int tile,int sub,int height,int slope) {
+                return scene.cells.emplace(XY{x+96,y+96},Cell{tile,sub,scene.baseLevel+height,slope}).second;
+            };
+            Check(!parts.flanks.empty() && !parts.tread.empty(),"the assembled cliff ramp has two wings and a grade");
+            for (const auto& flank : parts.flanks) for (const auto& f : scene.shapes.at(flank.tile).frames)
+                Check(stamp(flank.x+f.x,flank.y+f.y,flank.tile,f.sub,f.z,f.ramp),"native ramp wings have exclusive frames");
+            for (const auto& f : parts.tread)
+                Check(stamp(f.x,f.y,map->rampBaseIndex_+f.ramp-1,0,f.z,f.ramp),"the inserted tread has a free cell");
+            const auto audit = MapGenConnections::Check(scene);
+            const auto pairs = NativeRampPairs(scene,audit.pieces,scene.baseLevel);
+            Check(pairs.size()==1,"the exact surface connects opposite native wings");
+            if (pairs.size()!=1) return;
+            if (roadSlope) {
+                // Three contiguous lanes must accept the same native paved
+                // row at each of the four heights. Only the outer unpaved
+                // treads turn the +2 line before it reaches each flank.
+                for (int step=0;step<4;++step) for (int lane=4;lane<=6;++lane) {
+                    const int along=step+roadStation;
+                    const XY xy=roadSlope%2 ? XY{96+along,96+lane} : XY{96+lane,96+along};
+                    const auto cell=scene.cells.find(xy);
+                    Check(cell!=scene.cells.end() && cell->second.ramp==roadSlope
+                        && cell->second.level==scene.baseLevel+(roadSlope>2 ? 3-step : step),
+                        "each complete three-lane road row retains a common height and slope");
+                }
+                Check(CliffDirectionRuns(scene,audit).empty(),"shifted highway shoulders keep the complete +2 crossing within six cells");
+                return;
+            }
+            if (offset) {
+                const auto& a=parts.flanks[0]; const auto& b=parts.flanks[1];
+                Check(a.x!=b.x && a.y!=b.y,"the tread-facing wing anchors can differ on both axes");
+            }
+            const auto tread = std::find_if(parts.tread.begin(),parts.tread.end(),[](const Frame& f) { return f.z==2; });
+            if (tread != parts.tread.end()) {
+                scene.cells.at({96+tread->x,96+tread->y}).ramp=0;
+                scene.cells.at({96+tread->x,96+tread->y}).tile=0;
+                Check(NativeRampPairs(scene,audit.pieces,scene.baseLevel).empty(),"an interrupted grade cannot join the wings");
+            }
+        };
+        for (int slope=1; slope<=4; ++slope)
+            for (int offset : {-2,-1,1,2})
+                checkPair(NativeCliffRamp(map->slopeSetPiecesIndex_,map->rampBaseIndex_,slope,5,offset),true);
+        for (int slope=1; slope<=4; ++slope) for (int offset : {-1,1})
+            checkPair(NativeCliffRamp(map->slopeSetPiecesIndex_,map->rampBaseIndex_,slope,5,0,offset),false,slope,offset);
+        for (const auto turn : {CliffTurn::SouthWest, CliffTurn::NorthWest, CliffTurn::NorthEast})
+            checkPair(NativeCornerRamp(map->slopeSetPiecesIndex_,turn,{0,0},5,6),false);
+    }
+
     void RampFootprintTopology()
     {
         auto map=std::make_unique<RandomMapGenerator>();Prepare(*map,42);LoadTheaterFixture(*map,0);
@@ -3213,6 +3675,394 @@ struct TerrainTests
               "an invalid cliff-to-ramp stamp cannot raise low ground or change any terrain cell");
         Check(map->CliffFootprintFits(map->GetCellAt(x+3,y+1),8,0),"the approved C8 connection to R2 still fits at its real upper terminal");
         Check(!map->CliffFootprintFits(map->GetCellAt(x+3,y+1),8,4),"a matching ramp direction still requires the same cliff datum");
+    }
+
+    void NativeCliffRampSpacingAndTreads()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        Prepare(*map,42);
+        LoadTheaterFixture(*map,0);
+        auto scene = map->CaptureTerrainCatalogue();
+        Audit audit;
+        std::map<XY,Cell> cells;
+        const auto straight = NativeCliffRamp(map->slopeSetPiecesIndex_,map->rampBaseIndex_,4,3);
+        const auto shaped = NativeCliffRamp(map->slopeSetPiecesIndex_,map->rampBaseIndex_,4,3,0,1);
+        Check(std::equal(straight.flanks.begin(),straight.flanks.end(),shaped.flanks.begin(),shaped.flanks.end(),
+            [](const Placement& a,const Placement& b) { return std::tie(a.x,a.y,a.tile) == std::tie(b.x,b.y,b.tile); }),
+            "adjusting middle tread heights preserves both native flank ports");
+        Check(std::any_of(shaped.tread.begin(),shaped.tread.end(),[](const Frame& f) { return f.ramp > 4; }),
+            "the changed tread uses native two-level slope tiles to join different lane heights");
+        const auto stamp = [&](Placement placement) {
+            placement.complete = true;
+            audit.pieces.push_back(placement);
+            for (const auto& f : scene.shapes.at(placement.tile).frames)
+                cells[{placement.x+f.x,placement.y+f.y}] = {placement.tile,f.sub,f.z,f.ramp};
+        };
+        const auto mouth = [&](const CliffRampParts& kit,int shift) {
+            for (auto p : kit.flanks) {
+                p.x += shift;
+                stamp(p);
+            }
+            for (const auto& f : kit.tread)
+                cells[{shift+f.x,f.y}] = {map->rampBaseIndex_+f.ramp-1,0,f.z,f.ramp};
+        };
+        const auto update = [&] {
+            std::sort(audit.pieces.begin(),audit.pieces.end(),[](const Placement& a,const Placement& b) {
+                return std::tie(a.x,a.y,a.tile) < std::tie(b.x,b.y,b.tile);
+            });
+            scene.cells.Assign(TerrainCells::Entries(cells.begin(),cells.end()));
+        };
+        mouth(shaped,0);
+        mouth(straight,11);
+        update();
+        Check(NativeRampPairs(scene,audit.pieces,0).size() == 2,"the offset tread keeps a continuous native crossing");
+        Check(NativeCliffRampsSpaced(scene,audit,0,12),"close ramps on disconnected cliffs do not share spacing");
+        const auto& first = shaped.flanks.front();
+        const auto& last = shaped.flanks.back();
+        const auto& left = scene.shapes.at(first.tile).ports.front();
+        const auto& right = scene.shapes.at(last.tile).ports.front();
+        const auto straightWall = std::find_if(scene.shapes.begin(),scene.shapes.end(),[&](const auto& entry) {
+            const auto& shape = entry.second;
+            return shape.kind == Kind::Cliff && shape.ports.size() == 2
+                && shape.ports[0].x == shape.ports[1].x && shape.ports[0].y == shape.ports[1].y
+                && std::any_of(shape.ports.begin(),shape.ports.end(),[&](const Port& p) {
+                    return p.dir == left.dir && p.side == left.side && CompatibleCliffPorts(shape,p,scene.shapes.at(first.tile),left);
+                });
+        });
+        Check(straightWall != scene.shapes.end(),"the two native ramp outlets have a one-station cliff connector");
+        if (straightWall == scene.shapes.end()) return;
+        const auto& continuation = straightWall->second.ports.front();
+        for (int x = last.x+right.x+1; x < 11+first.x+left.x; ++x)
+            stamp({x-continuation.x,last.y+right.y-continuation.y,straightWall->first,0,true});
+        update();
+        Check(!NativeCliffRampsSpaced(scene,audit,0,12),"nearby separate outlets on one connected cliff fail the spacing floor");
+
+        const int x = map->size_.mapWidth, y = map->size_.mapHeight;
+        std::vector<MapCell*> dryTreads;
+        for (int dy = -2; dy < 7; ++dy) for (int dx = -2; dx < 7; ++dx) {
+            auto* cell = map->GetCellAt(x+dx,y+dy);
+            const bool ramp = dy >= 0 && dy < 4;
+            cell->IsoTileTypeIndex = ramp ? map->rampBaseIndex_+3 : map->clearTileIndex_;
+            cell->Level = ramp ? 3-dy : dy < 0 ? 4 : 0;
+            cell->SlopeIndex = ramp ? 4 : 0;
+            cell->Height = 0;
+            cell->OverlayTypeIndex = -1;
+            cell->AltFlags = 0;
+            dryTreads.push_back(cell);
+        }
+        const auto before = Fingerprint(*map);
+        int anchor = x;
+        while (map->CoordHash(anchor,y,map->config_.mapRngSeed)%3 == 0) ++anchor;
+        bool sawVariant = false;
+        const bool rejected = map->VaryDryRampTread(dryTreads,4,anchor,y,[&] {
+            sawVariant = Fingerprint(*map) != before;
+            return false;
+        });
+        Check(sawVariant && !rejected && Fingerprint(*map) == before,
+            "route rejection restores the original dry ramp before the caller checks it");
+        const bool fitted = map->VaryDryRampTread(dryTreads,4,anchor,y,[&] { return Fingerprint(*map) != before; });
+        Check(fitted && Fingerprint(*map) != before,"a compatible route can retain adjusted dry ramp tread heights");
+        bool continuous = true;
+        for (int dy = -2; dy < 6; ++dy) for (int dx = -2; dx < 6; ++dx) {
+            const auto* cell = map->GetCellAt(x+dx,y+dy);
+            for (int dir : {1,2}) {
+                const auto* peer = map->GetCellAt(x+dx+(dir == 1),y+dy+(dir == 2));
+                continuous &= RampEdgeLevels(cell->Level,cell->SlopeIndex,dir)
+                    == RampEdgeLevels(peer->Level,peer->SlopeIndex,dir^2);
+            }
+        }
+        Check(continuous,"all shared vertices fit after dry ramp tread variation");
+    }
+
+    void CombinedHighwayRampSpacing()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        Prepare(*map,42);
+        LoadTheaterFixture(*map,0);
+        auto combined = map->CaptureTerrainCatalogue();
+        std::ifstream fixture("MapGenerator/Tests/Fixtures/2550711517-combined-highway-ramps.state");
+        if (!(fixture >> combined.mapWidth >> combined.mapHeight >> combined.baseLevel)) {
+            Check(false,"the frozen 0004 highway grades are readable");
+            return;
+        }
+        std::string line;
+        TerrainCells::Entries entries;
+        while (std::getline(fixture,line)) {
+            std::istringstream row(line);
+            XY at;
+            Cell cell;
+            if (row >> at.first >> at.second >> cell.tile >> cell.sub >> cell.level >> cell.ramp)
+                entries.emplace_back(at,cell);
+        }
+        combined.cells.Assign(std::move(entries));
+        const auto proof = MapGenConnections::Check(combined);
+        const auto oneOpening = [&](int removeY) {
+            auto single = combined;
+            for (const auto& piece : proof.pieces) {
+                const auto& shape = combined.shapes.at(piece.tile);
+                if (shape.kind != Kind::Ramp || piece.x < 371 || piece.x > 380 || std::abs(piece.y-removeY)>3) continue;
+                for (const auto& frame : shape.frames) {
+                    const auto c = single.cells.find({piece.x+frame.x,piece.y+frame.y});
+                    if (c != single.cells.end()) c->second = {};
+                }
+            }
+            return single;
+        };
+        const auto north = oneOpening(202);
+        const auto south = oneOpening(194);
+        constexpr int Spacing = 12;
+        Check(NewNativeCliffRampsSpaced(south,north,MapGenConnections::Check(north),Spacing)
+            && NewNativeCliffRampsSpaced(north,south,MapGenConnections::Check(south),Spacing),
+            "each highway opening in the frozen pair passes the separate spacing check");
+        Check(!NewNativeCliffRampsSpaced(north,combined,proof,Spacing)
+            && !NewNativeCliffRampsSpaced(south,combined,proof,Spacing),
+            "combining the frozen paved cuts introduces two same-cliff outlets only eight tread cells apart");
+        Check(NewNativeCliffRampsSpaced(combined,combined,proof,Spacing),
+            "the route check leaves a pre-existing unrelated pair alone");
+    }
+
+    void WaterShoreDirectionLimit()
+    {
+        using namespace MapGenConnections;
+        Snapshot scene;
+        Audit proof;
+        const auto piece = [&](int tile, Kind kind, int slot, XY at, std::initializer_list<Port> ports) {
+            auto& shape = scene.shapes[tile];
+            shape.tile = tile;
+            shape.kind = kind;
+            shape.slot = slot;
+            shape.ports = ports;
+            proof.pieces.push_back({at.first,at.second,tile,0,true});
+        };
+        const auto cellPort = [](int dir) { return Port{0,0,dir,1,0,Domain::Shore}; };
+        const auto straight = [&](int tile, XY at, bool alongX, int units) {
+            const Port entry = cellPort(alongX ? 3 : 0);
+            auto exit = cellPort(alongX ? 1 : 2);
+            exit.x = alongX ? units-1 : 0;
+            exit.y = alongX ? 0 : units-1;
+            piece(tile,Kind::Shore,1,at,{entry,exit});
+        };
+
+        // The top track starts at its own fourth cell, so its seven-cell
+        // straight section wraps over the emitted chain's start vertex.
+        straight(100,{4,0},true,2);
+        straight(101,{1,0},true,3);
+        straight(108,{6,0},true,2);
+        straight(102,{1,2},true,7);
+        straight(103,{0,1},false,1);
+        straight(103,{8,1},false,1);
+        piece(104,Kind::Shore,1,{0,0},{cellPort(2),cellPort(1)});
+        piece(105,Kind::Shore,1,{8,0},{cellPort(3),cellPort(2)});
+        piece(106,Kind::Shore,1,{8,2},{cellPort(0),cellPort(3)});
+        piece(107,Kind::Shore,1,{0,2},{cellPort(1),cellPort(0)});
+        auto runs = WaterShoreDirectionRuns(scene,proof);
+        Check(std::any_of(runs.begin(),runs.end(),[](const auto& run) {
+            return run.start.second == 0 && run.end.second == 0 && run.length == 7 && run.steps.size() == 3
+                && std::all_of(run.steps.begin(),run.steps.end(),[](const auto& step) {
+                    return step.enterPort >= 0 && step.exitPort >= 0 && step.enterPort != step.exitPort;
+                });
+        }),"a closed shoreline reports the mixed-size straight run across its starting vertex");
+
+        scene = {};
+        proof = {};
+        piece(110,Kind::Shore,1,{0,0},{cellPort(3),Port{1,-1,0,1,0,Domain::Shore}});
+        piece(111,Kind::Shore,1,{1,-2},{cellPort(2),Port{1,-1,1,1,0,Domain::Shore}});
+        piece(110,Kind::Shore,1,{3,-3},{cellPort(3),Port{1,-1,0,1,0,Domain::Shore}});
+        runs = WaterShoreDirectionRuns(scene,proof);
+        Check(runs.size() == 1 && std::abs(runs.front().length-std::sqrt(40.5)) < 0.0001,
+            "a straight diagonal is measured in Euclidean map cells");
+
+        // Same native ports on both theaters, different painted shorelines.
+        // The original 42 chord was sqrt(45) completely inside a single TMP.
+        // The real shore has a cape. A real continuation past the cape still
+        // counts above six and only the neighboring ordinary bank is editable.
+        for (bool snow : {false,true}) for (int slot : {41,42}) {
+            scene = {};
+            proof = {};
+            const bool wide=slot==42;
+            piece(190,Kind::Shore,slot,{0,0},
+                {Port{wide?1:0,wide?4:3,2,1,0,Domain::Shore},Port{wide?7:4,wide?2:1,0,1,0,Domain::Shore}});
+            auto& picture=scene.shapes[190];
+            picture.width=wide?9:6;
+            picture.height=wide?5:4;
+            picture.snowShoreArt=snow;
+            Check(WaterShoreDirectionRuns(scene,proof,false).empty(),
+                "a real SHORE41/42 follows the internal beach in each theater");
+            std::ostringstream exported;
+            WriteCorpusContours(exported,scene,proof,snow);
+            const size_t last=wide ? (snow?3:7) : (snow?8:3);
+            Check(exported.str().find("\"first\":0,\"last\":"+std::to_string(last)+",")!=std::string::npos,
+                "the offline export keeps both dry ports and the interior vertices on one landmark owner");
+            if (!snow && wide) {
+                straight(191,{7,-4},false,6);
+                runs=WaterShoreDirectionRuns(scene,proof,false);
+                Check(runs.size()==1 && runs[0].length==7 && runs[0].steps.size()==2
+                    && runs[0].steps[0].replaceable!=runs[0].steps[1].replaceable,
+                    "a six-cell bank plus a collinear one-cell landmark end is a seven-cell error");
+            }
+        }
+
+        scene = {};
+        proof = {};
+        straight(120,{0,0},true,2);
+        straight(120,{4,0},true,2);
+        piece(121,Kind::WaterBridge,1,{2,0},{cellPort(3),Port{1,0,1,1,0,Domain::Shore},
+            Port{0,3,3,2,0,Domain::Shore},Port{1,3,1,2,0,Domain::Shore}});
+        Check(WaterShoreDirectionRuns(scene,proof).empty(),"six shoreline cells across a shallow bridge are legal");
+        straight(122,{6,0},true,1);
+        runs = WaterShoreDirectionRuns(scene,proof);
+        Check(runs.size() == 1 && runs.front().length == 7 && runs.front().steps.size() == 4,
+            "the native shallow bridge continues the underlying bank without merging the opposite bank");
+
+        scene = {};
+        proof = {};
+        straight(123,{0,0},true,3);
+        piece(124,Kind::WaterCliff,23,{3,0},{cellPort(3),Port{1,0,1,1,0,Domain::Cliff},
+            Port{0,0,0,2,0,Domain::Cliff}});
+        piece(125,Kind::WaterCliff,5,{5,0},{Port{0,0,3,1,0,Domain::Cliff},
+            Port{1,0,1,1,0,Domain::Cliff}});
+        runs = WaterShoreDirectionRuns(scene,proof);
+        Check(runs.size() == 1 && runs.front().length == 7 && runs.front().kind == NativeDirectionKind::NativeShore
+            && runs.front().steps.size() == 3 && runs.front().steps[0].replaceable
+            && !runs.front().steps[1].replaceable && !runs.front().steps[2].replaceable,
+            "a mixed wet-cliff transition continues the true bank and marks only the shore art for replacement");
+
+        scene = {};
+        proof = {};
+        scene.shapes[130] = {130,1,-1,1,1,Kind::Water,{{0,0,0,0,0,9}},{}};
+        scene.shapes[131] = {131,7,-1,1,1,Kind::Water,{{0,0,0,0,0,9}},{}};
+        for (int x = 0; x < 7; ++x) {
+            scene.cells[{x,0}] = {};
+            scene.cells[{x,1}] = {130};
+        }
+        AuditWaterShoreDirection(scene,proof);
+        Check(proof.Count("shore_direction_length") == 1 && proof.HardErrors() == 1
+            && proof.issues.front().length == 7,"seven exposed water-land edges are a hard error without shore art");
+        scene.cells.at({3,1}).tile = 131;
+        Check(WaterShoreDirectionRuns(scene,proof).empty(),"waterfall detail does not create an exposed water-land edge");
+
+        std::ifstream fixture("MapGenerator/Tests/Fixtures/0031-inland-native-shore-direction.state");
+        int width, height, datum;
+        if (!(fixture >> width >> height >> datum)) {
+            Check(false,"the packed 0031 shoreline fixture is readable");
+            return;
+        }
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto config = Config(42);
+        config.overrideMapWidth = width;
+        config.overrideMapHeight = height;
+        Check(map->GenerateMapBody(config),"the packed 0031 cutout uses its real map dimensions");
+        LoadTheaterFixture(*map,0);
+        auto frozen = map->CaptureTerrainConnections();
+        frozen.baseLevel = datum;
+        for (auto& entry : frozen.cells) entry.second = {0,0,datum};
+        std::string line;
+        while (std::getline(fixture,line)) {
+            std::istringstream row(line);
+            XY at;
+            Cell cell;
+            if (!(row >> at.first >> at.second >> cell.tile >> cell.sub >> cell.level >> cell.ramp)) continue;
+            if (cell.ramp < 0) {
+                const auto* frame = map->TileCellAttrAt(cell.tile,cell.sub);
+                cell.ramp = frame ? frame->rampType : 0;
+            }
+            frozen.cells[at] = cell;
+        }
+        auto frozenProof = MapGenConnections::Check(frozen);
+        const auto rejected = WaterShoreDirectionRuns(frozen,frozenProof);
+        Check(std::any_of(rejected.begin(),rejected.end(),[](const auto& run) {
+            return run.kind == NativeDirectionKind::NativeShore && std::abs(run.length-std::sqrt(60.5)) < 0.0001
+                && ((run.start == XY{56,343} && run.end == XY{67,354})
+                    || (run.end == XY{56,343} && run.start == XY{67,354}));
+        }),
+            "the packed 0031 bank rejects its real 7.778-cell diagonal");
+
+        // Actual successive temperate images from the mainland seed 488681004.
+        // Its first 9.5-cell arm starts on a wet cliff, switches to ordinary
+        // shore and then turns into a 14-cell second arm. Keep the fixed
+        // pieces as context for the beach planner, which can replace only
+        // the ordinary shore images around the corner.
+        Audit mixedBank;
+        mixedBank.pieces={{126,192,151,2,true},{128,193,150,2,true},{130,194,171,2,true},
+            {131,195,93,2,true},{133,196,128,2,true},{133,198,114,2,true},
+            {133,200,116,2,true},{133,201,117,2,true},{134,203,115,2,true},
+            {134,205,114,2,true},{134,207,117,2,true},{135,209,113,2,true},
+            {135,211,119,2,true},{137,211,128,2,true}};
+        const auto mixedSites=MacroContourSites(frozen,mixedBank,Domain::Shore);
+        Check(std::any_of(mixedSites.begin(),mixedSites.end(),[&](const auto& site) {
+            return std::abs(site.center.first-133)<=2 && std::abs(site.center.second-197)<=2
+                && !site.pieces.empty() && std::all_of(site.pieces.begin(),site.pieces.end(),
+                    [&](const auto& key){return frozen.shapes.at(key[2]).kind==Kind::Shore;});
+        }),"a sharp bend across wet cliff and beach is offered to the beach planner with its full shoulders");
+    }
+
+    void CliffDirectionLimit()
+    {
+        using namespace MapGenConnections;
+        // Frozen before highways in a real archipelago. Both narrow ramp
+        // centers lie inside fixed flank art. Only the adjoining dry wall
+        // can shorten the 8- and 9-cell lines, despite the parallel wet
+        // catalogue containing pictures with the same bounds and ports.
+        std::ifstream fixture("MapGenerator/Tests/Fixtures/ContourContext/touching-ramp-shoulders.state");
+        int width,height,datum;
+        if(!(fixture>>width>>height>>datum)) {Check(false,"native ramp shoulder crop is available");return;}
+        auto map=std::make_unique<RandomMapGenerator>();
+        auto config=Config(2267796611u,0,4,11);
+        config.landType=RmLandType::Archipelago;
+        config.playerCount=8;
+        config.terrainWavePercent=31;
+        config.slopeDensity=95;
+        config.overrideMapWidth=width;
+        config.overrideMapHeight=height;
+        Check(map->GenerateMapBody(config),"native ramp shoulder map initializes");
+        LoadTheaterFixture(*map,0);
+        LoadRampAttrs(*map);
+        map->LoadGroundTypes();
+        map->LoadOverlayTypes();
+        map->LoadNeutralTechBuildings();
+        map->baseLevel_=datum;
+        map->decorativeTerrain_.assign(size_t(map->size_.workSide)*map->size_.workSide,0);
+        // The solver can consult the live map in addition to the edit snapshot.
+        // Restore all ten fields of the stage capture before deriving tile and
+        // reservation properties. Keep the original 200x200 coordinate system.
+        std::set<XY> included;
+        int x,y,tile,sub,level,ramp,locked,mark,overlay,data;
+        while(fixture>>x>>y>>tile>>sub>>level>>ramp>>locked>>mark>>overlay>>data) {
+            auto* c=map->GetCellAt(x,y);
+            if(!c || !included.emplace(x,y).second) {Check(false,"unique playable crop coordinate");return;}
+            c->IsoTileTypeIndex=tile;c->Height=static_cast<uint8_t>(sub);c->Level=level;c->SlopeIndex=ramp;
+            c->OverlayTypeIndex=overlay;c->OverlayData=static_cast<uint8_t>(data);c->AltFlags=0;
+            if(locked && overlay<0 && !map->IsDirtRoadTile(c))
+                map->terrainObjects_.emplace_back(CellStruct{static_cast<int16_t>(x),static_cast<int16_t>(y)},"QA_LOCK");
+            map->decorativeTerrain_[x+map->size_.workSide*y]=static_cast<uint8_t>(mark);
+        }
+        Check(fixture.eof() && included.size()==1804,"the complete 44 by 41 stage crop was restored");
+        auto scene=map->CaptureTerrainConnections();
+        TerrainCells::Entries local;
+        for(const auto& entry:scene.cells) if(included.count(entry.first)) local.push_back(entry);
+        scene.cells.Assign(std::move(local));
+        auto audit=MapGenConnections::Check(scene);
+        RampFlankPairs before,after;
+        const auto old=CliffDirectionRuns(scene,audit,&before);
+        const RampFlankPairs expectedPairs{{140,233,0,142,237,0},{146,225,0,150,227,0}};
+        const auto hasRun=[&](XY start,XY end,double length) {
+            return std::any_of(old.begin(),old.end(),[&](const auto& run) {
+                return run.datum==0 && run.length==length &&
+                    ((run.start==start && run.end==end) || (run.start==end && run.end==start));
+            });
+        };
+        Check(!audit.HardErrors() && old.size()==2 && before==expectedPairs &&
+            hasRun({284,477},{284,461},8.) && hasRun({291,454},{309,454},9.),
+            "both physical ramp pairs and the 8- and 9-cell runs match the full pre-road snapshot");
+        map->RefineCliffContours(scene,audit,RandomMapGenerator::CliffContourPass::CliffDirection);
+        const auto repairedAudit=MapGenConnections::Check(scene);
+        Check(!repairedAudit.HardErrors(),"all native connections remain legal in the repaired crop");
+        const auto repaired=CliffDirectionRuns(scene,repairedAudit,&after);
+        for(const auto& run:repaired) std::printf("UNRESOLVED CLIFF %d,%d length=%.2f\n",run.at.first,run.at.second,run.length);
+        Check(repaired.empty(),"dry native pictures can change both shoulder directions in the frozen crop");
+        Check(after==before,"the repair retains the exact original ramp pairs");
     }
 
     void MixedCliffRunGeometry()
@@ -3432,6 +4282,10 @@ struct TerrainTests
                 const int base=kind==0 && seed>=16?8:4;
                 map->decorativeTerrain_.clear();map->cliffStamps_.clear();map->terrainObjects_.clear();
                 map->decorativeHighlands_=map->decorativePits_=map->decorativeIslands_=0;
+                // Each sample is an isolated placement on a four-level shelf.
+                // A pit needs an earned allowance as it would on a real map.
+                map->baseLevel_=0;
+                if(kind==1) map->decorativeHighlands_=3;
                 ForCells(*map,[&](MapCell*c,int cx,int cy){
                     c->IsoTileTypeIndex=kind==2?map->waterTileIndex_+8:0;
                     c->Height=0;c->SlopeIndex=0;c->Level=base;c->OverlayTypeIndex=-1;c->AltFlags=0;
@@ -3837,6 +4691,20 @@ struct TerrainTests
 
     void SlopeDensityControls()
     {
+        const auto hills = [&](int percent) {
+            auto map=std::make_unique<RandomMapGenerator>();
+            Prepare(*map,42); LoadTheaterFixture(*map,0);
+            map->globalOptions_.ruggedness=60;
+            map->config_.slopeDensity=75;
+            map->config_.terrainWavePercent=percent;
+            map->GenerateOrganicHills();
+            std::vector<std::pair<int,int>> surface;
+            ForCells(*map,[&](const MapCell* c,int,int) { surface.emplace_back(c->Level,c->SlopeIndex); });
+            return surface;
+        };
+        const auto base=hills(0);
+        Check(std::any_of(base.begin(),base.end(),[](auto c){return c.second!=0;}) && base==hills(100),
+            "terrain wave leaves every organic hill height and slope unchanged on the same input floor");
         int totals[5]={},steeps[5]={};const int densities[5]={0,25,50,75,100};
         for(uint32_t seed:{5u,42u,7319u}) {
             auto map=std::make_unique<RandomMapGenerator>();Prepare(*map,seed);LoadTheaterFixture(*map,0);
@@ -4616,10 +5484,36 @@ struct TerrainTests
             return caps == 2 && !CheckScene(scene).HardErrors() && HighwaySpacingIssue(scene).code.empty();
         };
 
+        // A selection just three lanes wide crosses an existing trunk. Its
+        // original ends and both new ends must meet at one native junction.
+        road(true,90,55,125);
+        map->config_.editorSelection = {89,53,91,129};
+        map->PlaceHighways();
+        const auto crossed = map->CaptureTerrainConnections();
+        Check(crossed.cells.at({90,90}).tile == map->pavedRoadsIndex_+2
+            && crossed.cells.at({65,90}).tile == map->pavedRoadsIndex_
+            && crossed.cells.at({90,72}).tile == map->pavedRoadsIndex_+1
+            && crossed.cells.at({90,109}).tile == map->pavedRoadsIndex_+1
+            && CheckScene(crossed).HardErrors() == 0,
+            "a new highway crosses existing straight pavement at a complete native four-way intersection");
+        map->config_.editorSelection = {};
+        clear();
         road(true,90,55,80);
         road(true,90,90,115);
         map->JoinHighwayApproaches();
         Check(connected(), "independent collinear caps are replaced by complete paving");
+
+        clear();
+        road(true,90,30,80);
+        road(true,90,95,145);
+        // The overlay is impassable to pavement, but leaves land around both
+        // sides. Two real end caps must join without overwriting the obstacle.
+        for (int y=88; y<=92; ++y) for (int x=85; x<=90; ++x)
+            map->GetCellAt(x,y)->OverlayTypeIndex = 0;
+        map->JoinHighwayApproaches();
+        const auto bypass = map->CaptureTerrainConnections();
+        Check(connected() && bypass.cells.at({87,90}).overlay == 0,
+            "collinear caps bypass an impassable overlay using native turns");
 
         clear();
         road(true,88,55,80);
@@ -5157,6 +6051,26 @@ struct TerrainTests
 
     void SurfaceDecorationControls()
     {
+        using MapGenLandformOutline::LocalVariation;
+        // Measure the slider itself, apart from the shape's older amplitude
+        // and frequency noise. In particular zero percent keeps each floor.
+        for (double floor : {.30, .50}) {
+            const MapGenControls::WaveRange wave(50,floor);
+            const LocalVariation reach(431u,103.,wave), repeat(431u,103.,wave);
+            const double lo=floor+(1.-floor)*.40, hi=floor+(1.-floor)*.60;
+            std::set<double> draws;
+            for (int s=0;s<100;s+=20) {
+                const auto at=reach.At(s);
+                draws.insert(at.gain);
+                Check(at.gain>=lo && at.gain<=hi && at.gain==repeat.At(s).gain && at.gain==reach.At(s+10.).gain,
+                    "a twenty-cell reach deterministically varies the input within twenty percent before mapping");
+            }
+            Check(draws.size()==5 && reach.At(0).gain==reach.At(103).gain,
+                "separate reaches draw separate gains and close on the first gain");
+            Check(MapGenControls::WaveRange(0,floor).Sample(1.)==floor
+                && MapGenControls::WaveRange(100,floor).Sample(1.)==1.,
+                "local variation preserves both published gain limits");
+        }
         auto map = std::make_unique<RandomMapGenerator>();
         Prepare(*map, 913);
         LoadTheaterFixture(*map, 0);
@@ -5190,15 +6104,21 @@ struct TerrainTests
         Check(static_cast<size_t>(clear(off)) == off.size() && clear(low) < clear(off)
               && clear(normal) < clear(low) && clear(high) < clear(normal),
               "surface density controls the share of undecorated tiles");
-        bool keepPatches = true;
-        for (size_t i = 0; i < normal.size(); ++i)
-            keepPatches &= (!low[i] || low[i] == normal[i]) && (!normal[i] || normal[i] == high[i]);
-        Check(keepPatches && paint(50, 50) == normal, "new seeds preserve the existing patches and repeat identically");
+        Check(paint(50, 50) == normal, "the same seed reproduces material, patch area and outline");
+        // Hold the actual paintable floor and seed fixed. Two finished maps can
+        // expose different land even when the surface brush itself is identical.
+        for (int percent : {0, 50, 100}) {
+            map->config_.terrainWavePercent = percent;
+            const auto& config = map->config_;
+            Check(std::abs(config.CliffWave() - (.30 + percent * .007)) < 1e-9
+                && std::abs(config.WaterWave() - (.50 + percent * .005)) < 1e-9,
+                "terrain wave maps the percentage onto each terrain family's range");
+            Check(paint(50, 50) == normal, "surface paint stays identical at all terrain wave settings");
+        }
         const auto dry = paint(50, 0), wet = paint(50, 100);
-        const bool sameCoverage = std::equal(dry.begin(), dry.end(), wet.begin(),
-            [](int first, int second) { return (first == 0) == (second == 0); });
-        Check(sameCoverage && std::count(dry.begin(), dry.end(), 1) < std::count(wet.begin(), wet.end(), 1),
-              "wetness switches materials while retaining the patch footprints");
+        Check(std::count(dry.begin(), dry.end(), 1) < std::count(wet.begin(), wet.end(), 1)
+              && std::count(dry.begin(), dry.end(), 2) > std::count(wet.begin(), wet.end(), 2),
+              "wetness promotes moist patches and reduces dry patches");
 
         const auto middle = static_cast<int16_t>(map->size_.mapWidth);
         const CellStruct start{middle, middle}, building{static_cast<int16_t>(middle + 16), middle};
@@ -5323,14 +6243,56 @@ struct TerrainTests
         for (const auto& budget : budgets) {
             const auto& base = budget[0];
             oreCellCounts.insert(base[0]);
-            Check(base[1] == reference[1] && base[3] == reference[3] && base[4] == reference[4]
+            Check(base[1] == reference[1] && base[3] == reference[3]
                 && base[1] > 0 && base[3] > 0 && base[4] > 0,
-                "each style supplies equal ore, gems and pillars at the start");
+                "each style supplies equal ore and gem prices and has an ore pillar");
         }
         Check(oreCellCounts.size() > 1, "one map can have compact and sparse starting ore fields");
+        std::map<uint8_t,std::vector<std::pair<int,int>>> gems;
+        ForCells(*map,[&](MapCell* cell,int x,int y) {
+            if (cell->OverlayTypeIndex<27 || cell->OverlayTypeIndex>38 || !map->IsStartClearArea(x,y)) return;
+            const auto owners=map->resourceOwners_[x+y*map->size_.workSide];
+            gems[owners].emplace_back(x,y);
+        });
+        std::set<std::vector<std::pair<int,int>>> outlines;
+        for (const auto& [owners,plot] : gems) {
+            if (plot.size()<4) continue;
+            std::vector<std::pair<int,int>> silhouette;
+            for (unsigned symmetry=0;symmetry<8;++symmetry) {
+                auto oriented=plot;
+                int left=INT_MAX,top=INT_MAX;
+                for (auto& [x,y] : oriented) {
+                    if (symmetry&1) std::swap(x,y);
+                    if (symmetry&2) x=-x;
+                    if (symmetry&4) y=-y;
+                    left=(std::min)(left,x);
+                    top=(std::min)(top,y);
+                }
+                for (auto& [x,y] : oriented) {x-=left;y-=top;}
+                std::sort(oriented.begin(),oriented.end());
+                if (silhouette.empty() || oriented<silhouette) silhouette=std::move(oriented);
+            }
+            Check(outlines.insert(std::move(silhouette)).second,
+                "starting gems grow independent shapes even after allowing rotation and reflection");
+        }
+        Check(outlines.size()==4,"the four starting gem plots are large enough to differ geometrically");
+        const auto scene=map->CaptureTerrainConnections();
         std::vector<MapGenConnections::Issue> issues;
-        map->AuditResources(map->CaptureTerrainConnections(), issues);
+        map->AuditResources(scene, issues);
         Check(issues.empty(), "mixed starting fields pass the mineral placement and fairness audit");
+        auto& wild=map->wildResourceBudget_;
+        const auto original=wild;
+        ++wild[0];
+        ++wild[2];
+        ++wild[4];
+        issues.clear();
+        map->AuditResources(scene,issues);
+        Check(issues.empty(),"field and pillar counts do not enter the resource price comparison");
+        ++wild[3];
+        map->AuditResources(scene,issues);
+        Check(std::any_of(issues.begin(),issues.end(),[](const auto& issue) {return issue.code=="nearby_resources";}),
+            "the audit still catches a wild gem price mismatch");
+        wild=original;
     }
 
     void OreFieldUsesSettledGround()
@@ -6375,22 +7337,41 @@ struct TerrainTests
         }
         Check(paths>30 && hooks>10,"legal contour candidates include real bounded reverse hooks across deterministic seeds");
         auto map=std::make_unique<RandomMapGenerator>();Prepare(*map,42);LoadTheaterFixture(*map,0);
-        std::set<int> left,right;int differences=0;
-        for(int i=0;i<160;++i) {
-            const int a=map->UpstreamBankRadius(40+i,70,0,7319u),b=map->UpstreamBankRadius(40+i,70,1,7319u);
-            // The upstream relief blends from the six-cell mouth apron into
-            // the full three-to-fifteen cell bank setback farther upstream.
-            Check(a>=3 && a<=15 && b>=3 && b<=15,"both upstream bank setbacks stay inside the three-to-fifteen cell interval");
-            left.insert(a);right.insert(b);differences+=a!=b;
+        auto fall = MakeFrozenRiverFall();
+        if (fall) {
+            using F = FrozenRiverFall;
+            RandomMapGenerator::RiverFallPlan plan;
+            const bool surveyed = fall->PlanRiverFall(F::upper, plan);
+            Check(surveyed, "the waterfall reserves its inlet, mouth and bearing surface");
+            if (surveyed) {
+                for (const auto at : plan.raised)
+                    fall->GetCellAt(at.first, at.second)->Level = plan.low + 4;
+                const size_t required = plan.raised.size();
+                const bool stamped = fall->BuildRiverFallMouth(F::upper, plan.low);
+                Check(stamped, "the mandatory support can carry the whole native waterfall");
+                if (stamped) {
+                    fall->ExtendRiverFallHighland(F::upper, plan, nullptr, F::salt);
+                    int outward = 0;
+                    for (const auto [x,y] : plan.raised) {
+                        int nearest = 160;
+                        for (const auto [rx,ry] : plan.upstream)
+                            nearest = (std::min)(nearest, (std::max)(std::abs(x - rx), std::abs(y - ry)));
+                        outward = (std::max)(outward, nearest);
+                    }
+                    Check(plan.raised.size() > required + 100 && outward > 15,
+                        "a broad dry highland can extend beyond the former fixed riverside band");
+                    std::printf("WATERFALL-HIGHLAND-TEST required=%zu added=%zu extent=%d\n",
+                        required, plan.raised.size() - required, outward);
+                }
+            }
         }
-        Check(left.size()>=3 && right.size()>=3 && differences>60,"upstream banks vary through several widths independently");
         map->config_.withTechBuildings=false;const auto fingerprint=Fingerprint(*map);const auto rng=map->RNG();map->AddTechBuildings();
         auto actual=map->RNG(),expected=rng;
         Check(map->structures_.empty() && fingerprint==Fingerprint(*map) && actual.Next()==expected.Next(),"disabled technology buildings leave no invisible foundation reservation");
         const auto at=CellStruct{static_cast<int16_t>(map->size_.mapWidth),static_cast<int16_t>(map->size_.mapHeight)};
         map->CreateNeutralBridgeRepairHut(at);
         Check(map->structures_.size()==1 && map->structures_[0].ShouldExport(false),"a bridge repair hut still generates and exports with technology buildings disabled");
-        std::printf("CONTOUR-PATH candidates=%d hooks=%d bank-widths=%zu/%zu independent=%d\n",paths,hooks,left.size(),right.size(),differences);
+        std::printf("CONTOUR-PATH candidates=%d hooks=%d\n",paths,hooks);
     }
 
     void EditorControlFinalMaps()
@@ -6491,6 +7472,11 @@ struct TerrainTests
             auto map=std::make_unique<RandomMapGenerator>();Prepare(*map,42,theater);LoadTheaterFixture(*map,theater);
             const int x=map->size_.mapWidth,y=map->size_.mapHeight;
             ForCells(*map,[&](MapCell*c,int,int){c->Level=4;c->IsoTileTypeIndex=0;c->SlopeIndex=0;c->Height=0;});
+            map->baseLevel_=0;
+            if(kind==1) {
+                Check(!map->PlaceDecorativeTerrain(x,y,kind,seed),"a new map must earn its first pit allowance");
+                map->decorativeHighlands_=3;
+            }
             Check(map->PlaceDecorativeTerrain(x,y,kind,seed),"rounded micro cliff or pit can be placed");
             int floor=0,backJoins=0,area=0,l=10000,t=10000,r=0,b=0;std::string outline;
             ForCells(*map,[&](MapCell*c,int cx,int cy){
@@ -6932,6 +7918,22 @@ struct TerrainTests
 
     void RiverbankShapePlanning()
     {
+        for(const uint32_t seed:{7u,42u,2026u}) {
+            const MapGenLandformOutline::RiverBanks profile(seed);
+            const auto inlet=profile.At(11,0);
+            Check(inlet.cells==11 && inlet.left==5,"river banks start at the surveyed inlet");
+            int widths=0,asymmetry=0;
+            for(int step=10;step<160;++step) {
+                const auto bank=profile.At(11,step);
+                const double right=bank.cells-1-bank.left;
+                Check(bank.left>=1. && right>=1.,"both banks leave the river course inside the section");
+                widths+=bank.cells!=11;
+                asymmetry+=std::abs(bank.left-right)>1.;
+                const auto narrow=profile.At(2,step);
+                Check(narrow.cells==2 && narrow.left==.5,"a narrow stream keeps its open section");
+            }
+            Check(widths && asymmetry,"wide channels support both width variation and independent banks");
+        }
         for (uint32_t seed : {7u, 42u, 2026u})
         {
             auto map = std::make_unique<RandomMapGenerator>();
@@ -10786,6 +11788,11 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::CliffHeightFeedback,"CliffHeightFeedback");
     run(&TerrainTests::RampTerminalClearance,"RampTerminalClearance");
     run(&TerrainTests::RampJoinFeedback,"RampJoinFeedback");
+    run(&TerrainTests::HistoricalRampPairs,"HistoricalRampPairs");
+    run(&TerrainTests::NativeCliffRampSpacingAndTreads,"NativeCliffRampSpacingAndTreads");
+    run(&TerrainTests::CombinedHighwayRampSpacing,"CombinedHighwayRampSpacing");
+    run(&TerrainTests::WaterShoreDirectionLimit,"WaterShoreDirectionLimit");
+    run(&TerrainTests::CliffDirectionLimit,"CliffDirectionLimit");
     run(&TerrainTests::HistoricalStraightRampSeam,"HistoricalStraightRampSeam");run(&TerrainTests::RampCornerReference,"RampCornerReference");run(&TerrainTests::MissingRampCapReference,"MissingRampCapReference");run(&TerrainTests::MixedCliffRunGeometry,"MixedCliffRunGeometry");run(&TerrainTests::RampFootprintTopology,"RampFootprintTopology");run(&TerrainTests::FrozenCliffRuns,"FrozenCliffRuns");
     run(&TerrainTests::ArtVarietyReference,"ArtVarietyReference");
     run(&TerrainTests::FinishedCliffCornerMerging,"FinishedCliffCornerMerging");
@@ -10823,6 +11830,8 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::CoastFeedbackReference,"CoastFeedbackReference");
     run(&TerrainTests::CoastHillProtectionReference,"CoastHillProtectionReference");
     run(&TerrainTests::ConnectedStripMerging,"ConnectedStripMerging");
+    run(&TerrainTests::EarlyContourPlan,"EarlyContourPlan");
+    run(&TerrainTests::LongCliffRoutes,"LongCliffRoutes");
     run(&TerrainTests::StraightContourRefinement,"StraightContourRefinement");
     run(&TerrainTests::MicroReferenceConnections,"MicroReferenceConnections");run(&TerrainTests::MicroFreedom,"MicroFreedom");
     run(&TerrainTests::OrganicHillsSamples,"OrganicHillsSamples");
@@ -10842,6 +11851,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::BoundaryRiverTributaries,"BoundaryRiverTributaries");
     run(&TerrainTests::TechBuildingBalance,"TechBuildingBalance");
     run(&TerrainTests::OffshoreTechDistance,"OffshoreTechDistance");
+    run(&TerrainTests::NativeShoreSilhouette,"NativeShoreSilhouette");
     run(&TerrainTests::OffshoreIslandContent,"OffshoreIslandContent");
     run(&TerrainTests::OppositeCliffStarts,"OppositeCliffStarts");
     run(&TerrainTests::ArchipelagoEdgeSurvey,"ArchipelagoEdgeSurvey");
@@ -10872,6 +11882,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::RoadGenerationBenchmark,"RoadGenerationBenchmark");
     run(&TerrainTests::CoastalFeedback216004203,"CoastalFeedback216004203");
     run(&TerrainTests::CoastalBackshore216004203,"CoastalBackshore216004203");
+    run(&TerrainTests::ShoreBeachBackWall0031,"ShoreBeachBackWall0031");
     run(&TerrainTests::CoastalArtifacts220227671,"CoastalArtifacts220227671");
     run(&TerrainTests::RaisedCliffPocket264919312,"RaisedCliffPocket264919312");
     run(&TerrainTests::EccentricTerraces,"EccentricTerraces");

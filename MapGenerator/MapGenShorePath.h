@@ -1,14 +1,18 @@
-﻿#pragma once
+#pragma once
 #include "MapGenHillSurface.h"
+#include "MapGenConnectionAudit.h"
 #include "MapGenLandformOutline.h"
 #include "MapGenPathStyle.h"
+#include "MapGenMacroContour.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <tuple>
@@ -19,7 +23,9 @@ namespace MapGenShorePath {
 using XY=std::pair<int,int>;
 using Point=std::pair<double,double>;
 static constexpr int DX[4]={0,1,0,-1},DY[4]={-1,0,1,0};
-struct Stats {int arcs=0,goals=0,offsets=0,corners=0,runs=0,commits=0,accepted=0,returns=0,lateral=0,shortened=0;};
+struct Stats {int arcs=0,goals=0,offsets=0,corners=0,runs=0,commits=0,accepted=0,returns=0,lateral=0,shortened=0;
+    int catalogueWindows=0,catalogueChoices=0,catalogueAccepted=0;
+    int surveyedSites=0,editableWindows=0,clippedWindows=0;};
 struct Controls {
     bool cliffs=false;
     bool smoothShoreBends=true;
@@ -33,6 +39,7 @@ struct Controls {
     bool balanceCliffSites=false;
     int maximumSlot=40,maxChanges=10,totalBudget=14000,arcBudget=800,returnChance=20;
     double maxDeviation=4.5;
+    MapGenControls::WaveRange terrainWave=1.;
     double maxDirectionRun=0;
     double maxPatternRun=0;
     int maxGeometryRun=0;
@@ -40,22 +47,31 @@ struct Controls {
     std::vector<XY> styleAnchors;
     std::vector<XY> narrowReturnAnchors;
     std::vector<XY> pathSearchAnchors;
+    std::vector<MapGenMacroContour::NativeSite> macroSites;
     std::map<XY,double> rampSpanningRuns;
     // Complete pieces that anchor the contour can count towards a run
     // even if this edit cannot replace them.
     std::function<bool(int)> contextPiece;
+    std::function<bool(int,int)> meetsRamp;
     std::function<double(const std::set<XY>&)> deviationLimit;
     std::function<bool(int,int,int,const std::set<XY>&)> placementFits;
 };
-inline double DistanceToLine(Point at,const std::vector<Point>& line) {
-    double best=1e20;
+inline double SquaredDistanceToLine(Point at,const std::vector<Point>& line) {
+    double best=1e40;
     for(size_t i=1;i<line.size();++i) {
         const double x=line[i].first-line[i-1].first,y=line[i].second-line[i-1].second;
         const double length=x*x+y*y;
         const double t=length?(std::max)(0.0,(std::min)(1.0,((at.first-line[i-1].first)*x+(at.second-line[i-1].second)*y)/length)):0;
-        best=(std::min)(best,std::hypot(at.first-line[i-1].first-t*x,at.second-line[i-1].second-t*y));
+        const double dx=at.first-line[i-1].first-t*x,dy=at.second-line[i-1].second-t*y;
+        best=(std::min)(best,dx*dx+dy*dy);
     }
     return best;
+}
+inline double DistanceToLine(Point at,const std::vector<Point>& line) {
+    return std::sqrt(SquaredDistanceToLine(at,line));
+}
+inline bool WithinDeviation(const std::vector<Point>& reference,const std::vector<Point>& line,double limit) {
+    return std::none_of(line.begin(),line.end(),[&](Point at) { return DistanceToLine(at,reference)>limit; });
 }
 inline bool Inside(const std::vector<Point>& p,double x,double y) {
     bool yes=false;
@@ -63,9 +79,578 @@ inline bool Inside(const std::vector<Point>& p,double x,double y) {
         && x<(p[j].first-p[i].first)*(y-p[i].second)/(p[j].second-p[i].second)+p[i].first)yes=!yes;
     return yes;
 }
+using MotifKey = std::tuple<int,int,int,int,int,int,bool>;
+struct MotifStep { int x, y, slot, in; };
+using Motifs = std::map<MotifKey,std::vector<std::vector<MotifStep>>>;
+
+struct Arc {
+    std::vector<int> ids, in;
+    uint32_t rank;
+    bool strip = false;
+    double penalty = 0;
+    int monotonous = 0;
+    double excess = 0, returnDepth = 0, rampExcess = 0;
+    int shoreRepeat = 0;
+    size_t alternativesAtSite = 0;
+    bool offsetPair = false;
+    size_t macroOrder = (std::numeric_limits<size_t>::max)();
+    bool catalogueOnly=false;
+};
+
+// Keep the original IDs valid for the queued sites. Only the ports of the
+// removed images leave the live index; every new image gets a fresh ID.
+// The caller publishes here only after its native and terrain proofs succeed.
+template<class Piece,class Shapes,class Ports>
+void PublishSplice(std::vector<Piece>& pieces,const Shapes& shapes,Ports& ports,
+                   const std::vector<int>& removed,const std::vector<Piece>& placed)
+{
+    const auto key=[&](const Piece& piece,int end) {
+        const auto& p=shapes[piece.slot].link.ends[end];
+        return std::make_tuple(piece.x+p.x,piece.y+p.y,p.dir,p.side,piece.base);
+    };
+    for(int id:removed) for(int end=0;end<2;++end) {
+        auto it=ports.find(key(pieces[id],end));
+        if(it!=ports.end() && it->second.first==id) ports.erase(it);
+    }
+    for(const auto& piece:placed) {
+        const int id=static_cast<int>(pieces.size());
+        pieces.push_back(piece);
+        for(int end=0;end<2;++end) ports[key(piece,end)]={id,end};
+    }
+}
+
+// Transfer queued stations through an accepted reroute on the same chain.
+// Using relative arc length also works when the two solutions differ in
+// image count. A later site must still follow actual ports between its ends.
+inline std::vector<double> ContourStations(const std::vector<Point>& line)
+{
+    std::vector<double> stations(line.size());
+    for (size_t i = 1; i < line.size(); ++i)
+        stations[i] = stations[i-1] + std::hypot(line[i].first-line[i-1].first,line[i].second-line[i-1].second);
+    return stations;
+}
+
+// Give the native path search a tangent on either side of a measured
+// corner. The two fixed ports stay put. Averaging the original arms at
+// equal physical distances progressively rounds their junction, regardless
+// of how many TMP pieces each arm uses. This is a ranking guide only.
+inline std::vector<Point> RoundedCornerGuide(const std::vector<Point>& points,XY pivot,double maxDeviation)
+{
+    using MapGenPathStyle::Detail::At;
+    if(points.size()<3 || maxDeviation<=0.) return {};
+    const auto station=ContourStations(points);
+    const double total=station.back();
+    size_t middle=0;
+    double nearest=std::numeric_limits<double>::infinity();
+    for(size_t i=1;i+1<points.size();++i) {
+        const double gap=std::hypot(points[i].first-pivot.first,points[i].second-pivot.second);
+        if(gap<nearest) {nearest=gap;middle=i;}
+    }
+    if(nearest>4. || !middle) return {};
+    const double radius=(std::min)({7.,station[middle],total-station[middle]});
+    if(radius<2.) return {};
+    const auto sample=[&](double at) {size_t segment=0;return At(points,station,at,segment);};
+    const auto a=sample(station[middle]-radius),b=sample(station[middle]+radius),c=points[middle];
+    const double ax=c.first-a.first,ay=c.second-a.second,bx=b.first-c.first,by=b.second-c.second;
+    if(ax*bx+ay*by>.8660254*std::hypot(ax,ay)*std::hypot(bx,by)) return {};
+    std::vector<Point> result{points.front()};
+    for(int i=1;i<8;++i) {
+        const double pos=total*i/8.;
+        auto original=sample(pos);
+        if(std::abs(pos-station[middle])<radius) {
+            const double t=(pos-station[middle]+radius)/(2.*radius),u=1.-t;
+            const double dx=u*u*a.first+2*u*t*c.first+t*t*b.first-original.first;
+            const double dy=u*u*a.second+2*u*t*c.second+t*t*b.second-original.second;
+            const double weight=(std::min)(1.,maxDeviation/(std::max)(1e-8,std::hypot(dx,dy)));
+            original.first+=weight*dx;original.second+=weight*dy;
+        }
+        result.push_back(original);
+    }
+    result.push_back(points.back());
+    return result;
+}
+
+struct SpliceHistory {
+    std::vector<std::pair<int,int>> replaced;
+    std::pair<int,int> Current(int id,int entry) const {
+        while(id>=0 && static_cast<size_t>(id)<replaced.size() && replaced[id].first>=0) {
+            const auto [next,flip]=replaced[id];
+            id=next; entry^=flip;
+        }
+        return {id,entry};
+    }
+    std::vector<double> Record(const Arc& arc,const std::vector<Point>& old,const std::vector<Point>& path,
+                const std::vector<int>& entry,int first)
+    {
+        const auto from=ContourStations(old);
+        auto to=ContourStations(path);
+        if(from.size()!=arc.ids.size()+1 || to.size()!=entry.size()+1 || entry.empty() || from.back()<=0) return {};
+        replaced.resize(first+entry.size(),{-1,0});
+        size_t j=0;
+        for(size_t i=0;i<arc.ids.size();++i) {
+            const double at=(from[i]+from[i+1])*.5*to.back()/from.back();
+            while(j+1<entry.size() && to[j+1]<at) ++j;
+            replaced[arc.ids[i]]={first+static_cast<int>(j),arc.in[i]^entry[j]};
+        }
+        return to;
+    }
+};
+
+// Once the initial fits are in place, their new shoulders can have simple
+// geometry at positions which were not present in the first survey. Keep
+// track of the edited native edges so the second survey only proposes work
+// on those reaches. The existing motif catalogue and live port graph remain
+// valid, including fixed ramp middles in the measured path.
+using ChangedNativeEdges=std::map<MapGenMacroContour::NativeChain*,std::map<std::pair<Point,Point>,int>>;
+inline auto EdgeKey(Point a,Point b) {return a<b ? std::make_pair(a,b) : std::make_pair(b,a);}
+
+template<class Pieces,class Shapes,class Next>
+std::vector<Arc> ChangedWindows(std::vector<MapGenMacroContour::NativeSite>& sites,ChangedNativeEdges& changed,
+    const Pieces& pieces,const Shapes& shapes,const Next& next,const SpliceHistory& history,uint32_t seed,
+    size_t remaining=(std::numeric_limits<size_t>::max)())
+{
+    struct Target { MapGenMacroContour::NativeSite site; int id; };
+    std::vector<Target> targets;
+    for(const auto& original:sites) {
+        const auto found=changed.find(original.chain.get());
+        if(found==changed.end()) continue;
+        const auto& chain=*original.chain;
+        const size_t count=chain.points.size()-(chain.closed ? 0 : 1);
+        std::vector<double> ends(count);
+        std::vector<int> owners(count,-1);
+        for(size_t i=0;i<count;++i) {
+            const auto a=chain.points[i],b=chain.points[(i+1)%chain.points.size()];
+            ends[i]=(i ? ends[i-1] : 0.)+std::hypot(b.first-a.first,b.second-a.second);
+            const auto piece=found->second.find(EdgeKey(a,b));
+            if(piece!=found->second.end() && history.Current(piece->second,0).first==piece->second)
+                owners[i]=piece->second;
+        }
+        if(ends.empty() || ends.back()<10) {changed.erase(found);continue;}
+        const auto owner=[&](double station) {
+            const auto it=std::lower_bound(ends.begin(),ends.end(),station);
+            return owners[(std::min)(size_t(it-ends.begin()),count-1)];
+        };
+        struct Peak { double risk=0; XY center{}; int owner=-1,span=0; };
+        const int bins=static_cast<int>(std::ceil(ends.back()));
+        std::vector<Peak> peaks(bins);
+        MapGenMacroContour::SurveyStations(chain.points,chain.closed,
+            [&](double x,double y,int span,double risk,double station) {
+                if(risk<.80*span*span/900.) return;
+                const int bin=std::clamp(static_cast<int>(station),0,bins-1);
+                if(risk>peaks[bin].risk)
+                    peaks[bin]={risk,{static_cast<int>(std::lround(x)),static_cast<int>(std::lround(y))},owner(station),span};
+            },[&](double,double,double station,int){return owner(station)>=0;});
+        std::vector<int> order;
+        for(int i=0;i<bins;++i) if(peaks[i].owner>=0) order.push_back(i);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return peaks[a].risk>peaks[b].risk;});
+        std::vector<bool> claimed(bins);
+        for(int bin:order) {
+            if(claimed[bin]) continue;
+            const auto& peak=peaks[bin];
+            const auto& p=pieces[peak.owner];
+            targets.push_back({{peak.center,peak.risk,{{p.x,p.y,shapes[p.slot].tile,p.base}},original.chain},peak.owner});
+            const int radius=(std::min)(8,static_cast<int>(peak.span*.45));
+            for(int k=-radius;k<=radius;++k) {
+                const int pos=bin+k;
+                if(chain.closed) claimed[(pos+bins)%bins]=true;
+                else if(pos>=0 && pos<bins) claimed[pos]=true;
+            }
+        }
+        changed.erase(found);
+    }
+    std::stable_sort(targets.begin(),targets.end(),[](const Target& a,const Target& b) {
+        return a.site.severity!=b.site.severity ? a.site.severity>b.site.severity : a.site.center<b.site.center;
+    });
+    std::vector<Arc> offers;
+    for(auto& target:targets) {
+        if(!remaining) break;
+        Arc arc{{target.id},{0},0};
+        arc.catalogueOnly=true;
+        arc.macroOrder=sites.size();
+        arc.rank=MapGenHills::Hash(target.site.center.first,target.site.center.second,seed);
+        bool before=true,after=true;
+        while((before || after) && arc.ids.size()<10) {
+            const bool left=before && (!after || arc.ids.size()%2==1);
+            auto peer=left ? next(arc.ids.front(),arc.in.front()) : next(arc.ids.back(),arc.in.back()^1);
+            if(peer.first<0 || std::find(arc.ids.begin(),arc.ids.end(),peer.first)!=arc.ids.end()) {
+                (left ? before : after)=false;
+                continue;
+            }
+            if(left) {arc.ids.insert(arc.ids.begin(),peer.first);arc.in.insert(arc.in.begin(),peer.second^1);}
+            else {arc.ids.push_back(peer.first);arc.in.push_back(peer.second);}
+            if(arc.ids.size()==4 || arc.ids.size()==7 || arc.ids.size()==10) offers.push_back(arc);
+        }
+        if(!offers.empty() && offers.back().macroOrder==sites.size()) {
+            sites.push_back(std::move(target.site));
+            --remaining;
+        }
+    }
+    return offers;
+}
+
+template<class Port>
+inline MotifKey MotifBetween(const Port& start,const Port& goal,bool shorten)
+{
+    return {goal.x-start.x,goal.y-start.y,start.dir,start.side,goal.dir,goal.side,shorten};
+}
+
+struct ObservedNativePaths {
+    Motifs examples;
+    std::map<MapGenMacroContour::PieceKey,std::vector<size_t>> sites;
+    // Five centred spans and four short spans starting at the pivot, one
+    // in each traversal direction at two lengths.
+    std::vector<std::array<std::optional<Arc>,9>> windows;
+    std::vector<std::vector<Arc>> rampWings;
+};
+
+// Geometry-only catalogue. No terrain is mutated during this survey. The
+// caller owns collision, wet/dry support, traversal and final native proofs.
+template<class Pieces,class Shapes,class Next,class PortPoint,class EndPorts>
+inline ObservedNativePaths ObserveNativePaths(const Pieces& pieces,const Shapes& shapes,const Next& next,
+    const PortPoint& portPoint,const EndPorts& endPorts,const std::vector<int>& geometry,const Controls& control,uint32_t seed)
+{
+    // Record actual connected stretches on this water body or cliff plane.
+    // Two paths can share their full native endpoint state while taking
+    // different courses between the ports. Relative origins allow a proven
+    // geometry to be tried elsewhere without copying any map coordinates.
+    Motifs localExamples, singleShoulders;
+    std::map<MapGenMacroContour::PieceKey,std::vector<size_t>> macroOrderAt;
+    std::vector<std::array<std::optional<Arc>,9>> localOffers(control.macroSites.size());
+    std::vector<std::vector<Arc>> rampWings(control.macroSites.size());
+    for(size_t n=0;n<control.macroSites.size();++n) {
+        for(const auto& key:control.macroSites[n].pieces) macroOrderAt[key].push_back(n);
+    }
+    if (!control.macroSites.empty()) {
+        for(size_t i=0;i<pieces.size();++i) for(int entry=0;entry<2;++entry) {
+            Arc source{{},{},0};
+            int id=static_cast<int>(i), in=entry;
+            const auto& head=pieces[i];
+            if(head.slot<=0 || head.slot>control.maximumSlot) continue;
+            const auto headSite=macroOrderAt.find({head.x,head.y,shapes[head.slot].tile,head.base});
+            auto wing=macroOrderAt.end();
+            if(control.meetsRamp && control.meetsRamp(id,in))
+                wing=macroOrderAt.find({head.x,head.y,shapes[head.slot].tile,head.base});
+            double turnLeft=0, turnRight=0;
+            Point previous{};
+            for(int n=0;n<14 && id>=0;++n) {
+                const auto& piece=pieces[id];
+                if(piece.slot<=0 || piece.slot>control.maximumSlot || shapes[piece.slot].frames.empty()
+                    || std::find(source.ids.begin(),source.ids.end(),id)!=source.ids.end()) break;
+                source.ids.push_back(id);
+                source.in.push_back(in);
+                const auto a=portPoint(piece,in), b=portPoint(piece,in^1);
+                const Point direction{b.first-a.first,b.second-a.second};
+                const double cross=previous.first*direction.second-previous.second*direction.first;
+                turnLeft=(std::max)(turnLeft,cross);
+                turnRight=(std::max)(turnRight,-cross);
+                previous=direction;
+                // A ramp centre can be several fixed cells from either dry
+                // cliff. A window centred on it never reaches an editable
+                // midpoint. Start at each real outer port and walk *away*
+                // from it; the geometry proof still crosses both flanks and
+                // the +2 tread. The two wings may change independently.
+                if(wing!=macroOrderAt.end() && (n==2 || n==5 || n==8)) {
+                    for(size_t owner:wing->second) {
+                        auto offer=source;
+                        offer.rank=MapGenHills::Hash(head.x,head.y,seed);
+                        offer.macroOrder=owner;
+                        offer.catalogueOnly=true;
+                        rampWings[owner].push_back(std::move(offer));
+                    }
+                }
+                if(n==3 || n==5 || n==7 || n==10 || n==13) {
+                    // If the corner itself meets a ramp, beach collar or road,
+                    // either arm can start turning earlier while its opposite
+                    // arm stays fixed. Retain both traversals from the same
+                    // nearest owner; the full two-arm proof still decides.
+                    if(headSite!=macroOrderAt.end() && (n==3 || n==5)) for(size_t owner:headSite->second) {
+                        const auto anchor=control.macroSites[owner].center;
+                        const auto priority=[&](const auto& p) {
+                            return std::make_tuple(std::abs(p.x-anchor.first)+std::abs(p.y-anchor.second),p.x,p.y);
+                        };
+                        auto& offer=localOffers[owner][5+entry+(n==5?2:0)];
+                        if(!offer || priority(head)<priority(pieces[offer->ids.front()])) {
+                            offer=source;
+                            offer->rank=MapGenHills::Hash(head.x,head.y,seed);
+                            offer->macroOrder=owner;
+                            offer->catalogueOnly=true;
+                        }
+                    }
+                    const auto& middle=pieces[source.ids[n/2]];
+                    const auto site=macroOrderAt.find({middle.x,middle.y,shapes[middle.slot].tile,middle.base});
+                    if(site!=macroOrderAt.end()) for(size_t owner:site->second) {
+                        const auto anchor=control.macroSites[owner].center;
+                        // Offer several distinct pairs of ends at each site.
+                        // Center them on the risk peak before looking at the
+                        // expensive frame, corridor and surface predicates.
+                        const int d=std::abs(anchor.first-middle.x)+std::abs(anchor.second-middle.y);
+                        const size_t lengthClass=n==13 ? 0 : n==10 ? 1 : n==7 ? 2 : n==5 ? 3 : 4;
+                        auto& offer=localOffers[owner][lengthClass];
+                        // Compare distances directly. Encoding them in the four
+                        // high bits turned a 16-cell distance back into zero.
+                        const uint32_t rank=MapGenHills::Hash(piece.x,piece.y,seed);
+                        const auto previousDistance=[&]() {
+                            const auto& p=pieces[offer->ids[n/2]];
+                            return std::abs(anchor.first-p.x)+std::abs(anchor.second-p.y);
+                        };
+                        if(!offer || std::make_pair(d,rank)<std::make_pair(previousDistance(),offer->rank)) {
+                            offer=source;
+                            offer->rank=rank;
+                            offer->macroOrder=owner;
+                            offer->catalogueOnly=true;
+                        }
+                    }
+                }
+                // Two short single bends can enclose an inflection across
+                // their joint. Keep these separately during collection so a
+                // common shoulder cannot crowd compound paths out of a port.
+                const bool compound=n>=3 && n<9 && turnLeft>=.75 && turnRight>=.75;
+                const bool shoulder=n>=1 && n<=4 && ((turnLeft>=.75)!=(turnRight>=.75));
+                if(compound || shoulder) {
+                    const auto [from,to]=endPorts(source);
+                    auto& choices=(compound ? localExamples : singleShoulders)[MotifBetween(from,to,false)];
+                    const auto sameGeometry=[&](const auto& old) {
+                        if(old.size()!=source.ids.size()) return false;
+                        for(size_t k=0;k<old.size();++k) {
+                            const auto& p=pieces[source.ids[k]];
+                            if(old[k].x!=p.x-from.x || old[k].y!=p.y-from.y || old[k].in!=source.in[k]
+                                || geometry[old[k].slot]!=geometry[p.slot]) return false;
+                        }
+                        return true;
+                    };
+                    if(choices.size()<(compound ? 6u : 2u) && std::none_of(choices.begin(),choices.end(),sameGeometry)) {
+                        auto& steps=choices.emplace_back();
+                        for(size_t k=0;k<source.ids.size();++k) {
+                            const auto& p=pieces[source.ids[k]];
+                            steps.push_back({p.x-from.x,p.y-from.y,p.slot,source.in[k]});
+                        }
+                    }
+                }
+                const auto following=next(id,in^1);
+                id=following.first;
+                in=following.second;
+            }
+        }
+    }
+    for(auto& entry:singleShoulders) {
+        auto& into=localExamples[entry.first];
+        into.insert(into.end(),std::make_move_iterator(entry.second.begin()),std::make_move_iterator(entry.second.end()));
+    }
+    return {std::move(localExamples),std::move(macroOrderAt),std::move(localOffers),std::move(rampWings)};
+}
+
+// Index real strips by their incoming native port. Their exit positions
+// enumerate buildable interior joints, including joints that move both
+// along the bank and across it. Build this index once per terrain survey.
+struct ObservedJoints {
+    explicit ObservedJoints(const Motifs& paths) : paths(paths) {
+        for (const auto& entry : paths) {
+            const auto& [x,y,inDir,inSide,outDir,outSide,shortened] = entry.first;
+            if (!shortened && !entry.second.empty())
+                from[inDir*2+inSide-1].push_back(&entry);
+        }
+    }
+    const Motifs& paths;
+    std::array<std::vector<const Motifs::value_type*>,8> from;
+};
+
+// Hold the outer joins. Find a compatible second half for each reachable
+// first half, with the outgoing and incoming ports facing one another on
+// the same edge and agreeing on the side. Alternate options from the two
+// sides so a blocked inside shoulder leaves room for an outside bend.
+template<class Port>
+inline Motifs JoinObservedPaths(const ObservedJoints& joints,const Port& start,const Port& middle,
+                                const Port& goal,uint32_t seed,double room=4.,
+                                const std::function<double(const std::vector<MotifStep>&,int,int)>& preview={})
+{
+    Motifs result;
+    const int dx=goal.x-start.x,dy=goal.y-start.y;
+    const double length=std::hypot(dx,dy);
+    if(length<1) return result;
+    using Variants=Motifs::mapped_type;
+    struct Joint { const Variants *left,*right; int x,y; double cost; uint32_t rank; };
+    std::array<std::vector<Joint>,2> sides;
+    for(const auto* sample:joints.from[start.dir*2+start.side-1]) {
+        const auto& [x,y,inDir,inSide,outDir,outSide,shortened]=sample->first;
+        const int entryX=x+DX[outDir], entryY=y+DY[outDir];
+        const int moveX=start.x+entryX-middle.x, moveY=start.y+entryY-middle.y;
+        const double along=(moveX*dx+moveY*dy)/length, across=(moveY*dx-moveX*dy)/length;
+        if(std::abs(along)>length*.20 || std::abs(across)<.75 || std::abs(across)>room+.5) continue;
+        auto entry=middle;
+        entry.x=start.x+entryX; entry.y=start.y+entryY; entry.dir=outDir^2; entry.side=outSide;
+        const auto other=joints.paths.find(MotifBetween(entry,goal,false));
+        if(other==joints.paths.end() || other->second.empty()) continue;
+        const auto rank=MapGenHills::Hash(entryX,entryY,seed ^ unsigned(outDir*2+outSide));
+        const double desired=room*(.56+(seed%29)*.01);
+        const double cost=std::abs(std::abs(across)-desired)+.28*std::abs(along);
+        sides[across>0].push_back({&sample->second,&other->second,entryX,entryY,cost,rank});
+    }
+    constexpr size_t perSide=8;
+    using Path=std::vector<MotifStep>;
+    const auto bestHalf=[&](const Variants& choices,int x,int y,unsigned rank)->const Path* {
+        const Path* best=nullptr;
+        double cost=std::numeric_limits<double>::infinity();
+        const size_t first=rank%choices.size();
+        for(size_t j=0;j<choices.size();++j) {
+            const auto& path=choices[(first+j)%choices.size()];
+            if(!preview) return &path;
+            const double candidate=preview(path,x,y);
+            if(candidate<cost) {cost=candidate;best=&path;}
+        }
+        return best;
+    };
+    std::array<std::vector<Path>,2> fitted;
+    // Rank the available geometry, not the first eight joints on an
+    // empty plane. An occupied riverbank can block every native half at
+    // the ideal displacement but still admit a nearby shoulder.
+    for(size_t sign=0;sign<sides.size();++sign) {
+        auto& side=sides[sign];
+        std::sort(side.begin(),side.end(),
+            [](const Joint& a,const Joint& b){return std::tie(a.cost,a.rank)<std::tie(b.cost,b.rank);});
+        auto& accepted=fitted[sign];
+        for(const auto& joint:side) {
+            const auto* left=bestHalf(*joint.left,0,0,joint.rank);
+            if(!left) continue;
+            const auto* right=bestHalf(*joint.right,joint.x,joint.y,joint.rank>>16);
+            if(!right) continue;
+            auto& path=accepted.emplace_back(*left);
+            for(auto step:*right) {step.x+=joint.x;step.y+=joint.y;path.push_back(step);}
+            if(accepted.size()==perSide) break;
+        }
+    }
+    auto& paths=result[MotifBetween(start,goal,false)];
+    for(size_t i=0;i<perSide;++i) for(auto& side:fitted) if(i<side.size()) paths.push_back(std::move(side[i]));
+    return result;
+}
+
+// Fit a short native shoreline between two fixed ports. Unlike the scenic
+// reroutes, this enforces the six-cell limit even on a quiet section of coast.
+// Half-cell coordinates keep collinearity exact across wide and diagonal TMPs.
+template<class Piece,class Shapes,class Fits,class Commit>
+bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
+    const std::vector<std::pair<int,int>>& chain, int begin, int count, int limit,
+    unsigned seed, std::optional<XY> previousEnd, std::optional<XY> followingEnd, Fits fits, Commit commit,
+    const std::vector<int>& palette = {}, const std::function<bool(int,int,int)>& materialFits = {},
+    const std::function<void(const std::vector<int>&,const std::vector<Piece>&,double)>& partialFit = {})
+{
+    const auto port = [&](const Piece& p,int end) {
+        auto e = shapes[p.slot].link.ends[end];
+        e.x += p.x; e.y += p.y;
+        return e;
+    };
+    const auto point = [](const auto& e) { return XY{2*e.x+DX[e.dir],2*e.y+DY[e.dir]}; };
+    const auto oldPort = [&](int i, bool exit) {
+        const auto [id,entry]=chain[i];
+        return port(pieces[id],entry ^ static_cast<int>(exit));
+    };
+    const auto start=oldPort(begin,false), goal=oldPort(begin+count-1,true);
+    const auto a=point(start), b=point(goal);
+    const int vx=b.first-a.first, vy=b.second-a.second;
+    const int chord=vx*vx+vy*vy;
+    if (!chord) return false;
+
+    std::vector<int> removed;
+    std::set<XY> old;
+    for (int i=begin;i<begin+count;++i) {
+        const int id=chain[i].first;
+        removed.push_back(id);
+        const auto& p=pieces[id];
+        for (const auto& f:shapes[p.slot].frames) old.emplace(p.x+f.x,p.y+f.y);
+    }
+    const int level=pieces[removed.front()].base;
+    std::vector<Piece> path;
+    std::vector<XY> points{a};
+    const auto excess = [&](const std::vector<XY>& middle) {
+        std::vector<XY> line;
+        if (previousEnd) line.push_back(*previousEnd);
+        line.push_back(point(oldPort(0,false)));
+        for (int i=0;i<begin;++i) line.push_back(point(oldPort(i,true)));
+        line.insert(line.end(),middle.begin()+1,middle.end());
+        for (size_t i=begin+count;i<chain.size();++i) line.push_back(point(oldPort(static_cast<int>(i),true)));
+        if (followingEnd) line.push_back(*followingEnd);
+        double sum=0.;
+        XY last{}, first=line.front();
+        for(size_t i=1;i<line.size();++i) {
+            const XY d{line[i].first-line[i-1].first,line[i].second-line[i-1].second};
+            if (d==XY{}) continue;
+            if (last.first*d.second != last.second*d.first || last.first*d.first+last.second*d.second <= 0) {
+                sum += (std::max)(0.,.5*std::hypot(line[i-1].first-first.first,line[i-1].second-first.second)-limit);
+                first=line[i-1];
+            }
+            last=d;
+        }
+        return sum+(std::max)(0.,.5*std::hypot(line.back().first-first.first,line.back().second-first.second)-limit);
+    };
+    std::vector<XY> before{a};
+    for(int i=begin;i<begin+count;++i) before.push_back(point(oldPort(i,true)));
+    const double baseline=excess(before);
+    if (baseline<1e-6) return false;
+    std::set<XY> occupied;
+    int budget=1400, proposals=0;
+    const int slotCount=palette.empty() ? 40 : static_cast<int>(palette.size());
+    const int firstSlot=seed%slotCount;
+    const auto search = [&](auto&& self,auto incoming)->bool {
+        if (--budget<0 || proposals>=20 || path.size()>=static_cast<size_t>(count+3)) return false;
+        std::set<std::tuple<int,int,int,int,int,int,int,int,int>> seen;
+        for (int n=0;n<slotCount;++n) {
+            const int index=(firstSlot+n)%slotCount;
+            const int slot=palette.empty() ? index+1 : palette[index];
+            const auto& shape=shapes[slot];
+            if (shape.frames.empty()) continue;
+            for(int from=0;from<2;++from) {
+                const auto& e=shape.link.ends[from];
+                if (e.dir!=incoming.dir || e.side!=incoming.side) continue;
+                const Piece p{incoming.x-e.x,incoming.y-e.y,slot,level};
+                const auto out=port(p,from^1);
+                const auto end=point(out);
+                const auto previous=points.back();
+                const int along=(end.first-a.first)*vx+(end.second-a.second)*vy;
+                const int advance=(end.first-previous.first)*vx+(end.second-previous.second)*vy;
+                const int across=(end.second-a.second)*vx-(end.first-a.first)*vy;
+                if (advance<0 || along>chord || across*across>20*chord
+                    || std::find(points.begin(),points.end(),end)!=points.end()) continue;
+                if (std::any_of(shape.frames.begin(),shape.frames.end(),[&](const auto& f) {
+                    const XY at{p.x+f.x,p.y+f.y};
+                    return occupied.count(at) || !fits(at,old);
+                })) continue;
+                // A dry face and its wet counterpart can have identical
+                // ports, bounds and anchor. A wet foot cannot stand on dry
+                // ground. The supplied catalogue already canonicalizes the
+                // full native footprint and material, so keep each such slot.
+                if(materialFits && !materialFits(slot,p.x,p.y)) continue;
+                if (!seen.emplace(out.x,out.y,out.dir,out.side,p.x,p.y,shape.w,shape.h,
+                    palette.empty() ? 0 : slot).second) continue;
+                path.push_back(p); points.push_back(end);
+                for (const auto& f:shape.frames) occupied.emplace(p.x+f.x,p.y+f.y);
+                if (out.x==goal.x && out.y==goal.y && out.dir==goal.dir && out.side==goal.side) {
+                    const double debt=excess(points);
+                    if (debt+1e-6<baseline) {
+                        if(partialFit && debt>1e-7) partialFit(removed,path,debt);
+                        else {
+                            ++proposals;
+                            if (commit(removed,path)) return true;
+                        }
+                    }
+                } else {
+                    auto following=out;
+                    following.x+=DX[out.dir]; following.y+=DY[out.dir]; following.dir^=2;
+                    if (self(self,following)) return true;
+                }
+                for (const auto& f:shape.frames) occupied.erase({p.x+f.x,p.y+f.y});
+                path.pop_back(); points.pop_back();
+                if (budget<0 || proposals>=20) return false;
+            }
+        }
+        return false;
+    };
+    return search(search,start);
+}
+
 template<class Piece,class Shapes,class Next,class Holds,class Eligible,class Commit>
 int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds holds,Eligible eligible,Commit commit,uint32_t seed,Stats* stats=nullptr,const Controls& control={})
 {
+    const auto wave=control.terrainWave;
+    if (wave.base==0.) return 0;
     const auto offset=[&](int slot){return !control.cliffs && MapGenPathStyle::IsShoreOffset(slot);};
     const bool smoothBends = !control.cliffs && control.smoothShoreBends;
     // Let the early example pass shorten a measured pocket without also
@@ -111,11 +696,12 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         return MapGenPathStyle::AnalyzeNative(polygonOf(p,inputs),angles,typesOf(p));
     };
     const auto& directionLimits = control.reviewDirection ? MapGenPathStyle::ShoreReview : MapGenPathStyle::ShoreFit;
-    const auto excess = [&](const auto& path, const auto& inputs, size_t first = 0, size_t last = size_t(-1)) {
+    const auto excess = [&](const auto& path, const auto& inputs, size_t first = 0, size_t last = size_t(-1),
+                            bool includeDirection=true) {
         const auto line = polygonOf(path,inputs);
-        return MapGenPathStyle::RunExcess(line,typesOf(path),control.maxDirectionRun,control.maxGeometryRun,
+        return MapGenPathStyle::RunExcess(line,typesOf(path),includeDirection ? control.maxDirectionRun : 0,control.maxGeometryRun,
             first,last,control.maxPatternRun,control.cliffs,&corners,&offsets)
-            + (control.repairStyleRuns ? MapGenPathStyle::SustainedDirectionExcess(line,first,last,directionLimits) : 0);
+            + (includeDirection && control.repairStyleRuns ? MapGenPathStyle::SustainedDirectionExcess(line,first,last,directionLimits) : 0);
     };
     // Both native catalogues use four directions and two sides. Keep the
     // catalogue order within each bucket so equal-cost offers stay stable.
@@ -137,9 +723,6 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     // Reuse successful native routes at another shoreline window with the
     // same end ports. Only store relative tile origins. The new window
     // still checks each frame, its bank and the actual style improvement.
-    using MotifKey = std::tuple<int,int,int,int,int,int,bool>;
-    struct MotifStep { int x, y, slot, in; };
-    using Motifs = std::map<MotifKey,std::vector<std::vector<MotifStep>>>;
     Motifs motifs, riverExamples, bankShoulders;
     if (balanceShoreSites) {
         const auto registerMotif = [&](std::initializer_list<std::pair<int,int>> entries, Motifs* examples = nullptr) {
@@ -322,17 +905,6 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             registerMotif({{6,0},{2,0},{5,0},{4,0}},&bankShoulders);
         }
     }
-    struct Arc {
-        std::vector<int> ids, in;
-        uint32_t rank;
-        bool strip = false;
-        double penalty = 0;
-        int monotonous = 0;
-        double excess = 0, returnDepth = 0, rampExcess = 0;
-        int shoreRepeat = 0;
-        size_t alternativesAtSite = 0;
-        bool offsetPair = false;
-    };
     const auto endPorts = [&](const Arc& arc) {
         const auto& first = pieces[arc.ids.front()];
         const auto& last = pieces[arc.ids.back()];
@@ -344,20 +916,102 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         goal.y += last.y;
         return std::pair{start,goal};
     };
-    const auto motifBetween = [](const auto& start,const auto& goal,bool shorten) -> MotifKey {
-        return {goal.x-start.x,goal.y-start.y,start.dir,start.side,goal.dir,goal.side,shorten};
+    auto observed=ObserveNativePaths(pieces,shapes,next,portPoint,endPorts,geometry,control,seed);
+    if(stats) stats->surveyedSites+=static_cast<int>(control.macroSites.size());
+    const auto& localExamples=observed.examples;
+    const ObservedJoints joints(localExamples);
+    std::map<MapGenMacroContour::PieceKey,MapGenMacroContour::NativeChain*> chainByPiece;
+    std::set<MapGenMacroContour::NativeChain*> indexed;
+    for(const auto& site:control.macroSites) if(indexed.insert(site.chain.get()).second)
+        for(const auto& key:site.chain->nativePieces) chainByPiece.emplace(key,site.chain.get());
+    using MapGenLandformOutline::LocalVariation;
+    struct GuidePort { int curve = -1; std::array<double,2> station{}; };
+    struct GuideCurve {
+        LocalVariation variation;
+        double loop;
+        std::map<Point,double> surveyedPorts;
     };
+    std::vector<GuidePort> guidePorts(pieces.size());
+    std::vector<GuideCurve> guideCurves;
+    std::map<const MapGenMacroContour::NativeChain*,int> surveyedCurves;
+    const auto guideFor = [&](int id, int entry) {
+        if (guidePorts.size()<pieces.size()) guidePorts.resize(pieces.size());
+        if (guidePorts[id].curve>=0) return guidePorts[id];
+        const auto& piece=pieces[id];
+        const auto survey=chainByPiece.find({piece.x,piece.y,shapes[piece.slot].tile,piece.base});
+        if (survey!=chainByPiece.end()) {
+            // Use the already surveyed native contour, including the real
+            // mid-treads across fixed ramps. Retain its reference stations
+            // while later splices move, split or rotate the live outline.
+            const auto* chain=survey->second;
+            const auto [known, inserted]=surveyedCurves.try_emplace(chain,static_cast<int>(guideCurves.size()));
+            if (inserted) {
+                auto line=chain->points;
+                if (chain->closed) line.push_back(line.front());
+                const auto stations=ContourStations(line);
+                const double loop=chain->closed ? stations.back() : 0.;
+                const auto& anchor=chain->nativePieces.front();
+                auto& curve=guideCurves.emplace_back(GuideCurve{LocalVariation(MapGenHills::Hash(anchor[0],anchor[1],
+                    seed ^ static_cast<uint32_t>(anchor[3])),loop,wave),loop,{}});
+                for (size_t i=0;i<line.size();++i) curve.surveyedPorts.emplace(line[i],stations[i]);
+            }
+            const auto& ports=guideCurves[known->second].surveyedPorts;
+            const auto a=ports.find(portPoint(piece,0)),b=ports.find(portPoint(piece,1));
+            if (a!=ports.end() && b!=ports.end()) {
+                guidePorts[id]={known->second,{a->second,b->second}};
+                return guidePorts[id];
+            }
+        }
+        // Short style windows may have no macro survey. Follow their own
+        // complete native chain once. Adjacent windows share that ruler.
+        auto head=std::pair{id,entry};
+        int first=id;
+        bool closed=false;
+        for (size_t i=0;i<pieces.size();++i) {
+            const auto mate=next(head.first,head.second);
+            if (mate.first<0 || guidePorts[mate.first].curve>=0) break;
+            if (next(mate.first,mate.second)!=head) break;
+            first=(std::min)(first,mate.first);
+            if (mate.first==id) {head={first,0};closed=true;break;}
+            head={mate.first,mate.second^1};
+        }
+        const int curve=static_cast<int>(guideCurves.size());
+        double length=0.;
+        for (auto [current,in]=head; current>=0 && guidePorts[current].curve<0;) {
+            const auto a=portPoint(pieces[current],in),b=portPoint(pieces[current],in^1);
+            const double end=length+std::hypot(b.first-a.first,b.second-a.second);
+            auto& ports=guidePorts[current];
+            ports.curve=curve;
+            ports.station[in]=length;
+            ports.station[in^1]=end;
+            length=end;
+            std::tie(current,in)=next(current,in^1);
+        }
+        const auto anchor=portPoint(pieces[head.first],head.second);
+        const double loop=closed ? length : 0.;
+        guideCurves.push_back({LocalVariation(MapGenHills::Hash(static_cast<int>(2.*anchor.first),
+            static_cast<int>(2.*anchor.second),seed ^ static_cast<uint32_t>(piece.base)),loop,wave),loop,{}});
+        return guidePorts[id];
+    };
+    const auto& macroOrderAt=observed.sites;
+    auto& localOffers=observed.windows;
     const auto offersExample = [&](const Arc& arc) {
         const auto [from,to] = endPorts(arc);
-        const auto key = motifBetween(from,to,false);
-        return motifs.count(key) != 0 || riverExamples.count(key) != 0 || bankShoulders.count(key) != 0;
+        const auto key = MotifBetween(from,to,false);
+        return motifs.count(key) != 0 || riverExamples.count(key) != 0 || bankShoulders.count(key) != 0
+            || localExamples.count(key) != 0;
     };
     std::vector<Arc> arcs;
     auto anchors = control.styleAnchors;
+    // Only the highest-ranked sites can enter the bounded path search.
+    // Other sites receive a direct lookup with the same native end ports.
+    const auto expensiveEnd=control.macroSites.begin()+(std::min)(size_t{12},control.macroSites.size());
+    for(auto site=control.macroSites.begin();site!=expensiveEnd;++site) anchors.push_back(site->center);
     std::sort(anchors.begin(),anchors.end());
     auto returnAnchors = control.narrowReturnAnchors;
     std::sort(returnAnchors.begin(),returnAnchors.end());
     auto pathAnchors = control.pathSearchAnchors;
+    for(auto site=control.macroSites.begin();site!=expensiveEnd;++site) pathAnchors.push_back(site->center);
     std::sort(pathAnchors.begin(),pathAnchors.end());
     const auto nearSite = [](const std::vector<XY>& sites,int x,int y,int reach) {
         auto at = std::lower_bound(sites.begin(),sites.end(),x-reach,
@@ -449,6 +1103,9 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     }),arcs.end());
     for(auto& arc:arcs) {
         std::vector<Piece> old;for(int id:arc.ids)old.push_back(pieces[id]);
+        const auto& middle=old[old.size()/2];
+        const auto target=macroOrderAt.find({middle.x,middle.y,shapes[middle.slot].tile,middle.base});
+        if(target!=macroOrderAt.end()) arc.macroOrder=target->second.front();
         if (!control.rampSpanningRuns.empty()) {
             for (const auto& piece : old) {
                 const auto ramp = control.rampSpanningRuns.find({piece.x,piece.y});
@@ -466,6 +1123,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             arc.shoreRepeat = static_cast<int>(style.longestGeometryCount);
     }
     std::sort(arcs.begin(),arcs.end(),[](const Arc&a,const Arc&b){
+        if(a.macroOrder!=b.macroOrder)return a.macroOrder<b.macroOrder;
         if(a.shoreRepeat!=b.shoreRepeat)return a.shoreRepeat>b.shoreRepeat;
         if(a.returnDepth!=b.returnDepth)return a.returnDepth>b.returnDepth;
         if(a.offsetPair!=b.offsetPair)return a.offsetPair>b.offsetPair;
@@ -500,86 +1158,127 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             return a.alternativesAtSite < b.alternativesAtSite;
         });
     }
-    int changed=0,totalBudget=control.totalBudget,stripChanges=0;
+    std::vector<Arc> reusable;
+    for(size_t i=0;i<localOffers.size();++i) {
+        for(auto& offer:localOffers[i]) if(offer) reusable.push_back(std::move(*offer));
+        auto& wings=observed.rampWings[i];
+        reusable.insert(reusable.end(),std::make_move_iterator(wings.begin()),std::make_move_iterator(wings.end()));
+    }
+    arcs.insert(arcs.begin(),std::make_move_iterator(reusable.begin()),std::make_move_iterator(reusable.end()));
+    auto sites=control.macroSites;
+    ChangedNativeEdges changedEdges;
+    std::vector<bool> resolvedSite(sites.size());
+    std::vector<bool> searchedSite(sites.size());
+    SpliceHistory history;
+    std::vector<std::vector<std::array<int,3>>> triedAtSite(control.macroSites.size());
+    int changed=0,lookupChanges=0,totalBudget=control.totalBudget,stripChanges=0;
     // On long island coasts, spend some work widening bays and leave the
     // remaining budget for the audited straight and repeated corner runs.
     const bool cappedReturns = control.preserveBendWidth && control.repairStyleRuns;
     int returnBudget = cappedReturns ? control.totalBudget / 4 : control.totalBudget;
-    for(const auto& arc:arcs) {
-        if(changed>=control.maxChanges || totalBudget<=0)break;
+    // Publish one frontier of native edits at a time. Only edges that
+    // actually changed can schedule another site. Charge that work to
+    // the original number of defects; a stubborn fixed ramp cannot keep
+    // publishing new windows indefinitely. Each accepted edit still has
+    // to improve its centre and preserve both adjoining shoulders.
+    size_t surveyEnd=reusable.size(),remainingSites=sites.size();
+    for(size_t index=0;index<=arcs.size();++index) {
+        if(index==surveyEnd && remainingSites && !changedEdges.empty()) {
+            const size_t before=sites.size();
+            auto offers=ChangedWindows(sites,changedEdges,pieces,shapes,next,history,seed,remainingSites);
+            surveyEnd+=offers.size();
+            remainingSites-=sites.size()-before;
+            arcs.insert(arcs.begin()+index,std::make_move_iterator(offers.begin()),std::make_move_iterator(offers.end()));
+            triedAtSite.resize(sites.size());
+            resolvedSite.resize(sites.size());
+            searchedSite.resize(sites.size());
+            if(stats) stats->surveyedSites+=static_cast<int>(sites.size()-before);
+        }
+        if(index==arcs.size()) break;
+        auto& arc=arcs[index];
+        if(!arc.catalogueOnly && (changed-lookupChanges>=control.maxChanges || totalBudget<=0)) break;
+        if(arc.catalogueOnly && resolvedSite[arc.macroOrder]) continue;
+        if(arc.catalogueOnly && stats) ++stats->catalogueWindows;
         const bool shorten = arc.returnDepth > 0;
         if (shorten && returnBudget <= 0) continue;
         if(!control.cliffs && arc.strip && stripChanges>=4)continue;
+        if(arc.catalogueOnly) {
+            const auto& site=sites[arc.macroOrder];
+            // A higher-priority neighbour may have replaced the old middle.
+            // Transfer the original site and both ends to that chain, then
+            // read its *present* path. If the route no longer connects, the
+            // ordinary clipping below still considers its untouched flank.
+            std::vector<int> focus;
+            bool moved=false;
+            for(size_t i=0;i<arc.ids.size();++i) {
+                const int id=arc.ids[i];
+                const int live=history.Current(id,arc.in[i]).first;
+                moved|=id!=live;
+                const auto& p=pieces[id];
+                const MapGenMacroContour::PieceKey key{p.x,p.y,shapes[p.slot].tile,p.base};
+                if(std::find(site.pieces.begin(),site.pieces.end(),key)!=site.pieces.end()) focus.push_back(live);
+            }
+            if(moved) {
+                auto head=history.Current(arc.ids.front(),arc.in.front());
+                const auto tail=history.Current(arc.ids.back(),arc.in.back());
+                std::vector<int> ids,entry;
+                while(head.first>=0 && ids.size()<2*arc.ids.size()+4
+                    && std::find(ids.begin(),ids.end(),head.first)==ids.end()) {
+                    ids.push_back(head.first); entry.push_back(head.second);
+                    if(head==tail) {
+                        arc.ids.swap(ids); arc.in.swap(entry);
+                        break;
+                    }
+                    head=next(head.first,head.second^1);
+                }
+            }
+            size_t run=0,first=0,last=0;
+            constexpr int missing=(std::numeric_limits<int>::max)();
+            int nearest=missing,best=missing;
+            for(size_t i=0;i<=arc.ids.size();++i) {
+                if(i<arc.ids.size() && holds(pieces[arc.ids[i]])) {
+                    const auto& p=pieces[arc.ids[i]];
+                    if(std::find(focus.begin(),focus.end(),arc.ids[i])!=focus.end())
+                        nearest=(std::min)(nearest,std::abs(p.x-site.center.first)+std::abs(p.y-site.center.second));
+                    continue;
+                }
+                if(i-run>=3 && nearest!=missing && (nearest<best || (nearest==best && i-run>last-first))) {
+                    first=run;last=i;best=nearest;
+                }
+                run=i+1;nearest=missing;
+            }
+            if(last==first) continue;
+            const bool clipped=first || last<arc.ids.size();
+            if(last<arc.ids.size()) {arc.ids.resize(last);arc.in.resize(last);}
+            if(first) {
+                arc.ids.erase(arc.ids.begin(),arc.ids.begin()+first);
+                arc.in.erase(arc.in.begin(),arc.in.begin()+first);
+            }
+            auto& tried=triedAtSite[arc.macroOrder];
+            const std::array<int,3> ends{arc.ids.front(),arc.in.front(),arc.ids.back()};
+            if(std::find(tried.begin(),tried.end(),ends)!=tried.end()) continue;
+            tried.push_back(ends);
+            if(stats && clipped) ++stats->clippedWindows;
+        }
         std::set<XY> oldCells;int oldOffsets=0;bool current=true;
         for(int id:arc.ids) {
-            const auto&p=pieces[id];if(!holds(p)){current=false;break;}oldOffsets+=offset(p.slot);
+            const auto&p=pieces[id];if(!arc.catalogueOnly && !holds(p)){current=false;break;}oldOffsets+=offset(p.slot);
             for(const auto&f:shapes[p.slot].frames)oldCells.emplace(p.x+f.x,p.y+f.y);
         }
         if(!current || oldCells.empty())continue;
-        const auto& first=pieces[arc.ids.front()];
+        const auto first=pieces[arc.ids.front()]; // A successful splice appends live images.
         const auto [start,goal] = endPorts(arc);
         const Point begin{start.x+.5*DX[start.dir],start.y+.5*DY[start.dir]},end{goal.x+.5*DX[goal.dir],goal.y+.5*DY[goal.dir]};
         const double vx=end.first-begin.first,vy=end.second-begin.second,length=std::sqrt(vx*vx+vy*vy);
         const bool shoreRepair = !control.cliffs && control.repairStyleRuns;
         const bool fixedRamp = arc.rampExcess > 0;
-        if(!shorten && (length<(fixedRamp?3:control.repairStyleRuns?4:6) || length>(shoreRepair?24:20)))continue;
+        const bool joinObserved=arc.catalogueOnly && arc.ids.size()>9;
+        if(!shorten && (length<(fixedRamp||arc.catalogueOnly?3:control.repairStyleRuns?4:6) || length>(joinObserved?34:shoreRepair?24:20)))continue;
         const double tx=vx/length,ty=vy/length,nx=-ty,ny=tx,sign=(arc.rank&2)?1.0:-1.0;
         std::vector<Piece> old;
         old.reserve(arc.ids.size());
         for (int id : arc.ids) old.push_back(pieces[id]);
         const auto originalLine=polygonOf(old,arc.in);
-        const double maxDeviation = control.deviationLimit ? control.deviationLimit(oldCells) : control.maxDeviation;
-        const double freeAmplitude = smoothBends ? (std::min)(length * .22, 1.0 + ((arc.rank >> 10) % 3) * .45)
-            : (control.cliffs ? 3.0 : 2.0) + ((arc.rank >> 10) % 3);
-        // A repeated stair can already sit inside a one-cell bend. Give a
-        // replacement room to make a different silhouette on the same ports.
-        const double repairAmplitude = shoreRepair ? (std::min)(2.8, 1.25 + length * .08) : 1.25;
-        const double amplitude = (std::min)(maxDeviation, arc.excess > 0 ? repairAmplitude : freeAmplitude);
-        const bool wantReturn=!smoothBends && !arc.strip && (arc.rank>>16)%100<static_cast<unsigned>(control.returnChance);
-        const auto guidePoint=[&](double u,double v){return Point{begin.first+u*tx+v*nx,begin.second+u*ty+v*ny};};
-        std::vector<Point> guide;
-        if (shorten) {
-            guide = {begin, end};
-        } else if (wantReturn) {
-            guide = {begin, guidePoint(length*.32,sign*amplitude*.65), guidePoint(length*.17,sign*amplitude),
-                guidePoint(length*.72,sign*amplitude*.75), end};
-        } else if (length >= 10.0 && control.repairStyleRuns) {
-            // Keep both native join points and sample a coherent field
-            // inside a measured defect. Signed offsets let the same span
-            // bend inward, outward, or both, before rejoining each end.
-            constexpr size_t samples = 4;
-            const double frequency = 1.4 + length / 16.0;
-            const double lane = .23 + ((arc.rank >> 14) % 37) * .071;
-            std::array<double, samples> displacement{};
-            double scale = .35;
-            for (size_t i = 0; i < samples; ++i) {
-                const double t = static_cast<double>(i + 1) / (samples + 1);
-                const double field = MapGenLandformOutline::BankNoise(frequency * t + lane, lane, arc.rank);
-                displacement[i] = 4 * t * (1 - t) * (.18 * sign + field);
-                scale = (std::max)(scale, std::abs(displacement[i]));
-            }
-            guide.reserve(samples + 2);
-            guide.push_back(begin);
-            for (size_t i = 0; i < samples; ++i) {
-                const double along = length * static_cast<double>(i + 1) / (samples + 1);
-                guide.push_back(guidePoint(along, amplitude * displacement[i] / scale));
-            }
-            guide.push_back(end);
-        } else {
-            const int family = (arc.rank >> 19) % 3;
-            const double peak = .30 + ((arc.rank >> 23) % 21) / 100.0;
-            guide = {begin, guidePoint(length*peak*.55,sign*amplitude*.65), guidePoint(length*peak,sign*amplitude),
-                guidePoint(length*.82,sign*amplitude*.45), end};
-            if (family == 1) {
-                guide[1] = guidePoint(length*.24,sign*amplitude);
-                guide[2] = guidePoint(length*.62,-sign*amplitude*.85);
-                guide[3] = guidePoint(length*.84,-sign*amplitude*.45);
-            } else if (family == 2) {
-                guide[1] = guidePoint(length*.18,sign*amplitude*.25);
-                guide[2] = guidePoint(length*.46,sign*amplitude);
-                guide[3] = guidePoint(length*.76,sign*amplitude*.9);
-            }
-        }
         const auto distance=[](Point a,Point b){return std::hypot(a.first-b.first,a.second-b.second);};
         std::vector<Piece> path;
         std::vector<int> incoming;
@@ -610,12 +1309,122 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         auto oldContext=prefix;auto oldContextIn=prefixIn;
         oldContext.insert(oldContext.end(),old.begin(),old.end());oldContextIn.insert(oldContextIn.end(),arc.in.begin(),arc.in.end());
         oldContext.insert(oldContext.end(),suffix.begin(),suffix.end());oldContextIn.insert(oldContextIn.end(),suffixIn.begin(),suffixIn.end());
-        const auto beforeStyle=measure(oldContext,oldContextIn);
-        const double beforeExcess = excess(oldContext, oldContextIn, prefix.size(), prefix.size() + old.size());
+        // Compare the same surrounding native shoulders on both drafts. Only
+        // count windows centered near the edited arc, so an untouched straight
+        // on another part of the bank cannot hide a local improvement.
+        using LocalFit=MapGenMacroContour::LocalFit;
+        const auto* site=arc.macroOrder<sites.size() ? &sites[arc.macroOrder] : nullptr;
+        const auto interval=site ? MapGenMacroContour::Locate(*site->chain,originalLine) : MapGenMacroContour::NativeInterval{};
+        if(arc.catalogueOnly && interval.first<0) continue;
+        const auto shoulders=interval.first>=0 ? MapGenMacroContour::Context(*site->chain,interval,
+            (std::max)(40.,std::sqrt(site->severity*900./.72)))
+            : MapGenMacroContour::Shoulders{};
+        const auto macroRisk=[&](const std::vector<Point>& points) {
+            return MapGenMacroContour::MeasureEdit(shoulders,points,site->center);
+        };
+        const auto originalFit=interval.first>=0 ? macroRisk(originalLine) : LocalFit{};
+        const double beforeMacro=originalFit.peak;
+        // Measure has already applied the span-specific similarity threshold.
+        // A second, length-weighted floor would silently discard short banks.
+        const bool macroGoal=beforeMacro>0;
+        if(arc.catalogueOnly && !macroGoal) continue;
+        if(arc.catalogueOnly && stats) ++stats->editableWindows;
+        // The measured fit owns the direction decision for this reach.
+        // Continue to enforce the distinct constraints on repeated image
+        // geometry and alternating pairs, plus the real bend-width proof.
+        const double beforeExcess=excess(oldContext,oldContextIn,prefix.size(),prefix.size()+old.size(),!macroGoal);
         // The editable flank can be short even when it belongs to a long
         // run across a fixed ramp. Keep its own score and let the caller
         // measure the combined wall when the replacement is staged.
-        if(!shorten && !fixedRamp && control.repairStyleRuns && beforeExcess<=1e-7)continue;
+        if(!shorten && !fixedRamp && !macroGoal && control.repairStyleRuns && beforeExcess<=1e-7)continue;
+
+        const auto firstPort=guideFor(arc.ids.front(),arc.in.front());
+        const double station=firstPort.station[arc.in.front()];
+        const double loop=guideCurves[firstPort.curve].loop;
+        const auto travel=[&](const GuidePort& port,int in) {
+            const double delta=port.station[in^1]-port.station[in];
+            return loop>0. && std::abs(delta)>loop*.5 ? delta-std::copysign(loop,delta) : delta;
+        };
+        double span=0.;
+        for (size_t i=0;i<arc.ids.size();++i) {
+            const auto port=guideFor(arc.ids[i],arc.in[i]);
+            if (port.curve!=firstPort.curve) {
+                span=std::copysign(ContourStations(originalLine).back(),travel(firstPort,arc.in.front()));
+                break;
+            }
+            span+=travel(port,arc.in[i]);
+        }
+        const auto& variation=guideCurves[firstPort.curve].variation;
+        const auto localAt=[&](double t) {return variation.At(station+span*t);};
+        const auto middleSample=localAt(.5);
+        const double gain = middleSample.gain;
+        const bool activeReach=middleSample.Activity()>.68
+            && (localAt(.2).Activity()>.6 || localAt(.8).Activity()>.6);
+        // A lively reach can contain several different native turns in close
+        // succession. A narrow one-off accent still uses the ordinary limit.
+        // Repetition, physical straight runs, access and adjoining silhouettes
+        // are checked independently on the actual chosen pictures.
+        const int maximumCornerRun=activeReach ? 4 : 2;
+        // The wave still bounds the departure of every accepted path. A
+        // measured defect should get a legal placement attempt even when
+        // optional decoration here would lose the frequency lottery.
+        const double offerRate=beforeExcess>1e-7 ? .28*gain+.72*middleSample.amplitude
+            : gain*(.03+.97*middleSample.Activity());
+        if (!macroGoal && !fixedRamp
+            && !MapGenLandformOutline::WaveSite(MapGenHills::Hash(first.x,first.y,seed),offerRate)) continue;
+        const double normalDeviation = control.deviationLimit ? control.deviationLimit(oldCells) : control.maxDeviation;
+        const double maxDeviation = gain * normalDeviation;
+        const double freeAmplitude = smoothBends ? (std::min)(length * .22, 1.0 + ((arc.rank >> 10) % 3) * .45)
+            : (control.cliffs ? 3.0 : 2.0) + ((arc.rank >> 10) % 3);
+        const double repairAmplitude = shoreRepair ? (std::min)(2.8, 1.25 + length * .08) : 1.25;
+        const double amplitude = (std::min)(normalDeviation, arc.excess > 0 ? repairAmplitude : freeAmplitude);
+        const bool wantReturn=!smoothBends && !arc.strip && (arc.rank>>16)%100<static_cast<unsigned>(control.returnChance);
+        const auto guidePoint=[&](double t,double v) {
+            return Point{begin.first+length*t*tx+v*nx,begin.second+length*t*ty+v*ny};
+        };
+        const auto offsetPoint=[&](double t,double weight) {
+            return guidePoint(t,sign*weight*amplitude*localAt(t).amplitude);
+        };
+        auto cornerGuide=macroGoal ? RoundedCornerGuide(originalLine,site->center,maxDeviation)
+                                  : std::vector<Point>{};
+        std::vector<Point> guide;
+        if (shorten) {
+            guide = {begin, end};
+        } else if (!cornerGuide.empty()) {
+            guide=std::move(cornerGuide);
+        } else if (wantReturn) {
+            guide = {begin, offsetPoint(.32,.65), offsetPoint(.17,1.), offsetPoint(.72,.75), end};
+        } else if (length >= 10.0 && control.repairStyleRuns) {
+            // The fixed ports remain the two ends of the fitted reach.
+            // Normalize the original wave before applying the local gain.
+            // A quiet segment must not get its displacement back here.
+            constexpr size_t samples = 4;
+            const double startPhase=localAt(0.).phase;
+            const double rate=(1.4+length/16.)/(std::max)(1.,std::abs(span));
+            const double lane=.23+((arc.rank>>14)%37)*.071;
+            std::array<double,samples> displacement{};
+            double scale=.35;
+            for (size_t i=0;i<samples;++i) {
+                const double t=static_cast<double>(i+1)/(samples+1);
+                const auto local=localAt(t);
+                const double phase=std::abs(local.phase-startPhase);
+                const double field = site ? MapGenLandformOutline::BankShoulder(phase+lane,arc.rank)
+                    : MapGenLandformOutline::BankNoise(rate*phase+lane,lane,arc.rank);
+                const double wave=4*t*(1-t)*(.18*sign+field);
+                scale=(std::max)(scale,std::abs(wave));
+                displacement[i]=local.amplitude*wave+.46*4.*t*(1.-t)*local.course;
+            }
+            guide.push_back(begin);
+            for (size_t i=0;i<samples;++i)
+                guide.push_back(guidePoint(static_cast<double>(i+1)/(samples+1),amplitude*displacement[i]/scale));
+            guide.push_back(end);
+        } else {
+            const int family=(arc.rank>>19)%3;
+            const double peak=.30+((arc.rank>>23)%21)/100.;
+            if (family==1) guide={begin,offsetPoint(.24,1.),offsetPoint(.62,-.85),offsetPoint(.84,-.45),end};
+            else if (family==2) guide={begin,offsetPoint(.18,.25),offsetPoint(.46,1.),offsetPoint(.76,.9),end};
+            else guide={begin,offsetPoint(peak*.55,.65),offsetPoint(peak,1.),offsetPoint(.82,.45),end};
+        }
         const auto returnDepth = [&](const std::vector<Point>& line, size_t edited) {
             double depth = 0;
             const size_t first = prefix.size(), last = first + edited;
@@ -630,7 +1439,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         };
         const double beforeReturns = control.preserveBendWidth ? returnDepth(polygonOf(oldContext,oldContextIn),old.size()) : 0;
         if(stats)++stats->arcs;
-        const double allowedExcess = fixedRamp ? beforeExcess+arc.rampExcess
+        const double allowedExcess = fixedRamp ? beforeExcess+arc.rampExcess : macroGoal ? beforeExcess+1e-7
             : control.repairStyleRuns ? (std::max)(1e-7,beforeExcess-(shorten?0:1e-7)) : 1e-7;
         auto prefixLine=polygonOf(prefix,prefixIn);if(prefixLine.empty())prefixLine.push_back(begin);
         const double offsetCost = smoothBends ? -2.25 : (oldOffsets < 2 ? -.7 : -.15);
@@ -679,6 +1488,9 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             }
             return cached == 2;
         };
+        std::optional<LocalFit> cachedFit;
+        std::optional<double> originalContextRisk;
+        bool centralFitRemains=false;
         const auto validate=[&]() {
             if(stats)++stats->goals;
             int cornerRun=0, offsets=0, backLegs=0;
@@ -687,7 +1499,11 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             for(size_t k=0;k<path.size();++k) {
                 const auto&p=path[k];const auto&a=shapes[p.slot].link.ends[incoming[k]],b=shapes[p.slot].link.ends[incoming[k]^1];
                 offsets += offset(p.slot);
-                cornerRun=(a.dir^2)==b.dir?0:cornerRun+1;if(cornerRun>2){if(stats)++stats->corners;return false;}
+                cornerRun=(a.dir^2)==b.dir?0:cornerRun+1;
+                // Distinct native corner images can make one irregular
+                // shoulder. For a measured window the geometry and repeated
+                // corner-pair tests below distinguish it from a repeated jog.
+                if(!macroGoal && cornerRun>maximumCornerRun){if(stats)++stats->corners;return false;}
                 const double x=b.x+.5*DX[b.dir]-a.x-.5*DX[a.dir],y=b.y+.5*DY[b.dir]-a.y-.5*DY[a.dir];
                 const double advance = x * tx + y * ty;
                 const bool back = advance < -.45;
@@ -700,40 +1516,74 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             if (shorten) {
                 if (lateral > (std::min)(2.5, arc.returnDepth * .55)) return false;
             } else {
-                if (backLegs > 1 || lateral < (beforeExcess > 0 || fixedRamp ? .4 : 1.0)) return false;
-                if (smoothBends && (backwardDistance > 1.5
+                // A measured reach can contain two distinct headlands.
+                // Its whole-curve score and the native return-width test
+                // below can judge both. The single-bend guide still needs
+                // its one-return limit when it is the only shape target.
+                if ((!macroGoal && backLegs > (activeReach ? 2 : 1)) || lateral < (beforeExcess > 0 || fixedRamp ? .4 : 1.0)) return false;
+                if (smoothBends && ((!macroGoal && backwardDistance > 1.5)
                     || (!control.repairStyleRuns && offsets < (std::max)(1, oldOffsets)))) return false;
             }
-            for(const auto at:polygonOf(path,incoming))
-                if(DistanceToLine(at,originalLine)>maxDeviation)return false;
+            // The guide ranks candidates. Measure the actual native ports
+            // separately so a low gain cannot select a full-depth example.
+            const auto nativeLine=polygonOf(path,incoming);
+            if (!WithinDeviation(originalLine,nativeLine,maxDeviation)
+                || (gain < 1. && !WithinDeviation(nativeLine,originalLine,maxDeviation))) return false;
             // Compare complete context windows across both native joins.
             // A legal native alternative may retain difficult windows; it
             // must improve their geometry rather than pass an absolute cap.
             auto context=prefix;auto contextIn=prefixIn;
             context.insert(context.end(),path.begin(),path.end());contextIn.insert(contextIn.end(),incoming.begin(),incoming.end());
             context.insert(context.end(),suffix.begin(),suffix.end());contextIn.insert(contextIn.end(),suffixIn.begin(),suffixIn.end());
+            if(macroGoal) {
+                const auto revised=cachedFit ? *cachedFit : macroRisk(polygonOf(path,incoming));
+                if(!revised.Improves(originalFit)) return false;
+                centralFitRemains=revised.centralPeak>0;
+            }
             if(!control.cliffs) {
+                // The joined path already contains both neighbouring banks.
+                // Verify the physical six-cell rule before scenic scoring,
+                // even if a longer straight would improve some other score.
+                if(MapGenPathStyle::DirectionRunExcess(polygonOf(context,contextIn),
+                    MapGenConnections::WaterShoreDirectionLimit,prefix.size(),prefix.size()+path.size())>1e-7)
+                    return false;
                 const auto types=typesOf(context);
                 for(size_t k=2;k<types.size();++k)if(types[k]==types[k-1] && types[k]==types[k-2]
                     && k>=prefix.size() && k-2<prefix.size()+path.size()) {
                     if(stats)++stats->runs;return false;
                 }
             }
-            const auto afterStyle=measure(context,contextIn);
-            const double afterExcess = excess(context, contextIn, prefix.size(), prefix.size() + path.size());
+            const double afterExcess=excess(context,contextIn,prefix.size(),prefix.size()+path.size(),!macroGoal);
             if(afterExcess>allowedExcess){if(stats)++stats->runs;return false;}
             if (control.preserveBendWidth) {
                 const double afterReturns = returnDepth(polygonOf(context,contextIn),path.size());
                 if (afterReturns > beforeReturns + 1e-7 || (shorten && afterReturns >= beforeReturns - 1e-7))
                     return false;
             }
-            const double beforeMean=beforeStyle.penalty/(std::max)(1,beforeStyle.windows);
-            const double afterMean=afterStyle.penalty/(std::max)(1,afterStyle.windows);
-            const double beforeRatio=double(beforeStyle.monotonous)/(std::max)(1,beforeStyle.windows);
-            const double afterRatio=double(afterStyle.monotonous)/(std::max)(1,afterStyle.windows);
-            if(!shorten && !fixedRamp && beforeExcess<1e-7 && (afterRatio>beforeRatio+.025 || (beforeStyle.monotonous>0
-                && afterMean>beforeMean*.85-.015))) {
-                if(stats)++stats->runs;return false;
+            if(!macroGoal && !shorten && !fixedRamp && beforeExcess<1e-7) {
+                const auto afterStyle=measure(context,contextIn), beforeStyle=measure(oldContext,oldContextIn);
+                const double beforeMean=beforeStyle.penalty/(std::max)(1,beforeStyle.windows);
+                const double afterMean=afterStyle.penalty/(std::max)(1,afterStyle.windows);
+                const double beforeRatio=double(beforeStyle.monotonous)/(std::max)(1,beforeStyle.windows);
+                const double afterRatio=double(afterStyle.monotonous)/(std::max)(1,afterStyle.windows);
+                if(afterRatio>beforeRatio+.025 || (beforeStyle.monotonous>0 && afterMean>beforeMean*.85-.015)) {
+                    if(stats)++stats->runs;return false;
+                }
+            }
+            // A local art improvement can join two previously separate arms
+            // into a hard corner at either end. Inspect only candidates still
+            // eligible to commit. Reuse the unchanged context score on retry.
+            if (!macroGoal && control.repairStyleRuns) {
+                const auto survey=[&](const auto& parts,const auto& entries) {
+                    const auto points=polygonOf(parts,entries);
+                    return MapGenMacroContour::Measure(points,[](double,double) {return true;},
+                        points.size()>2 && points.front()==points.back()).peak;
+                };
+                const double risk=survey(context,contextIn);
+                if(risk>0.) {
+                    if(!originalContextRisk) originalContextRisk=survey(oldContext,oldContextIn);
+                    if(risk>*originalContextRisk+.005) return false;
+                }
             }
             auto polygon=originalLine;const auto line=polygonOf(path,incoming);polygon.insert(polygon.end(),line.rbegin(),line.rend());
             double l=begin.first,r=l,t=begin.second,b=t;
@@ -744,7 +1594,37 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 if(Inside(polygon,x,y))swept.emplace(x,y);
             if(++solutions>10)return false;
             if(stats)++stats->commits;
-            const bool valid=commit(arc.ids,path,swept);
+            const size_t firstNew=pieces.size();
+            const bool valid=commit(arc.ids,path,swept,macroGoal);
+            if(valid) {
+                if(pieces.size()==firstNew+path.size()) {
+                    const auto measured=history.Record(arc,originalLine,line,incoming,static_cast<int>(firstNew));
+                    if (!measured.empty() && measured.back()>0.) {
+                        guidePorts.resize(pieces.size());
+                        for (size_t k=0;k<path.size();++k) {
+                            auto& port=guidePorts[firstNew+k];
+                            port.curve=firstPort.curve;
+                            port.station[incoming[k]]=station+span*measured[k]/measured.back();
+                            port.station[incoming[k]^1]=station+span*measured[k+1]/measured.back();
+                        }
+                    }
+                    if(index<surveyEnd && remainingSites && interval.first>=0) {
+                        auto& edges=changedEdges[site->chain.get()];
+                        for(size_t k=0;k<path.size();++k)
+                            edges[EdgeKey(line[k],line[k+1])]=static_cast<int>(firstNew+k);
+                    }
+                }
+                if(interval.first>=0) MapGenMacroContour::Replace(*site->chain,interval,line);
+                else if(!chainByPiece.empty()) {
+                    // An ordinary style splice may sit just beyond a macro
+                    // site. Subsequent proposals must see its new shoulder.
+                    const auto owner=chainByPiece.find({first.x,first.y,shapes[first.slot].tile,first.base});
+                    if(owner!=chainByPiece.end()) {
+                        const auto changedInterval=MapGenMacroContour::Locate(*owner->second,originalLine);
+                        if(changedInterval.first>=0) MapGenMacroContour::Replace(*owner->second,changedInterval,line);
+                    }
+                }
+            }
             if(valid && stats) {
                 stats->offsets += offsets - oldOffsets;
                 stats->returns += backLegs > 0;
@@ -753,17 +1633,82 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             }
             return valid;
         };
-        const MotifKey motifKey = motifBetween(start,goal,shorten);
-        if (balanceShoreSites) {
+        const MotifKey motifKey = MotifBetween(start,goal,shorten);
+        if (balanceShoreSites || macroGoal) {
+            Motifs joined;
+            if(arc.catalogueOnly && macroGoal) {
+                const size_t mid=old.size()/2;
+                auto port=shapes[old[mid].slot].link.ends[arc.in[mid]];
+                port.x+=old[mid].x; port.y+=old[mid].y;
+                const auto preview=[&](const std::vector<MotifStep>& half,int dx,int dy) {
+                    double sum=0,extent=0;
+                    auto previous=Point{};
+                    for(size_t i=0;i<half.size();++i) {
+                        const auto& step=half[i];
+                        const Piece p{start.x+dx+step.x,start.y+dy+step.y,step.slot,first.base};
+                        if(!fits(p.slot,p.x,p.y)) return std::numeric_limits<double>::infinity();
+                        if(!i) previous=portPoint(p,step.in);
+                        const auto end=portPoint(p,step.in^1);
+                        const double length=std::hypot(end.first-previous.first,end.second-previous.second);
+                        const Point mid{(previous.first+end.first)*.5,(previous.second+end.second)*.5};
+                        sum+=length*SquaredDistanceToLine(mid,guide);
+                        extent+=length;previous=end;
+                    }
+                    return sum/(std::max)(1.,extent);
+                };
+                joined=JoinObservedPaths(joints,start,port,goal,arc.rank,maxDeviation,preview);
+            }
             const auto tryExamples = [&](const Motifs& catalogue) {
                 auto known = catalogue.find(motifKey);
                 // The same native ends can enclose a shallower return.
                 // The narrow-return proof still measures the whole bend.
-                if (known == catalogue.end() && shorten) known = catalogue.find(motifBetween(start,goal,false));
+                if (known == catalogue.end() && shorten) known = catalogue.find(MotifBetween(start,goal,false));
                 if (known == catalogue.end()) return;
                 const auto& alternatives = known->second;
-                for (size_t i = 0; i < alternatives.size() && !accepted; ++i) {
-                    const auto& steps = alternatives[(arc.rank+i)%alternatives.size()];
+                struct Choice { size_t index; LocalFit fit; double priority; };
+                std::vector<Choice> choices;
+                const bool rankGeometry=arc.catalogueOnly && (&catalogue==&localExamples || &catalogue==&joined);
+                // Two individually legal native strips can cover the same
+                // cell at their joint. Reject that union before fitting curves.
+                // A candidate number avoids clearing the grid after every try.
+                std::vector<size_t> owner(rankGeometry ? eligibleFrames.size() : 0);
+                if(rankGeometry) for(size_t i=0;i<alternatives.size();++i) {
+                    const size_t index=(arc.rank+i)%alternatives.size();
+                    std::vector<Point> line{begin};
+                    bool clear=true;
+                    for(const auto& step:alternatives[index]) {
+                        const Piece p{start.x+step.x,start.y+step.y,step.slot,first.base};
+                        if(!fits(p.slot,p.x,p.y)) { clear=false; break; }
+                        for(const auto& frame:shapes[p.slot].frames) {
+                            auto& stamp=owner[cellIndex(p.x+frame.x,p.y+frame.y)];
+                            if(stamp==i+1) {clear=false;break;}
+                            stamp=i+1;
+                        }
+                        if(!clear) break;
+                        line.push_back(portPoint(p,step.in^1));
+                    }
+                    if(!clear) continue;
+                    const auto fit=macroRisk(line);
+                    if(!fit.Improves(originalFit)) continue;
+                    if(stats) ++stats->catalogueChoices;
+                    const double central=originalFit.centralPeak>0 ? fit.centralPeak/originalFit.centralPeak : 0.;
+                    double departure=0.,support=0.;
+                    for(size_t k=1;k<line.size();++k) {
+                        const auto& a=line[k-1];
+                        const auto& b=line[k];
+                        const double step=std::hypot(a.first-b.first,a.second-b.second);
+                        departure+=step*SquaredDistanceToLine({(a.first+b.first)*.5,(a.second+b.second)*.5},guide);
+                        support+=step;
+                    }
+                    choices.push_back({index,fit,fit.peak/beforeMacro+.5*central
+                        +.5*departure/((std::max)(1.,support)*(1.+amplitude*amplitude))});
+                }
+                if(rankGeometry) std::stable_sort(choices.begin(),choices.end(),
+                    [](const Choice& a,const Choice& b) {return a.priority<b.priority;});
+                const size_t count=rankGeometry ? choices.size() : alternatives.size();
+                for (size_t i=0;i<count && !accepted;++i) {
+                    const auto& steps = alternatives[rankGeometry ? choices[i].index : (arc.rank+i)%count];
+                    if(rankGeometry) cachedFit=choices[i].fit;
                     bool clear = true;
                     for (const auto& step : steps) {
                         Piece p{start.x+step.x,start.y+step.y,step.slot,first.base};
@@ -782,8 +1727,11 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                     path.clear();
                     incoming.clear();
                 }
+                cachedFit.reset();
             };
-            tryExamples(motifs);
+            if(arc.catalogueOnly) tryExamples(joined);
+            if(!accepted && macroGoal) tryExamples(localExamples);
+            if(!accepted) tryExamples(motifs);
             // Keep the established choices first. The extended river
             // catalogue can save a path search when those images collide.
             if (!accepted && !riverExamples.empty()) tryExamples(riverExamples);
@@ -791,11 +1739,26 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         }
         if (accepted) {
             ++changed;
+            if(arc.catalogueOnly) {
+                ++lookupChanges;
+                // Free the next queued size only if a high-scoring window
+                // survives at the target. It reuses the current native
+                // shoulder and has to improve the same whole-reach proof.
+                resolvedSite[arc.macroOrder]=!centralFitRemains;
+                if(stats) ++stats->catalogueAccepted;
+            }
             stripChanges += arc.strip;
             if (stats) ++stats->accepted;
             continue;
         }
         if (!canSearch(arc)) continue;
+        if (arc.catalogueOnly) {
+            // A pair of fixed ports is not guaranteed to occur in the example
+            // catalogue. Give the measured pivot one short, bounded search.
+            // It shares the existing map-wide work budget with other edits.
+            if (!macroGoal || arc.ids.size()<4 || arc.ids.size()>8 || searchedSite[arc.macroOrder]) continue;
+            searchedSite[arc.macroOrder]=true;
+        }
         // Geometry-only reverse reachability is an admissible pruning bound.
         // Collision, art and topology checks still apply to every forward step.
         using State=std::tuple<int,int,int,int>;
@@ -869,7 +1832,8 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 }
                 const auto& out=shapes[slot].link.ends[in^1];
                 if(stripOnly && (out.dir!=goal.dir || a.side!=out.side || (a.dir^2)!=out.dir))continue;
-                const int consecutiveTurns=(a.dir^2)==out.dir?0:cornerRun+1;if(consecutiveTurns>2)continue;
+                const int consecutiveTurns=(a.dir^2)==out.dir?0:cornerRun+1;
+                if(!macroGoal && consecutiveTurns>maximumCornerRun)continue;
                 Piece p{x-a.x,y-a.y,slot,first.base};bool clear=true;
                 if(!fits(slot,p.x,p.y))continue;
                 for(const auto&f:shapes[slot].frames) {
@@ -955,6 +1919,11 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             if (shorten && cappedReturns) returnBudget -= beforeStrip - totalBudget;
         }
         changed+=accepted;
+        if (accepted && arc.catalogueOnly) {
+            ++lookupChanges;
+            resolvedSite[arc.macroOrder]=!centralFitRemains;
+            if(stats) ++stats->catalogueAccepted;
+        }
         stripChanges+=accepted && arc.strip;
         if(stats)stats->accepted+=accepted;
     }

@@ -296,8 +296,8 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
         auto& insets = bankInsets[edge];
         insets.reserve(length+1);
         for (int station = 0; station <= length; ++station) {
-            const int broad = ShapeNoise(station,0,span,salt);
-            const int turn = ShapeNoise(station,0,span/2,salt ^ 0x8197u);
+            const int broad = TerrainWaveNoise(station,0,span,salt,config_.WaterWaveProfile());
+            const int turn = TerrainWaveNoise(station,0,span/2,salt ^ 0x8197u,config_.WaterWaveProfile());
             const int depth = std::clamp(156+2*broad+turn,0,390);
             insets.push_back(EdgeInset+(coastRoom*depth+120)/240);
         }
@@ -685,7 +685,7 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
                     }) > remaining) continue;
                 // Vary the clearance along a cape so an opposing island
                 // cannot follow a long, constant offset of this coast.
-                const int noise = ShapeNoise(at.first,at.second,22,layoutSeed ^ 0xB2A61u);
+                const int noise = TerrainWaveNoise(at.first,at.second,22,layoutSeed ^ 0xB2A61u,config_.WaterWaveProfile());
                 const int extraSea = (std::min)(3,(16+(std::max)(0,noise))/32);
                 for (const auto delta : growthFootprint)
                     claim(mass,{at.first+delta.first,at.second+delta.second},extraSea);
@@ -1212,8 +1212,8 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
                 if (t >= 1) return;
                 if (reflected) t = 1-t;
                 const double body = swell(t,peak+shift,.30), toe = swell(t,shoulder-shift*.6,.23);
-                const double depth = core*(.34*body+.21*toe)
-                    + (body+toe)*ShapeNoise(p.first,p.second,7,salt)/100.0;
+                const double depth = config_.WaterWave()*core*(.34*body+.21*toe)
+                    + (body+toe)*TerrainWaveNoise(p.first,p.second,7,salt,config_.WaterWaveProfile())/100.0;
                 const double extent = shoreRadius+depth;
                 if (depth < 1 || squaredLength({p.first-center.first,p.second-center.second}) > extent*extent) return;
                 ++expected;
@@ -1291,9 +1291,10 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
             if (length < 17) return;
             const double tx = dx/length, ty = dy/length;
             const auto salt = CoordHash(a.first,a.second,layoutSeed ^ 0x41A1Eu);
-            const MapGenLandformOutline::BankProfile profile(salt);
+            if (!MapGenLandformOutline::WaveSite(salt,config_.WaterWave())) return;
+            const MapGenLandformOutline::BankProfile profile(salt,config_.WaterWave());
             const double peak = length*profile.peak;
-            const double depth = (std::min)(length*.42, 6.0+.5*((salt>>13)%13));
+            const double depth = config_.WaterWave()*(std::min)(length*.42, 6.0+.5*((salt>>13)%13));
             const XY middle{a.first+static_cast<int>(std::lround(peak*tx)),
                 a.second+static_cast<int>(std::lround(peak*ty))};
             if (std::any_of(bays.begin(),bays.end(),[&](XY p) {
@@ -1359,8 +1360,8 @@ RandomMapGenerator::TeamIslandChannel RandomMapGenerator::PlanTeamIslandChannel(
     const int drift = salt & 1 ? middle/6 : -middle/6;
     std::vector<int> offsets(along+1);
     for (int station = 0; station <= along; ++station) {
-        const int bend = ShapeNoise(station,0,broad,salt);
-        const int shoulder = ShapeNoise(station,0,detail,salt ^ 0x5A771u);
+        const int bend = TerrainWaveNoise(station,0,broad,salt,config_.WaterWaveProfile());
+        const int shoulder = TerrainWaveNoise(station,0,detail,salt ^ 0x5A771u,config_.WaterWaveProfile());
         offsets[station] = drift*(2*station-along)/(std::max)(1,along)
             + displacement*(3*bend+2*shoulder)/(4*128);
     }
@@ -1375,7 +1376,7 @@ RandomMapGenerator::TeamIslandChannel RandomMapGenerator::PlanTeamIslandChannel(
     for (int station = 0; station <= along; ++station) {
         const int axis = middle+std::clamp(offsets[station]-average,-limit,limit);
         const auto margin = [&](uint32_t bank) {
-            return 2+setback*(128+ShapeNoise(station,0,detail,salt ^ bank))/256;
+            return 2+setback*(128+TerrainWaveNoise(station,0,detail,salt ^ bank,config_.WaterWaveProfile()))/256;
         };
         channel.banks.emplace_back(axis-margin(0xBC11u),axis+margin(0xD673u));
     }
@@ -1584,7 +1585,7 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
     // the area we actually remove. Long banks can offer another independent
     // bay without deepening the one already chosen.
     const bool roomForBroadBays = grown >= 7200;
-    const int maximumCut = grown / (roomForBroadBays ? 27 : 34);
+    const int maximumCut = static_cast<int>(config_.WaterWave() * (grown / (roomForBroadBays ? 27 : 34)));
     const auto clearance = PrimaryIslandEdgeDistance(*std::min_element(land.begin(),land.end(),[&](XY a,XY b) {
         return PrimaryIslandEdgeDistance(a) < PrimaryIslandEdgeDistance(b);
     }));
@@ -1604,6 +1605,13 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
     for (const auto [alongMapWidth,sign] : faces) {
         const auto station = [&](XY at) { return alongMapWidth ? side+at.first-at.second : at.first+at.second; };
         const auto offset = [&](XY at) { return sign*(alongMapWidth ? at.first+at.second : at.first-at.second); };
+        // Each face has a continuing material coordinate shared by its bays
+        // and capes. The diagonal map projection advances sqrt(2) stations
+        // per terrain cell. Starting over at each mouth gave adjacent cuts
+        // the same smooth profile irrespective of their surroundings.
+        const auto faceSeed=CoordHash(alongMapWidth,sign,seed ^ 0x26BA4Du);
+        const MapGenLandformOutline::LocalVariation bankVariation(faceSeed,0.,config_.WaterWaveProfile());
+        const auto localBank=[&](int row) {return bankVariation.At(row*.7071067811865475);};
         std::vector<int> outer(2*side,-2*side), inner(2*side,2*side);
         std::vector<std::vector<XY>> byStation(2*side);
         std::vector<std::vector<XY>> eligibleByStation(2*side);
@@ -1692,13 +1700,21 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
             const int width = bay.end-bay.start;
             std::vector<int> shore(width+1);
             const auto baySeed = CoordHash(bay.middle,width,seed ^ static_cast<uint32_t>(sign*(alongMapWidth ? 1 : 2)));
-            const MapGenLandformOutline::BankProfile profile(baySeed);
+            const auto middleBank=localBank(bay.middle);
+            if (!MapGenLandformOutline::WaveSite(baySeed,middleBank.gain*(.20+.80*middleBank.Activity()))) continue;
+            const MapGenLandformOutline::BankProfile profile(baySeed,middleBank.gain);
             for (int at = bay.start; at <= bay.end; ++at) {
                 const double t = static_cast<double>(at-bay.start)/width;
                 const double opening = profile.At(t);
-                const double shoulder = .16 * ShapeNoise(at,bay.middle,11,baySeed)/128.0;
+                const auto local=localBank(at);
+                const double shoulder=local.amplitude*MapGenLandformOutline::BankShoulder(local.phase,faceSeed);
+                // Retain part of the actual bank and carry a signed shift
+                // through the short turn. The two ends still meet the land
+                // we surveyed; available depth and the sea lane bound the cut.
+                const double straight=chord(bay.start,bay.end,at);
+                const double bank=straight+local.Activity()*(outer[at]-straight);
                 shore[at-bay.start] = (std::max)(inner[at]+18,
-                    static_cast<int>(std::lround(chord(bay.start,bay.end,at)-bay.depth*opening*(1.0+shoulder))));
+                    static_cast<int>(std::lround(bank-opening*(local.gain*bay.depth+3.*shoulder+1.5*local.course))));
             }
             const auto inBay = [&](XY at) {
                 const int along = station(at);
@@ -1778,12 +1794,16 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
             })) continue;
             const int width = site.end-site.start;
             const auto salt = CoordHash(site.middle,sign*(alongMapWidth ? 1 : 2),seed ^ 0xA374Bu);
-            const MapGenLandformOutline::BankProfile profile(salt);
-            const int depth = 7+static_cast<int>((salt>>17)%10);
+            const auto middleBank=localBank(site.middle);
+            if (!MapGenLandformOutline::WaveSite(salt,middleBank.gain*(.20+.80*middleBank.Activity()))) continue;
+            const MapGenLandformOutline::BankProfile profile(salt,middleBank.gain);
+            const double depth = 7+static_cast<int>((salt>>17)%10);
             std::vector<XY> extension;
             for (int row = site.start; row <= site.end; ++row) {
                 const double t = static_cast<double>(row-site.start)/width;
-                const int reach = static_cast<int>(std::lround(depth*profile.At(t)));
+                const auto local=localBank(row);
+                const double shoulder=local.amplitude*MapGenLandformOutline::BankShoulder(local.phase,faceSeed);
+                const int reach = static_cast<int>(std::lround((local.gain*depth+3.*shoulder+1.5*local.course)*profile.At(t)));
                 for (const auto at : eligibleByStation[row]) {
                     const int beyond = offset(at)-outer[row];
                     if (beyond > 0 && beyond <= reach && !bays[index(at)] && PrimaryIslandEdgeDistance(at) >= clearance)
@@ -1856,6 +1876,70 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
             }
         }
     }
+    // The coarse island field can rasterize a flat edge for many cells.
+    // Exchange short strips along that face before river and shore stamps
+    // begin. The inner dry row and outer wet row stay continuous, and the
+    // same number of cells moves each way.
+    struct StraightCoast { XY start, tangent, ocean; int length; uint32_t rank; };
+    std::vector<uint8_t> islandMask(gridSize);
+    for (const auto at : land) islandMask[index(at)] = 1;
+    const auto offset = [](XY at, XY direction, int distance = 1) {
+        return XY{at.first + direction.first * distance, at.second + direction.second * distance};
+    };
+    const auto islandAt = [&](XY at) { return onGrid(at) && islandMask[index(at)]; };
+    const auto outside = [&](XY at) {
+        const auto* cell = GetCellAt(at.first, at.second);
+        return cell && IsWaterFamilyTile(cell) && !islandAt(at);
+    };
+    const auto straightAt = [&](XY at, XY ocean) {
+        return islandAt(at) && islandAt(offset(at, ocean, -1)) && outside(offset(at, ocean))
+            && outside(offset(at, ocean, 2));
+    };
+    constexpr int minimumFace = 9;
+    std::vector<StraightCoast> straight;
+    for (const auto at : land) for (const auto ocean : Neighbors) {
+        const XY tangent{std::abs(ocean.second), std::abs(ocean.first)};
+        if (!straightAt(at, ocean) || straightAt(offset(at, tangent, -1), ocean)) continue;
+        int length = 1;
+        while (straightAt(offset(at, tangent, length), ocean)) ++length;
+        if (length < minimumFace) continue;
+        straight.push_back({at, tangent, ocean, length, CoordHash(at.first, at.second, seed ^ 0xC06D2u)});
+    }
+    std::sort(straight.begin(), straight.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.length, a.rank) > std::tie(b.length, b.rank);
+    });
+    const std::set<XY> bayWater(plannedIslandBayWater_.begin(), plannedIslandBayWater_.end());
+    const std::set<XY> bayBanks(plannedIslandBayBanks_.begin(), plannedIslandBayBanks_.end());
+    std::set<XY> moved;
+    int shapedFaces = 0;
+    for (const auto& face : straight) {
+        const int strip = std::clamp(face.length / 4, 2, 4);
+        const int first = (face.length - 2 * strip - 1) / 2;
+        const int second = first + strip + 1;
+        const bool capeFirst = (face.rank & 1) != 0;
+        std::vector<XY> cut, fill;
+        for (int k = 0; k < strip; ++k) {
+            const auto recede = offset(face.start, face.tangent, (capeFirst ? second : first) + k);
+            const auto extend = offset(face.start, face.tangent, (capeFirst ? first : second) + k);
+            const auto added = offset(extend, face.ocean);
+            if (!straightAt(recede, face.ocean) || !straightAt(extend, face.ocean)
+                || draft.rank[index(added)] == blocked || PrimaryIslandEdgeDistance(added) < clearance
+                || bayWater.count(added) || bayBanks.count(recede)
+                || moved.count(recede) || moved.count(added)) break;
+            cut.push_back(recede);
+            fill.push_back(added);
+        }
+        if (static_cast<int>(cut.size()) != strip) continue;
+        for (const auto at : cut) { islandMask[index(at)] = 0; moved.insert(at); }
+        for (const auto at : fill) { islandMask[index(at)] = 1; moved.insert(at); }
+        land.insert(land.end(), fill.begin(), fill.end());
+        DiagLog("ISLAND-COAST-CURVE origin=%d,%d face=%d moved=%d",
+            face.start.first, face.start.second, face.length, strip);
+        if (++shapedFaces == 6) break;
+    }
+    if (shapedFaces) land.erase(std::remove_if(land.begin(), land.end(), [&](XY at) {
+        return !islandMask[index(at)];
+    }), land.end());
     // Land only. The final shore trace owns the water generation marks
     // after the rivers and any necessary bridge approaches have been planned.
     for (const auto at : land) GetCellAt(at.first,at.second)->IsoTileTypeIndex = 0;
@@ -2561,8 +2645,8 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
         // A constant clearance copies a straight source coast onto the
         // crest. Plan variable room for shoulders before growing the mask,
         // so packing the same area can turn inland onto a different bearing.
-        const double broad = ShapeNoise(at.first, at.second, 25, grain ^ 0x5CD7u) / 128.0;
-        const double shoulder = ShapeNoise(at.first, at.second, 14, grain ^ 0x6A39u) / 128.0;
+        const double broad = TerrainWaveNoise(at.first, at.second, 25, grain ^ 0x5CD7u,config_.CliffWaveProfile()) / 128.0;
+        const double shoulder = TerrainWaveNoise(at.first, at.second, 14, grain ^ 0x6A39u,config_.CliffWaveProfile()) / 128.0;
         const double setback = std::clamp(7.0 + 10.0 * broad + 5.0 * shoulder, 3.0, 17.0);
         const double close = (std::max)(0.0, setback - depth[pos]);
         crestScores[pos] = field[x+stride*y] + 3.0f/depth[pos] + static_cast<float>(close * close * .13);
@@ -2756,7 +2840,7 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
                 return std::abs(at.first-anchor.first) <= 5 && std::abs(at.second-anchor.second) <= 5;
             });
         };
-        const auto bends = MapGenContours::ShapeCliffHeadings(contour, grain, minimumContour, canBend);
+        const auto bends = MapGenContours::ShapeCliffHeadings(contour, grain, minimumContour, canBend,12,0,config_.CliffWaveProfile());
 #if RMG_DEV
         if (GetEnvironmentVariableA("RMG_CAPTURE_PRIMARY_RELIEF_OUTLINE",nullptr,0)) {
             const auto path = outputDir_ + L"primary-relief-" + std::to_wstring(id)
@@ -4012,6 +4096,19 @@ void RandomMapGenerator::PlanIslandConnections()
             if (!IsWetSurface(scene, scene.cells.at(at))) protectedLandRouteCells_.insert(at);
         }
     }
+    // A route's one-cell verge must not freeze the unfinished native wall
+    // along a waterfall shelf. The route itself remains reserved.
+    std::set<XY> waterfallWallRoom;
+    if (UsesIslandWaterLayout(config_.landType) && !waterfallApron_.empty()) for (const auto& [at, cell] : scene.cells) {
+        if (!IsReservedWaterfallApron(at.first, at.second) || cell.ramp || scene.shapes.count(cell.tile)) continue;
+        const bool nearDrop = std::any_of(std::begin(Neighbors), std::end(Neighbors), [&](XY offset) {
+            const auto peer = scene.cells.find({at.first + offset.first, at.second + offset.second});
+            return peer != scene.cells.end() && peer->second.level <= cell.level - 4
+                && !peer->second.ramp && !scene.shapes.count(peer->second.tile);
+        });
+        if (nearDrop) for (int y = -3; y <= 3; ++y) for (int x = -3; x <= 3; ++x)
+            waterfallWallRoom.emplace(at.first + x, at.second + y);
+    }
     for (const auto at : protectedLandRouteCells_) {
         const auto path = scene.cells.find(at);
         if (path == scene.cells.end()) continue;
@@ -4019,6 +4116,7 @@ void RandomMapGenerator::PlanIslandConnections()
             const XY shoulder{at.first+x,at.second+y};
             const auto cell = scene.cells.find(shoulder);
             if (cell == scene.cells.end()) continue;
+            if (shoulder != at && waterfallWallRoom.count(shoulder)) continue;
             // An inland wheel path needs its own grade and its dry verge.
             // Reserving neighbouring river cells or another terrace can
             // freeze an unfinished wet-cliff joint throughout every retry.

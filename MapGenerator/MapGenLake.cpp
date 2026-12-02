@@ -428,7 +428,7 @@ bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
     if (seedX >= 0x8000) seedX -= 0x10000;
     if (seedY >= 0x8000) seedY -= 0x10000;
 
-    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode), budgeted);
+    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode), budgeted,config_.WaterWaveProfile());
     const bool broadSeaLobe = !standalone && targetArea > 0 && target >= 1200 && waterAmount_ >= 80;
     const double seaLobeWeight = .36 + ((lakeShape.seed >> 4) % 23) * .01;
 

@@ -280,7 +280,28 @@ namespace
         std::vector<XY> cells;
         uint8_t owners = 0;
         unsigned orientation = 0;
+        std::vector<int> gemPrices;
     };
+
+    // Translation, quarter rotations and reflection cannot make two
+    // otherwise identical gem patches count as different landforms.
+    std::vector<XY> GemOutline(const std::vector<XY>& cells,size_t count)
+    {
+        std::vector<XY> best;
+        std::vector<XY> sorted(count);
+        for (unsigned direction=0;direction<8;++direction) {
+            XY corner{INT_MAX,INT_MAX};
+            for (size_t i=0;i<count;++i) {
+                const auto [x,y]=sorted[i]=TurnOffset(cells[i],direction);
+                corner.first=(std::min)(corner.first,x);
+                corner.second=(std::min)(corner.second,y);
+            }
+            for (auto& [x,y] : sorted) {x-=corner.first;y-=corner.second;}
+            std::sort(sorted.begin(),sorted.end());
+            if (best.empty() || sorted<best) best=sorted;
+        }
+        return best;
+    }
 
     struct FieldDraft {
         ResourceKind kind;
@@ -550,9 +571,114 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
     const auto unitValue = [&](ResourceKind kind) {
         return kind == ResourceKind::Ore ? settings_.OreValuePerUnit : settings_.GemValuePerUnit;
     };
+    using GemOffers=std::vector<Plot>;
+    const auto gemOffers = [&](const std::vector<FieldSite>& candidates,int wanted,uint32_t grain,uint8_t owners,
+                               const auto& accepts) {
+        GemOffers offers;
+        std::vector<XY> tried;
+        const int spread=(std::max)(3,static_cast<int>(std::sqrt(wanted)) / 3);
+        for (const auto& site : candidates) {
+            const int origin=index(site.at);
+            if (ground[origin].reserved || !accepts(origin)) continue;
+            if (std::any_of(tried.begin(),tried.end(),[&](XY at) {
+                return (std::max)(std::abs(at.first-site.at.first),std::abs(at.second-site.at.second))<spread;
+            })) continue;
+            tried.push_back(site.at);
+            const uint32_t shapeSeed=CoordHash(site.at.first,site.at.second,grain);
+            FieldFootprint shape;
+            shape.cells.emplace_back(0,0);
+            // Start with an empty footprint for this physical plot. The
+            // frontier sees its own free ground, elevation and ownership.
+            GrowField(shape,wanted,shapeSeed,[&](XY offset) {
+                const auto at=Offset(site.at,offset);
+                if (!within(at)) return false;
+                const int id=index(at);
+                return !ground[id].reserved && ground[id].level==ground[origin].level && accepts(id);
+            },static_cast<int>((shapeSeed>>22)%11)-4);
+            if (shape.cells.size()>=2) {
+                auto values=FieldValues(shape,unitValue(ResourceKind::Gems));
+                for (auto& at : shape.cells) at=Offset(at,site.at);
+                offers.push_back({std::move(shape.cells),owners,0,std::move(values)});
+            }
+            if (offers.size()==8 || tried.size()==32) break;
+        }
+        return offers;
+    };
+    const auto gemOutlines = [&](const FieldDraft* exclude = nullptr) {
+        std::set<std::vector<XY>> outlines;
+        for (const auto& field : fields)
+            if (&field!=exclude && field.kind==ResourceKind::Gems && field.count)
+                for (const auto& plot : field.plots)
+                    if (plot.cells.size()>=4) outlines.insert(GemOutline(plot.cells,plot.cells.size()));
+        return outlines;
+    };
+    // Choose a price *after* the plots have each grown independently.
+    // A smooth 40-cell patch can be worth more than a narrow 45-cell one.
+    // Matching the actual overlay value keeps this independent of shape.
+    const auto matchGemPrice = [&](const std::vector<GemOffers>& offers,size_t minimumCount,
+                                   int limit,int minimumValue,const std::set<std::vector<XY>>& used) {
+        using Choice=std::pair<size_t,size_t>;
+        std::vector<std::map<int,std::vector<Choice>>> choices(offers.size());
+        for (size_t group=0;group<offers.size();++group) {
+            for (size_t i=0;i<offers[group].size();++i) {
+                const auto& plot=offers[group][i];
+                for (size_t count=minimumCount;count<=plot.cells.size();++count) {
+                    const int value=plot.gemPrices[count];
+                    if (value>=minimumValue && value<=limit) choices[group][value].emplace_back(i,count);
+                }
+            }
+            if (choices[group].empty()) return std::pair{0,std::vector<Plot>{}};
+        }
+        if (choices.empty()) return std::pair{0,std::vector<Plot>{}};
+        for (auto price=choices.front().rbegin();price!=choices.front().rend();++price) {
+            const int value=price->first;
+            if (!std::all_of(choices.begin()+1,choices.end(),[&](const auto& prices) {return prices.count(value);})) continue;
+            std::set<std::vector<XY>> selected;
+            std::vector<Plot> plots;
+            for (size_t group=0;group<offers.size();++group) {
+                const size_t before=plots.size();
+                for (const auto [offer,count] : choices[group].at(value)) {
+                    const auto& plot=offers[group][offer];
+                    // The smallest fields can have only one possible legal
+                    // silhouette at a given price. They still grow separately.
+                    if (count>=4) {
+                        auto outline=GemOutline(plot.cells,count);
+                        if (used.count(outline) || !selected.insert(std::move(outline)).second) continue;
+                    }
+                    plots.push_back({{},plot.owners,0,{}});
+                    plots.back().cells.assign(plot.cells.begin(),plot.cells.begin()+count);
+                    plots.back().gemPrices.assign(plot.gemPrices.begin(),plot.gemPrices.begin()+count+1);
+                    break;
+                }
+                if (before==plots.size()) break;
+            }
+            if (plots.size()==offers.size()) return std::pair{value,std::move(plots)};
+        }
+        return std::pair{0,std::vector<Plot>{}};
+    };
     const auto planFields = [&](int first, int groups, int wanted, ResourceKind kind, int pillars,
         uint32_t shapeSeed, int priceLimit = (std::numeric_limits<int>::max)(), int minimumValue = 1) {
         if (wanted < 2) return 0;
+        if (kind==ResourceKind::Gems) {
+            const size_t minimumCount=first>neutral ? MinimumOffshoreGemCells : 2;
+            const int capacity=first==wildFirst && players && wanted>=15 ? wanted+wanted/4 : wanted;
+            std::vector<GemOffers> offers;
+            for (int i=0;i<groups;++i) {
+                const int group=first+i;
+                const auto accepts=[&](int id) {return ground[id].group==group && !ground[id].ownerBoundary;};
+                const auto grain=CoordHash(group,i,shapeSeed);
+                offers.push_back(gemOffers(sites[group],capacity,grain,first>=neutral ? 0 : uint8_t(1u<<i),accepts));
+            }
+            auto [value,plots]=matchGemPrice(offers,minimumCount,priceLimit,minimumValue,gemOutlines());
+            if (!value) return 0;
+            size_t count=plots.front().cells.size();
+            for (const auto& plot : plots) {
+                reserve(plot,plot.cells.size(),1);
+                count=(std::min)(count,plot.cells.size());
+            }
+            fields.push_back({kind,{}, {},std::move(plots),count,minimumCount,minimumValue,{},value});
+            return value;
+        }
         const int unit = unitValue(kind);
         auto shape = FieldShape(wanted,pillars,shapeSeed);
         auto values = FieldValues(shape,unit);
@@ -663,6 +789,25 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
     const auto trim = [&](size_t first, size_t last, int budget) {
         for (size_t i = first; i < last; ++i) {
             auto& field = fields[i];
+            if (field.kind==ResourceKind::Gems) {
+                if (field.value<=budget) {budget-=field.value;continue;}
+                std::vector<GemOffers> offered;
+                for (const auto& plot : field.plots) {
+                    reserve(plot,plot.cells.size(),-1);
+                    offered.push_back({plot});
+                }
+                auto [value,plots]=matchGemPrice(offered,field.minimumCount,budget,field.minimumValue,
+                    gemOutlines(&field));
+                field.value=value;
+                field.plots=std::move(plots);
+                field.count=field.plots.empty() ? 0 : field.plots.front().cells.size();
+                for (const auto& plot : field.plots) {
+                    reserve(plot,plot.cells.size(),1);
+                    field.count=(std::min)(field.count,plot.cells.size());
+                }
+                budget-=value;
+                continue;
+            }
             auto priced = AffordablePrefix(field.footprint,field.values,unitValue(field.kind),field.count,
                 budget,field.minimumCount,field.minimumValue);
             for (const auto& plot : field.plots) {
@@ -684,6 +829,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
         std::vector<FieldDraft> variants;
         for (size_t i = 0; i < end; ++i) {
             auto& field = fields[i];
+            if (field.kind==ResourceKind::Gems) continue;
             const int pillars = static_cast<int>(field.pillars.size());
             const int compact = static_cast<int>(field.count);
             if (compact < (pillars ? 24 : 15)) continue;
@@ -876,7 +1022,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
         for (auto& entry : sharedSites) {
             const int owners = OwnerCount(entry.first);
             // Every physical plot counts for every owner who can share it.
-            if (wildFieldCount+owners-1 > MaximumWildFields || entry.second.size() < field.count*owners) continue;
+            if (wildFieldCount+owners-1 > MaximumWildFields || entry.second.size() < field.minimumCount*owners) continue;
             rankSites(entry.second);
             groups.push_back(entry.first);
         }
@@ -890,23 +1036,32 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
             std::vector<size_t> members;
             for (size_t i = 0; i < field.plots.size(); ++i) if (owners & (1u<<i)) {
                 members.push_back(i);
-                reserve(field.plots[i],field.count,-1);
+                reserve(field.plots[i],field.plots[i].cells.size(),-1);
             }
             std::vector<Plot> replacements;
+            auto used=gemOutlines(&field);
+            for (size_t i=0;i<field.plots.size();++i)
+                if (!(owners&(1u<<i)) && field.plots[i].cells.size()>=4)
+                    used.insert(GemOutline(field.plots[i].cells,field.plots[i].cells.size()));
             for (size_t i = 0; i < members.size(); ++i) {
-                auto plot = fitField(sharedSites.at(owners),field.footprint.cells,field.count,
-                    [&](int id) { return shareOwners[id] == owners; });
-                if (plot.cells.size() != field.count) break;
-                plot.owners = owners;
-                reserve(plot,field.count,1);
+                const auto accepts=[&](int id) {return shareOwners[id]==owners;};
+                const size_t count=field.plots[members[i]].cells.size();
+                // A thinner plot can need more cells to carry the same price.
+                const int wanted=static_cast<int>(count+(std::max)(size_t{3},count/4));
+                auto offers=gemOffers(sharedSites.at(owners),wanted,CoordHash(owners,static_cast<int>(i),salt),owners,accepts);
+                auto [value,plots]=matchGemPrice({std::move(offers)},field.minimumCount,field.value,field.value,used);
+                if (!value) break;
+                auto& plot=plots.front();
+                if (plot.cells.size()>=4) used.insert(GemOutline(plot.cells,plot.cells.size()));
+                reserve(plot,plot.cells.size(),1);
                 replacements.push_back(std::move(plot));
             }
             if (replacements.size() == members.size()) {
                 for (size_t i = 0; i < members.size(); ++i) field.plots[members[i]] = std::move(replacements[i]);
                 placed |= owners;
             } else {
-                for (const auto& replacement : replacements) reserve(replacement,field.count,-1);
-                for (const auto i : members) reserve(field.plots[i],field.count,1);
+                for (const auto& replacement : replacements) reserve(replacement,replacement.cells.size(),-1);
+                for (const auto i : members) reserve(field.plots[i],field.plots[i].cells.size(),1);
             }
         }
     }
@@ -918,11 +1073,12 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
         std::vector<bool> pillars(field.count);
         for (const auto pillar : field.pillars) pillars[pillar] = true;
         for (const auto& plot : field.plots) {
-            for (size_t i = 0; i < field.count; ++i) {
+            const size_t count=field.kind==ResourceKind::Gems ? plot.cells.size() : field.count;
+            for (size_t i = 0; i < count; ++i) {
                 const auto at = plot.cells[i];
                 resourceOwners_[index(at)] = plot.owners;
                 const int x = at.first, y = at.second;
-                if (pillars[i]) {
+                if (field.kind==ResourceKind::Ore && pillars[i]) {
                     terrainObjects_.emplace_back(CellStruct{static_cast<int16_t>(x),static_cast<int16_t>(y)},OrePillar);
                 } else {
                     auto* cell = GetCellAt(x,y);
@@ -1049,8 +1205,9 @@ std::vector<RandomMapGenerator::PlayerResourceBudget> RandomMapGenerator::Measur
     }
     for (const auto& object : terrainObjects_)
         if (IsOrePillar(object)) collect({object.coords.X,object.coords.Y},4,0);
-    // Divide only after summing the whole shared deposit. Its equal plots
-    // make every amount divisible by the number of owners.
+    // Sum the whole shared deposit before dividing. The priced amounts
+    // divide evenly because each plot supplies the same yield. Cell and
+    // pillar counts are descriptive and can round when reported per owner.
     for (unsigned owners = 1; owners < (1u<<budgets.size()); ++owners) {
         const int members = OwnerCount(owners);
         for (size_t player = 0; player < budgets.size(); ++player) if (owners & (1u<<player))
@@ -1120,18 +1277,16 @@ bool RandomMapGenerator::RefitSharedResources(const MapGenConnections::Snapshot&
     const auto updated = CaptureTerrainConnections();
     std::vector<MapGenConnections::Issue> issues;
     AuditResources(updated, issues);
-    // Different legal field outlines can have different occupancies after
-    // smoothing. Keep the starting yields and pillar counts. At the same
-    // ore setting a wild refit may add up to one full ore cell of value.
+    // Keep the starting yields. At the same ore setting a wild refit may add
+    // up to one full ore cell of value. Pillar placement is audited separately.
     const bool sameStartingYield = std::equal(startingResourceBudgets_.begin(), startingResourceBudgets_.end(),
         originalStarting.begin(), [](const auto& next, const auto& prior) {
-            return std::tie(next[1], next[3], next[4]) == std::tie(prior[1], prior[3], prior[4]);
+            return std::tie(next[1], next[3]) == std::tie(prior[1], prior[3]);
         });
     const int wildValueChange = (wildResourceBudget_[1] - originalWild[1]) * settings_.OreValuePerUnit
         + (wildResourceBudget_[3] - originalWild[3]) * settings_.GemValuePerUnit;
     const int fullOreCell = MapGenOre::SmoothData(9) * settings_.OreValuePerUnit;
-    if (issues.empty() && sameStartingYield && wildResourceBudget_[4] == originalWild[4]
-        && wildValueChange >= 0 && wildValueChange <= fullOreCell) {
+    if (issues.empty() && sameStartingYield && wildValueChange >= 0 && wildValueChange <= fullOreCell) {
         DiagLog("RESOURCE-REFIT accepted on settled terrain");
         return true;
     }
@@ -1164,19 +1319,24 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
         : *std::max_element(startingTeams_.begin(),startingTeams_.end());
     struct GroupBudget { PlayerResourceBudget resources{}, expected{}; XY anchor{}; int members = 0; };
     std::vector<GroupBudget> groups(groupCount);
+    const auto prices = [&](const std::array<int,5>& totals) {
+        return std::array{totals[1]*settings_.OreValuePerUnit,totals[3]*settings_.GemValuePerUnit};
+    };
     const auto value = [&](const std::array<int,5>& totals) {
-        return totals[1]*settings_.OreValuePerUnit+totals[3]*settings_.GemValuePerUnit;
+        const auto [ore,gems] = prices(totals);
+        return ore+gems;
     };
     const int minimum = MinimumOutsideMultiplier(static_cast<int>(budget.size()));
     for (size_t i = 0; i < budget.size(); ++i) {
         const auto start = startingPoints_[i].coords;
         auto& group = groups[startingTeams_.empty() ? i : startingTeams_[i]-1];
         if (!group.members++) group.anchor = {start.X,start.Y};
-        for (size_t j = 0; j < 5; ++j) {
+        // Price ore and gems after smoothing. The planned value for each
+        // kind is shared; individual plots can use different amounts of land.
+        for (const size_t j : {1u,3u}) {
             group.resources[0][j] += budget[i][0][j];
             group.resources[1][j] += budget[i][1][j];
-            // The starting styles can cover different areas at equal value.
-            group.expected[0][j] += (j == 0 || j == 2 ? startingResourceBudgets_[i] : startingResourceBudgets_.front())[j];
+            group.expected[0][j] += startingResourceBudgets_.front()[j];
             group.expected[1][j] += wildResourceBudget_[j];
         }
         const int base = value(budget[i][0]), wild = value(budget[i][1]);
@@ -1187,15 +1347,17 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
     }
     for (size_t i = 0; i < groups.size(); ++i) {
         const auto& group = groups[i];
-        const auto check = [&](const std::array<int,5>& actual,const std::array<int,5>& expected,const char* code) {
+        const auto check = [&](size_t band,const char* code) {
+            const auto actual = prices(group.resources[band]);
+            const auto expected = prices(group.expected[band]);
             for (size_t j = 0; j < actual.size(); ++j) {
                 if (actual[j] == expected[j]) continue;
                 issues.push_back({code,group.anchor.first,group.anchor.second,-1,-1,expected[j],actual[j]});
                 break;
             }
         };
-        check(group.resources[0],group.expected[0],"starting_area_resources");
-        check(group.resources[1],group.expected[1],"nearby_resources");
+        check(0,"starting_area_resources");
+        check(1,"nearby_resources");
         if (!startingTeams_.empty()) DiagLog("RESOURCE-TEAM id=%zu players=%d base=%d wild=%d",i+1,group.members,
             value(group.resources[0]),value(group.resources[1]));
     }

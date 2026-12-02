@@ -23,9 +23,6 @@
 // Legacy comparison switch; normal generation always uses the strict region and height checks.
 bool RandomMapGenerator::s_relaxRampRect = false;
 
-// By default only the four-way straight bands are scheduled; on failure there is no fallback to the winding corner construction.
-bool RandomMapGenerator::s_preferStraightRamps = true;
-
 // ---------------------------------------------------------------------------
 // The region size gate (0x58ed89 - 0x58edae) multiplies three values that all
 // live on the RMG instance, so they are read live instead of as constants:
@@ -973,12 +970,10 @@ void RandomMapGenerator::ReseedRegions()
     AssignRemainingCells(0);                          // 0x58efcb - 0x58f02b
 
     // ---- 5. Adjacency and ramps (0x58f033 - 0x58f0aa) ---------------------
-    if (pass || s_preferStraightRamps)
     {
         for (size_t j = 0; j < regions_.size(); ++j)  // 0x58f04b sub_58F0C0
             LinkRegionNeighbours(regions_[j]);
 
-        if (s_preferStraightRamps)
         {
             const auto carveExit = [&](size_t i)
             {
@@ -986,7 +981,7 @@ void RandomMapGenerator::ReseedRegions()
                 MapCell* c = GetCellAt(p.X, p.Y);
                 const int mark = workCells_[p.X + side * p.Y].data[14];
                 MapRegion* owner = mark >= 0 ? FindRegionById(mark) : nullptr;
-                return StraightRampAt(owner,c,-1,false,8) || RepairRampApproach(owner,c,-1);
+                return FitCliffRampAt(owner,c,-1) || RepairRampApproach(owner,c,-1);
             };
             const size_t riverExits = (std::min)(plannedCliffExits_.size(),static_cast<size_t>(plannedRiverbankExits_));
             for (size_t i = 0; i < riverExits; ++i)
@@ -998,13 +993,8 @@ void RandomMapGenerator::ReseedRegions()
             PlanHighwayRamps();
             highwayTiming.Mark("grade-reservation");
             for (size_t i = riverExits; i < plannedCliffExits_.size(); ++i) carveExit(i);
-            PlaceStraightRamps();
+            PlaceCliffRamps();
         }
-        for (size_t j = 0; !s_preferStraightRamps && j < regions_.size(); ++j)
-        {// 0x58f069 sub_5905D0
-            CarveRegionRamps(regions_[j]); 
-        }
-
         // 0x58f07f - 0x58f0aa frees each region's neighbour-id vector (+4) and
         // clears the pointer. Modelled as clearing the vector: sub_58F0C0 built
         // it above and the next stage rebuilds it from scratch.
@@ -1522,14 +1512,12 @@ void RandomMapGenerator::CarveRegionRamps(MapRegion* region)
 //
 // Callees still missing: sub_590FD0 (RampMask) and the seven builders.
 int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int regionId,
-                                   float ratio)
+                                   float ratio, int span, const std::function<bool()>& fitsRoute)
 {
     const int x = coords.X;
     const int y = coords.Y;
-    if (owner == nullptr)
+    if (!owner || !RampPlacementAllowed(x,y,owner->id,owner->level))
         return 0;
-    if (s_preferStraightRamps)
-        return StraightRampAt(owner, GetCellAt(x, y), regionId) ? 1 : 0;
 
     bool ok = true;                                       // 0x590974 (flag[0] = 1)
     const int mask = RampMask(coords, ok, regionId, ratio);   // 0x590981 sub_590FD0
@@ -1555,10 +1543,10 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
     const int side = size_.workSide;
     static const int kDir8X[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     static const int kDir8Y[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
-    const int snapX0 = x - 20;                            // the area this carving can touch
-    const int snapY0 = y - 20;
-    const int snapW = 41;
-    const int snapH = 41;
+    const int snapX0 = x - kRampTrialRadius;              // the area this carving can touch
+    const int snapY0 = y - kRampTrialRadius;
+    const int snapW = 2*kRampTrialRadius+1;
+    const int snapH = snapW;
 
     // How many pieces the owner's high-ground cells (region owner, Level not below
     // owner->level) are cut into; only pieces overlapping the snapshot window count - the
@@ -1634,7 +1622,10 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     std::vector<MapCell> snapCells(static_cast<size_t>(snapW) * snapH);
     std::vector<unsigned char> snapHas(static_cast<size_t>(snapW) * snapH, 0);
-    std::vector<int> snapMarks(static_cast<size_t>(snapW) * snapH, 0);
+    std::vector<WorkCell> snapWork(static_cast<size_t>(snapW) * snapH);
+    const auto originalRng = rng_;
+    const auto originalPreview = foundationPreview_;
+    const auto originalSelection = currentBuildingType_;
     for (int row = 0; row < snapH; ++row)
     {
         for (int col = 0; col < snapW; ++col)
@@ -1645,7 +1636,7 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                 continue;
             const size_t i = static_cast<size_t>(row) * snapW + col;
             snapHas[i] = 1;
-            snapMarks[i] = workCells_[cx + side * cy].data[14];
+            snapWork[i] = workCells_[cx + side * cy];
             if (MapCell* mc = RawSlot(cx + (cy * slotStride_)))
                 snapCells[i] = *mc;
         }
@@ -1662,7 +1653,7 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                     continue;
                 const int cx = snapX0 + col;
                 const int cy = snapY0 + row;
-                workCells_[cx + side * cy].data[14] = snapMarks[i];
+                workCells_[cx + side * cy] = snapWork[i];
                 if (MapCell* mc = RawSlot(cx + (cy * slotStride_)))
                     *mc = snapCells[i];
             }
@@ -1766,34 +1757,71 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         if (builderResult == 0)
             return 0;
 
-        // [vanilla parity] Vanilla accepts the ramp right after carving, without these two rollbacks. Off by default;
-        // otherwise ramps get revoked in batches (this is the second reason "you can barely see any ramps").
-        if (!RampGuardsEnabled())
-            return builderResult;
-
         int clashX = 0, clashY = 0, clashSlope = 0;
-        if (sideHighClash(clashX, clashY, clashSlope))
+        if (RampGuardsEnabled() && (sideHighClash(clashX, clashY, clashSlope)
+                || countOwnerHighBlocks() > ownerHighBlocksBefore))
         {
             DiagLog("RAMP-SIDE-CANCEL near=(%d,%d) R%d ownerL=%d",
                     clashX, clashY, clashSlope, owner->level);
             restoreSnapshot();
+            foundationPreview_ = originalPreview;
+            currentBuildingType_ = originalSelection;
             return 0;
         }
 
-        if (countOwnerHighBlocks() <= ownerHighBlocksBefore)
-            return builderResult;
-        restoreSnapshot();
-        return 0;
+        bool varied = false;
+        {
+            std::vector<MapCell*> available;
+            for (int row = 0; row < snapH; ++row) for (int col = 0; col < snapW; ++col) {
+                const size_t at = row*snapW+col;
+                if (!snapHas[at] || snapCells[at].SlopeIndex) continue;
+                if (auto* cell = GetCellAt(snapX0+col,snapY0+row)) available.push_back(cell);
+            }
+            varied = VaryDryRampTread(available,owner->level,x,y,fitsRoute);
+        }
+        // Keep the full sparse undo journal. Native joint repair can then
+        // withdraw a legacy corner/offset ramp in the same way as a straight one.
+        RampTransaction transaction{x,y,owner->level,{}};
+        for (int row=0; row<snapH; ++row) for (int col=0; col<snapW; ++col) {
+            const size_t at = row*snapW+col;
+            if (!snapHas[at]) continue;
+            const auto* cell = GetCellAt(snapX0+col,snapY0+row);
+            if (!cell) continue;
+            const int xx=snapX0+col, yy=snapY0+row;
+            const auto& old = snapCells[at];
+            const bool surfaceChanged = cell->Level != old.Level || cell->SlopeIndex != old.SlopeIndex
+                || cell->IsoTileTypeIndex != old.IsoTileTypeIndex || cell->Height != old.Height;
+            if (surfaceChanged && (old.SlopeIndex || old.OverlayTypeIndex >= 0
+                || (old.AltFlags & AltCellFlags_ContainsBuilding) || IsStartClearArea(xx,yy)
+                || IsReservedTerrainCorridor(xx,yy) || highwayTerrainReservation_.count({xx,yy})
+                || IsReservedWaterfallApron(xx,yy) || IsPendingPlateauWaterFootprint(xx,yy))) {
+                restoreSnapshot();
+                foundationPreview_ = originalPreview;
+                currentBuildingType_ = originalSelection;
+                return 0;
+            }
+            if (std::memcmp(cell,&old,sizeof(MapCell))
+                || std::memcmp(&WorkAt(xx,yy),&snapWork[at],sizeof(WorkCell)))
+                transaction.before.push_back({snapCells[at],snapWork[at]});
+        }
+        if (transaction.before.empty()) return 0;
+        if (!varied && fitsRoute && !fitsRoute()) {
+            restoreSnapshot();
+            foundationPreview_ = originalPreview;
+            currentBuildingType_ = originalSelection;
+            return 0;
+        }
+        rampTransactions_.push_back(std::move(transaction));
+        placedRamps_.push_back({x,y,owner->id,owner->level});
+        return builderResult;
     };
 
     CellStruct from;
     CellStruct to;
+    const int half = span/2;
 
-    // [terrain shaping] With s_preferStraightRamps the whole corner cascade is skipped and the straight-edge path below runs.
-    const bool skipCornerBranches = s_preferStraightRamps;
-    if (!skipCornerBranches)
-    {
-
+    // Corners and independently positioned straight flanks share the same
+    // fit. Each directed builder supplies the actual native tread surface.
     if (!carved && (mask & 0x82) == 0x82 && (mask & 0x38) == 0)
     {
         from = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y - 5) };
@@ -1840,8 +1868,8 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     if (!carved && (mask & 0x70) == 0 && (mask & 0x88) != 0)
     {
-        from = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y - 4) };
-        to   = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y + 4) };
+        from = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y - half) };
+        to   = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y + half) };
         if ((mask & 0x80) != 0)
         {
             ++from.Y;
@@ -1859,8 +1887,8 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     if (!carved && (mask & 0x07) == 0 && (mask & 0x88) != 0)
     {
-        from = CellStruct{ static_cast<int16_t>(x + 1), static_cast<int16_t>(y + 4) };
-        to   = CellStruct{ static_cast<int16_t>(x + 1), static_cast<int16_t>(y - 4) };
+        from = CellStruct{ static_cast<int16_t>(x + 1), static_cast<int16_t>(y + half) };
+        to   = CellStruct{ static_cast<int16_t>(x + 1), static_cast<int16_t>(y - half) };
         if ((mask & 0x80) != 0)
         {
             ++to.Y;
@@ -1878,8 +1906,8 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     if (!carved && (mask & 0xC1) == 0 && (mask & 0x22) != 0)
     {
-        from = CellStruct{ static_cast<int16_t>(x + 4), static_cast<int16_t>(y - 1) };
-        to   = CellStruct{ static_cast<int16_t>(x - 4), static_cast<int16_t>(y - 1) };
+        from = CellStruct{ static_cast<int16_t>(x + half), static_cast<int16_t>(y - 1) };
+        to   = CellStruct{ static_cast<int16_t>(x - half), static_cast<int16_t>(y - 1) };
         if ((mask & 0x20) != 0)
         {
             ++to.X;
@@ -1897,8 +1925,8 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
 
     if (!carved && (mask & 0x1C) == 0 && (mask & 0x22) != 0)
     {
-        from = CellStruct{ static_cast<int16_t>(x - 4), static_cast<int16_t>(y + 1) };
-        to   = CellStruct{ static_cast<int16_t>(x + 4), static_cast<int16_t>(y + 1) };
+        from = CellStruct{ static_cast<int16_t>(x - half), static_cast<int16_t>(y + 1) };
+        to   = CellStruct{ static_cast<int16_t>(x + half), static_cast<int16_t>(y + 1) };
         if ((mask & 0x20) != 0)
         {
             ++from.X;
@@ -1914,12 +1942,9 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         carved = acceptBuilder(RampBuilder7(owner, from, to, regionId));        // 0x590cxx sub_5910F0
     }
 
-    }   // end of the corner cascade (skipped when s_preferStraightRamps)
-
     // The second sweep the vanilla runs only for the later tries (ratio > 0.5).
     // This is the pass that makes the "straight-edge" ramps: four symmetric straight bands, no shift, no jitter (only ±1 on Y/X).
-    // With s_preferStraightRamps it runs unconditionally, since the section above was skipped.
-    if ((ratio > 0.5f || skipCornerBranches) && carved == 0)   // 0x590d7x
+    if (ratio > 0.5f && carved == 0)   // 0x590d7x
     {
         if ((mask & 0x08) == 0)                           // the mask skips this strip
         {
@@ -1951,22 +1976,12 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                     from = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y - 4) };
                     to   = CellStruct{ static_cast<int16_t>(x - 1), static_cast<int16_t>(y + 4) };
                     carved = acceptBuilder(RampBuilder4(owner, from, to, regionId)); // 0x590fxx sub_592440
-                    return carved;
                 }
             }
         }
     }
 
-    // [terrain shaping] When the straight bands fail, fall back to the corner cascade so connectivity never gets worse.
-    // One recursion is enough (the inner call clears the flag, so it cannot recurse again).
-    if (skipCornerBranches && carved == 0)
-    {
-        s_preferStraightRamps = false;
-        carved = CarveRampAt(owner, coords, regionId, ratio);
-        s_preferStraightRamps = true;
-        return carved;
-    }
-
+    if (!carved) rng_ = originalRng;
     return carved;
 }
 
@@ -4292,6 +4307,10 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
     const int roll = rng_.RandomFloatRange(0, 5);         // 0x579630 sub_598030
     (void)roll;
     const int mask = CliffMask(cell);
+    // A flat placeholder has no native wall to stamp. Most cells of a dense
+    // plateau are still flat interior. Keep their original RNG draw, then
+    // skip hashing and both neighbouring artwork lookups.
+    if (!mask) return true;
 
     const int px = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int py = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);

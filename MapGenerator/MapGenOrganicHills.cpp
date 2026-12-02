@@ -158,6 +158,20 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     }
     std::vector<uint8_t> beach(area,0),cliffFlats(area,0),bridgeFlats(area,0);
     auto coastAndBridges = CaptureTerrainConnections();
+    // A wide or corner wet exit contains ordinary slope art between its
+    // native flanks. The ordinary solver must keep those exact tread frames
+    // as well as the visibly structural flanks. Match the committed edit
+    // against the live tile so an earlier legal refit never pins stale art.
+    for (const auto& contact : plateauWaterContacts_)
+        for (const auto& edit : contact.edits) {
+            const auto& tread=edit.result;
+            if (!tread.ramp || tread.tile!=rampBaseIndex_+tread.ramp-1) continue;
+            const auto at=coastAndBridges.cells.find(edit.at);
+            if (at==coastAndBridges.cells.end()) continue;
+            const auto& cell=at->second;
+            if (std::tie(cell.tile,cell.sub,cell.level,cell.ramp)==std::tie(tread.tile,tread.sub,tread.level,tread.ramp))
+                cliffFlats[edit.at.first+side*edit.at.second]=1;
+        }
     std::set<XY> crestRoutes;
     if (!primaryIslandRelief_.empty()) {
         std::set<int> surveyed;
@@ -369,6 +383,8 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     const double contourDetail = microOnly ? 0.0 : std::clamp((groundSpan - 96.0) / 60.0, 0.0, 1.0);
     const double bendSpan = std::clamp(1.45 * detailScale, 10.0, 21.0);
     const double edgeSpan = std::clamp(.64 * detailScale, 5.0, 9.0);
+    const bool fullHeight=baseLevel_==0 && globalOptions_.cliffDensity>0
+        && std::any_of(vertices.begin(),vertices.end(),[](const auto& vertex) {return vertex.original==kMaxTerrainLevel;});
     std::vector<int> reliefMin(vertices.size()),reliefMax(vertices.size());
     std::vector<uint8_t> cornerTreads(vertices.size(),0);
     if (!microOnly && !primaryIslandCornerTreads_.empty())
@@ -407,8 +423,8 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     }
     for(size_t i=0;i<vertices.size();++i) {
         auto& v=vertices[i];
-        const double wx=v.x*cs-v.y*sn+5*Noise(v.x/31.0,v.y/31.0,seed^0x71A3u);
-        const double wy=v.x*sn+v.y*cs+5*Noise(v.x/31.0,v.y/31.0,seed^0x52B1u);
+        const double wx=(v.x*cs-v.y*sn)+5*Noise(v.x/31.0,v.y/31.0,seed^0x71A3u);
+        const double wy=(v.x*sn+v.y*cs)+5*Noise(v.x/31.0,v.y/31.0,seed^0x52B1u);
         const double broad=Noise(wx/(64-34*amount),wy/(64-34*amount),seed^0xBB31u);
         const double middle=Noise(wx/(38-28*amount),wy/(38-28*amount),seed^0xA57u);
         double edgeX = wx, edgeY = wy;
@@ -454,6 +470,11 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         // The same vertex solver still pins shores, walls and approaches.
         if (!microOnly && baseLevel_ == 0 && v.original == 0)
             v.target = std::abs(v.target);
+        // At the top of a three-step landform the unavailable half of the
+        // wave becomes a hollow, as the unavailable hollow becomes a hill
+        // at level zero. Locked treads and existing low falls stay pinned.
+        if (!microOnly && fullHeight && v.original==kMaxTerrainLevel)
+            v.target=v.original-std::abs(v.target-v.original);
     }
     std::vector<int> limitedVertices;
     for (const auto& limit : viewLimits) {

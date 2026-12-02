@@ -23,13 +23,13 @@ namespace MapGeneratorGui
     internal sealed class MainForm : Form
     {
         // Order matches the tool's sliders: ore, slopes, vegetation, roads,
-        // water, highways, cliffs, connectivity, surface cover, wetness.
+        // water, highways, cliffs, connectivity, surface cover, wetness, terrain wave.
         private static readonly string[] SliderLabels =
         {
-            "矿物密度", "坡度密度", "植被密度", "小路密度",
-            "水密度", "公路密度", "悬崖密度", "连通性", "装饰地表", "湿润度"
+            "矿物密度", "斜坡密度", "植被密度", "小路密度",
+            "水密度", "公路密度", "悬崖密度", "连通性", "装饰地表", "湿润度", "地形波动"
         };
-        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50 };
+        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, 100 };
 
         private static readonly string[] LandNames = { "内陆", "群岛", "大岛屿", "组队岛屿", "随机" };
         private static readonly string[] LandValues =
@@ -87,7 +87,7 @@ namespace MapGeneratorGui
         private static readonly string[] SliderLabelsEn =
         {
             "Ore", "Slopes", "Vegetation", "Roads",
-            "Water", "Highways", "Cliffs", "Connectivity", "Surface cover", "Wetness"
+            "Water", "Highways", "Cliffs", "Connectivity", "Surface cover", "Wetness", "Terrain wave"
         };
         private static readonly string[] LandNamesEn = { "Inland", "Archipelago", "Large island", "Team islands", "Random" };
         private static readonly string[] TheaterNamesEn = { "Temperate", "Snow", "Random" };
@@ -1193,7 +1193,8 @@ namespace MapGeneratorGui
                 Cliffs = (int)_numbers[6].Value,
                 Connectivity = (int)_numbers[7].Value,
                 SurfaceDensity = (int)_numbers[8].Value,
-                Wetness = (int)_numbers[9].Value
+                Wetness = (int)_numbers[9].Value,
+                TerrainWave = (int)_numbers[10].Value
             };
             for (var i = 0; i < _randoms.Length; ++i)
                 settings.DensityRandom[i] = _randoms[i].Checked;
@@ -1606,7 +1607,7 @@ namespace MapGeneratorGui
                 + " · " + settings.Players + L(" 人", " players")
                 + L(" · 出生区 ", " · start area ") + settings.StartingArea;
             _mapInfoLines[1].Text = L("矿物 ", "Ore ") + settings.Ore
-                + L(" · 坡度 ", " · slopes ") + settings.Slopes
+                + L(" · 斜坡 ", " · slopes ") + settings.Slopes
                 + L(" · 植被 ", " · vegetation ") + settings.Vegetation
                 + L(" · 小路 ", " · roads ") + settings.Roads
                 + L(" · 水 ", " · water ") + settings.Water
@@ -1615,7 +1616,8 @@ namespace MapGeneratorGui
                 + L(" · 悬崖 ", " · cliffs ") + settings.Cliffs
                 + L(" · 连通 ", " · connectivity ") + settings.Connectivity
                 + L(" · 装饰地表 ", " · surface cover ") + settings.SurfaceDensity
-                + L(" · 湿润度 ", " · wetness ") + settings.Wetness;
+                + L(" · 湿润度 ", " · wetness ") + settings.Wetness
+                + L(" · 地形波动 ", " · terrain wave ") + settings.TerrainWave;
         }
 
         /// <summary>Short form of the failure for the state cell.</summary>

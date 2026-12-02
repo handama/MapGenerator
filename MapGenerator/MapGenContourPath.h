@@ -2,6 +2,7 @@
 #include "MapGenHillSurface.h"
 #include "MapGenCliffDetails.h"
 #include "MapGenLandformOutline.h"
+#include "MapGenMacroContour.h"
 #include "MapGenPathStyle.h"
 #include <algorithm>
 #include <cmath>
@@ -26,7 +27,7 @@ namespace MapGenContours
         return {corner.first + land[outward].first, corner.second + land[outward].second};
     }
 
-    inline std::vector<Point> LocalDetailPath(const std::vector<Point>& arc,uint32_t seed)
+    inline std::vector<Point> LocalDetailPath(const std::vector<Point>& arc,uint32_t seed,double gain=1.)
     {
         if(arc.size()!=7 && arc.size()!=9)return {};
         const auto a=arc.front(),b=arc.back();const int dx=b.first-a.first,dy=b.second-a.second;
@@ -44,6 +45,11 @@ namespace MapGenContours
             const int sign=v?(v==path.back().second?1:-1):(seed&1?1:-1);
             std::vector<Point> result;
             for(const auto p:path)result.emplace_back(a.first+p.first*tx+p.second*sign*nx,a.second+p.first*ty+p.second*sign*ny);
+            if (gain < 1. && std::any_of(result.begin(),result.end(),[&](Point p) {
+                return std::none_of(arc.begin(),arc.end(),[&](Point old) {
+                    return (std::max)(std::abs(p.first-old.first),std::abs(p.second-old.second))<=4.*gain;
+                });
+            })) continue;
             const auto style=MapGenPathStyle::Analyze(result);
             const double score=style.penalty/(std::max)(1,style.windows)
                 +MapGenHills::Hash(static_cast<int>(i),static_cast<int>(path.size()),seed)%1000/4000.0;
@@ -81,9 +87,10 @@ namespace MapGenContours
     // for a bay. A return needs a wide mouth and shoulder so that the cliff
     // TMP footprint does not erase it when the height contour is painted.
     inline std::vector<Point> Reroute(const std::vector<Point>& arc,uint32_t seed,bool back,int range=8,
-                                      bool changeBearing=false)
+                                      const MapGenLandformOutline::LocalVariation* variation=nullptr,double station=0.,double gain=1.)
     {
-        if(arc.size()<6)return {};
+        if(arc.size()<6 || gain==0.)return {};
+        if (!variation) range = static_cast<int>(std::lround(range * gain));
         const auto a=arc.front(),b=arc.back();const int dx=b.first-a.first,dy=b.second-a.second;
         const bool horizontal=std::abs(dx)>=std::abs(dy);
         const int tx=horizontal?(dx>0?1:-1):0,ty=horizontal?0:(dy>0?1:-1),nx=-ty,ny=tx;
@@ -116,20 +123,30 @@ namespace MapGenContours
                 else {walk(sy*nx,sy*ny,1);py+=sy;}
             }
         };
-        const int lead=u<8 || (changeBearing && u<12) ? 1 : 2;
-        if (changeBearing) {
+        const int lead=u<8 || (variation && u<12) ? 1 : 2;
+        if (variation) {
             if (u < 9) return {};
-            const auto chord = [&](int at) { return v * at / u; };
-            // Give the new bearing room to continue across the shoulder.
-            // A broad middle with uneven entry and exit lengths survives
-            // rasterizing without putting both bends on the same row.
-            const int turn = (std::min)(u - 6, 4 + static_cast<int>((seed >> 7) % 3));
-            const int shoulder = turn + (std::min)(u - turn - 4, 4 + static_cast<int>((seed >> 12) % 4));
-            const int leave = std::clamp(shoulder + (u - shoulder) / 2, shoulder + 2, u - 2);
-            walkTo(lead, chord(lead));
-            walkTo(turn, chord(turn) + depth * 2 / 3);
-            walkTo(shoulder, chord(shoulder) + depth);
-            walkTo(leave, chord(leave) + depth * (5 + static_cast<int>((seed >> 21) % 3)) / 8);
+            // The broad sweep changes the direction of the whole bank.
+            // Independent shoulders change curvature within the sweep. Both
+            // are measured in physical cells after projection onto the chord.
+            // Taper at the two retained ends so their existing landings fit.
+            const double length=std::hypot(u,v);
+            const double phase=(seed%251)*.27;
+            const double span=static_cast<double>(arc.size()-1);
+            const double phaseAtStart=variation->At(station).phase;
+            const double rate=(.69+((seed>>9)%23)*.01)*length/span;
+            const double amplitude=(std::min)(4.8,std::abs(depth)*.70);
+            const MapGenLandformOutline::BankProfile sweep(seed,gain);
+            for(int along=1;along<u && legal;++along) {
+                const double t=double(along)/u;
+                const double room=std::clamp((std::min)(t,1.-t)*length/4.,0.,1.);
+                const auto local=variation->At(station+t*span);
+                const double shoulder=MapGenLandformOutline::BankShoulder(phase+(local.phase-phaseAtStart)*rate,seed);
+                const double offset=local.gain*.45*depth*sweep.At(t)+amplitude*room*(local.amplitude*shoulder+.58*local.course);
+                walkTo(along,static_cast<int>(std::lround(v*t+offset)));
+            }
+            walkTo(u,v);
+            return legal && result.back()==b ? result : std::vector<Point>{};
         } else if(back && u >= 10 && range >= 6) {
             walkTo(lead,0);
             const int reverse=2+static_cast<int>((seed>>7)%5);
@@ -156,7 +173,7 @@ namespace MapGenContours
             const int samples=(std::max)(12,3*(u+std::abs(v)+std::abs(depth)));
             const int family=(seed>>10)%3;
             const double skew=((seed>>16)%61-30.0)/100.0;
-            const MapGenLandformOutline::BankProfile profile(seed);
+            const MapGenLandformOutline::BankProfile profile(seed,gain);
             for(int i=1;i<samples && legal;++i) {
                 const double t=static_cast<double>(i)/samples;
                 double bend;
@@ -281,22 +298,158 @@ namespace MapGenContours
 
     struct CliffHeadingBends { int reaches = 0, paths = 0, shaped = 0, raster = 0, fitted = 0; };
 
+    // Only cells inside the swept polygon can change. Equal four-neighbour
+    // connectivity between all unchanged boundary cells of a crop therefore
+    // preserves connectivity in the entire map. Count interior components as
+    // well: an isolated pond or a detached high point has no boundary cells.
+    // The one-cell halo keeps all changed cells strictly inside the crop.
+    inline std::vector<int> RimConnectivity(const std::vector<uint8_t>& grid,int width,int height)
+    {
+        std::vector<int> labels(grid.size(),-1), queue, signature;
+        std::array<int,2> interior{};
+        for(int start=0;start<static_cast<int>(grid.size());++start) {
+            if(labels[start]>=0) continue;
+            int border=-1;
+            queue.assign(1,start);
+            labels[start]=start;
+            for(size_t i=0;i<queue.size();++i) {
+                const int at=queue[i], x=at%width, y=at/width;
+                if(x==0 || x+1==width || y==0 || y+1==height)
+                    border=border<0 ? at : (std::min)(at,border);
+                const auto offer=[&](int peer) {
+                    if(labels[peer]<0 && grid[peer]==grid[at]) {labels[peer]=start;queue.push_back(peer);}
+                };
+                if(x>0) offer(at-1);
+                if(x+1<width) offer(at+1);
+                if(y>0) offer(at-width);
+                if(y+1<height) offer(at+width);
+            }
+            if(border<0) ++interior[grid[start]];
+            for(const int at:queue) labels[at]=border<0 ? start : border;
+        }
+        for(int y=0;y<height;++y) for(int x=0;x<width;++x)
+            if(!x || !y || x+1==width || y+1==height) signature.push_back(labels[x+y*width]);
+        signature.insert(signature.end(),interior.begin(),interior.end());
+        return signature;
+    }
+
+    inline bool ApplyRimArc(std::set<Point>& cells,const std::vector<Point>& arc,const std::vector<Point>& path,
+        const std::function<bool(Point,bool)>& editable,size_t minimum,size_t maximum)
+    {
+        auto polygon=arc;
+        polygon.insert(polygon.end(),path.rbegin(),path.rend());
+        auto [left,top]=polygon.front();
+        int right=left,bottom=top;
+        for(const auto& p:polygon) {
+            left=(std::min)(left,p.first); right=(std::max)(right,p.first);
+            top=(std::min)(top,p.second); bottom=(std::max)(bottom,p.second);
+        }
+        const int width=right-left+2,height=bottom-top+2;
+        --left; --top;
+        std::vector<uint8_t> old(width*height);
+        for(int i=0;i<width*height;++i) old[i]=cells.count({left+i%width,top+i/width})!=0;
+        auto draft=old;
+        int delta=0,blocked=0;
+        std::vector<int> changed;
+        for(int y=1;y+1<height;++y) for(int x=1;x+1<width;++x) {
+            const Point p{left+x,top+y};
+            if(!Inside(polygon,p.first+.5,p.second+.5)) continue;
+            const int at=x+y*width;
+            if(editable && !editable(p,!old[at])) {++blocked; continue;}
+            draft[at]^=1; delta+=draft[at] ? 1 : -1;
+            changed.push_back(at);
+        }
+        const auto size=static_cast<int>(cells.size())+delta;
+        if(changed.empty() || 3*blocked>static_cast<int>(changed.size())
+            || size<static_cast<int>(minimum) || size>static_cast<int>(maximum)) return false;
+        for(const int at:changed) for(const int p:{at,at-1,at+1,at-width,at+width}) {
+            if(!draft[p]) continue;
+            // A halo cell can have support outside the crop. Compare lost
+            // support there against the original live surface on all sides.
+            const int x=left+p%width,y=top+p/width;
+            int before=0,after=0;
+            for(const Point d:{Point{0,-1},Point{1,0},Point{0,1},Point{-1,0}}) {
+                const int px=x+d.first-left,py=y+d.second-top;
+                if(px>=0 && px<width && py>=0 && py<height) {
+                    before+=old[px+py*width]; after+=draft[px+py*width];
+                } else if(cells.count({x+d.first,y+d.second})) {++before;++after;}
+            }
+            if(after<2 && (!old[p] || before>=2)) return false;
+        }
+        if(RimConnectivity(old,width,height)!=RimConnectivity(draft,width,height)) return false;
+        for(const int i:changed) {
+            Point p{left+i%width,top+i/width};
+            if(draft[i]) cells.insert(p); else cells.erase(p);
+        }
+        return true;
+    }
+
+    // Fit an allocated rim before drawing native images. A survey of the
+    // actual unit edges gives a station as well as a physical fit score.
+    // Rounded XY can belong to another (close, parallel) side of a neck.
+    // Keeping the station associates each offer with its own side.
+    inline std::vector<MapGenPathStyle::CliffHeadingReach> RankedRimReaches(const std::vector<Point>& rim)
+    {
+        struct Site { size_t center; int span; double severity; };
+        const int count=static_cast<int>(rim.size());
+        const std::vector<MapGenMacroContour::Point> line(rim.begin(),rim.end());
+        std::vector<Site> peaks(count,Site{0,0,0});
+        MapGenMacroContour::SurveyStations(line,true,[&](double,double,int span,double severity,double station) {
+            if(!MapGenMacroContour::PlausibleFit(severity,span)) return;
+            const size_t center=static_cast<size_t>(std::lround(station))%count;
+            if(severity>peaks[center].severity)
+                peaks[center]={center,span,severity};
+        });
+        std::sort(peaks.begin(),peaks.end(),[](const Site& a,const Site& b) {
+            return a.severity!=b.severity ? a.severity>b.severity : a.center<b.center;
+        });
+        std::vector<MapGenPathStyle::CliffHeadingReach> reaches;
+        std::vector<bool> claimed(count);
+        for(const auto& site:peaks) {
+            if(!site.severity) break;
+            if(claimed[site.center]) continue;
+            // A long elbow owns both arms in the ranking. Its raster edit
+            // is centered at the shared pivot and leaves room for neighbours.
+            const size_t span=(std::min)(size_t(count-1),size_t(std::clamp(site.span,16,32)));
+            const size_t first=(site.center+count-span/2)%count;
+            reaches.push_back({first,first+span,double(site.span),false});
+            for(size_t i=0;i<=span/2;++i) claimed[(site.center+count-span/4+i)%count]=true;
+        }
+        return reaches;
+    }
+
     // Plan bends in the height mask while both sides of its rim are free.
     // Use one contour survey; subsequent edits can only claim separate arcs.
     inline CliffHeadingBends ShapeCliffHeadings(std::set<Point>& cells, uint32_t seed, size_t minimumArea,
-        const std::function<bool(Point, bool)>& canChange, int turnLimit = 3, int proposalLimit = 0)
+        const std::function<bool(Point, bool)>& canChange, int turnLimit = 12, int proposalLimit = 0,MapGenControls::WaveRange wave=1.)
     {
+        if (wave.base == 0.) return {};
         std::set<Point> vertices;
         auto rim = OutsideRim(cells, &vertices);
         if (rim.empty()) return {};
         std::rotate(rim.begin(), rim.begin() + seed % rim.size(), rim.end());
-        auto reaches = MapGenPathStyle::CliffHeadingReaches(rim,true,true);
-        std::vector<MapGenPathStyle::Detail::Point> outline(rim.begin(), rim.end());
-        outline.push_back(outline.front());
-        MapGenPathStyle::ForEachContourDirectionRun(outline, true, [&](size_t first, size_t last, double length) {
-            if (length <= MapGenPathStyle::NativeCliffDirectionLimit) return;
-            reaches.push_back({first, last, length});
-        });
+        auto reaches = RankedRimReaches(rim);
+        const size_t defectCount=reaches.size();
+        const size_t count=rim.size();
+        const MapGenLandformOutline::LocalVariation variation(seed,static_cast<double>(count),wave);
+        // In an active part of the material field, the early height mask may
+        // shape a run even if it had no defect. Calm parts do not compete for
+        // this work. Off-grid starts and unequal intervals avoid placing the
+        // same bend every ten or twenty cells. Measured defects go first.
+        for(size_t pos=seed%19;count>=45 && pos<count;) {
+            const auto roll=MapGenHills::Hash(static_cast<int>(pos),17,seed);
+            size_t span=19+(roll>>9)%12;
+            const auto a=variation.At(double(pos)),b=variation.At(pos+.6*span);
+            if(a.Activity()>.65 && b.Activity()>.6) {
+                // Keep an active belt within one continuous editable arc.
+                // Two unrelated short replacements have four fixed ends and
+                // commonly force a brief return to the original heading.
+                if(variation.At(pos+span).Activity()>.62 && variation.At(pos+span+9).Activity()>.62)
+                    span+=11+(roll>>22)%10;
+                reaches.push_back({pos,pos+span,double(span),true});
+            }
+            pos+=17+(roll>>17)%20;
+        }
         if (reaches.empty()) return {};
         // The provisional player sites can seed more than one height
         // component. Refit the component that owns the surveyed rim;
@@ -314,20 +467,29 @@ namespace MapGenContours
         const auto eligible = [&](Point at, bool raise) {
             return !other.count(at) && (!canChange || canChange(at, raise));
         };
-        const size_t count = rim.size(), area = crest.size();
+        const size_t area = crest.size();
+        MapGenMacroContour::NativeChain liveRim;
+        liveRim.closed=true;
+        liveRim.points.assign(rim.begin(),rim.end());
         const size_t allowance = area / 10;
-        const int maximumTurns = std::clamp(1+static_cast<int>(count / 155),1,turnLimit);
+        const int maximumTurns = std::clamp(1+static_cast<int>(count / 32),1,turnLimit);
         std::vector<uint8_t> edited(count);
         CliffHeadingBends result{static_cast<int>(reaches.size())};
         int considered = 0;
-        for (const auto& reach : reaches) {
+        for (size_t n=0;n<reaches.size();++n) {
+            const auto& reach=reaches[n];
+            const bool optional=n>=defectCount;
             if (result.fitted >= maximumTurns) break;
             if (proposalLimit && considered++ == proposalLimit) break;
             const uint32_t salt = MapGenHills::Hash(rim[reach.first % count].first, rim[reach.first % count].second, seed);
+            const double gain = variation.At(static_cast<double>(reach.first)).gain;
+            // The local wave bounds deformation. Measured defects always get
+            // their attempt. Optional reaches already passed the activity test.
             const size_t padding = reach.length < MapGenPathStyle::CliffHeadingMinimum ? 4 : 2;
             const auto start = (reach.first + count - padding) % count;
+            const size_t maxSpan=optional ? reach.last-reach.first+2*padding : 25+(salt>>24)%8;
             const size_t segments = (std::min)(count - 1, std::clamp(reach.last - reach.first + 2 * padding,
-                size_t{16}, static_cast<size_t>(25 + (salt >> 24) % 8)));
+                size_t{16}, maxSpan));
             std::vector<Point> arc;
             bool overlaps = false;
             for (size_t i = 0; i <= segments; ++i) {
@@ -338,33 +500,31 @@ namespace MapGenContours
             if (overlaps) continue;
             const std::set<Point> reusable(arc.begin(), arc.end());
             const int maximumDepth = reach.medium ? 6 + (salt >> 7) % 3 : 8 + (salt >> 7) % 4;
-            const auto original = MapGenPathStyle::Analyze(arc, 14);
-            for (int trial = 0; trial < 6; ++trial) {
+            const std::vector<MapGenMacroContour::Point> oldLine(arc.begin(),arc.end());
+            const auto location=MapGenMacroContour::Locate(liveRim,oldLine);
+            if(location.first<0) continue;
+            const auto shoulders=MapGenMacroContour::Context(liveRim,location,(std::max)(40.,reach.length));
+            const auto center=arc[arc.size()/2];
+            const auto riskOf=[&](const std::vector<Point>& candidate) {
+                const std::vector<MapGenMacroContour::Point> line(candidate.begin(),candidate.end());
+                return MapGenMacroContour::MeasureEdit(shoulders,line,center);
+            };
+            const auto original=riskOf(arc);
+            for (int trial = 0; trial < (optional ? 2 : 6); ++trial) {
                 const auto rank = (MapGenHills::Hash(trial, maximumDepth, salt) & ~1u) | ((salt + trial) & 1u);
-                const auto path = Reroute(arc, rank, false, maximumDepth - 3 * (trial / 2), true);
+                const auto path = Reroute(arc, rank, false, maximumDepth - 3 * (trial / 2), &variation, static_cast<double>(start),gain);
                 if (path.empty() || std::any_of(path.begin() + 1, path.end() - 1, [&](Point at) {
                     return vertices.count(at) && !reusable.count(at);
                 })) continue;
                 ++result.paths;
-                const auto changed = MapGenPathStyle::Analyze(path, 14);
-                if (changed.lateral < original.lateral + .5) continue;
-                if (reach.medium) {
-                    // A short indentation can have more local turns and
-                    // still put the rest of this reach on the same line.
-                    const auto straightLength = [](const std::vector<Point>& candidate) {
-                        double length = 0;
-                        for (const auto& window : MapGenPathStyle::CliffHeadingReaches(candidate,false,true))
-                            length += window.length;
-                        return length;
-                    };
-                    if (straightLength(path) >= straightLength(arc)) continue;
-                }
+                const auto changed=riskOf(path);
+                if (original.peak>0. && !changed.Improves(original)) continue;
+                if (original.peak==0. && (!optional || changed.peak>0.)) continue;
                 ++result.shaped;
-                auto next = ReplaceContourArc(crest, arc, path, eligible, true, true);
-                result.raster += !next.empty();
-                if (next.empty() || next.size() + other.size() < minimumArea || next.size() < area - allowance
-                    || next.size() > area + allowance) continue;
-                crest.swap(next);
+                const size_t minimum=(std::max)(area-allowance,minimumArea-(std::min)(other.size(),minimumArea));
+                if(!ApplyRimArc(crest,arc,path,eligible,minimum,area+allowance)) continue;
+                MapGenMacroContour::Replace(liveRim,location,{path.begin(),path.end()});
+                ++result.raster;
                 for (size_t i = 0; i <= segments; ++i) edited[(start + i) % count] = 1;
                 vertices.insert(path.begin(), path.end());
                 ++result.fitted;
@@ -378,9 +538,9 @@ namespace MapGenContours
         return result;
     }
 
-    inline bool VaryCells(std::set<Point>& cells,uint32_t seed)
+    inline bool VaryCells(std::set<Point>& cells,uint32_t seed,double gain=1.)
     {
-        if(cells.size()<20)return false;
+        if(cells.size()<20 || !MapGenLandformOutline::WaveSite(seed,gain))return false;
         std::set<Point> edgeVertices;
         auto boundary = OutsideRim(cells,&edgeVertices,true);
         if (boundary.size() < 8) return false;
@@ -399,7 +559,7 @@ namespace MapGenContours
             const int span=static_cast<int>(boundary.size())-6;
             const int begin = rank % span, length = (std::min)(20, static_cast<int>(boundary.size())-begin-1);
             std::vector<Point> arc(boundary.begin()+begin,boundary.begin()+begin+length+1);
-            const auto path=Reroute(arc,rank,rank%100<45,attempt<4?8:4);if(path.empty())continue;
+            const auto path=Reroute(arc,rank,rank%100<45,attempt<4?8:4,nullptr,0.,gain);if(path.empty())continue;
             std::set<Point> reusable(arc.begin(),arc.end());bool clear=true;
             for(size_t k=1;k+1<path.size();++k)if(edgeVertices.count(path[k]) && !reusable.count(path[k]))clear=false;
             if(!clear)continue;

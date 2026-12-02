@@ -5,16 +5,20 @@
 #include "MapGenDryCliffPath.h"
 #include "MapGenHillSurface.h"
 #include "MapGenPathStyle.h"
+#include "MapGenMacroContour.h"
 #include "MapGenRoadConnections.h"
 #include "MapGenWoodBridges.h"
 #include "MapGenHighwayGeometry.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <iomanip>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <functional>
 #include <unordered_map>
@@ -268,13 +272,25 @@ namespace MapGenConnections
         return limits;
     }
 
-    std::pair<int, int> RampEdgeLevels(int level, int ramp, int direction)
+    // Shared edges use the same world order on both cells (west to east or
+    // north to south). Preserve it when comparing the direction of a slope.
+    static std::pair<int,int> OrderedRampEdge(int ramp, int direction)
     {
-        if (ramp <= 0 || ramp >= 19) return {level, level};
+        if (ramp <= 0 || ramp >= 19) return {0, 0};
         constexpr int edges[4][2] = {{0,1}, {1,2}, {3,2}, {0,3}};
         const auto& corners = MapGenHills::Corners[ramp];
-        const int a = level + corners[edges[direction][0]], b = level + corners[edges[direction][1]];
-        return {(std::min)(a, b), (std::max)(a, b)};
+        return {corners[edges[direction][0]], corners[edges[direction][1]]};
+    }
+
+    std::pair<int, int> RampEdgeLevels(int level, int ramp, int direction)
+    {
+        const auto [a,b] = OrderedRampEdge(ramp,direction);
+        return {level+(std::min)(a,b), level+(std::max)(a,b)};
+    }
+
+    bool IsUnpaintedHeightEdge(const Snapshot& scene, const Cell& first, const Cell& second)
+    {
+        return UnpaintedFlatEdge(scene.shapes,first,second);
     }
 
     bool HasUnpaintedHeightEdge(const Snapshot& scene, XY at)
@@ -283,7 +299,7 @@ namespace MapGenConnections
         if (a == scene.cells.end() || a->second.ramp) return false;
         for (int dir : {1, 2}) {
             const auto b = scene.cells.find({at.first + dx[dir], at.second + dy[dir]});
-            if (b != scene.cells.end() && UnpaintedFlatEdge(scene.shapes, a->second, b->second)) return true;
+            if (b != scene.cells.end() && IsUnpaintedHeightEdge(scene,a->second,b->second)) return true;
         }
         return false;
     }
@@ -324,6 +340,53 @@ namespace MapGenConnections
             const auto next = scene.cells.find({at.first + dx[dir], at.second + dy[dir]});
             if (next == scene.cells.end() || next->second.level != level) continue;
             if (includeReefs ? CellKind(scene, next->second) == Kind::Water : OrdinaryWater(scene, next->second)) return true;
+        }
+        return false;
+    }
+
+    static bool ShoreWaterFaces(const Shape& shape, const Frame& frame, int direction)
+    {
+        if (shape.kind != Kind::Shore || shape.ports.size() != 2) return false;
+        const auto wet = [](const Frame& part) { return part.terrain == 9 || part.terrain == 10; };
+        if (!wet(frame)) return false;
+        const int x = frame.x + dx[direction], y = frame.y + dy[direction];
+        if (x >= 0 && x < shape.width && y >= 0 && y < shape.height) return false;
+        if (frame.terrain == 9) return true;
+
+        const auto& first = shape.ports[0];
+        const auto& last = shape.ports[1];
+        const auto waterSide = [](const Port& port) {
+            if (port.dir % 2) return port.side == 1 ? 2 : 0;
+            return port.side == 1 ? 1 : 3;
+        };
+        if (direction != waterSide(first) && direction != waterSide(last)) return false;
+        const bool straight = first.dir == (last.dir ^ 2)
+            && first.side == last.side && (first.dir % 2 ? first.y == last.y : first.x == last.x);
+        // A mixed corner needs a second same-level wet frame along the edge.
+        return straight || std::any_of(shape.frames.begin(), shape.frames.end(), [&](const Frame& other) {
+            return wet(other) && other.z == frame.z && (direction % 2
+                ? other.x == frame.x && std::abs(other.y - frame.y) == 1
+                : other.y == frame.y && std::abs(other.x - frame.x) == 1);
+        });
+    }
+
+    static bool TouchesNativeShoreWaterSide(const Snapshot& scene, XY at, int level)
+    {
+        for (int dir = 0; dir < 4; ++dir) {
+            const XY next{at.first + dx[dir], at.second + dy[dir]};
+            const auto cell = scene.cells.find(next);
+            if (cell == scene.cells.end() || cell->second.level != level) continue;
+            const auto art = scene.shapes.find(cell->second.tile);
+            if (art == scene.shapes.end() || art->second.kind != Kind::Shore) continue;
+            const auto* frame = FindFrame(art->second, cell->second.sub);
+            if (!frame || !ShoreWaterFaces(art->second, *frame, dir ^ 2)) continue;
+            const XY anchor{next.first - frame->x, next.second - frame->y};
+            const int datum = level - frame->z;
+            if (std::all_of(art->second.frames.begin(), art->second.frames.end(), [&](const Frame& part) {
+                const auto peer = scene.cells.find({anchor.first + part.x, anchor.second + part.y});
+                return peer != scene.cells.end() && peer->second.tile == cell->second.tile
+                    && peer->second.sub == part.sub && peer->second.level == datum + part.z;
+            })) return true;
         }
         return false;
     }
@@ -1288,7 +1351,8 @@ namespace MapGenConnections
             if (!IsCliffBackCovered(scene,at)) { ++entry; continue; }
             // Reef art is placed after beach painting. It changes naval
             // passability but the adjoining ground is still under the cliff.
-            bool keepClear = TouchesWater(scene, at, cell.level, true);
+            bool keepClear = TouchesWater(scene, at, cell.level, true)
+                || (use == ShoreApronUse::Paint && TouchesNativeShoreWaterSide(scene, at, cell.level));
             if (!keepClear && use == ShoreApronUse::Paint) {
                 auto known = closedWetCoast.find(at);
                 if (known == closedWetCoast.end()) {
@@ -1509,16 +1573,250 @@ namespace MapGenConnections
         return false;
     }
 
+    struct RampContour {
+        std::array<const Placement*,2> flanks;
+        std::array<Port,2> ends; // World-space cliff ports. A corner can change the visible cliff side.
+        std::vector<XY> centers; // First/last belong to the flanks; all others are actual +2 tread cells.
+    };
+
+    // The audit keeps placements sorted by anchor and tile. Both hard
+    // validation and contour tracing use the same split-flank pairing rule.
+    static const Placement* CompleteRampMate(const std::vector<Placement>& pieces, const Placement& p,
+                                             int slot, RampMateOffset mate)
+    {
+        const Anchor anchor{p.x+mate.x,p.y+mate.y,p.tile+mate.slot-slot};
+        const auto found = std::lower_bound(pieces.begin(),pieces.end(),anchor,
+            [](const Placement& part,const Anchor& key) { return std::tie(part.x,part.y,part.tile)<key; });
+        if (found == pieces.end() || std::tie(found->x,found->y,found->tile) != anchor
+            || found->datum != p.datum || !found->complete) return nullptr;
+        return &*found;
+    }
+
+    static std::vector<RampContour> CollectRampContours(const Snapshot& scene,
+        const std::vector<Placement>& images, int datum = -1)
+    {
+        struct Flank { const Placement* piece; Port port; XY center; int slope, hand; };
+        std::vector<Flank> flanks;
+        std::map<XY,int> byCenter;
+        for (const auto& piece : images) {
+            const auto& shape = scene.shapes.at(piece.tile);
+            if (!piece.complete || shape.kind != Kind::Ramp || (datum>=0 && datum!=piece.datum)) continue;
+            const auto port = std::find_if(shape.ports.begin(),shape.ports.end(),
+                [](const Port& p) { return p.domain == Domain::Cliff; });
+            if (port == shape.ports.end()) continue;
+            const auto* inner = &piece;
+            const auto mate = RampMate(shape.slot);
+            if (mate.slot) {
+                // On R7/R10 the external cliff port and the +2 frame are on
+                // different TMPs. Both halves must belong to this assembly.
+                inner = CompleteRampMate(images,piece,shape.slot,mate);
+                if (!inner) continue;
+            }
+            for (const auto& f : scene.shapes.at(inner->tile).frames) {
+                if (f.z != 2 || f.ramp < 1 || f.ramp > 4) continue;
+                const XY at{inner->x+f.x,inner->y+f.y};
+                const auto cell = scene.cells.find(at);
+                if (cell == scene.cells.end() || cell->second.tile != inner->tile || cell->second.sub != f.sub
+                    || cell->second.level != piece.datum+2 || BuildingSlope(scene,scene.shapes,cell->second) != f.ramp) continue;
+                Port outer = *port;
+                outer.x += piece.x; outer.y += piece.y; outer.datum += piece.datum;
+                const auto& z = MapGenHills::Corners[f.ramp];
+                const int inward = outer.dir^2;
+                const int hand = dx[inward]*(z[3]-z[0])-dy[inward]*(z[1]-z[0]);
+                if (!hand) continue;
+                const auto [it,unique] = byCenter.emplace(at,static_cast<int>(flanks.size()));
+                if (!unique) it->second = -1;
+                flanks.push_back({&piece,outer,at,f.ramp,hand});
+            }
+        }
+
+        std::vector<RampContour> result;
+        for (int id = 0; id < static_cast<int>(flanks.size()); ++id) {
+            const auto& first = flanks[id];
+            if (byCenter.at(first.center) != id) continue;
+            const int target = first.piece->datum+2;
+            const auto profile = [](int level, int slope, int side) -> XY {
+                const auto [a,b] = OrderedRampEdge(slope,side);
+                return {level+a,level+b};
+            };
+            // Use the surface at target+1/2 to identify the two edges of
+            // the same grade. The exported vertices are *cell centers* at
+            // target, never these auxiliary edge crossings.
+            const auto crosses = [target](XY edge) {
+                return (edge.first <= target) != (edge.second <= target);
+            };
+            int dir = first.port.dir^2, slope = first.slope, level = target;
+            XY at = first.center;
+            std::vector<XY> centers{at};
+            std::set<XY> visited{at};
+            for (;;) {
+                const auto edge = profile(level,slope,dir);
+                if (!crosses(edge)) break;
+                at = {at.first+dx[dir],at.second+dy[dir]};
+                if (!visited.insert(at).second) break;
+                const auto end = byCenter.find(at);
+                if (end != byCenter.end()) {
+                    // Canonical endpoint order emits each reversible crossing once.
+                    if (end->second <= id) break;
+                    const auto& other = flanks[end->second];
+                    if (other.port.dir == dir && first.hand == -other.hand && first.piece->datum == other.piece->datum
+                        && profile(target,other.slope,dir^2) == edge) {
+                        centers.push_back(at);
+                        result.push_back({{first.piece,other.piece},{first.port,other.port},std::move(centers)});
+                    }
+                    break;
+                }
+                const auto cell = scene.cells.find(at);
+                if (cell == scene.cells.end() || CellKind(scene,cell->second) != Kind::Ground) break;
+                level = cell->second.level;
+                slope = BuildingSlope(scene,scene.shapes,cell->second);
+                const int entry = dir^2;
+                if (profile(level,slope,entry) != edge) break;
+                // A two-level TMP based at target-1 can carry the surface
+                // between diagonally adjacent target cells. Traverse it to
+                // prove continuity but leave it out of the centerline.
+                if (level == target) centers.push_back(at);
+                int exit = -1;
+                for (int side = 0; side < 4; ++side) if (side != entry) {
+                    if (crosses(profile(level,slope,side))) {
+                        if (exit >= 0) { exit = -1; break; }
+                        exit = side;
+                    }
+                }
+                if (exit < 0) break;
+                dir = exit;
+            }
+        }
+        return result;
+    }
+
+    std::vector<std::pair<size_t,size_t>> NativeRampPairs(const Snapshot& scene,
+        const std::vector<Placement>& images, int datum)
+    {
+        std::vector<std::pair<size_t,size_t>> pairs;
+        for (const auto& ramp : CollectRampContours(scene,images,datum))
+            pairs.emplace_back(ramp.flanks[0]-images.data(),ramp.flanks[1]-images.data());
+        return pairs;
+    }
+
+    bool NativeCliffRampsSpaced(const Snapshot& scene, const Audit& audit, int datum,
+        int minimumSpacing, const std::vector<Placement>& changed)
+    {
+        const auto ramps = CollectRampContours(scene, audit.pieces, datum);
+        if (ramps.size() < 2) return true;
+
+        std::vector<size_t> roots(audit.pieces.size());
+        for (size_t i = 0; i < roots.size(); ++i) roots[i] = i;
+        const auto root = [&](size_t i) {
+            while (roots[i] != i) {
+                roots[i] = roots[roots[i]];
+                i = roots[i];
+            }
+            return i;
+        };
+        const auto join = [&](size_t a, size_t b) { roots[root(a)] = root(b); };
+        const auto id = [&](const Placement* p) { return static_cast<size_t>(p - audit.pieces.data()); };
+        for (const auto& ramp : ramps) join(id(ramp.flanks[0]), id(ramp.flanks[1]));
+
+        using End = std::pair<const Placement*, Port>;
+        std::multimap<Key, End> ports;
+        const auto key = [](const Port& p) { return Key{p.x,p.y,p.dir,p.side,p.datum,p.domain}; };
+        for (const auto& p : audit.pieces) {
+            if (!p.complete || p.datum != datum) continue;
+            const auto& shape = scene.shapes.at(p.tile);
+            for (auto end : shape.ports) {
+                if (end.domain != Domain::Cliff) continue;
+                end.x += p.x;
+                end.y += p.y;
+                end.datum += p.datum;
+                Port peer = end;
+                peer.x += dx[end.dir];
+                peer.y += dy[end.dir];
+                peer.dir ^= 2;
+                const auto mates = ports.equal_range(key(peer));
+                for (auto it = mates.first; it != mates.second; ++it) {
+                    const auto& [other, port] = it->second;
+                    if (CompatibleCliffPorts(shape, end, scene.shapes.at(other->tile), port))
+                        join(id(&p), id(other));
+                }
+                ports.emplace(key(end), End{&p,end});
+            }
+        }
+
+        const auto wasChanged = [&](const RampContour& ramp) {
+            return changed.empty() || std::any_of(changed.begin(), changed.end(), [&](const Placement& p) {
+                return std::any_of(ramp.flanks.begin(), ramp.flanks.end(), [&](const Placement* flank) {
+                    return std::tie(p.x,p.y,p.tile,p.datum) == std::tie(flank->x,flank->y,flank->tile,flank->datum);
+                });
+            });
+        };
+        for (size_t i = 0; i < ramps.size(); ++i) for (size_t j = 0; j < i; ++j) {
+            const auto& a = ramps[i];
+            const auto& b = ramps[j];
+            if (root(id(a.flanks[0])) != root(id(b.flanks[0])) || (!wasChanged(a) && !wasChanged(b))) continue;
+            for (const auto p : a.centers) for (const auto q : b.centers)
+                if (std::abs(p.first-q.first)+std::abs(p.second-q.second) < minimumSpacing) return false;
+        }
+        return true;
+    }
+
+    bool NewNativeCliffRampsSpaced(const Snapshot& original, const Snapshot& draft, const Audit& audit,
+        int minimumSpacing)
+    {
+        std::map<int,std::vector<Placement>> additions;
+        for (const auto& p : audit.pieces) {
+            if (!p.complete) continue;
+            const auto& shape = draft.shapes.at(p.tile);
+            if (shape.kind != Kind::Ramp) continue;
+            if (std::any_of(shape.frames.begin(),shape.frames.end(),[&](const Frame& f) {
+                const auto old = original.cells.find({p.x+f.x,p.y+f.y});
+                return old == original.cells.end() || old->second.tile != p.tile
+                    || old->second.sub != f.sub || old->second.level != p.datum+f.z;
+            })) additions[p.datum].push_back(p);
+        }
+        return std::all_of(additions.begin(),additions.end(),[&](const auto& entry) {
+            return NativeCliffRampsSpaced(draft,audit,entry.first,minimumSpacing,entry.second);
+        });
+    }
+
+    #include "MapGenShoreLandmarkSamples.inl"
+
+    struct ShoreLandmarkTrace {
+        const XY* points = nullptr; // Doubled local X/Y, including both native port centers.
+        size_t count = 0;
+        size_t InteriorCount() const { return count ? count-2 : 0; }
+    };
+
+    static ShoreLandmarkTrace LandmarkTrace(const Shape& shape)
+    {
+        if (shape.kind != Kind::Shore || shape.slot < 41 || shape.ports.size() != 2) return {};
+        ShoreLandmarkTrace trace;
+        if (shape.slot == 41 && shape.width == 6 && shape.height == 4)
+            trace = shape.snowShoreArt ? ShoreLandmarkTrace{snowShore41,std::size(snowShore41)}
+                                      : ShoreLandmarkTrace{temperateShore41,std::size(temperateShore41)};
+        if (shape.slot == 42 && shape.width == 9 && shape.height == 5)
+            trace = shape.snowShoreArt ? ShoreLandmarkTrace{snowShore42,std::size(snowShore42)}
+                                      : ShoreLandmarkTrace{temperateShore42,std::size(temperateShore42)};
+        if (!trace.count) return {};
+        const auto center=[](const Port& p) { return XY{2*p.x+dx[p.dir],2*p.y+dy[p.dir]}; };
+        const XY a=center(shape.ports[0]), b=center(shape.ports[1]);
+        const XY first=trace.points[0], last=trace.points[trace.count-1];
+        return ((a==first && b==last) || (a==last && b==first)) ? trace : ShoreLandmarkTrace{};
+    }
+
     template<class Visit>
-    static void WalkNativeContours(const Snapshot& scene, const Audit& audit, Domain domain, Visit visit)
+    static void WalkNativeContours(const Snapshot& scene, const Audit& audit, Domain domain, Visit visit,
+                                   const std::vector<RampContour>* ramps = nullptr, bool waterCoast = false,
+                                   bool traceLandmarks = false)
     {
         using End = std::pair<int, int>;
         struct Node {
             const Shape* shape;
             const Placement* piece;
             std::array<Port, 2> ends;
-            int geometry;
+            int geometry; // Ramp crossings carry measured points, not a repeated native-art family.
             std::array<End, 2> mates{End{-1, -1}, End{-1, -1}};
+            const RampContour* ramp = nullptr;
         };
         struct ContourArt {
             const Shape* shape = nullptr;
@@ -1535,6 +1833,40 @@ namespace MapGenConnections
         for (const auto& piece : audit.pieces)
         {
             if (!piece.complete) continue;
+            const auto& original = scene.shapes.at(piece.tile);
+            if (waterCoast && original.kind == Kind::WaterBridge) {
+                // A shallow native bridge carries two independent banks.
+                for (int side : {1,2}) {
+                    std::array<Port,2> ends{};
+                    int count = 0;
+                    for (auto p : original.ports) {
+                        if (p.domain != domain || p.side != side) continue;
+                        p.x += piece.x;
+                        p.y += piece.y;
+                        p.datum += piece.datum;
+                        if (count < 2) ends[count] = p;
+                        ++count;
+                    }
+                    if (count == 2) nodes.push_back({&original,&piece,ends,-1});
+                }
+                continue;
+            }
+            if (waterCoast && original.kind == Kind::WaterCliff) {
+                // A mixed end image joins an ordinary beach to the wet
+                // side of the cliff. Its dry cliff port is a different path.
+                std::array<Port,2> ends{};
+                int count = 0;
+                for (auto p : original.ports) {
+                    if (p.domain != Domain::Shore && CliffMaterial(original,p) != 2) continue;
+                    p.x += piece.x;
+                    p.y += piece.y;
+                    p.datum += piece.datum;
+                    if (count < 2) ends[count] = p;
+                    ++count;
+                }
+                if (count == 2) nodes.push_back({&original,&piece,ends,-1});
+                continue;
+            }
             const auto [found, inserted] = artByTile.try_emplace(piece.tile);
             auto& art = found->second;
             if (inserted) {
@@ -1573,6 +1905,14 @@ namespace MapGenConnections
             })) continue;
             nodes.push_back(std::move(node));
         }
+        if (ramps) for (const auto& ramp : *ramps) {
+            Node node{&scene.shapes.at(ramp.flanks[0]->tile),ramp.flanks[0],ramp.ends,-1};
+            node.ramp = &ramp;
+            nodes.push_back(node);
+        }
+        const auto endShape = [&](const Node& node, int end) -> const Shape& {
+            return node.ramp ? scene.shapes.at(node.ramp->flanks[end]->tile) : *node.shape;
+        };
         // Contour scoring rebuilds this short-lived index for each draft.
         // Keep the ports in a single allocation and compare the full key
         // on collisions so the same walk applies to cropped layouts.
@@ -1601,11 +1941,14 @@ namespace MapGenConnections
             auto& node = nodes[id];
             for (int end = 0; end < 2; ++end) {
                 const auto& p = node.ends[end];
+                if (ramps && !locate(key(p)).unique) continue;
                 const auto& next = locate({p.x+dx[p.dir],p.y+dy[p.dir],p.dir^2,p.side,p.datum,p.domain});
                 if (next.node < 0 || !next.unique || next.node == id) continue;
                 const End peer{next.node,next.end};
-                if (domain == Domain::Cliff && !CompatibleCliffPorts(
-                    *node.shape, p, *nodes[peer.first].shape, nodes[peer.first].ends[peer.second])) continue;
+                if (p.domain == Domain::Cliff && !CompatibleCliffPorts(
+                    endShape(node,end), p, endShape(nodes[peer.first],peer.second), nodes[peer.first].ends[peer.second])) continue;
+                if (waterCoast && p.domain == Domain::Shore && !CompatibleShorePorts(
+                    endShape(node,end), p, endShape(nodes[peer.first],peer.second), nodes[peer.first].ends[peer.second])) continue;
                 node.mates[end] = peer;
             }
         }
@@ -1624,6 +1967,23 @@ namespace MapGenConnections
                 const auto& node = nodes[id];
                 run.push_back(node.piece);
                 types.push_back(node.geometry);
+                if (node.ramp) {
+                    const auto& centers = node.ramp->centers;
+                    if (entry == 0) line.insert(line.end(),centers.begin(),centers.end());
+                    else line.insert(line.end(),centers.rbegin(),centers.rend());
+                } else if (domain == Domain::Shore && (waterCoast || traceLandmarks)) {
+                    const auto trace = LandmarkTrace(*node.shape);
+                    if (trace.count) {
+                        const auto& p = *node.piece;
+                        const auto& port = node.ends[entry];
+                        const XY first{2*(port.x-p.x)+dx[port.dir],2*(port.y-p.y)+dy[port.dir]};
+                        const bool forward = first == trace.points[0];
+                        for (size_t i=1; i+1<trace.count; ++i) {
+                            const auto [x,y] = trace.points[forward ? i : trace.count-1-i];
+                            line.emplace_back(p.x+.5*x,p.y+.5*y);
+                        }
+                    }
+                }
                 line.push_back(point(node.ends[entry^1]));
                 std::tie(id, entry) = node.mates[entry^1];
             }
@@ -1635,6 +1995,222 @@ namespace MapGenConnections
         for (int id = 0; id < static_cast<int>(nodes.size()); ++id)
             if (!visited[id]) walk(id, 0);
     }
+
+    std::vector<MapGenMacroContour::NativeSite> MacroContourSites(const Snapshot& scene,const Audit& audit,Domain domain)
+    {
+        using namespace MapGenMacroContour;
+        const auto ramps=domain==Domain::Cliff ? CollectRampContours(scene,audit.pieces) : std::vector<RampContour>{};
+        std::map<const Placement*,size_t> extraPoints;
+        for(const auto& ramp:ramps) extraPoints.emplace(ramp.flanks[0],ramp.centers.size());
+        std::vector<NativeSite> sites;
+        WalkNativeContours(scene,audit,domain,[&](const auto& line,const auto& run,const auto& types,const auto&,bool closed) {
+            if(line.size()<2 || run.empty()) return;
+            std::vector<double> ends;
+            size_t vertex=0;
+            double length=0;
+            for(const auto* piece:run) {
+                const auto ramp=extraPoints.find(piece);
+                const size_t last=vertex+1+(domain==Domain::Shore ? LandmarkTrace(scene.shapes.at(piece->tile)).InteriorCount()
+                                      : ramp==extraPoints.end() ? 0 : ramp->second);
+                while(vertex<last) {
+                    length+=std::hypot(line[vertex+1].first-line[vertex].first,line[vertex+1].second-line[vertex].second);
+                    ++vertex;
+                }
+                ends.push_back(length);
+            }
+            if(length<10) return;
+            struct Peak { double severity=0,station=0; XY center{}; int span=0; };
+            const int count=static_cast<int>(std::ceil(length));
+            std::vector<Peak> peaks(count);
+            SurveyStations(line,closed,[&](double x,double y,int span,double severity,double station) {
+                if(!PlausibleFit(severity,span)) return;
+                if(closed && station>=length) station-=length;
+                auto& peak=peaks[std::clamp(static_cast<int>(station),0,count-1)];
+                if(severity>peak.severity)
+                    peak={severity,station,{static_cast<int>(std::lround(x)),static_cast<int>(std::lround(y))},span};
+            });
+            std::sort(peaks.begin(),peaks.end(),[](const Peak& a,const Peak& b) {
+                return a.severity!=b.severity ? a.severity>b.severity : a.station<b.station;
+            });
+            if(!peaks.front().severity) return;
+            auto chain=std::make_shared<NativeChain>();
+            chain->points=line;chain->closed=closed;
+            if(closed && chain->points.front()==chain->points.back()) chain->points.pop_back();
+            for(size_t k=0;k<run.size();++k) if(types[k]>=0) {
+                const auto& p=*run[k];
+                chain->nativePieces.push_back({p.x,p.y,p.tile,p.datum});
+            }
+            std::vector<bool> occupied(count);
+            for(const auto& peak:peaks) {
+                if(!peak.severity) break;
+                const int at=std::clamp(static_cast<int>(peak.station),0,count-1);
+                if(occupied[at]) continue;
+                NativeSite site{peak.center,peak.severity,{},chain};
+                const int parts=static_cast<int>(run.size());
+                const auto add=[&](int id) {
+                    if(closed) id=(id+parts)%parts;
+                    if(id<0 || id>=parts || types[id]<0) return;
+                    const auto& p=*run[id];
+                    const PieceKey key{p.x,p.y,p.tile,p.datum};
+                    if(std::find(site.pieces.begin(),site.pieces.end(),key)==site.pieces.end()) site.pieces.push_back(key);
+                };
+                for(double delta:{-4.,-2.,0.,2.,4.}) {
+                    double s=peak.station+delta;
+                    if(closed) { if(s<0) s+=length; if(s>=length) s-=length; }
+                    const int id=(std::min)(parts-1,static_cast<int>(std::lower_bound(ends.begin(),ends.end(),s)-ends.begin()));
+                    add(id);
+                    if(types[id]<0) {add(id-1);add(id+1);}
+                }
+                if(site.pieces.empty()) continue;
+                sites.push_back(std::move(site));
+                // Only neighbouring stations of this chain compete. Opposite
+                // banks of a narrow channel, and superposed grades, each own
+                // their actual native pieces and can be fitted independently.
+                // Two ten-cell fits whose centres are five cells apart
+                // already have half their support on different ground.
+                // A fixed exclusion radius of eight hid the second one.
+                // Long fits retain precedence over their immediate shoulders.
+                const int radius=(std::min)(8,static_cast<int>(peak.span*.45));
+                for(int offset=-radius;offset<=radius;++offset) {
+                    const int index=at+offset;
+                    if(closed) occupied[(index+count)%count]=true;
+                    else if(index>=0 && index<count) occupied[index]=true;
+                }
+            }
+        // A quiet beach may arrive from a much longer wet cliff or through
+        // a bridge. Keep those fixed shoulders in the measured line while
+        // retaining only editable native pieces as splice candidates above.
+        },domain==Domain::Cliff ? &ramps : nullptr,domain==Domain::Shore,true);
+        std::stable_sort(sites.begin(),sites.end(),[](const NativeSite& a,const NativeSite& b) {
+            return a.severity!=b.severity ? a.severity>b.severity : a.center<b.center;
+        });
+        return sites;
+    }
+
+    void RecordContourPatches(const Snapshot& before,const Snapshot& after,Domain domain,std::vector<ContourPatch>& patches)
+    {
+        using Side=ContourPatch::Side;
+        std::map<XY,std::pair<Side,int>> moved;
+        for(const auto& [at,a]:before.cells) {
+            const auto found=after.cells.find(at);
+            if(found==after.cells.end()) continue;
+            const auto& b=found->second;
+            if(a.tile==b.tile && a.sub==b.sub && a.level==b.level) continue;
+            if(domain==Domain::Shore) {
+                const bool wet=IsWetSurface(after,b);
+                if(wet!=IsWetSurface(before,a)) moved.emplace(at,std::make_pair(wet?Side::Wet:Side::Dry,0));
+            } else {
+                const int oldLevel=a.level-before.baseLevel, newLevel=b.level-after.baseLevel;
+                if(std::abs(newLevel-oldLevel)>=4)
+                    moved.emplace(at,std::make_pair(newLevel>oldLevel?Side::Upper:Side::Lower,(newLevel+oldLevel)/2));
+            }
+        }
+        // Opposite shoulders cannot compensate for each other. Separate
+        // connected changes by side and elevation. Isolated alignment edits
+        // do not establish a macro landform.
+        while(!moved.empty()) {
+            const auto [at,key]=*moved.begin();
+            ContourPatch patch{key.first,key.second,{at}};
+            moved.erase(moved.begin());
+            for(size_t i=0;i<patch.cells.size();++i) {
+                const auto [x,y]=patch.cells[i];
+                for(int dir=0;dir<4;++dir) {
+                    const auto other=moved.find({x+dx[dir],y+dy[dir]});
+                    if(other!=moved.end() && other->second==key) {
+                        patch.cells.push_back(other->first);
+                        moved.erase(other);
+                    }
+                }
+            }
+            if(patch.cells.size()>=3) patches.push_back(std::move(patch));
+        }
+    }
+
+    template<class Lookup>
+    static Issue CheckContourSupport(const Snapshot& scene,const std::vector<ContourPatch>& patches,Lookup lookup)
+    {
+        using Side=ContourPatch::Side;
+        for(const auto& patch:patches) {
+            int kept=0;
+            XY changed=patch.cells.front();
+            for(auto at:patch.cells) {
+                const auto found=lookup(at);
+                bool fits=false;
+                if(found) {
+                    const auto& cell=*found;
+                    const int level=cell.level-scene.baseLevel;
+                    switch(patch.side) {
+                    case Side::Wet: fits=IsWetSurface(scene,cell); break;
+                    case Side::Dry: fits=!IsWetSurface(scene,cell); break;
+                    case Side::Upper: case Side::Lower:
+                        fits=level==patch.middleLevel ? BuildingSlope(scene,scene.shapes,cell)>0
+                             : patch.side==Side::Upper ? level>patch.middleLevel : level<patch.middleLevel;
+                        break;
+                    }
+                }
+                if(fits) ++kept;
+                else changed=at;
+            }
+            const int required=(2*static_cast<int>(patch.cells.size())+2)/3;
+            if(kept<required) return {"contour_patch_lost",changed.first,changed.second,-1,-1,required,kept};
+        }
+        return {};
+    }
+
+    Issue ContourPatchRegression(const Snapshot& scene,const std::vector<ContourPatch>& patches)
+    {
+        return CheckContourSupport(scene,patches,[&](XY at) -> const Cell* {
+            const auto found=scene.cells.find(at);
+            return found==scene.cells.end() ? nullptr : &found->second;
+        });
+    }
+
+    // Offline fits follow the native half-cell ports and the validated +2
+    // ramp centers. The original per-image style checks use only native art.
+    void WriteNativeContourPaths(std::ostream& out, const Snapshot& scene, const Audit& audit)
+    {
+        const auto ramps = CollectRampContours(scene,audit.pieces);
+        std::map<const Placement*,size_t> rampCenters;
+        for (const auto& ramp : ramps) rampCenters.emplace(ramp.flanks[0],ramp.centers.size());
+        out << '[';
+        bool first = true;
+        for (const auto domain : {Domain::Shore,Domain::Cliff}) {
+            WalkNativeContours(scene,audit,domain,[&](const auto& line,const auto& pieces,const auto&,const auto&,bool closed) {
+                if (!first) out << ',';
+                first = false;
+                out << "{\"kind\":\"" << (domain == Domain::Shore ? "shore" : "cliff")
+                    << "\",\"datum\":" << pieces.front()->datum << ",\"closed\":" << (closed ? "true" : "false")
+                    << ",\"points\":[";
+                for (size_t i = 0; i < line.size(); ++i) {
+                    if (i) out << ',';
+                    out << '[' << line[i].first << ',' << line[i].second << ']';
+                }
+                out << ']';
+                if (domain == Domain::Cliff) {
+                    out << ",\"ramp_spans\":[";
+                    size_t index = 0;
+                    bool firstSpan = true;
+                    for (const auto* piece : pieces) {
+                        const auto ramp = rampCenters.find(piece);
+                        if (ramp != rampCenters.end()) {
+                            const auto count = ramp->second;
+                            if (!firstSpan) out << ',';
+                            out << "{\"first\":" << index << ",\"last\":" << index+count+1
+                                << ",\"middle_cells\":" << count-2 << '}';
+                            firstSpan = false;
+                            index += count;
+                        }
+                        ++index;
+                    }
+                    out << ']';
+                }
+                out << '}';
+            }, domain == Domain::Cliff ? &ramps : nullptr,false,true);
+        }
+        out << ']';
+    }
+
+    #include "MapGenCorpusContours.inl"
 
     static bool WholeNativeFootprint(const Snapshot& scene, const Placement& piece)
     {
@@ -1746,10 +2322,8 @@ namespace MapGenConnections
         });
     }
 
-    // Straight ramp bodies have two native flanks but each flank owns only
-    // one cliff port. For style, join the row between the opposite flanks
-    // only when it consists of this ramp's art and matching slope treads.
-    // This never adds a connection to the structural audit.
+    // Score genuinely straight runs across already connected ramps. A
+    // curved or staggered grade belongs to the general contour chain.
     static void JoinCliffDirectionsAcrossRamps(const Snapshot& scene, const Audit& audit,
         std::vector<CliffStyleRun>& runs)
     {
@@ -1762,57 +2336,23 @@ namespace MapGenConnections
             bool ramp;
         };
         std::vector<Span> spans;
-        std::unordered_map<Key,const Placement*,PortKeyHash> rampEnds;
-        std::vector<std::pair<const Placement*,Port>> rampStarts;
         const auto absolute = [](const Placement& p, Port port) {
             port.x += p.x;
             port.y += p.y;
             port.datum += p.datum;
             return port;
         };
-        for (const auto& piece : audit.pieces) {
-            if (!piece.complete) continue;
-            const auto& art = scene.shapes.at(piece.tile);
-            if (art.kind == Kind::Ramp) {
-                for (const auto& edge : art.ports) {
-                    const auto p = absolute(piece,edge);
-                    if (p.dir == 0 || p.dir == 3) rampStarts.emplace_back(&piece,p);
-                    else rampEnds.emplace(Key{p.x,p.y,p.dir,p.side,p.datum,p.domain},&piece);
-                }
-            }
-        }
-        if (rampStarts.empty() || rampEnds.empty()) return;
-        struct RampFlank { int slot, opposite, slope, splitMate; };
-        constexpr RampFlank startingFlanks[] = {{1,2,4,0},{4,3,3,0},{5,7,2,6},{8,10,1,9}};
-        for (const auto& [piece, start] : rampStarts) {
-            const int slot = scene.shapes.at(piece->tile).slot;
-            const auto flank = std::find_if(std::begin(startingFlanks),std::end(startingFlanks),
-                [slot](const RampFlank& candidate) { return candidate.slot == slot; });
-            if (flank == std::end(startingFlanks)) continue;
-            const bool alongX = start.dir == 3;
-            const int datum = start.datum;
-            const int fixed = alongX ? start.y : start.x;
-            const int first = alongX ? start.x : start.y;
-            for (int u = first + 1;; ++u) {
-                const XY at = alongX ? XY{u,fixed} : XY{fixed,u};
-                const auto cell = scene.cells.find(at);
-                if (cell == scene.cells.end()) break;
-                const auto peer = rampEnds.find({at.first,at.second,start.dir^2,start.side,datum,Domain::Cliff});
-                if (peer != rampEnds.end()) {
-                    if (scene.shapes.at(peer->second->tile).slot == flank->opposite)
-                        spans.push_back({{alongX,fixed,start.side,datum},first,u,{piece->x,piece->y},true});
-                    break;
-                }
-                const auto& c = cell->second;
-                const auto art = scene.shapes.find(c.tile);
-                if (art != scene.shapes.end() && art->second.kind == Kind::Ramp) {
-                    const auto* frame = FindFrame(art->second,c.sub);
-                    const int frameSlot = art->second.slot;
-                    if (!frame || c.level - frame->z != datum
-                        || (frameSlot != slot && frameSlot != flank->opposite && frameSlot != flank->splitMate)) break;
-                } else if (c.level < datum || c.level >= datum+4 || BuildingSlope(scene,scene.shapes,c) != flank->slope
-                    || art != scene.shapes.end() || scene.roadShapes.count(c.tile)) break;
-            }
+        for (const auto& ramp : CollectRampContours(scene,audit.pieces)) {
+            auto [a,b] = ramp.ends;
+            if ((a.dir^2)!=b.dir || a.side!=b.side || a.datum!=b.datum) continue;
+            const bool alongX = a.dir%2!=0;
+            if (a.dir==1 || a.dir==2) std::swap(a,b);
+            const int fixed = alongX ? a.y : a.x;
+            const int first = alongX ? a.x : a.y, last = alongX ? b.x : b.y;
+            if (fixed!=(alongX ? b.y : b.x) || first>=last || !std::all_of(ramp.centers.begin(),ramp.centers.end(),[&](XY at) {
+                return (alongX ? at.second : at.first)==fixed;
+            })) continue;
+            spans.push_back({{alongX,fixed,a.side,a.datum},first,last,{a.x,a.y},true});
         }
         if (spans.empty()) return;
         for (const auto& piece : audit.pieces) {
@@ -2063,6 +2603,209 @@ namespace MapGenConnections
     std::vector<ShoreStyleRun> ShoreStyleRuns(const Snapshot& scene, const Audit& audit, bool published)
     {
         return TraceShoreStyle(scene,audit,published ? MapGenPathStyle::ShoreReview : MapGenPathStyle::ShoreFit);
+    }
+
+    std::vector<NativeDirectionRun> WaterShoreDirectionRuns(const Snapshot& scene, const Audit& audit,
+        bool includeExposedEdges)
+    {
+        std::vector<NativeDirectionRun> result;
+        const auto record = [&](NativeDirectionRun run) {
+            const int x = run.end.first-run.start.first, y = run.end.second-run.start.second;
+            constexpr int diameter = 2*WaterShoreDirectionLimit;
+            if (x*x+y*y <= diameter*diameter) return;
+            run.length = .5*std::hypot(x,y);
+            result.push_back(std::move(run));
+        };
+        WalkNativeContours(scene,audit,Domain::Shore,[&](const auto& line, const auto& pieces, const auto&, const auto&, bool closed) {
+                const size_t count = line.size()-1;
+                if (!count) return;
+                // Most native pictures supply one edge. A landmark keeps
+                // one owner for all of its measured legs, even at the seam
+                // between a landmark and the next ordinary water bank.
+                std::vector<const Placement*> expanded;
+                if (count != pieces.size()) {
+                    expanded.reserve(count);
+                    for (const auto* p : pieces)
+                        expanded.insert(expanded.end(),1+LandmarkTrace(scene.shapes.at(p->tile)).InteriorCount(),p);
+                }
+                const auto& owners = expanded.empty() ? pieces : expanded;
+                std::vector<XY> points;
+                points.reserve(line.size());
+                for (const auto& [x,y] : line)
+                    points.emplace_back(static_cast<int>(std::lround(2*x)),static_cast<int>(std::lround(2*y)));
+                const auto portAt = [&](const Placement& piece, XY at) {
+                    const auto& ports = scene.shapes.at(piece.tile).ports;
+                    for (int i = 0; i < static_cast<int>(ports.size()); ++i) {
+                        const auto& p = ports[i];
+                        if ((p.domain == Domain::Shore || CliffMaterial(scene.shapes.at(piece.tile),p) == 2)
+                            && at == XY{2*(piece.x+p.x)+dx[p.dir],2*(piece.y+p.y)+dy[p.dir]})
+                            return i;
+                    }
+                    return -1;
+                };
+                std::vector<XY> directions(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto* p = owners[i];
+                    const auto& shape = scene.shapes.at(p->tile);
+                    if (OutsideMap(scene,{p->x,p->y}) && std::none_of(shape.frames.begin(),shape.frames.end(),[&](const Frame& f) {
+                        const XY at{p->x+f.x,p->y+f.y};
+                        return !OutsideMap(scene,at) && scene.cells.count(at);
+                    })) continue;
+                    const int x = points[i+1].first-points[i].first, y = points[i+1].second-points[i].second;
+                    if (const int unit = std::gcd(x,y)) directions[i] = {x/unit,y/unit};
+                }
+                size_t first = 0;
+                if (closed) while (first < count && directions[first] == directions[(first+count-1)%count]) ++first;
+                first %= count;
+                for (size_t done = 0; done < count;) {
+                    const size_t from = (first+done)%count;
+                    if (directions[from] == XY{}) { ++done; continue; }
+                    size_t length = 1;
+                    while (done+length < count && directions[(from+length)%count] == directions[from]) ++length;
+                    const size_t last = (from+length-1)%count;
+                    const XY begin = points[from], end = points[last+1];
+                    const int x = end.first-begin.first, y = end.second-begin.second;
+                    constexpr int diameter = 2*WaterShoreDirectionLimit;
+                    if (x*x+y*y > diameter*diameter) {
+                        const auto& center = *owners[(from+length/2)%count];
+                        NativeDirectionRun run{begin,end,{center.x,center.y},center.datum,0,NativeDirectionKind::NativeWetCliff,{}};
+                        run.steps.reserve(length);
+                        size_t anchorDistance = length;
+                        for (size_t j = 0; j < length; ++j) {
+                            const size_t k = (from+j)%count;
+                            const auto& piece = *owners[k];
+                            const Kind kind = scene.shapes.at(piece.tile).kind;
+                            const int enter=portAt(piece,points[k]), exit=portAt(piece,points[k+1]);
+                            // Interior bends are geometry, never editable native ports.
+                            const bool replaceable = kind == Kind::Shore && enter >= 0 && exit >= 0;
+                            if (kind != Kind::WaterCliff) run.kind = NativeDirectionKind::NativeShore;
+                            run.steps.push_back({piece,enter,exit,replaceable});
+                            run.steps.back().from=points[k];
+                            run.steps.back().to=points[k+1];
+                            const auto distance = j > length/2 ? j-length/2 : length/2-j;
+                            if (replaceable && distance < anchorDistance) {
+                                run.at = {piece.x,piece.y};
+                                anchorDistance = distance;
+                            }
+                        }
+                        record(std::move(run));
+                    }
+                    done += length;
+                }
+        },nullptr,true);
+
+        if (!includeExposedEdges) return result;
+        struct Edge { XY from, to, land; int station; };
+        std::map<std::tuple<int,int,int>,std::vector<Edge>> rows;
+        for (const auto& [at,land] : scene.cells) {
+            // Overlays can cross a real bank without becoming its surface.
+            if (land.ramp || scene.shapes.count(land.tile) || OutsideMap(scene,at)) continue;
+            for (int dir = 0; dir < 4; ++dir) {
+                const XY low{at.first+dx[dir],at.second+dy[dir]};
+                const auto water = scene.cells.find(low);
+                if (water == scene.cells.end() || OutsideMap(scene,low) || !OrdinaryWater(scene,water->second)) continue;
+                const int datum = water->second.level;
+                if ((land.level != datum && land.level < datum+4) || IsCliffBackCovered(scene,at)
+                    || BackWallCoversDatum(scene,low,datum)) continue;
+                const int tx = -dy[dir], ty = dx[dir];
+                const int x = 2*at.first+dx[dir], y = 2*at.second+dy[dir];
+                rows[{datum,dir,x*dx[dir]+y*dy[dir]}].push_back({{x-tx,y-ty},{x+tx,y+ty},at,x*tx+y*ty});
+            }
+        }
+        for (auto& [key,edges] : rows) {
+            std::sort(edges.begin(),edges.end(),[](const Edge& a, const Edge& b) { return a.station < b.station; });
+            for (size_t first = 0; first < edges.size();) {
+                size_t end = first+1;
+                while (end < edges.size() && edges[end-1].to == edges[end].from) ++end;
+                record({edges[first].from,edges[end-1].to,edges[(first+end)/2].land,std::get<0>(key),0,
+                    NativeDirectionKind::ExposedEdge,{}});
+                first = end;
+            }
+        }
+        return result;
+    }
+
+    // Reconstruct the physical cliff used by the final checker, including the
+    // two flanks of a ramp and its actual bottom+2 tread. These synthetic edges
+    // can witness an excessive run. Only genuine wall pictures have two
+    // editable native ports. Count a closed seam once, in half-cell coordinates.
+    std::vector<NativeDirectionRun> CliffDirectionRuns(const Snapshot& scene,const Audit& audit,RampFlankPairs* crossings)
+    {
+        std::vector<NativeDirectionRun> results;
+        const auto ramps=CollectRampContours(scene,audit.pieces);
+        std::map<const Placement*,size_t> centers;
+        for(const auto& ramp:ramps) {
+            centers.emplace(ramp.flanks[0],ramp.centers.size());
+            if(crossings) {
+                const auto& a=*ramp.flanks[0];const auto& b=*ramp.flanks[1];
+                crossings->insert({a.x,a.y,a.datum,b.x,b.y,b.datum});
+            }
+        }
+        WalkNativeContours(scene,audit,Domain::Cliff,[&](const auto& line,const auto& pieces,
+                                                         const auto&,const auto&,bool closed) {
+            const size_t edges=line.size()-1;
+            std::vector<NativeDirectionStep> owners;
+            const auto doubled=[](const auto& p) {
+                return XY{static_cast<int>(std::lround(2*p.first)),static_cast<int>(std::lround(2*p.second))};
+            };
+            MapGenPathStyle::ForEachContourDirectionRun(line,closed,[&](size_t first,size_t end,double length) {
+                if(length<=MapGenPathStyle::NativeCliffDirectionLimit+1e-7) return;
+                if(owners.empty()) {
+                    owners.reserve(edges);
+                    for(const auto* p:pieces) {
+                        if(const auto ramp=centers.find(p);ramp!=centers.end()) {
+                            owners.insert(owners.end(),ramp->second+1,NativeDirectionStep{*p,-1,-1,false});
+                            continue;
+                        }
+                        const size_t edge=owners.size();
+                        const auto a=doubled(line[edge]),b=doubled(line[edge+1]);
+                        const auto& ports=scene.shapes.at(p->tile).ports;
+                        int in=-1,out=-1;
+                        for(int i=0;i<static_cast<int>(ports.size());++i) {
+                            const auto& port=ports[i];
+                            if(port.domain!=Domain::Cliff) continue;
+                            const XY at{2*(p->x+port.x)+dx[port.dir],2*(p->y+port.y)+dy[port.dir]};
+                            if(at==a) in=i;
+                            if(at==b) out=i;
+                        }
+                        owners.push_back({*p,in,out,in>=0 && out>=0});
+                    }
+                }
+                const auto start=doubled(line[first%edges]);
+                const auto finish=doubled(line[(end-1)%edges+1]);
+                const auto mid=(first+(end-first)/2)%edges;
+                const auto& owner=owners[mid].piece;
+                NativeDirectionRun run{start,finish,{owner.x,owner.y},owner.datum,length,NativeDirectionKind::Cliff,{}};
+                for(size_t i=first;i<end;++i) {
+                    auto& step=run.steps.emplace_back(owners[i%edges]);
+                    step.from=doubled(line[i%edges]);step.to=doubled(line[i%edges+1]);
+                }
+                results.push_back(std::move(run));
+            });
+        },&ramps);
+        return results;
+    }
+
+    void AuditCliffDirection(const Snapshot& scene,Audit& audit)
+    {
+        for(const auto& run:CliffDirectionRuns(scene,audit)) {
+            const auto& p=run.steps[run.steps.size()/2].piece;
+            audit.issues.push_back({"cliff_direction_length",p.x,p.y,p.tile,-1,
+                static_cast<int>(MapGenPathStyle::NativeCliffDirectionLimit),
+                static_cast<int>(std::ceil(run.length-1e-8)),-1,true,run.length});
+        }
+    }
+
+    void AuditWaterShoreDirection(const Snapshot& scene, Audit& audit)
+    {
+        for (const auto& run : WaterShoreDirectionRuns(scene,audit)) {
+            const auto anchor = std::find_if(run.steps.begin(),run.steps.end(),[&](const auto& step) {
+                return XY{step.piece.x,step.piece.y} == run.at;
+            });
+            const int tile = anchor == run.steps.end() ? scene.cells.at(run.at).tile : anchor->piece.tile;
+            audit.issues.push_back({"shore_direction_length",run.at.first,run.at.second,tile,-1,
+                WaterShoreDirectionLimit,static_cast<int>(std::ceil(run.length)),-1,true,run.length});
+        }
     }
 
     std::vector<std::vector<Placement>> ClosedNativeShoreRings(const Snapshot& scene, const Audit& audit)
@@ -2982,7 +3725,9 @@ namespace MapGenConnections
             const auto& i=issues[n];
             o<<(n?",\n":"\n")<<"    {\"code\":\""<<i.code<<"\",\"hard\":"<<(i.hard?"true":"false")
              <<",\"x\":"<<i.x<<",\"y\":"<<i.y<<",\"tile\":"<<i.tile<<",\"other_tile\":"<<i.otherTile
-             <<",\"expected\":"<<i.expected<<",\"actual\":"<<i.actual<<",\"piece\":"<<i.piece<<'}';
+             <<",\"expected\":"<<i.expected<<",\"actual\":"<<i.actual<<",\"piece\":"<<i.piece;
+            if (i.length > 0) o<<",\"length\":"<<std::setprecision(12)<<i.length;
+            o<<'}';
         }
         o<<"\n  ]\n}\n";return o.str();
     }
@@ -3405,16 +4150,8 @@ namespace MapGenConnections
             const auto& p=out.pieces[n];const auto& s=shapes.at(p.tile);
             if(s.kind==Kind::Ramp) {
                 const auto mate=RampMate(s.slot);
-                if(mate.slot) {
-                    const Anchor anchor{p.x+mate.x,p.y+mate.y,p.tile+mate.slot-s.slot};
-                    // Placements already follow the sorted anchor vote
-                    // order. Only ramp assemblies need this lookup.
-                    const auto found=std::lower_bound(out.pieces.begin(),out.pieces.end(),anchor,[](const Placement& part,const Anchor& key) {
-                        return std::tie(part.x,part.y,part.tile)<key;
-                    });
-                    if(found==out.pieces.end() || std::tie(found->x,found->y,found->tile)!=anchor || found->datum!=p.datum || !found->complete)
-                        issue("ramp_assembly",p.x,p.y,p.tile,-1,mate.slot,0,static_cast<int>(n));
-                }
+                if(mate.slot && !CompleteRampMate(out.pieces,p,s.slot,mate))
+                    issue("ramp_assembly",p.x,p.y,p.tile,-1,mate.slot,0,static_cast<int>(n));
             }
             if(s.kind==Kind::Cliff && (s.slot==27 || s.slot==28 || s.slot==31 || s.slot==32)) {
                 const int off=s.slot==27 || s.slot==31?1:0;const auto c=cells.find({p.x+off,p.y+off});
@@ -3502,6 +4239,36 @@ namespace MapGenConnections
             if(closed && upper)for(int id:group) {
                 const auto& p=out.pieces[id];issue("filler_only_loop",p.x,p.y,p.tile,-1,0,4,id);
             }
+            // A complete port loop can enclose a depression while its outer
+            // high side is actually still on the low plane.  At a sparse
+            // upper corner the two port normals identify that high side.
+            // Three exposed low surface cells on both sides and diagonally
+            // beyond the top frame prove the unsupported corner; an actual
+            // upper plane, slope, cliff or missing cell is not such proof.
+            if (closed && !upper) for (int id:group) {
+                const auto& p=out.pieces[id];const auto& art=shapes.at(p.tile);
+                if ((art.slot!=27 && art.slot!=28 && art.slot!=31 && art.slot!=32) || art.ports.size()!=2) continue;
+                const auto normal=[](const Port& e) -> XY {
+                    return e.dir%2 ? XY{0,e.side==1?-1:1} : XY{e.side==1?-1:1,0};
+                };
+                const auto a=normal(art.ports[0]),b=normal(art.ports[1]);
+                if (a.first*b.first+a.second*b.second!=0) continue;
+                const Frame* corner=nullptr;
+                for (const auto& f:art.frames) if (f.z==4 && (!corner
+                    || f.x*(a.first+b.first)+f.y*(a.second+b.second)
+                       > corner->x*(a.first+b.first)+corner->y*(a.second+b.second))) corner=&f;
+                if (!corner) continue;
+                const XY at{p.x+corner->x,p.y+corner->y};
+                bool exposed=true;
+                for (const auto step:{a,b,XY{a.first+b.first,a.second+b.second}}) {
+                    const XY next{at.first+step.first,at.second+step.second};const auto c=cells.find(next);
+                    if(c==cells.end()) { exposed=false; break; }
+                    const auto kind=cellKind(c->second);
+                    if ((kind!=Kind::Ground && kind!=Kind::Shore) || c->second.ramp
+                        || c->second.level!=p.datum || IsCliffBackCovered(scene,next)) { exposed=false; break; }
+                }
+                if (exposed) issue("cliff_ring_high_plane",at.first,at.second,p.tile,-1,p.datum+4,p.datum,id);
+            }
         }
         // The visible feet of water cliffs belong to the lower water plane.
         // This also prevents a repair from substituting wet art on dry land.
@@ -3562,33 +4329,13 @@ namespace MapGenConnections
                     issue("shore_land_side",at.first,at.second,p.tile,c->second.tile,1,0,static_cast<int>(n));
             });
             if (!p.complete || s.kind != Kind::Shore || s.ports.size() != 2) continue;
-            const auto& first = s.ports[0];
-            const auto& last = s.ports[1];
-            const auto waterSide = [](const Port& port) {
-                if (port.dir % 2) return port.side == 1 ? 2 : 0;
-                return port.side == 1 ? 1 : 3;
-            };
-            const int waterFaces = (1 << waterSide(first)) | (1 << waterSide(last));
-            const bool straight = first.dir == (last.dir ^ 2)
-                && first.side == last.side && (first.dir % 2 ? first.y == last.y : first.x == last.x);
-            const auto wet = [](const Frame& frame) { return frame.terrain == 9 || frame.terrain == 10; };
             for (const auto& f : s.frames) {
-                if (!wet(f)) continue;
                 for (int dir = 0; dir < 4; ++dir) {
-                    const int x = f.x + dx[dir], y = f.y + dy[dir];
-                    if (x >= 0 && x < s.width && y >= 0 && y < s.height) continue;
-                    if (f.terrain == 10 && !(waterFaces & (1 << dir))) continue;
-                    const XY at{p.x + x, p.y + y};
+                    if (!ShoreWaterFaces(s, f, dir)) continue;
+                    const XY at{p.x + f.x + dx[dir], p.y + f.y + dy[dir]};
                     const auto land = cells.find(at);
                     if (land == cells.end() || land->second.level != p.datum + f.z
                         || cellKind(land->second) != Kind::Ground || IsCliffBackCovered(scene, at)) continue;
-                    // A lone mixed corner frame may still be land at the edge.
-                    // On curved shores prove a water side with a second wet frame along it.
-                    if (f.terrain == 10 && !straight && !std::any_of(s.frames.begin(), s.frames.end(), [&](const Frame& other) {
-                        return wet(other) && other.z == f.z && (dir % 2
-                            ? other.x == f.x && std::abs(other.y - f.y) == 1
-                            : other.y == f.y && std::abs(other.x - f.x) == 1);
-                    })) continue;
                     issue("shore_water_side", p.x + f.x, p.y + f.y, p.tile, land->second.tile, 0, 1, static_cast<int>(n));
                     break;
                 }
@@ -5745,10 +6492,17 @@ namespace MapGenConnections
     }
 }
 
-MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections(bool reservePrimaryIslandCliffs, bool reserveStarts) const
+MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainCatalogue() const
 {
     using namespace MapGenConnections;
     Snapshot scene;
+    if (activeTerrainCatalogue_) {
+        scene = *activeTerrainCatalogue_;
+        scene.baseLevel = baseLevel_;
+        scene.mapWidth = size_.mapWidth;
+        scene.mapHeight = size_.mapHeight;
+        return scene;
+    }
     scene.beachTile = greenTileIndex_ >= 0 ? greenTileIndex_ : 0;
     scene.baseLevel = baseLevel_;
     scene.mapWidth = size_.mapWidth;
@@ -5757,6 +6511,7 @@ MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections(bool r
     const auto add=[&](int tile,Kind kind,int slot,int family=-1) {
         if(tile<0)return;
         Shape s;s.tile=tile;s.kind=kind;s.slot=slot;s.family=family;s.ports=PortsFor(kind,slot,family);
+        s.snowShoreArt = kind==Kind::Shore && slot>=41 && config_.theater!=0;
         const auto* a=TileCellAttrAt(tile,0);
         if(a && a->cellsInX>0 && a->cellsInY>0) {
             s.width=a->cellsInX;s.height=a->cellsInY;
@@ -5850,6 +6605,14 @@ MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections(bool r
     scene.wheelBlockedOverlays.reserve(overlayTypes_.size());
     for (const auto& overlay : overlayTypes_)
         scene.wheelBlockedOverlays.push_back(overlay.wall || overlay.isARock || GroundTypeFor(overlay.landType).cost[2] == 0.0f);
+    return scene;
+}
+
+MapGenConnections::Snapshot RandomMapGenerator::CaptureTerrainConnections(bool reservePrimaryIslandCliffs, bool reserveStarts) const
+{
+    using namespace MapGenConnections;
+    auto scene = CaptureTerrainCatalogue();
+    if (!cellSlots_) return scene;
     std::set<XY> objects;for(const auto& o:terrainObjects_)objects.emplace(o.coords.X,o.coords.Y);
     std::set<XY> foundations;
     TerrainCells::Entries cells;
@@ -5925,11 +6688,54 @@ MapGenConnections::Audit RandomMapGenerator::AuditTerrainConnections(const char*
     return AuditTerrainConnections(CaptureTerrainConnections(), phase);
 }
 
+// Check just the cells that define an accepted bank. The catalogue shares the
+// loaded TMP shapes. A named boundary costs O(protected cells) and can point
+// to the first writer before the next subsystem builds on its result.
+MapGenConnections::Issue RandomMapGenerator::CheckPlannedContours(const char* stage,const MapGenConnections::Snapshot* draft) const
+{
+    using namespace MapGenConnections;
+#if RMG_DEV
+    // Also capture stages without recorded patches: a later writer can
+    // create an entirely new bank on what used to be open water or land.
+    // Only capture committed live geometry, never speculative road drafts.
+    if (stage && !draft) {
+        char requested[96]{};
+        const auto length=GetEnvironmentVariableA("RMG_CAPTURE_CONTOUR_STAGE",requested,sizeof(requested));
+        if (length && length<sizeof(requested) && (std::string_view(requested)==stage || std::string_view(requested)=="all")) {
+            const std::string name(stage);
+            const std::wstring prefix=L"contour-"+std::wstring(name.begin(),name.end())+L"-r"+std::to_wstring(regionStageAttempt_)+L"-";
+            SaveContourStage(prefix);
+        }
+    }
+#endif
+    if(earlyContourPatches_.empty()) return {};
+    // A local road draft contains only its construction window. Read the
+    // rest from the live map so two successive edits cannot each consume
+    // the last support on the assumption that the other side is intact.
+    std::optional<Snapshot> catalogue;
+    if(!draft) catalogue.emplace(CaptureTerrainCatalogue());
+    const auto& scene=draft ? *draft : *catalogue;
+    auto issue=CheckContourSupport(scene,earlyContourPatches_,[&](XY at)->std::optional<Cell> {
+        if(draft) {
+            const auto edited=draft->cells.find(at);
+            if(edited!=draft->cells.end()) return edited->second;
+        }
+        const auto* cell=GetCellAt(at.first,at.second);
+        if(!cell) return {};
+        return Cell{cell->IsoTileTypeIndex,cell->Height,cell->Level+scene.baseLevel-baseLevel_,cell->SlopeIndex};
+    });
+    if(stage && !issue.code.empty()) DiagLog("CONTOUR-PLAN lost stage=%s at=%d,%d retained=%d required=%d",
+        stage,issue.x,issue.y,issue.actual,issue.expected);
+    return issue;
+}
+
 MapGenConnections::Audit RandomMapGenerator::AuditTerrainConnections(
     const MapGenConnections::Snapshot& scene, const char* phase) const
 {
     std::optional<MapGenConnections::Audit> proof{MapGenConnections::Check(scene)};
     auto& audit = *proof;
+    const auto contour=MapGenConnections::ContourPatchRegression(scene,earlyContourPatches_);
+    if(!contour.code.empty()) audit.issues.push_back(contour);
     MapGenConnections::XY brokenContact{};
     if (plateauWaterContactsAssembled_
         && !CheckPlateauWaterContacts(scene, plateauWaterContacts_, phase, &brokenContact, &proof))

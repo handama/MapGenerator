@@ -616,15 +616,35 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         };
         const RoadEnd entrance{start.X, start.Y, startDir, startLevel, !required};
         std::vector<RoadEnd> reverse, forward{entrance};
-        std::unordered_set<uint64_t> canReachFinish;
-        std::unordered_set<uint64_t> fromStart{keyOf(entrance) + entrance.through};
+        // A repeated join probe can visit thousands of road ends. One word
+        // records all eight bearings, both search frontiers and both states
+        // of the required crossing at one (x,y,grade). Most trials use only
+        // one or two grades. Sparse native frames may reach just outside the
+        // fitted rectangle, so those ports keep their own exact entries.
+        std::array<std::vector<uint32_t>,13> portPlanes;
+        std::unordered_map<uint64_t,uint32_t> outsideWindow;
+        const auto wordAt=[&](const RoadEnd& end)->uint32_t& {
+            if(!inWindow(end.x,end.y))
+                return outsideWindow[(static_cast<uint64_t>(end.x+side*end.y)*13)+end.datum];
+            auto& plane=portPlanes[end.datum];
+            if(plane.empty()) plane.resize(available.size());
+            return plane[routeCell(end.x,end.y)];
+        };
+        const auto flag=[](const RoadEnd& end,bool towardsStart) {
+            return uint32_t{1} << (end.direction*4 + (towardsStart ? 2 : 0) + end.through);
+        };
+        wordAt(entrance)|=flag(entrance,false);
         const auto closeAt = [&](RoadEnd end) {
-            if (insideMap(end.x, end.y, end.datum) && canReachFinish.insert(keyOf(end) + end.through).second)
-                reverse.push_back(end);
+            if (!insideMap(end.x,end.y,end.datum)) return;
+            auto& word=wordAt(end);
+            const auto bit=flag(end,true);
+            if(!(word&bit)) {word|=bit;reverse.push_back(end);}
         };
         if (finishDir >= 0) {
             closeAt({finish.X, finish.Y, (finishDir + 4) % 8, finishLevel, !required});
-            if (canReachFinish.count(keyOf(entrance) + 1)) return false;
+            auto satisfied=entrance;
+            satisfied.through=true;
+            if (wordAt(entrance)&flag(satisfied,true)) return false;
         } else {
             // Any interior end can close with a cap within three cells.
             // Bridge approaches can also meet either native deck lane.
@@ -702,11 +722,15 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             profile.reversePorts = nativeRemaining.size();
             return remainingCost(keyOf(entrance), entrance.through) > routeCostLimit;
         }
-        const auto advance = [&](const RoadEnd& end, auto& queue, auto& seen, const auto& other) {
+        const auto advance = [&](const RoadEnd& end, auto& queue, bool towardsStart) {
             if (!insideMap(end.x, end.y, end.datum)) return false;
-            const auto key = keyOf(end);
-            if (other.count(key + 1) || (end.through && other.count(key))) return true;
-            if (seen.insert(key + end.through).second) queue.push_back(end);
+            auto& word=wordAt(end);
+            auto peer=end;
+            peer.through=true;
+            const auto peerBit=flag(peer,!towardsStart);
+            if ((word&peerBit) || (end.through && (word&(peerBit>>1)))) return true;
+            const auto bit=flag(end,towardsStart);
+            if(!(word&bit)) {word|=bit;queue.push_back(end);}
             return false;
         };
         // Expand the smaller frontier of actual native road ports. This
@@ -720,7 +744,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             if (reverse.size() - back <= forward.size() - front) {
                 const auto end = reverse[back++];
                 joined = predecessors(end, [&](const RoadEnd& prior, const Stamp&) {
-                    return advance(prior, reverse, canReachFinish, fromStart);
+                    return advance(prior, reverse, true);
                 });
             } else {
                 const auto end = forward[front++];
@@ -732,7 +756,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                     if (!fit(entranceArt.first, end.x - input.x, end.y - input.y, stamp)
                         || stamp.z + input.z != end.datum) continue;
                     if (advance({stamp.x + output.x + DX[output.dir], stamp.y + output.y + DY[output.dir],
-                        output.dir, stamp.z + output.z, end.through || stamp.through}, forward, fromStart, canReachFinish)) {
+                        output.dir, stamp.z + output.z, end.through || stamp.through}, forward, false)) {
                         joined = true;
                         break;
                     }

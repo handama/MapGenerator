@@ -98,6 +98,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenLandformOutline.h"
 
 #include <algorithm>
 #include <cmath>
@@ -149,8 +150,11 @@ void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::
     const bool rough = clearToRoughLatIndex_ >= 0 && CanUseGroundDecoration(roughTileIndex_, clearToRoughLatIndex_);
     const bool sand = clearToSandLatIndex_ >= 0 && CanUseGroundDecoration(sandTileIndex_, clearToSandLatIndex_);
     const bool green = clearToGreenLatIndex_ >= 0 && CanUseGroundDecoration(greenTileIndex_, clearToGreenLatIndex_);
-    // Increasing density adds seeds after the existing ones. Each seed has
-    // its own area and outline, regardless of density or material.
+    // Independent draws set the map's mean patch area, each patch's area and
+    // its outline. A scarce material gets both fewer seeds and smaller patches.
+    // Keep the shared terrain RNG out of all three draws.
+    const double mapScale = .70 + .60 * (CoordHash(0, 0, salt ^ 0xA1835u) * unit);
+    const double densityScale = .45 + .011 * density;
     std::sort(seeds.begin(), seeds.end(), [](const PatchSeed& a, const PatchSeed& b) {
         return a.order == b.order ? a.cell->MapCoords < b.cell->MapCoords : a.order < b.order;
     });
@@ -158,11 +162,14 @@ void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::
         if (!IsPlaceholderTile(seed.cell)) continue;
         const int x = seed.cell->MapCoords & 0xffff;
         const int y = static_cast<uint32_t>(seed.cell->MapCoords) >> 16;
-        const int tile = GroundDecorationTile(CoordHash(x, y, salt ^ 0xA7109u));
+        int materialPercent;
+        const int tile = GroundDecorationTile(CoordHash(x, y, salt ^ 0xA7109u), &materialPercent);
         if (!((rough && tile == roughTileIndex_) || (sand && tile == sandTileIndex_)
             || (green && tile == greenTileIndex_))) continue;
         const double areaRoll = CoordHash(x, y, salt ^ 0xB106u) * unit;
-        const int count = static_cast<int>(std::lround(30.0 * .3 * std::pow(10.0, areaRoll)));
+        const double materialScale = .55 + .012 * materialPercent;
+        const double target = mapScale * densityScale * materialScale * 9.0 * std::pow(10.0, areaRoll);
+        const int count = (std::max)(1, static_cast<int>(std::lround(target)));
         PlaceBlob(seed.cell, tile, count, x + y * slotStride_, false, reserved, false, groundRoutes,
                   CoordHash(x, y, salt ^ 0x0A7111u));
     }
@@ -173,15 +180,17 @@ void RandomMapGenerator::PaintSurfacePatterns(const std::set<MapGenConnections::
         SetupLAT(cell);
 }
 
-int RandomMapGenerator::GroundDecorationTile(uint32_t choice) const
+int RandomMapGenerator::GroundDecorationTile(uint32_t choice, int* materialPercent) const
 {
     const int wetness = MapGenControls::Percent(config_.wetness);
     const int dark = wetness <= 50 ? 12 + 46 * wetness / 50 : 58 + 30 * (wetness - 50) / 50;
     const int roll = static_cast<int>(choice % 100);
-    if (roll < dark) return roughTileIndex_;
-    // SandTile is rocky ground in Temperate and dirty ground in Snow.
-    // GreenTile supplies Temperate sand and Snow ice.
-    return roll < dark + 2 * (100 - dark) / 5 ? sandTileIndex_ : greenTileIndex_;
+    const int rocky = 2 * (100 - dark) / 5;
+    const int material = roll < dark ? 0 : roll < dark + rocky ? 1 : 2;
+    const int shares[] = {dark, rocky, 100 - dark - rocky};
+    const int tiles[] = {roughTileIndex_, sandTileIndex_, greenTileIndex_};
+    if (materialPercent) *materialPercent = shares[material];
+    return tiles[material];
 }
 
 void RandomMapGenerator::PaintConcreteDecoration(const std::set<MapGenConnections::XY>& reserved,
@@ -329,7 +338,7 @@ void RandomMapGenerator::EnsureShoreBeach()
     EnsureShoreBeach(MapGenConnections::ShoreBeachCells(CaptureTerrainConnections()));
 }
 
-void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, int>& beach)
+void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, int>& beach, MapGenConnections::Snapshot* scene)
 {
     if (!cellSlots_ || greenTileIndex_ < 0 || beach.empty()) return;
     std::set<MapGenConnections::XY> objects;
@@ -356,7 +365,16 @@ void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, 
         cell->Height = 0;
         painted.push_back(cell);
     }
-    for (auto* cell : painted) SetupLAT(cell);
+    for (auto* cell : painted) {
+        SetupLAT(cell);
+        if (scene) {
+            const int x = cell->MapCoords & 0xffff, y = static_cast<unsigned>(cell->MapCoords) >> 16;
+            auto& frame = scene->cells.at({x,y});
+            frame.tile = cell->IsoTileTypeIndex;
+            frame.sub = cell->Height;
+            frame.sand = IsGreenGroundTile(cell);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,7 +1066,7 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
 // ---------------------------------------------------------------------------
 // PlaceBlob - sub_5A4B60 (0x5A4B60 - 0x5A4FB0).
 //
-// Best-first (jittered-distance heap) growth of at most `count` cells from
+// Best-first growth of at most `count` cells from
 // `cell`. Each accepted cell gets
 //     cell->IsoTileTypeIndex = tileIndex;
 //     work.dword(+0x3C)      = slotIndex;
@@ -1056,7 +1074,8 @@ void RandomMapGenerator::ScatterRocks(const std::set<MapGenConnections::XY>& res
 // from re-entering itself; a neighbour is accepted when its work dword differs
 // from slotIndex, it has no object, no overlay, no cell[+0x11C], and it is a
 // placeholder tile - or, when `allowLatToLat` is set, a Pave / MiscPave tile.
-// The heap key is sqrt(distance from the seed) + Random() * 5.0 * 2^-32.
+// The original heap key used radial distance plus independent jitter. The
+// current key ranks cells by stretched distance and patch-scale contour noise.
 //
 // See 5A4B60_5A45E0.c for the full pseudocode (including the 20-byte heap
 // control block and its sift-up/sift-down).
@@ -1139,6 +1158,17 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
                               static_cast<uint32_t>(cell->MapCoords) >> 16);
     if (reserved.count({seedX,seedY}) && !groundRoutes.count({seedX,seedY})) return;
     const bool coastalFloor=CanDecorateCoastalFloor(seedX,seedY);
+    // Stretch the frontier along a seeded direction and displace it in
+    // units of the patch radius. The small per-cell jitter breaks ties;
+    // connectivity, protected floors and the requested paint count still
+    // come from the original flood. Sampling the field consumes no RNG.
+    const uint32_t contourSeed = patchSeed.value_or(CoordHash(seedX,seedY,config_.mapRngSeed));
+    const double scale = (std::max)(2.0,std::sqrt(count/3.141592653589793));
+    const double angle = (contourSeed%1024)*.006135923151543;
+    const double axisX = std::cos(angle), axisY = std::sin(angle);
+    // Surface paint keeps the full patch profile on every terrain setting.
+    constexpr double gain = 1.0;
+    const double stretch = 1.0 + gain*.6*((contourSeed>>10)%256)/255.0;
 
     int nextNode = 0;
     pool[nextNode].packed = cell->MapCoords;            // 0x5a4c23
@@ -1198,9 +1228,12 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
 
             const double dx = static_cast<double>(seedX - nx);
             const double dy = static_cast<double>(seedY - ny);
-            const double distance = std::sqrt(dx * dx + dy * dy);   // 0x5a4e67
+            const double along = (dx*axisX + dy*axisY)/stretch;
+            const double across = (dy*axisX - dx*axisY)*stretch;
+            const double distance = std::hypot(along,across) + scale*1.45*
+                MapGenLandformOutline::BankNoise(dx/scale+.63,dy/scale+.27,contourSeed,gain);
             const uint32_t jitter = patchSeed ? CoordHash(nx, ny, *patchSeed) : static_cast<uint32_t>(rng_.Next());
-            const float key = static_cast<float>(distance + jitter * 5.0 * kUnitScale);
+            const float key = static_cast<float>(distance + jitter * 1.5 * gain * kUnitScale);
 
             pool[nextNode].packed = nb->MapCoords;      // 0x5a4e2f
             pool[nextNode].priority = key;

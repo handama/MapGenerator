@@ -1,6 +1,8 @@
 ﻿#pragma once
 
 #include "MapGenConnections.h"
+
+namespace MapGenMacroContour { struct NativeSite; }
 #include "MapGenHighwayGeometry.h"
 #include "MapGenRoadConnections.h"
 #include <algorithm>
@@ -8,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +37,7 @@ namespace MapGenConnections
         std::vector<Port> ports;
         bool pavedBridge=false;
         bool straightPavement=false;
+        bool snowShoreArt=false; // SHORE41/42 share ports across theaters, but depict different coastlines.
     };
     struct Cell {
         int tile=0,sub=0,level=0,ramp=0;
@@ -291,7 +295,11 @@ namespace MapGenConnections
         int treadTile = -1;
         std::vector<Frame> tread;
     };
-    CliffRampParts NativeCliffRamp(int flankBase, int treadBase, int slope, int lanes);
+    CliffRampParts NativeCliffRamp(int flankBase, int treadBase, int slope, int lanes, int stagger = 0,
+        int treadOffset = 0);
+    // Index pairs in the supplied native images, joined by the actual +2 grade.
+    std::vector<std::pair<size_t,size_t>> NativeRampPairs(const Snapshot& scene,
+        const std::vector<Placement>& images, int datum);
     enum class CliffTurn { SouthWest, NorthWest, NorthEast };
     struct CornerRampParts {
         std::vector<Placement> flanks;
@@ -309,6 +317,7 @@ namespace MapGenConnections
     // Clockwise from north. The shore can meet a slope above its base level.
     std::pair<int, int> RampEdgeLevels(int level, int ramp, int direction);
     bool HasUnpaintedHeightEdge(const Snapshot& scene, XY at);
+    bool IsUnpaintedHeightEdge(const Snapshot& scene, const Cell& first, const Cell& second);
 
     constexpr int TerrainViewDistance = 7;
     constexpr int StartingViewRadius = 2;
@@ -396,6 +405,7 @@ namespace MapGenConnections
         std::string code;
         int x=0,y=0,tile=-1,otherTile=-1,expected=0,actual=0,piece=-1;
         bool hard=true;
+        double length=0;
     };
     struct Audit {
         std::vector<Placement> pieces;
@@ -405,6 +415,10 @@ namespace MapGenConnections
         int Count(const char* code) const;
         std::string Json() const;
     };
+    bool NativeCliffRampsSpaced(const Snapshot& scene, const Audit& audit, int datum,
+        int minimumSpacing, const std::vector<Placement>& changed = {});
+    bool NewNativeCliffRampsSpaced(const Snapshot& original, const Snapshot& draft, const Audit& audit,
+        int minimumSpacing);
     struct NativeStraightStrip { int narrow = 0, wide = 0, dx = 0, dy = 0; };
     NativeStraightStrip StraightStrip(Kind kind, int slot);
     bool RepeatsWideStripArt(const Snapshot& scene, const Placement& piece);
@@ -475,6 +489,37 @@ namespace MapGenConnections
         bool narrowReturn = false;
     };
     std::vector<ShoreStyleRun> ShoreStyleRuns(const Snapshot& scene, const Audit& audit, bool published = false);
+    inline constexpr int WaterShoreDirectionLimit = 6;
+    enum class NativeDirectionKind { NativeShore, NativeWetCliff, ExposedEdge, Cliff };
+    struct NativeDirectionStep {
+        Placement piece;
+        int enterPort, exitPort;
+        bool replaceable;
+        XY from{},to{}; // Half-cell coordinates on a cliff or its +2 tread.
+    };
+    struct NativeDirectionRun {
+        // Endpoints are doubled map coordinates, with cell centres at even coordinates.
+        XY start, end, at;
+        int datum;
+        double length;
+        NativeDirectionKind kind;
+        std::vector<NativeDirectionStep> steps;
+    };
+    // A mixed bank is reported once as NativeShore so the ordinary beach
+    // planner can edit its side. Its fixed wet cliff belongs to this same
+    // geometric run and is also eligible for the wet-cliff planner.
+    inline bool IncludesWetCliff(const Snapshot& scene,const NativeDirectionRun& run) {
+        return std::any_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
+            return scene.shapes.at(step.piece.tile).kind==Kind::WaterCliff;
+        });
+    }
+    std::vector<NativeDirectionRun> WaterShoreDirectionRuns(const Snapshot& scene, const Audit& audit,
+        bool includeExposedEdges = true);
+    using RampFlankPairs=std::set<std::array<int,6>>;
+    std::vector<NativeDirectionRun> CliffDirectionRuns(const Snapshot& scene,const Audit& audit,
+        RampFlankPairs* crossings=nullptr);
+    void AuditCliffDirection(const Snapshot& scene,Audit& audit);
+    void AuditWaterShoreDirection(const Snapshot& scene, Audit& audit);
     void AuditShoreStyle(const Snapshot& scene, Audit& audit);
     std::vector<std::vector<Placement>> ClosedNativeShoreRings(const Snapshot& scene, const Audit& audit);
     enum class RepairScope { All, Cliffs, Shores };
@@ -494,6 +539,19 @@ namespace MapGenConnections
     // A lower shore can terminate against specific high frames of a back wall.
     bool ShoreCanEndAtBack(const Shape& shape, const Placement& wall, const Port& shore);
     Audit Check(const Snapshot& scene);
+    void WriteNativeContourPaths(std::ostream& out, const Snapshot& scene, const Audit& audit);
+    // Offline training records use native endpoint tangents and accepted local
+    // footprints; style thresholds for generated maps do not select the sample.
+    void WriteCorpusContours(std::ostream& out, const Snapshot& scene, const Audit& audit, bool snow);
+    // Sparse, non-overlapping planning sites on the actual native chain, including ramps.
+    std::vector<MapGenMacroContour::NativeSite> MacroContourSites(const Snapshot& scene, const Audit& audit, Domain domain);
+    struct ContourPatch {
+        enum class Side { Wet, Dry, Upper, Lower } side;
+        int middleLevel; // Relative to the map datum, between the old and new planes.
+        std::vector<XY> cells;
+    };
+    void RecordContourPatches(const Snapshot& before,const Snapshot& after,Domain domain,std::vector<ContourPatch>& patches);
+    Issue ContourPatchRegression(const Snapshot& scene,const std::vector<ContourPatch>& patches);
     std::set<std::tuple<int,int,int>> UnmatchedCliffPorts(const Snapshot& scene);
     bool HasHardTerrainIssues(const Snapshot& scene);
     bool RefitIslandRampShore(Snapshot& scene, const Audit& before, unsigned seed);

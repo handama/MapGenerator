@@ -727,6 +727,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     config_.slopeDensity = MapGenControls::Percent(cfg.slopeDensity);
     config_.surfaceDensity = MapGenControls::Percent(cfg.surfaceDensity);
     config_.wetness = MapGenControls::Percent(cfg.wetness);
+    config_.terrainWavePercent = MapGenControls::Percent(cfg.terrainWavePercent);
     if(config_.effectiveVegetation>=0)config_.effectiveVegetation=(std::min)(100.0,config_.effectiveVegetation);
     globalOptions_ = cfg.global;
     terrainAudit_ = TerrainAuditStats{};
@@ -795,6 +796,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     naturalShoreCodes_.clear();
     shoreContourBand_.clear();
     shoreStyleCells_.clear();
+    earlyContourPatches_.clear();
     riverShoreStyle_.clear();
     riverChannelMask_.clear();
     dirtRoadsCreated_=false;
@@ -992,6 +994,9 @@ void RandomMapGenerator::GenerateTerrain(std::optional<uint32_t> requestedSeed)
                 neighbour->IsoTileTypeIndex = greenTileIndex_;   // 0x59a8c0
         }
     }
+    if (std::any_of(riverCourses_.begin(), riverCourses_.end(),
+                    [](const RiverCourse& river) { return river.islandSource; }))
+        AddRiverWaterfalls();
 }
 
 // ---------------------------------------------------------------------------

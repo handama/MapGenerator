@@ -73,7 +73,7 @@
 // ---------------------------------------------------------------------------
 // The stage body - sub_5A35F0 (0x5A35F0 - 0x5A38B0).
 // ---------------------------------------------------------------------------
-void RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
+MapGenConnections::Issue RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
 {
     MapGenTiming::Steps timing("land-structure");
     ProtectWoodBridgeLandings();
@@ -84,8 +84,9 @@ void RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
     timing.Mark("landings-and-entry-audit");
     // Main connectivity is final; reserve decorations before hills fragment
     // the remaining flat ground. Their protection marks also keep LATs out.
-    AddDecorativeTerrain();
+    auto lostWaterContact = AddDecorativeTerrain();
     timing.Mark("small-landforms");
+    if (!lostWaterContact.code.empty()) return lostWaterContact;
     // Establish paths while flat space remains available. The shared vertex
     // solver keeps their real surfaces, including the existing ramp grades.
     CreateDirtRoads();
@@ -102,6 +103,7 @@ void RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
     }
     // The former riding-wall cleanup assumed a flat cliff apron. Exact
     // shared vertices now admit direct ordinary slopes without deleting art.
+    return {};
 }
 
 // ---------------------------------------------------------------------------

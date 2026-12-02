@@ -39,7 +39,11 @@
         const bool closed = painted && map->AuditTerrainConnections().HardErrors() == 0;
         Check(closed, "the frozen river has complete native shores before the two lifts");
         if (!closed) return;
-        const bool built = map->BuildRiverFallChain(F::upper, F::lower, F::salt);
+        // Production surveys the bridge reach before growing the two
+        // highlands. Give the frozen donor the same landing reservation.
+        RandomMapGenerator::RiverCourse course;
+        course.bridgeReach = beneathBridge;
+        const bool built = map->BuildRiverFallChain(F::upper, F::lower, F::salt, false, &course);
         Check(built, "both native waterfall mouths install on the closed shoreline");
         if (!built) return;
         // The mouth stamp uses unadorned placeholder water next to its caps.

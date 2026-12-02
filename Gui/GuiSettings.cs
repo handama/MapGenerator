@@ -12,13 +12,13 @@ namespace MapGeneratorGui
     /// </summary>
     internal sealed class GuiSettings
     {
-        internal const int DensityCount = 10;
+        internal const int DensityCount = 11;
 
         /// <summary>Keys in the order the density sliders are created in.</summary>
         private static readonly string[] DensityNames =
         {
             "Ore", "Slopes", "Vegetation", "Roads", "Water", "Highways", "Cliffs", "Connectivity",
-            "SurfaceDensity", "Wetness"
+            "SurfaceDensity", "Wetness", "TerrainWave"
         };
 
         public string Language = "zh";
@@ -32,7 +32,7 @@ namespace MapGeneratorGui
         public int Players = 4;
         public int StartArea = 400;
         public bool Tech;
-        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50 };
+        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, 100 };
         public bool[] Random = new bool[DensityCount];
         public bool AllRandom;
         public bool RandomSeed = true;

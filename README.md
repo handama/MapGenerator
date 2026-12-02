@@ -2,6 +2,8 @@
 
 The terrain generator behind FA2sp's "Map Generator" tab.
 
+维护入口见[地形生成流程维护说明](docs/地形生成流程维护说明.md)，其中包含地形、瀑布、公路、重试及固定种子的验证方法。
+
 `Release\` contains the two executables and can also hold the voxel renderer DLL.
 
 | File | What it is |
@@ -17,6 +19,7 @@ custom theme.
 
 - Select the FA2sp editor directory and the game directory. Choose LocalSize or
   full size, and turn on ore emphasis, player markers or framework mode.
+- Terrain wave sits below Wetness. Its 0–100 value and Random checkbox are saved with the other sliders.
 - Each batch saves to `Maps\YYYYMMDD-HHMMSS\` by default. Each stem, such as
   `0001-seed-1183377201`, identifies the map, render and generation log.
 

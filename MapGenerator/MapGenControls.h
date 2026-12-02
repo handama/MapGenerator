@@ -8,6 +8,7 @@ namespace MapGenControls
     constexpr int DefaultStartingArea = 400;
     constexpr int DefaultSurfaceDensity = 50;
     constexpr int DefaultWetness = 50;
+    constexpr int DefaultTerrainWavePercent = 100;
     constexpr int MinimumStartingArea = 36;
     constexpr int MaximumPlayers = 8;
     enum class StartDistribution { Random, Spread, Teams, Pairs };
@@ -53,6 +54,24 @@ namespace MapGenControls
         return 2+(extra < 0 ? 0 : extra > 6 ? 6 : extra);
     }
     constexpr int Percent(int value) { return value<0?0:value>100?100:value; }
+    // Keep the shape family's floor separate from the input. A 50% slider
+    // samples inputs 40..60, then maps them into that family's gain range.
+    struct WaveRange {
+        double base;
+        double spread;
+        constexpr WaveRange(double fixed = 1.) : base(fixed), spread(0.) {}
+        constexpr WaveRange(int percent, double floor)
+            : base(floor + (1. - floor) * Percent(percent) / 100.),
+              spread((1. - floor) * Percent(percent) / 500.) {}
+        constexpr double Sample(double unit) const {
+            return (std::min)(1., base + (2. * unit - 1.) * spread);
+        }
+    };
+
+    inline int TerrainWavePeriod(int cells, double gain)
+    {
+        return static_cast<int>(std::lround(cells / (std::max)(gain, .05)));
+    }
     inline double PavementChance(int density)
     {
         const int value = Percent(density);
@@ -63,6 +82,8 @@ namespace MapGenControls
     inline double RiverTributaryShare(int reach) { return std::clamp((reach - 144) * .002, 0.0, .23); }
     constexpr bool AllowsWaterfalls(int cliffDensity) { return cliffDensity >= 20; }
     constexpr int WaterfallBankClearance = 3;
+    // Shared hard floor for distinct native cliff outlets on the same bank.
+    constexpr int MinAdjacentCliffRampSpacing = 12;
     constexpr int ElevatedHighwayMinimumSaving = 10;
     constexpr double WaterFraction(int value)
     {

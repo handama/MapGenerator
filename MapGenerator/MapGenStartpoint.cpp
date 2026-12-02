@@ -1055,8 +1055,9 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     const auto& selection = config_.editorSelection;
     const bool needsInlandLinks = NeedsInlandConnections();
     const bool keepInlandBridgeApproaches = needsInlandLinks && !islandBridgeReservations_.empty();
-    const bool leaveFallCliffFeet = startingAreas_.empty() && !UsesIslandWaterLayout(config_.landType)
-        && !waterfallApron_.empty();
+    // Island springs can now carry a fall too. Their unpainted dry cliff
+    // feet need the same room as inland falls before starts are reserved.
+    const bool leaveFallCliffFeet = startingAreas_.empty() && !waterfallApron_.empty();
     const bool onlyRaisedPlots = !requestedSlots.empty() && !relief.empty()
         && std::all_of(requestedSlots.begin(),requestedSlots.end(),[&](int source) {
             return source > 0 && relief[source] != IslandRelief::Flat;
