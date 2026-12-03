@@ -32,7 +32,7 @@ namespace MapGeneratorGui
         public int Players = 4;
         public int StartArea = 400;
         public bool Tech;
-        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, 100 };
+        public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, MapSettings.DefaultTerrainWave };
         public bool[] Random = new bool[DensityCount];
         public bool AllRandom;
         public bool RandomSeed = true;

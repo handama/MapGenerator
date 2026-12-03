@@ -388,7 +388,8 @@ namespace MapGenContours
     // actual unit edges gives a station as well as a physical fit score.
     // Rounded XY can belong to another (close, parallel) side of a neck.
     // Keeping the station associates each offer with its own side.
-    inline std::vector<MapGenPathStyle::CliffHeadingReach> RankedRimReaches(const std::vector<Point>& rim)
+    inline std::vector<MapGenPathStyle::CliffHeadingReach> RankedRimReaches(const std::vector<Point>& rim,
+        MapGenMacroContour::FitLimits limits = {})
     {
         struct Site { size_t center; int span; double severity; };
         const int count=static_cast<int>(rim.size());
@@ -399,7 +400,7 @@ namespace MapGenContours
             const size_t center=static_cast<size_t>(std::lround(station))%count;
             if(severity>peaks[center].severity)
                 peaks[center]={center,span,severity};
-        });
+        },limits);
         std::sort(peaks.begin(),peaks.end(),[](const Site& a,const Site& b) {
             return a.severity!=b.severity ? a.severity>b.severity : a.center<b.center;
         });
@@ -428,7 +429,8 @@ namespace MapGenContours
         auto rim = OutsideRim(cells, &vertices);
         if (rim.empty()) return {};
         std::rotate(rim.begin(), rim.begin() + seed % rim.size(), rim.end());
-        auto reaches = RankedRimReaches(rim);
+        const MapGenMacroContour::FitLimits fitLimits(wave.detail);
+        auto reaches = RankedRimReaches(rim,fitLimits);
         const size_t defectCount=reaches.size();
         const size_t count=rim.size();
         const MapGenLandformOutline::LocalVariation variation(seed,static_cast<double>(count),wave);
@@ -507,7 +509,7 @@ namespace MapGenContours
             const auto center=arc[arc.size()/2];
             const auto riskOf=[&](const std::vector<Point>& candidate) {
                 const std::vector<MapGenMacroContour::Point> line(candidate.begin(),candidate.end());
-                return MapGenMacroContour::MeasureEdit(shoulders,line,center);
+                return MapGenMacroContour::MeasureEdit(shoulders,line,center,fitLimits);
             };
             const auto original=riskOf(arc);
             for (int trial = 0; trial < (optional ? 2 : 6); ++trial) {

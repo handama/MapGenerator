@@ -101,10 +101,12 @@ void RandomMapGenerator::InitRegions()
             }
         }
     }
-    // Capture before InitRegions reuses the water work marks. Water provenance
-    // and the waterfall apron are immutable across all assembly attempts.
+    // Save the input grades before InitRegions reuses the work marks.
+    // Dry terrain also needs a checkpoint when an ordinary massif leaves
+    // an unbuildable cliff joint. Its start distribution remains fixed
+    // while the region planner tries another relief layout.
     if (regionStageAttempt_ == 0 && globalOptions_.cliffDensity > 0
-        && !waterSourceCodes_.empty() && waterCliffsIndex_ >= 0 && cellPool_ && workCells_) {
+        && cellPool_ && workCells_) {
         beforeRegions_.cells.assign(cellPool_, cellPool_ + cellCount_);
         beforeRegions_.work.assign(workCells_, workCells_ + GetWorkCellCount());
         beforeRegions_.decoration = decorativeTerrain_;

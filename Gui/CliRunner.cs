@@ -11,6 +11,7 @@ namespace MapGeneratorGui
     internal sealed class MapSettings
     {
         public const string RandomChoice = "random";
+        public const int DefaultTerrainWave = 50;
 
         // Each entry represents a 20% chance.
         private static readonly string[] RandomLandChoices =
@@ -125,7 +126,7 @@ namespace MapGeneratorGui
         public int Highways;
         public int SurfaceDensity = 50;
         public int Wetness = 50;
-        public int TerrainWave = 100;
+        public int TerrainWave = DefaultTerrainWave;
         public bool Tech;
         public int Players = 4;
         public int StartingArea = 400;

@@ -95,6 +95,7 @@ def _contour_style_notice(report: Path) -> tuple[str, list[str]]:
         'cliff_pattern_run': ('周期重复崖线', 'Repeated cliff pattern', '格'),
         'shore_geometry_run': ('连续同形岸', 'Repeated shore shape', '片'),
         'cliff_corner_repeat': ('周期重复崖角', 'Repeated cliff corner pair', '组'),
+        'cliff_adjacent_corner_repeat': ('相邻同型崖角', 'Adjacent matching cliff corners', '个'),
         'cliff_horizontal_repeat': ('重复横向崖面', 'Repeated horizontal cliff face', '片'),
         'cliff_water_horizontal_repeat': ('重复横向水崖', 'Repeated horizontal water cliff face', '片'),
         'shore_corner_repeat': ('周期重复岸角', 'Repeated shore corner pair', '组'),

@@ -32,15 +32,12 @@ namespace MapGenPathStyle
         double directionWindow = DirectionWindow;
         double directionScore = Monotonous;
         double lateralRange = std::numeric_limits<double>::infinity();
-        bool includeAdjacentShoulders = false;
     };
-    constexpr ContourStyleLimits CliffFit{NativeCliffDirectionLimit, NativeCliffPatternLimit,
-        NativeCliffCornerPairLimit, 1, DirectionWindow, Monotonous, std::numeric_limits<double>::infinity(), true};
+    constexpr ContourStyleLimits CliffFit{NativeCliffDirectionLimit, NativeCliffPatternLimit, NativeCliffCornerPairLimit};
     constexpr ContourStyleLimits ShoreFit{NativeShoreDirectionLimit, NativeShorePatternLimit, NativeCornerPairLimit};
 
-    // Keep local defects in the fitter's score. The completed-map review
-    // reports repetition at a visible scale, including almost straight arcs
-    // that exceed the longer chord window despite small local turns.
+    // Review has wider windows for repeating patterns and sustained headings.
+    // Both policies measure adjacent native cliff shoulders separately.
     constexpr ContourStyleLimits CliffReview{NativeCliffDirectionLimit, 10, 3, 2, 18, .80, 1.0};
     constexpr ContourStyleLimits ShoreReview{12, 12, 3, 2, 18, .80, 1.0};
 
@@ -143,15 +140,32 @@ namespace MapGenPathStyle
         return (a.dir ^ 2) != b.dir || (a.dir % 2 ? a.y != b.y : a.x != b.x);
     }
 
-    enum CornerStyle : uint8_t { Straight, Turn, Transfer, SmallEast, LargeEast, SmallSouth, LargeSouth };
+    enum CornerStyle : uint8_t {
+        Straight, Turn, Transfer, BackDiagonalJoin, FrontDiagonalJoin,
+        SmallEast, LargeEast, SmallSouth, LargeSouth,
+        SmallBackDiagonal, LargeBackDiagonal, SmallFrontDiagonal, LargeFrontDiagonal
+    };
 
     template<class Port>
     uint8_t CliffCorner(const Port& a, const Port& b)
     {
-        if (a.side == b.side) return ChangesCourse(a,b) ? Turn : Straight;
+        const bool large = a.x != b.x || a.y != b.y;
+        if (a.side == b.side) {
+            if (!ChangesCourse(a,b)) return Straight;
+            const bool backWall = a.side == 2;
+            const auto [first,last] = std::minmax(a.dir,b.dir);
+            // The short diagonal alternates C33 with C29/30 on the back,
+            // or C12–14 with C34 on the face. C31/32 and C9–11 carry the
+            // same respective change of course in the larger footprint.
+            if (first == 0 && last == 3) {
+                if (backWall) return large ? LargeBackDiagonal : SmallBackDiagonal;
+                return large ? LargeFrontDiagonal : SmallFrontDiagonal;
+            }
+            if (first == 1 && last == 2) return backWall ? BackDiagonalJoin : FrontDiagonalJoin;
+            return Turn;
+        }
         const auto& back = a.side == 2 ? a : b;
         const auto& front = a.side == 1 ? a : b;
-        const bool large = a.x != b.x || a.y != b.y;
         if (back.dir == 0 && front.dir == 1) return large ? LargeEast : SmallEast;
         if (back.dir == 3 && front.dir == 2) return large ? LargeSouth : SmallSouth;
         return Transfer;
@@ -207,7 +221,9 @@ namespace MapGenPathStyle
                 const size_t piece = (i+step)%count;
                 const auto next = corners[types[piece]];
                 if (next == corner) visit(i,step+1);
-                if (next != Straight && next != Transfer) break;
+                const bool diagonalJoin = (next == BackDiagonalJoin && (corner == SmallBackDiagonal || corner == LargeBackDiagonal))
+                    || (next == FrontDiagonalJoin && (corner == SmallFrontDiagonal || corner == LargeFrontDiagonal));
+                if (next != Straight && next != Transfer && !diagonalJoin) break;
                 gap += std::abs(line[piece+1].first-line[piece].first)
                     + std::abs(line[piece+1].second-line[piece].second);
             }

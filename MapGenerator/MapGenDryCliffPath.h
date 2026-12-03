@@ -5,10 +5,9 @@
 #include <array>
 #include <cstdint>
 #include <functional>
-#include <set>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace MapGenConnections
@@ -26,6 +25,11 @@ namespace MapGenConnections
             const auto [x,y,dir,side] = key;
             return uint32_t(x)*73856093u ^ uint32_t(y)*19349663u
                 ^ uint32_t(dir)*83492791u ^ uint32_t(side)*2654435761u;
+        }
+    };
+    struct DryCliffCellHash {
+        size_t operator()(const std::pair<int,int>& cell) const {
+            return uint32_t(cell.first)*73856093u ^ uint32_t(cell.second)*19349663u;
         }
     };
     // A guide is only queried by exact native port. The frontier vector
@@ -122,9 +126,15 @@ namespace MapGenConnections
         const auto first = distance.find(key(start));
         if (first == distance.end()) return false;
         std::vector<DryCliffStep> path;
-        std::set<std::pair<int, int>> occupied;
-        std::unordered_set<DryCliffKey,DryCliffPortHash> visited;
-        struct Choice { DryCliffStep step; MicroCliffEnd next; int remaining, deviation; };
+        // Keep the hash nodes for the duration of this search. Backtracking
+        // revisits the same footprint and ports with different paths.
+        std::unordered_map<std::pair<int,int>,bool,DryCliffCellHash> occupied;
+        std::unordered_map<DryCliffKey,bool,DryCliffPortHash> visited;
+        const size_t reserve=static_cast<size_t>(std::clamp(depthLimit,1,128));
+        path.reserve(reserve);
+        occupied.reserve(4*reserve);
+        visited.reserve(reserve);
+        struct Choice { DryCliffStep step; MicroCliffEnd next; int remaining, deviation; size_t order; };
         struct SearchFrame {
             MicroCliffEnd at;
             std::vector<Choice> choices;
@@ -133,6 +143,8 @@ namespace MapGenConnections
         // Island contours can need hundreds of images between two ramp
         // mouths. Keep depth and sibling choices off the Win32 call stack.
         std::vector<SearchFrame> search;
+        search.reserve(reserve);
+        size_t activeFrames=0;
         int limit = first->second + (std::min)(rimSlack, (std::max)(0,depthLimit-first->second));
         const auto enter = [&](MicroCliffEnd at) -> bool {
             if (budget <= 0) return false;
@@ -140,8 +152,14 @@ namespace MapGenConnections
             if (key(at) == key(goal)) return accept(path);
             const int depth = static_cast<int>(path.size());
             const auto cost = distance.find(key(at));
-            if (cost == distance.end() || depth + cost->second > limit || !visited.insert(key(at)).second) return false;
-            std::vector<Choice> choices;
+            if (cost == distance.end() || depth + cost->second > limit || std::exchange(visited[key(at)],true))
+                return false;
+            if (activeFrames==search.size()) search.emplace_back();
+            auto& frame=search[activeFrames++];
+            frame.at=at;
+            frame.nextChoice=0;
+            auto& choices=frame.choices;
+            choices.clear();
             for (const auto& turn : palette.Entering(at)) {
                 const DryCliffStep step{turn.slot,turn.in,at.x-turn.entry.x,at.y-turn.entry.y};
                 const auto next = advance(step,turn.exit);
@@ -150,11 +168,12 @@ namespace MapGenConnections
                     || !fits(step.slot, step.x, step.y)) continue;
                 const auto& footprint = frames(step.slot);
                 if (std::any_of(footprint.begin(), footprint.end(), [&](const auto& f) {
-                    return occupied.count({step.x + f.x, step.y + f.y}) != 0;
+                    const auto cell=occupied.find({step.x+f.x,step.y+f.y});
+                    return cell!=occupied.end() && cell->second;
                 })) continue;
-                choices.push_back({step, next, remaining->second, rimDistance ? rimDistance(next) : 0});
+                choices.push_back({step,next,remaining->second,rimDistance ? rimDistance(next) : 0,choices.size()});
             }
-            std::stable_sort(choices.begin(), choices.end(), [rimSlack](const Choice& a, const Choice& b) {
+            std::sort(choices.begin(), choices.end(), [rimSlack](const Choice& a, const Choice& b) {
                 // A shaped rim may cost a few more native pieces than its
                 // chord. A caller can allow that margin on a visible arc.
                 if (rimSlack) {
@@ -162,33 +181,32 @@ namespace MapGenConnections
                     const int costB = b.remaining + 3 * b.deviation;
                     if (costA != costB) return costA < costB;
                 }
-                return std::tie(a.remaining,a.deviation) < std::tie(b.remaining,b.deviation);
+                return std::tie(a.remaining,a.deviation,a.order) < std::tie(b.remaining,b.deviation,b.order);
             });
-            search.push_back({at, std::move(choices)});
             return false;
         };
         const auto leaveStep = [&] {
             const auto& step = path.back();
-            for (const auto& f : frames(step.slot)) occupied.erase({step.x + f.x, step.y + f.y});
+            for (const auto& f : frames(step.slot)) occupied.find({step.x+f.x,step.y+f.y})->second=false;
             path.pop_back();
         };
         for (; limit <= depthLimit && budget > 0; ++limit) {
             if (enter(start)) return true;
-            while (!search.empty()) {
-                auto& frame = search.back();
+            while (activeFrames) {
+                auto& frame=search[activeFrames-1];
                 if (budget <= 0 || frame.nextChoice == frame.choices.size()) {
-                    visited.erase(key(frame.at));
-                    search.pop_back();
+                    visited.find(key(frame.at))->second=false;
+                    --activeFrames;
                     if (!path.empty()) leaveStep();
                     continue;
                 }
                 const auto choice = frame.choices[frame.nextChoice++];
                 const auto& step = choice.step;
                 path.push_back(step);
-                for (const auto& f : frames(step.slot)) occupied.emplace(step.x + f.x, step.y + f.y);
-                const auto depth = search.size();
+                for (const auto& f : frames(step.slot)) occupied[{step.x+f.x,step.y+f.y}]=true;
+                const auto depth=activeFrames;
                 if (enter(choice.next)) return true;
-                if (search.size() == depth) leaveStep();
+                if (activeFrames==depth) leaveStep();
             }
         }
         return false;

@@ -158,6 +158,11 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
     }
     std::vector<uint8_t> beach(area,0),cliffFlats(area,0),bridgeFlats(area,0);
     auto coastAndBridges = CaptureTerrainConnections();
+    // The hill solver also visits ordinary slopes. Fix the real crossing
+    // between each pair of cliff wings so a solved stagger or bend remains
+    // part of the finished cliff. Surrounding free ground can still grade.
+    for (const auto [x,y] : MapGenConnections::NativeRampTreadCells(coastAndBridges))
+        cliffFlats[x+side*y]=1;
     // A wide or corner wet exit contains ordinary slope art between its
     // native flanks. The ordinary solver must keep those exact tread frames
     // as well as the visibly structural flanks. Match the committed edit

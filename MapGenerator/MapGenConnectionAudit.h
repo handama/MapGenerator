@@ -257,6 +257,23 @@ namespace MapGenConnections
     };
     using SurfaceRamps = SurfaceMetadata;
     using SurfaceTerrains = SurfaceMetadata;
+    struct LocalSizeRect {
+        int left = 0, top = 0, width = 0, height = 0;
+
+        constexpr bool Defined() const { return width > 0 && height > 0; }
+
+        // Use the same projected bounds as the editor's usable-cell test.
+        constexpr bool Contains(int mapWidth, XY at, int level, int ramp = 0) const {
+            if (!Defined()) return false;
+            const int topEdge = mapWidth + 2 * top;
+            const int row = at.first + at.second;
+            const int slopeEdge = ramp && row < level + topEdge + 4;
+            return row > level + topEdge + slopeEdge
+                && row <= level + topEdge + slopeEdge + 2 * height + 2
+                && at.first - at.second < 2 * (left + width) - mapWidth
+                && at.second - at.first < mapWidth - 2 * left;
+        }
+    };
     struct Snapshot {
         TerrainCells cells;
         ShapeCatalogue shapes;
@@ -274,7 +291,11 @@ namespace MapGenConnections
         int beachTile=0,baseLevel=0;
         // The physical map diamond, retained when checking a cropped draft.
         int mapWidth = 0, mapHeight = 0;
+        LocalSizeRect localSize;
     };
+    inline bool InsideLocalSize(const Snapshot& scene, XY at, const Cell& cell) {
+        return !scene.localSize.Defined() || scene.localSize.Contains(scene.mapWidth, at, cell.level, cell.ramp);
+    }
     int WaterFillTile(const Snapshot& scene);
     bool IsWetSurface(const Snapshot& scene, const Cell& cell);
     // Component labels align with the cells' iteration order. Zero is dry.
@@ -284,8 +305,16 @@ namespace MapGenConnections
         int dryCells = 0;
         int edges = 0;
         int cliffEdges = 0;
+        int wetCliffEdges = 0;
+        int dryCliffFeet = 0;
 
-        bool FitsRaisedCoast(int minimumLand) const { return cliffEdges * 2 > edges && dryCells >= minimumLand; }
+        bool FitsRaisedCoast(int minimumLand) const {
+            // A mixed coast may keep its dry cliff well back from open
+            // water. Count both real materials on the connected island;
+            // a short isolated transition alone is not a raised coast.
+            const bool mixed = wetCliffEdges >= 6 && dryCliffFeet >= 6;
+            return dryCells >= minimumLand && (cliffEdges*2 > edges || mixed);
+        }
     };
     IslandCoast MeasureIslandCoast(const Snapshot& scene, XY crest);
     Snapshot Crop(const Snapshot& scene, int left, int top, int right, int bottom);
@@ -296,16 +325,28 @@ namespace MapGenConnections
         std::vector<Frame> tread;
     };
     CliffRampParts NativeCliffRamp(int flankBase, int treadBase, int slope, int lanes, int stagger = 0,
-        int treadOffset = 0);
+        int treadOffset = 0, bool middleTurn = false, uint32_t windingSeed = 0);
     // Index pairs in the supplied native images, joined by the actual +2 grade.
     std::vector<std::pair<size_t,size_t>> NativeRampPairs(const Snapshot& scene,
         const std::vector<Placement>& images, int datum);
+    // Ordinary surface cells that carry a proven grade between native flanks.
+    std::set<XY> NativeRampTreadCells(const Snapshot& scene);
+    // Doubled coordinates, including the original ports and real +2 centers.
+    std::vector<std::vector<XY>> NativeRampTreadPaths(const Snapshot& scene, const std::vector<Placement>& images);
     enum class CliffTurn { SouthWest, NorthWest, NorthEast };
     struct CornerRampParts {
         std::vector<Placement> flanks;
         std::vector<Frame> tread;
     };
     CornerRampParts NativeCornerRamp(int flankBase, CliffTurn turn, XY elbow, int width, int depth);
+    // A return joins differently handed wings whose exterior cliff ports
+    // face the same way. The ordinary grade between them turns back around.
+    CornerRampParts NativeReturnRamp(const Snapshot& scene, int flankBase, int outward, int separation,
+        int reach, int stagger, uint32_t seed, bool highInside);
+    // A series of guide points specifies the course of the +2 surface.
+    // The guide's first and last legs determine the native wing directions.
+    CornerRampParts NativeGuidedRamp(const Snapshot& scene, int flankBase, const std::vector<XY>& guide,
+        bool highOnLeft);
     // The ground collar of occupied native shore subframes at their own level.
     // Covered filler in a fitted raised island keeps its native clear tile.
     // Roads are returned so relief preserves their grade. The road audit
@@ -438,6 +479,7 @@ namespace MapGenConnections
     HighwayDivision FindBalancedHighway(const Snapshot& scene, bool requireCliff = false);
     std::vector<MapGenHighways::HighwayRun> HighwayCenterlineRuns(const Snapshot& scene);
     Issue HighwaySpacingIssue(const Snapshot& scene, std::array<MapGenHighways::HighwayRun,2>* conflict = nullptr);
+    using CliffShoulderPair = std::tuple<XY, XY, uint8_t>;
     struct CliffStyleRun {
         XY at;
         double length, limit;
@@ -453,6 +495,9 @@ namespace MapGenConnections
         std::vector<XY> rampFlanks;
         bool broadHeading = false;
         bool mediumHeading = false;
+        // Sorted end anchors and native corner kind. A patch can remove a
+        // close pair while accidentally forming a different pair at a join.
+        std::optional<CliffShoulderPair> adjacentShoulders = std::nullopt;
     };
     // Trace complete native port chains, including wet/dry transitions and
     // shared backs. Direction, consecutive geometry and repeating motifs
@@ -544,7 +589,8 @@ namespace MapGenConnections
     // footprints; style thresholds for generated maps do not select the sample.
     void WriteCorpusContours(std::ostream& out, const Snapshot& scene, const Audit& audit, bool snow);
     // Sparse, non-overlapping planning sites on the actual native chain, including ramps.
-    std::vector<MapGenMacroContour::NativeSite> MacroContourSites(const Snapshot& scene, const Audit& audit, Domain domain);
+    std::vector<MapGenMacroContour::NativeSite> MacroContourSites(const Snapshot& scene, const Audit& audit, Domain domain,
+        double waveDetail = 0.);
     struct ContourPatch {
         enum class Side { Wet, Dry, Upper, Lower } side;
         int middleLevel; // Relative to the map datum, between the old and new planes.
@@ -688,6 +734,10 @@ namespace MapGenConnections
     LocalLandAccess CheckLocalLandAccess(const Snapshot& before, const Snapshot& after, LandAccessWindow edited);
     bool PreservesLandAccess(const Snapshot& before, const Snapshot& after, LandAccessWindow edited);
     std::set<XY> ReachableUpperGround(const Snapshot& scene);
+    // Reuse the reachable upper ground of an unchanged reference snapshot
+    // across alternatives in the same transaction.
+    bool PreservesPreparedLandAccess(const Snapshot& before, const Snapshot& after,
+        const std::set<XY>& reachableBefore, std::optional<XY>* lostUpperGround = nullptr);
     bool PreservesLocalLandAccess(const Snapshot& before, const Snapshot& after,
                                   const std::set<XY>& reachableUpperGround, LandAccessWindow window);
     // A placement preflight rejects all effective-cell collisions. Only cells

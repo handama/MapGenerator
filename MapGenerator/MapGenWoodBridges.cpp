@@ -853,12 +853,12 @@ bool RandomMapGenerator::PlanWaterBridgeBanks(bool withRoads, BridgeBankMode mod
     const auto landings = woodBridgeLandings_;
     const auto landRoutes = protectedLandRouteCells_;
     const auto elevatedRoutes = elevatedHighwayGuides_;
-    const auto random=rng_;const bool priorRoads=dirtRoadsCreated_;const int plannedExits=plannedRiverbankExits_,placedExits=placedRiverbankExits_;
+    const auto random=rng_;const bool priorRoads=dirtRoadsCreated_;
     const auto restore=[&]() {
         for(const auto& old:cells){*old.cell=old.value;WorkAt(old.value.MapCoords&0xffff,static_cast<uint32_t>(old.value.MapCoords)>>16)=old.work;}
         decorativeTerrain_=decoration;terrainObjects_=objects;structures_=structures;placedBridges_=bridges;placedRamps_=ramps;
         rampTransactions_=transactions;beforeCliffs_=priorCliffs;beforeCliffDecor_=priorCliffDecor;cliffStamps_=stamps;cliffGroundLevels_=ground;
-        plannedCliffExits_=exits;plannedRiverbankExits_=plannedExits;placedRiverbankExits_=placedExits;rng_=random;dirtRoadsCreated_=priorRoads;
+        plannedCliffExits_=exits;rng_=random;dirtRoadsCreated_=priorRoads;
         woodBridgeLandings_ = landings;
         protectedLandRouteCells_ = landRoutes;
         elevatedHighwayGuides_ = elevatedRoutes;

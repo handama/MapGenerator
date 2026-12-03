@@ -1,4 +1,4 @@
-﻿    struct FrozenRiverFall
+    struct FrozenRiverFall
     {
         using Site = RandomMapGenerator::RiverFallSite;
         static constexpr int z = 4, firstX = 28, lastX = 118, bankY = 72, width = 8, depth = 4;
@@ -218,6 +218,29 @@
         std::printf("WATERFALL-HIGHLAND-WIDE required=%zu added=%zu joined=%d\n", bearing.size(), added, joined);
     }
 
+    void CheckFrozenStackedHighland(RandomMapGenerator& map)
+    {
+        using F = FrozenRiverFall;
+        int bankDepth[3] = {};
+        size_t dry = 0;
+        ForCells(map, [&](MapCell* cell, int x, int y) {
+            if (cell->Level != F::z + 8 || (!map.IsPlaceholderTile(cell) && !map.IsGreenGroundTile(cell))) return;
+            ++dry;
+            if (x < F::firstX || x >= F::upper.x) return;
+            const int section = 3 * (x - F::firstX) / (F::upper.x - F::firstX);
+            const int distance = (std::max)(F::bankY + 1 - y, y - (F::bankY + F::width - 2));
+            bankDepth[section] = (std::max)(bankDepth[section], distance);
+        });
+        Check(dry >= 500, "the upper river has a substantial dry highland beyond the required banks");
+        Check(*std::min_element(std::begin(bankDepth), std::end(bankDepth)) > 10,
+            "the upper cliff is free to leave the river along the full reach");
+        Check(*std::max_element(std::begin(bankDepth), std::end(bankDepth)) >
+            *std::min_element(std::begin(bankDepth), std::end(bankDepth)) + 2,
+            "the upper highland has varying setbacks along its raised reach");
+        std::printf("WATERFALL-HIGHLAND-STACKED dry=%zu setbacks=%d,%d,%d\n",
+            dry, bankDepth[0], bankDepth[1], bankDepth[2]);
+    }
+
     void RiverFallChain()
     {
         CheckFrozenWideRiverFall();
@@ -234,6 +257,7 @@
         const bool built = map->BuildRiverFallChain(upper, lower, salt);
         Check(built, "two native falls build on the frozen straight river");
         if (built) {
+            CheckFrozenStackedHighland(*map);
             const auto wet = [&](int x, int y, int level) {
                 const auto* cell = map->GetCellAt(x, y);
                 return map->IsRiverFallWater(cell) && cell->Level == level;

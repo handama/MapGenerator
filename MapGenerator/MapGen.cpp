@@ -740,7 +740,6 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     genCode_ = 0;
     generatedBasins_ = generatedNetworks_ = 0;
     plannedCliffExits_.clear();
-    plannedRiverbankExits_ = placedRiverbankExits_ = 0;
     shorePieceFails_ = 0;
     cliffPieceFail_ = 0;
     cliffFallbackUsed_ = 0;

@@ -1,4 +1,5 @@
 #pragma once
+#include "MapGenControls.h"
 #include "MapGenPathStyle.h"
 #include <complex>
 #include <memory>
@@ -10,6 +11,19 @@
 namespace MapGenMacroContour {
     using Point = std::pair<double,double>;
     using Vector = std::complex<double>;
+    struct FitLimits {
+        int sustainedLength = 40;
+        double resumedArm = 14.;
+
+        constexpr FitLimits() = default;
+        explicit constexpr FitLimits(double detail)
+            // A full high-wave contour starts screening at 12 cells.
+            // Use the positive slider range so this endpoint is independent
+            // of the amount by which it boosts the other style controls.
+            : sustainedLength(static_cast<int>(40.5 -
+                  (detail>0. ? 28.*detail/MapGenControls::WaveRange::MaxDetail : 14.*detail))),
+              resumedArm(14.-2.*detail) {}
+    };
     using PieceKey=std::array<int,4>; // Origin X/Y, native tile and bottom datum.
     struct NativeChain {
         std::vector<Point> points; // Closed chains store the first vertex only once.
@@ -316,8 +330,7 @@ namespace MapGenMacroContour {
     }
 
     template<class Sample,class Visit>
-    void SurveyResumed(Sample at,double length,bool closed,Visit visit) {
-        constexpr double shoulder=14.;
+    void SurveyResumed(Sample at,double length,bool closed,double shoulder,Visit visit) {
         if(length<2*shoulder+6.) return;
         const double gap=(std::min)(5.,.5*length-shoulder),minimum=shoulder+gap;
         const double lo=closed?0.:minimum,hi=closed?length:length-minimum;
@@ -417,7 +430,7 @@ namespace MapGenMacroContour {
     }
 
     template<class Visit,class InReach>
-    void SurveyStations(const std::vector<Point>& input, bool closed, Visit visit,InReach inReach)
+    void SurveyStations(const std::vector<Point>& input, bool closed, Visit visit,InReach inReach, FitLimits limits = {})
     {
         using namespace MapGenPathStyle::Detail;
         auto line=Points(input);
@@ -576,7 +589,7 @@ namespace MapGenMacroContour {
         // A single short straight or gentle arc is ordinary terrain. Probe
         // longer reaches, extend a convincing model and report its actual
         // support once. Even a closed island can contribute at most one lap.
-        constexpr int minimum=40;
+        const int minimum=limits.sustainedLength;
         if(length+1e-8>=minimum) {
             const double last=closed ? length : (std::max)(0.,length-minimum);
             for(double start=0;;) {
@@ -603,7 +616,7 @@ namespace MapGenMacroContour {
                 if(closed && start>=last-1e-8) break;
             }
         }
-        SurveyResumed(atStation,length,closed,[&](double mid,double left,double right,double gap,double score,bool) {
+        SurveyResumed(atStation,length,closed,limits.resumedArm,[&](double mid,double left,double right,double gap,double score,bool) {
             const double span=left+right+2*gap;
             const int rounded=static_cast<int>(std::lround(span));
             if(wanted(atStation(mid),mid,rounded)) visitStation(mid,rounded,score*span*span/900.);
@@ -678,15 +691,15 @@ namespace MapGenMacroContour {
     }
 
     template<class Visit>
-    void SurveyStations(const std::vector<Point>& input, bool closed, Visit visit)
+    void SurveyStations(const std::vector<Point>& input, bool closed, Visit visit, FitLimits limits = {})
     {
-        SurveyStations(input,closed,visit,[](double,double) {return true;});
+        SurveyStations(input,closed,visit,[](double,double) {return true;},limits);
     }
 
     template<class Visit>
-    void SurveyWindows(const std::vector<Point>& input,bool closed,Visit visit)
+    void SurveyWindows(const std::vector<Point>& input,bool closed,Visit visit, FitLimits limits = {})
     {
-        SurveyStations(input,closed,[&](double x,double y,int span,double risk,double) { visit(x,y,span,risk); });
+        SurveyStations(input,closed,[&](double x,double y,int span,double risk,double) { visit(x,y,span,risk); },limits);
     }
 
     template<class Visit>
@@ -706,12 +719,12 @@ namespace MapGenMacroContour {
     };
 
     template<class Accept>
-    LocalFit Measure(const std::vector<Point>& line,Accept inReach,bool closed=false)
+    LocalFit Measure(const std::vector<Point>& line,Accept inReach,bool closed=false, FitLimits limits = {})
     {
         LocalFit fit;
         SurveyStations(line,closed,[&](double,double,int span,double risk,double) {
             if(PlausibleFit(risk,span)) fit.peak=(std::max)(fit.peak,risk);
-        },inReach);
+        },inReach,limits);
         return fit;
     }
 
@@ -719,7 +732,7 @@ namespace MapGenMacroContour {
     // where the original risk peaked. Include a short window centred up
     // to half its length beyond either join. Use chain distance to avoid
     // counting the opposite side of a tight bay on the same closed loop.
-    inline LocalFit MeasureEdit(const Shoulders& shoulders,const std::vector<Point>& strip,Point center)
+    inline LocalFit MeasureEdit(const Shoulders& shoulders,const std::vector<Point>& strip,Point center, FitLimits limits = {})
     {
         if(strip.size()<2) return {};
         const auto line=shoulders.With(strip);
@@ -750,7 +763,7 @@ namespace MapGenMacroContour {
             if(shoulders.closed) gap=(std::min)({gap,at+perimeter-end,begin+perimeter-at});
             // The pivot probe uses zero before its two arms are known.
             return gap<=(span ? span : 60)*.5;
-        });
+        },limits);
         return fit;
     }
 }

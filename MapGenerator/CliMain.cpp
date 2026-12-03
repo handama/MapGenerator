@@ -199,7 +199,7 @@ namespace
         L"  --ore <name|0..100>    low | medium | high | max, or the slider's percent\n"
         L"  --water --cliffs --connectivity --veg --slopes --roads --highways <0..100>\n"
         L"  --surface-density --wetness <0..100> (default: 50 each)\n"
-        L"  --terrain-wave <0..100> shape and relief variation (default: 100)\n"
+        L"  --terrain-wave <0..100> cliff and shoreline variation (default: 50)\n"
         L"  --tech <0|1>\n"
         L"  --start-area <cells>   minimum 36 unless --players is 0\n"
         L"  --user-seed <n>        one seed -> the global and map seeds (editor style)\n"

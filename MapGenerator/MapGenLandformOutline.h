@@ -33,6 +33,7 @@ namespace MapGenLandformOutline
         struct Sample {
             double amplitude=0., frequency=0., phase=0., gain=1., gainPhase=0.;
             double course = 0.; // Signed lateral displacement of the continuing bank.
+            double legacyWave = 0.; // Part of the native contour offered the full-wave guide.
             // Relative activity selects the kind of native bend. The absolute
             // displacement still uses gain, including the CLI family limits.
             double Activity() const { return gain>0. ? std::sqrt(amplitude*frequency)/gain : 0.; }
@@ -75,7 +76,7 @@ namespace MapGenLandformOutline
             const double progress=width>Transition ? drift+(pulse.step-drift)*a.shiftShare : drift;
             return {blend(a.amplitude,b.amplitude)+(a.gain-a.amplitude)*pulse.height,
                 blend(a.frequency,b.frequency)+(a.gain-a.frequency)*pulse.height,
-                phase,blend(a.gain,b.gain),gainPhase,a.course+(b.course-a.course)*progress};
+                phase,blend(a.gain,b.gain),gainPhase,a.course+(b.course-a.course)*progress,blend(a.legacyWave,b.legacyWave)};
         }
 
     private:
@@ -114,7 +115,10 @@ namespace MapGenLandformOutline
             const int groupSize=2+static_cast<int>((seed_>>8)%3);
             const int group=static_cast<int>(std::floor((index+int(seed_%groupSize))/double(groupSize)));
             const double region=(MapGenHills::Hash(group,19,seed_^0x68057u)>>16)/65535.;
-            const double activity=draw(0x9715u)<.34 ? draw(0x6A23u) : region;
+            const double rawActivity=draw(0x9715u)<.34 ? draw(0x6A23u) : region;
+            // Bias the existing seeded distribution while retaining its order
+            // and both ends. A lively map still has patches of calm terrain.
+            const double activity=(std::min)(1.,rawActivity+wave_.detail*rawActivity*(1.-rawActivity));
             const double low=activity<.28 ? .04 : activity>.65 ? .70 : .24;
             const double high=activity<.28 ? .27 : activity>.65 ? 1. : .80;
             KnotSample k;
@@ -122,8 +126,16 @@ namespace MapGenLandformOutline
             k.amplitude=gain*(low+(high-low)*draw(0xF20166Du));
             k.frequency=gain*(low+(high-low)*draw(0x2CA4B7u));
             k.course=gain*(2.*draw(0x9A9Du)-1.);
-            if(draw(0xAD37u)<(activity<.28 ? .46 : .27)) {
-                k.accentWidth=5.+6.*draw(0x7C47u);
+            // Select complete stretches on the same arclength ruler used
+            // for gain and activity. A run of equal draws can extend the
+            // same treatment into the next interval. The midpoint has no
+            // special offers and retains its existing contour.
+            k.legacyWave=draw(0x58EC3u)<wave_.detail*(.34+.24*rawActivity) ? 1. : 0.;
+            const double accentChance=(rawActivity<.28 ? .46 : .27)+.20*wave_.detail;
+            if(draw(0xAD37u)<accentChance) {
+                // Keep the same seeded locations at the midpoint. Higher
+                // settings admit more accents and concentrate their turns.
+                k.accentWidth=(5.+6.*draw(0x7C47u))*(1.-.15*wave_.detail);
                 k.accentPosition=draw(0xCC91u);
                 k.strength=.65+.35*draw(0x991Fu);
                 k.shiftShare=.35+.48*draw(0x6F31u);
@@ -192,6 +204,96 @@ namespace MapGenLandformOutline
             + .28*MapGenHills::Noise(2.17*x+2.3,2.17*y-.7,seed ^ 0x5B0A1u));
     }
 
+    // A shoreline conflict has one physical clearance and a larger
+    // preferred setback. Sample the latter on the scale of the terrain
+    // sharing that coast, independently of the native tile variation.
+    inline double PreferredBankGap(int x, int y, double width, double clearance, uint32_t seed)
+    {
+        const double period = std::clamp(width*.70,12.,44.);
+        const double shift = std::clamp(.52+1.18*BankNoise(x/period+.47,y/period-.62,seed),0.,1.);
+        return clearance + std::clamp(width*.30,0.,20.-clearance)*shift;
+    }
+
+    // Lower scores are better highland. Sample a continuous two-dimensional
+    // field before fitting the land budget or composing the native cliff tiles.
+    // The three channels are seeded independently and each has two octaves.
+    class HighlandOutline
+    {
+    public:
+        HighlandOutline(double width, double height, double bearing, int family, uint32_t seed)
+            : cs_(std::cos(bearing)), sn_(std::sin(bearing))
+        {
+            const double limit = (std::min)(width, height);
+            const double aspect = (family == 1 || family == 6 ? .62 : .76) + ((seed >> 20) % 22) / 100.;
+            along_ = limit * (.91 + ((seed >> 10) % 11) / 100.);
+            across_ = along_ * aspect;
+            const uint32_t key = MapGenHills::Hash(family,4,seed);
+            const double massifScale = .82 + (key & 31u) / 100.;
+            const double erosionScale = 1.02 + ((key >> 5) & 63u) / 100.;
+            const double ridgeScale = .85 + ((key >> 11) & 63u) / 100.;
+            const double erosionBias = ((key >> 17) & 31u) / 100. - .12;
+            const double ridgeBias = ((key >> 22) & 31u) / 100. - .15;
+            double extentX = 1., extentY = 1.;
+            for (int row = 0; row < Grid; ++row) for (int column = 0; column < Grid; ++column) {
+                const double u = (column - Center) / StepsPerUnit;
+                const double v = (row - Center) / StepsPerUnit;
+                const double mass = Octaves(massifScale*u+.37,massifScale*v-.63,key ^ 0x4FD61u);
+                const double erosion = Ease((Octaves(erosionScale*u-.31,erosionScale*v+.73,
+                    key ^ 0x59D19u) + erosionBias) / .48);
+                const double foldedRidge = 1. - Ease(std::abs(Octaves(ridgeScale*v+.61,
+                    ridgeScale*u+.29,key ^ 0x3EB17u) + ridgeBias) / .42);
+                // An eroded region suppresses the ridge and can open a
+                // valley across a high score in the mass channel. The same
+                // ridge can form a shoulder, a connection or a saddle.
+                const double highland = .96 + 1.85*mass + (.90-.67*erosion)*(foldedRidge-.42)
+                    - .69*erosion*(1.14-.68*foldedRidge);
+                // A gradual size penalty keeps the shape in its search
+                // window. Cut its contour only after composing all three fields.
+                const double score = 1. + u*u + v*v - highland;
+                scores_[row*Grid+column] = static_cast<float>(score);
+                if (score > 1.) continue;
+                const double x = along_*u, y = across_*v;
+                extentX = (std::max)(extentX, std::abs(x*cs_ - y*sn_));
+                extentY = (std::max)(extentY, std::abs(x*sn_ + y*cs_));
+            }
+            const double scale = (std::min)({1.,width/extentX,height/extentY});
+            along_ *= scale;
+            across_ *= scale;
+        }
+
+        double Score(double x, double y, double shoulder) const {
+            const double u = (x*cs_ + y*sn_) / along_;
+            const double v = (y*cs_ - x*sn_) / across_;
+            const double column = std::clamp(Center+u*StepsPerUnit,0.,Grid-1.);
+            const double row = std::clamp(Center+v*StepsPerUnit,0.,Grid-1.);
+            const int ix = (std::min)(Grid-2,static_cast<int>(column));
+            const int iy = (std::min)(Grid-2,static_cast<int>(row));
+            const auto interpolate = [](double from, double to, double t) { return from+(to-from)*t; };
+            const double top = interpolate(scores_[iy*Grid+ix],scores_[iy*Grid+ix+1],column-ix);
+            const double bottom = interpolate(scores_[(iy+1)*Grid+ix],scores_[(iy+1)*Grid+ix+1],column-ix);
+            const double edgeU = (column-Center)/StepsPerUnit, edgeV = (row-Center)/StepsPerUnit;
+            // Outside the cached field continue the size penalty. Existing
+            // contour detail can move the cutoff by a few physical cells.
+            return interpolate(top,bottom,row-iy) + (u*u-edgeU*edgeU) + (v*v-edgeV*edgeV) - 1.85*shoulder/across_;
+        }
+
+    private:
+        static constexpr int Grid = 25;
+        static constexpr int Center = (Grid-1)/2;
+        static constexpr double StepsPerUnit = 8.;
+
+        static double Ease(double value) {
+            const double t = std::clamp(value,0.,1.);
+            return t*t*(3.-2.*t);
+        }
+        static double Octaves(double u, double v, uint32_t seed) {
+            return .76*MapGenHills::Noise(u,v,seed)
+                + .24*MapGenHills::Noise(2.*u+.41,2.*v-.77,seed ^ 0xC2793u);
+        }
+        double cs_, sn_, along_, across_;
+        std::array<float,Grid*Grid> scores_{};
+    };
+
     struct RiverSection { int cells; double left; };
 
     // Radius on each bank of an already planned river. Its center remains
@@ -202,21 +304,22 @@ namespace MapGenLandformOutline
     {
     public:
         explicit RiverBanks(uint32_t seed, MapGenControls::WaveRange wave = 1.)
-            : seed_(seed), wave_(wave.base), left_(seed ^ LeftSalt, 0., wave), right_(seed ^ RightSalt, 0., wave) {}
+            : seed_(seed), wave_(wave), left_(seed ^ LeftSalt, 0., wave), right_(seed ^ RightSalt, 0., wave) {}
 
         RiverSection At(int cells, int station, bool soften = true) const
         {
             const double half = (cells - 1) * .5;
             const double taper = std::clamp(station / 10., 0., 1.);
             const double room = (std::min)(5.5, (std::max)(0., half - 1.25)) * taper;
-            if (room == 0. || wave_ == 0.) return {cells, half};
+            if (room == 0. || wave_.base == 0.) return {cells, half};
             const auto center = left_.At(station);
-            const double drift = .55 * center.gain * BankNoise(center.gainPhase / 26. + .571*wave_, 1.73*wave_, seed_);
+            const double drift = .55 * center.gain * BankNoise(center.gainPhase / 26. + .571*wave_.base, 1.73*wave_.base, seed_);
             const auto shoulder = [&](uint32_t lane, const LocalVariation& variation) {
                 const auto local = variation.At(station);
                 const double position = (soften ? local.phase : local.gainPhase) * (.72 + ((lane >> 20) % 27) * .01);
-                return (soften ? local.amplitude : .5*(local.gain+local.amplitude)) *
-                    BankShoulder(position + (lane % 643) * .09, lane) + .46*local.course;
+                return wave_.ShoulderDisplacement(local.Activity()) *
+                    ((soften ? local.amplitude : .5*(local.gain+local.amplitude)) *
+                    BankShoulder(position + (lane % 643) * .09, lane) + .46*local.course);
             };
             const double left = half + room * std::clamp(drift + .68 * shoulder(seed_ ^ LeftSalt, left_), -1., 1.);
             const double right = half + room * std::clamp(-drift + .68 * shoulder(seed_ ^ RightSalt, right_), -1., 1.);
@@ -227,7 +330,7 @@ namespace MapGenLandformOutline
     private:
         static constexpr uint32_t LeftSalt = 0x58A17u, RightSalt = 0x1C5B9u;
         uint32_t seed_;
-        double wave_;
+        MapGenControls::WaveRange wave_;
         LocalVariation left_, right_;
     };
 
@@ -250,7 +353,7 @@ namespace MapGenLandformOutline
             sine_ = std::sin(angle);
             // The first shift can change the station of the second, and the
             // second that of the third. Include their maximum excursions.
-            extent_ = static_cast<int>(std::ceil(maximumStation + 3 * (broad + middle))) + 3;
+            extent_ = static_cast<int>(std::ceil(maximumStation + 3 * (broad + middle*wave.ShoulderDisplacement(1.)))) + 3;
             for (size_t i = 0; i < lanes_.size(); ++i) {
                 const uint32_t salt = MapGenHills::Hash(static_cast<int>(i), 13, seed);
                 const LocalVariation variation(salt, 0., wave);
@@ -264,7 +367,8 @@ namespace MapGenLandformOutline
                     const double longBend = MapGenHills::Noise(local.gainPhase / reach + phase, .417, salt);
                     const double nearBend = BankShoulder(local.phase * rate + phase, salt);
                     samples.push_back(static_cast<float>((i == 2 ? .61 : 1.) *
-                        (local.gain * broad * longBend + middle * (local.amplitude * nearBend + .62*local.course))));
+                        (local.gain * broad * longBend + middle * wave.ShoulderDisplacement(local.Activity())
+                        * (local.amplitude * nearBend + .62*local.course))));
                 }
             }
             // Keep a site's surveyed center on its original supporting land.

@@ -8,7 +8,7 @@ namespace MapGenControls
     constexpr int DefaultStartingArea = 400;
     constexpr int DefaultSurfaceDensity = 50;
     constexpr int DefaultWetness = 50;
-    constexpr int DefaultTerrainWavePercent = 100;
+    constexpr int DefaultTerrainWavePercent = 50;
     constexpr int MinimumStartingArea = 36;
     constexpr int MaximumPlayers = 8;
     enum class StartDistribution { Random, Spread, Teams, Pairs };
@@ -54,17 +54,39 @@ namespace MapGenControls
         return 2+(extra < 0 ? 0 : extra > 6 ? 6 : extra);
     }
     constexpr int Percent(int value) { return value<0?0:value>100?100:value; }
-    // Keep the shape family's floor separate from the input. A 50% slider
-    // samples inputs 40..60, then maps them into that family's gain range.
+    // The midpoint preserves the reference contour and its seeded jitter.
+    // The nominal gain bounds native fitting. The displacement of the
+    // earlier landform shoulders is controlled before cells are reserved.
     struct WaveRange {
+        static constexpr double MaxDetail = 1.30;
         double base;
         double spread;
+        double detail = 0.; // Signed variation from the reference style, -1..1.30.
         constexpr WaveRange(double fixed = 1.) : base(fixed), spread(0.) {}
         constexpr WaveRange(int percent, double floor)
-            : base(floor + (1. - floor) * Percent(percent) / 100.),
-              spread((1. - floor) * Percent(percent) / 500.) {}
+            : base(floor + (1. - floor) * DisplacementPercent(percent) / 100.),
+              spread((1. - floor) * DisplacementPercent(percent) / 500.),
+              detail(StyleDetail(percent)) {}
         constexpr double Sample(double unit) const {
             return (std::min)(1., base + (2. * unit - 1.) * spread);
+        }
+
+        constexpr double ShoulderDisplacement(double activity) const {
+            if (detail <= 0.) return 1.+.82*detail;
+            // Fade between long calm reaches and deeper bays or shoulders.
+            // Even the highest setting leaves low-activity reaches close to
+            // the original contour. The grain is independent of this scale.
+            const double t=std::clamp((activity-.18)/.56,0.,1.);
+            return 1.+2.40*detail*t*t*(3.-2.*t);
+        }
+
+    private:
+        static constexpr int DisplacementPercent(int percent) { return Percent(2*Percent(percent)); }
+        static constexpr double StyleDetail(int percent) {
+            // Scale the extra detail above the approved midpoint. The low
+            // range retains the same progression toward quieter contours.
+            const double detail = (Percent(percent)-DefaultTerrainWavePercent) / 50.;
+            return detail>0. ? MaxDetail*detail : detail;
         }
     };
 

@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -81,9 +82,12 @@ struct TerrainConnectionTool
     {
         const bool corpus = argc == 7 && std::wstring(argv[1]) == L"--corpus";
         if (corpus) { --argc; ++argv; }
-        std::filesystem::path contourPath;
-        if (argc >= 3 && std::wstring(argv[1]) == L"--contour-paths") {
-            contourPath = argv[2];
+        std::filesystem::path contourPath, startingRoutes;
+        while (argc >= 3) {
+            const std::wstring option = argv[1];
+            if (option == L"--contour-paths") contourPath = argv[2];
+            else if (option == L"--starting-routes") startingRoutes = argv[2];
+            else break;
             argc -= 2;
             argv += 2;
         }
@@ -107,6 +111,7 @@ struct TerrainConnectionTool
         auto scene=map->CaptureTerrainConnections();
         if (corpus && theater) AddIceVariants(*map,scene,ranges);
         scene.baseLevel=datum;
+        scene.localSize = {};
         scene.bridgeRepairHuts.clear();
         for(auto& entry:scene.cells)entry.second={0,0,datum,0,false,false};
         std::set<MapGenConnections::XY> seen;
@@ -118,6 +123,13 @@ struct TerrainConnectionTool
                 std::istringstream comment(line);
                 std::string hash,kind,extra;
                 comment>>hash>>kind;
+                if (hash == "#" && kind == "local-size") {
+                    auto& local = scene.localSize;
+                    if (!(comment >> local.left >> local.top >> local.width >> local.height)
+                        || local.width <= 0 || local.height <= 0 || (comment >> extra)) return 2;
+                    if (argc > 7) buildingRecords.push_back(line);
+                    continue;
+                }
                 if(hash=="#" && (kind=="bridge-repair-hut" || kind=="wheel-obstacle" || kind=="building" || kind=="starting-point")) {
                     int x,y;
                     if (!(comment >> x >> y) || !map->GetCellAt(x,y)) return 2;
@@ -181,6 +193,38 @@ struct TerrainConnectionTool
             MapGenConnections::WriteNativeContourPaths(contours,scene,result);
             contours.close();
             if (!contours) return 2;
+        }
+        if (!startingRoutes.empty()) {
+            using namespace MapGenConnections;
+            std::ofstream routes(startingRoutes);
+            auto whole = scene;
+            whole.localSize = {};
+            const auto occupied = map->OccupiedLandCells(scene);
+            const auto describe = [&](const Snapshot& draft, XY origin) {
+                const auto parents = LandRouteParents(draft,origin,occupied);
+                int lowest = (std::numeric_limits<int>::max)();
+                for (const auto& entry : parents) {
+                    const auto& cell = draft.cells.at(entry.first);
+                    if (!cell.ramp && IsDryIslandCell(draft,cell)) lowest = (std::min)(lowest,cell.level);
+                }
+                routes << "{\"reachable_cells\":" << parents.size() << ",\"lowest_ground\":";
+                if (lowest == (std::numeric_limits<int>::max)()) routes << "null";
+                else routes << lowest;
+                routes << '}';
+            };
+            routes << '[';
+            for (size_t i = 0; i < scene.startingPoints.size(); ++i) {
+                if (i) routes << ',';
+                const XY at = scene.startingPoints[i];
+                routes << "\n{\"at\":[" << at.first << ',' << at.second << "],\"level\":" << scene.cells.at(at).level;
+                routes << ",\"full_diamond\":";
+                describe(whole,at);
+                routes << ",\"local_size\":";
+                describe(scene,at);
+                routes << '}';
+            }
+            routes << "\n]\n";
+            if (!routes) return 2;
         }
         MapGenConnections::AuditBridgeRepairHuts(scene, result);
         MapGenConnections::AuditCliffStyle(scene, result);

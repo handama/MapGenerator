@@ -1101,9 +1101,8 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
         if (onlyRaisedPlots && cell.level != baseLevel_+4) return;
         if (selection[0] && (at.first < selection[0] || at.second < selection[1]
             || at.first > selection[2] || at.second > selection[3])) return;
-        const CellStruct coords{static_cast<int16_t>(at.first),static_cast<int16_t>(at.second)};
         const bool road = scene.roadShapes.count(cell.tile) != 0;
-        if (!IsWithinUsableArea(coords,true) || (cell.locked && !road) || cell.overlay >= 0
+        if (!MapGenConnections::InsideLocalSize(scene, at, cell) || (cell.locked && !road) || cell.overlay >= 0
             || (keepInlandBridgeApproaches && islandBridgeReservations_.count(at))
             || !IsBuildableStartingSurface(scene,cell)) return;
         if (leaveFallCliffFeet && !road) {

@@ -336,17 +336,17 @@ MapGenerationResult RandomMapGenerator::GenerateMap(const MapGenConfig& cfg,
         if (!needsRecovery()) return result;
         if (!islandLayout && result.audit.Count("starting_area_capacity")) break;
 
-        // Keep the selected water plan if the remaining problem is a highway.
-        // On islands, try another coast and keep the requested relief.
-        auto conservative = cfg;
-        if (islandLayout || missingInlandLink || cannotReuseWater || fixedWaterReservationRejected_
-            || result.audit.Count("inland_land_link_missing"))
-            conservative.mapRngSeed = alternate.mapRngSeed + 0x9E3779B9u;
-        DiagLog("GENERATION recovery=conservative-water map-seed=%u after=%s", conservative.mapRngSeed, result.reason.c_str());
+        // Survey a distinct layout under the same controls. Returning to
+        // the original seed with waterfalls disabled could repeat the exact
+        // first terrain on maps that had no waterfalls to begin with.
+        auto resurvey = cfg;
+        resurvey.mapRngSeed = alternate.mapRngSeed + 0x9E3779B9u;
+        const bool retryWithFixedWater = !islandLayout && !cannotReuseWater && !fixedWaterReservationRejected_
+            && !result.audit.Count("inland_land_link_missing") && (keepWater || onlyRoadFailures(result.audit));
+        DiagLog("GENERATION recovery=resurvey map-seed=%u after=%s", resurvey.mapRngSeed, result.reason.c_str());
         SetProgressSink(sink, context);
-        result = GenerateMapAttempt(conservative, options, cfg.mapRngSeed, true,
-            !islandLayout && !cannotReuseWater && !fixedWaterReservationRejected_
-                && (keepWater || onlyRoadFailures(result.audit)) ? &cfg : nullptr);
+        result = GenerateMapAttempt(resurvey, options, cfg.mapRngSeed, islandLayout,
+            retryWithFixedWater ? &cfg : nullptr);
         result.terrainAttempt = 2;
         break;
     }
@@ -355,13 +355,29 @@ MapGenerationResult RandomMapGenerator::GenerateMap(const MapGenConfig& cfg,
     // A non-flat request can use another surveyed layout under the same
     // controls. Only an already-flat request can enter the capacity fallback.
     if (islandLayout || cfg.waterAmount != 0 || cfg.global.cliffDensity != 0 || cfg.slopeDensity != 0) {
-        auto newLayout = cfg;
-        newLayout.mapRngSeed += 3u * 0x9E3779B9u;
-        DiagLog("GENERATION recovery=same-controls map-seed=%u after=%s", newLayout.mapRngSeed, result.reason.c_str());
-        SetProgressSink(sink, context);
-        auto retry = GenerateMapAttempt(newLayout, options, cfg.mapRngSeed, false);
-        if (retry.Succeeded()) return recordFallback(std::move(retry), MapFallbackMode::AlternateWater, 6);
-        return retry;
+        const auto layoutFailed = [](const Audit& audit) {
+            return audit.Count("unpainted_height_edge") || audit.Count("cliff_port")
+                || audit.Count("cliff_direction_length") || audit.Count("shore_port")
+                || audit.Count("shore_direction_length") || audit.Count("island_link_missing")
+                || audit.Count("inland_land_link_missing") || audit.Count("river_bank_land_route");
+        };
+        // An unlucky bank or massif can still leave an impossible joint
+        // after the local recovery. Offer two more independent surveys for
+        // structural failures. Each keeps the requested start distribution
+        // and every terrain setting, and still has to pass the whole audit.
+        for (unsigned survey = 3; survey <= 5; ++survey) {
+            auto newLayout = cfg;
+            newLayout.mapRngSeed += survey * 0x9E3779B9u;
+            DiagLog("GENERATION recovery=same-controls map-seed=%u after=%s", newLayout.mapRngSeed, result.reason.c_str());
+            SetProgressSink(sink, context);
+            auto retry = GenerateMapAttempt(newLayout, options, cfg.mapRngSeed, false);
+            const int attempt = static_cast<int>(survey)+3;
+            if (retry.Succeeded()) return recordFallback(std::move(retry), MapFallbackMode::AlternateWater, attempt);
+            retry.terrainAttempt = attempt;
+            result = std::move(retry);
+            if (!needsRecovery() || !layoutFailed(result.audit)) break;
+        }
+        return result;
     }
 
     SetProgressSink(sink, context);
@@ -492,7 +508,7 @@ MapGenerationResult RandomMapGenerator::GenerateFlatFallback(MapGenConfig cfg, c
 }
 
 MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& cfg,
-    const MapGenerationOptions& options, uint32_t requestedSeed, bool conservativeRelief,
+    const MapGenerationOptions& options, uint32_t requestedSeed, bool allowLateShoreRecovery,
     const MapGenConfig* waterLayout, DryCliffProfile dryCliffProfile)
 {
     MapGenTiming::Steps timing("generation");
@@ -586,7 +602,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     }
     else if (GetWaterAmount() != 0)
     {
-        GenerateSpecialTerrain(waterLayout || !conservativeRelief);
+        GenerateSpecialTerrain();
         result.terrain = MapTerrainBranch::InlandWater;
     }
     completed(MapGenerationStage::Terrain);
@@ -624,9 +640,9 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         auto coast = Check(CaptureTerrainConnections());
         // A dry relief retry reuses these native coast pieces. If the shore
         // pass cannot close them, survey a different coast before investing
-        // in relief. The conservative attempt still allows the later joints
+        // in relief. The third survey still allows the later joints
         // to recover a coast after two surveys have been tried.
-        const bool surveyAnotherCoast = options.recoverTerrain && !conservativeRelief && coast.Count("shore_port");
+        const bool surveyAnotherCoast = options.recoverTerrain && !allowLateShoreRecovery && coast.Count("shore_port");
         if ((coast.Count("incomplete_image") || surveyAnotherCoast)
             && recordAuditRejection(MapGenerationStage::ShorePreparation, coast))
             return rejectStructure(std::move(coast));
@@ -734,6 +750,30 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             for (const auto at : starts) {
                 if (reachable.count(at) && covered.insert(at).second) routes.destinations.push_back(at);
             }
+            const auto& startCell = scene.cells.at(routes.origin);
+            if (startCell.level >= scene.baseLevel + 4) {
+                // Reserve an actual lower landing for this connected group.
+                // Separately generated islands may remain disconnected. A
+                // player's own raised floor must still have a way down.
+                auto landing = reachable.end();
+                int nearest = (std::numeric_limits<int>::max)();
+                for (auto candidate = reachable.begin(); candidate != reachable.end(); ++candidate) {
+                    const auto at = candidate->first;
+                    const auto& floor = scene.cells.at(at);
+                    if (floor.ramp || floor.level > startCell.level - 4 || !IsDryIslandCell(scene, floor)) continue;
+                    const int gap = std::abs(at.first - routes.origin.first) + std::abs(at.second - routes.origin.second);
+                    if (gap < nearest) { nearest = gap; landing = candidate; }
+                }
+                if (landing == reachable.end()) {
+                    planIssues.push_back({"starting_plateau_no_descent",routes.origin.first,routes.origin.second,
+                        startCell.tile,-1,startCell.level-4,startCell.level});
+                } else {
+                    routes.destinations.push_back(landing->first);
+                    DiagLog("START-PLATEAU-DESCENT start=%d,%d level=%d landing=%d,%d level=%d",
+                        routes.origin.first,routes.origin.second,startCell.level,landing->first.first,landing->first.second,
+                        scene.cells.at(landing->first).level);
+                }
+            }
             if (planDry && i == 0 && !placedRamps_.empty())
             {
                 // Take a pair of nearby landings from the actual ramp surface.
@@ -780,6 +820,14 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             landRoutes.push_back(std::move(routes));
         }
     }
+    if (std::any_of(planIssues.begin(), planIssues.end(), [](const Issue& issue) {
+        return issue.code == "starting_plateau_no_descent";
+    })) {
+        Audit inaccessible;
+        inaccessible.issues = std::move(planIssues);
+        recordAuditRejection(MapGenerationStage::Regions, inaccessible);
+        return rejectStructure(std::move(inaccessible));
+    }
     timing.Mark("reserve-land-routes");
     AddTechBuildings();
     RecalculateCellAttributes();
@@ -823,8 +871,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     RefineCliffContours(CliffContourPass::Finish);
     ShapeCliffRampDirections();
     RefineCliffContours(CliffContourPass::CliffDirection);
-    // Cliff shaping is the last relief edit. Survey the finished native
-    // shore before freezing its dry collar for the surface pass.
+    // Survey the native shore before freezing its dry collar for the
+    // surface pass. Wet-cliff direction fits can also change cliff corners.
     if (!planDry) {
         const auto coast = CaptureTerrainConnections();
         if (!ShoreStyleRuns(coast,Check(coast)).empty()) RefineConnectedTiles(true,false,0,true,true);
@@ -833,6 +881,9 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     // Fit those final banks while their beach and decoration are still free.
     if (waterAmount_ || islandLayout)
         RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
+    // The last relief edit merges close small corners and breaks close large
+    // pairs after both direction passes, without reopening the wider search.
+    RefineCliffContours(CliffContourPass::CornerRepeats);
     if (!structureIntact("finish-native-art")) return rejectStructure(std::move(lostContours));
     PlaceHighwayDamage();
     timing.Mark("highway-damage");

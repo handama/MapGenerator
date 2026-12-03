@@ -53,7 +53,7 @@ namespace
         int land = 0;
         bool narrowShore = false;
         bool hasClearing = false;
-        bool shoreWithinLimit = true;
+        bool contoursWithinLimit = true;
     };
 
     struct IslandArt {
@@ -125,6 +125,16 @@ namespace
         return false;
     }
 
+    bool IslandRampContoursFit(const Snapshot& scene, const Audit& proof)
+    {
+        const auto runs=CliffDirectionRuns(scene,proof);
+        return std::none_of(runs.begin(),runs.end(),[&](const NativeDirectionRun& run) {
+            return std::any_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
+                return scene.shapes.at(step.piece.tile).kind==Kind::Ramp;
+            });
+        });
+    }
+
     IslandPlan FinishIslandPlan(const Snapshot& scene, const IslandArt& art, IslandSide rampSide, const Audit& proof,
                                 int waterMargin = 1)
     {
@@ -168,11 +178,13 @@ namespace
                     waterRoom.emplace(at.first + dx, at.second + dy);
         }
         plan.center = {(left + right) / 2, (top + bottom) / 2};
-        // A base recipe may still grow into a legal coastline. Keep it as
-        // input, but only publish the final variant after checking the actual
-        // native ports, including the closing seam and mixed wet cliff ends.
+        // A base recipe may grow into a legal ring. Check the actual
+        // shoreline and the ramp together with its attached cliff walls
+        // before the finished variant reserves landings and coast.
         if(art.water>0)
-            plan.shoreWithinLimit=WaterShoreDirectionRuns(scene,proof,false).empty();
+            plan.contoursWithinLimit=WaterShoreDirectionRuns(scene,proof,false).empty();
+        if (plan.contoursWithinLimit && rampSide!=IslandSide::None)
+            plan.contoursWithinLimit=IslandRampContoursFit(scene,proof);
         plan.waterRoom.assign(waterRoom.begin(), waterRoom.end());
         const auto radius = [&](XY at) {
             return (std::max)(std::abs(at.first - plan.center.first), std::abs(at.second - plan.center.second));
@@ -601,31 +613,48 @@ namespace
     }
 
     bool VaryIslandTread(Snapshot& scene, Audit& proof, const IslandArt& art,
-        int slope, int lanes, XY origin, unsigned seed)
+        int slope, int lanes, XY origin, unsigned seed, std::vector<Frame>* shapedTread=nullptr)
     {
-        if (proof.HardErrors() || lanes < 3) return false;
+        if (proof.HardErrors() || lanes < 2) return false;
         const auto straight = NativeCliffRamp(art.ramp,art.tread,slope,lanes);
-        const auto revised = NativeCliffRamp(art.ramp,art.tread,slope,lanes,0,seed%2 ? 1 : -1);
-        if (straight.tread.empty() || revised.tread.empty()) return false;
+        if (straight.tread.empty()) return false;
         const auto at = [&](const Frame& f) { return XY{origin.first+f.x,origin.second+f.y}; };
-        auto trial = scene;
+        auto cleared = scene;
         for (const auto& frame : straight.tread) {
-            const auto cell = trial.cells.find(at(frame));
-            if (cell == trial.cells.end() || cell->second.tile != straight.treadTile
+            const auto cell = cleared.cells.find(at(frame));
+            if (cell == cleared.cells.end() || cell->second.tile != straight.treadTile
                 || cell->second.level != frame.z || cell->second.ramp != frame.ramp) return false;
             cell->second = {0,0,frame.z < 2 ? 0 : 4};
         }
-        for (const auto& frame : revised.tread) {
-            const auto cell = trial.cells.find(at(frame));
-            if (cell == trial.cells.end() || cell->second.locked || cell->second.overlay >= 0
-                || cell->second.tile == art.water || trial.shapes.count(cell->second.tile)) return false;
-            cell->second = {art.tread+frame.ramp-1,0,frame.z,frame.ramp};
+        // Coast and landings can have different room on either side of the
+        // same fixed wings. Start with the shared winding grade in broad
+        // footprints, then use the shorter stairstep and offset variants.
+        const int first=seed%2 ? 1 : -1;
+        for (const int proposal : {0,1,2,3,4}) {
+            if (proposal && lanes<3) break;
+            const auto revised=NativeCliffRamp(art.ramp,art.tread,slope,lanes,0,
+                proposal ? (proposal&1 ? first : -first) : 0,proposal>=3,proposal ? 0 : (seed|1u));
+            if (revised.tread.empty()) continue;
+            auto trial=cleared;
+            bool fits=true;
+            for (const auto& frame : revised.tread) {
+                const auto cell=trial.cells.find(at(frame));
+                if (cell==trial.cells.end() || cell->second.locked || cell->second.overlay>=0
+                    || cell->second.tile==art.water || trial.shapes.count(cell->second.tile)) {
+                    fits=false;
+                    break;
+                }
+                cell->second={art.tread+frame.ramp-1,0,frame.z,frame.ramp};
+            }
+            if (!fits) continue;
+            auto after=Check(trial);
+            if (after.HardErrors() || !IslandRampContoursFit(trial,after) || !PreservesLandAccess(scene,trial)) continue;
+            scene=std::move(trial);
+            proof=std::move(after);
+            if (shapedTread) *shapedTread=revised.tread;
+            return true;
         }
-        auto after = Check(trial);
-        if (after.HardErrors() || !PreservesLandAccess(scene,trial)) return false;
-        scene = std::move(trial);
-        proof = std::move(after);
-        return true;
+        return false;
     }
 
     IslandPlan DryIslandTerrace(const Snapshot& source, const IslandArt& art, const Audit& proof)
@@ -805,9 +834,11 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
         return key(port);
     };
     std::vector<IslandRampCoast> coasts;
-    const auto extract = [&](const Snapshot& scene,const Audit& audit,int slope,int lanes) {
+    const auto extract = [&](const Snapshot& scene,const Audit& audit,int slope,int lanes,
+        const std::vector<Frame>* shapedTread=nullptr) {
         const auto kit = NativeCliffRamp(art.ramp,art.tread,slope,lanes);
         if (kit.flanks.empty()) return;
+        const auto& tread=shapedTread ? *shapedTread : kit.tread;
         using PortRef = std::pair<size_t,size_t>;
         std::map<Key,PortRef> ports;
         std::map<XY,size_t> owner;
@@ -875,11 +906,13 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
             for (const auto& f : scene.shapes.at(part.tile).frames)
                 if (f.ramp == slope && !f.z) toe.emplace_back(part.x+f.x,part.y+f.y);
         }
-        for (const auto& f : kit.tread) if (!f.z) toe.push_back(offset({f.x,f.y}));
+        for (const auto& f : tread)
+            if (!f.z && RampEdgeLevels(f.z,f.ramp,outward)==std::pair{0,0})
+                toe.push_back(offset({f.x,f.y}));
         std::sort(toe.begin(),toe.end());
         toe.erase(std::unique(toe.begin(),toe.end()),toe.end());
         const auto downhill = steps[outward];
-        toe.erase(std::remove_if(toe.begin(),toe.end(),[&](XY at) {
+        if (!shapedTread) toe.erase(std::remove_if(toe.begin(),toe.end(),[&](XY at) {
             for (int rise=1; rise<4; ++rise) {
                 const auto cell = scene.cells.find({at.first-rise*downhill.first,at.second-rise*downhill.second});
                 if (cell == scene.cells.end() || cell->second.level != rise || cell->second.ramp != slope) return true;
@@ -973,7 +1006,9 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
                     crestSupport.emplace(at.first+dx,at.second+dy);
             }
         }
-        for (const auto& f : kit.tread) footprint.insert(offset({f.x,f.y}));
+        // The fitted tread can occupy different stations from its starting
+        // flat template. Carry every actual grade frame into the island.
+        for (const auto& f : tread) footprint.insert(offset({f.x,f.y}));
         for (const auto& entry : scene.cells) {
             const auto& at = entry.first;
             const auto& cell = entry.second;
@@ -994,20 +1029,33 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
         if (!slope) continue;
         auto scene = LayIslandRecipe(catalogue,art,recipe);
         if (scene.cells.empty()) continue;
-        const auto proof = PrepareRaisedIsland(scene,art,recipe.rampSide,config_.mapRngSeed);
+        auto proof = PrepareRaisedIsland(scene,art,recipe.rampSide,config_.mapRngSeed);
         if (proof.HardErrors()) continue;
         const size_t before = coasts.size();
-        extract(scene,proof,slope,recipe.treadLanes);
+        const auto kit = NativeCliffRamp(art.ramp,art.tread,slope,recipe.treadLanes);
+        const auto root = std::find_if(proof.pieces.begin(),proof.pieces.end(),[&](const Placement& p) {
+            return p.complete && !kit.flanks.empty() && p.tile==kit.flanks.front().tile;
+        });
+        // Keep the normal template for further native footprint fitting.
+        // Export the shaped grade first when it already works at this width.
+        if (root!=proof.pieces.end()) {
+            auto shaped=scene;
+            auto shapedProof=proof;
+            std::vector<Frame> tread;
+            if (VaryIslandTread(shaped,shapedProof,art,slope,recipe.treadLanes,{root->x,root->y},
+                config_.mapRngSeed,&tread)) extract(shaped,shapedProof,slope,recipe.treadLanes,&tread);
+        }
+        if (IslandRampContoursFit(scene,proof)) extract(scene,proof,slope,recipe.treadLanes);
         for (unsigned direction = 0; direction < 4; ++direction) {
             const auto shelf = ExtendIslandShelf(scene,art,proof,direction);
-            if (!shelf.cells.empty()) extract(shelf,Check(shelf),slope,recipe.treadLanes);
+            if (shelf.cells.empty()) continue;
+            const auto shelfProof=Check(shelf);
+            if (!shelfProof.HardErrors() && IslandRampContoursFit(shelf,shelfProof))
+                extract(shelf,shelfProof,slope,recipe.treadLanes);
         }
         variants[slope-1] += static_cast<int>(coasts.size()-before);
-        const auto kit = NativeCliffRamp(art.ramp,art.tread,slope,recipe.treadLanes);
-        const auto flank = std::find_if(proof.pieces.begin(),proof.pieces.end(),[&](const Placement& p) {
-            return p.complete && p.tile == kit.flanks.front().tile;
-        });
-        if (flank == proof.pieces.end()) continue;
+        if (root == proof.pieces.end()) continue;
+        const auto& flank = *root;
         const bool alongX = slope%2 == 0;
         const size_t beforeWide = coasts.size();
         // Widen across the tread, with the same native shore and cliff
@@ -1015,15 +1063,16 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
         // prototype before borrowing its ramp, shore and transition art.
         for (const int lanes : {1,2,3,5}) {
             if (lanes <= recipe.treadLanes) continue;
-            const IslandSlice section{alongX,(alongX ? flank->x : flank->y)+3,lanes-recipe.treadLanes,
-                slope,{flank->x,flank->y},recipe.treadLanes,1};
+            const IslandSlice section{alongX,(alongX ? flank.x : flank.y)+3,lanes-recipe.treadLanes,
+                slope,{flank.x,flank.y},recipe.treadLanes,1};
             auto wide = ExtendIslandSection(scene,art,proof,section);
             if (wide.cells.empty()) continue;
             auto wideProof = PrepareRaisedIsland(wide,art,recipe.rampSide,config_.mapRngSeed);
             if (wideProof.HardErrors()) continue;
-            extract(wide,wideProof,slope,lanes);
-            if (VaryIslandTread(wide,wideProof,art,slope,lanes,{flank->x,flank->y},config_.mapRngSeed))
-                extract(wide,wideProof,slope,lanes);
+            std::vector<Frame> shapedTread;
+            if (VaryIslandTread(wide,wideProof,art,slope,lanes,{flank.x,flank.y},config_.mapRngSeed,&shapedTread))
+                extract(wide,wideProof,slope,lanes,&shapedTread);
+            else if (IslandRampContoursFit(wide,wideProof)) extract(wide,wideProof,slope,lanes);
         }
         wideVariants[slope-1] += static_cast<int>(coasts.size()-beforeWide);
     }
@@ -1237,7 +1286,7 @@ bool RandomMapGenerator::FitNativeStartingIsland(const Snapshot& canvas, int isl
             if (!cell.tile && cell.level == baseLevel_ && !cell.ramp) cell = {art.water,0,baseLevel_};
         }
         bool retryWithDifferentSeed = false;
-        if (!StagePrimaryIslandWetCoast(canvas,terraced,island,seed,{},retryWithDifferentSeed)) return Snapshot{};
+        if (!StagePrimaryIslandWetCoast(canvas,terraced,island,seed,{},retryWithDifferentSeed,false)) return Snapshot{};
         DiagLog("PRIMARY-ISLAND-NATIVE-EXITS id=%d before=%d after=%d target=%d",island,old,exits,target);
         return terraced;
     };
@@ -1653,22 +1702,22 @@ bool RandomMapGenerator::FitNativeStartingIsland(const Snapshot& canvas, int isl
                     continue;
                 }
                 if (wet) {
-                    // Check the prototype's beach-to-cliff ratio before
-                    // surveying sites for the complete native ring.
+                    // Measure the actual cliff coast and retained dry floor
+                    // before surveying sites for the complete native ring.
                     const auto crest = std::find_if(expanded.cells.begin(),expanded.cells.end(),[&](const auto& entry) {
                         return entry.second.level == 4 && !entry.second.ramp && !expanded.shapes.count(entry.second.tile);
                     });
                     if (crest == expanded.cells.end()) continue;
                     const auto coast = MeasureIslandCoast(expanded,crest->first);
                     if (!coast.FitsRaisedCoast(minimumLand)) {
-                        DiagLog("PRIMARY-ISLAND-NATIVE id=%d slope=%d section=%d rejected=shape-coast cliff=%d/%d land=%d minimum=%d",
-                            island,slope,section,coast.cliffEdges,coast.edges,coast.dryCells,minimumLand);
+                        DiagLog("PRIMARY-ISLAND-NATIVE id=%d slope=%d section=%d rejected=shape-coast cliff=%d/%d wet=%d dry=%d land=%d minimum=%d",
+                            island,slope,section,coast.cliffEdges,coast.edges,coast.wetCliffEdges,coast.dryCliffFeet,coast.dryCells,minimumLand);
                         continue;
                     }
                 }
                 const auto dry = !wet || minimumLand >= 1800 ? DryIslandTerrace(expanded,art,proof) : IslandPlan{};
                 const auto plan = wet ? FinishIslandPlan(expanded,art,recipe->rampSide,proof) : dry;
-                if (plan.edits.empty() || !plan.shoreWithinLimit) continue;
+                if (plan.edits.empty() || !plan.contoursWithinLimit) continue;
                 const int upper = static_cast<int>(std::count_if(plan.edits.begin(),plan.edits.end(),[&](const auto& entry) {
                     return entry.second.level == 4 && !entry.second.ramp && !expanded.shapes.count(entry.second.tile);
                 }));
@@ -1902,7 +1951,11 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
         auto proof = PrepareRaisedIsland(scene,art,rampSide,variant);
         // Use the production cliff contour proof on this recipe before
         // deriving the optional low shelf from its final native ports.
-        if (raised && !proof.HardErrors()) RefineCliffContours(scene,proof,CliffContourPass::Repair,LeavesOpenWater);
+        if (raised && !proof.HardErrors()) {
+            RefineCliffContours(scene,proof,CliffContourPass::Repair,LeavesOpenWater);
+            if (rampSide!=IslandSide::None && !IslandRampContoursFit(scene,proof))
+                RefineCliffContours(scene,proof,CliffContourPass::CliffDirection,LeavesOpenWater);
+        }
         if (!LeavesOpenWater(scene)) {
             DiagLog("NATIVE-ISLAND recipe rejected disconnected water ramp-side=%d",static_cast<int>(rampSide));
             return;
@@ -1926,6 +1979,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             }
         }
         if (plan.edits.empty()) return;
+        const bool originalFits=plan.contoursWithinLimit;
         auto& choices = plans[static_cast<int>(rampSide)];
         choices.push_back(std::move(plan));
         if (const int slope = IslandRampSlope(rampSide); raised && slope && recipe.treadLanes < 5) {
@@ -1936,14 +1990,50 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             if (flank != proof.pieces.end()) {
                 const bool alongX = slope%2 == 0;
                 const XY origin{flank->x,flank->y};
-                const IslandSlice section{alongX,(alongX ? flank->x : flank->y)+3,5-recipe.treadLanes,
-                    slope,origin,recipe.treadLanes,1};
-                auto wide = ExtendIslandSection(scene,art,proof,section);
-                if (!wide.cells.empty()) {
-                    auto wideProof = PrepareRaisedIsland(wide,art,rampSide,variant);
-                    VaryIslandTread(wide,wideProof,art,slope,5,origin,variant);
-                    auto wider = FinishIslandPlan(wide,art,rampSide,wideProof);
-                    if (!wider.edits.empty() && LeavesOpenWater(wide)) choices.push_back(std::move(wider));
+                if (!originalFits && !IslandRampContoursFit(scene,proof)) {
+                    // A touching pair can run out of cliff length at its
+                    // shoulder before any shore or road is reserved. Refit
+                    // the actual native descent on this island's own crest.
+                    const int sign=slope>2 ? 1 : -1;
+                    const int edge=sign>0 ? -1 : 4;
+                    const XY upper{origin.first+(alongX ? 3 : edge),origin.second+(alongX ? edge : 3)};
+                    const CellStruct downhill{static_cast<int16_t>(alongX ? 0 : sign),
+                        static_cast<int16_t>(alongX ? sign : 0)};
+                    const int first=(variant&1) ? 1 : -1;
+                    const auto fitDescent=[&](const Snapshot& prototype) {
+                        for (const int shift : {0,first,-first}) {
+                        const XY landing{upper.first+shift*alongX,upper.second+shift*!alongX};
+                        const auto crest=prototype.cells.find(landing);
+                        if (crest==prototype.cells.end() || crest->second.level!=4 || crest->second.ramp) continue;
+                        for (const auto [lanes,stagger] : {XY{1,first},XY{1,-first},XY{2,first},XY{2,-first}}) {
+                            Snapshot fitted;
+                            if (!StageCliffDescentVariant(prototype,landing,downhill,0,fitted,true,nullptr,lanes,stagger)
+                                || !LeavesOpenWater(fitted)) continue;
+                            auto shaped=FinishIslandPlan(fitted,art,rampSide,Check(fitted));
+                            if (shaped.edits.empty() || !shaped.contoursWithinLimit) continue;
+                            choices.push_back(std::move(shaped));
+                            return true;
+                        }
+                        }
+                        return false;
+                    };
+                    if (!fitDescent(scene)) {
+                        const auto shelf=ExtendIslandShelf(scene,art,proof,static_cast<unsigned>(rampSide));
+                        if (!shelf.cells.empty()) fitDescent(shelf);
+                    }
+                }
+                for (const int lanes : {5,3}) {
+                    if (lanes<=recipe.treadLanes) continue;
+                    const IslandSlice section{alongX,(alongX ? flank->x : flank->y)+3,lanes-recipe.treadLanes,
+                        slope,origin,recipe.treadLanes,1};
+                    auto wide=ExtendIslandSection(scene,art,proof,section);
+                    if (wide.cells.empty()) continue;
+                    auto wideProof=PrepareRaisedIsland(wide,art,rampSide,variant);
+                    VaryIslandTread(wide,wideProof,art,slope,lanes,origin,variant);
+                    auto wider=FinishIslandPlan(wide,art,rampSide,wideProof);
+                    if (wider.edits.empty() || !wider.contoursWithinLimit || !LeavesOpenWater(wide)) continue;
+                    choices.push_back(std::move(wider));
+                    break;
                 }
             }
         }
@@ -2061,7 +2151,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             if (!raised && offshore) SetIslandInterior(scene);
             const auto proof = Check(scene);
             auto plan = FinishIslandPlan(scene,art,rampSide,proof);
-            if (plan.edits.empty() || !plan.shoreWithinLimit || (!raised && !HasAllowedShoreOutline(scene,plan,proof)) || !accepts(plan))
+            if (plan.edits.empty() || !plan.contoursWithinLimit || (!raised && !HasAllowedShoreOutline(scene,plan,proof)) || !accepts(plan))
                 return IslandPlan{};
             return plan;
         };
@@ -2173,10 +2263,10 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             for (size_t i = 0; i < alternatives.size(); ++i) {
                 const auto index = (site.rank+i)%alternatives.size();
                 const auto& base = alternatives[index];
-                if(!base.shoreWithinLimit && growthMisses>=growthBudget) continue;
+                if(!base.contoursWithinLimit && growthMisses>=growthBudget) continue;
                 if (!acceptPlan(base,index) || !fits(site,base,baseWater)) continue;
                 if (lakeProof) {
-                    if (base.shoreWithinLimit && commit(site,base,rampSide,baseWater,true,false)) return static_cast<int>(index);
+                    if (base.contoursWithinLimit && commit(site,base,rampSide,baseWater,true,false)) return static_cast<int>(index);
                     continue;
                 }
                 auto generated = growAt(site,base,rampSide,[&](const IslandPlan& plan) {
@@ -2189,13 +2279,13 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
                 // Compare another independently seeded proposal when this
                 // water pocket can fit only the compact ring. Keep its
                 // proof as a fallback if the nearby choices are tight too.
-                if (!compactSite && base.shoreWithinLimit) {
+                if (!compactSite && base.contoursWithinLimit) {
                     compactSite = &site;
                     compactIndex = index;
                     compactWater = baseWater;
                 }
                 ++growthMisses;
-                if(!base.shoreWithinLimit) continue;
+                if(!base.contoursWithinLimit) continue;
                 break;
             }
             if (growthMisses >= growthBudget) break;

@@ -133,6 +133,9 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
 #endif
     MapGenTiming::Steps timing("regions");
     const bool islandRelief = PlanPrimaryIslandRelief(allowSmallerStartingAreas);
+#if RMG_DEV
+    capture("RMG_CAPTURE_RELIEF_STAGES", L"primary-island-relief-");
+#endif
     timing.Mark("primary-island-relief");
     // Survey a through route while both banks have room for native grades.
     // Island relief and existing reservations still constrain the survey.
@@ -383,6 +386,21 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         // region assembly. Now those same images are eligible as bridge
         // heads. Starts, ramp landings and wheel routes retain their locks.
         primaryIslandReliefCells_.clear();
+        // Some bank paths were surveyed on the bare height field. Once
+        // a cell holds an impassable wall, it cannot be a wheel path.
+        // Release that provisional claim before fitting the wall, while
+        // leaving both the real grades and any overhead crossings reserved.
+        const auto isWallWithoutDeck = [&](const MapGenConnections::XY& at) {
+            const auto* cell = GetCellAt(at.first,at.second);
+            if (!cell || cell->OverlayTypeIndex >= 0 || IsHighWoodBridgeClearance(at.first,at.second)) return false;
+            const int tile = cell->IsoTileTypeIndex;
+            return (shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_+40)
+                || (waterCliffsIndex_ >= 0 && tile >= waterCliffsIndex_ && tile < waterCliffsIndex_+28);
+        };
+        for (auto at = protectedLandRouteCells_.begin(); at != protectedLandRouteCells_.end(); ) {
+            if (isWallWithoutDeck(*at)) at = protectedLandRouteCells_.erase(at);
+            else ++at;
+        }
         // A wet extension can supply the second arm of an inland cliff as
         // well as of an island. Survey once, after both arms and their ramp
         // mouths exist and before highways reserve either shoulder.
@@ -497,6 +515,12 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         DiagLog("REGION-STEP stage=%s attempt=%d ms=%llu", stage, regionStageAttempt_, now - started);
         started = now;
     };
+#if RMG_DEV
+    const auto capture = [&](const wchar_t* stage) {
+        if (GetEnvironmentVariableA("RMG_CAPTURE_RELIEF_STAGES", nullptr, 0))
+            SaveContourStage(std::wstring(stage) + L"-r" + std::to_wstring(regionStageAttempt_) + L"-");
+    };
+#endif
     // Both continental and island layouts use native cliffs. At zero
     // density the ordinary slope solver still adds relief.
     if (globalOptions_.cliffDensity != 0)
@@ -518,9 +542,15 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
             }
         }
         TrimUnwallableCliffRim();
+#if RMG_DEV
+        capture(L"relief-before-plateaus");
+#endif
         timing.Mark("height-field");
         profile("height-field");
         const bool plannedPlateaus = BuildCliffPlateaus(allowBentBanks, reuseWaterContacts);
+#if RMG_DEV
+        capture(L"relief-planned-plateaus");
+#endif
         timing.Mark("plateaus");
         if (reuseWaterContacts && !plannedPlateaus) return false;
         profile("plateaus");
@@ -552,6 +582,9 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         // corridors can still be carved without replacing native art.
         EnsurePlateauReachability();
         PlaceLongCliffRoutes();
+#if RMG_DEV
+        capture(L"relief-before-cliff-art");
+#endif
         timing.Mark("ramp-fit");
         profile("ramps");
 
@@ -798,9 +831,23 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGe
         }
     }
     timing.Mark("ramp-rollback");
-    if (!closure.after.HardErrors())
-        for (const auto& transaction : rampTransactions_)
+    if (!closure.after.HardErrors()) {
+        for (const auto& transaction : rampTransactions_) {
             protectedLandRouteCells_.insert(transaction.landings.begin(),transaction.landings.end());
+            for (const auto at : transaction.bankCells) {
+                const auto* cell = GetCellAt(at.first,at.second);
+                if (!cell) continue;
+                const int tile = cell->IsoTileTypeIndex;
+                const bool dryWall = shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_+40;
+                const bool wetWall = waterCliffsIndex_ >= 0 && tile >= waterCliffsIndex_ && tile < waterCliffsIndex_+28;
+                // The bare bank supplied provisional surface evidence. A
+                // framed wall is impassable and is no longer part of that
+                // route. Locking it here would also prohibit an otherwise
+                // legal turn in the final cliff line.
+                if (!dryWall && !wetWall) protectedLandRouteCells_.insert(at);
+            }
+        }
+    }
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
     // Reject a broken port while region planning can still choose a different
     // layout. Spawns, roads and relief would otherwise occupy the repair area.

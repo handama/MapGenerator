@@ -171,6 +171,9 @@
                 hasRamp |= entry.second.tile == expected;
                 AuditIslandShoreCell(scene, entry.first, entry.second, proof);
             }
+            if (built!=1 || !hasRamp || proof.HardErrors())
+                std::printf("native island direction=%u expected-tile=%d built=%d ramp=%d hard=%d\n",
+                    direction,expected,built,hasRamp,proof.HardErrors());
             Check(built == 1 && hasRamp && proof.HardErrors() == 0,
                 "the chosen cardinal slope direction has its actual ramp and a closed native shoreline");
         }

@@ -1273,6 +1273,9 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
     // close opposite bank. Open its bay before tiles or approaches are fit.
     // Each accepted cut must keep the starting core and one dry component.
     std::vector<XY> bayWitnesses;
+    const auto outlineWave=config_.WaterWaveProfile();
+    const int baySurveyLength=static_cast<int>(std::lround(26.-8.*outlineWave.detail));
+    const int baySpacing=static_cast<int>(std::lround(34.-8.*outlineWave.detail));
     for (size_t id = 0; id < masses.size(); ++id) {
         const auto& mass = masses[id];
         if (mass.area < coreFloor[id]+4*SeaWidth*SeaWidth) continue;
@@ -1281,24 +1284,26 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
         const int keep = coreRadii[id]+ShoreInset;
         std::vector<XY> bays;
         const size_t limit = outline.size() >= 256 ? 3 : (std::min)(size_t{2},outline.size()/64);
-        // Use 26 raster steps to catch the same almost straight reaches
-        // the native shore will draw with about 18 diagonal cells.
+        // At the midpoint 26 raster steps cover about 18 diagonal cells.
+        // The higher setting also offers a bay on a shorter fitted reach.
         MapGenPathStyle::ForEachSustainedDirection(outline,true,[&](size_t first,size_t last,const auto&) {
             if (bays.size() >= limit) return;
             const auto a = outline[first%outline.size()], b = outline[last%outline.size()];
             const double dx = b.first-a.first, dy = b.second-a.second;
             const double length = std::hypot(dx,dy);
-            if (length < 17) return;
+            if (length < 17.-4.*outlineWave.detail) return;
             const double tx = dx/length, ty = dy/length;
             const auto salt = CoordHash(a.first,a.second,layoutSeed ^ 0x41A1Eu);
-            if (!MapGenLandformOutline::WaveSite(salt,config_.WaterWave())) return;
-            const MapGenLandformOutline::BankProfile profile(salt,config_.WaterWave());
+            if (!MapGenLandformOutline::WaveSite(salt,outlineWave.base)) return;
+            const MapGenLandformOutline::BankProfile profile(salt,outlineWave.base);
             const double peak = length*profile.peak;
-            const double depth = config_.WaterWave()*(std::min)(length*.42, 6.0+.5*((salt>>13)%13));
+            const double activity=(salt>>16)/65535.;
+            const double shoulder=.55+.45*outlineWave.ShoulderDisplacement(activity);
+            const double depth = outlineWave.base*shoulder*(std::min)(length*.42, 6.0+.5*((salt>>13)%13));
             const XY middle{a.first+static_cast<int>(std::lround(peak*tx)),
                 a.second+static_cast<int>(std::lround(peak*ty))};
             if (std::any_of(bays.begin(),bays.end(),[&](XY p) {
-                return squaredLength({p.first-middle.first,p.second-middle.second}) < 34*34;
+                return squaredLength({p.first-middle.first,p.second-middle.second}) < baySpacing*baySpacing;
             })) return;
             std::vector<XY> cut;
             const auto center = centers[id];
@@ -1328,7 +1333,7 @@ bool RandomMapGenerator::GrowArchipelagoMasses(const MapRectTag& visible, const 
             bays.push_back(middle);
             bayWitnesses.push_back(witness);
             DiagLog("ARCHIPELAGO-OUTLINE-BAY at=%d,%d length=%.0f cut=%zu",witness.first,witness.second,length,cut.size());
-        },26,.8,1.25);
+        },baySurveyLength,.8,1.25);
     }
 
     if (primaryIslandFootprint_.cells < primaryIslandFootprint_.MinimumCells()) return false;
@@ -1585,7 +1590,9 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
     // the area we actually remove. Long banks can offer another independent
     // bay without deepening the one already chosen.
     const bool roomForBroadBays = grown >= 7200;
-    const int maximumCut = static_cast<int>(config_.WaterWave() * (grown / (roomForBroadBays ? 27 : 34)));
+    const auto outlineWave=config_.WaterWaveProfile();
+    const double bayBudget=.60+.40*outlineWave.ShoulderDisplacement(0.);
+    const int maximumCut = static_cast<int>(outlineWave.base * (grown / (roomForBroadBays ? 27 : 34)) * bayBudget);
     const auto clearance = PrimaryIslandEdgeDistance(*std::min_element(land.begin(),land.end(),[&](XY a,XY b) {
         return PrimaryIslandEdgeDistance(a) < PrimaryIslandEdgeDistance(b);
     }));
@@ -1610,7 +1617,7 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
         // per terrain cell. Starting over at each mouth gave adjacent cuts
         // the same smooth profile irrespective of their surroundings.
         const auto faceSeed=CoordHash(alongMapWidth,sign,seed ^ 0x26BA4Du);
-        const MapGenLandformOutline::LocalVariation bankVariation(faceSeed,0.,config_.WaterWaveProfile());
+        const MapGenLandformOutline::LocalVariation bankVariation(faceSeed,0.,outlineWave);
         const auto localBank=[&](int row) {return bankVariation.At(row*.7071067811865475);};
         std::vector<int> outer(2*side,-2*side), inner(2*side,2*side);
         std::vector<std::vector<XY>> byStation(2*side);
@@ -1713,8 +1720,9 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
                 // we surveyed; available depth and the sea lane bound the cut.
                 const double straight=chord(bay.start,bay.end,at);
                 const double bank=straight+local.Activity()*(outer[at]-straight);
+                const double reach=.55+.45*outlineWave.ShoulderDisplacement(local.Activity());
                 shore[at-bay.start] = (std::max)(inner[at]+18,
-                    static_cast<int>(std::lround(bank-opening*(local.gain*bay.depth+3.*shoulder+1.5*local.course))));
+                    static_cast<int>(std::lround(bank-opening*reach*(local.gain*bay.depth+3.*shoulder+1.5*local.course))));
             }
             const auto inBay = [&](XY at) {
                 const int along = station(at);
@@ -1803,7 +1811,8 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
                 const double t = static_cast<double>(row-site.start)/width;
                 const auto local=localBank(row);
                 const double shoulder=local.amplitude*MapGenLandformOutline::BankShoulder(local.phase,faceSeed);
-                const int reach = static_cast<int>(std::lround((local.gain*depth+3.*shoulder+1.5*local.course)*profile.At(t)));
+                const double extensionScale=.55+.45*outlineWave.ShoulderDisplacement(local.Activity());
+                const int reach = static_cast<int>(std::lround(extensionScale*(local.gain*depth+3.*shoulder+1.5*local.course)*profile.At(t)));
                 for (const auto at : eligibleByStation[row]) {
                     const int beyond = offset(at)-outer[row];
                     if (beyond > 0 && beyond <= reach && !bays[index(at)] && PrimaryIslandEdgeDistance(at) >= clearance)
@@ -2444,8 +2453,8 @@ bool RandomMapGenerator::FitsPrimaryIslandStarts(const Snapshot& scene, int isla
 
     const auto coast = MeasureIslandCoast(scene,starts.anchors.front());
     const bool fits = coast.FitsRaisedCoast(minimumLand);
-    DiagLog("PRIMARY-ISLAND-COAST id=%d cliff=%d/%d land=%d minimum=%d ok=%d",
-        island,coast.cliffEdges,coast.edges,coast.dryCells,minimumLand,fits);
+    DiagLog("PRIMARY-ISLAND-COAST id=%d cliff=%d/%d wet=%d dry=%d land=%d minimum=%d ok=%d",
+        island,coast.cliffEdges,coast.edges,coast.wetCliffEdges,coast.dryCliffFeet,coast.dryCells,minimumLand,fits);
     return fits;
 }
 
@@ -2638,6 +2647,8 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
     const auto field = MassifShapeScores(rx,ry,1,grain,MassifProfile::Fitted,family);
     using Site = std::pair<float,XY>;
     std::vector<float> crestScores(depth.size());
+    const double crestWidth = 1.15*std::sqrt(crestTarget);
+    const auto cliffWave = config_.CliffWaveProfile();
     for (const auto at : land) {
         const auto pos = index(at);
         if (depth[pos] < 3) continue;
@@ -2645,9 +2656,15 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
         // A constant clearance copies a straight source coast onto the
         // crest. Plan variable room for shoulders before growing the mask,
         // so packing the same area can turn inland onto a different bearing.
-        const double broad = TerrainWaveNoise(at.first, at.second, 25, grain ^ 0x5CD7u,config_.CliffWaveProfile()) / 128.0;
-        const double shoulder = TerrainWaveNoise(at.first, at.second, 14, grain ^ 0x6A39u,config_.CliffWaveProfile()) / 128.0;
-        const double setback = std::clamp(7.0 + 10.0 * broad + 5.0 * shoulder, 3.0, 17.0);
+        double setback;
+        if (wetCoast) {
+            // This crest must place native water faces and two complete
+            // coastal landings. Survey its existing approach band before
+            // choosing which reaches keep a dry shore during the seal.
+            const double broad = TerrainWaveNoise(at.first,at.second,25,grain ^ 0x5CD7u,cliffWave) / 128.;
+            const double shoulder = TerrainWaveNoise(at.first,at.second,14,grain ^ 0x6A39u,cliffWave) / 128.;
+            setback = std::clamp(7.+10.*broad+5.*shoulder,3.,17.);
+        } else setback = MapGenLandformOutline::PreferredBankGap(at.first,at.second,crestWidth,3.,grain ^ 0x5CD7u);
         const double close = (std::max)(0.0, setback - depth[pos]);
         crestScores[pos] = field[x+stride*y] + 3.0f/depth[pos] + static_cast<float>(close * close * .13);
     }
@@ -2961,6 +2978,7 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
         }
         return raw;
     };
+    bool mixedCoastTried = false;
     const auto fitRampedIsland = [&](Snapshot trial, size_t upperArea, bool preferBacks, int& exits,
                                       bool addExits = true,
                                       const std::set<XY>& fittedApron = {}) -> PrimaryIslandDraft {
@@ -2980,36 +2998,42 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
                 id,static_cast<int>(relief),static_cast<int>(floor),required);
             return {};
         }
-        if (wetCoast) {
-            const Timing::Step measured(timing,SealCoast);
-            for (const auto at : workingShelf) {
-                auto& cell = trial.cells.at(at);
-                if (cell.level == baseLevel_ && !trial.shapes.count(cell.tile) && !cell.ramp && !fittedApron.count(at)) {
-                    cell.tile = WaterFillTile();
-                    cell.sand = false;
-                }
+        const auto finishPacked = [&](const Snapshot& packed) -> PrimaryIslandDraft {
+            {
+                const Timing::Step measured(timing,PackFloor);
+                if (!FitsPrimaryIslandStarts(packed,id,players,relief,minimumIsland)) return {};
             }
-            // Fit the lower shore while the ramp and wall geometry is still
-            // local. Later candidates can choose different ramp mouths.
-            bool fitted = false;
-            for (const auto shoreSeed : {seed,seed ^ 0x84511u}) {
-                auto sea = trial;
-                bool retryWithDifferentSeed = false;
-                if (!StagePrimaryIslandWetCoast(coast,sea,id,shoreSeed,fittedApron,retryWithDifferentSeed)) {
-                    if (!retryWithDifferentSeed) break;
-                    continue;
+            return finishBeforeRoutes(packed,upperArea);
+        };
+        if (!wetCoast) return finishPacked(trial);
+        // Seal, pack and prove the routes as one trial. A partial coast
+        // can fail after sealing; the same dry draft can still fit a full
+        // wet coast without changing its ramp sites.
+        const auto seal = [&](bool mixed, unsigned shoreSeed, bool& retry) -> PrimaryIslandDraft {
+            auto sea = trial;
+            {
+                const Timing::Step measured(timing,SealCoast);
+                for (const auto at : workingShelf) {
+                    auto& cell = sea.cells.at(at);
+                    if (mixed && SourceIslandAt(at,0) == id) continue;
+                    if (cell.level == baseLevel_ && !sea.shapes.count(cell.tile) && !cell.ramp && !fittedApron.count(at)) {
+                        cell.tile = WaterFillTile();
+                        cell.sand = false;
+                    }
                 }
-                trial = std::move(sea);
-                fitted = true;
-                break;
+                if (!StagePrimaryIslandWetCoast(coast,sea,id,shoreSeed,fittedApron,retry,mixed)) return {};
             }
-            if (!fitted) return {};
+            return finishPacked(sea);
+        };
+        bool retry = false;
+        if (!mixedCoastTried && area >= 2*crestTarget) {
+            mixedCoastTried = true;
+            auto partial = seal(true,seed,retry);
+            if (!partial.edits.empty()) return partial;
         }
-        {
-            const Timing::Step measured(timing,PackFloor);
-            if (!FitsPrimaryIslandStarts(trial,id,players,relief,minimumIsland)) return {};
-        }
-        return finishBeforeRoutes(trial,upperArea);
+        auto complete = seal(false,seed,retry);
+        if (complete.edits.empty() && retry) complete = seal(false,seed ^ 0x84511u,retry);
+        return complete;
     };
     const int requiredMouths = (std::min)(6,static_cast<int>(desiredMouths));
     struct CoastWithExits {
@@ -3529,145 +3553,199 @@ void RandomMapGenerator::PlanIslandShorePassages()
         for (size_t i = 0; i < passages.size(); ++i)
             if (through[i]) passages[i].rank -= 112;
     }
-    std::sort(passages.begin(), passages.end(), [ordinaryGap](const Passage& a, const Passage& b) {
-        if ((a.length > ordinaryGap) != (b.length > ordinaryGap)) return a.length <= ordinaryGap;
-        if (a.wide != b.wide) return a.wide;
-        return a.rank < b.rank;
-    });
-    Components connected;
-    std::set<std::pair<int,int>> joined;
-    std::vector<XY> centers;
-    const int limit = static_cast<int>(sourceIslandSizes_.size()) + 1;
-    // First give isolated groups a bridge option. Short cycles also give
-    // island groups another route if the traced coast blocks one landing.
-    const bool archipelago = config_.landType == RmLandType::Archipelago;
-    const bool fullArchipelago = archipelago && config_.connectivity >= FullConnectivity;
-    // Track which selected shore links survive when a drawn island is
-    // reshaped. Both islands are eligible for either type of relief.
-    std::map<int,Components> routesWithoutCliffIsland;
-    if (fullArchipelago && globalOptions_.cliffDensity
-        && primaryIslandSeeds_.size() == static_cast<size_t>(config_.playerCount)) {
-        const auto order = OrderIslandStarts(primaryIslandSeeds_,FirstOfTwoTeams(SpatialStartingTeams(primaryIslandSeeds_)));
-        const bool paired = order.size()%2 == 0;
-        const size_t groups = paired ? order.size()/2 : order.size();
-        const auto seed = PrimaryIslandReliefSeed();
-        const auto track = [&](size_t orderedIndex) {
-            const int id = SourceIslandAt(primaryIslandSeeds_[order[orderedIndex]],0);
-            if (id) routesWithoutCliffIsland.emplace(id,Components{});
-        };
-        for (size_t group = 0; group < groups; ++group) {
-            if (!ChoseStartingCliffs(StartingCliffRoll(group,order.size(),seed))) continue;
-            track(group);
-            if (paired) track(group+groups);
-        }
-    }
-    const auto bypassesReshapedIsland = [&](const Passage& passage) {
-        // A raised coast can shorten a landing or turn it into a ramp.
-        // Offer a spare crossing when one such island owns every path
-        // between the proposed banks. Use the same surveyed shore fit.
-        for (auto& cut : routesWithoutCliffIsland) {
-            if (cut.first == passage.a || cut.first == passage.b) continue;
-            if (cut.second.Root(passage.a) != cut.second.Root(passage.b)) return true;
-        }
-        return false;
+    struct ShoreAddition { XY at; int island, priorTile, priorHeight, priorIsland; };
+    struct CoastCrossing { Passage passage; XY center; size_t additions; bool bypass; };
+    struct PassageDraft {
+        std::vector<ShoreAddition> additions;
+        std::vector<CoastCrossing> passages;
+        bool connected = false;
     };
-    for (const bool connectGroups : {true,false}) {
-        if (!connectGroups && config_.connectivity >= FullConnectivity && !fullArchipelago) break;
-        for (const auto& passage : passages) {
-            const auto ids = std::minmax(passage.a, passage.b);
-            if (joined.count(ids) || static_cast<int>(joined.size()) >= limit) continue;
-            const bool joins = connected.Root(passage.a) != connected.Root(passage.b);
-            const bool bypass = !joins && !connectGroups && passage.length > 17 && bypassesReshapedIsland(passage);
-            if (!joins && (connectGroups || (passage.length > (fullArchipelago ? 17 : 24) && !bypass))) continue;
-            const XY center = OnCrossing(passage.alongX, (passage.first+passage.last)/2, passage.line);
-            if (std::any_of(centers.begin(), centers.end(), [&](XY old) {
-                return std::abs(old.first-center.first) + std::abs(old.second-center.second) < 15;
-            })) continue;
-
-            // Leave open water for the span. A broad approach needs extra
-            // room beside and behind all three lanes before the shore tracer
-            // claims the outer cells for native beach pieces.
-            const auto shapeSeed = CoordHash(center.first,center.second,config_.mapRngSeed);
-            const int desired = MapGenBridgeTiles::LowMaximumWater - (passage.wide ? 6 : 4)
-                + static_cast<int>(shapeSeed % 2);
-            int firstTip = 0, lastTip = 0;
-            if (archipelago) {
-                // A curved bank can protrude farther along one lane than
-                // the survey's five-wide row. Bring the whole end to that
-                // tip and check the remaining channel before tracing shore.
-                for (int step = 1; step <= passage.length; ++step)
-                    for (int lane = -2; lane <= 2; ++lane) {
-                        const int owner = dry(OnCrossing(passage.alongX,passage.first+step,passage.line+lane));
-                        if (owner == passage.a) firstTip = (std::max)(firstTip,step);
-                        if (owner == passage.b) lastTip = (std::max)(lastTip,passage.length+1-step);
-                    }
-                if (passage.length-firstTip-lastTip < 8) continue;
+    const bool mayFitCompact = extendedTeamPassages;
+    std::vector<int> requiredIslands;
+    if (mayFitCompact) {
+        const int mainIslandMinimum = MainIslandMinimum();
+        for (size_t id = 1; id < sourceIslandSizes_.size(); ++id)
+            if (sourceIslandSizes_[id] >= mainIslandMinimum
+                || std::find(primaryIslandIds_.begin(), primaryIslandIds_.end(), id) != primaryIslandIds_.end())
+                requiredIslands.push_back(static_cast<int>(id));
+    }
+    const auto apply = [&](const ShoreAddition& addition, bool advance) {
+        const auto [x,y] = addition.at;
+        auto* cell = GetCellAt(x,y);
+        cell->IsoTileTypeIndex = advance ? 0 : addition.priorTile;
+        cell->Height = advance ? 0 : addition.priorHeight;
+        sourceIslandLabels_[x + side*y] = advance ? addition.island : addition.priorIsland;
+        primaryIslandFootprint_.cells += advance ? 1 : -1;
+    };
+    const auto retract = [&](const PassageDraft& draft) {
+        for (auto edit = draft.additions.rbegin(); edit != draft.additions.rend(); ++edit)
+            apply(*edit, false);
+    };
+    const auto drawPassages = [&](bool compact) {
+        PassageDraft draft;
+        auto order = passages;
+        std::sort(order.begin(), order.end(), [ordinaryGap, compact](const Passage& a, const Passage& b) {
+            if ((a.length > ordinaryGap) != (b.length > ordinaryGap)) return a.length <= ordinaryGap;
+            if (a.wide != b.wide) return compact ? !a.wide : a.wide;
+            return a.rank < b.rank;
+        });
+        Components connected;
+        std::set<std::pair<int,int>> joined;
+        std::vector<XY> centers;
+        const int limit = static_cast<int>(sourceIslandSizes_.size()) + 1;
+        // First give isolated groups a bridge option. Short cycles also give
+        // island groups another route if the traced coast blocks one landing.
+        const bool archipelago = config_.landType == RmLandType::Archipelago;
+        const bool fullArchipelago = archipelago && config_.connectivity >= FullConnectivity;
+        // Track which selected shore links survive when a drawn island is
+        // reshaped. Both islands are eligible for either type of relief.
+        std::map<int,Components> routesWithoutCliffIsland;
+        if (fullArchipelago && globalOptions_.cliffDensity
+            && primaryIslandSeeds_.size() == static_cast<size_t>(config_.playerCount)) {
+            const auto order = OrderIslandStarts(primaryIslandSeeds_,FirstOfTwoTeams(SpatialStartingTeams(primaryIslandSeeds_)));
+            const bool paired = order.size()%2 == 0;
+            const size_t groups = paired ? order.size()/2 : order.size();
+            const auto seed = PrimaryIslandReliefSeed();
+            const auto track = [&](size_t orderedIndex) {
+                const int id = SourceIslandAt(primaryIslandSeeds_[order[orderedIndex]],0);
+                if (id) routesWithoutCliffIsland.emplace(id,Components{});
+            };
+            for (size_t group = 0; group < groups; ++group) {
+                if (!ChoseStartingCliffs(StartingCliffRoll(group,order.size(),seed))) continue;
+                track(group);
+                if (paired) track(group+groups);
             }
-            const int addLand = (std::max)(firstTip+lastTip, passage.length-desired);
-            const int preferred = addLand * (4+static_cast<int>((shapeSeed>>8)%3))/10;
-            const bool extended = passage.length > ordinaryGap;
-            const int firstLimit = extended ? extendedBankReach : 19;
-            const int lastLimit = extended ? extendedBankReach : 21;
-            const int minimumFirst = extended ? (std::max)(firstTip,addLand-lastLimit) : firstTip;
-            const int maximumFirst = (std::min)(firstLimit,addLand-lastTip);
-            if (minimumFirst > maximumFirst) continue;
-            const int firstReach = std::clamp(preferred,minimumFirst,maximumFirst);
-            const int lastReach = addLand-firstReach;
-            if (lastReach > lastLimit) continue;
-            struct ShoreAddition { XY at; int island; };
-            std::vector<ShoreAddition> additions;
-            bool fits = true;
-            for (int end = 0; end < 2 && fits; ++end) {
-                const int reach = end ? lastReach : firstReach;
-                const int direction = end ? -1 : 1;
-                const int station = end ? passage.last : passage.first;
-                const int island = end ? passage.b : passage.a;
-                const int sideWidth = (passage.wide ? 7 : 6) + static_cast<int>((shapeSeed >> (16+end*5)) % 4);
-                const int requiredHalfWidth = passage.wide ? 4 : 3;
-                // Extend the same taper two rows inward so a narrow point
-                // on the original coast does not pinch the route behind it.
-                for (int step = passage.wide ? -2 : 1; step <= reach && fits; ++step) {
-                    const double progress = reach ? static_cast<double>((std::max)(0,step))/reach : 1.0;
-                    const int halfWidth = (std::max)(requiredHalfWidth,
-                        static_cast<int>(sideWidth * std::sqrt(1-.79*progress*progress)));
-                    for (int lane = -halfWidth; lane <= halfWidth; ++lane) {
-                        const auto at = OnCrossing(passage.alongX, station+direction*step, passage.line+lane);
-                        if (dry(at) == island) continue;
-                        if (!sea(at) || bayWater.count(at) || PrimaryIslandEdgeDistance(at) <= kPrimaryIslandEdgeLimit) {
-                            if (std::abs(lane) <= requiredHalfWidth) { fits = false; break; }
-                            continue;
+        }
+        const auto bypassesReshapedIsland = [&](const Passage& passage) {
+            // A raised coast can shorten a landing or turn it into a ramp.
+            // Offer a spare crossing when one such island owns every path
+            // between the proposed banks. Use the same surveyed shore fit.
+            for (auto& cut : routesWithoutCliffIsland) {
+                if (cut.first == passage.a || cut.first == passage.b) continue;
+                if (cut.second.Root(passage.a) != cut.second.Root(passage.b)) return true;
+            }
+            return false;
+        };
+        for (const bool connectGroups : {true,false}) {
+            if (!connectGroups && config_.connectivity >= FullConnectivity && !fullArchipelago) break;
+            for (const auto& passage : order) {
+                const auto ids = std::minmax(passage.a, passage.b);
+                if (joined.count(ids) || static_cast<int>(joined.size()) >= limit) continue;
+                const bool joins = connected.Root(passage.a) != connected.Root(passage.b);
+                const bool bypass = !joins && !connectGroups && passage.length > 17 && bypassesReshapedIsland(passage);
+                if (!joins && (connectGroups || (passage.length > (fullArchipelago ? 17 : 24) && !bypass))) continue;
+                const XY center = OnCrossing(passage.alongX, (passage.first+passage.last)/2, passage.line);
+                if (std::any_of(centers.begin(), centers.end(), [&](XY old) {
+                    return std::abs(old.first-center.first) + std::abs(old.second-center.second) < 15;
+                })) continue;
+
+                // Leave open water for the span. A broad approach needs extra
+                // room beside and behind all three lanes before the shore tracer
+                // claims the outer cells for native beach pieces.
+                const auto shapeSeed = CoordHash(center.first,center.second,config_.mapRngSeed);
+                const int desired = MapGenBridgeTiles::LowMaximumWater - (passage.wide ? 6 : 4)
+                    + static_cast<int>(shapeSeed % 2);
+                int firstTip = 0, lastTip = 0;
+                if (archipelago) {
+                    // A curved bank can protrude farther along one lane than
+                    // the survey's five-wide row. Bring the whole end to that
+                    // tip and check the remaining channel before tracing shore.
+                    for (int step = 1; step <= passage.length; ++step)
+                        for (int lane = -2; lane <= 2; ++lane) {
+                            const int owner = dry(OnCrossing(passage.alongX,passage.first+step,passage.line+lane));
+                            if (owner == passage.a) firstTip = (std::max)(firstTip,step);
+                            if (owner == passage.b) lastTip = (std::max)(lastTip,passage.length+1-step);
                         }
-                        bool nextToOther = false;
-                        for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
-                            const int other = SourceIslandAt({at.first+x, at.second+y}, 0);
-                            nextToOther |= other && other != island;
+                    if (passage.length-firstTip-lastTip < 8) continue;
+                }
+                const int addLand = (std::max)(firstTip+lastTip, passage.length-desired);
+                const int preferred = addLand * (4+static_cast<int>((shapeSeed>>8)%3))/10;
+                const bool extended = passage.length > ordinaryGap;
+                const int firstLimit = extended ? extendedBankReach : 19;
+                const int lastLimit = extended ? extendedBankReach : 21;
+                const int minimumFirst = extended ? (std::max)(firstTip,addLand-lastLimit) : firstTip;
+                const int maximumFirst = (std::min)(firstLimit,addLand-lastTip);
+                if (minimumFirst > maximumFirst) continue;
+                const int firstReach = std::clamp(preferred,minimumFirst,maximumFirst);
+                const int lastReach = addLand-firstReach;
+                if (lastReach > lastLimit) continue;
+                std::vector<std::pair<XY,int>> additions;
+                bool fits = true;
+                for (int end = 0; end < 2 && fits; ++end) {
+                    const int reach = end ? lastReach : firstReach;
+                    const int direction = end ? -1 : 1;
+                    const int station = end ? passage.last : passage.first;
+                    const int island = end ? passage.b : passage.a;
+                    const int sideWidth = (passage.wide ? 7 : 6) + static_cast<int>((shapeSeed >> (16+end*5)) % 4);
+                    const int requiredHalfWidth = passage.wide ? 4 : 3;
+                    // Extend the same taper two rows inward so a narrow point
+                    // on the original coast does not pinch the route behind it.
+                    for (int step = passage.wide ? -2 : 1; step <= reach && fits; ++step) {
+                        const double progress = reach ? static_cast<double>((std::max)(0,step))/reach : 1.0;
+                        const int halfWidth = (std::max)(requiredHalfWidth,
+                            static_cast<int>(sideWidth * std::sqrt(1-.79*progress*progress)));
+                        for (int lane = -halfWidth; lane <= halfWidth; ++lane) {
+                            const auto at = OnCrossing(passage.alongX, station+direction*step, passage.line+lane);
+                            if (dry(at) == island) continue;
+                            if (!sea(at) || bayWater.count(at) || PrimaryIslandEdgeDistance(at) <= kPrimaryIslandEdgeLimit) {
+                                if (std::abs(lane) <= requiredHalfWidth) { fits = false; break; }
+                                continue;
+                            }
+                            bool nextToOther = false;
+                            for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+                                const int other = SourceIslandAt({at.first+x, at.second+y}, 0);
+                                nextToOther |= other && other != island;
+                            }
+                            if (nextToOther) {
+                                if (std::abs(lane) <= requiredHalfWidth) { fits = false; break; }
+                                continue;
+                            }
+                            additions.push_back({at,island});
                         }
-                        if (nextToOther) {
-                            if (std::abs(lane) <= requiredHalfWidth) { fits = false; break; }
-                            continue;
-                        }
-                        additions.push_back({at,island});
                     }
                 }
+                if (!fits || static_cast<int>(additions.size()) > primaryIslandFootprint_.MaximumCells()-primaryIslandFootprint_.cells)
+                    continue;
+                for (const auto& [at,island] : additions) {
+                    const auto* cell = GetCellAt(at.first,at.second);
+                    const auto oldLabel = sourceIslandLabels_[at.first + side*at.second];
+                    const ShoreAddition addition{at,island,cell->IsoTileTypeIndex,cell->Height,oldLabel};
+                    draft.additions.push_back(addition);
+                    apply(addition, true);
+                }
+                joined.insert(ids);
+                connected.Join(passage.a, passage.b);
+                for (auto& cut : routesWithoutCliffIsland)
+                    if (cut.first != passage.a && cut.first != passage.b) cut.second.Join(passage.a,passage.b);
+                centers.push_back(center);
+                draft.passages.push_back({passage,center,additions.size(),bypass});
             }
-            if (!fits || static_cast<int>(additions.size()) > primaryIslandFootprint_.MaximumCells()-primaryIslandFootprint_.cells)
-                continue;
-            for (const auto& add : additions) {
-                auto* cell = GetCellAt(add.at.first,add.at.second);
-                cell->IsoTileTypeIndex = 0;
-                cell->Height = 0;
-                sourceIslandLabels_[add.at.first + side*add.at.second] = add.island;
-            }
-            primaryIslandFootprint_.cells += static_cast<int>(additions.size());
-            joined.insert(ids);
-            connected.Join(passage.a, passage.b);
-            for (auto& cut : routesWithoutCliffIsland)
-                if (cut.first != passage.a && cut.first != passage.b) cut.second.Join(passage.a,passage.b);
-            centers.push_back(center);
-            DiagLog("ISLAND-COAST islands=%d,%d center=%d,%d original=%d added=%zu wide=%d",
-                passage.a, passage.b, center.first, center.second, passage.length, additions.size(), passage.wide);
-            if (bypass) DiagLog("ISLAND-COAST-BYPASS islands=%d,%d",passage.a,passage.b);
         }
+        const int root = requiredIslands.empty() ? 0 : connected.Root(requiredIslands.front());
+        draft.connected = std::all_of(requiredIslands.begin(), requiredIslands.end(), [&](int island) {
+            return connected.Root(island) == root;
+        });
+        return draft;
+    };
+
+    auto layout = drawPassages(false);
+    if (mayFitCompact && !layout.connected) {
+        // Wide paved-capable banks take more source land. If they split the
+        // required island network, fit compact approaches to the same
+        // coast under the original coverage cap. Keep that draft only if
+        // every required source island gains a planned crossing path.
+        retract(layout);
+        auto compact = drawPassages(true);
+        if (compact.connected) layout = std::move(compact);
+        else {
+            retract(compact);
+            for (const auto& edit : layout.additions) apply(edit, true);
+        }
+    }
+    for (const auto& [passage,center,added,bypass] : layout.passages) {
+        DiagLog("ISLAND-COAST islands=%d,%d center=%d,%d original=%d added=%zu wide=%d",
+            passage.a, passage.b, center.first, center.second, passage.length, added, passage.wide);
+        if (bypass) DiagLog("ISLAND-COAST-BYPASS islands=%d,%d",passage.a,passage.b);
     }
 }
 
@@ -3694,7 +3772,7 @@ std::vector<std::vector<XY>> RandomMapGenerator::IslandConnectionTargets(
         const auto index = [=](XY at) { return at.first + side * at.second; };
         std::vector<uint8_t> dry(static_cast<size_t>(side) * side, 0);
         for (const auto& [at,cell] : scene.cells)
-            if (!cell.builtIsland && !IsWetSurface(scene,cell)) dry[index(at)] = 1;
+            if (!cell.builtIsland && InsideLocalSize(scene,at,cell) && !IsWetSurface(scene,cell)) dry[index(at)] = 1;
         constexpr XY orthogonal[] = {{0,-1},{1,0},{0,1},{-1,0}};
         std::vector<XY> bank;
         const int minimum = MainIslandMinimum();

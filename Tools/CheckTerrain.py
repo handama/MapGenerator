@@ -209,6 +209,12 @@ def map_cells(path, *, include_bridge_repair_huts=False):
                 overlay[at] = value, frames[index]
                 cells.setdefault(at, (0, 0, 0))
     lines = [f"{width} {height} 0"]
+    if ini.has_option("Map", "LocalSize"):
+        local = tuple(map(int, ini["Map"]["LocalSize"].split(",")))
+        if len(local) != 4:
+            raise ValueError("invalid LocalSize rectangle")
+        if min(local[2:]) > 0:
+            lines.append("# local-size " + " ".join(map(str, local)))
     for (x, y), (t, s, z) in sorted(cells.items()):
         line = f"{x} {y} {t} {s} {z} -1"
         if overlay:
@@ -268,6 +274,8 @@ def main():
     parser.add_argument("--ini-dir", type=Path)
     parser.add_argument("--tile-dir", type=Path)
     parser.add_argument("--ramp-dir", type=Path, default=root / "Release/Resources/HighPriority")
+    parser.add_argument("--starting-routes", type=Path, metavar="JSON",
+                        help="measure each player's wheel-accessible ground before and after applying LocalSize")
     args = parser.parse_args()
     exe = root / "MapGenerator/Release/Tests/TerrainConnectionCheck.exe"
     if not exe.exists():
@@ -276,7 +284,8 @@ def main():
     theater, text = (map_cells(args.map, include_bridge_repair_huts=True) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
-    files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview, args.compare_contour_state) if p]
+    files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview,
+                                  args.compare_contour_state, args.starting_routes) if p]
     if len(set(files)) != len(files):
         parser.error("Input and each output must use different paths")
     if args.contour_min_score is not None and not 0 <= args.contour_min_score <= 100:
@@ -290,6 +299,9 @@ def main():
         snapshot = Path(temp) / "terrain.txt"
         snapshot.write_text(text, encoding="utf-8")
         command = [exe, ini_dir, tile_dir, args.ramp_dir, str(int(theater)), snapshot, args.report]
+        if args.starting_routes:
+            args.starting_routes.parent.mkdir(parents=True, exist_ok=True)
+            command[1:1] = ["--starting-routes", args.starting_routes]
         if args.repair_snapshot:
             command.append(args.repair_snapshot)
         fit = args.contour_fit or args.contour_min_score is not None or args.contour_preview is not None or args.compare_contour_state

@@ -196,8 +196,6 @@ static bool RampGuardsEnabled()
 
 // The [Map] LocalSize offsets - VisibleRect.X and VisibleRect.Y - that
 // IsWithinUsableArea uses.
-const int kVisibleOffsetX = 2;
-const int kVisibleOffsetY = 5;
 
 }   // namespace
 
@@ -937,8 +935,7 @@ void RandomMapGenerator::ReseedRegions()
         // These passes propose dry height edits against the same water and
         // waterfall layout. Reuse its clearance for all contour trials.
         CoastalCliffSurvey coast(*this);
-        if (plannedRiverbankExits_ == 0) VaryRiverbankCliffs();
-        ShapeRiverbankCliffs();
+        VaryRiverbankCliffs();
         VaryCliffRuns();
     }
 
@@ -981,18 +978,29 @@ void RandomMapGenerator::ReseedRegions()
                 MapCell* c = GetCellAt(p.X, p.Y);
                 const int mark = workCells_[p.X + side * p.Y].data[14];
                 MapRegion* owner = mark >= 0 ? FindRegionById(mark) : nullptr;
-                return FitCliffRampAt(owner,c,-1) || RepairRampApproach(owner,c,-1);
+                if (!owner || !c) return false;
+                if (FitCliffRampAt(owner,c,-1)) return true;
+                // The point surveyed on the height field can move by a few
+                // cells when native cliff clearance is applied. Find the
+                // next real edge of this plateau instead of digging a landing.
+                for (int distance=1;distance<=5;++distance) for (int dx=-distance;dx<=distance;++dx) {
+                    const int dy=distance-std::abs(dx);
+                    for (int sign : {1,-1}) {
+                        if (!dy && sign<0) continue;
+                        const int x=p.X+dx,y=p.Y+sign*dy;
+                        auto* next=GetCellAt(x,y);
+                        if (next && next->Level==owner->level && WorkAt(x,y).data[14]==owner->id
+                            && FitCliffRampAt(owner,next,-1)) return true;
+                    }
+                }
+                return false;
             };
-            const size_t riverExits = (std::min)(plannedCliffExits_.size(),static_cast<size_t>(plannedRiverbankExits_));
-            for (size_t i = 0; i < riverExits; ++i)
-                if (carveExit(i)) ++placedRiverbankExits_;
-            DiagLog("BANK-EXITS planned=%d placed=%d", plannedRiverbankExits_, placedRiverbankExits_);
-            // Required bank exits are fitted first. A complete highway
-            // gets its grades next, while dry exits can still move.
+            // Let the highway reserve its real grade before optional cliff
+            // exits look for room on the remaining existing boundaries.
             MapGenTiming::Steps highwayTiming("region-highway", regionStageAttempt_);
             PlanHighwayRamps();
             highwayTiming.Mark("grade-reservation");
-            for (size_t i = riverExits; i < plannedCliffExits_.size(); ++i) carveExit(i);
+            for (size_t i = 0; i < plannedCliffExits_.size(); ++i) carveExit(i);
             PlaceCliffRamps();
         }
         // 0x58f07f - 0x58f0aa frees each region's neighbour-id vector (+4) and
@@ -1160,9 +1168,9 @@ int RandomMapGenerator::CliffGroundLevel(const MapCell* cell) const
     return cliffGroundLevels_[x + size_.workSide * y];
 }
 
-int RandomMapGenerator::CliffMask(const MapCell* cell)
+int RandomMapGenerator::CliffMask(const MapCell* cell, bool requireEnabled) const
 {
-    if (cell == nullptr || workCells_ == nullptr)
+    if (cell == nullptr || (requireEnabled && workCells_ == nullptr))
         return 0;
 
     const int packed = cell->MapCoords;
@@ -1170,7 +1178,7 @@ int RandomMapGenerator::CliffMask(const MapCell* cell)
     const int16_t y = static_cast<int16_t>((uint32_t)packed >> 16);
     if (!CellExists(x, y))                                // the diamond gate first
         return 0;
-    if (workCells_[x + size_.workSide * y].Byte(74) == 0)  // 0x579bxx
+    if (requireEnabled && workCells_[x + size_.workSide * y].Byte(74) == 0) // 0x579bxx
         return 0;
 
     const int level = CliffGroundLevel(cell);
@@ -1183,7 +1191,7 @@ int RandomMapGenerator::CliffMask(const MapCell* cell)
         const int16_t ny = static_cast<int16_t>(y + kDirY[d]);
         if (!CellExists(nx, ny))                          // CoordinatesLegal
             continue;
-        const MapCell* n = CellAt(nx, ny);
+        const MapCell* n = GetCellAt(nx, ny);
         if (CliffGroundLevel(n) != level + 4)                        // exactly one level up
             continue;
         if (cliffGroundLevels_.empty() && IsCliffFamilyTile(n))
@@ -1757,9 +1765,37 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         if (builderResult == 0)
             return 0;
 
+        // The historical builders write broad high and low rectangles to
+        // introduce their grade. Keep the art and tread only. The original
+        // height field must supply the two landings, including on a corner.
+        std::vector<MapCell*> grade;
+        for (int row=0;row<snapH;++row) for (int col=0;col<snapW;++col) {
+            const size_t at=row*snapW+col;
+            if (!snapHas[at]) continue;
+            const int xx=snapX0+col,yy=snapY0+row;
+            auto* cell=GetCellAt(xx,yy);
+            if (!cell) continue;
+            if (IsRampArtCell(cell) && !IsRampArtCell(&snapCells[at])) grade.push_back(cell);
+            else {
+                *cell=snapCells[at];
+                WorkAt(xx,yy)=snapWork[at];
+            }
+        }
+        RampTransaction transaction{x,y,owner->level,{}};
+        if (span>8 && !FitDryRampFootprint(grade,owner->level))
+        for (const auto& [ground,level] : DryRampBankSupport(grade,owner->level,owner->id,regionId)) {
+            const int xx=ground->MapCoords&0xffff;
+            const int yy=static_cast<uint32_t>(ground->MapCoords)>>16;
+            if (std::abs(xx-x)>kRampTrialRadius || std::abs(yy-y)>kRampTrialRadius) continue;
+            ground->Level=static_cast<uint8_t>(level);
+            WorkAt(xx,yy).data[14]=level==owner->level ? owner->id : regionId;
+            grade.push_back(ground);
+            transaction.bankCells.emplace_back(xx,yy);
+        }
         int clashX = 0, clashY = 0, clashSlope = 0;
-        if (RampGuardsEnabled() && (sideHighClash(clashX, clashY, clashSlope)
-                || countOwnerHighBlocks() > ownerHighBlocksBefore))
+        if (!FitDryRampFootprint(grade,owner->level)
+            || (RampGuardsEnabled() && (sideHighClash(clashX, clashY, clashSlope)
+                || countOwnerHighBlocks() > ownerHighBlocksBefore)))
         {
             DiagLog("RAMP-SIDE-CANCEL near=(%d,%d) R%d ownerL=%d",
                     clashX, clashY, clashSlope, owner->level);
@@ -1769,19 +1805,14 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
             return 0;
         }
 
-        bool varied = false;
-        {
-            std::vector<MapCell*> available;
-            for (int row = 0; row < snapH; ++row) for (int col = 0; col < snapW; ++col) {
-                const size_t at = row*snapW+col;
-                if (!snapHas[at] || snapCells[at].SlopeIndex) continue;
-                if (auto* cell = GetCellAt(snapX0+col,snapY0+row)) available.push_back(cell);
-            }
-            varied = VaryDryRampTread(available,owner->level,x,y,fitsRoute);
+        if (!FinishDryRampTread(grade,owner->level,x,y,fitsRoute,transaction.bankCells)) {
+            restoreSnapshot();
+            foundationPreview_=originalPreview;
+            currentBuildingType_=originalSelection;
+            return 0;
         }
         // Keep the full sparse undo journal. Native joint repair can then
         // withdraw a legacy corner/offset ramp in the same way as a straight one.
-        RampTransaction transaction{x,y,owner->level,{}};
         for (int row=0; row<snapH; ++row) for (int col=0; col<snapW; ++col) {
             const size_t at = row*snapW+col;
             if (!snapHas[at]) continue;
@@ -1805,12 +1836,6 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                 transaction.before.push_back({snapCells[at],snapWork[at]});
         }
         if (transaction.before.empty()) return 0;
-        if (!varied && fitsRoute && !fitsRoute()) {
-            restoreSnapshot();
-            foundationPreview_ = originalPreview;
-            currentBuildingType_ = originalSelection;
-            return 0;
-        }
         rampTransactions_.push_back(std::move(transaction));
         placedRamps_.push_back({x,y,owner->id,owner->level});
         return builderResult;
@@ -4073,9 +4098,8 @@ MapRegion* RandomMapGenerator::FindRegionById(int id) const
 // {2, 5, W, H}, whose offsets are kVisibleOffset* below.
 bool RandomMapGenerator::IsWithinUsableArea(CellStruct coords, bool checkLevel)
 {
-    return IsWithinUsableRect(coords, checkLevel,
-                              kVisibleOffsetX, kVisibleOffsetY,
-                              size_.width, size_.height);
+    const auto local = size_.LocalBounds();
+    return IsWithinUsableRect(coords, checkLevel, local.left, local.top, local.width, local.height);
 }
 
 // sub_578640 - the same test with the rectangle passed in (see the declaration):
@@ -4088,23 +4112,10 @@ bool RandomMapGenerator::IsWithinUsableRect(CellStruct coords, bool checkLevel,
     if (cellSlots_ == nullptr)
         return false;
 
-    int level = 0;                                        // 0x578460
-    if (checkLevel)
-    {
-        MapCell* cell = CellAt(coords.X, coords.Y);
-        level = cell->Level;
-        if (cell->SlopeIndex != 0                          // 0x5784a9
-            && coords.Y + coords.X
-                   < level + size_.mapWidth + 2 * visY + 4)
-            ++level;
-    }
-
-    const int width = size_.mapWidth;                     // 0x5784e0 MapRect.Width
-    return coords.Y + coords.X > level + width + 2 * visY
-        && coords.Y + coords.X
-               <= level + width + 2 * (visY + visH) + 2
-        && coords.X - coords.Y < 2 * (visX + visW) - width
-        && coords.Y - coords.X < width - 2 * visX;
+    const auto* cell = checkLevel ? GetCellAt(coords.X, coords.Y) : nullptr;
+    if (checkLevel && !cell) return false;
+    const MapGenConnections::LocalSizeRect local{visX, visY, visW, visH};
+    return local.Contains(size_.mapWidth, {coords.X, coords.Y}, cell ? cell->Level : 0, cell ? cell->SlopeIndex : 0);
 }
 
 // sub_5A19E0 - cliff edge / corner Level fix-up.
@@ -4135,8 +4146,13 @@ void RandomMapGenerator::FixCliffLevels()
         return WorkAt(x, y).data[14];
     };
 
-    // The coastal planner already fitted complete native pieces in reserved
-    // cells. Flattening one of those cells here invalidates the whole joint.
+    // Earlier ramp transactions prove their exact shared edges against
+    // these banks. Preserve them while the height pass settles other rims.
+    std::set<MapGenConnections::XY> rampBanks;
+    for (const auto& ramp : rampTransactions_) rampBanks.insert(ramp.bankCells.begin(),ramp.bankCells.end());
+    const auto isRampBank=[&](const MapCell* c) {
+        return rampBanks.count({c->MapCoords&0xffff,static_cast<int>(static_cast<uint32_t>(c->MapCoords)>>16)})!=0;
+    };
     const auto editable = [this](const MapCell* c) {
         if (!IsPlaceholderTile(c)) return false;
         const int x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
@@ -4160,7 +4176,7 @@ void RandomMapGenerator::FixCliffLevels()
         {
             if (CliffMask(southEast) != 131 || !editable(east))
                 continue;                                 // 0x5a1a6e
-            if (DrawZeroOrOne())                          // 0x5a1a85 - 0x5a1aa7
+            if (DrawZeroOrOne() || isRampBank(east))       // Keep the original draw for this mask.
                 continue;
 
             east->Level -= 4;                             // 0x5a1ab6
@@ -4170,7 +4186,7 @@ void RandomMapGenerator::FixCliffLevels()
         {
             if (CliffMask(southEast) != 56 || !editable(west))
                 continue;                                 // 0x5a1b1f
-            if (DrawZeroOrOne())                          // 0x5a1b36 - 0x5a1b58
+            if (DrawZeroOrOne() || isRampBank(west))
                 continue;
 
             west->Level -= 4;                             // 0x5a1b67
@@ -4179,7 +4195,7 @@ void RandomMapGenerator::FixCliffLevels()
         else if (mask == 224)
         {
             if (CliffMask(southWest) != 224 || CliffMask(northEast) != 224
-                || !editable(cell))
+                || !editable(cell) || isRampBank(cell))
                 continue;                                 // 0x5a1bea
 
             const int x = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
@@ -4299,22 +4315,15 @@ void RandomMapGenerator::PlaceCliffs(const std::vector<MapCell*>* window)
 // the vanilla's InvalidCell fallback produces here too.
 //
 // Returns false to stop the driver's walk.
-bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
+int RandomMapGenerator::CliffSlotForHeightfield(const MapCell* cell, bool requireEnabled) const
 {
-    // [terrain shaping] The roll is still drawn: it used to decide both the "variant" and a two-way orientation choice.
-    // Keeping the draw preserves the RNG sequence of the later stages; the variant itself
-    // now comes from a coordinate hash, because pure white noise picks the same variant over
-    const int roll = rng_.RandomFloatRange(0, 5);         // 0x579630 sub_598030
-    (void)roll;
-    const int mask = CliffMask(cell);
-    // A flat placeholder has no native wall to stamp. Most cells of a dense
-    // plateau are still flat interior. Keep their original RNG draw, then
-    // skip hashing and both neighbouring artwork lookups.
-    if (!mask) return true;
+    const int mask = CliffMask(cell,requireEnabled);
+    if (!mask) return 0;
 
     const int px = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
     const int py = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
     const uint32_t hash = CoordHash(px, py, 0xC11FF5EAu);
+    const auto maskAt = [&](int dx, int dy) { return CliffMask(GetCellAt(px+dx,py+dy),requireEnabled); };
 
     // Slots of already placed neighbouring cliff pieces: variant selection avoids them so identical pieces do not repeat back to back.
     auto neighbourCliffSlot = [this](int x, int y) -> int
@@ -4334,8 +4343,8 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
 
     if ((mask & 0xA0) == 0xA0)                            // 0x579652
     {
-        const int southMask = CliffMask(GetNeighbourCell(cell, 4));   // (x, y+1)
-        const int eastMask  = CliffMask(GetNeighbourCell(cell, 2));   // (x+1, y)
+        const int southMask = maskAt(0,1);   // (x, y+1)
+        const int eastMask  = maskAt(1,0);   // (x+1, y)
         // 0x5796f9 test bl,20h ; 0x579702 test al,80h - the second probe is
         // the east neighbour's N bit, NOT a signed-byte test. CliffMask only
         // ever returns 0..255, so an "eastMask < 0" port was dead code and
@@ -4347,7 +4356,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         else
             slot = PickVariant(9, 3, avoid1, avoid2, hash);
         if (slot <= 0)                                    // LABEL_81
-            return true;
+            return 0;
         goto place;
     }
 
@@ -4359,7 +4368,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
     {
         if ((mask & 0x20) != 0)                           // W set
         {
-            const int southMask = CliffMask(GetNeighbourCell(cell, 4));
+            const int southMask = maskAt(0,1);
             if ((mask & 0x10) == 0 || (mask & 0xC) != 0
                 || (southMask & 0x28) == 0x28)
             {
@@ -4370,8 +4379,8 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         }
         else if ((mask & 8) != 0)                         // S set
         {
-            const int eastMask = CliffMask(GetNeighbourCell(cell, 2));
-            const int seMask   = CliffMask(GetNeighbourCell(cell, 3));
+            const int eastMask = maskAt(1,0);
+            const int seMask   = maskAt(1,1);
             if ((mask & 4) == 0 || (mask & 3) != 0 || (eastMask & 0xA) == 0xA)
             {
                 if ((mask & 6) != 0 || (seMask & 8) != 0 || ((hash >> 5) & 1u) == 0)
@@ -4384,7 +4393,7 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         }
         else if ((mask & 0x80) != 0)                      // N set
         {
-            const int eastMask = CliffMask(GetNeighbourCell(cell, 2));
+            const int eastMask = maskAt(1,0);
             if ((mask & 1) == 0 || (mask & 6) != 0 || (eastMask & 0x82) == 0x82)
             {
                 slot = 8;
@@ -4398,19 +4407,19 @@ bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
         }
 
         if (slot <= 0)                                    // LABEL_44 -> LABEL_81
-            return true;
+            return 0;
         goto place;
     }
 
     // ---- E bit set --------------------------------------------------------
     {
-        const int southMask = CliffMask(GetNeighbourCell(cell, 4));
-        const int seMask    = CliffMask(GetNeighbourCell(cell, 3));
+        const int southMask = maskAt(0,1);
+        const int seMask    = maskAt(1,1);
         if ((mask & 4) != 0 && (mask & 0x18) == 0 && (southMask & 0xA) != 0xA)
         {
             slot = PickVariant(35, 3, avoid1, avoid2, hash);
             if (slot <= 0)                                // LABEL_44 -> LABEL_81
-                return true;
+                return 0;
             goto place;
         }
         if ((mask & 0xC) != 0 || (seMask & 2) != 0 || ((hash >> 6) & 1u) == 0)
@@ -4429,11 +4438,11 @@ tail:
     {
         if ((mask & 0x10) != 0) { slot = 22; goto place; }  // SW
         if ((mask & 0x40) == 0)                           // no NW either
-            return true;
+            return 0;
         slot = PickVariant(12, 3, avoid1, avoid2, hash);
     }
     if (slot <= 0)                                        // LABEL_81
-        return true;
+        return 0;
 
 place:
     // When a multi-cell "pure wall strip" is down to one placeable cell, slope-collision
@@ -4464,6 +4473,18 @@ place:
                 slot = CliffSingleSlot(slot);
         }
     }
+    return slot;
+}
+
+bool RandomMapGenerator::PlaceCliffPiece(MapCell* cell, int genCode)
+{
+    // The original wall phase draws once even for flat cells. Slot selection
+    // is also used by the ramp preview, which keeps the RNG untouched.
+    rng_.RandomFloatRange(0,5);
+    int slot = CliffSlotForHeightfield(cell,true);
+    if (!slot) return true;
+    const int px = static_cast<int16_t>(cell->MapCoords & 0xFFFF);
+    const int py = static_cast<int>(static_cast<uint32_t>(cell->MapCoords) >> 16);
     // Port guard: refuse a piece whose wall would ride down a ramp body. The
     // surviving footprint cells are still stamped as smaller CliffSet pieces
     // (C8 / C34 / C12-14), so a ramp-top seam keeps its facade instead of

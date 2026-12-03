@@ -888,10 +888,7 @@ bool RandomMapGenerator::SaveMapFile(const wchar_t* path, const MapExportParamet
     // Height field. Cells outside the diamond have no slot entry and read as
     // height 0, exactly like FA2's GetHeightAt on an empty cell. A single-player
     // map carries no rectangle, so this runs for the multiplayer layout only.
-    constexpr int localLeft = 2;
-    constexpr int localTop = 5;
-    const int localWidth = size_.width;
-    const int localHeight = size_.height;
+    const auto [localLeft, localTop, localWidth, localHeight] = size_.LocalBounds();
     int headerStartX = 0;
     int headerStartY = 0;
     int headerWidth = 0;

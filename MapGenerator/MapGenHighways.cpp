@@ -1414,11 +1414,10 @@ void RandomMapGenerator::PlanHighwayRamps()
             int x,y,w,h;
             RampBuilderBlockRect(high.first, high.second, dx, dy, 4, x, y, w, h);
             if (!RampBuilderBorderFits(x, y, w, h, cell->Level, foot->Level)) continue;
-            const bool direct = RampCorridorFits(high.first, high.second, dx, dy, 4, cell->Level, ownerId, target, true)
-                && RampRectClear(owner,x,y,w,h,target);
-            if (!direct && !PlanRampApproach(high.first,high.second,dx,dy,cell->Level)) continue;
-            // Both sides of the prospective ramp are already part of a dry
-            // corridor. Reshape the shoulder only if that corridor is chosen.
+            if (!RampRectClear(owner,x,y,w,h,target)) continue;
+            const bool direct=RampCorridorFits(high.first,high.second,dx,dy,4,cell->Level,ownerId,target,true);
+            // Fit a real grade only if this corridor is chosen. Its landing
+            // rows must come from the existing high and low terrain.
             const int first = sign > 0 ? station-2 : station-6;
             const int last = sign > 0 ? station+6 : station+2;
             if (passages.emplace(std::make_tuple(alongX,line,first),
@@ -1645,8 +1644,7 @@ void RandomMapGenerator::PlanHighwayRamps()
                 }
                 return true;
             };
-            if (!reserved && (FitCliffRampAt(owner,cell,g.target,8,g.downhill,gradeFitsRoad)
-                || RepairRampApproach(owner,cell,g.target,g.downhill,gradeFitsRoad))) {
+            if (!reserved && FitCliffRampAt(owner,cell,g.target,8,g.downhill,gradeFitsRoad)) {
                 for (const auto& saved : rampTransactions_.back().before) {
                     const XY at{saved.cell.MapCoords&0xffff,static_cast<uint32_t>(saved.cell.MapCoords)>>16};
                     previous.try_emplace(at,saved);

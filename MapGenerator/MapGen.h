@@ -597,6 +597,8 @@ struct MapSizeResult
         // The two parities inside the projected playable rectangle.
         return width * height + (width - 1) * (height - 1);
     }
+
+    MapGenConnections::LocalSizeRect LocalBounds() const { return {2, 5, width, height}; }
 };
 
 // ============================================================================
@@ -1489,7 +1491,8 @@ public:
     std::vector<float> MassifShapeScores(int rx, int ry, int layers, uint32_t seed,
         MassifProfile profile, int shapeFamily = -1, double spineScale = 1.0, bool accentBends = false) const;
     std::vector<int> PlateauContour(int rx, int ry, int layers, uint32_t seed,
-        MassifProfile profile = MassifProfile::Plateau, bool accentBends = false) const;
+        MassifProfile profile = MassifProfile::Plateau, bool accentBends = false,
+        int* referenceArea = nullptr) const;
     std::vector<int> PlateauElevations(const std::vector<int>& distance, int rx, int ry,
                                       int layers, int base, uint32_t seed, bool basin,
                                       std::vector<CellStruct>* frontOpenings = nullptr,
@@ -1828,7 +1831,7 @@ public:
         MapGenConnections::Snapshot& draft, int island, int target, bool wetCoast, bool preferBacks) const;
     bool StagePrimaryIslandWetCoast(const MapGenConnections::Snapshot& coast,
         MapGenConnections::Snapshot& draft, int island, unsigned seed,
-        const std::set<MapGenConnections::XY>& fittedApron, bool& retryWithDifferentSeed) const;
+        const std::set<MapGenConnections::XY>& fittedApron, bool& retryWithDifferentSeed, bool mixed) const;
     enum class NativeIslandPass { Standard, LargeLake };
     int PlaceNativeIslands(int quota, bool raised, bool standingWaterOnly = false,
                            NativeIslandPass pass = NativeIslandPass::Standard);
@@ -1908,6 +1911,7 @@ public:
         int low = 0;
         MapGenConnections::XY inlet, outlet;
         std::vector<MapGenConnections::XY> upstream, raised;
+        std::vector<MapGenConnections::XY> bearing;
     };
     struct RiverFallDivider {
         int offset, width;
@@ -1922,8 +1926,12 @@ public:
     bool PlanRiverFall(const RiverFallSite& site, RiverFallPlan& plan,
         const RiverCourse* course = nullptr, bool longReach = false);
     void ExtendRiverFallHighland(const RiverFallSite& site, RiverFallPlan& plan,
-        const RiverCourse* course, uint32_t salt);
+        const RiverCourse* course, uint32_t salt, const RiverFallSite* lowerSite = nullptr,
+        RiverFallPlan* lowerPlan = nullptr);
+    void ProtectRiverFallHighland(const RiverFallPlan& plan);
     std::vector<MapGenConnections::XY> PlanRiverFallShoulders(const RiverFallSite& site, int low, uint32_t salt);
+    void PrepareRiverFallCliffFeet(const RiverFallSite& site, int datum,
+        std::set<MapGenConnections::XY>& cliffBeds);
     bool BuildRiverFallChain(const RiverFallSite& upper, const RiverFallSite& lower, uint32_t salt,
         bool longReach = false, const RiverCourse* course = nullptr);
     bool IsRiverFallWater(const MapCell* cell) const;
@@ -1939,11 +1947,7 @@ public:
                             MapGenConnections::Snapshot* islandDraft = nullptr);
     bool ReconnectMicroCliffs(int left,int top,int width,int height,int low,bool pit,size_t firstStamp);
     int VaryRiverbankCliffs();
-    int ShapeRiverbankCliffs();
     int PlaceRiverbankRamps();
-    bool PlanRampApproach(int hx, int hy, int nx, int ny, int high, std::vector<int>* levels = nullptr) const;
-    bool RepairRampApproach(MapRegion* owner, MapCell* highCell, int lowId, CellStruct downhill = {},
-        const std::function<bool()>& fitsRoute = {});
 
     // ?????:ConnectRegions ??? ?200 ??????,?????????
     // ?????????;???????????????????,?????
@@ -1961,6 +1965,19 @@ public:
     void RampBuilderBlockRect(int hx, int hy, int nx, int ny, int half,
                               int& bx, int& by, int& bw, int& bh) const;
     bool RampHighlandConnected(const std::vector<MapCell*>& required) const;
+    std::vector<std::pair<MapCell*,int>> DryRampBankSupport(const std::vector<MapCell*>& grade,
+        int high, int ownerId, int targetId);
+    bool FitDryRampFootprint(const std::vector<MapCell*>& grade, int high,
+        std::vector<MapGenConnections::XY>* landings = nullptr) const;
+    bool FinishDryRampTread(const std::vector<MapCell*>& grade, int high, int x, int y,
+        const std::function<bool()>& fitsRoute, std::vector<MapGenConnections::XY>& landings);
+    bool DryRampTerminalsFit(const MapGenConnections::Snapshot& catalogue,
+        const std::vector<MapGenConnections::Placement>& flanks,
+        std::vector<MapGenConnections::Placement>* approaches = nullptr) const;
+    bool FitNativeDryRamp(MapRegion* owner, int targetId, MapGenConnections::XY crest,
+        MapGenConnections::XY origin, const std::vector<MapGenConnections::Placement>& flanks,
+        const std::vector<MapGenConnections::Frame>& tread, bool preview, bool extendBank,
+        const std::function<bool()>& fitsRoute);
     bool RampBuilderBorderFits(int x, int y, int w, int h, int high, int low,
                                const std::vector<int>* projectedLevels = nullptr) const;
 
@@ -2759,7 +2776,8 @@ private:
     // SE 0x04, S 0x08, SW 0x10, W 0x20, NW 0x40. Cells outside the diamond and
     // cells whose work byte +74 is 0 answer 0. Non-const: like the vanilla it
     // touches the shared InvalidCell sentinel through CellAt.
-    int CliffMask(const MapCell* cell);
+    int CliffMask(const MapCell* cell, bool requireEnabled = true) const;
+    int CliffSlotForHeightfield(const MapCell* cell, bool requireEnabled) const;
     void CaptureCliffGround();
     int CliffGroundLevel(const MapCell* cell) const;
     // sub_4863D0 - the cliff-family tile test CliffMask needs: true when the
@@ -3195,8 +3213,6 @@ private:
     int generatedBasins_ = 0;
     int generatedNetworks_ = 0;
     std::vector<CellStruct> plannedCliffExits_;
-    int plannedRiverbankExits_ = 0;
-    int placedRiverbankExits_ = 0;
     static constexpr int kRampTrialRadius = 20;
     struct PlacedRamp {int x,y,region,level;};
     std::vector<PlacedRamp> placedRamps_;
@@ -3206,6 +3222,8 @@ private:
         std::vector<RampCellBackup> before;
         std::vector<PlacedRamp> linked;
         std::vector<MapGenConnections::XY> landings;
+        // Ground that meets the shared edges of the native grade.
+        std::vector<MapGenConnections::XY> bankCells;
     };
     std::vector<RampTransaction> rampTransactions_;
     std::vector<RampCellBackup> beforeCliffs_;
@@ -3290,7 +3308,7 @@ private:
         const std::set<MapGenConnections::XY>& occupied, std::vector<MapGenConnections::Issue>& issues) const;
     enum class DryCliffProfile { Standard, Ridge };
     MapGenerationResult GenerateMapAttempt(const MapGenConfig& cfg, const MapGenerationOptions& options,
-        uint32_t requestedSeed, bool conservativeRelief,
+        uint32_t requestedSeed, bool allowLateShoreRecovery,
         const MapGenConfig* waterLayout = nullptr,
         DryCliffProfile dryCliffProfile = DryCliffProfile::Standard);
     MapGenerationResult GenerateFlatFallback(MapGenConfig cfg, const MapGenerationOptions& options);

@@ -29,7 +29,7 @@ namespace MapGeneratorGui
             "矿物密度", "斜坡密度", "植被密度", "小路密度",
             "水密度", "公路密度", "悬崖密度", "连通性", "装饰地表", "湿润度", "地形波动"
         };
-        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, 100 };
+        private static readonly int[] SliderDefaults = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, MapSettings.DefaultTerrainWave };
 
         private static readonly string[] LandNames = { "内陆", "群岛", "大岛屿", "组队岛屿", "随机" };
         private static readonly string[] LandValues =

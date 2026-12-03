@@ -25,7 +25,8 @@ using Point=std::pair<double,double>;
 static constexpr int DX[4]={0,1,0,-1},DY[4]={-1,0,1,0};
 struct Stats {int arcs=0,goals=0,offsets=0,corners=0,runs=0,commits=0,accepted=0,returns=0,lateral=0,shortened=0;
     int catalogueWindows=0,catalogueChoices=0,catalogueAccepted=0;
-    int surveyedSites=0,editableWindows=0,clippedWindows=0;};
+    int surveyedSites=0,editableWindows=0,clippedWindows=0;
+    int legacyOffered=0,legacyAccepted=0;};
 struct Controls {
     bool cliffs=false;
     bool smoothShoreBends=true;
@@ -37,6 +38,7 @@ struct Controls {
     bool includeAlternateShoulders=false;
     bool includeRiverBankExamples=false;
     bool balanceCliffSites=false;
+    bool offerLegacyWave=false;
     int maximumSlot=40,maxChanges=10,totalBudget=14000,arcBudget=800,returnChance=20;
     double maxDeviation=4.5;
     MapGenControls::WaveRange terrainWave=1.;
@@ -73,6 +75,15 @@ inline double DistanceToLine(Point at,const std::vector<Point>& line) {
 inline bool WithinDeviation(const std::vector<Point>& reference,const std::vector<Point>& line,double limit) {
     return std::none_of(line.begin(),line.end(),[&](Point at) { return DistanceToLine(at,reference)>limit; });
 }
+inline double NativeTurnShare(const std::vector<Point>& line) {
+    int runs = 0;
+    double span = 0.;
+    MapGenPathStyle::ForEachDirectionRun(line,[&](size_t,size_t,double length) {
+        ++runs;
+        span += length;
+    });
+    return std::clamp(4.*(runs-1)/(std::max)(1.,span),0.,1.);
+}
 inline bool Inside(const std::vector<Point>& p,double x,double y) {
     bool yes=false;
     for(size_t i=0,j=p.size()-1;i<p.size();j=i++)if((p[i].second>y)!=(p[j].second>y)
@@ -95,6 +106,7 @@ struct Arc {
     bool offsetPair = false;
     size_t macroOrder = (std::numeric_limits<size_t>::max)();
     bool catalogueOnly=false;
+    bool legacyWave=false;
 };
 
 // Keep the original IDs valid for the queued sites. Only the ports of the
@@ -207,7 +219,7 @@ inline auto EdgeKey(Point a,Point b) {return a<b ? std::make_pair(a,b) : std::ma
 template<class Pieces,class Shapes,class Next>
 std::vector<Arc> ChangedWindows(std::vector<MapGenMacroContour::NativeSite>& sites,ChangedNativeEdges& changed,
     const Pieces& pieces,const Shapes& shapes,const Next& next,const SpliceHistory& history,uint32_t seed,
-    size_t remaining=(std::numeric_limits<size_t>::max)())
+    size_t remaining=(std::numeric_limits<size_t>::max)(), MapGenMacroContour::FitLimits limits = {})
 {
     struct Target { MapGenMacroContour::NativeSite site; int id; };
     std::vector<Target> targets;
@@ -239,7 +251,7 @@ std::vector<Arc> ChangedWindows(std::vector<MapGenMacroContour::NativeSite>& sit
                 const int bin=std::clamp(static_cast<int>(station),0,bins-1);
                 if(risk>peaks[bin].risk)
                     peaks[bin]={risk,{static_cast<int>(std::lround(x)),static_cast<int>(std::lround(y))},owner(station),span};
-            },[&](double,double,double station,int){return owner(station)>=0;});
+            },[&](double,double,double station,int){return owner(station)>=0;},limits);
         std::vector<int> order;
         for(int i=0;i<bins;++i) if(peaks[i].owner>=0) order.push_back(i);
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return peaks[a].risk>peaks[b].risk;});
@@ -531,7 +543,8 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
     const std::vector<std::pair<int,int>>& chain, int begin, int count, int limit,
     unsigned seed, std::optional<XY> previousEnd, std::optional<XY> followingEnd, Fits fits, Commit commit,
     const std::vector<int>& palette = {}, const std::function<bool(int,int,int)>& materialFits = {},
-    const std::function<void(const std::vector<int>&,const std::vector<Piece>&,double)>& partialFit = {})
+    const std::function<void(const std::vector<int>&,const std::vector<Piece>&,double)>& partialFit = {},
+    bool allowReturnAtRamp = false)
 {
     const auto port = [&](const Piece& p,int end) {
         auto e = shapes[p.slot].link.ends[end];
@@ -548,6 +561,11 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
     const int vx=b.first-a.first, vy=b.second-a.second;
     const int chord=vx*vx+vy*vy;
     if (!chord) return false;
+    // An end tucked into a ramp has a fixed bearing. A legal corner can
+    // have to step back one cell to clear the flank before it turns into
+    // the neighbouring wall. Ordinary shore bends keep their monotone fit.
+    const int endRoom = allowReturnAtRamp ? static_cast<int>(2*std::sqrt(chord)) : 0;
+    const int sideRoom = allowReturnAtRamp ? 36 : 20;
 
     std::vector<int> removed;
     std::set<XY> old;
@@ -589,57 +607,71 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
     int budget=1400, proposals=0;
     const int slotCount=palette.empty() ? 40 : static_cast<int>(palette.size());
     const int firstSlot=seed%slotCount;
+    const auto indexOf = [](const auto& port) {
+        return port.dir>=0 && port.dir<4 && port.side>=1 && port.side<=2 ? port.dir*2+port.side-1 : -1;
+    };
+    std::array<std::vector<std::pair<int,int>>,8> byEntrance;
+    for (int n=0; n<slotCount; ++n) {
+        const int index=(firstSlot+n)%slotCount;
+        const int slot=palette.empty() ? index+1 : palette[index];
+        const auto& shape=shapes[slot];
+        if (shape.frames.empty()) continue;
+        for (int from=0; from<2; ++from) {
+            const int entry = indexOf(shape.link.ends[from]);
+            if (entry >= 0) byEntrance[entry].emplace_back(slot,from);
+        }
+    }
     const auto search = [&](auto&& self,auto incoming)->bool {
         if (--budget<0 || proposals>=20 || path.size()>=static_cast<size_t>(count+3)) return false;
         std::set<std::tuple<int,int,int,int,int,int,int,int,int>> seen;
-        for (int n=0;n<slotCount;++n) {
-            const int index=(firstSlot+n)%slotCount;
-            const int slot=palette.empty() ? index+1 : palette[index];
+        // All visits with the same port orientation offer the same native
+        // pictures. Keep seeded order and read the changing occupancy only
+        // when testing those pictures.
+        const int entrance = indexOf(incoming);
+        if (entrance < 0) return false;
+        for (const auto& [slot,from] : byEntrance[entrance]) {
             const auto& shape=shapes[slot];
-            if (shape.frames.empty()) continue;
-            for(int from=0;from<2;++from) {
-                const auto& e=shape.link.ends[from];
-                if (e.dir!=incoming.dir || e.side!=incoming.side) continue;
-                const Piece p{incoming.x-e.x,incoming.y-e.y,slot,level};
-                const auto out=port(p,from^1);
-                const auto end=point(out);
-                const auto previous=points.back();
-                const int along=(end.first-a.first)*vx+(end.second-a.second)*vy;
-                const int advance=(end.first-previous.first)*vx+(end.second-previous.second)*vy;
-                const int across=(end.second-a.second)*vx-(end.first-a.first)*vy;
-                if (advance<0 || along>chord || across*across>20*chord
-                    || std::find(points.begin(),points.end(),end)!=points.end()) continue;
-                if (std::any_of(shape.frames.begin(),shape.frames.end(),[&](const auto& f) {
-                    const XY at{p.x+f.x,p.y+f.y};
-                    return occupied.count(at) || !fits(at,old);
-                })) continue;
-                // A dry face and its wet counterpart can have identical
-                // ports, bounds and anchor. A wet foot cannot stand on dry
-                // ground. The supplied catalogue already canonicalizes the
-                // full native footprint and material, so keep each such slot.
-                if(materialFits && !materialFits(slot,p.x,p.y)) continue;
-                if (!seen.emplace(out.x,out.y,out.dir,out.side,p.x,p.y,shape.w,shape.h,
-                    palette.empty() ? 0 : slot).second) continue;
-                path.push_back(p); points.push_back(end);
-                for (const auto& f:shape.frames) occupied.emplace(p.x+f.x,p.y+f.y);
-                if (out.x==goal.x && out.y==goal.y && out.dir==goal.dir && out.side==goal.side) {
-                    const double debt=excess(points);
-                    if (debt+1e-6<baseline) {
-                        if(partialFit && debt>1e-7) partialFit(removed,path,debt);
-                        else {
-                            ++proposals;
-                            if (commit(removed,path)) return true;
-                        }
+            const auto& e=shape.link.ends[from];
+            const Piece p{incoming.x-e.x,incoming.y-e.y,slot,level};
+            const auto out=port(p,from^1);
+            const auto end=point(out);
+            const auto previous=points.back();
+            const int along=(end.first-a.first)*vx+(end.second-a.second)*vy;
+            const int advance=(end.first-previous.first)*vx+(end.second-previous.second)*vy;
+            const int across=(end.second-a.second)*vx-(end.first-a.first)*vy;
+            if (advance < -endRoom || (allowReturnAtRamp && along < -endRoom)
+                || along > chord+endRoom || across*across > sideRoom*chord
+                || std::find(points.begin(),points.end(),end)!=points.end()) continue;
+            if (std::any_of(shape.frames.begin(),shape.frames.end(),[&](const auto& f) {
+                const XY at{p.x+f.x,p.y+f.y};
+                return occupied.count(at) || !fits(at,old);
+            })) continue;
+            // A dry face and its wet counterpart can have identical
+            // ports, bounds and anchor. A wet foot cannot stand on dry
+            // ground. The supplied catalogue already canonicalizes the
+            // full native footprint and material, so keep each such slot.
+            if(materialFits && !materialFits(slot,p.x,p.y)) continue;
+            if (!seen.emplace(out.x,out.y,out.dir,out.side,p.x,p.y,shape.w,shape.h,
+                palette.empty() ? 0 : slot).second) continue;
+            path.push_back(p); points.push_back(end);
+            for (const auto& f:shape.frames) occupied.emplace(p.x+f.x,p.y+f.y);
+            if (out.x==goal.x && out.y==goal.y && out.dir==goal.dir && out.side==goal.side) {
+                const double debt=excess(points);
+                if (debt+1e-6<baseline) {
+                    if(partialFit && debt>1e-7) partialFit(removed,path,debt);
+                    else {
+                        ++proposals;
+                        if (commit(removed,path)) return true;
                     }
-                } else {
-                    auto following=out;
-                    following.x+=DX[out.dir]; following.y+=DY[out.dir]; following.dir^=2;
-                    if (self(self,following)) return true;
                 }
-                for (const auto& f:shape.frames) occupied.erase({p.x+f.x,p.y+f.y});
-                path.pop_back(); points.pop_back();
-                if (budget<0 || proposals>=20) return false;
+            } else {
+                auto following=out;
+                following.x+=DX[out.dir]; following.y+=DY[out.dir]; following.dir^=2;
+                if (self(self,following)) return true;
             }
+            for (const auto& f:shape.frames) occupied.erase({p.x+f.x,p.y+f.y});
+            path.pop_back(); points.pop_back();
+            if (budget<0 || proposals>=20) return false;
         }
         return false;
     };
@@ -651,6 +683,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
 {
     const auto wave=control.terrainWave;
     if (wave.base==0.) return 0;
+    const MapGenMacroContour::FitLimits fitLimits(wave.detail);
     const auto offset=[&](int slot){return !control.cliffs && MapGenPathStyle::IsShoreOffset(slot);};
     const bool smoothBends = !control.cliffs && control.smoothShoreBends;
     // Let the early example pass shorten a measured pocket without also
@@ -993,6 +1026,58 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             static_cast<int>(2.*anchor.second),seed ^ static_cast<uint32_t>(piece.base)),loop,wave),loop,{}});
         return guidePorts[id];
     };
+    std::vector<Arc> legacyOffers;
+    if (control.offerLegacyWave && wave.detail>0.) {
+        struct Center { int id; double fromMiddle; uint32_t rank; };
+        std::map<std::pair<int,int>,Center> centers;
+        for (int id=0;id<static_cast<int>(pieces.size());++id) {
+            const auto& piece=pieces[id];
+            if (piece.slot>control.maximumSlot || !holds(piece)) continue;
+            const auto port=guideFor(id,0);
+            const auto& curve=guideCurves[port.curve];
+            double distance=port.station[1]-port.station[0];
+            if (curve.loop>0. && std::abs(distance)>curve.loop*.5) distance-=std::copysign(curve.loop,distance);
+            double center=port.station[0]+distance*.5;
+            if (curve.loop>0.) center=std::fmod(center+curve.loop,curve.loop);
+            if (curve.variation.At(center).legacyWave<.75) continue;
+            const int interval=static_cast<int>(center/LocalVariation::Spacing);
+            const double fromMiddle=std::abs(center-(interval+.5)*LocalVariation::Spacing);
+            const auto rank=MapGenHills::Hash(piece.x,piece.y,seed);
+            const auto [best,inserted]=centers.try_emplace({port.curve,interval},Center{id,fromMiddle,rank});
+            if (!inserted && fromMiddle<best->second.fromMiddle) best->second={id,fromMiddle,rank};
+        }
+        std::vector<Center> offered;
+        for (const auto& entry : centers) offered.push_back(entry.second);
+        std::sort(offered.begin(),offered.end(),[](const Center& a,const Center& b) { return a.rank<b.rank; });
+        // A few optional reaches share the existing splice budget. Spread
+        // the offers across the surveyed contours before trying another.
+        for (const auto& center : offered) {
+            if (legacyOffers.size()>=16) break;
+            using Link=std::pair<int,int>;
+            std::vector<Link> left,right;
+            std::set<int> used{center.id};
+            const auto collect=[&](int exit,std::vector<Link>& side) {
+                double length=0.;
+                for (auto [id,in]=next(center.id,exit); id>=0 && length<6. && side.size()<6;
+                        std::tie(id,in)=next(id,in^1)) {
+                    const auto& piece=pieces[id];
+                    if (piece.slot>control.maximumSlot || !holds(piece) || !used.insert(id).second) break;
+                    side.emplace_back(id,in);
+                    const auto a=portPoint(piece,in),b=portPoint(piece,in^1);
+                    length+=std::hypot(b.first-a.first,b.second-a.second);
+                }
+                return length;
+            };
+            if (collect(0,left)<3. || collect(1,right)<3.) continue;
+            Arc arc{{},{},center.rank};
+            arc.legacyWave=true;
+            const auto add=[&](int id,int in) { arc.ids.push_back(id); arc.in.push_back(in); };
+            for (auto it=left.rbegin();it!=left.rend();++it) add(it->first,it->second^1);
+            add(center.id,0);
+            for (const auto [id,in] : right) add(id,in);
+            legacyOffers.push_back(std::move(arc));
+        }
+    }
     const auto& macroOrderAt=observed.sites;
     auto& localOffers=observed.windows;
     const auto offersExample = [&](const Arc& arc) {
@@ -1021,7 +1106,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         return false;
     };
     const auto canSearch = [&](const Arc& arc) {
-        if (!control.examplesOnly) return true;
+        if (!control.examplesOnly || arc.legacyWave) return true;
         const auto& middle = pieces[arc.ids[arc.ids.size()/2]];
         return nearSite(pathAnchors, middle.x, middle.y, 3);
     };
@@ -1165,6 +1250,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         reusable.insert(reusable.end(),std::make_move_iterator(wings.begin()),std::make_move_iterator(wings.end()));
     }
     arcs.insert(arcs.begin(),std::make_move_iterator(reusable.begin()),std::make_move_iterator(reusable.end()));
+    arcs.insert(arcs.begin()+reusable.size(),std::make_move_iterator(legacyOffers.begin()),std::make_move_iterator(legacyOffers.end()));
     auto sites=control.macroSites;
     ChangedNativeEdges changedEdges;
     std::vector<bool> resolvedSite(sites.size());
@@ -1172,6 +1258,9 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     SpliceHistory history;
     std::vector<std::vector<std::array<int,3>>> triedAtSite(control.macroSites.size());
     int changed=0,lookupChanges=0,totalBudget=control.totalBudget,stripChanges=0;
+    int legacyChanges=0,legacyBudget=control.totalBudget/3;
+    const int legacyLimit=std::clamp(control.maxChanges/3,1,5);
+    if (stats) stats->legacyOffered=static_cast<int>(legacyOffers.size());
     // On long island coasts, spend some work widening bays and leave the
     // remaining budget for the audited straight and repeated corner runs.
     const bool cappedReturns = control.preserveBendWidth && control.repairStyleRuns;
@@ -1185,7 +1274,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
     for(size_t index=0;index<=arcs.size();++index) {
         if(index==surveyEnd && remainingSites && !changedEdges.empty()) {
             const size_t before=sites.size();
-            auto offers=ChangedWindows(sites,changedEdges,pieces,shapes,next,history,seed,remainingSites);
+            auto offers=ChangedWindows(sites,changedEdges,pieces,shapes,next,history,seed,remainingSites,fitLimits);
             surveyEnd+=offers.size();
             remainingSites-=sites.size()-before;
             arcs.insert(arcs.begin()+index,std::make_move_iterator(offers.begin()),std::make_move_iterator(offers.end()));
@@ -1197,6 +1286,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         if(index==arcs.size()) break;
         auto& arc=arcs[index];
         if(!arc.catalogueOnly && (changed-lookupChanges>=control.maxChanges || totalBudget<=0)) break;
+        if(arc.legacyWave && (legacyChanges>=legacyLimit || legacyBudget<=0)) continue;
         if(arc.catalogueOnly && resolvedSite[arc.macroOrder]) continue;
         if(arc.catalogueOnly && stats) ++stats->catalogueWindows;
         const bool shorten = arc.returnDepth > 0;
@@ -1273,6 +1363,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         const bool shoreRepair = !control.cliffs && control.repairStyleRuns;
         const bool fixedRamp = arc.rampExcess > 0;
         const bool joinObserved=arc.catalogueOnly && arc.ids.size()>9;
+        if (arc.legacyWave && (length<9. || length>20.)) continue;
         if(!shorten && (length<(fixedRamp||arc.catalogueOnly?3:control.repairStyleRuns?4:6) || length>(joinObserved?34:shoreRepair?24:20)))continue;
         const double tx=vx/length,ty=vy/length,nx=-ty,ny=tx,sign=(arc.rank&2)?1.0:-1.0;
         std::vector<Piece> old;
@@ -1320,7 +1411,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             (std::max)(40.,std::sqrt(site->severity*900./.72)))
             : MapGenMacroContour::Shoulders{};
         const auto macroRisk=[&](const std::vector<Point>& points) {
-            return MapGenMacroContour::MeasureEdit(shoulders,points,site->center);
+            return MapGenMacroContour::MeasureEdit(shoulders,points,site->center,fitLimits);
         };
         const auto originalFit=interval.first>=0 ? macroRisk(originalLine) : LocalFit{};
         const double beforeMacro=originalFit.peak;
@@ -1336,7 +1427,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         // The editable flank can be short even when it belongs to a long
         // run across a fixed ramp. Keep its own score and let the caller
         // measure the combined wall when the replacement is staged.
-        if(!shorten && !fixedRamp && !macroGoal && control.repairStyleRuns && beforeExcess<=1e-7)continue;
+        if(!shorten && !fixedRamp && !macroGoal && !arc.legacyWave && control.repairStyleRuns && beforeExcess<=1e-7)continue;
 
         const auto firstPort=guideFor(arc.ids.front(),arc.in.front());
         const double station=firstPort.station[arc.in.front()];
@@ -1358,8 +1449,8 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         const auto localAt=[&](double t) {return variation.At(station+span*t);};
         const auto middleSample=localAt(.5);
         const double gain = middleSample.gain;
-        const bool activeReach=middleSample.Activity()>.68
-            && (localAt(.2).Activity()>.6 || localAt(.8).Activity()>.6);
+        const bool activeReach=arc.legacyWave || (middleSample.Activity()>.68
+            && (localAt(.2).Activity()>.6 || localAt(.8).Activity()>.6));
         // A lively reach can contain several different native turns in close
         // succession. A narrow one-off accent still uses the ordinary limit.
         // Repetition, physical straight runs, access and adjoining silhouettes
@@ -1368,12 +1459,12 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         // The wave still bounds the departure of every accepted path. A
         // measured defect should get a legal placement attempt even when
         // optional decoration here would lose the frequency lottery.
-        const double offerRate=beforeExcess>1e-7 ? .28*gain+.72*middleSample.amplitude
-            : gain*(.03+.97*middleSample.Activity());
-        if (!macroGoal && !fixedRamp
+        const double offerRate=(beforeExcess>1e-7 ? .28*gain+.72*middleSample.amplitude
+            : gain*(.03+.97*middleSample.Activity()))*(1.+.18*wave.detail);
+        if (!macroGoal && !fixedRamp && !arc.legacyWave
             && !MapGenLandformOutline::WaveSite(MapGenHills::Hash(first.x,first.y,seed),offerRate)) continue;
         const double normalDeviation = control.deviationLimit ? control.deviationLimit(oldCells) : control.maxDeviation;
-        const double maxDeviation = gain * normalDeviation;
+        const double maxDeviation = (arc.legacyWave ? 1. : gain) * normalDeviation;
         const double freeAmplitude = smoothBends ? (std::min)(length * .22, 1.0 + ((arc.rank >> 10) % 3) * .45)
             : (control.cliffs ? 3.0 : 2.0) + ((arc.rank >> 10) % 3);
         const double repairAmplitude = shoreRepair ? (std::min)(2.8, 1.25 + length * .08) : 1.25;
@@ -1392,6 +1483,25 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             guide = {begin, end};
         } else if (!cornerGuide.empty()) {
             guide=std::move(cornerGuide);
+        } else if (arc.legacyWave) {
+            // The former 1.0 guide normalizes the two-band noise along this
+            // short reach. The port tolerance remains the same as for a
+            // normal full-wave fit. No new endpoint or datum is introduced.
+            const double frequency=1.4+length/16.;
+            const double lane=.23+((arc.rank>>14)%37)*.071;
+            std::array<double,4> offsets{};
+            double scale=.35;
+            for (size_t i=0;i<offsets.size();++i) {
+                const double t=double(i+1)/(offsets.size()+1);
+                const double field=MapGenLandformOutline::BankNoise(frequency*t+lane,lane,arc.rank);
+                offsets[i]=4.*t*(1.-t)*(.18*sign+field);
+                scale=(std::max)(scale,std::abs(offsets[i]));
+            }
+            const double depth=(std::min)(normalDeviation,control.cliffs?4.25:3.75);
+            guide.push_back(begin);
+            for (size_t i=0;i<offsets.size();++i)
+                guide.push_back(guidePoint(double(i+1)/(offsets.size()+1),depth*offsets[i]/scale));
+            guide.push_back(end);
         } else if (wantReturn) {
             guide = {begin, offsetPoint(.32,.65), offsetPoint(.17,1.), offsetPoint(.72,.75), end};
         } else if (length >= 10.0 && control.repairStyleRuns) {
@@ -1439,11 +1549,16 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         };
         const double beforeReturns = control.preserveBendWidth ? returnDepth(polygonOf(oldContext,oldContextIn),old.size()) : 0;
         if(stats)++stats->arcs;
-        const double allowedExcess = fixedRamp ? beforeExcess+arc.rampExcess : macroGoal ? beforeExcess+1e-7
+        const double allowedExcess = fixedRamp ? beforeExcess+arc.rampExcess : macroGoal || arc.legacyWave ? beforeExcess+1e-7
             : control.repairStyleRuns ? (std::max)(1e-7,beforeExcess-(shorten?0:1e-7)) : 1e-7;
         auto prefixLine=polygonOf(prefix,prefixIn);if(prefixLine.empty())prefixLine.push_back(begin);
         const double offsetCost = smoothBends ? -2.25 : (oldOffsets < 2 ? -.7 : -.15);
-        const double cornerCost = smoothBends ? 2.1 : 1.5;
+        // Vary the preference among native joins that can already satisfy
+        // the measured contour. Lively sites at the high setting can prefer
+        // a tighter series of turns. Calm sites retain room for longer runs.
+        const double turnPreference = shorten || fixedRamp ? 0.
+            : wave.detail*(wave.detail < 0. ? .25 : .35*middleSample.Activity());
+        const double cornerCost = (smoothBends ? 2.1 : 1.5)-2.*turnPreference;
 
         const int reach = control.cliffs ? 5 : 4;
         const int cellLeft = oldCells.begin()->first - reach, cellRight = oldCells.rbegin()->first + reach;
@@ -1529,6 +1644,25 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             const auto nativeLine=polygonOf(path,incoming);
             if (!WithinDeviation(originalLine,nativeLine,maxDeviation)
                 || (gain < 1. && !WithinDeviation(nativeLine,originalLine,maxDeviation))) return false;
+            if (arc.legacyWave) {
+                const auto distance=ContourStations(nativeLine);
+                const int legs=std::clamp(static_cast<int>(std::lround(distance.back()/2.7)),4,8);
+                size_t segment=0;
+                int bends=0,offsetsFromOriginal=0;
+                Point previous=nativeLine.front(),vector{};
+                // Check native points on a multi-cell scale. A different
+                // sprite or a one-frame staircase does not make a burst.
+                for (int i=1;i<=legs;++i) {
+                    const auto point=MapGenPathStyle::Detail::At(nativeLine,distance,i*distance.back()/legs,segment);
+                    const Point step{point.first-previous.first,point.second-previous.second};
+                    const double edgeLength=std::hypot(step.first,step.second)*std::hypot(vector.first,vector.second);
+                    if (edgeLength>1e-5 && step.first*vector.first+step.second*vector.second < .87*edgeLength) ++bends;
+                    if (DistanceToLine(point,originalLine)>=1.15) ++offsetsFromOriginal;
+                    previous=point;
+                    vector=step;
+                }
+                if (bends<2 || offsetsFromOriginal<2) return false;
+            }
             // Compare complete context windows across both native joins.
             // A legal native alternative may retain difficult windows; it
             // must improve their geometry rather than pass an absolute cap.
@@ -1577,7 +1711,7 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 const auto survey=[&](const auto& parts,const auto& entries) {
                     const auto points=polygonOf(parts,entries);
                     return MapGenMacroContour::Measure(points,[](double,double) {return true;},
-                        points.size()>2 && points.front()==points.back()).peak;
+                        points.size()>2 && points.front()==points.back(),fitLimits).peak;
                 };
                 const double risk=survey(context,contextIn);
                 if(risk>0.) {
@@ -1592,10 +1726,11 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
             for(int y=static_cast<int>(std::floor(t))-1;y<=static_cast<int>(std::ceil(b))+1;++y)
             for(int x=static_cast<int>(std::floor(l))-1;x<=static_cast<int>(std::ceil(r))+1;++x)
                 if(Inside(polygon,x,y))swept.emplace(x,y);
+            if(arc.legacyWave && swept.size()<3) return false;
             if(++solutions>10)return false;
             if(stats)++stats->commits;
             const size_t firstNew=pieces.size();
-            const bool valid=commit(arc.ids,path,swept,macroGoal);
+            const bool valid=commit(arc.ids,path,swept,macroGoal,arc.legacyWave);
             if(valid) {
                 if(pieces.size()==firstNew+path.size()) {
                     const auto measured=history.Record(arc,originalLine,line,incoming,static_cast<int>(firstNew));
@@ -1630,6 +1765,10 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 stats->returns += backLegs > 0;
                 stats->lateral += lateral >= 1.75;
                 stats->shortened += shorten;
+            }
+            if (valid && arc.legacyWave) {
+                ++legacyChanges;
+                if (stats) ++stats->legacyAccepted;
             }
             return valid;
         };
@@ -1668,26 +1807,36 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                 struct Choice { size_t index; LocalFit fit; double priority; };
                 std::vector<Choice> choices;
                 const bool rankGeometry=arc.catalogueOnly && (&catalogue==&localExamples || &catalogue==&joined);
+                const bool rankTurns=turnPreference!=0. && alternatives.size()>1;
                 // Two individually legal native strips can cover the same
                 // cell at their joint. Reject that union before fitting curves.
                 // A candidate number avoids clearing the grid after every try.
                 std::vector<size_t> owner(rankGeometry ? eligibleFrames.size() : 0);
-                if(rankGeometry) for(size_t i=0;i<alternatives.size();++i) {
+                if(rankGeometry || rankTurns) for(size_t i=0;i<alternatives.size();++i) {
                     const size_t index=(arc.rank+i)%alternatives.size();
                     std::vector<Point> line{begin};
                     bool clear=true;
                     for(const auto& step:alternatives[index]) {
                         const Piece p{start.x+step.x,start.y+step.y,step.slot,first.base};
-                        if(!fits(p.slot,p.x,p.y)) { clear=false; break; }
-                        for(const auto& frame:shapes[p.slot].frames) {
-                            auto& stamp=owner[cellIndex(p.x+frame.x,p.y+frame.y)];
-                            if(stamp==i+1) {clear=false;break;}
-                            stamp=i+1;
+                        if (rankGeometry) {
+                            if(!fits(p.slot,p.x,p.y)) { clear=false; break; }
+                            for(const auto& frame:shapes[p.slot].frames) {
+                                auto& stamp=owner[cellIndex(p.x+frame.x,p.y+frame.y)];
+                                if(stamp==i+1) {clear=false;break;}
+                                stamp=i+1;
+                            }
+                            if(!clear) break;
                         }
-                        if(!clear) break;
                         line.push_back(portPoint(p,step.in^1));
                     }
                     if(!clear) continue;
+                    double rhythmCost=turnPreference==0. ? 0. : -turnPreference*NativeTurnShare(line);
+                    if (arc.legacyWave) {
+                        double guideDistance=0.;
+                        for (const auto point : line) guideDistance+=SquaredDistanceToLine(point,guide);
+                        rhythmCost+=.24*guideDistance/line.size();
+                    }
+                    if(!rankGeometry) { choices.push_back({index,{},rhythmCost}); continue; }
                     const auto fit=macroRisk(line);
                     if(!fit.Improves(originalFit)) continue;
                     if(stats) ++stats->catalogueChoices;
@@ -1700,14 +1849,15 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
                         departure+=step*SquaredDistanceToLine({(a.first+b.first)*.5,(a.second+b.second)*.5},guide);
                         support+=step;
                     }
-                    choices.push_back({index,fit,fit.peak/beforeMacro+.5*central
+                    choices.push_back({index,fit,fit.peak/beforeMacro+.5*central+rhythmCost
                         +.5*departure/((std::max)(1.,support)*(1.+amplitude*amplitude))});
                 }
-                if(rankGeometry) std::stable_sort(choices.begin(),choices.end(),
+                if(rankGeometry || rankTurns) std::stable_sort(choices.begin(),choices.end(),
                     [](const Choice& a,const Choice& b) {return a.priority<b.priority;});
-                const size_t count=rankGeometry ? choices.size() : alternatives.size();
+                const bool ranked=rankGeometry || rankTurns;
+                const size_t count=ranked ? choices.size() : alternatives.size();
                 for (size_t i=0;i<count && !accepted;++i) {
-                    const auto& steps = alternatives[rankGeometry ? choices[i].index : (arc.rank+i)%count];
+                    const auto& steps = alternatives[ranked ? choices[i].index : (arc.rank+i)%count];
                     if(rankGeometry) cachedFit=choices[i].fit;
                     bool clear = true;
                     for (const auto& step : steps) {
@@ -1908,11 +2058,13 @@ int Refine(const std::vector<Piece>& pieces,const Shapes& shapes,Next next,Holds
         // Offset-only strips cannot turn through a native corner at all.
         const int beforeBudget = totalBudget;
         if(totalBudget>control.totalBudget/4) {
-            budget = shorten && cappedReturns ? (std::min)(control.arcBudget, returnBudget) : control.arcBudget;
+            budget = arc.legacyWave ? (std::min)(control.arcBudget,legacyBudget)
+                : shorten && cappedReturns ? (std::min)(control.arcBudget, returnBudget) : control.arcBudget;
             grow(grow,start.x,start.y,start.dir,start.side,1,0,false);
         }
         if (shorten && cappedReturns) returnBudget -= beforeBudget - totalBudget;
-        if(!accepted && (start.dir^2)==goal.dir && start.side==goal.side && (!shorten || returnBudget > 0)) {
+        if (arc.legacyWave) legacyBudget -= beforeBudget - totalBudget;
+        if(!accepted && !arc.legacyWave && (start.dir^2)==goal.dir && start.side==goal.side && (!shorten || returnBudget > 0)) {
             budget = shorten && cappedReturns ? (std::min)(control.arcBudget/2, returnBudget) : control.arcBudget/2;
             const int beforeStrip = totalBudget;
             grow(grow,start.x,start.y,start.dir,start.side,1,0,true);
