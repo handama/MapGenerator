@@ -428,9 +428,14 @@ bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
     if (seedX >= 0x8000) seedX -= 0x10000;
     if (seedY >= 0x8000) seedY -= 0x10000;
 
-    const MapGenLakes::Shape lakeShape(target, CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode), budgeted,config_.WaterWaveProfile());
     const bool broadSeaLobe = !standalone && targetArea > 0 && target >= 1200 && waterAmount_ >= 80;
-    const double seaLobeWeight = .36 + ((lakeShape.seed >> 4) % 23) * .01;
+    const auto shapeSeed = CoordHash(seedX, seedY, config_.mapRngSeed ^ genCode);
+    const auto wave = config_.WaterWaveProfile();
+    std::optional<MapGenLakes::Shape> lake;
+    std::optional<MapGenLakes::SeaLobe> sea;
+    if (standalone) lake.emplace(target,shapeSeed,budgeted,wave);
+    if (broadSeaLobe) sea.emplace(target,shapeSeed,wave);
+    const double seaLobeWeight = .36 + ((shapeSeed >> 4) % 23) * .01;
 
     nodes.emplace_back();                                 // vanilla Block[0]
     LakeNode* seedNode = &nodes.back();
@@ -492,16 +497,15 @@ bool RandomMapGenerator::GenerateLake(int seedPacked, int targetArea,
                 const int dy = ny - seedY;
                 const double randUnit = static_cast<uint32_t>(rng_.Next()) * kUnitScale;
 
-                // Budgeted lakes grow along the shape's coherent arms. A
-                // small random offset roughens the bank without rewarding
-                // younger frontier cells for projecting narrow fingers.
+                // The basin field ranks the whole connected lake. A small
+                // random offset varies individual frontier rows.
                 // A broad sea grows from several edge lobes. Let each use
                 // its own seeded profile before they meet, so the joint
                 // coast keeps bays of different shapes and lengths.
-                double distance = standalone ? lakeShape.Distance(dx, dy)
+                double distance = lake ? lake->Distance(dx, dy)
                     : MapGenFastSqrt::Sqrt(static_cast<double>(dx * dx + dy * dy));
-                if (broadSeaLobe) distance = distance * (1-seaLobeWeight)
-                    + lakeShape.ProfileDistance(dx,dy) * seaLobeWeight;
+                if (sea) distance = distance * (1-seaLobeWeight)
+                    + sea->ProfileDistance(dx,dy) * seaLobeWeight;
                 const float priority = static_cast<float>(budgeted ? distance + 1.25 * randUnit
                     : 10.0 * randUnit + 0.5 * distance - static_cast<double>(0.02f) * expanded);
 

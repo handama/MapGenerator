@@ -416,6 +416,8 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         if (assembled && (waterAmount_ > 0 || UsesIslandWaterLayout(config_.landType)))
             RefineConnectedTiles(true, false, 0, true, true, ShoreStyleSearch::NativeExamples);
         timing.Mark("plan-shore-contour-art");
+        if (assembled) PlacePlateauBasins();
+        timing.Mark("plateau-basins");
         DiagLog("CONTOUR-PLAN phase=before-highways patches=%zu",earlyContourPatches_.size());
         // Native shore fitting has established the shaped channel. Keep its
         // interior water through later bank repairs and surface decoration.
@@ -440,12 +442,9 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         int gradedExits = 0;
         if (!UsesIslandWaterLayout(config_.landType))
             for (const auto& guide : highwayGuides_) gradedExits += guide.openFirst + guide.openLast;
-        // A through route was already surveyed on this water layout. Let the
-        // shared corridor planner fit its crossings and branches together.
-        // Building a competing dry crossing first can cut several of those
-        // approaches. The balance check below can still request engineering
-        // if the joint layout leaves the main cliff crossing unresolved.
-        const bool useReservedNetwork = gradedExits >= 2 && GetWaterAmount() > 0;
+        // A reservation can supply the through route on easy terrain. A
+        // cliff crossing gets the full native search before optional roads.
+        const bool useReservedNetwork = gradedExits >= 2 && GetWaterAmount() > 0 && !NeedsHighwayCliffCrossing();
         const bool preferredHighway = !elevatedHighwayGuides_.empty()
             || (!useReservedNetwork && PlacePreferredElevatedHighway(nullptr,nullptr,nullptr,gradedExits >= 2));
 #if RMG_DEV
@@ -463,15 +462,12 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         PlaceHighways();
         if(!CheckPlannedContours("place-highways").code.empty()) return false;
         highwayTiming.Mark("place-corridors");
-        if (!preferredHighway && gradedExits >= 2
-            && !MapGenConnections::FindBalancedHighway(CaptureTerrainConnections(), true).Balanced())
-            PlacePreferredElevatedHighway();
         highwayTerrainReservation_.clear();
         protectPavedHighwayShoulders_ = false;
-        highwayTiming.Mark("restore-main-route");
         JoinHighwayApproaches();
         highwayTiming.Mark("join-approaches");
         ExtendHighwayEnds();
+        PlaceDecorativeHighwayBridges();
         if(!CheckPlannedContours("join-and-extend-highways").code.empty()) return false;
         highwayTiming.Mark("extend-ends");
         timing.Mark("highways");

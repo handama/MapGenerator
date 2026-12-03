@@ -1161,6 +1161,40 @@ namespace MapGenConnections
         return directions;
     }
 
+    std::vector<std::vector<XY>> HighwayNetworks(const Snapshot& scene)
+    {
+        // Follow reciprocal native road ports, including the three-lane
+        // decks, inside the same visible bounds used by land access.
+        auto remaining = HighwayDirections(scene);
+        for (auto it = remaining.begin(); it != remaining.end();) {
+            const auto cell = scene.cells.find(it->first);
+            if (cell == scene.cells.end() || !InsideLocalSize(scene,it->first,cell->second)) it = remaining.erase(it);
+            else ++it;
+        }
+        std::vector<std::vector<XY>> networks;
+        std::vector<std::pair<XY,uint8_t>> pending;
+        while (!remaining.empty()) {
+            auto& network = networks.emplace_back();
+            pending.assign(1,*remaining.begin());
+            remaining.erase(remaining.begin());
+            for (size_t i = 0; i < pending.size(); ++i) {
+                const auto [at,ports] = pending[i];
+                network.push_back(at);
+                for (int d = 0; d < 4; ++d) {
+                    if (!(ports & (1 << d))) continue;
+                    const auto next = remaining.find({at.first+dx[d],at.second+dy[d]});
+                    if (next == remaining.end() || !(next->second & (1 << (d^2)))) continue;
+                    pending.push_back(*next);
+                    remaining.erase(next);
+                }
+            }
+        }
+        std::stable_sort(networks.begin(),networks.end(),[](const auto& first,const auto& last) {
+            return first.size() > last.size();
+        });
+        return networks;
+    }
+
     std::vector<MapGenHighways::HighwayRun> HighwayCenterlineRuns(const Snapshot& scene)
     {
         using namespace MapGenHighways;
@@ -4097,19 +4131,70 @@ namespace MapGenConnections
                     issue("wood_bridge_clearance",xx,yy,cell==cells.end()?-1:cell->second.tile,-1,entry.second.level,cell==cells.end()?-1:cell->second.level,-1);
                 if (!lane && cell != cells.end() && cell->second.overlay == type) checkedHighRows.insert(cell->first);
             }
-            for(int end=0;end<2;++end) {
-                if (end ? openLast && !openFirst : openFirst && !openLast) continue;
-                const int hx=x+ax*(end?length:-2)-ay*2,hy=y+ay*(end?length:-2)-ax*2;
-                const int slot=ax?(end?3:1):(end?6:4);bool found=false;
+            const auto hasHead = [&](XY row,bool atLast,bool requirePaving) {
+                const int hx = row.first+(atLast ? 1 : -2)*ax-2*ay;
+                const int hy = row.second+(atLast ? 1 : -2)*ay-2*ax;
+                const int slot = ax ? (atLast ? 3 : 1) : (atLast ? 6 : 4);
+                if (requirePaving) {
+                    const int offset = atLast ? 3 : -3;
+                    const auto approach = cells.find({row.first+ax*offset,row.second+ay*offset});
+                    if (approach == cells.end() || approach->second.level != datum+4) return false;
+                    const auto road = scene.roadShapes.find(approach->second.tile);
+                    if (road == scene.roadShapes.end() || !road->second.straightPavement) return false;
+                }
                 const auto first=std::lower_bound(out.pieces.begin(),out.pieces.end(),XY{hx,hy},
                     [](const Placement& p,XY at){return XY{p.x,p.y}<at;});
                 for (auto tile=first;tile!=out.pieces.end() && tile->x==hx && tile->y==hy;++tile) {
                     const auto& p=*tile;
-                    if (p.datum!=entry.second.level || !p.complete) continue;
-                    const auto& shape=shapes.at(p.tile);found|=shape.kind==Kind::HighBridge && shape.pavedBridge == paved
-                        && MapGenWoodBridges::CanonicalSlot(shape.slot)==slot;
+                    if (p.datum != datum || !p.complete) continue;
+                    const auto& shape=shapes.at(p.tile);
+                    if (shape.kind==Kind::HighBridge && shape.pavedBridge==paved
+                        && MapGenWoodBridges::CanonicalSlot(shape.slot)==slot) return true;
                 }
-                if(!found)issue("wood_bridge_head",hx,hy,-1,-1,slot,0,-1);
+                return false;
+            };
+            const XY firstRow{x,y}, lastRow{x+ax*(length-1),y+ay*(length-1)};
+            const auto hasDecorativePeer = [&](bool atLast) {
+                using namespace MapGenWoodBridges;
+                // Accept an internal end only when both intact stubs have
+                // a matching paved bank and a wide, clear water gap. A
+                // missing row or the native repairable damage art still
+                // follows the regular bridge checks above.
+                if (!paved || length < DecorativeStubMinimum || !hasHead(atLast ? firstRow : lastRow,!atLast,true)) return false;
+                const XY inner = atLast ? lastRow : firstRow;
+                const int sign = atLast ? 1 : -1;
+                const auto row = [&](int station,int lane = 0) -> XY {
+                    return {inner.first+ax*station*sign+ay*lane,inner.second+ay*station*sign+ax*lane};
+                };
+                const auto intact = [&](XY at) {
+                    const auto found = cells.find(at);
+                    return found != cells.end() && found->second.level == datum && found->second.overlay == type
+                        && found->second.overlayData == frame;
+                };
+                for (int i = 0; i < length; ++i)
+                    if (!intact(row(-i)) && !(piers && PavedPierAt(scene,row(-i),ax,datum+4))) return false;
+                int gap = 0;
+                while (gap <= DecorativeGapMaximum && !intact(row(gap+1))) {
+                    for (int lane = -1; lane <= 1; ++lane) {
+                        const auto c = cells.find(row(gap+1,lane));
+                        if (c == cells.end() || c->second.level != datum || c->second.overlay >= 0
+                            || c->second.ramp || !IsWetSurface(scene,c->second)) return false;
+                    }
+                    ++gap;
+                }
+                if (gap < DecorativeGapMinimum || gap > DecorativeGapMaximum) return false;
+                int peer = 0;
+                while (peer <= MaxOverlayCells && intact(row(gap+1+peer))) ++peer;
+                return peer >= DecorativeStubMinimum && peer <= MaxOverlayCells && hasHead(row(gap+peer),atLast,true);
+            };
+            for (bool atLast : {false,true}) {
+                if (atLast ? openLast && !openFirst : openFirst && !openLast) continue;
+                const auto row = atLast ? lastRow : firstRow;
+                if (hasHead(row,atLast,false) || hasDecorativePeer(atLast)) continue;
+                const int hx = row.first+(atLast ? 1 : -2)*ax-2*ay;
+                const int hy = row.second+(atLast ? 1 : -2)*ay-2*ax;
+                const int slot = ax ? (atLast ? 3 : 1) : (atLast ? 6 : 4);
+                issue("wood_bridge_head",hx,hy,-1,-1,slot,0,-1);
             }
         }
         // Frame checks above still include every water image. The remaining

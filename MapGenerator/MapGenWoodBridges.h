@@ -6,6 +6,8 @@
 namespace MapGenWoodBridges
 {
     constexpr int OverlayX=237,OverlayY=238,MaxOverlayCells=29;
+    constexpr int DecorativeStubMinimum = 4;
+    constexpr int DecorativeGapMinimum = 3, DecorativeGapMaximum = 48;
     inline bool SavesTravel(int before,int crossing) {return before==-1 || (before>=0 && before-crossing>=30);}
     inline bool Overlay(int type) {return type==OverlayX || type==OverlayY;}
     constexpr int HeadWidth = 5;

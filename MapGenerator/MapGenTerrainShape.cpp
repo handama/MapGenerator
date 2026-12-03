@@ -841,7 +841,8 @@ std::vector<float> RandomMapGenerator::MassifShapeScores(
     const bool dryRidge = profile == MassifProfile::DryRidge || profile == MassifProfile::DetailedRidge;
     const bool detailedPlateau = profile == MassifProfile::DetailedPlateau;
     const bool fittedCrest = profile == MassifProfile::Fitted;
-    const bool fitAspect = fittedCrest || coast || dryRidge;
+    const bool wetBank = profile == MassifProfile::WetBank;
+    const bool fitAspect = fittedCrest || coast || dryRidge || wetBank;
     struct Node { double x,y,radius;int parent; };
     const int mode = shapeFamily >= 0 ? shapeFamily : static_cast<int>((seed>>6)%8);
     const double span=(std::min)(rx,ry),reach=span-3.0;
@@ -850,7 +851,7 @@ std::vector<float> RandomMapGenerator::MassifShapeScores(
     const double angle=(seed>>12)%6283/1000.0,cs=std::cos(angle),sn=std::sin(angle);
     const double arm=(std::max)(2.0,reach-thick);
     const double axisX = fitAspect ? span/rx : 1.0, axisY = fitAspect ? span/ry : 1.0;
-    std::optional<MapGenLandformOutline::HighlandOutline> macro;
+    std::optional<MapGenLandformOutline::OutlineField> macro;
     std::vector<Node> nodes;
     const auto add=[&](double x,double y,double radius,int parent) {
         // On a cramped coast, pull the spine in before growing its fixed
@@ -858,10 +859,10 @@ std::vector<float> RandomMapGenerator::MassifShapeScores(
         nodes.push_back({spineScale*(x*cs-y*sn),spineScale*(x*sn+y*cs),radius,parent});
         return static_cast<int>(nodes.size())-1;
     };
-    // Broad ordinary highlands use a density field. Source islands and
-    // integrated starting islands have separate compact fit profiles for
-    // their land budgets and for native ramp and shoreline interfaces.
-    if (!coast && !fittedCrest && span >= 12) {
+    // The source island flood ranks whole capes and bays from the same
+    // field that defines broad highlands. Raised starting-island relief
+    // keeps its compact fit against existing shores and ramp landings.
+    if (coast || wetBank || (!fittedCrest && span >= 12)) {
         macro.emplace((rx-3.)*axisX,(ry-3.)*axisY,angle,mode,seed);
     } else if (dryRidge) {
         // A broad core carries the ramps and upper shelves. The two ends
@@ -936,17 +937,6 @@ std::vector<float> RandomMapGenerator::MassifShapeScores(
         const double width=(std::max)(thick,reach*0.58);
         const int root=add(-reach*0.23,-reach*0.12,width,-1);
         add(reach*0.28,reach*0.18,width*0.85,root);
-    }
-    if (coast && span >= 12 && gain > 0.) {
-        // Vary an island's spine before scaling it to the allocated land.
-        // Nearby branches sample the same field. The final flood still
-        // enforces its area, coastal clearance and player reservations.
-        for (auto& node : nodes) {
-            const double u = node.x/span, v = node.y/span;
-            node.x += span*.32*MapGenLandformOutline::BankNoise(u*2+.35,v*2+.85,seed ^ 0x7831u,gain);
-            node.y += span*.32*MapGenLandformOutline::BankNoise(u*2+.85,v*2+.35,seed ^ 0x4B91u,gain);
-            node.radius *= 1.0+.42*MapGenLandformOutline::BankNoise(u*2-.29,v*2+.68,seed ^ 0x9CA1u,gain);
-        }
     }
     double extentX=1,extentY=1;
     for(const auto&n:nodes){extentX=(std::max)(extentX,std::abs(n.x)+n.radius);extentY=(std::max)(extentY,std::abs(n.y)+n.radius);}
@@ -1041,7 +1031,11 @@ std::vector<float> RandomMapGenerator::MassifShapeScores(
         // remains available to both density and compact fit profiles.
         const double crestOffset = crestNoise ? crestAmplitude * shoulder * crestNoise->At(column, row) / 128.0 : 0.0;
         const double ledgeOffset = ledgeNoise ? ledgeRoom*(shoulder-1.)*ledgeNoise->At(column,row)/256.0 : 0.0;
-        double score = macro ? macro->Score(u,v,crestOffset+ledgeOffset) : 1e6;
+        // A cramped source island samples farther out in the same seeded
+        // field. Its size penalty becomes stronger relative to its capes,
+        // and the connected grower can fill the budget away from the rim.
+        const double outlineScale = coast ? spineScale : 1.;
+        double score = macro ? macro->Score(u/outlineScale,v/outlineScale,crestOffset+ledgeOffset) : 1e6;
         for (const auto& segment : segments) {
             const double x = u-segment.x, y = v-segment.y;
             const double t = segment.lengthSquared
@@ -4657,8 +4651,9 @@ void RandomMapGenerator::VaryCliffRuns()
 }
 
 bool RandomMapGenerator::PlateauWidthFits(
-    const std::vector<std::pair<MapCell*, int>>& proposed) const
+    const std::vector<std::pair<MapCell*, int>>& proposed, std::vector<MapCell*>* unsupported) const
 {
+    if (unsupported) unsupported->clear();
     if (proposed.empty()) return false;
     int minX = size_.workSide, minY = size_.workSide, maxX = 0, maxY = 0;
     std::vector<int> tiers;
@@ -4675,6 +4670,7 @@ bool RandomMapGenerator::PlateauWidthFits(
     const int w = maxX - minX + 5, rows = maxY - minY + 5;
     const auto apron = PlateauCoreOffsets(w);
     std::vector<int> levels(static_cast<size_t>(w) * rows, -1);
+    std::vector<uint8_t> narrow(unsupported ? levels.size() : 0);
     for (const auto& item : proposed)
         levels[CellX(item.first) - minX + 2 + (CellY(item.first) - minY + 2) * w] = item.second;
     for (int tier : tiers)
@@ -4696,7 +4692,7 @@ bool RandomMapGenerator::PlateauWidthFits(
         }
         if (first < 0) {
             if (proposed.size() >= 2000) DiagLog("PLATEAU width tier=%d reason=no-walkable-core", tier);
-            return false;
+            if (!unsupported) return false;
         }
         std::vector<int> componentId(levels.size(), -1);
         std::vector<std::vector<int>> components;
@@ -4726,7 +4722,8 @@ bool RandomMapGenerator::PlateauWidthFits(
                 [&](int cell){return core[cell]!=0;})) {
                 if(proposed.size()>=2000) DiagLog("PLATEAU width tier=%d reason=isolated-strip cells=%zu",
                     tier,component.size());
-                return false;
+                if (!unsupported) return false;
+                for (const int cell : component) narrow[cell] = 1;
             }
             continue;
         }
@@ -4752,22 +4749,32 @@ bool RandomMapGenerator::PlateauWidthFits(
             if (largest[id].empty()) {
                 if (proposed.size() >= 2000) DiagLog("PLATEAU width tier=%d reason=isolated-strip cells=%zu",
                     tier, components[id].size());
-                return false;
+                if (!unsupported) return false;
+                for (const int cell : components[id]) narrow[cell] = 1;
+                continue;
             }
             for (int index : largest[id])
             for (int dy = -2; dy <= 2; ++dy)
             for (int dx = -2; dx <= 2; ++dx)
                 covered[index + dx + dy * w] = 1;
-            int unsupported = 0;
-            for (int index : components[id]) if (!covered[index]) ++unsupported;
-            if (unsupported * 100 > static_cast<int>(components[id].size()) * 12) {
+            int bare = 0;
+            for (int index : components[id]) if (!covered[index]) ++bare;
+            if (bare * 100 > static_cast<int>(components[id].size()) * 12) {
                 if (proposed.size() >= 2000) DiagLog("PLATEAU width tier=%d reason=split-core cells=%zu bare=%d",
-                    tier, components[id].size(), unsupported);
-                return false;
+                    tier, components[id].size(), bare);
+                if (!unsupported) return false;
+                for (const int cell : components[id]) narrow[cell] = !covered[cell];
             }
         }
     }
-    return true;
+    // A caller with an editable footprint can keep the broad cores and
+    // re-prove the boundary after removing the unsupported dry extensions.
+    if (!unsupported) return true;
+    for (const auto& item : proposed) {
+        auto* cell = item.first;
+        if (narrow[CellX(cell)-minX+2+(CellY(cell)-minY+2)*w]) unsupported->push_back(cell);
+    }
+    return unsupported->empty();
 }
 
 bool RandomMapGenerator::RepairCliffLayout(
@@ -9533,9 +9540,11 @@ struct RandomMapGenerator::DecorativeTerrainSearch
 };
 
 bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t seed, int minimumLand, bool requireNarrow,
-                                             DecorativeTerrainSearch* cache, bool playableLakeIsland, Snapshot* islandDraft)
+                                             DecorativeTerrainSearch* cache, bool playableLakeIsland, Snapshot* islandDraft,
+                                             BasinVariant basinVariant)
 {
     const bool island=kind==2,pit=kind==1,waterCliff=kind==3,waterBody=island || waterCliff;
+    const bool majorBasin = pit && basinVariant != BasinVariant::SmallDecoration;
     // This fitter also draws real shore islands and submerged cliff faces.
     const auto wave = island ? config_.WaterWaveProfile() : config_.CliffWaveProfile();
     const double gain = wave.base;
@@ -9618,6 +9627,7 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
         if (largeIsland) target = 45+MicroRandom(random)%15;
         else if (shoreDraft) target = static_cast<int>(3*std::sqrt(minimumLand));
         else if (island) target = 8+MicroRandom(random)%8;
+        else if (majorBasin) target = 28 + static_cast<int>(std::sqrt(minimumLand)) + MicroRandom(random)%10;
         else if (waterCliff) target = 24+MicroRandom(random)%20;
         else target = 12+MicroRandom(random)%19;
         double guideX=0,guideY=0,radius=0;int winding=1;
@@ -9743,7 +9753,8 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
                 const double abC=cross(one,two,three),abD=cross(one,two,four),cdA=cross(three,four,one),cdB=cross(three,four,two);
                 if((abC*abD<0 && cdA*cdB<0) || (!abC && on(one,two,three)) || (!abD && on(one,two,four)) || (!cdA && on(three,four,one)) || (!cdB && on(three,four,two)))return false;
             }
-            if(r-l>(largeIsland?32:waterCliff?22:14) || b-t>(largeIsland?32:waterCliff?22:14) || (requireNarrow && !narrow))return false;
+            const int spanLimit = largeIsland || majorBasin ? 32 : waterCliff ? 22 : 14;
+            if (r-l > spanLimit || b-t > spanLimit || (requireNarrow && !narrow)) return false;
             if(!island)for(const auto&p:path)for(const auto&e:arts[p.art].link.ends) {
                 // A front vertical wall has high ground to its west; a front
                 // horizontal wall has high ground to its north. Back reverses it.
@@ -9763,9 +9774,10 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
                 } else if(inside(polygon,xx,yy))floor.emplace(xx,yy);
             }
             const size_t minimumArea = island ? (std::max)(4,minimumLand)
-                : waterCliff ? (std::max)(24,minimumLand) : pit ? 4 : 2;
+                : waterCliff ? (std::max)(24,minimumLand) : majorBasin ? minimumLand : pit ? 4 : 2;
             const size_t islandLimit = largeIsland ? 700 : shoreDraft ? minimumLand*2+8 : 16;
-            const size_t maximumArea = island ? islandLimit : waterCliff ? 180 : pit ? 30 : 80;
+            const size_t maximumArea = island ? islandLimit : waterCliff ? 180
+                : majorBasin ? 2 * minimumLand + 40 : pit ? 30 : 80;
             if (floor.size()<minimumArea || floor.size()>maximumArea
                 || (tiny && floor.size()!=4) || !MicroConnected(floor)) return false;
             if(island) {
@@ -9831,7 +9843,9 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
             }
             const auto&root=path.front();const auto&start=arts[root.art].link.ends[root.incoming];
             if(nx==root.x+start.x && ny==root.y+start.y && (end.dir^2)==start.dir && end.side==start.side)return validate();
-            if(path.size()>=(largeIsland?MaximumImages:waterCliff?64:40) || std::abs(nx)>(largeIsland?25:waterCliff?19:13) || std::abs(ny)>(largeIsland?25:waterCliff?19:13))return false;
+            const int reach = largeIsland || majorBasin ? 25 : waterCliff ? 19 : 13;
+            const size_t maxImages = largeIsland || majorBasin ? MaximumImages : waterCliff ? 64 : 40;
+            if (path.size() >= maxImages || std::abs(nx) > reach || std::abs(ny) > reach) return false;
             auto& options=choiceAt[path.size()];
             options.clear();
             for (const auto& entry : entries[end.dir ^ 2][end.side]) {
@@ -9912,7 +9926,9 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
             std::fill(guideCosts.begin(), guideCosts.end(), std::array<int, 4>{{-1, -1, -1, -1}});
             if(!island) {
                 // Independent samples vary length, curvature, width and taper.
-                const double width=pit?1.2+0.25*(MicroRandom(random)%4):waterCliff?2.6+0.35*(MicroRandom(random)%5):1.4+0.3*(MicroRandom(random)%5);
+                const double width = majorBasin ? .49 * std::sqrt(minimumLand) + .35 * (MicroRandom(random)%5)
+                    : pit ? 1.2+.25*(MicroRandom(random)%4) : waterCliff ? 2.6+.35*(MicroRandom(random)%5)
+                    : 1.4+.3*(MicroRandom(random)%5);
                 guideX=e.x+0.5*dx[e.dir]-winding*dy[e.dir]*width;
                 guideY=e.y+0.5*dy[e.dir]+winding*dx[e.dir]*width;
                 guide.push_back({guideX,guideY,width});
@@ -9920,7 +9936,8 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
                 double heading=std::atan2(static_cast<double>(dy[e.dir]),static_cast<double>(dx[e.dir]));
                 const double curvature=(static_cast<int>(MicroRandom(random)%201)-100)/135.0;
                 for(int i=0;i<steps;++i) {
-                    const double length=waterCliff?2.0+0.35*(MicroRandom(random)%6):1.1+0.3*(MicroRandom(random)%6);
+                    const double length = majorBasin ? 1.8+.52*(MicroRandom(random)%6)
+                        : waterCliff ? 2.0+.35*(MicroRandom(random)%6) : 1.1+.3*(MicroRandom(random)%6);
                     heading+=gain*(curvature+(static_cast<int>(MicroRandom(random)%101)-50)/160.0);
                     const auto from=guide.back();
                     const double taper=0.65+0.1*(MicroRandom(random)%6);
@@ -9944,14 +9961,14 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
                 // The final fill still checks every interior cell for access.
                 using Ground=std::tuple<double,int,int>;
                 Ground deepest{0.,0,0};
-                const int extent=(std::min)(13,static_cast<int>(std::ceil(span)));
+                const int extent=(std::min)(majorBasin ? 22 : 13,static_cast<int>(std::ceil(span)));
                 for(int gy=-extent;gy<=extent;++gy) for(int gx=-extent;gx<=extent;++gx) {
                     if(occupiedGrid[occupiedIndex(gx,gy)].piece!=-1) continue;
                     deepest=(std::min)(deepest,Ground{surfaceDistance(gx,gy),gx,gy});
                 }
                 std::priority_queue<Ground,std::vector<Ground>,std::greater<Ground>> open;
                 open.push(deepest);
-                const int wanted=pit ? 6 : 4;
+                const int wanted=majorBasin ? minimumLand / 2 : pit ? 6 : 4;
                 for(int placed=0;placed<wanted && !open.empty();) {
                     const auto [distance,gx,gy]=open.top();open.pop();
                     const int index=occupiedIndex(gx,gy);
@@ -9965,7 +9982,8 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
                     }
                 }
             }
-            budget=largeIsland?12000:island?1000:waterCliff?2000:1400;grow(grow);
+            budget = largeIsland ? 12000 : island ? 1000 : majorBasin ? 3800 : waterCliff ? 2000 : 1400;
+            grow(grow);
         }
         MicroContour contour;
         contour.pieces = std::move(solution);
@@ -10178,7 +10196,7 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
         for(const auto&v:a.cells) {
             const int xx=ox+p.x+v.x,yy=oy+p.y+v.y;auto*c=GetCellAt(xx,yy);
             c->IsoTileTypeIndex=tileFor(slot);c->Height=static_cast<uint8_t>(v.sub);c->Level=island?base:low+v.z;mark(xx,yy);
-            if(!island && !waterCliff)cliffStamps_.push_back({static_cast<int16_t>(ox+p.x),static_cast<int16_t>(oy+p.y),static_cast<int16_t>(xx),static_cast<int16_t>(yy),static_cast<uint8_t>(slot),static_cast<uint8_t>(v.sub),static_cast<int8_t>(v.z),1});
+            if(!island && !waterCliff && !majorBasin)cliffStamps_.push_back({static_cast<int16_t>(ox+p.x),static_cast<int16_t>(oy+p.y),static_cast<int16_t>(xx),static_cast<int16_t>(yy),static_cast<uint8_t>(slot),static_cast<uint8_t>(v.sub),static_cast<int8_t>(v.z),1});
         }
     }
     // Port closure alone does not cover sparse-corner low feet or actual
@@ -10231,6 +10249,94 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
         if (cache) ++cache->localAudits;
         valid = PreservesDecorationRoutes(before, after, protectedLandRouteCells_, {l, t, r, b})
             && PreservesHardConstraints(before, after, Check(before), Check(after));
+    }
+    int basinWetCells = 0;
+    std::optional<XY> basinEntrance;
+    if (valid && majorBasin) {
+        stageWorld();
+        const bool wetBasin = basinVariant == BasinVariant::Wet;
+        const Snapshot unramped = wetBasin ? world : Snapshot{};
+        // Look from the new floor towards the existing crest. The native
+        // descent fitter chooses the two flanks and its ordinary tread.
+        // Each trial sees the whole rim and must reach the actual floor.
+        struct Entrance { XY crest, floor; CellStruct down; uint32_t rank; };
+        std::vector<Entrance> entrances;
+        for (const auto& [px,py] : solutionFloor) {
+            const XY floor{ox+px,oy+py};
+            for (const auto [dx,dy] : std::array<XY,4>{{{1,0},{0,1},{-1,0},{0,-1}}}) {
+                const XY crest{floor.first-5*dx,floor.second-5*dy};
+                const auto top = world.cells.find(crest);
+                const auto back = world.cells.find({crest.first-dx,crest.second-dy});
+                const auto in = world.cells.find({floor.first+dx,floor.second+dy});
+                if (top == world.cells.end() || back == world.cells.end() || in == world.cells.end()
+                    || top->second.level != base || back->second.level != base || in->second.level != low
+                    || world.shapes.count(top->second.tile) || world.shapes.count(back->second.tile)
+                    || world.shapes.count(in->second.tile)) continue;
+                entrances.push_back({crest,floor,{static_cast<int16_t>(dx),static_cast<int16_t>(dy)},
+                    CoordHash(crest.first,crest.second,seed ^ (dx+3*dy+9))});
+            }
+        }
+        std::sort(entrances.begin(),entrances.end(),[](const Entrance& a,const Entrance& b) {
+            return a.rank < b.rank;
+        });
+        std::optional<Entrance> fitted;
+        for (size_t i = 0; i < (std::min)(size_t{10},entrances.size()); ++i) {
+            const auto& entry = entrances[i];
+            Snapshot ramped;
+            if (!StageHighwayDescent(world,entry.crest,entry.down,1,ramped)) continue;
+            const auto patch = ConnectionArea(ramped,l-3,t-3,r+3,b+3);
+            const WheelNetwork walk(patch,OccupiedLandCells(patch),false,false);
+            const int upper = walk.Component(entry.crest);
+            if (upper < 0 || walk.Component(entry.floor) != upper) continue;
+            world = std::move(ramped);
+            fitted = entry;
+            basinEntrance = entry.floor;
+            break;
+        }
+        valid = fitted.has_value() || config_.connectivity < 60 || wetBasin;
+        const auto fillBasin = [&](Snapshot& candidate,const std::optional<Entrance>& entry) {
+            const auto dry = ConnectionArea(candidate,l-3,t-3,r+3,b+3);
+            auto wet = dry;
+            for (const auto& [px,py] : solutionFloor) {
+                const XY at{ox+px,oy+py};
+                auto& cell = wet.cells.at(at);
+                if (cell.level != low || cell.ramp || cell.locked || wet.shapes.count(cell.tile)) continue;
+                // A ramp meets a real bank. Reserve the lower tread and
+                // the beach around its landing before filling the basin.
+                if (entry && std::abs(at.first-entry->floor.first) + std::abs(at.second-entry->floor.second) <= 4) continue;
+                cell.tile = WaterFillTile();
+                cell.sub = 0;
+                cell.sand = false;
+            }
+            int coastBudget = 1;
+            if (!CloseNativeCoastStyle(dry,wet,coastBudget)) return false;
+            const auto proof = Check(wet);
+            const bool hasWetWall = std::any_of(proof.pieces.begin(),proof.pieces.end(),[&](const Placement& p) {
+                return p.complete && p.datum == low && wet.shapes.at(p.tile).kind == Kind::WaterCliff;
+            });
+            const auto labels = LabelWaterSurface(wet,low);
+            basinWetCells = static_cast<int>(std::count(labels.begin(),labels.end(),1));
+            if (!hasWetWall || basinWetCells < 26 || std::any_of(labels.begin(),labels.end(),[](int id) { return id > 1; }))
+                return false;
+            if (entry) {
+                const WheelNetwork walk(wet,OccupiedLandCells(wet),false,false);
+                const int upper = walk.Component(entry->crest);
+                if (upper < 0 || walk.Component(entry->floor) != upper) return false;
+            }
+            for (const auto& [at,cell] : wet.cells) candidate.cells.at(at) = cell;
+            return true;
+        };
+        if (valid && wetBasin) {
+            valid = fillBasin(world,fitted);
+            if (!valid && fitted) {
+                // The fully wet rim can provide native bridge approaches
+                // even when the lower ramp apron and shore cannot coexist.
+                world = unramped;
+                valid = fillBasin(world,{});
+                if (valid) basinEntrance.reset();
+            }
+        }
+        if (valid) valid = PreservesHardConstraints(terrain,world,Check(terrain),Check(world));
     }
     if (valid && (!waterBody || prove || hasWaterWitness)) {
         stageWorld();
@@ -10304,7 +10410,20 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
             cache->wetComponents.clear();
         }
     }
-    if (playableLakeIsland) {
+    if (majorBasin) {
+        ApplyTerrainConnectionChanges(world);
+        for (const auto& [at,cell] : world.cells) {
+            const auto& prior = terrain.cells.at(at);
+            if (std::tie(prior.tile,prior.sub,prior.level,prior.ramp) == std::tie(cell.tile,cell.sub,cell.level,cell.ramp)) continue;
+            mark(at.first,at.second);
+            if (cell.ramp || (basinEntrance && std::abs(at.first-basinEntrance->first)
+                + std::abs(at.second-basinEntrance->second) <= 2)) protectedLandRouteCells_.insert(at);
+        }
+        if (basinWetCells) usedWaterCells_ += basinWetCells;
+        ++generatedBasins_;
+        DiagLog("PLATEAU-BASIN center=%d,%d top=%d floor=%zu wet=%d ramp=%d",
+            x,y,base,solutionFloor.size(),basinWetCells,basinEntrance.has_value());
+    } else if (playableLakeIsland) {
         const int id = 1 + x + side * y;
         playableLakeIslands_.insert(id);
         for (const auto& at : islandInterior) offshoreIslandFloors_.emplace(XY{ox + at.first, oy + at.second}, id);
@@ -10318,6 +10437,60 @@ bool RandomMapGenerator::GrowConnectedMicro(int x, int y, int kind, uint32_t see
         ++decorativeHighlands_;
     }
     return true;
+}
+
+void RandomMapGenerator::PlacePlateauBasins()
+{
+    if (shoreTileIndex_ < 0 || !globalOptions_.cliffDensity) return;
+    const int side = size_.workSide;
+    struct Site { XY at; int room; uint32_t rank; };
+    std::vector<Site> sites;
+    const uint32_t salt = config_.mapRngSeed ^ 0xB45138u;
+    for (int height = baseLevel_+4; height <= kMaxTerrainLevel; height += 4) {
+        std::vector<int> depth(static_cast<size_t>(side) * side);
+        int area = 0;
+        CellIterator it;
+        it.Reset(cellSlots_,size_.mapWidth,slotStride_);
+        while (const auto* cell = it.Next()) {
+            const int x = CellX(cell), y = CellY(cell);
+            if (cell->Level != height || cell->SlopeIndex || cell->OverlayTypeIndex >= 0
+                || (!IsPlaceholderTile(cell) && !IsGreenGroundTile(cell) && cell->IsoTileTypeIndex != sandTileIndex_)
+                || protectedLandRouteCells_.count({x,y}) || IsStartClearArea(x,y)
+                || (cell->AltFlags & AltCellFlags_ContainsBuilding) || WorkAt(x,y).Byte(71)) continue;
+            depth[x+y*side] = 3*side;
+            ++area;
+        }
+        if (area < 420) continue;
+        MeasurePlateauDepth(depth,side,side);
+        for (int y = 8; y < side-8; y += 4) for (int x = 8; x < side-8; x += 4) {
+            const int room = depth[x+y*side]/3;
+            if (room < 10 || !IsWithinUsableArea({static_cast<int16_t>(x),static_cast<int16_t>(y)},true)) continue;
+            sites.push_back({{x,y},room,CoordHash(x,y,salt)});
+        }
+    }
+    std::sort(sites.begin(),sites.end(),[](const Site& a,const Site& b) {
+        return std::pair{(std::min)(a.room,18),a.rank} > std::pair{(std::min)(b.room,18),b.rank};
+    });
+    const int limit = size_.VisibleCellCount() >= 24000 ? 2 : 1;
+    std::vector<XY> surveyed, accepted;
+    for (const auto& site : sites) {
+        if (static_cast<int>(accepted.size()) == limit || surveyed.size() == 8) break;
+        const auto [x,y] = site.at;
+        if (std::any_of(surveyed.begin(),surveyed.end(),[&](XY other) {
+            return std::abs(x-other.first)+std::abs(y-other.second) < 12;
+        }) || std::any_of(accepted.begin(),accepted.end(),[&](XY other) {
+            return (std::max)(std::abs(x-other.first),std::abs(y-other.second)) < 29;
+        })) continue;
+        surveyed.push_back(site.at);
+        const int minimum = 52 + static_cast<int>(site.rank % (std::clamp(4*(site.room-8),8,52)));
+        const bool water = waterTileIndex_ >= 0 && waterCliffsIndex_ >= 0 && GetWaterAmount() > 0 && site.rank%3 != 0;
+        if (water && GrowConnectedMicro(x,y,1,site.rank,minimum,false,nullptr,false,nullptr,BasinVariant::Wet)) {
+            accepted.push_back(site.at);
+        } else if (GrowConnectedMicro(x,y,1,site.rank,minimum,false,nullptr,false,nullptr,BasinVariant::Dry)) {
+            accepted.push_back(site.at);
+        }
+    }
+    if (!surveyed.empty()) DiagLog("PLATEAU-BASINS sites=%zu surveyed=%zu accepted=%zu",sites.size(),surveyed.size(),accepted.size());
 }
 
 bool RandomMapGenerator::PlaceDecorativeTerrain(int x, int y, int kind, uint32_t seed, int minimumLand, bool requireNarrow,
@@ -12952,6 +13125,13 @@ MapGenConnections::Audit RandomMapGenerator::FinalTerrainAudit()
     if (wholeHighways) {
         auto spacing = MapGenConnections::HighwaySpacingIssue(scene);
         if (!spacing.code.empty()) connections.issues.push_back(std::move(spacing));
+#if RMG_DEV
+        const auto networks = MapGenConnections::HighwayNetworks(scene);
+        size_t paved = 0;
+        for (const auto& network : networks) paved += network.size();
+        DiagLog("HIGHWAY-NETWORK components=%zu centerline=%zu largest=%zu",
+            networks.size(),paved,networks.empty() ? 0 : networks.front().size());
+#endif
     }
     const bool requiredCore = RequiresCoreHighway();
     if (requiredCore || PrefersIslandHighwaySplit()) {

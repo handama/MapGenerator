@@ -477,6 +477,7 @@ namespace MapGenConnections
     // Water belongs to the area on its side, including water beneath bridges.
     HighwayDivision MeasureHighwayDivision(const Snapshot& scene, const std::vector<XY>& centerline, int bends);
     HighwayDivision FindBalancedHighway(const Snapshot& scene, bool requireCliff = false);
+    std::vector<std::vector<XY>> HighwayNetworks(const Snapshot& scene);
     std::vector<MapGenHighways::HighwayRun> HighwayCenterlineRuns(const Snapshot& scene);
     Issue HighwaySpacingIssue(const Snapshot& scene, std::array<MapGenHighways::HighwayRun,2>* conflict = nullptr);
     using CliffShoulderPair = std::tuple<XY, XY, uint8_t>;
@@ -653,6 +654,7 @@ namespace MapGenConnections
     bool PavedBridgeLeavesMap(const Snapshot& scene, XY end, bool alongX, int outward, int datum);
     bool StageElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum, bool paved,
                            bool openFirst = false, bool openLast = false);
+    bool StageDecorativeElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum);
     int RepairUnbankedMapEdge(Snapshot& scene);
     // Generation and state replays carry the fitted native island edges.
     constexpr uint8_t LakeIslandShoreMark = 4;

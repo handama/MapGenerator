@@ -2944,7 +2944,12 @@ struct TerrainTests
         for (int base : {0, 4})
         {
             auto map = std::make_unique<RandomMapGenerator>();
-            Prepare(*map, 987654u);
+            auto cfg = Config(987654u);
+            cfg.connectivity = 100;
+            cfg.overrideMapWidth = 80;
+            cfg.overrideMapHeight = 120;
+            LoadTheaterFixture(*map,0);
+            Check(map->GenerateMapBody(cfg),"the planned basin loads the native ramp and cliff theatre");
             map->InitRegions();
             const int cx = map->size_.mapWidth, cy = map->size_.mapHeight;
             map->baseLevel_ = base;
@@ -2955,6 +2960,11 @@ struct TerrainTests
                 if (base && d >= 6 && d <= 17) c->Level = base;
                 c->IsoTileTypeIndex = 0; c->Height = 0; c->SlopeIndex = 0;
             });
+            // The hand-drawn height field stands in for the plateau plan.
+            // Supply its rim openings just as BuildCliffPlateaus does.
+            map->plannedCliffExits_ = {{static_cast<int16_t>(cx+30),static_cast<int16_t>(cy)},
+                {static_cast<int16_t>(cx-18),static_cast<int16_t>(cy)}};
+            if (base) map->plannedCliffExits_.push_back({static_cast<int16_t>(cx+6),static_cast<int16_t>(cy)});
             map->ReseedRegions();
             map->ConnectRegions();
             map->FixCliffLevels();
@@ -2992,6 +3002,43 @@ struct TerrainTests
             Check(map->terrainAudit_.cliffPartial == 0, "basin retains complete cliff pieces");
             CheckHeightRange(*map);
         }
+    }
+
+    void MajorPlateauBasins()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(987654u,0,100);
+        cfg.connectivity = 100;
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"the major basin fixture has full native terrain art");
+        map->waterAmount_ = 0;
+        map->baseLevel_ = 0;
+        ForCells(*map,[&](MapCell* c,int x,int y) {
+            c->IsoTileTypeIndex = c->Height = c->SlopeIndex = 0;
+            c->Level = 4;
+            c->OverlayTypeIndex = -1;
+            map->WorkAt(x,y) = WorkCell();
+        });
+        const auto before = map->CaptureTerrainConnections();
+        map->PlacePlateauBasins();
+        const auto after = map->CaptureTerrainConnections();
+        const auto proof = CheckScene(after);
+        Check(proof.HardErrors() == 0,"a major interior basin fits complete native walls and ramp art");
+        const WheelNetwork walk(after,map->OccupiedLandCells(after),false,false);
+        std::map<int,int> floor;
+        std::set<int> exterior;
+        for (const auto& [at,cell] : after.cells) {
+            const int component = walk.Component(at);
+            if (component < 0 || after.shapes.count(cell.tile)) continue;
+            if (!cell.level && !cell.ramp) ++floor[component];
+            if (cell.level == 4 && !cell.ramp && before.cells.at(at).level == 4) exterior.insert(component);
+        }
+        Check(std::any_of(floor.begin(),floor.end(),[&](const auto& entry) {
+            return entry.second >= 52 && exterior.count(entry.first);
+        }),"the native ramp reaches the substantial lowered floor from the original plateau");
     }
 
     void PlateauWidth()
@@ -5554,6 +5601,20 @@ struct TerrainTests
             Check(crossingSlot >= 2 && crossingSlot <= 4 && CheckScene(cross).HardErrors() == 0,
                 "the second branch upgrades the tee to a complete four-way junction");
         }
+        for (bool alongX : {true,false}) {
+            auto gap = flat;
+            Check(pave(gap,alongX,-22,-8) && pave(gap,alongX,8,22),"two existing highways face each other across a gap");
+            map->ApplyTerrainConnectionChanges(gap);
+            map->protectedLandRouteCells_.clear();
+            auto scene = map->CaptureTerrainConnections();
+            const RandomMapGenerator::HighwayOpenEnd cap{alongX ? XY{center.first-8,center.second} : XY{center.first,center.second-8},
+                alongX ? 0 : 1,end+(alongX ? 0 : 3)};
+            Check(HighwayNetworks(scene).size() == 2,"the two caps start in different paved components");
+            Check(map->PlacePlannedHighway(scene,{},&cap),"the route can target an existing cap without an intervening obstacle");
+            scene = map->CaptureTerrainConnections();
+            Check(HighwayNetworks(scene).size() == 1 && CheckScene(scene).HardErrors() == 0,
+                "both caps are replaced by a continuous legal junction");
+        }
     }
 
     void HighwayBridgeMapExit()
@@ -5583,6 +5644,54 @@ struct TerrainTests
             trial = water;
             Check(!StageElevatedDeck(trial,{10,10},alongX,10,2,false,false,true),
                 "a wooden bridge still requires a head at both ends");
+        }
+    }
+
+    void DecorativeElevatedBridge()
+    {
+        using namespace MapGenConnections;
+        using namespace MapGenBridgeTiles;
+        for (bool alongX : {true,false}) {
+            Snapshot water;
+            const auto at = [alongX](int station,int lane) -> XY {
+                return alongX ? XY{station,lane} : XY{lane,station};
+            };
+            auto& wet = water.shapes[322];
+            wet.tile = 322;
+            wet.slot = 9;
+            wet.kind = Kind::Water;
+            wet.width = wet.height = 1;
+            wet.frames.push_back({0,0,0,0,0,9});
+            for (int s = 4; s <= 32; ++s) for (int lane = 14; lane <= 18; ++lane)
+                water.cells[at(s,lane)] = s >= 9 && s <= 26 ? Cell{322} : Cell{0,0,4};
+            auto& road = water.roadShapes[293];
+            road.straightPavement = true;
+            for (const int station : {6,29}) water.cells.at(at(station,16)) = Cell{293,0,4};
+            const auto head = [&](int tile,int slot,int station) {
+                auto& art = water.shapes[tile];
+                art.tile = tile;
+                art.kind = Kind::HighBridge;
+                art.slot = slot;
+                art.pavedBridge = true;
+                art.width = art.height = 3;
+                art.frames.push_back({0,0,0,4,0,0});
+                water.cells.at(at(station,14)) = Cell{tile,0,4};
+            };
+            head(278,alongX ? 1 : 4,7);
+            head(279,alongX ? 3 : 6,27);
+            auto intact = water;
+            Check(StageElevatedDeck(intact,at(9,16),alongX,18,0,true),"the fixture accepts a full elevated deck");
+            auto broken = intact;
+            broken.cells.at(at(17,16)).overlay = -1;
+            Check(CheckScene(broken).Count("wood_bridge_head") > 0,"one missing row remains a hard bridge error");
+            Check(StageDecorativeElevatedDeck(water,at(9,16),alongX,18,0),"the same banks accept two separate intact scenery stubs");
+            Check(CheckScene(water).Count("wood_bridge_head") == 0 && BridgeRepairSpans(water).empty(),
+                "both stubs have native approaches and supply no repair span");
+            for (bool repairable : {false,true}) {
+                const WheelNetwork travel(water,{},false,repairable);
+                const int entry = travel.Component(at(6,16)), exit = travel.Component(at(29,16));
+                Check(entry >= 0 && exit >= 0 && entry != exit,"the gap leaves both banks separate in either travel graph");
+            }
         }
     }
 
@@ -6012,6 +6121,11 @@ struct TerrainTests
             "paving between two edges can still leave one side below thirty percent");
         Check(!FindBalancedHighway(through,true).Balanced(),
             "a flat road counts for the area check only");
+        Check(HighwayNetworks(through).size() == 1,"native road rows form one playable network");
+        auto independent = through;
+        for (const auto& entry : straight(123).cells) independent.cells.insert(entry);
+        Check(HighwayNetworks(independent).size() == 2 && FindBalancedHighway(independent).Balanced(),
+            "a second independent road remains disconnected even with a balanced trunk");
         const auto parallel = [&](int line) {
             auto roads = through;
             for (const auto& entry : straight(line).cells) roads.cells.insert(entry);
@@ -12455,6 +12569,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::DirtRoadReference,"DirtRoadReference");
     run(&TerrainTests::HighwayBridgeAprons,"HighwayBridgeAprons");
     run(&TerrainTests::HighwayEndJunctions,"HighwayEndJunctions");
+    run(&TerrainTests::DecorativeElevatedBridge,"DecorativeElevatedBridge");
     run(&TerrainTests::DryHighwayRelay,"DryHighwayRelay");
     run(&TerrainTests::DryHighwayValleyChoice,"DryHighwayValleyChoice");
     run(&TerrainTests::HighwayBridgeMapExit,"HighwayBridgeMapExit");
@@ -12534,6 +12649,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::NestedTerraceClearance,"NestedTerraceClearance");
     run(&TerrainTests::CloseTerraceNativeSeams,"CloseTerraceNativeSeams");
     run(&TerrainTests::BasinAccess,"BasinAccess");
+    run(&TerrainTests::MajorPlateauBasins,"MajorPlateauBasins");
     run(&TerrainTests::RiverbankShapePlanning,"RiverbankShapePlanning");
     run(&TerrainTests::ReportedCliffSeeds,"ReportedCliffSeeds");
     run(&TerrainTests::CoastClearance,"CoastClearance");

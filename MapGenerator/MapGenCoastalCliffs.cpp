@@ -6072,25 +6072,9 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         const int rx = DX[dir] ? shellDepth : shellWidth;
         const int ry = DY[dir] ? shellDepth : shellWidth;
         const auto rank = core->rank;
-        const auto shapeSeed = lake ? rank & ~(7u << 6) : rank;
-        const auto field = PlateauContour(rx, ry, 1, shapeSeed);
-        const int dryHalfSpan = DX[dir] ? ry : rx;
-        std::vector<int> dryShoulder;
-        const int wetReach = deepReach ? deepReach : compact ? 0 : openEnd-4;
-        if ((lake && wetReach >= 12) || (!lake && !narrowBank && bankLength >= 2*LongBankLength)) {
-            // Give the dry return a sustained change of direction. Use the
-            // measured water depth for the main proposal as well as the
-            // compact one. The shore and the middle of the neck stay put.
-            const MapGenLandformOutline::BankProfile profile(rank ^ 0xE903u,config_.CliffWave());
-            const int direction = rank & 1 ? 1 : -1;
-            const double depth = std::clamp(dryHalfSpan*.30+((rank>>19)%5)*.5,4.0,7.0);
-            dryShoulder.resize(2*dryHalfSpan+1);
-            for (int u = -dryHalfSpan; u <= dryHalfSpan; ++u) {
-                const double t = static_cast<double>(direction*u)/dryHalfSpan;
-                const double change = t < 0 ? -depth*profile.At(t+1.0) : (depth-1.0)*profile.At(t);
-                dryShoulder[u+dryHalfSpan] = static_cast<int>(std::lround(config_.CliffWave()*change));
-            }
-        }
+        // Fit the projected dry shelf as an independent two-dimensional
+        // landform, including compact banks whose window is short in one axis.
+        const auto field = PlateauContour(rx,ry,1,rank,MassifProfile::WetBank);
         const auto include = [&](XY xy, bool dryContour) {
             if (!usable(xy)) return false;
             if (elevatedRiver && waterfallShoreRoom.count({xy.first, xy.second, contact.datum})) return false;
@@ -6118,14 +6102,7 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
         };
         const int stride = 2 * rx + 3;
         for (int y = -ry; y <= ry; ++y) for (int x = -rx; x <= rx; ++x) {
-            int xx = x, yy = y;
-            const int back = x*DX[dir]+y*DY[dir];
-            if (!dryShoulder.empty() && back > 3) {
-                const int shift = std::clamp(dryShoulder[(DX[dir] ? y : x)+dryHalfSpan],3-back,back-3);
-                xx -= shift*DX[dir];
-                yy -= shift*DY[dir];
-            }
-            if (std::abs(xx) > rx || std::abs(yy) > ry || !field[xx+rx+1+(yy+ry+1)*stride]) continue;
+            if (!field[x+rx+1+(y+ry+1)*stride]) continue;
             const XY at{core->x + x, core->y + y};
             // The lake extension is fitted separately, leaving a wet passage
             // around its tip even when the dry outline is much larger.
@@ -6146,26 +6123,28 @@ int RandomMapGenerator::BuildPlateauWaterContacts(int quota, unsigned seed,
                 for (int u = -neck; u <= neck; ++u) include(advance(mid, alongBank, u), false);
             }
 
-            // Shape the wet lobe on the same local axes as the lake's folds.
-            // The broad change in direction and separate bank detail use
-            // cell distances, so small headlands still get a shaped end.
+            // A lake offers open water for a second noise-shaped footprint.
+            // Sample in a window measured from the actual dry neck; keep
+            // the first rows attached before the field selects the sides
+            // and tip. The channel branch below uses surveyed river banks.
             const uint32_t waterSeed = CoordHash(wet.first, wet.second, rank ^ 0x516DBu);
-            const double gain = config_.CliffWave();
-            const MapGenLandformOutline::Bend fold(contact.lakeReach, neck * .82, waterSeed,gain);
             const MapGenLandformOutline::LocalVariation variation(waterSeed,0.,config_.CliffWaveProfile());
-            const double phase = (waterSeed % 6283) * .001;
-            const double amplitude = (std::min)(4.0, neck * .37);
-            const int lateral = 3 * neck;
+            const double depthScale = .66*contact.lakeReach;
+            const double widthScale = 1.40*neck;
+            const double center = contact.lakeReach * (.36 + (waterSeed % 21)*.01);
+            const double angle = .23 * (static_cast<int>((waterSeed >> 10)%7)-3);
+            const MapGenLandformOutline::OutlineField wetField(1.22,1.22,angle,(waterSeed >> 16)%8,waterSeed);
+            const int lateral = 2 * neck;
             for (int depth = 1; depth <= contact.lakeReach; ++depth) {
                 const auto mid = advance(wet, dir ^ 2, depth);
-                const double blend = (std::min)(1.0, depth / 6.0);
-                const double shift = gain * amplitude * blend * std::sin(depth * .30 * gain + phase);
                 for (int u = -lateral; u <= lateral; ++u) {
                     const auto at = advance(mid, alongBank, u);
                     const int surface = surfaceAt(at, contact.datum);
                     if (surface != 2 && surface != 3) continue;
-                    const double detail = MapGenLandformOutline::BankDetail(u, depth, .62, waterSeed, variation);
-                    if (fold.Distance(u - shift, depth) + detail <= 0) include(at, false);
+                    const bool neckRow = depth <= 3 && std::abs(u) <= neck-1;
+                    const double detail = MapGenLandformOutline::BankDetail(u,depth,.62,waterSeed,variation);
+                    if (neckRow || wetField.Score(u/widthScale,(depth-center)/depthScale,-detail/widthScale) <= 1.)
+                        include(at,false);
                 }
             }
         } else if (bend || narrowBank) {
@@ -11666,10 +11645,10 @@ bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint3
         const double centerY = centerX - centerU * axisU;
         const double units = std::sqrt(axisU * axisV * .5);
         const MapGenLakes::Shape basin(targetWater, shape ^ 0xB4C3A7u, false,config_.WaterWaveProfile());
-        // A wide basin has room for separate lobes and for dry points
-        // between them. Keep the smaller bank folds on this larger outline.
-        const double lobeWeight = attempt < 2
-            ? std::clamp((basin.radius - 26.0) / 52.0, 0.0, .92) * (1.0 - .25 * attempt) : 0.0;
+        // In map-relative coordinates, the bowl keeps an inlet attached to
+        // its chosen edge. The basin field selects the bays and broad arms
+        // on every attempt. A narrower retry emphasizes the same clearance.
+        const double noiseWeight = .78 - .13*attempt;
         const int firstHarmonic=(std::max)(1,static_cast<int>(std::lround(3*gain)));
         const int secondHarmonic=(std::max)(1,static_cast<int>(std::lround(5*gain)));
         const auto field = [&](double x, double y) {
@@ -11679,8 +11658,7 @@ bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint3
             const double curve = 1 + gain*.10*std::sin(firstHarmonic*angle+phase(shape))
                 + gain*.065*std::cos(secondHarmonic*angle+phase(shape>>8));
             const double rounded = units * std::hypot(u, v) / curve;
-            return lobeWeight > 0 ? rounded * (1 - lobeWeight)
-                + basin.ProfileDistance(u * units, v * units) * lobeWeight : rounded;
+            return rounded * (1 - noiseWeight) + basin.ProfileDistance(u * units, v * units) * noiseWeight;
         };
         MapGenLakes::Bank outline;
         if (attempt < 2) outline.Fit(rawVolume, shape, field,config_.WaterWaveProfile());
@@ -11734,43 +11712,35 @@ bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint3
         const auto fit = [&](std::vector<Site> draft, int volume, int folds) {
             FittedLake fitted;
             if (volume <= 0 || static_cast<size_t>(volume) > draft.size()) return fitted;
-            XY center;
-            if (lobeWeight > 0) {
-                // Grow from the main basin so a clipped lobe cannot leave a
-                // detached pool outside the main connected water.
-                auto pendingAt = siteAt;
-                const auto farther = [&](int a, int b) { return nearer(draft[b], draft[a]); };
-                std::priority_queue<int, std::vector<int>, decltype(farther)> frontier(farther);
-                const auto core = std::min_element(draft.begin(), draft.end(), nearer);
-                center = saved[core->cell].at;
-                const auto enqueue = [&](XY at) {
-                    const auto [x, y] = at;
-                    if (x < 0 || y < 0 || x >= side || y >= side) return;
-                    auto& next = pendingAt[x + side * y];
-                    if (next < 0) return;
-                    frontier.push(next);
-                    next = -1;
-                };
-                std::vector<Site> basinCells;
-                basinCells.reserve(volume);
-                enqueue(center);
-                while (!frontier.empty() && basinCells.size() < static_cast<size_t>(volume)) {
-                    const Site site = draft[frontier.top()];
-                    frontier.pop();
-                    basinCells.push_back(site);
-                    const auto [x, y] = saved[site.cell].at;
-                    for (const auto step : neighbors) enqueue({x + step.first, y + step.second});
-                }
-                if (basinCells.size() < static_cast<size_t>(volume)) return fitted;
-                draft.swap(basinCells);
-            } else {
-                std::nth_element(draft.begin(), draft.begin() + volume - 1, draft.end(), nearer);
-                const auto core = std::min_element(draft.begin(), draft.begin() + volume,
-                    [](const Site& a, const Site& b) { return a.score < b.score; });
-                center = saved[core->cell].at;
+            // Grow from the basin's best eligible cell and spend the same
+            // volume on its four-neighbor frontier. A low score beyond a
+            // narrow headland cannot create an isolated pool by itself.
+            auto pendingAt = siteAt;
+            const auto farther = [&](int a, int b) { return nearer(draft[b], draft[a]); };
+            std::priority_queue<int, std::vector<int>, decltype(farther)> frontier(farther);
+            const auto core = std::min_element(draft.begin(), draft.end(), nearer);
+            const XY center = saved[core->cell].at;
+            const auto enqueue = [&](XY at) {
+                const auto [x, y] = at;
+                if (x < 0 || y < 0 || x >= side || y >= side) return;
+                auto& next = pendingAt[x + side * y];
+                if (next < 0) return;
+                frontier.push(next);
+                next = -1;
+            };
+            std::vector<Site> basinCells;
+            basinCells.reserve(volume);
+            enqueue(center);
+            while (!frontier.empty() && basinCells.size() < static_cast<size_t>(volume)) {
+                const Site site = draft[frontier.top()];
+                frontier.pop();
+                basinCells.push_back(site);
+                const auto [x, y] = saved[site.cell].at;
+                for (const auto step : neighbors) enqueue({x + step.first, y + step.second});
             }
+            if (basinCells.size() < static_cast<size_t>(volume)) return fitted;
             for (int i = 0; i < volume; ++i) {
-                auto& entry = saved[draft[i].cell];
+                auto& entry = saved[basinCells[i].cell];
                 entry.cell->IsoTileTypeIndex = WaterFillTile();
                 entry.cell->Height = 0;
                 WorkAt(entry.at.first, entry.at.second).data[14] = code;
@@ -11798,14 +11768,14 @@ bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint3
             fitted.sealed = !proof.HardErrors() && expectedRim;
             fitted.fits = fitted.sealed && std::abs(actual - targetWater) <= (std::max)(60, targetWater / 30);
             const auto defect = std::find_if(proof.issues.begin(), proof.issues.end(), [](const Issue& issue) { return issue.hard; });
-            DiagLog("BROAD-LAKE shape=%s side=%d attempt=%d lobes=%.2f folds=%d target=%d wet=%d rim=%d hard=%d first=%s",
-                enclosed ? "enclosed" : "inlet", openSide, attempt, lobeWeight, folds, targetWater, actual,
+            DiagLog("BROAD-LAKE shape=%s side=%d attempt=%d noise=%.2f folds=%d target=%d wet=%d rim=%d hard=%d first=%s",
+                enclosed ? "enclosed" : "inlet", openSide, attempt, noiseWeight, folds, targetWater, actual,
                 expectedRim, proof.HardErrors(), defect == proof.issues.end() ? "-" : defect->code.c_str());
             return fitted;
         };
 
         auto accepted = fit(sites, rawVolume, 0);
-        if (lobeWeight > 0 && accepted.sealed && !accepted.fits) {
+        if (accepted.sealed && !accepted.fits) {
             // Native shore frames shift the shoreline in discrete steps.
             // Move partway toward the target before discarding a sealed outline.
             const int correctedVolume = rawVolume + (targetWater - static_cast<int>(accepted.water.size())) * 3 / 4;
@@ -11827,7 +11797,7 @@ bool RandomMapGenerator::GenerateBroadLake(int targetWater, bool enclosed, uint3
         timing.Mark("fit-basin");
 
         const double bankScale = std::clamp((basin.radius - 50.0) / 34.0, 0.0, 1.0);
-        if (lobeWeight > 0 && bankScale >= .25) {
+        if (attempt < 2 && bankScale >= .25) {
             // Anchor pockets and points on the actual fitted bank. The
             // whole shape and its rim have already passed native validation.
             std::vector<std::pair<uint32_t, XY>> anchors;

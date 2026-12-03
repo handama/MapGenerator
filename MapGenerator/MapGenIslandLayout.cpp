@@ -1489,18 +1489,18 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
     }
     if (eligible.empty()) return 0;
 
-    // Spend the land budget by growing out from the best part of the same
-    // spine. Taking an arbitrary score threshold could detach a headland.
+    // Spend the land budget by growing out from the best part of the noise
+    // field. Taking an arbitrary score threshold could detach a headland.
     const float blocked = (std::numeric_limits<float>::max)();
     struct IslandGrowth {
         std::vector<XY> land;
         std::vector<float> rank;
     };
     using GrowthSite = std::pair<float, XY>;
-    const auto grow = [&](double spineScale, int extraRoom) {
-        const auto shape = MassifShapeScores(rx,ry,1,seed,MassifProfile::IslandShore,family,spineScale);
-        const int shiftX = static_cast<int>(std::lround(offsetX*spineScale));
-        const int shiftY = static_cast<int>(std::lround(offsetY*spineScale));
+    const auto grow = [&](double outlineScale, int extraRoom) {
+        const auto shape = MassifShapeScores(rx,ry,1,seed,MassifProfile::IslandShore,family,outlineScale);
+        const int shiftX = static_cast<int>(std::lround(offsetX*outlineScale));
+        const int shiftY = static_cast<int>(std::lround(offsetY*outlineScale));
         IslandGrowth draft;
         draft.rank.assign(gridSize, blocked);
         XY first{};
@@ -1554,8 +1554,8 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
         const auto originalRuns = runs;
         double fittedScale = 1.0;
         // A large bay can force a fixed land budget onto the outer rim.
-        // Shorten the same spine and keep room for the outer shoreline
-        // before painting land, then grow the same area into the bend.
+        // Refit the noise field inside a wider setback before painting, then
+        // grow the same area into the resulting coast.
         for (const double scale : {.76,.68,.60}) {
             if (crowding(runs) <= 25) break;
             const int extraRoom = static_cast<int>(band*(1-scale));
@@ -1567,7 +1567,7 @@ int RandomMapGenerator::GrowIslandMass(const MapRectTag& bounds, int center, int
             runs = trial;
             fittedScale = scale;
         }
-        DiagLog("ISLAND-RIM band=%d original=%d,%d,%d,%d fitted=%d,%d,%d,%d spine=%.2f",
+        DiagLog("ISLAND-RIM band=%d original=%d,%d,%d,%d fitted=%d,%d,%d,%d scale=%.2f",
             band,originalRuns[0],originalRuns[1],originalRuns[2],originalRuns[3],runs[0],runs[1],runs[2],runs[3],fittedScale);
         edgeRuns = runs;
     }

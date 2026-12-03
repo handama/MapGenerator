@@ -987,13 +987,13 @@ bool RandomMapGenerator::PlanWaterBridgeBanks(bool withRoads, BridgeBankMode mod
 
 RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridges(
     const MapGenConnections::Snapshot& scene, const MapGenConnections::Audit& original, bool pave, bool pairSites,
-    const StartingAreaPlan* plannedStarts) const
+    const StartingAreaPlan* plannedStarts, bool decorative) const
 {
     using namespace MapGenConnections;
     using namespace MapGenWoodBridges;
     // An outside deck needs a head on this island only.
     const bool islandExitHeads = pave && !pairSites && UsesIslandWaterLayout(config_.landType) && AllowsHighwayMapExit();
-    if ((!config_.connectivity && !islandExitHeads) || (pave ? bridgeSetIndex_ : woodBridgeSetIndex_) < 0
+    if ((!config_.connectivity && !islandExitHeads && !decorative) || (pave ? bridgeSetIndex_ : woodBridgeSetIndex_) < 0
         || ElevatedBridgesDisabled()) return {};
     ElevatedBridgeSurvey survey;
     auto& sites = survey.sites;
@@ -1124,7 +1124,7 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
     if (!pairSites) return survey;
     using Banks = std::pair<const PlateauWaterContact*, const PlateauWaterContact*>;
     std::vector<Banks> valleys;
-    for (const auto& a : plateauWaterContacts_) for (const auto& b : plateauWaterContacts_) {
+    if (!decorative) for (const auto& a : plateauWaterContacts_) for (const auto& b : plateauWaterContacts_) {
         if (a.bank == 0 && b.bank == 1 && a.Opposes(b))
             valleys.emplace_back(&a, &b);
     }
@@ -1168,14 +1168,20 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
         if (line == reverseHeads.end()) continue;
         const bool wetHead = h.slot == 2 || h.slot == 5;
         const auto& peers = line->second;
-        const int minDistance = wetHead ? 3 : 5;
+        const int minDistance = decorative ? 2+2*DecorativeStubMinimum+DecorativeGapMinimum : wetHead ? 3 : 5;
+        const int maxDistance = 2 + (decorative ? 2*MaxOverlayCells+DecorativeGapMaximum : MaxOverlayCells);
         for (auto peer = std::lower_bound(peers.begin(),peers.end(),Station{firstStation + minDistance, 0});
-            peer != peers.end() && peer->first <= firstStation + MaxOverlayCells + 2; ++peer) {
+            peer != peers.end() && peer->first <= firstStation + maxDistance; ++peer) {
             const size_t b = peer->second;
             const auto& last = sites[b];
             const auto& farHead = Heads[last.direction];
-            if (!AllowsIslandCrossing({first.head.x+h.entryX,first.head.y+h.entryY},
-                {last.head.x+farHead.entryX,last.head.y+farHead.entryY})) continue;
+            const XY nearEntry{first.head.x+h.entryX,first.head.y+h.entryY};
+            const XY farEntry{last.head.x+farHead.entryX,last.head.y+farHead.entryY};
+            const bool permitted = AllowsIslandCrossing(nearEntry,farEntry);
+            if (decorative) {
+                const int nearIsland = SourceIslandAt(nearEntry), farIsland = SourceIslandAt(farEntry);
+                if (permitted || !nearIsland || !farIsland || nearIsland == farIsland) continue;
+            } else if (!permitted) continue;
             const int length = peer->first - firstStation - 2;
             bool flat = true;
             int water = 0;
@@ -1206,6 +1212,29 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
         return std::tie(a.rank, a.a, a.b) < std::tie(b.rank, b.a, b.b);
     });
     return survey;
+}
+
+bool MapGenConnections::StageDecorativeElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum)
+{
+    using namespace MapGenWoodBridges;
+    // No overlay damage frames. The center is open water, so the native
+    // bridge repair model has no span it can restore between these stubs.
+    const int gap = (std::max)(length - 2*MaxOverlayCells,std::clamp(length/4,DecorativeGapMinimum,12));
+    const int nearLength = (length-gap)/2, farLength = length-gap-nearLength;
+    if (nearLength < DecorativeStubMinimum || farLength > MaxOverlayCells || gap > DecorativeGapMaximum) return false;
+    const auto at = [&](int station,int lane = 0) -> XY {
+        return {first.first+(alongX ? station : lane),first.second+(alongX ? lane : station)};
+    };
+    for (int station = nearLength; station < nearLength+gap; ++station) for (int lane = -1; lane <= 1; ++lane) {
+        const auto cell = trial.cells.find(at(station,lane));
+        if (cell == trial.cells.end() || cell->second.level != datum || cell->second.ramp || cell->second.overlay >= 0
+            || !IsWetSurface(trial,cell->second) || HighBridgeObjectAt(trial,cell->first)) return false;
+    }
+    auto staged = trial;
+    if (!StageElevatedDeck(staged,first,alongX,nearLength,datum,true)
+        || !StageElevatedDeck(staged,at(nearLength+gap),alongX,farLength,datum,true)) return false;
+    trial = std::move(staged);
+    return true;
 }
 
 bool RandomMapGenerator::StageElevatedHeads(const MapGenConnections::Snapshot& scene,

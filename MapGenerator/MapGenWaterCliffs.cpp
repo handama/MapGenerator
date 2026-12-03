@@ -50,6 +50,7 @@ namespace
         XY center{};
         TerrainCells::Entries edits;
         std::vector<XY> waterRoom;
+        MapGenLandformOutline::Silhouette crest;
         int land = 0;
         bool narrowShore = false;
         bool hasClearing = false;
@@ -150,6 +151,7 @@ namespace
             const auto& at = entry.first;
             if (ExposedGroundTouchesWater(scene, at, cell)) return {};
             const auto shape = scene.shapes.find(cell.tile);
+            if (cell.level == 4 && !cell.ramp) plan.crest.push_back(at);
             if (shape == scene.shapes.end()) {
                 ++plan.land;
                 if (!plan.hasClearing && !cell.tile && !cell.level) {
@@ -2143,6 +2145,12 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
         }
         return true;
     };
+    std::vector<MapGenLandformOutline::Silhouette> placedCrests;
+    const auto novelCrest = [&](const IslandPlan& plan) {
+        return std::none_of(placedCrests.begin(),placedCrests.end(),[&](const auto& prior) {
+            return MapGenLandformOutline::RepeatsSilhouette(plan.crest,prior);
+        });
+    };
     const auto growAt = [&](const Site& site, const IslandPlan& base, IslandSide rampSide,
                             const auto& accepts) -> IslandPlan {
         const auto seed = CoordHash(site.center.first,site.center.second,salt ^ 0x6C971u);
@@ -2158,7 +2166,9 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
         if (rampSide == IslandSide::None) {
             const int room = (std::min)(site.room,14);
             auto scene = OpenIslandCanvas(catalogue,art.water,2*room+1,2*room+1);
-            const int minimum = raised ? 25+static_cast<int>((seed>>8)%27) : base.land <= 16 ? (std::min)(base.land,12) : base.land;
+            const int maxLand = std::clamp((room - 3) * (room - 3),30,106);
+            const int minimum = raised ? 18 + static_cast<int>((seed >> 8) % (maxLand - 17))
+                : base.land <= 16 ? (std::min)(base.land,12) : base.land;
             if (GrowConnectedMicro(room,room,raised ? 3 : 2,seed,minimum,base.narrowShore,nullptr,false,&scene)) {
                 auto plan = finish(std::move(scene));
                 if (!plan.edits.empty()) return plan;
@@ -2246,6 +2256,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             water[at] = collar[at] = 0;
         }
         placed.emplace_back(site.center, rampSide);
+        if (raised) placedCrests.push_back(plan.crest);
         DiagLog("NATIVE-ISLAND center=%d,%d ramp-side=%d shelf-side=%d land=%d cells=%zu grown=%d",
             site.center.first,site.center.second,static_cast<int>(rampSide),static_cast<int>(plan.shelfSide),
             plan.land,plan.edits.size(),grown);
@@ -2270,7 +2281,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
                     continue;
                 }
                 auto generated = growAt(site,base,rampSide,[&](const IslandPlan& plan) {
-                    return acceptPlan(plan,index) && fits(site,plan,grownWater);
+                    return acceptPlan(plan,index) && novelCrest(plan) && fits(site,plan,grownWater);
                 });
                 if (!generated.edits.empty()) {
                     commit(site,generated,rampSide,grownWater,false,true);
@@ -2279,7 +2290,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
                 // Compare another independently seeded proposal when this
                 // water pocket can fit only the compact ring. Keep its
                 // proof as a fallback if the nearby choices are tight too.
-                if (!compactSite && base.contoursWithinLimit) {
+                if (!compactSite && base.contoursWithinLimit && novelCrest(base)) {
                     compactSite = &site;
                     compactIndex = index;
                     compactWater = baseWater;

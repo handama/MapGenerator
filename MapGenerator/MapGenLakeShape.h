@@ -117,17 +117,15 @@ public:
     }
 };
 
-// A connected skeleton supplies the large-scale shape. Frontier noise alone
-// only roughens a circle, regardless of the lake's requested area.
-struct Shape {
+// Broad seas use several edge lobes. Leave these open-water lobes on their
+// existing profile, so the basin field only changes actual lakes.
+struct SeaLobe {
     struct Arm { double x, y, radius; };
     std::vector<Arm> arms;
     double radius, cosine, sine;
     unsigned seed;
     double gain;
-    Bank bank;
-
-    Shape(int area, unsigned salt, bool sculpt, MapGenControls::WaveRange wave = 1.)
+    SeaLobe(int area, unsigned salt, MapGenControls::WaveRange wave)
         : radius(std::sqrt(area / 3.141592653589793)), seed(salt), gain(wave.base) {
         const double angle = (salt % 6283) * .001;
         cosine = std::cos(angle); sine = std::sin(angle);
@@ -140,7 +138,6 @@ struct Shape {
         case 4: add(-1.25, -.65, .52); add(1.2, .75, .7); add(-.5, 1.1, .4); break;
         default: add(-.85, -1.15, .7); add(1.35, -.25, .48); add(.45, 1.1, .72); break;
         }
-        if (sculpt) bank.Fit(area, salt, [&](double x, double y) { return ProfileDistance(x, y); },wave);
     }
 
     double ProfileDistance(double dx, double dy) const {
@@ -156,6 +153,27 @@ struct Shape {
         // Broad variations change the bays without making one-cell spikes.
         const double phase = (seed >> 20) * .017;
         return radius * (best + gain * .09 * std::sin(x * 2.1 * gain + phase) * std::sin(y * 2.7 * gain - phase));
+    }
+
+};
+
+struct Shape {
+    double radius;
+    MapGenLandformOutline::OutlineField basin;
+    Bank bank;
+
+    Shape(int area, unsigned seed, bool sculpt, MapGenControls::WaveRange wave)
+        : radius(std::sqrt(area / 3.141592653589793)),
+          basin(1.6*radius,1.6*radius,(seed % 6283)*.001,(seed >> 13) % 8,seed)
+    {
+        if (sculpt) bank.Fit(area, seed, [&](double x, double y) { return ProfileDistance(x, y); },wave);
+    }
+
+    double ProfileDistance(double dx, double dy) const {
+        // Convert the dimensionless basin score to the same scale as the
+        // shoreline folds and frontier priorities. Its cutoff is chosen
+        // by the water budget and connected growth,  not by a fixed radius.
+        return .6*radius*basin.Score(dx,dy,0.);
     }
 
     double Distance(int dx, int dy) const {
