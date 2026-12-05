@@ -917,6 +917,7 @@ void RandomMapGenerator::ReseedRegions()
     const int side = size_.workSide;
     const int workCount = side * side;
 
+    MapGenTiming::Steps timing("reseed-regions",regionStageAttempt_);
     // ---- 1. Preview reset + the cliff blob pass (0x58ef15 - 0x58ef65) -----
     ResetPreviewState();
     // 0x58ef23 sub_4A8BF0
@@ -931,12 +932,15 @@ void RandomMapGenerator::ReseedRegions()
             pass = CliffPass(cell, -1);               // 0x58ef50 sub_579010
         }
     }
+    timing.Mark("heightfield-cliff-pass");
     {
         // These passes propose dry height edits against the same water and
         // waterfall layout. Reuse its clearance for all contour trials.
         CoastalCliffSurvey coast(*this);
         VaryRiverbankCliffs();
+        timing.Mark("riverbank-contours");
         VaryCliffRuns();
+        timing.Mark("dry-contours");
     }
 
     // ---- 2. Reset the work marks (0x58ef67 - 0x58ef96) --------------------
@@ -965,11 +969,13 @@ void RandomMapGenerator::ReseedRegions()
     // the literal 0). The port calls the shared helper with that same flag, so
     // the sweep order and the stamped value are identical to the inlined copy.
     AssignRemainingCells(0);                          // 0x58efcb - 0x58f02b
+    timing.Mark("region-membership");
 
     // ---- 5. Adjacency and ramps (0x58f033 - 0x58f0aa) ---------------------
     {
         for (size_t j = 0; j < regions_.size(); ++j)  // 0x58f04b sub_58F0C0
             LinkRegionNeighbours(regions_[j]);
+        timing.Mark("region-neighbours");
 
         {
             const auto carveExit = [&](size_t i)
@@ -1000,8 +1006,10 @@ void RandomMapGenerator::ReseedRegions()
             MapGenTiming::Steps highwayTiming("region-highway", regionStageAttempt_);
             PlanHighwayRamps();
             highwayTiming.Mark("grade-reservation");
+            timing.Mark("grade-reservation");
             for (size_t i = 0; i < plannedCliffExits_.size(); ++i) carveExit(i);
             PlaceCliffRamps();
+            timing.Mark("ramp-sites");
         }
         // 0x58f07f - 0x58f0aa frees each region's neighbour-id vector (+4) and
         // clears the pointer. Modelled as clearing the vector: sub_58F0C0 built
@@ -1836,6 +1844,10 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                 transaction.before.push_back({snapCells[at],snapWork[at]});
         }
         if (transaction.before.empty()) return 0;
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        if (GetEnvironmentVariableA("RMG_CAPTURE_RAMP_ROLLBACK",nullptr,0))
+            std::printf("RAMP-TERMINAL-COMMIT anchor=%d,%d height=%d builder=legacy\n",x,y,owner->level);
+#endif
         rampTransactions_.push_back(std::move(transaction));
         placedRamps_.push_back({x,y,owner->id,owner->level});
         return builderResult;

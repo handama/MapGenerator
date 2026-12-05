@@ -22,6 +22,15 @@ namespace
 #endif
     }
 
+    bool DecorativeSpan(const MapGenConnections::Snapshot& scene,
+        const std::array<MapGenConnections::BridgeRepairEnd,2>& ends)
+    {
+        const auto a = ends[0].center, b = ends[1].center;
+        return std::any_of(scene.scenicHighwayDecks.begin(),scene.scenicHighwayDecks.end(),[&](const auto at) {
+            return at.first >= a.first && at.first <= b.first && at.second >= a.second && at.second <= b.second;
+        });
+    }
+
     bool CanOverflySeaLane(const MapGenConnections::Snapshot& scene, const MapGenConnections::Cell& cell)
     {
         using namespace MapGenConnections;
@@ -307,18 +316,284 @@ int RandomMapGenerator::PlaceBridgeRepairHuts(const std::array<MapGenConnections
     return 1;
 }
 
+namespace
+{
+    // Withdraw a dirt approach from the old bridge landing. Preserve its
+    // inland connection with a real road end; use only complete, flat trail
+    // pieces that already occupied the ground. Paved roads are immutable.
+    bool CapRemovedWoodBridgeApproach(MapGenConnections::Snapshot& draft,
+        const MapGenConnections::BridgeRepairEnd& end, int oldOverlay)
+    {
+        using namespace MapGenConnections;
+        using MapGenRoads::DX;
+        using MapGenRoads::DY;
+        const auto bank = MapGenRoads::LowBridgeLanding(end.center.first,end.center.second,end.level,oldOverlay);
+        struct Image { XY origin; const Shape* art = nullptr; };
+        const auto imageAt = [&](XY at) -> Image {
+            const auto cell = draft.cells.find(at);
+            if (cell == draft.cells.end() || cell->second.level != end.level || cell->second.overlay >= 0) return {};
+            const auto shape = draft.roadShapes.find(cell->second.tile);
+            if (shape == draft.roadShapes.end() || shape->second.family >= 0) return {};
+            for (const auto& f : shape->second.frames) if (f.sub == cell->second.sub)
+                return {{at.first-f.x,at.second-f.y},&shape->second};
+            return {};
+        };
+        std::set<XY> removed;
+        const auto append = [&](const Image& image) {
+            for (const auto& f : image.art->frames) {
+                const XY at{image.origin.first+f.x,image.origin.second+f.y};
+                const auto cell = draft.cells.find(at);
+                if (cell == draft.cells.end() || cell->second.tile != image.art->tile || cell->second.sub != f.sub
+                    || f.z || f.ramp || cell->second.level != end.level || cell->second.overlay >= 0) return false;
+            }
+            for (const auto& f : image.art->frames) removed.insert({image.origin.first+f.x,image.origin.second+f.y});
+            return true;
+        };
+        XY origin{};
+        Port shorePort{};
+        Image image;
+        for (int lane = 0; lane < 2 && !image.art; ++lane) {
+            const auto landing = bank.RoadPort(lane);
+            auto piece = imageAt({landing.x,landing.y});
+            if (!piece.art) continue;
+            for (const auto& port : piece.art->ports)
+                if (bank.Matches(piece.origin.first+port.x,piece.origin.second+port.y,port.dir,end.level+port.datum)) {
+                    image = piece;
+                    shorePort = port;
+                    break;
+                }
+        }
+        if (!image.art) return true;
+        const auto shoreClear = [&](XY at) {
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+                const auto next = draft.cells.find({at.first+x,at.second+y});
+                if (next == draft.cells.end() || next->second.level != end.level) continue;
+                const auto art = draft.shapes.find(next->second.tile);
+                if (art != draft.shapes.end() && art->second.kind == Kind::Shore) return false;
+            }
+            return true;
+        };
+        const Shape* replacement = nullptr;
+        for (int steps = 0; steps < 3; ++steps) {
+            if (!append(image)) return false;
+            if (image.art->ports.size() == 1) break;
+            if (image.art->ports.size() != 2 || shorePort.datum) return false;
+            const auto& in = image.art->ports[image.art->ports[0].dir == shorePort.dir ? 1 : 0];
+            if (in.datum) return false;
+            const XY port{image.origin.first+in.x,image.origin.second+in.y};
+            for (const auto& [tile,cap] : draft.roadShapes) {
+                if (cap.family >= 0 || cap.ports.size() != 1 || cap.ports[0].dir != in.dir || cap.ports[0].datum) continue;
+                const XY root{port.first-cap.ports[0].x,port.second-cap.ports[0].y};
+                if (!std::all_of(cap.frames.begin(),cap.frames.end(),[&](const Frame& frame) {
+                    const XY at{root.first+frame.x,root.second+frame.y};
+                    return !frame.z && !frame.ramp && removed.count(at) && shoreClear(at);
+                })) continue;
+                replacement = &cap;
+                origin = root;
+                break;
+            }
+            if (replacement) break;
+            if (steps == 2) return false;
+            const XY mate{port.first+DX[in.dir],port.second+DY[in.dir]};
+            image = imageAt(mate);
+            if (!image.art || removed.count(mate)) return false;
+            const auto facing = std::find_if(image.art->ports.begin(),image.art->ports.end(),[&](const Port& p) {
+                return image.origin.first+p.x == mate.first && image.origin.second+p.y == mate.second
+                    && p.dir == (in.dir+4)%8 && !p.datum;
+            });
+            if (facing == image.art->ports.end()) return false;
+            shorePort = *facing;
+        }
+        for (const auto at : removed) {
+            auto& cell = draft.cells.at(at);
+            cell.tile = cell.sub = 0;
+            cell.locked = cell.reservedLandRoute;
+        }
+        if (replacement) for (const auto& f : replacement->frames) {
+            auto& cell = draft.cells.at({origin.first+f.x,origin.second+f.y});
+            cell.tile = replacement->tile;
+            cell.sub = f.sub;
+            cell.locked = true;
+        }
+        return true;
+    }
+}
+
+void RandomMapGenerator::RecheckLowWoodBridgeBenefits()
+{
+    using namespace MapGenConnections;
+    using namespace MapGenBridgeTiles;
+    if (config_.editorSelection[0] || config_.highwayDensity <= 0 || placedBridges_.size() < 2) return;
+    auto scene = CaptureTerrainConnections();
+    const auto spans = BridgeRepairSpans(scene);
+    using Span = std::array<BridgeRepairEnd,2>;
+    std::vector<const Span*> paved;
+    for (const auto& span : spans) {
+        const auto& cell = scene.cells.at(span[0].center);
+        const auto shape = scene.shapes.find(cell.tile);
+        if (PavedLow(cell.overlay) || (shape != scene.shapes.end() && shape->second.pavedBridge))
+            paved.push_back(&span);
+    }
+    if (paved.empty()) return;
+
+    const auto distance = [](XY a, XY b) {
+        return std::abs(a.first-b.first)+std::abs(a.second-b.second);
+    };
+    // Low bridges originally need to save more than 30 steps. Only resurvey
+    // wood whose two banks are near a paved span. Separate crossings on a
+    // long river retain the original density and detour tests.
+    constexpr int extraTravel = 30;
+    const auto occupied = OccupiedLandCells(scene);
+    std::set<XY> usedByDetours, retiredEnds;
+    std::map<XY,int> restoredBeach;
+    std::optional<Audit> terrainAudit;
+    for (const auto& span : spans) {
+        const auto& first = span[0];
+        const auto& last = span[1];
+        const int endOverlay = scene.cells.at(first.center).overlay;
+        if (LowEnd(endOverlay) < 0 || PavedLow(endOverlay) || usedByDetours.count(first.center)) continue;
+        const auto banksAreClose = [&](const Span& other, int end) {
+            return distance(first.center,other[end].center) <= extraTravel
+                && distance(last.center,other[1-end].center) <= extraTravel;
+        };
+        if (std::none_of(paved.begin(),paved.end(),[&](const auto* other) {
+                return banksAreClose(*other,0) || banksAreClose(*other,1);
+            })) continue;
+
+        const int length = distance(first.center,last.center);
+        const bool alongX = first.outward == 6;
+        std::vector<XY> deck;
+        for (int row = 0; row <= length; ++row) for (int lane = -1; lane <= 1; ++lane) {
+            const auto at = first.At(-row,lane);
+            const auto cell = scene.cells.find(at);
+            if (cell == scene.cells.end() || cell->second.overlayData != lane+1) continue;
+            const int overlay = cell->second.overlay;
+            if (row == 0 ? overlay == endOverlay : row == length
+                ? overlay == scene.cells.at(last.center).overlay : IntactLowDeck(overlay,alongX,false))
+                deck.push_back(at);
+        }
+        if (deck.size() != 3u*(length+1)) continue;
+        auto withoutWood = scene;
+        for (const auto at : deck) {
+            auto& cell = withoutWood.cells.at(at);
+            cell.overlay = -1;
+            cell.overlayData = 0;
+        }
+        if (!CapRemovedWoodBridgeApproach(withoutWood,first,endOverlay)
+            || !CapRemovedWoodBridgeApproach(withoutWood,last,scene.cells.at(last.center).overlay)) continue;
+
+        // The trail used to occupy the flat band behind the shoreline.
+        // Exposing it also restores the sand before the final beach audit.
+        std::map<XY,int> exposedBeach;
+        if (greenTileIndex_ >= 0) for (const auto& [at,shore] : ShoreBeachCells(withoutWood)) {
+            auto& cell = withoutWood.cells.at(at);
+            const auto& prior = scene.cells.at(at);
+            if (cell.sand || cell.tile != 0 || cell.overlay >= 0 || (prior.tile == 0 && prior.overlay < 0)) continue;
+            cell.tile = greenTileIndex_;
+            cell.sand = true;
+            exposedBeach.emplace(at,shore);
+        }
+
+        // Prove the bridge has a usable substitute with the wood removed.
+        // This graph honours LocalSize, the two levels beneath an overpass
+        // and default bridge damage. Test all six bank lanes before changing
+        // the live map so the retirement cannot strand a landing.
+        const auto from = first.At(1,0), to = last.At(1,0);
+        const WheelNetwork wheels(withoutWood,occupied,true,false);
+        const auto routes = wheels.RoutesFrom(from);
+        const int detour = wheels.DistanceAt(routes,to);
+        const int crossing = distance(from,to);
+        bool redundant = detour >= 0 && detour-crossing <= extraTravel;
+        for (const auto& end : span) for (int lane = -1; lane <= 1; ++lane)
+            redundant &= wheels.DistanceAt(routes,end.At(1,lane)) >= 0;
+        if (!redundant) continue;
+        std::vector<Issue> links;
+        AuditIslandConnections(withoutWood,links);
+        if (!links.empty()) continue;
+        if (!terrainAudit) terrainAudit = Check(scene);
+        auto remaining = Check(withoutWood);
+        // Only the selected wood overlay and complete dirt trail pieces can
+        // differ. Their former road locks are released by the end fit above.
+        const auto hard = [](const Issue& issue) { return issue.hard || issue.code == "beach_missing"; };
+        if (std::any_of(remaining.issues.begin(),remaining.issues.end(),[&](const Issue& issue) {
+                return hard(issue) && std::none_of(terrainAudit->issues.begin(),terrainAudit->issues.end(),[&](const Issue& prior) {
+                    return hard(prior) && std::tie(prior.code,prior.x,prior.y) == std::tie(issue.code,issue.x,issue.y);
+                });
+            })) continue;
+        terrainAudit = std::move(remaining);
+        scene = std::move(withoutWood);
+        restoredBeach.insert(exposedBeach.begin(),exposedBeach.end());
+
+        // Keep any bridge on the new route so a later retirement cannot
+        // invalidate an earlier proof.
+        std::set<XY> alternative;
+        wheels.ReserveRoute(routes,to,alternative);
+        for (const auto& other : spans) {
+            if (&other == &span) continue;
+            const int middle = distance(other[0].center,other[1].center)/2;
+            if (!alternative.count(other[0].At(-middle,-1)) && !alternative.count(other[0].At(-middle,0))
+                && !alternative.count(other[0].At(-middle,1))) continue;
+            usedByDetours.insert(other[0].center);
+        }
+        for (const auto at : deck) {
+            auto* cell = GetCellAt(at.first,at.second);
+            cell->OverlayTypeIndex = -1;
+            cell->OverlayData = 0;
+        }
+        const auto center = first.At(-length/2,0);
+        placedBridges_.erase(std::remove_if(placedBridges_.begin(),placedBridges_.end(),[&](const CellStruct& cell) {
+            return XY{cell.X,cell.Y} == center;
+        }),placedBridges_.end());
+        for (const auto& end : span) retiredEnds.insert(end.center);
+        DiagLog("WOOD-BRIDGE superseded ends=%d,%d-%d,%d crossing=%d alternative=%d saved=%d",
+            first.center.first,first.center.second,last.center.first,last.center.second,crossing,detour,detour-crossing);
+    }
+    if (retiredEnds.empty()) return;
+    ApplyTerrainConnectionChanges(scene);
+    EnsureShoreBeach(restoredBeach);
+    // A hut belongs to the nearest same-level end whose native shoulder
+    // can host it. Keep huts shared with still-functioning crossings.
+    structures_.erase(std::remove_if(structures_.begin(),structures_.end(),[&](const MapStructure& structure) {
+        const XY at{structure.coords.X,structure.coords.Y};
+        if (structure.purpose != MapStructurePurpose::BridgeRepair) return false;
+        const auto* cell = GetCellAt(at.first,at.second);
+        int nearest = (std::numeric_limits<int>::max)();
+        bool retired = false;
+        for (const auto& span : spans) for (const auto& end : span) {
+            if (end.level != cell->Level) continue;
+            const auto sites = BridgeRepairHutSites(end);
+            if (std::find(sites.begin(),sites.end(),at) == sites.end()) continue;
+            const int x = at.first-end.center.first, y = at.second-end.center.second;
+            const int separation = x*x+y*y;
+            const bool removed = retiredEnds.count(end.center) != 0;
+            if (separation > nearest || (separation == nearest && removed)) continue;
+            nearest = separation;
+            retired = removed;
+        }
+        if (!retired) return false;
+        GetCellAt(at.first,at.second)->AltFlags &= ~AltCellFlags_ContainsBuilding;
+        return true;
+    }),structures_.end());
+    ProtectWoodBridgeLandings();
+    RecalculateCellAttributes();
+}
+
 void RandomMapGenerator::PlanBridgeRepairHuts()
 {
     using namespace MapGenConnections;
     if (placedBridges_.empty()) return;
-    const auto spans = BridgeRepairSpans(CaptureTerrainConnections());
+    const auto sceneBeforeHuts = CaptureTerrainConnections();
+    const auto spans = BridgeRepairSpans(sceneBeforeHuts);
     if (spans.empty()) return;
     std::vector<BridgeRepairEnd> ends;
     std::set<XY> sites;
-    for (const auto& span : spans) for (const auto& end : span) {
-        ends.push_back(end);
-        const auto shoulder = BridgeRepairHutSites(end);
-        sites.insert(shoulder.begin(), shoulder.end());
+    for (const auto& span : spans) {
+        if (DecorativeSpan(sceneBeforeHuts,span)) continue;
+        for (const auto& end : span) {
+            ends.push_back(end);
+            const auto shoulder = BridgeRepairHutSites(end);
+            sites.insert(shoulder.begin(), shoulder.end());
+        }
     }
 
     // Wood bridges may already have provisional huts. Release their sites
@@ -475,6 +750,7 @@ void RandomMapGenerator::PlaceBridgeDamage(const MapGenConnections::Snapshot& sc
     };
 
     for (const auto& ends : BridgeRepairSpans(scene)) {
+        if (DecorativeSpan(scene,ends)) continue;
         const auto& firstEnd = ends[0];
         const auto& lastEnd = ends[1];
         const auto& head = scene.cells.at(firstEnd.center);
@@ -526,7 +802,9 @@ void RandomMapGenerator::PlaceBridgeDamage(const MapGenConnections::Snapshot& sc
         constexpr int MaxWornRows = 6; // Includes both transitions.
         bool placedBreak = false;
         for (; roll >= 2 && !runs.empty(); roll = random() % 4) {
-            const auto breakableEnd = roll == 3 && !placedBreak ? std::partition(runs.begin(), runs.end(), [](const Run& run) {
+            // An ordinary paved crossing was accepted as part of the road
+            // network. Wear can change its appearance without erasing lanes.
+            const auto breakableEnd = !paved && roll == 3 && !placedBreak ? std::partition(runs.begin(), runs.end(), [](const Run& run) {
                 return run.length >= 3;
             }) : runs.begin();
             const bool broken = breakableEnd != runs.begin();
@@ -747,7 +1025,7 @@ bool RandomMapGenerator::PlanWaterBridgeBanks(bool withRoads, BridgeBankMode mod
     if (reuseIslandWall) {
         const auto before = Check(source);
         if (before.HardErrors()) return false;
-        const auto survey = SurveyElevatedBridges(source,before,paved,false);
+        const auto survey = SurveyElevatedBridges(source,before.pieces,paved,false);
         for (const auto& site : survey.sites) {
             const auto& h = Heads[site.direction];
             if ((h.slot != 2 && h.slot != 5) || site.head.datum != baseLevel_) continue;
@@ -986,29 +1264,49 @@ bool RandomMapGenerator::PlanWaterBridgeBanks(bool withRoads, BridgeBankMode mod
 }
 
 RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridges(
-    const MapGenConnections::Snapshot& scene, const MapGenConnections::Audit& original, bool pave, bool pairSites,
+    const MapGenConnections::Snapshot& scene, const std::vector<MapGenConnections::Placement>& images, bool pave, bool pairSites,
     const StartingAreaPlan* plannedStarts, bool decorative) const
 {
     using namespace MapGenConnections;
     using namespace MapGenWoodBridges;
     // An outside deck needs a head on this island only.
-    const bool islandExitHeads = pave && !pairSites && UsesIslandWaterLayout(config_.landType) && AllowsHighwayMapExit();
-    if ((!config_.connectivity && !islandExitHeads && !decorative) || (pave ? bridgeSetIndex_ : woodBridgeSetIndex_) < 0
+    const bool islandExitHeads = pave && !pairSites && UsesIslandWaterLayout(config_.landType);
+    const bool surveyPonds = pave && !decorative && !plateauPondWater_.empty();
+    const bool pondsOnly = !config_.connectivity && !islandExitHeads && !decorative;
+    // When only exit heads were requested on an isolated island, keep
+    // those heads available and pair just the spans over verified ponds.
+    const bool pairOnlyPonds = !config_.connectivity && surveyPonds && !pairSites;
+    if ((pondsOnly && !surveyPonds) || (pave ? bridgeSetIndex_ : woodBridgeSetIndex_) < 0
         || ElevatedBridgesDisabled()) return {};
     ElevatedBridgeSurvey survey;
     auto& sites = survey.sites;
     const int headBase = pave ? bridgeSetIndex_ : woodBridgeSetIndex_;
-    std::map<XY,int> owners;
-    for(size_t id=0;id<original.pieces.size();++id) {
-        const auto& p=original.pieces[id];for(const auto& f:scene.shapes.at(p.tile).frames)owners[{p.x+f.x,p.y+f.y}]=static_cast<int>(id);
+    // Bridgeheads can only use present cells. Index their native image
+    // owners in terrain order, keeping the last owner on a shared frame.
+    std::vector<int> owners(scene.cells.size(),-1);
+    const auto ownerAt = [&](MapGenConnections::TerrainCells::const_iterator cell) {
+        return cell == scene.cells.end() ? -1 : owners[cell-scene.cells.begin()];
+    };
+    std::vector<std::pair<const Placement*,const Shape*>> eligibleWalls;
+    for(size_t id=0;id<images.size();++id) {
+        const auto& p = images[id];
+        const auto& art = scene.shapes.at(p.tile);
+        if (p.complete && (art.kind == Kind::Cliff || (art.kind == Kind::WaterCliff && art.slot <= 22)))
+            eligibleWalls.emplace_back(&p,&art);
+        for (const auto& f : art.frames) {
+            const auto cell = scene.cells.find({p.x+f.x,p.y+f.y});
+            if (cell != scene.cells.end()) owners[cell-scene.cells.begin()] = static_cast<int>(id);
+        }
     }
     std::set<std::tuple<int,int,int,int>> offered;
     for(int direction=0;direction<static_cast<int>(std::size(Heads));++direction) {
         const auto& h=Heads[direction];const auto shape=scene.shapes.find(headBase+h.slot-1);
         if(shape==scene.shapes.end() || shape->second.frames.empty())continue;
-        for(const auto& cliff:original.pieces) {
-            const auto& art=scene.shapes.at(cliff.tile);
-            if(!cliff.complete || (art.kind!=Kind::Cliff && !(art.kind==Kind::WaterCliff && art.slot<=22)))continue;
+        // Every orientation reads the same list of possible bank faces.
+        // Water and unrelated images still own their actual footprint.
+        for(const auto& [bank,wall] : eligibleWalls) {
+            const auto& cliff = *bank;
+            const auto& art = *wall;
             for(const auto& port:art.ports)for(const auto& input:shape->second.ports) {
                 if(port.dir!=input.dir || port.side!=input.side || !CompatibleCliffPorts(art,port,shape->second,input))continue;
                 Placement head{cliff.x+port.x-input.x,cliff.y+port.y-input.y,shape->first,cliff.datum,true};
@@ -1025,20 +1323,21 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
                         clear = false;
                         break;
                     }
-                    footprint.insert(at);const auto owner=owners.find(at);
-                    if(owner!=owners.end()) {
-                        const auto& p=original.pieces[owner->second];
+                    footprint.insert(at);
+                    const int owner = ownerAt(c);
+                    if (owner >= 0) {
+                        const auto& p=images[owner];
                         const auto& owned=scene.shapes.at(p.tile);
                         if(!p.complete || p.datum!=head.datum){clear=false;break;}
                         if (owned.kind == Kind::Cliff || (owned.kind == Kind::WaterCliff && owned.slot <= 22)
-                            || (pave && owned.kind == Kind::Shore)) replaced.insert(owner->second);
+                            || (pave && owned.kind == Kind::Shore)) replaced.insert(owner);
                         else if (owned.kind != Kind::Water || owned.slot == 7 || owned.slot == 8 || owned.slot == 14) { clear = false; break; }
                     }
                 }
                 if(!clear || replaced.empty())continue;
                 bool wetFace=false,dryFace=false;
                 for(int id:replaced) {
-                    const auto& old=scene.shapes.at(original.pieces[id].tile);
+                    const auto& old=scene.shapes.at(images[id].tile);
                     wetFace|=old.kind==Kind::WaterCliff;
                     dryFace|=old.kind==Kind::Cliff && old.slot<=22;
                 }
@@ -1047,7 +1346,7 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
                 if((h.slot==1 || h.slot==4) && (wetFace || !dryFace))continue;
                 std::vector<Placement> removed,shoulders;
                 for(int id:replaced) {
-                    const auto& p=original.pieces[id];removed.push_back(p);
+                    const auto& p=images[id];removed.push_back(p);
                     const auto& old=scene.shapes.at(p.tile);std::set<XY> wetShoulder;
                     // A five-cell head can leave half of a two-cell water
                     // straight. Rebuild that entire native unit, including
@@ -1112,16 +1411,29 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
                         || (pave && c->second.locked && !scene.roadShapes.count(c->second.tile))) clear = false;
                 }
                 for(const auto& f:shape->second.frames) {
-                    const XY at{head.x+f.x,head.y+f.y};if(owners.count(at))continue;
+                    const XY at{head.x+f.x,head.y+f.y};
                     const auto c=scene.cells.find(at);
+                    if (ownerAt(c) >= 0) continue;
                     if(c==scene.cells.end() || scene.shapes.count(c->second.tile)
                         || (c->second.level!=head.datum+f.z && !(f.terrain==11 && c->second.level==head.datum)))clear=false;
+                }
+                if (clear && pondsOnly) {
+                    // At zero inter-island connectivity, only mouths opening
+                    // into a confirmed pond are new crossing candidates.
+                    clear = false;
+                    const int x = head.x+2, y = head.y+2;
+                    for (int step = -2; step <= 4 && !clear; ++step) {
+                        const XY at{x+step*h.dx,y+step*h.dy};
+                        const auto cell = scene.cells.find(at);
+                        clear = cell != scene.cells.end() && cell->second.level == head.datum
+                            && IsWetSurface(scene,cell->second) && plateauPondWater_.count(at);
+                    }
                 }
                 if(clear)sites.push_back({head,direction,std::move(removed),std::move(shoulders)});
             }
         }
     }
-    if (!pairSites) return survey;
+    if (!pairSites && !pairOnlyPonds) return survey;
     using Banks = std::pair<const PlateauWaterContact*, const PlateauWaterContact*>;
     std::vector<Banks> valleys;
     if (!decorative) for (const auto& a : plateauWaterContacts_) for (const auto& b : plateauWaterContacts_) {
@@ -1169,7 +1481,7 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
         const bool wetHead = h.slot == 2 || h.slot == 5;
         const auto& peers = line->second;
         const int minDistance = decorative ? 2+2*DecorativeStubMinimum+DecorativeGapMinimum : wetHead ? 3 : 5;
-        const int maxDistance = 2 + (decorative ? 2*MaxOverlayCells+DecorativeGapMaximum : MaxOverlayCells);
+        const int maxDistance = 2 + (decorative ? DecorativeSpanMaximum : MaxOverlayCells);
         for (auto peer = std::lower_bound(peers.begin(),peers.end(),Station{firstStation + minDistance, 0});
             peer != peers.end() && peer->first <= firstStation + maxDistance; ++peer) {
             const size_t b = peer->second;
@@ -1184,14 +1496,17 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
             } else if (!permitted) continue;
             const int length = peer->first - firstStation - 2;
             bool flat = true;
+            bool pond = false;
             int water = 0;
             for (int u = 0; u < length && flat; ++u) {
                 const XY center{first.head.x+2+h.dx*u,first.head.y+2+h.dy*u};
+                const int wetRows = water;
                 flat = SurveyBridgeDeckRow(scene,center,h,first.head.datum,u == 0,water);
+                if (flat && surveyPonds && !pond && water > wetRows) pond = plateauPondWater_.count(center) != 0;
             }
             // A one-cell span can lie entirely on the low frame of a wet head.
             // Its two side shoulders and the final river proof validate the bed.
-            if (!flat) continue;
+            if (!flat || ((pondsOnly || pairOnlyPonds) && !pond)) continue;
             if (!water && wetHead) water = 1;
             if (length < 3 && !water) continue;
             Banks banks{};
@@ -1204,7 +1519,7 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
             }
             const int rank = length * 100 - (water ? 4000 : 0)
                 + static_cast<int>(CoordHash(first.head.x, last.head.y, config_.mapRngSeed ^ 0xB21D6Eu) % 100);
-            plans.push_back({static_cast<int>(a), static_cast<int>(b), length, rank, water, banks});
+            plans.push_back({static_cast<int>(a), static_cast<int>(b), length, rank, water, banks, pond});
         }
     }
     std::sort(plans.begin(), plans.end(), [](const ElevatedBridgeLayout& a, const ElevatedBridgeLayout& b) {
@@ -1214,27 +1529,135 @@ RandomMapGenerator::ElevatedBridgeSurvey RandomMapGenerator::SurveyElevatedBridg
     return survey;
 }
 
+namespace
+{
+    struct ScenicBridgeArm {
+        MapGenConnections::XY bank;
+        int length, outward;
+    };
+
+    void AddScenicBridgePiers(MapGenConnections::Snapshot& scene, bool alongX, int datum,
+        const ScenicBridgeArm first, int gap, const ScenicBridgeArm* opposite = nullptr)
+    {
+        using namespace MapGenConnections;
+        using namespace MapGenBridgeTiles;
+        std::array<const Shape*,5> variants{};
+        const int base = PavedPierOffset(alongX)+1;
+        for (const auto& [tile,shape] : scene.shapes)
+            if (shape.pavedBridge && shape.slot >= base && shape.slot < base+static_cast<int>(variants.size()))
+                variants[shape.slot-base] = &shape;
+        const auto step = [&](XY at,int offset) -> XY {
+            return {at.first+alongX*offset,at.second+!alongX*offset};
+        };
+        const auto station = [&](XY at) { return alongX ? at.first : at.second; };
+        const uint32_t seed = scene.pierSeed ^ static_cast<uint32_t>(first.bank.first)*0x9e3779b9u
+            ^ static_cast<uint32_t>(first.bank.second)*0x85ebca6bu ^ (alongX ? 0x41u : 0x93u);
+        const int spacing = 12+static_cast<int>((seed^(seed>>16))%9);
+        const int minimumSpacing = (std::max)(12,spacing-2);
+        std::set<int> placed;
+        const auto fit = [&](XY at,int variant) {
+            if (!variants[variant]) return false;
+            const int row = station(at);
+            const auto nearest = placed.lower_bound(row);
+            if ((nearest != placed.end() && *nearest-row < minimumSpacing)
+                || (nearest != placed.begin() && row-*std::prev(nearest) < minimumSpacing)) return false;
+            const auto edits = FitPavedPierAt(scene,*variants[variant],at,alongX,datum,true);
+            if (edits.empty()) return false;
+            for (const auto& [xy,cell] : edits) scene.cells.at(xy) = cell;
+            placed.insert(row);
+            return true;
+        };
+        const auto fitNear = [&](XY origin,int outward,int target,int firstRow,int lastRow,int variant) {
+            for (const int offset : {0,1,-1,2,-2,3,-3}) {
+                const int row = target+offset;
+                if (row >= firstRow && row <= lastRow && fit(step(origin,row*outward),variant)) return true;
+            }
+            return false;
+        };
+        for (const auto* arm : {&first,opposite}) {
+            if (!arm) continue;
+            const auto terminal = step(arm->bank,(arm->length-1)*arm->outward);
+            const uint32_t sideSeed = seed^static_cast<uint32_t>(station(terminal))*0xc2b2ae35u;
+            // A single-sided pier is itself the native break. Its high
+            // frames take the old break overlay's place and face the bank.
+            const bool offersBreakPier = arm->length >= 4 && ((sideSeed^(sideSeed>>16))&1);
+            const int breakVariant = arm->outward > 0 ? 2 : 1;
+            const bool roomForBoth = arm->length >= 2*minimumSpacing;
+            const bool brokenPier = offersBreakPier && roomForBoth && fit(terminal,breakVariant);
+            const int lastIntact = arm->length - (brokenPier ? minimumSpacing+1 : 3);
+            // A short arm can still hold a support farther back from its
+            // broken pier. Look around its last viable station first.
+            for (int target = (std::min)(spacing-1,lastIntact); lastIntact >= 3 && target <= lastIntact; target += spacing)
+                fitNear(arm->bank,arm->outward,target,3,lastIntact,0);
+            // A short deck still has a native break overlay. Give a useful
+            // intact support priority when both kinds cannot stay spaced.
+            if (offersBreakPier && !roomForBoth) fit(terminal,breakVariant);
+        }
+        const auto terminal = step(first.bank,(first.length-1)*first.outward);
+        // Continue the same interval through the missing deck. Each wreck
+        // is an independent native footprint with a navigable bypass.
+        const int lastRow = gap-2;
+        if (lastRow < 3) return;
+        for (int target = (std::min)(spacing,lastRow); target <= lastRow; target += spacing) {
+            const uint32_t key = seed ^ static_cast<uint32_t>(station(terminal)+target*first.outward)*0x7feb352du;
+            const int variant = 3+static_cast<int>((key^(key>>15)^(key>>26))&1);
+            if (!fitNear(terminal,first.outward,target,3,lastRow,variant))
+                fitNear(terminal,first.outward,target,3,lastRow,7-variant);
+        }
+    }
+}
+
 bool MapGenConnections::StageDecorativeElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum)
 {
     using namespace MapGenWoodBridges;
-    // No overlay damage frames. The center is open water, so the native
-    // bridge repair model has no span it can restore between these stubs.
-    const int gap = (std::max)(length - 2*MaxOverlayCells,std::clamp(length/4,DecorativeGapMinimum,12));
-    const int nearLength = (length-gap)/2, farLength = length-gap-nearLength;
-    if (nearLength < DecorativeStubMinimum || farLength > MaxOverlayCells || gap > DecorativeGapMaximum) return false;
+    if (length < 2*DecorativeStubMinimum+DecorativeGapMinimum || length > DecorativeSpanMaximum) return false;
+    // Find continuous open water between the two stubs. The middle of
+    // the geometric span can lie on a sandbar, so place the native break
+    // transitions around a verified stretch of water.
+    const int minimum = (std::max)(DecorativeGapMinimum,length-2*MaxOverlayCells);
+    const int maximum = (std::min)(DecorativeGapMaximum,length-2*DecorativeStubMinimum);
+    if (minimum > maximum) return false;
+    const int preferred = std::clamp(length/4,minimum,maximum);
     const auto at = [&](int station,int lane = 0) -> XY {
         return {first.first+(alongX ? station : lane),first.second+(alongX ? lane : station)};
     };
-    for (int station = nearLength; station < nearLength+gap; ++station) for (int lane = -1; lane <= 1; ++lane) {
-        const auto cell = trial.cells.find(at(station,lane));
-        if (cell == trial.cells.end() || cell->second.level != datum || cell->second.ramp || cell->second.overlay >= 0
-            || !IsWetSurface(trial,cell->second) || HighBridgeObjectAt(trial,cell->first)) return false;
+    std::vector<int> dry(length+1);
+    for (int station = 0; station < length; ++station) {
+        bool wet = true;
+        for (int lane = -1; lane <= 1; ++lane) {
+            const auto cell = trial.cells.find(at(station,lane));
+            if (cell == trial.cells.end() || cell->second.level != datum || cell->second.ramp || cell->second.overlay >= 0
+                || !IsWetSurface(trial,cell->second) || HighBridgeObjectAt(trial,cell->first)) wet = false;
+        }
+        dry[station+1] = dry[station]+!wet;
     }
-    auto staged = trial;
-    if (!StageElevatedDeck(staged,first,alongX,nearLength,datum,true)
-        || !StageElevatedDeck(staged,at(nearLength+gap),alongX,farLength,datum,true)) return false;
-    trial = std::move(staged);
-    return true;
+    std::vector<int> gaps;
+    for (int gap = minimum; gap <= maximum; ++gap) gaps.push_back(gap);
+    std::stable_sort(gaps.begin(),gaps.end(),[&](int a,int b) {
+        return std::abs(a-preferred) < std::abs(b-preferred);
+    });
+    for (const int gap : gaps) {
+        const int lower = (std::max)(DecorativeStubMinimum,length-gap-MaxOverlayCells);
+        const int upper = (std::min)(MaxOverlayCells,length-gap-DecorativeStubMinimum);
+        int start = -1;
+        for (int station = lower; station <= upper; ++station)
+            if (dry[station] == dry[station+gap] && (start < 0
+                || std::abs(2*station+gap-length) < std::abs(2*start+gap-length))) start = station;
+        if (start < 0) continue;
+        auto staged = trial;
+        if (!StageElevatedDeck(staged,first,alongX,start,datum,true)
+            || !StageElevatedDeck(staged,at(start+gap),alongX,length-start-gap,datum,true)) continue;
+        const auto damage = MapGenBridgeTiles::HighDamage(alongX,true);
+        staged.cells.at(at(start-1)).overlayData = damage.nearEnd;
+        staged.cells.at(at(start+gap)).overlayData = damage.farEnd;
+        staged.scenicHighwayDecks.insert(at(start-1));
+        staged.scenicHighwayDecks.insert(at(start+gap));
+        const ScenicBridgeArm opposite{at(length-1),length-start-gap,-1};
+        AddScenicBridgePiers(staged,alongX,datum,{first,start,1},gap,&opposite);
+        trial = std::move(staged);
+        return true;
+    }
+    return false;
 }
 
 bool RandomMapGenerator::StageElevatedHeads(const MapGenConnections::Snapshot& scene,
@@ -1276,16 +1699,138 @@ bool RandomMapGenerator::StageElevatedBridge(const MapGenConnections::Snapshot& 
     return StageElevatedDeck(trial, {a.head.x+2, a.head.y+2}, direction.dx != 0, length, a.head.datum, pave);
 }
 
-bool MapGenConnections::StageElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum, bool paved,
-                                           bool openFirst, bool openLast)
+std::map<MapGenConnections::XY, MapGenConnections::Cell> MapGenConnections::FitPavedPierAt(
+    const Snapshot& scene, const Shape& pier, XY center, bool alongX, int datum, bool allowSeaLaneBypass)
 {
-    if (length <= 0 || length > MapGenWoodBridges::MaxOverlayCells || (openFirst && openLast)) return false;
+    const int variant = pier.slot-1-MapGenBridgeTiles::PavedPierOffset(alongX);
+    if (!pier.pavedBridge || variant < 0 || variant > 4) return {};
+    const auto at = [&](int row, int lane) -> XY {
+        return {center.first+(alongX ? row : lane),center.second+(alongX ? lane : row)};
+    };
+    const auto clearWater = [&](XY xy) {
+        const auto found = scene.cells.find(xy);
+        if (found == scene.cells.end()) return false;
+        const auto& c = found->second;
+        const auto shape = scene.shapes.find(c.tile);
+        return c.level == datum && !c.ramp && shape != scene.shapes.end() && shape->second.kind == Kind::Water
+            && shape->second.slot != 7 && shape->second.slot != 8 && shape->second.slot != 14;
+    };
+    const auto overlay = MapGenBridgeTiles::HighOverlay(alongX,true);
+    const int intact = MapGenBridgeTiles::PavedPierIntactSide(pier.slot-1,alongX);
+    const bool wreck = MapGenBridgeTiles::BrokenPavedPier(pier.slot-1,alongX);
+    const auto fitsDeck = [&](int row) {
+        const auto cell = scene.cells.find(at(row,0));
+        return cell != scene.cells.end() && cell->second.level == datum && cell->second.overlay == overlay
+            && cell->second.overlayData == MapGenBridgeTiles::IntactHighFrame(alongX);
+    };
+    if (!wreck && !fitsDeck(intact ? intact : 1)) return {};
+    if (intact) {
+        const auto broken = scene.cells.find(at(-intact,0));
+        if (broken == scene.cells.end() || broken->second.overlay >= 0) return {};
+    }
+    // The pier occupies two stations and five lanes. Keep a continuous band
+    // of water beside it so it cannot dam a narrow channel.
+    bool bypass[2]{true,true};
+    for (int lane = -3; lane <= 3; ++lane) {
+        bypass[0] &= clearWater(at(-1,lane));
+        bypass[1] &= clearWater(at(2,lane));
+    }
+    if (!bypass[0] && !bypass[1]) return {};
+    // An open-sea exit can cross the wide buffer used to separate islands.
+    // Where a reserved cell is touched, prove a two-cell passage around the
+    // whole footing. A river or narrow passage keeps its original locks.
+    bool wideBypass = allowSeaLaneBypass && bypass[0] && bypass[1];
+    if (wideBypass) {
+        for (int lane : {-4,-3,3,4}) for (int row = -1; row <= 2; ++row)
+            wideBypass &= clearWater(at(row,lane));
+    }
+    const auto origin = at(0,-2);
+    const auto breakArt = MapGenBridgeTiles::HighDamage(alongX,true);
+    const int openWater = WaterFillTile(scene);
+    std::set<std::tuple<int,int,int>> waterImages;
+    std::map<XY,Cell> edits;
+    for (const auto& frame : pier.frames) {
+        const XY xy{origin.first+frame.x,origin.second+frame.y};
+        if (!clearWater(xy) || HighBridgeObjectAt(scene,xy)) return {};
+        auto cell = scene.cells.at(xy);
+        if ((cell.reservedSeaLane && !wideBypass) || cell.waterfallPlane) return {};
+        const int breakFrame = intact < 0 ? breakArt.nearEnd : breakArt.farEnd;
+        const bool replacesBreak = intact && xy == center && cell.overlayData == breakFrame;
+        const bool supportedOverlay = cell.overlay == overlay
+            && (cell.overlayData == MapGenBridgeTiles::IntactHighFrame(alongX) || replacesBreak);
+        if (cell.overlay >= 0 && (wreck || !supportedOverlay)) return {};
+        const auto& water = scene.shapes.at(cell.tile);
+        if (water.frames.size() > 1) {
+            const auto native = std::find_if(water.frames.begin(),water.frames.end(),
+                [&](const Frame& part) { return part.sub == cell.sub; });
+            if (native == water.frames.end() || openWater < 0) return {};
+            const XY anchor{xy.first-native->x,xy.second-native->y};
+            if (waterImages.emplace(anchor.first,anchor.second,cell.tile).second) {
+                // Replacing one frame must leave the rest of its original
+                // water image complete. Restore the other parts to native
+                // single-cell water and retain their deck overlays.
+                for (const auto& part : water.frames) {
+                    const XY at{anchor.first+part.x,anchor.second+part.y};
+                    const auto found = scene.cells.find(at);
+                    if (found == scene.cells.end()) {
+                        if (OutsideMap(scene,at)) continue;
+                        return {};
+                    }
+                    auto surface = found->second;
+                    if (surface.tile != cell.tile || surface.sub != part.sub || surface.level != datum
+                        || surface.ramp || surface.waterfallPlane) return {};
+                    surface.tile = openWater;
+                    surface.sub = 0;
+                    edits.emplace(at,surface);
+                }
+            }
+        }
+        cell.tile = pier.tile;
+        cell.sub = frame.sub;
+        cell.level = datum+frame.z;
+        cell.ramp = frame.ramp;
+        cell.locked = true;
+        // Keep an overlay on the native lower row only when that row
+        // already carries the adjoining intact deck.
+        if (frame.z) { cell.overlay = -1; cell.overlayData = 0; }
+        edits.insert_or_assign(xy,cell);
+    }
+    return edits;
+}
+
+bool MapGenConnections::StageElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum, bool paved,
+                                           bool openFirst, bool openLast, int* paintedLength)
+{
+    if (length <= 0 || (openFirst && openLast) || (!openFirst && !openLast && length > MapGenWoodBridges::MaxOverlayCells)) return false;
     const int dx = alongX, dy = !alongX;
+    int seaGap = 0;
     const XY last{first.first+dx*(length-1), first.second+dy*(length-1)};
     if (openFirst && (!paved || !PavedBridgeLeavesMap(trial, first, alongX, -1, datum))) return false;
     if (openLast && (!paved || !PavedBridgeLeavesMap(trial, last, alongX, 1, datum))) return false;
+    if (openFirst || openLast) {
+        const auto outside = openFirst ? first : last;
+        const auto bank = openFirst ? last : first;
+        const int inward = openFirst ? 1 : -1;
+        int clear = 0;
+        for (; clear < length; ++clear) {
+            const XY row{outside.first+dx*inward*clear,outside.second+dy*inward*clear};
+            if (!OpenScenicBridgeWater(trial,row,alongX,datum)) break;
+        }
+        // Leave at least two open rows beyond the native break. On a wide
+        // sea, the intact approach and break remain visible from the bank.
+        if (clear < 3 || length < 5) return false;
+        const int reach = 16+(7*bank.first+11*bank.second)%9;
+        const int minimumGap = length >= 12 && clear >= 6 ? 5 : 2;
+        const int gap = (std::min)(clear-1,(std::max)(minimumGap,length-reach));
+        seaGap = gap;
+        if (openFirst) {
+            first.first += dx*gap;
+            first.second += dy*gap;
+        }
+        length -= gap;
+    }
     const int wooden = alongX ? MapGenBridgeTiles::WoodHighX : MapGenBridgeTiles::WoodHighY;
-    struct DeckCell { Cell* cell; bool center, submerged; };
+    struct DeckCell { Cell* cell; bool center, submerged, broken; };
     std::vector<DeckCell> deck;
     deck.reserve(3*length);
     for (int station = 0; station < length; ++station) {
@@ -1306,11 +1851,15 @@ bool MapGenConnections::StageElevatedDeck(Snapshot& trial, XY first, bool alongX
             const bool submerged = !trial.shapes.count(cell.tile) && IsCliffBackCovered(trial,at)
                 && TouchesOrdinaryWater(trial,at,datum);
             if (submerged && (cell.locked || cell.waterfallPlane)) return false;
-            deck.push_back({&cell,lane == 0,submerged});
+            deck.push_back({&cell,lane == 0,submerged,(openFirst && station == 0) || (openLast && station == length-1)});
         }
     }
     const int water = WaterFillTile(trial);
     if (water < 0 && std::any_of(deck.begin(),deck.end(),[](const DeckCell& part) { return part.submerged; })) return false;
+    if (openFirst || openLast) {
+        const XY broken = openFirst ? first : XY{first.first+dx*(length-1),first.second+dy*(length-1)};
+        trial.scenicHighwayDecks.insert(broken);
+    }
     for (const auto& part : deck) {
         auto& cell = *part.cell;
         if (part.submerged) {
@@ -1322,9 +1871,16 @@ bool MapGenConnections::StageElevatedDeck(Snapshot& trial, XY first, bool alongX
         cell.reservedSeaLane = cell.reservedLandRoute = false;
         if (part.center) {
             cell.overlay = paved ? MapGenBridgeTiles::ToPaved(wooden) : wooden;
-            cell.overlayData = alongX ? 0 : 9;
+            const auto breakArt = MapGenBridgeTiles::HighDamage(alongX,true);
+            cell.overlayData = part.broken ? (openFirst ? breakArt.farEnd : breakArt.nearEnd)
+                : MapGenBridgeTiles::IntactHighFrame(alongX);
         }
     }
+    if (openFirst || openLast) {
+        const XY bank = openFirst ? last : first;
+        AddScenicBridgePiers(trial,alongX,datum,{bank,length,openFirst ? -1 : 1},seaGap);
+    }
+    if (paintedLength) *paintedLength = length;
     return true;
 }
 
@@ -1466,7 +2022,7 @@ void RandomMapGenerator::PlaceHighWoodBridges(bool withRoads, bool planBanks,
     withRoads=withRoads && config_.roadDensity>0;
     auto scene=CaptureTerrainConnections();const auto original=Check(scene);
     if(original.HardErrors())return;
-    const auto survey = SurveyElevatedBridges(scene, original, false);
+    const auto survey = SurveyElevatedBridges(scene, original.pieces, false);
     const auto& sites = survey.sites;
     const auto& plans = survey.layouts;
     const auto banks = plans.empty() ? BridgeBankAreas(Snapshot{}) : MeasureBridgeBanks(scene);

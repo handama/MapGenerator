@@ -11,6 +11,9 @@ namespace MapGenHighways
     enum class Family { Road, End, Slope };
     constexpr int CellsPerBend = 30;
     constexpr int HighwayWidth = 3;
+    constexpr int RetainingWallRise = 4;
+    // The crest is station zero, followed by four grade rows and the toe.
+    constexpr int HighwayGradeToe = RetainingWallRise+1;
     constexpr int ParallelClearCells = 20;
     constexpr int NearHighwayJoinSteps = 9;
     constexpr int MinimumDamageSpacing = 30;

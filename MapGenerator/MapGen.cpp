@@ -789,6 +789,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     triedDryCliffRidge_ = false;
     hillSurfaceMetadata_.reset();surfaceTerrainMetadata_.reset();hillSurfaceMetadataHash_=0;
     placedBridges_.clear();
+    scenicHighwayDecks_.clear();
     elevatedHighwayGuides_.clear();
     highwayTerrainReservation_.clear();
     protectPavedHighwayShoulders_ = false;
@@ -802,6 +803,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     requiredRamp_ = false;
     cliffGroundLevels_.clear();
     decorativeTerrain_.clear();
+    plateauPondWater_.clear();
     offshoreIslandFloors_.clear();
     playableLakeIslands_.clear();
     broadLake_ = false;

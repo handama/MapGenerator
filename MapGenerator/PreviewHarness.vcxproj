@@ -152,6 +152,7 @@
     <ClInclude Include="MapGenConnections.h" />
     <ClInclude Include="MapGenStateDump.h" />
     <ClInclude Include="MapGenTiming.h" />
+    <ClInclude Include="MapGenPathQueue.h" />
     <ClCompile Include="..\Tools\PreviewHarness\PreviewMaps.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

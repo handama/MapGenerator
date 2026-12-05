@@ -23,6 +23,13 @@ namespace {
 #include <unordered_set>
 
 namespace {
+    struct TrailInventory {
+        struct Port { int x,y,z,end; const MapGenRoads::Art* art; };
+        using PortKey = std::tuple<int,int,int,int>;
+        std::vector<MapGenRoads::Art> catalogue;
+        std::map<PortKey,Port> ports;
+        std::vector<std::tuple<int,int,int>> cells;
+    };
     struct RoadSearchCache {
         const RandomMapGenerator* owner;
         bool bridgeHeadsKnown = false;
@@ -30,6 +37,7 @@ namespace {
         std::set<std::vector<int>> entries;
         bool roadCellsKnown = false;
         std::map<std::pair<int,int>, const MapCell*> roadCells;
+        std::optional<TrailInventory> inventory;
         int hits=0,misses=0;
 
         static std::pair<int,int> RoadOrder(const MapCell* cell) {
@@ -38,6 +46,7 @@ namespace {
             return {CellX(cell) + CellY(cell), CellX(cell)};
         }
         void UpdateRoadCell(const MapCell* cell, bool isRoad) {
+            inventory.reset();
             if (!roadCellsKnown) return;
             if (isRoad) roadCells.emplace(RoadOrder(cell), cell);
             else roadCells.erase(RoadOrder(cell));
@@ -223,9 +232,17 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     const int runLimit=startDir>=0?9:(salt%4==0)?4+static_cast<int>((salt>>4)%3):8+static_cast<int>((salt>>6)%2);
     timing.Begin(TrailArt);
     struct Frame {int x,y,sub,z,slope;};
-    struct Piece {int tile;std::vector<Port> ports;std::vector<Frame> frames;int shape=0;std::vector<int> selfDensity;};
+    struct Piece {
+        int tile;
+        std::vector<Port> ports;
+        std::vector<Frame> frames;
+        int shape = 0, rhythmGroup = 0;
+        bool flexible = false, grade = false;
+        std::vector<int> selfDensity;
+    };
     std::vector<Piece> pieces;
     std::vector<int> caps, entering[8];
+    std::map<int,int> rhythmGroups;
     for (const auto& a : Catalogue(dirtRoadCurveIndex_, dirtRoadStraightIndex_, dirtRoadSlopesIndex_)) {
         const auto* attr = TileCellAttrAt(a.tile, 0); if (!attr || attr->cellsInX <= 0) continue;
         Piece p{a.tile,a.ports,{}};
@@ -234,6 +251,9 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             if (f && f->hasFrame) p.frames.push_back({sub % attr->cellsInX, sub / attr->cellsInX, sub, f->heightOffset, f->rampType});
         }
         if (p.frames.empty()) continue;
+        p.flexible = FlexibleAxis(p.tile,dirtRoadStraightIndex_) >= 0;
+        p.grade = p.tile >= dirtRoadSlopesIndex_ && p.tile < dirtRoadSlopesIndex_+8;
+        p.rhythmGroup = rhythmGroups.try_emplace(p.tile,static_cast<int>(rhythmGroups.size())).first->second;
         p.selfDensity.assign(p.frames.size(),0);
         for(size_t k=0;k<p.frames.size();++k)for(const auto& g:p.frames) {
             const auto& f=p.frames[k];
@@ -252,22 +272,36 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     }
     if (caps.size() != 24) return false;
     timing.Begin(TrailExistingRoads);
-    struct ExistingPort {int x,y,z,end;const Art* art;};
-    using PortKey=std::tuple<int,int,int,int>;
-    const auto existingCatalogue=Catalogue(dirtRoadCurveIndex_,dirtRoadStraightIndex_,dirtRoadSlopesIndex_,dirtRoadJunctionIndex_);
-    std::map<int,const Art*> existingArt;for(const auto& art:existingCatalogue)existingArt[art.tile]=&art;
-    std::map<PortKey,ExistingPort> existingPorts;std::set<std::tuple<int,int,int>> seenImages;
-    std::vector<std::tuple<int,int,int>> existingCells;
     auto* failures = ActiveRoadSearch(this);
-    ForEachTrailCell(failures, cellSlots_, size_.mapWidth, slotStride_,
-        [&](const MapCell* cell) { return IsDirtRoadTile(cell); }, [&](const MapCell* c) {
-        const int x=CellX(c),y=CellY(c);existingCells.emplace_back(x,y,c->Level);
-        const auto found=existingArt.find(c->IsoTileTypeIndex);const auto* a=TileCellAttrAt(c->IsoTileTypeIndex,0);const auto* f=TileCellAttrAt(c->IsoTileTypeIndex,c->Height);
-        if(found==existingArt.end() || !a || a->cellsInX<=0 || !f)return;
-        const int ax=x-c->Height%a->cellsInX,ay=y-c->Height/a->cellsInX,z=c->Level-f->heightOffset;
-        if(!seenImages.emplace(ax,ay,c->IsoTileTypeIndex).second)return;
-        for(size_t p=0;p<found->second->ports.size();++p){const auto& v=found->second->ports[p];existingPorts[{ax+v.x,ay+v.y,v.dir,z+v.z}]={ax,ay,z,static_cast<int>(p),found->second};}
-    });
+    std::optional<TrailInventory> localInventory;
+    auto& roadInventory = failures ? failures->inventory : localInventory;
+    if (!roadInventory) {
+        // Rejected trials between writes see the same authored road ends
+        // and density input. A stamp or restore invalidates the inventory.
+        auto& inventory = roadInventory.emplace();
+        inventory.catalogue = Catalogue(dirtRoadCurveIndex_,dirtRoadStraightIndex_,dirtRoadSlopesIndex_,dirtRoadJunctionIndex_);
+        std::map<int,const Art*> existingArt;
+        for (const auto& art : inventory.catalogue) existingArt[art.tile] = &art;
+        std::set<std::tuple<int,int,int>> seenImages;
+        ForEachTrailCell(failures,cellSlots_,size_.mapWidth,slotStride_,
+            [&](const MapCell* cell) { return IsDirtRoadTile(cell); },[&](const MapCell* cell) {
+            const int x = CellX(cell), y = CellY(cell);
+            inventory.cells.emplace_back(x,y,cell->Level);
+            const auto found = existingArt.find(cell->IsoTileTypeIndex);
+            const auto* head = TileCellAttrAt(cell->IsoTileTypeIndex,0);
+            const auto* frame = TileCellAttrAt(cell->IsoTileTypeIndex,cell->Height);
+            if (found == existingArt.end() || !head || head->cellsInX <= 0 || !frame) return;
+            const int ax = x-cell->Height%head->cellsInX, ay = y-cell->Height/head->cellsInX;
+            const int z = cell->Level-frame->heightOffset;
+            if (!seenImages.emplace(ax,ay,cell->IsoTileTypeIndex).second) return;
+            for (size_t p = 0; p < found->second->ports.size(); ++p) {
+                const auto& port = found->second->ports[p];
+                inventory.ports[{ax+port.x,ay+port.y,port.dir,z+port.z}] = {ax,ay,z,static_cast<int>(p),found->second};
+            }
+        });
+    }
+    const auto& existingPorts = roadInventory->ports;
+    const auto& existingCells = roadInventory->cells;
     const auto tail=[&](int x,int y,int direction,int z) {
         int reach=0;auto found=existingPorts.find({x-DX[direction],y-DY[direction],direction,z});
         for(int n=0;n<32 && found!=existingPorts.end();++n) {
@@ -575,7 +609,19 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             return count<=peakLimit;
         };
         for(const auto& p:added)if(!fitsDensity(p))return false;
-        for(const auto& p:existingCells)if(!fitsDensity(p))return false;
+        if (added.empty()) return true;
+        const auto [left,right] = std::minmax_element(added.begin(),added.end(),[](const auto& a,const auto& b) {
+            return std::get<0>(a) < std::get<0>(b);
+        });
+        const auto [top,bottom] = std::minmax_element(added.begin(),added.end(),[](const auto& a,const auto& b) {
+            return std::get<1>(a) < std::get<1>(b);
+        });
+        for (const auto& p : existingCells) {
+            const auto [x,y,z] = p;
+            if (x < std::get<0>(*left)-6 || x > std::get<0>(*right)+6
+                || y < std::get<1>(*top)-6 || y > std::get<1>(*bottom)+6) continue;
+            if (!fitsDensity(p)) return false;
+        }
         return true;
     };
     const auto portKey = [side](int x, int y, int direction, int datum) {
@@ -834,6 +880,8 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
     struct TailScore { int x, y; double penalty; };
     std::vector<TailScore> tailScores;
     tailScores.reserve(32);
+    std::vector<int> repeatedTiles(rhythmGroups.size());
+    std::vector<int> repeatedPairs(pieces.size());
     while(!open.empty() && visits<28000) {
         const int index=open.top().node;open.pop();const Node n=nodes[index];
         const uint64_t port = portKey(n.x,n.y,n.dir,n.datum);
@@ -926,6 +974,23 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             }
             if(!route.empty())break;
         }
+        // Every next tile uses the same short history. Measure it once
+        // per reached state, retaining the authored tile and pair costs.
+        std::fill(repeatedTiles.begin(),repeatedTiles.end(),0);
+        std::fill(repeatedPairs.begin(),repeatedPairs.end(),0);
+        const int last = n.stamp.piece;
+        int travel = 0;
+        for (int previous = index; previous >= 0 && travel <= 16; previous = nodes[previous].parent) {
+            const auto& before = nodes[previous];
+            const int art = before.stamp.piece;
+            if (art >= 0) {
+                ++repeatedTiles[pieces[art].rhythmGroup];
+                if (before.parent >= 0 && nodes[before.parent].stamp.piece == last) ++repeatedPairs[art];
+            }
+            if (before.parent < 0) break;
+            const auto& prior = nodes[before.parent];
+            travel += (std::max)(std::abs(before.x-prior.x),std::abs(before.y-prior.y));
+        }
         for(int id:entering[n.dir]) {
             const auto& p=pieces[id];
             for(int input=0;input<2;++input) {
@@ -936,9 +1001,8 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                 const int step=(std::max)(std::abs(x-n.x),std::abs(y-n.y));
                 const int run=b.dir==n.dir?n.run+step:step;
                 if(run>runLimit)continue;
-                const bool flexible=MapGenRoads::FlexibleAxis(p.tile,dirtRoadStraightIndex_)>=0;
-                const bool grade=p.tile>=dirtRoadSlopesIndex_ && p.tile<dirtRoadSlopesIndex_+8;
-                const int stiff=flexible || grade?0:n.stiff+1;
+                const bool grade=p.grade;
+                const int stiff=p.flexible || grade?0:n.stiff+1;
                 // Long chains of rigid diagonal/curve images would flatten
                 // the whole track. Leave regular native slope-sized strips
                 // for the subsequent shared-vertex terrain solve.
@@ -946,20 +1010,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
                 // Measure actual distance along this route. A cheap short
                 // strip or an ABAB
                 // bend must not win simply because its footprint is small.
-                int repeated=0,paired=0,travel=0,previous=index;
-                const int last=n.stamp.piece;
-                while(previous>=0 && travel<=16) {
-                    const auto& before=nodes[previous];
-                    if(before.stamp.piece>=0) {
-                        repeated+=pieces[before.stamp.piece].tile==p.tile;
-                        if(before.parent>=0 && before.stamp.piece==id
-                            && nodes[before.parent].stamp.piece==last)++paired;
-                    }
-                    if(before.parent<0)break;
-                    const auto& prior=nodes[before.parent];
-                    travel+=(std::max)(std::abs(before.x-prior.x),std::abs(before.y-prior.y));
-                    previous=before.parent;
-                }
+                const int repeated = repeatedTiles[p.rhythmGroup], paired = repeatedPairs[id];
                 if(!grade && repeated>=3)continue;
                 const double rhythmCost=grade?0:repeated*repeated*.65+paired*paired*1.4;
                 const int datum = stamp.z + b.z;

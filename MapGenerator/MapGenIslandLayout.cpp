@@ -2122,11 +2122,16 @@ int RandomMapGenerator::SourceIslandAt(XY at, int searchRadius) const
 
 bool RandomMapGenerator::AllowsIslandCrossing(XY first, XY last) const
 {
-    if (sourceIslandLabels_.empty() || config_.connectivity >= FullConnectivity) return true;
+    if (!HasRestrictedIslandCrossings()) return true;
     const int a = SourceIslandAt(first), b = SourceIslandAt(last);
     if (a && a == b) return true;
     if (!UsesIslandTeams() || !a || !b || islandTeamMasks_.empty()) return false;
     return (islandTeamMasks_[a] & islandTeamMasks_[b]) != 0;
+}
+
+bool RandomMapGenerator::HasRestrictedIslandCrossings() const
+{
+    return !sourceIslandLabels_.empty() && config_.connectivity < FullConnectivity;
 }
 
 bool RandomMapGenerator::UsesIslandTeams() const
@@ -2307,6 +2312,16 @@ bool RandomMapGenerator::PlanPrimaryIslandRelief(bool allowSmallerStartingAreas)
     std::vector<IslandRampCoast> rampCoasts;
     for (size_t group = 0; group < groups.size(); ++group) {
         const auto& islands = groups[group];
+        // A continent can be the shared mainland of most players. The
+        // primary-island kit packs every assigned start onto one crest.
+        // Keep the full mainland available for that group and let the
+        // regional cliff planner form its separate highlands around it.
+        if (config_.landType == RmLandType::Continent && std::any_of(islands.begin(),islands.end(),[&](int island) {
+            return playerCounts[island] >= 3 && 2*playerCounts[island] > config_.playerCount;
+        })) {
+            DiagLog("START-ISLAND-DRAW group=%zu islands=%zu shared-mainland=1",group,islands.size());
+            continue;
+        }
         const auto roll = StartingCliffRoll(group,slots.size(),seed);
         const bool chosen = ChoseStartingCliffs(roll);
         DiagLog("START-ISLAND-DRAW group=%zu islands=%zu roll=%u chosen=%d",group,islands.size(),roll%100,chosen);
@@ -2917,6 +2932,18 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
         // outlets. Recheck when style edits change a ramp or its crest.
         const auto ramps = MeasurePrimaryIslandRamps(trial,id);
         if (!fitsExits(ramps)) return {};
+        const auto contours = CliffDirectionRuns(trial,Check(trial));
+        if (std::any_of(contours.begin(),contours.end(),[&](const NativeDirectionRun& run) {
+            return std::any_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
+                const auto& piece = step.piece;
+                const auto& shape = trial.shapes.at(piece.tile);
+                return shape.kind == Kind::Ramp && std::any_of(shape.frames.begin(),shape.frames.end(),[&](const Frame& frame) {
+                    const auto old = coast.cells.find({piece.x+frame.x,piece.y+frame.y});
+                    return old == coast.cells.end() || old->second.tile != piece.tile
+                        || old->second.sub != frame.sub || old->second.level != piece.datum+frame.z;
+                });
+            });
+        })) return {};
         TerrainCells::Entries edits;
         for (const auto& entry : trial.cells) {
             const auto& old = coast.cells.at(entry.first);
@@ -3132,7 +3159,7 @@ RandomMapGenerator::PrimaryIslandDraft RandomMapGenerator::DraftPrimaryIslandRel
         Snapshot walls;
         {
             const Timing::Step measured(timing,ExistingWall);
-            walls = StagePrimaryIslandWalls(canvas,shape,id);
+            walls = StageCliffHeightfield(canvas,shape,id);
         }
         if (walls.cells.empty()) return {};
         int exits = 0;
@@ -3368,9 +3395,10 @@ void RandomMapGenerator::ReservePrimaryIslandRelief(const PrimaryIslandDraft& dr
         id,draft.center.first,draft.center.second,sourceIslandSizes_[id],draft.upperCells,draft.exits,wet);
 }
 
-Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
-    const std::vector<std::pair<MapCell*,int>>& heights, int island)
+Snapshot RandomMapGenerator::StageCliffHeightfield(const Snapshot& original,
+    const std::vector<std::pair<MapCell*,int>>& heights, int island,const std::set<XY>* editable)
 {
+    const auto writable = [&](XY at) { return editable ? editable->count(at) != 0 : SourceIslandAt(at,0) == island; };
     struct Saved { MapCell* cell; MapCell value; WorkCell work; XY at; };
     std::vector<Saved> saved;
     for (const auto& entry : original.cells) {
@@ -3390,8 +3418,8 @@ Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
     const auto stamps = cliffStamps_.size();
     const auto failures = cliffPieceFail_, fallbacks = cliffFallbackUsed_;
     const int previousIsland = std::exchange(draftingPrimaryIsland_,island);
-    // CliffPass can visit adjacent cells recursively. Enable only this
-    // island's editable ground so the dry wall cannot claim an apron.
+    // CliffPass can visit adjacent cells recursively. Enable only the
+    // ground that owns this heightfield, with the existing rim as context.
     std::vector<MapCell*> land;
     for (const auto& entry : saved) {
         const auto& planned = original.cells.at(entry.at);
@@ -3400,8 +3428,12 @@ Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
         entry.cell->Level = planned.level;
         entry.cell->SlopeIndex = static_cast<uint8_t>(planned.ramp);
         auto& active = WorkAt(entry.at.first,entry.at.second).Byte(74);
-        active = SourceIslandAt(entry.at,0) == island && IsPlaceholderTile(entry.cell)
-            && !planned.locked && !entry.cell->SlopeIndex;
+        active = writable(entry.at) && !planned.locked && !entry.cell->SlopeIndex;
+        if (active && editable) {
+            entry.cell->IsoTileTypeIndex = 0;
+            entry.cell->Height = 0;
+        }
+        active &= IsPlaceholderTile(entry.cell);
         if (active) land.push_back(entry.cell);
     }
     for (const auto& edit : heights) edit.first->Level = edit.second;
@@ -3416,6 +3448,8 @@ Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
         out.sub = cell.Height;
         out.level = cell.Level;
         out.ramp = cell.SlopeIndex;
+        if (editable && writable(entry.at) && !out.tile && out.level == entry.value.Level && !out.ramp)
+            out = original.cells.at(entry.at);
         *entry.cell = entry.value;
         WorkAt(entry.at.first,entry.at.second) = entry.work;
     }
@@ -3431,7 +3465,7 @@ Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
     // remains on its original tiles throughout this transaction.
     for (auto& cell : draft.cells) {
         const auto shape = draft.shapes.find(cell.second.tile);
-        if (SourceIslandAt(cell.first,0) != island || (shape != draft.shapes.end() && shape->second.kind != Kind::Cliff))
+        if (!writable(cell.first) || (shape != draft.shapes.end() && shape->second.kind != Kind::Cliff))
             cell.second.locked = true;
     }
     const auto previous = Check(original);
@@ -3440,7 +3474,7 @@ Snapshot RandomMapGenerator::StagePrimaryIslandWalls(const Snapshot& original,
     const auto proof = RepairRegionWindows(draft,128,8,RepairScope::Cliffs).after;
     if (!PreservesHardConstraints(original,draft,previous,proof)) {
         const auto issue = std::find_if(proof.issues.begin(),proof.issues.end(),[](const Issue& i) { return i.hard; });
-        DiagLog("PRIMARY-ISLAND-WALL rejected id=%d code=%s at=%d,%d",island,issue->code.c_str(),issue->x,issue->y);
+        DiagLog("CLIFF-FIELD rejected island=%d code=%s at=%d,%d",island,issue->code.c_str(),issue->x,issue->y);
         return {};
     }
     for (auto& cell : draft.cells) cell.second.locked = original.cells.at(cell.first).locked;
@@ -3933,7 +3967,7 @@ RandomMapGenerator::IslandBridgePlan RandomMapGenerator::SelectRequiredIslandBri
     }
     const auto proof = Check(elevated);
     if (proof.HardErrors()) return plan;
-    const auto survey = SurveyElevatedBridges(elevated,proof,false,true,plannedStarts);
+    const auto survey = SurveyElevatedBridges(elevated,proof.pieces,false,true,plannedStarts);
     for (const auto& span : survey.layouts) {
         const auto& first = survey.sites[span.a];
         const auto& last = survey.sites[span.b];
@@ -4267,10 +4301,14 @@ void RandomMapGenerator::PlaceRequiredIslandBridges(bool elevatedOnly, BridgeRep
     if (placedBridges_.size() != originalBridges) ProtectWoodBridgeLandings();
 }
 
-void RandomMapGenerator::AuditIslandConnections(const Snapshot& scene, std::vector<Issue>& issues) const
+void RandomMapGenerator::AuditIslandConnections(const Snapshot& scene, std::vector<Issue>& issues,
+    const WheelNetwork* repairableRoutes) const
 {
     if ((sourceIslandLabels_.empty() && !NeedsRequiredLandConnections()) || config_.editorSelection[0]) return;
-    const WheelNetwork routes(scene, OccupiedLandCells(scene),false,!NeedsInlandConnections());
+    std::optional<WheelNetwork> local;
+    const bool repairable = !NeedsInlandConnections();
+    const auto& routes = repairable && repairableRoutes ? *repairableRoutes
+        : local.emplace(scene,OccupiedLandCells(scene),false,repairable);
     const auto groups = IslandConnectionTargets(scene,routes);
     const char* missingLink = NeedsInlandConnections() ? "inland_land_link_missing"
         : sourceIslandLabels_.empty() ? "starting_team_link_missing" : "island_link_missing";

@@ -13,37 +13,6 @@
 
 namespace MapGenLandformOutline
 {
-    using Silhouette = std::vector<std::pair<int,int>>;
-
-    // Compare the occupied crest, independent of location, rotation and
-    // reflection. Preserve its scale: a genuinely larger island is a
-    // different footprint. A small centroid shift must not hide a copy.
-    inline bool RepeatsSilhouette(const Silhouette& shape, const Silhouette& prior)
-    {
-        const auto smaller = (std::min)(shape.size(), prior.size());
-        const auto larger = (std::max)(shape.size(), prior.size());
-        if (smaller < 8 || 100 * smaller < 76 * larger) return false;
-        const auto centroid = [](const Silhouette& points) {
-            std::pair<double,double> center{};
-            for (const auto [x,y] : points) { center.first += x; center.second += y; }
-            return std::pair{center.first / points.size(), center.second / points.size()};
-        };
-        const auto [cx,cy] = centroid(shape);
-        const auto [px,py] = centroid(prior);
-        const std::set<std::pair<int,int>> occupied(prior.begin(),prior.end());
-        for (bool swap : {false,true}) for (int sx : {-1,1}) for (int sy : {-1,1}) {
-            const double tx = px - sx * (swap ? cy : cx), ty = py - sy * (swap ? cx : cy);
-            for (int dx : {static_cast<int>(std::floor(tx)),static_cast<int>(std::ceil(tx))})
-                for (int dy : {static_cast<int>(std::floor(ty)),static_cast<int>(std::ceil(ty))}) {
-                    size_t overlap = 0;
-                    for (const auto [x,y] : shape)
-                        overlap += occupied.count({sx * (swap ? y : x) + dx,sy * (swap ? x : y) + dy});
-                    if (100 * overlap >= 76 * (shape.size() + prior.size() - overlap)) return true;
-                }
-        }
-        return false;
-    }
-
     // A shape made of grid edits cannot be scaled fractionally in every
     // cell. Keep a stable fraction of optional sites as the rate is lowered.
     inline bool WaveSite(uint32_t rank, double wave)

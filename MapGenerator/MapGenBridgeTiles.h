@@ -12,6 +12,19 @@ namespace MapGenBridgeTiles
     constexpr int ApproachRows(bool paved) { return paved ? 3 : 1; }
     constexpr int PavedPierOffset(bool alongX) { return alongX ? 6 : 11; }
     constexpr bool PavedPier(int offset) { return offset == PavedPierOffset(true) || offset == PavedPierOffset(false); }
+    // Ovrps10/15 are the isolated damaged supports visible beyond a break.
+    constexpr int BrokenPavedPierOffset(bool alongX) { return alongX ? 9 : 14; }
+    constexpr bool BrokenPavedPier(int offset, bool alongX)
+    {
+        return offset == BrokenPavedPierOffset(alongX) || offset == BrokenPavedPierOffset(alongX)+1;
+    }
+    // Native single-damage Ovrps08/09 and Ovrps13/14. Return the
+    // direction from the raised pier row towards its intact deck.
+    constexpr int PavedPierIntactSide(int offset, bool alongX)
+    {
+        const int base = PavedPierOffset(alongX);
+        return offset == base+1 ? 1 : offset == base+2 ? -1 : 0;
+    }
 
     // A wet head has low frames across the channel and at the two outside
     // corners of its middle row. The TMP marks them as rock, but all of

@@ -1185,12 +1185,17 @@ struct TerrainTests
         border.localSize = {2,5,16,14};
         const XY first{15,16}, last{16,15}, outside{15,15};
         for (const auto at : {first,last,outside}) border.cells[at] = {};
+        std::map<XY,Cell> paving(border.cells.begin(),border.cells.end());
         Check(!LandRouteParents(border,first).count(last) && LandTravelDistance(border,{first},{last},{},-1)<0
-            && WheelNetwork(border).Component(first) != WheelNetwork(border).Component(last),
+            && WheelNetwork(border).Component(first) != WheelNetwork(border).Component(last)
+            && !GroundRouteInFootprint(border,paving,first,last,{}),
             "a route through a cell outside the LocalSize top edge does not join players");
         border.cells[{16,16}] = {};
+        paving[{16,16}] = {};
         Check(LandRouteParents(border,first).count(last) && LandTravelDistance(border,{first},{last},{},-1)==2
-            && WheelNetwork(border).Component(first) == WheelNetwork(border).Component(last),
+            && WheelNetwork(border).Component(first) == WheelNetwork(border).Component(last)
+            && GroundRouteInFootprint(border,paving,first,last,{})
+            && !GroundRouteInFootprint(border,paving,first,last,{{16,16}}),
             "a detour inside LocalSize joins the same players in each route model");
     }
 
@@ -3041,6 +3046,39 @@ struct TerrainTests
         }),"the native ramp reaches the substantial lowered floor from the original plateau");
     }
 
+    void LargePlateauPond()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(987654u,0,100);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        cfg.connectivity = 100;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"the pond fixture has full native terrain art");
+        map->waterAmount_ = 50;
+        map->baseLevel_ = 0;
+        const int division = (map->size_.mapWidth+map->size_.mapHeight)/2;
+        ForCells(*map,[&](MapCell* c,int x,int y) {
+            c->IsoTileTypeIndex = c->Height = c->SlopeIndex = 0;
+            c->Level = 8;
+            c->OverlayTypeIndex = -1;
+            map->WorkAt(x,y) = WorkCell();
+            // One physical highland with two independently editable shelves.
+            if (x == division) map->protectedLandRouteCells_.emplace(x,y);
+        });
+        map->PlacePlateauBasins();
+        const auto terrain = map->CaptureTerrainConnections();
+        Check(CheckScene(terrain).HardErrors() == 0,"the large pond has legal wet walls and shoreline");
+        const auto water = LabelWaterSurface(terrain,4);
+        Check(std::count(water.begin(),water.end(),1) >= 300
+            && std::none_of(water.begin(),water.end(),[](int id) { return id > 1; }),
+            "one large wet basin serves the whole highland even when a reserved route splits the editable shelves");
+        Check(map->plateauPondWater_.size() >= 300,"paving receives the committed pond at its actual floor elevation");
+        for (const auto at : map->protectedLandRouteCells_)
+            if (at.first == division) Check(terrain.cells.at(at).level == 8,"the basin preserves the reserved route");
+    }
+
     void PlateauWidth()
     {
         auto map = std::make_unique<RandomMapGenerator>();
@@ -4469,6 +4507,12 @@ struct TerrainTests
         Check(!audit.HardErrors() && old.size()==2 && before==expectedPairs &&
             hasRun({284,477},{284,461},8.) && hasRun({291,454},{309,454},9.),
             "both physical ramp pairs and the 8- and 9-cell runs match the full pre-road snapshot");
+        RampFlankPairs surveyedPairs;
+        const auto surveyed = CliffDirectionRuns(scene,SurveyCliffContourImages(scene),&surveyedPairs);
+        Check(surveyedPairs == before && std::equal(old.begin(),old.end(),surveyed.begin(),surveyed.end(),
+            [](const NativeDirectionRun& a,const NativeDirectionRun& b) {
+                return std::tie(a.start,a.end,a.at,a.length,a.datum) == std::tie(b.start,b.end,b.at,b.length,b.datum);
+            }),"native contour inventory retains the full audit's ramp pairs and run order");
         map->RefineCliffContours(scene,audit,RandomMapGenerator::CliffContourPass::CliffDirection);
         const auto repairedAudit=MapGenConnections::Check(scene);
         Check(!repairedAudit.HardErrors(),"all native connections remain legal in the repaired crop");
@@ -5195,6 +5239,7 @@ struct TerrainTests
     #include "CoastalPerformanceTests.inl"
     #include "IslandSlopeBalanceTests.inl"
     #include "AuditStorageTests.inl"
+    #include "SharedResourceRefitTests.inl"
     #include "OrdinarySlopeWaterTests.inl"
     #include "NaturalCliffPreview.inl"
 
@@ -5615,6 +5660,84 @@ struct TerrainTests
             Check(HighwayNetworks(scene).size() == 1 && CheckScene(scene).HardErrors() == 0,
                 "both caps are replaced by a continuous legal junction");
         }
+
+        auto returned = flat;
+        const auto paint = [&](size_t slot,XY at) {
+            const auto& piece = MapGenHighways::Pieces[slot];
+            const int tile = MapGenHighways::TileFor(piece,road,end,map->pavedRoadSlopesIndex_);
+            for (const auto& part : returned.roadShapes.at(tile).frames)
+                returned.cells.at({at.first-piece.centerX+part.x,at.second-piece.centerY+part.y}) = {tile,part.sub,0};
+        };
+        Check(pave(returned,true,-7,13),"a straight native road supplies both sides of the loop fixture");
+        paint(5,center);
+        paint(5,{center.first+6,center.second});
+        paint(9,{center.first,center.second+6});
+        paint(12,{center.first+6,center.second+6});
+        for (int offset = 3; offset <= 4; ++offset) paint(0,{center.first+offset,center.second+6});
+        for (int offset = 2; offset <= 3; ++offset) paint(1,{center.first+6,center.second+offset});
+        for (int offset = 2; offset <= 4; ++offset) paint(1,{center.first,center.second+offset});
+        const auto returnProof = CheckScene(returned);
+        const bool legalPorts = std::none_of(returnProof.issues.begin(),returnProof.issues.end(),[](const Issue& issue) {
+            return issue.hard && issue.code != "highway_bend_spacing";
+        });
+        Check(legalPorts && HighwayNetworks(returned).size() == 1,
+            "the two tees and their U-shaped alternative have legal native ports");
+        Check(HighwaySpacingIssue(returned).code == "highway_return_loop",
+            "a short return between nearby tees is rejected even though the highway is connected");
+    }
+
+    void CentralHighwayConstruction()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(728351,0,100,0);
+        cfg.overrideMapWidth = 80;
+        cfg.overrideMapHeight = 120;
+        cfg.highwayDensity = cfg.connectivity = 100;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"the central route fixture initializes with native paving and slopes");
+        auto intent = map->DrawHighwayIntents().front();
+        intent.through = true;
+        const auto longitudinal = [&](int x,int y) { return intent.alongX ? x-intent.center.first : y-intent.center.second; };
+        ForCells(*map,[&](MapCell* cell,int x,int y) {
+            const int along = std::abs(longitudinal(x,y));
+            const int lane = intent.alongX ? y-intent.center.second : x-intent.center.first;
+            cell->IsoTileTypeIndex = cell->Height = cell->SlopeIndex = 0;
+            cell->Level = along >= 9 && along <= 28 && std::abs(lane) <= intent.width+10 ? 4 : 0;
+            cell->OverlayTypeIndex = -1;
+            cell->AltFlags = 0;
+            map->WorkAt(x,y) = WorkCell();
+        });
+        map->PlaceCliffs();
+        map->CorrectCliffTiles();
+        map->RepairCliffPieces();
+        map->ResolveTerrainSeams();
+        map->RepairTerrainConnections();
+        const auto before = map->CaptureTerrainConnections();
+        const auto proof = CheckScene(before);
+        Check(proof.HardErrors() == 0,"two native ridges enclose a valley across the selected center");
+        const auto survey = map->SurveyElevatedBridges(before,proof.pieces,true);
+        if (!map->PlacePlannedHighway(before,survey,nullptr,false,false,&intent)) {
+            Check(false,"the chosen route crosses both ridges and the intervening valley");
+            return;
+        }
+        const auto built = map->CaptureTerrainConnections();
+        int pavingSlopes = 0, dryCrest = 0;
+        std::array<bool,2> pavedCrests{};
+        for (const auto& [at,cell] : built.cells) {
+            pavingSlopes += cell.tile >= map->pavedRoadSlopesIndex_ && cell.tile < map->pavedRoadSlopesIndex_+4;
+            dryCrest += cell.level >= 4 && !built.roadShapes.count(cell.tile);
+            const int along = longitudinal(at.first,at.second);
+            if (std::abs(along) >= 12 && std::abs(along) <= 25 && cell.level == 4 && built.roadShapes.count(cell.tile))
+                pavedCrests[along > 0] = true;
+        }
+        Check(CheckScene(built).HardErrors() == 0 && HighwayNetworks(built).size() == 1
+            && pavedCrests[0] && pavedCrests[1] && pavingSlopes >= 24 && dryCrest > 1200,
+            "one legal highway crosses both native crests via grades while the surrounding walls stay raised");
+        Check(std::none_of(built.cells.begin(),built.cells.end(),[&](const auto& entry) {
+            const auto shape = built.roadShapes.find(entry.second.tile);
+            return shape != built.roadShapes.end() && shape->second.family == static_cast<int>(MapGenHighways::Family::End);
+        }),"the route crosses both ridges and leaves the map in both directions");
     }
 
     void HighwayBridgeMapExit()
@@ -5631,27 +5754,290 @@ struct TerrainTests
         art.frames.push_back({0,0,0,0,0,9});
         for (int x = 1; x <= 20; ++x) for (int y = 1; y <= 20; ++y)
             if (!OutsideMap(water,{x,y})) water.cells[{x,y}] = {322,0,2};
-        for (bool alongX : {true,false}) {
+        for (bool alongX : {true,false}) for (bool openFirst : {false,true}) {
             auto trial = water;
-            Check(StageElevatedDeck(trial,{10,10},alongX,10,2,true,false,true),
-                "a paved deck can end at the real map border with a clipped outer lane");
+            const int station = openFirst ? 1 : 10;
+            const XY first = alongX ? XY{station,10} : XY{10,station};
+            int painted = 0;
+            Check(StageElevatedDeck(trial,first,alongX,10,2,true,openFirst,!openFirst,&painted),
+                "a one-bank paved deck stops with a native break before the map border");
+            const XY broken = alongX ? XY{openFirst ? 11-painted : 9+painted,10}
+                : XY{10,openFirst ? 11-painted : 9+painted};
+            const auto art = MapGenBridgeTiles::HighDamage(alongX,true);
+            Check(painted == 8 && trial.cells.at(broken).overlayData == (openFirst ? art.farEnd : art.nearEnd),
+                "the open end uses the native break for each direction");
             Check(CheckScene(trial).Count("wood_bridge_head") == 1,
-                "the outside endpoint is legal and the inland end still needs a native head");
-            const XY last = alongX ? XY{19,10} : XY{10,19};
-            trial.cells.at(last) = water.cells.at(last);
+                "the offshore break is legal and the landward end still needs a native head");
+            trial.cells.at(broken).overlayData = MapGenBridgeTiles::IntactHighFrame(alongX);
             Check(CheckScene(trial).Count("wood_bridge_head") == 2,
-                "ending one station early does not count as leaving the map");
+                "missing open-sea rows without a native break still require a head");
             trial = water;
-            Check(!StageElevatedDeck(trial,{10,10},alongX,10,2,false,false,true),
+            Check(!StageElevatedDeck(trial,first,alongX,10,2,false,openFirst,!openFirst),
                 "a wooden bridge still requires a head at both ends");
         }
+    }
+
+    void HighwayScenicPierVariants()
+    {
+        using namespace MapGenConnections;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(317,0,0,55);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 80;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"native bridge pier fixture initializes");
+        auto water = map->CaptureTerrainConnections();
+        for (auto& [at,cell] : water.cells) cell = Cell{map->waterTileIndex_+8,0,0};
+        int allStanding = 0, allFootings = 0;
+        for (bool alongX : {true,false}) for (bool openFirst : {true,false}) {
+            auto trial = water;
+            trial.pierSeed = 42;
+            // Leave room for at least two detached 12–20 cell intervals
+            // while keeping each open terminus at the same physical edge.
+            const XY first = alongX ? XY{openFirst ? 21 : 76,100} : XY{100,openFirst ? 21 : 76};
+            Check(StageElevatedDeck(trial,first,alongX,65,0,true,openFirst,!openFirst),
+                "native decorative high deck fits each direction");
+            int standing = 0, footings = 0, overlay = 0;
+            XY wreckTop{-1,-1};
+            for (const auto& [at,cell] : trial.cells) {
+                const auto shape = trial.shapes.find(cell.tile);
+                if (shape == trial.shapes.end() || !shape->second.pavedBridge
+                    || !MapGenBridgeTiles::BrokenPavedPier(shape->second.slot-1,alongX)) continue;
+                if (shape->second.slot == MapGenBridgeTiles::BrokenPavedPierOffset(alongX)+1) ++standing;
+                else ++footings;
+                overlay += cell.overlay >= 0;
+                if (cell.level == 4) wreckTop = at;
+            }
+            allStanding += standing;
+            allFootings += footings;
+            Check(standing+footings >= 20 && overlay == 0,
+                "several detached piers extend towards all four map edges without deck overlays");
+            const auto proof = CheckScene(trial);
+            std::vector<int> stations;
+            for (const auto& p : proof.pieces) {
+                const auto& art = trial.shapes.at(p.tile);
+                if (p.complete && art.pavedBridge && art.slot >= MapGenBridgeTiles::PavedPierOffset(alongX)+1
+                    && art.slot <= MapGenBridgeTiles::BrokenPavedPierOffset(alongX)+2)
+                    stations.push_back(alongX ? p.x : p.y);
+            }
+            std::sort(stations.begin(),stations.end());
+            Check(std::adjacent_find(stations.begin(),stations.end(),[](int a,int b) { return b-a < 12; }) == stations.end(),
+                "standing and broken piers share the same minimum spacing");
+            Check(proof.Count("highway_bridge_pier_seam") == 0,
+                "each fitted pier has pavement on its intact faces");
+            Check(BridgeRepairSpans(trial).empty() && trial.bridgeRepairHuts.empty(),
+                "an isolated damaged support supplies no repair span or hut");
+            if (!trial.scenicHighwayDecks.empty() && wreckTop.first >= 0) for (bool repairable : {false,true}) {
+                const WheelNetwork travel(trial,{},false,repairable);
+                const int deck = travel.Component(*trial.scenicHighwayDecks.begin());
+                Check(deck >= 0 && travel.Component(wreckTop) != deck,
+                    "damaged support stays disconnected from the bridge even when repairable");
+            }
+        }
+        Check(allStanding >= 10 && allFootings >= 10,"the sampled exits include both forms of detached pier");
+        for (bool alongX : {true,false}) for (int intact : {-1,1}) {
+            auto trial = water;
+            const int slot = MapGenBridgeTiles::PavedPierOffset(alongX) + (intact > 0 ? 1 : 2) + 1;
+            const auto shape = std::find_if(trial.shapes.begin(),trial.shapes.end(),[&](const auto& e) {
+                return e.second.pavedBridge && e.second.slot == slot;
+            });
+            Check(shape != trial.shapes.end(),"native one-sided damaged support exists");
+            if (shape == trial.shapes.end()) continue;
+            const XY center{100,100};
+            const XY origin{center.first-2*!alongX,center.second-2*alongX};
+            for (const auto& frame : shape->second.frames)
+                trial.cells.at({origin.first+frame.x,origin.second+frame.y}) = Cell{shape->first,frame.sub,frame.z};
+            const auto row = [&](int side) -> XY {return {center.first+alongX*side,center.second+!alongX*side};};
+            for (int side : {-1,1}) {
+                auto& cell = trial.cells.at(row(side));
+                cell.overlay = MapGenBridgeTiles::HighOverlay(alongX,true);
+                cell.overlayData = MapGenBridgeTiles::IntactHighFrame(alongX);
+            }
+            for (bool repairable : {false,true}) {
+                const WheelNetwork travel(trial,{},false,repairable);
+                Check(travel.Component(row(intact)) >= 0 && travel.Component(row(-intact)) >= 0
+                    && travel.Component(row(intact)) != travel.Component(row(-intact)),
+                    "a damaged pier face blocks wheel and repairable travel");
+                Check(travel.Component(center) >= 0 && travel.Component(center) == travel.Component(row(intact)),
+                    "the intact face remains wheel-connected to its native pier");
+            }
+            Check(CheckScene(trial).Count("highway_bridge_pier_seam") > 0,
+                "the damaged side rejects a deck overlay");
+            trial.cells.at(row(-intact)).overlay = -1;
+            Check(CheckScene(trial).Count("highway_bridge_pier_seam") == 0,
+                "the intact side may meet a deck overlay");
+        }
+    }
+
+    void HighwayCoastMapExit()
+    {
+        using namespace MapGenConnections;
+        for (const bool elevated : {false,true}) {
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(317,0,0,55);
+            const int side = elevated ? 100 : 80;
+            cfg.overrideMapWidth = cfg.overrideMapHeight = side;
+            cfg.highwayDensity = 100;
+            cfg.connectivity = elevated ? 100 : 0;
+            LoadTheaterFixture(*map,0);
+            Check(map->GenerateMapBody(cfg),"the coastal road exit fixture initializes");
+            map->baseLevel_ = 0;
+            ForCells(*map,[&](MapCell* cell,int x,int y) {
+                const bool wet = y >= 124;
+                cell->IsoTileTypeIndex = wet ? map->waterTileIndex_+8 : 0;
+                cell->Height = cell->SlopeIndex = cell->Level = 0;
+                cell->OverlayTypeIndex = -1;
+                cell->AltFlags = 0;
+                auto& work = map->WorkAt(x,y);
+                work = WorkCell();
+                work.data[14] = wet ? 7 : 0;
+            });
+            Check(map->BuildWaterShore(7,0,true),"the water strip has native shore tiles");
+            map->PrepareWaterShores();
+            if (elevated) {
+                // This upper reach has its own dry cliff several rows back
+                // from the same low shore. It supplies a real high head.
+                ForCells(*map,[](MapCell* cell,int x,int y) {
+                    if (x >= 80 && x <= 124 && y >= 85 && y <= 116) cell->Level = 4;
+                });
+                map->PlaceCliffs();
+                map->CorrectCliffTiles();
+                map->RepairCliffPieces();
+                map->ResolveTerrainSeams();
+            }
+            map->RepairTerrainConnections();
+            if (elevated) {
+                // This wide sea lane has room beside its piers. A reservation
+                // for island separation must not suppress every support.
+                map->islandSeaLanes_.assign(map->GetWorkCellCount(),0);
+                ForCells(*map,[&](MapCell*,int x,int y) {
+                    if (y >= 124) map->islandSeaLanes_[x+map->size_.workSide*y] = 1;
+                });
+            }
+            auto scene = map->CaptureTerrainConnections();
+            const XY cap{105,116};
+            const int straight = map->pavedRoadsIndex_+1;
+            const int first = cap.second-8;
+            for (int station = first; station <= cap.second; ++station) {
+                const int tile = station == first ? map->pavedRoadEndsIndex_+1
+                    : station == cap.second ? map->pavedRoadEndsIndex_+3 : straight;
+                for (const auto& frame : scene.roadShapes.at(tile).frames)
+                    scene.cells.at({cap.first-1+frame.x,station+frame.y}) = Cell{tile,frame.sub,elevated ? 4 : 0};
+            }
+            const auto audit = CheckScene(scene);
+            Check(audit.HardErrors() == 0,"the original cap and coast are both legal");
+            map->ApplyTerrainConnectionChanges(scene);
+            const RandomMapGenerator::HighwayOpenEnd departure{cap,1,map->pavedRoadEndsIndex_+3};
+            const bool continued = elevated
+                ? map->ContinueHighwayOverWater(scene,map->SurveyElevatedBridges(scene,audit.pieces,true,false),departure)
+                : map->ContinueHighwayAlongOpenGround(scene,departure);
+            Check(continued,elevated ? "a native high head supplies an open elevated deck"
+                : "a single-bank low deck leaves the map even at zero connectivity");
+            if (!continued) continue;
+            const auto finished = map->CaptureTerrainConnections();
+            const int edge = 3*side-cap.first;
+            const auto deck = finished.cells.at({cap.first,edge}).overlay;
+            Check(finished.cells.at(cap).tile == straight && OutsideMap(finished,{cap.first,edge+1})
+                && (elevated ? deck < 0 : MapGenBridgeTiles::IntactLowDeck(deck,false,true)),
+                "the bridge replaces the land cap and leaves the planned water gap when elevated");
+            if (elevated) {
+                int rows = 0, broken = 0, piers = 0, wrecks = 0;
+                for (int y = cap.second+3; y <= edge; ++y) {
+                    const XY at{cap.first,y};
+                    const auto& cell = finished.cells.at(at);
+                    const auto terminal = ScenicBridgeEndAt(finished,at);
+                    broken += terminal && !terminal->alongX && terminal->outward == 1;
+                    const auto shape = finished.shapes.find(cell.tile);
+                    const bool pier = cell.overlay < 0 && shape != finished.shapes.end() && shape->second.pavedBridge
+                        && shape->second.slot == MapGenBridgeTiles::PavedPierOffset(false)+1;
+                    piers += pier;
+                    wrecks += shape != finished.shapes.end() && shape->second.pavedBridge
+                        && MapGenBridgeTiles::BrokenPavedPier(shape->second.slot-1,false);
+                    rows += cell.overlay == MapGenBridgeTiles::PavedHighY || pier || terminal.has_value();
+                }
+                Check(rows >= 10 && broken == 1,"the scenic deck has a substantial approach and one native broken end");
+                Check(piers >= 1,"a long offshore approach has a native pier below the intact deck");
+                Check(wrecks >= 1,"an isolated native damaged pier remains beyond the broken deck");
+            }
+            Check(BridgeRepairEnds(finished).size() == 1 && BridgeRepairSpans(finished).empty()
+                && finished.bridgeRepairHuts.empty() && map->placedBridges_.empty(),
+                "the decorative exit has one land head and no repair span or huts");
+            Check(CheckScene(finished).HardErrors() == 0,"all native approaches and coast seams still close");
+        }
+    }
+
+    void PavedLowBridgeTravelBenefit()
+    {
+        using namespace MapGenConnections;
+        using namespace MapGenBridgeTiles;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(912,0,0,0);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 100;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"the paved low bridge fixture initializes");
+        const auto native = map->CaptureTerrainConnections();
+        auto dry = Crop(native,79,80,127,120);
+        for (auto& [at,cell] : dry.cells) cell = {0,0,0};
+        constexpr int Length = 7;
+        for (int station = 0; station <= Length; ++station) for (int lane = -1; lane <= 1; ++lane) {
+            auto& cell = dry.cells.at({100+station,100+lane});
+            cell.overlay = LowOverlay(true,100,station,Length,true);
+            cell.overlayData = lane+1;
+        }
+        const auto measure = [&](int halfWidth) {
+            auto bay = dry;
+            for (int x = 101; x <= 106; ++x) for (int y = 100-halfWidth; halfWidth >= 0 && y <= 100+halfWidth; ++y)
+                bay.cells.at({x,y}).tile = map->waterTileIndex_+8;
+            return MeasurePavedLowBridge(bay,{100,100},{107,100});
+        };
+        const auto dryCrossing = measure(-1), shortDetour = measure(6), longDetour = measure(7);
+        Check(dryCrossing.crossing == 9 && dryCrossing.nearbyDetour == 9 && !dryCrossing.WorthBuilding(),
+            "a deck above dry ground saves zero wheel steps");
+        Check(shortDetour.crossing == 9 && shortDetour.nearbyDetour == 23 && !shortDetour.WorthBuilding(),
+            "a detour of fourteen extra wheel steps takes the road inland");
+        Check(longDetour.crossing == 9 && longDetour.nearbyDetour == 25 && longDetour.WorthBuilding(),
+            "a detour sixteen wheel steps longer admits the native bridge");
+    }
+
+    void LowWoodBridgeBenefitAfterPaving()
+    {
+        using namespace MapGenConnections;
+        using namespace MapGenBridgeTiles;
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(912,0,0,100);
+        cfg.overrideMapWidth = cfg.overrideMapHeight = 100;
+        cfg.highwayDensity = 100;
+        LoadTheaterFixture(*map,0);
+        Check(map->GenerateMapBody(cfg),"the bridge benefit fixture initializes");
+        ForCells(*map,[&](MapCell* cell,int x,int) {
+            cell->IsoTileTypeIndex = x > 100 && x < 121 ? map->waterTileIndex_+8 : 0;
+            cell->Height = cell->SlopeIndex = cell->Level = 0;
+            cell->OverlayTypeIndex = -1;
+            cell->AltFlags = 0;
+        });
+        for (int center : {100,104,122}) {
+            for (int row = 0; row <= 21; ++row) for (int lane = 0; lane < 3; ++lane) {
+                auto* cell = map->GetCellAt(100+row,center-1+lane);
+                cell->OverlayTypeIndex = LowOverlay(true,100,row,21,center == 100);
+                cell->OverlayData = static_cast<uint8_t>(lane);
+            }
+            map->RecordBridge(100,center-1,1,0,21);
+        }
+        map->RecheckLowWoodBridgeBenefits();
+        const auto scene = map->CaptureTerrainConnections();
+        Check(BridgeRepairSpans(scene).size() == 2 && scene.cells.at({104,104}).overlay == -1,
+            "a parallel wooden deck is released when paving supplies nearly the same trip");
+        Check(Low(scene.cells.at({104,122}).overlay) && PavedLow(scene.cells.at({104,100}).overlay),
+            "a useful distant wooden shortcut and the paved crossing both survive");
+        const WheelNetwork travel(scene,map->OccupiedLandCells(scene),true,false);
+        Check(travel.DistanceAt(travel.RoutesFrom({99,104}),{122,104}) == 29,
+            "default wheels reach the opposite bank through the intact replacement");
     }
 
     void DecorativeElevatedBridge()
     {
         using namespace MapGenConnections;
         using namespace MapGenBridgeTiles;
-        for (bool alongX : {true,false}) {
+        for (bool alongX : {true,false}) for (int length : {18,44,70,MapGenWoodBridges::DecorativeSpanMaximum}) {
             Snapshot water;
             const auto at = [alongX](int station,int lane) -> XY {
                 return alongX ? XY{station,lane} : XY{lane,station};
@@ -5662,11 +6048,12 @@ struct TerrainTests
             wet.kind = Kind::Water;
             wet.width = wet.height = 1;
             wet.frames.push_back({0,0,0,0,0,9});
-            for (int s = 4; s <= 32; ++s) for (int lane = 14; lane <= 18; ++lane)
-                water.cells[at(s,lane)] = s >= 9 && s <= 26 ? Cell{322} : Cell{0,0,4};
+            const int farShore = 9+length, farRoad = farShore+2;
+            for (int s = 4; s <= farRoad+3; ++s) for (int lane = 14; lane <= 18; ++lane)
+                water.cells[at(s,lane)] = s >= 9 && s < farShore ? Cell{322} : Cell{0,0,4};
             auto& road = water.roadShapes[293];
             road.straightPavement = true;
-            for (const int station : {6,29}) water.cells.at(at(station,16)) = Cell{293,0,4};
+            for (const int station : {6,farRoad}) water.cells.at(at(station,16)) = Cell{293,0,4};
             const auto head = [&](int tile,int slot,int station) {
                 auto& art = water.shapes[tile];
                 art.tile = tile;
@@ -5678,19 +6065,30 @@ struct TerrainTests
                 water.cells.at(at(station,14)) = Cell{tile,0,4};
             };
             head(278,alongX ? 1 : 4,7);
-            head(279,alongX ? 3 : 6,27);
+            head(279,alongX ? 3 : 6,farShore);
             auto intact = water;
-            Check(StageElevatedDeck(intact,at(9,16),alongX,18,0,true),"the fixture accepts a full elevated deck");
-            auto broken = intact;
-            broken.cells.at(at(17,16)).overlay = -1;
-            Check(CheckScene(broken).Count("wood_bridge_head") > 0,"one missing row remains a hard bridge error");
-            Check(StageDecorativeElevatedDeck(water,at(9,16),alongX,18,0),"the same banks accept two separate intact scenery stubs");
+            const bool single = length <= MapGenWoodBridges::MaxOverlayCells;
+            Check(StageElevatedDeck(intact,at(9,16),alongX,length,0,true) == single,"functional decks respect the native span limit");
+            if (single) {
+                intact.cells.at(at(17,16)).overlay = -1;
+                Check(CheckScene(intact).Count("wood_bridge_head") > 0,"one missing row remains a hard bridge error");
+            }
+            Check(StageDecorativeElevatedDeck(water,at(9,16),alongX,length,0),"each shore accepts its own broken scenery span");
+            water.scenicHighwayDecks.clear(); // A saved YRM retains its native art and huts, not working reservations.
             Check(CheckScene(water).Count("wood_bridge_head") == 0 && BridgeRepairSpans(water).empty(),
-                "both stubs have native approaches and supply no repair span");
-            for (bool repairable : {false,true}) {
-                const WheelNetwork travel(water,{},false,repairable);
-                const int entry = travel.Component(at(6,16)), exit = travel.Component(at(29,16));
-                Check(entry >= 0 && exit >= 0 && entry != exit,"the gap leaves both banks separate in either travel graph");
+                "both stubs have native approaches and the scenery supplies no repair hut sites");
+            const auto damage = HighDamage(alongX,true);
+            const int overlay = HighOverlay(alongX,true);
+            const auto count = [&](int frame) {
+                return std::count_if(water.cells.begin(),water.cells.end(),[&](const auto& item) {
+                    return item.second.overlay == overlay && item.second.overlayData == frame;
+                });
+            };
+            Check(count(damage.nearEnd) == 1 && count(damage.farEnd) == 1,"both sides use their native broken end overlays");
+            for (const bool repaired : {false,true}) {
+                const WheelNetwork travel(water,{},repaired,false);
+                const int entry = travel.Component(at(6,16)), exit = travel.Component(at(farRoad,16));
+                Check(entry >= 0 && exit >= 0 && entry != exit,"both native banks stay apart even on the repair network");
             }
         }
     }
@@ -5699,9 +6097,9 @@ struct TerrainTests
     {
         using namespace MapGenConnections;
         using namespace MapGenWoodBridges;
-        const auto verify = [&](RandomMapGenerator& generator, XY a, XY b, int from, int to, int bends) {
+        const auto verify = [&](RandomMapGenerator& generator, XY a, XY b, int from, int to, int bends, size_t spanCount = 2) {
             const auto original = generator.CaptureTerrainConnections();
-            const auto survey = generator.SurveyElevatedBridges(original,CheckScene(original),true,false);
+            const auto survey = generator.SurveyElevatedBridges(original,CheckScene(original).pieces,true,false);
             const auto headAt = [&](XY at,int direction) -> const RandomMapGenerator::ElevatedBridgeSite* {
                 const auto head = std::find_if(survey.sites.begin(),survey.sites.end(),[&](const auto& site) {
                     return site.direction == direction
@@ -5713,7 +6111,7 @@ struct TerrainTests
             Check(first && last, "both endpoints are surveyed native bridge mouths");
             if (!first || !last) return;
             Snapshot staged;
-            std::array<XY,2> centers{};
+            std::vector<XY> centers;
             const bool fitted = generator.StageDryValleyRelay(original,*first,*last,-1,staged,centers);
             Check(fitted, "the valley between the fixed native bridge mouths fits the relay");
             if (!fitted) return;
@@ -5747,8 +6145,23 @@ struct TerrainTests
             const auto crossing = FindBalancedHighway(staged,true);
             Check(crossing.Balanced() && crossing.bends == bends, "the connected relay uses the required number of bends");
             const auto spans = BridgeRepairSpans(staged);
-            Check(spans.size() == 2, "the fixed valley uses two distinct elevated spans");
-            Check(CheckScene(staged).HardErrors() == 0, "the paired spans, relay platform and outside approaches close together");
+            const auto hardErrors = CheckScene(staged).HardErrors();
+            Check(spans.size() == spanCount, "the fixed valley uses the required number of distinct elevated spans");
+            Check(hardErrors == 0, "the spans, relay platforms and outside approaches close together");
+            wchar_t path[32768]{};
+            if (spanCount == 3) {
+                std::printf("HIGHWAY-WIDE-OFFSET spans=%zu bends=%d hard=%d\n",spans.size(),crossing.bends,hardErrors);
+            }
+            if (spanCount == 3 && GetEnvironmentVariableW(L"RMG_CAPTURE_VALLEY_CHOICES",path,32768)) {
+                generator.ApplyTerrainConnectionChanges(staged);
+                for (const auto& [at,c] : staged.cells) {
+                    auto* cell = generator.GetCellAt(at.first,at.second);
+                    cell->OverlayTypeIndex = c.overlay;
+                    cell->OverlayData = static_cast<uint8_t>(c.overlayData);
+                }
+                generator.outputDir_ = std::filesystem::path(path).wstring()+L"/";
+                generator.SaveContourStage(L"wide-valley-offset-");
+            }
         };
         auto map = std::make_unique<RandomMapGenerator>();
         auto cfg = Config(317);
@@ -5760,9 +6173,11 @@ struct TerrainTests
         LoadTheaterFixture(*map,0);
         Check(map->GenerateMapBody(cfg), "the dry highway relay fixture initializes");
         map->baseLevel_ = 4;
+        // The straight fixture fits inside the native length limit. Its
+        // two banks need only one deck. The offset fixtures below need a relay.
         ForCells(*map,[&](MapCell* cell,int x,int y) {
             cell->IsoTileTypeIndex = cell->Height = cell->SlopeIndex = 0;
-            cell->Level = x >= 77 && x <= 122 && y >= 72 && y <= 128 ? 0 : 4;
+            cell->Level = x >= 77 && x <= 105 && y >= 72 && y <= 128 ? 0 : 4;
             cell->OverlayTypeIndex = -1;
             cell->AltFlags = 0;
             map->WorkAt(x,y) = WorkCell();
@@ -5773,15 +6188,24 @@ struct TerrainTests
         map->FillGreenPlaceholders();
         map->RepairTerrainConnections();
         Check(map->AuditTerrainConnections().HardErrors() == 0, "the dry valley has complete native walls");
-        verify(*map,{76,100},{123,100},0,1,0);
+        verify(*map,{76,100},{106,100},0,1,0,1);
 
-        for (const bool offset : {false,true}) {
+        enum RelayGeometry { Perpendicular, ParallelOffset, WideOffset };
+        for (const auto geometry : {Perpendicular,ParallelOffset,WideOffset}) {
+            const bool wide = geometry == WideOffset;
+            const bool offset = geometry != Perpendicular;
             auto bent = std::make_unique<RandomMapGenerator>();
+            auto bentCfg = cfg;
+            if (wide) {
+                bentCfg.overrideMapWidth = 120;
+                bentCfg.overrideMapHeight = 140;
+                bentCfg.highwayDensity = 100;
+            }
             LoadTheaterFixture(*bent,0);
-            Check(bent->GenerateMapBody(cfg), "the bent dry relay fixture initializes");
-            bent->baseLevel_ = 4;
-            const int west = offset ? 75 : 96, east = offset ? 132 : 155;
-            const int north = offset ? 72 : 106, south = offset ? 138 : 154;
+            Check(bent->GenerateMapBody(bentCfg), "the bent dry relay fixture initializes");
+            bent->baseLevel_ = wide ? 0 : 4;
+            const int west = wide ? 83 : offset ? 75 : 96, east = wide ? 176 : offset ? 132 : 155;
+            const int north = wide ? 88 : offset ? 72 : 106, south = wide ? 172 : offset ? 138 : 154;
             const auto inValley = [&](int x,int y) { return x >= west && x <= east && y >= north && y <= south; };
             ForCells(*bent,[&](MapCell* cell,int x,int y) {
                 cell->IsoTileTypeIndex = cell->Height = cell->SlopeIndex = 0;
@@ -5796,6 +6220,12 @@ struct TerrainTests
             bent->FillGreenPlaceholders();
             bent->RepairTerrainConnections();
             Check(bent->AuditTerrainConnections().HardErrors() == 0, "the existing valley walls close before the highway scan");
+            if (wide) {
+                // Both bends must be carried by relay terrain across a gap
+                // wider than the old two-deck fit, with a ten-cell offset.
+                verify(*bent,{82,120},{177,130},0,1,2,3);
+                continue;
+            }
             // Leave only the two independent natural bank approaches. The
             // second one is orthogonal, or parallel with a lateral offset.
             ForCells(*bent,[&](MapCell*,int x,int y) {
@@ -5806,6 +6236,129 @@ struct TerrainTests
             });
             if (offset) verify(*bent,{74,91},{133,114},0,1,2);
             else verify(*bent,{95,126},{136,105},0,2,1);
+        }
+    }
+
+    void HighwayViaductFromFlatGround()
+    {
+        using namespace MapGenConnections;
+        for (bool alongX : {true,false}) {
+            auto map = std::make_unique<RandomMapGenerator>();
+            auto cfg = Config(317,0,0,0);
+            cfg.landType = RmLandType::Inland;
+            cfg.overrideMapWidth = cfg.overrideMapHeight = 120;
+            cfg.highwayDensity = cfg.connectivity = 100;
+            LoadTheaterFixture(*map,0);
+            if (!map->GenerateMapBody(cfg)) {
+                Check(false,"the flat viaduct map initializes");
+                continue;
+            }
+            map->baseLevel_ = 2;
+            ForCells(*map,[&](MapCell* cell,int x,int y) {
+                cell->IsoTileTypeIndex = cell->Height = cell->SlopeIndex = 0;
+                cell->Level = 2;
+                cell->OverlayTypeIndex = -1;
+                cell->AltFlags = 0;
+                map->WorkAt(x,y) = WorkCell();
+            });
+            const auto terrain = map->CaptureTerrainConnections();
+            const auto before = CheckScene(terrain);
+            const auto survey = map->SurveyElevatedBridges(terrain,before.pieces,true);
+            Check(before.HardErrors() == 0 && survey.sites.empty(),"both ends start on flat dry land without a native bridgehead");
+            const RandomMapGenerator::HighwayIntent intent{{120,120},alongX,14,true};
+            const auto previousBridges = map->placedBridges_.size();
+            const auto previousGuides = map->elevatedHighwayGuides_.size();
+            const auto previousAprons = map->protectedLandRouteCells_;
+            RandomMapGenerator::HighwayConstruction construction;
+            if (!map->PlacePlannedHighway(terrain,survey,nullptr,false,false,&intent,false,nullptr,nullptr,&construction)) {
+                Check(false,"the central planner builds a raised through route");
+                continue;
+            }
+            const auto unchanged = map->CaptureTerrainConnections();
+            Check(std::all_of(terrain.cells.begin(),terrain.cells.end(),[&](const auto& entry) {
+                const auto& a = entry.second;
+                const auto& b = unchanged.cells.at(entry.first);
+                return std::tie(a.tile,a.sub,a.level,a.ramp,a.overlay,a.overlayData)
+                    == std::tie(b.tile,b.sub,b.level,b.ramp,b.overlay,b.overlayData);
+            }) && map->placedBridges_.size() == previousBridges && map->elevatedHighwayGuides_.size() == previousGuides
+                && map->protectedLandRouteCells_ == previousAprons
+                && !construction.bridges.empty(),"drafting the complete viaduct leaves the map and bridge records alone");
+            map->PublishHighwayConstruction(std::move(construction));
+            const auto finished = map->CaptureTerrainConnections();
+            const auto decks = BridgeRepairSpans(finished);
+            int slopes = 0;
+            for (const auto& [at,cell] : finished.cells)
+                slopes += MapGenHighways::InSet(cell.tile,map->pavedRoadSlopesIndex_,4);
+            Check(decks.size() >= 2 && slopes == 24,"the viaduct has multiple dry decks and two full three-lane grades");
+            const WheelNetwork wheels(finished,{},false,false);
+            const auto networks = HighwayNetworks(finished);
+            Check(networks.size() == 1 && !networks.front().empty()
+                && std::all_of(networks.front().begin(),networks.front().end(),[&](XY at) {
+                    return wheels.Component(at) >= 0 && wheels.Component(at) == wheels.Component(networks.front().front());
+                }),"the raised route and both grades belong to the same playable road network");
+            Check(CheckScene(finished).HardErrors() == 0,"the fitted banks, dry bridges and intermediate cliffs have no hard seam error");
+        }
+    }
+
+    void WideDryHighwayValleyChoice()
+    {
+        using namespace MapGenConnections;
+        auto cfg = Config(317,0,100,0);
+        cfg.overrideMapWidth = 120;
+        cfg.overrideMapHeight = 140;
+        cfg.highwayDensity = cfg.connectivity = 100;
+        const XY first{82,130}, last{177,130};
+        std::vector<XY> groundRoad;
+        for (bool relay : {false,true}) {
+            auto map = std::make_unique<RandomMapGenerator>();
+            LoadTheaterFixture(*map,0);
+            Check(map->GenerateMapBody(cfg),"both choices start on the same wide native valley");
+            map->baseLevel_ = 0;
+            ForCells(*map,[&](MapCell* cell,int x,int y) {
+                cell->IsoTileTypeIndex = cell->Height = cell->SlopeIndex = 0;
+                cell->Level = x > first.first && x < last.first && y >= 88 && y <= 172 ? 0 : 4;
+                cell->OverlayTypeIndex = -1;
+                cell->AltFlags = 0;
+                map->WorkAt(x,y) = WorkCell();
+            });
+            map->PlaceCliffs();
+            map->CorrectCliffTiles();
+            map->RepairCliffPieces();
+            map->FillGreenPlaceholders();
+            map->RepairTerrainConnections();
+            auto terrain = map->CaptureTerrainConnections();
+            for (auto& [at,cell] : terrain.cells)
+                if (std::abs(at.second-130) > (at.first < 62 || at.first > 196 ? 1 : 15)) cell.locked = true;
+            const auto before = CheckScene(terrain);
+            Check(before.HardErrors() == 0,"the wide lowland and native banks close before highway work");
+            const auto survey = map->SurveyElevatedBridges(terrain,before.pieces,true);
+            for (uint32_t seed = 1; seed < 100; ++seed) {
+                const auto salt = map->CoordHash(last.first,last.second,seed ^ 0x4D1A95u);
+                if ((map->CoordHash(first.first,first.second,salt)%3 == 0) != relay) continue;
+                map->config_.mapRngSeed = seed;
+                break;
+            }
+            Check(map->PlacePlannedHighway(terrain,survey,nullptr,false,true),"the main highway crosses the entire wide valley");
+            const auto finished = map->CaptureTerrainConnections();
+            const auto road = FindBalancedHighway(finished,true);
+            Check(road.Balanced() && road.bends == 0 && HighwayNetworks(finished).size() == 1,
+                "each wide-valley choice leaves one continuous through road");
+            if (!relay) groundRoad = road.centerline;
+            else Check(groundRoad == road.centerline,"both choices cross the same valley alignment");
+            const auto bridges = BridgeRepairSpans(finished);
+            Check(bridges.size() == (relay ? 3u : 0u),"the seeds choose either two ramps or three distinct bridge decks");
+            int slopes = 0;
+            for (const auto& [at,c] : finished.cells)
+                slopes += MapGenHighways::InSet(c.tile,map->pavedRoadSlopesIndex_,4);
+            Check(slopes == (relay ? 0 : 24),"ground traffic uses a complete four-row incline on each bank");
+            Check(CheckScene(finished).HardErrors() == 0,"the complete dry-valley construction passes native validation");
+            std::printf("HIGHWAY-WIDE-VALLEY seed=%u bridges=%zu paved-slope-cells=%d\n",
+                map->config_.mapRngSeed,bridges.size(),slopes);
+            wchar_t path[32768]{};
+            if (GetEnvironmentVariableW(L"RMG_CAPTURE_VALLEY_CHOICES",path,32768)) {
+                map->outputDir_ = std::filesystem::path(path).wstring()+L"/";
+                map->SaveContourStage(relay ? L"wide-valley-bridges-" : L"wide-valley-slopes-");
+            }
         }
     }
 
@@ -5845,7 +6398,7 @@ struct TerrainTests
             }
             const auto before = CheckScene(terrain);
             Check(before.HardErrors() == 0,"the common valley and outside approaches are initially valid");
-            const auto survey = map->SurveyElevatedBridges(terrain,before,true);
+            const auto survey = map->SurveyElevatedBridges(terrain,before.pieces,true);
             for (uint32_t seed = 1; seed < 100; ++seed) {
                 const auto salt = map->CoordHash(123,100,seed ^ 0x4D1A95u);
                 if ((map->CoordHash(76,100,salt)%3 == 0) != seededRelay) continue;
@@ -6030,6 +6583,53 @@ struct TerrainTests
             && std::any_of(joined.cells.begin(),joined.cells.end(),[&](const auto& entry) {
                 return entry.first.second == 90 && entry.second.tile == map->pavedRoadsIndex_+5;
             }), "a near cap reaches a shifted tee without cutting any frame out of the original elbow");
+
+        clear();
+        road(true,90,86,125);
+        road(false,90,92,125);
+        const auto stamp = [&](int tile,XY origin) {
+            for (const auto& frame : blank.roadShapes.at(tile).frames) {
+                auto* cell = map->GetCellAt(origin.first+frame.x,origin.second+frame.y);
+                cell->IsoTileTypeIndex = tile;
+                cell->Height = static_cast<uint8_t>(frame.sub);
+            }
+        };
+        stamp(map->pavedRoadsIndex_,{86,89});
+        stamp(map->pavedRoadsIndex_+1,{89,92});
+        stamp(map->pavedRoadsIndex_+5,{89,89});
+        const auto withSpur = map->CaptureTerrainConnections();
+        const auto spurs = ShortHighwaySideRoads(withSpur,ShortHighwayBranchLimit(withSpur));
+        Check(spurs.size() == 1 && spurs.front().approach.size() == 4 && spurs.front().junction == XY{90,90},
+            "a short branch ending in a straight TMP is found through reciprocal pavement ports");
+        map->PruneShortHighways();
+        joined = map->CaptureTerrainConnections();
+        Check(connected() && joined.cells.at({86,90}).tile == 0 && joined.cells.at({90,90}).tile == map->pavedRoadsIndex_+13,
+            "retracting a short branch changes the tee to a native elbow on the surviving arms");
+
+        clear();
+        road(false,90,65,135);
+        const int local = ShortHighwayBranchLimit(blank);
+        const int close = 95 + local;
+        const int west = 90 - local/2 - 1;
+        stamp(map->pavedRoadsIndex_+6,{89,94});
+        stamp(map->pavedRoadsIndex_+6,{89,close-1});
+        stamp(map->pavedRoadsIndex_+13,{west-1,94});
+        stamp(map->pavedRoadsIndex_+9,{west-1,close-1});
+        for (int y = 98; y <= close-2; ++y) stamp(map->pavedRoadsIndex_+1,{west-1,y});
+        for (int x = west+2; x <= 88; ++x) stamp(map->pavedRoadsIndex_,{x,94});
+        for (int x = west+3; x <= 88; ++x) stamp(map->pavedRoadsIndex_,{x,close-1});
+        const auto withDetour = map->CaptureTerrainConnections();
+        const auto loops = ShortHighwayLoopArms(withDetour);
+        const auto detourProof = CheckScene(withDetour);
+        const bool legalDetourPorts = std::none_of(detourProof.issues.begin(),detourProof.issues.end(),[](const Issue& issue) {
+            return issue.hard && issue.code != "highway_bend_spacing";
+        });
+        Check(legalDetourPorts && !loops.empty() && loops.front().perimeter > 2*local,
+            "a local bypass is redundant when a short direct road joins the same junctions");
+        map->PruneShortHighways();
+        joined = map->CaptureTerrainConnections();
+        Check(connected() && ShortHighwayLoopArms(joined).empty() && joined.cells.at({90,95}).tile == map->pavedRoadsIndex_+1,
+            "the redundant bypass is removed and its short direct link remains paved");
 
         clear();
         road(true,90,55,80);
@@ -6851,13 +7451,21 @@ struct TerrainTests
         covered->OverlayTypeIndex = 0;
         covered->OverlayData = 4;
 
-        std::set<MapGenConnections::XY> reserved{{rampSeed.X, rampSeed.Y - 1}};
+        std::set<MapGenConnections::XY> reserved;
+        ForCells(*map,[&](MapCell*,int x,int y) {
+            if (y%3 == 0) reserved.emplace(x,y);
+        });
         auto settings = map->GetSettings();
         settings.MinTiberium = settings.MaxTiberium = 1375;
         map->SetSettings(settings);
         map->AddTiberium(&reserved);
-        Check(map->GetCellAt(rampSeed.X, rampSeed.Y - 1)->OverlayTypeIndex < 0,
-              "an explicit land route reservation stays clear of minerals");
+        Check(std::any_of(reserved.begin(),reserved.end(),[&](const auto at) {
+                  return MapGenOre::OverlayKind(map->GetCellAt(at.first,at.second)->OverlayTypeIndex)
+                      != MapGenOre::Kind::None;
+              }),"driveable minerals can cross the travel marking");
+        Check(std::none_of(map->terrainObjects_.begin(),map->terrainObjects_.end(),[&](const auto& object) {
+                  return reserved.count({object.coords.X,object.coords.Y}) != 0;
+              }),"blocking mineral objects stay off all protected travel cells");
         Check(ramp->OverlayTypeIndex < 0, "a settled ramp stays clear of minerals");
         Check(covered->OverlayTypeIndex == 0 && covered->OverlayData == 4,
               "resource placement preserves an existing non-ore overlay");
@@ -8116,10 +8724,27 @@ struct TerrainTests
         *cliff = original;
         const auto bridgeCount = map->SurveyLowBridges().size();
         Check(bridgeCount > 0, "the 99-cell island has geometrically valid bridge candidates");
+        const RandomMapGenerator::HighwayOpenEnd departure{{x+1,y},0,map->pavedRoadEndsIndex_};
+        constexpr auto paved = RandomMapGenerator::LowBridgeApproach::Paved;
+        const auto key = [](const auto& site) {
+            return std::make_tuple(site.x,site.y,site.dx,site.dy,site.length,site.level);
+        };
+        std::vector<std::tuple<int,int,int,int,int,int>> separate, shared;
+        for (int lane=-2; lane<=2; ++lane) {
+            auto shifted = departure;
+            shifted.at.second += lane;
+            for (const auto& site : map->SurveyLowBridges(true,paved,&scene,nullptr,&shifted))
+                separate.push_back(key(site));
+        }
+        for (const auto& site : map->SurveyLowBridges(true,paved,&scene,nullptr,&departure,2))
+            shared.push_back(key(site));
+        Check(!separate.empty() && separate == shared,
+            "neighboring highway bridge approaches retain the order and geometry of their individual surveys");
         for (auto& entry : scene.cells)
             if (entry.second.tile == map->WaterFillTile()) entry.second.tile = 0;
         Check(map->SurveyLowBridges(true,RandomMapGenerator::LowBridgeApproach::Wood,&scene).empty()
-            && map->SurveyLowBridges().size() == bridgeCount,
+            && map->SurveyLowBridges().size() == bridgeCount
+            && map->SurveyLowBridges(true,paved,&scene,nullptr,&departure,2).empty(),
             "the same low bridge survey can read tentative terrain without editing the live moat");
         map->PlaceLowBridges();
         Check(map->placedBridges_.empty(), "infinite detour cannot justify a bridge to the 99-cell island");
@@ -9494,6 +10119,32 @@ struct TerrainTests
             Check(placed && applied.width == divider.width && applied.offset == divider.offset,
                 "the shared mouth builder places the chosen native rock divider");
             if (!placed) continue;
+            if (family == 0) {
+                auto scene = map->CaptureTerrainConnections();
+                constexpr int shift = 12;
+                const auto upper = RandomMapGenerator::RiverFallSite{site.x+shift,site.y,site.width,site.family};
+                // Set up a second mouth from the real native frames. This
+                // test supplies an existing reach proof and probes the art
+                // validation that must still run for each new draft.
+                for (int v = -2; v <= depth+2; ++v) for (int u = -2; u <= width+2; ++u) {
+                    const auto source = at(u,v);
+                    const auto cell = scene.cells.find(source);
+                    const auto target = scene.cells.find({source.first+shift,source.second});
+                    if (cell == scene.cells.end() || target == scene.cells.end()) continue;
+                    target->second = cell->second;
+                    target->second.level += 4;
+                }
+                const auto oldWitness = map->riverFallWitness_;
+                map->riverFallWitness_.upper = upper;
+                map->riverFallWitness_.lower = site;
+                map->riverFallWitness_.low = 0;
+                map->riverFallWitness_.upperDivider = map->riverFallWitness_.lowerDivider = applied;
+                std::optional<RandomMapGenerator::RiverFallFlow> flow = RandomMapGenerator::RiverFallFlow{true,18};
+                Check(map->RiverFallChainIntact(scene,nullptr,&flow),"a cached reach still accepts two complete native mouths");
+                scene.cells.at({upper.x,upper.y}).tile = 0;
+                Check(!map->RiverFallChainIntact(scene,nullptr,&flow),"a cached reach cannot hide a missing waterfall mouth");
+                map->riverFallWitness_ = oldWitness;
+            }
             const int waterfall = map->waterFamily4Base_[family];
             const auto capsIntact = [&](const MapGenConnections::Audit& proof) {
                 int startCaps = 0, endCaps = 0;
@@ -12569,10 +13220,17 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::DirtRoadReference,"DirtRoadReference");
     run(&TerrainTests::HighwayBridgeAprons,"HighwayBridgeAprons");
     run(&TerrainTests::HighwayEndJunctions,"HighwayEndJunctions");
+    run(&TerrainTests::CentralHighwayConstruction,"CentralHighwayConstruction");
     run(&TerrainTests::DecorativeElevatedBridge,"DecorativeElevatedBridge");
     run(&TerrainTests::DryHighwayRelay,"DryHighwayRelay");
+    run(&TerrainTests::HighwayViaductFromFlatGround,"HighwayViaductFromFlatGround");
     run(&TerrainTests::DryHighwayValleyChoice,"DryHighwayValleyChoice");
+    run(&TerrainTests::WideDryHighwayValleyChoice,"WideDryHighwayValleyChoice");
     run(&TerrainTests::HighwayBridgeMapExit,"HighwayBridgeMapExit");
+    run(&TerrainTests::HighwayScenicPierVariants,"HighwayScenicPierVariants");
+    run(&TerrainTests::HighwayCoastMapExit,"HighwayCoastMapExit");
+    run(&TerrainTests::PavedLowBridgeTravelBenefit,"PavedLowBridgeTravelBenefit");
+    run(&TerrainTests::LowWoodBridgeBenefitAfterPaving,"LowWoodBridgeBenefitAfterPaving");
     run(&TerrainTests::HighwayTurnSpacing,"HighwayTurnSpacing");
     run(&TerrainTests::NearbyHighwayEnds,"NearbyHighwayEnds");
     run(&TerrainTests::HighwayCrestSpacing,"HighwayCrestSpacing");
@@ -12604,6 +13262,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::SurfaceDecorationControls,"SurfaceDecorationControls");
     run(&TerrainTests::HighBridgeObjectClearance,"HighBridgeObjectClearance");
     run(&TerrainTests::OreFieldUsesSettledGround,"OreFieldUsesSettledGround");
+    run(&TerrainTests::SharedResourceApproachRefit,"SharedResourceApproachRefit");
     run(&TerrainTests::StartingMineralStyles,"StartingMineralStyles");
     run(&TerrainTests::WideContoursAndLakes,"WideContoursAndLakes");
     run(&TerrainTests::WideContourCounterexamples,"WideContourCounterexamples");
@@ -12650,6 +13309,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::CloseTerraceNativeSeams,"CloseTerraceNativeSeams");
     run(&TerrainTests::BasinAccess,"BasinAccess");
     run(&TerrainTests::MajorPlateauBasins,"MajorPlateauBasins");
+    run(&TerrainTests::LargePlateauPond,"LargePlateauPond");
     run(&TerrainTests::RiverbankShapePlanning,"RiverbankShapePlanning");
     run(&TerrainTests::ReportedCliffSeeds,"ReportedCliffSeeds");
     run(&TerrainTests::CoastClearance,"CoastClearance");

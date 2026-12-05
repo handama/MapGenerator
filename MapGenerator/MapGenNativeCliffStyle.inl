@@ -165,6 +165,7 @@ int RandomMapGenerator::RefineCliffContours(CliffContourPass pass)
 {
     using namespace MapGenConnections;
     if(!cellSlots_ || (!globalOptions_.cliffDensity && pass!=CliffContourPass::CliffDirection
+        && pass!=CliffContourPass::RampDirection
         && pass!=CliffContourPass::ShoreDirection && pass!=CliffContourPass::CornerRepeats))return 0;
     auto scene = CaptureTerrainConnections();
     auto audit = Check(scene);
@@ -193,11 +194,12 @@ int RandomMapGenerator::RefineCliffContours(CliffContourPass pass)
 }
 
 int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, CliffContourPass pass,
-    const std::function<bool(const Snapshot&)>& accepts, bool groupCliffAudits) const
+    const std::function<bool(const Snapshot&)>& accepts, bool groupCliffAudits, bool proveMapWater) const
 {
     const bool repairOnly = pass != CliffContourPass::Vary;
     const bool cornersOnly = pass == CliffContourPass::CornerRepeats;
-    const bool cliffDirection = pass == CliffContourPass::CliffDirection;
+    const bool rampDirection = pass == CliffContourPass::RampDirection;
+    const bool cliffDirection = pass == CliffContourPass::CliffDirection || rampDirection;
     const bool shoreDirection = pass == CliffContourPass::ShoreDirection || cliffDirection;
     const bool finishedMap = pass == CliffContourPass::Finish;
     const bool beforeRoads = pass == CliffContourPass::BeforeRoads;
@@ -207,6 +209,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     // river and valley witnesses only apply after that canvas is placed.
     const bool placedOnMap = scene.mapWidth > 0 && scene.mapHeight > 0;
     std::map<int,std::vector<int>> retainedWaterComponents;
+    std::optional<RiverFallFlow> retainedWaterfallFlow;
     // Exact compaction can remove repeats without changing the contour.
     // Run it even on short walls and again after edits that add new strips.
     const auto compact = [&] { return CompactNativeStrips(scene,audit,config_.mapRngSeed); };
@@ -444,11 +447,13 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
                 ports[{p.x+port.x,p.y+port.y,port.dir,port.side,p.datum}] = {id,end};
             }
         };
-        for(const auto& p:audit.pieces) {
-            if (!p.complete) continue;
+        // Both editable walls and the fixed bridge, waterfall and ramp
+        // ports are in the current cliff inventory. Ordinary water pieces
+        // never supply a cliff port, even when they belong to a wet wall.
+        for(const auto& p:cliffImages.pieces) {
             const auto slot = slots.find(p.tile);
             if (slot != slots.end()) {
-                if (!needsWholeAudit) addCliff(p, slot->second);
+                addCliff(p, slot->second);
                 continue;
             }
             // A deferred edit can only replace dry cliff or ground cells.
@@ -458,10 +463,6 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
                 for (const auto& port : shape.ports) if (port.domain == Domain::Cliff)
                     fixedEnds.emplace(PortKey{p.x+port.x,p.y+port.y,port.dir,port.side,p.datum+port.datum},
                         std::make_pair(&shape,&port));
-        }
-        if (needsWholeAudit) for (const auto& p : cliffImages.pieces) {
-            const auto slot = slots.find(p.tile);
-            if (slot != slots.end()) addCliff(p, slot->second);
         }
         pathsCurrent = true;
     };
@@ -494,9 +495,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         return CompatibleCliffPorts(a,a.ports[shape.cliffPorts[e]],b,b.ports[peer.cliffPorts[found->second.second]])
             ? found->second : std::pair<int,int>{-1,-1};
     };
-    const auto freeCell=[&](XY at) {
-        const auto cell=scene.cells.find(at);if(cell==scene.cells.end())return false;
-        const auto& c=cell->second;
+    const auto freeCell=[](const Cell& c) {
         // The map snapshot already locks the full elevated deck footprint.
         return !c.locked && !c.ramp && c.overlay < 0;
     };
@@ -504,12 +503,12 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         for(const auto& f:shapes[p.slot].frames) {
             const XY at{p.x+f.x,p.y+f.y};
             const auto found=scene.cells.find(at);
-            if (requireFree && !freeCell(at)) return false;
             if (found==scene.cells.end()) {
-                if (!OutsideMap(scene,at)) return false;
+                if (requireFree || !OutsideMap(scene,at)) return false;
                 continue;
             }
             const auto& c=found->second;
+            if (requireFree && !freeCell(c)) return false;
             if(c.tile!=shapes[p.slot].tile || c.sub!=f.sub || c.level!=p.base+f.z)return false;
         }
         return true;
@@ -521,9 +520,11 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     // direction in the context used to measure a neighbouring edit.
     control.contextPiece=[&](int id) { return stillPlaced(pieces[id],false); };
     const auto eligible=[&](XY at,const std::set<XY>& old) {
-        if(!freeCell(at))return false;
-        const auto& c=scene.cells.at(at);const auto s=scene.shapes.find(c.tile);
-        return old.count(at) || (s==scene.shapes.end() && !scene.roadShapes.count(c.tile))
+        const auto cell=scene.cells.find(at);
+        if(cell==scene.cells.end() || !freeCell(cell->second))return false;
+        if(old.count(at))return true;
+        const auto& c=cell->second;const auto s=scene.shapes.find(c.tile);
+        return (s==scene.shapes.end() && !scene.roadShapes.count(c.tile))
             || (s!=scene.shapes.end() && s->second.kind==Kind::Water
                 && ((s->second.slot>=9 && s->second.slot<=13) || (shoreDirection && s->second.slot<=6)));
     };
@@ -551,9 +552,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     int rejected[5]={};
     int coastClosures=8;
     enum Step { MergeTurns, ExampleTurns, SearchArcs, DraftArc, CloseCoast, AuditWindow, AuditWhole, ScoreStyle,
-        ProveWater, ProveRoutes, ProveWaterFeatures, StepCount };
+        ProveWater, ProveRoutes, ProveWaterFeatures, FitDirection, ReadDirection, StepCount };
     static constexpr const char* steps[StepCount] = {"merge-turns", "example-turns", "search-arcs", "draft-arc", "close-coast",
-        "audit-window", "audit-whole", "score-style", "prove-water", "prove-routes", "prove-water-features"};
+        "audit-window", "audit-whole", "score-style", "prove-water", "prove-routes", "prove-water-features",
+        "fit-direction", "read-direction"};
     using Timing = MapGenTiming::Breakdown<StepCount>;
     Timing timing("native-cliff-style", MapGenTiming::NextDetailId(), steps);
     enum class Edit { Search, Example, CornerSize, WetCornerSize, WetShoulder };
@@ -561,21 +563,6 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         Snapshot before;
         std::optional<Audit> proof;
         std::optional<std::vector<NativeDirectionRun>> cliffDirections, shoreDirections;
-    };
-    const auto preservesDirections = [](const auto& before, const auto& after) {
-        return std::all_of(after.begin(),after.end(),[&](const NativeDirectionRun& candidate) {
-            return std::any_of(before.begin(),before.end(),[&](const NativeDirectionRun& old) {
-                if (old.datum!=candidate.datum) return false;
-                const auto [x,y]=old.start;
-                const int dx=old.end.first-x,dy=old.end.second-y;
-                const auto inside=[&](XY p) {
-                    const int u=p.first-x,v=p.second-y;
-                    const int along=u*dx+v*dy;
-                    return u*dy==v*dx && along>=0 && along<=dx*dx+dy*dy;
-                };
-                return inside(candidate.start) && inside(candidate.end);
-            });
-        });
     };
     std::map<std::tuple<int,int,int,int>, LocalAuditWindow> localWindows;
     const auto areaWindow = [&](const std::set<XY>& area, int shoreRoom) -> LocalAuditWindow& {
@@ -808,20 +795,30 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             });
         };
         std::optional<Audit> shoreProof;
+        std::optional<Audit> nextImages;
         std::vector<NativeDirectionRun> nextShoreRuns;
         if (shoreDirection) {
-            shoreProof = Check(trial);
-            RampFlankPairs retained;
-            nextShoreRuns = directionRuns(trial,*shoreProof,&retained);
-            if(cliffDirection && retained!=fixedCrossings) return false;
-            if (shorelineScore(nextShoreRuns,true)+1e-6 >= shorelineScore(shoreRuns,true)
-                || shorelineScore(nextShoreRuns,false)+1e-6 >= shorelineScore(shoreRuns,false)) return false;
+            const Timing::Step measuredDirection(timing, ReadDirection);
             const bool mixed=std::any_of(ids.begin(),ids.end(),[&](int id) {
                 return scene.shapes.at(shapes[pieces[id].slot].tile).kind==Kind::WaterCliff;
             }) || std::any_of(path.begin(),path.end(),[&](const NativePiece& p) {
                 return scene.shapes.at(shapes[p.slot].tile).kind==Kind::WaterCliff;
             });
-            if(mixed || (cliffDirection && closeCoast && changesShore())) {
+            const bool compareWater = mixed || (cliffDirection && closeCoast && changesShore());
+            if (cliffDirection && !closeCoast && !mixed) {
+                // Dry candidates can replace only ground and their own
+                // complete wall images. Trace those changes with the fixed
+                // ramp pairs before paying for the whole terrain audit.
+                nextImages = changedImages(trial,changes);
+            } else {
+                shoreProof = Check(trial);
+            }
+            RampFlankPairs retained;
+            nextShoreRuns = directionRuns(trial,shoreProof ? *shoreProof : *nextImages,&retained);
+            if(cliffDirection && retained!=fixedCrossings) return false;
+            if (shorelineScore(nextShoreRuns,true)+1e-6 >= shorelineScore(shoreRuns,true)
+                || shorelineScore(nextShoreRuns,false)+1e-6 >= shorelineScore(shoreRuns,false)) return false;
+            if(compareWater) {
                 const auto debt=[&](const Snapshot& s,const Audit& a) {
                     return shorelineScore(cliffDirection ? WaterShoreDirectionRuns(s,a,false) : CliffDirectionRuns(s,a),false);
                 };
@@ -829,13 +826,12 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
                 if(debt(trial,*shoreProof)>*otherDirectionDebt+1e-7) return false;
             }
         }
-        Audit nextImages;
         auto nextRuns = [&] {
             const Timing::Step measuredStyle(timing, ScoreStyle);
             // Rebuild the chain order from the edited images, and score only
             // the complete contours that actually changed.
-            nextImages = changedImages(trial,changes);
-            return styleScorer.Score(trial,nextImages);
+            if (!nextImages) nextImages = changedImages(trial,changes);
+            return styleScorer.Score(trial,*nextImages);
         }();
         auto nextShoulders = collectShoulders(nextRuns);
         const double nextExcess = measureExcess(nextRuns);
@@ -864,11 +860,11 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             const auto after=Check(draft);
             if (!window.cliffDirections)
                 window.cliffDirections=CliffDirectionRuns(localBefore,*window.proof);
-            if (!preservesDirections(*window.cliffDirections,CliffDirectionRuns(draft,after))) return false;
+            if (!PreservesNativeDirections(*window.cliffDirections,CliffDirectionRuns(draft,after))) return false;
             if (changesShore()) {
                 if (!window.shoreDirections)
                     window.shoreDirections=WaterShoreDirectionRuns(localBefore,*window.proof);
-                if (!preservesDirections(*window.shoreDirections,WaterShoreDirectionRuns(draft,after))) return false;
+                if (!PreservesNativeDirections(*window.shoreDirections,WaterShoreDirectionRuns(draft,after))) return false;
             }
         }
         if (accepts && !accepts(trial)) return false;
@@ -957,12 +953,14 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         if (!defer) {
             std::optional<Audit> fullProof = std::move(shoreProof);
             std::map<int,std::vector<int>> trialWaterComponents;
+            std::optional<RiverFallFlow> trialWaterfallFlow;
             bool sameWater = true;
-            if (placedOnMap) {
+            if (placedOnMap && proveMapWater) {
                 const Timing::Step measuredFeatures(timing, ProveWaterFeatures);
                 sameWater = std::all_of(changes.begin(),changes.end(),keepsWaterCell);
                 auto& labels = sameWater ? retainedWaterComponents : trialWaterComponents;
-                if (!WaterLandformsIntact(trial,&fullProof,&labels,&nextImages.pieces)) { ++rejected[4]; return false; }
+                auto& flow = sameWater ? retainedWaterfallFlow : trialWaterfallFlow;
+                if (!WaterLandformsIntact(trial,&fullProof,&labels,&nextImages->pieces,&flow)) { ++rejected[4]; return false; }
             }
             const Timing::Step measuredProof(timing, AuditWhole);
             auto after = fullProof ? std::move(*fullProof) : Check(trial);
@@ -970,7 +968,10 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             // audit needs no comparison against the previous defects.
             if (after.HardErrors() && !PreservesHardConstraints(scene, trial, audit, after)) { ++rejected[4]; return false; }
             audit = std::move(after);
-            if (!sameWater) retainedWaterComponents = std::move(trialWaterComponents);
+            if (!sameWater) {
+                retainedWaterComponents = std::move(trialWaterComponents);
+                retainedWaterfallFlow = trialWaterfallFlow;
+            }
             pendingProof.clear();
         } else {
             auto& edit = pendingProof.emplace_back();
@@ -992,7 +993,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             shoreRuns = std::move(nextShoreRuns);
             otherDirectionDebt.reset();
         }
-        cliffImages = std::move(nextImages);
+        cliffImages = std::move(*nextImages);
         examinedEdits.clear();
         localWindows.clear();
         for (const auto& change : changes) {
@@ -1511,6 +1512,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
         }
         if (palette.empty()) return 0;
         int fitted = 0;
+        timing.Begin(FitDirection);
         for (;;) {
             rebuildPaths();
             std::map<std::tuple<int,int,int,int>,int> byImage;
@@ -1521,6 +1523,9 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
             bool changed = false;
             for (const auto run : shoreRuns) {
                 if (!cliffDirection && !IncludesWetCliff(scene,run)) continue;
+                if (rampDirection && std::none_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
+                    return scene.shapes.at(step.piece.tile).kind == Kind::Ramp;
+                })) continue;
                 using Link=std::pair<int,int>;
                 const auto linkAt=[&](size_t index)->std::optional<Link> {
                     const auto& step = run.steps[index];
@@ -1715,7 +1720,7 @@ int RandomMapGenerator::RefineCliffContours(Snapshot& scene, Audit& audit, Cliff
     if (needsWholeAudit) {
         const auto fullProof = [&] {
             std::optional<Audit> final = Check(scene);
-            if (final->HardErrors() || !WaterLandformsIntact(scene, &final, &retainedWaterComponents)) return false;
+            if (final->HardErrors() || !WaterLandformsIntact(scene,&final,&retainedWaterComponents,nullptr,&retainedWaterfallFlow)) return false;
             audit = std::move(*final);
             return true;
         };

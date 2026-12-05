@@ -603,7 +603,6 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
     for(int i=begin;i<begin+count;++i) before.push_back(point(oldPort(i,true)));
     const double baseline=excess(before);
     if (baseline<1e-6) return false;
-    std::set<XY> occupied;
     int budget=1400, proposals=0;
     const int slotCount=palette.empty() ? 40 : static_cast<int>(palette.size());
     const int firstSlot=seed%slotCount;
@@ -621,41 +620,83 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
             if (entry >= 0) byEntrance[entry].emplace_back(slot,from);
         }
     }
-    const auto search = [&](auto&& self,auto incoming)->bool {
-        if (--budget<0 || proposals>=20 || path.size()>=static_cast<size_t>(count+3)) return false;
-        std::set<std::tuple<int,int,int,int,int,int,int,int,int>> seen;
-        // All visits with the same port orientation offer the same native
-        // pictures. Keep seeded order and read the changing occupancy only
-        // when testing those pictures.
+    using Port = decltype(port(pieces.front(), 0));
+    using Geometry = std::array<int,9>;
+    struct Offer {
+        Piece piece;
+        Port following;
+        XY end;
+        Geometry geometry;
+        size_t firstFrame, afterFrame;
+        bool reachesGoal;
+    };
+    std::map<std::tuple<int,int,int,int>,std::vector<Offer>> offersByPort;
+    std::map<XY,size_t> frameIds;
+    std::vector<size_t> offerFrames;
+    std::vector<uint8_t> occupied;
+    constexpr size_t BlockedFrame = static_cast<size_t>(-1);
+    // Each arrival at the same world port has the same material and frames
+    // available in this splice. Only the path's temporary occupancy changes.
+    // Keep one list per port, in seeded order, for as long as no edit lands.
+    const auto offersAt = [&](const Port& incoming) -> const std::vector<Offer>& {
+        auto [entry, fresh] = offersByPort.try_emplace({incoming.x,incoming.y,incoming.dir,incoming.side});
+        auto& offers = entry->second;
         const int entrance = indexOf(incoming);
-        if (entrance < 0) return false;
+        if (!fresh || entrance < 0) return offers;
+        const auto previous = point(incoming);
         for (const auto& [slot,from] : byEntrance[entrance]) {
             const auto& shape=shapes[slot];
             const auto& e=shape.link.ends[from];
             const Piece p{incoming.x-e.x,incoming.y-e.y,slot,level};
             const auto out=port(p,from^1);
             const auto end=point(out);
-            const auto previous=points.back();
             const int along=(end.first-a.first)*vx+(end.second-a.second)*vy;
             const int advance=(end.first-previous.first)*vx+(end.second-previous.second)*vy;
             const int across=(end.second-a.second)*vx-(end.first-a.first)*vy;
             if (advance < -endRoom || (allowReturnAtRamp && along < -endRoom)
-                || along > chord+endRoom || across*across > sideRoom*chord
-                || std::find(points.begin(),points.end(),end)!=points.end()) continue;
-            if (std::any_of(shape.frames.begin(),shape.frames.end(),[&](const auto& f) {
+                || along > chord+endRoom || across*across > sideRoom*chord) continue;
+            const size_t firstFrame = offerFrames.size();
+            for (const auto& f : shape.frames) {
                 const XY at{p.x+f.x,p.y+f.y};
-                return occupied.count(at) || !fits(at,old);
-            })) continue;
+                const auto [frame, inserted] = frameIds.try_emplace(at,BlockedFrame);
+                if (inserted && fits(at,old)) {
+                    frame->second = occupied.size();
+                    occupied.push_back(0);
+                }
+                if (frame->second == BlockedFrame) break;
+                offerFrames.push_back(frame->second);
+            }
             // A dry face and its wet counterpart can have identical
             // ports, bounds and anchor. A wet foot cannot stand on dry
             // ground. The supplied catalogue already canonicalizes the
             // full native footprint and material, so keep each such slot.
-            if(materialFits && !materialFits(slot,p.x,p.y)) continue;
-            if (!seen.emplace(out.x,out.y,out.dir,out.side,p.x,p.y,shape.w,shape.h,
-                palette.empty() ? 0 : slot).second) continue;
-            path.push_back(p); points.push_back(end);
-            for (const auto& f:shape.frames) occupied.emplace(p.x+f.x,p.y+f.y);
-            if (out.x==goal.x && out.y==goal.y && out.dir==goal.dir && out.side==goal.side) {
+            if (offerFrames.size()-firstFrame != shape.frames.size() || (materialFits && !materialFits(slot,p.x,p.y))) {
+                offerFrames.resize(firstFrame);
+                continue;
+            }
+            auto following=out;
+            following.x+=DX[out.dir]; following.y+=DY[out.dir]; following.dir^=2;
+            const bool reachesGoal = out.x==goal.x && out.y==goal.y && out.dir==goal.dir && out.side==goal.side;
+            offers.push_back({p,following,end,
+                {out.x,out.y,out.dir,out.side,p.x,p.y,shape.w,shape.h,palette.empty() ? 0 : slot},
+                firstFrame,offerFrames.size(),reachesGoal});
+        }
+        return offers;
+    };
+    std::vector<std::vector<Geometry>> triedAtDepth(static_cast<size_t>(count)+3);
+    const auto search = [&](auto&& self,const Port& incoming)->bool {
+        if (--budget<0 || proposals>=20 || path.size()>=triedAtDepth.size()) return false;
+        auto& seen = triedAtDepth[path.size()];
+        seen.clear();
+        for (const auto& offer : offersAt(incoming)) {
+            if (std::find(points.begin(),points.end(),offer.end)!=points.end()
+                || std::any_of(offerFrames.begin()+offer.firstFrame,offerFrames.begin()+offer.afterFrame,
+                    [&](size_t at) { return occupied[at]; })
+                || std::find(seen.begin(),seen.end(),offer.geometry)!=seen.end()) continue;
+            seen.push_back(offer.geometry);
+            path.push_back(offer.piece); points.push_back(offer.end);
+            for (size_t i = offer.firstFrame; i < offer.afterFrame; ++i) occupied[offerFrames[i]] = 1;
+            if (offer.reachesGoal) {
                 const double debt=excess(points);
                 if (debt+1e-6<baseline) {
                     if(partialFit && debt>1e-7) partialFit(removed,path,debt);
@@ -664,12 +705,8 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
                         if (commit(removed,path)) return true;
                     }
                 }
-            } else {
-                auto following=out;
-                following.x+=DX[out.dir]; following.y+=DY[out.dir]; following.dir^=2;
-                if (self(self,following)) return true;
-            }
-            for (const auto& f:shape.frames) occupied.erase({p.x+f.x,p.y+f.y});
+            } else if (self(self,offer.following)) return true;
+            for (size_t i = offer.firstFrame; i < offer.afterFrame; ++i) occupied[offerFrames[i]] = 0;
             path.pop_back(); points.pop_back();
             if (budget<0 || proposals>=20) return false;
         }

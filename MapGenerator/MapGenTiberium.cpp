@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "MapGen.h"
+#include <fstream>
 #include "MapGenOre.h"
 
 #include <algorithm>
@@ -65,7 +66,7 @@ namespace
             return found != position.end() && found->second <= prefix;
         }
 
-        void IndexInterior()
+        void IndexInterior(const std::vector<uint8_t>* pillarSites = nullptr)
         {
             if (!pillarLimit) return;
             const size_t absent = cells.size() + 1;
@@ -75,6 +76,7 @@ namespace
             for (size_t i = 0; i < cells.size(); ++i) position.emplace(cells[i], i + 1);
             std::vector<std::array<int, 4>> activated(absent);
             for (size_t i = 0; i < cells.size(); ++i) {
+                if (pillarSites && !(*pillarSites)[i]) continue;
                 size_t ring = 0;
                 for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
                     const auto found = position.find(Offset(cells[i], {dx, dy}));
@@ -420,7 +422,7 @@ int RandomMapGenerator::OreBudget() const
     return settings_.MinTiberium + (settings_.MaxTiberium-settings_.MinTiberium)*config_.oreDensity/5;
 }
 
-void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surfaceReservations)
+void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* travelRoutes)
 {
     const int budget = OreBudget();
     if (!workCells_ || budget <= 0 || ToTiberiumIdx(102) < 0 || ToTiberiumIdx(27) < 0) return;
@@ -431,6 +433,20 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
     const int neutral = wildFirst+players;
     const uint32_t salt = CoordHash(config_.mapRngSeed,globalOptions_.seed04C,0x07E711u);
     const auto scene = CaptureTerrainConnections();
+#if RMG_DEV
+    if (travelRoutes && GetEnvironmentVariableA("RMG_CAPTURE_RESOURCE_ROUTES",nullptr,0)) {
+        const auto path = outputDir_+L"before-minerals-routes-"+std::to_wstring(config_.mapRngSeed)+L".txt";
+        std::ofstream trace(path.c_str());
+        trace << "x y tile sub level ramp travel_only\n";
+        for (const auto at : *travelRoutes) {
+            const auto cell = scene.cells.find(at);
+            if (cell == scene.cells.end()) continue;
+            const auto& c = cell->second;
+            trace << at.first << ' ' << at.second << ' ' << c.tile << ' ' << c.sub << ' '
+                << c.level << ' ' << c.ramp << ' ' << c.reservedLandRoute << '\n';
+        }
+    }
+#endif
     const auto occupied = OccupiedLandCells(scene);
     const auto beach = ShoreBeachCells(scene);
     const auto makeRoutes = [&](const WheelNetwork& routes) {
@@ -447,6 +463,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
         int level = -1;
         int reserved = 0;
         bool ownerBoundary = false;
+        bool onTravelRoute = false;
     };
     std::vector<Ground> ground(static_cast<size_t>(side)*side);
     std::vector<std::vector<FieldSite>> sites(neutral+1);
@@ -467,7 +484,6 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
             || (cell->AltFlags & AltCellFlags_ContainsBuilding) || !IsWithinUsableArea(coords,true)
             || !(IsPlaceholderTile(cell) || IsGreenGroundTile(cell))
             || IsWoodBridgeLanding(x,y) || IsHighBridgeObjectClearance(x,y) || IsStartExpansionArea(x,y)
-            || (surfaceReservations && surfaceReservations->count(at))
             || beach.count(at) || MapGenConnections::IsCliffBackCovered(scene,at)
             || MapGenConnections::TerrainViewBlocked(scene, at, cell->Level)) continue;
 
@@ -502,7 +518,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
         } else if (IsStartClearArea(x,y)) continue;
         const uint32_t grain = CoordHash(x,y,salt);
         sites[group].push_back({at,rank+static_cast<int>(grain%67),grain});
-        ground[id] = {group,cell->Level};
+        ground[id] = {group,cell->Level,0,false,travelRoutes && travelRoutes->count(at) != 0};
     }
     // Private fields are drafted together, before any overlays are written.
     // Give different owners' plots a margin at their distance boundaries too.
@@ -570,6 +586,18 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
     DiagLog("RESOURCE-ORE-SCALE target=%.3f",oreScale);
     const auto unitValue = [&](ResourceKind kind) {
         return kind == ResourceKind::Ore ? settings_.OreValuePerUnit : settings_.GemValuePerUnit;
+    };
+    const auto indexPillarSites = [&](FieldFootprint& shape,const std::vector<Plot>& plots,size_t prefix,int unit) {
+        // Mineral overlays are traversable. The terrain objects in an ore
+        // field are the part that can obstruct a proved vehicle route.
+        // Price all copies using positions where each copy can place a pillar.
+        if (travelRoutes && shape.pillarLimit) {
+            std::vector<uint8_t> allowed(shape.cells.size(),1);
+            for (const auto& plot : plots) for (size_t i = 0; i < prefix; ++i)
+                if (ground[index(plot.cells[i])].onTravelRoute) allowed[i] = 0;
+            shape.IndexInterior(&allowed);
+        }
+        return FieldValues(shape,unit);
     };
     using GemOffers=std::vector<Plot>;
     const auto gemOffers = [&](const std::vector<FieldSite>& candidates,int wanted,uint32_t grain,uint8_t owners,
@@ -745,11 +773,11 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
                         plots = std::move(alternate);
                     }
                 }
-                values = FieldValues(shape,unit);
             }
         }
+        values = indexPillarSites(shape,plots,common,unit);
         auto priced = AffordablePrefix(shape,values,unit,common,priceLimit,minimumCount,minimumValue);
-        if (!priced.count || (islandOre && priced.pillars.empty())) return 0;
+        if (!priced.count || ((wildOre || islandOre) && priced.pillars.empty())) return 0;
 
         const bool atBase = players && first == baseFirst;
         const int solidCount = static_cast<int>(priced.count);
@@ -762,7 +790,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
             auto sparse = FieldShape(expanded-pillars, pillars, shapeSeed ^ 0x6319u, 0, true);
             auto [space, candidates] = fitPlots(sparse, sparse.cells.size());
             if (space >= priced.count) {
-                auto sparseValues = FieldValues(sparse, unit);
+                auto sparseValues = indexPillarSites(sparse,candidates,space,unit);
                 const int lowerValue = (std::max)(minimumValue, priced.value - (std::max)(unit*3, priced.value/20));
                 const int upperValue = (std::min)(priceLimit, priced.value + (std::max)(unit*4, priced.value/35));
                 auto trial = AffordablePrefix(sparse,sparseValues,unit,space,upperValue,minimumCount,lowerValue);
@@ -855,7 +883,8 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* surf
                     auto replacement = fitField(sites[group], sparse.cells, price.count, [&](int id) {
                         return ground[id].group == group && !ground[id].ownerBoundary;
                     });
-                    if (replacement.cells.size() != price.count) continue;
+                    if (replacement.cells.size() != price.count || std::any_of(price.pillars.begin(),price.pillars.end(),
+                        [&](size_t i) { return ground[index(replacement.cells[i])].onTravelRoute; })) continue;
                     replacement.owners = plot.owners;
                     reserve(replacement, price.count, 1);
                     remaining[owner] -= static_cast<int>(price.count) - compact;
@@ -1218,15 +1247,16 @@ std::vector<RandomMapGenerator::PlayerResourceBudget> RandomMapGenerator::Measur
 }
 
 bool RandomMapGenerator::PreservesSharedResourceRoutes(const MapGenConnections::Snapshot& scene,
-    const std::set<MapGenConnections::XY>& occupied) const
+    const std::set<MapGenConnections::XY>& occupied, const StartingTravelRoutes* prepared) const
 {
     using namespace MapGenConnections;
     if (std::none_of(resourceApproaches_.begin(),resourceApproaches_.end(),[](const auto& plot) {
         return OwnerCount(plot.second) > 1;
     })) return true;
-    const WheelNetwork routes(scene,occupied,true);
-    std::vector<WheelNetwork::RouteTree> travel;
-    for (const auto& start : startingPoints_) travel.push_back(routes.RoutesFrom({start.coords.X,start.coords.Y}));
+    std::optional<StartingTravelRoutes> local;
+    if (!prepared) prepared = &local.emplace(SurveyStartingTravelRoutes(scene,occupied));
+    const auto& routes = prepared->wheel;
+    const auto& travel = prepared->fromStarts;
     for (const auto& approach : resourceApproaches_) {
         if (OwnerCount(approach.second) < 2) continue;
         int nearest = (std::numeric_limits<int>::max)(), farthest = 0;
@@ -1243,9 +1273,176 @@ bool RandomMapGenerator::PreservesSharedResourceRoutes(const MapGenConnections::
     return true;
 }
 
-bool RandomMapGenerator::RefitSharedResources(const MapGenConnections::Snapshot& scene)
+bool RandomMapGenerator::RefitSharedResources(const MapGenConnections::Snapshot& scene, const StartingTravelRoutes* prepared)
 {
-    if (PreservesSharedResourceRoutes(scene, OccupiedLandCells(scene))) return false;
+    std::optional<StartingTravelRoutes> local;
+    if (!prepared) prepared = &local.emplace(SurveyStartingTravelRoutes(scene,OccupiedLandCells(scene)));
+    const auto& [occupied,wheels,travel] = *prepared;
+    const auto reachable = [&](const auto& approach) {
+        const int component = wheels.Component(approach.first);
+        for (size_t i = 0; i < startingPoints_.size(); ++i) if (approach.second & (1u << i)) {
+            const auto start = startingPoints_[i].coords;
+            if (component < 0 || wheels.Component({start.X,start.Y}) != component) return false;
+        }
+        return true;
+    };
+    const auto balanced = [&](const auto& approach) {
+        if (!reachable(approach)) return false;
+        if (OwnerCount(approach.second) < 2) return true;
+        int nearest = (std::numeric_limits<int>::max)(), farthest = 0;
+        for (size_t i = 0; i < travel.size(); ++i) if (approach.second & (1u << i)) {
+            const int distance = wheels.DistanceAt(travel[i],approach.first);
+            if (distance < 0) return false;
+            nearest = (std::min)(nearest,distance);
+            farthest = (std::max)(farthest,distance);
+        }
+        return farthest-nearest <= SharedRouteTolerance;
+    };
+    // Each approach marks one mineral cell. A new grade can close access or
+    // change the owners' relative distances while another cell in the same
+    // deposit remains accessible and fair to exactly the same owners.
+    for (auto& approach : resourceApproaches_) {
+        if (balanced(approach)) continue;
+        const auto start = scene.cells.find(approach.first);
+        if (start == scene.cells.end()) continue;
+        const auto kind = MapGenOre::OverlayKind(start->second.overlay);
+        if (kind == ResourceKind::None) continue;
+        std::set<MapGenConnections::XY> visited{approach.first};
+        std::vector<MapGenConnections::XY> cells{approach.first};
+        for (size_t i = 0; i < cells.size(); ++i) {
+            const auto at = cells[i];
+            if (balanced(std::pair{at,approach.second})) {
+                DiagLog("RESOURCE-APPROACH moved from=%d,%d to=%d,%d",approach.first.first,approach.first.second,at.first,at.second);
+                approach.first = at;
+                break;
+            }
+            for (const auto step : {MapGenConnections::XY{1,0},{0,1},{-1,0},{0,-1}}) {
+                const MapGenConnections::XY xy{at.first+step.first,at.second+step.second};
+                const auto c = scene.cells.find(xy);
+                if (c == scene.cells.end() || MapGenOre::OverlayKind(c->second.overlay) != kind
+                    || resourceOwners_[xy.first+size_.workSide*xy.second] != approach.second || !visited.insert(xy).second) continue;
+                cells.push_back(xy);
+            }
+        }
+    }
+    const bool lostApproach = std::any_of(resourceApproaches_.begin(),resourceApproaches_.end(),
+        [&](const auto& approach) { return !reachable(approach); });
+    if (!lostApproach && PreservesSharedResourceRoutes(scene,occupied,prepared)) return false;
+
+    if (lostApproach && !resourceOwners_.empty()) {
+        // A late cliff can isolate a whole wild gem plot. Move that plot
+        // within its owner's reachable area and keep its exact priced shape.
+        using namespace MapGenConnections;
+        const int side = size_.workSide;
+        const auto index = [side](XY at) { return at.first+side*at.second; };
+        const auto beach = ShoreBeachCells(scene);
+        const auto originalApproaches = resourceApproaches_;
+        struct GemCell { int overlay, amount; uint8_t owners; };
+        std::map<XY,GemCell> originalCells;
+        const auto read = [&](XY at) {
+            const auto* cell = GetCellAt(at.first,at.second);
+            return GemCell{cell->OverlayTypeIndex,cell->OverlayData,resourceOwners_[index(at)]};
+        };
+        const auto write = [&](XY at,GemCell gem) {
+            originalCells.try_emplace(at,read(at));
+            auto* cell = GetCellAt(at.first,at.second);
+            cell->OverlayTypeIndex = gem.overlay;
+            cell->OverlayData = gem.amount;
+            resourceOwners_[index(at)] = gem.owners;
+        };
+        const int reach = (std::max)(8,static_cast<int>(std::sqrt(config_.startingArea)));
+        for (auto& approach : resourceApproaches_) {
+            if (reachable(approach) || OwnerCount(approach.second) != 1) continue;
+            const auto center = approach.first;
+            if (!GetCellAt(center.first,center.second) || IsStartClearArea(center.first,center.second)
+                || MapGenOre::OverlayKind(read(center).overlay) != ResourceKind::Gems) continue;
+            std::vector<XY> field{center};
+            std::set<XY> members{center};
+            bool independent = true;
+            for (size_t i=0; i<field.size() && independent; ++i) {
+                const auto at = field[i];
+                for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+                    const auto next = Offset(at,{x,y});
+                    if (!GetCellAt(next.first,next.second) || members.count(next)) continue;
+                    const auto gem = read(next);
+                    const auto kind = MapGenOre::OverlayKind(gem.overlay);
+                    if (kind == ResourceKind::None) continue;
+                    // Smoothing uses a full 3x3 neighborhood across all
+                    // minerals. The translated field must carry all of it.
+                    if (kind != ResourceKind::Gems || gem.owners != approach.second
+                        || IsStartClearArea(next.first,next.second)) independent = false;
+                    else {
+                        members.insert(next);
+                        field.push_back(next);
+                    }
+                }
+            }
+            if (!independent) continue;
+            const auto fits = [&](XY shift) {
+                const XY target = Offset(center,shift);
+                int nearest = -1, best = (std::numeric_limits<int>::max)();
+                for (size_t i=0; i<travel.size(); ++i) {
+                    const int distance = wheels.DistanceAt(travel[i],target);
+                    if (distance < 0 || distance >= best) continue;
+                    nearest = static_cast<int>(i);
+                    best = distance;
+                }
+                if (nearest < 0 || approach.second != (1u<<nearest)) return false;
+                const auto root = scene.cells.find(target);
+                if (root == scene.cells.end()) return false;
+                for (const auto source : field) {
+                    const auto at = Offset(source,shift);
+                    const auto cell = scene.cells.find(at);
+                    const auto* live = GetCellAt(at.first,at.second);
+                    if (cell == scene.cells.end() || !live || (!members.count(at) && live->OverlayTypeIndex >= 0)
+                        || live->SlopeIndex || live->Level != root->second.level || occupied.count(at)
+                        || !InsideLocalSize(scene,at,cell->second) || IsStartClearArea(at.first,at.second)
+                        || IsStartExpansionArea(at.first,at.second) || IsWoodBridgeLanding(at.first,at.second)
+                        || IsHighBridgeObjectClearance(at.first,at.second) || beach.count(at)
+                        || !(IsPlaceholderTile(live) || IsGreenGroundTile(live))
+                        || MapGenConnections::IsCliffBackCovered(scene,at)
+                        || MapGenConnections::TerrainViewBlocked(scene,at,live->Level)) return false;
+                    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+                        const auto next = Offset(at,{x,y});
+                        const auto* rim = GetCellAt(next.first,next.second);
+                        if (rim && !members.count(next) && MapGenOre::OverlayKind(rim->OverlayTypeIndex) != ResourceKind::None)
+                            return false;
+                    }
+                }
+                return true;
+            };
+            std::optional<XY> shift;
+            for (int distance=1; distance<=reach && !shift; ++distance)
+                for (int x=-distance; x<=distance && !shift; ++x) {
+                    const int y = distance-std::abs(x);
+                    for (const int sign : {1,-1}) if (fits({x,y*sign})) { shift = XY{x,y*sign}; break; }
+                }
+            if (!shift) continue;
+            std::vector<GemCell> mineral;
+            mineral.reserve(field.size());
+            for (const auto at : field) {
+                mineral.push_back(read(at));
+                write(at,{-1,0,0});
+            }
+            for (size_t i=0; i<field.size(); ++i) write(Offset(field[i],*shift),mineral[i]);
+            for (auto& entrance : resourceApproaches_) if (members.count(entrance.first))
+                entrance.first = Offset(entrance.first,*shift);
+            DiagLog("RESOURCE-ACCESS moved gem field from=%d,%d offset=%d,%d cells=%zu",
+                center.first,center.second,shift->first,shift->second,field.size());
+        }
+        if (!originalCells.empty()) {
+            std::vector<Issue> issues;
+            AuditResources(CaptureTerrainConnections(),issues);
+            if (issues.empty()) return true;
+            for (const auto& [at,gem] : originalCells) {
+                auto* cell = GetCellAt(at.first,at.second);
+                cell->OverlayTypeIndex = gem.overlay;
+                cell->OverlayData = gem.amount;
+                resourceOwners_[index(at)] = gem.owners;
+            }
+            resourceApproaches_ = originalApproaches;
+        }
+    }
 
     // Relief and highway work can move the equidistant corridor after ore
     // planning. Refit the deposits without disturbing the settled terrain.
@@ -1311,7 +1508,7 @@ bool RandomMapGenerator::RefitSharedResources(const MapGenConnections::Snapshot&
 }
 
 void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene,
-    std::vector<MapGenConnections::Issue>& issues) const
+    std::vector<MapGenConnections::Issue>& issues, std::optional<StartingTravelRoutes>* prepared) const
 {
     using namespace MapGenConnections;
     const auto budget = MeasureResourceBudgets();
@@ -1402,8 +1599,18 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
     }
 
     if (!resourceApproaches_.empty()) {
-        const auto occupied = OccupiedLandCells(scene);
-        const WheelNetwork wheel(scene, occupied);
+        std::optional<StartingTravelRoutes> local;
+        auto& travel = prepared ? *prepared : local;
+        std::set<XY> ownedOccupancy;
+        if (!travel) {
+            ownedOccupancy = OccupiedLandCells(scene);
+            if (std::any_of(resourceApproaches_.begin(),resourceApproaches_.end(),[](const auto& approach) {
+                return OwnerCount(approach.second) > 1;
+            })) travel.emplace(SurveyStartingTravelRoutes(scene,ownedOccupancy));
+        }
+        const auto& occupied = travel ? travel->occupied : ownedOccupancy;
+        std::optional<WheelNetwork> connectivity;
+        const auto& wheel = travel ? travel->wheel : connectivity.emplace(scene,occupied);
         for (const auto& approach : resourceApproaches_) {
             const int component = wheel.Component(approach.first);
             for (size_t i = 0; i < startingPoints_.size(); ++i) if (approach.second & (1u << i)) {
@@ -1412,7 +1619,8 @@ void RandomMapGenerator::AuditResources(const MapGenConnections::Snapshot& scene
                     issues.push_back({"resource_access", approach.first.first, approach.first.second});
             }
         }
-        if (!PreservesSharedResourceRoutes(scene, occupied)) issues.push_back({"resource_shared_distance"});
+        if (!PreservesSharedResourceRoutes(scene,occupied,travel ? &*travel : nullptr))
+            issues.push_back({"resource_shared_distance"});
     }
 
     for (const auto at : pillars) {

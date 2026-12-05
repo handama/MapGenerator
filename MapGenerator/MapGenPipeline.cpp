@@ -74,6 +74,16 @@ std::set<MapGenConnections::XY> RandomMapGenerator::OccupiedLandCells(const MapG
     return cells;
 }
 
+RandomMapGenerator::StartingTravelRoutes RandomMapGenerator::SurveyStartingTravelRoutes(
+    const MapGenConnections::Snapshot& scene, const std::set<MapGenConnections::XY>& occupied) const
+{
+    StartingTravelRoutes routes{occupied,MapGenConnections::WheelNetwork(scene,occupied,true),{}};
+    routes.fromStarts.reserve(startingPoints_.size());
+    for (const auto& start : startingPoints_)
+        routes.fromStarts.push_back(routes.wheel.RoutesFrom({start.coords.X,start.coords.Y}));
+    return routes;
+}
+
 bool RandomMapGenerator::IsBuildableStartingSurface(const MapGenConnections::Snapshot& scene,
     const MapGenConnections::Cell& cell) const
 {
@@ -511,7 +521,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     const MapGenerationOptions& options, uint32_t requestedSeed, bool allowLateShoreRecovery,
     const MapGenConfig* waterLayout, DryCliffProfile dryCliffProfile)
 {
-    MapGenTiming::Steps timing("generation");
+    MapGenTiming::Steps timing("generation",0,true);
     MapGenerationResult result;
     result.mapSeed = cfg.mapRngSeed;
     const auto refuseInitialization = [&](const char* reason) {
@@ -537,6 +547,16 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             + std::to_string(issue->y) + ")";
         DiagLog("GENERATION failed stage=%s hard=%d reason=%s",
                 MapGenerationStageName(stage), audit.HardErrors(), result.reason.c_str());
+#if RMG_DEV
+        if (MapGenTiming::Enabled()) {
+            std::printf("GENERATION-REJECT stage=%s hard=%d reason=%s\n",
+                MapGenerationStageName(stage),audit.HardErrors(),result.reason.c_str());
+            for (const auto& error : audit.issues) if (error.hard)
+                std::printf("GENERATION-ISSUE code=%s at=%d,%d tile=%d other=%d expected=%d actual=%d\n",
+                    error.code.c_str(),error.x,error.y,error.tile,error.otherTile,error.expected,error.actual);
+        }
+        if (GetEnvironmentVariableA("RMG_CAPTURE_REJECTED_LAYOUT",nullptr,0)) SaveContourStage(L"rejected-terrain-");
+#endif
         return true;
     };
     const auto rejectStructure = [&](Audit audit) {
@@ -659,7 +679,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     InitRegions();
     ReportProgress(65);
     timing.Mark("initialize-regions");
-    const bool regionTopologyReady = MakeRegions(options.recoverTerrain);
+    Issue earlyRegionIssue;
+    const bool regionTopologyReady = MakeRegions(options.recoverTerrain,&earlyRegionIssue);
     ReportProgress(70);
     completed(MapGenerationStage::Regions);
     timing.Mark("assemble-regions");
@@ -675,7 +696,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         return rejectStructure(std::move(audit));
     }
     if (!regionTopologyReady) {
-        auto audit = AuditTerrainConnections(CaptureTerrainConnections(), "regions");
+        auto audit = earlyRegionIssue.code.empty() ? AuditTerrainConnections(CaptureTerrainConnections(), "regions") : Audit{};
+        if (!earlyRegionIssue.code.empty()) audit.issues.push_back(std::move(earlyRegionIssue));
         if (recordAuditRejection(MapGenerationStage::Regions, audit))
             return rejectStructure(std::move(audit));
     }
@@ -870,7 +892,6 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     }
     RefineCliffContours(CliffContourPass::Finish);
     ShapeCliffRampDirections();
-    RefineCliffContours(CliffContourPass::CliffDirection);
     // Survey the native shore before freezing its dry collar for the
     // surface pass. Wet-cliff direction fits can also change cliff corners.
     if (!planDry) {
@@ -881,6 +902,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     // Fit those final banks while their beach and decoration are still free.
     if (waterAmount_ || islandLayout)
         RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
+    RefineCliffContours(CliffContourPass::CliffDirection);
     // The last relief edit merges close small corners and breaks close large
     // pairs after both direction passes, without reopening the wider search.
     RefineCliffContours(CliffContourPass::CornerRepeats);
@@ -891,20 +913,26 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     auto landPlan = CaptureTerrainConnections();
     const auto beach = ShoreBeachCells(landPlan);
     EnsureShoreBeach(beach,&landPlan);
-    if (!resourceApproaches_.empty() && RefitSharedResources(landPlan))
-        landPlan = CaptureTerrainConnections();
-    auto reserved = protectedLandRouteCells_;
-    const auto occupied = OccupiedLandCells(landPlan);
+    auto occupied = OccupiedLandCells(landPlan);
+    std::optional<StartingTravelRoutes> landTravel;
     if (!resourceApproaches_.empty()) {
+        landTravel.emplace(SurveyStartingTravelRoutes(landPlan,occupied));
+        if (RefitSharedResources(landPlan,&*landTravel)) {
+            // A moved field can also move a pillar. Read the new occupancy
+            // and build fresh routes before reserving the approaches.
+            landPlan = CaptureTerrainConnections();
+            occupied = OccupiedLandCells(landPlan);
+            landTravel.emplace(SurveyStartingTravelRoutes(landPlan,occupied));
+        }
+    }
+    auto reserved = protectedLandRouteCells_;
+    if (landTravel) {
         // Relief can reroute access to the same deposit. Keep the shortest
         // paths on the settled surface clear of trees and rocks.
-        const WheelNetwork wheel(landPlan, occupied, true);
-        for (size_t i = 0; i < startingPoints_.size(); ++i) {
-            const auto start = startingPoints_[i].coords;
-            const auto route = wheel.RoutesFrom({start.X, start.Y});
+        for (size_t i = 0; i < landTravel->fromStarts.size(); ++i) {
             for (const auto& approach : resourceApproaches_)
                 if (approach.second & (1u << i))
-                    wheel.ReserveRoute(route, approach.first, reserved);
+                    landTravel->wheel.ReserveRoute(landTravel->fromStarts[i],approach.first,reserved);
         }
     }
     {
@@ -933,7 +961,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             }
         }
         checkBankRoutes(landPlan, occupied, "structure");
-        CheckTechAccess(landPlan, occupied, planIssues, &reserved);
+        CheckTechAccess(landPlan, occupied, planIssues, &reserved, &landTravel);
         auto audit = AuditTerrainConnections(landPlan, "structure");
         for (auto& issue : planIssues)
             audit.issues.push_back(std::move(issue));
@@ -941,6 +969,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         if (recordAuditRejection(MapGenerationStage::Hills, audit))
             return rejectStructure(std::move(audit));
     }
+    landTravel.reset();
     DiagLog("STRUCTURE frozen cells=%zu foundations=%zu land-destinations=%zu bank-routes=%zu reserved=%zu",
             landPlan.cells.size(), landPlan.foundations.size(), landRoutes.size(),
             bankRoutes.size(), reserved.size());
@@ -1003,15 +1032,46 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     }
     timing.Mark("surface-proof-and-water-bridges");
     {
-        const auto occupied = OccupiedLandCells(actual);
-        CheckStartingPointClearance(actual, occupied, planIssues);
-        CheckTechAccess(actual, occupied, planIssues);
+        const auto actualOccupied = OccupiedLandCells(actual);
+        std::optional<StartingTravelRoutes> actualTravel;
+        CheckStartingPointClearance(actual, actualOccupied, planIssues);
+        CheckTechAccess(actual, actualOccupied, planIssues, nullptr, &actualTravel);
         for (const auto& routes : landRoutes)
-            routes.Check(LandRouteParents(actual, routes.origin, occupied), routeIssue, planIssues);
-        checkBankRoutes(actual, occupied, "final");
+            routes.Check(LandRouteParents(actual, routes.origin, actualOccupied), routeIssue, planIssues);
+        checkBankRoutes(actual, actualOccupied, "final");
+        if (!NeedsInlandConnections())
+            AuditIslandConnections(actual,planIssues,actualTravel ? &actualTravel->wheel : nullptr);
+        AuditResources(actual,planIssues,&actualTravel);
     }
-    if (!NeedsInlandConnections()) AuditIslandConnections(actual, planIssues);
-    AuditResources(actual,planIssues);
+#if RMG_DEV
+    if (MapGenTiming::Enabled() && std::any_of(planIssues.begin(),planIssues.end(),
+        [](const Issue& issue) { return issue.code == "resource_access"; })) {
+        const auto blocked = OccupiedLandCells(actual);
+        const WheelNetwork plannedNetwork(landPlan,occupied,true), finishedNetwork(actual,blocked);
+        for (const auto& [target,owners] : resourceApproaches_) for (size_t i=0; i<startingPoints_.size(); ++i) {
+            if (!(owners & (1u << i))) continue;
+            const auto start = startingPoints_[i].coords;
+            const XY origin{start.X,start.Y};
+            const int arrival = finishedNetwork.Component(target);
+            if (arrival >= 0 && arrival == finishedNetwork.Component(origin)) continue;
+            const auto routes = plannedNetwork.RoutesFrom(origin);
+            DiagLog("RESOURCE-PROOF owner=%zu from=%d,%d to=%d,%d planned=%d final=%d,%d",i,origin.first,origin.second,
+                target.first,target.second,plannedNetwork.DistanceAt(routes,target),finishedNetwork.Component(origin),arrival);
+            std::set<XY> path;
+            plannedNetwork.ReserveRoute(routes,target,path);
+            for (const auto at : path) {
+                const auto& old = landPlan.cells.at(at);
+                const auto& now = actual.cells.at(at);
+                if (finishedNetwork.Component(at) == finishedNetwork.Component(origin)
+                    || (std::tie(old.tile,old.sub,old.level,old.ramp,old.overlay)
+                        == std::tie(now.tile,now.sub,now.level,now.ramp,now.overlay) && !blocked.count(at))) continue;
+                DiagLog("RESOURCE-PROOF route=%d,%d tile=%d/%d to=%d/%d level=%d,%d ramp=%d,%d overlay=%d,%d occupied=%d held=%d",
+                    at.first,at.second,old.tile,old.sub,now.tile,now.sub,old.level,now.level,old.ramp,now.ramp,
+                    old.overlay,now.overlay,blocked.count(at)!=0,surfaceReservations.count(at)!=0);
+            }
+        }
+    }
+#endif
     timing.Mark("final-land-routes");
     DecorateWaterTiles();
     completed(MapGenerationStage::WaterDecoration);
@@ -1020,6 +1080,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     // the complete deck across recognized breaks.
     PlaceBridgeDamage(actual);
     timing.Mark("bridge-damage");
+    RecheckLowWoodBridgeBenefits();
+    timing.Mark("bridge-travel-benefits");
     FinishNativeStraightStrips();
     if (NeedsInlandConnections()) AuditIslandConnections(CaptureTerrainConnections(), planIssues);
     timing.Mark("straight-strip-art");

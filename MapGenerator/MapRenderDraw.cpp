@@ -247,15 +247,13 @@ VoxelApi& VoxelDll()
     const HMODULE module = ::LoadLibraryW(dll.c_str());
     if (module == nullptr)
     {
-        static bool warned = false;
-        if (!warned)
-        {
-            warned = true;
-            char buffer[64] = "";
-            std::snprintf(buffer, sizeof(buffer), "voxel dll load failed (%lu)\n",
-                          static_cast<unsigned long>(::GetLastError()));
-            ::OutputDebugStringA(buffer);
-        }
+        const DWORD error = ::GetLastError();
+        char buffer[192] = "";
+        std::snprintf(buffer,sizeof(buffer),"Voxel rendering unavailable. CncVxlRenderText.dll (Windows error %lu)%s\n",
+            static_cast<unsigned long>(error),error == ERROR_BAD_EXE_FORMAT
+                ? " needs the same architecture as MapGeneratorCli.exe" : "");
+        ::OutputDebugStringA(buffer);
+        std::fputs(buffer,stderr);
         return api;
     }
 

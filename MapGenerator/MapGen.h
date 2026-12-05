@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "MapGenConnectionAudit.h"
 #include "MapGenControls.h"
@@ -1403,7 +1405,7 @@ public:
     // 0x598e18) is deliberately not ported - it touches neither the work array,
     // the region array, the cells nor the RNG, and this tool only generates
     // maps. Decompile: 598D44_MakingRegions.c and the call-tree files it lists.
-    bool MakeRegions(bool allowSmallerStartingAreas = false);
+    bool MakeRegions(bool allowSmallerStartingAreas = false, MapGenConnections::Issue* earlyIssue = nullptr);
 
     // The "RMG: Recalculating cell attributes" stage (0x598e1f - 0x598e9e): walk
     // the diamond calling RecalcAttributes(cell, -1). The same stage runs three
@@ -1433,7 +1435,7 @@ public:
     // ?????,???????
     MapGenConnections::Audit FinalTerrainAudit();
     MapGenConnections::Snapshot CaptureTerrainCatalogue() const;
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
     void SaveContourStage(const std::wstring& prefix) const;
 #endif
     MapGenConnections::Issue CheckPlannedContours(const char* stage,const MapGenConnections::Snapshot* draft=nullptr) const;
@@ -1525,7 +1527,7 @@ public:
     bool RampPlacementAllowed(int x,int y,int region,int level) const;
     bool VaryDryRampTread(const std::vector<MapCell*>& available, int high, int anchorX, int anchorY,
         const std::function<bool()>& fitsRoute = {},bool straightenLimit=false);
-    void ShapeCliffRampDirections();
+    void ShapeCliffRampDirections(bool allowFlankRefit = false);
     bool IsOrdinaryFusionShoulder(int x, int y, int level) const;
     void RecordBridge(int x,int y,int dx,int dy,int length);
 
@@ -1549,14 +1551,28 @@ public:
         uint32_t rank;
         int regionA = -1, regionB = -1;
     };
-    struct HighwayOpenEnd { MapGenConnections::XY at; int direction, tile; };
+    struct HighwayOpenEnd {
+        enum class Search { Normal, Complete, FirstCrossing };
+        MapGenConnections::XY at;
+        int direction, tile;
+        Search search = Search::Normal;
+        // A backed-up cap still aims beyond its original obstruction.
+        MapGenConnections::XY barrierApproach{};
+        int bearing = -1;
+        const std::set<MapGenConnections::XY>* rejectedFronts = nullptr;
+    };
     enum class LowBridgeApproach { Wood, Paved };
     enum class BridgeRepairHutTiming { AtPlacement, AfterRoads };
     struct StartingAreaPlan;
+    // Both directions along an axis inspect the same three lanes. Cache
+    // their native fit on one draft; each cap still filters its own lead-in.
+    struct LowBridgeAnchorSurvey {
+        std::array<std::unordered_map<uint64_t,std::optional<LowBridgeSite>>,2> anchors;
+    };
     std::vector<LowBridgeSite> SurveyLowBridges(bool enforceIslandPolicy = true,
         LowBridgeApproach approach = LowBridgeApproach::Wood,
         const MapGenConnections::Snapshot* plannedTerrain = nullptr, const StartingAreaPlan* starts = nullptr,
-        const HighwayOpenEnd* departure = nullptr);
+        const HighwayOpenEnd* departure = nullptr, int lateralReach = 0, LowBridgeAnchorSurvey* anchorSurvey = nullptr);
     bool CanHostLowBridgeDeck(const MapCell* cell, int level, bool reserveStart = true,
         const StartingAreaPlan* starts = nullptr) const;
     bool TryPlaceLowBridge(const LowBridgeSite& site, bool required = false,
@@ -1570,6 +1586,7 @@ public:
     void PlaceRequiredIslandBridges(bool elevatedOnly = false,
         BridgeRepairHutTiming huts = BridgeRepairHutTiming::AtPlacement);
     bool AllowsIslandCrossing(MapGenConnections::XY first, MapGenConnections::XY last) const;
+    bool HasRestrictedIslandCrossings() const;
     bool UsesIslandTeams() const;
     bool NeedsRequiredLandConnections() const;
     bool NeedsInlandConnections() const;
@@ -1598,7 +1615,8 @@ public:
     };
     IslandBridgePlan SelectRequiredIslandBridges(const MapGenConnections::Snapshot& scene,
         bool planPaving = false, const StartingAreaPlan* plannedStarts = nullptr);
-    void AuditIslandConnections(const MapGenConnections::Snapshot& scene, std::vector<MapGenConnections::Issue>& issues) const;
+    void AuditIslandConnections(const MapGenConnections::Snapshot& scene, std::vector<MapGenConnections::Issue>& issues,
+        const MapGenConnections::WheelNetwork* repairableRoutes = nullptr) const;
 
     // Source labels predate rivers and raised relay islands. A channel cut
     // through one island may use the same internal crossings as inland.
@@ -1635,11 +1653,13 @@ public:
     int MainIslandMinimum() const;
     MapGenConnections::BridgeBankAreas MeasureBridgeBanks(const MapGenConnections::Snapshot& scene);
     void PlaceLowBridges();
+    void RecheckLowWoodBridgeBenefits();
     bool NeedsHighwayCliffCrossing() const;
     void PlanHighwayRamps();
     bool StageBridgeSupport(MapGenConnections::Snapshot& scene,
         const MapGenConnections::Placement& head, int length,
-        const MapGenConnections::Audit* pendingWalls = nullptr) const;
+        const MapGenConnections::Audit* pendingWalls = nullptr, int gradeShift = 0,
+        bool refitWall = false) const;
     std::vector<uint8_t> PendingWaterfallWallRoom(const MapGenConnections::Snapshot& scene) const;
     void ProtectEngineeredHighwayTerrain(const MapGenConnections::Snapshot& formed);
     bool PlaceWetHighwayWithBanks();
@@ -1655,13 +1675,34 @@ public:
         MapGenConnections::Snapshot terrain;
         MapGenConnections::XY firstHead, lastHead;
     };
+    struct HighwayGradeProof {
+        std::optional<MapGenConnections::LandAccessWindow> window;
+        bool usesWholeMap = false;
+        bool includesScenicSpan = false;
+        void Include(MapGenConnections::LandAccessWindow area) {
+            if (!window) { window = area; return; }
+            window->left = (std::min)(window->left,area.left);
+            window->right = (std::max)(window->right,area.right);
+            window->top = (std::min)(window->top,area.top);
+            window->bottom = (std::max)(window->bottom,area.bottom);
+        }
+    };
+    struct HighwayOpeningFit {
+        std::optional<MapGenConnections::TerrainCells::Entries> patch;
+        HighwayGradeProof proof;
+    };
+    using HighwayOpeningFits = std::map<std::tuple<MapGenConnections::XY,int,int>,HighwayOpeningFit>;
+    HighwayOpeningFits TransferHighwayOpeningFits(const MapGenConnections::Snapshot& from,
+        const MapGenConnections::Snapshot& to,const HighwayOpeningFits& fits) const;
     bool PlacePreferredElevatedHighway(const MapGenConnections::XY* plannedCrossing = nullptr,
         const HighwayBridgePlan* engineered = nullptr, HighwayBridgePreview* preview = nullptr,
-        bool dryOnly = false);
+        bool dryOnly = false, const MapGenConnections::Snapshot* planningTerrain = nullptr,
+        HighwayOpeningFits* openingFits = nullptr);
     bool BuildDryCliffTerrace(const MapGenConnections::Snapshot& theater, bool alongX, int length,
         std::map<MapGenConnections::XY,MapGenConnections::Cell>& edits, int bridgeEnd = -1,
         const MapGenConnections::XY* bankOrigin = nullptr, int crestHalfWidth = 0,
-        int bridgeHeadTile = -1, bool compactCrest = false, bool bridgeBothEnds = false) const;
+        int bridgeHeadTile = -1, bool compactCrest = false, bool bridgeBothEnds = false,
+        int gradeShift = 0) const;
     bool BuildDryHighwayRelayShelf(const MapGenConnections::Snapshot& scene,
         const std::array<MapGenConnections::Placement,2>& heads,
         const std::vector<MapGenConnections::XY>& crest,
@@ -1669,16 +1710,39 @@ public:
         std::map<MapGenConnections::XY,MapGenConnections::Cell>& edits) const;
     bool StageHighwayDescent(const MapGenConnections::Snapshot& scene, MapGenConnections::XY upper,
         CellStruct downhill, int landingRows, MapGenConnections::Snapshot& graded, bool bridgeApproach = false,
-        MapGenConnections::TerrainCells::Entries* routePatch = nullptr) const;
+        MapGenConnections::TerrainCells::Entries* routePatch = nullptr, HighwayGradeProof* gradeProof = nullptr) const;
+    struct HighwayGradeCell { MapGenConnections::XY offset; int rise; };
+    using HighwayGradeFootprints = std::array<std::vector<std::vector<HighwayGradeCell>>,4>;
+    HighwayGradeFootprints SurveyHighwayGradeFootprints(const MapGenConnections::Snapshot& scene) const;
+    struct HighwayGradeBase {
+        MapGenConnections::Snapshot terrain;
+        std::optional<MapGenConnections::Audit> proof;
+    };
+    // A descent may try several flank kits against exactly the same crop.
+    // The base and its audit belong to that immutable source terrain.
+    using HighwayGradeBases = std::map<std::array<int,4>,std::shared_ptr<HighwayGradeBase>>;
+    struct HighwayGradeDraft {
+        std::shared_ptr<HighwayGradeBase> source;
+        MapGenConnections::Snapshot candidate;
+        MapGenConnections::Audit after;
+        std::set<int> cutDatums;
+        std::vector<MapGenConnections::Placement> rampParts;
+    };
     bool StageCliffDescentVariant(const MapGenConnections::Snapshot& scene, MapGenConnections::XY upper,
         CellStruct downhill, int landingRows, MapGenConnections::Snapshot& graded, bool bridgeApproach,
-        MapGenConnections::TerrainCells::Entries* routePatch, int lanes, int stagger, int treadOffset = 0) const;
+        MapGenConnections::TerrainCells::Entries* routePatch, int lanes, int stagger, int treadOffset = 0,
+        int shoulderOffset = 0, int crestRows = 0, HighwayGradeProof* gradeProof = nullptr,
+        HighwayGradeDraft* deferred = nullptr,
+        const std::vector<MapGenConnections::ScenicBridgeSpan>* scenicSpans = nullptr,
+        HighwayGradeBases* sharedBases = nullptr) const;
     bool ClearHighwayCliffShoulders(const std::set<MapGenConnections::XY>& tread);
-    void PlaceHighways();
+    bool PlaceHighways(bool reservedOnly = false);
     void PlaceHighwayDamage();
     void JoinHighwayApproaches();
+    void PruneShortHighways();
     void ExtendHighwayEnds();
     void PlaceDecorativeHighwayBridges();
+    bool PlaceNextDecorativeHighwayBridge(std::set<int>& scenicIslands);
     void JoinHighwayTrails();
     int PlaceWaterBridges(MapGenConnections::Snapshot& scene);
     void PlaceHighWoodBridges(bool withRoads = false, bool planBanks = true,
@@ -1741,7 +1805,7 @@ public:
         std::vector<Edit> edits;
     };
     void ShapeLongBankReturn(PlateauWaterContact& plan, const MapGenConnections::Snapshot& base,
-        const MapGenConnections::Audit* baseProof);
+        const MapGenConnections::Audit* baseProof, const std::vector<PlateauWaterContact>& precedingBanks);
     bool RefitPlateauWaterContact(const PlateauCandidate& core, const std::vector<std::pair<MapCell*, int>>& levels,
         size_t contactIndex);
     struct PlateauFusionReplay {
@@ -1752,10 +1816,14 @@ public:
     void FitContactRampShoulders(MapGenConnections::Snapshot& scene, const std::vector<PlateauWaterContact>& contacts) const;
     bool PlateauWaterContactsIntact(const MapGenConnections::Snapshot& scene, const char* phase=nullptr,
                                     MapGenConnections::XY* failed=nullptr) const;
+    // Shared flood result for drafts with identical wet coordinates and
+    // levels. The current draft still has to prove its native fall images.
+    struct RiverFallFlow { bool connected; size_t middleCells; };
     bool WaterLandformsIntact(const MapGenConnections::Snapshot& scene,
                              std::optional<MapGenConnections::Audit>* sceneAudit = nullptr,
                              std::map<int,std::vector<int>>* waterComponents = nullptr,
-                             const std::vector<MapGenConnections::Placement>* wallImages = nullptr) const;
+                             const std::vector<MapGenConnections::Placement>* wallImages = nullptr,
+                             std::optional<RiverFallFlow>* knownWaterfallFlow = nullptr) const;
     int BuildPlateauWaterContacts(int quota, unsigned seed, const std::vector<PlateauCandidate>& candidates,
         bool allowBentBanks = true, int plateauAreaLimit = 0,
         const std::vector<MapGenConnections::XY>& reservedDry = {});
@@ -1811,8 +1879,9 @@ public:
         const std::vector<uint8_t>& crest, const std::vector<PrimaryIslandRampSite>& ramps, int island, bool wet,
         const std::vector<IslandRampCoast>& rampCoasts, std::set<MapGenConnections::XY>& fittedApron,
         int cornerChoice = 0, std::set<std::pair<MapGenConnections::XY,int>>* blockedWetMouths = nullptr) const;
-    MapGenConnections::Snapshot StagePrimaryIslandWalls(const MapGenConnections::Snapshot& original,
-        const std::vector<std::pair<MapCell*,int>>& heights, int island);
+    MapGenConnections::Snapshot StageCliffHeightfield(const MapGenConnections::Snapshot& original,
+        const std::vector<std::pair<MapCell*,int>>& heights, int island,
+        const std::set<MapGenConnections::XY>* editable = nullptr);
     struct PrimaryIslandRampLayout {
         int count = 0, treadLanes = 0;
         unsigned directions = 0;
@@ -1839,7 +1908,8 @@ public:
     // The explicit island anchor is also used by the frozen legacy replay.
     int BuildCoastalCliffs(int quota,int islandX=-1,int islandY=-1,int islandMinimumLand=100,const MapGenConnections::Snapshot* beforeIsland=nullptr,const MapGenConnections::Placement* bridgeAnchor=nullptr, PlateauWaterContact* contact=nullptr,
         MapGenConnections::Snapshot* bridgeDraft=nullptr, const MapGenConnections::Snapshot* contactBase=nullptr,
-        bool* reachedWholeMapProof=nullptr, const MapGenConnections::Audit* sharedAudit=nullptr);
+        bool* reachedWholeMapProof=nullptr, const MapGenConnections::Audit* sharedAudit=nullptr,
+        const std::vector<PlateauWaterContact>* precedingBanks=nullptr);
     int RepairCoastalContacts(const MapGenConnections::Snapshot* originalShore=nullptr);
     int RefineWaterCliffTiles();
     enum class InlandWaterLayout { RiverBudget, LegacyHighWater };
@@ -1859,7 +1929,8 @@ public:
     bool IsWoodBridgeLanding(int x, int y) const;
     void ProtectWoodBridgeLandings();
     int BridgeWalkLevel(const MapCell* cell) const;
-    bool FinalizeRegionConnections(bool allowRampRollback = true, MapGenConnections::Audit* rejected = nullptr);
+    bool FinalizeRegionConnections(bool allowRampRollback = true, MapGenConnections::Audit* rejected = nullptr,
+        bool* rebuiltRampJoints = nullptr);
     bool BridgeGroundWalkable(const MapCell* cell);
     bool IsCliffBackCovered(const MapCell* cell) const;
     template<typename SurfaceLookup>
@@ -1923,14 +1994,15 @@ public:
         int low = -1;
         RiverFallDivider upperDivider{}, lowerDivider{};
     };
-    bool RiverFallChainIntact(const MapGenConnections::Snapshot& scene, const char* phase=nullptr) const;
+    RiverFallFlow MeasureRiverFallFlow(const MapGenConnections::Snapshot& scene) const;
+    bool RiverFallChainIntact(const MapGenConnections::Snapshot& scene, const char* phase=nullptr,
+                            std::optional<RiverFallFlow>* knownFlow = nullptr) const;
     bool PlanRiverFall(const RiverFallSite& site, RiverFallPlan& plan,
         const RiverCourse* course = nullptr, bool longReach = false);
     void ExtendRiverFallHighland(const RiverFallSite& site, RiverFallPlan& plan,
         const RiverCourse* course, uint32_t salt, const RiverFallSite* lowerSite = nullptr,
         RiverFallPlan* lowerPlan = nullptr);
     void ProtectRiverFallHighland(const RiverFallPlan& plan);
-    std::vector<MapGenConnections::XY> PlanRiverFallShoulders(const RiverFallSite& site, int low, uint32_t salt);
     void PrepareRiverFallCliffFeet(const RiverFallSite& site, int datum,
         std::set<MapGenConnections::XY>& cliffBeds);
     bool BuildRiverFallChain(const RiverFallSite& upper, const RiverFallSite& lower, uint32_t salt,
@@ -1945,6 +2017,8 @@ public:
     bool RampSharesPlane(int x,int y,int level,int dx,int dy) const;
     enum class BasinVariant { SmallDecoration, Dry, Wet };
     void PlacePlateauBasins();
+    bool PlaceWetPlateauBasin(const MapGenConnections::Snapshot& original,
+        MapGenConnections::XY center,int room,int area,uint32_t seed);
     bool GrowConnectedMicro(int x, int y, int kind, uint32_t seed, int minimumLand, bool requireNarrow,
                             DecorativeTerrainSearch* cache = nullptr, bool playableLakeIsland = false,
                             MapGenConnections::Snapshot* islandDraft = nullptr,
@@ -1997,14 +2071,15 @@ public:
     // ????????/???????
     void SmoothCliffShape(const std::vector<MapCell*>* window = nullptr);
     void VaryCliffRuns();
-    enum class CliffContourPass { Vary, Repair, CornerRepeats, BeforeRoads, Finish, ShoreDirection, CliffDirection };
+    enum class CliffContourPass { Vary, Repair, CornerRepeats, BeforeRoads, Finish, ShoreDirection, CliffDirection, RampDirection };
     int RefineCliffContours(CliffContourPass pass);
     int RefineCliffContours(bool repairOnly = false);
     void FinishNativeStraightStrips();
     int RefineCliffContours(MapGenConnections::Snapshot& scene, MapGenConnections::Audit& audit, CliffContourPass pass,
                             const std::function<bool(const MapGenConnections::Snapshot&)>& accepts = {},
-                            bool groupCliffAudits = false) const;
-    bool CloseNativeCoastStyle(const MapGenConnections::Snapshot& original, MapGenConnections::Snapshot& candidate, int& coastBudget) const;
+                            bool groupCliffAudits = false, bool proveMapWater = true) const;
+    bool CloseNativeCoastStyle(const MapGenConnections::Snapshot& original, MapGenConnections::Snapshot& candidate,
+        int& coastBudget, const std::set<MapGenConnections::XY>* newWater = nullptr) const;
     bool PlateauWidthFits(const std::vector<std::pair<MapCell*, int>>& proposed,
         std::vector<MapCell*>* unsupported = nullptr) const;
     bool CliffLayoutFits(const std::vector<std::pair<MapCell*, int>>& proposed,
@@ -2153,7 +2228,7 @@ public:
     void AddTechBuildings();
 
     // Place ore and gem fields using the current regions and starting points.
-    void AddTiberium(const std::set<MapGenConnections::XY>* surfaceReservations = nullptr);
+    void AddTiberium(const std::set<MapGenConnections::XY>* travelRoutes = nullptr);
     void PaintMineralGround(const std::map<MapGenConnections::XY, int>& shoreBeach = {});
 
     // Called by the generation flow after the last consumer of the region plan.
@@ -2380,11 +2455,20 @@ public:
     bool IsStartTerrainReserved(int x, int y) const;
     int OreBudget() const;
     using PlayerResourceBudget = std::array<std::array<int,5>,2>;
-    bool PreservesSharedResourceRoutes(const MapGenConnections::Snapshot& scene,
+    // Owned by a planning stage and read only while geometry, objects and
+    // start coordinates still match the snapshot used to build these routes.
+    struct StartingTravelRoutes {
+        std::set<MapGenConnections::XY> occupied;
+        MapGenConnections::WheelNetwork wheel;
+        std::vector<MapGenConnections::WheelNetwork::RouteTree> fromStarts;
+    };
+    StartingTravelRoutes SurveyStartingTravelRoutes(const MapGenConnections::Snapshot& scene,
         const std::set<MapGenConnections::XY>& occupied) const;
-    bool RefitSharedResources(const MapGenConnections::Snapshot& scene);
+    bool PreservesSharedResourceRoutes(const MapGenConnections::Snapshot& scene,
+        const std::set<MapGenConnections::XY>& occupied, const StartingTravelRoutes* prepared = nullptr) const;
+    bool RefitSharedResources(const MapGenConnections::Snapshot& scene, const StartingTravelRoutes* prepared = nullptr);
     void AuditResources(const MapGenConnections::Snapshot& scene,
-        std::vector<MapGenConnections::Issue>& issues) const;
+        std::vector<MapGenConnections::Issue>& issues, std::optional<StartingTravelRoutes>* prepared = nullptr) const;
 
     // Rules INI tech candidates, with their scores and art foundations.
     void LoadNeutralTechBuildings();
@@ -3231,9 +3315,13 @@ private:
         std::vector<MapGenConnections::XY> bankCells;
     };
     std::vector<RampTransaction> rampTransactions_;
+    // Actual native wings rejected by the previous region draft, scoped to
+    // the retry of that height layout and its existing water contacts.
+    std::set<std::array<int,4>> rejectedRampWings_;
     std::vector<RampCellBackup> beforeCliffs_;
     std::vector<uint8_t> beforeCliffDecor_;
     std::vector<CellStruct> placedBridges_;
+    std::set<MapGenConnections::XY> scenicHighwayDecks_;
     bool dirtRoadsCreated_ = false;
     std::vector<int> naturalShoreCodes_;
     std::vector<uint8_t> shoreContourBand_;
@@ -3244,6 +3332,9 @@ private:
     bool requiredRamp_ = false;
     std::vector<uint8_t> treeShoreDistance_;
     std::vector<uint8_t> decorativeTerrain_;
+    // Water cut into raised land. Highway surveys use the live tile and datum
+    // at these coordinates; ordinary lakes and waterfall channels keep their own plans.
+    std::set<MapGenConnections::XY> plateauPondWater_;
     std::map<MapGenConnections::XY, int> offshoreIslandFloors_;
     std::set<int> playableLakeIslands_;
     int decorativeHighlands_ = 0;
@@ -3304,7 +3395,7 @@ private:
     std::set<MapGenConnections::XY> OccupiedLandCells(const MapGenConnections::Snapshot& scene) const;
     void CheckTechAccess(const MapGenConnections::Snapshot& scene,
         const std::set<MapGenConnections::XY>& occupied, std::vector<MapGenConnections::Issue>& issues,
-        std::set<MapGenConnections::XY>* reserved = nullptr) const;
+        std::set<MapGenConnections::XY>* reserved = nullptr, std::optional<StartingTravelRoutes>* prepared = nullptr) const;
     bool IsBuildableStartingSurface(const MapGenConnections::Snapshot& scene, const MapGenConnections::Cell& cell) const;
     bool HasClearStartingFootprint(const MapGenConnections::Snapshot& scene,
         const std::set<MapGenConnections::XY>& occupied, CellStruct start,
@@ -3321,6 +3412,16 @@ private:
     void ReservePeninsulaFloors(const MapGenConnections::Snapshot& scene);
     std::set<MapGenConnections::XY> protectedLandRouteCells_;
     struct HighwayGuide { bool alongX; int line, first, last; bool openFirst, openLast; int route = 0; };
+    struct HighwayConstruction {
+        MapGenConnections::Snapshot terrain;
+        std::optional<MapGenConnections::Audit> audit;
+        std::set<MapGenConnections::XY> protectedPaving, workMarks;
+        std::vector<CellStruct> bridges;
+        std::vector<HighwayGuide> guides;
+        bool surveyLandings = false;
+        bool pendingBendSpacing = false;
+    };
+    void PublishHighwayConstruction(HighwayConstruction&& construction, HighwayConstruction* draft = nullptr);
     std::vector<HighwayGuide> highwayGuides_;
     std::vector<HighwayGuide> elevatedHighwayGuides_;
     std::set<MapGenConnections::XY> highwayTerrainReservation_;
@@ -3329,27 +3430,79 @@ private:
         MapGenConnections::Placement head;
         int direction;
         std::vector<MapGenConnections::Placement> removed, shoulders;
+        bool refitDryFooting = false;
     };
     struct ElevatedBridgeLayout {
         int a, b, length, rank, water;
         std::pair<const PlateauWaterContact*, const PlateauWaterContact*> banks;
+        bool plateauPond = false;
     };
     struct ElevatedBridgeSurvey {
         std::vector<ElevatedBridgeSite> sites;
         std::vector<ElevatedBridgeLayout> layouts;
     };
+    struct HighwayIntent {
+        MapGenConnections::XY center;
+        bool alongX;
+        int width;
+        bool through = false;
+        int centerWidth = 0;
+        bool crossPlateauPond = false;
+    };
+    std::array<HighwayIntent,2> DrawHighwayIntents() const;
+    bool PlaceCentralHighway(const MapGenConnections::Snapshot& scene, HighwayOpeningFits& openingFits, bool requireThrough);
+    struct HighwayGradeFitMemo;
+    struct HighwayRouteSurvey {
+        struct Ground { int16_t level; int8_t slope, gradeLevel; };
+        struct CapGeometry {
+            std::optional<std::vector<MapGenHighways::HighwayRun>> runs;
+            std::optional<std::vector<std::array<MapGenConnections::BridgeRepairEnd,2>>> bridges;
+        };
+        std::optional<std::vector<LowBridgeSite>> lowBridges;
+        LowBridgeAnchorSurvey lowBridgeAnchors;
+        std::shared_ptr<HighwayGradeFitMemo> corridorGrades;
+        std::vector<int8_t> shoreLevels;
+        std::vector<Ground> ground;
+        std::optional<HighwayGradeFootprints> gradeFootprints;
+        std::optional<std::vector<int>> clippedExitRows;
+        std::map<MapGenConnections::XY,size_t> roadNetwork;
+        std::optional<size_t> networkCount;
+        std::optional<std::vector<MapGenConnections::XY>> capOrigins;
+        std::map<std::pair<MapGenConnections::XY,int>,CapGeometry> capGeometry;
+        std::optional<std::vector<MapGenConnections::NativeDirectionRun>> cliffRuns;
+        std::optional<std::set<MapGenConnections::XY>> upperAccess;
+        int accessProofs = 0;
+        std::map<std::tuple<MapGenConnections::XY,int,MapGenConnections::XY,int,int>,
+            std::optional<MapGenConnections::TerrainCells::Entries>> capGrades;
+    };
     bool PlacePlannedHighway(const MapGenConnections::Snapshot& scene, const ElevatedBridgeSurvey& survey,
         const HighwayOpenEnd* openEnd = nullptr, bool additionalCrossing = false,
-        bool requireCore = false);
+        bool requireCore = false, const HighwayIntent* intent = nullptr, bool joinOnly = false,
+        MapGenConnections::Snapshot* joinedDraft = nullptr, const std::set<MapGenConnections::XY>* joinTargets = nullptr,
+        HighwayConstruction* construction = nullptr, HighwayOpeningFits* openingFits = nullptr,
+        HighwayRouteSurvey* sharedSurvey = nullptr, const std::atomic_bool* cancelled = nullptr);
+    void JoinConnectedHighways(MapGenConnections::Snapshot& scene, ElevatedBridgeSurvey& survey,HighwayOpeningFits& openingFits);
+    std::vector<HighwayOpenEnd> SurveyHighwayEnds(const MapGenConnections::Snapshot& terrain) const;
+    bool PlanHighwayDeparture(MapGenConnections::Snapshot& scene, ElevatedBridgeSurvey& survey,
+        HighwayRouteSurvey& draftSurvey, std::shared_ptr<HighwayOpeningFits>& openingFits,
+        const HighwayOpenEnd& departure, HighwayConstruction& completed, const std::atomic_bool* cancelled = nullptr);
+    void DemoteIsolatedIslandHighways();
     bool StageDryValleyRelay(const MapGenConnections::Snapshot& scene,
         const ElevatedBridgeSite& first, const ElevatedBridgeSite& last, int preferredBendStation,
-        MapGenConnections::Snapshot& staged, std::array<MapGenConnections::XY,2>& centers) const;
+        MapGenConnections::Snapshot& staged, std::vector<MapGenConnections::XY>& centers) const;
     bool ContinueHighwayOverWater(const MapGenConnections::Snapshot& scene, const ElevatedBridgeSurvey& survey,
-        const HighwayOpenEnd& openEnd);
+        const HighwayOpenEnd& openEnd, const ElevatedBridgeSite* approachHead = nullptr, HighwayConstruction* draft = nullptr,
+        LowBridgeAnchorSurvey* anchorSurvey = nullptr);
+    bool RaiseHighwayCoastApproach(const MapGenConnections::Snapshot& scene,const ElevatedBridgeSurvey& survey,
+        const HighwayOpenEnd& openEnd, HighwayConstruction* draft = nullptr);
     bool ContinueHighwayOverLowBridge(const MapGenConnections::Snapshot& scene, const HighwayOpenEnd& openEnd,
-        bool allowLanding = false);
+        bool allowLanding = false, HighwayConstruction* draft = nullptr, LowBridgeAnchorSurvey* anchorSurvey = nullptr);
+    bool ContinueHighwayAlongOpenGround(const MapGenConnections::Snapshot& scene, const HighwayOpenEnd& end,
+        HighwayConstruction* draft = nullptr);
+    bool StageHighwayDeparture(const MapGenConnections::Snapshot& scene,const HighwayOpenEnd& end,
+        MapGenConnections::Snapshot& staged,int rows = 0) const;
     ElevatedBridgeSurvey SurveyElevatedBridges(const MapGenConnections::Snapshot& scene,
-        const MapGenConnections::Audit& terrain, bool pave, bool pairSites = true,
+        const std::vector<MapGenConnections::Placement>& images, bool pave, bool pairSites = true,
         const StartingAreaPlan* plannedStarts = nullptr, bool decorative = false) const;
     bool StageElevatedHeads(const MapGenConnections::Snapshot& scene,
         const std::vector<const ElevatedBridgeSite*>& sites, MapGenConnections::Snapshot& trial) const;
@@ -3370,6 +3523,7 @@ private:
         std::vector<MapCell> cells;
         std::vector<WorkCell> work;
         std::vector<uint8_t> decoration, shoreStyle;
+        std::set<MapGenConnections::XY> plateauPondWater;
         R250Random rng, globalRng;
         RiverFallWitness waterfallChain;
         std::vector<PlateauWaterContact> waterContactsBeforeFusion;
@@ -3379,13 +3533,31 @@ private:
         int base = 0, cliffFailures = 0, cliffFallbacks = 0, seamFixes = 0;
     };
     RegionStageCheckpoint beforeRegions_;
+    struct RegionRampCheckpoint {
+        RegionStageCheckpoint heightField;
+        std::vector<MapRegion> regions;
+        std::vector<PlateauWaterContact> contacts;
+        std::vector<uint8_t> contactCells, ordinaryPlateau;
+        std::vector<OrdinaryFusionShoulder> fusionShoulders;
+        std::vector<CellStruct> cliffExits;
+        std::vector<PlacedRamp> ramps;
+        std::vector<RampTransaction> rampEdits;
+        std::set<MapGenConnections::XY> landRoutes, highwayReservation;
+        int nextRegion = 0;
+        bool contactsAssembled = false;
+        bool rebuiltRampJoints = false;
+    };
     int regionStageAttempt_ = 0;
     bool fixedWaterReservationRejected_ = false;
     DryCliffProfile dryCliffProfile_ = DryCliffProfile::Ridge;
     bool triedDryCliffRidge_ = false;
     bool AssembleRegionTerrain(MapGenConnections::Audit& rejected, bool allowBentBanks,
-        bool* plannedBend = nullptr, bool reuseWaterContacts = false);
+        bool* plannedBend = nullptr, bool reuseWaterContacts = false, RegionRampCheckpoint* rampCheckpoint = nullptr);
     void RestoreRegionStageCheckpoint();
+    void CaptureRegionHeightField(RegionStageCheckpoint& checkpoint) const;
+    void RestoreRegionHeightField(const RegionStageCheckpoint& checkpoint);
+    void CaptureRegionRampCheckpoint(RegionRampCheckpoint& checkpoint) const;
+    void RestoreRegionRampCheckpoint(const RegionRampCheckpoint& checkpoint);
     bool ReuseRegionWaterContacts();
     void PlanPlateauWaterContactFusions(MapGenConnections::Snapshot& scene,
                                        std::vector<PlateauWaterContact>& contacts);

@@ -75,7 +75,7 @@
 // ---------------------------------------------------------------------------
 MapGenConnections::Issue RandomMapGenerator::PlanLandStructure(bool includeOrganicRelief)
 {
-    MapGenTiming::Steps timing("land-structure");
+    MapGenTiming::Steps timing("land-structure",0,true);
     ProtectWoodBridgeLandings();
     // Region assembly owns the inland joins and cliff styling. Recover a
     // remaining defect while the approaches are still free of relief.

@@ -110,7 +110,8 @@ namespace MapGenConnections
     bool FindDryCliffPath(MicroCliffEnd start, MicroCliffEnd goal, const DryCliffPalette& palette,
                          int depthLimit, int& budget, Frames frames, Fits fits, Accept accept,
                          const DryCliffGuide* guide = nullptr,
-                         const std::function<int(MicroCliffEnd)>& rimDistance = {}, int rimSlack = 0)
+                         const std::function<int(MicroCliffEnd)>& rimDistance = {}, int rimSlack = 0,
+                         bool reuseRejectedPaths = false)
     {
         if (budget <= 0) return false;
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
@@ -146,11 +147,12 @@ namespace MapGenConnections
         search.reserve(reserve);
         size_t activeFrames=0;
         int limit = first->second + (std::min)(rimSlack, (std::max)(0,depthLimit-first->second));
+        int searchedLimit = -1;
         const auto enter = [&](MicroCliffEnd at) -> bool {
             if (budget <= 0) return false;
             --budget;
-            if (key(at) == key(goal)) return accept(path);
             const int depth = static_cast<int>(path.size());
+            if (key(at) == key(goal)) return depth > searchedLimit && accept(path);
             const auto cost = distance.find(key(at));
             if (cost == distance.end() || depth + cost->second > limit || std::exchange(visited[key(at)],true))
                 return false;
@@ -208,6 +210,10 @@ namespace MapGenConnections
                 if (enter(choice.next)) return true;
                 if (activeFrames==depth) leaveStep();
             }
+            // The earlier limit already offered every shorter path. Keep
+            // their visits in the search budget, but skip a second audit
+            // when a rejection cannot change the caller's terrain draft.
+            if (reuseRejectedPaths && budget > 0) searchedLimit = limit;
         }
         return false;
     }

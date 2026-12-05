@@ -3,18 +3,20 @@
 #include "MapGenDiag.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <windows.h>
 
-// Per-stage / per-operation profiling. Compiled into a shipping build as an
-// inert shell: Enabled() and DetailEnabled() are compile-time false, so a
-// release run never formats a STEP-TIME line. See MapGenDiag.h.
+// Stage clocks are disabled in the shipping build. A CLI build with
+// RmgReleaseTiming can measure the Release solver, including its workers,
+// without enabling the other QA diagnostics or changing candidate selection.
 namespace MapGenTiming
 {
     inline bool Enabled()
     {
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
         static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_STAGES", nullptr, 0) != 0;
         return enabled;
 #else
@@ -24,7 +26,7 @@ namespace MapGenTiming
 
     inline bool DetailEnabled()
     {
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
         static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_DETAIL", nullptr, 0) != 0;
         return enabled;
 #else
@@ -34,7 +36,7 @@ namespace MapGenTiming
 
     inline int NextDetailId()
     {
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
         static thread_local int id = 0;
         return DetailEnabled() ? ++id : 0;
 #else
@@ -42,25 +44,100 @@ namespace MapGenTiming
 #endif
     }
 
+    enum class MapOperation { Capture, NativeAudit, NativeImageSurvey, WheelGraph, WheelRoutes, Count };
+
+    inline bool IsWholeMap(int width, int height, size_t cells)
+    {
+        // Each pair of diagonals has width and width-1 physical cells.
+        return width > 0 && height > 0 && cells == static_cast<uint64_t>(height)*(2ull*width-1);
+    }
+
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    inline bool TrackMapOperations()
+    {
+        static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_FULL_MAP",nullptr,0) != 0;
+        return enabled;
+    }
+
+    struct MapOperationTotals {
+        std::atomic<uint64_t> calls{0};
+        std::atomic<uint64_t> microseconds{0};
+    };
+    inline std::array<MapOperationTotals,static_cast<size_t>(MapOperation::Count)> mapOperationTotals;
+#endif
+
+    // Most of these counters cover the complete physical map. A route
+    // search instead traverses the accessible part of its wheel graph.
+    class MapOperationTimer
+    {
+        using Clock = std::chrono::steady_clock;
+    public:
+        MapOperationTimer(MapOperation operation, bool include = true)
+        {
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            if (include && TrackMapOperations()) {
+                total_ = &mapOperationTotals[static_cast<size_t>(operation)];
+                start_ = Clock::now();
+            }
+#else
+            (void)operation;
+            (void)include;
+#endif
+        }
+        ~MapOperationTimer()
+        {
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            if (total_) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start_);
+                total_->calls.fetch_add(1,std::memory_order_relaxed);
+                total_->microseconds.fetch_add(static_cast<uint64_t>(elapsed.count()),std::memory_order_relaxed);
+            }
+#endif
+        }
+    private:
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        MapOperationTotals* total_ = nullptr;
+        Clock::time_point start_{};
+#endif
+    };
+
     // Each scope measures consecutive steps. Nested scopes may break down
     // a parent step, so readers aggregate elapsed time within one scope.
     class Steps
     {
     public:
-        explicit Steps(const char* scope, int attempt = 0)
+        explicit Steps(const char* scope, int attempt = 0, bool countMapOperations = false)
             : scope_(Enabled() ? scope : nullptr), attempt_(attempt)
         {
             if (scope_) start_ = Clock::now();
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            countMapOperations_ = scope_ && countMapOperations && TrackMapOperations();
+            if (countMapOperations_) previousMapOperations_ = ReadMapOperations();
+#else
+            (void)countMapOperations;
+#endif
         }
 
         void Mark(const char* step)
         {
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
             if (!scope_) return;
             const auto now = Clock::now();
             const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(now - start_).count();
             std::printf("STEP-TIME scope=%s step=%s attempt=%d us=%lld\n",
                 scope_, step, attempt_, static_cast<long long>(microseconds));
+            if (countMapOperations_) {
+                constexpr const char* names[]{"capture","native-audit","native-image-survey","wheel-graph","wheel-routes"};
+                const auto current = ReadMapOperations();
+                for (size_t i = 0; i < current.size(); ++i) {
+                    const auto calls = current[i].calls-previousMapOperations_[i].calls;
+                    if (!calls) continue;
+                    const auto us = current[i].microseconds-previousMapOperations_[i].microseconds;
+                    std::printf("MAP-WORK scope=%s step=%s attempt=%d operation=%s calls=%llu us=%llu\n",
+                        scope_,step,attempt_,names[i],static_cast<unsigned long long>(calls),static_cast<unsigned long long>(us));
+                }
+                previousMapOperations_ = current;
+            }
             start_ = Clock::now();
 #else
             (void)step;
@@ -72,6 +149,21 @@ namespace MapGenTiming
         const char* scope_;
         int attempt_;
         Clock::time_point start_{};
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        struct RecordedOperation { uint64_t calls = 0, microseconds = 0; };
+        using OperationSnapshot = std::array<RecordedOperation,static_cast<size_t>(MapOperation::Count)>;
+        static OperationSnapshot ReadMapOperations()
+        {
+            OperationSnapshot current{};
+            for (size_t i = 0; i < current.size(); ++i) {
+                current[i] = {mapOperationTotals[i].calls.load(std::memory_order_relaxed),
+                    mapOperationTotals[i].microseconds.load(std::memory_order_relaxed)};
+            }
+            return current;
+        }
+        bool countMapOperations_ = false;
+        OperationSnapshot previousMapOperations_{};
+#endif
     };
 
     // A nested Step suspends its caller's bucket and resumes it on return.
@@ -93,7 +185,7 @@ namespace MapGenTiming
 
         ~Breakdown()
         {
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
             if (!scope_) return;
             Pause();
             for (std::size_t step = 0; step < Count; ++step) {

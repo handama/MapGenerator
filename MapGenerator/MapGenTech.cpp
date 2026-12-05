@@ -500,7 +500,7 @@ void RandomMapGenerator::AddTechBuildings()
 }
 
 void RandomMapGenerator::CheckTechAccess(const MapGenConnections::Snapshot& scene, const std::set<XY>& occupied,
-    std::vector<Issue>& issues, std::set<XY>* reserved) const
+    std::vector<Issue>& issues, std::set<XY>* reserved, std::optional<StartingTravelRoutes>* prepared) const
 {
     std::array<unsigned, UniqueTechTypes.size() + 1> creditedPlayers{};
     for (const auto& structure : structures_) {
@@ -516,10 +516,11 @@ void RandomMapGenerator::CheckTechAccess(const MapGenConnections::Snapshot& scen
     };
     if (std::none_of(structures_.begin(), structures_.end(), onLand)) return;
 
-    const WheelNetwork wheel(scene, occupied, true);
-    std::vector<WheelNetwork::RouteTree> routes;
-    for (const auto& start : startingPoints_)
-        routes.push_back(wheel.RoutesFrom({start.coords.X, start.coords.Y}));
+    std::optional<StartingTravelRoutes> local;
+    auto& travel = prepared ? *prepared : local;
+    if (!travel) travel.emplace(SurveyStartingTravelRoutes(scene,occupied));
+    const auto& wheel = travel->wheel;
+    const auto& routes = travel->fromStarts;
     for (const auto& structure : structures_) {
         if (!onLand(structure)) continue;
         const XY at{structure.coords.X, structure.coords.Y};

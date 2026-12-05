@@ -27,6 +27,8 @@ namespace MapGenWoodBridges { struct Head; }
 namespace MapGenConnections
 {
     enum class Kind { Ground, Cliff, Shore, Ramp, Waterfall, Water, HighBridge, WoodBridge = HighBridge, WaterCliff, WaterBridge };
+    constexpr bool IsCliffFace(Kind kind) { return kind == Kind::Cliff || kind == Kind::WaterCliff; }
+    constexpr bool IsCliffStructure(Kind kind) { return IsCliffFace(kind) || kind == Kind::Ramp; }
     enum class Domain { Cliff, Shore, WaterfallBody };
     struct Port { int x=0,y=0,dir=0,side=1,datum=0; Domain domain=Domain::Cliff; bool highway=false; };
     struct Frame { int x=0,y=0,sub=0,z=0,ramp=0,terrain=0; };
@@ -94,6 +96,15 @@ namespace MapGenConnections
             std::shared_ptr<const CoordinateIndex> index_;
         };
         CoordinateLayout Layout() const { CoordinateLayout layout; layout.index_ = index_; return layout; }
+        bool SharesLayoutWith(const TerrainCells& other) const {
+            return index_ && index_ == other.index_ && size() == other.size();
+        }
+        struct Extent { int left, top, right, bottom; };
+        std::optional<Extent> IndexedExtent() const {
+            if (!index_) return {};
+            return Extent{index_->left,index_->top,index_->left+static_cast<int>(index_->width-1),
+                index_->top+static_cast<int>(index_->height-1)};
+        }
         // The caller retains the map's original X/Y order. Coordinate
         // changes go through Assign or the insertion and erase methods.
         void AssignInLayout(Entries entries, const CoordinateLayout& layout) {
@@ -283,11 +294,13 @@ namespace MapGenConnections
         std::shared_ptr<const SurfaceTerrains> surfaceTerrains;
         std::vector<std::vector<XY>> foundations;
         std::vector<XY> bridgeRepairHuts;
+        std::set<XY> scenicHighwayDecks;
         std::vector<XY> startingPoints;
         std::shared_ptr<const std::set<XY>> terrainObjects;
         std::vector<uint8_t> wheelBlockedOverlays;
         // The default is the temperate fixture rules; live captures use their loaded INI.
         unsigned wheelLandMask = 0xFA3;
+        uint32_t pierSeed = 0;
         int beachTile=0,baseLevel=0;
         // The physical map diamond, retained when checking a cropped draft.
         int mapWidth = 0, mapHeight = 0;
@@ -319,6 +332,12 @@ namespace MapGenConnections
     IslandCoast MeasureIslandCoast(const Snapshot& scene, XY crest);
     Snapshot Crop(const Snapshot& scene, int left, int top, int right, int bottom);
     struct Placement { int x=0,y=0,tile=0,datum=0; bool complete=true; };
+    // The native tile/subtile, frame heights and ports identify every cliff
+    // image from a terrain plan, a live capture or a packed map.
+    std::optional<Placement> CliffOwnerAt(const Snapshot& scene, XY at);
+    inline bool CanGradeTerrain(const Cell& cell, bool replanTravel) {
+        return cell.overlay < 0 && !cell.waterfallPlane && (!cell.locked || (replanTravel && cell.reservedLandRoute));
+    }
     struct CliffRampParts {
         std::vector<Placement> flanks;
         int treadTile = -1;
@@ -431,6 +450,17 @@ namespace MapGenConnections
     BridgeRepairEnd WoodBridgeRepairEnd(const Placement& head, const MapGenWoodBridges::Head& facing);
     std::vector<BridgeRepairEnd> BridgeRepairEnds(const Snapshot& scene);
     std::vector<std::array<BridgeRepairEnd, 2>> BridgeRepairSpans(const Snapshot& scene);
+    inline constexpr int PavedLowBridgeMinimumSaving = 15;
+    struct PavedLowBridgeTravel {
+        int crossing = -1;
+        // Negative means no alternative within the range that could make
+        // this span redundant. A farther route needn't be searched.
+        int nearbyDetour = -1;
+        bool WorthBuilding() const {
+            return crossing >= 0 && (nearbyDetour < 0 || nearbyDetour-crossing >= PavedLowBridgeMinimumSaving);
+        }
+    };
+    PavedLowBridgeTravel MeasurePavedLowBridge(const Snapshot& scene, XY first, XY last);
     std::set<XY> ElevatedBridgeRelayFloors(const Snapshot& scene);
     std::array<XY, 12> BridgeRepairHutSites(const BridgeRepairEnd& end);
     std::set<XY> BridgeRepairObstacles(const Snapshot& scene);
@@ -456,10 +486,22 @@ namespace MapGenConnections
         int Count(const char* code) const;
         std::string Json() const;
     };
+    // Prepared from the same immutable terrain as the route survey. Accepted
+    // route drafts still go through the complete native terrain audit.
+    struct PavementAuditInputs {
+        std::vector<XY> roads;
+        std::vector<MapGenRoads::BridgeLanding> landings;
+        std::vector<BridgeRepairEnd> endpoints;
+        bool eligible = false;
+    };
+    PavementAuditInputs SurveyPavementAudit(const Snapshot& scene);
+    Issue PavedBendSpacingOnDraft(const Snapshot& original, const Snapshot& draft, const PavementAuditInputs& inputs,
+        const std::map<XY,Cell>& paving);
     bool NativeCliffRampsSpaced(const Snapshot& scene, const Audit& audit, int datum,
-        int minimumSpacing, const std::vector<Placement>& changed = {});
+        int minimumSpacing, const std::vector<Placement>& changed = {}, std::array<XY,2>* conflict = nullptr,
+        bool throughRoad = false);
     bool NewNativeCliffRampsSpaced(const Snapshot& original, const Snapshot& draft, const Audit& audit,
-        int minimumSpacing);
+        int minimumSpacing, std::array<XY,2>* conflict = nullptr,bool throughRoad = false);
     struct NativeStraightStrip { int narrow = 0, wide = 0, dx = 0, dy = 0; };
     NativeStraightStrip StraightStrip(Kind kind, int slot);
     bool RepeatsWideStripArt(const Snapshot& scene, const Placement& piece);
@@ -478,6 +520,15 @@ namespace MapGenConnections
     HighwayDivision MeasureHighwayDivision(const Snapshot& scene, const std::vector<XY>& centerline, int bends);
     HighwayDivision FindBalancedHighway(const Snapshot& scene, bool requireCliff = false);
     std::vector<std::vector<XY>> HighwayNetworks(const Snapshot& scene);
+    inline int ShortHighwayBranchLimit(const Snapshot& scene) { return (scene.mapWidth+scene.mapHeight)/20; }
+    struct HighwaySideRoad { XY junction; int remainingPorts; std::vector<XY> approach; };
+    std::vector<HighwaySideRoad> ShortHighwaySideRoads(const Snapshot& scene, int reach);
+    struct HighwayLoopArm {
+        XY first, last;
+        int firstPorts, lastPorts, perimeter;
+        std::vector<XY> interior;
+    };
+    std::vector<HighwayLoopArm> ShortHighwayLoopArms(const Snapshot& scene);
     std::vector<MapGenHighways::HighwayRun> HighwayCenterlineRuns(const Snapshot& scene);
     Issue HighwaySpacingIssue(const Snapshot& scene, std::array<MapGenHighways::HighwayRun,2>* conflict = nullptr);
     using CliffShoulderPair = std::tuple<XY, XY, uint8_t>;
@@ -562,8 +613,16 @@ namespace MapGenConnections
     std::vector<NativeDirectionRun> WaterShoreDirectionRuns(const Snapshot& scene, const Audit& audit,
         bool includeExposedEdges = true);
     using RampFlankPairs=std::set<std::array<int,6>>;
+    // Complete native wall and ramp images used by the contour tracer.
+    // This inventory also includes split ramp halves without a cliff port.
+    Audit SurveyCliffContourImages(const Snapshot& scene);
     std::vector<NativeDirectionRun> CliffDirectionRuns(const Snapshot& scene,const Audit& audit,
         RampFlankPairs* crossings=nullptr);
+    const NativeDirectionRun* FirstNewNativeDirection(const std::vector<NativeDirectionRun>& before,
+        const std::vector<NativeDirectionRun>& after);
+    inline bool PreservesNativeDirections(const std::vector<NativeDirectionRun>& before,const std::vector<NativeDirectionRun>& after) {
+        return FirstNewNativeDirection(before,after) == nullptr;
+    }
     void AuditCliffDirection(const Snapshot& scene,Audit& audit);
     void AuditWaterShoreDirection(const Snapshot& scene, Audit& audit);
     void AuditShoreStyle(const Snapshot& scene, Audit& audit);
@@ -581,10 +640,13 @@ namespace MapGenConnections
     // a native transition; a water face cannot meet an ordinary earth ramp.
     int CliffMaterial(const Shape& shape,const Port& port);
     bool CompatibleCliffPorts(const Shape& a,const Port& pa,const Shape& b,const Port& pb);
+    bool HasLockedCliffPortConflict(const Snapshot& scene,const Audit& before,const Audit& draft);
+    bool NewCliffPartsHaveRoom(const Snapshot& before,const Snapshot& scene,const std::vector<Placement>& parts);
     bool CompatibleShorePorts(const Shape& a, const Port& pa, const Shape& b, const Port& pb);
     // A lower shore can terminate against specific high frames of a back wall.
     bool ShoreCanEndAtBack(const Shape& shape, const Placement& wall, const Port& shore);
     Audit Check(const Snapshot& scene);
+    std::vector<Placement> InventoryNativeImages(const Snapshot& scene);
     void WriteNativeContourPaths(std::ostream& out, const Snapshot& scene, const Audit& audit);
     // Offline training records use native endpoint tangents and accepted local
     // footprints; style thresholds for generated maps do not select the sample.
@@ -602,6 +664,7 @@ namespace MapGenConnections
     std::set<std::tuple<int,int,int>> UnmatchedCliffPorts(const Snapshot& scene);
     bool HasHardTerrainIssues(const Snapshot& scene);
     bool RefitIslandRampShore(Snapshot& scene, const Audit& before, unsigned seed);
+    bool RefitConstructionShore(Snapshot& scene, Audit& audit, unsigned seed);
     std::vector<Placement> IslandShelfBend(const Snapshot& scene, int shoreBase, int straightSlot,
         Port first, int length, int offset);
     // A small flat remnant below native back faces belongs to their low plane.
@@ -625,6 +688,17 @@ namespace MapGenConnections
     };
     std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene);
     std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene,const Audit& audit);
+    // Ordered complete shore and cliff images, plus the starting cells for
+    // the sand-apron search. Rebuild only edited image anchors on a draft
+    // that has the same physical cells as the reference.
+    struct ShoreTopologyInventory {
+        std::vector<Placement> images;
+        std::vector<XY> sand;
+    };
+    ShoreTopologyInventory SurveyShoreTopology(const Snapshot& scene, const Audit* known = nullptr);
+    ShoreTopologyInventory UpdateShoreTopology(const Snapshot& before, const Snapshot& draft,
+        const ShoreTopologyInventory& original, const std::map<XY,Cell>& edited);
+    std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene,const ShoreTopologyInventory& inventory);
     int RepairMisplacedShoreComponents(Snapshot& scene,const Audit* known=nullptr);
     // Stage land behind fully dry shore frames; preserve reef images and locks.
     int FillShoreLandSides(Snapshot& scene,const Audit* known=nullptr);
@@ -632,7 +706,8 @@ namespace MapGenConnections
     int ClearShoreWaterSides(Snapshot& scene,const Audit* known=nullptr);
     // Every changed structural image must be complete and have no hard issue.
     // A reduction in the total error count does not waive a broken new join.
-    bool CloseDryCliffSeam(Snapshot& scene, Audit& audit, int datum, bool allowMapExit = false);
+    bool CloseDryCliffSeam(Snapshot& scene, Audit& audit, int datum, bool allowMapExit = false,
+        const std::function<bool(Snapshot&, Audit&)>& fitCoast = {});
     bool ClosesChangedImages(const Snapshot& before,const Snapshot& after,const Audit& audit);
     bool PreservesHardConstraints(const Snapshot& before,const Snapshot& after,const Audit& prior,const Audit& next);
     bool PreservesCliffDraft(const Snapshot& before, const Snapshot& after, const Audit& prior, bool closeCliff);
@@ -652,8 +727,13 @@ namespace MapGenConnections
     void AuditShoreCoverage(const Snapshot& scene, Audit& audit);
     bool OutsideMap(const Snapshot& scene, XY at);
     bool PavedBridgeLeavesMap(const Snapshot& scene, XY end, bool alongX, int outward, int datum);
+    bool OpenScenicBridgeWater(const Snapshot& scene, XY row, bool alongX, int datum);
+    struct ScenicBridgeEnd { bool alongX; int outward, datum; };
+    std::optional<ScenicBridgeEnd> ScenicBridgeEndAt(const Snapshot& scene, XY at);
+    std::map<XY, Cell> FitPavedPierAt(const Snapshot& scene, const Shape& pier, XY center, bool alongX, int datum,
+        bool allowSeaLaneBypass = false);
     bool StageElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum, bool paved,
-                           bool openFirst = false, bool openLast = false);
+        bool openFirst = false, bool openLast = false, int* paintedLength = nullptr);
     bool StageDecorativeElevatedDeck(Snapshot& trial, XY first, bool alongX, int length, int datum);
     int RepairUnbankedMapEdge(Snapshot& scene);
     // Generation and state replays carry the fitted native island edges.
@@ -680,6 +760,10 @@ namespace MapGenConnections
                            const std::map<XY, Cell>& bridgeDecks = {});
     std::map<XY, int> LandTravelDistances(const Snapshot& scene, XY from,
         const std::set<XY>& occupied, int maxSteps, const std::map<XY, Cell>& bridgeDecks = {});
+    // A positive result proves a wheel route using just the supplied
+    // ground footprint. Land and rock checks still read the whole scene.
+    bool GroundRouteInFootprint(const Snapshot& scene,const std::map<XY,Cell>& footprint,
+        XY from,XY to,const std::set<XY>& occupied);
     // The terrain beneath an elevated bridge and the deck above it are
     // separate wheel surfaces. Keep both when measuring island connections.
     class WheelNetwork {
@@ -693,13 +777,16 @@ namespace MapGenConnections
             std::vector<int> parent;
         };
         RouteTree RoutesFrom(XY origin, const std::set<XY>& preferAvoid = {}) const;
+        RouteTree RoutesFromAny(const std::set<XY>& origins) const;
         int DistanceAt(const RouteTree& routes, XY at) const;
         void ReserveRoute(const RouteTree& routes, XY target, std::set<XY>& reserved) const;
     private:
-        std::map<XY, int> components_;
-        std::map<XY, int> nodesAt_;
+        static int At(const std::vector<std::pair<XY,int>>& table, XY at);
+        std::vector<std::pair<XY,int>> components_;
+        std::vector<std::pair<XY,int>> nodesAt_;
         std::vector<XY> nodePositions_;
-        std::vector<std::vector<int>> neighbors_;
+        std::vector<size_t> neighborOffsets_;
+        std::vector<int> neighbors_;
     };
     // A bank must stand on its own. The area survey uses the terrain under
     // bridge overlays and excludes the native heads and shallow crossings.
@@ -730,6 +817,15 @@ namespace MapGenConnections
         bool Contains(XY at) const;
         bool Edge(XY at) const;
     };
+    struct ScenicBridgeSpan {
+        bool alongX;
+        int line, first, last;
+        bool operator==(const ScenicBridgeSpan& other) const {
+            return std::tie(alongX,line,first,last) == std::tie(other.alongX,other.line,other.first,other.last);
+        }
+    };
+    std::vector<ScenicBridgeSpan> SurveyScenicBridgeSpans(const Snapshot& scene);
+    LandAccessWindow IncludeScenicBridgeSpans(const std::vector<ScenicBridgeSpan>& spans,LandAccessWindow window);
     enum class LocalLandAccess { Preserved, Broken, NeedsWholeMap };
     // Both scenes must include the edit window plus five cells of original
     // context, or the actual map edge where it falls within that margin.
@@ -746,10 +842,16 @@ namespace MapGenConnections
     // owned by explicitly removed complete pieces may be reused.
     bool StageReplacement(const Snapshot& scene,const std::vector<Placement>& removed,
                           const std::vector<Placement>& added,Snapshot& staged);
+    // Opens the same whole native owners for a road grade, shoulder or
+    // bridgehead. The editable copy releases only provisional travel cells.
+    // The caller must prove the finished terrain and wheel access.
+    bool StageCliffConstructionCut(Snapshot& baseline, const std::set<XY>& footprint, Snapshot& cleared,
+        std::set<int>& datums, bool replanTravel, std::optional<int> cutDatum = {});
     // Finite, deterministic transactions. Accept only a strict hard-error
     // decrease, with no increase in any other hard constraint category.
     RepairResult Repair(Snapshot& scene,int candidateBudget=128,int commitBudget=8,RepairScope scope=RepairScope::All,
-        bool proveWaterfallApron = false);
+        bool proveWaterfallApron = false, const Audit* initialAudit = nullptr);
+    RepairResult RepairHighwayGradeJoints(Snapshot& scene,int candidateBudget,int commitBudget,const Audit& initialAudit);
     class RegionRepairMemo;
     std::shared_ptr<RegionRepairMemo> MakeRegionRepairMemo();
     RepairResult RepairRegionWindows(Snapshot& scene, int candidateBudget, int commitBudget, RepairScope scope,

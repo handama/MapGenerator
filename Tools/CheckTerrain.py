@@ -274,6 +274,8 @@ def main():
     parser.add_argument("--ini-dir", type=Path)
     parser.add_argument("--tile-dir", type=Path)
     parser.add_argument("--ramp-dir", type=Path, default=root / "Release/Resources/HighPriority")
+    parser.add_argument("--highway-network", type=Path, metavar="JSON",
+                        help="report paved components, caps and default vehicle groups inside LocalSize")
     parser.add_argument("--starting-routes", type=Path, metavar="JSON",
                         help="measure each player's wheel-accessible ground before and after applying LocalSize")
     args = parser.parse_args()
@@ -285,7 +287,7 @@ def main():
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
     files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview,
-                                  args.compare_contour_state, args.starting_routes) if p]
+                                  args.compare_contour_state, args.starting_routes, args.highway_network) if p]
     if len(set(files)) != len(files):
         parser.error("Input and each output must use different paths")
     if args.contour_min_score is not None and not 0 <= args.contour_min_score <= 100:
@@ -302,6 +304,9 @@ def main():
         if args.starting_routes:
             args.starting_routes.parent.mkdir(parents=True, exist_ok=True)
             command[1:1] = ["--starting-routes", args.starting_routes]
+        if args.highway_network:
+            args.highway_network.parent.mkdir(parents=True, exist_ok=True)
+            command[1:1] = ["--highway-network", args.highway_network]
         if args.repair_snapshot:
             command.append(args.repair_snapshot)
         fit = args.contour_fit or args.contour_min_score is not None or args.contour_preview is not None or args.compare_contour_state

@@ -14,3 +14,13 @@ and an opened cliff ring. It asserts the height issue specifically, not that
 the cropped state passes the complete map audit.
 
 Source SHA-256: `C5F1B266165833836B0CD068EB74429AFE3B62D9D7D268037C8F371FC8DD2C7E`.
+
+`3220984450-crop.txt` preserves the native 21 by 21 neighborhood of
+`20261204-183112/0015-seed-3220984450.yrm`. At (221,115), the high
+corner is level 6 while its east neighbor is level 2 with ordinary slope 8.
+That slope's west-edge vertices are both level 2, so it cannot back the
+corner. The contour meets other native terrain rather than forming a pure
+closed cliff loop. The regression also changes that neighbor to level 5
+with slope 3 (both shared-edge vertices reach 6), and slope 1 (only the
+opposite edge reaches 6). Unrelated incomplete images at the crop boundary
+are expected.

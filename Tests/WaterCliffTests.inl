@@ -256,7 +256,7 @@
                 // Use the original wet cliff banks to exercise the direct
                 // concrete placement before the wooden pass writes anything.
                 const auto coast = map->CaptureTerrainConnections();
-                const auto concrete = map->SurveyElevatedBridges(coast, CheckScene(coast), true);
+                const auto concrete = map->SurveyElevatedBridges(coast, CheckScene(coast).pieces, true);
                 bool fits = false;
                 for (const auto& layout : concrete.layouts) {
                     if (!layout.water) continue;
@@ -335,7 +335,7 @@
         // Keep the hand-built ledges as a maximum-span geometry fixture.
         // Fit the original heads directly to still exercise all deck lanes.
         auto scene = map->CaptureTerrainConnections();
-        const auto survey = map->SurveyElevatedBridges(scene, before, false);
+        const auto survey = map->SurveyElevatedBridges(scene, before.pieces, false);
         int fitted = 0;
         for (const auto& layout : survey.layouts) {
             if (!layout.water || layout.length != MapGenWoodBridges::MaxOverlayCells) continue;

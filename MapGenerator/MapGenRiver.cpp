@@ -2707,9 +2707,7 @@ void RandomMapGenerator::ExtendRiverFallHighland(const RiverFallSite& site, Rive
         return level > RegionViewHeightLimit(at.first, at.second)
             || IsPendingPlateauWaterFootprint(at.first, at.second) || IsReservedWaterfallApron(at.first, at.second)
             || IsReservedTerrainCorridor(at.first, at.second)
-            || (protectPavedHighwayShoulders_ && highwayTerrainReservation_.count(at))
-            || (course && course->bridgeReach.first >= 0
-                && std::abs(at.first - course->bridgeReach.first) + std::abs(at.second - course->bridgeReach.second) < 19);
+            || (protectPavedHighwayShoulders_ && highwayTerrainReservation_.count(at));
     };
     constexpr int clearance = MapGenControls::WaterfallBankClearance;
     constexpr int stacked = 2 * (clearance + 1);
@@ -2885,12 +2883,45 @@ void RandomMapGenerator::ExtendRiverFallHighland(const RiverFallSite& site, Rive
     std::sort(joins.begin(), joins.end());
     joins.erase(std::unique(joins.begin(), joins.end()), joins.end());
     const uint32_t seed = CoordHash(site.x, site.y, salt ^ 0x7FD61u);
-    // Survey the dry area reachable from every join, including both banks.
-    // Distance only estimates the room for an attachment to the wet core.
+    // Attribute dry room to stretches of the actual upstream course. A
+    // single seed on the dry side used to spend the whole area on the first
+    // broad basin and leave the remaining river with its bare bearing strip.
+    int reaches = 1;
+    std::vector<std::pair<XY,int>> stations;
+    if (course && course->stations.size() > 1) {
+        const auto traveled = RiverDistance(course->stations);
+        std::vector<size_t> upstreamStations;
+        for (size_t i = 0; i < course->stations.size(); ++i)
+            if (std::binary_search(plan.upstream.begin(),plan.upstream.end(),course->stations[i]))
+                upstreamStations.push_back(i);
+        if (upstreamStations.size() > 1) {
+            const double start = traveled[upstreamStations.front()];
+            const double length = traveled[upstreamStations.back()]-start;
+            const int sectionLength = (std::max)(18,(std::min)(size_.mapWidth,size_.mapHeight)/6);
+            reaches = std::clamp(static_cast<int>(std::ceil(length/sectionLength)),1,12);
+            for (const auto i : upstreamStations) {
+                const int reach = (std::min)(reaches-1,static_cast<int>((traveled[i]-start)*reaches/(std::max)(1.,length)));
+                stations.emplace_back(course->stations[i],reach);
+            }
+        }
+    }
+    // A flood from the full bearing rim measures the available area of
+    // each reach. Owners only allocate growth. They never clip the final
+    // outline, which is fitted and joined as one highland.
     std::vector<int> distance(room.size(), -1);
+    std::vector<uint8_t> owner(room.size());
     std::vector<XY> bankCells;
     for (const auto at : joins) {
-        distance[index(at)] = 1;
+        const int id = index(at);
+        distance[id] = 1;
+        int nearest = side*side;
+        for (const auto& [wet,reach] : stations) {
+            const int dx = at.first-wet.first, dy = at.second-wet.second;
+            const int squared = dx*dx+dy*dy;
+            if (squared >= nearest) continue;
+            nearest = squared;
+            owner[id] = static_cast<uint8_t>(reach);
+        }
         bankCells.push_back(at);
     }
     for (size_t i = 0; i < bankCells.size(); ++i) {
@@ -2901,15 +2932,18 @@ void RandomMapGenerator::ExtendRiverFallHighland(const RiverFallSite& site, Rive
             const int id = index(next);
             if (distance[id] >= 0 || component[id] != component[current]) return;
             distance[id] = distance[current]+1;
+            owner[id] = owner[current];
             bankCells.push_back(next);
         });
     }
     int availableLand = 0, behindCoast = 0;
+    std::vector<int> reachCapacity(reaches);
     std::vector<float> coastCost(room.size());
     const double landWidth = std::sqrt(areaLimit) * .72;
     for (const auto at : bankCells) {
         if (available(at) != Dry) continue;
         ++availableLand;
+        ++reachCapacity[owner[index(at)]];
         const int preferred = static_cast<int>(MapGenLandformOutline::PreferredBankGap(at.first,at.second,
             landWidth,clearance,seed ^ 0x21E9u));
         const auto nearCoast = [&](int reach) {
@@ -2947,43 +2981,52 @@ void RandomMapGenerator::ExtendRiverFallHighland(const RiverFallSite& site, Rive
         constexpr int areaShare[] = {100,88,73,60};
         const int target = (std::max)(PlateauArea::Minimum,dryGoal*areaShare[attempt]/100);
         const double span = std::clamp(std::sqrt(target / 2.75),8.,52.);
-        // Choose the center on connected dry land. The noise field then
-        // has its own axes and extent, independent of the river's bearing.
-        // Moderate travel cost keeps room for the attachment at the same
-        // target area, while wet clearances are proved against real cells.
-        XY center{};
-        double lowest = (std::numeric_limits<double>::max)();
-        for (const auto at : bankCells) {
-            if (available(at) != Dry) continue;
-            const int id = index(at);
-            const double depth = distance[id]/span;
-            const double excess = (std::max)(0.,depth-1.05);
-            const double rank = MapGenLandformOutline::BankNoise(at.first/span+.47,at.second/span-.69,contourSeed)
-                + .36*excess*excess + .26*(std::max)(0.,.42-depth) + coastCost[id];
-            if (rank < lowest) { lowest = rank; center = at; }
-        }
-        const double bearing = ((contourSeed >> 4)%6283)*.001;
-        const MapGenLandformOutline::OutlineField field(1.30*span,1.30*span,bearing,
-            (contourSeed >> 16)%8,contourSeed);
+        // Spatial noise gives neighbouring reaches shared broad shoulders
+        // and bays. Distance is a soft cost for a long attachment, never a
+        // bound or a fixed setback from the river.
         const auto score = [&](XY at) {
-            return field.Score(at.first-center.first,at.second-center.second,0.) + coastCost[index(at)];
+            const int id = index(at);
+            const double regional = MapGenLandformOutline::BankNoise(at.first/span+.47,at.second/span-.69,contourSeed);
+            const double detail = MapGenLandformOutline::BankNoise(3.2*at.first/span,3.2*at.second/span,
+                contourSeed ^ 0x6233u,config_.CliffWave());
+            return .52*distance[id]/span + .85*regional + .26*detail + coastCost[id];
         };
         std::fill(offered.begin(), offered.end(), 0);
         std::fill(onGrade.begin(), onGrade.end(), 0);
-        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> frontier;
+        using Frontier = std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>>;
+        std::vector<Frontier> frontiers(reaches);
+        std::vector<double> share(reaches);
+        std::vector<int> grown(reaches);
+        for (int reach = 0; reach < reaches; ++reach) {
+            const double weight = .75 + .50*(CoordHash(reach,site.family,contourSeed)%1001)/1000.;
+            share[reach] = weight*std::sqrt(static_cast<double>(reachCapacity[reach]));
+        }
         const auto offer = [&](XY at) {
             if (!GetCellAt(at.first,at.second)) return;
             const int id = index(at);
             if (distance[id] < 0 || offered[id]) return;
             offered[id] = 1;
-            frontier.emplace(score(at),id);
+            frontiers[owner[id]].emplace(score(at),id);
         };
         for (const auto at : joins) offer(at);
         std::vector<XY> added;
-        while (static_cast<int>(added.size()) < target && !frontier.empty()) {
+        while (static_cast<int>(added.size()) < target) {
+            int reach = -1;
+            double lowest = (std::numeric_limits<double>::max)();
+            for (int candidate = 0; candidate < reaches; ++candidate) {
+                if (frontiers[candidate].empty()) continue;
+                const double land = (grown[candidate]+1)/(std::max)(1.,share[candidate]);
+                const double rank = land + .10*frontiers[candidate].top().first;
+                if (rank < lowest) { lowest = rank; reach = candidate; }
+            }
+            if (reach < 0) break;
+            auto& frontier = frontiers[reach];
             const auto at = point(frontier.top().second);
             frontier.pop();
-            if (available(at) == Dry) added.push_back(at);
+            if (available(at) == Dry) {
+                added.push_back(at);
+                ++grown[reach];
+            }
             neighbors(at, offer);
         }
         if (static_cast<int>(added.size()) < PlateauArea::Minimum) continue;
@@ -3139,14 +3182,20 @@ void RandomMapGenerator::ExtendRiverFallHighland(const RiverFallSite& site, Rive
                     << (static_cast<uint32_t>(cell->MapCoords) >> 16) << '\n';
         }
 #endif
+        std::fill(grown.begin(),grown.end(),0);
         for (const auto& [cell, level] : grade) {
             if (cell->Level == high) continue;
             cell->Level = level;
-            plan.raised.emplace_back(cell->MapCoords & 0xffff, static_cast<uint32_t>(cell->MapCoords) >> 16);
+            const XY at{cell->MapCoords & 0xffff, static_cast<uint32_t>(cell->MapCoords) >> 16};
+            ++grown[owner[index(at)]];
+            plan.raised.push_back(at);
         }
         std::sort(plan.raised.begin(), plan.raised.end());
         DiagLog("WATERFALL-HIGHLAND origin=%d,%d target=%d limit=%d capacity=%d required=%zu added=%zu shared=%zu support=%zu",
             site.x, site.y, dryGoal, areaLimit, availableLand, required, plan.raised.size() - required, merged.size(), support.size());
+        for (int reach = 0; reach < reaches; ++reach)
+            DiagLog("WATERFALL-HIGHLAND reach origin=%d,%d reach=%d/%d room=%d added=%d",
+                site.x,site.y,reach+1,reaches,reachCapacity[reach],grown[reach]);
         return;
     }
 }
@@ -3170,155 +3219,6 @@ void RandomMapGenerator::ProtectRiverFallHighland(const RiverFallPlan& plan)
         }
         if (interior) reserve(at);
     }
-}
-
-std::vector<MapGenConnections::XY> RandomMapGenerator::PlanRiverFallShoulders(
-    const RiverFallSite& site, int low, uint32_t salt)
-{
-    const bool acrossX = site.family >= 2;
-    const bool front = site.family % 2 == 0;
-    constexpr XY neighbors[] = {{1,0},{0,1},{-1,0},{0,-1}};
-    const auto point = [&](int across, int downstream) {
-        const int along = front ? 2 + downstream : -downstream;
-        return XY{site.x + (acrossX ? across : along), site.y + (acrossX ? along : across)};
-    };
-    const auto dryGround = [&](const MapCell* cell) {
-        return cell && !cell->SlopeIndex && cell->OverlayTypeIndex < 0
-            && !(cell->AltFlags & AltCellFlags_ContainsBuilding)
-            && (IsPlaceholderTile(cell) || IsGreenGroundTile(cell));
-    };
-    const auto highGround = [&](XY at) {
-        const auto* cell = GetCellAt(at.first, at.second);
-        return dryGround(cell) && cell->Level == low + 4;
-    };
-    const auto fits = [&](XY at) {
-        const auto [x,y] = at;
-        const auto* cell = GetCellAt(x,y);
-        if (!dryGround(cell) || cell->Level != low
-            || !IsWithinUsableArea({static_cast<int16_t>(x),static_cast<int16_t>(y)}, true)
-            || (!decorativeTerrain_.empty() && (decorativeTerrain_[x + size_.workSide*y] & 8))) return false;
-        // Reserve the whole toe of the dry wall and the beach beyond it.
-        // At a two-storey bank there must also be room for the lower foot.
-        constexpr int room = MapGenControls::WaterfallBankClearance;
-        for (int dy = -room; dy <= room; ++dy) for (int dx = -room; dx <= room; ++dx) {
-            const int px = x+dx, py = y+dy;
-            const auto* neighbor = GetCellAt(px,py);
-            if (!neighbor || neighbor->Level < low
-                || (neighbor->Level == low && (IsWaterTile(neighbor) || IsShoreTile(neighbor)))) return false;
-            // The mouth's dry toe can use the next two cells beyond its
-            // authored apron. Keep the extension out of that fit window.
-            if (std::abs(dx) < room && std::abs(dy) < room && neighbor->Level == low
-                && !decorativeTerrain_.empty() && (decorativeTerrain_[px + size_.workSide*py] & 8)) return false;
-        }
-        return true;
-    };
-    const int board = (std::min)(size_.mapWidth, size_.mapHeight);
-    const uint32_t rank = CoordHash(site.x, site.y, salt ^ 0xF41A6u);
-    struct Shoulder {
-        std::vector<XY> cells;
-        int forward = 0;
-        bool right = false;
-    };
-    std::array<Shoulder,2> shoulders;
-    for (int bank = 0; bank < 2; ++bank) {
-        const bool right = ((rank + bank) & 1) != 0;
-        const int bankSign = right ? 1 : -1;
-        const int rim = right ? site.width - 1 : 0;
-        const auto grain = CoordHash(bankSign, site.family, rank);
-        const int reach = (std::min)(board / 5, 14 + static_cast<int>(grain % 19));
-        if (reach < 10) continue;
-        const int width = 9 + static_cast<int>((grain >> 13) % 11);
-        const MapGenLandformOutline::BankProfile outline(grain,config_.CliffWave());
-        constexpr int first = -14;
-        int shore = 0;
-        std::map<XY,int> candidates;
-        for (int d = first; d <= reach; ++d) {
-            if (d >= 3) {
-                // Follow the near bank at the lower datum. A bounded
-                // search stops another channel from pulling the shelf away.
-                const auto wetAt = [&](int lane) {
-                    const auto [x,y] = point(rim + bankSign*lane,d);
-                    const auto* cell = GetCellAt(x,y);
-                    return cell && cell->Level == low && IsRiverFallWater(cell);
-                };
-                constexpr int probe = 5;
-                int edge = shore;
-                while (edge > shore-probe && !wetAt(edge)) --edge;
-                if (wetAt(edge)) {
-                    while (edge < shore+probe && wetAt(edge+1)) ++edge;
-                    shore = std::clamp(edge,shore-2,shore+2);
-                }
-            }
-            // The inner face turns along the lower bank. Coherent noise
-            // shapes the outer face independently of the river.
-            constexpr int toe = MapGenControls::WaterfallBankClearance + 1;
-            const int inner = (std::max)(d < 6 ? toe+2 : 2,shore+toe);
-            const double advance = static_cast<double>(d-first)/(reach-first+1);
-            const double uneven = MapGenLandformOutline::BankNoise(d/10.0,.63,grain ^ 0x5E17u,config_.CliffWave());
-            const int breadth = static_cast<int>(std::lround(5*(1-advance)
-                + (width+7*uneven)*outline.At(advance)));
-            for (int u = inner; u < inner + breadth; ++u) {
-                const auto at = point(rim + bankSign*u,d);
-                if (fits(at)) candidates.emplace(at,d);
-            }
-        }
-        const auto covered = [&](XY at) { return candidates.count(at) || highGround(at); };
-        std::vector<XY> connected;
-        std::set<XY> open;
-        for (const auto& [at,d] : candidates) {
-            const auto [x,y] = at;
-            bool backed = false;
-            for (int dx : {-1,1}) for (int dy : {-1,1})
-                backed |= covered({x+dx,y}) && covered({x,y+dy}) && covered({x+dx,y+dy});
-            if (!backed) continue;
-            const bool attached = std::any_of(std::begin(neighbors), std::end(neighbors), [&](XY step) {
-                return highGround({x+step.first,y+step.second});
-            });
-            if (attached) connected.push_back(at);
-            else open.insert(at);
-        }
-        int forward = 0;
-        for (size_t i = 0; i < connected.size(); ++i) {
-            const auto [x,y] = connected[i];
-            forward = (std::max)(forward,candidates.at(connected[i]));
-            for (const auto [dx,dy] : neighbors) {
-                const XY at{x+dx,y+dy};
-                if (open.erase(at)) connected.push_back(at);
-            }
-        }
-        if (forward < 6 || connected.size() < 30) continue;
-        std::vector<std::pair<MapCell*,int>> footprint;
-        for (const auto& at : connected)
-            footprint.emplace_back(GetCellAt(at.first,at.second),low+4);
-        if (!RepairCliffLayout(footprint)) continue;
-        // Filling a re-entrant corner must leave the same water and cap
-        // clearance as the original contour.
-        if (std::any_of(footprint.begin()+connected.size(),footprint.end(),[&](const auto& edit) {
-            const auto packed = static_cast<uint32_t>(edit.first->MapCoords);
-            return !fits({packed & 0xffff,packed >> 16});
-        })) continue;
-        auto& shoulder = shoulders[bank];
-        shoulder.forward = forward;
-        shoulder.right = right;
-        for (const auto& edit : footprint) {
-            const auto packed = static_cast<uint32_t>(edit.first->MapCoords);
-            shoulder.cells.emplace_back(packed & 0xffff, packed >> 16);
-        }
-    }
-    // Both banks have independent footprints. Clear room on one side
-    // should still produce a shoulder when the other is boxed in by water.
-    const bool bothBanks = (rank >> 4) % 4 != 0;
-    const auto score = [](const Shoulder& bank) { return bank.cells.size() + 4 * bank.forward; };
-    if (!bothBanks && score(shoulders[0]) < score(shoulders[1])) std::swap(shoulders[0],shoulders[1]);
-    std::vector<XY> apron;
-    for (size_t i = 0; i < (bothBanks ? 2u : 1u); ++i) {
-        const auto& bank = shoulders[i];
-        if (bank.cells.empty()) continue;
-        apron.insert(apron.end(),bank.cells.begin(),bank.cells.end());
-        DiagLog("WATERFALL-SHOULDER origin=%d,%d bank=%d downstream=%d dry=%zu",
-            site.x,site.y,bank.right,bank.forward,bank.cells.size());
-    }
-    return apron;
 }
 
 // The native mouth leaves green dry filler beside its cap ports. Give
@@ -3555,17 +3455,6 @@ bool RandomMapGenerator::BuildRiverFallChain(const RiverFallSite& upper, const R
             if (c && c->Level == foot.low) { nearLowFloor = true; break; }
         }
         if (nearLowFloor) GetCellAt(at.first, at.second)->Level = head.low;
-    }
-    // The mouths already fix their bearing rows. Commit the planned dry
-    // branches to the same early height field before any outer cliff pieces
-    // or routes are fitted around it.
-    for (const auto& at : PlanRiverFallShoulders(lower, foot.low, salt)) {
-        GetCellAt(at.first,at.second)->Level = foot.low + 4;
-        middleShelf.insert(at);
-    }
-    for (const auto& at : PlanRiverFallShoulders(upper, head.low, salt)) {
-        GetCellAt(at.first,at.second)->Level = head.low + 4;
-        upperRim.insert(at);
     }
     const auto wetReach = [&](XY start, int level) {
         const auto* cell = GetCellAt(start.first, start.second);
@@ -3842,10 +3731,6 @@ int RandomMapGenerator::AddRiverWaterfalls()
         if(!valid){DiagLog("WATERFALL-SINGLE origin=%d,%d rejected=bank-clearance",x,y);restore();return false;}
         ExtendRiverFallHighland(candidate, plan, &course, salt);
         ProtectRiverFallHighland(plan);
-        for (const auto& at : PlanRiverFallShoulders(candidate, low, salt)) {
-            GetCellAt(at.first,at.second)->Level = low + 4;
-            waterfallApron_[at.first + side * at.second] = 1;
-        }
         std::set<XY> cliffBeds;
         PrepareRiverFallCliffFeet(candidate, low, cliffBeds);
         for (const auto at : cliffBeds) GetCellAt(at.first, at.second)->IsoTileTypeIndex = 0;

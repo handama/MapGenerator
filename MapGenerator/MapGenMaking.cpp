@@ -57,6 +57,8 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenBridgeTiles.h"
+#include "MapGenPathStyle.h"
 #include "MapGenTiming.h"
 #include <algorithm>
 #include <fstream>
@@ -69,20 +71,47 @@
 // The initial water layout is already settled. All land types now share
 // the same relief, bridge, and shore-connection passes.
 // ---------------------------------------------------------------------------
+void RandomMapGenerator::CaptureRegionHeightField(RegionStageCheckpoint& checkpoint) const
+{
+    checkpoint.cells.assign(cellPool_,cellPool_+cellCount_);
+    checkpoint.work.assign(workCells_,workCells_+GetWorkCellCount());
+    checkpoint.decoration = decorativeTerrain_;
+    checkpoint.plateauPondWater = plateauPondWater_;
+    checkpoint.shoreStyle = shoreStyleCells_;
+    checkpoint.rng = rng_;
+    checkpoint.globalRng = globalRng_;
+    checkpoint.base = baseLevel_;
+    checkpoint.waterfallChain = riverFallWitness_;
+    checkpoint.cliffFailures = cliffPieceFail_;
+    checkpoint.cliffFallbacks = cliffFallbackUsed_;
+    checkpoint.seamFixes = seamFixes_;
+}
+
+void RandomMapGenerator::RestoreRegionHeightField(const RegionStageCheckpoint& checkpoint)
+{
+    std::copy(checkpoint.cells.begin(),checkpoint.cells.end(),cellPool_);
+    std::copy(checkpoint.work.begin(),checkpoint.work.end(),workCells_);
+    decorativeTerrain_ = checkpoint.decoration;
+    plateauPondWater_ = checkpoint.plateauPondWater;
+    shoreStyleCells_ = checkpoint.shoreStyle;
+    rng_ = checkpoint.rng;
+    globalRng_ = checkpoint.globalRng;
+    baseLevel_ = checkpoint.base;
+    riverFallWitness_ = checkpoint.waterfallChain;
+    cliffPieceFail_ = checkpoint.cliffFailures;
+    cliffFallbackUsed_ = checkpoint.cliffFallbacks;
+    seamFixes_ = checkpoint.seamFixes;
+    beforeCliffs_.clear();
+    beforeCliffDecor_.clear();
+    cliffStamps_.clear();
+    cliffGroundLevels_.clear();
+    connectionRefineValid_[0] = connectionRefineValid_[1] = false;
+}
+
 void RandomMapGenerator::RestoreRegionStageCheckpoint()
 {
     beforeRegions_.viewHeightLimits.clear();
-    std::copy(beforeRegions_.cells.begin(), beforeRegions_.cells.end(), cellPool_);
-    std::copy(beforeRegions_.work.begin(), beforeRegions_.work.end(), workCells_);
-    decorativeTerrain_ = beforeRegions_.decoration;
-    shoreStyleCells_ = beforeRegions_.shoreStyle;
-    rng_ = beforeRegions_.rng;
-    globalRng_ = beforeRegions_.globalRng;
-    baseLevel_ = beforeRegions_.base;
-    riverFallWitness_ = beforeRegions_.waterfallChain;
-    cliffPieceFail_ = beforeRegions_.cliffFailures;
-    cliffFallbackUsed_ = beforeRegions_.cliffFallbacks;
-    seamFixes_ = beforeRegions_.seamFixes;
+    RestoreRegionHeightField(beforeRegions_);
     plateauWaterContacts_.clear();
     plateauWaterContactsAssembled_ = false;
     plateauWaterContactCells_.clear();
@@ -90,16 +119,49 @@ void RandomMapGenerator::RestoreRegionStageCheckpoint()
     ordinaryPlateauCells_.clear();
     placedRamps_.clear();
     rampTransactions_.clear();
-    beforeCliffs_.clear();
-    beforeCliffDecor_.clear();
-    cliffStamps_.clear();
-    cliffGroundLevels_.clear();
     plannedCliffExits_.clear();
-    connectionRefineValid_[0] = connectionRefineValid_[1] = false;
     InitRegions();
 }
 
-#if RMG_DEV
+void RandomMapGenerator::CaptureRegionRampCheckpoint(RegionRampCheckpoint& checkpoint) const
+{
+    CaptureRegionHeightField(checkpoint.heightField);
+    checkpoint.regions.clear();
+    checkpoint.regions.reserve(regions_.size());
+    for (const auto* region : regions_) checkpoint.regions.push_back(*region);
+    checkpoint.nextRegion = regionIdCounter_;
+    checkpoint.contacts = plateauWaterContacts_;
+    checkpoint.contactCells = plateauWaterContactCells_;
+    checkpoint.ordinaryPlateau = ordinaryPlateauCells_;
+    checkpoint.fusionShoulders = ordinaryFusionShoulders_;
+    checkpoint.cliffExits = plannedCliffExits_;
+    checkpoint.contactsAssembled = plateauWaterContactsAssembled_;
+    checkpoint.ramps = placedRamps_;
+    checkpoint.rampEdits = rampTransactions_;
+    checkpoint.landRoutes = protectedLandRouteCells_;
+    checkpoint.highwayReservation = highwayTerrainReservation_;
+}
+
+void RandomMapGenerator::RestoreRegionRampCheckpoint(const RegionRampCheckpoint& checkpoint)
+{
+    RestoreRegionHeightField(checkpoint.heightField);
+    ClearRegions();
+    regions_.reserve(checkpoint.regions.size());
+    for (const auto& region : checkpoint.regions) regions_.push_back(new MapRegion(region));
+    regionIdCounter_ = checkpoint.nextRegion;
+    plateauWaterContacts_ = checkpoint.contacts;
+    plateauWaterContactCells_ = checkpoint.contactCells;
+    ordinaryPlateauCells_ = checkpoint.ordinaryPlateau;
+    ordinaryFusionShoulders_ = checkpoint.fusionShoulders;
+    plannedCliffExits_ = checkpoint.cliffExits;
+    plateauWaterContactsAssembled_ = checkpoint.contactsAssembled;
+    placedRamps_ = checkpoint.ramps;
+    rampTransactions_ = checkpoint.rampEdits;
+    protectedLandRouteCells_ = checkpoint.landRoutes;
+    highwayTerrainReservation_ = checkpoint.highwayReservation;
+}
+
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
 void RandomMapGenerator::SaveContourStage(const std::wstring& prefix) const
 {
     const auto path = outputDir_ + prefix + std::to_wstring(config_.mapRngSeed) + L".state";
@@ -115,7 +177,7 @@ void RandomMapGenerator::SaveContourStage(const std::wstring& prefix) const
 }
 #endif
 
-bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
+bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas,MapGenConnections::Issue* earlyIssue)
 {
 #if RMG_DEV
     const auto capture = [&](const char* flag, const wchar_t* stage) {
@@ -131,7 +193,7 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
             for (const auto at : tributaryCourses_[i]) output << "branch " << i << ' ' << at.first << ' ' << at.second << '\n';
     }
 #endif
-    MapGenTiming::Steps timing("regions");
+    MapGenTiming::Steps timing("regions",0,true);
     const bool islandRelief = PlanPrimaryIslandRelief(allowSmallerStartingAreas);
 #if RMG_DEV
     capture("RMG_CAPTURE_RELIEF_STAGES", L"primary-island-relief-");
@@ -161,7 +223,10 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
     bool plannedBend = false;
     MapGenConnections::Audit rejected;
     regionRepairMemo_ = MapGenConnections::MakeRegionRepairMemo();
-    bool assembled = AssembleRegionTerrain(rejected, true, &plannedBend);
+    RegionRampCheckpoint rampCheckpoint;
+    const bool canRefitRamps = !config_.editorSelection[0] && !beforeRegions_.cells.empty();
+    bool assembled = AssembleRegionTerrain(rejected,true,&plannedBend,false,canRefitRamps ? &rampCheckpoint : nullptr);
+    const bool firstReliefBuilt = assembled;
     timing.Mark("first-layout");
     if (!assembled && !beforeRegions_.cells.empty()) {
 #if RMG_DEV
@@ -355,6 +420,104 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
     }
     timing.Mark("layout-recovery");
     regionStageAttempt_ = 0;
+    if (firstReliefBuilt && !rampCheckpoint.heightField.cells.empty() && !placedRamps_.empty()) {
+        using namespace MapGenConnections;
+        const auto unresolvedWings = [&](double minimumLength) {
+            using Wing = std::array<int,3>;
+            const auto scene = CaptureTerrainConnections();
+            const auto audit = SurveyCliffContourImages(scene);
+            RampFlankPairs pairs;
+            std::set<Wing> wings;
+            for (const auto& run : CliffDirectionRuns(scene,audit,&pairs)) {
+                if (run.length < minimumLength) continue;
+                for (const auto& step : run.steps) {
+                    const auto& p = step.piece;
+                    if (scene.shapes.at(p.tile).kind == Kind::Ramp) wings.insert({p.x,p.y,p.datum});
+                }
+            }
+            for (const auto& pair : pairs) {
+                const Wing a{pair[0],pair[1],pair[2]}, b{pair[3],pair[4],pair[5]};
+                if (wings.count(a) || wings.count(b)) {
+                    wings.insert(a);
+                    wings.insert(b);
+                }
+            }
+            std::set<std::array<int,4>> placed;
+            for (const auto& p : audit.pieces) {
+                if (!wings.count({p.x,p.y,p.datum})) continue;
+                const auto& shape = scene.shapes.at(p.tile);
+                if (shape.kind != Kind::Ramp) continue;
+                const auto builtInRegions = [&](const Frame& frame) {
+                    const auto* c = GetCellAt(p.x+frame.x,p.y+frame.y);
+                    if (!c) return false;
+                    const auto& previous = beforeRegions_.cells[c-cellPool_];
+                    return previous.IsoTileTypeIndex != p.tile || previous.Height != frame.sub;
+                };
+                if (std::any_of(shape.frames.begin(),shape.frames.end(),builtInRegions)) placed.insert({p.x,p.y,p.tile,p.datum});
+            }
+            return placed;
+        };
+        constexpr double SevereRun = MapGenPathStyle::NativeCliffDirectionLimit+2;
+        constexpr double HardRun = MapGenPathStyle::NativeCliffDirectionLimit+1e-7;
+        // Short excesses can still close beside their final coast. Reopen
+        // the native grade when it supplies a substantially longer span.
+        if (!unresolvedWings(SevereRun).empty()) {
+            MapGenTiming::Steps directionTiming("ramp-direction-recovery");
+            ShapeCliffRampDirections(true);
+            rejectedRampWings_ = unresolvedWings(SevereRun);
+            directionTiming.Mark("refit-treads");
+            if (assembled && rampCheckpoint.rebuiltRampJoints && !rejectedRampWings_.empty()) {
+                // The current apertures already passed a native rebuild.
+                // Fit their attached cliffs before considering another
+                // region assembly. Keep those proven ramp treads fixed.
+                RefineCliffContours(CliffContourPass::RampDirection);
+                rejectedRampWings_ = unresolvedWings(SevereRun);
+                directionTiming.Mark("refit-rebuilt-ramp-walls");
+            }
+            if (!rejectedRampWings_.empty()) {
+                RegionRampCheckpoint originalApertures;
+                bool retainedOpenings = false;
+                if (assembled) {
+                    // These ramp treads and waterside joints are already
+                    // legal. Give their neighbouring walls the complete
+                    // direction fit while this terrain is still in place.
+                    RefineCliffContours(CliffContourPass::CliffDirection);
+                    retainedOpenings = unresolvedWings(HardRun).empty();
+                    if (!retainedOpenings) CaptureRegionRampCheckpoint(originalApertures);
+                    directionTiming.Mark("refit-original-walls");
+                }
+                if (!retainedOpenings) {
+                    // The alternative starts from the proved height field.
+                    // Keep the first wall fit available if a different
+                    // aperture also leaves an unresolved direction run.
+                    assembled = AssembleRegionTerrain(rejected,true,nullptr,false,&rampCheckpoint);
+                    directionTiming.Mark("assemble-alternative");
+                    rejectedRampWings_.clear();
+                    if (assembled && !unresolvedWings(HardRun).empty()) {
+                        ShapeCliffRampDirections(true);
+                        RefineCliffContours(CliffContourPass::CliffDirection);
+                    }
+                    directionTiming.Mark("finish-alternative-walls");
+                    if (!assembled || !unresolvedWings(HardRun).empty()) {
+                        if (!originalApertures.heightField.cells.empty()) {
+                            RestoreRegionRampCheckpoint(originalApertures);
+                            assembled = true;
+                        } else {
+                            assembled = AssembleRegionTerrain(rejected,true,nullptr,false,&rampCheckpoint);
+                            if (assembled) {
+                                ShapeCliffRampDirections(true);
+                                RefineCliffContours(CliffContourPass::CliffDirection);
+                            }
+                        }
+                        directionTiming.Mark("restore-best-opening");
+                    }
+                }
+                rejectedRampWings_.clear();
+            }
+            timing.Mark("plan-ramp-contour-retry");
+        }
+    }
+    rampCheckpoint = {};
     beforeRegions_ = {};
     regionRepairMemo_.reset();
     if (!assembled && rejected.issues.empty()) rejected = MapGenConnections::Check(CaptureTerrainConnections());
@@ -390,24 +553,27 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         // a cell holds an impassable wall, it cannot be a wheel path.
         // Release that provisional claim before fitting the wall, while
         // leaving both the real grades and any overhead crossings reserved.
+        const auto cliffCatalogue = CaptureTerrainCatalogue();
         const auto isWallWithoutDeck = [&](const MapGenConnections::XY& at) {
             const auto* cell = GetCellAt(at.first,at.second);
             if (!cell || cell->OverlayTypeIndex >= 0 || IsHighWoodBridgeClearance(at.first,at.second)) return false;
-            const int tile = cell->IsoTileTypeIndex;
-            return (shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_+40)
-                || (waterCliffsIndex_ >= 0 && tile >= waterCliffsIndex_ && tile < waterCliffsIndex_+28);
+            const auto shape = cliffCatalogue.shapes.find(cell->IsoTileTypeIndex);
+            return shape != cliffCatalogue.shapes.end() && MapGenConnections::IsCliffFace(shape->second.kind);
         };
         for (auto at = protectedLandRouteCells_.begin(); at != protectedLandRouteCells_.end(); ) {
             if (isWallWithoutDeck(*at)) at = protectedLandRouteCells_.erase(at);
             else ++at;
         }
+        // Survey the new shelves before detailed contour fitting reserves
+        // their shoulders. Subsequent work sees the completed basin rim.
+        if (assembled) PlacePlateauBasins();
+        timing.Mark("plateau-basins");
         // A wet extension can supply the second arm of an inland cliff as
         // well as of an island. Survey once, after both arms and their ramp
         // mouths exist and before highways reserve either shoulder.
         if (assembled) {
-            ShapeCliffRampDirections();
+            ShapeCliffRampDirections(true);
             RefineCliffContours(CliffContourPass::BeforeRoads);
-            RefineCliffContours(CliffContourPass::CliffDirection);
         }
         timing.Mark("plan-cliff-contour-art");
 #if RMG_DEV
@@ -415,9 +581,32 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
 #endif
         if (assembled && (waterAmount_ > 0 || UsesIslandWaterLayout(config_.landType)))
             RefineConnectedTiles(true, false, 0, true, true, ShoreStyleSearch::NativeExamples);
+        // A shoreline joint can also move the low side of a wet cliff.
+        // Check its contour after laying that joint and before paving.
+        if (assembled) RefineCliffContours(CliffContourPass::CliffDirection);
         timing.Mark("plan-shore-contour-art");
-        if (assembled) PlacePlateauBasins();
-        timing.Mark("plateau-basins");
+        if (earlyIssue && assembled && !config_.editorSelection[0]) {
+            using namespace MapGenConnections;
+            const auto planned = CaptureTerrainConnections();
+            const auto lines = CliffDirectionRuns(planned,SurveyCliffContourImages(planned));
+            const auto blockedRamp = std::find_if(lines.begin(),lines.end(),[&](const NativeDirectionRun& run) {
+                return std::any_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
+                    return planned.shapes.at(step.piece.tile).kind == Kind::Ramp;
+                });
+            });
+            if (blockedRamp != lines.end()) {
+                // Native ramp and shoulder fitting has exhausted this
+                // layout. Roads would lock these cells while attempting
+                // to use them. Send the same hard contour issue to the
+                // recovery planner before doing any of that work.
+                const auto& run = *blockedRamp;
+                const auto& part = run.steps[run.steps.size()/2].piece;
+                *earlyIssue = {"cliff_direction_length",part.x,part.y,part.tile,-1,
+                    static_cast<int>(MapGenPathStyle::NativeCliffDirectionLimit),
+                    static_cast<int>(std::ceil(run.length-1e-8)),-1,true,run.length};
+                return false;
+            }
+        }
         DiagLog("CONTOUR-PLAN phase=before-highways patches=%zu",earlyContourPatches_.size());
         // Native shore fitting has established the shaped channel. Keep its
         // interior water through later bank repairs and surface decoration.
@@ -445,8 +634,25 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         // A reservation can supply the through route on easy terrain. A
         // cliff crossing gets the full native search before optional roads.
         const bool useReservedNetwork = gradedExits >= 2 && GetWaterAmount() > 0 && !NeedsHighwayCliffCrossing();
-        const bool preferredHighway = !elevatedHighwayGuides_.empty()
-            || (!useReservedNetwork && PlacePreferredElevatedHighway(nullptr,nullptr,nullptr,gradedExits >= 2));
+        const bool throughHighway = !UsesIslandWaterLayout(config_.landType) && config_.highwayDensity > 50;
+        bool preferredHighway = !elevatedHighwayGuides_.empty();
+        if (!preferredHighway && throughHighway && gradedExits >= 2 && NeedsHighwayCliffCrossing()) {
+            // Relief planning may already provide a continuous grade
+            // across the highlands, including both actual exits. Reuse it
+            // only if it satisfies the same balanced crossing proof.
+            preferredHighway = PlaceHighways(true);
+        }
+        if (!preferredHighway && config_.highwayDensity) {
+            // The planning methods publish terrain only on success. A
+            // failed through route and its interior fallback can reuse
+            // the same native cuts on the same input.
+            const auto highwayTerrain = CaptureTerrainConnections();
+            HighwayOpeningFits openingFits;
+            preferredHighway = PlaceCentralHighway(highwayTerrain,openingFits,throughHighway)
+                || (!useReservedNetwork && PlacePreferredElevatedHighway(nullptr,nullptr,nullptr,gradedExits >= 2,
+                    &highwayTerrain,&openingFits))
+                || (throughHighway && PlaceCentralHighway(highwayTerrain,openingFits,false));
+        }
 #if RMG_DEV
         if (preferredHighway) capture("RMG_CAPTURE_HIGHWAY_BASE", L"after-highway-plan-");
 #endif
@@ -466,10 +672,6 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         protectPavedHighwayShoulders_ = false;
         JoinHighwayApproaches();
         highwayTiming.Mark("join-approaches");
-        ExtendHighwayEnds();
-        PlaceDecorativeHighwayBridges();
-        if(!CheckPlannedContours("join-and-extend-highways").code.empty()) return false;
-        highwayTiming.Mark("extend-ends");
         timing.Mark("highways");
         const bool noHighway = config_.highwayDensity <= 0 || pavedRoadsIndex_ < 0 || pavedRoadEndsIndex_ < 0;
         // Real opposing cliffs get first use. If they leave no useful river
@@ -485,6 +687,44 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
         PlaceLowBridges();
         if(!CheckPlannedContours("place-bridges").code.empty()) return false;
         timing.Mark("low-bridges");
+        // Complete the road network against the actual walkable topology
+        // with all required and optional crossings in place. In particular,
+        // two island roads may now share a bridge that can carry their paving.
+        ExtendHighwayEnds();
+        if(!CheckPlannedContours("join-and-extend-highways").code.empty()) return false;
+        timing.Mark("complete-highway-network");
+        if (islandLayout) {
+            DemoteIsolatedIslandHighways();
+            PlaceDecorativeHighwayBridges();
+            if (!CheckPlannedContours("island-highway-connections").code.empty()) return false;
+            timing.Mark("island-highway-connections");
+        }
+        // A new bridge approach can turn the old end of its trunk into a
+        // short branch. Review the graph once all approaches are committed.
+        PruneShortHighways();
+        timing.Mark("trim-highway-branches");
+        if (!scenicHighwayDecks_.empty()) {
+            // The native broken frame is only valid while the water past
+            // it stays open. Reserve the proved three-lane gap before
+            // decorative islands or the final shoreline can fill it.
+            const auto bridges = CaptureTerrainConnections();
+            const int side = size_.workSide;
+            islandSeaLanes_.resize(GetWorkCellCount());
+            for (const auto end : bridges.scenicHighwayDecks) {
+                const auto terminal = ScenicBridgeEndAt(bridges,end);
+                if (!terminal) continue;
+                const bool alongX = terminal->alongX;
+                const int direction = terminal->outward;
+                for (int step = 1; ; ++step) {
+                    const std::pair<int,int> row{end.first+direction*step*alongX,end.second+direction*step*!alongX};
+                    if (!bridges.cells.count(row) || !OpenScenicBridgeWater(bridges,row,alongX,terminal->datum)) break;
+                    for (int lane = -1; lane <= 1; ++lane) {
+                        const std::pair<int,int> at{row.first+lane*!alongX,row.second+lane*alongX};
+                        if (bridges.cells.count(at)) islandSeaLanes_[at.first+at.second*side] = 1;
+                    }
+                }
+            }
+        }
         if (UsesIslandWaterLayout(config_.landType)) PlaceNativeIslands(DecorativeLandformQuota(), false, true);
         else if (!lakeSourceCodes_.empty())
             PlaceNativeIslands(DecorativeLandformQuota(), false, true, NativeIslandPass::LargeLake);
@@ -498,12 +738,13 @@ bool RandomMapGenerator::MakeRegions(bool allowSmallerStartingAreas)
 }
 
 bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejected, bool allowBentBanks,
-    bool* plannedBend, bool reuseWaterContacts)
+    bool* plannedBend, bool reuseWaterContacts, RegionRampCheckpoint* rampCheckpoint)
 {
     rejected = {};
-    MapGenTiming::Steps timing("region-layout", regionStageAttempt_);
+    MapGenTiming::Steps timing("region-layout",regionStageAttempt_,true);
     highwayGuides_.clear();
-    if (elevatedHighwayGuides_.empty()) highwayTerrainReservation_.clear();
+    const bool refitsRamps = rampCheckpoint && !rampCheckpoint->heightField.cells.empty();
+    if (!refitsRamps && elevatedHighwayGuides_.empty()) highwayTerrainReservation_.clear();
     protectPavedHighwayShoulders_ = !elevatedHighwayGuides_.empty();
     auto started = GetTickCount64();
     const auto profile = [&](const char* stage) {
@@ -511,7 +752,7 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         DiagLog("REGION-STEP stage=%s attempt=%d ms=%llu", stage, regionStageAttempt_, now - started);
         started = now;
     };
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
     const auto capture = [&](const wchar_t* stage) {
         if (GetEnvironmentVariableA("RMG_CAPTURE_RELIEF_STAGES", nullptr, 0))
             SaveContourStage(std::wstring(stage) + L"-r" + std::to_wstring(regionStageAttempt_) + L"-");
@@ -521,41 +762,47 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
     // density the ordinary slope solver still adds relief.
     if (globalOptions_.cliffDensity != 0)
     {
-        auto& viewHeights = beforeRegions_.viewHeightLimits;
-        viewHeights.clear();
-        RebuildRegionBodies();
-        NormalizeTerrainDatum();
-        if (!placedBridges_.empty()) {
-            const auto limits = MapGenConnections::TerrainViewHeightLimits(CaptureTerrainConnections());
-            if (!limits.empty()) {
-                // All plateau candidates in this layout see the same deck
-                // and hut heights. Index the audit's diagonal ceilings once
-                // so a footprint can check them without another map scan.
-                viewHeights.assign(GetWorkCellCount(), kMaxTerrainLevel);
-                for (const auto& [at, height] : limits)
-                    viewHeights[at.first + size_.workSide * at.second] = static_cast<uint8_t>(height);
-                DiagLog("REGION-VIEW protected=%zu", limits.size());
+        if (refitsRamps) {
+            RestoreRegionRampCheckpoint(*rampCheckpoint);
+            timing.Mark("restore-height-field");
+        } else {
+            auto& viewHeights = beforeRegions_.viewHeightLimits;
+            viewHeights.clear();
+            RebuildRegionBodies();
+            NormalizeTerrainDatum();
+            if (!placedBridges_.empty()) {
+                const auto limits = MapGenConnections::TerrainViewHeightLimits(CaptureTerrainConnections());
+                if (!limits.empty()) {
+                    // All plateau candidates in this layout see the same deck
+                    // and hut heights. Index the audit's diagonal ceilings once
+                    // so a footprint can check them without another map scan.
+                    viewHeights.assign(GetWorkCellCount(), kMaxTerrainLevel);
+                    for (const auto& [at, height] : limits)
+                        viewHeights[at.first + size_.workSide * at.second] = static_cast<uint8_t>(height);
+                    DiagLog("REGION-VIEW protected=%zu", limits.size());
+                }
             }
+            TrimUnwallableCliffRim();
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            capture(L"relief-before-plateaus");
+#endif
+            timing.Mark("height-field");
+            profile("height-field");
+            const bool plannedPlateaus = BuildCliffPlateaus(allowBentBanks, reuseWaterContacts);
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            capture(L"relief-planned-plateaus");
+#endif
+            timing.Mark("plateaus");
+            if (reuseWaterContacts && !plannedPlateaus) return false;
+            profile("plateaus");
+            if (plannedBend) *plannedBend = std::any_of(plateauWaterContacts_.begin(), plateauWaterContacts_.end(),
+                [](const PlateauWaterContact& contact) { return contact.bendStation >= 0; });
+            SmoothCliffShape();
+            TrimUnwallableCliffRim();
+            EnforceMaxLevelStep();
+            timing.Mark("smooth-height-field");
+            if (rampCheckpoint) CaptureRegionRampCheckpoint(*rampCheckpoint);
         }
-        TrimUnwallableCliffRim();
-#if RMG_DEV
-        capture(L"relief-before-plateaus");
-#endif
-        timing.Mark("height-field");
-        profile("height-field");
-        const bool plannedPlateaus = BuildCliffPlateaus(allowBentBanks, reuseWaterContacts);
-#if RMG_DEV
-        capture(L"relief-planned-plateaus");
-#endif
-        timing.Mark("plateaus");
-        if (reuseWaterContacts && !plannedPlateaus) return false;
-        profile("plateaus");
-        if (plannedBend) *plannedBend = std::any_of(plateauWaterContacts_.begin(), plateauWaterContacts_.end(),
-            [](const PlateauWaterContact& contact) { return contact.bendStation >= 0; });
-        SmoothCliffShape();
-        TrimUnwallableCliffRim();
-        EnforceMaxLevelStep();
-        timing.Mark("smooth-height-field");
         ReseedRegions();                            // 0x598d67  sub_58EF10
         timing.Mark("reseed-regions");
         profile("region-layout");
@@ -567,6 +814,9 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         timing.Mark("connect-regions");
 
         FixCliffLevels();                           // 0x598d6e  sub_5A19E0
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        capture(L"relief-after-cliff-levels");
+#endif
         PlaceRiverbankRamps();
 
         // ConnectRegions handles connected areas of at least 200 cells, and
@@ -578,7 +828,7 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         // corridors can still be carved without replacing native art.
         EnsurePlateauReachability();
         PlaceLongCliffRoutes();
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
         capture(L"relief-before-cliff-art");
 #endif
         timing.Mark("ramp-fit");
@@ -590,6 +840,9 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
         // RoughenCliffEdges();
 
         PlaceCliffs();                              // 0x598d7b  sub_578E60
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        capture(L"relief-native-cliff-stamp");
+#endif
         CorrectCliffTiles();                        // 0x598d82  sub_5A17F0
         RepairCliffPieces();                        // port-only swallowed-piece repair
 
@@ -604,13 +857,15 @@ bool RandomMapGenerator::AssembleRegionTerrain(MapGenConnections::Audit& rejecte
     // ---- 0x598e1a: runs for every land type ------------------------------
     FillGreenPlaceholders();                        // sub_59B740
     timing.Mark("ground-fill");
-    const bool completed = FinalizeRegionConnections(true,&rejected);
+    const bool completed = FinalizeRegionConnections(true,&rejected,
+        rampCheckpoint && !refitsRamps ? &rampCheckpoint->rebuiltRampJoints : nullptr);
     timing.Mark("close-native-joints");
     profile("native-joins");
     return completed;
 }
 
-bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGenConnections::Audit* rejected)
+bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGenConnections::Audit* rejected,
+    bool* rebuiltRampJoints)
 {
     MapGenTiming::Steps timing("native-joints", regionStageAttempt_);
     // The cliff rollback restores the terrain from before the water contacts
@@ -782,6 +1037,7 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGe
             }
         }
         if(chosen<0)break;
+        if (rebuiltRampJoints) *rebuiltRampJoints = true;
         const auto previousHard=closure.after.HardErrors();
         std::vector<uint8_t> removed(rampTransactions_.size(),0);removed[chosen]=1;
         std::set<std::pair<int,int>> touched;
@@ -791,6 +1047,37 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGe
             for(const auto& old:rampTransactions_[i].before)if(touched.count({old.cell.MapCoords&0xffff,static_cast<int>(static_cast<uint32_t>(old.cell.MapCoords)>>16)})){removed[i]=1;break;}
             if(removed[i])include(i);
         }
+        const auto& failed = rampTransactions_[chosen];
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        if (MapGenTiming::DetailEnabled()) {
+            std::printf("RAMP-ROLLBACK-START region=%d trial=%d anchor=%d,%d hard=%d cells=%zu\n",
+                regionStageAttempt_,attempt,failed.x,failed.y,previousHard,touched.size());
+            for (const auto& issue : closure.after.issues) if (issue.hard)
+                std::printf("RAMP-ROLLBACK-ISSUE code=%s at=%d,%d tile=%d other=%d expected=%d actual=%d\n",
+                    issue.code.c_str(),issue.x,issue.y,issue.tile,issue.otherTile,issue.expected,issue.actual);
+        }
+        if (GetEnvironmentVariableA("RMG_CAPTURE_RAMP_ROLLBACK",nullptr,0)) {
+            // Freeze the actual failed native art and its report before any
+            // old terrain is restored. The final map no longer shows it.
+            const auto prefix = L"ramp-rollback-r" + std::to_wstring(regionStageAttempt_)
+                + L"-a" + std::to_wstring(attempt) + L"-";
+            SaveContourStage(prefix);
+            const auto base = outputDir_ + prefix + std::to_wstring(config_.mapRngSeed);
+            std::ofstream report((base+L".audit.json").c_str());
+            report << closure.after.Json();
+            std::ofstream footprints((base+L".ramps.txt").c_str());
+            for (size_t i = chosen; i < rampTransactions_.size(); ++i) if (removed[i]) {
+                const auto& ramp = rampTransactions_[i];
+                footprints << "ramp " << ramp.x << ' ' << ramp.y << ' ' << ramp.level << '\n';
+                for (const auto& old : ramp.before) {
+                    const auto& cell = old.cell;
+                    footprints << (cell.MapCoords&0xffff) << ' ' << (static_cast<uint32_t>(cell.MapCoords)>>16) << ' '
+                        << cell.IsoTileTypeIndex << ' ' << static_cast<int>(cell.Height) << ' '
+                        << static_cast<int>(cell.Level) << ' ' << static_cast<int>(cell.SlopeIndex) << '\n';
+                }
+            }
+        }
+#endif
         for(const auto& old:beforeCliffs_) {
             const int x=old.cell.MapCoords&0xffff,y=static_cast<uint32_t>(old.cell.MapCoords)>>16;
             *GetCellAt(x,y)=old.cell;WorkAt(x,y)=old.work;
@@ -809,7 +1096,6 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGe
                 });
             }),placedRamps_.end());
         }
-        const auto& failed = rampTransactions_[chosen];
         DiagLog("RAMP-ROLLBACK anchor=(%d,%d) before=%d cells=%zu",failed.x,failed.y,closure.after.HardErrors(),touched.size());
         for(int i=static_cast<int>(rampTransactions_.size())-1;i>=chosen;--i)if(removed[i])rampTransactions_.erase(rampTransactions_.begin()+i);
         beforeCliffs_.clear();beforeCliffDecor_.clear();connectionRefineValid_[0]=connectionRefineValid_[1]=false;
@@ -828,19 +1114,19 @@ bool RandomMapGenerator::FinalizeRegionConnections(bool allowRampRollback, MapGe
     }
     timing.Mark("ramp-rollback");
     if (!closure.after.HardErrors()) {
+        const auto cliffCatalogue = CaptureTerrainCatalogue();
         for (const auto& transaction : rampTransactions_) {
             protectedLandRouteCells_.insert(transaction.landings.begin(),transaction.landings.end());
             for (const auto at : transaction.bankCells) {
                 const auto* cell = GetCellAt(at.first,at.second);
                 if (!cell) continue;
-                const int tile = cell->IsoTileTypeIndex;
-                const bool dryWall = shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_+40;
-                const bool wetWall = waterCliffsIndex_ >= 0 && tile >= waterCliffsIndex_ && tile < waterCliffsIndex_+28;
+                const auto shape = cliffCatalogue.shapes.find(cell->IsoTileTypeIndex);
                 // The bare bank supplied provisional surface evidence. A
                 // framed wall is impassable and is no longer part of that
                 // route. Locking it here would also prohibit an otherwise
                 // legal turn in the final cliff line.
-                if (!dryWall && !wetWall) protectedLandRouteCells_.insert(at);
+                if (shape == cliffCatalogue.shapes.end() || !MapGenConnections::IsCliffFace(shape->second.kind))
+                    protectedLandRouteCells_.insert(at);
             }
         }
     }

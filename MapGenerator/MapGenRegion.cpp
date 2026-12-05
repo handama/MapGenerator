@@ -105,20 +105,8 @@ void RandomMapGenerator::InitRegions()
     // Dry terrain also needs a checkpoint when an ordinary massif leaves
     // an unbuildable cliff joint. Its start distribution remains fixed
     // while the region planner tries another relief layout.
-    if (regionStageAttempt_ == 0 && globalOptions_.cliffDensity > 0
-        && cellPool_ && workCells_) {
-        beforeRegions_.cells.assign(cellPool_, cellPool_ + cellCount_);
-        beforeRegions_.work.assign(workCells_, workCells_ + GetWorkCellCount());
-        beforeRegions_.decoration = decorativeTerrain_;
-        beforeRegions_.shoreStyle = shoreStyleCells_;
-        beforeRegions_.rng = rng_;
-        beforeRegions_.globalRng = globalRng_;
-        beforeRegions_.base = baseLevel_;
-        beforeRegions_.waterfallChain = riverFallWitness_;
-        beforeRegions_.cliffFailures = cliffPieceFail_;
-        beforeRegions_.cliffFallbacks = cliffFallbackUsed_;
-        beforeRegions_.seamFixes = seamFixes_;
-    }
+    if (regionStageAttempt_ == 0 && globalOptions_.cliffDensity > 0 && cellPool_ && workCells_)
+        CaptureRegionHeightField(beforeRegions_);
     // Discard the previous attempt's regions and work marks before seeding.
     FinishRegionPlanning();
 

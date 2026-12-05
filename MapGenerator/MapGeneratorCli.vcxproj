@@ -63,7 +63,10 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
     <UseDebugLibraries>false</UseDebugLibraries>
-    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <!-- In the Win32 generator, ordinary /O2 beat /GL on complete,
+         byte-identical maps. Keep Release x64 on its existing setting. -->
+    <WholeProgramOptimization Condition="'$(Platform)'=='Win32'">false</WholeProgramOptimization>
+    <WholeProgramOptimization Condition="'$(Platform)'!='Win32'">true</WholeProgramOptimization>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='QA'" Label="Configuration">
@@ -88,9 +91,11 @@
          folder: both projects compile the same translation units, and mixing
          the two define sets in one directory would silently reuse objects. -->
     <IntDir>$(ProjectDir)$(Configuration)-cli\$(Platform)\</IntDir>
+    <IntDir Condition="'$(Configuration)'=='Release' And '$(RmgReleaseTiming)'=='true'">$(ProjectDir)Release-timing-cli\$(Platform)\</IntDir>
     <!-- Release always lands in the solution's Release\ folder, also when this
          project is built on its own (the QA scripts do that). -->
-    <OutDir Condition="'$(Configuration)'=='Release'">$(ProjectDir)..\Release\</OutDir>
+    <OutDir Condition="'$(Configuration)'=='Release' And '$(RmgReleaseTiming)'!='true'">$(ProjectDir)..\Release\</OutDir>
+    <OutDir Condition="'$(Configuration)'=='Release' And '$(RmgReleaseTiming)'=='true'">$(ProjectDir)..\Release\Timing\</OutDir>
     <OutDir Condition="'$(Configuration)'!='Release'">$(ProjectDir)$(Configuration)\</OutDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -136,6 +141,11 @@
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release' And '$(RmgReleaseTiming)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>RMG_RELEASE_TIMING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='QA'">
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>
@@ -156,6 +166,7 @@
     <ClInclude Include="MapGenConnectionAudit.h" />
     <ClInclude Include="MapGenConnections.h" />
     <ClInclude Include="MapGenTiming.h" />
+    <ClInclude Include="MapGenPathQueue.h" />
     <ClCompile Include="CliMain.cpp" />
     <ClCompile Include="MapGen.cpp" />
     <ClCompile Include="MapGenRiver.cpp" />
@@ -198,6 +209,11 @@
     <None Include="PropertySheet.props" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- The bundled voxel renderer exports the Win32 ABI. An explicit DLL
+       remains available for other development builds. -->
+  <PropertyGroup Condition="'$(Platform)' == 'Win32' and '$(CncVxlRenderDll)' == ''">
+    <CncVxlRenderDll>$(ProjectDir)..\..\Supplementary\CncVxlRenderText.dll</CncVxlRenderDll>
+  </PropertyGroup>
   <Target Name="CopyVoxelRenderer" AfterTargets="Build" Condition="'$(CncVxlRenderDll)' != '' and Exists('$(CncVxlRenderDll)')">
     <Copy SourceFiles="$(CncVxlRenderDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

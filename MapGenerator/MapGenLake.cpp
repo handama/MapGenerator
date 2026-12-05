@@ -21,6 +21,7 @@ namespace {
 
 #include <algorithm>
 #include <cmath>
+#include <queue>
 #include <set>
 #include <vector>
 
@@ -171,13 +172,30 @@ bool RandomMapGenerator::GenerateSmallLake()
     };
     for (size_t i = 0; i < (std::min)(sites.size(), size_t{3}); ++i) {
         const auto site = sites[i];
-        // Smoothing adds a wet shoreline fringe around the initial water.
-        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+        const uint32_t seed = CoordHash(site.x,site.y,config_.mapRngSeed ^ (genCode_ * 0xCE87u));
+        constexpr int size[] = {11,13,17,19,23};
+        const int target = size[seed%std::size(size)];
+        const double radius = std::sqrt(target/3.141592653589793)+.65;
+        const MapGenLandformOutline::OutlineField field(radius,radius,((seed>>7)&255)*.02454369,seed%7,seed);
+        // Grow one compact, irregular water body. A rank is relative to
+        // the actual shape field, while the frontier keeps it connected.
+        using Candidate = std::tuple<double,int,int>;
+        std::priority_queue<Candidate,std::vector<Candidate>,std::greater<Candidate>> frontier;
+        std::set<XY> searched;
+        const auto offer = [&](int x,int y) {
+            if (std::abs(x) <= 5 && std::abs(y) <= 5 && searched.emplace(x,y).second)
+                frontier.emplace(field.Score(x,y,0.),x,y);
+        };
+        offer(0,0);
+        for (int chosen = 0; chosen < target && !frontier.empty(); ++chosen) {
+            const auto [score,dx,dy] = frontier.top();
+            frontier.pop();
             const int x = site.x + dx, y = site.y + dy;
             auto* cell = GetCellAt(x, y);
             cell->IsoTileTypeIndex = WaterFillTile();
             cell->Height = 0;
             WorkAt(x, y).data[14] = genCode_;
+            for (int d = 0; d < 8; d += 2) offer(dx+kLakeDirX[d],dy+kLakeDirY[d]);
         }
         const bool tiled = BuildWaterShore(genCode_, 0, true);
         const size_t wet = tiled ? countWet({site.x, site.y}) : 0;
@@ -185,27 +203,20 @@ bool RandomMapGenerator::GenerateSmallLake()
         const auto audit = tiled ? MapGenConnections::Check(trial) : MapGenConnections::Audit{};
         // Other water bodies may still have unfinished joints. Prove that
         // this pond introduces no hard issues before the shared shore pass.
-        if (wet > 0 && wet < 30 && MapGenConnections::PreservesHardConstraints(original, trial, prior, audit)) {
+        int core = 0, left = site.x, right = site.x, top = site.y, bottom = site.y;
+        for (int y = site.y-6; y <= site.y+6; ++y) for (int x = site.x-6; x <= site.x+6; ++x) {
+            if (WorkAt(x,y).data[14] != genCode_ || !IsWaterTile(GetCellAt(x,y))) continue;
+            ++core;
+            left = (std::min)(left,x); right = (std::max)(right,x);
+            top = (std::min)(top,y); bottom = (std::max)(bottom,y);
+        }
+        if (wet > 0 && wet < 64 && core >= 7 && core < (right-left+1)*(bottom-top+1)
+            && MapGenConnections::PreservesHardConstraints(original, trial, prior, audit)) {
             usedWaterCells_ += static_cast<int>(wet);
-            // Keep two rows of flat green ground outside the native
-            // shore frames, including the dry parts of the corner images.
-            std::set<XY> apron;
-            for (int y = site.y - 5; y <= site.y + 5; ++y) for (int x = site.x - 5; x <= site.x + 5; ++x) {
-                const auto* edge = GetCellAt(x, y);
-                if (!edge || !(IsWaterTile(edge) || IsShoreTile(edge))) continue;
-                for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
-                    const auto* cell = GetCellAt(x + dx, y + dy);
-                    if (cell && (IsPlaceholderTile(cell) || IsGreenGroundTile(cell))) apron.emplace(x + dx, y + dy);
-                }
-            }
-            for (const auto& at : apron) {
-                auto* cell = GetCellAt(at.first, at.second);
-                cell->IsoTileTypeIndex = greenTileIndex_;
-                cell->Height = 0;
-                WorkAt(at.first, at.second).Byte(69) = 1;
-                protectedLandRouteCells_.insert(at);
-            }
-            DiagLog("SMALL-LAKE g=%d center=%d,%d wet=%zu green-apron=%zu", genCode_, site.x, site.y, wet, apron.size());
+            // Native shore tiles carry their own clearance. A pocket with
+            // no road or ramp has no protected land route around it.
+            DiagLog("SMALL-LAKE g=%d center=%d,%d wet=%zu core=%d bounds=%d,%d..%d,%d",
+                genCode_,site.x,site.y,wet,core,left,top,right,bottom);
             return true;
         }
         const auto issue = std::find_if(audit.issues.begin(), audit.issues.end(), [](const auto& entry) { return entry.hard; });
