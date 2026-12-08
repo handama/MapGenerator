@@ -111,7 +111,8 @@ namespace MapGenConnections
                          int depthLimit, int& budget, Frames frames, Fits fits, Accept accept,
                          const DryCliffGuide* guide = nullptr,
                          const std::function<int(MicroCliffEnd)>& rimDistance = {}, int rimSlack = 0,
-                         bool reuseRejectedPaths = false)
+                         bool reuseRejectedPaths = false,
+                         const std::function<bool(const std::vector<DryCliffStep>&,const DryCliffStep&)>& allowsStep = {})
     {
         if (budget <= 0) return false;
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
@@ -167,7 +168,7 @@ namespace MapGenConnections
                 const auto next = advance(step,turn.exit);
                 const auto remaining = distance.find(key(next));
                 if (remaining == distance.end() || depth + 1 + remaining->second > limit
-                    || !fits(step.slot, step.x, step.y)) continue;
+                    || !fits(step.slot, step.x, step.y) || (allowsStep && !allowsStep(path,step))) continue;
                 const auto& footprint = frames(step.slot);
                 if (std::any_of(footprint.begin(), footprint.end(), [&](const auto& f) {
                     const auto cell=occupied.find({step.x+f.x,step.y+f.y});

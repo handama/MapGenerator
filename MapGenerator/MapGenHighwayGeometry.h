@@ -12,6 +12,12 @@ namespace MapGenHighways
     constexpr int CellsPerBend = 30;
     constexpr int HighwayWidth = 3;
     constexpr int RetainingWallRise = 4;
+    // Stations are measured downhill from the raw four-level edge. A
+    // three-lane grade can move inside this window while retaining both
+    // complete, flat approach rows.
+    constexpr int ElevationGradeFirstRow = -2;
+    constexpr int ElevationGradeLastRow = RetainingWallRise + 2;
+    constexpr std::array<int, 4> ElevationGradeOffsets{{0, -1, 1, -2}};
     // The crest is station zero, followed by four grade rows and the toe.
     constexpr int HighwayGradeToe = RetainingWallRise+1;
     constexpr int ParallelClearCells = 20;
@@ -28,6 +34,21 @@ namespace MapGenHighways
         const int separation = std::abs(a.line-b.line);
         return a.alongX == b.alongX && separation > 0 && separation < HighwayWidth+ParallelClearCells
             && (std::max)(a.first,b.first) <= (std::min)(a.last,b.last);
+    }
+
+    template<typename A, typename B, typename Runs>
+    bool HasConnectedHighwayOffset(const A& a, const B& b, const Runs& runs)
+    {
+        const int station = (std::max)(a.first,b.first);
+        const bool opposingEnds = (a.last == station && b.first == station)
+            || (b.last == station && a.first == station);
+        if (!opposingEnds) return false;
+        // The two bends share a station. The transverse leg carries the
+        // vehicle between them and there is no shared parallel straight.
+        return std::any_of(runs.begin(),runs.end(),[&](const auto& across) {
+            return across.alongX != a.alongX && across.line == station
+                && across.first <= (std::min)(a.line,b.line) && across.last >= (std::max)(a.line,b.line);
+        });
     }
 
     // Adjacent rows may continue a grade. A change of direction needs a

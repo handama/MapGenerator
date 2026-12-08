@@ -105,11 +105,9 @@ at column 0; values never span lines. A caller may ignore unknown tags.
 | `PROGRESS <percent>` | only with `--progress`, `0` … `100`, monotonic |
 | `RADAR <path>` | only with `--radar`, after the frame was written |
 | `OUT <path>` | the map file that was written |
-| `TIMING generation-ms=<n>` | terrain generation time including retries and recovery |
-| `FALLBACK mode=<mode> ... reason=<text>` | the map was saved after recovery. Includes the original rejection and the selected terrain seed, water, highway and starting area settings |
+| `TIMING generation-ms=<n>` | time spent generating and checking the single layout, including local terrain repair |
 | `AREA visible=<n> land=<n> starts=<n> share=<0..1>` | playable diamond, dry land and starting area cell counts with the measured share. Emitted with `--random-size` and at least one player. |
-| `SIZE target-share=<0..1>` | the uniform draw for the map with at least one player. Every dimension attempt uses this same draw. |
-| `SIZE retry width=<n> height=<n>` | a dimension correction for random sizing, based on measured dry land or a capacity failure. An additional interpolation is available when two playable extents bracket the sampled share. The final extent is in `RESULT`. |
+| `SIZE target-share=<0..1>` | the uniform draw used to choose random dimensions before generation |
 | `PREVIEW <path>` | generated map image was written |
 | `RENDER <path>` | standalone render was written |
 | `STATE <path>` | only with `--state`, after the dump was written |
@@ -132,11 +130,9 @@ at column 0; values never span lines. A caller may ignore unknown tags.
 | `fallback`, `seam`, `cliff-partial` | repair counters |
 
 A successful `RESULT` carries `attempt`, `terrain` (`dry`, `inland-water`,
-`ocean`), `water`, `width`, `height`, `fallback` and `exit=0`. The fallback modes
-are `none`, `alternate-water`, `optional-highway`, `flat` and `smaller-starting-area`.
-When smaller plots let every player fit on the current terrain, `FALLBACK`
-reports the common area in `start-area`. A failed result carries `stage`,
-`hard`, `exit=1` and a reason that runs to the end of the line.
+`ocean`), `water`, `width`, `height`, `fallback` and `exit=0`. The CLI generates
+one layout per invocation. A failed result carries `stage`, `hard`, `exit=1`
+and a reason that runs to the end of the line.
 
 Values are plain ASCII words, numbers, or paths. Paths are absolute when the
 caller passed an absolute `--out`.
@@ -182,8 +178,7 @@ no hidden frame capture.
 
 `--json out/map.json` writes the derived seeds, parameters, generation time,
 map metrics, terrain counters and the generator's audit. Each audit issue has a
-`code`, `hard` flag and coordinates. When recovery saves the map, `fallback`
-contains the rejected stage and reason along with the selected terrain settings.
+`code`, `hard` flag and coordinates.
 
 When generation is rejected, the same paths gain a `-rejected` copy:
 `map-rejected.state`, `map-rejected.audit.json` and `map-rejected.yrm`. Those are

@@ -14,10 +14,50 @@
 // without enabling the other QA diagnostics or changing candidate selection.
 namespace MapGenTiming
 {
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    // A timeline saves the state at the same boundary that ends the step.
+    // Give all nested main-thread clocks the same elapsed time with the
+    // serialization removed. Worker searches keep their normal clocks.
+    class StepTrace {
+        using Clock = std::chrono::steady_clock;
+    public:
+        using Callback = void(*)(const void*,const char*,const char*,int,int64_t);
+        StepTrace(const void* context, Callback callback)
+            : previous_(active_), context_(context), callback_(callback)
+        {
+            if (callback_) active_ = this;
+        }
+        ~StepTrace() { active_ = previous_; }
+        StepTrace(const StepTrace&) = delete;
+        StepTrace& operator=(const StepTrace&) = delete;
+
+        static auto Now() { return Clock::now() - captureTime_; }
+        static bool Capturing() { return capturing_; }
+        static void Record(const char* scope,const char* step,int attempt,int64_t us)
+        {
+            if (!active_ || capturing_) return;
+            const auto before = Clock::now();
+            capturing_ = true;
+            active_->callback_(active_->context_,scope,step,attempt,us);
+            capturing_ = false;
+            captureTime_ += Clock::now() - before;
+        }
+
+    private:
+        static inline thread_local StepTrace* active_ = nullptr;
+        static inline thread_local Clock::duration captureTime_{};
+        static inline thread_local bool capturing_ = false;
+        StepTrace* previous_;
+        const void* context_;
+        Callback callback_;
+    };
+#endif
+
     inline bool Enabled()
     {
 #if RMG_DEV || defined(RMG_RELEASE_TIMING)
-        static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_STAGES", nullptr, 0) != 0;
+        static const bool enabled = GetEnvironmentVariableA("RMG_PROFILE_STAGES", nullptr, 0) != 0
+            || GetEnvironmentVariableA("RMG_CAPTURE_TIMELINE", nullptr, 0) != 0;
         return enabled;
 #else
         return false;
@@ -75,7 +115,7 @@ namespace MapGenTiming
         MapOperationTimer(MapOperation operation, bool include = true)
         {
 #if RMG_DEV || defined(RMG_RELEASE_TIMING)
-            if (include && TrackMapOperations()) {
+            if (include && TrackMapOperations() && !StepTrace::Capturing()) {
                 total_ = &mapOperationTotals[static_cast<size_t>(operation)];
                 start_ = Clock::now();
             }
@@ -109,8 +149,8 @@ namespace MapGenTiming
         explicit Steps(const char* scope, int attempt = 0, bool countMapOperations = false)
             : scope_(Enabled() ? scope : nullptr), attempt_(attempt)
         {
-            if (scope_) start_ = Clock::now();
 #if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            if (scope_) start_ = StepTrace::Now();
             countMapOperations_ = scope_ && countMapOperations && TrackMapOperations();
             if (countMapOperations_) previousMapOperations_ = ReadMapOperations();
 #else
@@ -122,7 +162,7 @@ namespace MapGenTiming
         {
 #if RMG_DEV || defined(RMG_RELEASE_TIMING)
             if (!scope_) return;
-            const auto now = Clock::now();
+            const auto now = StepTrace::Now();
             const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(now - start_).count();
             std::printf("STEP-TIME scope=%s step=%s attempt=%d us=%lld\n",
                 scope_, step, attempt_, static_cast<long long>(microseconds));
@@ -138,7 +178,8 @@ namespace MapGenTiming
                 }
                 previousMapOperations_ = current;
             }
-            start_ = Clock::now();
+            StepTrace::Record(scope_,step,attempt_,microseconds);
+            start_ = StepTrace::Now();
 #else
             (void)step;
 #endif
@@ -177,7 +218,9 @@ namespace MapGenTiming
         Breakdown(const char* scope, int attempt, const char* const (&labels)[Count])
             : scope_(DetailEnabled() ? scope : nullptr), attempt_(attempt), labels_(labels)
         {
-            if (scope_) last_ = Clock::now();
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            if (scope_) last_ = StepTrace::Now();
+#endif
         }
 
         Breakdown(const Breakdown&) = delete;
@@ -235,10 +278,14 @@ namespace MapGenTiming
     private:
         void Switch(std::size_t step)
         {
-            const auto now = Clock::now();
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            const auto now = StepTrace::Now();
             if (active_ < Count) elapsed_[active_] += now - last_;
             last_ = now;
             active_ = step;
+#else
+            (void)step;
+#endif
         }
 
         const char* scope_;

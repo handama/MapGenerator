@@ -484,6 +484,7 @@ void RandomMapGenerator::AddTiberium(const std::set<MapGenConnections::XY>* trav
             || (cell->AltFlags & AltCellFlags_ContainsBuilding) || !IsWithinUsableArea(coords,true)
             || !(IsPlaceholderTile(cell) || IsGreenGroundTile(cell))
             || IsWoodBridgeLanding(x,y) || IsHighBridgeObjectClearance(x,y) || IsStartExpansionArea(x,y)
+            || IsFixedTerrainCell(x,y)
             || beach.count(at) || MapGenConnections::IsCliffBackCovered(scene,at)
             || MapGenConnections::TerrainViewBlocked(scene, at, cell->Level)) continue;
 
@@ -1191,6 +1192,7 @@ void RandomMapGenerator::PaintMineralGround(const std::map<MapGenConnections::XY
             + ShapeNoise(x, y, 4, seed ^ 0x59E13u) / 3
             + ShapeNoise(x, y, 15, seed ^ 0xA5077u) / 2;
         if (contour + 2 * (density - 50) < 14 * distance || shoreBeach.count({x, y}) || IsCliffBackCovered(cell)
+            || IsFixedTerrainCell(x,y)
             || IsHighWoodBridgeClearance(x, y) || IsWoodBridgeLanding(x, y)) continue;
 
         const bool ore = mark.ore < mark.gems || (mark.ore == mark.gems && ShapeNoise(x, y, 7, seed ^ 0x2F5Eu) < 0);

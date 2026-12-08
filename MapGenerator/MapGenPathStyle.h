@@ -7,11 +7,11 @@
 #include <utility>
 #include <vector>
 
-// Geometry only: tile families, path subdivision and map orientation do not
-// participate in this measure. All lengths use map-cell coordinates.
+// Geometric measures use map-cell coordinates. Native cliff direction
+// length counts complete grid intervals along the contour.
 namespace MapGenPathStyle
 {
-    constexpr double NativeCliffDirectionLimit = 6.0;
+    constexpr int NativeCliffDirectionLimit = 6;
     constexpr int NativeCliffGeometryLimit = 2;
     constexpr double NativeCliffPatternLimit = 10.0;
     constexpr int NativeShoreGeometryLimit = 2;
@@ -443,12 +443,32 @@ namespace MapGenPathStyle
         return excess;
     }
 
+    // Count complete grid intervals. Native ports sit on a half-cell grid
+    // and a diagonal advances by one cell in each axis.
+    inline int CliffDirectionCellExcess(const std::vector<std::pair<double,double>>& line,
+        int limit, size_t first = 0, size_t last = size_t(-1))
+    {
+        if (first >= last) return 0;
+        int excess = 0;
+        ForEachDirectionRun(line, [&](size_t start, size_t end, double) {
+            if (start >= last || end <= first) return;
+            const auto [x,y] = line[start];
+            const auto [endX,endY] = line[end];
+            const int cells = static_cast<int>((std::max)(std::abs(endX-x),std::abs(endY-y)));
+            excess += (std::max)(0,cells-limit);
+        });
+        return excess;
+    }
+
     inline double RunExcess(const std::vector<std::pair<double, double>>& line,
         const std::vector<int>& types, double directionLimit, int geometryLimit,
         size_t first = 0, size_t last = size_t(-1), double patternLimit = 0, bool cliffs = false,
         const std::vector<uint8_t>* cornerGeometry = nullptr, const std::vector<uint8_t>* shoreOffsets = nullptr)
     {
-        double excess = directionLimit ? DirectionRunExcess(line, directionLimit, first, last) : 0;
+        double excess = 0;
+        if (directionLimit)
+            excess = cliffs ? CliffDirectionCellExcess(line,static_cast<int>(directionLimit),first,last)
+                : DirectionRunExcess(line,directionLimit,first,last);
         if (geometryLimit)
             ForEachGeometryRun(types, false, [&](size_t start, size_t count) {
                 const int limit = cliffs ? CliffGeometryLimit(line[start],line[start+1])

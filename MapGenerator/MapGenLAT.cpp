@@ -245,7 +245,7 @@ void RandomMapGenerator::PaintConcreteDecoration(const std::set<MapGenConnection
                 }
                 auto* cell = GetCellAt(x, y);
                 if (!cell || cell->Level != center->Level || cell->Height || cell->SlopeIndex
-                    || cell->OverlayTypeIndex >= 0) continue;
+                    || cell->OverlayTypeIndex >= 0 || IsFixedTerrainCell(x,y)) continue;
                 const bool foundation = tech && footprint;
                 if (!foundation && ((cell->AltFlags & AltCellFlags_ContainsBuilding)
                     || (reserved.count({x, y}) && !(canCoverRoutes && groundRoutes.count({x, y}))))) continue;
@@ -357,8 +357,13 @@ void RandomMapGenerator::EnsureShoreBeach(const std::map<MapGenConnections::XY, 
         // Native bridge decks are overlays. ShoreBeachCells already
         // excludes wet frames and pavement, so paint the dry TMP beneath
         // every deck without changing its overlay or three-lane alignment.
-        if (!cell || cell->SlopeIndex || (cell->OverlayTypeIndex >= 0
-            && !MapGenBridgeTiles::High(cell->OverlayTypeIndex) && !MapGenBridgeTiles::Low(cell->OverlayTypeIndex))
+        if (!cell) continue;
+        const bool deck = MapGenBridgeTiles::High(cell->OverlayTypeIndex) || MapGenBridgeTiles::Low(cell->OverlayTypeIndex);
+        const bool fixedNative = frozenTerrainReservations_ && frozenTerrainReservations_->Contains(at);
+        const bool deckFloor = fixedNative && frozenTerrainReservations_->AllowsDeckFloorArt(at);
+        if ((fixedNative && !deckFloor) || (!deck && cell->OverlayTypeIndex >= 0)
+            || (!deck && !deckFloor && IsFixedTerrainCell(at.first,at.second))
+            || cell->SlopeIndex
             || ((cell->AltFlags & AltCellFlags_ContainsBuilding) && !repairHuts.count(at)) || objects.count(at)
             || IsDirtRoadTile(cell) || IsPavedRoadTile(cell) || IsPavedRoadEndTile(cell)) continue;
         cell->IsoTileTypeIndex = greenTileIndex_;
@@ -1191,6 +1196,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
         // cells, but the seed cell is not part of that loop, so it is blocked here as
         const bool stampBlocked
             = (avoidStartClear && IsStartClearArea(cx, cy))
+           || IsFixedTerrainCell(cx,cy)
            || ((CellAt(cx, cy)->AltFlags & AltCellFlags_ContainsBuilding) != 0);
         if (!stampBlocked)
             CellAt(cx, cy)->IsoTileTypeIndex = tileIndex;   // 0x5a4d13
@@ -1199,7 +1205,7 @@ void RandomMapGenerator::PlaceBlob(MapCell* cell, int tileIndex, int count,
         {
             const int16_t nx = static_cast<int16_t>(cx + kDirX[k]);
             const int16_t ny = static_cast<int16_t>(cy + kDirY[k]);
-            if (!CellExists(nx, ny))
+            if (!CellExists(nx, ny) || IsFixedTerrainCell(nx,ny))
                 continue;
             // [port side] Clearing cells never enter the candidate set, so rocks cannot creep into the start area.
             if (avoidStartClear && IsStartClearArea(nx, ny))

@@ -7,6 +7,7 @@ param(
     [switch]$BuildOnly,
     [switch]$Quick,
     [switch]$Parallel,
+    [ValidateRange(-1, 63)][int]$LogicalCpu = -1,
     [switch]$SkipProof
 )
 $ErrorActionPreference = 'Stop'
@@ -85,7 +86,7 @@ if ($Quick) {
     if ($Case -or $State -or $Explore -or $Shard -ge 0) { throw 'Use -Quick by itself, or -Case with comma-separated case names.' }
     $Case = 'WaterCliffReference,WaterCliffIslands,WaterCliffWoodBridges,WaterCliffWoodSpan,WaterCliffNaturalCoast,WaterCliffHighWater,WaterCliffSeaCoastReplay,WaterCliffSeaLayouts,WaterCliffZeroConnectivity,WaterCliffFrozenCoast'
 }
-if ($Parallel -and ($Case -or $State -or $Explore -or $Shard -ge 0)) { throw 'Use -Parallel by itself to run every registered case in four processes.' }
+if ($Parallel -and ($Case -or $State -or $Explore -or $Shard -ge 0 -or $LogicalCpu -ge 0)) { throw 'Use -Parallel by itself to run every registered case in four processes.' }
 Remove-Item Env:RMG_LATENCY_CAPTURE, Env:RMG_LATENCY_BENCHMARK, Env:RMG_HEIGHT_CAPTURE, Env:RMG_HEIGHT_CAPTURE_REFINEMENT, Env:RMG_GEOMETRY_CAPTURE, Env:RMG_TOPOLOGY_CAPTURE, Env:RMG_WATERFALL_BASELINE, Env:RMG_REPLAY_WITHOUT_LOCKS, Env:RMG_PROFILE_CONNECTIONS -ErrorAction SilentlyContinue
 $env:RMG_DIAG = ''
 $env:RMG_QA_VERIFY_CONNECTIONS = if ($SkipProof) { '' } else { '1' }
@@ -141,8 +142,20 @@ if ($Parallel) {
         }
     } finally { $env:RMG_TEST_SHARD = '' }
 } else {
-    & $driver ($iniDir + '/') "$root/Release/Resources/HighPriority"
-    $testExit = $LASTEXITCODE
+    $testController = [Diagnostics.Process]::GetCurrentProcess()
+    $originalAffinity = $testController.ProcessorAffinity
+    if ($LogicalCpu -ge 0) {
+        # The test executable inherits affinity from this controller at launch.
+        $testController.ProcessorAffinity = [IntPtr]::new(([long]1 -shl $LogicalCpu))
+        Write-Output "Terrain QA logical CPU: $LogicalCpu"
+    }
+    try {
+        & $driver ($iniDir + '/') "$root/Release/Resources/HighPriority"
+        $testExit = $LASTEXITCODE
+    } finally {
+        if ($LogicalCpu -ge 0) { $testController.ProcessorAffinity = $originalAffinity }
+        $testController.Dispose()
+    }
 }
 Write-Output ("Terrain QA run: {0:N2}s" -f $testTimer.Elapsed.TotalSeconds)
 if ($Explore -and $testExit -eq 0) {

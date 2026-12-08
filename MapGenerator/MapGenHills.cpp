@@ -77,11 +77,7 @@ MapGenConnections::Issue RandomMapGenerator::PlanLandStructure(bool includeOrgan
 {
     MapGenTiming::Steps timing("land-structure",0,true);
     ProtectWoodBridgeLandings();
-    // Region assembly owns the inland joins and cliff styling. Recover a
-    // remaining defect while the approaches are still free of relief.
-    if (AuditTerrainConnections().HardErrors())
-        RefineConnectedTiles(false);
-    timing.Mark("landings-and-entry-audit");
+    timing.Mark("protect-bridge-landings");
     // Main connectivity is final; reserve decorations before hills fragment
     // the remaining flat ground. Their protection marks also keep LATs out.
     auto lostWaterContact = AddDecorativeTerrain();
@@ -1172,6 +1168,14 @@ void RandomMapGenerator::RepairRampCliffCorners()
     // Replace the whole kink, including its old foot, with two high/low pairs.
     std::set<std::pair<int,int>> objects;
     for (const auto& object : terrainObjects_) objects.emplace(object.coords.X,object.coords.Y);
+    const auto fits = [&](const MapCell* cell, int tile, int sub, int level) {
+        const int x = cell->MapCoords&0xffff, y = static_cast<uint32_t>(cell->MapCoords)>>16;
+        if (!IsFixedTerrainCell(x,y)) return true;
+        const auto* frame = TileCellAttrAt(tile,sub);
+        const int width = frame ? (std::max)(1,frame->cellsInX) : 1;
+        return FitsFixedTerrain(*cell,x,y,sub,level,
+            {x-sub%width,y-sub/width,tile,level-(frame ? frame->heightOffset : 0),true});
+    };
     CellIterator seamIt;seamIt.Reset(cellSlots_,size_.mapWidth,slotStride_);
     while (auto* top=seamIt.Next())
     {
@@ -1200,10 +1204,14 @@ void RandomMapGenerator::RepairRampCliffCorners()
             for (const auto* c : {top,turn,filler,wall,foot,ground})
                 if (c->SlopeIndex || c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
                     || objects.count({c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16})) clear=false;
-            if (!clear) continue;
+            const int firstFiller = shoreTileIndex_+11+(x+y)%3;
+            const int secondFiller = shoreTileIndex_+11+(x+y+1)%3;
+            if (!clear || !fits(ground,shoreTileIndex_+33,0,high)
+                || !fits(wall,firstFiller,0,low) || !fits(turn,secondFiller,0,low)
+                || !fits(filler,0,0,low) || !fits(foot,0,0,low)) continue;
             ground->IsoTileTypeIndex=shoreTileIndex_+33;ground->Height=0;
-            wall->IsoTileTypeIndex=shoreTileIndex_+11+(x+y)%3;wall->Height=0;wall->Level=low;
-            turn->IsoTileTypeIndex=shoreTileIndex_+11+(x+y+1)%3;turn->Height=0;turn->Level=low;
+            wall->IsoTileTypeIndex=firstFiller;wall->Height=0;wall->Level=low;
+            turn->IsoTileTypeIndex=secondFiller;turn->Height=0;turn->Level=low;
             for (auto* c : {filler,foot}) {c->IsoTileTypeIndex=0;c->Height=0;c->Level=low;}
             DiagLog("RAMP-CLIFF-DIAGONAL (%d,%d) transpose=%d",x,y,transpose?1:0);
             break;
@@ -1235,7 +1243,10 @@ void RandomMapGenerator::RepairRampCliffCorners()
         const int v0=0,v1=slot==22?1:3;
         if (kSlopeCorners[slope][v0] || kSlopeCorners[slope][v1]) continue;
         const int tile=wall->IsoTileTypeIndex;
-        wall->IsoTileTypeIndex=shoreTileIndex_+(slot==22?26:38)-1;
+        const int corner=shoreTileIndex_+(slot==22?26:38)-1;
+        if (!fits(wall,corner,0,wall->Level) || !fits(foot,tile,0,wall->Level)
+            || !fits(end,tile,1,end->Level)) continue;
+        wall->IsoTileTypeIndex=corner;
         foot->Level=wall->Level;foot->Height=0;
         end->IsoTileTypeIndex=tile;end->Height=1;
         DiagLog("RAMP-CLIFF-EXTEND (%d,%d) C%d",x,y,slot);
@@ -1274,7 +1285,8 @@ void RandomMapGenerator::RepairRampCliffCorners()
                     && 15*cell->Level+kSlopeCorners[slope][v1]==15*wall->Level;
             };
             if(!flatEdge(lip,transpose?1:2,transpose?2:3)
-                || !flatEdge(side,transpose?2:1,transpose?3:2))continue;
+                || !flatEdge(side,transpose?2:1,transpose?3:2)
+                || !fits(cap,shoreTileIndex_+fix-1,0,wall->Level))continue;
             cap->IsoTileTypeIndex=shoreTileIndex_+fix-1;cap->Height=0;cap->Level=wall->Level;
             DiagLog("RAMP-CLIFF-CAP (%d,%d) C%d",x,y,fix);break;
         }

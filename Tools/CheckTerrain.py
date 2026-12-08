@@ -269,6 +269,8 @@ def main():
                         help="include representative geometric matches at or above this score (default 80)")
     parser.add_argument("--contour-preview", type=Path, metavar="PNG",
                         help="draw examples from the report, including fitted models and native traces")
+    parser.add_argument("--cliff-direction-runs", type=Path, metavar="JSON",
+                        help="export hard-limit cliff runs with the native wall and ramp owner of each step")
     parser.add_argument("--compare-contour-state", type=Path, metavar="EARLIER.state",
                         help="measure which edges of each final fit were already present in an earlier state of the same run")
     parser.add_argument("--ini-dir", type=Path)
@@ -286,7 +288,7 @@ def main():
     theater, text = (map_cells(args.map, include_bridge_repair_huts=True) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
-    files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview,
+    files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview, args.cliff_direction_runs,
                                   args.compare_contour_state, args.starting_routes, args.highway_network) if p]
     if len(set(files)) != len(files):
         parser.error("Input and each output must use different paths")
@@ -307,6 +309,9 @@ def main():
         if args.highway_network:
             args.highway_network.parent.mkdir(parents=True, exist_ok=True)
             command[1:1] = ["--highway-network", args.highway_network]
+        if args.cliff_direction_runs:
+            args.cliff_direction_runs.parent.mkdir(parents=True, exist_ok=True)
+            command[1:1] = ["--cliff-direction-runs", args.cliff_direction_runs]
         if args.repair_snapshot:
             command.append(args.repair_snapshot)
         fit = args.contour_fit or args.contour_min_score is not None or args.contour_preview is not None or args.compare_contour_state

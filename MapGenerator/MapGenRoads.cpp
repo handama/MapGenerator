@@ -30,6 +30,124 @@ namespace {
         std::map<PortKey,Port> ports;
         std::vector<std::tuple<int,int,int>> cells;
     };
+    class TrailInfluenceField {
+        static constexpr int Levels = 13;
+        static constexpr int BlockSide = 16;
+        static constexpr int DistanceReach = 8;
+        static constexpr int DensityReach = 6;
+        using Position = std::tuple<int,int,int>;
+        struct Cell {
+            // In a Chebyshev ring of radius eight there are at most 64
+            // distinct source cells. The mask retains the nearest ring.
+            std::array<uint8_t,DistanceReach+1> rings{};
+            uint8_t density = 0;
+            uint16_t occupiedRings = 0;
+        };
+        using Block = std::array<Cell,BlockSide*BlockSide>;
+        int side_ = 0, blockSide_ = 0, peak_ = 64;
+        std::array<int,Levels> sources_{};
+        std::vector<std::unique_ptr<Block>> blocks_;
+        std::vector<Position> roads_;
+
+        static auto Order(const Position& road) {
+            const auto [x,y,z] = road;
+            return std::pair{x+y,x};
+        }
+        size_t BlockIndex(int x,int y,int layer) const {
+            return (static_cast<size_t>(layer)*blockSide_+y)*blockSide_+x;
+        }
+        const Cell* Read(int x,int y,int layer) const {
+            if (!HasSources(layer) || static_cast<unsigned>(x) >= static_cast<unsigned>(side_)
+                || static_cast<unsigned>(y) >= static_cast<unsigned>(side_)) return nullptr;
+            const auto& block = blocks_[BlockIndex(x/BlockSide,y/BlockSide,layer)];
+            return block ? &(*block)[x%BlockSide+BlockSide*(y%BlockSide)] : nullptr;
+        }
+        void Add(Position road,int delta) {
+            const auto [x,y,z] = road;
+            const int left = (std::max)(0,x-DistanceReach), right = (std::min)(side_-1,x+DistanceReach);
+            const int top = (std::max)(0,y-DistanceReach), bottom = (std::min)(side_-1,y+DistanceReach);
+            for (int layer = (std::max)(0,z-1); layer <= (std::min)(Levels-1,z+1); ++layer) {
+                sources_[layer] += delta;
+                for (int by = top/BlockSide; by <= bottom/BlockSide; ++by) {
+                    const int y0 = by*BlockSide;
+                    const int lo = (std::max)(top,y0), hi = (std::min)(bottom,y0+BlockSide-1);
+                    for (int bx = left/BlockSide; bx <= right/BlockSide; ++bx) {
+                        auto& block = blocks_[BlockIndex(bx,by,layer)];
+                        if (!block) block = std::make_unique<Block>();
+                        const int x0 = bx*BlockSide;
+                        const int first = (std::max)(left,x0), last = (std::min)(right,x0+BlockSide-1);
+                        for (int v = lo; v <= hi; ++v) {
+                            auto* row = block->data()+(v-y0)*BlockSide;
+                            const int dy = std::abs(v-y);
+                            for (int u = first; u <= last; ++u) {
+                                const int ring = (std::max)(std::abs(u-x),dy);
+                                auto& cell = row[u-x0];
+                                const auto bit = static_cast<uint16_t>(1 << ring);
+                                auto& count = cell.rings[ring];
+                                count = static_cast<uint8_t>(count+delta);
+                                if (count) cell.occupiedRings |= bit;
+                                else cell.occupiedRings &= static_cast<uint16_t>(~bit);
+                                if (ring <= DensityReach) cell.density = static_cast<uint8_t>(cell.density+delta);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    public:
+        bool HasSources(int level) const {
+            return static_cast<unsigned>(level) < sources_.size() && sources_[level] != 0;
+        }
+        int Distance(int x,int y,int level) const {
+            static constexpr auto gaps = [] {
+                std::array<uint8_t,1 << (DistanceReach+1)> values{};
+                values[0] = DistanceReach+1;
+                for (size_t mask = 1; mask < values.size(); ++mask)
+                    values[mask] = (mask & 1) ? 0 : static_cast<uint8_t>(values[mask/2]+1);
+                return values;
+            }();
+            const auto* cell = Read(x,y,level);
+            return cell ? gaps[cell->occupiedRings] : DistanceReach+1;
+        }
+        int Density(int x,int y,int level) const {
+            const auto* cell = Read(x,y,level);
+            return cell ? cell->density : 0;
+        }
+        int Peak() const { return peak_; }
+
+        bool Matches(int side,const std::vector<Position>& roads) const { return side_ == side && roads_ == roads; }
+        void Update(int side,const std::vector<Position>& roads) {
+            if (side_ != side) {
+                side_ = side;
+                blockSide_ = (side+BlockSide-1)/BlockSide;
+                blocks_.clear();
+                blocks_.resize(static_cast<size_t>(Levels)*blockSide_*blockSide_);
+                roads_.clear();
+                sources_.fill(0);
+                peak_ = 64;
+            }
+            // The road inventory keeps CellIterator's order, including
+            // after restoring a tentative junction. Only a changed source
+            // can affect the three height planes in its eight-cell square.
+            auto old = roads_.begin();
+            auto next = roads.begin();
+            while (old != roads_.end() || next != roads.end()) {
+                if (next == roads.end() || (old != roads_.end() && Order(*old) < Order(*next))) Add(*old++,-1);
+                else if (old == roads_.end() || Order(*next) < Order(*old)) Add(*next++,1);
+                else {
+                    if (*old != *next) {
+                        Add(*old,-1);
+                        Add(*next,1);
+                    }
+                    ++old;
+                    ++next;
+                }
+            }
+            roads_ = roads;
+            peak_ = 64;
+            for (const auto& [x,y,z] : roads_) peak_ = (std::max)(peak_,Density(x,y,z));
+        }
+    };
     struct RoadSearchCache {
         const RandomMapGenerator* owner;
         bool bridgeHeadsKnown = false;
@@ -38,6 +156,7 @@ namespace {
         bool roadCellsKnown = false;
         std::map<std::pair<int,int>, const MapCell*> roadCells;
         std::optional<TrailInventory> inventory;
+        TrailInfluenceField influence;
         int hits=0,misses=0;
 
         static std::pair<int,int> RoadOrder(const MapCell* cell) {
@@ -329,123 +448,17 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             found=existingPorts.find({x+DX[input.dir],y+DY[input.dir],(input.dir+4)%8,image.z+input.z});
         }
     }
-    // Failed routes leave the road field unchanged. Reuse the rasters
-    // only for exactly the same ordered road cells. Each raster only spans
-    // road coordinates and their eight-cell influence, even on a large map.
-    struct RoadFieldCache {
-        int side = 0, peakLimit = 64;
-        int left = 0, right = -1, top = 0, bottom = -1;
-        int width = 0, height = 0;
-        std::vector<std::tuple<int,int,int>> cells;
-        std::vector<uint8_t> distance;
-        std::vector<int> density;
-        std::array<int, 13> layers;
-    };
-    // A failed junction may restore a previous field. Keep recent states
-    // available for that rollback as well as unchanged trial routes.
-    static thread_local std::array<RoadFieldCache, 3> fields;
-    static thread_local size_t nextField = 0;
-    auto foundField = std::find_if(fields.begin(), fields.end(), [&](const RoadFieldCache& cached) {
-        return cached.side == side && cached.cells == existingCells;
-    });
-    const bool rebuild = foundField == fields.end();
-    if (rebuild) {
-        foundField = fields.begin() + nextField;
-        nextField = (nextField + 1) % fields.size();
-    }
-    auto& field = *foundField;
-    timing.Begin(rebuild ? TrailFieldBuild : TrailFieldReuse);
-    if (rebuild) {
-        field.side = side;
-        field.cells = existingCells;
-        field.left = field.top = side;
-        field.right = field.bottom = -1;
-        field.layers.fill(-1);
-        int layerCount = 0;
-        for (const auto& [x, y, z] : existingCells) {
-            field.left = (std::min)(field.left, (std::max)(0, x - 8));
-            field.right = (std::max)(field.right, (std::min)(side - 1, x + 8));
-            field.top = (std::min)(field.top, (std::max)(0, y - 8));
-            field.bottom = (std::max)(field.bottom, (std::min)(side - 1, y + 8));
-            for (int level = (std::max)(0, z - 1); level <= (std::min)(12, z + 1); ++level)
-                if (field.layers[level] < 0) field.layers[level] = layerCount++;
-        }
-        field.width = (std::max)(0, field.right - field.left + 1);
-        field.height = (std::max)(0, field.bottom - field.top + 1);
-        const size_t rasterArea = static_cast<size_t>(field.width) * field.height;
-        const int pitch = field.width + 1;
-        const size_t densityArea = static_cast<size_t>(pitch) * (field.height + 1);
-        field.distance.assign(rasterArea * layerCount, 9);
-        field.density.assign(densityArea * layerCount, 0);
-        std::vector<std::vector<int>> fronts(layerCount);
-        for (const auto& [x, y, z] : existingCells) {
-            const int localX = x - field.left, localY = y - field.top;
-            for (int level = (std::max)(0, z - 1); level <= (std::min)(12, z + 1); ++level) {
-                const int index = field.layers[level];
-                ++field.density[densityArea * index + localX + 1 + pitch * (localY + 1)];
-                const int at = localX + localY * field.width;
-                field.distance[rasterArea * index + at] = 0;
-                fronts[index].push_back(at);
-            }
-        }
-        // Eight equal-cost steps give the same max(dx,dy) distance as the
-        // former per-road stamp. Each overlapping neighbourhood is visited
-        // once per height layer, and distances beyond eight stay at nine.
-        for (int index = 0; index < layerCount; ++index) {
-            auto* layer = field.distance.data() + rasterArea * index;
-            auto& front = fronts[index];
-            for (size_t i = 0; i < front.size(); ++i) {
-                const int at = front[i];
-                if (layer[at] == 8) break;
-                const int x = at % field.width, y = at / field.width;
-                for (int dy = y > 0 ? -1 : 0; dy <= (y + 1 < field.height ? 1 : 0); ++dy)
-                    for (int dx = x > 0 ? -1 : 0; dx <= (x + 1 < field.width ? 1 : 0); ++dx) {
-                        const int next = at + dx + dy * field.width;
-                        if (layer[next] != 9) continue;
-                        layer[next] = layer[at] + 1;
-                        front.push_back(next);
-                    }
-            }
-        }
-        for (int layer = 0; layer < layerCount; ++layer) for (int y = 1; y <= field.height; ++y) {
-            int running = 0;
-            auto* row = field.density.data() + densityArea * layer + pitch * y;
-            const auto* above = row - pitch;
-            for (int x = 1; x <= field.width; ++x) {
-                running += row[x];
-                row[x] = running + above[x];
-            }
-        }
-    }
-    const size_t rasterArea = static_cast<size_t>(field.width) * field.height;
-    const int pitch = field.width + 1;
-    const size_t densityArea = static_cast<size_t>(pitch) * (field.height + 1);
-    const auto layerAt = [&](int z) {
-        return z >= 0 && z < static_cast<int>(field.layers.size()) ? field.layers[z] : -1;
-    };
-    const auto roadGap = [&](int x, int y, int z) {
-        const int layer = layerAt(z);
-        if (layer < 0 || x < field.left || x > field.right || y < field.top || y > field.bottom)
-            return 9;
-        return static_cast<int>(field.distance[rasterArea * layer + x - field.left
-            + field.width * (y - field.top)]);
-    };
-    const auto nearbyRoads = [&](int x, int y, int z) {
-        const int layer = layerAt(z);
-        if (layer < 0) return 0;
-        const int xx = x - field.left, yy = y - field.top;
-        const int left = (std::max)(0, xx - 6), top = (std::max)(0, yy - 6);
-        const int right = (std::min)(field.width, xx + 7), bottom = (std::min)(field.height, yy + 7);
-        if (right <= left || bottom <= top) return 0;
-        const auto* density = field.density.data() + densityArea * layer;
-        return density[right + pitch * bottom] - density[left + pitch * bottom]
-            - density[right + pitch * top] + density[left + pitch * top];
-    };
-    if(rebuild) {
-        field.peakLimit=64;
-        for(const auto& p:existingCells)field.peakLimit=(std::max)(field.peakLimit,nearbyRoads(std::get<0>(p),std::get<1>(p),std::get<2>(p)));
-    }
-    const int peakLimit=field.peakLimit;
+    // The influence field follows the planned trail cells, including any
+    // temporary junction that a failed plan restores. It updates only the
+    // changed route's local distance and density, on the same height bands.
+    static thread_local TrailInfluenceField independentField;
+    auto& field = failures ? failures->influence : independentField;
+    const bool needsUpdate = !field.Matches(side,existingCells);
+    timing.Begin(needsUpdate ? TrailFieldBuild : TrailFieldReuse);
+    if (needsUpdate) field.Update(side,existingCells);
+    const auto roadGap = [&](int x,int y,int z) { return field.Distance(x,y,z); };
+    const auto nearbyRoads = [&](int x,int y,int z) { return field.Density(x,y,z); };
+    const int peakLimit = field.Peak();
     timing.Begin(TrailWindow);
     const int left = (std::max)(0, (std::min)(start.X, finish.X) - 12);
     const int right = (std::min)(side - 1, (std::max)(start.X, finish.X) + 12);
@@ -462,6 +475,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         if (c->OverlayTypeIndex >= 0 || (c->AltFlags & AltCellFlags_ContainsBuilding)
             || IsHighWoodBridgeClearance(x,y) || IsDirtRoadTile(c) || IsWaterTile(c) || IsShoreTile(c)
             || IsCliffFamilyTile(c) || IsBigRampPiece(c) || c->SlopeIndex >= 19 || IsCliffBackCovered(c)
+            || (frozenTerrainReservations_ && frozenTerrainReservations_->sockets.count({x,y}))
             || (cliffRampsIndex_>=0 && c->IsoTileTypeIndex>=cliffRampsIndex_ && c->IsoTileTypeIndex<cliffRampsIndex_+20)) continue;
         const int t = c->IsoTileTypeIndex;
         const bool ground = t == 0 || t == 65535 || IsMorphableTile(t) || IsGreenGroundTile(c)
@@ -542,7 +556,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         const auto* cell = GetCellAt(x, y);
         ground.level = -1;
         if (!cell) return ground;
-        if (layerAt(cell->Level) >= 0) {
+        if (field.HasSources(cell->Level)) {
             const int gap = roadGap(x, y, cell->Level);
             const int fromStart = distance(x, y, start), fromFinish = distance(x, y, finish);
             const bool contact = (startDir >= 0 && fromStart <= 3) || (finishDir >= 0 && fromFinish <= 3);
@@ -654,14 +668,14 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         }
         return cost;
     };
-    const auto cannotJoinEnds = [&] {
+    struct RoadEnd { int x, y, direction, datum; bool through; };
+    const auto cannotJoinEnds = [&](const std::vector<RoadEnd>& startingPorts) {
         TrailTiming::Step topologyTiming(timing, TrailTopology);
-        struct RoadEnd { int x, y, direction, datum; bool through; };
         const auto keyOf = [&](const RoadEnd& end) {
             return 2 * portKey(end.x, end.y, end.direction, end.datum);
         };
         const RoadEnd entrance{start.X, start.Y, startDir, startLevel, !required};
-        std::vector<RoadEnd> reverse, forward{entrance};
+        std::vector<RoadEnd> reverse, forward;
         // A repeated join probe can visit thousands of road ends. One word
         // records all eight bearings, both search frontiers and both states
         // of the required crossing at one (x,y,grade). Most trials use only
@@ -679,7 +693,15 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         const auto flag=[](const RoadEnd& end,bool towardsStart) {
             return uint32_t{1} << (end.direction*4 + (towardsStart ? 2 : 0) + end.through);
         };
-        wordAt(entrance)|=flag(entrance,false);
+        const auto addStart = [&](const RoadEnd& end) {
+            auto& word = wordAt(end);
+            const auto bit = flag(end,false);
+            if (word & bit) return;
+            word |= bit;
+            forward.push_back(end);
+        };
+        if (startDir >= 0) addStart(entrance);
+        else for (const auto& end : startingPorts) addStart(end);
         const auto closeAt = [&](RoadEnd end) {
             if (!insideMap(end.x,end.y,end.datum)) return;
             auto& word=wordAt(end);
@@ -688,9 +710,6 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         };
         if (finishDir >= 0) {
             closeAt({finish.X, finish.Y, (finishDir + 4) % 8, finishLevel, !required});
-            auto satisfied=entrance;
-            satisfied.through=true;
-            if (wordAt(entrance)&flag(satisfied,true)) return false;
         } else {
             // Any interior end can close with a cap within three cells.
             // Bridge approaches can also meet either native deck lane.
@@ -713,6 +732,15 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             }
         }
         if (reverse.empty()) return true;
+        const auto meetsOtherHalf = [&](RoadEnd end, uint32_t word, bool towardsStart) {
+            const bool through = end.through;
+            end.through = true;
+            const auto bit = flag(end,!towardsStart);
+            return (word&bit) || (through && (word&(bit>>1)));
+        };
+        if (std::any_of(forward.begin(),forward.end(),[&](const RoadEnd& end) {
+            return meetsOtherHalf(end,wordAt(end),false);
+        })) return false;
         std::array<std::vector<std::pair<int, int>>, 8> exits;
         for (int id = 0; id < static_cast<int>(pieces.size()); ++id) {
             const auto& piece = pieces[id];
@@ -735,7 +763,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             }
             return false;
         };
-        if (finishDir < 0 && !bridgeTarget && reach >= 28) {
+        if (startDir >= 0 && finishDir < 0 && !bridgeTarget && reach >= 28) {
             // Long growth trials often reach the right terrace only through
             // a detour. Rank by native travel cost after the cheap first
             // pass. The guide ignores history and spacing, so it is also
@@ -771,10 +799,7 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         const auto advance = [&](const RoadEnd& end, auto& queue, bool towardsStart) {
             if (!insideMap(end.x, end.y, end.datum)) return false;
             auto& word=wordAt(end);
-            auto peer=end;
-            peer.through=true;
-            const auto peerBit=flag(peer,!towardsStart);
-            if ((word&peerBit) || (end.through && (word&(peerBit>>1)))) return true;
+            if (meetsOtherHalf(end,word,towardsStart)) return true;
             const auto bit=flag(end,towardsStart);
             if(!(word&bit)) {word|=bit;queue.push_back(end);}
             return false;
@@ -847,6 +872,8 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
             push({start.X+dx+DX[p.dir],start.Y+dy+DY[p.dir],p.dir,-1,stamp.through,
                   2.0+std::abs(dx)+std::abs(dy)+pieces[id].frames.size()*.04,stamp,stamp.z+p.z,0,0});
     }
+    const size_t initialNodes = nodes.size();
+    const bool startsBeforeRamp = startDir < 0 && required && !approach && (via.X != finish.X || via.Y != finish.Y);
     std::vector<Stamp> route;
     const auto joinsEndRun=[&](int node) {
         int length=endRun;const int direction=nodes[node].dir;
@@ -886,12 +913,22 @@ bool RandomMapGenerator::BuildDirtTrail(CellStruct start, CellStruct finish, Cel
         const int index=open.top().node;open.pop();const Node n=nodes[index];
         const uint64_t port = portKey(n.x,n.y,n.dir,n.datum);
         if(best[port * 2 + n.through]!=index)continue;
-        // Growth from an existing road end uses the same port proof as a
-        // bridge approach. Test the real cap sites before spending the
-        // longer search on a grade or bend with no native route.
-        if (startDir >= 0 && !edgeGoal && !probedFinish && visits == 128) {
+        // A new trail through a ramp has several possible first cap images.
+        // Use their actual ports and the same native footprint proof as an
+        // existing trail end. This can reject an impossible approach before
+        // testing style on thousands of partial paths. A reachable new trail
+        // keeps its original search order and costs.
+        if ((startDir >= 0 || startsBeforeRamp) && !edgeGoal && !probedFinish && visits == 128) {
             probedFinish = true;
-            finishUnreachable = cannotJoinEnds();
+            std::vector<RoadEnd> startingPorts;
+            if (startDir < 0) {
+                startingPorts.reserve(initialNodes);
+                for (size_t i = 0; i < initialNodes; ++i) {
+                    const auto& seed = nodes[i];
+                    startingPorts.push_back({seed.x,seed.y,seed.dir,seed.datum,seed.through});
+                }
+            }
+            finishUnreachable = cannotJoinEnds(startingPorts);
             if (finishUnreachable) break;
             if (!nativeRemaining.empty()) {
                 decltype(open) guided;
@@ -1384,27 +1421,35 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         });
         return out;
     };
+    const int densityStride = size_.workSide;
+    const size_t densityArea = static_cast<size_t>(densityStride)*densityStride;
+    std::vector<uint8_t> rowCounts(densityArea*13,0);
+    std::vector<size_t> usedCounts;
+    std::vector<std::tuple<int,int,int>> roadPositions;
     const auto roadPeak=[&]() {
-        const int stride=size_.workSide;
-        const size_t area=static_cast<size_t>(stride)*stride;
-        std::vector<uint8_t> rowCounts(area*13,0);
-        std::vector<std::tuple<int,int,int>> roads;
+        roadPositions.clear();
         ForEachTrailCell(search, cellSlots_, size_.mapWidth, slotStride_,
             [&](const MapCell* cell) { return IsDirtRoadTile(cell); }, [&](const MapCell* c) {
-            const int x=CellX(c),y=CellY(c),z=c->Level;roads.emplace_back(x,y,z);
+            const int x=CellX(c),y=CellY(c),z=c->Level;roadPositions.emplace_back(x,y,z);
             // At most thirteen cells contribute to a horizontal window.
             for(int level=(std::max)(0,z-1);level<=(std::min)(12,z+1);++level)
-                for(int xx=(std::max)(0,x-6);xx<=(std::min)(stride-1,x+6);++xx)
-                    ++rowCounts[xx+stride*y+area*level];
+                for(int xx=(std::max)(0,x-6);xx<=(std::min)(densityStride-1,x+6);++xx) {
+                    const size_t index = xx + densityStride*y + densityArea*level;
+                    if (rowCounts[index]++ == 0) usedCounts.push_back(index);
+                }
         });
         int peak=0;
-        for(const auto& road:roads) {
+        for(const auto& road:roadPositions) {
             const int x=std::get<0>(road),y=std::get<1>(road),z=std::get<2>(road);
             int count=0;
-            for(int yy=(std::max)(0,y-6);yy<=(std::min)(stride-1,y+6);++yy)
-                count+=rowCounts[x+stride*yy+area*z];
+            for(int yy=(std::max)(0,y-6);yy<=(std::min)(densityStride-1,y+6);++yy)
+                count+=rowCounts[x+densityStride*yy+densityArea*z];
             peak=(std::max)(peak,count);
         }
+        // Every proposed route uses the same density check. Reset only
+        // rows which contained a trail instead of clearing the entire map.
+        for (const size_t index : usedCounts) rowCounts[index] = 0;
+        usedCounts.clear();
         return peak;
     };
     const int peakLimit=(std::max)(64,roadPeak());
@@ -1450,7 +1495,8 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
         const auto* c=GetCellAt(x,y);
         if(!c || c->Level!=z || c->SlopeIndex || c->OverlayTypeIndex>=0 || IsDirtRoadTile(c)
             || (c->AltFlags&AltCellFlags_ContainsBuilding) || IsWaterTile(c)
-            || IsShoreTile(c) || IsCliffFamilyTile(c) || IsRampArtCell(c) || IsHighWoodBridgeClearance(x,y) || IsCliffBackCovered(c))return false;
+            || IsShoreTile(c) || IsCliffFamilyTile(c) || IsRampArtCell(c) || IsHighWoodBridgeClearance(x,y)
+            || IsCliffBackCovered(c) || IsFixedTerrainCell(x,y)) return false;
         const int t=c->IsoTileTypeIndex;
         if(t!=0 && t!=65535 && !IsMorphableTile(t) && !IsGreenGroundTile(c) && t!=sandTileIndex_ && t!=roughTileIndex_)return false;
         if(!bridgeApron(x,y,z))for(int yy=-1;yy<=1;++yy)for(int xx=-1;xx<=1;++xx)if(IsShoreTile(GetCellAt(x+xx,y+yy)))return false;
@@ -1468,7 +1514,8 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
     while(const auto* c=flood.Next()) {
         const int x=CellX(c),y=CellY(c);
         if(c->OverlayTypeIndex>=0 || (c->AltFlags&AltCellFlags_ContainsBuilding)
-            || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c) || IsBigRampPiece(c) || IsCliffBackCovered(c))continue;
+            || IsWaterTile(c) || IsShoreTile(c) || IsCliffFamilyTile(c) || IsBigRampPiece(c) || IsCliffBackCovered(c)
+            || (frozenTerrainReservations_ && frozenTerrainReservations_->sockets.count({x,y}))) continue;
         bool beach=false;for(int yy=-1;yy<=1 && !beach;++yy)for(int xx=-1;xx<=1;++xx)beach|=IsShoreTile(GetCellAt(x+xx,y+yy));
         if(!beach || bridgeApron(x,y,c->Level)) {
             ground[x+side*y]=-2;
@@ -1590,6 +1637,9 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
                 }
             }
             struct Growth {int cap,rank;CellStruct to,via;};std::vector<Growth> growth;
+            // Candidate enumeration leaves the map unchanged. Different
+            // caps can reuse the same ramp scan until a route is committed.
+            std::vector<std::optional<CellStruct>> rampCenters(placedRamps_.size());
             for(int cap:caps) {
                 const auto& stem=stems.at(cap);const int penalty=(largestSize-componentSize[root(cap)])*12;
                 const int region=ground[stem.x+side*stem.y];if(region<0)continue;
@@ -1604,14 +1654,20 @@ void RandomMapGenerator::ConnectDirtRoadNetwork(bool grow)
                 }
                 // Reach another plateau through an unused real ramp as part
                 // of the existing trunk, instead of seeding an isolated stub.
-                for(const auto& ramp:placedRamps_) {
+                for(size_t index=0;index<placedRamps_.size();++index) {
+                    const auto& ramp = placedRamps_[index];
                     if((std::max)(std::abs(ramp.x-stem.x),std::abs(ramp.y-stem.y))>55)continue;
-                    CellStruct middle{-1,-1};int nearest=1000;
-                    for(int y=ramp.y-6;y<=ramp.y+6;++y)for(int x=ramp.x-6;x<=ramp.x+6;++x) {
-                        const auto*c=GetCellAt(x,y);if(!c || c->SlopeIndex<1 || c->SlopeIndex>4 || IsDirtRoadTile(c)
-                            || IsBigRampPiece(c) || IsCliffFamilyTile(c) || c->Level<ramp.level-4 || c->Level>=ramp.level)continue;
-                        const int d=std::abs(x-ramp.x)+std::abs(y-ramp.y);if(d<nearest){nearest=d;middle=point(x,y);}
+                    auto& center = rampCenters[index];
+                    if (!center) {
+                        center = CellStruct{-1,-1};
+                        int nearest = 1000;
+                        for(int y=ramp.y-6;y<=ramp.y+6;++y)for(int x=ramp.x-6;x<=ramp.x+6;++x) {
+                            const auto*c=GetCellAt(x,y);if(!c || c->SlopeIndex<1 || c->SlopeIndex>4 || IsDirtRoadTile(c)
+                                || IsBigRampPiece(c) || IsCliffFamilyTile(c) || c->Level<ramp.level-4 || c->Level>=ramp.level)continue;
+                            const int d=std::abs(x-ramp.x)+std::abs(y-ramp.y);if(d<nearest){nearest=d;center=point(x,y);}
+                        }
                     }
+                    const auto middle = *center;
                     if(middle.X<0)continue;const auto*c=GetCellAt(middle.X,middle.Y);
                     const int dx=c->SlopeIndex==1 || c->SlopeIndex==3,dy=1-dx;
                     const int direction=(stem.x-middle.X)*dx+(stem.y-middle.Y)*dy>=0?-1:1;

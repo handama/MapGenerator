@@ -1,6 +1,8 @@
 param(
     [string]$Label = 'Validation-20261030',
     [ValidateRange(1, 8)][int]$Workers = 4,
+    [ValidateRange(0, 63)][int[]]$LogicalCpus = @(),
+    [string[]]$Case = @(),
     [switch]$PrepareOnly,
     [switch]$SkipBuild,
     [switch]$Greedy,
@@ -16,8 +18,21 @@ Set-Location $root
 $source = [IO.File]::ReadAllText((Join-Path $root 'MapGenerator/Tests/TerrainTests.cpp'))
 $cases = @([regex]::Matches($source, 'run\(&TerrainTests::\w+,"([^"]+)"\)') | ForEach-Object { $_.Groups[1].Value })
 if (!$cases.Count -or @($cases | Sort-Object -Unique).Count -ne $cases.Count) { throw 'Missing or duplicate registered terrain cases.' }
+$selectedCases = @($Case -join ',' -split ',' | Where-Object { $_ })
+if ($selectedCases.Count) {
+    $unknownCases = @($selectedCases | Where-Object { $_ -notin $cases })
+    if ($unknownCases.Count) { throw ('Unknown terrain cases: ' + ($unknownCases -join ', ')) }
+    $cases = @($cases | Where-Object { $_ -in $selectedCases })
+}
+if ($LogicalCpus.Count) {
+    if (@($LogicalCpus | Sort-Object -Unique).Count -ne $LogicalCpus.Count) { throw 'Each worker requires a distinct logical CPU.' }
+    if (!$PSBoundParameters.ContainsKey('Workers')) { $Workers = $LogicalCpus.Count }
+    if ($Workers -ne $LogicalCpus.Count -or $Workers -gt 8) { throw 'Provide one logical CPU for each of up to eight workers.' }
+}
+$Workers = [Math]::Min($Workers,$cases.Count)
+$explicitDispatch = $Greedy -or $selectedCases.Count -gt 0
 $workerPlans = @(foreach ($index in 0..($Workers - 1)) {
-    [pscustomobject]@{ Index = $index; EstimatedMilliseconds = [long]0; Cases = [Collections.Generic.List[string]]::new() }
+    [pscustomobject]@{ Index = $index; LogicalCpu = $(if ($LogicalCpus.Count) { $LogicalCpus[$index] }); EstimatedMilliseconds = [long]0; Cases = [Collections.Generic.List[string]]::new() }
 })
 $historyFiles = @()
 $defaultWeight = [long]0
@@ -42,10 +57,10 @@ if ($Greedy) {
         $weight = if ($weights.ContainsKey($name)) { [long]$weights[$name] } else { $defaultWeight }
         [pscustomobject]@{ Name = $name; Index = $index; Milliseconds = $weight }
     })
-    foreach ($case in ($weightedCases | Sort-Object @{ Expression = 'Milliseconds'; Descending = $true }, Index)) {
+    foreach ($weightedCase in ($weightedCases | Sort-Object @{ Expression = 'Milliseconds'; Descending = $true }, Index)) {
         $plan = $workerPlans | Sort-Object EstimatedMilliseconds, Index | Select-Object -First 1
-        $plan.Cases.Add($case.Name)
-        $plan.EstimatedMilliseconds += $case.Milliseconds
+        $plan.Cases.Add($weightedCase.Name)
+        $plan.EstimatedMilliseconds += $weightedCase.Milliseconds
     }
 } else {
     if ($TimingLogDirectory) { throw 'Use -TimingLogDirectory together with -Greedy.' }
@@ -54,9 +69,9 @@ if ($Greedy) {
 $planned = @($workerPlans | ForEach-Object { $_.Cases })
 if ($planned.Count -ne $cases.Count -or @($planned | Sort-Object -Unique).Count -ne $cases.Count -or @($planned | Where-Object { $_ -notin $cases }).Count) { throw 'The dispatch plan does not cover every registered case exactly once.' }
 foreach ($plan in $workerPlans) {
-    if ($Greedy -and [Text.Encoding]::ASCII.GetByteCount(($plan.Cases -join ',')) -ge 8192) { throw 'The selected case list exceeds the native driver filter limit.' }
+    if ($explicitDispatch -and [Text.Encoding]::ASCII.GetByteCount(($plan.Cases -join ',')) -ge 8192) { throw 'The selected case list exceeds the native driver filter limit.' }
 }
-$dispatch = @{ mode = $(if ($Greedy) { 'greedy-history' } else { 'native-round-robin' }); registered_cases = $cases.Count; history_logs = @($historyFiles | ForEach-Object FullName); default_unknown_case_weight_ms = $defaultWeight; workers = $workerPlans }
+$dispatch = @{ mode = $(if ($Greedy) { 'greedy-history' } elseif ($explicitDispatch) { 'selected-round-robin' } else { 'native-round-robin' }); registered_cases = $cases.Count; history_logs = @($historyFiles | ForEach-Object FullName); default_unknown_case_weight_ms = $defaultWeight; workers = $workerPlans }
 [IO.File]::WriteAllText((Join-Path $output 'dispatch-plan.json'), ($dispatch | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 if ($PlanOnly) {
     Write-Output "Validated dispatch plan: $($cases.Count) cases exactly once; mode=$($dispatch.mode)."
@@ -122,13 +137,15 @@ $savedRmg = @{}
 Get-ChildItem Env:RMG_* -ErrorAction SilentlyContinue | ForEach-Object { $savedRmg[$_.Name] = $_.Value; Remove-Item "Env:$($_.Name)" }
 $jobs = @()
 $timer = [Diagnostics.Stopwatch]::StartNew()
+$controller = [Diagnostics.Process]::GetCurrentProcess()
+$controllerAffinity = $controller.ProcessorAffinity
 try {
     $env:RMG_QA_VERIFY_CONNECTIONS = '1'
     foreach ($index in 0..($Workers - 1)) {
         $workspace = $workspaces[$index]
         $localDriver = Join-Path $workspace 'TerrainQuality.exe'
         Copy-Item -LiteralPath $driver -Destination $localDriver
-        if ($Greedy) {
+        if ($explicitDispatch) {
             $env:RMG_TEST_SHARD = ''
             $env:RMG_TEST_CASE = $workerPlans[$index].Cases -join ','
         } else {
@@ -137,7 +154,14 @@ try {
         }
         $log = Join-Path $output "worker-$index.log"
         $errors = Join-Path $output "worker-$index.err"
-        $process = Start-Process -FilePath $localDriver -ArgumentList @(('"' + $iniDir + '/"'), ('"' + $workspace + '/Release/Resources/HighPriority"')) -WorkingDirectory $workspace -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
+        try {
+            # Set the controller's affinity briefly, so each child begins
+            # on its own CPU and keeps that affinity for the entire test.
+            if ($LogicalCpus.Count) { $controller.ProcessorAffinity = [IntPtr]::new(([long]1 -shl $LogicalCpus[$index])) }
+            $process = Start-Process -FilePath $localDriver -ArgumentList @(('"' + $iniDir + '/"'), ('"' + $workspace + '/Release/Resources/HighPriority"')) -WorkingDirectory $workspace -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
+        } finally {
+            if ($LogicalCpus.Count) { $controller.ProcessorAffinity = $controllerAffinity }
+        }
         $jobs += [pscustomobject]@{ Process = $process; Log = $log; Errors = $errors; Index = $index; Reported = $false }
     }
     while (@($jobs | Where-Object { !$_.Process.HasExited }).Count) {
@@ -183,6 +207,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $output 'summary.json'), ($summary | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
     Write-Output ("Isolated terrain QA: {0}/{1} cases; {2:N2}s; exit={3}" -f $executed.Count, $cases.Count, $timer.Elapsed.TotalSeconds, $testExit)
 } finally {
+    $controller.Dispose()
     Get-ChildItem Env:RMG_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "Env:$($_.Name)" }
     foreach ($name in $savedRmg.Keys) { Set-Item "Env:$name" $savedRmg[$name] }
 }

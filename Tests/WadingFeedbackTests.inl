@@ -347,6 +347,15 @@
             if(clear)candidates.push_back({x,y,0,map->CoordHash(x,y,cfg.mapRngSeed)});
         });
         Check(map->BuildPlateauWaterContacts(2,cfg.mapRngSeed,candidates)>0,"the shared ordinary plateau planner accepts a long bank");
+        for (const auto& bank : map->plateauWaterContacts_) {
+            Check(bank.HasRiverJunctions() && !bank.AwaitsRiverContour() && !bank.edits.empty(),
+                "the highway survey receives the complete dry and wet contour draft");
+            for (const auto& end : bank.riverJunctions) {
+                Check(std::any_of(bank.edits.begin(),bank.edits.end(),[&](const auto& edit) {
+                    return edit.result.tile == end.piece.tile && edit.result.level >= end.piece.datum;
+                }),"the closed draft keeps the two selected native transition images");
+            }
+        }
         Check(map->MaterializePlateauWaterContacts(),"the shared production transaction materializes both native banks");
         int longest=0;
         for(const auto& contact:map->plateauWaterContacts_)longest=(std::max)(longest,contact.bankSpan);
@@ -357,6 +366,59 @@
         Check(map->WaterLandformsIntact(scene) && audit.HardErrors()==0,"the long bank keeps its native joins and complete continuous river water");
         Check(NativeDirectionExcess(scene)<1e-7,"a long wading bank uses actual direction changes within every six cells");
         WriteConnectionState(*map,"MapGenerator/Release/WaterCliffQA/long-wading-river.state");
+    }
+
+    void BackedRiverShoreSplice()
+    {
+        using namespace MapGenConnections;
+        std::ifstream file("MapGenerator/Tests/Fixtures/WadingShore/inner-bank-isolated-shore.state");
+        int width, height, base;
+        if (!(file >> width >> height >> base)) {
+            Check(false,"the original isolated river shore window is available");
+            return;
+        }
+        auto map = std::make_unique<RandomMapGenerator>();
+        auto cfg = Config(127954674u,0);
+        cfg.overrideMapWidth = width;
+        cfg.overrideMapHeight = height;
+        LoadTheaterFixture(*map,0);
+        if (!map->GenerateMapBody(cfg)) {
+            Check(false,"the original shoreline fixture initializes");
+            return;
+        }
+        LoadRampAttrs(*map);
+        auto scene = map->CaptureTerrainCatalogue();
+        scene.baseLevel = base;
+        TerrainCells::Entries cells;
+        int x,y,tile,sub,level,ramp,locked,decor,overlay,data;
+        while (file >> x >> y >> tile >> sub >> level >> ramp >> locked >> decor >> overlay >> data)
+            cells.push_back({{x,y},{tile,sub,level,ramp,locked!=0,tile==scene.beachTile,false,overlay,data}});
+        if (cells.size() != 783) {
+            Check(false,"the captured river window contains every original frame");
+            return;
+        }
+        scene.cells.Assign(std::move(cells));
+        const auto original = scene;
+        const auto audit = MapGenConnections::Check(scene);
+        const std::set<XY> oldSplice{{97,97},{97,98},{98,97},{98,98}};
+        const std::set<XY> exposed{{95,97},{95,98},{96,97},{96,98}};
+        Check(std::any_of(audit.issues.begin(),audit.issues.end(),[](const Issue& issue) {
+            return issue.hard && issue.code=="shore_water_side" && issue.x==97 && issue.y==98;
+        }),"the original obsolete shore splice still reproduces the wrong water side");
+        auto protectedScene = scene;
+        protectedScene.cells.at({97,98}).locked = true;
+        Check(!RetireBackedShoreSplices(protectedScene,audit,oldSplice,exposed),
+            "a fixed gameplay cell prevents reclaiming the whole spare splice");
+        Check(RetireBackedShoreSplices(scene,audit,oldSplice,exposed)==6,
+            "the unused shore image and its two exposed sand frames return to the river together");
+        const int water = WaterFillTile(scene);
+        for (const auto& [at, prior] : original.cells) {
+            const auto& cell = scene.cells.at(at);
+            const bool retired = oldSplice.count(at) || at==XY{95,98} || at==XY{96,98};
+            Check(retired ? cell.tile==water && cell.level==prior.level
+                : std::tie(cell.tile,cell.sub,cell.level,cell.ramp)==std::tie(prior.tile,prior.sub,prior.level,prior.ramp),
+                "retiring the side splice preserves the live shore at 100,97 and every other native frame");
+        }
     }
 
     void LongBentValley()
@@ -418,8 +480,22 @@
         std::filesystem::create_directories(out);
         map->SetOutputDir(out.wstring());
         WriteConnectionState(*map, out / "input.state");
+        RandomMapGenerator::RegionalLayoutDraft draft(*map);
         const int banks = map->BuildPlateauWaterContacts(2, cfg.mapRngSeed, candidates);
-        const bool committed = map->MaterializePlateauWaterContacts();
+        Check(banks == 2 && std::all_of(map->plateauWaterContacts_.begin(), map->plateauWaterContacts_.end(),
+            [](const auto& bank) { return bank.bendStation >= 0 && bank.HasRiverJunctions() && !bank.AwaitsRiverContour(); }),
+            "both banks close their native dry returns and wet arcs on the height draft");
+        RandomMapGenerator::RegionalContourPlan contours;
+        const bool anchors = map->MaterializePlateauWaterContacts(nullptr,
+            RandomMapGenerator::PlateauWaterContactPass::FixAnchors, &contours);
+        if (anchors) {
+            XY conflict;
+            Check(draft.PrepareOrdinaryContours(contours,conflict),"the fixed water contacts accept their planned contour frames");
+            WriteConnectionState(*map, out / "anchors.state");
+            map->PublishRegionalContourFrames(contours);
+        }
+        const bool committed = anchors && map->MaterializePlateauWaterContacts();
+        if (committed) draft.PublishTerrain();
         const auto scene = map->CaptureTerrainConnections();
         WriteConnectionState(*map, out / "output.state");
         const auto& plans = map->plateauWaterContacts_;
@@ -440,17 +516,6 @@
             Check(committed && plans[0].bendStation >= 0 && plans[0].bendStation == plans[1].bendStation
                   && end - begin + 1 >= 31 && map->WaterLandformsIntact(scene),
                   "both native banks share more than thirty continuous wet stations around one bend");
-            const std::array<XY, 2> lowerLand{{{148,125}, {83,128}}};
-            const std::array<XY, 2> upperLand{{{145,108}, {89,108}}};
-            for (const auto& plan : plans) {
-                const auto base = scene.cells.find(lowerLand[plan.bank]);
-                const auto crest = scene.cells.find(upperLand[plan.bank]);
-                const auto access = LandRouteParents(scene, lowerLand[plan.bank]);
-                Check(base != scene.cells.end() && base->second.level == plan.datum
-                      && crest != scene.cells.end() && crest->second.level == plan.datum + 4
-                      && access.count(upperLand[plan.bank]),
-                      "the bent bank keeps a real slope route from its own low land to its highland");
-            }
         } else {
             Check(false, "the controlled valley commits two native banks around the same turn");
         }
@@ -459,6 +524,35 @@
         const auto routes = map->ReserveRiverBankRoutes(routeIssues);
         Check(routeIssues.empty() && routes.size() == 2, "each bend bank reserves an actual lower landing and its planned crest");
         if (routes.size() != 2) return;
+        // The noise field is fitted after the two transition blocks. Use
+        // the crest of the fitted height plan as the upper witness. The
+        // slope must reach it on this bank after reading back the tiles.
+        const auto routeObstacles = map->OccupiedLandCells(scene);
+        for (const auto& plan : plans) {
+            const auto route = std::find_if(routes.begin(),routes.end(),[&](const auto& candidate) {
+                return candidate.upper == plan.core;
+            });
+            if (route == routes.end()) {
+                Check(false,"each route belongs to its own bank's planned crest");
+                continue;
+            }
+            const auto base = scene.cells.find(route->lower);
+            const auto crest = scene.cells.find(plan.core);
+            const auto access = LandRouteParents(scene,route->lower,routeObstacles);
+            const bool adjacentToRamp = std::any_of(plan.edits.begin(),plan.edits.end(),[&](const auto& edit) {
+                const auto& cell = scene.cells.at(edit.at);
+                const auto shape = scene.shapes.find(cell.tile);
+                return cell.level == plan.datum && shape != scene.shapes.end() && shape->second.kind == Kind::Ramp
+                    && std::abs(edit.at.first-route->lower.first)+std::abs(edit.at.second-route->lower.second) == 1;
+            });
+            std::printf("LONG-BEND-ACCESS bank=%d lower=%d,%d planned-crest=%d,%d reachable=%d\n",
+                plan.bank,route->lower.first,route->lower.second,route->upper.first,route->upper.second,
+                static_cast<int>(access.count(plan.core)));
+            Check(adjacentToRamp && base != scene.cells.end() && base->second.level == plan.datum
+                  && crest != scene.cells.end() && crest->second.level == plan.datum + 4
+                  && access.count(plan.core),
+                "the bent bank keeps a real slope route from its own low landing to its highland");
+        }
         const auto reserved = map->CaptureTerrainConnections();
         for (const auto& route : routes) {
             const XY at = route.upper;

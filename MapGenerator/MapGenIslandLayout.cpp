@@ -2448,7 +2448,7 @@ bool RandomMapGenerator::PlanPrimaryIslandRelief(bool allowSmallerStartingAreas)
         DiagLog("START-ISLAND-RELIEF player=%zu island=%d style=%d",i,slots[i],static_cast<int>(styles[slots[i]]));
     if (accepted.empty()) return false;
 
-    ApplyTerrainConnectionChanges(scene);
+    if (!ApplyTerrainConnectionChanges(scene)) return false;
     primaryIslandRelief_ = std::move(styles);
     primaryIslandReliefCells_.assign(GetWorkCellCount(),0);
     for (const auto& draft : accepted) ReservePrimaryIslandRelief(draft,scene);
@@ -3918,10 +3918,12 @@ RandomMapGenerator::IslandBridgePlan RandomMapGenerator::SelectRequiredIslandBri
     }
     const auto banks = MeasureBridgeBanks(scene);
     const auto supportsRequiredBank = [&](XY at) {
-        // A reshaped edge can put a built-island mark on a large, original
-        // shore component. Require the landing itself to be on source land
-        // before accepting that component as a bank for a required link.
-        return banks.SupportsWoodBridge(at) || (SourceIslandAt(at, 0) && banks.Supports(at));
+        // A built-island mark can share a large original shore component.
+        // Inland maps have no source-island labels, so use the landing's
+        // own mark there; island maps still require original source land.
+        const auto cell = scene.cells.find(at);
+        const bool mainlandLanding = NeedsInlandConnections() && cell != scene.cells.end() && !cell->second.builtIsland;
+        return banks.SupportsWoodBridge(at) || ((mainlandLanding || SourceIslandAt(at, 0)) && banks.Supports(at));
     };
     std::vector<std::set<int>> groupIslands;
     for (const auto& group : groups) {

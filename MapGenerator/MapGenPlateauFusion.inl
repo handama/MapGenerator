@@ -410,7 +410,7 @@ void RandomMapGenerator::PlanPlateauWaterContactFusions(MapGenConnections::Snaps
     std::optional<Audit> sceneProof;
     std::optional<XY> lostUpperGround;
     for (auto& plan : contacts) {
-        if (!plan.ordinaryWall.empty()) continue;
+        if (!plan.ordinaryWall.empty() || !plan.dryGrade.empty()) continue;
         const auto started = GetTickCount64();
         if (!sceneProof) sceneProof = Check(scene);
         const auto& audit = *sceneProof;

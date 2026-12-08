@@ -25,6 +25,7 @@
 
 #include "pch.h"
 #include "MapGen.h"
+#include "MapGenTiming.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1016,21 +1017,29 @@ void RandomMapGenerator::CreateStartingPoints(const MapGenConnections::Snapshot*
 
 void RandomMapGenerator::PreferRaisedStartingPoints()
 {
+    using MapGenConnections::XY;
     if (startingAreas_.empty() || !globalOptions_.cliffDensity || config_.editorSelection[0]
         || UsesIslandWaterLayout(config_.landType)) return;
 
-    // Early flat reservations guarantee space during height-field assembly.
-    // Now that the ramps exist, consider the same full footprints on natural
-    // high ground. Keep the early plan unless every player still fits.
+    // The early plan reserves room before cliff construction. A waterfall
+    // shelf can already have height then, so verify its exits along with any
+    // newly preferred crests before accepting the final starting positions.
     const auto scene = CaptureTerrainConnections(true,false);
-    const auto reachable = MapGenConnections::ReachableUpperGround(scene);
-    if (reachable.size() < static_cast<size_t>(config_.startingArea)) return;
-    auto plan = DraftStartingAreas(scene,{},{},&reachable);
+    const auto occupied = OccupiedLandCells(scene);
+    const auto reachable = MapGenConnections::StartingCrestsWithDescent(scene,occupied);
+    const bool needsDescent = std::any_of(startingPoints_.begin(),startingPoints_.end(),[&](const auto& start) {
+        const XY at{start.coords.X,start.coords.Y};
+        const auto cell = scene.cells.find(at);
+        return cell != scene.cells.end() && cell->second.level >= scene.baseLevel+4 && !reachable.count(at);
+    });
+    if (!needsDescent && reachable.size() < static_cast<size_t>(config_.startingArea)) return;
+    auto plan = DraftStartingAreas(scene,{},{},&reachable,nullptr,!needsDescent);
     if (plan.anchors.size() != startingAreas_.size()
-        || std::none_of(plan.anchors.begin(),plan.anchors.end(),[&](const auto& at) { return reachable.count(at); })) return;
+        || (!needsDescent && std::none_of(plan.anchors.begin(),plan.anchors.end(),
+            [&](const auto& at) { return reachable.count(at); }))) return;
     plan.teams = SpatialStartingTeams(plan.anchors);
     if (NeedsTeamConnections() || NeedsInlandConnections()) {
-        const MapGenConnections::WheelNetwork wheel(scene,OccupiedLandCells(scene));
+        const MapGenConnections::WheelNetwork wheel(scene,occupied);
         for (const auto& group : IslandConnectionTargets(scene,wheel,&plan)) {
             if (group.empty()) continue;
             const int component = wheel.Component(group.front());
@@ -1038,13 +1047,15 @@ void RandomMapGenerator::PreferRaisedStartingPoints()
                 return;
         }
     }
+    if (needsDescent && MapGenTiming::DetailEnabled())
+        std::printf("START-LAYOUT reselected after checking %zu reachable crest cells\n",reachable.size());
     CommitStartingAreas(std::move(plan),scene);
 }
 
 RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
     const MapGenConnections::Snapshot& scene, const std::vector<int>& requestedSlots,
     const std::vector<IslandRelief>& relief, const std::set<MapGenConnections::XY>* preferredCenters,
-    const std::vector<MapGenConnections::XY>* raisedCells)
+    const std::vector<MapGenConnections::XY>* raisedCells, bool requireCrest)
 {
     using MapGenConnections::XY;
     const int area = config_.startingArea, players = config_.playerCount;
@@ -1224,7 +1235,7 @@ RandomMapGenerator::StartingAreaPlan RandomMapGenerator::DraftStartingAreas(
             if (shelf.size() >= static_cast<size_t>(crestArea))
                 for (const auto cell : shelf) raisedRoom[index(cell)] = 2;
         }
-        if (std::none_of(centers.begin(),centers.end(),[&](XY at) {
+        if (requireCrest && std::none_of(centers.begin(),centers.end(),[&](XY at) {
             return raisedRoom[index(at)] == 2 && preferredCenters->count(at);
         })) return {};
     }

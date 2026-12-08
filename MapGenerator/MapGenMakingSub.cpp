@@ -909,13 +909,14 @@ bool RandomMapGenerator::SplitOrDropRegion(MapRegion* region)
 // neighbour pair, the seven builders draw their 0/1 strip picks, and the water
 // branch (sub_58F2C0) draws the anchor-cell index plus up to two 0/1 picks per
 // attempt.
-void RandomMapGenerator::ReseedRegions()
+bool RandomMapGenerator::ReseedRegions(bool prepareCliffHeights, RegionalContourPlan* contours)
 {
     if (workCells_ == nullptr || cellSlots_ == nullptr)
-        return;
+        return false;
 
     const int side = size_.workSide;
     const int workCount = side * side;
+    bool engineeredHighway = false;
 
     MapGenTiming::Steps timing("reseed-regions",regionStageAttempt_);
     // ---- 1. Preview reset + the cliff blob pass (0x58ef15 - 0x58ef65) -----
@@ -937,6 +938,12 @@ void RandomMapGenerator::ReseedRegions()
         // These passes propose dry height edits against the same water and
         // waterfall layout. Reuse its clearance for all contour trials.
         CoastalCliffSurvey coast(*this);
+        if (prepareCliffHeights) {
+            // Settle four-level corner patterns before contours, road landings
+            // and walking ramps are fitted to the height field.
+            FixCliffLevels();
+            timing.Mark("plan-cliff-corner-levels");
+        }
         VaryRiverbankCliffs();
         timing.Mark("riverbank-contours");
         VaryCliffRuns();
@@ -1001,12 +1008,44 @@ void RandomMapGenerator::ReseedRegions()
                 }
                 return false;
             };
-            // Let the highway reserve its real grade before optional cliff
-            // exits look for room on the remaining existing boundaries.
+            const bool surveyHighways = config_.highwayDensity && !config_.editorSelection[0];
+            PlacePlateauBasins(PlateauBasinPass::PlanWater);
+            if (contours) PublishPlannedPlateauBasins();
+            timing.Mark("structural-plateau-water");
+            // Water-stage anchors constrain the grade on both sides of their future joints.
+            if (regionalLayoutDraft_) RegisterFixedTerrain();
+            rampBoundaryLevels_.assign(GetWorkCellCount(),0xff);
+            CellIterator gradeGround;
+            gradeGround.Reset(cellSlots_,size_.mapWidth,slotStride_);
+            while (const auto* cell = gradeGround.Next()) {
+                const auto at = static_cast<uint32_t>(cell->MapCoords);
+                rampBoundaryLevels_[(at&0xffff)+side*(at>>16)] = cell->Level;
+            }
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            const auto capturePlan = [&](const wchar_t* stage) {
+                if (!GetEnvironmentVariableA("RMG_CAPTURE_PIPELINE", nullptr, 0)) return;
+                const auto surface = regionalLayoutDraft_ ? regionalLayoutDraft_->CaptureSurfacePlan(true,contours)
+                    : MapGenConnections::Snapshot{};
+                SaveContourStage(std::wstring(stage) + L"-r" + std::to_wstring(regionStageAttempt_) + L"-",
+                    regionalLayoutDraft_ ? &surface : nullptr);
+            };
+            capturePlan(L"pipeline-before-highway-grades");
+#endif
             MapGenTiming::Steps highwayTiming("region-highway", regionStageAttempt_);
-            PlanHighwayRamps();
+            // Long elevated trunks need the same editable grade as a
+            // walking exit. Fix their seats and approaches first, while
+            // those later exits can still select a neighbouring location.
+            engineeredHighway = surveyHighways && contours && PlanEngineeredHighwayTrunk(*contours);
+            highwayTiming.Mark("engineered-trunk");
+            if (!engineeredHighway) PlanHighwayRamps();
             highwayTiming.Mark("grade-reservation");
             timing.Mark("grade-reservation");
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+            capturePlan(L"pipeline-after-highway-grades");
+#endif
+            if (engineeredHighway && regionalLayoutDraft_) RegisterFixedTerrain();
+            if (regionalLayoutDraft_ && contours)
+                for (const auto& frame : contours->frames) regionalLayoutDraft_->pendingRoadContourCells.insert(frame.first);
             for (size_t i = 0; i < plannedCliffExits_.size(); ++i) carveExit(i);
             PlaceCliffRamps();
             timing.Mark("ramp-sites");
@@ -1017,6 +1056,7 @@ void RandomMapGenerator::ReseedRegions()
         for (size_t j = 0; j < regions_.size(); ++j)  // 0x58f07f
             regions_[j]->neighbours.clear();
     }
+    return engineeredHighway;
 }
 
 // sub_579010 - one step of the recursive "fill the depressions" pass (579010.c).
@@ -1055,7 +1095,9 @@ void RandomMapGenerator::ReseedRegions()
 // inlined below.
 bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 {
-    if (cell == nullptr || workCells_ == nullptr || IsRampArtCell(cell))
+    // This pass raises the bare heightfield. A low frame of an already
+    // seated cliff belongs to its whole native image, even at a flat slope.
+    if (cell == nullptr || workCells_ == nullptr || !IsPlaceholderTile(cell) || IsRampArtCell(cell))
         return true;
 
     const int mask = CliffMask(cell);                     // 0x5790xx sub_579B70
@@ -1115,7 +1157,8 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 
     if ((mask & 0x88) == 0x88 || (mask & 0x22) == 0x22 || hit)
     {
-        if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y)) || IsPendingPlateauWaterFootprint(x, y))
+        if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y)) || IsPendingPlateauWaterFootprint(x, y)
+            || IsFixedTerrainCell(x,y))
             return true;                                  // out-of-diamond cell: mask 0
         WorkCell& own = workCells_[x + size_.workSide * y];
         const int mark = own.data[14];                    // 0x5791xx sub_5A00C0
@@ -1124,7 +1167,8 @@ bool RandomMapGenerator::CliffPass(MapCell* cell, int mode)
 
         if (cell->Level + 4 > kMaxTerrainLevel)
             return false;
-        if (cell->Level + 4 > CoastalCliffLevelLimit(x, y))
+        if (cell->Level + 4 > CoastalCliffLevelLimit(x, y)
+            || !PreservesRampSupportGrade(cell,cell->Level+4))
             return true;
         cell->Level += 4;                                 // 0x5792xx
         own.data[14] = mode;                              // 0x5792xx sub_5A0090
@@ -1813,7 +1857,8 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
             return 0;
         }
 
-        if (!FinishDryRampTread(grade,owner->level,x,y,fitsRoute,transaction.bankCells)) {
+        if (!FinishDryRampTread(grade,owner->level,x,y,fitsRoute,transaction.bankCells,false,
+            fitsRoute ? &transaction.wallApproaches : nullptr,&transaction.rim)) {
             restoreSnapshot();
             foundationPreview_=originalPreview;
             currentBuildingType_=originalSelection;
@@ -1832,6 +1877,7 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
                 || cell->IsoTileTypeIndex != old.IsoTileTypeIndex || cell->Height != old.Height;
             if (surfaceChanged && (old.SlopeIndex || old.OverlayTypeIndex >= 0
                 || (old.AltFlags & AltCellFlags_ContainsBuilding) || IsStartClearArea(xx,yy)
+                || IsFixedTerrainCell(xx,yy)
                 || IsReservedTerrainCorridor(xx,yy) || highwayTerrainReservation_.count({xx,yy})
                 || IsReservedWaterfallApron(xx,yy) || IsPendingPlateauWaterFootprint(xx,yy))) {
                 restoreSnapshot();
@@ -1848,6 +1894,7 @@ int RandomMapGenerator::CarveRampAt(MapRegion* owner, CellStruct coords, int reg
         if (GetEnvironmentVariableA("RMG_CAPTURE_RAMP_ROLLBACK",nullptr,0))
             std::printf("RAMP-TERMINAL-COMMIT anchor=%d,%d height=%d builder=legacy\n",x,y,owner->level);
 #endif
+        RegisterFixedRamp(transaction);
         rampTransactions_.push_back(std::move(transaction));
         placedRamps_.push_back({x,y,owner->id,owner->level});
         return builderResult;
@@ -4169,7 +4216,8 @@ void RandomMapGenerator::FixCliffLevels()
         if (!IsPlaceholderTile(c)) return false;
         const int x = static_cast<int16_t>(c->MapCoords & 0xFFFF);
         const int y = static_cast<int16_t>(static_cast<uint32_t>(c->MapCoords) >> 16);
-        return !IsPendingPlateauWaterFootprint(x,y) && !IsReservedTerrainCorridor(x,y) && !highwayTerrainReservation_.count({x,y});
+        return !IsFixedTerrainCell(x,y) && !IsPendingPlateauWaterFootprint(x,y)
+            && !IsReservedTerrainCorridor(x,y) && !highwayTerrainReservation_.count({x,y});
     };
 
     CellIterator it;                                      // 0x5a19e9 sub_578350
@@ -4238,10 +4286,28 @@ void RandomMapGenerator::FixCliffLevels()
 //   6. Clear the isotile selection and tear MouseClass::CurrentBuilding down.
 //   7. Free the work array when step 1 allocated it.
 // Decompile: 578E60.c (58C2C0.c, 579620.c).
-void RandomMapGenerator::PlaceCliffs(const std::vector<MapCell*>* window)
+void RandomMapGenerator::PublishRegionalContourFrames(const RegionalContourPlan& contours)
+{
+    MapGenTiming::Steps timing("layout-publication",regionStageAttempt_);
+    // Install the approved flat road and contour images against the fixed
+    // crossings. Ordinary wall construction reads these exact neighbours.
+    for (const auto& [at, frame] : contours.frames) {
+        auto* cell = GetCellAt(at.first,at.second);
+        cell->IsoTileTypeIndex = frame.tile;
+        cell->Level = frame.level;
+        cell->Height = static_cast<uint8_t>(frame.sub);
+        cell->SlopeIndex = static_cast<uint8_t>(frame.ramp);
+    }
+    timing.Mark("install-contour-witnesses");
+    if (contours.surveyBridgeLandings) ProtectWoodBridgeLandings();
+}
+
+void RandomMapGenerator::PlaceCliffs(const std::vector<MapCell*>* window, bool mergeGaps,
+                                    const RegionalContourPlan* contours)
 {
     if (!cellSlots_ || (window && !workCells_)) return;
-    if (!window && beforeCliffs_.empty() && !rampTransactions_.empty()) {
+    if (contours) PublishRegionalContourFrames(*contours);
+    if (!window && frozenHighwayPaving_.empty() && beforeCliffs_.empty() && !rampTransactions_.empty()) {
         CellIterator input;
         input.Reset(cellSlots_,size_.mapWidth,slotStride_);
         while (const auto* c = input.Next()) beforeCliffs_.push_back({*c,WorkAt(c->MapCoords&0xffff,static_cast<uint32_t>(c->MapCoords)>>16)});
@@ -4271,15 +4337,50 @@ void RandomMapGenerator::PlaceCliffs(const std::vector<MapCell*>* window)
     visit([&](MapCell* cell) {
         if (!CliffPass(cell,-1)) ++cliffPieceFail_;
     });
-    // Region generation can have separate masses close enough to merge.
-    // An island window paints one preselected crest on its existing coast.
-    if (!window) MergeNarrowCliffGaps();
+    // Regional planning resolves these gaps before offering roads. A
+    // standalone stamp still prepares its raw field. A local island
+    // window already has a selected crest and its shoreline.
+    if (!window && mergeGaps) MergeNarrowCliffGaps();
     RepairCliffHeightfield(window);
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    if (contours && GetEnvironmentVariableA("RMG_CAPTURE_RELIEF_STAGES", nullptr, 0))
+        SaveContourStage(L"relief-cliff-grade-r" + std::to_wstring(regionStageAttempt_) + L"-");
+#endif
     CaptureCliffGround();
+    // Use the planned foot elevation, which stays stable while native
+    // frames are raised. Complete an upper wall before a lower wall or
+    // its mates can take any of the upper wall's landing.
+    std::array<std::vector<MapCell*>,kMaxTerrainLevel + 1> layers;
     visit([&](MapCell* cell) {
-        if (!cell->SlopeIndex && IsPlaceholderTile(cell) && (!window || CliffMask(cell))
-            && !PlaceCliffPiece(cell,-1)) ++cliffPieceFail_;
+        const int datum = CliffGroundLevel(cell);
+        if (!cell->SlopeIndex && IsPlaceholderTile(cell) && datum >= 0 && datum <= kMaxTerrainLevel)
+            layers[datum].push_back(cell);
     });
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    const bool captureLayers = contours && GetEnvironmentVariableA("RMG_CAPTURE_CLIFF_LAYERS", nullptr, 0);
+#endif
+    const auto catalogue = frozenTerrainReservations_ && !frozenTerrainReservations_->rampApproach.empty()
+        ? CaptureTerrainCatalogue() : MapGenConnections::Snapshot{};
+    for (int datum = kMaxTerrainLevel; datum >= 0; --datum) {
+        if (datum + 4 <= kMaxTerrainLevel && (contours || (!window && !frozenHighwayPaving_.empty()))) {
+            StampHighwayCliffMates(contours,datum);
+            RefreshRampApproachReservations(catalogue);
+        }
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        const auto captureLayer = [&](const wchar_t* phase) {
+            if (captureLayers && !layers[datum].empty())
+                SaveContourStage(phase+std::to_wstring(datum)+L"-r"+std::to_wstring(regionStageAttempt_)+L"-");
+        };
+        captureLayer(L"relief-cliff-mates-z");
+#endif
+        for (auto* cell : layers[datum])
+            if (!cell->SlopeIndex && IsPlaceholderTile(cell) && (!window || CliffMask(cell))
+                && !PlaceCliffPiece(cell,-1)) ++cliffPieceFail_;
+        if (!layers[datum].empty()) RefreshRampApproachReservations(catalogue);
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        captureLayer(L"relief-cliff-faces-z");
+#endif
+    }
     cliffGroundLevels_.clear();
 
     if (!window) currentBuildingType_ = 0;
@@ -4754,6 +4855,10 @@ void RandomMapGenerator::FillGreenPlaceholders()
         MapCell* cell = pending[static_cast<size_t>(index)];
         pending.erase(pending.begin() + index);           // order-preserving
 
+        // Keep a vacant native socket available for the contour solver
+        // even when the ground flood reaches it from several sides.
+        const auto packed = static_cast<uint32_t>(cell->MapCoords);
+        if (IsFixedTerrainCell(packed&0xffff,packed>>16)) continue;
         cell->IsoTileTypeIndex = greenTileIndex_;         // IsoTileTypeIndex_1 @0xAA0E18
 
         for (int facing = 0; facing < 8; facing += 2)

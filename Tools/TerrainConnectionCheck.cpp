@@ -78,6 +78,47 @@ struct TerrainConnectionTool
         }
     }
 
+    static void WriteWaterApproach(std::ostream& file,const MapGenConnections::Snapshot& scene,
+                                   const MapGenConnections::WheelNetwork& wheels,MapGenConnections::XY cap,
+                                   MapGenConnections::XY firstWet,MapGenConnections::XY step)
+    {
+        using namespace MapGenConnections;
+        const auto [dx,dy] = step;
+        const int datum = scene.cells.at(firstWet).level;
+        const int apron = MapGenBridgeTiles::ApproachRows(true);
+        int broadWaterRows = 0, dryRows = 0;
+        std::optional<XY> bank, exit;
+        for (XY at = firstWet;; at = {at.first+dx,at.second+dy}) {
+            const auto center = scene.cells.find(at);
+            if (center == scene.cells.end() || !InsideLocalSize(scene,at,center->second)) break;
+            int wet = 0, available = 0;
+            for (int lane = -1; lane <= 1; ++lane) {
+                const auto cell = scene.cells.find({at.first+lane*dy,at.second+lane*dx});
+                if (cell == scene.cells.end()) continue;
+                ++available;
+                if (IsWetSurface(scene,cell->second)) ++wet;
+            }
+            if (wet >= 2) ++broadWaterRows;
+            dryRows = available == 3 && !wet ? dryRows+1 : 0;
+            if (dryRows == apron) {
+                bank = at;
+                break;
+            }
+            if (wet && PavedScenicBridgeLeavesMap(scene,at,dx != 0,dx+dy,datum)) {
+                exit = at;
+                break;
+            }
+        }
+        // This independent readback describes the visible corridor. The
+        // generator must still fit the native end pieces and verify access.
+        file << ",\"water_approach\":{\"broad_water_rows\":" << broadWaterRows
+             << ",\"cap_vehicle_group\":" << wheels.Component(cap);
+        if (bank) file << ",\"far_approach\":[" << bank->first << ',' << bank->second
+                       << "],\"far_vehicle_group\":" << wheels.Component(*bank);
+        if (exit) file << ",\"water_exit\":[" << exit->first << ',' << exit->second << ']';
+        file << '}';
+    }
+
     static bool WriteHighwayNetwork(const RandomMapGenerator& map,const MapGenConnections::Snapshot& scene,
                                     const std::filesystem::path& path)
     {
@@ -88,19 +129,29 @@ struct TerrainConnectionTool
         const auto roads = HighwayNetworks(scene);
         const WheelNetwork wheels(scene,map.OccupiedLandCells(scene),false,false);
         std::map<int,int> sharedComponents;
-        int cliffCaps = 0, waterCaps = 0;
+        int cliffCaps = 0, waterCaps = 0, rampCaps = 0;
         file << "{\"components\":[";
         for (size_t i = 0; i < roads.size(); ++i) {
-            std::map<int,int> wheelCoverage;
-            for (const auto at : roads[i]) ++wheelCoverage[wheels.Component(at)];
-            for (const auto& [part,count] : wheelCoverage) if (part >= 0) ++sharedComponents[part];
+            std::map<int,std::vector<XY>> wheelCoverage;
+            for (const auto at : roads[i]) {
+                const int overlay = scene.cells.at(at).overlay;
+                const bool pavedDeck = MapGenBridgeTiles::PavedHigh(overlay) || MapGenBridgeTiles::PavedLow(overlay);
+                const int group = pavedDeck ? wheels.DeckComponent(at) : wheels.Component(at);
+                wheelCoverage[group].push_back(at);
+            }
+            for (const auto& entry : wheelCoverage) if (entry.first >= 0) ++sharedComponents[entry.first];
             if (i) file << ',';
             file << "{\"centerline\":" << roads[i].size() << ",\"vehicle_groups\":[";
             bool first = true;
-            for (const auto& [group,count] : wheelCoverage) {
+            for (const auto& [group,points] : wheelCoverage) {
                 if (!first) file << ',';
                 first = false;
-                file << "{\"id\":" << group << ",\"cells\":" << count << '}';
+                file << "{\"id\":" << group << ",\"cells\":" << points.size() << ",\"coordinates\":[";
+                for (size_t j = 0; j < points.size(); ++j) {
+                    if (j) file << ',';
+                    file << '[' << points[j].first << ',' << points[j].second << ']';
+                }
+                file << "]}";
             }
             file << "],\"caps\":[";
             first = true;
@@ -116,6 +167,7 @@ struct TerrainConnectionTool
                 constexpr std::array<XY,4> steps{{{1,0},{0,1},{-1,0},{0,-1}}};
                 const auto [dx,dy] = steps[heading];
                 struct Barrier { XY at; bool water; };
+                std::optional<XY> rampAhead;
                 const auto blocked = [&]() -> std::optional<Barrier> {
                     // Report the first terrain barrier on the road's
                     // outward bearing. A wall covers the center lane or
@@ -124,16 +176,23 @@ struct TerrainConnectionTool
                         const XY mid{at.first+n*dx,at.second+n*dy};
                         const auto middle = scene.cells.find(mid);
                         if (middle == scene.cells.end() || !InsideLocalSize(scene,mid,middle->second)) break;
-                        int weight = 0;
+                        int weight = 0, rampWeight = 0;
                         for (int lane = -1; lane <= 1; ++lane) {
                             const auto land = scene.cells.find({mid.first+dy*lane,mid.second+dx*lane});
                             if (land == scene.cells.end()) continue;
                             const auto shape = scene.shapes.find(land->second.tile);
                             if (shape != scene.shapes.end() && (shape->second.kind == Kind::Cliff
                                 || shape->second.kind == Kind::WaterCliff)) weight += lane ? 1 : 2;
+                            if (shape != scene.shapes.end() && shape->second.kind == Kind::Ramp)
+                                rampWeight += lane ? 1 : 2;
                         }
                         if (weight >= 2) return Barrier{mid,false};
                         if (IsWetSurface(scene,middle->second)) return Barrier{mid,true};
+                        // A road ending beside a cliff ramp must be visible
+                        // to the audit even if there is no vertical wall.
+                        // Ordinary one-step ground slopes use terrain art
+                        // outside Kind::Ramp and do not trigger this check.
+                        if (n <= 2 && rampWeight >= 2 && !rampAhead) rampAhead = mid;
                     }
                     return std::nullopt;
                 }();
@@ -146,6 +205,11 @@ struct TerrainConnectionTool
                     else ++cliffCaps;
                     file << (blocked->water ? ",\"water_ahead\":[" : ",\"cliff_ahead\":[")
                          << blocked->at.first << ',' << blocked->at.second << ']';
+                    if (blocked->water) WriteWaterApproach(file,scene,wheels,at,blocked->at,{dx,dy});
+                }
+                if (rampAhead) {
+                    ++rampCaps;
+                    file << ",\"cliff_ramp_ahead\":[" << rampAhead->first << ',' << rampAhead->second << ']';
                 }
                 file << '}';
             }
@@ -153,9 +217,16 @@ struct TerrainConnectionTool
         }
         const auto splitGroups = std::count_if(sharedComponents.begin(),sharedComponents.end(),
             [](const auto& entry) { return entry.second > 1; });
+        // A connected road network can still run near a corner. Read back
+        // the physical edge-to-edge crossing and its partition independently.
+        const auto throughCliffs = FindBalancedHighway(scene,true);
         file << "],\"vehicle_groups_with_separate_paved_roads\":" << splitGroups
              << ",\"paved_caps_facing_cliff\":" << cliffCaps
+             << ",\"paved_caps_facing_cliff_ramp\":" << rampCaps
              << ",\"paved_caps_facing_water\":" << waterCaps
+             << ",\"balanced_cliff_trunk\":{\"passes\":" << (throughCliffs.Balanced() ? "true" : "false")
+             << ",\"centerline\":" << throughCliffs.centerline.size() << ",\"smaller_area\":" << throughCliffs.smaller
+             << ",\"larger_area\":" << throughCliffs.larger << ",\"cliff_rise\":" << throughCliffs.cliffRise << '}'
              << ",\"paved_low_bridges\":[";
         bool firstBridge = true;
         for (const auto& ends : BridgeRepairSpans(scene)) {
@@ -191,21 +262,52 @@ struct TerrainConnectionTool
         return static_cast<bool>(file);
     }
 
+    // Export the same physical runs used by the hard terrain audit. Unlike
+    // the general contour export, this identifies the owning wall or ramp
+    // for every step, including the derived +2 tread between two ramp wings.
+    static void WriteCliffDirectionRuns(std::ostream& out,const MapGenConnections::Snapshot& scene,
+        const MapGenConnections::Audit& audit)
+    {
+        using namespace MapGenConnections;
+        const auto runs = CliffDirectionRuns(scene,audit);
+        out << '[';
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const auto& run = runs[i];
+            if (i) out << ',';
+            out << "{\"at\":[" << run.at.first << ',' << run.at.second << "],\"datum\":" << run.datum
+                << ",\"length\":" << run.length << ",\"half_cell_steps\":[";
+            for (size_t j = 0; j < run.steps.size(); ++j) {
+                const auto& step = run.steps[j];
+                const auto& piece = step.piece;
+                const auto& shape = scene.shapes.at(piece.tile);
+                if (j) out << ',';
+                out << "{\"from\":[" << step.from.first << ',' << step.from.second << "],\"to\":["
+                    << step.to.first << ',' << step.to.second << "],\"tile\":" << piece.tile
+                    << ",\"slot\":" << shape.slot << ",\"origin\":[" << piece.x << ',' << piece.y
+                    << "],\"ramp\":" << (shape.kind == Kind::Ramp ? "true" : "false")
+                    << ",\"editable_ports\":" << (step.replaceable ? "true}" : "false}");
+            }
+            out << "]}";
+        }
+        out << "]\n";
+    }
+
     static int Run(int argc,wchar_t** argv)
     {
         const bool corpus = argc == 7 && std::wstring(argv[1]) == L"--corpus";
         if (corpus) { --argc; ++argv; }
-        std::filesystem::path contourPath, startingRoutes, highways;
+        std::filesystem::path contourPath, directionRuns, startingRoutes, highways;
         while (argc >= 3) {
             const std::wstring option = argv[1];
             if (option == L"--contour-paths") contourPath = argv[2];
+            else if (option == L"--cliff-direction-runs") directionRuns = argv[2];
             else if (option == L"--starting-routes") startingRoutes = argv[2];
             else if (option == L"--highway-network") highways = argv[2];
             else break;
             argc -= 2;
             argv += 2;
         }
-        if((!corpus && (argc<7 || argc>8)) || (corpus && argc != 6)){std::cerr<<"Usage: TerrainConnectionCheck [--contour-paths FILE] INI_DIR TILE_DIR RAMP_DIR THEATER INPUT.txt REPORT.json [REPAIRED.txt], or --corpus INI_DIR TILE_DIR RAMP_DIR THEATER INPUT.txt (writes JSON on stdout)\n";return 2;}
+        if((!corpus && (argc<7 || argc>8)) || (corpus && argc != 6)){std::cerr<<"Usage: TerrainConnectionCheck [--contour-paths FILE] [--cliff-direction-runs FILE] INI_DIR TILE_DIR RAMP_DIR THEATER INPUT.txt REPORT.json [REPAIRED.txt], or --corpus INI_DIR TILE_DIR RAMP_DIR THEATER INPUT.txt (writes JSON on stdout)\n";return 2;}
         const int theater=_wtoi(argv[4]);if(theater<0 || theater>1)return 2;
         const std::filesystem::path iniDir=argv[1];RandomMapGenerator::s_gameIniDir=iniDir.wstring()+L"/";
         RandomMapGenerator::s_bUseHostData=true;
@@ -308,6 +410,12 @@ struct TerrainConnectionTool
             contours.close();
             if (!contours) return 2;
         }
+        if (!directionRuns.empty()) {
+            std::ofstream output(directionRuns);
+            WriteCliffDirectionRuns(output,scene,result);
+            output.close();
+            if (!output) return 2;
+        }
         if (!startingRoutes.empty()) {
             using namespace MapGenConnections;
             std::ofstream routes(startingRoutes);
@@ -346,6 +454,7 @@ struct TerrainConnectionTool
         MapGenConnections::AuditShoreCoverage(scene, result);
         MapGenConnections::AuditWaterShoreDirection(scene, result);
         MapGenConnections::AuditCliffDirection(scene,result);
+        MapGenConnections::AuditCliffRampSpacing(scene,result);
         if (!highways.empty() && !WriteHighwayNetwork(*map,scene,highways)) return 2;
         std::ofstream report(argv[6]);report<<result.Json();if(!report)return 2;
         std::cout<<"pieces="<<result.pieces.size()<<" hard_errors="<<result.HardErrors()<<" issues="<<result.issues.size()<<'\n';

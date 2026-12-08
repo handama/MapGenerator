@@ -897,6 +897,7 @@ namespace
         out << "  \"seed_user\": " << userSeed << ",\n";
         out << "  \"global_seed\": " << globalSeed << ",\n";
         out << "  \"map_seed\": " << mapSeed << ",\n";
+        out << "  \"effective_map_seed\": " << generation.mapSeed << ",\n";
         out << "  \"terrain_attempt\": " << generation.terrainAttempt << ",\n";
         out << "  \"generation_ms\": " << generationMs << ",\n";
         const auto& fallback = generation.fallback;
@@ -996,17 +997,6 @@ namespace
     // ---- generation --------------------------------------------------------
     constexpr double kMinimumStartingShare = 0.10;
     constexpr double kMaximumStartingShare = 0.40;
-    constexpr double kStartingShareTolerance = 0.01;
-    constexpr int kStartingShareBands = 6;
-
-    int StartingShareBand(double share)
-    {
-        if (share < kMinimumStartingShare || share > kMaximumStartingShare)
-            return -1;
-        const double minimumPercent = 100.0 * kMinimumStartingShare;
-        const double bandWidth = (100.0 * kMaximumStartingShare - minimumPercent) / kStartingShareBands;
-        return (std::min)(kStartingShareBands - 1, static_cast<int>((100.0 * share - minimumPercent) / bandWidth));
-    }
 
     // The island generator budgets 35–55% of the visible diamond to its
     // primary islands. Inland water uses the density curve over the whole
@@ -1021,26 +1011,21 @@ namespace
         return visible * (1.0 - MapGenControls::WaterFraction(cfg.waterAmount));
     }
 
-    MapSizeResult ChooseMapExtent(const MapGenConfig& cfg, double landTarget, double aspect,
-                                  int minimumVisibleSide = 0,
-                                  const std::vector<std::pair<int, int>>& tried = {})
+    MapSizeResult ChooseMapExtent(const MapGenConfig& cfg, double landTarget, double aspect)
     {
         constexpr int minimumDimension = 12;
         constexpr int maximumDimensionSum = 511;
-        const int minWidth = (std::max)(minimumDimension, minimumVisibleSide + 4);
-        const int minHeight = (std::max)(minimumDimension, minimumVisibleSide + (std::min)(12, minimumVisibleSide));
-        auto best = MapSizeResult::FromExtent(minWidth, minHeight);
+        auto best = MapSizeResult::FromExtent(minimumDimension, minimumDimension);
         double bestDistance = std::numeric_limits<double>::infinity();
-        for (int width = minWidth; width <= maximumDimensionSum - minHeight; ++width) {
+        for (int width = minimumDimension; width <= maximumDimensionSum - minimumDimension; ++width) {
             const int visibleHeight = static_cast<int>(std::lround((width - 4) / aspect));
-            const int preferredHeight = (std::max)(minHeight, visibleHeight + (std::min)(12, visibleHeight));
+            const int preferredHeight = (std::max)(minimumDimension, visibleHeight + (std::min)(12, visibleHeight));
             if (width + preferredHeight - 1 > maximumDimensionSum)
                 break;
             // Give the integer grid a little room to fit the sampled ratio.
             for (const int offset : {0, -1, 1}) {
                 const int height = preferredHeight + offset;
-                if (height < minHeight || width + height > maximumDimensionSum
-                    || std::find(tried.begin(), tried.end(), std::pair{width, height}) != tried.end())
+                if (height < minimumDimension || width + height > maximumDimensionSum)
                     continue;
                 const auto size = MapSizeResult::FromExtent(width, height);
                 const double distance = std::abs(EstimateVisibleLand(cfg, size) - landTarget);
@@ -1206,18 +1191,19 @@ int wmain(int argc, wchar_t** argv)
     const uint32_t seed = options.seed != 0 ? options.seed : static_cast<uint32_t>(::GetTickCount());
     const uint32_t userSeed = options.userSeedSet ? options.userSeed : seed;
 
-    auto selectedMap = std::make_unique<RandomMapGenerator>();
-    selectedMap->ReInitMapData();
+    const auto mapStorage = std::make_unique<RandomMapGenerator>();
+    auto& map = *mapStorage;
+    map.ReInitMapData();
 
     // A diagnostic build writes its rmg_diag.log here; a shipping build has no
     // writer to place. Set before the first call into the generator either way.
-    selectedMap->SetOutputDir(options.out);
+    map.SetOutputDir(options.out);
 
     // The editor fixes ore and vegetation before rolling, so a slider value has
     // to reach the settings as well as the config.
     if (options.orePercent >= 0 || options.vegetation >= 0)
     {
-        RMGSettings settings = selectedMap->GetSettings();
+        RMGSettings settings = map.GetSettings();
         if (options.orePercent >= 0)
             settings.MinTiberium = settings.MaxTiberium = options.orePercent * 55 / 2;
         if (options.vegetation >= 0)
@@ -1225,7 +1211,7 @@ int wmain(int argc, wchar_t** argv)
             settings.VegetationMinimums.assign(5, options.vegetation);
             settings.VegetationMaximums.assign(5, options.vegetation);
         }
-        selectedMap->SetSettings(settings);
+        map.SetSettings(settings);
     }
 
     MapGenConfig config = {};
@@ -1246,7 +1232,7 @@ int wmain(int argc, wchar_t** argv)
 
     // Same two-seed model as the GUI: the global seed rolls the world options,
     // the map seed sequences the terrain body itself (0 = retail constant).
-    config.global = selectedMap->RollGlobalOptions(seed);
+    config.global = map.RollGlobalOptions(seed);
     config.randomSeed = static_cast<uint32_t>(config.global.seed04C);
     config.mapRngSeed = options.mapSeed;
     config.waterAmount = config.global.waterAmount;
@@ -1276,18 +1262,14 @@ int wmain(int argc, wchar_t** argv)
     }
 
     const bool sizeForStarts = options.randomSize && config.playerCount > 0;
-    const int64_t requestedStarts = int64_t{config.playerCount} * config.startingArea;
-    double aspect = 1.0;
-    double targetShare = 0.0;
-    double landTarget = 0;
     if (options.randomSize)
     {
         std::mt19937 rng(userSeed ^ 0x73697A65u);
         if (sizeForStarts)
         {
-            targetShare = std::uniform_real_distribution<double>(kMinimumStartingShare, kMaximumStartingShare)(rng);
-            aspect = std::uniform_real_distribution<double>(0.85, 1.25)(rng);
-            landTarget = requestedStarts / targetShare;
+            const auto targetShare = std::uniform_real_distribution<double>(kMinimumStartingShare, kMaximumStartingShare)(rng);
+            const auto aspect = std::uniform_real_distribution<double>(0.85, 1.25)(rng);
+            const double landTarget = int64_t{config.playerCount} * config.startingArea / targetShare;
             const auto size = ChooseMapExtent(config, landTarget, aspect);
             options.width = config.overrideMapWidth = size.mapWidth;
             options.height = config.overrideMapHeight = size.mapHeight;
@@ -1329,125 +1311,11 @@ int wmain(int argc, wchar_t** argv)
     ProgressState progress;
     progress.enabled = options.progress;
     MapGenerationOptions generationOptions;
-    generationOptions.allowFallbackResize = options.width == 0 && options.height == 0;
-    const auto generate = [&](RandomMapGenerator& map, const MapGenConfig& cfg) {
-        map.SetProgressSink(OnProgress, &progress);
-        auto result = map.GenerateMap(cfg, generationOptions);
-        map.SetProgressSink(nullptr, nullptr);
-        return result;
-    };
+    generationOptions.recoverTerrain = false;
     const auto generationStarted = std::chrono::steady_clock::now();
-    auto generation = generate(*selectedMap, config);
-    std::optional<VisibleLandArea> coverage;
-    if (sizeForStarts)
-    {
-        if (generation.Succeeded())
-            coverage = MeasureVisibleLand(*selectedMap);
-        const int targetBand = StartingShareBand(targetShare);
-        const auto inSampledBand = [&](const VisibleLandArea& area) {
-            return StartingShareBand(area.Share()) == targetBand;
-        };
-        const auto keepsRequestedTerrain = [&](const RandomMapGenerator& map) {
-            return map.GetEffectiveConfig().landType == config.landType
-                && map.GetWaterAmount() == config.waterAmount;
-        };
-        const auto rank = [&](const VisibleLandArea& area, const RandomMapGenerator& map) {
-            return std::tuple{area.starts, keepsRequestedTerrain(map),
-                              inSampledBand(area), -std::abs(area.Share() - targetShare)};
-        };
-        const auto correctedLandTarget = [&](const VisibleLandArea& measured, const MapSizeResult& size) {
-            return landTarget * EstimateVisibleLand(config, size) / (std::max)(1, measured.land);
-        };
-        const auto rejectedCapacity = [](const MapGenerationResult& result) {
-            return result.audit.Count("starting_area_capacity") || result.audit.Count("primary_island_coverage")
-                || result.fallback.reason.find("starting_area_capacity") != std::string::npos;
-        };
-        struct MeasuredExtent {
-            int land;
-            MapSizeResult size;
-        };
-        std::optional<MeasuredExtent> belowTarget, aboveTarget;
-        double calibratedTarget = coverage ? correctedLandTarget(*coverage, selectedMap->GetSize()) : landTarget;
-        const auto recordMeasurement = [&](const VisibleLandArea& area, const RandomMapGenerator& map) {
-            if (area.starts < requestedStarts || !keepsRequestedTerrain(map))
-                return;
-            const MeasuredExtent measured{area.land, map.GetSize()};
-            calibratedTarget = correctedLandTarget(area, measured.size);
-            if (measured.land < landTarget) {
-                if (!belowTarget || measured.land > belowTarget->land)
-                    belowTarget = measured;
-            } else if (!aboveTarget || measured.land < aboveTarget->land) {
-                aboveTarget = measured;
-            }
-        };
-        if (coverage)
-            recordMeasurement(*coverage, *selectedMap);
-
-        double roomEstimate = 0.0;
-        std::vector<std::pair<int, int>> tried{{options.width, options.height}};
-        // Calibrate the dimensions to the same draw. Favor the sampled band
-        // even near its boundary so accepted candidates follow the draw.
-        for (int attempt = 0; attempt < 4; ++attempt)
-        {
-            const bool needsRoom = rejectedCapacity(generation) || (coverage && coverage->starts < requestedStarts);
-            if (!needsRoom && (!coverage || (inSampledBand(*coverage)
-                && (attempt >= 2 || std::abs(coverage->Share() - targetShare) <= kStartingShareTolerance))))
-                break;
-            const bool canInterpolate = !needsRoom && belowTarget && aboveTarget;
-            if (attempt == 3 && !canInterpolate)
-                break;
-
-            const auto& currentSize = selectedMap->GetSize();
-            const double estimate = EstimateVisibleLand(config, currentSize);
-            double correctedTarget = (std::max)(roomEstimate,
-                needsRoom ? estimate * (attempt == 0 ? 1.8 : 2.2) : calibratedTarget);
-            // Compact ocean maps need room for separate starts and sea lanes.
-            const int minIslandSide = needsRoom && UsesIslandWaterLayout(config.landType)
-                ? 16 * static_cast<int>(std::ceil(std::sqrt(2.0 * config.playerCount))) : 0;
-            double retryAspect = attempt == 2 ? aspect + (aspect < 1.05 ? 0.15 : -0.15) : aspect;
-            if (canInterpolate)
-            {
-                // Two fully playable maps bracket the needed dry land.
-                const double fraction = (landTarget - belowTarget->land) / (aboveTarget->land - belowTarget->land);
-                const double lowEstimate = EstimateVisibleLand(config, belowTarget->size);
-                const double highEstimate = EstimateVisibleLand(config, aboveTarget->size);
-                correctedTarget = lowEstimate + fraction * (highEstimate - lowEstimate);
-                const auto& nearby = fraction < 0.5 ? belowTarget->size : aboveTarget->size;
-                retryAspect = static_cast<double>(nearby.width) / nearby.height;
-            }
-            const auto size = ChooseMapExtent(config, correctedTarget, retryAspect, minIslandSide, tried);
-            if (needsRoom && size.VisibleCellCount() <= currentSize.VisibleCellCount())
-                break;
-            tried.emplace_back(size.mapWidth, size.mapHeight);
-            auto retryConfig = config;
-            retryConfig.overrideMapWidth = size.mapWidth;
-            retryConfig.overrideMapHeight = size.mapHeight;
-            Emit("SIZE retry width=" + std::to_string(size.mapWidth) + " height=" + std::to_string(size.mapHeight));
-            auto retryMap = std::make_unique<RandomMapGenerator>();
-            retryMap->SetSettings(selectedMap->GetSettings());
-            retryMap->SetOutputDir(options.out);
-            auto retry = generate(*retryMap, retryConfig);
-            if (rejectedCapacity(retry))
-            {
-                // Keep this feedback even if the smaller start regions
-                // disqualify the candidate from being saved.
-                roomEstimate = (std::max)(roomEstimate, 1.15 * EstimateVisibleLand(config, size));
-            }
-            if (!retry.Succeeded())
-                continue;
-            const auto measured = MeasureVisibleLand(*retryMap);
-            recordMeasurement(measured, *retryMap);
-            if (coverage && rank(measured, *retryMap) <= rank(*coverage, *selectedMap))
-                continue;
-            options.width = size.mapWidth;
-            options.height = size.mapHeight;
-            config = retryConfig;
-            generation = std::move(retry);
-            coverage = measured;
-            selectedMap = std::move(retryMap);
-        }
-    }
-    auto& map = *selectedMap;
+    map.SetProgressSink(OnProgress, &progress);
+    const auto generation = map.GenerateMap(config, generationOptions);
+    map.SetProgressSink(nullptr, nullptr);
     const auto generationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - generationStarted).count();
     Emit("TIMING generation-ms=" + std::to_string(generationMs));
@@ -1548,8 +1416,8 @@ int wmain(int argc, wchar_t** argv)
     }
 
     const TerrainAuditStats& stats = map.GetTerrainAuditStats();
-    if (coverage) {
-        const auto& area = *coverage;
+    if (sizeForStarts) {
+        const auto area = MeasureVisibleLand(map);
         Emit("AREA visible=" + std::to_string(area.visible) + " land=" + std::to_string(area.land)
              + " starts=" + std::to_string(area.starts) + " share=" + std::to_string(area.Share()));
     }

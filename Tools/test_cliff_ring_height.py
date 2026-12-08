@@ -12,7 +12,7 @@ CHECKER = ROOT / 'MapGenerator/Tools/CheckTerrain.py'
 
 
 class CliffRingHeightTest(unittest.TestCase):
-    def audit(self, replacements=None, fixture=FIXTURE, theater='temperate'):
+    def audit(self, replacements=None, fixture=FIXTURE, theater='temperate', repair=False, cleared=()):
         lines = fixture.read_text().splitlines()
         replacements = replacements or {}
         for i in range(1, len(lines)):
@@ -24,10 +24,20 @@ class CliffRingHeightTest(unittest.TestCase):
             state = Path(directory) / 'input.txt'
             report = Path(directory) / 'report.json'
             state.write_text('\n'.join(lines) + '\n')
-            result = subprocess.run([sys.executable, str(CHECKER), str(state), '--report', str(report),
-                                     '--theater', theater],
-                                    cwd=ROOT, capture_output=True, text=True)
+            command = [sys.executable, str(CHECKER), str(state), '--report', str(report), '--theater', theater]
+            if repair:
+                command += ['--repair-snapshot', str(Path(directory) / 'repaired.state')]
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
             self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+            if cleared:
+                cells = {}
+                for line in (Path(directory) / 'repaired.state').read_text().splitlines()[1:]:
+                    if line and line[0].isdigit():
+                        x, y, tile, sub, level, *_ = map(int, line.split())
+                        cells[x, y] = (tile, sub, level)
+                for at in cleared:
+                    self.assertEqual(cells[at][2], 2)
+                    self.assertFalse(49 <= cells[at][0] <= 88)
             return [item for item in json.loads(report.read_text())['issues']
                     if item['code'] == 'cliff_ring_high_plane']
 
@@ -57,6 +67,32 @@ class CliffRingHeightTest(unittest.TestCase):
         # both to level 6; ramp 1 raises only the opposite edge instead.
         self.assertEqual(issues({(222, 115): [0, 0, 5, 3]}), [])
         self.assertEqual(len(issues({(222, 115): [0, 0, 5, 1]})), 1)
+        # A one-vertex incline may touch the high cliff corner exactly.
+        # Raising the far end of the same west edge cannot support it.
+        self.assertEqual(issues({(222, 115): [0, 0, 5, 6]}), [])
+        self.assertEqual(len(issues({(222, 115): [0, 0, 5, 7]})), 1)
+
+    def test_repair_retires_an_unsupported_corner(self):
+        for fixture, theater, at in (
+            (FIXTURE, 'temperate', (194, 147)),
+            (FIXTURE.with_name('3220984450-crop.txt'), 'snow', (221, 115)),
+        ):
+            with self.subTest(fixture=fixture.name):
+                repaired = self.audit(fixture=fixture, theater=theater, repair=True)
+                self.assertNotIn(at, [(issue['x'], issue['y']) for issue in repaired])
+
+    def test_native_front_corners_require_a_high_vertex(self):
+        fixture = FIXTURE.with_name('3042557307-front-corners.txt')
+        corners = {(186, 72), (137, 213)}
+        failures = {(i['x'], i['y']): (i['expected'], i['actual'], i['hard'])
+                    for i in self.audit(fixture=fixture) if (i['x'], i['y']) in corners}
+        self.assertEqual(failures, {at: (6, 2, True) for at in corners})
+        # The top corner can rest on the contacting vertex of an ordinary
+        # ramp. Raising a different vertex does not provide support.
+        supports = {(185, 71): [0, 0, 5, 5], (136, 212): [0, 0, 5, 5]}
+        self.assertFalse(corners & {(i['x'], i['y']) for i in self.audit(supports, fixture)})
+        repaired = self.audit(fixture=fixture, repair=True, cleared=corners | {(187, 73)})
+        self.assertFalse(corners & {(i['x'], i['y']) for i in repaired})
 
 
 if __name__ == '__main__':

@@ -238,8 +238,10 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
         // starting cliff exits must stay at crest level all the way there.
         const auto& surface = coastAndBridges.cells.at({x,y});
         const bool locked = surface.locked && !surface.reservedLandRoute;
+        const bool fixedStructure = coastAndBridges.terrainReservations
+            && coastAndBridges.terrainReservations->Contains({x,y});
         bool editable=((!paved && IsMorphableTile(c->IsoTileTypeIndex)) || (road && !microOnly && !slope)) && !fixedPavement
-            && !IsBigRampPiece(c) && !IsShoreTile(c) && c->OverlayTypeIndex<0
+            && !fixedStructure && !IsBigRampPiece(c) && !IsShoreTile(c) && c->OverlayTypeIndex<0
             && !(c->AltFlags&AltCellFlags_ContainsBuilding) && !objects.count({x,y}) && !IsStartClearArea(x,y)
             && (road || !locked) && !IsWoodBridgeLanding(x,y) && !crestRoutes.count({x,y})
             && !(decor & MapGenConnections::LakeIslandShoreMark)
@@ -247,6 +249,11 @@ void RandomMapGenerator::GenerateOrganicHills(bool microOnly)
             && (startHillFlats_.empty() || !startHillFlats_[index])
             && (hillFlatLevels_.empty() || hillFlatLevels_[index]<0)
             && (!(decor&3) || micro) && (!microOnly || (micro && !(decor&0x40)));
+        // Some native cliff backs rely on the flat diamond they cover.
+        // Giving that diamond a slope exposes a low side at the cliff top.
+        // The same coverage predicate also leaves visible ground under a
+        // high bridge available to the hill solver.
+        if (editable && MapGenConnections::IsCliffBackCovered(coastAndBridges,{x,y})) editable=false;
         Surface entry{c,x,y,{},editable,micro,road,paved};
         for(int k=0;k<4;++k)entry.z[k]=c->Level+Corners[slope][k];
         at[index]=static_cast<int>(cells.size());cells.push_back(entry);

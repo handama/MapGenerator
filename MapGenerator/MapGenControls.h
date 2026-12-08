@@ -104,8 +104,8 @@ namespace MapGenControls
     inline double RiverTributaryShare(int reach) { return std::clamp((reach - 144) * .002, 0.0, .23); }
     constexpr bool AllowsWaterfalls(int cliffDensity) { return cliffDensity >= 20; }
     constexpr int WaterfallBankClearance = 3;
-    // Shared hard floor for distinct native cliff outlets on the same bank.
-    constexpr int MinAdjacentCliffRampSpacing = 12;
+    // Minimum distance along the native cliff between distinct ramp openings.
+    constexpr int MinAdjacentCliffRampSpacing = 10;
     constexpr int ElevatedHighwayMinimumSaving = 10;
     constexpr double WaterFraction(int value)
     {

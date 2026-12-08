@@ -544,7 +544,7 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
     unsigned seed, std::optional<XY> previousEnd, std::optional<XY> followingEnd, Fits fits, Commit commit,
     const std::vector<int>& palette = {}, const std::function<bool(int,int,int)>& materialFits = {},
     const std::function<void(const std::vector<int>&,const std::vector<Piece>&,double)>& partialFit = {},
-    bool allowReturnAtRamp = false)
+    bool allowReturnAtRamp = false, bool measureCliffCells = false)
 {
     const auto port = [&](const Piece& p,int end) {
         auto e = shapes[p.slot].link.ends[end];
@@ -586,6 +586,12 @@ bool BendStraightShore(const std::vector<Piece>& pieces, const Shapes& shapes,
         line.insert(line.end(),middle.begin()+1,middle.end());
         for (size_t i=begin+count;i<chain.size();++i) line.push_back(point(oldPort(static_cast<int>(i),true)));
         if (followingEnd) line.push_back(*followingEnd);
+        if (measureCliffCells) {
+            std::vector<Point> native;
+            native.reserve(line.size());
+            for (const auto [x,y] : line) native.emplace_back(x*.5,y*.5);
+            return static_cast<double>(MapGenPathStyle::CliffDirectionCellExcess(native,limit));
+        }
         double sum=0.;
         XY last{}, first=line.front();
         for(size_t i=1;i<line.size();++i) {

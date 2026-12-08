@@ -41,6 +41,12 @@ namespace MapGenConnections
         bool straightPavement=false;
         bool snowShoreArt=false; // SHORE41/42 share ports across theaters, but depict different coastlines.
     };
+    // W23–W28 join cliff and shore ports. Only the spans between fixed
+    // junctions, ramps, bridgeheads and falls belong to the contour pass.
+    inline bool IsOrdinaryContour(const Shape& shape) {
+        return shape.kind == Kind::Cliff || shape.kind == Kind::Shore
+            || (shape.kind == Kind::WaterCliff && shape.slot <= 22);
+    }
     struct Cell {
         int tile=0,sub=0,level=0,ramp=0;
         bool locked=false,sand=false,waterfallPlane=false;
@@ -52,8 +58,26 @@ namespace MapGenConnections
         // A reserved wheel route can continue under a raised deck. Its
         // ground still cannot be replaced by head, ramp or shoulder art.
         bool reservedLandRoute=false;
+        // Only a native image matching the reserved socket may use this cell.
+        bool reservedTerrainPort=false;
     };
     using XY=std::pair<int,int>;
+
+    struct TerrainReservations {
+        std::set<XY> frames;
+        // An elevated deck protects all three ground lanes during structural
+        // work. Surface painters may still finish a bare floor at its grade.
+        std::set<XY> elevatedDeckFloor;
+        std::map<XY,std::vector<std::pair<int,Port>>> sockets;
+        // While grading and stamping, keep the complete footprint of each
+        // available ramp return clear of other layers and structures.
+        std::map<XY,int> rampApproach;
+        bool FixedFrame(XY at) const { return frames.count(at) || elevatedDeckFloor.count(at); }
+        bool Contains(XY at) const { return FixedFrame(at) || sockets.count(at) || rampApproach.count(at); }
+        bool AllowsDeckFloorArt(XY at) const {
+            return elevatedDeckFloor.count(at) && !frames.count(at) && !sockets.count(at) && !rampApproach.count(at);
+        }
+    };
 
     // Trial snapshots change cell values much more often than coordinates.
     // Keep the original X/Y iteration order, copy cells as one contiguous
@@ -297,6 +321,7 @@ namespace MapGenConnections
         std::set<XY> scenicHighwayDecks;
         std::vector<XY> startingPoints;
         std::shared_ptr<const std::set<XY>> terrainObjects;
+        std::shared_ptr<const TerrainReservations> terrainReservations;
         std::vector<uint8_t> wheelBlockedOverlays;
         // The default is the temperate fixture rules; live captures use their loaded INI.
         unsigned wheelLandMask = 0xFA3;
@@ -332,6 +357,9 @@ namespace MapGenConnections
     IslandCoast MeasureIslandCoast(const Snapshot& scene, XY crest);
     Snapshot Crop(const Snapshot& scene, int left, int top, int right, int bottom);
     struct Placement { int x=0,y=0,tile=0,datum=0; bool complete=true; };
+    void ReserveTerrainImage(TerrainReservations& reservations, const Shape& shape, const Placement& image);
+    bool RespectsTerrainSocket(const TerrainReservations& reservations, const ShapeCatalogue& shapes,
+        XY at, const Placement& image);
     // The native tile/subtile, frame heights and ports identify every cliff
     // image from a terrain plan, a live capture or a packed map.
     std::optional<Placement> CliffOwnerAt(const Snapshot& scene, XY at);
@@ -407,6 +435,9 @@ namespace MapGenConnections
     bool TerrainViewBlocked(const Snapshot& scene, XY at, int level, XY* obstruction = nullptr);
     bool StartingViewBlocked(const Snapshot& scene, XY center, XY* hidden = nullptr);
     bool HighBridgeObjectAt(const Snapshot& scene, XY at);
+    void ForEachTerrainViewHeightLimit(XY at, int level, const std::function<void(XY,int)>& visit);
+    void ForEachBridgeDeckCell(XY at, const Cell& cell, const ShapeCatalogue& shapes,
+        const std::function<void(XY,int)>& visit);
     std::map<XY, int> TerrainViewHeightLimits(const Snapshot& scene);
 
     // Cells that need an apron between an ordinary cliff and a shore, keyed
@@ -498,10 +529,12 @@ namespace MapGenConnections
     Issue PavedBendSpacingOnDraft(const Snapshot& original, const Snapshot& draft, const PavementAuditInputs& inputs,
         const std::map<XY,Cell>& paving);
     bool NativeCliffRampsSpaced(const Snapshot& scene, const Audit& audit, int datum,
-        int minimumSpacing, const std::vector<Placement>& changed = {}, std::array<XY,2>* conflict = nullptr,
-        bool throughRoad = false);
+        int minimumSpacing, const std::vector<Placement>& changed = {}, std::array<XY,2>* conflict = nullptr);
+    bool PendingDryRampOpeningsSpaced(const Snapshot& scene, int datum, int minimumSpacing,
+        const std::vector<Placement>& changed);
     bool NewNativeCliffRampsSpaced(const Snapshot& original, const Snapshot& draft, const Audit& audit,
-        int minimumSpacing, std::array<XY,2>* conflict = nullptr,bool throughRoad = false);
+        int minimumSpacing, std::array<XY,2>* conflict = nullptr);
+    void AuditCliffRampSpacing(const Snapshot& scene, Audit& audit);
     struct NativeStraightStrip { int narrow = 0, wide = 0, dx = 0, dy = 0; };
     NativeStraightStrip StraightStrip(Kind kind, int slot);
     bool RepeatsWideStripArt(const Snapshot& scene, const Placement& piece);
@@ -598,13 +631,12 @@ namespace MapGenConnections
         // Endpoints are doubled map coordinates, with cell centres at even coordinates.
         XY start, end, at;
         int datum;
-        double length;
+        double length; // Cliff cell count or physical shoreline span.
         NativeDirectionKind kind;
         std::vector<NativeDirectionStep> steps;
     };
-    // A mixed bank is reported once as NativeShore so the ordinary beach
-    // planner can edit its side. Its fixed wet cliff belongs to this same
-    // geometric run and is also eligible for the wet-cliff planner.
+    // Distinguish wet and dry images in a native cliff run. Ordinary
+    // shoreline measurements stop at a wet cliff or its transition.
     inline bool IncludesWetCliff(const Snapshot& scene,const NativeDirectionRun& run) {
         return std::any_of(run.steps.begin(),run.steps.end(),[&](const NativeDirectionStep& step) {
             return scene.shapes.at(step.piece.tile).kind==Kind::WaterCliff;
@@ -618,6 +650,8 @@ namespace MapGenConnections
     Audit SurveyCliffContourImages(const Snapshot& scene);
     std::vector<NativeDirectionRun> CliffDirectionRuns(const Snapshot& scene,const Audit& audit,
         RampFlankPairs* crossings=nullptr);
+    std::optional<XY> FirstOverlongNewRamp(const Snapshot& original,const Snapshot& draft,
+        const std::vector<NativeDirectionRun>& runs);
     const NativeDirectionRun* FirstNewNativeDirection(const std::vector<NativeDirectionRun>& before,
         const std::vector<NativeDirectionRun>& after);
     inline bool PreservesNativeDirections(const std::vector<NativeDirectionRun>& before,const std::vector<NativeDirectionRun>& after) {
@@ -640,6 +674,12 @@ namespace MapGenConnections
     // a native transition; a water face cannot meet an ordinary earth ramp.
     int CliffMaterial(const Shape& shape,const Port& port);
     bool CompatibleCliffPorts(const Shape& a,const Port& pa,const Shape& b,const Port& pb);
+    struct CliffReturnFootprint {
+        XY end, adjacent;
+        std::vector<Placement> partners;
+    };
+    std::vector<CliffReturnFootprint> SurveyCliffReturnFootprints(const ShapeCatalogue& shapes,
+        const std::vector<Placement>& pieces);
     bool HasLockedCliffPortConflict(const Snapshot& scene,const Audit& before,const Audit& draft);
     bool NewCliffPartsHaveRoom(const Snapshot& before,const Snapshot& scene,const std::vector<Placement>& parts);
     bool CompatibleShorePorts(const Shape& a, const Port& pa, const Shape& b, const Port& pb);
@@ -670,6 +710,7 @@ namespace MapGenConnections
     // A small flat remnant below native back faces belongs to their low plane.
     // Returns -1 for an open/ambiguous component; optionally returns its cells.
     int EnclosedCliffGroundPlane(const Snapshot& scene,XY at,std::vector<XY>* enclosed=nullptr);
+    int FillCliffCrestPockets(Snapshot& scene,const Audit& audit,bool allowWaterfallApron=false);
     // Bare flat ground enclosed by water/wet shore frames has no dry island coast.
     // Bounded conservative search leaves shores, ramps, cliffs and edges alone.
     struct WaterGroundResidue { int waterLevel; std::vector<XY> cells; };
@@ -700,6 +741,11 @@ namespace MapGenConnections
         const ShoreTopologyInventory& original, const std::map<XY,Cell>& edited);
     std::vector<ShoreArtifact> MisplacedShoreComponents(const Snapshot& scene,const ShoreTopologyInventory& inventory);
     int RepairMisplacedShoreComponents(Snapshot& scene,const Audit* known=nullptr);
+    // Reclaim a disconnected splice only if both native ends are behind
+    // cliff backs and the adjoining shore remains complete.
+    int RetireBackedShoreSplices(Snapshot& scene, const Audit& audit,
+        const std::set<XY>& fixedShoreFrames, const std::set<XY>& exposedShoreFrames,
+        std::set<XY>* retiredFrames = nullptr);
     // Stage land behind fully dry shore frames; preserve reef images and locks.
     int FillShoreLandSides(Snapshot& scene,const Audit* known=nullptr);
     // Restore isolated sand on the wet side; never erase a shore or reef TMP.
@@ -708,6 +754,12 @@ namespace MapGenConnections
     // A reduction in the total error count does not waive a broken new join.
     bool CloseDryCliffSeam(Snapshot& scene, Audit& audit, int datum, bool allowMapExit = false,
         const std::function<bool(Snapshot&, Audit&)>& fitCoast = {});
+    // If the highest ramp frames need a middle terrace, the caller must
+    // complete the lower wall on the same draft before the search accepts it.
+    using CompleteCliffTerrace = std::function<bool(Snapshot&, Audit&, const std::vector<XY>&)>;
+    using CliffRimDistance = std::function<int(XY)>;
+    bool JoinDryCliffPorts(Snapshot& scene, Audit& audit, int datum, MicroCliffEnd first, MicroCliffEnd last,
+        const CompleteCliffTerrace& completeTerrace = {}, int reach = 8, const CliffRimDistance& rimDistance = {});
     bool ClosesChangedImages(const Snapshot& before,const Snapshot& after,const Audit& audit);
     bool PreservesHardConstraints(const Snapshot& before,const Snapshot& after,const Audit& prior,const Audit& next);
     bool PreservesCliffDraft(const Snapshot& before, const Snapshot& after, const Audit& prior, bool closeCliff);
@@ -727,7 +779,8 @@ namespace MapGenConnections
     void AuditShoreCoverage(const Snapshot& scene, Audit& audit);
     bool OutsideMap(const Snapshot& scene, XY at);
     bool PavedBridgeLeavesMap(const Snapshot& scene, XY end, bool alongX, int outward, int datum);
-    bool OpenScenicBridgeWater(const Snapshot& scene, XY row, bool alongX, int datum);
+    bool PavedScenicBridgeLeavesMap(const Snapshot& scene, XY end, bool alongX, int outward, int datum);
+    bool OpenScenicBridgeWater(const Snapshot& scene, XY row, bool alongX, int datum, bool undrawnGap = false);
     struct ScenicBridgeEnd { bool alongX; int outward, datum; };
     std::optional<ScenicBridgeEnd> ScenicBridgeEndAt(const Snapshot& scene, XY at);
     std::map<XY, Cell> FitPavedPierAt(const Snapshot& scene, const Shape& pier, XY center, bool alongX, int datum,
@@ -745,10 +798,15 @@ namespace MapGenConnections
     void AuditIslandShoreCell(const Snapshot& scene, XY at, const Cell& ground, Audit& audit);
     // Native rock frames cover flat clear ground one or two diagonal cells behind.
     bool IsCliffBackCovered(const Snapshot& scene,XY at);
+    // The checker and shoreline construction use the same oriented TMP edge.
+    // Direction order is north, east, south, west in map coordinates.
+    bool ShoreWaterFaces(const Shape& shape, const Frame& frame, int direction);
     // Parents in the land component rooted at an anchor, including the origin
     // itself. Every edge has two matching surface vertices.
     std::map<XY, XY> LandRouteParents(const Snapshot& scene, XY origin,
                                      const std::set<XY>& occupied = {});
+    // Candidate starts on high ground must reach a dry landing four levels below.
+    std::set<XY> StartingCrestsWithDescent(const Snapshot& scene, const std::set<XY>& occupied);
     // Project intact and broken bridges as complete flat travel surfaces.
     // The terrain below the deck keeps its original material and height.
     std::map<XY, Cell> OverlayBridgeTravelSurfaces(const Snapshot& scene);
@@ -771,6 +829,9 @@ namespace MapGenConnections
         explicit WheelNetwork(const Snapshot& scene, const std::set<XY>& occupied = {}, bool keepTravelEdges = false,
                               bool includeRepairableBridges = true);
         int Component(XY at) const;
+        // Road readback needs the deck even where the lower surface is
+        // also passable. Component still reports the lower surface first.
+        int DeckComponent(XY at) const;
 
         struct RouteTree {
             std::vector<int> distance;
@@ -783,6 +844,7 @@ namespace MapGenConnections
     private:
         static int At(const std::vector<std::pair<XY,int>>& table, XY at);
         std::vector<std::pair<XY,int>> components_;
+        std::vector<std::pair<XY,int>> deckComponents_;
         std::vector<std::pair<XY,int>> nodesAt_;
         std::vector<XY> nodePositions_;
         std::vector<size_t> neighborOffsets_;
@@ -842,6 +904,8 @@ namespace MapGenConnections
     // owned by explicitly removed complete pieces may be reused.
     bool StageReplacement(const Snapshot& scene,const std::vector<Placement>& removed,
                           const std::vector<Placement>& added,Snapshot& staged);
+    // Preflight all native images before writing to an already private draft.
+    bool StageAdditionalImages(Snapshot& draft, const std::vector<Placement>& added);
     // Opens the same whole native owners for a road grade, shoulder or
     // bridgehead. The editable copy releases only provisional travel cells.
     // The caller must prove the finished terrain and wheel access.

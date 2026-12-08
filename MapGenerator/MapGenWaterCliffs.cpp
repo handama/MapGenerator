@@ -1041,8 +1041,11 @@ std::vector<RandomMapGenerator::IslandRampCoast> RandomMapGenerator::LakeCliffIs
             line.reserve(trace.size());
             for (const auto [x,y] : trace) line.emplace_back(x*.5,y*.5);
             bool tooStraight = false;
-            MapGenPathStyle::ForEachDirectionRun(line,[&](size_t,size_t,double length) {
-                tooStraight |= length > MapGenPathStyle::NativeCliffDirectionLimit + 1e-7;
+            MapGenPathStyle::ForEachDirectionRun(line,[&](size_t first,size_t end,double) {
+                const auto cells = std::count_if(trace.begin()+first,trace.begin()+end+1,[](XY at) {
+                    return !((at.first | at.second)&1);
+                });
+                tooStraight |= cells > MapGenPathStyle::NativeCliffDirectionLimit;
             });
             if (tooStraight) return;
         }
@@ -2260,6 +2263,24 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
             if (!WaterLandformsIntact(trial)
                 || !PreservesHardConstraints(original, trial, Check(original), Check(trial))) return false;
         }
+        Snapshot shoreArt;
+        if (!raised) {
+            // Only the chosen ring and its open-water collar take part in
+            // the strip fit. Translate first so variants use the final map
+            // position, then install the accepted subframes in one write.
+            shoreArt = catalogue;
+            shoreArt.baseLevel = 0;
+            shoreArt.mapWidth = shoreArt.mapHeight = 0;
+            shoreArt.localSize = {};
+            TerrainCells::Entries window;
+            window.reserve(plan.waterRoom.size());
+            for (const auto& [px,py] : plan.waterRoom)
+                window.emplace_back(XY{x+px,y+py},Cell{art.water});
+            shoreArt.cells.Assign(std::move(window));
+            for (const auto& [at,cell] : plan.edits)
+                shoreArt.cells.at({x+at.first,y+at.second}) = cell;
+            if (!FinishIslandShoreStrips(shoreArt)) shoreArt.cells.clear();
+        }
         // The native plan was proved in the open-water
         // neighbourhood admitted by fits(). Commit without
         // rerouting or shoreline repair.
@@ -2272,7 +2293,7 @@ int RandomMapGenerator::PlaceNativeIslands(int quota, bool raised, bool standing
         for (const auto& edit : plan.edits) {
             const int px = x + edit.first.first, py = y + edit.first.second;
             auto* cell = GetCellAt(px, py);
-            const auto& terrain = edit.second;
+            const auto& terrain = shoreArt.cells.empty() ? edit.second : shoreArt.cells.at({px,py});
             cell->IsoTileTypeIndex = terrain.tile;
             cell->Height = static_cast<uint8_t>(terrain.sub);
             cell->Level = site.datum + terrain.level;

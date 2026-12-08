@@ -5,9 +5,11 @@
 #include "MapGenMacroContour.h"
 #include "MapGenPathStyle.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -25,6 +27,102 @@ namespace MapGenContours
     {
         constexpr Point land[] = {{0,0},{-1,0},{-1,-1},{0,-1}};
         return {corner.first + land[outward].first, corner.second + land[outward].second};
+    }
+
+    struct RimEdge {
+        Point corner;
+        int outward;
+        bool operator==(const RimEdge& other) const { return corner == other.corner && outward == other.outward; }
+    };
+
+    inline RimEdge CliffRimEdge(Point land,int outward)
+    {
+        constexpr Point corners[]{{0,0},{1,0},{1,1},{0,1}};
+        const auto [x,y] = corners[outward];
+        return {{land.first+x,land.second+y},outward};
+    }
+
+    template<class OnRim>
+    std::optional<RimEdge> NextCliffRimEdge(RimEdge edge,bool reverse,const OnRim& onRim)
+    {
+        constexpr Point forward[]{{1,0},{0,1},{-1,0},{0,-1}};
+        const auto [cx,cy] = edge.corner;
+        const auto [ex,ey] = forward[edge.outward];
+        // At a diagonal contact keep the original high side instead of
+        // jumping from one terrace rim to the other.
+        for (int turn : reverse ? std::array{3,0,1} : std::array{1,0,3}) {
+            const int direction = (edge.outward+turn)&3;
+            const auto [dx,dy] = forward[direction];
+            const RimEdge next{reverse ? Point{cx-dx,cy-dy} : Point{cx+ex,cy+ey},direction};
+            if (onRim(next)) return next;
+        }
+        return {};
+    }
+
+    template<class OnRim>
+    std::optional<RimEdge> ProjectCliffPortToRim(Point terminal,int outward,const OnRim& onRim)
+    {
+        // Project a native wing to the original rim with the same low side.
+        constexpr int reach = 4;
+        for (int distance=0;distance<=reach;++distance) for (int dx=-distance;dx<=distance;++dx) {
+            const int dy = distance-std::abs(dx);
+            auto edge = CliffRimEdge({terminal.first+dx,terminal.second-dy},outward);
+            if (onRim(edge)) return edge;
+            if (!dy) continue;
+            edge = CliffRimEdge({terminal.first+dx,terminal.second+dy},outward);
+            if (onRim(edge)) return edge;
+        }
+        // A farther projection follows the wing's own high side only.
+        constexpr Point outside[]{{0,-1},{1,0},{0,1},{-1,0}};
+        const auto [nx,ny] = outside[outward];
+        constexpr int wideWingReach = 8;
+        for (int step=reach+1;step<=wideWingReach;++step) {
+            const auto edge = CliffRimEdge({terminal.first-nx*step,terminal.second-ny*step},outward);
+            if (onRim(edge)) return edge;
+        }
+        return {};
+    }
+
+    template<class OnRim>
+    bool RampCutsRimArc(RimEdge start,RimEdge finish,Point crest,
+        bool reverse,int maximumLength,const OnRim& onRim)
+    {
+        if (start == finish) return false;
+        bool containsCrest = false;
+        auto edge = start;
+        for (int step = 0; step <= maximumLength; ++step) {
+            containsCrest |= RimLandCell(edge.corner,edge.outward) == crest;
+            if (edge == finish) return containsCrest;
+            const auto next = NextCliffRimEdge(edge,reverse,onRim);
+            if (!next || *next == start) break;
+            edge = *next;
+        }
+        return false;
+    }
+
+    template<class Elevation>
+    bool RampTerminalsTooCloseOnRim(Point first,int firstOutward,Point last,int lastOutward,
+        int crestLevel,int minimumSpacing,const Elevation& elevation)
+    {
+        constexpr Point outside[]{{0,-1},{1,0},{0,1},{-1,0}};
+        const auto onRim = [&](RimEdge edge) {
+            const auto [x,y] = RimLandCell(edge.corner,edge.outward);
+            const auto [dx,dy] = outside[edge.outward];
+            return elevation({x,y}) == crestLevel && elevation({x+dx,y+dy}) == crestLevel-4;
+        };
+        const auto start = ProjectCliffPortToRim(first,firstOutward,onRim);
+        const auto end = ProjectCliffPortToRim(last,lastOutward,onRim);
+        if (!start || !end) return false;
+        for (bool reverse : {false,true}) {
+            auto edge = *start;
+            for (int length=0;length<minimumSpacing;++length) {
+                if (edge == *end) return true;
+                const auto next = NextCliffRimEdge(edge,reverse,onRim);
+                if (!next || *next == *start) break;
+                edge = *next;
+            }
+        }
+        return false;
     }
 
     inline std::vector<Point> LocalDetailPath(const std::vector<Point>& arc,uint32_t seed,double gain=1.)

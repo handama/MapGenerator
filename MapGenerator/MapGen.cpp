@@ -746,6 +746,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     seamFixes_ = 0;
     cliffStamps_.clear();
     placedRamps_.clear();
+    rampBoundaryLevels_.clear();
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
     treeShoreDistance_.clear();
     hillFlatLevels_.clear();
@@ -782,6 +783,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     plateauWaterContacts_.clear();
     protectedLandRouteCells_.clear();
     plateauWaterContactsAssembled_ = false;
+    plateauWaterContactAnchorsFixed_ = false;
     beforeRegions_ = {};
     regionStageAttempt_ = 0;
     fixedWaterReservationRejected_ = false;
@@ -791,7 +793,10 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     placedBridges_.clear();
     scenicHighwayDecks_.clear();
     elevatedHighwayGuides_.clear();
+    highwayAnchorsBeforeCliffs_ = false;
     highwayTerrainReservation_.clear();
+    frozenHighwayPaving_.clear();
+    frozenTerrainReservations_.reset();
     protectPavedHighwayShoulders_ = false;
     naturalShoreCodes_.clear();
     shoreContourBand_.clear();
@@ -804,6 +809,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     cliffGroundLevels_.clear();
     decorativeTerrain_.clear();
     plateauPondWater_.clear();
+    plannedPlateauBasinEdits_.clear();
     offshoreIslandFloors_.clear();
     playableLakeIslands_.clear();
     broadLake_ = false;
@@ -885,8 +891,8 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
 // LandType 3/4 (Inland/Mountainous) never reach sub_59A6C0 in vanilla
 // (sub_598960 routes them to sub_59C580) and fall through, mirrored here.
 //
-// Segments 3-6 close the terrain stage:
-//   3 (0x59a722) fill single-cell water holes;
+// Segment 3 (0x59a722) and island river planning finish the water mask.
+// PrepareInitialIslandCoast handles the first native shore draft:
 //   4 (0x59a788) whole-map shore pass sub_57A0C0(0, 0);
 //   5 (0x59a794) reset both work marks to -1, drop the island list;
 //   6 (0x59a884) green the bare land that touches a shore tile.
@@ -953,8 +959,13 @@ void RandomMapGenerator::GenerateTerrain(std::optional<uint32_t> requestedSeed)
     PlanIslandShorePassages();
     DiagLog("PRIMARY-ISLAND-FOOTPRINT cells=%d target=%d visible=%d",
         primaryIslandFootprint_.cells,primaryIslandFootprint_.targetCells,primaryIslandFootprint_.visibleCells);
+}
 
+void RandomMapGenerator::PrepareInitialIslandCoast()
+{
     // Trace the settled island silhouettes after their rivers and capes.
+    // The water-mask stage has already finished. The current bridge and
+    // coastal relief surveys still read this native shoreline draft.
     BuildWaterShore(0, 0);
     ReserveIslandEdgeWater();
     // A new river can introduce repeats after the raw coast has been

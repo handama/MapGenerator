@@ -5260,7 +5260,8 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
         return false;                                 // no image: 0x57b486
     if (fp->h <= 0)
         return true;                                  // 0x57b49c
-    if (shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40
+    const bool dryCliff = shoreTileIndex_ >= 0 && tile >= shoreTileIndex_ && tile < shoreTileIndex_ + 40;
+    if (dryCliff
         && !CliffFootprintFits(GetCellAt(foundationPreview_.CenterCell.X,
                                         foundationPreview_.CenterCell.Y),
                                tile - shoreTileIndex_ + 1, level))
@@ -5282,6 +5283,24 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
 
     const int cx = foundationPreview_.CenterCell.X;
     const int cy = foundationPreview_.CenterCell.Y;
+    const auto* first = TileCellAttrAt(tile,0);
+    const int imageCells = first ? first->cellsInX*first->cellsInY : 0;
+    const auto subCellAt = [imageCells](int h) { return imageCells > 0 && h >= imageCells ? 0 : h; };
+    if (frozenTerrainReservations_ && !dryCliff) {
+        // Check the whole image before touching any frame or work-cell owner.
+        const MapGenConnections::Placement image{cx,cy,tile,level,true};
+        int occupied = 0;
+        for (int row = 0; row < fp->h; ++row) for (int col = 0; col < fp->w; ++col) {
+            const int h = col+row*fp->w;
+            if (((fp->mask >> h) & 1ULL) == 0) continue;
+            const int z = fp->z[occupied++];
+            const auto* cell = GetCellAt(cx+col,cy+row);
+            if (cell && !FitsFixedTerrain(*cell,cx+col,cy+row,subCellAt(h),level+z,image)) {
+                if (placed) *placed = false;
+                return false;
+            }
+        }
+    }
     int zIndex = 0;                                   // occupied-cell counter
     const bool shoreImage = shorePieces_ >= 0 && tile >= shorePieces_ && tile < shorePieces_ + 42;
     struct ShoreFrameWrite {
@@ -5419,13 +5438,7 @@ bool RandomMapGenerator::PlaceIsoTile(int lo, int hi, int level, int genCode,
                 // Vanilla writes the index inside the tile's CellsInX x CellsInY
                 // image grid (sub_57B440: mov [esi+11Ah], bl), so keep h only
                 // when the tile really has that cell.
-                int subCell = h;
-                if (const TileCellAttr* first = TileCellAttrAt(tile, 0))
-                {
-                    const int cells = first->cellsInX * first->cellsInY;
-                    if (cells > 0 && h >= cells)
-                        subCell = 0;
-                }
+                const int subCell = subCellAt(h);
 
                 // The corner pass can meet an incompatible frame later
                 // in its footprint. Keep the earlier images and water
@@ -5944,7 +5957,8 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
             const int z = fp.z[zIndex++];
             const int x = ax + col;
             const int y = ay + row;
-            if (IsPendingPlateauWaterFootprint(x, y)) continue;
+            if (IsPendingPlateauWaterFootprint(x, y) || std::binary_search(frozenHighwayPaving_.begin(),
+                frozenHighwayPaving_.end(),MapGenConnections::XY{x,y})) continue;
             if (!CellExists(static_cast<int16_t>(x), static_cast<int16_t>(y)))
                 continue;
             const MapCell* c = CellAt(static_cast<int16_t>(x),
@@ -5979,7 +5993,40 @@ int RandomMapGenerator::TrimCliffPieceForRamp(const MapCell* anchor, int slot)
     };
 
     const int tFlatBase = shoreTileIndex_ + 11;
-    const int pairSlot = CliffPairSlot(slot);
+    int pairSlot = CliffPairSlot(slot);
+    if (slot >= 9 && slot <= 11) {
+        // Follow the real port of the retained wall when clipping a front
+        // corner. The other end can follow the same grade into unpaved land.
+        using namespace MapGenConnections;
+        constexpr int straight = 8;
+        const auto links = MicroCliffLinks(straight);
+        bool matchedNative = false;
+        const auto matches = [&](const MicroCliffEnd& end) {
+            const int x = ax+end.x+(end.dir == 1 ? 1 : -1);
+            const int y = ay+end.y;
+            const auto* cell = GetCellAt(x,y);
+            if (!cell) return false;
+            const int neighbourSlot = cell->IsoTileTypeIndex-shoreTileIndex_+1;
+            if (neighbourSlot < 1 || neighbourSlot > 40) {
+                const auto* foot = GetCellAt(x,y+1);
+                return IsPlaceholderTile(cell) && !cell->SlopeIndex
+                    && foot && IsPlaceholderTile(foot) && !foot->SlopeIndex
+                    && CliffGroundLevel(cell) == baseLevel+4 && CliffGroundLevel(foot) == baseLevel;
+            }
+            const auto* frame = TileCellAttrAt(cell->IsoTileTypeIndex,cell->Height);
+            if (!frame || !frame->hasFrame || frame->cellsInX < 1
+                || cell->Level-frame->heightOffset != baseLevel) return false;
+            const auto neighbour = MicroCliffLinks(neighbourSlot);
+            const bool linked = std::any_of(std::begin(neighbour.ends),std::end(neighbour.ends),
+                [&](const MicroCliffEnd& peer) {
+                    return peer.x == cell->Height%frame->cellsInX && peer.y == cell->Height/frame->cellsInX
+                        && peer.dir == (end.dir^2) && peer.side == end.side;
+                });
+            matchedNative |= linked;
+            return linked;
+        };
+        if (std::all_of(std::begin(links.ends),std::end(links.ends),matches) && matchedNative) pairSlot = straight;
+    }
     if (pairSlot)
     {
         const bool vertical = pairSlot == 2 || pairSlot == 8;
@@ -6281,8 +6328,10 @@ void RandomMapGenerator::DecorateWaterTiles()
     };
     const auto plainAt = [&](int x, int y, int level) {
         const auto* cell = GetCellAt(x, y);
+        const bool deckFloor = frozenTerrainReservations_ && frozenTerrainReservations_->AllowsDeckFloorArt({x,y});
         return cell && cell->IsoTileTypeIndex == WaterFillTile() && cell->Height == 0
             && cell->Level == level && !cell->SlopeIndex
+            && (deckFloor || !IsFixedTerrainCell(x,y))
             // The deck is a separate overlay, so water underneath uses
             // the same TMPs as the uncovered lanes beside it.
             && (cell->OverlayTypeIndex < 0 || bridgeOverlay(cell->OverlayTypeIndex))
@@ -6553,6 +6602,31 @@ void RandomMapGenerator::PlaceWaterDetailTile(int tileIndex, int packedCoords,
     const int rows = first != nullptr ? first->cellsInY : fp->h;
     const int anchorX = static_cast<int16_t>(packedCoords & 0xFFFF);
     const int anchorY = static_cast<int16_t>((uint32_t)packedCoords >> 16);
+    if (frozenTerrainReservations_) {
+        // Detail art and cliff variants share this older stamping entry point.
+        // Preflight every frame so a rejected decoration leaves no fragments.
+        int occupied = 0;
+        for (int row = 0; row < rows; ++row) for (int col = 0; col < width; ++col) {
+            const int sub = col+row*width;
+            const auto* attr = TileCellAttrAt(tileIndex,sub);
+            if (first ? !attr || !attr->hasFrame : ((fp->mask >> sub) & 1ULL) == 0) continue;
+            const int z = attr ? attr->heightOffset : fp->z[occupied];
+            ++occupied;
+            const int x = anchorX+col, y = anchorY+row;
+            const auto* cell = GetCellAt(x,y);
+            if (!cell || !IsFixedTerrainCell(x,y)) continue;
+            const int targetLevel = level == -1 ? cell->Level : level+z-4;
+            // A water texture changes only the art under the deck. Keep
+            // its floor grade and wet surface, and never paint a socket.
+            if (level == -1 && attr && !attr->rampType && !attr->heightOffset
+                && tileIndex >= waterTileIndex_ && tileIndex < WaterFillTile()
+                && LandTypeFromTerrainType(attr->terrainType) == 2
+                && cell->IsoTileTypeIndex == WaterFillTile() && cell->Height == 0 && !cell->SlopeIndex
+                && frozenTerrainReservations_->AllowsDeckFloorArt({x,y})) continue;
+            if (!FitsFixedTerrain(*cell,x,y,sub,targetLevel,{anchorX,anchorY,tileIndex,targetLevel-z,true})
+                || (frozenTerrainReservations_->FixedFrame({x,y}) && cell->SlopeIndex != (attr ? attr->rampType : 0))) return;
+        }
+    }
     int zIndex = 0;                                   // occupied-cell counter
 
     for (int row = 0; row < rows; ++row)

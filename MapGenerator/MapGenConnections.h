@@ -1,9 +1,21 @@
 ﻿#pragma once
 
+#include <array>
+#include <utility>
+
 namespace MapGenConnections
 {
     struct MicroCliffEnd { int x,y,dir,side; };
     struct MicroCliffLink { MicroCliffEnd ends[2]; };
+    inline int CliffLowSide(MicroCliffEnd end)
+    {
+        return end.dir%2 ? (end.side == 1 ? 2 : 0) : (end.side == 1 ? 1 : 3);
+    }
+    struct CliffRimAttachment {
+        MicroCliffEnd port;
+        std::pair<int,int> corner;
+        int outward;
+    };
     // CliffSet connection points from ConnectedTileDrawer.ini. Coordinates
     // are in generator order (the editor transposes both coordinates).
     inline MicroCliffLink MicroCliffLinks(int slot)
@@ -45,6 +57,21 @@ namespace MapGenConnections
         case 8:return {2,0,0,2};case 10:return {0,1,2,2};
         default:return {-1,-1,-1,0};
         }
+    }
+
+    // Spaces marked in the editor's ramp-approach example. The nearest
+    // two rows span five cells; the third narrows to three.
+    inline std::array<std::pair<int,int>,13> CliffRampApproachArea(int x, int y, int direction)
+    {
+        constexpr int dx[]{0,1,0,-1}, dy[]{-1,0,1,0};
+        std::array<std::pair<int,int>,13> cells{};
+        int index = 0;
+        for (int row = 1; row <= 3; ++row) {
+            const int halfWidth = row < 3 ? 2 : 1;
+            for (int lane = -halfWidth; lane <= halfWidth; ++lane)
+                cells[index++] = {x+row*dx[direction]-lane*dy[direction],y+row*dy[direction]+lane*dx[direction]};
+        }
+        return cells;
     }
 
     // The two halves have the same datum and exclusive effective TMP frames.

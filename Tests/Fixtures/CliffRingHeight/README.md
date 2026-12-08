@@ -24,3 +24,10 @@ closed cliff loop. The regression also changes that neighbor to level 5
 with slope 3 (both shared-edge vertices reach 6), and slope 1 (only the
 opposite edge reaches 6). Unrelated incomplete images at the crop boundary
 are expected.
+
+`3042557307-front-corners.txt` retains two 15 by 15 crops of the
+exported ReplayV3 map, centered on (186,72) and (137,213). Each tile is
+a complete Cliff09 front turn with an unsupported upper vertex. The
+connected cliffs form two separate 12- and 14-image loops. The checker
+must report both corners, accept a slope that supplies the shared upper
+vertex, and clear the two disconnected rims to their original level 2.

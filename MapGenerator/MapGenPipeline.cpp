@@ -3,8 +3,11 @@
 #include "MapGenTiming.h"
 
 #include <algorithm>
+#include <fstream>
 #include <iterator>
 #include <limits>
+#include <string_view>
+#include <unordered_set>
 
 namespace
 {
@@ -295,6 +298,174 @@ const char* MapFallbackModeName(MapFallbackMode mode)
     return "none";
 }
 
+RandomMapGenerator::RegionalLayoutDraft::RegionalLayoutDraft(RandomMapGenerator& map)
+    : map_(map), output_(map.cellPool_), scratch_(output_,output_+map.cellCount_)
+{
+    map_.regionalLayoutDraft_ = this;
+    SelectDraft(true);
+}
+
+RandomMapGenerator::RegionalLayoutDraft::~RegionalLayoutDraft()
+{
+    Release();
+}
+
+void RandomMapGenerator::RegionalLayoutDraft::SelectDraft(bool enabled)
+{
+    auto* pool = enabled ? scratch_.data() : output_;
+    if (map_.cellPool_ == pool) return;
+    // Map coordinates and pool indices are identical. Both the cell
+    // iterator and its direct slot lookups must use the selected pool.
+    map_.cellPool_ = pool;
+    for (size_t i = 0; i < scratch_.size(); ++i) {
+        const auto packed = static_cast<uint32_t>(pool[i].MapCoords);
+        map_.cellSlots_[(packed & 0xffff) + map_.slotStride_ * (packed >> 16)] = pool+i;
+    }
+}
+
+void RandomMapGenerator::RegionalLayoutDraft::Release(bool preserveRejectedTerrain)
+{
+    if (map_.regionalLayoutDraft_ != this) return;
+    // Rejected exports are diagnostics. Preserve the cells the audit just
+    // examined without letting the draft enter the generation pipeline.
+    if (preserveRejectedTerrain && map_.cellPool_ == scratch_.data())
+        std::copy(scratch_.begin(),scratch_.end(),output_);
+    SelectDraft(false);
+    map_.regionalLayoutDraft_ = nullptr;
+    std::vector<MapCell>().swap(scratch_);
+}
+
+MapGenConnections::Snapshot RandomMapGenerator::RegionalLayoutDraft::CaptureSurfacePlan(
+    bool includeRelief, const RegionalContourPlan* roads) const
+{
+    auto scene = roads ? map_.CaptureRegionalHighwayDraft(*roads) : map_.CaptureTerrainConnections(false, false);
+    if (includeRelief && !roads) {
+        // Reserved banks and basins already own their proposed levels. Read
+        // those edits here without transferring their native frames to the map.
+        const auto apply = [&](const XY& at, const Cell& cell) {
+            if (auto found = scene.cells.find(at); found != scene.cells.end()) found->second = cell;
+        };
+        for (const auto& bank : map_.plateauWaterContacts_)
+            for (const auto& edit : bank.edits) apply(edit.at,edit.result);
+        for (const auto& [at,cell] : map_.plannedPlateauBasinEdits_) apply(at,cell);
+    }
+    for (auto& [at,cell] : scene.cells) {
+        const auto shape = scene.shapes.find(cell.tile);
+        const auto* fall = shape != scene.shapes.end() && shape->second.kind == Kind::Waterfall
+            ? map_.TileCellAttrAt(cell.tile,cell.sub) : nullptr;
+        const bool wet = IsWetSurface(scene,cell) || (fall && (fall->terrainType == 9 || fall->terrainType == 10));
+        cell = {wet ? map_.WaterFillTile() : 0, 0, cell.level};
+    }
+    return scene;
+}
+
+void RandomMapGenerator::RegionalLayoutDraft::PublishWaterForObserver()
+{
+    // The stage observer API reads MapCells. Ordinary generation and the
+    // capture tools do not need this compatibility view of the water plan.
+    const auto surface = CaptureSurfacePlan(false);
+    for (const auto& [at,cell] : surface.cells) {
+        const auto* source = map_.GetCellAt(at.first,at.second);
+        auto& output = output_[source-scratch_.data()];
+        output = MapCell{};
+        output.MapCoords = source->MapCoords;
+        output.IsoTileTypeIndex = cell.tile;
+        output.Level = cell.level;
+    }
+}
+
+bool RandomMapGenerator::RegionalLayoutDraft::PrepareOrdinaryContours(RegionalContourPlan& contours, MapGenConnections::XY& conflict)
+{
+    // Earlier placement may have superseded a deferred frame. Preserve that
+    // precedence at those coordinates without removing and restamping all
+    // the existing shoreline and flat paving on the working terrain.
+    if (!contours.frames.empty()) {
+        const auto catalogue = map_.CaptureTerrainCatalogue();
+        const auto superseded = [&](const auto& edit) {
+            const auto& at = edit.first;
+            if (map_.frozenTerrainReservations_ && map_.frozenTerrainReservations_->sockets.count(at))
+                return false;
+            const auto* square = map_.GetCellAt(at.first,at.second);
+            const auto shape = catalogue.shapes.find(square->IsoTileTypeIndex);
+            const auto road = catalogue.roadShapes.find(square->IsoTileTypeIndex);
+            const bool ordinaryPaving = !square->SlopeIndex && square->OverlayTypeIndex < 0
+                && road != catalogue.roadShapes.end() && road->second.family >= 0;
+            return (ordinaryPaving || (shape != catalogue.shapes.end() && IsOrdinaryContour(shape->second)))
+                && !map_.IsRiverJunctionFrame(at,square->IsoTileTypeIndex,square->Height);
+        };
+        // Only the last accepted write at a coordinate belongs to this
+        // plan. Check it against the anchors fixed since it was queued.
+        auto& frames = contours.frames;
+        std::unordered_set<int> checked;
+        checked.reserve(frames.size());
+        using ContourImage = std::tuple<int,int,int,int>;
+        std::set<ContourImage> displacedContours;
+        const auto ordinaryImage = [&](const auto& edit,bool shoreMayYield) -> std::optional<ContourImage> {
+            const auto& [at,frame] = edit;
+            const auto art = catalogue.shapes.find(frame.tile);
+            if (art == catalogue.shapes.end() || (art->second.kind != Kind::Cliff
+                && !(shoreMayYield && art->second.kind == Kind::Shore))) return {};
+            const auto part = std::find_if(art->second.frames.begin(),art->second.frames.end(),
+                [&](const Frame& member) { return member.sub == frame.sub; });
+            if (part == art->second.frames.end()) return {};
+            return ContourImage{at.first-part->x,at.second-part->y,frame.tile,frame.level-part->z};
+        };
+        auto kept = frames.rbegin();
+        for (auto edit = frames.rbegin(); edit != frames.rend(); ++edit) {
+            const auto& [at,frame] = *edit;
+            if (!checked.insert(at.first + map_.size_.workSide * at.second).second) continue;
+            const bool keepLive = superseded(*edit);
+            if (keepLive || !map_.FitsFixedTerrainFrame(at,frame,catalogue.shapes)) {
+                const auto& reservations = map_.frozenTerrainReservations_;
+                const bool shoreMayYield = reservations && reservations->rampApproach.count(at)
+                    && !reservations->FixedFrame(at) && !reservations->sockets.count(at)
+                    && !map_.IsRiverJunctionFrame(at,frame.tile,frame.sub);
+                if (const auto image = ordinaryImage(*edit,shoreMayYield)) {
+                    // Keep the height and water plan. A displaced contour
+                    // yields its complete native image to the contour solver.
+                    const auto* live = map_.GetCellAt(at.first,at.second);
+                    if (live->IsoTileTypeIndex != frame.tile || live->Height != frame.sub
+                        || live->Level != frame.level || live->SlopeIndex != frame.ramp)
+                        displacedContours.insert(*image);
+                    continue;
+                }
+                if (keepLive) continue;
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+                if (MapGenTiming::Enabled()) {
+                    const auto* live = map_.GetCellAt(at.first,at.second);
+                    std::printf("REGION-FIXED-CONFLICT attempt=%d at=%d,%d live=%d/%d@%d planned=%d/%d@%d overlay=%d\n",
+                        map_.regionStageAttempt_,at.first,at.second,live->IsoTileTypeIndex,live->Height,live->Level,
+                        frame.tile,frame.sub,frame.level,live->OverlayTypeIndex);
+                }
+#endif
+                conflict = at;
+                return false;
+            }
+            if (kept != edit) *kept = *edit;
+            ++kept;
+        }
+        frames.erase(frames.begin(),kept.base());
+        if (!displacedContours.empty()) {
+            frames.erase(std::remove_if(frames.begin(),frames.end(),[&](const auto& edit) {
+                const auto image = ordinaryImage(edit,true);
+                return image && displacedContours.count(*image);
+            }),frames.end());
+        }
+    }
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    buildingOrdinaryContours = true;
+#endif
+    return true;
+}
+
+void RandomMapGenerator::RegionalLayoutDraft::PublishTerrain()
+{
+    MapGenTiming::Steps timing("layout-publication",map_.regionStageAttempt_);
+    std::copy(scratch_.begin(),scratch_.end(),output_);
+    SelectDraft(false);
+    timing.Mark("install-regional-terrain");
+}
+
 MapGenerationResult RandomMapGenerator::GenerateMap(const MapGenConfig& cfg,
                                                      const MapGenerationOptions& options)
 {
@@ -532,10 +703,27 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         failure.reason = reason;
         return failure;
     };
-    const auto completed = [&](MapGenerationStage stage) {
-        DiagLog("GENERATION stage=%s", MapGenerationStageName(stage));
-        if (options.observe)
+    const auto completed = [&](MapGenerationStage stage, RegionalLayoutDraft* waterPlan = nullptr) {
+        const char* name = MapGenerationStageName(stage);
+        DiagLog("GENERATION stage=%s", name);
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+        // Save before the next stage can change the map. The seed suffix keeps
+        // the stages of a rejected layout separate from recovery attempts.
+        if (GetEnvironmentVariableA("RMG_CAPTURE_PIPELINE", nullptr, 0)) {
+            const std::string label(name);
+            const auto surface = waterPlan ? waterPlan->CaptureSurfacePlan(false) : Snapshot{};
+            SaveContourStage(L"pipeline-" + std::wstring(label.begin(), label.end()) + L"-",
+                waterPlan ? &surface : nullptr);
+        }
+#endif
+        if (options.observe) {
+            if (waterPlan) {
+                waterPlan->PublishWaterForObserver();
+                waterPlan->SelectDraft(false);
+            }
             options.observe(options.context, stage, *this);
+            if (waterPlan) waterPlan->SelectDraft(true);
+        }
     };
     const auto recordAuditRejection = [&](MapGenerationStage stage, const Audit& audit) {
         const auto issue = std::find_if(audit.issues.begin(), audit.issues.end(),
@@ -547,7 +735,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             + std::to_string(issue->y) + ")";
         DiagLog("GENERATION failed stage=%s hard=%d reason=%s",
                 MapGenerationStageName(stage), audit.HardErrors(), result.reason.c_str());
-#if RMG_DEV
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
         if (MapGenTiming::Enabled()) {
             std::printf("GENERATION-REJECT stage=%s hard=%d reason=%s\n",
                 MapGenerationStageName(stage),audit.HardErrors(),result.reason.c_str());
@@ -562,6 +750,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     const auto rejectStructure = [&](Audit audit) {
         terrainAudit_.connectionHardErrors = audit.HardErrors();
         result.audit = std::move(audit);
+        if (regionalLayoutDraft_) regionalLayoutDraft_->Release(true);
         Cleanup();
         progressPercent_ = 0;
         SetProgressSink(nullptr, nullptr);
@@ -611,9 +800,76 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         ~CatalogueScope() { active = previous; }
     } scope{activeTerrainCatalogue_,activeTerrainCatalogue_};
     activeTerrainCatalogue_ = &catalogue;
+    const auto* outputCells = cellPool_;
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    std::ofstream timeline;
+    std::wstring timelineRevision;
+    if (GetEnvironmentVariableA("RMG_CAPTURE_TIMELINE", nullptr, 0)) {
+        const auto stem = outputDir_ + L"timeline-" + std::to_wstring(cfg.mapRngSeed);
+        // Recovery can use the same layout seed with a different profile.
+        // Preserve its earlier failed timeline and corresponding frames.
+        for (unsigned revision = 2;
+             GetFileAttributesW((stem + timelineRevision + L".tsv").c_str()) != INVALID_FILE_ATTRIBUTES;
+             ++revision)
+            timelineRevision = L"-try-" + std::to_wstring(revision);
+        timeline.open((stem + timelineRevision + L".tsv").c_str());
+        timeline << "order\tscope\tstep\tattempt\tus\tview\tstate\n";
+    }
+    int timelineOrder = 0;
+    const auto captureStep = [&](std::string_view group, std::string_view step, int attempt, int64_t us) {
+        static constexpr std::string_view groups[] = {"generation","inland-water","shores","regions","region-layout",
+            "plateaus","contact-planner","reseed-regions","layout-publication","native-joints","settle-joints",
+            "regional-road-network","land-structure","road-planner","decorations","surface-paint",
+            "built-contour-style","built-contour-directions"};
+        if (std::find(std::begin(groups),std::end(groups),group) == std::end(groups)) return;
+        const bool onDraft = regionalLayoutDraft_ && cellPool_ != outputCells;
+        const bool roadPlan = group == "region-layout" && step == "freeze-structural-plan";
+        const bool waterPlan = onDraft && group == "generation" && (step == "initial-water" || step == "prepare-shores");
+        const bool heightPlan = onDraft && (step == "structural-plateau-water" || step == "flat-height-field");
+        const bool contourDraft = onDraft && regionalLayoutDraft_->buildingOrdinaryContours;
+        const bool roadFit = group == "region-layout" && step == "fit-highway-network";
+        const auto* approved = onDraft ? regionalLayoutDraft_->timelineContourPreview : nullptr;
+        const bool showBanks = onDraft && !contourDraft && !plateauWaterContactAnchorsFixed_ && !approved
+            && !plateauWaterContacts_.empty();
+        const bool showBasins = onDraft && !contourDraft && !roadFit && !plannedPlateauBasinEdits_.empty();
+        const bool bankPlan = approved || showBanks || showBasins;
+        const auto label = std::to_string(++timelineOrder) + "-" + std::string(group) + "-" + std::string(step) + "-";
+        const std::wstring revisionPrefix = timelineRevision.empty() ? L"" : timelineRevision.substr(1) + L"-";
+        const std::wstring prefix = L"step-" + revisionPrefix + std::wstring(label.begin(),label.end());
+        const auto file = prefix + std::to_wstring(config_.mapRngSeed) + L".state";
+        // Keep accepted footprints visible while later planners work on
+        // the height field. The raw paving plan and the anchor handoff have
+        // their own views. The preview never writes to either cell pool.
+        const auto proposal = [&]() -> std::optional<Snapshot> {
+            if (onDraft && (waterPlan || heightPlan || roadPlan))
+                return regionalLayoutDraft_->CaptureSurfacePlan(!waterPlan, roadPlan ? approved : nullptr);
+            if (approved) return CaptureRegionalHighwayDraft(*approved);
+            if (!bankPlan) return {};
+            auto scene = CaptureTerrainConnections();
+            if (showBanks) for (const auto& bank : plateauWaterContacts_)
+                for (const auto& edit : bank.edits) scene.cells.at(edit.at) = edit.result;
+            if (showBasins) for (const auto& [at,cell] : plannedPlateauBasinEdits_)
+                scene.cells.at(at) = cell;
+            return scene;
+        }();
+        SaveContourStage(prefix,proposal ? &*proposal : nullptr,true);
+        if (roadPlan) {
+            std::ofstream roads((outputDir_+file+L".paving").c_str());
+            for (const auto& [x,y] : frozenHighwayPaving_) roads << x << ' ' << y << '\n';
+        }
+        timeline << timelineOrder << '\t' << group << '\t' << step << '\t' << attempt << '\t' << us << '\t'
+                 << (roadPlan ? "road-plan" : heightPlan ? "height-plan" : waterPlan ? "water-plan" :
+                     bankPlan ? "bank-plan" : contourDraft ? "contour-draft" : onDraft ? "draft" : "built") << '\t'
+                 << std::string(file.begin(),file.end()) << '\n';
+    };
+    MapGenTiming::StepTrace trace(&captureStep, timeline.is_open() ? +[](const void* callback,const char* group,const char* step,int attempt,int64_t us) {
+        (*static_cast<const decltype(captureStep)*>(callback))(group,step,attempt,us);
+    } : nullptr);
+#endif
     completed(MapGenerationStage::Initialize);
     timing.Mark("initialize");
 
+    RegionalLayoutDraft layout(*this);
     PlanStartingDistribution(requestedSeed);
     if (islandLayout)
     {
@@ -625,7 +881,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         GenerateSpecialTerrain();
         result.terrain = MapTerrainBranch::InlandWater;
     }
-    completed(MapGenerationStage::Terrain);
+    completed(MapGenerationStage::Terrain,&layout);
     timing.Mark("initial-water");
     if (islandLayout) {
         const auto& footprint = primaryIslandFootprint_;
@@ -639,6 +895,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
                 + std::to_string(low) + " to " + std::to_string(high) + " with the sea margin";
             return rejectStructure(std::move(audit));
         }
+        PrepareInitialIslandCoast();
+        timing.Mark("draft-island-shores");
     }
 
     if (NeedsInlandConnections()) {
@@ -650,11 +908,17 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
             PlaceRequiredIslandBridges(false, BridgeRepairHutTiming::AfterRoads);
     }
     PrepareWaterShores();
-    if (waterAmount_ || islandLayout)
+    if (waterAmount_ > 0 || islandLayout) {
+        MapGenTiming::Steps shoreTiming("shores");
+        // Use the native six-cell check while the proposed riverbanks and
+        // lake shores can still move. Later cliff toes and road landings
+        // depend on this outline and can leave no room to bend a long run.
         RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
+        shoreTiming.Mark("trim-initial-shore-runs");
+    }
     ReportProgress(55);
     ReportProgress(60);
-    completed(MapGenerationStage::ShorePreparation);
+    completed(MapGenerationStage::ShorePreparation,&layout);
     timing.Mark("prepare-shores");
     if (islandLayout) {
         auto coast = Check(CaptureTerrainConnections());
@@ -679,10 +943,9 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     InitRegions();
     ReportProgress(65);
     timing.Mark("initialize-regions");
-    Issue earlyRegionIssue;
-    const bool regionTopologyReady = MakeRegions(options.recoverTerrain,&earlyRegionIssue);
+    Audit regionFailure;
+    const bool regionTopologyReady = MakeRegions(options.recoverTerrain,&regionFailure,options.recoverTerrain);
     ReportProgress(70);
-    completed(MapGenerationStage::Regions);
     timing.Mark("assemble-regions");
     if (startingAreas_.size() != static_cast<size_t>(cfg.playerCount)) {
         Issue capacity{"starting_area_capacity"};
@@ -696,11 +959,21 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         return rejectStructure(std::move(audit));
     }
     if (!regionTopologyReady) {
-        auto audit = earlyRegionIssue.code.empty() ? AuditTerrainConnections(CaptureTerrainConnections(), "regions") : Audit{};
-        if (!earlyRegionIssue.code.empty()) audit.issues.push_back(std::move(earlyRegionIssue));
-        if (recordAuditRejection(MapGenerationStage::Regions, audit))
-            return rejectStructure(std::move(audit));
+        if (!regionFailure.HardErrors()) regionFailure = AuditTerrainConnections(CaptureTerrainConnections(), "regions");
+        if (!regionFailure.HardErrors()) regionFailure.issues.push_back({"region_assembly_unfinished"});
+        recordAuditRejection(MapGenerationStage::Regions,regionFailure);
+        return rejectStructure(std::move(regionFailure));
     }
+    if (cellPool_ != outputCells) {
+        // A rejected regional attempt can still have a draft after its
+        // native checks. Do not send a previous attempt's output to décor.
+        Audit audit;
+        audit.issues.push_back({"regional_layout_unpublished"});
+        recordAuditRejection(MapGenerationStage::Regions,audit);
+        return rejectStructure(std::move(audit));
+    }
+    layout.Release();
+    completed(MapGenerationStage::Regions);
     // Both the shore witnesses and the primary road belong to the layout.
     // Check them before starts, terrain detail and vegetation use the map.
     const bool checkSpacing = cfg.highwayDensity > 0 && !cfg.editorSelection[0];
@@ -877,39 +1150,30 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     timing.Mark("ore");
     GenerateOrganicHills();
     if (!structureIntact("organic-relief")) return rejectStructure(std::move(lostContours));
-    if (!planDry) {
-        if (!structureIntact("late-decoration", AddDecorativeTerrain()))
-            return rejectStructure(std::move(lostContours));
-    }
     GenerateOrganicHills(true);
     if (!structureIntact("decorative-relief")) return rejectStructure(std::move(lostContours));
-    // The placement proofs cover new landforms and ramps. Reopen structural
-    // joins only if relief left an actual defect, then finish native style.
+    // Decorations can expose a new seam. Check the resulting state once
+    // and invoke only the repair that has a proven defect to address.
     {
-        const auto relief = CaptureTerrainConnections();
-        const auto audit = AuditTerrainConnections(relief,nullptr);
-        if (audit.HardErrors()) RefineConnectedTiles(false,true,0,false,true);
+        auto relief = CaptureTerrainConnections();
+        auto audit = AuditTerrainConnections(relief,nullptr);
+        if (audit.HardErrors()) {
+            RefineConnectedTiles(false,true,0,false,true);
+            relief = CaptureTerrainConnections();
+            audit = Check(relief);
+        }
+        if (waterAmount_ || islandLayout) AuditWaterShoreDirection(relief,audit);
+        AuditCliffDirection(relief,audit);
+        if (audit.Count("shore_direction_length"))
+            RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
+        if (audit.Count("cliff_direction_length"))
+            RefineCliffContours(CliffContourPass::CliffDirection);
     }
-    RefineCliffContours(CliffContourPass::Finish);
-    ShapeCliffRampDirections();
-    // Survey the native shore before freezing its dry collar for the
-    // surface pass. Wet-cliff direction fits can also change cliff corners.
-    if (!planDry) {
-        const auto coast = CaptureTerrainConnections();
-        if (!ShoreStyleRuns(coast,Check(coast)).empty()) RefineConnectedTiles(true,false,0,true,true);
-    }
-    // Cliffs, bridges and scenic shoreline edits can expose new stretches.
-    // Fit those final banks while their beach and decoration are still free.
-    if (waterAmount_ || islandLayout)
-        RefineConnectedTiles(true,false,0,false,false,ShoreStyleSearch::DirectionLimit);
-    RefineCliffContours(CliffContourPass::CliffDirection);
-    // The last relief edit merges close small corners and breaks close large
-    // pairs after both direction passes, without reopening the wider search.
-    RefineCliffContours(CliffContourPass::CornerRepeats);
-    if (!structureIntact("finish-native-art")) return rejectStructure(std::move(lostContours));
+    if (!structureIntact("audit-decorated-contours")) return rejectStructure(std::move(lostContours));
     PlaceHighwayDamage();
     timing.Mark("highway-damage");
 
+    MapGenTiming::Steps surfaceTiming("surface-paint");
     auto landPlan = CaptureTerrainConnections();
     const auto beach = ShoreBeachCells(landPlan);
     EnsureShoreBeach(beach,&landPlan);
@@ -978,6 +1242,14 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     timing.Mark("prove-land-structure");
 
     auto surfaceReservations = reserved;
+    if (frozenTerrainReservations_) {
+        for (const auto& at : frozenTerrainReservations_->frames)
+            if (landPlan.cells.count(at)) surfaceReservations.insert(at);
+        for (const auto& at : frozenTerrainReservations_->elevatedDeckFloor)
+            if (landPlan.cells.count(at)) surfaceReservations.insert(at);
+        for (const auto& [at,ports] : frozenTerrainReservations_->sockets)
+            if (landPlan.cells.count(at)) surfaceReservations.insert(at);
+    }
     // Routes reserve space for movement. Flat, unoccupied route cells
     // can still carry surface art with the same movement and build costs.
     std::set<XY> groundRoutes;
@@ -985,6 +1257,7 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         const auto* cell = GetCellAt(at.first, at.second);
         if (!cell || !IsPlaceholderTile(cell) || cell->Height || cell->SlopeIndex
             || cell->OverlayTypeIndex >= 0 || occupied.count(at) || beach.count(at)
+            || IsFixedTerrainCell(at.first,at.second)
             || IsWoodBridgeLanding(at.first, at.second) || IsHighWoodBridgeClearance(at.first, at.second))
             continue;
         groundRoutes.insert(at);
@@ -1003,15 +1276,20 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
         WorkAt(at.first, at.second).Byte(69) = 1;
     RecalculateCellAttributes();
     FinishRegionPlanning();
+    surfaceTiming.Mark("reserve-beaches-and-routes");
     DiagLog("RESOURCES after structure reserved=%zu beach=%zu", surfaceReservations.size(), beach.size());
     PaintSurfacePatterns(surfaceReservations, groundRoutes);
+    surfaceTiming.Mark("surface-patterns");
     ScatterSurfaceRocks(surfaceReservations);
     DressDecorativeTerrain(surfaceReservations);
+    surfaceTiming.Mark("rocks-and-relief-detail");
     RebuildVegetation(surfaceReservations);
+    surfaceTiming.Mark("vegetation");
     PaintMineralGround(beach);
     ReportProgress(95);
     RecalculateCellAttributes();
     PruneTerrainTrees();
+    surfaceTiming.Mark("mineral-borders-and-tree-clearance");
     completed(MapGenerationStage::Surface);
     timing.Mark("surface-and-vegetation");
 
@@ -1082,9 +1360,8 @@ MapGenerationResult RandomMapGenerator::GenerateMapAttempt(const MapGenConfig& c
     timing.Mark("bridge-damage");
     RecheckLowWoodBridgeBenefits();
     timing.Mark("bridge-travel-benefits");
-    FinishNativeStraightStrips();
     if (NeedsInlandConnections()) AuditIslandConnections(CaptureTerrainConnections(), planIssues);
-    timing.Mark("straight-strip-art");
+    timing.Mark("final-inland-links");
     Cleanup();
     result.stage = MapGenerationStage::FinalAudit;
     result.audit = Done(std::move(planIssues));

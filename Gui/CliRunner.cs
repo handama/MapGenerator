@@ -13,9 +13,12 @@ namespace MapGeneratorGui
         public const string RandomChoice = "random";
         public const int DefaultTerrainWave = 50;
 
-        // Each entry represents a 20% chance.
+        // Fifteen equal outcomes give inland 60% and each island type 2/15.
         private static readonly string[] RandomLandChoices =
-            { "inland", "inland", "archipelago", "continent", "team-continent" };
+        {
+            "inland", "inland", "inland", "inland", "inland", "inland", "inland", "inland", "inland",
+            "archipelago", "archipelago", "continent", "continent", "team-continent", "team-continent"
+        };
 
         /// <summary>Densities the window rolls per map instead of using the value.</summary>
         public readonly bool[] DensityRandom = new bool[GuiSettings.DensityCount];

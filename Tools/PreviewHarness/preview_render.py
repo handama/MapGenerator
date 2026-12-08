@@ -413,6 +413,8 @@ CELL_H = 30
 
 
 def iso_origin(x, y, level):
+    # These are file coordinates. The native loader transposes them before
+    # MapRenderDraw::ScreenX projects editor coordinates using y - x.
     return (x - y) * (CELL_W // 2), (x + y) * (CELL_H // 2) - level * 15
 
 
@@ -438,9 +440,10 @@ def fit(image, max_width, max_height):
     return image.resize(size, Image.LANCZOS)
 
 
-def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), starting_areas=(), show_resources=False):
+def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), starting_areas=(), show_resources=False,
+               cliff_direction_runs=()):
     """Draw cell annotations on top of the rendered art (scaled with the image)."""
-    if not marks and not audit_points and not starting_areas and not show_resources:
+    if not marks and not audit_points and not starting_areas and not show_resources and not cliff_direction_runs:
         return image
     scale = image.width / float(base_width)
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
@@ -521,11 +524,30 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), star
     for ring in rings:
         red_ring = (ring[0] + 2, ring[1] + 2, ring[2] - 2, ring[3] - 2)
         draw.ellipse(red_ring, outline=(255, 63, 79, 255), width=stroke)
+    for run in cliff_direction_runs:
+        # The audit exports half-cell XY coordinates. The wall and actual
+        # tread are compared on the same plane, two levels above the foot.
+        def point(half_cell):
+            x, y = half_cell
+            ox, oy = iso_origin(x / 2, y / 2, run["datum"] + 2)
+            return ((ox - left + CELL_W / 2) * scale, (oy - top + CELL_H / 2) * scale)
+
+        segments = [(point(step["from"]), point(step["to"]),
+                     (74, 231, 255, 255) if step["ramp"] else (255, 195, 64, 255))
+                    for step in run["half_cell_steps"]]
+        for start, end, _ in segments:
+            draw.line((start, end), fill=(14, 20, 23, 255), width=stroke + 6)
+        for start, end, colour in segments:
+            draw.line((start, end), fill=colour, width=stroke)
+        for x, y in (segments[0][0], segments[-1][1]):
+            dot = max(5, stroke)
+            draw.ellipse((x-dot, y-dot, x+dot, y+dot), fill=(255, 255, 255), outline=(14, 20, 23), width=2)
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
 def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, marks=None,
-               audit_points=(), starting_areas=(), show_resources=False, *, frame_mode=True):
+               audit_points=(), starting_areas=(), show_resources=False, *, frame_mode=True,
+               bounds=None, cliff_direction_runs=()):
     # `_title` is deliberately unused: the picture is the map alone, without a
     # caption bar. The seed and settings are shown by whoever displays it.
     layers = []
@@ -559,10 +581,13 @@ def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, 
     if not layers:
         raise SystemExit("no TMP layers could be rendered (all assets missing?)")
     layers.extend(decks)
-    left = min(item[2] for item in layers)
-    top = min(item[3] for item in layers)
-    right = max(item[2] + item[0].width for item in layers)
-    bottom = max(item[3] + item[0].height for item in layers)
+    if bounds is None:
+        left = min(item[2] for item in layers)
+        top = min(item[3] for item in layers)
+        right = max(item[2] + item[0].width for item in layers)
+        bottom = max(item[3] + item[0].height for item in layers)
+    else:
+        left, top, right, bottom = bounds
     image = Image.new("RGB", (max(1, right - left), max(1, bottom - top)), (28, 34, 38))
     for picture, mask, px, py in layers:
         image.paste(picture, (px - left, py - top), mask)
@@ -571,7 +596,8 @@ def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, 
         image = image.resize((image.width * 2, image.height * 2), Image.LANCZOS)
     else:
         image = fit(image, max_width, max_height)
-    image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points, starting_areas, show_resources)
+    image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points, starting_areas, show_resources,
+                       cliff_direction_runs)
     return image, skipped
 
 
@@ -698,10 +724,25 @@ def main(argv=None):
                         help="classification report path (default depends on --mode)")
     parser.add_argument("--mark", action="append", default=[],
                         help="LABEL:RRGGBB:x1,y1;x2,y2 ... annotate cells on the real art")
+    parser.add_argument("--cliff-direction-runs", type=Path, help="draw the measured segments from CheckTerrain.py's JSON")
+    parser.add_argument("--cliff-direction-at", type=str, help="select one measured run by its x,y audit coordinate")
     parser.add_argument("--mode", choices=("framework", "normal"), default="framework",
                         help="framework art (fa2extra overlay + NewMarbleMadness + HeightBase/"
                              "MMRampBase, default) or the ordinary theatre art (normal)")
     args = parser.parse_args(argv)
+    cliff_runs = []
+    if args.cliff_direction_runs:
+        cliff_runs = json.loads(args.cliff_direction_runs.read_text(encoding="utf-8"))
+        if args.cliff_direction_at:
+            try:
+                x, y = map(int, args.cliff_direction_at.split(","))
+            except ValueError:
+                parser.error("--cliff-direction-at expects x,y")
+            cliff_runs = [run for run in cliff_runs if run["at"] == [x, y]]
+            if not cliff_runs:
+                parser.error("no measured cliff run at that coordinate")
+    elif args.cliff_direction_at:
+        parser.error("--cliff-direction-at requires --cliff-direction-runs")
 
     state = args.state.resolve()
     width, height, base, cells = read_state(state)
@@ -845,7 +886,8 @@ def main(argv=None):
     art, skipped = render_art(frame, cells, title, args.max_width, args.max_height,
                               missing, crop, marks=marks, audit_points=audit_points,
                               starting_areas=info.get("starting_areas", ()) if args.show_start_areas else (),
-                              show_resources=args.show_start_areas, frame_mode=args.mode == "framework")
+                              show_resources=args.show_start_areas, frame_mode=args.mode == "framework",
+                              cliff_direction_runs=cliff_runs)
     art.save(png)
     print(f"art       {png}  ({art.width}x{art.height}, {len(cells)} cells, {skipped} cells without TMP)")
 

@@ -24,3 +24,15 @@
 ## 自动生成的干崖接头反例
 
 `3265758597-buried-terminal.state` 取自 `0021-seed-3265758597` 首次区域布局 `ReseedRegions` 之后、普通墙面铺设之前的 49 格窗口。它保留原坐标、原生图块、子格、标高和坡索引。R07 的外端 `(268,267)` 指向东侧同一高面，崖底标高为 4，窗内找不到可接的墙脚。`DryRampTerminalFoundation` 用此窗口验证上游试放会拒绝此接头，并在原生端口旁恢复可用的低面后验证合法正例。
+
+`3154650308-prefab-handoff.state` 保存该地图首轮定稿公路后、首次普通铺崖前的 29×31 格窗口。R01 西向端口 `(193,170)` 的相邻裸地原为 4 级。`PavedRampContourHandoff` 同时重放原窗口和仅把这格设为 0 级的变体。它检查坡翼先接回高程边，下一块普通崖在预留处接上，固定公路和坡翼子格保持原样。
+
+`3154650308-stacked-handoff.state` 来自同一份铺装前高程，保存 R05 三层地面和两条崖线交会的窗口。R05 的西向接口是 `(193,142)`，崖底为 4，接口旁两格仍是 0 级。`PavedRampContourHandoff` 用原样窗口验证一层崖线先向外接续，二层坡翼在普通铺崖前接上，随后普通铺装保留两层崖线及固定公路。
+
+`3154650308-offset-paved-return.state` 来自该地图内部布局 `657344578` 的 `r2` 公路定稿快照，截取 X 247～282、Y 131～165。R04 翼端 `(263,147)` 朝北，接续格 `(263,146)`。旧方案接向 `(266,147)` 的第一段干崖需要占用 R04 的原生低脚。`PavedRampOffsetReturn` 分别检查固定坡翼本身、下层留给接续崖片的格子、上层崖片避让和普通铺装后的接缝。
+
+`3154650308-raised-walking-socket.state` 来自同一阶段，截取 X 220～250、Y 90～120 的 961 格。R07 东向端口 `(234,105)` 的基准标高是 4，下一个裸地格 `(235,105)` 是 8 级高地。`RaisedWalkingRampSocket` 直接通过 `PlaceCliffs` 验证步行坡翼能接回原生崖线，并保住坡翼子格和外侧已选的接续片。 [测试前后框架图](../../../Release/WalkingCrestSuccessorCapture/walking-socket-comparison.jpg)
+
+`1982091225-short-pending-cliff-join.state` 来自内陆湖图的首份高程布局 `43400882`，截取 X 324～337、Y 177～192 的 224 格。此时步行坡已试放，普通崖片尚未铺。R03 坡翼 `(326,183)` 的 +2 格心 `(327,183)` 与另一处坡翼的 `(330,188)` 后来被原生崖片接成 9.12 格。`PendingNativeCliffRampSpacing` 验证仅检查已铺图块还看不到冲突，按真实端口预验未铺的短崖线时可以发现它。 [原始阶段快照和失败现场](../../../Release/PitHeightCurrentQA/CliffArcQA/pending-native-join/lake-1982091225/)
+
+`1016397180-pending-attached-wall.state` 来自群岛首份布局 `915091661` 的普通崖铺装前快照，截取 X 152～173、Y 215～235 的 462 格。列依次为 `x y tile sub level ramp locked`。两个坡翼各连着一片普通崖，崖片之间仍开口。后来在 `(164,229)` 换入完整的双格崖片，两处 +2 坡口格心 `(164,226)`、`(161,230)` 就沿崖相隔约 6.71 格。`PendingAttachedCliffRampSpacing` 检查此短连接能在施工前被发现，并用锁定两片旧崖的变体验证预检尊重既有占位。 [原始快照与首份布局回读](../../../Release/PitHeightCurrentQA/PendingAttachedCliffQA/archipelago-1016397180/)
