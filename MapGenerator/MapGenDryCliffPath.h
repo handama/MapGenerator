@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "MapGenConnections.h"
+#include "MapGenContourReturn.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -75,28 +76,19 @@ namespace MapGenConnections
                                    int depthLimit, Fits fits)
     {
         constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
-        DryCliffGuide distance;
-        distance.reserve(static_cast<size_t>(1+8*std::clamp(depthLimit,0,128)));
-        struct Frontier { MicroCliffEnd port; int cost; };
-        std::vector<Frontier> queue{{goal,0}};
-        distance.emplace(DryCliffPortKey(goal), 0);
-        for (size_t i = 0; i < queue.size(); ++i) {
-            const auto [at,cost] = queue[i];
-            if (cost >= depthLimit) continue;
+        MapGenContours::ContourReturn<MicroCliffEnd,DryCliffKey,DryCliffPortHash> guide;
+        guide.Reserve(static_cast<size_t>(1+8*std::clamp(depthLimit,0,128)));
+        guide.Seed(DryCliffPortKey(goal),goal);
+        guide.Extend(depthLimit,[&](MicroCliffEnd at,const auto& visit) {
             for (const auto& turn : palette.Before(at)) {
                 const int x = at.x + dx[at.dir] - turn.exit.x, y = at.y + dy[at.dir] - turn.exit.y;
                 auto before = turn.entry;
                 before.x += x;
                 before.y += y;
-                const auto key = DryCliffPortKey(before);
-                // The reverse search visits each port at its shortest
-                // distance. A second footprint cannot improve that guide.
-                if (distance.count(key) || !fits(turn.slot, x, y)) continue;
-                distance.emplace(key, cost + 1);
-                queue.push_back({before,cost+1});
+                visit(DryCliffPortKey(before),before,[&] { return fits(turn.slot,x,y); });
             }
-        }
-        return distance;
+        });
+        return std::move(guide).TakeDistances();
     }
 
     template<class Links, class Fits>

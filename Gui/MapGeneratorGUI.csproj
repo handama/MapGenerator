@@ -7,12 +7,9 @@
     (the last framework version that supports it) with the ordinary system
     colours and system font: no custom theme.
 
-    It owns no generator code. Pressing 生成 starts MapGeneratorCli.exe from the
-    same folder, once per map, and reads that tool's line protocol.
-
-    Release folder holds exactly two executables:
-      MapGeneratorCli.exe
-      MapGeneratorGUI.exe
+    It owns no generator code. Pressing 生成 starts the selected CLI and
+    reads its line protocol. The independently built NewGeneratorCli.exe
+    produces maps that MapGeneratorCli.exe can render in a separate process.
   -->
   <PropertyGroup>
     <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>

@@ -1,0 +1,87 @@
+#include "BoundaryRules.h"
+
+#include <cmath>
+#include <limits>
+
+namespace NewGenerator
+{
+double CurveWave::MultiplierAt(Point at) const
+{
+    int nearest=sampleReach ? sampleReach*sampleReach+1 : std::numeric_limits<int>::max();
+    double scale=multiplier;
+    for (const auto& sample : samples) {
+        const auto delta=sample.at-at;
+        const int distance=delta.x*delta.x+delta.y*delta.y;
+        if (distance<nearest) {
+            nearest=distance;
+            scale=sample.multiplier;
+        }
+    }
+    return scale;
+}
+
+int CurveShapingRules::StyleOffset(double wave) const
+{
+    return static_cast<int>(std::lround(std::lerp(static_cast<double>(minimumOffset),static_cast<double>(maximumOffset),wave/100.)));
+}
+
+int BoundaryProfile::EditLayer(const Contour& contour,int level,int waterOwner) const
+{
+    if (heightStep) return (level-contour.low)/heightStep;
+    if (level!=contour.low) return LeftLayer-1;
+    if (!waterOwner) return RightLayer;
+    return waterOwner==static_cast<int>(contour.waterRegion) ? LeftLayer : RightLayer+1;
+}
+
+int BoundaryProfile::SurfaceLayer(const Contour& contour,BoundarySurfaceCell cell) const
+{
+    const int side=AdjacentSide(contour,cell);
+    return SurfaceForSide(contour,side)==cell ? side : -1;
+}
+
+int BoundaryProfile::AdjacentSide(const Contour& contour,BoundarySurfaceCell cell) const
+{
+    return (heightStep ? cell.level<=contour.low : cell.waterOwner!=0) ? LeftLayer : RightLayer;
+}
+
+int BoundaryProfile::FrameSide(const CliffFrame& frame) const
+{
+    return (heightStep ? !frame.elevation : WetShoreFrame(frame)) ? LeftLayer : RightLayer;
+}
+
+std::optional<int> BoundaryProfile::ContactSide(const CliffShape& shape,const CliffFrame& frame,Point origin,
+    Point near,int direction) const
+{
+    if (frame.slope) return {};
+    if (matchFrameMaterial) return frame.CoversDrySide(direction) ? RightLayer : FrameSide(frame);
+    const int side=SideOfCliff(shape,origin,near);
+    if (side<0) return LeftLayer;
+    if (side>0 && FrameSide(frame)==RightLayer) return RightLayer;
+    return {};
+}
+
+BoundarySurfaceCell BoundaryProfile::SurfaceForSide(const Contour& contour,int side) const
+{
+    return {contour.low+heightStep*side,fillWater[side] ? static_cast<int>(contour.waterRegion) : 0};
+}
+
+BoundaryFill BoundaryProfile::MakeFill(const Contour& contour,int waterTile) const
+{
+    BoundaryFill fill;
+    for (const auto side : {LeftLayer,RightLayer}) {
+        const auto surface=SurfaceForSide(contour,side);
+        fill[side]={surface.level,surface.waterOwner,fillWater[side] ? waterTile : 0};
+    }
+    return fill;
+}
+
+const BoundaryProfile& ProfileFor(const Contour& contour)
+{
+    constexpr int minimumStyleOffset=1, maximumStyleOffset=8;
+    static constexpr BoundaryProfile cliff{BoundaryFamily::Cliff,{2,3,minimumStyleOffset,maximumStyleOffset,false},
+        false,false,-1,4,false,true,false,{false,false}};
+    static constexpr BoundaryProfile shore{BoundaryFamily::Shore,{3,2,minimumStyleOffset,maximumStyleOffset,true},
+        true,true,BoundaryProfile::LeftLayer,0,true,false,true,{true,false}};
+    return contour.waterRegion ? shore : cliff;
+}
+}

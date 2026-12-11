@@ -3072,18 +3072,14 @@ namespace
         // terminals. The forward walk adds the exact placed TMP footprints.
         // The guide can be reused whenever the destination and reservations
         // match, even as backtracking replaces the tiles along the shore.
-        struct ReturnSearch {
-            std::unordered_map<Key,int,CoastalPortHash> distances;
-            std::deque<std::pair<Port, int>> frontier;
-        };
+        using ReturnSearch = MapGenContours::ContourReturn<Port,Key,CoastalPortHash>;
         std::map<std::pair<Key, uint64_t>, ReturnSearch> returns;
         std::map<uint64_t, ReturnSearch> backReturns;
         const auto shoreReturn = [&](const Port& target, bool toBack, uint64_t otherTerminals) -> ReturnSearch& {
             auto& search = toBack ? backReturns[otherTerminals] : returns[{KeyOf(target), otherTerminals}];
-            if (!search.distances.empty()) return search;
+            if (!search.Empty()) return search;
             const auto startAt = [&](const Port& port) {
-                if (search.distances.emplace(KeyOf(port),0).second)
-                    search.frontier.emplace_back(Across(port),0);
+                search.Seed(KeyOf(port),Across(port));
             };
             if (!toBack) startAt(target);
             if (toBack || (!headlandFit && !bentBank))
@@ -3091,32 +3087,18 @@ namespace
             return search;
         };
         const auto stepsLeft = [&](ReturnSearch& search, const Port& start, int limit, uint64_t otherTerminals) {
-            const auto wanted = KeyOf(start);
-            const auto known = search.distances.find(wanted);
-            if (known != search.distances.end()) return known->second <= limit ? known->second : -1;
-            if (search.frontier.empty() || search.frontier.front().second >= limit) return -1;
-            // Breadth-first distance is exact when a port first enters the
-            // guide. Extend only as far as this forward choice requires.
-            CoastTiming::Step guideTiming(options.timing, ShoreReturnGuide);
-            const size_t previousSize = search.distances.size();
-            int reached = -1;
-            const auto add = [&](const Port& port, int depth) {
-                const auto key = KeyOf(port);
-                if (search.distances.emplace(key, depth).second) {
-                    search.frontier.emplace_back(Across(port), depth);
-                    if (key == wanted) reached = depth;
+            const size_t previousSize = search.Size();
+            std::optional<CoastTiming::Step> guideTiming;
+            const int distance = search.StepsLeft(KeyOf(start),limit,[&](const Port& cursor,const auto& visit) {
+                if (!guideTiming) guideTiming.emplace(options.timing, ShoreReturnGuide);
+                for (const auto& choice : choicesAt(cursor)) {
+                    visit(KeyOf(Across(choice.next)),choice.next,[&] {
+                        return !otherTerminals || available(choice,otherTerminals,false);
+                    });
                 }
-            };
-            while (reached < 0 && !search.frontier.empty() && search.frontier.front().second < limit) {
-                const auto step = search.frontier.front();
-                search.frontier.pop_front();
-                for (const auto& choice : choicesAt(step.first)) {
-                    if (otherTerminals && !available(choice, otherTerminals, false)) continue;
-                    add(Across(choice.next), step.second + 1);
-                }
-            }
-            if (options.work) options.work->guidePorts += search.distances.size() - previousSize;
-            return reached;
+            });
+            if (options.work) options.work->guidePorts += search.Size() - previousSize;
+            return distance;
         };
         const auto pair=[&](auto&& self)->bool {
             CoastTiming::Step pairTiming(options.timing, ShoreSearch);

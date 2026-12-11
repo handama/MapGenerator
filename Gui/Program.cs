@@ -22,12 +22,13 @@ namespace MapGeneratorGui
             // Headless check used by the build: generate one map through the CLI
             // without opening a window, then write selftest.json. The window never
             // calls this; it exists so a packaged build can be verified.
-            if (args.Length > 0 && args[0] == "--selftest")
+            if (args.Length > 0 && (args[0] == "--selftest" || args[0] == "--selftest-new"))
             {
                 var folder = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "rmg_gui_selftest");
                 var settings = GuiSettings.Load(GuiSettings.DefaultPath);
                 return SelfTest.Run(Path.GetFullPath(folder), args.Length > 2 ? args[2] : settings.EditorDirectory,
-                                    args.Length > 3 ? args[3] : settings.GameDirectory, settings.RenderFormat);
+                                    args.Length > 3 ? args[3] : settings.GameDirectory, settings.RenderFormat,
+                                    args[0] == "--selftest-new");
             }
 
             // Layout diagnostics: build the window, lay it out and write the
@@ -124,12 +125,14 @@ namespace MapGeneratorGui
 
     internal static class SelfTest
     {
-        public static int Run(string folder, string editorDirectory, string gameDirectory, string renderFormat)
+        public static int Run(string folder, string editorDirectory, string gameDirectory, string renderFormat,
+                              bool useNewGenerator)
         {
             // The self test places its own outputs; it must not touch the INI.
             MainForm.ConfigEnabled = false;
             var settings = new MapSettings
             {
+                UseNewGenerator = useNewGenerator,
                 EditorDirectory = editorDirectory,
                 GameDirectory = gameDirectory,
                 RenderFormat = renderFormat,
@@ -141,13 +144,23 @@ namespace MapGeneratorGui
                 Slopes = 60,
                 Roads = 20
             };
+            if (useNewGenerator)
+            {
+                settings.Width = 200;
+                settings.Height = 200;
+                settings.Cliffs = 100;
+                settings.Highways = 80;
+                settings.Land = "archipelago";
+                settings.Theater = "snow";
+                settings.FullMap = true;
+            }
             const int seed = 1689300408;
             var log = new StringBuilder();
             var outcome = CliRunner.Run(folder, "0001-seed-" + seed, seed, settings, null, log,
                                         System.Threading.CancellationToken.None);
             var report = new StringBuilder();
             report.Append("{\n");
-            report.Append("  \"cli\": ").Append(Quote(Paths.CliExecutable)).Append(",\n");
+            report.Append("  \"cli\": ").Append(Quote(Paths.GeneratorExecutable(useNewGenerator))).Append(",\n");
             report.Append("  \"editor\": ").Append(Quote(editorDirectory)).Append(",\n");
             report.Append("  \"game\": ").Append(Quote(gameDirectory)).Append(",\n");
             report.Append("  \"seed\": ").Append(seed).Append(",\n");
@@ -162,12 +175,13 @@ namespace MapGeneratorGui
             // Drive the window once, so the batch table and the parameter line
             // are part of the self test too.
             var window = "{\"ran\": false}";
+            var windowPassed = false;
             if (Directory.Exists(editorDirectory) && Directory.Exists(gameDirectory))
                 using (var form = new MainForm())
                 {
                     form.Show();
                     Application.DoEvents();
-                    window = form.SelfTestBatch(Path.Combine(folder, "window"), settings);
+                    window = form.SelfTestBatch(Path.Combine(folder, "window"), settings, out windowPassed);
                     form.Close();
                 }
             report.Append("  \"window\": ").Append(window).Append("\n");
@@ -176,7 +190,8 @@ namespace MapGeneratorGui
             File.WriteAllText(Path.Combine(folder, "selftest.json"), report.ToString(), new UTF8Encoding(false));
             // Same log the window writes per map: progress records are dropped.
             File.WriteAllText(Path.Combine(folder, "generate.log"), log.ToString(), new UTF8Encoding(false));
-            return outcome.Succeeded && File.Exists(outcome.RenderFile) ? 0 : 1;
+            return outcome.Succeeded && File.Exists(outcome.RenderFile)
+                && (!useNewGenerator || (windowPassed && outcome.RampCount > 0)) ? 0 : 1;
         }
 
         internal static string Quote(string text)

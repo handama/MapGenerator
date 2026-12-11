@@ -17,6 +17,8 @@
 #include "MapGenBridgeTiles.h"
 #include "MapGenDiag.h"
 
+namespace MapGenContours { class ContourPlan; }
+
 // ============================================================================
 // Shared numeric helpers (used by MapGen.cpp and MapGenRiver.cpp)
 //
@@ -3418,6 +3420,8 @@ private:
     // The pre-ramp height field supplies the provisional cliff rim used
     // to distribute optional openings before its native tiles exist.
     std::vector<uint8_t> rampBoundaryLevels_;
+    std::shared_ptr<const MapGenContours::ContourPlan> rampBoundaryContours_;
+    void CaptureRampBoundaryContours();
     struct RampCellBackup {MapCell cell;WorkCell work;};
     struct RampTransaction {
         int x,y,level;

@@ -149,6 +149,7 @@
     <ClInclude Include="MapGenDiag.h" />
     <ClInclude Include="MapGenControls.h" />
     <ClInclude Include="MapGenConnectionAudit.h" />
+    <ClInclude Include="MapLocalSize.h" />
     <ClInclude Include="MapGenConnections.h" />
     <ClInclude Include="MapGenStateDump.h" />
     <ClInclude Include="MapGenTiming.h" />

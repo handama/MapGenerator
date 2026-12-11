@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{11C79F1D-7558-472D-9B43-06CDD85BE1DB}</ProjectGuid>
+    <RootNamespace>NewGenerator</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>NewGeneratorCli</TargetName>
+    <OutDir>$(MSBuildThisFileDirectory)..\Release\NewGenerator\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(OutDir)obj\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="Main.cpp" />
+    <ClCompile Include="HeightField.cpp" />
+    <ClCompile Include="ContourSolver.cpp" />
+    <ClCompile Include="ContourEdit.cpp" />
+    <ClCompile Include="CurveConnections.cpp" />
+    <ClCompile Include="RampPlan.cpp" />
+    <ClCompile Include="MapFile.cpp" />
+    <ClCompile Include="RiverCourse.cpp" />
+    <ClCompile Include="WaterPlan.cpp" />
+    <ClCompile Include="WaterBridgePlan.cpp" />
+    <ClCompile Include="TerrainRules\BoundaryRules.cpp" />
+    <ClCompile Include="TerrainRules\CliffRules.cpp" />
+    <ClCompile Include="TerrainRules\RampGeometry.cpp" />
+    <ClCompile Include="TerrainRules\ShoreBeach.cpp" />
+    <ClCompile Include="TerrainRules\BoundaryWindows.cpp" />
+    <ClCompile Include="TerrainRules\WalkConnectivity.cpp" />
+    <ClInclude Include="HeightField.h" />
+    <ClInclude Include="..\MapGenerator\MapLocalSize.h" />
+    <ClInclude Include="ContourSolver.h" />
+    <ClInclude Include="ContourEdit.h" />
+    <ClInclude Include="CurveConnections.h" />
+    <ClInclude Include="ContourHistory.h" />
+    <ClInclude Include="RampPlan.h" />
+    <ClInclude Include="MapFile.h" />
+    <ClInclude Include="RiverCourse.h" />
+    <ClInclude Include="WaterPlan.h" />
+    <ClInclude Include="WaterBridgePlan.h" />
+    <ClInclude Include="TerrainRules\BoundaryRules.h" />
+    <ClInclude Include="TerrainRules\CliffRules.h" />
+    <ClInclude Include="TerrainRules\RampGeometry.h" />
+    <ClInclude Include="TerrainRules\ShoreBeach.h" />
+    <ClInclude Include="TerrainRules\BoundaryWindows.h" />
+    <ClInclude Include="TerrainRules\WalkConnectivity.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -747,6 +747,7 @@ bool RandomMapGenerator::GenerateMapBody(const MapGenConfig& cfg)
     cliffStamps_.clear();
     placedRamps_.clear();
     rampBoundaryLevels_.clear();
+    rampBoundaryContours_.reset();
     rampTransactions_.clear();beforeCliffs_.clear();beforeCliffDecor_.clear();
     treeShoreDistance_.clear();
     hillFlatLevels_.clear();

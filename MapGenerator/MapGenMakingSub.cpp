@@ -1014,13 +1014,8 @@ bool RandomMapGenerator::ReseedRegions(bool prepareCliffHeights, RegionalContour
             timing.Mark("structural-plateau-water");
             // Water-stage anchors constrain the grade on both sides of their future joints.
             if (regionalLayoutDraft_) RegisterFixedTerrain();
-            rampBoundaryLevels_.assign(GetWorkCellCount(),0xff);
-            CellIterator gradeGround;
-            gradeGround.Reset(cellSlots_,size_.mapWidth,slotStride_);
-            while (const auto* cell = gradeGround.Next()) {
-                const auto at = static_cast<uint32_t>(cell->MapCoords);
-                rampBoundaryLevels_[(at&0xffff)+side*(at>>16)] = cell->Level;
-            }
+            CaptureRampBoundaryContours();
+            timing.Mark("trace-planned-contours");
 #if RMG_DEV || defined(RMG_RELEASE_TIMING)
             const auto capturePlan = [&](const wchar_t* stage) {
                 if (!GetEnvironmentVariableA("RMG_CAPTURE_PIPELINE", nullptr, 0)) return;

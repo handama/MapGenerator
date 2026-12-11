@@ -451,6 +451,7 @@ struct TerrainConnectionTool
         MapGenConnections::AuditBridgeRepairHuts(scene, result);
         MapGenConnections::AuditCliffStyle(scene, result);
         MapGenConnections::AuditShoreStyle(scene, result);
+        MapGenConnections::AuditMacroTerrain(scene, result);
         MapGenConnections::AuditShoreCoverage(scene, result);
         MapGenConnections::AuditWaterShoreDirection(scene, result);
         MapGenConnections::AuditCliffDirection(scene,result);

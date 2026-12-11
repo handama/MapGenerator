@@ -7,6 +7,7 @@
 #include "MapGenHillSurface.h"
 #include "MapGenPathStyle.h"
 #include "MapGenMacroContour.h"
+#include "MapGenMacroTerrain.h"
 #include "MapGenRoadConnections.h"
 #include "MapGenWoodBridges.h"
 #include "MapGenHighwayGeometry.h"
@@ -3349,6 +3350,23 @@ namespace MapGenConnections
             scene.cells.at(at).tile, -1, 4, area, -1, false});
     }
 
+    void AuditMacroTerrain(const Snapshot& scene,Audit& audit)
+    {
+        for (const auto domain : {Domain::Cliff,Domain::Shore})
+            WalkNativeContours(scene,audit,domain,[&](const auto& line,const auto&,const auto&,const auto&,bool closed) {
+                auto path=line;
+                MapGenMacroTerrain::OrderNativePath(path,closed);
+                for (const auto& reach : MapGenMacroTerrain::Scan(path,closed)) {
+                    const auto& point=path[(reach.first+(reach.last-reach.first)/2)%(path.size()-1)];
+                    const int x=static_cast<int>(std::lround(point.first)), y=static_cast<int>(std::lround(point.second));
+                    const auto cell=scene.cells.find({x,y});
+                    audit.issues.push_back({domain==Domain::Shore ? "shore_macro_monotony" : "cliff_macro_monotony",
+                        x,y,cell==scene.cells.end() ? -1 : cell->second.tile,-1,MapGenMacroTerrain::MaximumSimpleReach,
+                        static_cast<int>(std::ceil(reach.length)),-1,true});
+                }
+            },nullptr,false,true,false);
+    }
+
     static std::vector<ShoreStyleRun> TraceShoreStyle(const Snapshot& scene, const Audit& audit,
         const MapGenPathStyle::ContourStyleLimits& limits)
     {
@@ -3719,16 +3737,19 @@ namespace MapGenConnections
         AuditStripArt(scene,audit,Domain::Shore,"shore_strip_repeat");
     }
 
+    enum class CliffPocketSide { Low, High };
+
     // The caller may remember failed floods for this immutable snapshot.
     // Every recorded cell is on the same flat, connected ground plane.
     static int TraceEnclosedCliffGroundPlane(const Snapshot& scene, XY at, std::vector<XY>& group,
-        const std::vector<uint8_t>* rejected = nullptr)
+        CliffPocketSide side, const std::vector<uint8_t>* rejected = nullptr)
     {
         group.clear();
         const auto ground=scene.cells.find(at);
+        const bool upper=side==CliffPocketSide::High;
         if(ground==scene.cells.end() || ground->second.ramp || CellKind(scene,ground->second)!=Kind::Ground
-            || ground->second.level<4)return -1;
-        const int top=ground->second.level,datum=top-4;
+            || (!upper && ground->second.level<4))return -1;
+        const int current=ground->second.level,datum=upper ? current : current-4;
         group.push_back(at);
         // A valid pocket spans at most seven cells in either direction.
         // Use its bounded coordinate window to track visits without allocating
@@ -3742,7 +3763,7 @@ namespace MapGenConnections
             const XY xy{group[n].first+dx[d],group[n].second+dy[d]};
             const auto c=scene.cells.find(xy);if(c==scene.cells.end())return -1;
             if(CellKind(scene,c->second)==Kind::Ground) {
-                if(c->second.ramp || c->second.level!=top)return -1;
+                if(c->second.ramp || c->second.level!=current)return -1;
                 if (rejected && (*rejected)[c - scene.cells.begin()]) return -1;
                 const unsigned x=xy.first-at.first+Reach,y=xy.second-at.second+Reach;
                 if (x >= Side || y >= Side) return -1;
@@ -3762,11 +3783,12 @@ namespace MapGenConnections
             // A coastline can bound the same low pocket. It must expose an
             // actual lower water/sand frame, never an elevated walkable exit.
             if(shape.kind==Kind::Water || shape.kind==Kind::Shore) {
-                if(!frame || c->second.ramp || c->second.level!=datum)return -1;
+                if(upper || !frame || c->second.ramp || c->second.level!=datum)return -1;
                 continue;
             }
             if(shape.kind!=Kind::Cliff && shape.kind!=Kind::WaterCliff)return -1;
             if(!frame || shape.ports.size()!=2)return -1;
+            if(upper && (frame->z!=4 || frame->ramp))return -1;
             const int x=c->first.first-frame->x,y=c->first.second-frame->y,z=c->second.level-frame->z;
             if(z!=datum)return -1;
             const bool first=seen.emplace(x,y,shape.tile).second;
@@ -3781,9 +3803,11 @@ namespace MapGenConnections
             const double vx=x+b.x+.5*dx[b.dir]-ax,vy=y+b.y+.5*dy[b.dir]-ay;
             const int hx=a.dir%2?0:(a.side==1?-1:1),hy=a.dir%2?(a.side==1?-1:1):0;
             const double high=vx*hy-vy*hx,cross=vx*(edge.first.second-ay)-vy*(edge.first.first-ax);
-            if(std::abs(high)<1e-6 || cross*high>=-1e-6)return -1;
+            const double interior=cross*high;
+            if(upper ? interior<=1e-6 : interior>=-1e-6)return -1;
             if(first)backs+=a.side==2 && b.side==2;
         }
+        if(upper)return seen.size()>=2 ? datum+4 : -1;
         if(backs<2 || seen.size()<3)return -1;
         return datum;
     }
@@ -3791,7 +3815,7 @@ namespace MapGenConnections
     int EnclosedCliffGroundPlane(const Snapshot& scene, XY at, std::vector<XY>* enclosed)
     {
         std::vector<XY> group;
-        const int low = TraceEnclosedCliffGroundPlane(scene, at, group);
+        const int low = TraceEnclosedCliffGroundPlane(scene, at, group, CliffPocketSide::Low);
         if (enclosed) {
             if (low < 0) enclosed->clear();
             else *enclosed = std::move(group);
@@ -4259,7 +4283,16 @@ namespace MapGenConnections
                 const auto& a=s.ports[incoming];const auto& b=s.ports[incoming^1];
                 const int ax=2*(p.x+a.x)+dx[a.dir],ay=2*(p.y+a.y)+dy[a.dir];
                 const int bx=2*(p.x+b.x)+dx[b.dir],by=2*(p.y+b.y)+dy[b.dir];
-                polygon.emplace_back(ax,ay);polygon.emplace_back(bx,by);
+                polygon.emplace_back(ax,ay);
+                const auto trace=LandmarkTrace(s);
+                if(trace.count) {
+                    const bool forward=trace.points[0]==XY{ax-2*p.x,ay-2*p.y};
+                    for(size_t n=1;n+1<trace.count;++n) {
+                        const auto [x,y]=trace.points[forward?n:trace.count-1-n];
+                        polygon.emplace_back(2*p.x+x,2*p.y+y);
+                    }
+                }
+                polygon.emplace_back(bx,by);
                 const int nx=a.dir%2?0:(a.side==1?-1:1),ny=a.dir%2?(a.side==1?-1:1):0;
                 const int cross=(bx-ax)*ny-(by-ay)*nx;
                 if(!cross || (drySign && drySign*cross<0))consistent=false;else drySign=cross;
@@ -4281,6 +4314,17 @@ namespace MapGenConnections
             }
             // A pond has its dry side outside; an island has it inside.
             if(area*drySign<=0)continue;
+            const auto onDryInterior=[&](XY at) {
+                const double x=2.*at.first,y=2.*at.second;
+                bool inside=false;
+                for(size_t n=0;n<polygon.size();++n) {
+                    const auto [ax,ay]=polygon[n];
+                    const auto [bx,by]=polygon[(n+1)%polygon.size()];
+                    if ((ay>y)==(by>y)) continue;
+                    if (x<ax+(y-ay)*(bx-ax)/(by-ay)) inside=!inside;
+                }
+                return inside;
+            };
             bool wetSupport=false,uncertain=false;std::set<XY> dryWitnesses;
             int dryRuns=0;std::set<std::tuple<int,int,int>> dryPieces;
             for(const auto& p:group) {
@@ -4290,7 +4334,7 @@ namespace MapGenConnections
                     return false;
                 };
                 const auto inspect=[&](int x,int y) {
-                    const XY at{p.x+x,p.y+y};if(footprint.count(at))return false;
+                    const XY at{p.x+x,p.y+y};if(footprint.count(at) || onDryInterior(at))return false;
                     const auto c=scene.cells.find(at);if(c==scene.cells.end() || c->second.level!=p.datum || c->second.ramp){uncertain=true;return false;}
                     const auto art=scene.shapes.find(c->second.tile);
                     if(art==scene.shapes.end()){dryWitnesses.insert(at);return true;}
@@ -5472,26 +5516,32 @@ namespace MapGenConnections
         // Ordinary hills are handled separately through their slope corners.
         std::map<XY,int> groundPlanes;
         std::vector<XY> groundGroup;
-        std::vector<uint8_t> rejectedGround(cells.size());
+        std::vector<uint8_t> rejectedLow(cells.size()),rejectedHigh(cells.size());
         for (auto cell = cells.begin(); cell != cells.end(); ++cell) {
             const auto& entry = *cell;
             const auto& c = entry.second;
-            if (c.ramp || c.level < 4 || rejectedGround[cell - cells.begin()]
-                || cellKind(c) != Kind::Ground || groundPlanes.count(entry.first)) continue;
+            if (c.ramp || cellKind(c) != Kind::Ground || groundPlanes.count(entry.first)) continue;
             // Every bounded grid component has a corner. Start only there,
             // rather than flooding ordinary plateau interiors on each audit.
             int boundary=0;
+            bool raisedCliff=false;
             for(int d=0;d<4;++d) {
                 const auto n=cells.find({entry.first.first+dx[d],entry.first.second+dy[d]});
-                boundary+=n!=cells.end() && cellKind(n->second)!=Kind::Ground;
+                if(n==cells.end())continue;
+                const auto kind=cellKind(n->second);
+                boundary+=kind!=Kind::Ground;
+                raisedCliff |= (kind==Kind::Cliff || kind==Kind::WaterCliff) && n->second.level==c.level+4;
             }
             if(boundary<2)continue;
-            const int low = TraceEnclosedCliffGroundPlane(scene, entry.first, groundGroup, &rejectedGround);
-            if (low >= 0) {
-                for (const auto at : groundGroup) groundPlanes[at] = low;
-            } else {
-                for (const auto at : groundGroup) rejectedGround[cells.find(at) - cells.begin()] = 1;
-            }
+            const auto recordPlane=[&](CliffPocketSide side,std::vector<uint8_t>& rejected) {
+                if(rejected[cell-cells.begin()])return false;
+                const int expected=TraceEnclosedCliffGroundPlane(scene,entry.first,groundGroup,side,&rejected);
+                if(expected>=0)for(const auto at:groundGroup)groundPlanes[at]=expected;
+                else for(const auto at:groundGroup)rejected[cells.find(at)-cells.begin()]=1;
+                return expected>=0;
+            };
+            if(c.level>=4 && recordPlane(CliffPocketSide::Low,rejectedLow))continue;
+            if(raisedCliff)recordPlane(CliffPocketSide::High,rejectedHigh);
         }
         for(const auto& entry:groundPlanes)
             issue("cliff_ground_plane",entry.first.first,entry.first.second,cells.at(entry.first).tile,-1,entry.second,cells.at(entry.first).level,-1);

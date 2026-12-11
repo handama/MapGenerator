@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "MapGenConnections.h"
+#include "MapLocalSize.h"
 
 namespace MapGenMacroContour { struct NativeSite; }
 #include "MapGenHighwayGeometry.h"
@@ -292,23 +293,6 @@ namespace MapGenConnections
     };
     using SurfaceRamps = SurfaceMetadata;
     using SurfaceTerrains = SurfaceMetadata;
-    struct LocalSizeRect {
-        int left = 0, top = 0, width = 0, height = 0;
-
-        constexpr bool Defined() const { return width > 0 && height > 0; }
-
-        // Use the same projected bounds as the editor's usable-cell test.
-        constexpr bool Contains(int mapWidth, XY at, int level, int ramp = 0) const {
-            if (!Defined()) return false;
-            const int topEdge = mapWidth + 2 * top;
-            const int row = at.first + at.second;
-            const int slopeEdge = ramp && row < level + topEdge + 4;
-            return row > level + topEdge + slopeEdge
-                && row <= level + topEdge + slopeEdge + 2 * height + 2
-                && at.first - at.second < 2 * (left + width) - mapWidth
-                && at.second - at.first < mapWidth - 2 * left;
-        }
-    };
     struct Snapshot {
         TerrainCells cells;
         ShapeCatalogue shapes;
@@ -611,6 +595,7 @@ namespace MapGenConnections
         bool publishedLimits_;
     };
     void AuditCliffStyle(const Snapshot& scene, Audit& audit);
+    void AuditMacroTerrain(const Snapshot& scene, Audit& audit);
     struct ShoreStyleRun {
         XY at;
         double length, limit;

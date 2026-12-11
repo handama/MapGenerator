@@ -46,6 +46,7 @@ namespace MapGeneratorGui
 
             var copy = new MapSettings
             {
+                UseNewGenerator = UseNewGenerator,
                 Land = Land,
                 Theater = Theater,
                 TimeOfDay = TimeOfDay,
@@ -113,6 +114,7 @@ namespace MapGeneratorGui
             return copy;
         }
 
+        public bool UseNewGenerator;
         public string Land = "inland";
         public string Theater = "temperate";
         public string TimeOfDay = RandomChoice;
@@ -168,6 +170,7 @@ namespace MapGeneratorGui
         public int? ExitCode;
         public long Milliseconds;
         public int HardErrors;
+        public int RampCount = -1;
         public string Terrain = "";
         public string TimeOfDay = "";
         public int MapWidth, MapHeight;
@@ -185,6 +188,15 @@ namespace MapGeneratorGui
             get { return Path.Combine(ExeDirectory, "MapGeneratorCli.exe"); }
         }
 
+        public static string GeneratorExecutable(bool useNewGenerator)
+        {
+            if (!useNewGenerator)
+                return CliExecutable;
+            var packaged = Path.Combine(ExeDirectory, "NewGeneratorCli.exe");
+            return File.Exists(packaged) ? packaged
+                : Path.Combine(ExeDirectory, "NewGenerator", "Win32", "Release", "NewGeneratorCli.exe");
+        }
+
         public static string DefaultOutputDirectory()
         {
             return Path.Combine(ExeDirectory, "Maps");
@@ -192,8 +204,7 @@ namespace MapGeneratorGui
     }
 
     /// <summary>
-    /// Runs MapGeneratorCli.exe for one map and turns its line protocol into a
-    /// result. Nothing about the generator lives here.
+    /// Runs one map through the selected CLI and reads the shared line protocol.
     /// </summary>
     internal static class CliRunner
     {
@@ -229,6 +240,12 @@ namespace MapGeneratorGui
             args.Append(" --start-area ").Append(settings.StartingArea);
             args.Append(" --progress");
             args.Append(" --render-preview ").Append(QuotePath(settings.PreviewPath(Path.Combine(folder, stem))));
+            AppendRenderOptions(args, settings);
+            return args.ToString();
+        }
+
+        private static void AppendRenderOptions(StringBuilder args, MapSettings settings)
+        {
             args.Append(settings.FullMap ? " --render-size full" : " --render-size localsize");
             if (settings.EmphasizeOre)
                 args.Append(" --emphasize-ore");
@@ -238,7 +255,6 @@ namespace MapGeneratorGui
                 args.Append(" --frame-mode");
             args.Append(" --fa2-root ").Append(QuotePath(settings.EditorDirectory));
             args.Append(" --game-root ").Append(QuotePath(settings.GameDirectory));
-            return args.ToString();
         }
 
         private static string QuotePath(string value)
@@ -253,75 +269,27 @@ namespace MapGeneratorGui
             settings = settings.ForSeed(seed);
             var outcome = new MapOutcome { Seed = seed, Folder = folder, Settings = settings };
             var arguments = BuildArguments(folder, stem, seed, settings);
-            var startInfo = new ProcessStartInfo(Paths.CliExecutable, arguments)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-                WorkingDirectory = Paths.ExeDirectory
-            };
-            if (log != null)
-            {
-                log.AppendLine("WORKDIR " + QuotePath(startInfo.WorkingDirectory));
-                log.AppendLine("COMMAND " + QuotePath(startInfo.FileName) + " " + arguments);
-                log.AppendLine("STARTED at=" + DateTimeOffset.Now.ToString("O"));
-            }
-
+            var executable = Paths.GeneratorExecutable(settings.UseNewGenerator);
             var watch = Stopwatch.StartNew();
-            var processStarted = false;
             try
             {
-                if (!File.Exists(startInfo.FileName))
-                    throw new FileNotFoundException("找不到 " + startInfo.FileName);
                 Directory.CreateDirectory(folder);
-                using (var process = new Process())
+                var generateProgress = progress;
+                if (settings.UseNewGenerator && progress != null)
+                    generateProgress = percent => progress(percent * 9 / 10);
+                var exit = RunProcess(executable, arguments,
+                                      line => Interpret(line, outcome, generateProgress), log, token);
+                outcome.ExitCode = exit;
+                if (exit != 0)
+                    outcome.Succeeded = false;
+                if (!outcome.Succeeded && outcome.Detail.Length == 0)
+                    outcome.Detail = "生成退出码 " + exit;
+                if (settings.UseNewGenerator && outcome.Succeeded)
                 {
-                    process.StartInfo = startInfo;
-                    process.OutputDataReceived += (sender, e) =>
-                    {
-                        if (e.Data == null)
-                            return;
-                        // Progress records drive the bar; they are not worth a
-                        // line in the per-map log file.
-                        if (log != null && !e.Data.StartsWith("PROGRESS ", StringComparison.Ordinal))
-                            lock (log)
-                                log.AppendLine(e.Data);
-                        Interpret(e.Data, outcome, progress);
-                    };
-                    process.ErrorDataReceived += (sender, e) =>
-                    {
-                        if (e.Data != null && log != null)
-                            lock (log)
-                                log.AppendLine("stderr: " + e.Data);
-                    };
-
-                    processStarted = process.Start();
-                    process.BeginOutputReadLine();
-                    process.BeginErrorReadLine();
-
-                    using (token.Register(() =>
-                    {
-                        try
-                        {
-                            if (!process.HasExited)
-                                process.Kill();
-                        }
-                        catch (InvalidOperationException)
-                        {
-                        }
-                    }))
-                    {
-                        process.WaitForExit();
-                    }
-
-                    outcome.ExitCode = process.ExitCode;
-                    if (process.ExitCode != 0)
-                        outcome.Succeeded = false;
-                    if (!outcome.Succeeded && outcome.Detail.Length == 0)
-                        outcome.Detail = "生成退出码 " + process.ExitCode;
+                    if (!File.Exists(outcome.MapFile))
+                        throw new IOException("Generation reported success without an output map.");
+                    RenderPreview(outcome, settings.PreviewPath(Path.Combine(folder, stem)), log, token);
+                    progress?.Invoke(100);
                 }
             }
             catch (Exception error)
@@ -338,14 +306,103 @@ namespace MapGeneratorGui
                 outcome.Milliseconds = watch.ElapsedMilliseconds;
                 if (log != null)
                 {
-                    var exit = outcome.ExitCode.HasValue ? outcome.ExitCode.Value.ToString()
-                        : processStarted ? "unknown" : "not-started";
+                    var exit = outcome.ExitCode.HasValue ? outcome.ExitCode.Value.ToString() : "unknown";
                     lock (log)
                         log.AppendLine("PROCESS exit=" + exit + " elapsed-ms=" + outcome.Milliseconds
                                        + " finished-at=" + DateTimeOffset.Now.ToString("O"));
                 }
             }
             return outcome;
+        }
+
+        private static void RenderPreview(MapOutcome outcome, string output, StringBuilder log, CancellationToken token)
+        {
+            var args = new StringBuilder("--render-map ").Append(QuotePath(outcome.MapFile))
+                        .Append(" --render-output ").Append(QuotePath(output));
+            AppendRenderOptions(args, outcome.Settings);
+            try
+            {
+                var detail = "";
+                var rendered = "";
+                var exit = RunProcess(Paths.CliExecutable, args.ToString(), line =>
+                {
+                    if (line.StartsWith("RENDER ", StringComparison.Ordinal))
+                        rendered = line.Substring(7).Trim();
+                    if (line.StartsWith("ERROR ", StringComparison.Ordinal))
+                        detail = line.Substring(6).Trim();
+                }, log, token);
+                if (exit == 0 && File.Exists(rendered))
+                    outcome.RenderFile = rendered;
+                else
+                    outcome.Detail = detail.Length > 0 ? detail : "Preview render exit code " + exit;
+            }
+            catch (Exception error) when (!(error is OperationCanceledException))
+            {
+                outcome.Detail = error.Message;
+                if (log != null)
+                    log.AppendLine("WARN preview render failed: " + outcome.Detail);
+            }
+        }
+
+        private static int RunProcess(string executable, string arguments, Action<string> receive,
+                                      StringBuilder log, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!File.Exists(executable))
+                throw new FileNotFoundException("找不到 " + executable);
+            var startInfo = new ProcessStartInfo(executable, arguments)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = Paths.ExeDirectory
+            };
+            if (log != null)
+            {
+                log.AppendLine("WORKDIR " + QuotePath(startInfo.WorkingDirectory));
+                log.AppendLine("COMMAND " + QuotePath(executable) + " " + arguments);
+                log.AppendLine("STARTED at=" + DateTimeOffset.Now.ToString("O"));
+            }
+            using (var process = new Process { StartInfo = startInfo })
+            {
+                process.OutputDataReceived += (sender, e) =>
+                {
+                    if (e.Data == null)
+                        return;
+                    if (log != null && !e.Data.StartsWith("PROGRESS ", StringComparison.Ordinal))
+                        lock (log)
+                            log.AppendLine(e.Data);
+                    receive(e.Data);
+                };
+                process.ErrorDataReceived += (sender, e) =>
+                {
+                    if (e.Data != null && log != null)
+                        lock (log)
+                            log.AppendLine("stderr: " + e.Data);
+                };
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+
+                using (token.Register(() =>
+                {
+                    try
+                    {
+                        if (!process.HasExited)
+                            process.Kill();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }))
+                {
+                    process.WaitForExit();
+                }
+                return process.ExitCode;
+            }
         }
 
         private static void Interpret(string line, MapOutcome outcome, Action<int> progress)
@@ -429,6 +486,9 @@ namespace MapGeneratorGui
                 outcome.Terrain = Value(line, "terrain=");
                 int.TryParse(Value(line, "width="), out outcome.MapWidth);
                 int.TryParse(Value(line, "height="), out outcome.MapHeight);
+                int ramps;
+                if (int.TryParse(Value(line, "ramps="), out ramps))
+                    outcome.RampCount = ramps;
                 return;
             }
             if (line.StartsWith("RESULT failed", StringComparison.Ordinal))

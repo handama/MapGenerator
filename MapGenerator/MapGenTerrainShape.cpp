@@ -28,6 +28,7 @@
 #include "MapGenTiming.h"
 #include "MapGenDryCliffPath.h"
 #include "MapGenContourPath.h"
+#include "MapGenContourPlan.inl"
 #include "MapGenLandformOutline.h"
 #include "MapGenShorePath.h"
 #include "MapGenOre.h"
@@ -51,6 +52,54 @@ using namespace MapGenConnections;
 #include <unordered_map>
 #include <vector>
 #include <functional>
+
+void RandomMapGenerator::CaptureRampBoundaryContours()
+{
+    const int side = size_.workSide;
+    const auto count = GetWorkCellCount();
+    rampBoundaryLevels_.assign(count,0xff);
+    std::vector<MapGenContours::ContourSurface> surface(count);
+    const auto catalogue = CaptureTerrainCatalogue();
+    CellIterator ground;
+    ground.Reset(cellSlots_,size_.mapWidth,slotStride_);
+    while (const auto* cell = ground.Next()) {
+        const auto at = static_cast<uint32_t>(cell->MapCoords);
+        const auto index = (at&0xffff)+side*(at>>16);
+        const Cell image{cell->IsoTileTypeIndex,cell->Height,cell->Level,cell->SlopeIndex};
+        const auto art = catalogue.shapes.find(image.tile);
+        const auto* fall = art != catalogue.shapes.end() && art->second.kind == Kind::Waterfall
+            ? TileCellAttrAt(image.tile,image.sub) : nullptr;
+        const bool wet = IsWetSurface(catalogue,image) || (fall && (fall->terrainType == 9 || fall->terrainType == 10));
+        rampBoundaryLevels_[index] = cell->Level;
+        surface[index] = {cell->Level,wet};
+    }
+    rampBoundaryContours_ = std::make_shared<MapGenContours::ContourPlan>(
+        MapGenContours::ContourPlan::Trace(side,side,surface));
+#if RMG_DEV || defined(RMG_RELEASE_TIMING)
+    if (GetEnvironmentVariableA("RMG_CAPTURE_CONTOUR_PLAN",nullptr,0)) {
+        const auto path = outputDir_ + L"ordered-contours-r" + std::to_wstring(regionStageAttempt_)
+            + L"-" + std::to_wstring(config_.mapRngSeed) + L".txt";
+        std::ofstream capture(path.c_str());
+        capture << "RMG_CONTOURS 1 " << size_.mapWidth << ' ' << size_.mapHeight
+            << ' ' << config_.mapRngSeed << '\n';
+        for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+            const auto& cell = surface[x+y*side];
+            if (cell.level < 0) continue;
+            capture << "C " << x << ' ' << y << ' ' << cell.level << ' ' << cell.wet << '\n';
+        }
+        const auto& curves = rampBoundaryContours_->Contours();
+        for (size_t id = 0; id < curves.size(); ++id) {
+            const auto& curve = curves[id];
+            capture << "R " << id << ' ' << curve.plane.low << ' ' << curve.plane.high << ' ' << curve.closed << '\n';
+            for (size_t order = 0; order < curve.edges.size(); ++order) {
+                const auto& edge = curve.edges[order];
+                capture << "E " << id << ' ' << order << ' ' << edge.rim.corner.first << ' '
+                    << edge.rim.corner.second << ' ' << edge.rim.outward << ' ' << static_cast<int>(edge.family) << '\n';
+            }
+        }
+    }
+#endif
+}
 
 namespace
 {
@@ -7224,14 +7273,6 @@ bool RandomMapGenerator::PlanDryRampRim(const Snapshot& catalogue,const std::vec
 {
     if (!regionalLayoutDraft_ || rampBoundaryLevels_.empty()) return true;
     using namespace MapGenContours;
-    const auto onRim = [&](RimEdge edge) {
-        const auto [x,y] = RimLandCell(edge.corner,edge.outward);
-        const auto height = [&](int xx,int yy) -> int {
-            return CellExists(xx,yy) ? rampBoundaryLevels_[xx+size_.workSide*yy] : -1;
-        };
-        return height(x,y) == datum+4
-            && height(x+kDirX[2*edge.outward],y+kDirY[2*edge.outward]) == datum;
-    };
     struct End {
         const Placement* wing;
         const Port* art;
@@ -7251,21 +7292,33 @@ bool RandomMapGenerator::PlanDryRampRim(const Snapshot& catalogue,const std::vec
     }
     if (std::none_of(ends.begin(),ends.end(),[](const End& end) { return end.needsReturn; })) return true;
     if (ends.size() != 2) return false;
-    const auto first = ProjectCliffPortToRim({ends[0].port.x,ends[0].port.y},CliffLowSide(ends[0].port),onRim);
-    const auto last = ProjectCliffPortToRim({ends[1].port.x,ends[1].port.y},CliffLowSide(ends[1].port),onRim);
-    if (!first || !last) return false;
-    const bool firstForward = ends[0].port.dir == ((first->outward+1)&3);
-    if (firstForward == (ends[1].port.dir == ((last->outward+1)&3))) return false;
+    if (!rampBoundaryContours_) return false;
+    const auto& contours = *rampBoundaryContours_;
+    const ContourPlane plane{datum,datum+4};
+    const auto first = contours.Project(plane,{ends[0].port.x,ends[0].port.y},CliffLowSide(ends[0].port));
+    if (!first) return false;
+    const auto last = contours.Project(plane,{ends[1].port.x,ends[1].port.y},CliffLowSide(ends[1].port),first->contour);
+    if (!last) return false;
+    const auto& firstEdge = contours.Edge(*first).rim;
+    const auto& lastEdge = contours.Edge(*last).rim;
+    const bool firstForward = ends[0].port.dir == ((firstEdge.outward+1)&3);
+    if (firstForward == (ends[1].port.dir == ((lastEdge.outward+1)&3))) return false;
     int extent = 0;
     for (const auto* cell : grade)
         extent = (std::max)(extent,std::abs(CellX(cell)-crest.first)+std::abs(CellY(cell)-crest.second));
-    if (!RampCutsRimArc(*first,*last,crest,firstForward,4*extent+4,onRim))
-        return false;
+    const auto distance = contours.Distance(*first,*last,firstForward);
+    if (!distance || *distance == 0 || *distance > static_cast<size_t>(4*extent+4)) return false;
+    auto seat = first;
+    while (seat && RimLandCell(contours.Edge(*seat).rim.corner,contours.Edge(*seat).rim.outward) != crest
+        && !(*seat == *last)) seat = contours.Advance(*seat,firstForward);
+    if (!seat) return false;
+    const auto& crestEdge = contours.Edge(*seat).rim;
+    if (RimLandCell(crestEdge.corner,crestEdge.outward) != crest) return false;
     DryRampRimPlan fitted;
     for (size_t index = 0; index < ends.size(); ++index) {
         const auto& end = ends[index];
         if (!end.needsReturn) continue;
-        const auto& edge = index == 0 ? *first : *last;
+        const auto& edge = index == 0 ? firstEdge : lastEdge;
         if (CliffRimEdge({end.port.x,end.port.y},edge.outward) == edge) continue;
         // A socket buried in the crest needs an explicit native return.
         // Leave an ordinary offset with a real low bank for the contour pass.
@@ -7304,6 +7357,9 @@ bool RandomMapGenerator::JoinFixedHighwayCliffPort(const Snapshot& catalogue, co
         return std::abs(at.first-end.x)+std::abs(at.second-end.y);
     };
     using MapGenContours::RimEdge;
+    using MapGenContours::ContourPosition;
+    const MapGenContours::ContourPlane plane{datum,datum+4};
+    const auto* contours = rampBoundaryContours_.get();
     const auto onOriginalRim = [&](RimEdge edge) {
         const auto [x,y] = MapGenContours::RimLandCell(edge.corner,edge.outward);
         const auto height = [&](int xx,int yy) -> int {
@@ -7333,7 +7389,17 @@ bool RandomMapGenerator::JoinFixedHighwayCliffPort(const Snapshot& catalogue, co
     };
     std::vector<RimEdge> plannedRim;
     const bool reverseRim = start.dir != ((CliffLowSide(start)+1)&3);
-    if (assembleReturn && !rampBoundaryLevels_.empty()) {
+    std::optional<ContourPosition> rimStart;
+    if (assembleReturn && contours) {
+        rimStart = attachment ? contours->Locate(plane,{attachment->corner,attachment->outward})
+            : contours->Project(plane,{start.x,start.y},CliffLowSide(start));
+        for (auto cursor = rimStart; cursor && plannedRim.size() <= 3*Reach;
+            cursor = contours->Advance(*cursor,reverseRim)) {
+            if (!plannedRim.empty() && *cursor == *rimStart) break;
+            plannedRim.push_back(contours->Edge(*cursor).rim);
+        }
+    }
+    if (assembleReturn && plannedRim.empty() && !rampBoundaryLevels_.empty()) {
         auto edge = attachment ? std::optional<RimEdge>{RimEdge{attachment->corner,attachment->outward}}
             : MapGenContours::ProjectCliffPortToRim({start.x,start.y},CliffLowSide(start),onOriginalRim);
         if (!edge && !plannedReturn) {
@@ -7362,6 +7428,20 @@ bool RandomMapGenerator::JoinFixedHighwayCliffPort(const Snapshot& catalogue, co
     }
     const auto rimOrder = [&](MicroCliffEnd target) -> std::optional<int> {
         if (plannedRim.empty()) return distance(start,{target.x,target.y});
+        if (rimStart) {
+            std::optional<int> order;
+            MapGenContours::ProjectCliffPortToRim({target.x,target.y},CliffLowSide(target),[&](RimEdge edge) {
+                const int forward = ((edge.outward+1)&3)^(reverseRim ? 2 : 0);
+                if (target.dir != (forward^2)) return false;
+                const auto endpoint = contours->Locate(plane,edge);
+                if (!endpoint) return false;
+                const auto length = contours->Distance(*rimStart,*endpoint,reverseRim);
+                if (!length || *length >= plannedRim.size()) return false;
+                order = static_cast<int>(*length);
+                return true;
+            });
+            return order;
+        }
         const auto edge = MapGenContours::ProjectCliffPortToRim({target.x,target.y},CliffLowSide(target),onRim);
         if (!edge) return {};
         int forward = (edge->outward+1)&3;
@@ -7785,13 +7865,23 @@ void RandomMapGenerator::StampHighwayCliffMates(const RegionalContourPlan* conto
         return false;
     };
     const auto joinRimWindow = [&](MicroCliffEnd a,MicroCliffEnd b,int reach,
-        const CliffRimDistance& distanceToRim = CliffRimDistance{}) {
+        const CliffRimDistance& distanceToRim = CliffRimDistance{},
+        const std::vector<MapGenContours::RimEdge>* rim = nullptr) {
         auto draft = catalogue;
         draft.terrainReservations = frozenTerrainReservations_;
         TerrainCells::Entries cells;
         const int halo = distanceToRim ? 5 : 4;
-        for (int x=(std::min)(a.x,b.x)-halo; x<=(std::max)(a.x,b.x)+halo; ++x)
-            for (int y=(std::min)(a.y,b.y)-halo; y<=(std::max)(a.y,b.y)+halo; ++y) {
+        int left = (std::min)(a.x,b.x), right = (std::max)(a.x,b.x);
+        int top = (std::min)(a.y,b.y), bottom = (std::max)(a.y,b.y);
+        if (rim) for (const auto& edge : *rim) {
+            const auto [x,y] = MapGenContours::RimLandCell(edge.corner,edge.outward);
+            left = (std::min)(left,x);
+            right = (std::max)(right,x);
+            top = (std::min)(top,y);
+            bottom = (std::max)(bottom,y);
+        }
+        for (int x=left-halo; x<=right+halo; ++x)
+            for (int y=top-halo; y<=bottom+halo; ++y) {
                 const auto* cell = GetCellAt(x,y);
                 if (!cell) continue;
                 const XY at{x,y};
@@ -7821,20 +7911,15 @@ void RandomMapGenerator::StampHighwayCliffMates(const RegionalContourPlan* conto
             for (const auto& [at,level] : changedGrades) cliffGroundLevels_[at] = level;
         return true;
     };
-    if (contours && frozenTerrainReservations_ && !rampBoundaryLevels_.empty()) {
+    if (contours && frozenTerrainReservations_ && rampBoundaryContours_) {
         using namespace MapGenContours;
+        const auto& boundaries = *rampBoundaryContours_;
+        const ContourPlane plane{datum,datum+4};
         constexpr int ConnectionReach = 12;
-        const auto onRim = [&](RimEdge edge) {
-            const auto [x,y] = RimLandCell(edge.corner,edge.outward);
-            const int nx = x+kDirX[2*edge.outward], ny = y+kDirY[2*edge.outward];
-            return CellExists(x,y) && CellExists(nx,ny)
-                && rampBoundaryLevels_[x+size_.workSide*y] == datum+4
-                && rampBoundaryLevels_[nx+size_.workSide*ny] == datum;
-        };
         const auto edgeKey = [](RimEdge edge) { return std::make_pair(edge.corner,edge.outward); };
         struct RimSocket {
             MicroCliffEnd port;
-            RimEdge edge;
+            ContourPosition position;
             XY mouth;
         };
         std::map<std::pair<XY,int>,std::vector<RimSocket>> sockets;
@@ -7847,9 +7932,9 @@ void RandomMapGenerator::StampHighwayCliffMates(const RegionalContourPlan* conto
                 const auto* owner = GetCellAt(port.x,port.y);
                 if (!owner || owner->IsoTileTypeIndex != tile) continue;
                 const MicroCliffEnd end{port.x,port.y,port.dir,port.side};
-                const auto edge = ProjectCliffPortToRim({end.x,end.y},CliffLowSide(end),onRim);
-                if (!edge) continue;
-                sockets[edgeKey(*edge)].push_back({end,*edge,mouth});
+                const auto position = boundaries.Project(plane,{end.x,end.y},CliffLowSide(end));
+                if (!position) continue;
+                sockets[edgeKey(boundaries.Edge(*position).rim)].push_back({end,*position,mouth});
             }
         }
         const auto freeMouth = [&](const RimSocket& socket) {
@@ -7862,20 +7947,22 @@ void RandomMapGenerator::StampHighwayCliffMates(const RegionalContourPlan* conto
             if (socketGroup.size() != 1) continue;
             const auto& first = socketGroup.front();
             const auto a = first.port;
-            if (a.dir != ((first.edge.outward+1)&3) || !freeMouth(first)) continue;
-            std::vector<RimEdge> arc{first.edge};
-            for (auto next = NextCliffRimEdge(first.edge,false,onRim);
-                next && !(*next == first.edge) && arc.size() <= ConnectionReach; next = NextCliffRimEdge(*next,false,onRim)) {
-                arc.push_back(*next);
-                const auto found = sockets.find(edgeKey(*next));
+            const auto& startEdge = boundaries.Edge(first.position).rim;
+            if (a.dir != ((startEdge.outward+1)&3) || !freeMouth(first)) continue;
+            std::vector<RimEdge> arc{startEdge};
+            for (auto next = boundaries.Advance(first.position,false);
+                next && !(*next == first.position) && arc.size() <= ConnectionReach; next = boundaries.Advance(*next,false)) {
+                const auto& endEdge = boundaries.Edge(*next).rim;
+                arc.push_back(endEdge);
+                const auto found = sockets.find(edgeKey(endEdge));
                 if (found == sockets.end()) continue;
                 if (found->second.size() != 1) break;
                 const auto& last = found->second.front();
                 const auto b = last.port;
-                if (b.dir != ((last.edge.outward+3)&3) || !freeMouth(last)) break;
+                if (b.dir != ((endEdge.outward+3)&3) || !freeMouth(last)) break;
                 const bool joined = joinRimWindow(a,b,ConnectionReach,[&](XY at) {
                     return CliffReturnRimDistance(at,a,b,arc,arc.size());
-                });
+                },&arc);
                 if (joined && MapGenTiming::DetailEnabled())
                     std::printf("CLIFF-FIXED-RIM-JOIN from=%d,%d to=%d,%d datum=%d rim=%zu\n",
                         a.x,a.y,b.x,b.y,datum,arc.size()-1);

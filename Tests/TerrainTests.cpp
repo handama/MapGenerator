@@ -17,7 +17,9 @@
 #include <iterator>
 #include "MapGen.h"
 #include "MapGenContourPath.h"
+#include "MapGenContourReturn.h"
 #include "MapGenLandformOutline.h"
+#include "MapGenMacroTerrain.h"
 #include "MapGenConnections.h"
 #include "MapGenControls.h"
 #include "MapGenHillSurface.h"
@@ -36,6 +38,126 @@ struct TerrainTests
 
     // Geometry regressions use temperate only, as requested by the user.
     static const std::vector<int>& TestTheaters() {static const std::vector<int> values{0};return values;}
+
+    void MacroTerrainLengthSensitivity()
+    {
+        using namespace MapGenMacroTerrain;
+        for (const bool circular : {false,true}) {
+            const double start=circular ? .32 : .40;
+            const double end=circular ? .75 : 1.80;
+            Check(std::abs(ResidualLimit(30,circular)-start)<1e-9
+                && std::abs(ResidualLimit(100,circular)-(start+(end-start)*70./95.))<1e-9
+                && std::abs(ResidualLimit(125,circular)-end)<1e-9
+                && std::abs(ResidualLimit(150,circular)-end)<1e-9,
+                "macro fit tolerance increases uniformly from 30 to 125 cells, then stays fixed");
+        }
+        const auto bank=[](int length,double amplitude) {
+            std::vector<Point> points;
+            for (int x=0; x<=length; ++x)
+                points.emplace_back(x,amplitude*std::sin(x*3.141592653589793/9.));
+            return points;
+        };
+        Check(Scan({{0,0},{30,0}},false).empty(),"a 30-cell exact line is within the limit");
+        Check(!Scan({{0,0},{31,0}},false).empty(),"a 31-cell exact line must be flagged");
+        Check(Scan(bank(39,.98),false).empty(),"visible bends can break a 39-cell straight fit");
+        const auto longBank=Scan(bank(100,.98),false);
+        Check(longBank.size()==1 && !longBank.front().circular && longBank.front().length>98,
+            "the same bends sustained for 100 cells form a long near-straight reach");
+        Check(Scan(bank(100,2.45),false).empty(),"larger bends can break a 100-cell straight fit");
+        const auto extendedBank=Scan(bank(125,2.45),false);
+        Check(!extendedBank.empty() && !extendedBank.front().circular && extendedBank.front().length>118,
+            "larger bends sustained for 125 cells still form a long near-straight reach");
+
+        const std::vector<Point> brokenBank{{0,0},{37,0},{43,8},{49,-10},{56,7},{63,0},{100,0}};
+        Check(!SimpleReach(brokenBank.data(),brokenBank.data()+brokenBank.size()),
+            "a high-deviation middle breaks the fit of the full 100-cell span");
+        const auto flanks=Scan(brokenBank,false);
+        Check(flanks.size()==2 && !flanks[0].circular && !flanks[1].circular
+            && flanks[0].length>30 && flanks[0].measuredEnd.first<43
+            && flanks[1].length>30 && flanks[1].measuredStart.first>56,
+            "a rejected full-span fit still reports both excessively straight flanks independently");
+
+        const std::vector<Point> shortFlanks{{0,0},{25,0},{36,11},{49,-11},{63,9},{75,0},{100,0}};
+        Check(Scan(shortFlanks,false).empty(),"distinct short flanks are not counted as one long reach");
+    }
+
+    void OrderedContourPlan()
+    {
+        using namespace MapGenContours;
+        constexpr int width = 28, height = 19;
+        std::vector<ContourSurface> ground(width*height,{0,false});
+        const auto paint = [&](int left,int top,int right,int bottom,ContourSurface value) {
+            for (int y = top; y < bottom; ++y) for (int x = left; x < right; ++x)
+                ground[x+y*width] = value;
+        };
+        paint(3,3,10,13,{4,false});
+        paint(12,3,18,13,{4,false});
+        paint(10,13,11,14,{4,false}); // Shares a corner, but not a face.
+        paint(5,5,7,8,{0,true});
+        paint(2,4,3,10,{0,true});
+        paint(21,4,25,14,{0,true});
+        const auto plan = ContourPlan::Trace(width,height,ground);
+        const ContourPlane cliff{0,4}, shore{0,0};
+        const auto outer = plan.Locate(cliff,CliffRimEdge({3,3},0));
+        const auto hole = plan.Locate(cliff,CliffRimEdge({4,5},1));
+        const auto facing = plan.Locate(cliff,CliffRimEdge({17,6},1));
+        const auto diagonal = plan.Locate(cliff,CliffRimEdge({10,13},0));
+        const auto bank = plan.Locate(shore,CliffRimEdge({20,6},1));
+        Check(outer && hole && facing && diagonal && bank,"one plan indexes dry cliffs, wet cliffs and shores");
+        if (!outer || !hole || !facing || !diagonal || !bank) return;
+        Check(outer->contour != hole->contour && outer->contour != diagonal->contour,
+            "hole and diagonal terrace retain separate rings");
+        const auto& rim = plan.Contours()[outer->contour];
+        Check(rim.closed && plan.Contours()[hole->contour].closed && plan.Contours()[bank->contour].closed,
+            "exterior, pit and water boundaries are closed");
+        Check(rim.edges.size() == 34 && plan.Contours()[hole->contour].edges.size() == 10
+            && plan.Contours()[bank->contour].edges.size() == 28,"closed rings have the complete lattice edge count");
+        Check(plan.Edge(*hole).family == ContourFamily::WaterCliff && plan.Edge(*bank).family == ContourFamily::Shore
+            && std::any_of(rim.edges.begin(),rim.edges.end(),[](const ContourEdge& edge) {
+                return edge.family == ContourFamily::WaterCliff;
+            }),"a rim can change from dry to wet art without losing its contour identity");
+        const auto wrap = plan.Advance({outer->contour,rim.edges.size()-1},false);
+        Check(wrap && wrap->edge == 0 && plan.Distance({outer->contour,rim.edges.size()-1},*wrap,false) == 1,
+            "distance follows a closed ring across its seam");
+        const auto nearest = plan.Project(cliff,{15,6},1);
+        const auto attached = plan.Project(cliff,{15,6},1,outer->contour);
+        Check(nearest && nearest->contour == facing->contour && attached && attached->contour == outer->contour
+            && !plan.Distance(*outer,*nearest,false),"a fixed socket follows its own ring even beside a closer parallel wall");
+
+        std::fill(ground.begin(),ground.end(),ContourSurface{0,false});
+        paint(0,0,3,height,{4,false});
+        const auto cut = ContourPlan::Trace(width,height,ground);
+        Check(cut.Contours().size() == 1 && !cut.Contours().front().closed
+            && cut.Contours().front().edges.size() == height,"a map-edge cliff has only the real interior edges");
+        if (cut.Contours().size() != 1) return;
+        Check(!cut.Advance({0,height-1},false) && !cut.Advance({0,0},true)
+            && cut.Distance({0,0},{0,height-1},false) == height-1
+            && !cut.Distance({0,height-1},{0,0},false),"an open contour cannot wrap across the map boundary");
+    }
+
+    void SharedContourReachability()
+    {
+        MapGenContours::ContourReturn<int,int,std::hash<int>> guide;
+        guide.Seed(0,0);
+        guide.Seed(9,9);
+        guide.Seed(9,9);
+        int bridgeChecks = 0;
+        const auto expand = [&](int cursor, const auto& visit) {
+            const auto clear = [] { return true; };
+            if (cursor == 0) visit(1,1,clear);
+            if (cursor == 9) visit(7,7,clear);
+            if (cursor == 1 || cursor == 7) {
+                visit(2,2,[&] { ++bridgeChecks; return true; });
+                visit(6,6,[] { return false; });
+            }
+        };
+        Check(guide.StepsLeft(2,1,expand) == -1 && guide.Size() == 4,
+            "the two goals index only reachable ports within the first step");
+        Check(guide.StepsLeft(2,2,expand) == 2 && guide.StepsLeft(2,1,expand) == -1,
+            "the guide resumes at the saved frontier and respects the caller's depth");
+        Check(guide.StepsLeft(6,2,expand) == -1 && bridgeChecks == 1 && guide.Size() == 5,
+            "blocked footprints stay out of the guide and an accepted port is only indexed once");
+    }
 
     void LoadRampAttrs(RandomMapGenerator& map)
     {
@@ -11943,6 +12065,20 @@ struct TerrainTests
         Snapshot bare;bare.cells[{0,0}]={0,0,4,0,false,false};bare.cells[{1,0}]={0,0,8,0,false,false};
         Check(MapGenConnections::Check(bare).Count("unpainted_height_edge")==1,"unpainted four-level ground steps are detected independently of tile endpoints");
         bare.cells[{1,0}].ramp=1;Check(MapGenConnections::Check(bare).Count("unpainted_height_edge")==0,"ordinary slope neighbours are evaluated through their slope geometry");
+        Snapshot crest;crest.shapes=scene.shapes;
+        stamp(crest,cliff+20,74,74,0); // C21 owns the north and east faces.
+        stamp(crest,cliff+3,73,75,0);  // C4 owns the west and south faces.
+        crest.cells[{74,75}]={0,0,0,0,false,false};
+        const auto crestAudit=MapGenConnections::Check(crest);
+        Check(std::any_of(crestAudit.issues.begin(),crestAudit.issues.end(),[](const Issue& issue) {
+            return issue.code=="cliff_ground_plane" && issue.hard && issue.x==74 && issue.y==75
+                && issue.expected==4 && issue.actual==0;
+        }),"two complete cliff images enclosing a low cell on their crest report the missing upper plane");
+        crest.cells.at({74,75}).level=4;
+        Check(MapGenConnections::Check(crest).Count("cliff_ground_plane")==0,"a correctly filled crest passes the plane check");
+        crest.cells.at({74,75}).level=0;
+        crest.cells.erase({74,76});
+        Check(MapGenConnections::Check(crest).Count("cliff_ground_plane")==0,"an incomplete wall cannot prove a closed crest");
         Snapshot route;route.cells[ {0,0} ]={0,0,0,0,false,false};
         route.cells[{1,0}]={500,0,0,1,false,false};route.cells[{2,0}]={0,0,1,0,false,false};route.cells[{3,0}]={0,0,1,0,false,false};
         auto blocked=route;blocked.shapes[100]=first;blocked.cells[{1,0}]={100,0,0,0,false,false};
@@ -14399,6 +14535,8 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::HistoricalRampPairs,"HistoricalRampPairs");
     run(&TerrainTests::HandPlacedRampTreads,"HandPlacedRampTreads");
     run(&TerrainTests::WindingCliffRampTreads,"WindingCliffRampTreads");
+    run(&TerrainTests::OrderedContourPlan,"OrderedContourPlan");
+    run(&TerrainTests::SharedContourReachability,"SharedContourReachability");
     run(&TerrainTests::DryRampTerminalFoundation,"DryRampTerminalFoundation");
     run(&TerrainTests::PavedRampContourHandoff,"PavedRampContourHandoff");
     run(&TerrainTests::PavedRampOffsetReturn,"PavedRampOffsetReturn");
@@ -14429,6 +14567,7 @@ int wmain(int argc, wchar_t** argv)
     run(&TerrainTests::TerrainGeometryFeedback,"TerrainGeometryFeedback");
     run(&TerrainTests::ApprovedConnectionCatalogue,"ApprovedConnectionCatalogue");
     run(&TerrainTests::UnifiedConnectionConstraints,"UnifiedConnectionConstraints");
+    run(&TerrainTests::MacroTerrainLengthSensitivity,"MacroTerrainLengthSensitivity");
     run(&TerrainTests::AuditStorageBoundaries,"AuditStorageBoundaries");
     run(&TerrainTests::OrdinarySlopeWaterEdges,"OrdinarySlopeWaterEdges");
     run(&TerrainTests::EditorConnectionRules,"EditorConnectionRules");

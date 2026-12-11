@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "MapGenHillSurface.h"
+#include "MapGenContourPlan.h"
 #include "MapGenCliffDetails.h"
 #include "MapGenLandformOutline.h"
 #include "MapGenMacroContour.h"
@@ -16,30 +17,9 @@
 
 namespace MapGenContours
 {
-    using Point=std::pair<int,int>;
-
     inline int RimOutward(Point a, Point b)
     {
         return b.first > a.first ? 0 : b.second > a.second ? 1 : b.first < a.first ? 2 : 3;
-    }
-
-    inline Point RimLandCell(Point corner, int outward)
-    {
-        constexpr Point land[] = {{0,0},{-1,0},{-1,-1},{0,-1}};
-        return {corner.first + land[outward].first, corner.second + land[outward].second};
-    }
-
-    struct RimEdge {
-        Point corner;
-        int outward;
-        bool operator==(const RimEdge& other) const { return corner == other.corner && outward == other.outward; }
-    };
-
-    inline RimEdge CliffRimEdge(Point land,int outward)
-    {
-        constexpr Point corners[]{{0,0},{1,0},{1,1},{0,1}};
-        const auto [x,y] = corners[outward];
-        return {{land.first+x,land.second+y},outward};
     }
 
     template<class OnRim>
