@@ -23,36 +23,45 @@ private:
     std::span<const BoundaryPlacement> pieces_;
 };
 
-using BoundaryWindowCommit=std::function<bool(const NativeBoundaryChain&)>;
-using BoundaryWindowBlocked=std::function<bool(Point)>;
-using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>,const BoundaryPlacement&,
-    const BoundaryWindowCommit&,const BoundaryWindowBlocked&)>;
-
 struct BoundaryFrameClaim {
     const CliffFrame* frame=nullptr;
     std::size_t contour=0;
     int side=-1;
     bool uniformApron=false;
+    BoundaryFamily family=BoundaryFamily::Cliff;
+    const CliffShape* shape=nullptr;
 };
 
+struct BoundaryFrames {
+    std::map<Point,BoundaryFrameClaim> cells;
+    std::vector<Point> pathOrder;
+};
 using BoundaryFrameLookup=std::function<BoundaryFrameClaim(Point)>;
+using BoundaryWindowCommit=std::function<bool(const NativeBoundaryChain&)>;
+using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>,const BoundaryPlacement&,
+    const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
-using BoundaryLayerAt=std::function<int(Point)>;
 
-std::vector<RimEdge> TraceNativeArc(const HeightField& domain,std::span<const RimEdge> original,
+std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained);
 
-bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t contour,const RimEdge& edge,
-    const BoundaryFrameLookup& frameAt,bool fixedHigh=false,bool fixedLow=false);
+bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,Point at,int facing,int neighbor);
+
+struct ProjectedArc {
+    std::vector<RimEdge> edges;
+    std::map<Point,int> sweep;
+};
+
+BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,
+    const NativeBoundaryChain& chain);
+std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
+    const Contour& contour,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
+    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const std::set<Point>& retained);
 
 std::set<Point> RetainedArcVertices(std::span<const RimEdge> contour,std::size_t first,std::size_t length);
 
-std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after);
 std::optional<int> NearestArcSide(std::span<const RimEdge> arc,Point at);
-
-bool RetainsConnectedLayer(const HeightField& ground,int side,const BoundaryLayerAt& before,
-    const std::map<Point,int>& replacement);
 
 template<class Values>
 BoundarySurfaceCell ReadBoundaryCell(const HeightField& ground,const Values& wet,Point at)
@@ -60,9 +69,18 @@ BoundarySurfaceCell ReadBoundaryCell(const HeightField& ground,const Values& wet
     return {ground.Level(at),wet.empty() ? 0 : wet[ground.Index(at)]};
 }
 
+struct NativeRegionBoundary;
+
 struct FilledBoundarySurface {
     HeightField ground;
     std::vector<int> wet, tiles;
+
+private:
+    friend class TerrainGeneration;
+    static FilledBoundarySurface FillBoundarySurface(const MapDomain& domain,int baseLevel,
+        std::span<const Contour> contours,std::span<const BoundaryFill> fills,
+        std::span<const NativeRegionBoundary> nativeRegions,bool hasWater);
+    FilledBoundarySurface(const MapDomain& domain,std::vector<int> levels);
 };
 
 struct NativeRegionBoundary {
@@ -72,14 +90,11 @@ struct NativeRegionBoundary {
     std::vector<Point> cells;
 };
 
-std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const HeightField& domain,const CliffRules& rules,
-    std::span<const Contour> contours,std::span<const BoundaryPlacement> pieces,const TerrainDraft& fixed,
-    const std::vector<bool>& locked);
+std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& domain,const CliffRules& rules,
+    std::span<const Contour> contours,std::span<const BoundaryPlacement> pieces,const TerrainDraft& fixed);
 
-FilledBoundarySurface FillBoundarySurface(const HeightField& domain,std::span<const Contour> contours,
-    std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,bool hasWater);
-
-bool FitBoundaryWindows(const HeightField& ground,const CliffRules& rules,
-    std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,std::span<const Point> requiredApron,std::uint32_t seed,
+bool FitBoundaryWindows(const MapDomain& ground,const CliffRules& rules,
+    const TerrainDraft& fixed,std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,
+    std::span<const Point> requiredApron,std::uint32_t seed,
     const BoundaryWindowSearch& search,WalkConnectivity* walking);
 }

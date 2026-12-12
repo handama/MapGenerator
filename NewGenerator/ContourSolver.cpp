@@ -45,6 +45,7 @@ public:
     std::optional<Point> interior;
     bool hasLocalExchange=false;
     std::optional<std::size_t> macroPiece;
+    std::vector<BoundaryPlacement> settled;
     std::vector<std::size_t> occupyingPieces;
     std::vector<std::pair<std::size_t,Point>> blockedCells;
 };
@@ -64,10 +65,10 @@ CliffPort ExitAt(const RimEdge& edge)
     return PortAtEdge(edge,false);
 }
 
-std::vector<Gate> FindGates(const HeightField& ground, const Contour& contour,
+std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
     std::span<CurveConnection* const> connections,const std::function<bool(CliffPort)>& seatsMeet)
 {
-    const auto& rim=contour.edges;
+    const auto& rim=contour.Edges();
     const int count=static_cast<int>(rim.size());
     std::vector<Gate> gates;
     std::vector<bool> covered(count);
@@ -75,13 +76,17 @@ std::vector<Gate> FindGates(const HeightField& ground, const Contour& contour,
     const bool windingInsertion=std::ranges::any_of(connections,[](const CurveConnection* connection) {
         return connection->approach>CliffPortApproach;
     });
+    std::optional<CliffPort> initial,terminal;
     for (const auto* connection : connections) {
         ConfirmCurveConnection(ground,contour,*connection);
         const auto [entry,exit]=connection->ports;
         const auto [first,last]=connection->cut;
         const bool straight=connection->straightApproach>0;
-        gates.push_back({first-1,Across(entry),true,straight,connection});
-        gates.push_back({last,exit,false,straight});
+        if (connection->Through()) {
+            gates.push_back({first-1,Across(entry),true,straight,connection});
+            gates.push_back({last,exit,false,straight});
+        } else if (connection->Uses(1)) initial=exit;
+        else terminal=Across(entry);
         // Provisional joints leave enough space to reach both native seats.
         for (int i=first-1-connection->approach; i<=last+connection->approach; ++i) {
             if (contour.closed) covered[(i%count+count)%count]=true;
@@ -91,8 +96,9 @@ std::vector<Gate> FindGates(const HeightField& ground, const Contour& contour,
     if (!contour.closed) {
         auto start=ExitAt(rim.front());
         const Point step=Direction[start.facing];
-        while (ground.Contains(start.cell)) start.cell=start.cell-step;
-        gates.push_back({-1,start});
+        if (initial) start=*initial;
+        else while (ground.Contains(start.cell)) start.cell=start.cell-step;
+        gates.push_back({-1,start,false,initial.has_value()});
     }
     int last=-8;
     for (int i=0; i<count && (contour.closed || i+2<count); ++i) {
@@ -138,8 +144,9 @@ std::vector<Gate> FindGates(const HeightField& ground, const Contour& contour,
     if (!contour.closed) {
         auto finish=ExitAt(rim.back());
         const Point step=Direction[finish.facing];
-        while (ground.Contains(finish.cell+step)) finish.cell=finish.cell+step;
-        gates.push_back({count-1,finish});
+        if (terminal) finish=*terminal;
+        else while (ground.Contains(finish.cell+step)) finish.cell=finish.cell+step;
+        gates.push_back({count-1,finish,false,terminal.has_value()});
     }
     std::ranges::sort(gates,{},&Gate::station);
     return gates;
@@ -168,6 +175,29 @@ HeadingRun ContinueRun(HeadingRun before,HeadingRun next)
     if (!next.length) return before;
     if (before.direction==next.direction) next.length+=before.length;
     return next;
+}
+
+// A straight fixed connector is part of one continuous run, even if its
+// two ends are paved as separate curves. Split the remaining straight
+// distance symmetrically so either curve may be selected first.
+HeadingRun TerminalRun(const TerrainDraft& fixed,std::size_t contour,CliffPort port)
+{
+    for (const auto& joint : fixed.junctions) {
+        if (!joint.shape->traceSockets) continue;
+        const auto pair=*joint.shape->traceSockets;
+        for (int i=0; i<2; ++i) {
+            const auto& here=joint.bindings[pair[i]];
+            if (here.contour!=contour || here.ports[here.Uses(1)]!=port) continue;
+            const auto& other=joint.bindings[pair[i^1]];
+            const auto peer=other.ports[other.Uses(1)];
+            auto run=StepHeading(peer,port);
+            if (peer.facing!=(port.facing^2) || run.direction!=Direction[port.facing]) return {};
+            const int allowance=(2*MaximumBoundaryDirectionLength-run.length)/2;
+            run.length=2*MaximumBoundaryDirectionLength+1-allowance;
+            return run;
+        }
+    }
+    return {};
 }
 
 struct RunState {
@@ -254,14 +284,9 @@ struct EditableArc {
     std::span<const BoundaryPlacement> oldPieces;
     const BoundaryPlacement* anchor;
     const BoundaryWindowCommit& commit;
-    BoundaryWindowBlocked blocked{};
+    BoundaryFrameLookup remainingFrames{};
     bool straightEntry=false, straightExit=false;
     bool fixedExit=false;
-};
-
-struct ProjectedArc {
-    std::vector<RimEdge> edges;
-    std::map<Point,int> sweep;
 };
 
 struct PavedArcWindow {
@@ -292,8 +317,15 @@ struct FixedPortSeats {
     std::size_t contour;
     Point low, high;
     std::vector<std::vector<Point>> footprints;
-    std::vector<std::vector<Point>> firstMates;
     int sharedReach;
+
+    FixedPortSeats(CliffPort mate,std::size_t owner,std::vector<std::vector<Point>> options,int reach)
+        : port(mate),contour(owner),low(mate.cell),high(mate.cell),footprints(std::move(options)),sharedReach(reach) {
+        for (const auto& footprint : footprints) for (const auto at : footprint) {
+            low={std::min(low.x,at.x),std::min(low.y,at.y)};
+            high={std::max(high.x,at.x),std::max(high.y,at.y)};
+        }
+    }
 };
 
 struct NativeSeat {
@@ -317,7 +349,7 @@ struct CurveApproach {
 };
 
 struct CurvePavingWork {
-    const HeightField& ground;
+    const MapDomain domain;
     const CliffRules& catalog;
     const TerrainDraft& fixed;
     const std::vector<bool>& bankEdges;
@@ -335,7 +367,7 @@ struct CurvePavingWork {
     std::span<const CurveWave> styles{};
     std::vector<PavedArcWindow> settledWindows;
     std::vector<LocalWindowExchange>* exchanges=nullptr;
-    std::span<const CliffPort> releasedPorts{};
+    std::span<const FixedPortSeats> withheldSeats{};
 
     const CurveApproach* OtherApproach(std::size_t index,std::size_t contour) const {
         if (approaches.empty()) return nullptr;
@@ -360,27 +392,15 @@ void MarkExposedApron(CurvePavingWork& work,std::span<const BoundaryPlacement> p
 {
     if (work.cliffApron.empty()) return;
     for (const auto& piece : pieces) {
-        if (piece.datum || !ProfileFor(work.contours[piece.contour]).keepsExposedFootClear) continue;
+        if (!ProfileFor(work.contours[piece.contour]).keepsExposedFootClear) continue;
         const auto& shape=work.catalog.Shape(piece.shape);
         const auto apron=FrontApron(shape);
         for (const auto& frame : shape.frames) for (int side=0; side<4; ++side) {
             if (frame.elevation && !(apron&(1u<<side))) continue;
             const auto at=piece.origin+frame.offset+Direction[side];
-            if (work.ground.Contains(at)) work.cliffApron[work.ground.Index(at)]=true;
+            if (work.domain.Contains(at)) work.cliffApron[work.domain.Index(at)]=true;
         }
     }
-}
-
-bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const HeightField& ground,Point at,int facing,int neighbor)
-{
-    const auto index=ground.Index(at);
-    if (!fixed.keyFrames[index]) return false;
-    const auto other=at+Direction[facing];
-    if (ground.Contains(other) && fixed.keyFrames[ground.Index(other)]) return true;
-    if (!fixed.walkableFrames[index]) return true;
-    const auto& frame=fixed.cells[index];
-    if (!frame.slope && std::abs(frame.elevation-neighbor)>=4) return true;
-    return RampEdge(frame.elevation,frame.slope,facing)==std::pair{neighbor,neighbor};
 }
 
 }
@@ -420,8 +440,9 @@ private:
     std::optional<ProjectedArc> ProjectArc(const CurvePavingWork& work,std::span<const RimEdge> original,
         std::span<const RimEdge> guide,const NativeBoundaryChain& chain,const std::set<Point>& retained) const;
     std::optional<ReconnectedArc> ReconnectWindow(CurvePavingWork& work,const PavedArcWindow& window,
-        std::size_t first,std::size_t past,bool activeCourse,std::uint32_t seed) const;
-    bool FitsNativeFootprint(const CurvePavingWork& work,const CliffFrame& frame,Point at,unsigned frontApron) const;
+        std::size_t first,std::size_t past,bool activeCourse,std::uint32_t seed,std::string& failure) const;
+    bool FitsNativeFootprint(const CurvePavingWork& work,const CliffFrame& frame,Point at,unsigned frontApron,
+        const BoundaryFrameLookup& remaining={}) const;
     std::vector<NativeSeat> NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
         bool straight=false) const;
 
@@ -433,9 +454,10 @@ private:
     BoundaryFill fill_;
 };
 
-bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffFrame& frame,Point at,unsigned frontApron) const
+bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffFrame& frame,Point at,unsigned frontApron,
+    const BoundaryFrameLookup& remaining) const
 {
-    const auto& ground=work.ground;
+    const auto& ground=work.domain;
     const auto index=ground.Index(at);
     if (work.fixed.keyFrames[index] || work.fixed.clearLandings[index]) return false;
     if (work.ReservedForOther(index,id_)) return false;
@@ -444,12 +466,16 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffFr
     if (profile_.needsFlatApron && required==BoundaryProfile::RightLayer) for (const auto direction : Direction) {
         const auto land=at+direction;
         if (!ground.Contains(land)) continue;
-        if (work.owners.empty()) continue;
-        const auto neighbor=work.owners[ground.Index(land)];
-        if (neighbor!=NoBoundaryPiece && work.catalog.Shape(work.pieces[neighbor].shape).family!=profile_.family) return false;
+        if (remaining) {
+            const auto neighbor=remaining(land);
+            if (neighbor.frame && neighbor.family!=profile_.family) return false;
+        } else if (!work.owners.empty()) {
+            const auto neighbor=work.owners[ground.Index(land)];
+            if (neighbor!=NoBoundaryPiece && work.catalog.Shape(work.pieces[neighbor].shape).family!=profile_.family) return false;
+        }
     }
     const auto& clearance=profile_.keepsExposedFootClear ? work.bankEdges : work.cliffApron;
-    if (!clearance.empty() && !course_.low) {
+    if (!clearance.empty()) {
         if (profile_.keepsExposedFootClear) for (int side=0; side<4; ++side) {
             if (frame.elevation && !(frontApron&(1u<<side))) continue;
             const auto near=at+Direction[side];
@@ -464,7 +490,7 @@ std::vector<NativeSeat> TerrainCurve::NativeSeatFootprints(const CurvePavingWork
 {
     std::vector<NativeSeat> seats;
     const auto& catalog=work.catalog;
-    const auto& ground=work.ground;
+    const auto& ground=work.domain;
     const auto& turns=entering ? catalog.Entering(port,profile_.family) : catalog.Leaving(port,profile_.family);
     for (const auto& turn : turns) {
         const auto& shape=catalog.Shape(turn.shape);
@@ -492,6 +518,7 @@ void TerrainCurve::CollectFixedPortSeats(const CurvePavingWork& work,std::span<c
     std::vector<FixedPortSeats>& seats) const
 {
     for (const auto* connection : ports_) for (int end=0; end<2; ++end) {
+        if (!connection->Uses(end)) continue;
         const auto port=Across(connection->ports[end]);
         const bool straight=connection->straightApproach>0;
         const auto distance=[&](Point at) { return std::abs(at.x-port.cell.x)+std::abs(at.y-port.cell.y); };
@@ -501,16 +528,25 @@ void TerrainCurve::CollectFixedPortSeats(const CurvePavingWork& work,std::span<c
                 return distance(Across(peer).cell)<=sharedReach;
             });
         });
-        std::vector<std::vector<Point>> footprints, extended, terminalSeats, firstMates;
+        std::vector<std::vector<Point>> footprints, extended, terminalSeats;
         RunState through;
-        if (straight) {
+        if (straight && connection->Through()) {
             through.heading=StepHeading(connection->ports[end^1],connection->ports[end]);
             through.heading.length+=MinimumStraightMateLength;
-        }
+        } else if (!connection->Through()) through.heading=TerminalRun(work.fixed,id_,connection->ports[end]);
         std::vector<Point> cells;
         const auto continueSeat=[&](const auto& self,CliffPort entry,RunState run,int depth) -> void {
-            if (depth>=2 && (distance(entry.cell)>=sharedReach || !work.ground.Contains(entry.cell))) {
+            if (!work.domain.Contains(entry.cell)) {
                 extended.push_back(cells);
+                return;
+            }
+            // The last piece inside the approach still requires a free
+            // exit cell. A continuation ending against another footprint
+            // (including its own return bend) is not an available mate.
+            if (std::ranges::find(cells,entry.cell)!=cells.end()) return;
+            if (distance(entry.cell)>=sharedReach) {
+                if (work.fixed.keyFrames[work.domain.Index(entry.cell)]) return;
+                extended.emplace_back(cells).push_back(entry.cell);
                 return;
             }
             if (depth>sharedReach) return;
@@ -528,9 +564,8 @@ void TerrainCurve::CollectFixedPortSeats(const CurvePavingWork& work,std::span<c
         for (const auto& first : NativeSeatFootprints(work,port,end==1,straight)) {
             auto head=through;
             if (!NativeRun(*first.shape,first.nearEnd).Append(head)) continue;
-            firstMates.push_back(first.cells);
             const auto next=first.next.cell;
-            if (!work.ground.Contains(next) || work.fixed.keyFrames[work.ground.Index(next)]) {
+            if (!work.domain.Contains(next) || work.fixed.keyFrames[work.domain.Index(next)]) {
                 footprints.push_back(first.cells);
                 continue;
             }
@@ -553,16 +588,7 @@ void TerrainCurve::CollectFixedPortSeats(const CurvePavingWork& work,std::span<c
         if (footprints.empty()) footprints=std::move(terminalSeats);
         if (footprints.empty()) continue;
         if (!extended.empty()) footprints=std::move(extended);
-        auto low=port.cell,high=port.cell;
-        for (const auto& footprint : footprints) for (const auto at : footprint) {
-            low={std::min(low.x,at.x),std::min(low.y,at.y)};
-            high={std::max(high.x,at.x),std::max(high.y,at.y)};
-        }
-        for (const auto& footprint : firstMates) for (const auto at : footprint) {
-            low={std::min(low.x,at.x),std::min(low.y,at.y)};
-            high={std::max(high.x,at.x),std::max(high.y,at.y)};
-        }
-        seats.push_back({port,id_,low,high,std::move(footprints),std::move(firstMates),sharedApproach ? sharedReach : 0});
+        seats.emplace_back(port,id_,std::move(footprints),sharedApproach ? sharedReach : 0);
     }
 }
 
@@ -571,7 +597,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     RunState closing,const ContourHistory& history,std::span<const Point> opening,
     bool wholeRing,bool keepsSeamOpen,int apron,const EditableArc& edit,const CurveWave& wave,std::uint32_t seed) const
 {
-    const auto& ground=work.ground;
+    const auto& ground=work.domain;
     const auto& catalog=work.catalog;
     const auto& owners=work.owners;
     const auto& clearLandings=work.fixed.clearLandings;
@@ -664,35 +690,47 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         CliffPort port;
         std::vector<std::vector<int>> footprints;
     };
+    enum class SeatSpace : unsigned char { Free, Alternative, Required };
     std::vector<PendingPort> pendingPorts;
-    std::vector<bool> alternateSeatCells(band.size());
-    for (const auto& seat : work.fixedPortSeats) {
-        if (seat.high.x<low.x || seat.low.x>=low.x+width || seat.high.y<low.y || seat.low.y>=low.y+height) continue;
-        if (seat.contour==id_ && (seat.port==start || seat.port==Across(goal))) continue;
+    std::vector<SeatSpace> seatSpace(band.size());
+    const auto protectSeat=[&](const FixedPortSeats& seat) {
+        if (seat.high.x<low.x || seat.low.x>=low.x+width || seat.high.y<low.y || seat.low.y>=low.y+height) return;
+        if (seat.contour==id_ && (seat.port==start || seat.port==Across(goal))) return;
         const auto settled=owners[ground.Index(seat.port.cell)];
         if (settled!=NoBoundaryPiece) {
             const auto& piece=work.pieces[settled];
             if (piece.contour==seat.contour && std::ranges::any_of(catalog.Shape(piece.shape).ports,[&](CliffPort port) {
                 return At(port,piece.origin)==seat.port;
-            })) continue;
+            })) return;
         }
         // Only track options that the current path could consume.
         std::vector<std::vector<int>> options;
         bool unaffected=false;
-        const auto& candidates=std::ranges::find(work.releasedPorts,seat.port)!=work.releasedPorts.end()
-            ? seat.firstMates : seat.footprints;
-        for (const auto& footprint : candidates) {
+        for (const auto& footprint : seat.footprints) {
             if (std::ranges::any_of(footprint,[&](Point at) { return owners[ground.Index(at)]!=NoBoundaryPiece; })) continue;
             std::vector<int> cells;
             for (const auto at : footprint)
                 if (at.x>=low.x && at.x<low.x+width && at.y>=low.y && at.y<low.y+height && band[slot(at)]>=0)
                     cells.push_back(slot(at));
             if (cells.empty()) { unaffected=true; continue; }
-            for (const auto cell : cells) alternateSeatCells[cell]=true;
+            for (const auto cell : cells)
+                if (seatSpace[cell]==SeatSpace::Free) seatSpace[cell]=SeatSpace::Alternative;
             options.push_back(std::move(cells));
         }
-        if (!unaffected && !options.empty()) pendingPorts.push_back({seat.port,std::move(options)});
-    }
+        if (unaffected || options.empty()) return;
+        // Both searches can discard a footprint that alone seals the port.
+        // The forward path also checks combinations of occupied cells.
+        for (const auto cell : options.front())
+            if (std::ranges::all_of(options,[&](const auto& option) {
+                return std::ranges::find(option,cell)!=option.end();
+            })) seatSpace[cell]=SeatSpace::Required;
+        pendingPorts.push_back({seat.port,std::move(options)});
+    };
+    for (const auto& seat : work.fixedPortSeats)
+        if (std::ranges::none_of(work.withheldSeats,[&](const FixedPortSeats& other) {
+            return seat.port==other.port && seat.contour==other.contour;
+        })) protectSeat(seat);
+    for (const auto& seat : work.withheldSeats) protectSeat(seat);
     std::optional<Point> blockedPort;
     const auto leavesFixedPortsOpen=[&] {
         for (const auto& pending : pendingPorts) {
@@ -719,22 +757,24 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     }
     const auto measurePlacement=[&](const CliffShape& shape,Point origin,std::string_view* reason=nullptr) -> int {
         const auto reject=[&](std::string_view why) { if (reason) *reason=why; return -1; };
-        const unsigned frontApron=profile_.keepsExposedFootClear && !bankClearance.empty() && !course_.low
+        const unsigned frontApron=profile_.keepsExposedFootClear && !bankClearance.empty()
             ? FrontApron(shape) : 0;
         int cost=0, visible=0;
         std::vector<std::pair<std::size_t,Point>> blockers;
         for (const auto& frame : shape.frames) {
             const Point at=origin+frame.offset;
             if (at.x<low.x || at.y<low.y || at.x>=low.x+width || at.y>=low.y+height) return reject("outside the edit window");
-            const int distance=band[slot(at)];
+            const auto cell=slot(at);
+            const int distance=band[cell];
             if (distance<0) return reject("outside the editable arc");
             if (!ground.Contains(at)) {
                 if (border) continue;
                 return reject("out of map");
             }
             const auto index=ground.Index(at);
-            if (edit.blocked && edit.blocked(at)) return reject("fixed window footprint");
-            if (!FitsNativeFootprint(work,frame,at,frontApron)) return reject("fixed terrain footprint or clearance");
+            if (seatSpace[cell]==SeatSpace::Required) return reject("required native mate footprint");
+            if (edit.remainingFrames && edit.remainingFrames(at).frame) return reject("retained window footprint");
+            if (!FitsNativeFootprint(work,frame,at,frontApron,edit.remainingFrames)) return reject("fixed terrain footprint or clearance");
             if (!owners.empty() && owners[index]!=NoBoundaryPiece) blockers.emplace_back(owners[index],at);
             // The next arc must be able to start at its exact port, with
             // the visible foot of a front wall still available.
@@ -743,7 +783,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             ++visible;
             // Preserve choices beside nearby fixed ports when two paths
             // leave the same number of mandatory connections open.
-            cost+=distance+(alternateSeatCells[slot(at)] ? 12 : 0);
+            cost+=distance+(seatSpace[cell]==SeatSpace::Alternative ? 12 : 0);
             if (work.OtherApproach(index,id_)) cost+=6;
         }
         if (!blockers.empty()) {
@@ -1104,6 +1144,71 @@ void ForNativeTrace(const CliffRules& rules,const BoundaryPlacement& piece,Add a
     FollowNativeTrace(rules.Shape(piece.shape),piece.entry,piece.origin,add);
 }
 
+std::optional<std::size_t> AssignNativeArt(const CliffRules& rules,std::span<BoundaryPlacement> pieces,
+    std::uint32_t seed,bool repeatsAllowed,int preceding=-1,int following=-1)
+{
+    if (pieces.empty()) return {};
+    const bool closes=pieces.size()>1 && ConnectedEnd(rules,pieces.back(),pieces.front())>=0;
+    std::vector<bool> joins(pieces.size());
+    joins.front()=preceding>=0;
+    for (std::size_t i=1; i<pieces.size(); ++i) joins[i]=ConnectedEnd(rules,pieces[i-1],pieces[i])>=0;
+
+    // Only a singleton suffix palette limits the preceding piece.
+    // Check the closing tile's effect before writing any tile choices.
+    std::vector<int> forbidden(pieces.size(),-1);
+    const auto prepare=[&](int opening) -> std::optional<std::size_t> {
+        int forced=closes ? opening : following;
+        const std::size_t first=closes ? 1 : 0;
+        for (auto i=pieces.size(); i>first;) {
+            --i;
+            forbidden[i]=forced;
+            const auto& variants=rules.Shape(pieces[i].shape).tileVariants;
+            const auto permitted=[&](int tile) { return tile!=forced; };
+            const auto choices=std::ranges::count_if(variants,permitted);
+            if (!choices) return i;
+            forced=joins[i] && choices==1 ? *std::ranges::find_if(variants,permitted) : -1;
+        }
+        const int firstTile=closes ? opening : preceding;
+        return forced>=0 && forced==firstTile ? std::optional<std::size_t>{0} : std::nullopt;
+    };
+    int opening=-1;
+    if (!repeatsAllowed && closes) {
+        const auto& variants=rules.Shape(pieces.front().shape).tileVariants;
+        const auto start=Variation(pieces.front().origin,seed)%variants.size();
+        std::optional<std::size_t> failed;
+        for (std::size_t n=0; n<variants.size(); ++n) {
+            const int candidate=variants[(start+n)%variants.size()];
+            failed=prepare(candidate);
+            if (!failed) { opening=candidate; break; }
+        }
+        if (failed) return failed;
+    } else if (!repeatsAllowed) {
+        if (const auto failed=prepare(-1)) return failed;
+    }
+
+    int previous=preceding, earlier=-1;
+    for (std::size_t i=0; i<pieces.size(); ++i) {
+        auto& piece=pieces[i];
+        if (!joins[i]) previous=earlier=-1;
+        const auto& variants=rules.Shape(piece.shape).tileVariants;
+        const auto start=Variation(piece.origin,seed)%variants.size();
+        const int next=i+1==pieces.size() && repeatsAllowed
+            ? (closes ? pieces.front().tile : following) : forbidden[i];
+        piece.tile=!i && opening>=0 ? opening : 0;
+        if (!piece.tile) for (std::size_t n=0; n<variants.size(); ++n) {
+            const int tile=variants[(start+n)%variants.size()];
+            if (tile==previous || tile==next) continue;
+            piece.tile=tile;
+            if (tile!=earlier) break;
+        }
+        if (!piece.tile && repeatsAllowed) piece.tile=variants[start];
+        if (!piece.tile) return i;
+        earlier=previous;
+        previous=piece.tile;
+    }
+    return {};
+}
+
 struct NativeMacroReach {
     std::size_t contour;
     int datum;
@@ -1112,8 +1217,67 @@ struct NativeMacroReach {
     std::vector<MapGenMacroTerrain::Point> ports;
 };
 
+// A fixed footprint can split the editable curves without breaking the
+// visible silhouette. Follow its native sockets and any already paved arcs.
+// Index by owner and half-cell so stacked contours cannot join by accident.
+struct NativeTraceContext {
+    std::span<const BoundaryJunction> junctions;
+    std::span<const BoundaryPlacement> settled;
+
+    void Extend(const CliffRules& rules,std::size_t owner,std::vector<MapGenMacroTerrain::Point>& path) const
+    {
+        if (junctions.empty() || path.front()==path.back()) return;
+        const auto sample=[](Point p) { return MapGenMacroTerrain::Point{.5*p.x,.5*p.y}; };
+        const auto follow=[&](std::size_t id,auto& line) {
+            for (std::size_t n=0; n<junctions.size(); ++n) {
+                const CurveConnection* peer=nullptr;
+                for (const auto& junction : junctions) {
+                    if (!junction.shape->traceSockets) continue;
+                    const auto pair=*junction.shape->traceSockets;
+                    for (int i=0; i<2; ++i) {
+                        const auto& from=junction.bindings[pair[i]];
+                        if (id==from.contour && line.back()==sample(InterfacePoint(from.ports[from.Uses(1)])))
+                            peer=&junction.bindings[pair[1-i]];
+                    }
+                }
+                if (!peer) return;
+                const bool forward=peer->Uses(1);
+                const auto start=Across(peer->ports[forward]);
+                line.push_back(sample(InterfacePoint(start)));
+                if (line.front()==line.back()) return;
+                id=peer->contour;
+                const auto atPort=[&](const BoundaryPlacement& piece) {
+                    if (piece.contour!=id) return false;
+                    const auto& ports=rules.Shape(piece.shape).ports;
+                    return At(ports[forward ? piece.entry : piece.entry^1],piece.origin)==start;
+                };
+                auto it=std::ranges::find_if(settled,atPort);
+                if (it==settled.end()) return;
+                for (;;) {
+                    FollowNativeTrace(rules.Shape(it->shape),forward ? it->entry : it->entry^1,it->origin,
+                        [&](Point p) { line.push_back(sample(p)); });
+                    if (forward) {
+                        if (it+1==settled.end() || ConnectedEnd(rules,*it,*(it+1))<0) break;
+                        ++it;
+                    } else {
+                        if (it==settled.begin() || ConnectedEnd(rules,*(it-1),*it)<0) break;
+                        --it;
+                    }
+                }
+            }
+        };
+        const auto first=path.front();
+        follow(owner,path);
+        if (first==path.back()) return;
+        std::ranges::reverse(path);
+        follow(owner,path);
+        std::ranges::reverse(path);
+    }
+};
+
 std::vector<NativeMacroReach> FindNativeMacroReach(const CliffRules& rules,
-    std::span<const BoundaryPlacement> placements,std::size_t verifiedPieces=0,bool stopAtFirst=false,bool append=false)
+    std::span<const BoundaryPlacement> placements,std::size_t verifiedPieces=0,bool stopAtFirst=false,bool append=false,
+    NativeTraceContext context={})
 {
     const auto sample=[](Point halfCell) {
         return MapGenMacroTerrain::Point{.5*halfCell.x,.5*halfCell.y};
@@ -1135,8 +1299,10 @@ std::vector<NativeMacroReach> FindNativeMacroReach(const CliffRules& rules,
             if (first+static_cast<std::size_t>(&piece-chain.data())+1==verifiedPieces)
                 verifiedThrough=path.size()-1;
         }
+        const auto originalSize=path.size();
+        context.Extend(rules,start.contour,path);
         const bool closed=path.front()==path.back();
-        if (closed || !append) {
+        if (closed || !append || path.size()!=originalSize) {
             verifiedThrough=0;
             MapGenMacroTerrain::OrderNativePath(path,closed);
         }
@@ -1240,26 +1406,11 @@ void TerrainCurve::SelectBoundaryArt(const CliffRules& rules,std::vector<Boundar
         }
     }
 
-    const bool closes=pieces.size()-first>1 && ConnectedEnd(rules,pieces.back(),pieces[first])>=0;
-    int previous=-1, earlier=-1;
-    for (std::size_t i=first; i<pieces.size(); ++i) {
-        auto& piece=pieces[i];
-        if (i>first && ConnectedEnd(rules,pieces[i-1],piece)<0) previous=earlier=-1;
-        const int closing=closes && i+1==pieces.size() ? pieces[first].tile : -1;
-        const auto& variants=rules.Shape(piece.shape).tileVariants;
-        const auto start=Variation(piece.origin,seed)%variants.size();
-        for (std::size_t n=0; n<variants.size(); ++n) {
-            const int tile=variants[(start+n)%variants.size()];
-            if (tile==previous || tile==closing) continue;
-            piece.tile=tile;
-            if (tile!=earlier) break;
-        }
-        // Some native shore turns have a single tile for their port pair and footprint.
-        if (!piece.tile && profile_.allowsRepeatedArt) piece.tile=variants[start];
-        if (!piece.tile)
-            throw ContourSolveFailure(piece.contour,"repeated cliff art at "+Coordinate(piece.origin));
-        earlier=previous;
-        previous=piece.tile;
+    const auto course=std::span(pieces).subspan(first);
+    if (const auto failed=AssignNativeArt(rules,course,seed,profile_.allowsRepeatedArt)) {
+        const auto& piece=course[*failed];
+        throw ContourSolveFailure(piece.contour,"no distinct native tile for the connected chain at "
+            +Coordinate(piece.origin),piece.origin);
     }
 }
 
@@ -1267,7 +1418,7 @@ namespace
 {
 void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::vector<Contour>& contours,
     const std::vector<BoundaryPlacement>& result,std::span<const RampPlacement> ramps,
-    std::span<const WaterBridgePlacement> bridges,std::span<const int> wet)
+    std::span<const WaterBridgePlacement> bridges,std::span<const int> wet,std::span<const BoundaryJunction> junctions)
 {
     struct PortOwner { std::size_t contour; int tile; };
     std::map<std::tuple<BoundaryFamily,int,CliffPort>,PortOwner> ports;
@@ -1315,6 +1466,12 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
         for (const auto& bank : bridge.banks) for (const auto port : bank.ports)
             addPort(port,bridge.datum,bank.contour,bridge.shape->tile);
     }
+    for (const auto& junction : junctions) {
+        for (const auto& frame : junction.shape->frames)
+            claim(junction.origin+frame.offset,contours.size()+1);
+        for (const auto& binding : junction.bindings)
+            addPort(binding.ports[binding.Uses(1)],binding.datum,binding.contour,0);
+    }
     for (const auto& [key,owner] : ports) {
         const auto& [family,datum,port]=key;
         const auto mate=Across(port);
@@ -1330,7 +1487,7 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
     for (std::size_t id=0; id<contours.size(); ++id) {
         const auto& contour=contours[id];
         const auto& boundary=ProfileFor(contour);
-        for (const auto& edge : contour.edges) {
+        for (const auto& edge : contour.Edges()) {
             if (contour.waterRegion && (wet.empty() || wet[ground.Index(edge.high)]
                 || wet[ground.Index(edge.Low())]!=static_cast<int>(contour.waterRegion)))
                 throw ContourSolveFailure(id,"native boundary lost its region sides at "+Coordinate(edge.high),edge.high);
@@ -1344,7 +1501,7 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
     }
 }
 
-std::vector<bool> RampLandings(const HeightField& ground,const std::vector<PlannedRamp>& ramps)
+std::vector<bool> RampLandings(const MapDomain& ground,const std::vector<PlannedRamp>& ramps)
 {
     std::vector<bool> cells(static_cast<std::size_t>(ground.Extent())*ground.Extent());
     for (const auto& ramp : ramps) {
@@ -1374,8 +1531,8 @@ bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPla
     return FindNativeMacroReach(rules,pieces,0,true).empty();
 }
 
-TerrainDraft StageKeyTerrain(const HeightField& ground,const std::vector<PlannedRamp>& ramps,
-    std::span<const WaterBridgePlacement> bridges)
+TerrainDraft TerrainGeneration::StageKeyTerrain(const MapDomain& ground,const std::vector<PlannedRamp>& ramps,
+    std::span<const WaterBridgePlacement> bridges,std::span<const BoundaryJunction> junctions)
 {
     if (std::ranges::count_if(ramps,[](const PlannedRamp& ramp) { return RampWidth(ramp)>VeryWideRampWidth; })
         >MaximumVeryWideRamps) throw std::runtime_error("more than two ramps wider than 15 cells");
@@ -1394,6 +1551,13 @@ TerrainDraft StageKeyTerrain(const HeightField& ground,const std::vector<Planned
         draft.walkableFrames[index]=walkable;
         draft.supportsShoreApron[index]=acceptsApron;
     };
+    draft.junctions=junctions;
+    for (const auto& junction : junctions) {
+        if (junction.bindings.size()!=junction.shape->sockets.size()) throw std::logic_error("incomplete fixed junction");
+        for (const auto& frame : junction.shape->frames)
+            reserve(junction.origin+frame.offset,{frame.tile,frame.subTile,
+                static_cast<std::uint8_t>(junction.datum+frame.elevation),frame.slope},false,true);
+    }
     for (const auto& ramp : ramps) for (const auto& frame : ramp.shape->frames)
         reserve(ramp.origin+frame.offset,{frame.tile,frame.subTile,
             static_cast<std::uint8_t>(ramp.datum+frame.elevation),frame.slope},frame.terrain!=15,false);
@@ -1404,10 +1568,12 @@ TerrainDraft StageKeyTerrain(const HeightField& ground,const std::vector<Planned
 
 namespace
 {
-TerrainDraft PaintFilledRegions(const HeightField& ground,std::span<const int> tiles,const TerrainDraft& reserved)
+TerrainDraft PaintFilledRegions(const FilledBoundarySurface& filled,const TerrainDraft& reserved)
 {
+    const auto& ground=filled.ground;
+    const auto& tiles=filled.tiles;
     TerrainDraft result{std::vector<MapCell>(reserved.cells.size()),reserved.keyFrames,reserved.clearLandings,
-        reserved.walkableFrames,reserved.supportsShoreApron};
+        reserved.walkableFrames,reserved.supportsShoreApron,reserved.junctions};
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point at{x,y};
         if (!ground.Contains(at)) continue;
@@ -1427,37 +1593,19 @@ void PlaceFixedTerrain(const TerrainDraft& reserved,TerrainDraft& completed)
 std::optional<ProjectedArc> TerrainCurve::ProjectArc(const CurvePavingWork& work,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,const NativeBoundaryChain& chain,const std::set<Point>& retained) const
 {
-    const auto& ground=work.ground;
-    constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
-    std::map<Point,BoundaryFrameClaim> incoming;
-    std::vector<Point> footprint;
-    for (const auto& piece : chain.Pieces()) for (const auto& frame : work.catalog.Shape(piece.shape).frames) {
-        const auto at=piece.origin+frame.offset;
-        if (!ground.Contains(at)) continue;
-        incoming.emplace(at,BoundaryFrameClaim{&frame,id_,profile_.FrameSide(frame)});
-        footprint.push_back(at);
-    }
-    const auto frameAt=[&](Point at) -> BoundaryFrameClaim {
-        if (const auto proposed=incoming.find(at); proposed!=incoming.end()) return proposed->second;
+    const auto& ground=work.domain;
+    const auto remaining=[&](Point at) -> BoundaryFrameClaim {
         if (!ground.Contains(at) || work.owners.empty()) return {};
         const auto index=work.owners[ground.Index(at)];
         if (index==NoBoundaryPiece) return {};
         const auto& settled=work.pieces[index];
-        const auto& frames=work.catalog.Shape(settled.shape).frames;
-        const auto frame=std::ranges::find(frames,at-settled.origin,&CliffFrame::offset);
-        return frame==frames.end() ? BoundaryFrameClaim{} : BoundaryFrameClaim{&*frame,settled.contour,profile_.FrameSide(*frame)};
+        const auto& shape=work.catalog.Shape(settled.shape);
+        const auto frame=std::ranges::find(shape.frames,at-settled.origin,&CliffFrame::offset);
+        return frame==shape.frames.end() ? BoundaryFrameClaim{} :
+            BoundaryFrameClaim{&*frame,settled.contour,profile_.FrameSide(*frame),false,shape.family,&shape};
     };
-    const auto supports=[&](const RimEdge& edge) {
-        if (!ground.Contains(edge.high) || !ground.Contains(edge.Low())) return false;
-        return NativeBoundarySupports(profile_,id_,edge,frameAt,
-            FixedFrameSupportsEdge(work.fixed,ground,edge.high,edge.outward,fill_[left].level),
-            FixedFrameSupportsEdge(work.fixed,ground,edge.Low(),edge.outward^2,fill_[right].level));
-    };
-    ProjectedArc result;
-    result.edges=TraceNativeArc(ground,original,guide,footprint,supports,retained);
-    if (result.edges.empty()) return {};
-    result.sweep=SweptArcSides(original,result.edges);
-    return result;
+    const auto incoming=NativeArcFrames(ground,work.catalog,profile_,chain);
+    return ProjectNativeArc(ground,work.fixed,course_,id_,original,guide,incoming,remaining,retained);
 }
 
 bool TerrainCurve::TryWindow(const CurvePavingWork& work,const EditableArc& edit,std::uint32_t seed) const
@@ -1476,12 +1624,12 @@ bool TerrainCurve::TryWindow(const CurvePavingWork& work,const EditableArc& edit
 }
 
 std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& work,const PavedArcWindow& window,
-    std::size_t first,std::size_t past,bool activeCourse,std::uint32_t seed) const
+    std::size_t first,std::size_t past,bool activeCourse,std::uint32_t seed,std::string& failure) const
 {
     std::optional<ReconnectedArc> repaired;
     const auto occupied=[&](Point at) {
-        if (!work.ground.Contains(at)) return true;
-        const auto cell=work.ground.Index(at);
+        if (!work.domain.Contains(at)) return true;
+        const auto cell=work.domain.Index(at);
         return work.owners[cell]!=NoBoundaryPiece || work.ReservedForOther(cell,id_);
     };
     const auto overlap=[&](std::span<const RimEdge> edges) {
@@ -1504,22 +1652,24 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
     }
     const auto guide=rerouted.empty() ? std::span<const RimEdge>(window.edges) : std::span<const RimEdge>(rerouted);
     std::set<Point> retained;
-    const auto start=std::ranges::find(course_.edges,window.edges.front().Start(),&RimEdge::Start);
-    const auto end=std::ranges::find(course_.edges,window.edges.back().End(),&RimEdge::End);
-    if (start!=course_.edges.end() && end!=course_.edges.end()) {
-        const auto count=course_.edges.size();
-        const auto begin=static_cast<std::size_t>(start-course_.edges.begin());
-        const auto length=(static_cast<std::size_t>(end-course_.edges.begin())+count-begin)%count+1;
-        retained=RetainedArcVertices(course_.edges,begin,length);
+    const auto start=std::ranges::find(course_.edges_,window.edges.front().Start(),&RimEdge::Start);
+    const auto end=std::ranges::find(course_.edges_,window.edges.back().End(),&RimEdge::End);
+    if (start!=course_.edges_.end() && end!=course_.edges_.end()) {
+        const auto count=course_.edges_.size();
+        const auto begin=static_cast<std::size_t>(start-course_.edges_.begin());
+        const auto length=(static_cast<std::size_t>(end-course_.edges_.begin())+count-begin)%count+1;
+        retained=RetainedArcVertices(course_.edges_,begin,length);
     }
 
+    std::string_view rejected;
     const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
+        const auto reject=[&](std::string_view reason) { rejected=reason; return false; };
         auto projection=ProjectArc(work,window.edges,guide,chain,retained);
-        if (!projection) return false;
+        if (!projection) return reject("no continuous projected arc");
 
         std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
         try { SelectBoundaryArt(work.catalog,pieces,0,seed); }
-        catch (const ContourSolveFailure&) { return false; }
+        catch (const ContourSolveFailure&) { return reject("no distinct native art"); }
         auto editedCourse=pieces;
         for (std::size_t i=0; i<work.pieces.size(); ++i) if (i<first || i>=past) {
             const auto& piece=work.pieces[i];
@@ -1528,50 +1678,44 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
         const auto before=std::ranges::count(std::span(work.pieces).first(first),id_,&BoundaryPlacement::contour);
         std::rotate(editedCourse.begin(),editedCourse.begin()+pieces.size(),editedCourse.begin()+pieces.size()+before);
         if (!NativeBoundaryRunFits(work.catalog,course_,editedCourse) || !NativeBoundaryMacroFits(work.catalog,editedCourse))
-            return false;
-        if (!activeCourse && !profile_.allowsRepeatedArt) {
-            for (std::size_t i=0; i<pieces.size(); ++i) {
-                const auto selected=static_cast<std::size_t>(before)+i;
-                const auto previous=(selected+editedCourse.size()-1)%editedCourse.size();
-                const auto next=(selected+1)%editedCourse.size();
-                const auto& piece=pieces[i];
-                const auto fits=[&](int tile) {
-                    if (previous!=selected && ConnectedEnd(work.catalog,editedCourse[previous],piece)>=0
-                        && editedCourse[previous].tile==tile) return false;
-                    if (next!=selected && ConnectedEnd(work.catalog,piece,editedCourse[next])>=0
-                        && editedCourse[next].tile==tile) return false;
-                    return true;
-                };
-                if (fits(piece.tile)) continue;
-                const auto& choices=work.catalog.Shape(piece.shape).tileVariants;
-                const auto replacement=std::ranges::find_if(choices,fits);
-                if (replacement==choices.end()) return false;
-                pieces[i].tile=editedCourse[selected].tile=*replacement;
-            }
+            return reject("the adjoining native run violates the course limits");
+        if (!activeCourse && !profile_.allowsRepeatedArt && !pieces.empty() && pieces.size()<editedCourse.size()) {
+            const auto size=editedCourse.size();
+            const auto& previous=editedCourse[(before+size-1)%size];
+            const auto& next=editedCourse[(before+pieces.size())%size];
+            const int preceding=ConnectedEnd(work.catalog,previous,pieces.front())>=0 ? previous.tile : -1;
+            const int following=ConnectedEnd(work.catalog,pieces.back(),next)>=0 ? next.tile : -1;
+            if (AssignNativeArt(work.catalog,pieces,seed,false,preceding,following))
+                return reject("no distinct art at the retained joins");
         }
         if (work.walking) {
             WalkConnectivity::Changes changed,previous;
             for (const auto& [at,side] : projection->sweep)
-                if (work.ground.Contains(at) && work.owners[work.ground.Index(at)]==NoBoundaryPiece)
+                if (work.domain.Contains(at) && work.owners[work.domain.Index(at)]==NoBoundaryPiece)
                     work.walking->AddGroundChange(changed,at,profile_.SurfaceForSide(course_,side));
             for (const auto& piece : pieces) for (const auto& frame : work.catalog.Shape(piece.shape).frames) {
                 const auto at=piece.origin+frame.offset;
-                if (work.ground.Contains(at)) changed[at]=WalkConnectivity::FrameLevel(frame,piece.datum);
+                if (work.domain.Contains(at)) changed[at]=WalkConnectivity::FrameLevel(frame,piece.datum);
             }
-            if (work.walking->Accept(changed,previous)) return false;
+            if (const auto blocked=work.walking->Accept(changed,previous))
+                return reject(blocked->reason);
         }
         repaired=ReconnectedArc{std::move(*projection),std::move(pieces)};
         return true;
     };
     const EditableArc edit{{},nullptr,commit,{},window.straightEntry,window.straightExit,window.fixedExit};
-    SelectTiles(work,window.entry,window.exit,guide,window.incoming,window.closing,window.history,
+    auto selection=SelectTiles(work,window.entry,window.exit,guide,window.incoming,window.closing,window.history,
         {},false,false,CliffPortApproach,edit,wave_,seed);
+    if (!repaired) {
+        failure=std::move(selection.failure);
+        if (!rejected.empty()) failure+=" ("+std::string(rejected)+")";
+    }
     return repaired;
 }
 
 void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& reference) const
 {
-    const auto& ground=work.ground;
+    const auto& ground=work.domain;
     const auto& rules=work.catalog;
     auto& result=work.pieces;
     auto& owners=work.owners;
@@ -1582,13 +1726,13 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
     const auto firstMerge=work.cornerMerges.size();
     auto inheritedCorners=work.cornerBalance;
     const auto& contour=course_;
-    if (contour.edges.empty()) return;
+    if (contour.Edges().empty()) return;
     const auto seatsMeet=[&](CliffPort port) {
         if (std::ranges::any_of(work.fixedPortSeats,[&](const FixedPortSeats& seat) {
-            if (seat.contour!=id_ || !seat.sharedReach) return false;
+            if (!seat.sharedReach) return false;
             const auto delta=seat.port.cell-port.cell;
-            // A provisional joint inside the shared approach would force
-            // the native turn before it has cleared the neighboring seats.
+            // Any provisional joint inside a shared approach can fix the
+            // turn before a neighboring contour clears its native seat.
             return std::abs(delta.x)+std::abs(delta.y)<=seat.sharedReach+2;
         })) return false;
         const auto leaving=NativeSeatFootprints(work,port,false),entering=NativeSeatFootprints(work,Across(port),true);
@@ -1599,7 +1743,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         });
     };
     auto gates=FindGates(ground,contour,ports_,seatsMeet);
-    if (gates.empty()) gates.push_back({0,ExitAt(contour.edges.front())});
+    if (gates.empty()) gates.push_back({0,ExitAt(contour.Edges().front())});
     if (contour.closed && gates.size()>1) {
         const auto fixedGate=std::ranges::find_if(gates,&Gate::fixedSpanAfter);
         if (fixedGate!=gates.end()) {
@@ -1608,12 +1752,12 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             // Put the provisional seam away from close returns of the same
             // curve. Fixed ports already provide an unambiguous seam above.
             const auto spacing=[&](const Gate& gate) {
-                const int count=static_cast<int>(contour.edges.size());
+                const int count=static_cast<int>(contour.Edges().size());
                 int nearest=9;
                 for (int i=0; i<count; ++i) {
                     const int steps=std::abs(i-gate.station);
                     if (std::min(steps,count-steps)<=7) continue;
-                    const auto delta=contour.edges[i].high-gate.exit.cell;
+                    const auto delta=contour.Edges()[i].high-gate.exit.cell;
                     nearest=std::min(nearest,std::abs(delta.x)+std::abs(delta.y));
                 }
                 return nearest;
@@ -1624,6 +1768,12 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
     }
     const auto arcs=contour.closed ? gates.size() : gates.size()-1;
     RunState tail;
+    RunState terminal;
+    if (!contour.closed) {
+        tail.heading=TerminalRun(work.fixed,id_,gates.front().exit);
+        terminal.heading=TerminalRun(work.fixed,id_,Across(gates.back().exit));
+        terminal.heading.direction=Point{}-terminal.heading.direction;
+    }
     if (contour.closed && gates.back().insertion && gates.back().straightMate) {
         const auto [entry,exit]=gates.back().insertion->ports;
         tail.heading=StepHeading(entry,exit);
@@ -1670,11 +1820,11 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         const auto first=gates[start], last=gates[next%gates.size()];
         const bool closing=contour.closed && next==arcs;
         const bool sealsChain=last.fixedSpanAfter || next==arcs;
-        const int count=static_cast<int>(contour.edges.size());
+        const int count=static_cast<int>(contour.Edges().size());
         const int end=last.station+((contour.closed && last.station<=first.station) ? count : 0);
         std::vector<RimEdge> guide;
-        for (int i=first.station+1; i<=end; ++i) guide.push_back(contour.edges[i%count]);
-        auto retained=RetainedArcVertices(contour.edges,(first.station+1)%count,guide.size());
+        for (int i=first.station+1; i<=end; ++i) guide.push_back(contour.Edges()[i%count]);
+        auto retained=RetainedArcVertices(contour.Edges(),(first.station+1)%count,guide.size());
         for (const auto& arc : selected) for (const auto& edge : arc.projected.edges) {
             retained.insert(edge.Start());
             retained.insert(edge.End());
@@ -1682,7 +1832,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         std::span<const RimEdge> projectedGuide=guide;
         std::optional<ProjectedArc> projected;
         std::optional<NativeMacroReach> blockedMacro;
-        std::optional<MainCliffAccess> blockedWalk;
+        std::optional<WalkRejection> blockedWalk;
         WalkConnectivity::Changes previousWalk;
         std::set<std::vector<Point>> rejectedTraces;
         unsigned rejectedProjections=0;
@@ -1702,7 +1852,8 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             // An open chain's canonical direction can be opposite to its
             // direction of growth. Check the complete chain before accepting
             // the last window at a fixed port, at the map edge or at the seam.
-            auto excesses=FindNativeMacroReach(rules,advancing,sealsChain ? 0 : verifiedPieces,true,!sealsChain);
+            auto excesses=FindNativeMacroReach(rules,advancing,sealsChain ? 0 : verifiedPieces,true,!sealsChain,
+                {work.fixed.junctions,std::span<const BoundaryPlacement>(result).first(chainFirst)});
             if (excesses.empty()) return true;
             blockedMacro=std::move(excesses.front());
             rejectedTraces.insert(std::move(trace));
@@ -1734,11 +1885,6 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
                 const auto at=piece.origin+frame.offset;
                 if (ground.Contains(at)) changed[at]=WalkConnectivity::FrameLevel(frame,piece.datum);
             }
-            if (const auto missing=work.walking->RejectKnownCut(changed)) {
-                blockedWalk=missing;
-                projected.reset();
-                return false;
-            }
             if (!fitsTrace(pieces,trace)) {
                 projected.reset();
                 return false;
@@ -1751,7 +1897,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             return true;
         };
         const EditableArc edit{{},nullptr,commit,{},first.straightMate,last.straightMate,last.fixedSpanAfter};
-        auto after=closing ? head.run : RunState{};
+        auto after=closing ? head.run : (!contour.closed && next==arcs) ? terminal : RunState{};
         if (last.insertion && last.straightMate) {
             const auto [entry,exit]=last.insertion->ports;
             auto through=StepHeading(entry,exit);
@@ -1815,12 +1961,12 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             ContourSolveFailure failure(id_,"contour "+std::to_string(id_)+" datum "+std::to_string(contour.low)
                 +" has no native connection from "+Coordinate(first.exit.cell)+" to "+Coordinate(last.exit.cell)
                 +" ("+(blockedMacro ? "native routes leave a macro reach at "+Coordinate(blockedMacro->center)+"; " : "")
-                +(blockedWalk ? "candidate disconnects LocalSize walking endpoints "+Coordinate(blockedWalk->upper)
-                    +" to "+Coordinate(blockedWalk->lower)+"; " : "")
+                +(blockedWalk ? std::string(blockedWalk->reason)+" "+Coordinate(blockedWalk->first)
+                    +" to "+Coordinate(blockedWalk->last)+"; " : "")
                 +projectionSummary+selection.failure+", "+std::to_string(guide.size())+" guide edges)",
                 first.exit.cell,last.exit.cell,selection.uncovered);
             if (end-first.station>2)
-                failure.interior=contour.edges[(first.station+(end-first.station)/2)%count].high;
+                failure.interior=contour.Edges()[(first.station+(end-first.station)/2)%count].high;
             for (const auto& [piece,at] : selection.blockers) {
                 const auto owner=result[piece].contour;
                 failure.occupyingPieces.push_back(piece);
@@ -1871,7 +2017,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             // Original joints bound the edit in both directions. A closed
             // arc or a whole course is never a candidate for withdrawal.
             if (window.edges.front().Start()==window.edges.back().End()
-                || window.edges.size()>=work.contours[window.contour].edges.size()
+                || window.edges.size()>=work.contours[window.contour].Edges().size()
                 || window.edges.size()>3*MaximumBoundaryDirectionLength) return;
             const auto first=std::ranges::find_if(result,[&](const BoundaryPlacement& piece) {
                 return piece.contour==window.contour && seat(piece,true)==window.entry;
@@ -1906,12 +2052,12 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         auto& otherCourse=work.contours[window.contour];
         std::size_t firstEdge=0;
         if (!active) {
-            const auto found=std::ranges::search(otherCourse.edges,window.edges);
+            const auto found=std::ranges::search(otherCourse.edges_,window.edges);
             if (found.empty()) {
                 record("neighbor edge range no longer matches its current curve");
                 return {};
             }
-            firstEdge=static_cast<std::size_t>(found.begin()-otherCourse.edges.begin());
+            firstEdge=static_cast<std::size_t>(found.begin()-otherCourse.edges_.begin());
         }
         const auto checkpoint=selected.size(),piecesBefore=result.size();
         const auto savedTail=tail;
@@ -1957,24 +2103,37 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             }
         };
 
-        // Keep a native mate available at each withheld fixed port.
-        // The remainder has to reconnect against the new draft.
-        const std::array released{window.entry,Across(window.exit)};
-        work.releasedPorts=released;
+        // Each retained window end needs a native mate against the actual
+        // occupancy, including ordinary joins that were not fixed earlier.
+        const TerrainCurve displaced(window.contour,otherCourse,ProfileFor(otherCourse),
+            work.styles[window.contour],rules.WaterTile());
+        const auto hold=[&](CliffPort port,bool entering,bool straight) {
+            std::vector<std::vector<Point>> options;
+            for (auto& mate : displaced.NativeSeatFootprints(work,port,entering,straight))
+                options.push_back(std::move(mate.cells));
+            return FixedPortSeats(port,window.contour,std::move(options),0);
+        };
+        const std::array withheld{hold(window.entry,true,window.straightEntry),
+            hold(Across(window.exit),false,window.straightExit)};
+        if (std::ranges::any_of(withheld,[](const FixedPortSeats& seat) { return seat.footprints.empty(); })) {
+            record("withheld window has no available mate at a retained port");
+            restore();
+            return {};
+        }
+        work.withheldSeats=withheld;
         const auto failure=attempt(start,next);
         const auto joined=failure ? moveJoint(start,next) : std::optional{next};
-        work.releasedPorts={};
+        work.withheldSeats={};
         if (!joined) {
             record(failure->what());
             restore();
             return {};
         }
         if (addApron) MarkExposedApron(work,std::span(result).subspan(piecesBefore));
-        const TerrainCurve displaced(window.contour,otherCourse,ProfileFor(otherCourse),
-            work.styles[window.contour],rules.WaterTile());
-        auto repaired=displaced.ReconnectWindow(work,window,first,past,active.has_value(),seed);
+        std::string failedRepair;
+        auto repaired=displaced.ReconnectWindow(work,window,first,past,active.has_value(),seed,failedRepair);
         if (!repaired) {
-            record("withheld window cannot reconnect to its retained ports");
+            record("withheld window cannot reconnect to its retained ports, "+failedRepair);
             restore();
             return {};
         }
@@ -2002,9 +2161,9 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
             }
         if (active) selected[*active].projected=std::move(repaired->arc);
         else {
-            auto begin=otherCourse.edges.begin()+firstEdge;
-            const auto insert=otherCourse.edges.erase(begin,begin+window.edges.size());
-            otherCourse.edges.insert(insert,repaired->arc.edges.begin(),repaired->arc.edges.end());
+            auto begin=otherCourse.edges_.begin()+firstEdge;
+            const auto insert=otherCourse.edges_.erase(begin,begin+window.edges.size());
+            otherCourse.edges_.insert(insert,repaired->arc.edges.begin(),repaired->arc.edges.end());
             work.settledWindows[*settled].edges=std::move(repaired->arc.edges);
         }
         committedArcs=selected.size();
@@ -2089,7 +2248,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         else error.hasLocalExchange=true;
         throw;
     }
-    const int count=static_cast<int>(contour.edges.size());
+    const int count=static_cast<int>(contour.Edges().size());
     std::vector<const std::vector<RimEdge>*> projectedAt(count);
     std::vector<bool> covered(count);
     const auto station=[&](int i) { return (i+count)%count; };
@@ -2106,7 +2265,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
     for (int i=start; i<start+count; ++i) {
         const int j=station(i);
         if (const auto* edges=projectedAt[j]) actual.insert(actual.end(),edges->begin(),edges->end());
-        else if (!covered[j]) actual.push_back(contour.edges[j]);
+        else if (!covered[j]) actual.push_back(contour.Edges()[j]);
     }
     const std::set<RimEdge> rim(actual.begin(),actual.end());
     const auto ownsFace=[&](Point at) {
@@ -2147,10 +2306,10 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
         } else error.hasLocalExchange=true;
         throw;
     }
-    course_.edges=std::move(actual);
+    course_.edges_=std::move(actual);
     for (const auto& arc : selected) work.settledWindows.push_back(describe(arc));
-    for (auto* connection : ports_) connection->cut=LocateFixedCurveCut(course_,connection->ports);
-    work.projectedArcs.emplace_back(id_,course_.edges.front().high);
+    for (auto* connection : ports_) if (connection->Through()) connection->cut=LocateFixedCurveCut(course_,connection->ports);
+    work.projectedArcs.emplace_back(id_,course_.edges_.front().high);
     work.cornerBalance=inheritedCorners;
     for (std::size_t i=firstPiece; i<result.size(); ++i) {
         work.CountCorner(result[i],1);
@@ -2165,7 +2324,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed,const Contour& 
     } else MarkExposedApron(work,std::span(result).subspan(firstPiece));
 }
 
-static std::vector<CurveApproach> DescribeCurveApproaches(const HeightField& ground,std::span<const Contour> contours,
+static std::vector<CurveApproach> DescribeCurveApproaches(const MapDomain& ground,std::span<const Contour> contours,
     std::span<const CurveConnection> connections,const TerrainDraft& fixed)
 {
     if (connections.empty()) return {};
@@ -2180,15 +2339,16 @@ static std::vector<CurveApproach> DescribeCurveApproaches(const HeightField& gro
     };
     for (const auto& connection : connections) {
         const auto& contour=contours[connection.contour];
-        const int count=static_cast<int>(contour.edges.size());
+        const int count=static_cast<int>(contour.Edges().size());
         const int reach=std::max(connection.approach,connection.straightApproach);
         for (int end=0; end<2; ++end) {
+            if (!connection.Uses(end)) continue;
             const auto port=connection.ports[end];
             claim(Across(port).cell,connection.contour,0);
             for (int distance=1; distance<=reach; ++distance) {
                 const int station=end ? connection.cut.last+distance : connection.cut.first-distance;
                 if (!contour.closed && (station<0 || station>=count)) break;
-                const auto& edge=contour.edges[(station%count+count)%count];
+                const auto& edge=contour.Edges()[(station%count+count)%count];
                 for (const auto at : {edge.high,edge.Low()}) claim(at,connection.contour,distance);
             }
         }
@@ -2196,7 +2356,7 @@ static std::vector<CurveApproach> DescribeCurveApproaches(const HeightField& gro
     return approaches;
 }
 
-static std::vector<BoundaryPlacement> SolveNativeBoundaries(const HeightField& ground,std::vector<Contour>& contours,
+static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& ground,std::vector<Contour>& contours,
     const CliffRules& rules,std::span<CurveConnection> connections,const TerrainDraft& draft,
     std::span<const CurveWave> styles,std::span<BoundaryFill> fills,
     std::uint32_t seed,std::vector<bool>& cliffApron,
@@ -2212,8 +2372,8 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const HeightField& g
     if (std::ranges::any_of(contours,[](const Contour& contour) { return contour.waterRegion!=0; })) {
         bankEdges.resize(owners.size());
         cliffApron.resize(owners.size());
-        for (const auto& contour : contours) if (contour.waterRegion)
-            for (const auto& edge : contour.edges) bankEdges[ground.Index(edge.high)]=true;
+        for (const auto& contour : contours) if (ProfileFor(contour).needsFlatApron)
+            for (const auto& edge : contour.Edges()) bankEdges[ground.Index(edge.high)]=true;
     }
     for (auto& connection : connections) keys[connection.contour].push_back(&connection);
     const auto approaches=DescribeCurveApproaches(ground,contours,connections,draft);
@@ -2234,6 +2394,24 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const HeightField& g
         std::ranges::stable_sort(first,past,{},rank);
         first=past;
     }
+    // An uninterrupted silhouette can cross a fixed footprint. Settle
+    // its shorter span first, so the longer arc can shape the entire
+    // approach against real ports before its first window is sealed.
+    std::vector<std::size_t> group(order.size());
+    for (std::size_t i=0; i<order.size(); ++i) group[order[i]]=i;
+    for (const auto& junction : draft.junctions) {
+        if (!junction.shape->traceSockets) continue;
+        const auto sockets=*junction.shape->traceSockets;
+        const auto a=junction.bindings[sockets[0]].contour,b=junction.bindings[sockets[1]].contour;
+        if (contours[a].low!=contours[b].low || group[a]==group[b]) continue;
+        const auto first=std::min(group[a],group[b]),last=std::max(group[a],group[b]);
+        std::ranges::replace(group,last,first);
+    }
+    // Keep the group at its earliest position. A later unconnected bank
+    // needs the completed footprint to reserve its strip of flat beach.
+    std::ranges::stable_sort(order,{},[&](std::size_t id) {
+        return std::pair{group[id],contours[id].Edges().size()};
+    });
     CurvePavingWork work{ground,rules,draft,bankEdges,cliffApron,owners,result,joinedWindows,projectedArcs,cornerMerges,{},approaches};
     std::vector<FixedPortSeats> fixedPortSeats;
     for (const auto id : order) if (!keys[id].empty()) {
@@ -2257,22 +2435,23 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const HeightField& g
             curve.Pave(work,seed,reference);
             record("done");
         }
-        catch (const ContourSolveFailure& error) {
+        catch (ContourSolveFailure& error) {
             if (error.hasLocalExchange || !keys[id].empty()
                 || !DiscardSmallLoop(ground,contours[id],surfaceLocks,work.walking)) {
                 record("blocked");
+                error.settled=std::move(result);
                 throw;
             }
             record("discarded-small-loop");
         }
         fills[id]=curve.Fill();
     }
-    for (auto& connection : connections)
+    for (auto& connection : connections) if (connection.Through())
         connection.cut=LocateFixedCurveCut(contours[connection.contour],connection.ports);
     return result;
 }
 
-static void PlaceSolvedBoundaries(const HeightField& ground,const CliffRules& rules,
+static void PlaceSolvedBoundaries(const MapDomain& ground,const CliffRules& rules,
     const std::vector<BoundaryPlacement>& placements,TerrainDraft& draft)
 {
     for (const auto& placement : placements) for (const auto& frame : rules.Shape(placement.shape).frames) {
@@ -2286,7 +2465,7 @@ static void PlaceSolvedBoundaries(const HeightField& ground,const CliffRules& ru
 }
 
 static void SaveBlockedMacroReach(const std::filesystem::path& stages,const NativeMacroReach& blocked,
-    const HeightField& draftSurface,const CurveRegionValues& wet,const CliffRules& rules,
+    const MapDomain& domain,const CliffRules& rules,
     const TerrainDraft& fixed,const std::vector<BoundaryPlacement>& placements)
 {
     std::ofstream trace(stages/"blocked-macro-reach.tsv");
@@ -2302,16 +2481,12 @@ static void SaveBlockedMacroReach(const std::filesystem::path& stages,const Nati
     for (const auto port : blocked.ports) write(port,"port");
     write(blocked.measure.measuredEnd,"measure-end");
 
-    std::vector<int> tiles(wet.size());
-    if (!wet.empty()) for (std::size_t i=0; i<tiles.size(); ++i)
-        if (wet[i]) tiles[i]=rules.WaterTile();
-    auto preview=PaintFilledRegions(draftSurface,tiles,fixed);
-    PlaceFixedTerrain(fixed,preview);
-    PlaceSolvedBoundaries(draftSurface,rules,placements,preview);
-    SaveMapState(stages/"blocked-macro-reach.state",draftSurface,preview.cells);
+    auto preview=fixed;
+    PlaceSolvedBoundaries(domain,rules,placements,preview);
+    SaveMapState(stages/"blocked-macro-reach.state",domain,preview.cells);
 }
 
-void CheckRampLandings(const HeightField& ground,const std::vector<MapCell>& cells,
+void TerrainGeneration::CheckRampLandings(const MapDomain& ground,const std::vector<MapCell>& cells,
     const std::vector<RampPlacement>& ramps,int beachTile)
 {
     const auto isFlatLanding=[&](const MapCell& cell,int level) {
@@ -2355,7 +2530,7 @@ struct BoundaryPavingDraft {
 CurveWaveReport TerrainCurve::PrepareCourse(HeightField& surface,const std::vector<bool>& locked,
     CurveRegionValues* wet,std::uint32_t seed,WalkConnectivity* walking)
 {
-    const auto guide=course_.edges;
+    const auto guide=course_.edges_;
     ContourEditor editor(surface,course_,locked,wet,walking);
     const auto sections=editor.ShapeRuns(wave_,seed);
     std::vector<int> offsets;
@@ -2394,7 +2569,7 @@ std::vector<CurveWave> MakePavingWaves(std::size_t dryCount,const WaterPlan& wat
     constexpr double shoreGain=1.30;
     constexpr double basinMultiplier=2./3.;
     std::size_t shoreLength=0;
-    for (const auto& shore : water.shores) shoreLength+=shore.edges.size();
+    for (const auto& shore : water.shores) shoreLength+=shore.Edges().size();
     // Allow the native projection some headroom if the confirmed region is
     // already near the upper end of the water budget. Start with the same
     // locked guides and distribute the correction across their actual banks.
@@ -2402,16 +2577,26 @@ std::vector<CurveWave> MakePavingWaves(std::size_t dryCount,const WaterPlan& wat
     const double recede=shoreLength ? std::min(1./3.,static_cast<double>(excess)/shoreLength)*strength/100. : 0.;
     std::vector<CurveWave> waves(dryCount,CurveWave{strength,1.,0,{}});
     for (const auto& shore : water.shores) {
+        if (shore.heightStep) { waves.push_back({strength,1.,0,{}}); continue; }
         const auto& region=water.regions[shore.waterRegion-1];
         const bool river=region.kind==WaterKind::River && !region.containsLake;
         CurveWave wave{strength,shoreGain*(river ? RiverWaveMultiplier(10) : basinMultiplier),river ? 0 : 4,{},.12,
-            static_cast<int>(std::lround(recede*shore.edges.size()))};
+            static_cast<int>(std::lround(recede*shore.Edges().size()))};
         wave.samples.reserve(region.bankWidths.size());
         for (const auto& sample : region.bankWidths)
             wave.samples.push_back({sample.at,shoreGain*RiverWaveMultiplier(sample.width)});
         waves.push_back(std::move(wave));
     }
     return waves;
+}
+
+void ProtectCurveCut(const MapDomain& domain,const Contour& contour,CurveCut cut,std::vector<bool>& locked)
+{
+    const auto& rim=contour.Edges();
+    for (int i=cut.first; i<=cut.last; ++i) {
+        const auto& edge=rim[i%rim.size()];
+        for (const auto at : {edge.high,edge.Low()}) if (domain.Contains(at)) locked[domain.Index(at)]=true;
+    }
 }
 
 BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::vector<Contour>& guides,const RampPlan& plan,
@@ -2424,17 +2609,20 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     // guides remain the reference for port ownership and replay.
     auto actual=guides;
     auto locked=plan.keepElevation;
+    locked.resize(static_cast<std::size_t>(ground.Extent())*ground.Extent());
     if (!water.reserve.empty()) {
         locked.resize(water.reserve.size());
         for (std::size_t i=0; i<water.reserve.size(); ++i) locked[i]=locked[i] || water.reserve[i];
     }
+    for (const auto& ramp : plan.ramps)
+        ProtectCurveCut(ground,guides[ramp.contour],RampConnection(ramp).cut,locked);
     std::vector<CurveWaveReport> appliedWave;
     // Keep neighboring native approaches available while proposing wave
     // geometry. The reservation follows every adopted working curve.
     constexpr int nativeApproach=2;
     std::vector<int> approaches(static_cast<std::size_t>(ground.Extent())*ground.Extent());
     const auto reserveApproach=[&](const Contour& contour,int delta) {
-        for (const auto& edge : contour.edges) for (const auto face : {edge.high,edge.Low()}) {
+        for (const auto& edge : contour.Edges()) for (const auto face : {edge.high,edge.Low()}) {
             for (int dy=-nativeApproach; dy<=nativeApproach; ++dy) for (int dx=-nativeApproach; dx<=nativeApproach; ++dx) {
                 if (std::abs(dx)+std::abs(dy)>nativeApproach) continue;
                 const auto at=face+Point{dx,dy};
@@ -2451,21 +2639,20 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
         for (std::size_t cell=0; cell<approaches.size(); ++cell) if (approaches[cell]) lockedForWave[cell]=true;
         TerrainCurve curve(id,contour,ProfileFor(contour),styles[id],rules.WaterTile());
         appliedWave.push_back(curve.PrepareCourse(surface,lockedForWave,&wet,
-            Variation(contour.edges.front().high,seed),walking));
+            Variation(contour.Edges().front().high,seed),walking));
         reserveApproach(contour,1);
     };
     for (std::size_t id=0; id<actual.size(); ++id) draftCurve(actual[id],locked,id);
     auto planned=plan.ramps;
     BindRampPorts(guides,actual,planned);
-    for (const auto& contour : actual) reserveApproach(contour,-1);
-    MoveRampCuts(surface,actual,planned,CliffPortApproach,water.structureReserve,&wet,walking);
-    for (const auto& contour : actual) reserveApproach(contour,1);
     auto shoreStyleLocks=shoreLocks;
+    for (const auto& bridge : bridges) for (const auto& bank : bridge.banks)
+        ProtectCurveCut(ground,water.shores[bank.contour],bank.cut,shoreStyleLocks);
     if (!water.shores.empty()) {
         // Keep the adjacent native footprint available when a later curve
         // reshapes the same working surface.
-        for (const auto& contour : actual) if (!contour.low)
-            for (const auto& edge : contour.edges) {
+        for (const auto& contour : actual) if (std::ranges::any_of(water.shores,[&](const Contour& shore) { return shore.low==contour.low; }))
+            for (const auto& edge : contour.Edges()) {
                 const auto normal=Direction[edge.outward];
                 for (int step=-2; step<=CliffPortApproach; ++step) {
                     const auto at=edge.high+Point{normal.x*step,normal.y*step};
@@ -2491,11 +2678,7 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     for (std::size_t i=0; i<plan.keepElevation.size(); ++i)
         clearanceLocks[i]=clearanceLocks[i] || plan.keepElevation[i];
     const auto protectCut=[&](const CurveConnection& connection) {
-        const auto& rim=actual[connection.contour].edges;
-        for (int i=connection.cut.first; i<=connection.cut.last; ++i) {
-            const auto& edge=rim[i%rim.size()];
-            for (const auto at : {edge.high,edge.Low()}) if (surface.Contains(at)) clearanceLocks[surface.Index(at)]=true;
-        }
+        ProtectCurveCut(surface,actual[connection.contour],connection.cut,clearanceLocks);
     };
     for (const auto& ramp : planned) protectCut(RampConnection(ramp));
     for (const auto& bridge : fixedBridges) for (const auto& bank : bridge.banks) protectCut(bank);
@@ -2515,7 +2698,7 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
 
 namespace
 {
-std::vector<bool> ShoreLocks(const HeightField& ground,const TerrainDraft& fixed,const WaterPlan& water,
+std::vector<bool> ShoreLocks(const MapDomain& ground,const TerrainDraft& fixed,const WaterPlan& water,
     const CurveRegionValues& wet)
 {
     auto shoreLocks=fixed.keyFrames;
@@ -2550,11 +2733,12 @@ std::vector<CurveConnection> FixedConnections(std::span<const RampPlacement> ram
 }
 }
 
-PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
+TerrainGeneration::NativePaving TerrainGeneration::SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
     const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& staged,
     const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,
     const std::filesystem::path& stages)
 {
+    const MapDomain domain=ground;
     const auto styles=MakePavingWaves(guides.size(),water,wave);
     std::string failure;
     std::ofstream retryLog,timings,curveTimings;
@@ -2576,7 +2760,7 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
             << (at ? Coordinate(*at) : "") << '\t' << action << '\t' << reason << '\n' << std::flush;
     };
     const auto& fixed=staged;
-    const auto shoreLocks=ShoreLocks(ground,fixed,water,wet);
+    const auto shoreLocks=ShoreLocks(domain,fixed,water,wet);
     std::optional<BoundaryPavingDraft> candidate;
     std::vector<LocalWindowExchange> exchanges;
     const auto saveExchanges=[&] {
@@ -2600,11 +2784,11 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
     };
     try {
         const std::vector<RampPlacement> walkingRamps(plan.ramps.begin(),plan.ramps.end());
-        WalkConnectivity walking(ground,wet,fixed,walkingRamps,plan.mainAccess);
+        WalkConnectivity walking(ground,wet,fixed,walkingRamps,bridges);
         candidate.emplace(DraftPavingBoundaries(ground,guides,plan,water,bridges,wet,rules,shoreLocks,styles,
             seed,walking.Active() ? &walking : nullptr));
         nextPhase("select-native-tiles");
-        auto& [surface,actual,ramps,workingBridges,workingWet,appliedWave]=*candidate;
+        auto& [draftSurface,actual,ramps,workingBridges,workingWet,appliedWave]=*candidate;
         if (!stages.empty()) {
             SaveContours(stages/"paving-draft-contours.txt",actual);
             if (!ramps.empty()) SaveRamps(stages/"paving-draft-ramps.txt",ramps);
@@ -2617,7 +2801,9 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
         for (std::size_t i=0; i<plan.keepElevation.size(); ++i) surfaceLocks[i]=surfaceLocks[i] || plan.keepElevation[i];
         std::vector<BoundaryFill> fills(actual.size());
         auto connections=FixedConnections(ramps,workingBridges);
-        auto placements=SolveNativeBoundaries(surface,actual,rules,connections,fixed,styles,fills,seed,cliffApron,
+        for (const auto& junction : fixed.junctions)
+            connections.insert(connections.end(),junction.bindings.begin(),junction.bindings.end());
+        auto placements=SolveNativeBoundaries(domain,actual,rules,connections,fixed,styles,fills,seed,cliffApron,
             surfaceLocks,joinedWindows,projectedArcs,cornerMerges,guides,water.shores,walking,exchanges,
             curveTimings.is_open() ? &curveTimings : nullptr,attempt);
         saveExchanges();
@@ -2632,11 +2818,11 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
         std::vector<std::pair<std::size_t,Point>> projectedWindows;
         std::vector<std::size_t> windowOwners;
         const std::vector<bool> bankEdges;
-        CurvePavingWork windows{surface,rules,fixed,bankEdges,cliffApron,windowOwners,placements,joinedWindows,
+        CurvePavingWork windows{domain,rules,fixed,bankEdges,cliffApron,windowOwners,placements,joinedWindows,
             projectedArcs,cornerMerges};
         const auto searchWindow=[&](std::span<const BoundaryPlacement> oldPieces,const BoundaryPlacement& anchor,
-            const BoundaryWindowCommit& commit,const BoundaryWindowBlocked& blocked) {
-            for (const auto& connection : std::span(connections).subspan(ramps.size())) {
+            const BoundaryWindowCommit& commit,const BoundaryFrameLookup& remaining) {
+            for (const auto& connection : connections) {
                 if (!connection.straightApproach || connection.contour!=anchor.contour) continue;
                 for (const auto port : connection.ports)
                     if (std::ranges::any_of(oldPieces,[&](const BoundaryPlacement& piece) {
@@ -2648,19 +2834,18 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
             }
             auto& course=actual[anchor.contour];
             const TerrainCurve curve(anchor.contour,course,ProfileFor(course),styles[anchor.contour],rules.WaterTile());
-            if (!curve.TryWindow(windows,{oldPieces,&anchor,commit,blocked},seed)) return false;
+            if (!curve.TryWindow(windows,{oldPieces,&anchor,commit,remaining},seed)) return false;
             projectedWindows.emplace_back(anchor.contour,anchor.origin);
             return true;
         };
         std::vector<Point> requiredApron;
         for (const auto& bridge : workingBridges) for (const auto& bank : bridge.landings)
             requiredApron.insert(requiredApron.end(),bank.begin(),bank.end());
-        FitBoundaryWindows(surface,rules,actual,placements,requiredApron,seed,searchWindow,&walking);
+        FitBoundaryWindows(domain,rules,fixed,actual,placements,requiredApron,seed,searchWindow,&walking);
         for (auto& bridge : workingBridges) for (auto& bank : bridge.banks)
             bank.cut=LocateFixedCurveCut(actual[bank.contour],bank.ports);
         nextPhase("scan-macro-reaches");
-        const auto excesses=FindNativeMacroReach(rules,placements);
-        nextPhase("fill-and-check");
+        const auto excesses=FindNativeMacroReach(rules,placements,0,false,false,{fixed.junctions,placements});
         if (!excesses.empty()) {
             const auto& excess=excesses.front();
             const auto& reach=excess.measure;
@@ -2668,78 +2853,11 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
                 +(reach.circular ? "arc" : "straight")+" reach of "+std::to_string(reach.length)
                 +" cells from "+Coordinate(excess.start)+" to "+Coordinate(excess.end);
             recordRetry(attempt,"macro-reach-blocked",failure,excess.contour,excess.center);
-            if (!stages.empty()) SaveBlockedMacroReach(stages,excess,surface,workingWet,rules,fixed,placements);
+            if (!stages.empty()) SaveBlockedMacroReach(stages,excess,domain,rules,fixed,placements);
             throw std::runtime_error(failure);
         }
         if (std::ranges::count_if(ramps,[](const RampPlacement& ramp) { return RampWidth(ramp)>VeryWideRampWidth; })
             >MaximumVeryWideRamps) throw std::runtime_error("paved ramp widths exceed the map quota");
-        const auto nativeRegions=TraceNativeRegionBoundaries(surface,rules,actual,placements,fixed,shoreLocks);
-        auto filled=FillBoundarySurface(surface,actual,fills,nativeRegions,!water.regions.empty());
-        surface=std::move(filled.ground);
-        auto solvedWet=std::move(filled.wet);
-        if (!stages.empty()) {
-            SaveLevelView(stages/"region-fill.state",surface);
-            std::ofstream boundaries(stages/"native-fill-boundaries.tsv");
-            boundaries.exceptions(std::ios::failbit|std::ios::badbit);
-            boundaries << "region\tcontour\tside\tring\tx\ty\toutward\n";
-            for (std::size_t id=0; id<nativeRegions.size(); ++id) {
-                const auto& region=nativeRegions[id];
-                for (std::size_t ring=0; ring<region.rims.size(); ++ring)
-                    for (const auto& edge : region.rims[ring].edges)
-                        boundaries << id << '\t' << region.contour << '\t' << region.side << '\t' << ring << '\t'
-                            << edge.high.x << '\t' << edge.high.y << '\t' << edge.outward << '\n';
-            }
-        }
-        try { CheckWaterRegions(surface,water,solvedWet); }
-        catch (const std::runtime_error&) {
-            if (!stages.empty()) SaveWaterSurface(stages/"blocked-water-fill.tsv",surface,solvedWet,{});
-            throw;
-        }
-        CheckSolution(surface,rules,actual,placements,ramps,workingBridges,solvedWet);
-        auto completed=PaintFilledRegions(surface,filled.tiles,fixed);
-        PlaceFixedTerrain(fixed,completed);
-        PlaceSolvedBoundaries(surface,rules,placements,completed);
-        auto beach=PaintShoreBeach(surface,rules,actual,placements,workingBridges,completed,seed);
-        if (beach.blockedContour) {
-            if (!stages.empty()) {
-                SaveMapState(stages/"blocked-beach.state",surface,completed.cells);
-                SaveBeachWidths(stages/"blocked-beach.tsv",beach.stations);
-            }
-            throw ContourSolveFailure(*beach.blockedContour,"shore contour "+std::to_string(*beach.blockedContour)
-                +" has no room for a legal 1–2-cell beach sequence at "+Coordinate(*beach.blockedAt),beach.blockedAt);
-        }
-        CheckRampLandings(surface,completed.cells,ramps,rules.BeachTile());
-        CheckWaterBridgeRoutes(surface,solvedWet,ramps,workingBridges);
-        if (!plan.mainAccess.empty()) {
-            std::vector<int> walkable(completed.cells.size(),HeightField::Outside);
-            for (std::size_t i=0; i<completed.cells.size(); ++i) {
-                const auto& cell=completed.cells[i];
-                if (((!cell.tile || cell.tile==rules.BeachTile()) && !cell.slope)
-                    || (fixed.supportsShoreApron[i] && fixed.walkableFrames[i]))
-                    walkable[i]=cell.elevation;
-            }
-            for (const auto& piece : placements)
-                for (const auto& frame : rules.Shape(piece.shape).frames) {
-                    const auto at=piece.origin+frame.offset;
-                    if (IsWalkableBoundaryFrame(frame) && surface.Contains(at))
-                        walkable[surface.Index(at)]=completed.cells[surface.Index(at)].elevation;
-                }
-            const auto missing=MissingMainCliffAccess(surface,walkable,ramps,plan.mainAccess);
-            if (!stages.empty()) {
-                std::ofstream evidence(stages/"walking-connectivity.tsv");
-                walking.Report(evidence,missing.empty() ? std::span<const int>{} : std::span<const int>(walkable));
-            }
-            if (!missing.empty()) {
-                const auto& link=missing.front();
-                if (!stages.empty()) {
-                    SaveMapState(stages/"blocked-walk.state",surface,completed.cells);
-                    SaveContours(stages/"blocked-walk-contours.txt",actual);
-                    if (!solvedWet.empty()) SaveWaterSurface(stages/"blocked-walk-water.tsv",surface,solvedWet,completed.cells);
-                }
-                throw std::runtime_error("main cliff "+std::to_string(link.contour)+" has no walkable route from "
-                    +Coordinate(link.upper)+" to "+Coordinate(link.lower));
-            }
-        }
         for (const auto& [id,at] : projectedWindows)
             recordRetry(attempt,"project-native-window","native chain accepted with its derived surface",id,at);
         for (const auto& [id,at] : projectedArcs)
@@ -2750,23 +2868,37 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
             const auto& source=id<guides.size() ? guides[id] : water.shores[id-guides.size()];
             const auto& style=styles[id];
             double minimum=1., maximum=0.;
-            for (const auto& edge : source.edges) {
+            for (const auto& edge : source.Edges()) {
                 const double multiplier=style.MultiplierAt(edge.high);
                 minimum=std::min(minimum,multiplier);
                 maximum=std::max(maximum,multiplier);
             }
-            appliedWave[id].minimumMultiplier=source.edges.empty() ? style.multiplier : minimum;
-            appliedWave[id].maximumMultiplier=source.edges.empty() ? style.multiplier : maximum;
+            appliedWave[id].minimumMultiplier=source.Edges().empty() ? style.multiplier : minimum;
+            appliedWave[id].maximumMultiplier=source.Edges().empty() ? style.multiplier : maximum;
+        }
+        if (!stages.empty()) {
+            auto snapshot=fixed;
+            PlaceSolvedBoundaries(domain,rules,placements,snapshot);
+            SaveMapState(stages/"native-paving.state",domain,snapshot.cells);
+            SaveContours(stages/"native-paving-contours.txt",actual);
         }
         nextPhase("done");
-        return {std::move(completed.cells),std::move(actual),std::move(ramps),std::move(workingBridges),
-            std::move(placements),std::move(solvedWet),
-            std::move(beach.stations),std::move(appliedWave)};
+        if (!stages.empty() && !bridges.empty()) {
+            std::ofstream evidence(stages/"bridge-walk-checks.tsv");
+            walking.Report(evidence);
+        }
+        return {std::move(actual),std::move(placements),std::move(fills),std::move(ramps),std::move(workingBridges),
+            std::move(appliedWave)};
     } catch (const ContourSolveFailure& error) {
         saveExchanges();
         nextPhase("failed");
         failure=error.what();
         recordRetry(attempt,"native-join-failed",failure,error.contour,error.location);
+        if (!stages.empty() && !error.settled.empty()) {
+            auto snapshot=fixed;
+            PlaceSolvedBoundaries(domain,rules,error.settled,snapshot);
+            SaveMapState(stages/"failed-native.state",domain,snapshot.cells);
+        }
         if (!stages.empty() && !error.blockedCells.empty()) {
             std::ofstream blockers(stages/"paving-blockers.tsv");
             blockers << "contour\tx\ty\n";
@@ -2783,5 +2915,62 @@ PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& g
         if (!candidate->wet.empty()) SaveWaterSurface(stages/"failed-paving-water.tsv",candidate->surface,candidate->wet);
     }
     throw std::runtime_error(failure);
+}
+
+PavingPlan TerrainGeneration::CloseAndFillTerrain(const MapDomain& domain,int baseLevel,std::span<const int> waterLevels,
+    const CliffRules& rules,const TerrainDraft& fixed,
+    NativePaving paved,std::uint32_t seed,const std::filesystem::path& stages)
+{
+    auto& [actual,placements,fills,ramps,workingBridges,appliedWave]=paved;
+    const auto nativeRegions=TraceNativeRegionBoundaries(domain,rules,actual,placements,fixed);
+    const auto ordinary=actual.size();
+    for (const auto& junction : fixed.junctions) for (const auto& seam : junction.seams) {
+        const auto cell=[&](int level,int owner) {
+            return BoundaryFillCell{level,owner,owner ? rules.WaterTile() : 0};
+        };
+        actual.emplace_back(seam.leftLevel,false,std::vector{seam.edge});
+        fills.push_back({cell(seam.leftLevel,seam.leftWater),cell(seam.rightLevel,seam.rightWater)});
+    }
+    auto filled=FilledBoundarySurface::FillBoundarySurface(domain,baseLevel,actual,fills,nativeRegions,!waterLevels.empty());
+    actual.erase(actual.begin()+ordinary,actual.end());
+    const auto& surface=filled.ground;
+    auto& solvedWet=filled.wet;
+    if (!stages.empty()) {
+        SaveLevelView(stages/"region-fill.state",surface);
+        if (!solvedWet.empty()) SaveWaterSurface(stages/"region-fill-water.tsv",surface,solvedWet,{});
+        std::ofstream boundaries(stages/"native-fill-boundaries.tsv");
+        boundaries.exceptions(std::ios::failbit|std::ios::badbit);
+        boundaries << "region\tcontour\tside\tring\tx\ty\toutward\n";
+        for (std::size_t id=0; id<nativeRegions.size(); ++id) {
+            const auto& region=nativeRegions[id];
+            for (std::size_t ring=0; ring<region.rims.size(); ++ring)
+                for (const auto& edge : region.rims[ring].Edges())
+                    boundaries << id << '\t' << region.contour << '\t' << region.side << '\t' << ring << '\t'
+                        << edge.high.x << '\t' << edge.high.y << '\t' << edge.outward << '\n';
+        }
+    }
+    try { CheckWaterRegions(surface,waterLevels,solvedWet); }
+    catch (const std::runtime_error&) {
+        if (!stages.empty()) SaveWaterSurface(stages/"blocked-water-fill.tsv",surface,solvedWet,{});
+        throw;
+    }
+    CheckSolution(surface,rules,actual,placements,ramps,workingBridges,solvedWet,fixed.junctions);
+    auto completed=PaintFilledRegions(filled,fixed);
+    PlaceFixedTerrain(fixed,completed);
+    PlaceSolvedBoundaries(surface,rules,placements,completed);
+    auto beach=PaintShoreBeach(surface,rules,actual,placements,workingBridges,completed,seed);
+    if (beach.blockedContour) {
+        if (!stages.empty()) {
+            SaveMapState(stages/"blocked-beach.state",surface,completed.cells);
+            SaveBeachWidths(stages/"blocked-beach.tsv",beach.stations);
+        }
+        throw ContourSolveFailure(*beach.blockedContour,"shore contour "+std::to_string(*beach.blockedContour)
+            +" has no room for a legal 1–2-cell beach sequence at "+Coordinate(*beach.blockedAt),beach.blockedAt);
+    }
+    CheckRampLandings(surface,completed.cells,ramps,rules.BeachTile());
+    if (!stages.empty() && !solvedWet.empty())
+        SaveWaterSurface(stages/"paved-water.tsv",surface,solvedWet,completed.cells);
+    return {std::move(completed.cells),std::move(actual),std::move(ramps),std::move(workingBridges),
+        std::move(placements),std::move(solvedWet),std::move(beach.stations),std::move(appliedWave)};
 }
 }

@@ -151,7 +151,10 @@ int Number(std::string_view text)
 
 struct TileSet { int base=0, count=0; std::string prefix; };
 
-struct TileFamilies { TileSet cliffs, flanks, treads, shores, water, beach, waterBridges; };
+struct TileFamilies {
+    TileSet cliffs, flanks, treads, shores, water, beach, waterBridges, waterCliffs;
+    std::array<TileSet,4> falls;
+};
 
 TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool water)
 {
@@ -159,6 +162,8 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
     if (!input) throw std::runtime_error("cannot open theater INI");
     std::map<int,TileSet> sets;
     std::string section, line;
+    std::array<int,4> fallSets{-1,-1,-1,-1};
+    int waterCliffs=-1;
     int cliffSet=-1, flankSet=-1, treadSet=-1;
     int shoreSet=-1, waterSet=-1, beachSet=-1, waterBridgeSet=-1;
     while (std::getline(input,line)) {
@@ -173,6 +178,9 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         const auto key=Lower(Trim(value.substr(0,equal)));
         const auto data=Trim(value.substr(equal+1));
         if (section=="general") {
+            constexpr std::string_view directions[]{"waterfalleast","waterfallwest","waterfallsouth","waterfallnorth"};
+            for (int i=0; i<4; ++i) if (key==directions[i]) fallSets[i]=Number(data);
+            if (key=="watercliffs") waterCliffs=Number(data);
             if (key=="cliffset") cliffSet=Number(data);
             if (key=="slopesetpieces") flankSet=Number(data);
             if (key=="rampbase") treadSet=Number(data);
@@ -196,13 +204,17 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
             throw std::runtime_error(missing);
         return found->second;
     };
+    std::array<TileSet,4> falls{};
+    for (int i=0; i<4; ++i) if (water && fallSets[i]>=0)
+        falls[i]=find(fallSets[i],4,"missing waterfall templates");
     return {find(cliffSet,40,"theater must define 40 native CliffSet templates"),
         ramps ? find(flankSet,10,"theater must define ten native slope flank templates") : TileSet{},
         ramps ? find(treadSet,18,"theater must define the native ramp tread templates") : TileSet{},
         water ? find(shoreSet,42,"theater must define 42 native ShorePieces templates") : TileSet{},
         water ? find(waterSet,9,"theater must define the native water fill template") : TileSet{},
         water ? find(beachSet,1,"theater must define the native beach apron template") : TileSet{},
-        water && waterBridgeSet>=0 ? find(waterBridgeSet,2,"theater must define both native WaterBridge templates") : TileSet{}};
+        water && waterBridgeSet>=0 ? find(waterBridgeSet,2,"theater must define both native WaterBridge templates") : TileSet{},
+        water && waterCliffs>=0 ? find(waterCliffs,28,"missing water cliff templates") : TileSet{},falls};
 }
 
 std::string TemplateName(const TileSet& set,int slot)
@@ -236,6 +248,86 @@ std::vector<CliffFrame> ReadFrames(const std::filesystem::path& path,Point* imag
     }
     if (result.empty()) throw std::runtime_error("cliff template has no effective frames");
     return result;
+}
+
+// Cap reference frames match the measured WaterfallCliffEnd and shore
+// ports. The back-facing lip lies on the outer edge of its high frames.
+void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,4>& sets,
+    const std::filesystem::path& tiles)
+{
+    for (int family=0; family<4; ++family) {
+        const auto& set=sets[family];
+        if (!set.count) continue;
+        const bool horizontal=family>=2, front=family%2==0;
+        const int depth=front ? 4 : 2, drop=horizontal ? (front ? 2 : 0) : (front ? 1 : 3);
+        const auto at=[&](int u,int v) { return horizontal ? Point{u,v} : Point{v,u}; };
+        std::array<std::vector<CliffFrame>,4> parts;
+        for (int i=0; i<4; ++i) {
+            Point size{};
+            parts[i]=ReadFrames(tiles/TemplateName(set,i+1),&size);
+            if (size!=at(i==1 ? 1 : 2,depth) || parts[i].size()!=static_cast<std::size_t>(size.x*size.y))
+                throw std::runtime_error("incomplete waterfall template");
+        }
+        for (int width=4; width<=22; ++width) {
+            JunctionShape shape{drop,width,depth,{},{}};
+            const auto add=[&](int slot,int u) {
+                for (const auto& frame : parts[slot]) {
+                    const auto p=at(u,0)+frame.offset;
+                    if (frame.slope || frame.elevation!=((horizontal ? p.y : p.x)<2 ? 4 : 0))
+                        throw std::runtime_error("invalid waterfall frame height");
+                    shape.frames.push_back({p,set.base+slot,frame.subTile,frame.elevation,frame.slope,false,frame.terrain});
+                }
+            };
+            add(horizontal ? 0 : 3,0);
+            int step=(width-4)%3==1 ? 1 : 2;
+            for (int u=2; u<width-2; step=3-step) { add(step,u); u+=step; }
+            add(horizontal ? 3 : 0,width-2);
+            for (int u : {0,width-1}) {
+                const int along=horizontal ? 1 : 2;
+                shape.sockets.push_back({{at(u,front ? 1 : 0),u ? along : along^2,CliffSide(drop)},BoundaryFamily::Cliff,0});
+                for (int v : {0,depth-1})
+                    shape.sockets.push_back({{at(u,v),v ? (horizontal ? 2 : 1) : (horizontal ? 0 : 3),
+                        CliffSide(u ? along^2 : along)},BoundaryFamily::Shore,(v==0)==front ? 4 : 0});
+            }
+            shapes.push_back(std::move(shape));
+        }
+    }
+}
+
+// W23/W28 are mirrored stepped connections. W26/W27 meet at a
+// single vertex. Their three sockets use the template's dry reference cells.
+void LoadTransitions(std::vector<JunctionShape>& catalog,const TileFamilies& sets,const std::filesystem::path& tiles)
+{
+    for (const bool back : {false,true}) for (const bool vertical : {false,true}) for (const bool leading : {false,true}) {
+        const auto& set=back ? sets.cliffs : sets.waterCliffs;
+        const int slot=back ? (vertical ? 35 : 25) : vertical ? (leading ? 28 : 27) : (leading ? 23 : 26);
+        const auto xy=[&](int u,int v) { return vertical ? Point{v,u} : Point{u,v}; };
+        const auto dir=[&](int d) { return vertical ? 3-d : d; };
+        const auto port=[&](int u,int v,int facing,int outward) {
+            return CliffPort{xy(u,v),dir(facing),CliffSide(dir(outward))};
+        };
+        // In 涉水悬崖第二步示例 the bank ends against the high frame
+        // of a two-cell rear wall. The two cliff ports continue straight.
+        const int dry=leading ? 0 : 1;
+        JunctionShape shape=back ? JunctionShape{dir(0),2,1,{},{
+            {port(dry,0,leading ? 3 : 1,0),BoundaryFamily::Cliff,0},
+            {port(1-dry,0,leading ? 1 : 3,0),BoundaryFamily::WaterCliff,0},
+            {port(dry,0,0,leading ? 1 : 3),BoundaryFamily::Shore,0}},
+            xy(1,0),leading,std::array{0,1}} : JunctionShape{dir(2),2,leading ? 3 : 2,{},{
+            {port(0,0,0,leading ? 3 : 1),BoundaryFamily::Cliff,0},
+            {leading ? port(1,1,1,2) : port(0,0,3,2),BoundaryFamily::WaterCliff,0},
+            {leading ? port(0,1,3,2) : port(1,0,1,2),BoundaryFamily::Shore,0}},
+            xy(1,leading ? 2 : 1),leading,std::array{0,1}};
+        for (const auto& frame : ReadFrames(tiles/TemplateName(set,slot))) {
+            if (frame.slope || ((back || frame.elevation) && frame.elevation!=4))
+                throw std::runtime_error("invalid transition frame");
+            shape.frames.push_back({frame.offset,set.base+slot-1,frame.subTile,frame.elevation,frame.slope,false,frame.terrain});
+        }
+        for (const auto& socket : shape.sockets)
+            if (std::ranges::find(shape.frames,socket.port.cell,&RampFrame::offset)==shape.frames.end())
+                throw std::runtime_error("transition port outside its footprint");
+        catalog.push_back(std::move(shape));
+    }
 }
 
 struct RampFlank { Point at; int slot; };
@@ -312,7 +404,8 @@ void LoadShoreFrameFaces(std::span<CliffFrame> frames,Point size,const std::arra
 }
 }
 
-CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,bool ramps,bool water)
+CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,
+    bool ramps,bool water,bool junctions)
 {
     const auto sets=ReadTileFamilies(theaterIni,ramps,water);
     CliffRules rules;
@@ -366,6 +459,15 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
     };
     loadPieces(cliffPorts,sets.cliffs,BoundaryFamily::Cliff);
     if (water) {
+        if (junctions) LoadWaterfalls(rules.waterfalls_,sets.falls,tiles);
+        if (junctions && sets.waterCliffs.count) {
+            LoadTransitions(rules.transitions_,sets,tiles);
+            // The rear wall has no water-specific artwork. Its neutral
+            // ports continue both families through the same catalog search.
+            const auto front=std::ranges::find(cliffPorts,23,&PortGroup::first);
+            loadPieces(std::span(std::begin(cliffPorts),front),sets.waterCliffs,BoundaryFamily::WaterCliff);
+            loadPieces(std::span(front,std::end(cliffPorts)),sets.cliffs,BoundaryFamily::WaterCliff);
+        }
         loadPieces(shorePorts,sets.shores,BoundaryFamily::Shore);
         loadPieces(shoreLandmarkPorts,sets.shores,BoundaryFamily::Shore,NativeAnchorPreference{45,60});
         const auto fill=ReadFrames(tiles/TemplateName(sets.water,9));

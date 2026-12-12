@@ -44,6 +44,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="JunctionPlan.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="HeightField.cpp" />
     <ClCompile Include="ContourSolver.cpp" />
@@ -60,6 +61,7 @@
     <ClCompile Include="TerrainRules\ShoreBeach.cpp" />
     <ClCompile Include="TerrainRules\BoundaryWindows.cpp" />
     <ClCompile Include="TerrainRules\WalkConnectivity.cpp" />
+    <ClInclude Include="JunctionPlan.h" />
     <ClInclude Include="HeightField.h" />
     <ClInclude Include="..\MapGenerator\MapLocalSize.h" />
     <ClInclude Include="ContourSolver.h" />

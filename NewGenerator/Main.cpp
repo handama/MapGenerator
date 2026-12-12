@@ -1,4 +1,6 @@
 #include "MapFile.h"
+#include "JunctionPlan.h"
+#include "ContourSolver.h"
 
 #include <algorithm>
 #include <array>
@@ -11,17 +13,19 @@
 #include <string>
 #include <string_view>
 
-namespace
-{
 namespace fs = std::filesystem;
 
-struct Options {
+struct NewGenerator::GenerationOptions {
     int width=200, height=200, density=100, water=0, wave=50, connectivity=0, slopes=50;
     std::uint32_t seed=1;
     bool progress=false, randomSize=false;
     fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game;
     std::wstring label;
 };
+
+namespace
+{
+using NewGenerator::GenerationOptions;
 
 std::uint32_t Number(const std::wstring& value)
 {
@@ -39,7 +43,7 @@ int Bounded(const std::wstring& value, unsigned maximum, const char* error)
     return static_cast<int>(result);
 }
 
-void ReadOptions(int argc,wchar_t** argv,Options& settings)
+void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
 {
     // The GUI forwards all settings. Preview options are applied by its
     // renderer after export, and other terrain stages are still independent.
@@ -93,7 +97,7 @@ bool IsFile(const fs::path& path)
     return fs::is_regular_file(path,error);
 }
 
-void FindAssets(Options& settings,const fs::path& exe)
+void FindAssets(GenerationOptions& settings,const fs::path& exe)
 {
     using namespace std::literals;
     constexpr std::array iniNames{
@@ -150,7 +154,9 @@ void Help()
               << "  Current terrain: temperate cliffs, inland rivers and lakes. Other GUI generation options are accepted as input.\n";
 }
 
-void Generate(Options& settings,const fs::path& executable,const char*& stage)
+}
+
+void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const fs::path& executable,const char*& stage)
 {
     using namespace NewGenerator;
     const auto started=std::chrono::steady_clock::now();
@@ -203,22 +209,45 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     };
     stage="water-plan";
     auto water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);
-    if (snapshots && !water.regions.empty()) SaveWaterPlan(settings.stages,water);
+    if (snapshots && !water.regions.empty()) {
+        SaveWaterPlan(settings.stages,water);
+        SaveContours(settings.stages/"original-shores.txt",water.shores);
+    }
     record(stage,water.regions.empty() ? "skipped" : "done");
 
-    stage="plan-guides";
-    const auto regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.reserve,water.area)
+    stage="read-native-rules";
+    const auto rules=CliffRules::Load(settings.ini,settings.tiles,settings.connectivity>0 || !settings.straightRamps.empty(),
+        !water.regions.empty(),generateGuides && settings.density>0);
+    recordTime(stage);
+    auto originalBanks=water.shores;
+    stage="plan-waterfalls";
+    auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed)
         : std::vector<RegionGuide>{};
+    record(stage,water.junctions.empty() ? "skipped" : "done");
+    stage="plan-guides";
+    auto regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.reserve,water.area,std::move(terraces),PlanContacts(ground,water,rules))
+        : std::vector<RegionGuide>{};
+    if (generateGuides) PlanLakeIslands(ground,water,rules,regions,originalBanks,settings.density,settings.seed);
+    if (snapshots && !water.islandSurvey.empty()) {
+        SaveWaterPlan(settings.stages,water);
+        SaveContours(settings.stages/"original-shores.txt",originalBanks);
+    }
     if (snapshots && !regions.empty()) SaveReliefPlan(settings.stages/"relief-regions.tsv",ground,regions);
     const auto imported=generateGuides ? std::vector<Contour>{} : TraceContours(ground);
     record(stage);
 
-    stage="read-native-rules";
-    const auto rules=CliffRules::Load(settings.ini,settings.tiles,settings.connectivity>0 || !settings.straightRamps.empty(),
-        !water.regions.empty());
-    recordTime(stage);
     stage="finalize-guides";
-    const auto sourceGuides=generateGuides ? DescribeRegionLevels(regions,ground) : imported;
+    auto originalRelief=generateGuides ? DescribeRegionLevels(regions,ground) : imported;
+    const auto sourceGuides=water.junctions.empty() && water.sharedEdges.empty() ? std::move(originalRelief) : ReliefArcs(originalRelief,water);
+    if (!water.junctions.empty()) {
+        BindJunctions(ground,water.junctions,sourceGuides,water.shores);
+        CaptureJunctionSources(water.junctions,sourceGuides,water.shores,originalRelief,originalBanks);
+        if (snapshots) {
+            SaveContours(settings.stages/"original-relief.txt",originalRelief);
+            SaveWaterPlan(settings.stages,water);
+            SaveJunctions(settings.stages,water.junctions);
+        }
+    }
     auto contours=sourceGuides;
     RampPlan plan;
     if (!settings.straightRamps.empty()) {
@@ -233,12 +262,23 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     for (std::size_t i=0; i<plan.keepElevation.size(); ++i)
         protectedCells[i]=protectedCells[i] || plan.keepElevation[i];
     if (generateGuides) {
-        for (auto& contour : contours) ContourEditor(ground,contour,protectedCells).ShapeParallelLedge(settings.seed);
+        // Shape lower shelves first so the next tier can follow a close reach.
+        const auto highest=std::ranges::max_element(contours,{},&Contour::low);
+        if (highest!=contours.end()) for (int low=4; low<=highest->low; low+=4)
+            for (auto& contour : contours) if (contour.low==low)
+                ContourEditor(ground,contour,protectedCells).ShapeParallelLedge(settings.seed);
     }
     std::vector<std::vector<CurveCut>> reservedCuts(contours.size());
     for (const auto& ramp : plan.ramps) reservedCuts[ramp.contour].push_back({ramp.first,ramp.last});
     std::optional<std::pair<std::size_t,GuideMacroFault>> reliefFault;
-    for (std::size_t id=0; id<contours.size(); ++id) {
+    // The upper tier can retreat into its own plateau. Finalize it before
+    // measuring the room left on a lower ledge beside a protected bank.
+    std::vector<std::size_t> order;
+    for (std::size_t id=0; id<contours.size(); ++id) order.push_back(id);
+    if (generateGuides) std::stable_sort(order.begin(),order.end(),[&](auto a,auto b) {
+        return contours[a].low>contours[b].low;
+    });
+    for (auto id : order) {
         const auto fault=FinalizeReliefGuide(ground,contours[id],protectedCells,reservedCuts[id],settings.seed);
         if (fault && !reliefFault) reliefFault.emplace(id,*fault);
     }
@@ -257,7 +297,7 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
         const auto reaches=MeasureMacroReaches(shore);
         if (!reaches.empty()) {
             const auto& reach=reaches.front();
-            failGuide("water",id,{shore.edges[reach.first].Start(),reach.length,reach.circular});
+            failGuide("water",id,{shore.Edges()[reach.first].Start(),reach.length,reach.circular});
         }
     }
     BindRampPorts(attachedGuides,contours,plan.ramps);
@@ -277,8 +317,10 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     requireUnfilled();
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,water.structureReserve,wet);
+    if (snapshots && !plan.ramps.empty())
+        SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);
-    ShapeRampTreads(ground,contours,rules,plan,water.structureReserve,wet,settings.wave,settings.seed);
+    FinalizeRampPlan(ground,contours,rules,plan,water.structureReserve,settings.wave,settings.seed);
     recordUnfilled("plan-ramps-unfilled.state");
     const bool hasRamps=!plan.ramps.empty();
     record(stage,hasRamps ? "done" : "skipped");
@@ -295,17 +337,21 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     if (bridgeSurvey.is_open()) bridgeSurvey.close();
     recordUnfilled("plan-water-bridges-unfilled.state");
     record(stage,bridges.empty() ? "skipped" : "done");
+    record("plan-ground-bridges","unimplemented");
+    record("plan-elevated-bridges","unimplemented");
 
     stage="confirm-structure";
     ConfirmRampBindings(ground,contours,plan.ramps,water.structureReserve);
+    BindJunctions(ground,water.junctions,contours,water.shores);
     if (snapshots) {
         SaveLevelView(settings.stages/"height.state",ground);
         SaveContours(settings.stages/"confirmed-contours.txt",contours);
         SaveRamps(settings.stages/"confirmed-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
-        if (!bridges.empty()) {
+        if (!water.junctions.empty()) SaveJunctions(settings.stages,water.junctions);
+        if (!bridges.empty() || !water.junctions.empty()) {
             SaveContours(settings.stages/"confirmed-shore-guides.txt",water.shores);
             SaveWaterSurface(settings.stages/"confirmed-water.tsv",ground,wet);
-            SaveWaterBridges(settings.stages/"confirmed-water-bridges.tsv",bridges);
+            if (!bridges.empty()) SaveWaterBridges(settings.stages/"confirmed-water-bridges.tsv",bridges);
         }
         if (!plan.clearance.empty()) {
             std::ofstream clearance(settings.stages/"ramp-clearance.tsv");
@@ -313,11 +359,15 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
             clearance << "x\ty\tlevel\n";
             for (const auto& cell : plan.clearance) clearance << cell.at.x << '\t' << cell.at.y << '\t' << cell.level << '\n';
         }
-        if (!plan.mainAccess.empty()) {
+        if (!plan.seatDiagnostics.empty()) {
+            std::ofstream log(settings.stages/"ramp-seat-diagnostics.txt");
+            for (const auto& line : plan.seatDiagnostics) log << line << '\n';
+        }
+        if (!plan.accessTargets.empty()) {
             std::ofstream access(settings.stages/"main-cliff-access.tsv");
             access.exceptions(std::ios::failbit|std::ios::badbit);
             access << "contour\tupper-x\tupper-y\tlower-x\tlower-y\n";
-            for (const auto& link : plan.mainAccess)
+            for (const auto& link : plan.accessTargets)
                 access << link.contour << '\t' << link.upper.x << '\t' << link.upper.y << '\t'
                     << link.lower.x << '\t' << link.lower.y << '\n';
         }
@@ -326,17 +376,24 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     progress(25);
 
     stage="stage-key-terrain";
-    const auto terrain=StageKeyTerrain(ground,plan.ramps,bridges);
+    const auto terrain=StageKeyTerrain(ground,plan.ramps,bridges,water.junctions);
     if (snapshots) {
+        if (!water.junctions.empty()) SaveMapState(settings.stages/"junction-stamps.state",ground,terrain.cells);
         if (hasRamps) SaveMapState(settings.stages/"ramp-stamps.state",ground,terrain.cells);
         if (!bridges.empty()) SaveMapState(settings.stages/"water-bridge-stamps.state",ground,terrain.cells);
     }
-    record(stage,hasRamps || !bridges.empty() ? "done" : "skipped");
+    record(stage,hasRamps || !bridges.empty() || !water.junctions.empty() ? "done" : "skipped");
 
     stage="solve-contours";
     progress(40);
-    auto paving=SolveContours(ground,contours,rules,plan,bridges,terrain,water,wet,settings.wave,settings.seed,
-        snapshots ? settings.stages : std::filesystem::path{});
+    auto native=SolveContours(ground,contours,rules,plan,bridges,terrain,water,wet,settings.wave,settings.seed,settings.stages);
+    record(stage);
+
+    stage="fill-structure-surface";
+    std::vector<int> waterLevels;
+    for (const auto& body : water.regions) waterLevels.push_back(body.level);
+    auto paving=CloseAndFillTerrain(ground,ground.BaseLevel(),waterLevels,rules,terrain,
+        std::move(native),settings.seed,settings.stages);
     record(stage);
 
     stage="commit-structure";
@@ -345,17 +402,17 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     if (snapshots) {
         SaveMapState(settings.stages/"cliffs.state",ground,mapCells);
         SaveContours(settings.stages/"contours.txt",paving.contours);
-        if (std::ranges::any_of(paving.contours,[](const Contour& contour) { return contour.edges.empty(); })) {
+        if (std::ranges::any_of(paving.contours,[](const Contour& contour) { return contour.Edges().empty(); })) {
             std::ofstream omitted(settings.stages/"omitted-contours.tsv");
             omitted.exceptions(std::ios::failbit|std::ios::badbit);
             omitted << "contour\twater-region\n";
-            for (std::size_t id=0; id<paving.contours.size(); ++id) if (paving.contours[id].edges.empty())
+            for (std::size_t id=0; id<paving.contours.size(); ++id) if (paving.contours[id].Edges().empty())
                 omitted << id << '\t' << paving.contours[id].waterRegion << '\n';
         }
         SaveRamps(settings.stages/"ramps.txt",paving.ramps);
         if (!paving.bridges.empty()) SaveWaterBridges(settings.stages/"water-bridges.tsv",paving.bridges);
         SaveRampCourses(settings.stages/"ramp-courses.txt",paving.ramps);
-        SavePavingOwners(settings.stages/"paving-owners.tsv",ground,rules,paving);
+        SavePavingOwners(settings.stages/"paving-owners.tsv",ground,rules,paving,water.junctions);
         std::ofstream wave(settings.stages/"paving-wave.tsv");
         wave.exceptions(std::ios::failbit|std::ios::badbit);
         wave << "contour\tstrength\tbent-sections\tcomplex-sections\tmin-multiplier\tmax-multiplier\n";
@@ -372,7 +429,6 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
             profile << id << '\t' << windows << '\t' << line << '\t' << circle << '\n';
         }
         if (!paving.wet.empty()) {
-            SaveWaterSurface(settings.stages/"paved-water.tsv",ground,paving.wet,mapCells);
             SaveBeachWidths(settings.stages/"beach-widths.tsv",paving.beach);
         }
     }
@@ -382,12 +438,33 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     stage="check-ramp-landings";
     CheckRampLandings(ground,mapCells,paving.ramps,rules.BeachTile());
     record(stage,hasRamps ? "done" : "skipped");
+
+    // Use the committed native frames, including bridge decks and the
+    // walkable side of ordinary boundary tiles. Never read planning levels.
+    std::vector<int> walkable(mapCells.size(),MapDomain::Outside);
+    for (std::size_t i=0; i<mapCells.size(); ++i) {
+        const auto& cell=mapCells[i];
+        if (((!cell.tile || cell.tile==rules.BeachTile()) && !cell.slope)
+            || (terrain.supportsShoreApron[i] && terrain.walkableFrames[i]))
+            walkable[i]=cell.elevation;
+    }
+    for (const auto& piece : paving.placements) for (const auto& frame : rules.Shape(piece.shape).frames) {
+        const auto at=piece.origin+frame.offset;
+        if (IsWalkableBoundaryFrame(frame) && ground.Contains(at))
+            walkable[ground.Index(at)]=mapCells[ground.Index(at)].elevation;
+    }
+    stage="check-water-bridges";
+    CheckWaterBridgeRoutes(ground,walkable,paving.ramps,paving.bridges);
+    record(stage,paving.bridges.empty() ? "skipped" : "done");
     stage="export-yrm";
     const auto candidate=YrmCandidate(settings.out);
     SaveYrm(candidate,ground,mapCells,settings.seed);
     record(stage);
     stage="readback-yrm";
     VerifyYrm(candidate,ground,mapCells);
+    record(stage);
+    stage="report-connectivity";
+    const auto access=ReportConnectivity(ground,walkable,paving.ramps,plan.accessTargets,settings.stages);
     record(stage);
     stage="publish-yrm";
     fs::rename(candidate,settings.out);
@@ -400,8 +477,9 @@ void Generate(Options& settings,const fs::path& executable,const char*& stage)
     std::cout << (guiProtocol ? "RESULT ok terrain=inland " : "ok ")
               << "seed=" << settings.seed << " width=" << ground.Width() << " height=" << ground.Height()
               << " contours=" << paving.contours.size() << " cliff-pieces=" << paving.placements.size()
-              << " ramps=" << plan.ramps.size() << " waters=" << water.regions.size() << " ms=" << ms.count() << '\n';
-}
+              << " ramps=" << plan.ramps.size() << " waters=" << water.regions.size() << " major-components=" << access.majorComponents
+              << " access-targets=" << plan.accessTargets.size() << " disconnected=" << access.disconnected
+              << " blocked-endpoints=" << access.unavailable << " ms=" << ms.count() << '\n';
 }
 
 int wmain(int argc,wchar_t** argv)
@@ -411,7 +489,7 @@ int wmain(int argc,wchar_t** argv)
         return 0;
     }
     const char* stage="parameters";
-    Options settings;
+    GenerationOptions settings;
     try {
         ReadOptions(argc,argv,settings);
         if (settings.out.empty()) throw std::runtime_error("--out is required");
@@ -427,7 +505,7 @@ int wmain(int argc,wchar_t** argv)
             settings.height=80+static_cast<int>(sizeRng()%121);
         }
 
-        Generate(settings,argv[0],stage);
+        NewGenerator::TerrainGeneration::Generate(settings,argv[0],stage);
         return 0;
     } catch (const std::exception& error) {
         auto& output=(settings.progress || !settings.label.empty()) ? std::cout : std::cerr;

@@ -4,9 +4,12 @@
 #include "WaterPlan.h"
 
 #include <iosfwd>
+#include <string_view>
 
 namespace NewGenerator
 {
+class LocalWalkGraph;
+
 struct WaterBridgePlacement {
     const WaterBridgeShape* shape;
     Point origin;
@@ -15,9 +18,22 @@ struct WaterBridgePlacement {
     std::array<std::array<Point,2>,2> landings;
 };
 
+class WaterBridgeRoute {
+public:
+    WaterBridgeRoute(const MapDomain& domain,const WaterBridgePlacement& bridge);
+    bool CouldChangeAt(Point at) const;
+    std::string_view Issue(LocalWalkGraph& walking) const;
+    Point FirstLanding() const { return landings_[0][0]; }
+    Point LastLanding() const { return landings_[1][0]; }
+
+private:
+    std::array<std::array<Point,2>,2> landings_;
+    std::array<int,4> wetDeck_;
+};
+
 std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,WaterPlan& water,CurveRegionValues& wet,
     const CliffRules& rules,const RampPlan& ramps,int connectivity,std::uint32_t seed,
     std::ostream* surveyLog=nullptr);
-void CheckWaterBridgeRoutes(const HeightField& ground,std::span<const int> wet,std::span<const RampPlacement> ramps,
+void CheckWaterBridgeRoutes(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
     std::span<const WaterBridgePlacement> bridges);
 }

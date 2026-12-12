@@ -157,28 +157,11 @@ bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBod
         auto banks=ClipContourToMap(boundary,rim,owner);
         if (std::ranges::none_of(banks,needsShape)) continue;
         for (auto& bank : banks) {
-            const auto start=bank.edges.front().high;
+            const auto start=bank.Edges().front().high;
             ContourEditor(view,bank,protectedCells,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u));
             if (needsShape(bank)) return false;
         }
-        if (banks.size()==1 && banks.front().closed) {
-            rim.edges=std::move(banks.front().edges);
-            continue;
-        }
-        // Reinsert every visible run into the originating ring. Its hidden
-        // closing edges still define the region at the map boundary.
-        const auto visible=[&](const RimEdge& edge) { return boundary.Contains(edge.high) && boundary.Contains(edge.Low()); };
-        const auto hidden=std::ranges::find_if_not(rim.edges,visible);
-        std::rotate(rim.edges.begin(),std::next(hidden),rim.edges.end());
-        std::vector<RimEdge> shaped;
-        std::size_t bank=0;
-        for (auto edge=rim.edges.begin(); edge!=rim.edges.end();) {
-            if (!visible(*edge)) { shaped.push_back(*edge++); continue; }
-            const auto& edited=banks[bank++].edges;
-            shaped.insert(shaped.end(),edited.begin(),edited.end());
-            edge=std::find_if_not(edge,rim.edges.end(),visible);
-        }
-        rim.edges=std::move(shaped);
+        RejoinVisibleArcs(boundary,rim,banks);
     }
     return true;
 }
@@ -192,7 +175,7 @@ void InsertWaterBody(const HeightField& boundary,WaterPlan& plan,WaterBody regio
         const auto index=boundary.Index({x,span.y});
         plan.reserve[index]=plan.structureReserve[index]=true;
     }
-    for (const auto& shore : shores) for (const auto& edge : shore.edges)
+    for (const auto& shore : shores) for (const auto& edge : shore.Edges())
         for (int dy=-ShoreClearance; dy<=ShoreClearance; ++dy) for (int dx=-ShoreClearance; dx<=ShoreClearance; ++dx) {
             const int distance=std::abs(dx)+std::abs(dy);
             if (distance>ShoreClearance) continue;
@@ -203,8 +186,11 @@ void InsertWaterBody(const HeightField& boundary,WaterPlan& plan,WaterBody regio
             if (distance<=NativeShoreApproach) plan.structureReserve[index]=true;
         }
     for (auto& shore : shores) plan.shores.push_back(std::move(shore));
+    if (!region.system) region.system=plan.regions.size()+1;
     plan.regions.push_back(std::move(region));
     plan.area+=area;
+}
+
 }
 
 int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
@@ -215,7 +201,7 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
     const auto survey=[&]() {
         if (region.kind==WaterKind::River) {
             if (shores.size()<(region.lakeMouths.empty() ? 2u : 1u)
-                || std::ranges::any_of(shores,[](const Contour& c) { return !c.closed && c.edges.size()<12; }))
+                || std::ranges::any_of(shores,[](const Contour& c) { return !c.closed && c.Edges().size()<12; }))
                 return 0;
         } else if (region.kind==WaterKind::Coast) {
             if (std::ranges::none_of(shores,[](const Contour& c) { return !c.closed; })) return 0;
@@ -228,7 +214,7 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
             if (plan.reserve[boundary.Index(at)] || boundary.Level(at)!=0) return 0;
             ++area;
         }
-        for (const auto& shore : shores) for (const auto& edge : shore.edges)
+        for (const auto& shore : shores) for (const auto& edge : shore.Edges())
             for (int dy=-ShoreClearance; dy<=ShoreClearance; ++dy) for (int dx=-ShoreClearance; dx<=ShoreClearance; ++dx) {
                 const auto at=edge.high+Point{dx,dy};
                 if (boundary.Contains(at) && (boundary.Level(at)!=0 || plan.reserve[boundary.Index(at)])) return 0;
@@ -249,6 +235,8 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
     return area;
 }
 
+namespace
+{
 WaterPlan EmptyWaterPlan(const HeightField& map,int target,WaterLayout layout=WaterLayout::Inland)
 {
     WaterPlan plan;
@@ -266,6 +254,8 @@ void AddCourses(WaterBody& body,const WaterBody& river)
     body.tributaries.insert(body.tributaries.end(),river.tributaries.begin(),river.tributaries.end());
     body.bankWidths.insert(body.bankWidths.end(),river.bankWidths.begin(),river.bankWidths.end());
     body.lakeMouths.insert(body.lakeMouths.end(),river.lakeMouths.begin(),river.lakeMouths.end());
+    body.lakeBasins.insert(body.lakeBasins.end(),river.lakeBasins.begin(),river.lakeBasins.end());
+    body.lakeBasins=UnionRegionSpans(std::move(body.lakeBasins));
 }
 
 bool EndRiverInLake(const HeightField& map,WaterBody& river,int span,std::uint32_t seed)
@@ -279,6 +269,7 @@ bool EndRiverInLake(const HeightField& map,WaterBody& river,int span,std::uint32
     if (!std::ranges::any_of(basin,[&](RegionSpan row) {
         return row.y==at.y && row.first<at.x && row.past>at.x+1;
     })) return false;
+    river.lakeBasins=basin;
     auto channel=RegionInterior(river.rims,map.Extent());
     basin.insert(basin.end(),channel.begin(),channel.end());
     river.rims=OutlineRegionSpans(UnionRegionSpans(std::move(basin)),false);
@@ -299,6 +290,7 @@ int PlaceLake(const HeightField& map,WaterPlan& plan,std::vector<Contour> rims,
         return PlanBody(map,plan,{WaterKind::Lake,{},std::move(rims),{},{},{}});
 
     auto network=WaterBody{WaterKind::River,{},{},{},{},{},true};
+    network.lakeBasins=basin;
     auto staged=EmptyWaterPlan(map,plan.target,plan.layout);
     staged.protectedSurface=plan.protectedSurface;
     for (std::size_t id=0; id<plan.regions.size(); ++id) {
@@ -383,7 +375,7 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
                         opened.push_back({x,y});
                         newEdges|=MapEdges(map,{x,y});
                     }
-                    rims=OutlineWaterRegion(map,opened);
+                    rims=OutlineCellRegion(opened,false);
                     if (newEdges!=touch) layout=WaterLayout::Coastal;
                 }
             }
@@ -487,7 +479,7 @@ std::optional<WaterBody> PlanTributary(const HeightField& map,const WaterBody& r
         });
         if (geometry.size()!=area) continue;
         auto network=river;
-        network.rims=OutlineWaterRegion(map,geometry);
+        network.rims=OutlineCellRegion(geometry,false);
         network.tributaries.push_back(std::move(branch.course));
         network.bankWidths.insert(network.bankWidths.end(),branch.bankWidths.begin(),branch.bankWidths.end());
         return network;
@@ -573,7 +565,7 @@ WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea
                 });
                 const bool alongEdge=std::ranges::any_of(geometry,[&](Point cell) { return coast[map.Index(cell)]; });
                 if (alongEdge && geometry.size()<=36) continue;
-                WaterBody body{alongEdge ? WaterKind::Coast : WaterKind::Lake,{},OutlineWaterRegion(map,geometry),{},{},{}};
+                WaterBody body{alongEdge ? WaterKind::Coast : WaterKind::Lake,{},OutlineCellRegion(geometry,false),{},{},{}};
                 for (const auto& river : rivers.regions) if (!river.course.empty()
                     && std::ranges::find(geometry,river.course.front())!=geometry.end()) {
                     if (body.kind==WaterKind::Lake) body.kind=WaterKind::River;
@@ -605,7 +597,7 @@ int CountDryRegions(const HeightField& map,const WaterPlan& plan,const WaterBody
 }
 }
 
-WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed)
+static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed)
 {
     if (!density) return {};
     const int span=std::min(boundary.Width(),boundary.Height());
@@ -708,6 +700,15 @@ WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensi
     return plan;
 }
 
+WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed)
+{
+    auto plan=SelectWaterSystems(boundary,density,cliffDensity,seed);
+    // River/lake unions can remove or reorder drafts. Assign identity only
+    // after those unions, before splitting a system into level reaches.
+    for (std::size_t i=0; i<plan.regions.size(); ++i) plan.regions[i].system=i+1;
+    return plan;
+}
+
 CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan& plan)
 {
     if (plan.regions.empty()) return {};
@@ -718,16 +719,55 @@ CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan&
     return CurveRegionValues(ground.Extent(),sources);
 }
 
-void CheckWaterRegions(const HeightField& ground,const WaterPlan& plan,const std::vector<int>& wet)
+// On a shared wall the high bank belongs to the plateau. Native shore
+// approaches apply only to flat banks. Wet interiors are queried separately.
+void RebuildWaterGuides(const HeightField& boundary,WaterPlan& plan)
 {
+    auto bodies=std::move(plan.regions);
+    plan.regions.clear();
+    plan.shores.clear();
+    plan.area=0;
+    std::fill(plan.reserve.begin(),plan.reserve.end(),false);
+    std::fill(plan.structureReserve.begin(),plan.structureReserve.end(),false);
+    for (auto& region : bodies) {
+        auto banks=ClipBanks(boundary,region,plan.regions.size()+1);
+        for (auto& bank : banks) bank.low=region.level;
+        const auto spans=RegionInterior(region.rims,boundary.Extent());
+        int area=0;
+        for (const auto& span : spans) for (int x=span.first; x<span.past; ++x) area+=boundary.Contains({x,span.y});
+        InsertWaterBody(boundary,plan,std::move(region),std::move(banks),spans,area);
+    }
+    plan.shores=CutFixedSeams(std::move(plan.shores),plan.junctions);
+    for (auto& shore : plan.shores) {
+        const auto shared=std::ranges::count_if(shore.Edges(),[&](const RimEdge& e) { return plan.sharedEdges.contains(e); });
+        if (shared && static_cast<std::size_t>(shared)!=shore.Edges().size())
+            throw std::logic_error("boundary changes material away from a fixed socket");
+        if (shared) shore.heightStep=4;
+    }
+    plan.protectedSurface.resize(plan.reserve.size());
+    for (const auto& junction : plan.junctions) for (const auto& frame : junction.shape->frames) {
+        const auto cell=junction.origin+frame.offset;
+        for (int i=-3; i<=3; ++i) for (int j=-3; j<=3; ++j) {
+            const auto at=cell+Point{i,j};
+            if (!boundary.Contains(at)) continue;
+            const auto k=boundary.Index(at);
+            plan.reserve[k]=plan.structureReserve[k]=plan.protectedSurface[k]=true;
+        }
+    }
+}
+
+void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,const std::vector<int>& wet)
+{
+    const auto regionCount=levels.size();
     if (wet.empty()) return;
-    std::vector<std::size_t> areas(plan.regions.size()+1);
+    std::vector<std::size_t> areas(regionCount+1);
     std::vector<Point> starts(areas.size());
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point at{x,y};
         const int region=wet[ground.Index(at)];
         if (!region) continue;
-        if (ground.Level(at)!=0) throw std::runtime_error("water bed no longer at its confirmed level");
+        if (region<1 || region>static_cast<int>(regionCount) || ground.Level(at)!=levels[region-1])
+            throw std::runtime_error("water bed no longer at its confirmed level");
         if (areas[region]++==0) starts[region]=at;
     }
     auto remaining=wet;

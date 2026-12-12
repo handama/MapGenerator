@@ -1,16 +1,16 @@
 #include "BoundaryWindows.h"
+#include "../ContourEdit.h"
 #include "WalkConnectivity.h"
 #include "BoundaryRules.h"
+#include "RampGeometry.h"
 #include "ShoreBeach.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <limits>
-#include <numeric>
 #include <queue>
 #include <set>
-#include <unordered_map>
 
 namespace NewGenerator
 {
@@ -25,7 +25,19 @@ std::set<Point> RetainedArcVertices(std::span<const RimEdge> contour,std::size_t
     return vertices;
 }
 
-bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t contour,const RimEdge& edge,
+bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,Point at,int facing,int neighbor)
+{
+    const auto index=domain.Index(at);
+    if (!fixed.keyFrames[index]) return false;
+    const auto other=at+Direction[facing];
+    if (domain.Contains(other) && fixed.keyFrames[domain.Index(other)]) return true;
+    if (!fixed.walkableFrames[index]) return true;
+    const auto& frame=fixed.cells[index];
+    if (!frame.slope && std::abs(frame.elevation-neighbor)>=4) return true;
+    return RampEdge(frame.elevation,frame.slope,facing)==std::pair{neighbor,neighbor};
+}
+
+static bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t contour,const RimEdge& edge,
     const BoundaryFrameLookup& frameAt,bool fixedHigh,bool fixedLow)
 {
     constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
@@ -33,12 +45,24 @@ bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t contour,c
     const auto hasFace=[&](BoundaryFrameClaim claim,int side) {
         return claim.frame && claim.contour==contour && (!profile.needsBothFaces || claim.side==side);
     };
+    // A native pocket can enclose a bare cell on either side. Its exposed
+    // face and the directed edge must agree on membership of the water body.
+    if (profile.connectedLayer>=0) {
+        const auto meets=[&](BoundaryFrameClaim claim,Point origin,int direction,int expected) {
+            if (!claim.shape || claim.contour!=contour) return true;
+            const auto side=profile.ContactSide(*claim.shape,*claim.frame,origin-claim.frame->offset,
+                origin+Direction[direction],direction);
+            return !side || *side==expected;
+        };
+        if (!fixedLow && !low.frame && !meets(high,edge.high,edge.outward,left)) return false;
+        if (!fixedHigh && !high.frame && !meets(low,edge.Low(),edge.outward^2,right)) return false;
+    }
     const bool coversRight=fixedHigh || hasFace(high,right)
         || (!high.frame && low.frame && low.contour==contour && low.frame->CoversDrySide(edge.outward^2));
     return profile.CoversEdge(coversRight,fixedLow || hasFace(low,left));
 }
 
-std::vector<RimEdge> TraceNativeArc(const HeightField& domain,std::span<const RimEdge> original,
+std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained)
 {
@@ -118,29 +142,60 @@ std::vector<RimEdge> TraceNativeArc(const HeightField& domain,std::span<const Ri
     return {};
 }
 
-std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after)
+BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,
+    const NativeBoundaryChain& chain)
 {
-    std::map<int,std::map<int,int>> crossings;
-    const auto add=[&](std::span<const RimEdge> arc,int sign) {
-        for (const auto& edge : arc) {
-            const auto a=edge.Start(),b=edge.End();
-            if (a.x==b.x) crossings[std::min(a.y,b.y)][a.x]+=sign*(a.y-b.y);
-        }
-    };
-    add(before,-1);
-    add(after,1);
-    std::map<Point,int> sweep;
-    for (const auto& [y,row] : crossings) {
-        int winding=0;
-        int from=row.begin()->first;
-        for (const auto [x,step] : row) {
-            if (winding) for (int u=from; u<x; ++u)
-                sweep.emplace(Point{u,y},winding>0 ? BoundaryProfile::RightLayer : BoundaryProfile::LeftLayer);
-            winding+=step;
-            from=x;
+    BoundaryFrames incoming;
+    for (const auto& piece : chain.Pieces()) {
+        const auto& shape=rules.Shape(piece.shape);
+        const bool uniformApron=profile.needsFlatApron && shape.beach.minimum.empty();
+        for (const auto& frame : shape.frames) {
+            const auto at=piece.origin+frame.offset;
+            if (!domain.Contains(at)) continue;
+            if (incoming.cells.emplace(at,BoundaryFrameClaim{&frame,piece.contour,
+                profile.FrameSide(frame),uniformApron,shape.family,&shape}).second) incoming.pathOrder.push_back(at);
         }
     }
-    return sweep;
+    return incoming;
+}
+
+std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
+    const Contour& contour,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
+    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const std::set<Point>& retained)
+{
+    const auto& profile=ProfileFor(contour);
+    const int right=profile.SurfaceForSide(contour,BoundaryProfile::RightLayer).level;
+    const int left=profile.SurfaceForSide(contour,BoundaryProfile::LeftLayer).level;
+    for (const auto at : incoming.pathOrder) if (remaining(at).frame) return {};
+    const auto frameAt=[&](Point at) {
+        if (const auto proposed=incoming.cells.find(at); proposed!=incoming.cells.end()) return proposed->second;
+        return remaining(at);
+    };
+    // A bare surface adjoining a sloped fixed wing has to meet both
+    // corner heights. A native face covering the cell owns its own seam.
+    const auto meetsSlope=[&](Point at,int level) {
+        if (fixed.keyFrames[domain.Index(at)] || frameAt(at).frame) return true;
+        for (int side=0; side<4; ++side) {
+            const auto next=at+Direction[side];
+            if (!domain.Contains(next)) continue;
+            const auto i=domain.Index(next);
+            if (!fixed.keyFrames[i] || !fixed.walkableFrames[i]) continue;
+            const auto& cell=fixed.cells[i];
+            if (cell.slope && RampEdge(cell.elevation,cell.slope,side^2)!=std::pair{level,level}) return false;
+        }
+        return true;
+    };
+    const auto supports=[&](const RimEdge& edge) {
+        return domain.Contains(edge.high) && domain.Contains(edge.Low())
+            && meetsSlope(edge.high,right) && meetsSlope(edge.Low(),left)
+            && NativeBoundarySupports(profile,id,edge,frameAt,
+                FixedFrameSupportsEdge(fixed,domain,edge.high,edge.outward,left),
+                FixedFrameSupportsEdge(fixed,domain,edge.Low(),edge.outward^2,right));
+    };
+    auto edges=TraceNativeArc(domain,original,guide,incoming.pathOrder,supports,retained);
+    if (edges.empty()) return {};
+    auto sweep=SweptArcSides(original,edges);
+    return ProjectedArc{std::move(edges),std::move(sweep)};
 }
 
 std::optional<int> NearestArcSide(std::span<const RimEdge> arc,Point at)
@@ -161,7 +216,7 @@ std::optional<int> NearestArcSide(std::span<const RimEdge> arc,Point at)
 
 namespace
 {
-std::vector<int> FillBoundaryValues(const HeightField& domain,std::span<const Contour> contours,
+std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Contour> contours,
     std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,
     int BoundaryFillCell::* value,int defaultValue=0)
 {
@@ -182,7 +237,7 @@ std::vector<int> FillBoundaryValues(const HeightField& domain,std::span<const Co
         const int left=fills[id][BoundaryProfile::LeftLayer].*value;
         const int right=fills[id][BoundaryProfile::RightLayer].*value;
         if (left==right) continue;
-        for (const auto& edge : contours[id].edges) {
+        for (const auto& edge : contours[id].Edges()) {
             const auto high=domain.Index(edge.high), low=domain.Index(edge.Low());
             if (nativeRegion[high]>=0 && nativeRegion[high]==nativeRegion[low]) continue;
             if (nativeRegion[high]<0) constrain(edge.high,edge.outward,right);
@@ -193,7 +248,7 @@ std::vector<int> FillBoundaryValues(const HeightField& domain,std::span<const Co
     // meets the unpaved region. The frame itself is not a fill seed.
     for (const auto& region : nativeRegions) {
         const int label=fills[region.contour][region.side].*value;
-        for (const auto& rim : region.rims) for (const auto& edge : rim.edges) {
+        for (const auto& rim : region.rims) for (const auto& edge : rim.Edges()) {
             const bool right=region.side==BoundaryProfile::RightLayer;
             const Point inside=right ? edge.high : edge.Low();
             const Point outside=right ? edge.Low() : edge.high;
@@ -235,9 +290,8 @@ std::vector<int> FillBoundaryValues(const HeightField& domain,std::span<const Co
 }
 }
 
-std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const HeightField& domain,const CliffRules& rules,
-    std::span<const Contour> contours,std::span<const BoundaryPlacement> pieces,const TerrainDraft& fixed,
-    const std::vector<bool>& locked)
+std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& domain,const CliffRules& rules,
+    std::span<const Contour> contours,std::span<const BoundaryPlacement> pieces,const TerrainDraft& fixed)
 {
     struct Face { const BoundaryPlacement* piece=nullptr; const CliffFrame* frame=nullptr; };
     std::vector<Face> faces(fixed.keyFrames.size());
@@ -261,7 +315,7 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const HeightField&
         bool bounded=true;
         for (std::size_t i=0; i<region.cells.size(); ++i) {
             const auto at=region.cells[i];
-            if (locked[domain.Index(at)] || fixed.clearLandings[domain.Index(at)]) bounded=false;
+            if (fixed.clearLandings[domain.Index(at)]) bounded=false;
             for (int direction=0; direction<4; ++direction) {
                 const auto near=at+Direction[direction];
                 if (!domain.Contains(near)) { bounded=false; continue; }
@@ -292,12 +346,17 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const HeightField&
     return regions;
 }
 
-FilledBoundarySurface FillBoundarySurface(const HeightField& domain,std::span<const Contour> contours,
+FilledBoundarySurface::FilledBoundarySurface(const MapDomain& domain,std::vector<int> levels)
+    : ground(domain.Width(),domain.Height())
+{
+    ground.UseFilledLevels(std::move(levels));
+}
+
+FilledBoundarySurface FilledBoundarySurface::FillBoundarySurface(const MapDomain& domain,int baseLevel,std::span<const Contour> contours,
     std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,bool hasWater)
 {
-    FilledBoundarySurface surface{HeightField(domain.Width(),domain.Height()),{}, {}};
-    surface.ground.UseFilledLevels(FillBoundaryValues(domain,contours,fills,nativeRegions,
-        &BoundaryFillCell::level,domain.BaseLevel()));
+    FilledBoundarySurface surface(domain,FillBoundaryValues(domain,contours,fills,nativeRegions,
+        &BoundaryFillCell::level,baseLevel));
     if (hasWater) {
         surface.wet=FillBoundaryValues(domain,contours,fills,nativeRegions,&BoundaryFillCell::waterOwner);
         std::ranges::replace(surface.wet,-1,0);
@@ -307,72 +366,6 @@ FilledBoundarySurface FillBoundarySurface(const HeightField& domain,std::span<co
     return surface;
 }
 
-bool RetainsConnectedLayer(const HeightField& ground,int side,const BoundaryLayerAt& before,
-    const std::map<Point,int>& replacement)
-{
-    if (side<0) return true;
-    const auto after=[&](Point at) {
-        const auto change=replacement.find(at);
-        return change==replacement.end() ? before(at) : change->second;
-    };
-    std::set<Point> anchors;
-    bool changed=false;
-    for (const auto& [at,layer] : replacement) {
-        const int prior=before(at);
-        if (prior==layer || (prior!=side && layer!=side)) continue;
-        changed=true;
-        if (layer==side) anchors.insert(at);
-        for (const auto direction : Direction) {
-            const auto near=at+direction;
-            if (ground.Contains(near) && after(near)==side) anchors.insert(near);
-        }
-    }
-    if (!changed) return true;
-    if (anchors.empty()) return false;
-    if (std::ranges::any_of(anchors,[&](Point at) {
-        return std::ranges::none_of(Direction,[&](Point direction) {
-            const auto near=at+direction;
-            return ground.Contains(near) && after(near)==side;
-        });
-    })) return false;
-    std::vector<Point> queue(anchors.begin(),anchors.end());
-    std::vector<std::size_t> parent(queue.size()),pending(queue.size(),1);
-    std::iota(parent.begin(),parent.end(),0);
-    std::unordered_map<std::size_t,std::size_t> owner;
-    for (std::size_t i=0; i<queue.size(); ++i) owner.emplace(ground.Index(queue[i]),i);
-    const auto root=[&](std::size_t id) {
-        while (parent[id]!=id) {
-            parent[id]=parent[parent[id]];
-            id=parent[id];
-        }
-        return id;
-    };
-    std::size_t components=queue.size();
-    bool retained=std::ranges::any_of(queue,[&](Point at) { return before(at)==side; });
-    for (std::size_t i=0; i<queue.size(); ++i) {
-        const auto at=queue[i];
-        auto from=root(owner.at(ground.Index(at)));
-        for (const auto direction : Direction) {
-            const auto near=at+direction;
-            if (!ground.Contains(near) || after(near)!=side) continue;
-            const auto [known,added]=owner.try_emplace(ground.Index(near),from);
-            if (added) {
-                ++pending[from];
-                retained|=before(near)==side;
-                queue.push_back(near);
-            } else if (const auto other=root(known->second); from!=other) {
-                parent[other]=from;
-                pending[from]+=pending[other];
-                --components;
-            }
-        }
-        if (retained && components==1) return true;
-        // If the smaller side of a cut is fully visited, no other probe
-        // can reach it. Avoid flooding the main lake to prove the same cut.
-        if (--pending[from]==0) return false;
-    }
-    return false;
-}
 
 
 namespace
@@ -392,9 +385,9 @@ struct AnchorChoice {
 
 class NativeBoundaryWindows {
 public:
-    NativeBoundaryWindows(const HeightField& ground,const CliffRules& rules,std::vector<Contour>& contours,
+    NativeBoundaryWindows(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& fixed,std::vector<Contour>& contours,
         std::span<const Point> requiredApron,const BoundaryWindowSearch& search,WalkConnectivity* walking)
-        : ground_(ground),rules_(rules),contours_(contours),requiredApron_(requiredApron),search_(search),
+        : ground_(ground),rules_(rules),fixed_(fixed),contours_(contours),requiredApron_(requiredApron),search_(search),
           frames_(static_cast<std::size_t>(ground.Extent())*ground.Extent()),apron_(frames_.size()),
           apronArea_(frames_.size()),apronAllowed_(frames_.size()),walking_(walking) {}
 
@@ -406,10 +399,14 @@ public:
         for (const auto& frame : shape.frames) {
             const auto at=piece.origin+frame.offset;
             if (ground_.Contains(at)) frames_[ground_.Index(at)]=occupied
-                ? BoundaryFrameClaim{&frame,piece.contour,profile.FrameSide(frame),profile.needsFlatApron && shape.beach.minimum.empty()}
+                ? BoundaryFrameClaim{&frame,piece.contour,profile.FrameSide(frame),
+                    profile.needsFlatApron && shape.beach.minimum.empty(),shape.family,&shape}
                 : BoundaryFrameClaim{};
         }
-        for (const auto offset : shape.beach.minimum) apron_[ground_.Index(piece.origin+offset)]=occupied;
+        for (const auto offset : shape.beach.minimum) {
+            const auto at=piece.origin+offset;
+            if (ground_.Contains(at)) apron_[ground_.Index(at)]=occupied;
+        }
         if (occupied && !shape.beach.minimum.empty()) {
             for (const auto offset : NativeBeachArea(shape)) {
                 const auto at=piece.origin+offset;
@@ -483,16 +480,15 @@ private:
             std::set<Point> removed;
             for (const auto& old : std::span(course).subspan(first,past-first))
                 for (const auto& frame : rules_.Shape(old.shape).frames) removed.insert(old.origin+frame.offset);
-            const auto blocked=[&](Point at) {
-                const auto index=ground_.Index(at);
-                return frames_[index].frame && !removed.contains(at);
+            const auto remaining=[&](Point at) {
+                return removed.contains(at) ? BoundaryFrameClaim{} : frames_[ground_.Index(at)];
             };
             if (std::ranges::any_of(rules_.Shape(anchor.shape).frames,[&](const CliffFrame& frame) {
                 const auto at=anchor.origin+frame.offset;
-                return !ground_.Contains(at) || blocked(at);
+                return !ground_.Contains(at) || remaining(at).frame;
             })) continue;
             const auto apply=[&](const NativeBoundaryChain& chain) { return TrySpan(course,first,past,chain); };
-            if (search_(std::span(course).subspan(first,past-first),anchor,apply,blocked)) return true;
+            if (search_(std::span(course).subspan(first,past-first),anchor,apply,remaining)) return true;
         }
         return false;
     }
@@ -510,48 +506,34 @@ private:
         const auto& profile=ProfileFor(contour);
         const auto oldEntry=Port(course[first],course[first].entry);
         const auto oldExit=Port(course[past-1],course[past-1].entry^1);
-        const auto start=std::ranges::find(contour.edges,RimEdge{oldEntry.cell,CliffOutward(oldEntry)});
-        const auto end=std::ranges::find(contour.edges,RimEdge{oldExit.cell,CliffOutward(oldExit)});
-        if (start==contour.edges.end() || end==contour.edges.end() || (!contour.closed && end<start)) return false;
-        const auto count=contour.edges.size();
-        const auto begin=static_cast<std::size_t>(start-contour.edges.begin());
-        const auto length=(static_cast<std::size_t>(end-contour.edges.begin())+count-begin)%count+1;
+        const auto start=std::ranges::find(contour.Edges(),RimEdge{oldEntry.cell,CliffOutward(oldEntry)});
+        const auto end=std::ranges::find(contour.Edges(),RimEdge{oldExit.cell,CliffOutward(oldExit)});
+        if (start==contour.Edges().end() || end==contour.Edges().end() || (!contour.closed && end<start)) return false;
+        const auto count=contour.Edges().size();
+        const auto begin=static_cast<std::size_t>(start-contour.Edges().begin());
+        const auto length=(static_cast<std::size_t>(end-contour.Edges().begin())+count-begin)%count+1;
         if (length==count) return false;
         std::vector<RimEdge> guide;
-        for (std::size_t i=0; i<length; ++i) guide.push_back(contour.edges[(begin+i)%count]);
+        for (std::size_t i=0; i<length; ++i) guide.push_back(contour.Edges()[(begin+i)%count]);
 
-        std::map<Point,BoundaryFrameClaim> incoming;
-        std::vector<Point> footprint;
-        for (const auto& piece : path) {
-            const auto& shape=rules_.Shape(piece.shape);
-            const bool uniformApron=profile.needsFlatApron && shape.beach.minimum.empty();
-            for (const auto& frame : shape.frames) {
-                const auto at=piece.origin+frame.offset;
-                if (!ground_.Contains(at)) return false;
-                incoming.emplace(at,BoundaryFrameClaim{&frame,id,profile.FrameSide(frame),uniformApron});
-                footprint.push_back(at);
-            }
-        }
+        const auto incoming=NativeArcFrames(ground_,rules_,profile,chain);
         std::set<Point> removed;
         for (std::size_t i=first; i<past; ++i) for (const auto& frame : rules_.Shape(course[i].shape).frames) {
             const auto at=course[i].origin+frame.offset;
             if (!ground_.Contains(at)) return false;
             removed.insert(at);
         }
-        for (const auto at : footprint)
-            if (frames_[ground_.Index(at)].frame && !removed.contains(at)) return false;
-        const auto frameAt=[&](Point at) {
-            if (const auto part=incoming.find(at); part!=incoming.end()) return part->second;
+        const auto remaining=[&](Point at) {
             return removed.contains(at) ? BoundaryFrameClaim{} : frames_[ground_.Index(at)];
         };
-        const auto supports=[&](const RimEdge& edge) {
-            return ground_.Contains(edge.high) && ground_.Contains(edge.Low())
-                && NativeBoundarySupports(profile,id,edge,frameAt);
+        const auto frameAt=[&](Point at) {
+            if (const auto part=incoming.cells.find(at); part!=incoming.cells.end()) return part->second;
+            return remaining(at);
         };
-        const auto retained=RetainedArcVertices(contour.edges,begin,length);
-        auto arc=TraceNativeArc(ground_,guide,guide,footprint,supports,retained);
-        if (arc.empty()) return false;
-        const auto sweep=SweptArcSides(guide,arc);
+        const auto retained=RetainedArcVertices(contour.Edges(),begin,length);
+        auto projected=ProjectNativeArc(ground_,fixed_,contour,id,guide,guide,incoming,remaining,retained);
+        if (!projected) return false;
+        auto& [arc,sweep]=*projected;
         const auto onLeft=[&](Point at) {
             if (const auto changed=sweep.find(at); changed!=sweep.end())
                 return changed->second==BoundaryProfile::LeftLayer;
@@ -569,7 +551,7 @@ private:
             checkApron.insert(at);
         };
         for (const auto at : removed) includeNeighbors(at);
-        for (const auto at : footprint) includeNeighbors(at);
+        for (const auto at : incoming.pathOrder) includeNeighbors(at);
         for (const auto at : checkApron) {
             if (!ground_.Contains(at)) continue;
             const auto index=ground_.Index(at);
@@ -591,11 +573,11 @@ private:
             if (claim.frame && (claim.contour!=id || claim.side==BoundaryProfile::LeftLayer)) return false;
         }
         auto edges=std::move(arc);
-        for (std::size_t i=length; i<count; ++i) edges.push_back(contour.edges[(begin+i)%count]);
+        for (std::size_t i=length; i<count; ++i) edges.push_back(contour.Edges()[(begin+i)%count]);
         auto rims=TryOrderRegionRims(std::move(edges));
         if (!rims || rims->size()!=1 || rims->front().closed!=contour.closed) return false;
-        auto& rim=rims->front().edges;
-        if (!contour.closed && (rim.front().Start()!=contour.edges.front().Start() || rim.back().End()!=contour.edges.back().End()))
+        auto& rim=rims->front().Edges();
+        if (!contour.closed && (rim.front().Start()!=contour.Edges().front().Start() || rim.back().End()!=contour.Edges().back().End()))
             return false;
 
         if (!NativeBoundaryMacroFits(rules_,replacement)) return false;
@@ -603,21 +585,26 @@ private:
             WalkConnectivity::Changes changed,previous;
             for (const auto& [at,side] : sweep) if (!frameAt(at).frame)
                 walking_->AddGroundChange(changed,at,profile.SurfaceForSide(contour,side));
-            for (const auto at : removed) if (!incoming.contains(at) && !sweep.contains(at))
+            for (const auto at : removed) if (!incoming.cells.contains(at) && !sweep.contains(at))
                 walking_->AddGroundChange(changed,at,profile.SurfaceForSide(contour,frames_[ground_.Index(at)].side));
-            for (const auto& [at,claim] : incoming)
+            for (const auto& [at,claim] : incoming.cells)
                 changed[at]=WalkConnectivity::FrameLevel(*claim.frame,contour.low);
             if (walking_->Accept(changed,previous)) return false;
         }
         for (std::size_t i=first; i<past; ++i) Mark(course[i],false);
         for (const auto& piece : path) Mark(piece,true);
-        contour.edges=std::move(rim);
+        auto& replacementRim=rims->front();
+        replacementRim.low=contour.low;
+        replacementRim.waterRegion=contour.waterRegion;
+        replacementRim.heightStep=contour.heightStep;
+        contour=std::move(replacementRim);
         course=std::move(replacement);
         return true;
     }
 
-    const HeightField& ground_;
+    const MapDomain& ground_;
     const CliffRules& rules_;
+    const TerrainDraft& fixed_;
     std::vector<Contour>& contours_;
     std::span<const Point> requiredApron_;
     const BoundaryWindowSearch& search_;
@@ -629,13 +616,14 @@ private:
 };
 }
 
-bool FitBoundaryWindows(const HeightField& ground,const CliffRules& rules,
-    std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,std::span<const Point> requiredApron,std::uint32_t seed,
+bool FitBoundaryWindows(const MapDomain& ground,const CliffRules& rules,
+    const TerrainDraft& fixed,std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,
+    std::span<const Point> requiredApron,std::uint32_t seed,
     const BoundaryWindowSearch& search,WalkConnectivity* walking)
 {
     if (std::ranges::none_of(contours,[&](const Contour& contour) { return !rules.WindowAnchors(ProfileFor(contour).family).empty(); }))
         return false;
-    NativeBoundaryWindows fitter(ground,rules,contours,requiredApron,search,walking && walking->Active() ? walking : nullptr);
+    NativeBoundaryWindows fitter(ground,rules,fixed,contours,requiredApron,search,walking && walking->Active() ? walking : nullptr);
     for (const auto& piece : placements) fitter.Mark(piece,true);
     const auto fitCourses=[&](bool findMissing) {
         bool changed=false;

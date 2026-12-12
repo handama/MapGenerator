@@ -4,6 +4,7 @@
 
 #include <deque>
 #include <span>
+#include <string>
 
 namespace NewGenerator
 {
@@ -23,7 +24,7 @@ int RampWidth(const RampPlacement& ramp);
 CurveConnection RampConnection(const RampPlacement& ramp);
 
 struct PlannedRamp : RampPlacement {
-    // Fixed terrain may replace the original interval with a different course.
+    // Pending edit of the selected interval, applied before confirmation.
     std::vector<RimEdge> replacement;
 };
 
@@ -36,7 +37,9 @@ struct RampPlan {
     std::deque<RampShape> gradedShapes;
     std::vector<PlannedRamp> ramps;
     std::vector<bool> keepElevation;
-    std::vector<MainCliffAccess> mainAccess;
+    // Planning goals for the final report. Never reserve their endpoints.
+    std::vector<MainCliffAccess> accessTargets;
+    std::vector<std::string> seatDiagnostics;
     std::vector<ClearanceCell> clearance;
     bool preserveLongRampAllocation=false;
 };
@@ -44,21 +47,18 @@ struct RampPlan {
 RampPlan PlanRamps(HeightField& ground, std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet);
-std::vector<MainCliffAccess> MissingMainCliffAccess(const HeightField& ground,std::span<const int> walkableLevel,
-    std::span<const RampPlacement> ramps,std::span<const MainCliffAccess> links);
 RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& ground,
     const std::vector<Contour>& guides,const CliffRules& rules);
 void ReadRampMoves(const std::filesystem::path& path,int extent,const std::vector<Contour>& guides,
     std::vector<PlannedRamp>& ramps);
-void ShapeRampTreads(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
-    RampPlan& plan,const std::vector<bool>& waterReserve,const CurveRegionValues& wet,int wave,std::uint32_t seed);
+void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const CliffRules& rules,
+    RampPlan& plan,const std::vector<bool>& waterReserve,int wave,std::uint32_t seed);
 void ConfirmRampBindings(const HeightField& ground,const std::vector<Contour>& guides,const std::vector<PlannedRamp>& ramps,
     const std::vector<bool>& waterReserve);
 void BindRampPorts(const std::vector<Contour>& guides,std::vector<Contour>& contours,std::vector<PlannedRamp>& ramps);
 void AttachExplicitRamps(HeightField& ground,std::vector<Contour>& guides,RampPlan& plan,
     const std::vector<bool>& waterReserve);
-void MoveRampCuts(HeightField& ground,std::vector<Contour>& contours,std::vector<PlannedRamp>& ramps,int stepLength,
-    const std::vector<bool>& waterReserve,CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr);
 std::vector<Point> RampWalk(const RampPlacement& ramp);
 bool RampWalkInsideLocalSize(const HeightField& ground,const RampPlacement& ramp);
+std::optional<int> RampWalkLength(const MapDomain& domain,const RampPlacement& ramp);
 }

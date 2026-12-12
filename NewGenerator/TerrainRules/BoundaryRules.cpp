@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace NewGenerator
 {
@@ -27,7 +28,11 @@ int CurveShapingRules::StyleOffset(double wave) const
 
 int BoundaryProfile::EditLayer(const Contour& contour,int level,int waterOwner) const
 {
-    if (heightStep) return (level-contour.low)/heightStep;
+    if (heightStep && !contour.waterRegion) return (level-contour.low)/heightStep;
+    if (heightStep) {
+        if (level==contour.low && waterOwner==static_cast<int>(contour.waterRegion)) return LeftLayer;
+        return level==contour.low+heightStep && !waterOwner ? RightLayer : RightLayer+1;
+    }
     if (level!=contour.low) return LeftLayer-1;
     if (!waterOwner) return RightLayer;
     return waterOwner==static_cast<int>(contour.waterRegion) ? LeftLayer : RightLayer+1;
@@ -82,6 +87,10 @@ const BoundaryProfile& ProfileFor(const Contour& contour)
         false,false,-1,4,false,true,false,{false,false}};
     static constexpr BoundaryProfile shore{BoundaryFamily::Shore,{3,2,minimumStyleOffset,maximumStyleOffset,true},
         true,true,BoundaryProfile::LeftLayer,0,true,false,true,{true,false}};
-    return contour.waterRegion ? shore : cliff;
+    static constexpr BoundaryProfile waterCliff{BoundaryFamily::WaterCliff,cliff.curve,
+        false,false,BoundaryProfile::LeftLayer,4,false,false,false,{true,false}};
+    if (contour.heightStep==0 && contour.waterRegion) return shore;
+    if (contour.heightStep!=4) throw std::logic_error("unsupported vertical boundary");
+    return contour.waterRegion ? waterCliff : cliff;
 }
 }

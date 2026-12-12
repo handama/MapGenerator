@@ -20,7 +20,7 @@ std::vector<std::vector<int>> RegionCrossingsByRow(std::span<const Contour> rims
     std::vector<std::vector<int>> crossings(extent);
     for (const auto& rim : rims) {
         if (!rim.closed) throw std::runtime_error("open region guide");
-        for (const auto& edge : rim.edges) {
+        for (const auto& edge : rim.Edges()) {
             const auto a=edge.Start(),b=edge.End();
             const int y=std::min(a.y,b.y);
             if (a.x==b.x && y>=0 && y<extent) crossings[y].push_back(a.x);
@@ -70,14 +70,14 @@ void CurveRegionValues::Set(std::size_t index,int value)
     else edits_[index]=value;
 }
 
-HeightField::HeightField(int width, int height) : width_(width), height_(height), extent_(0)
+MapDomain::MapDomain(int width, int height) : width_(width), height_(height), extent_(0)
 {
     if (width < 12 || height < 12 || width > 499 || height > 499 || width+height >= 512)
         throw std::runtime_error("map dimensions must be at least 12 and their sum must be below 512");
     extent_=width+height;
 }
 
-std::size_t HeightField::Index(Point at) const
+std::size_t MapDomain::Index(Point at) const
 {
     return static_cast<std::size_t>(at.y)*extent_+at.x;
 }
@@ -94,14 +94,14 @@ void HeightField::UseRegionLevels(CurveRegionValues levels)
     regionLevels_=std::move(levels);
 }
 
-bool HeightField::Contains(Point at) const
+bool MapDomain::Contains(Point at) const
 {
     const int diagonal=at.x+at.y;
     return at.x>=0 && at.y>=0 && at.x<extent_ && at.y<extent_
         && diagonal>width_ && diagonal<=width_+2*height_ && std::abs(at.x-at.y)<width_;
 }
 
-bool HeightField::InsideLocalSize(Point at,int level,int slope) const
+bool MapDomain::InsideLocalSize(Point at,int level,int slope) const
 {
     return level!=Outside && Contains(at) && LocalSize().Contains(width_,{at.x,at.y},level,slope);
 }
@@ -116,7 +116,7 @@ void HeightField::EditRegionLevel(Point at,int level)
 
 void HeightField::UseFilledLevels(std::vector<int> levels)
 {
-    if (levels.size()!=static_cast<std::size_t>(extent_)*extent_)
+    if (levels.size()!=static_cast<std::size_t>(Extent())*Extent())
         throw std::runtime_error("filled surface has a different extent");
     filledLevels_=std::move(levels);
 }
@@ -173,33 +173,32 @@ std::vector<Contour> OrderEdges(const std::vector<RimEdge>& edges,const std::vec
     }
     std::vector<Contour> result;
     const auto trace = [&](std::size_t first) {
-        Contour contour{datums[first],false,{}};
+        std::vector<RimEdge> path;
         std::map<Point,std::size_t> stations{{edges[first].Start(),0}};
         std::size_t edge=first;
         while (edge!=stop && !used[edge]) {
             used[edge]=true;
-            contour.edges.push_back(edges[edge]);
-            const auto [join,added]=stations.try_emplace(edges[edge].End(),contour.edges.size());
+            path.push_back(edges[edge]);
+            const auto [join,added]=stations.try_emplace(edges[edge].End(),path.size());
             if (!added) {
                 // A lobe may touch another lobe or an open rim at one
                 // corner. Extract the closed interval at that vertex.
                 const auto start=join->second;
                 if (!start) {
-                    contour.closed=true;
-                    result.push_back(std::move(contour));
-                    contour={datums[first],false,{}};
+                    result.emplace_back(datums[first],true,std::move(path));
+                    path.clear();
                     stations.clear();
                     stations.emplace(edges[edge].End(),0);
                 } else {
-                    const auto from=contour.edges.begin()+start;
-                    result.push_back({contour.low,true,{from,contour.edges.end()}});
-                    for (auto part=from+1; part!=contour.edges.end(); ++part) stations.erase(part->Start());
-                    contour.edges.erase(from,contour.edges.end());
+                    const auto from=path.begin()+start;
+                    result.push_back({datums[first],true,{from,path.end()}});
+                    for (auto part=from+1; part!=path.end(); ++part) stations.erase(part->Start());
+                    path.erase(from,path.end());
                 }
             }
             edge=successors[edge];
         }
-        if (!contour.edges.empty()) result.push_back(std::move(contour));
+        if (!path.empty()) result.emplace_back(datums[first],false,std::move(path));
     };
     for (std::size_t i=0; i<stop; ++i) if (!preceded[i] && !used[i]) trace(i);
     for (std::size_t i=0; i<stop; ++i) if (!used[i]) trace(i);
@@ -295,18 +294,43 @@ public:
         if (std::ranges::all_of(support,[](auto cell) { return cell!=0; }))
             return plateau;
 
-        // Along a shore or a neighboring massif, keep only portions with
-        // enough cross section for both faces of a native terrace.
+        return SupportedPlateau(plateau.mask,support);
+    }
+
+    // Clip an already selected shape. A conflict along one bank must not
+    // move the noise centre, change the gain, or resample the opposite side.
+    template<typename CanUse>
+    Landform ClipPlateau(const Landform& plateau,CanUse canUse,std::vector<Contour>* banks=nullptr) const
+    {
+        auto support=plateau.mask;
+        for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
+            auto& cell=support[Index({x,y})];
+            if (cell && !canUse(CellBounds({x,y}))) cell=0;
+        }
+        if (support==plateau.mask) return plateau;
+        return SupportedPlateau(support,support,banks);
+    }
+
+    Landform SupportedPlateau(const Mask& mask,const Mask& support,std::vector<Contour>* banks=nullptr) const
+    {
+        // Keep enough cross section for both faces of a native terrace.
         Mask supported(count_);
         for (int y=0; y+1<rows_; ++y) for (int x=0; x+1<columns_; ++x) {
             const std::array<Point,4> group{{{x,y},{x+1,y},{x,y+1},{x+1,y+1}}};
-            if (std::ranges::all_of(group,[&](Point at) { return Has(plateau.mask,at); }))
+            if (std::ranges::all_of(group,[&](Point at) { return Has(mask,at); }))
                 for (auto at : group) supported[Index(at)]=1;
         }
-        supported=KeepMainLandform(supported,support);
-        if (supported.empty()) return {};
-        auto rims=Outline(supported,InteriorSide::Right);
-        return {std::move(supported),std::move(rims)};
+        auto main=KeepMainLandform(supported,support);
+        if (main.empty()) return {};
+        // Both sides of a river can support the same original plateau.
+        // Keep all supported components for the cut, and just the main
+        // one for an ordinary plateau without junctions.
+        if (banks) {
+            for (std::size_t i=0; i<count_; ++i) supported[i]|=main[i];
+            if (supported!=main) *banks=Outline(supported,InteriorSide::Right);
+        }
+        auto rims=Outline(main,InteriorSide::Right);
+        return {std::move(main),std::move(rims)};
     }
 
     Bounds Extent(const Mask& support) const
@@ -594,6 +618,27 @@ private:
 };
 }
 
+std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
+    Point low,Point high,std::uint32_t seed,std::span<const Contour> parent,int inset,int target)
+{
+    const NoiseRegion region({low.x,low.y,high.x,high.y});
+    const std::array source{CurveRegionSource{1,parent}};
+    const CurveRegionValues inside(domain.Extent(),source);
+    const auto usable=[&](Bounds box) {
+        if (parent.empty()) return true;
+        // Only the mandatory inlet may reach the map edge on a nested tier.
+        for (int y=box.top-inset; y<box.bottom+inset; ++y)
+            for (int x=box.left-inset; x<box.right+inset; ++x)
+                if (!domain.Contains({x,y}) || !inside[domain.Index({x,y})]) return false;
+        return true;
+    };
+    auto shape=region.SelectPlateau(seed,usable,domain,target);
+    auto area=RegionInterior(shape.rims,domain.Extent());
+    if (!required.empty() && !RegionSpansMeet(required,area)) area.clear();
+    area.insert(area.end(),required.begin(),required.end());
+    return UnionRegionSpans(std::move(area));
+}
+
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed)
 {
     const int left=center.x-width/2, top=center.y-height/2;
@@ -620,7 +665,7 @@ std::vector<RegionSpan> UnionRegionSpans(std::vector<RegionSpan> spans)
     return united;
 }
 
-std::vector<Contour> OutlineRegionSpans(std::span<const RegionSpan> spans,bool insideOnRight)
+static std::vector<RimEdge> OutlineSpanEdges(std::span<const RegionSpan> spans,bool insideOnRight)
 {
     std::vector<RimEdge> edges;
     const auto add=[&](Point inside,int side) {
@@ -640,7 +685,12 @@ std::vector<Contour> OutlineRegionSpans(std::span<const RegionSpan> spans,bool i
             for (; x<span.past; ++x) add({x,span.y},side);
         }
     }
-    return TryOrderRegionRims(std::move(edges)).value_or(std::vector<Contour>{});
+    return edges;
+}
+
+std::vector<Contour> OutlineRegionSpans(std::span<const RegionSpan> spans,bool insideOnRight)
+{
+    return TryOrderRegionRims(OutlineSpanEdges(spans,insideOnRight)).value_or(std::vector<Contour>{});
 }
 
 bool RegionSpansMeet(std::span<const RegionSpan> a,std::span<const RegionSpan> b)
@@ -656,10 +706,10 @@ bool RegionSpansMeet(std::span<const RegionSpan> a,std::span<const RegionSpan> b
 }
 
 std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,std::uint32_t seed,
-    const std::vector<bool>& waterReserve,int waterArea)
+    const std::vector<bool>& waterReserve,int waterArea,std::vector<RegionGuide> regions,const ContactPlanner& contacts)
 {
     if (density < 0 || density > 100) throw std::runtime_error("cliffs must be in the range 0 to 100");
-    std::vector<RegionGuide> regions{{0,0,{}}};
+    if (regions.empty()) regions.push_back({0,0,{}});
     if (density == 0) return regions;
     const int width=boundary.Width(), height=boundary.Height();
     const int scale = std::min(width,height);
@@ -674,11 +724,11 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
     const int spacing=std::clamp(scale/4,17,49);
     const int center = (width+height)/2;
     std::mt19937 random(seed);
-    PlateauRoom room(boundary,waterReserve);
-    const PlateauRoom dryRoom(boundary,waterReserve);
+    PlateauRoom room(boundary,{});
+    PlateauRoom banks(boundary,waterReserve);
     struct Base { std::size_t region; std::vector<RegionSpan> footprint; int area; };
     std::vector<Base> bases;
-    std::vector<bool> merged{false};
+    std::vector<bool> merged(regions.size());
     int raised=0;
     const auto centered = [](Point at,int w,int h) {
         return Bounds{at.x-w/2,at.y-h/2,at.x+(w+1)/2,at.y+(h+1)/2};
@@ -696,14 +746,84 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         for (const auto span : spans) area+=span.past-span.first;
         return area;
     };
+    for (std::size_t id=1; id<regions.size(); ++id) {
+        if (regions[id].parent) continue;
+        auto mask=RegionInterior(regions[id].rims,boundary.Extent());
+        const auto spans=mapFootprint(mask);
+        const auto area=areaOf(spans);
+        room.Reserve(spans);
+        bases.push_back({id,std::move(mask),area});
+        raised+=area;
+    }
     const auto place=[&](Bounds bounds,int top,bool mayMerge=false,int regionTarget=0) {
         const NoiseRegion region(bounds);
-        auto plateau=region.SelectPlateau(random(),[&](Bounds cell) { return (mayMerge ? dryRoom : room).IsClear(cell); },
+        // Choose the entire base before consulting the banks, including
+        // large massifs, pits, merging candidates and multi-tier plateaus.
+        auto plateau=region.SelectPlateau(random(),[&](Bounds cell) { return mayMerge || room.IsClear(cell); },
             boundary,regionTarget);
         if (plateau.mask.empty()) return;
-        // The analytic region may extend beyond the diamond. Its outer
-        // edge closes the region there and only the in-map rims are paved.
         auto footprint=RegionInterior(plateau.rims,boundary.Extent());
+        if (!waterReserve.empty() && !banks.IsClear(bounds)) {
+            std::vector<Contour> bankRims;
+            auto core=region.ClipPlateau(plateau,[&](Bounds cell) { return banks.IsClear(cell); },&bankRims);
+            if (core.mask.empty()) return;
+            if (core.mask!=plateau.mask) {
+                auto dry=RegionInterior(core.rims,boundary.Extent());
+                // Existing terraces may be merged on the dry side, but their
+                // fixed terminals and the land supporting them stay intact.
+                const bool occupied=mayMerge && std::ranges::any_of(footprint,[&](RegionSpan row) {
+                    return !room.IsClear({row.first,row.y,row.past,row.y+1});
+                });
+                if (contacts && !occupied) {
+                    const auto separated=bankRims.empty() ? std::vector<RegionSpan>{} : RegionInterior(bankRims,boundary.Extent());
+                    auto fragments=contacts(footprint,separated.empty() ? dry : separated,target+tolerance-raised);
+                    if (!fragments.empty()) {
+                        const auto source=regions.size();
+                        const std::array original{CurveRegionSource{1,plateau.rims}};
+                        const CurveRegionValues beforeCut(boundary.Extent(),original);
+                        for (auto& fragment : fragments) {
+                            auto parts=RegionInterior(fragment.rims,boundary.Extent());
+                            const auto visible=mapFootprint(parts);
+                            const int fragmentArea=areaOf(visible);
+                            raised+=fragmentArea;
+                            room.Reserve(visible);
+                            bases.push_back({regions.size(),std::move(parts),fragmentArea});
+                            // Derive the usable interior separately on each
+                            // side of a river. Higher tiers cannot span a cut.
+                            const std::array owner{CurveRegionSource{1,fragment.rims}};
+                            const CurveRegionValues inside(boundary.Extent(),owner);
+                            auto support=region.ClipPlateau(plateau,[&](Bounds box) {
+                                // Interior leaves one coarse cell on each side.
+                                // Widen this shelf only at the new dry returns
+                                // where a ramp can land outside the shore reserve.
+                                constexpr int shoulder=2;
+                                for (int y=box.top-shoulder; y<box.bottom+shoulder; ++y)
+                                    for (int x=box.left-shoulder; x<box.right+shoulder; ++x) {
+                                        const bool within=x>=box.left && x<box.right && y>=box.top && y<box.bottom;
+                                        if (!boundary.Contains({x,y})) {
+                                            if (within) return false;
+                                            continue;
+                                        }
+                                        const auto at=boundary.Index({x,y});
+                                        if (!inside[at] && (within || (!waterReserve[at] && beforeCut[at]))) return false;
+                                    }
+                                return true;
+                            });
+                            support.rims=std::move(fragment.rims);
+                            const auto base=regions.size();
+                            const int summit=support.mask.empty() ? 4 : top;
+                            AppendPlateau(regions,region,std::move(support),summit,random);
+                            regions[base].source=source;
+                        }
+                        banks=PlateauRoom(boundary,waterReserve);
+                        merged.resize(regions.size());
+                        return;
+                    }
+                }
+                plateau=std::move(core);
+                footprint=std::move(dry);
+            }
+        }
         auto spans=mapFootprint(footprint);
         const int area=areaOf(spans);
         std::vector<std::size_t> joins;
@@ -724,8 +844,8 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
             if (rims.empty() || !std::ranges::all_of(rims,&Contour::closed)) return;
             for (const auto& rim : rims) for (const auto& arc : ClipContourToMap(boundary,rim)) {
                 if (arc.closed) continue;
-                const auto delta=arc.edges.back().high-arc.edges.front().high;
-                if (arc.edges.size()<8 || std::abs(delta.x)+std::abs(delta.y)<6) return;
+                const auto delta=arc.Edges().back().high-arc.Edges().front().high;
+                if (arc.Edges().size()<8 || std::abs(delta.x)+std::abs(delta.y)<6) return;
             }
             auto& base=bases[joins.front()];
             regions[base.region].rims=std::move(rims);
@@ -734,7 +854,11 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
                 const auto id=bases[i].region;
                 merged[id]=true;
                 regions[base.region].sourceCount+=regions[id].sourceCount;
-                for (auto& guide : regions) if (guide.parent==id) guide.parent=base.region;
+                if (!regions[base.region].source) regions[base.region].source=regions[id].source;
+                for (auto& guide : regions) {
+                    if (guide.parent==id) guide.parent=base.region;
+                    if (guide.source==id) guide.source=base.region;
+                }
             }
             base.footprint=std::move(united);
             base.area=extentArea;
@@ -752,8 +876,8 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
                 if (arc.closed) return false;
                 // A plateau grazing the rim can leave two open tips almost
                 // on top of one another. Leave room for both native exits.
-                const auto delta=arc.edges.back().high-arc.edges.front().high;
-                return arc.edges.size()<8 || std::abs(delta.x)+std::abs(delta.y)<6;
+                const auto delta=arc.Edges().back().high-arc.Edges().front().high;
+                return arc.Edges().size()<8 || std::abs(delta.x)+std::abs(delta.y)<6;
             };
             if (std::ranges::any_of(clipped,pinchesAtEdge)) {
                 regions.resize(previous);
@@ -803,7 +927,10 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         reindex[i]=active.size();
         active.push_back(std::move(regions[i]));
     }
-    for (auto& region : active) region.parent=reindex[region.parent];
+    for (auto& region : active) {
+        region.parent=reindex[region.parent];
+        if (region.source) region.source=reindex[region.source];
+    }
     return active;
 }
 
@@ -833,41 +960,67 @@ std::optional<std::vector<Contour>> TryOrderRegionRims(std::vector<RimEdge> edge
     catch (const AmbiguousRim&) { return {}; }
 }
 
-std::vector<Contour> ClipContourToMap(const HeightField& boundary,const Contour& rim,std::size_t waterRegion)
+std::vector<Contour> ClipContourToMap(const MapDomain& boundary,const Contour& rim,std::size_t waterRegion)
 {
-    if (rim.edges.empty()) return {};
+    if (rim.Edges().empty()) return {};
     const auto visible=[&](const RimEdge& edge) {
         return boundary.Contains(edge.high) && boundary.Contains(edge.Low());
     };
-    const auto hidden=std::ranges::find_if_not(rim.edges,visible);
-    if (hidden==rim.edges.end()) return {{rim.low,rim.closed,rim.edges,waterRegion}};
-    const std::size_t count=rim.edges.size();
-    const std::size_t start=rim.closed ? (static_cast<std::size_t>(hidden-rim.edges.begin())+1)%count : 0;
+    const auto hidden=std::ranges::find_if_not(rim.Edges(),visible);
+    if (hidden==rim.Edges().end()) return {{rim.low,rim.closed,rim.Edges(),waterRegion}};
+    const std::size_t count=rim.Edges().size();
+    const std::size_t start=rim.closed ? (static_cast<std::size_t>(hidden-rim.Edges().begin())+1)%count : 0;
     std::vector<Contour> clipped;
-    Contour arc{rim.low,false,{},waterRegion};
+    std::vector<RimEdge> arc;
     for (std::size_t i=0; i<count; ++i) {
-        const auto& edge=rim.edges[(start+i)%count];
-        if (visible(edge)) arc.edges.push_back(edge);
-        else if (!arc.edges.empty()) {
-            clipped.push_back(std::move(arc));
-            arc={rim.low,false,{},waterRegion};
+        const auto& edge=rim.Edges()[(start+i)%count];
+        if (visible(edge)) arc.push_back(edge);
+        else if (!arc.empty()) {
+            clipped.emplace_back(rim.low,false,std::move(arc),waterRegion);
+            arc.clear();
         }
     }
-    if (!arc.edges.empty()) clipped.push_back(std::move(arc));
+    if (!arc.empty()) clipped.emplace_back(rim.low,false,std::move(arc),waterRegion);
     return clipped;
 }
 
-std::vector<Contour> OutlineWaterRegion(const HeightField& boundary,const std::vector<Point>& geometry)
+// Inverse of ClipContourToMap. Keep the original off-map closure and reject
+// edits that change the order or the anchors of the visible intervals.
+void RejoinVisibleArcs(const MapDomain& domain,Contour& rim,std::span<const Contour> arcs)
 {
-    // Trace the union of planned water shapes before any tile or level is set.
-    std::vector<bool> inside(static_cast<std::size_t>(boundary.Extent())*boundary.Extent());
-    for (const auto at : geometry) inside[boundary.Index(at)]=true;
-    std::vector<RimEdge> edges;
-    for (const auto at : geometry) for (int side=0; side<4; ++side) {
-        const auto neighbor=at+Direction[side];
-        if (!boundary.Contains(neighbor) || !inside[boundary.Index(neighbor)]) edges.push_back({neighbor,side^2});
+    const auto visible=[&](const RimEdge& e) { return domain.Contains(e.high) && domain.Contains(e.Low()); };
+    const auto& source=rim.Edges();
+    const auto hidden=std::ranges::find_if_not(source,visible);
+    if (hidden==source.end() && rim.closed) {
+        if (arcs.size()!=1 || !arcs.front().closed || arcs.front().Edges().empty())
+            throw std::logic_error("lost closed region during guide edit");
+        rim={rim.low,true,arcs.front().Edges(),rim.waterRegion};
+        return;
     }
-    return OrderRegionRims(std::move(edges));
+    const auto start=rim.closed ? (hidden-source.begin()+1)%source.size() : 0;
+    const auto at=[&](std::size_t i) -> const RimEdge& { return source[(start+i)%source.size()]; };
+    std::vector<RimEdge> joined;
+    for (std::size_t i=0; i<source.size();) {
+        if (!visible(at(i))) { joined.push_back(at(i++)); continue; }
+        const auto first=i;
+        while (i<source.size() && visible(at(i))) ++i;
+        if (arcs.empty() || arcs.front().closed || arcs.front().Edges().empty()
+            || arcs.front().Edges().front().Start()!=at(first).Start() || arcs.front().Edges().back().End()!=at(i-1).End())
+            throw std::logic_error("edited interval lost its original map-edge anchors");
+        const auto& run=arcs.front().Edges();
+        joined.insert(joined.end(),run.begin(),run.end());
+        arcs=arcs.subspan(1);
+    }
+    if (!arcs.empty()) throw std::logic_error("unexpected interval in edited region");
+    rim={rim.low,rim.closed,std::move(joined),rim.waterRegion};
+}
+
+std::vector<Contour> OutlineCellRegion(std::span<const Point> geometry,bool insideOnRight)
+{
+    std::vector<RegionSpan> spans;
+    spans.reserve(geometry.size());
+    for (const auto at : geometry) spans.push_back({at.y,at.x,at.x+1});
+    return OrderRegionRims(OutlineSpanEdges(UnionRegionSpans(std::move(spans)),insideOnRight));
 }
 
 std::vector<Contour> DescribeRegionLevels(const std::vector<RegionGuide>& regions,HeightField& view)
@@ -887,7 +1040,7 @@ std::vector<Contour> DescribeRegionLevels(const std::vector<RegionGuide>& region
         }
     }
     if (!sources.empty()) view.UseRegionLevels(CurveRegionValues(view.Extent(),sources));
-    std::ranges::sort(guides,{},[](const Contour& contour) { return TraceOrder(contour.edges.front()); });
+    std::ranges::sort(guides,{},[](const Contour& contour) { return TraceOrder(contour.Edges().front()); });
     return guides;
 }
 

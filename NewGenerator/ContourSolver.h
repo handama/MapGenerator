@@ -1,6 +1,8 @@
 #pragma once
 
 #include "WaterBridgePlan.h"
+#include "TerrainRules/BoundaryRules.h"
+#include "TerrainRules/WalkConnectivity.h"
 
 #include <span>
 
@@ -22,6 +24,7 @@ struct TerrainDraft {
     std::vector<MapCell> cells;
     std::vector<bool> keyFrames, clearLandings, walkableFrames;
     std::vector<bool> supportsShoreApron;
+    std::span<const BoundaryJunction> junctions{};
 };
 
 struct BeachStation {
@@ -47,14 +50,33 @@ struct PavingPlan {
     std::vector<CurveWaveReport> wave;
 };
 
-TerrainDraft StageKeyTerrain(const HeightField& ground,const std::vector<PlannedRamp>& ramps,
-    std::span<const WaterBridgePlacement> bridges={});
-PavingPlan SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
-    const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& fixed,
-    const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,
-    const std::filesystem::path& stages={});
-void CheckRampLandings(const HeightField& ground,const std::vector<MapCell>& cells,
-    const std::vector<RampPlacement>& ramps,int beachTile);
+struct GenerationOptions;
+
+class TerrainGeneration {
+public:
+    static void Generate(GenerationOptions& settings,const std::filesystem::path& executable,const char*& stage);
+
+private:
+    struct NativePaving {
+        std::vector<Contour> contours;
+        std::vector<BoundaryPlacement> placements;
+        std::vector<BoundaryFill> fills;
+        std::vector<RampPlacement> ramps;
+        std::vector<WaterBridgePlacement> bridges;
+        std::vector<CurveWaveReport> wave;
+    };
+
+    static TerrainDraft StageKeyTerrain(const MapDomain& ground,const std::vector<PlannedRamp>& ramps,
+        std::span<const WaterBridgePlacement> bridges,std::span<const BoundaryJunction> junctions={});
+    static NativePaving SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
+        const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& fixed,
+        const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,const std::filesystem::path& stages);
+    static PavingPlan CloseAndFillTerrain(const MapDomain& domain,int baseLevel,std::span<const int> waterLevels,
+        const CliffRules& rules,const TerrainDraft& fixed,
+        NativePaving paved,std::uint32_t seed,const std::filesystem::path& stages);
+    static void CheckRampLandings(const MapDomain& ground,const std::vector<MapCell>& cells,
+        const std::vector<RampPlacement>& ramps,int beachTile);
+};
 bool NativeBoundaryRunFits(const CliffRules& rules,const Contour& contour,std::span<const BoundaryPlacement> pieces);
 bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPlacement> pieces);
 }

@@ -1,7 +1,9 @@
 #include "ShoreBeach.h"
 #include "RampGeometry.h"
 
+#include "BoundaryRules.h"
 #include <algorithm>
+#include <set>
 #include <limits>
 #include <map>
 #include <span>
@@ -125,12 +127,13 @@ void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> n
 }
 }
 
-bool HasFlatApron(const HeightField& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level)
+bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level)
 {
     for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
         const Point near=at+Point{dx,dy};
-        if (!ground.Contains(near) || !draft.keyFrames[ground.Index(near)]) continue;
+        if (!ground.Contains(near)) continue;
         const auto index=ground.Index(near);
+        if (!draft.keyFrames[index]) continue;
         if (draft.supportsShoreApron[index]) continue;
         const auto& cell=draft.cells[index];
         if (!cell.tile) continue;
@@ -198,11 +201,26 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
     std::vector<bool> nativeApron(draft.cells.size());
     std::vector<bool> nativeApronAllowed(draft.cells.size());
     std::vector<bool> requiredFirst(draft.cells.size());
+    const auto requireFirstLayer=[&](Point at,int datum,std::size_t contour,bool free,bool allowed=true) {
+        const auto alreadyCovered=[&] {
+            if (!hasBeach(at)) return false;
+            const auto& cell=draft.cells[ground.Index(at)];
+            return cell.elevation==datum && !cell.slope;
+        };
+        if (!allowed || (!free && !alreadyCovered())) {
+            result.blockedContour=contour;
+            result.blockedAt=at;
+            return false;
+        }
+        paint(at);
+        requiredFirst[ground.Index(at)]=true;
+        return true;
+    };
     std::vector<bool> wetShore(draft.cells.size());
     std::vector<std::size_t> dryShore(draft.cells.size(),contours.size());
     std::vector<std::pair<Point,std::size_t>> ordinaryLandFaces;
     for (const auto& piece : placements) {
-        if (!contours[piece.contour].waterRegion) continue;
+        if (!ProfileFor(contours[piece.contour]).needsFlatApron) continue;
         const auto& shape=rules.Shape(piece.shape);
         for (const auto& frame : shape.frames) {
             const auto at=piece.origin+frame.offset;
@@ -215,6 +233,14 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             }
         }
     }
+    // An actual shore socket terminates the bank. On a back-facing cap
+    // its reference frame is above the socket's own water datum.
+    std::set<std::pair<Point,Point>> terminalFaces;
+    for (const auto& joint : draft.junctions) for (const auto& binding : joint.bindings) {
+        const auto port=binding.ports[binding.Uses(1)];
+        if (ProfileFor(contours[binding.contour]).needsFlatApron)
+            terminalFaces.emplace(Across(port).cell,port.cell);
+    }
     for (const auto& bridge : bridges) for (std::size_t i=0; i<bridge.banks.size(); ++i) {
         const int depth=i ? 3 : 0;
         const auto id=bridge.banks[i].contour;
@@ -223,32 +249,18 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             dryShore[ground.Index(dry)]=id;
             wetShore[ground.Index(bridge.origin+bridge.shape->Offset(lane,i ? 2 : 1))]=true;
             const auto landing=bridge.landings[i][lane];
-            if (!available(landing,bridge.datum) && !hasBeach(landing)) {
-                result.blockedContour=id;
-                result.blockedAt=landing;
-                return result;
-            }
-            paint(landing);
-            requiredFirst[ground.Index(landing)]=true;
+            if (!requireFirstLayer(landing,bridge.datum,id,available(landing,bridge.datum))) return result;
         }
     }
     for (const auto& piece : placements) {
-        if (!contours[piece.contour].waterRegion) continue;
+        if (!ProfileFor(contours[piece.contour]).needsFlatApron) continue;
         const auto& shape=rules.Shape(piece.shape);
         if (shape.beach.minimum.empty()) continue;
         for (const auto offset : shape.beach.minimum) {
             const auto at=piece.origin+offset;
             const bool coveredByBank=ground.Contains(at) && dryShore[ground.Index(at)]!=contours.size()
                 && draft.cells[ground.Index(at)].elevation==piece.datum;
-            if (!coveredByBank && !available(at,piece.datum) && !hasBeach(at)) {
-                result.blockedContour=piece.contour;
-                result.blockedAt=at;
-                return result;
-            }
-            if (!coveredByBank) {
-                paint(at);
-                requiredFirst[ground.Index(at)]=true;
-            }
+            if (!coveredByBank && !requireFirstLayer(at,piece.datum,piece.contour,available(at,piece.datum))) return result;
             if (ground.Contains(at)) nativeApronAllowed[ground.Index(at)]=true;
         }
         std::vector<Point> options;
@@ -283,19 +295,13 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
         const auto index=ground.Index(at);
         const auto& cell=draft.cells[index];
         const int datum=contours[id].low;
-        if (wetShore[index] || cell.tile==rules.WaterTile()) continue;
+        if (wetShore[index] || cell.tile==rules.WaterTile() || terminalFaces.contains({face,at})) continue;
         if (dryShore[index]!=contours.size() && cell.elevation==datum && !cell.slope) continue;
-        if ((nativeApron[index] && !nativeApronAllowed[index])
-            || (!flatGround(at,datum) && !(hasBeach(at) && cell.elevation==datum && !cell.slope))) {
-            result.blockedContour=id;
-            result.blockedAt=at;
+        if (!requireFirstLayer(at,datum,id,flatGround(at,datum),!nativeApron[index] || nativeApronAllowed[index]))
             return result;
-        }
-        paint(at);
-        requiredFirst[index]=true;
     }
     for (const auto& piece : placements) {
-        if (!contours[piece.contour].waterRegion) continue;
+        if (!ProfileFor(contours[piece.contour]).needsFlatApron) continue;
         const auto& shape=rules.Shape(piece.shape);
         if (!shape.beach.minimum.empty()) continue;
         for (const auto& frame : shape.frames) {
@@ -336,9 +342,9 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
     std::vector<bool> innerUsed(draft.cells.size());
     for (std::size_t id=0; id<contours.size(); ++id) {
         const auto& contour=contours[id];
-        if (!contour.waterRegion) continue;
+        if (!ProfileFor(contour).needsFlatApron) continue;
         auto& [course,normals]=courses[id];
-        for (const auto& edge : contour.edges) {
+        for (const auto& edge : contour.Edges()) {
             const auto normal=Direction[edge.outward];
             auto inner=edge.high;
             while (ground.Contains(inner) && dryShore[ground.Index(inner)]==id) inner=inner-normal;

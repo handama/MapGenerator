@@ -13,7 +13,7 @@ inline constexpr int MaximumShoreOffsetRun=2;
 inline constexpr int MinimumRampSpacing=10;
 inline constexpr int CliffPortApproach=3;
 
-enum class BoundaryFamily { Cliff, Shore };
+enum class BoundaryFamily { Cliff, Shore, WaterCliff, Count };
 
 struct CliffPort {
     Point cell;
@@ -114,6 +114,8 @@ struct RampShape {
     std::vector<Point> reserve;
     std::vector<Point> walk;
     std::vector<Point> treadLine;
+    // Flat ground required by exposed edges of the native tread, in local coordinates.
+    std::vector<std::pair<Point,int>> treadClearance{};
 };
 
 struct RampWing {
@@ -135,9 +137,27 @@ struct WaterBridgeShape {
     int Depth(Point offset) const { return crossing.x*offset.x+crossing.y*offset.y; }
 };
 
+struct JunctionSocket {
+    CliffPort port;
+    BoundaryFamily family;
+    int level;
+};
+
+struct JunctionShape {
+    int direction, width, depth;
+    std::vector<RampFrame> frames;
+    std::vector<JunctionSocket> sockets;
+    // Location of the three-way vertex within a transition footprint.
+    Point vertex{};
+    bool leading=false;
+    // Pair of sockets joined by an uninterrupted native silhouette.
+    std::optional<std::array<int,2>> traceSockets{};
+};
+
 class CliffRules {
 public:
-    static CliffRules Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,bool ramps,bool water=false);
+    static CliffRules Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,bool ramps,
+        bool water=false,bool junctions=true);
     const CliffShape& Shape(std::size_t index) const { return shapes_.at(index); }
     const std::vector<std::size_t>& WindowAnchors(BoundaryFamily family) const { return windowAnchors_[static_cast<int>(family)]; }
     const std::vector<RampShape>& Ramps(int outward) const { return ramps_[outward]; }
@@ -145,6 +165,8 @@ public:
     int TreadTile(int slope) const { return slope ? treadBase_+slope-1 : 0; }
     int WaterTile() const { return waterTile_; }
     int BeachTile() const { return beachTile_; }
+    const std::vector<JunctionShape>& Transitions() const { return transitions_; }
+    const std::vector<JunctionShape>& Waterfalls() const { return waterfalls_; }
     const std::vector<WaterBridgeShape>& WaterBridges() const { return waterBridges_; }
 
 private:
@@ -154,11 +176,13 @@ private:
     const std::vector<CliffTurn>& Leaving(CliffPort port,BoundaryFamily family) const { return leaving_[static_cast<int>(family)][PortIndex(port)]; }
     static int PortIndex(CliffPort port) { return 4*(port.side-1)+port.facing; }
     std::vector<CliffShape> shapes_;
-    std::array<std::vector<std::size_t>,2> windowAnchors_;
-    std::array<std::array<std::vector<CliffTurn>,8>,2> entering_, leaving_;
+    static constexpr int Families=static_cast<int>(BoundaryFamily::Count);
+    std::array<std::vector<std::size_t>,Families> windowAnchors_;
+    std::array<std::array<std::vector<CliffTurn>,8>,Families> entering_, leaving_;
     std::array<std::vector<RampShape>,4> ramps_;
     std::array<RampWing,8> wings_;
     std::vector<WaterBridgeShape> waterBridges_;
+    std::vector<JunctionShape> waterfalls_,transitions_;
     int treadBase_=0, waterTile_=0, beachTile_=0;
 };
 

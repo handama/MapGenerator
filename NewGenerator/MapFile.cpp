@@ -1,4 +1,5 @@
 #include "MapFile.h"
+#include "ContourSolver.h"
 
 #include <algorithm>
 #include <chrono>
@@ -146,7 +147,7 @@ std::ofstream Open(const std::filesystem::path& path)
     return out;
 }
 
-std::string LocalSizeLine(const HeightField& ground)
+std::string LocalSizeLine(const MapDomain& ground)
 {
     const auto local=ground.LocalSize();
     return "LocalSize="+std::to_string(local.left)+","+std::to_string(local.top)+","+
@@ -154,7 +155,7 @@ std::string LocalSizeLine(const HeightField& ground)
 }
 }
 
-void SaveYrm(const std::filesystem::path& path,const HeightField& ground,const std::vector<MapCell>& cells,
+void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
     std::uint32_t seed)
 {
     Bytes raw;
@@ -193,7 +194,7 @@ std::filesystem::path YrmCandidate(const std::filesystem::path& destination)
     throw std::runtime_error("cannot reserve a candidate YRM directory");
 }
 
-void VerifyYrm(const std::filesystem::path& path,const HeightField& ground,const std::vector<MapCell>& cells)
+void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells)
 {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot reopen candidate YRM");
@@ -239,7 +240,7 @@ void VerifyYrm(const std::filesystem::path& path,const HeightField& ground,const
 
 namespace
 {
-void WriteState(const std::filesystem::path& path,const HeightField& ground,const auto& cellAt)
+void WriteState(const std::filesystem::path& path,const MapDomain& ground,const auto& cellAt)
 {
     auto out=Open(path);
     out << ground.Width() << ' ' << ground.Height() << " 0\n";
@@ -254,7 +255,7 @@ void WriteState(const std::filesystem::path& path,const HeightField& ground,cons
 }
 }
 
-void SaveMapState(const std::filesystem::path& path,const HeightField& ground,std::span<const MapCell> cells)
+void SaveMapState(const std::filesystem::path& path,const MapDomain& ground,std::span<const MapCell> cells)
 {
     WriteState(path,ground,[&](Point at) { return cells.empty() ? MapCell{} : cells[ground.Index(at)]; });
 }
@@ -269,8 +270,8 @@ void SaveContours(const std::filesystem::path& path,const std::vector<Contour>& 
     auto out=Open(path);
     for (std::size_t id=0; id<contours.size(); ++id) {
         const auto& contour=contours[id];
-        out << "contour " << id << ' ' << contour.low << ' ' << contour.closed << ' ' << contour.edges.size() << '\n';
-        for (const auto& edge : contour.edges)
+        out << "contour " << id << ' ' << contour.low << ' ' << contour.closed << ' ' << contour.Edges().size() << '\n';
+        for (const auto& edge : contour.Edges())
             out << edge.high.x << ' ' << edge.high.y << ' ' << edge.outward << '\n';
     }
     out.close();
@@ -279,26 +280,45 @@ void SaveContours(const std::filesystem::path& path,const std::vector<Contour>& 
 void SaveReliefPlan(const std::filesystem::path& path,const HeightField& domain,std::span<const RegionGuide> regions)
 {
     auto out=Open(path);
-    out << "region\tparent\theight-step\tarea\trims\tsource-count\n";
+    out << "region\tparent\theight-step\tarea\trims\tsource-count\tsource-region\n";
     for (std::size_t id=1; id<regions.size(); ++id) {
         const auto& region=regions[id];
         int area=0;
         for (const auto span : RegionInterior(region.rims,domain.Extent()))
             for (int x=span.first; x<span.past; ++x) area+=domain.Contains({x,span.y});
         out << id << '\t' << region.parent << '\t' << region.heightDifference << '\t' << area
-            << '\t' << region.rims.size() << '\t' << region.sourceCount << '\n';
+            << '\t' << region.rims.size() << '\t' << region.sourceCount << '\t' << (region.source ? region.source : id) << '\n';
     }
 }
 
 void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
 {
     SaveContours(directory/"shore-guides.txt",plan.shores);
+    if (!plan.islandSurvey.empty()) {
+        auto sites=Open(directory/"island-sites.tsv");
+        sites << "host\tx\ty\twidth\theight\tbudget\ttarget\tarea\traised\tresult\n";
+        for (const auto& a : plan.islandSurvey)
+            sites << a.host << '\t' << a.center.x << '\t' << a.center.y << '\t' << a.width << '\t'
+                << a.height << '\t' << a.budget << '\t' << a.target << '\t' << a.area << '\t' << a.raised << '\t' << a.result << '\n';
+    }
+    if (!plan.islands.empty()) {
+        auto islands=Open(directory/"lake-islands.tsv");
+        islands << "island\thost\tlevel\tbank\trelief\tarea\traised\tfirst-junction\tjunctions\n";
+        std::vector<Contour> rims;
+        for (const auto& island : plan.islands) {
+            rims.push_back(island.rim);
+            islands << rims.size() << '\t' << island.host << '\t' << island.level << '\t' << island.bank << '\t'
+                << island.relief << '\t' << island.area << '\t' << island.raised << '\t'
+                << island.firstJunction << '\t' << island.junctions << '\n';
+        }
+        SaveContours(directory/"island-rims.txt",rims);
+    }
     const char* layouts[]{"inland","broad-lake","inlet","coastal","four-corners"};
     const char* kinds[]{"river","lake","coast"};
     auto layout=Open(directory/"water-layout.tsv");
     layout << "layout\ttarget\n" << layouts[static_cast<int>(plan.layout)] << '\t' << plan.target << '\n';
     auto regions=Open(directory/"water-regions.tsv");
-    regions << "region\tkind\tcentreline\tcontains-lake\tlake-mouths\n";
+    regions << "region\tkind\tcentreline\tcontains-lake\tlake-mouths\tlevel\tsystem\n";
     auto branches=Open(directory/"river-branches.tsv");
     branches << "region\tcentreline\n";
     auto joins=Open(directory/"river-joins.tsv");
@@ -309,7 +329,7 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
         for (const auto at : region.course) regions << at.x << ',' << at.y << ' ';
         regions << '\t' << (region.containsLake || region.kind==WaterKind::Lake) << '\t';
         for (const auto at : region.lakeMouths) regions << at.x << ',' << at.y << ' ';
-        regions << '\n';
+        regions << '\t' << region.level << '\t' << region.system << '\n';
         const auto savePaths=[i](std::ostream& out,const auto& paths) {
             for (const auto& path : paths) {
                 out << i+1 << '\t';
@@ -321,27 +341,29 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
         savePaths(joins,region.joinedRivers);
     }
     auto shores=Open(directory/"shore-owners.tsv");
-    shores << "shore\twater-region\n";
+    shores << "shore\twater-region\theight-step\n";
     for (std::size_t i=0; i<plan.shores.size(); ++i)
-        shores << i << '\t' << plan.shores[i].waterRegion << '\n';
+        shores << i << '\t' << plan.shores[i].waterRegion << '\t' << plan.shores[i].heightStep << '\n';
 }
 
 template<class Values,class ReadLevel>
-void SaveWaterValues(const std::filesystem::path& path,const HeightField& ground,const Values& wet,ReadLevel readLevel)
+void SaveWaterValues(const std::filesystem::path& path,const HeightField& ground,const Values& wet,ReadLevel readLevel,std::span<const MapCell> overlay={})
 {
     auto out=Open(path);
-    out << "x\ty\tregion\tlevel\n";
+    out << "x\ty\tregion\tlevel" << (overlay.empty() ? "" : "\tframe-level") << '\n';
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x)
-        if (const int region=ground.Contains({x,y}) ? wet[ground.Index({x,y})] : 0; region)
-            out << x << '\t' << y << '\t' << region << '\t' << readLevel(Point{x,y}) << '\n';
+        if (const int region=ground.Contains({x,y}) ? wet[ground.Index({x,y})] : 0; region) {
+            out << x << '\t' << y << '\t' << region << '\t' << readLevel(Point{x,y});
+            if (!overlay.empty()) out << '\t' << int(overlay[ground.Index({x,y})].elevation);
+            out << '\n';
+        }
 }
 
 void SaveWaterSurface(const std::filesystem::path& path,const HeightField& ground,const std::vector<int>& wet,
     std::span<const MapCell> cells)
 {
-    SaveWaterValues(path,ground,wet,[&](Point at) {
-        return cells.empty() ? ground.Level(at) : static_cast<int>(cells[ground.Index(at)].elevation);
-    });
+    // A water-cliff frame can be four levels above the water polygon it covers.
+    SaveWaterValues(path,ground,wet,[&](Point at) { return ground.Level(at); },cells);
 }
 
 void SaveWaterSurface(const std::filesystem::path& path,const HeightField& ground,const CurveRegionValues& wet)
@@ -391,13 +413,14 @@ void SaveWaterBridges(const std::filesystem::path& path,std::span<const WaterBri
 }
 
 void SavePavingOwners(const std::filesystem::path& path,const HeightField& ground,const CliffRules& rules,
-    const PavingPlan& paving)
+    const PavingPlan& paving,std::span<const BoundaryJunction> junctions)
 {
     auto out=Open(path);
     out << "x\ty\tcontour\tstructure\ttile\tsubTile\n";
     for (const auto& piece : paving.placements) for (const auto& frame : rules.Shape(piece.shape).frames) {
         const auto at=piece.origin+frame.offset;
-        const auto type=paving.contours[piece.contour].waterRegion ? "shore" : "cliff";
+        const auto& curve=paving.contours[piece.contour];
+        const auto type=!curve.waterRegion ? "cliff" : curve.heightStep ? "water-cliff" : "shore";
         if (ground.Contains(at)) out << at.x << '\t' << at.y << '\t' << piece.contour << '\t' << type << '\t'
             << piece.tile << '\t' << int(frame.subTile) << '\n';
     }
@@ -410,6 +433,10 @@ void SavePavingOwners(const std::filesystem::path& path,const HeightField& groun
         const auto id=bridge.banks[bridge.shape->Depth(frame.offset)>=2].contour;
         out << at.x << '\t' << at.y << '\t' << id << "\twater-bridge\t" << bridge.shape->tile << '\t'
             << int(frame.subTile) << '\n';
+    }
+    for (std::size_t i=0; i<junctions.size(); ++i) for (const auto& frame : junctions[i].shape->frames) {
+        const auto at=junctions[i].origin+frame.offset;
+        out << at.x << '\t' << at.y << '\t' << i << "\tjunction\t" << frame.tile << '\t' << int(frame.subTile) << '\n';
     }
     out.close();
 }

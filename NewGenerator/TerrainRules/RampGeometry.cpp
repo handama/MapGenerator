@@ -384,6 +384,7 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
 {
     Frames frames;
     std::set<Point> reserve;
+    std::map<Point,int> treadClearance;
     const auto levelAt=[&](Point at) { return ground.Level(at+origin); };
     for (const auto& frame : shape.frames) {
         const int level=levelAt(frame.offset);
@@ -411,6 +412,7 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
             if (match==frames.end()) {
                 const int level=levelAt(next)-datum;
                 if (profile!=std::pair{level,level}) return false;
+                treadClearance.emplace(next,profile.first);
                 reserve.insert(next);
             } else if (match->second.terrain!=15 && profile!=RampEdge(match->second.elevation,match->second.slope,side^2))
                 return false;
@@ -471,6 +473,7 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
     shape.walk.push_back(root->offset);
     shape.walk.insert(shape.walk.end(),low.rbegin(),low.rend());
     shape.reserve.assign(reserve.begin(),reserve.end());
+    shape.treadClearance.assign(treadClearance.begin(),treadClearance.end());
     return true;
 }
 }

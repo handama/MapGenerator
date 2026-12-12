@@ -1,0 +1,309 @@
+"""Audit ordinary ground and water against the actual directed boundaries in saved stages."""
+
+import argparse
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from pathlib import Path
+import sys
+
+from VerifyDryCliffs import footprint, require, theater_tiles
+from VerifyWater import contours, DIRECTIONS, table
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'Tools'))
+from CheckTerrain import map_cells
+
+
+CORNERS = ((0, 0), (1, 0), (1, 1), (0, 1))
+STAGES = ('region-levels', 'plan-ramps', 'plan-water-bridges', 'confirm-structure',
+          'stage-key-terrain', 'solve-contours', 'commit-structure', 'export-yrm', 'readback-yrm', 'publish-yrm')
+PAVING_PHASES = ('select-native-tiles', 'fit-native-windows', 'scan-macro-reaches', 'fill-and-check')
+FILL_STAGE = 'fill-structure-surface'
+
+
+def point(row):
+    return int(row['x']), int(row['y'])
+
+
+def state(path):
+    rows = footprint(path)
+    cells = {(x, y): (tile, sub, level, slope) for x, y, tile, sub, level, slope in rows}
+    require(cells and len(cells) == len(rows), f'{path}: repeated or missing map cells')
+    return cells
+
+
+def edge_cells(edge):
+    x, y, direction = edge
+    dx, dy = DIRECTIONS[direction]
+    return (x, y), (x + dx, y + dy)
+
+
+def edge_vertices(edge):
+    x, y, direction = edge
+    sx, sy = CORNERS[direction]
+    dx, dy = DIRECTIONS[(direction + 1) % 4]
+    return (x + sx, y + sy), (x + sx + dx, y + sy + dy)
+
+
+def follows_path(edges, closed):
+    return all(a[1] == b[0] for a, b in zip(edges, edges[1:])) and (not closed or not edges or edges[-1][1] == edges[0][0])
+
+
+def native_faces(path, owners):
+    regions = {}
+    rings = defaultdict(list)
+    perimeter = []
+    for row in table(path):
+        region, ring, owner, side = map(int, (row['region'], row['ring'], row['contour'], row['side']))
+        require(side in (0, 1) and regions.setdefault(region, (owner, side)) == (owner, side),
+                f'{path}: region {region} mixes contour sides')
+        edge = (*point(row), int(row['outward']))
+        high, low = edge_cells(edge)
+        outside = high if side == 0 else low
+        require(outside in owners and int(owners[outside]['contour']) == owner
+                and owners[outside]['structure'] in ('cliff', 'shore', 'water-cliff'),
+                f'{path}: no surrounding frame from contour {owner} at {outside}')
+        rings[region, ring].append(edge_vertices(edge))
+        perimeter.append(edge)
+
+    # Pair the crossings of each native component at cell centers. A
+    # second ring may cut a hole out of the same component.
+    rows = defaultdict(list)
+    for (region, ring), edges in rings.items():
+        require(follows_path(edges, closed=True), f'{path}: region {region} ring {ring} does not close')
+        for (x, y), (nx, ny) in edges:
+            if x == nx:
+                rows[region, min(y, ny)].append(x)
+    cells = {}
+    for (region, y), crossings in rows.items():
+        crossings.sort()
+        require(not len(crossings) % 2, f'{path}: unpaired crossing in region {region} row {y}')
+        for first, past in zip(crossings[::2], crossings[1::2]):
+            for x in range(first, past):
+                at = (x, y)
+                require(at not in cells and at not in owners, f'{path}: overlapping native region at {at}')
+                cells[at] = regions[region]
+    return cells, perimeter
+
+
+def scanlines(rims, side_values, native_cells, perimeter):
+    cuts = defaultdict(dict)
+
+    def add(edge, values):
+        high, low = edge_cells(edge)
+        axis = int(high[0] == low[0])
+        row = cuts[axis, high[1 - axis]]
+        position = max(high[axis], low[axis])
+        ordered = values if high[axis] > low[axis] else values[::-1]
+        require(row.setdefault(position, ordered) == ordered, f'Conflicting actual sides at {edge}')
+
+    for contour, (_, _, edges) in rims.items():
+        sides = side_values.get(contour, (0, 0))
+        if sides[0] == sides[1]:
+            continue
+        for edge in edges:
+            if all(at not in native_cells for at in edge_cells(edge)):
+                add(edge, sides)
+    for edge in perimeter:
+        # A native frame can hide the ordinary boundary beyond its face.
+        add(edge, (None, None))
+    return {key: (sorted(row), row) for key, row in cuts.items()}
+
+
+def ray_side(lines, at):
+    # The nearest facing sides along a row or column can identify an
+    # ordinary cell without consulting either raster. Skip ambiguous rays.
+    sides = set()
+    for axis, coordinate in enumerate(at):
+        key = (axis, at[1 - axis])
+        if key not in lines:
+            continue
+        positions, labels = lines[key]
+        index = bisect_right(positions, coordinate)
+        if index:
+            sides.add(labels[positions[index - 1]][1])
+        if index < len(positions):
+            sides.add(labels[positions[index]][0])
+    sides.discard(None)
+    return sides.pop() if len(sides) == 1 else None
+
+
+def check_stages(directory, owners, paved):
+    rows = table(directory / 'pipeline.tsv')
+    split = any(row['stage'] == FILL_STAGE for row in rows)
+    stages = (*STAGES[:6], FILL_STAGE, *STAGES[6:]) if split else STAGES
+    milestones = [row['stage'] for row in rows if row['stage'] in stages]
+    required = set(stages[5:]) | {'region-levels', 'confirm-structure'}
+    require(tuple(milestones) == stages and all(row['status'] == 'done' for row in rows if row['stage'] in required),
+            f'{directory}: fills must follow confirmation and precede commit and YRM readback')
+    timings = table(directory / 'paving-timings.tsv')
+    phases = [row['phase'] for row in timings if row['phase'] in PAVING_PHASES]
+    require(tuple(phases) == (PAVING_PHASES[:-1] if split else PAVING_PHASES),
+            f'{directory}: fill before native paving completed')
+    if split:
+        native = state(directory / 'native-paving.state')
+        require(native.keys() == paved.keys(), f'{directory}: native paving changed the map domain')
+        for at, cell in native.items():
+            expected = paved[at] if at in owners else (0, 0, 0, 0)
+            require(cell == expected, f'{directory}: early surface write or altered native frame at {at}')
+    for stage in ('plan-ramps', 'plan-water-bridges'):
+        unfilled = state(directory / f'{stage}-unfilled.state')
+        require(unfilled.keys() == paved.keys() and all(not any(cell) for cell in unfilled.values()),
+                f'{directory}: {stage} already contains surface writes')
+    for filename in ('ramp-stamps.state', 'water-bridge-stamps.state', 'junction-stamps.state'):
+        path = directory / filename
+        if path.is_file():
+            fixed = state(path)
+            require(fixed.keys() == paved.keys(), f'{path}: map domain changed during staging')
+            for at, cell in fixed.items():
+                if any(cell):
+                    require(at in owners and owners[at]['structure'] in ('ramp', 'water-bridge', 'junction') and cell == paved[at],
+                            f'{path}: unexpected write or altered fixed frame at {at}')
+
+
+def water_owners(path):
+    rows = table(path)
+    result = {point(row): int(row['region']) for row in rows}
+    levels = {int(row['region']): int(row.get('level', 0)) for row in table(path.parent / 'water-regions.tsv')}
+    require(len(result) == len(rows) and all(int(row['level']) == levels[int(row['region'])] for row in rows)
+            and all(owner > 0 for owner in result.values()),
+            f'{path}: invalid water fill')
+    return result
+
+
+def verify_boundary_fill(directory, water_tile):
+    planned = state(directory / 'height.state')
+    filled = state(directory / 'region-fill.state')
+    paved = state(directory / 'cliffs.state')
+    require(planned.keys() == filled.keys() == paved.keys(), f'{directory}: fill changed the map domain')
+    require(all(not (tile or sub or slope) for snapshot in (planned, filled)
+                for tile, sub, _, slope in snapshot.values()),
+            f'{directory}: native frames appeared before filling')
+    rows = table(directory / 'paving-owners.tsv')
+    owners = {point(row): row for row in rows}
+    require(len(owners) == len(rows) and owners.keys() <= paved.keys(), f'{directory}: invalid native frame owners')
+    require(all(paved[at][:2] == (int(row['tile']), int(row['subTile']))
+                and row['structure'] in ('cliff', 'shore', 'ramp', 'water-bridge', 'junction', 'water-cliff') for at, row in owners.items()),
+            f'{directory}: native frame owners disagree with first paving')
+    ordinary = paved.keys() - owners.keys()
+    check_stages(directory, owners, paved)
+    require(all(filled[at][2] == paved[at][2] and not paved[at][3] for at in ordinary),
+            f'{directory}: native stamping changed ordinary elevation')
+
+    _, decoded = map_cells(directory / 'map.yrm')
+    header, *records = decoded.splitlines()
+    width, height, _ = map(int, header.split())
+    published = {(x, y): (tile, sub, level) for x, y, tile, sub, level, *_ in (
+        map(int, line.split()) for line in records if not line.startswith('#'))}
+    require(len(paved) == height * (2 * width - 1)
+            and all(abs(x - y) < width and width < x + y <= width + 2 * height for x, y in paved)
+            and all(published.get(at) == cell[:3] for at, cell in paved.items()),
+            f'{directory}: published YRM differs from first paving')
+
+    actual = contours(directory / 'contours.txt')
+    native_path = directory / 'native-paving-contours.txt'
+    if native_path.is_file():
+        require(contours(native_path) == actual, f'{directory}: filling changed a closed boundary')
+    dry_guide_count = len(contours(directory / 'confirmed-contours.txt'))
+    shore_path = directory / 'shore-owners.tsv'
+    shores, steps = {}, {}
+    if shore_path.is_file():
+        for row in table(shore_path):
+            owner = dry_guide_count + int(row['shore'])
+            shores[owner] = int(row['water-region'])
+            steps[owner] = int(row.get('height-step', 0))
+    require(actual.keys() == set(range(dry_guide_count + len(shores))), f'{directory}: actual contour IDs changed')
+    for contour, (closed, _, edges) in actual.items():
+        require(follows_path(list(map(edge_vertices, edges)), closed),
+                f'{directory}: actual contour {contour} has a broken path')
+    native, perimeter = native_faces(directory / 'native-fill-boundaries.tsv', owners)
+    require(native.keys() <= ordinary and all(contour in actual for contour, _ in native.values()),
+            f'{directory}: a native region is outside ordinary terrain')
+
+    height_sides = {owner: (level, level + steps.get(owner, 4)) for owner, (_, level, _) in actual.items()}
+    planned_water, filled_water = {}, {}
+    if shores:
+        confirmed = directory / 'confirmed-water.tsv'
+        planned_water = water_owners(confirmed if confirmed.is_file() else directory / 'planned-water.tsv')
+        published_water = water_owners(directory / 'paved-water.tsv')
+        for row in table(directory / 'paved-water.tsv'):
+            at = point(row)
+            require(int(row.get('frame-level', row['level'])) == paved[at][2],
+                    f'{directory}: native water frame at {at} does not match the committed surface')
+            if int(row['level']) != paved[at][2]:
+                require(at in owners and owners[at]['structure'] in ('junction', 'water-cliff'),
+                        f'{directory}: elevated water without a native wall at {at}')
+        fill_path = directory / 'region-fill-water.tsv'
+        filled_water = water_owners(fill_path) if fill_path.is_file() else published_water
+        require(filled_water == published_water, f'{directory}: overlay changed filled water ownership')
+    require(filled_water.keys() <= paved.keys() and filled_water.keys() - owners.keys()
+            == {at for at in ordinary if paved[at] == (water_tile, 0, filled[at][2], 0)},
+            f'{directory}: ordinary water fill differs from the final wet owners')
+
+    if not actual:
+        source = directory / 'input.txt'
+        require(planned == filled, f'{directory}: contour-free fill changed the planned datum')
+        if source.is_file():
+            rows = source.read_text(encoding='ascii').splitlines()[1:]
+            elevations = {(x, y): level for x, y, level in (map(int, line.split()) for line in rows)}
+            require(all(filled[at][2] == elevations.get(at, 0) for at in ordinary),
+                    f'{directory}: contour-free fill changed the imported datum')
+
+    checks = [('height', height_sides, {at: cell[2] for at, cell in planned.items()},
+               {at: cell[2] for at, cell in filled.items()})]
+    if shores:
+        checks.append(('water', {owner: (region, 0) for owner, region in shores.items()}, planned_water, filled_water))
+    changed = Counter()
+    coordinates = sorted(ordinary)
+    for material, sides, before, after in checks:
+        measured = actual.copy()
+        seam_path = directory / 'junction-seams.tsv'
+        if seam_path.exists():
+            field = 'level' if material == 'height' else 'owner'
+            for row in table(seam_path):
+                edge = (*point(row), int(row['outward']))
+                sides[len(measured)] = int(row[f'left-{field}']), int(row[f'right-{field}'])
+                measured[len(measured)] = False, None, [edge]
+        lines = scanlines(measured, sides, native, perimeter)
+        compared = 0
+        examples = {}
+        for at in coordinates:
+            if at in native:
+                contour, side = native[at]
+                expected = sides.get(contour, (0, 0))[side]
+            else:
+                expected = ray_side(lines, at)
+            if expected is None:
+                continue
+            compared += 1
+            require(after.get(at, 0) == expected,
+                    f'{directory}: {material} at {at} is {after.get(at, 0)}, expected {expected} from the actual boundary')
+            old = before.get(at, 0)
+            if old != expected:
+                changed[material] += 1
+                origin = 'native-face' if at in native else 'arc'
+                if origin == 'native-face':
+                    changed[origin] += 1
+                examples.setdefault(origin, (at, old, expected))
+        evidence = ', '.join(f'{origin} {at} {old}->{new}' for origin, (at, old, new) in examples.items())
+        print(f'PASS {directory} {material}: {compared} directed-side cells, {changed[material]} changed'
+              + (f' ({evidence})' if evidence else ''))
+    return changed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('stages', nargs='+', type=Path, help='stage directories containing map.yrm')
+    parser.add_argument('--ini', required=True, type=Path)
+    parser.add_argument('--require-change', action='append', default=[], choices=('height', 'water', 'native-face'),
+                        help='require changed ordinary cells with this evidence across the chosen maps')
+    args = parser.parse_args()
+    water_tile = theater_tiles(args.ini, 'WaterSet')[8]
+    totals = Counter()
+    for directory in args.stages:
+        totals.update(verify_boundary_fill(directory, water_tile))
+    for material in args.require_change:
+        require(totals[material], f'No changed ordinary cells were verified for {material}')
+
+
+if __name__ == '__main__':
+    main()
