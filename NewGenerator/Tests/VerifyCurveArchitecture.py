@@ -1,7 +1,6 @@
 """Check phase ownership and compiler-enforced access in the curve solver."""
 
 import argparse
-import locale
 import os
 import re
 import shutil
@@ -22,6 +21,39 @@ PAVING_CALLERS = {
     'PlanWaterfalls': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanContacts': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanLakeIslands': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
+    'AddDistrictDemands': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
+    'BindAccess': ('BridgeAccess.cpp', ('PathClearance.cpp', 'SurveyAccess')),
+    'SurveyAccess': ('PathClearance.cpp', ('PathClearance.cpp', 'PlanAccess')),
+    'PlanSupplement': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'CenterDistricts': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
+    'DivertRivers': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
+    'PlanJunctionSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'PlanWaterExits': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
+    'PlanIntervals': ('PathIntervals.cpp', ('Main.cpp', 'Generate')),
+    'CheckRoadSpace': ('PathStations.cpp', ('Main.cpp', 'Generate')),
+    'DeclareSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'FinishContacts': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'ClearCrossings': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'PlanBridgeIslands': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'PlanSupports': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
+    'PlanElevated': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'ProjectJunctions': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'ClearJunctions': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'PlanAccess': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'PlanLinks': ('PathCurve.cpp', ('Main.cpp', 'Generate')),
+    'AttachBranches': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'PreparePathClearance': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
+    'Plan': ('PathCurve.cpp', ('Main.cpp', 'Generate')),
+    'Confirm': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
+    'ConfirmSpans': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
+    'StageGroundBridges': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
+    'AllocateRepairHuts': ('BridgeService.cpp', ('Main.cpp', 'Generate')),
+    'SaveYrm': ('MapFile.cpp', ('Main.cpp', 'Generate')),
+    'VerifyYrm': ('MapFile.cpp', ('Main.cpp', 'Generate')),
+    'VerifyRepairHuts': ('BridgeService.cpp', ('Main.cpp', 'Generate')),
+    'CheckGroundBridges': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
+    'PavePaths': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
+    'VerifyPath': ('PathReadback.cpp', ('Main.cpp', 'Generate')),
     'PlanRamps': ('RampPlan.cpp', ('Main.cpp', 'Generate')),
     'FinalizeRampPlan': ('RampPlan.cpp', ('Main.cpp', 'Generate')),
     'StageKeyTerrain': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
@@ -30,7 +62,8 @@ PAVING_CALLERS = {
     'ReportConnectivity': ('TerrainRules/WalkConnectivity.cpp', ('Main.cpp', 'Generate')),
     'DraftPavingBoundaries': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
     'SolveNativeBoundaries': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
-    'DescribeCurveApproaches': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveNativeBoundaries')),
+    'RecordNativeMates': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
+    'CommitJoins': ('CurveConnections.cpp', ('ContourSolver.cpp', 'RecordNativeMates')),
     'FitBoundaryWindows': ('TerrainRules/BoundaryWindows.cpp', ('ContourSolver.cpp', 'SolveContours')),
     'TraceNativeRegionBoundaries': ('TerrainRules/BoundaryWindows.cpp', ('ContourSolver.cpp', 'CloseAndFillTerrain')),
     'FillBoundarySurface': ('TerrainRules/BoundaryWindows.cpp', ('ContourSolver.cpp', 'CloseAndFillTerrain')),
@@ -46,11 +79,45 @@ GENERATION_PHASES = {
     'PlanWaterfalls': 'plan-waterfalls',
     'PlanContacts': 'plan-guides',
     'PlanLakeIslands': 'plan-guides',
+    'Plan': 'road-plan',
+    'AddDistrictDemands': 'road-plan',
+    'CenterDistricts': 'road-plan',
+    'DivertRivers': 'road-plan',
+    'PlanJunctionSites': 'road-plan',
+    'PlanWaterExits': 'road-plan',
+    'PlanIntervals': 'road-plan',
+    'CheckRoadSpace': 'road-plan',
+    'DeclareSites': 'road-plan',
+    'FinishContacts': 'road-plan',
+    'ClearCrossings': 'road-plan',
+    'PlanBridgeIslands': 'road-plan',
+    'PlanSupports': 'road-plan',
+    'PlanElevated': 'road-plan',
+    'ProjectJunctions': 'road-plan',
+    'PlanLinks': 'road-plan',
+    'AttachBranches': 'road-plan',
+    'ClearJunctions': 'road-plan',
+    'PlanAccess': 'road-plan',
+    'PreparePathClearance': 'path-clearance',
     'PlanRamps': 'plan-ramps',
     'FinalizeRampPlan': 'plan-ramps',
+    'Confirm': 'confirm-structure',
+    'ConfirmSpans': 'confirm-structure',
+    'StageGroundBridges': 'stage-key-terrain',
     'StageKeyTerrain': 'stage-key-terrain',
     'SolveContours': 'solve-contours',
     'CloseAndFillTerrain': 'fill-structure-surface',
+    'RecordNativeMates': 'fill-structure-surface',
+    'PavePaths': 'pave-roads',
+    'PlanSupplement': 'supplement-bridges',
+    'supplement_stamps': 'stage-supplement',
+    'supplement_paving': 'pave-supplement',
+    'AllocateRepairHuts': 'place-bridge-huts',
+    'CheckGroundBridges': 'check-ground-bridges',
+    'SaveYrm': 'export-yrm',
+    'VerifyYrm': 'readback-yrm',
+    'VerifyPath': 'readback-yrm',
+    'VerifyRepairHuts': 'readback-yrm',
     'ReportConnectivity': 'report-connectivity',
 }
 PAVING_ORDER = ('SolveNativeBoundaries', 'FitBoundaryWindows', 'FindNativeMacroReach')
@@ -60,6 +127,16 @@ FILL_ORDER = ('TraceNativeRegionBoundaries', 'FillBoundarySurface', 'PaintFilled
 COMPILER_ERRORS = re.compile(r'^(.*): (?:fatal )?error ([CD]\d+): (.*)$', re.M)
 FORBIDDEN_EXPRESSIONS = (
     ('replace_rim_from_planner', 'Contour& contour', 'contour.edges_.clear()', 'C2248', 'Contour::edges_'),
+    ('paint_fixture_support', 'FixedSpace& object, Point p',
+     'object.Seat(p, 4, 1)', 'C2039', 'FixedSpace'),
+    ('label_fixture_body', 'FixedSpace& object, Point p',
+     'object.waterBody.insert(p)', 'C2039', 'FixedSpace'),
+    ('label_fixture_site', 'FixedSpace& object',
+     'object.waterSites.clear()', 'C2039', 'FixedSpace'),
+    ('bind_abutment_to_water', 'BridgeSpan& deck',
+     'deck.channel', 'C2039', 'BridgeSpan'),
+    ('bind_pier_to_water', 'FixedTerrainPiece& pier',
+     'pier.channel', 'C2039', 'FixedTerrainPiece'),
     ('enter_native_ports', 'const CliffRules& rules, CliffPort port',
      'rules.Entering(port, BoundaryFamily::Cliff)', 'C2248', 'CliffRules::Entering'),
     ('leave_native_ports', 'const CliffRules& rules, CliffPort port',
@@ -71,11 +148,27 @@ FORBIDDEN_EXPRESSIONS = (
     ('edit_planned_level', 'MapDomain& domain, Point at',
      'domain.EditRegionLevel(at, 4)', 'C2039', 'MapDomain'),
     ('edit_levels_outside_curve', 'HeightField& ground, Point at',
-     'ground.EditRegionLevel(at, 4)', 'C2248', 'HeightField::EditRegionLevel'),
+     'ground.EditRegionLevel(at, 4)', 'C2039', 'HeightField'),
     ('install_levels_outside_curve', 'HeightField& ground, CurveRegionValues levels',
      'ground.UseRegionLevels(std::move(levels))', 'C2248', 'HeightField::UseRegionLevels'),
+    ('landing_paint', 'FixedSpace& space, Point p',
+     'space.landings.emplace(p, 4)', 'C2039', 'FixturePlanes'),
+    ('face_paint', 'FixedSpace& space, Point p',
+     'space.faces.insert_or_assign(p, 4)', 'C2039', 'FixturePlanes'),
+    ('approach_paint', 'FixedSpace& space, Point p',
+     'space.approaches.emplace(p, 4)', 'C2039', 'FixturePlanes'),
+    ('deck_paint', 'FixedSpace& space, Point p',
+     'space.overhead.emplace(p, 4)', 'C2039', 'FixturePlanes'),
+    ('request_level_on_a_cell', 'CurveFootprint& object',
+     'object.level = 4', 'C2039', 'CurveFootprint'),
+    ('request_water_on_a_cell', 'CurveFootprint& object',
+     'object.waterOwner = 1', 'C2039', 'CurveFootprint'),
+    ('request_level_at_a_socket', 'CurveInsertion& item',
+     'item.sides[0].level = 4', 'C2039', 'Side'),
     ('edit_owner_outside_curve', 'CurveRegionValues& owners, std::size_t at',
-     'owners.Set(at, 1)', 'C2248', 'CurveRegionValues::Set'),
+     'owners.Set(at, 1)', 'C2039', 'CurveRegionValues'),
+    ('replace_owner_from_outside_curve', 'CurveRegionValues& owners, const Contour& rim',
+     'owners.Exchange(rim, true, {})', 'C2248', 'CurveRegionValues::Exchange'),
     ('install_filled_levels', 'HeightField& ground, std::vector<int> levels',
      'ground.UseFilledLevels(std::move(levels))', 'C2248', 'HeightField::UseFilledLevels'),
     ('construct_filled_surface', 'const MapDomain& domain, std::vector<int> levels',
@@ -87,6 +180,27 @@ FORBIDDEN_EXPRESSIONS = (
                                     'const TerrainDraft& fixed, const WaterPlan& water, const CurveRegionValues& wet',
      'TerrainGeneration::SolveContours(ground, {}, rules, plan, {}, fixed, water, wet, 0, 1, {})', 'C2248',
      'TerrainGeneration::SolveContours'),
+    ('path_plan_take_candidates', 'const CliffRules& rules, CliffPort port',
+     'rules.Entering(port, BoundaryFamily::Highway)', 'C2248', 'CliffRules::Entering'),
+    ('path_plan_take_trail_candidates', 'const CliffRules& rules, CliffPort port',
+     'rules.Leaving(port, BoundaryFamily::Trail)', 'C2248', 'CliffRules::Leaving'),
+    ('path_trial_pave', 'MapDomain& domain, const CliffRules& rules, const TerrainDraft& fixed, '
+                        'const PathGraph& path, std::vector<MapCell>& cells',
+     'TerrainGeneration::PavePaths(domain,rules,fixed,path,cells,1,{})', 'C2248', 'TerrainGeneration::PavePaths'),
+    ('path_plan_edit_routes', 'PathGraph& graph', 'graph.routes_.clear()', 'C2248', 'PathGraph::routes_'),
+    ('replace_original_route', 'PathGraph& graph', 'graph.originals_.clear()', 'C2248', 'PathGraph::originals_'),
+    ('mutate_shared_use', 'PathGraph& graph','graph.Routes().front().front().reverse=true','C3892','graph'),
+    ('partial_share', 'PathGraph& graph, const MapDomain& domain, const PathCurve& a, const PathCurve& b',
+     'graph.ShareSection(domain,a,b,{},{})', 'C2248', 'PathGraph::ShareSection'),
+    ('partial_passage_edit', 'PathGraph& graph,const PathFixture& fixture',
+     'graph.InsertPassage(0,fixture,{},0)', 'C2248', 'PathGraph::InsertPassage'),
+    ('partial_junction_edit', 'PathGraph& graph, CurveCut cut', 'graph.Split(0,0,cut,0,{})', 'C2248', 'PathGraph::Split'),
+    ('path_plan_edit_sections', 'PathGraph& graph', 'graph.sections_.clear()', 'C2248', 'PathGraph::sections_'),
+    ('path_plan_edit_guide', 'PathCurve& path', 'path.guide_.clear()', 'C2248', 'PathCurve::guide_'),
+    ('path_diagnostic_write', 'const PathCurve& path, std::span<const MapCell> cells',
+     'cells.front().tile=1', 'C3892', 'cells'),
+    ('path_diagnostic_alias', 'std::span<const MapCell> cells',
+     '[](auto& tile) { tile=1; }(cells.front().tile)', 'C3892', 'tile'),
     ('stage_fixed_before_confirmation', 'const MapDomain& domain',
      'TerrainGeneration::StageKeyTerrain(domain, {}, {})', 'C2248', 'TerrainGeneration::StageKeyTerrain'),
 )
@@ -125,6 +239,13 @@ def paving_phase_violations(sources, main_text):
             yield f'Main.cpp: missing stage boundary for {stage}'
             return
         phases[name] = (phase.end(), phase.end() + next_phase.start())
+    ordered = ('CenterDistricts','DivertRivers','PlanJunctionSites','PlanWaterExits','PlanIntervals',
+               'CheckRoadSpace','DeclareSites','ClearCrossings','PlanBridgeIslands','PlanSupports','PlanElevated','ProjectJunctions','PlanLinks',
+               'AttachBranches','ClearJunctions','PlanAccess','FinishContacts')
+    begin, end = phases['PlanSupports']
+    calls = re.findall(r'\b(' + '|'.join(ordered) + r')\s*\(', main_text[begin:end])
+    if tuple(calls) != ordered:
+        yield 'Main.cpp: resolve crossing sites, then road structures, then water contacts'
     starts = [first for first, _ in phases.values()]
     readback = re.search(r'\bstage\s*=\s*"readback-yrm"\s*;', main_text)
     publish = re.search(r'\bstage\s*=\s*"publish-yrm"\s*;', main_text)
@@ -141,32 +262,81 @@ def paving_phase_violations(sources, main_text):
         if name in phases:
             start, finish = phases[name]
             first, past = max(first, start), min(past, finish)
-        allowed = 0
+        # Each phase has a separate, exact call count. A duplicate in
+        # road planning cannot stand in for a missing supplemental call.
+        sites = [(caller,first,past)]
+        if name == 'RecordNativeMates':
+            sites.append(('ContourSolver.cpp',*function_definition(sources['ContourSolver.cpp'],'PavePaths')[1:]))
+        if name == 'SurveyAccess':
+            sites.append((caller,*function_definition(sources[caller],'PlanSupplement')[1:]))
+        secondary = {'Confirm': 'PlanSupplement', 'StageGroundBridges': 'supplement_stamps',
+                     'StageKeyTerrain': 'supplement_stamps', 'PlaceFixedTerrain': 'supplement_stamps',
+                     'PavePaths': 'supplement_paving'}
+        if name in secondary:
+            sites.append(('Main.cpp',*phases[secondary[name]]))
+        allowed = [0]*len(sites)
         for path, code in sources.items():
             for use in re.finditer(rf'\b{name}\b', code):
                 if path == definition and use.start() == declared:
                     continue
-                if path == caller and first < use.start() < past:
-                    allowed += 1
+                site = next((i for i,(module,a,b) in enumerate(sites) if path==module and a<use.start()<b),None)
+                if site is not None:
+                    allowed[site] += 1
                     continue
                 yield f'{path}:{code.count(chr(10), 0, use.start()) + 1}: {name} outside the paving stage'
         if name == 'FillBoundaryValues':
-            if not allowed:
+            if not all(allowed):
                 yield f'{caller}: {name} must be called in {function}'
-        elif allowed != 1:
+        elif any(count != 1 for count in allowed):
             yield f'{caller}: {name} must have one call in its owning stage'
     core = sources['ContourSolver.cpp']
-    for name, owner in (('Pave', 'SolveNativeBoundaries'), ('CollectFixedPortSeats', 'SolveNativeBoundaries'),
+    for name, owner in (('Pave', 'SolveNativeBoundaries'),
                         ('PrepareCourse', 'DraftPavingBoundaries'),
                         ('TryWindow', 'SolveContours'), ('ReconnectWindow', 'Pave')):
         _, first, past = function_definition(core, owner)
         for use in re.finditer(rf'(?:\.|->)\s*{name}\b', core):
             if not first < use.start() < past:
                 yield f'ContourSolver.cpp:{core.count(chr(10), 0, use.start()) + 1}: {name} outside {owner}'
+    for name in ('FitsNativeFootprint', 'AvailableGuide'):
+        _, first, past = function_definition(core, name)
+        if not re.search(r'work\.Blocked\s*\(', core[first:past]):
+            yield f'ContourSolver.cpp: {name} bypasses live fixture reservations'
+    if re.search(r'\b(?:DescribeCurveApproaches|OtherApproach|ReservedForOther|CurveApproach)\b', core):
+        yield 'ContourSolver.cpp: a fixed reservation must not be owned by the nearest curve'
+    seat_owners = [function_definition(core, name)[1:] for name in ('SolveNativeBoundaries', 'PavePaths')]
+    seats = [m.start() for m in re.finditer(r'(?:\.|->)\s*CollectFixedPortSeats\b', core)]
+    if len(seats) != 2 or any(sum(a < call < b for call in seats) != 1 for a,b in seat_owners):
+        yield 'ContourSolver.cpp: both paving stages must use the shared fixed seat collection'
+    for first,past in seat_owners:
+        body = core[first:past]
+        if not re.search(r'CollectFixedPortSeats\s*\(.*?ResolveSharedApproaches\s*\(.*?work\.fixedPortSeats\s*=',body,re.S):
+            yield 'ContourSolver.cpp: both stages must resolve shared approaches after collecting all mates'
+    # Count actual solver calls. Taking an address, calling from a
+    # projection callback or invoking a private alternate traversal fails.
+    declarations = [m.start() for m in re.finditer(r'\bSelectTiles\s*\(', core)
+                    if re.search(r'(?:Selection\s+|TerrainCurve::)$', core[max(0, m.start()-40):m.start()])]
+    owners = {name: function_definition(core, name)[1:] for name in
+              ('PavePaths', 'TryWindow', 'ReconnectWindow', r'TerrainCurve\s*::\s*Pave')}
+    for path, code in sources.items():
+        for use in re.finditer(r'\bSelectTiles\b', code):
+            if path != 'ContourSolver.cpp' or (use.start() not in declarations and
+                    not any(a < use.start() < b for a, b in owners.values())):
+                yield f'{path}: ordinary native selection outside paving'
+    start, stop = owners['PavePaths']
+    body = core[start:stop]
+    if TYPE_BRANCH.search(body):
+        yield 'ContourSolver.cpp: terrain-specific decision in PavePaths'
+    calls = re.findall(r'\b(SelectTiles|PlaceSolvedBoundaries)\s*\(', body)
+    if calls != ['SelectTiles', 'PlaceSolvedBoundaries'] or not re.search(r'\bchain\.Pieces\(\)', body):
+        yield 'ContourSolver.cpp: path must write a native chain from SelectTiles'
+    for path in ('DistrictLinks.cpp', 'PathCurve.cpp', 'PathIntervals.cpp', 'PathStations.cpp', 'PathEdit.cpp', 'PathClearance.cpp', 'PathSupport.cpp', 'ElevatedBridge.cpp', 'GroundBridge.cpp', 'BridgeAccess.cpp', 'BridgeService.cpp', 'PathSnapshots.cpp', 'PathReadback.cpp'):
+        if re.search(r'\b(?:TerrainDraft|BoundaryPlacement|NativeBoundaryChain|TerrainCurve|AssignNativeArt)\b'
+                     r'|(?:\.|->)\s*Shape\s*\(|\.\s*tile\s*=(?!=)', sources[path]):
+            yield f'{path}: planner or diagnostic has native write or search access'
     name = 'PlaceSolvedBoundaries'
     declared, _, _ = function_definition(core, name)
     owners = [function_definition(core, function)[1:] for function in
-              ('SolveContours', 'SaveBlockedMacroReach', 'CloseAndFillTerrain')]
+              ('SolveContours', 'SaveBlockedMacroReach', 'CloseAndFillTerrain', 'PavePaths')]
     for path, code in sources.items():
         for use in re.finditer(rf'\b{name}\b', code):
             if path != 'ContourSolver.cpp' or (use.start() != declared
@@ -189,6 +359,11 @@ def violations(sources, main_text):
         for use in NATIVE_CHAIN.finditer(code):
             if path != core_file or not first < use.start() < past:
                 yield f'{path}:{code.count(chr(10), 0, use.start()) + 1}: native chain issued outside SelectTiles'
+    start, stop = graph_methods[0]
+    body = core[start:stop]
+    if not re.search(r'\brepeat\s*=\s*style\.Append\(step\.displacement\)', body) or not re.search(
+            r'\bchoices\.push_back\([\s\S]*?\*\s*repeat\b', body):
+        yield 'ContourSolver.cpp: ContourHistory must participate in native candidate ordering'
     for name in ('SelectTiles', 'TryWindow', 'Pave', 'NativeSeatFootprints'):
         first, past = function_body(core, name)
         for branch in TYPE_BRANCH.finditer(core, first, past):
@@ -230,13 +405,35 @@ RETIRED = re.compile(
     r'\b(?:CurveSelection|SolveNativeCurve|CurvePalette|AssignCurveArt|CurveVariation|'
     r'Road(?:Plan|Search|Geometry|Junctions|Trails|Crossings|Support|Wood|Paving|RampDemand|ShoreLocks)|'
     r'PathNetwork|BridgePlan|BridgeGeometry|RepairPlan|PlanNetwork|PlanTrunk|FitArm|FindConnection|'
+    r'ClearanceCell|DisplacedCurveFaces|ReadLegacyScenario|CurveClaims|'
+    r'FitDrop|AlignVertex|FitContact|FitBankArms|MoveBankContacts|OpenBankVertices|CollectBankCuts|'
+    r'keepElevation|reservedBy|ReserveRampPlan|structureReserve|protectedSurface|'
+    r'TraceContours|EditRegionLevel|SetRegionLevel|WriteBoundaryCell|'
+    r'DeclareDryApproach|DeclareGroundReaches|'
     r'ChooseTrailArt|PavePathLayout|ApproachRows|FitAnchoredRegion|StagePathFootprints)\b')
 
 
 def check_retired(path, source):
-    match = RETIRED.search(str(path)) or RETIRED.search(source)
+    # A path strip can reference its own plane. A map sample must
+    # never be the datum of a new fixture or a new interval.
+    match = (RETIRED.search(str(path)) or RETIRED.search(source)
+             or re.search(r'\b(?:landings|faces|approaches|overhead|tops)\s*\.\s*Add\s*\(\s*'
+                          r'\w+\s*\.\s*Level\s*\(\s*[^)\s]', source))
     if match:
         raise AssertionError(f'{path}: retired transportation code {match.group()}')
+    # Only the walk implementation may update its post-lock contact
+    # transaction or a graph imported from a final surface.
+    direct = [r'\b(?:water|draft|proposal|plan)\s*(?:\.|->)\s*reserve\b(?!\s*\()',
+              r'\b(?:wet|waterOwner|elevation|levels|heights|dry' +
+              ('' if path == 'BridgeService.cpp' else '|surface') + r')\s*\[\s*'
+              r'(?:\w+\s*(?:\.|->)\s*)?Index\s*\([^\];]*?\)\s*\]\s*=(?!=)']
+    if path not in ('WalkConnectivity.cpp', 'WalkConnectivity.h'):
+        direct.append(r'\b(?:SetLevel|ApplyPavingContact)\s*\(')
+    if path not in ('HeightField.cpp', 'HeightField.h', 'ContourEdit.cpp'):
+        direct.append(r'\b(?:UseRegionLevels|regionLevels_|filledLevels_)\b')
+    match = re.search('|'.join(direct), source)
+    if match:
+        raise AssertionError(f'{path}: planning surface write {match.group()}')
 
 
 def verify_curve_architecture():
@@ -246,7 +443,15 @@ def verify_curve_architecture():
     for path in root.rglob('*'):
         if 'Tests' not in path.parts and path.suffix in ('.h', '.inl', '.cpp', '.hpp'):
             check_retired(path.name, code_only(path.read_text(encoding='utf-8-sig')))
-    for path, code in [('Unused.cpp', 'SolveNativeCurve();'), ('Private.h', 'FitArm();'),
+    for path, code in [('Avoid.h', 'struct ClearanceCell {};'), ('Test.cpp', 'ReadLegacyScenario(input);'),
+                       ('Road.cpp', 'space.landings.Add(map.Level(p), {p});'),
+                       ('Reload.h', 'DeclareGroundReaches(s, g);'),
+                       ('Plan.cpp', 'AlignVertex(draft, mark);'),
+                       ('Plan.cpp', 'plan.keepElevation[k] = 4;'),
+                       ('Route.cpp', 'graph.SetLevel(at, 0);'),
+                       ('Bank.cpp', 'wet[map.Index(at)] = 1;'),
+                       ('Water.cpp', 'water.reserve[i] = true;'),
+                       ('Unused.cpp', 'SolveNativeCurve();'), ('Private.h', 'FitArm();'),
                        ('Project.vcxproj', 'Include="RoadSearch.cpp"'), ('CurveSelection.cpp', '')]:
         try:
             check_retired(path, code)
@@ -262,7 +467,8 @@ def verify_curve_architecture():
     for header in root.rglob('*.h'):
         if 'Tests' not in header.parts:
             check_header(header, code_only(header.read_text(encoding='utf-8-sig')))
-    for bypass in ('catalog.Entering(port, family)', 'TerrainGeneration::SolveContours()'):
+    for bypass in ('catalog.Entering(port, family)', 'TerrainGeneration::SolveContours()',
+                   'TerrainGeneration::PavePaths()', 'curve.SelectTiles()'):
         try:
             check_header('Counterexample.h', 'inline void wrapper() { ' + bypass + '; }')
         except AssertionError:
@@ -273,6 +479,38 @@ def verify_curve_architecture():
         raise AssertionError('\n'.join(problems))
 
     # Exercise the rejection paths without editing the workspace.
+    for file, bypass in [('DistrictLinks.cpp', 'void Probe() { curve.SelectTiles(); }'),
+                         ('PathCurve.cpp', 'void Preview() { curve.SelectTiles(); }'),
+                         ('PathIntervals.cpp', 'void Survey() { curve.SelectTiles(); }'),
+                         ('PathStations.cpp', 'void Project() { cells[i].tile=preview; }'),
+                         ('PathCurve.cpp', 'void PlanExtra() { auto f=&TerrainGeneration::PavePaths; }'),
+                         ('PathCurve.cpp', 'void PlanExtra() { cells[i].tile=tile; }'),
+                         ('PathEdit.cpp', 'void Connect() { shadow[i].tile=templateId; }'),
+                         ('PathSupport.cpp', 'void Shape() { curve.SelectTiles(); }'),
+                         ('PathSupport.cpp', 'void Raise() { draft[i].tile=tile; }'),
+                         ('PathClearance.cpp', 'void Avoid() { curve.SelectTiles(); }'),
+                         ('PathClearance.cpp', 'void Avoid() { StageGroundBridges(); }'),
+                         ('BridgeService.cpp', 'void Try() { curve.SelectTiles(); }'),
+                         ('BridgeService.cpp', 'void Surface() { shadow[i].tile=tile; }'),
+                         ('PathClearance.cpp', 'void Early() { service.AllocateRepairHuts(); }'),
+                         ('BridgeAccess.cpp', 'void Bind() { SurveyAccess(); }'),
+                         ('BridgeAccess.cpp', 'void Bind() { PlanSupplement(); }'),
+                         ('BridgeAccess.cpp', 'void Bind() { PlaceFixedTerrain(); }'),
+                         ('PathClearance.cpp', 'void Late() { PavePaths(); }'),
+                         ('PathClearance.cpp', 'void Probe() { RecordNativeMates(); }'),
+                         ('PathEdit.cpp', 'void Plan() { layout.CommitJoins({}); }'),
+                         ('PathClearance.cpp', 'void Avoid() { shadow[i].tile=tile; }'),
+                         ('PathSnapshots.cpp', 'void Record() { PreparePathClearance(); }'),
+                         ('PathSnapshots.cpp', 'void Dump() { curve.SelectTiles(); }'),
+                         ('PathReadback.cpp', 'void Trace() { auto f=&TerrainCurve::SelectTiles; }'),
+                         ('PathReadback.cpp', 'void Trace() { PlaceSolvedBoundaries(); }')]:
+        injected = sources | {file: sources[file] + '\n' + bypass}
+        if not list(violations(injected, main)):
+            raise AssertionError(f'Undetected planning or diagnostic bypass: {bypass}')
+    for call in ('PavePaths', 'StageGroundBridges', 'StageKeyTerrain', 'PlaceFixedTerrain'):
+        early = main.replace('stage="supplement-bridges";', 'stage="supplement-bridges"; '+call+'();',1)
+        if not list(paving_phase_violations(sources | {'Main.cpp':code_only(early)},early)):
+            raise AssertionError(f'Undetected early supplemental call: {call}')
     bypass = sources | {'Regression.cpp': 'void FitOneTerrain() { catalog.Entering(port, family); }'}
     if not list(violations(bypass, main)):
         raise AssertionError('A second native traversal escaped the architecture check')
@@ -315,25 +553,42 @@ def verify_curve_architecture():
         raise AssertionError('A local reconnection outside native paving escaped the phase check')
 
 
-def compiler_environment():
+def compiler_environment(build=None):
     if os.name != 'nt':
         raise RuntimeError('Curve architecture compiler checks require MSVC on Windows.')
     env = os.environ.copy()
-    if not shutil.which('cl.exe') or not env.get('INCLUDE'):
-        installer = Path(env.get('ProgramFiles(x86)', r'C:\Program Files (x86)'))
-        vswhere = installer / 'Microsoft Visual Studio/Installer/vswhere.exe'
-        if not vswhere.is_file():
-            raise RuntimeError('MSVC not found. Run from a Visual Studio Developer PowerShell.')
-        install = subprocess.check_output([
-            vswhere, '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
-            '-property', 'installationPath', '-utf8',
-        ], encoding='utf-8', timeout=15).strip()
+    installer = Path(env.get('ProgramFiles(x86)', r'C:\Program Files (x86)'))
+    vswhere = installer / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if not vswhere.is_file():
+        raise RuntimeError('MSVC not found. Run from a Visual Studio Developer PowerShell.')
+    install = subprocess.check_output([
+        vswhere, '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+        '-property', 'installationPath', '-utf8',
+    ], encoding='utf-8', timeout=15).strip()
+    # Use the Win32 Release toolset selected by the actual project. The
+    # newest installed compiler can use a different STL and diagnostics.
+    project = Path(__file__).resolve().parents[1] / 'NewGenerator.vcxproj'
+    version = subprocess.check_output([
+        Path(install) / 'MSBuild/Current/Bin/MSBuild.exe', project, '/nologo',
+        '/p:Configuration=Release', '/p:Platform=Win32', '-getProperty:VCToolsVersion',
+    ], encoding='utf-8-sig', timeout=30).strip()
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
+        raise RuntimeError(f'Cannot resolve the Win32 Release toolset for {project}: {version}')
+    if build is not None:
+        state = build / 'NewGenerator.tlog/NewGenerator.lastbuildstate'
+        if state.is_file():
+            match = re.search(r'VCToolsVersion=([0-9.]+):', state.read_text(encoding='utf-8-sig'))
+            if match and match.group(1) != version:
+                raise RuntimeError(f'Rebuild {build} with the project toolset MSVC {version} before linking tests.')
+    current = shutil.which('cl.exe')
+    if not current or not env.get('INCLUDE') or version not in Path(current).parts:
         vcvars = Path(install) / 'VC/Auxiliary/Build/vcvarsall.bat'
         if not vcvars.is_file():
             raise RuntimeError('Visual Studio C++ x86 tools not found. Run from a configured MSVC Developer PowerShell.')
         env['CURVE_ARCHITECTURE_VCVARS'] = str(vcvars)
+        option = f' -vcvars_ver={version}'
         setup = subprocess.check_output(
-            'cmd.exe /d /s /u /c "call "%CURVE_ARCHITECTURE_VCVARS%" x86 >nul && set PATH && set INCLUDE && set LIB"',
+            f'cmd.exe /d /s /u /c "call "%CURVE_ARCHITECTURE_VCVARS%" x86{option} >nul && set PATH && set INCLUDE && set LIB"',
             env=env, encoding='utf-16-le', timeout=30,
         )
         for line in setup.splitlines():
@@ -343,6 +598,8 @@ def compiler_environment():
     compiler = shutil.which('cl.exe', path=env.get('PATH'))
     if not compiler or not env.get('INCLUDE'):
         raise RuntimeError('Could not prepare the MSVC compiler and standard library include paths.')
+    if version not in Path(compiler).parts:
+        raise RuntimeError(f'MSVC {version} is required by {project}.')
     env.pop('CL', None)
     env.pop('_CL_', None)
     return compiler, env
@@ -355,9 +612,15 @@ def verify_compiler_contracts():
                '/diagnostics:classic', '/I.']
 
     def compile_sources(*sources):
-        return subprocess.run([*command, *sources], cwd=root, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, encoding=locale.getpreferredencoding(False),
-                              errors='replace', timeout=60)
+        result = subprocess.run([*command, *sources], cwd=root, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=60)
+        # MSVC can emit UTF-8 diagnostics even under a legacy Python locale.
+        # Decoding UTF-8 quotes as a DBCS sequence consumes the first symbol byte.
+        try:
+            result.stdout = result.stdout.decode('utf-8')
+        except UnicodeDecodeError:
+            result.stdout = result.stdout.decode('mbcs')
+        return result
 
     positive = compile_sources('Main.cpp', 'Tests/CurveArchitectureContracts.cpp', 'TerrainRules/BoundaryWindows.cpp')
     if positive.returncode:
@@ -367,7 +630,7 @@ def verify_compiler_contracts():
     with tempfile.TemporaryDirectory(prefix='curve-architecture-') as directory:
         for name, parameters, expression, code, symbol in FORBIDDEN_EXPRESSIONS:
             source = Path(directory) / f'{name}.cpp'
-            prologue = ('#include "TerrainRules/BoundaryWindows.h"\n'
+            prologue = ('#include "TerrainRules/BoundaryWindows.h"\n#include "PathCurve.h"\n#include "GroundBridge.h"\n'
                         'using namespace NewGenerator;\n'
                         f'void Bypass({parameters})\n{{\n')
             source.write_text(f'{prologue}    (void)({expression});\n}}\n', encoding='ascii')

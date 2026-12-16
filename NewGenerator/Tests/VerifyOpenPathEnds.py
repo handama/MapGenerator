@@ -1,0 +1,145 @@
+"""Exercise late occupancy at automatically generated and explicitly pinned exits."""
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+
+from VerifyBoundaryFill import state
+from VerifyDryCliffs import check_output, require, run
+from VerifyPathCurves import OCTANTS, instrumented_cli
+from VerifyWater import DIRECTIONS, table
+
+
+def bindings(d):
+    def rows(name):
+        return table(d / (name + '.tsv'))
+
+    def seam(r, prefix):
+        x, y, f = (int(r[prefix + k]) for k in ('x', 'y', 'facing'))
+        dx, dy = DIRECTIONS[f] if f < 4 else OCTANTS[(f - 4) * 2 + 1]
+        return 2 * x + dx, 2 * y + dy, f
+
+    def ports(prefix):
+        return {(r['section'], r['node']): tuple(int(r[k]) for k in ('seam-x2', 'seam-y2', 'facing'))
+                for r in rows(prefix + 'path-ports')}
+
+    before, after = ports('confirmed-'), ports('')
+    nodes = {r['node']: r for r in rows('path-nodes')}
+    parts = {r['section']: r for r in rows('path-sections')}
+    trace = defaultdict(list)
+    for r in rows('readback-path'):
+        trace[r['section']].append(r)
+    cells = state(d / 'roads.state')
+    claims = {(int(r['x']), int(r['y'])): r['section'] for r in rows('path-owners')}
+    moved, seen = set(), set()
+    for r in rows('path-terminal-bindings'):
+        s, i = r['section'], int(r['end'])
+        node = parts[s][('from', 'to')[i]]
+        key = s, node
+        require(key not in seen and before[key] == seam(r, 'plan-'), f'unbound planned port {key}')
+        seen.add(key)
+        x2, y2, facing = seam(r, '')
+        require(after[key] == (x2, y2, facing), f'unbound readback port {key}')
+        tip = trace[s][-1 if i else 0]
+        require((x2, y2) == tuple(int(tip[('entry-', 'exit-')[i] + a]) for a in ('x2', 'y2')),
+                f'physical endpoint missing at {key}')
+        if before[key] != after[key]:
+            require(r['movable'] == '1', f'fixed port moved {key}')
+            moved.add(node)
+        if r['movable'] != '1':
+            continue
+        p = nodes[node]
+        x, y, width = int(r['x']), int(r['y']), int(r['lanes'])
+        cx, cy = int(r['center-x']), int(r['center-y'])
+        require(p['kind'] == 'exit' and (cx, cy) == (int(p['x']), int(p['y'])) and (cx, cy) in cells,
+                f'wrong visible center {key}')
+        dx, dy = x2 - 2 * x, y2 - 2 * y
+        require((cx + dx, cy + dy) not in cells, f'center stops inside {key}')
+        for lane in range(-(width // 2), width // 2 + 1):
+            a, b = x - lane * dy, y + lane * dx
+            require((a + dx, b + dy) not in cells, f'lane stops inside {key}')
+            if (a, b) in cells:
+                require(claims.get((a, b)) == s, f'missing outer lane {key}')
+    require(seen == before.keys() == after.keys(), 'missing or extra physical port')
+    return moved
+
+
+def claims_cli(out, cli):
+    # Only a clearance footprint is added. Both demand types use the
+    # same production planner, native selector, publisher and readback.
+    main = (Path(__file__).resolve().parents[1] / 'Main.cpp').read_text('utf-8-sig')
+    before = '        path->RecordPaving(PavePaths(ground,rules,terrain,*path,mapCells,settings.seed,settings.stages));'
+    require(main.count(before) == 1, 'missing first paving call')
+    addition = '''        std::ifstream claims(settings.stages/"claims.txt");
+        for (Point p; claims>>p.x>>p.y;) terrain.clearLandings.at(ground.Index(p))=true;
+'''
+    return instrumented_cli(out, cli, 'Main.cpp', main.replace(before, addition + before))
+
+
+def exercise(args):
+    cli = claims_cli(args.out / 'claims-build', args.cli)
+
+    def generate(name, claims=(), kind=None, goals=()):
+        d = args.out / name
+        d.mkdir(parents=True)
+        yrm = d / 'map.yrm'
+        command = [cli if claims else args.cli, '--ini', args.ini, '--tiles', args.tiles,
+                   '--width', '64', '--height', '64', '--cliffs', '0', '--water', '0',
+                   '--seed', '4817', '--out', yrm, '--stages', d]
+        (d / 'claims.txt').write_text(''.join(f'{x} {y}\n' for x, y in claims), encoding='ascii')
+        if kind:
+            demand = d / 'demand.txt'
+            demand.write_text(''.join(f'{x} {y} {f} 0\n' for x, y, f in goals), encoding='ascii')
+            command.extend(['--' + kind + '-demand', demand])
+        else:
+            command.append('--grid30-clear')
+        result = run(command)
+        (d / 'generate.log').write_text(result.stdout, encoding='utf8')
+        if kind:
+            require(result.returncode and 'failed stage=pave-roads' in result.stdout and
+                    'fixed terrain footprint or clearance' in result.stdout and not yrm.exists(),
+                    f'{name} wrong rejection {result.stdout}')
+            return
+        require(not result.returncode, result.stdout)
+        report = d / 'audit.json'
+        checked = check_output(args, yrm, report)
+        require(not checked.returncode and not json.loads(report.read_text())['hard_errors'], checked.stdout)
+        physical = {(int(r['x']), int(r['y'])) for r in table(d / 'path-owners.tsv')}
+        require(physical.isdisjoint(claims), 'occupied clearance')
+        return d
+
+    base = generate('grid')
+    require(not bindings(base), 'unobstructed grid changed exits')
+    initial = table(base / 'initial-path-sections.tsv')
+    ports = {r['node']: int(r['facing']) for r in table(base / 'initial-path-ports.tsv')}
+    nodes = {r['node']: (int(r['x']), int(r['y'])) for r in table(base / 'initial-path-nodes.tsv')}
+    cells = state(base / 'roads.state')
+    for kind in ('trail', 'highway'):
+        line = next(r for r in initial if r['kind'] == kind)
+        ends = line['from'], line['to']
+        goals = [(*nodes[p], (ports[p] ^ 2) * (2 if kind == 'trail' else 1)) for p in ends]
+        if kind == 'trail':
+            claims = [nodes[p] for p in ends]
+            blocked = set(ends)
+        else:
+            # Block only the side lane in the last, clipped row.
+            x, y = nodes[ends[0]]
+            dx, dy = DIRECTIONS[ports[ends[0]]]
+            claims = [(x + dx - k * dy, y + dy + k * dx) for k in (-1, 1)
+                      if (x + dx - k * dy, y + dy + k * dx) in cells]
+            require(len(claims) == 1, 'missing clipped row')
+            blocked = {ends[0]}
+        d = generate(kind, claims)
+        require(bindings(d) == blocked, f'wrong affected terminals of {kind}')
+        require((base / 'confirmed-path-guide.tsv').read_bytes() == (d / 'confirmed-path-guide.tsv').read_bytes(),
+                'automatic input axes changed')
+        generate(kind + '-pinned', claims, kind, goals)
+        print('PASS', kind, 'relocated', len(blocked), 'explicit terminals rejected')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ('ini', 'tiles', 'cli', 'out'):
+        parser.add_argument('--' + key, required=True, type=Path)
+    parser.add_argument('--checker', type=Path, default=Path('Tools/CheckTerrain.py'))
+    exercise(parser.parse_args())

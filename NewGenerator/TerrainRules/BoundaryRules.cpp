@@ -1,11 +1,22 @@
 #include "BoundaryRules.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 namespace NewGenerator
 {
+bool CurveCrossings::Rejoined(const Contour& active,const CurveCrossing& line,
+    std::span<const RimEdge> incoming,std::span<const RimEdge> retained) const
+{
+    const auto touches=[&](const RimEdge& e) { return line.Touches(e); };
+    return std::ranges::any_of(incoming,touches) || std::ranges::any_of(retained,touches) ||
+        std::ranges::any_of(rims,[&](const Contour& other) {
+            return &other!=&active && other.waterRegion==line.owner && std::ranges::any_of(other.Edges(),touches);
+        });
+}
+
 double CurveWave::MultiplierAt(Point at) const
 {
     int nearest=sampleReach ? sampleReach*sampleReach+1 : std::numeric_limits<int>::max();
@@ -80,7 +91,7 @@ BoundaryFill BoundaryProfile::MakeFill(const Contour& contour,int waterTile) con
     return fill;
 }
 
-const BoundaryProfile& ProfileFor(const Contour& contour)
+const BoundaryProfile& ProfileFor(BoundaryFamily family)
 {
     constexpr int minimumStyleOffset=1, maximumStyleOffset=8;
     static constexpr BoundaryProfile cliff{BoundaryFamily::Cliff,{2,3,minimumStyleOffset,maximumStyleOffset,false},
@@ -89,8 +100,14 @@ const BoundaryProfile& ProfileFor(const Contour& contour)
         true,true,BoundaryProfile::LeftLayer,0,true,false,true,{true,false}};
     static constexpr BoundaryProfile waterCliff{BoundaryFamily::WaterCliff,cliff.curve,
         false,false,BoundaryProfile::LeftLayer,4,false,false,false,{true,false}};
-    if (contour.heightStep==0 && contour.waterRegion) return shore;
+    for (const auto* profile : {&cliff,&shore,&waterCliff}) if (profile->family==family) return *profile;
+    throw std::logic_error("unsupported vertical boundary family");
+}
+
+const BoundaryProfile& ProfileFor(const Contour& contour)
+{
+    if (contour.heightStep==0 && contour.waterRegion) return ProfileFor(BoundaryFamily::Shore);
     if (contour.heightStep!=4) throw std::logic_error("unsupported vertical boundary");
-    return contour.waterRegion ? waterCliff : cliff;
+    return ProfileFor(contour.waterRegion ? BoundaryFamily::WaterCliff : BoundaryFamily::Cliff);
 }
 }

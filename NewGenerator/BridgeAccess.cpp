@@ -1,0 +1,138 @@
+#include "GroundBridge.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace NewGenerator
+{
+// A walking request and its optional road arms have distinct endpoints.
+// Only a served bank contributes a road socket to the physical bridge.
+void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& ground,const CliffRules& rules,
+    std::vector<bool>* occupied)
+{
+    const auto& span=link.span;
+    const auto& goal=access_.at(request);
+    if (!link.optional || link.passage.ports.size()!=2
+        || std::ranges::find(accessLinks_,&link)!=accessLinks_.end())
+        throw std::logic_error("invalid access binding");
+    const auto corridor=goal.Guide();
+    // Outer wet lanes can extend the deck past the end of a walking
+    // guide. Follow its original bank contacts, even in that case.
+    // An imported span has only the two physical sockets.
+    const auto start=link.banks[0].from,finish=link.banks[1].to;
+    const auto station=[&](Point bank,const PathMouth& m) {
+        return std::ranges::find(corridor,start!=finish ? bank : span.first+m.seam.cell);
+    };
+    const auto a=station(std::min(start,finish),link.passage.ports.front());
+    const auto b=station(std::max(start,finish),link.passage.ports.back());
+    if (a==corridor.end() || b==corridor.end()) throw std::runtime_error("access crossing missed its guide");
+    const bool reverse=b<a;
+    link.node=nextNode_++;
+    accessLinks_.push_back(&link);
+    const auto candidates=std::move(link.passage.ports);
+    link.passage.ports.clear();
+    for (int side=0; side<2; ++side) {
+        const int target=side^int(reverse);
+        const auto& source=goal.Ends()[target];
+        auto& reason=link.unserved[side];
+        if (!source.IsStop()) {
+            reason="not-requested";
+            continue;
+        }
+        const auto landing=span.Landing(side ? span.Length() : 0);
+        const auto allowed=[&](Point p) {
+            return ground.Domain().Contains(p) && ground.Level(ground.Index(p))==landing.z
+                && (!occupied || !(*occupied)[ground.Index(p)]) && std::ranges::find(goal.Excluded(),p)==goal.Excluded().end();
+        };
+        bool direct=true;
+        for (int lane=-1; lane<=1; ++lane) {
+            const auto [x,y]=landing.ApronCell(lane);
+            if (!allowed({x,y})) direct=false;
+        }
+        const auto& candidate=candidates[side];
+        const auto mouth=At(candidate.seam,span.first);
+        PathEnd end{mouth.cell,Across(mouth),&link.passage,link.passage.ports.size()};
+        if (!direct) {
+            std::optional<PathEnd> stop;
+            for (int gap=1; gap<=4 && !stop; ++gap) {
+                const auto at=PathEnd::Stop(ground.Domain(),rules.PathFixtures(),goal.Profile().family,mouth,allowed,gap);
+                if (!at || !allowed(at->socket.cell)) continue;
+                const Point apron{landing.x,landing.y};
+                if (ground.Measure(apron,at->terminal).status==LocalWalkGraph::Status::Reached) stop=at;
+            }
+            if (!stop) {
+                reason="no-reachable-stop";
+                continue;
+            }
+            end=*stop;
+        }
+        auto guide=PathCurve::OpenGuide(source.socket,end.socket);
+        if (guide.empty()) {
+            reason="incompatible-sockets";
+            continue;
+        }
+
+        PathCurve arm(sections_.empty() ? 0 : sections_.back().Id()+1,goal.Profile());
+        arm.source_=routes_.size();
+        arm.level_=span.level;
+        arm.ends_={source,end};
+        arm.reasons_[0]=goal.reasons_[target];
+        arm.guide_=std::move(guide);
+        arm.excluded_=goal.excluded_;
+        arm.range_=goal.range_;
+        if (occupied) {
+            // A late arm can claim free ground only. Never edit, re-cut or
+            // re-pave a confirmed route in order to fit an optional link.
+            std::vector<Point> claim;
+            const auto take=[&](Point p) { if (ground.Domain().Contains(p)) claim.push_back(p); };
+            claim.push_back(source.socket.cell);
+            arm.VisitFootprint(rules,take);
+            for (const auto& tip : arm.ends_) if (tip.IsStop())
+                for (const auto& frame : tip.fixed->frames) take(tip.Origin()+frame.offset);
+            if (const auto at=std::ranges::find_if_not(claim,allowed); at!=claim.end()) {
+                reason="occupied ("+std::to_string(at->x)+","+std::to_string(at->y)+")";
+                continue;
+            }
+            for (const auto p : claim) (*occupied)[ground.Index(p)]=true;
+        }
+        arm.nodes_={nextNode_++,direct ? link.node : nextNode_++};
+        if (direct) link.passage.ports.push_back(candidate);
+        else {
+            arm.reasons_[1]="bank-service";
+            link.nearby[side]=end;
+        }
+        services_.emplace(routes_.size(),Service{&link,side});
+        // Initial originals are captured by PlanLinks. A later arm
+        // appends a route without re-cutting any existing section.
+        if (occupied) originals_.push_back(arm);
+        routes_.push_back({{arm.Id()}});
+        sections_.push_back(std::move(arm));
+    }
+}
+
+// An optional arm has exactly one bank. Release only that socket and
+// remap the surviving arm, including any sections created by a cut.
+void PathGraph::ReleaseService(std::size_t route)
+{
+    const auto service=services_.find(route);
+    if (service==services_.end()) return;
+    const auto [link,side]=service->second;
+    services_.erase(service);
+    link->unserved[side]="withdrawn";
+    if (link->nearby[side]) {
+        link->nearby[side].reset();
+        return;
+    }
+    auto& image=link->passage;
+    const auto port=originals_[route].Ends()[1].port;
+    image.ports.erase(image.ports.begin()+port);
+    const auto adjust=[&](PathCurve& part) {
+        for (auto& end : part.ends_) if (end.fixed==&image) {
+            if (end.port>port) --end.port;
+            else if (end.port==port) end.fixed=nullptr;
+        }
+    };
+    for (auto& part : sections_) adjust(part);
+    for (auto& part : originals_) adjust(part);
+}
+}

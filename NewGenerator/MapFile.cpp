@@ -1,8 +1,12 @@
 #include "MapFile.h"
+#include "BridgeService.h"
+#include <charconv>
+#include "../MapGenerator/MapOverlayCodec.h"
 #include "ContourSolver.h"
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 #include <fstream>
 #include <span>
 #include <stdexcept>
@@ -52,12 +56,29 @@ Bytes PackIso(std::span<const std::uint8_t> raw)
     return output;
 }
 
-Bytes PackEmptyOverlay(std::uint8_t value)
+// Format 80 uses fill runs for empty space and short literals for frames.
+Bytes PackPlane(const Bytes& raw)
 {
-    constexpr int length=8192;
-    const std::array<std::uint8_t,5> fill{{0xfe,0,32,value,0x80}};
-    Bytes output;
-    for (int i=0; i<512*512/length; ++i) PackBlock(output,length,fill);
+    Bytes output,block;
+    constexpr int size=8192;
+    for (int first=0; first<512*512; first+=size) {
+        block.clear();
+        for (int i=first; i<first+size;) {
+            int past=i+1;
+            while (past<first+size && raw[past]==raw[i]) ++past;
+            if (past-i>=4) {
+                block.push_back(0xfe);
+                Word(block,past-i);
+                block.push_back(raw[i]);
+            } else {
+                block.push_back(static_cast<std::uint8_t>(0x80+past-i));
+                block.insert(block.end(),raw.begin()+i,raw.begin()+past);
+            }
+            i=past;
+        }
+        block.push_back(0x80);
+        PackBlock(output,size,block);
+    }
     return output;
 }
 
@@ -156,14 +177,20 @@ std::string LocalSizeLine(const MapDomain& ground)
 }
 
 void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
-    std::uint32_t seed)
+    std::uint32_t seed,std::span<const RepairHut> huts)
 {
+    Bytes types(512*512,255),frames(512*512);
     Bytes raw;
     raw.reserve(static_cast<std::size_t>(ground.Width())*ground.Height()*22);
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point at{x,y};
         if (!ground.Contains(at)) continue;
         const auto& cell=cells[ground.Index(at)];
+        if (cell.overlay!=255) {
+            if (x>=512 || y>=512) throw std::runtime_error("overlay outside YRM plane");
+            types[512*y+x]=cell.overlay;
+            frames[512*y+x]=cell.overlayData;
+        }
         Word(raw,x);
         Word(raw,y);
         Word(raw,cell.tile);
@@ -177,8 +204,15 @@ void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std
         << "[Lighting]\nAmbient=1.000000\nLevel=0.000000\nGround=0.000000\n"
         << "Red=1.000000\nGreen=1.000000\nBlue=1.000000\n\n";
     Section(out,"IsoMapPack5",PackIso(raw));
-    Section(out,"OverlayPack",PackEmptyOverlay(255));
-    Section(out,"OverlayDataPack",PackEmptyOverlay(0));
+    Section(out,"OverlayPack",PackPlane(types));
+    Section(out,"OverlayDataPack",PackPlane(frames));
+    if (!huts.empty()) {
+        out<<"\n[Structures]\n";
+        for (std::size_t i=0; i<huts.size(); ++i) {
+            const auto p=huts[i].at;
+            out<<i<<"=Neutral,CABHUT,256,"<<p.x<<','<<p.y<<",0,None,0,0,1,0,0,None,None,None,1,0\n";
+        }
+    }
     out.close();
 }
 
@@ -194,8 +228,11 @@ std::filesystem::path YrmCandidate(const std::filesystem::path& destination)
     throw std::runtime_error("cannot reserve a candidate YRM directory");
 }
 
-void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells)
+std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
+    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules)
 {
+    std::set<std::string> ids;
+    huts.clear();
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot reopen candidate YRM");
     std::string section,line,iso,overlays,overlayData;
@@ -210,6 +247,36 @@ void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,const s
             theaterMatches |= line=="Theater=TEMPERATE";
         }
         if (line.empty()) continue;
+        if (section=="[Structures]") {
+            auto split=line.find('=');
+            if (!split || split==std::string::npos || !ids.insert(line.substr(0,split)).second)
+                throw std::runtime_error("invalid or duplicate structure key "+line);
+            std::string_view data(line);
+            data.remove_prefix(split+1);
+            const auto field=[&]() {
+                const auto comma=data.find(',');
+                if (comma==data.npos) throw std::runtime_error("truncated structure "+line);
+                const auto result=data.substr(0,comma);
+                data.remove_prefix(comma+1);
+                return result;
+            };
+            if (field()!="Neutral" || field()!="CABHUT" || field()!="256")
+                throw std::runtime_error("invalid repair structure owner, type or health "+line);
+            const auto coord=[&]() {
+                const auto text=field();
+                int value=0;
+                const auto end=text.data()+text.size();
+                const auto parsed=std::from_chars(text.data(),end,value);
+                if (parsed.ec!=std::errc{} || parsed.ptr!=end)
+                    throw std::runtime_error("invalid structure coordinate "+line);
+                return value;
+            };
+            const Point p{coord(),coord()};
+            if (!ground.Contains(p) || data!="0,None,0,0,1,0,0,None,None,None,1,0")
+                throw std::runtime_error("invalid repair structure "+line);
+            if (std::ranges::find(huts,p)!=huts.end()) throw std::runtime_error("duplicate repair hut "+line);
+            huts.push_back(p);
+        }
         std::string* pack=nullptr;
         if (section=="[IsoMapPack5]") pack=&iso;
         else if (section=="[OverlayPack]") pack=&overlays;
@@ -221,9 +288,12 @@ void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,const s
         }
     }
     if (!in.eof() || !sizeMatches || !localMatches || !theaterMatches) throw std::runtime_error("candidate YRM header mismatch");
-    if (DecodeBase64(overlays)!=PackEmptyOverlay(255) || DecodeBase64(overlayData)!=PackEmptyOverlay(0))
-        throw std::runtime_error("candidate YRM dry overlay mismatch");
+    Bytes types,frames;
+    if (!MapOverlayCodec::DecodeOverlayPlane(DecodeBase64(overlays),types) || types.size()!=512*512
+        || !MapOverlayCodec::DecodeOverlayPlane(DecodeBase64(overlayData),frames) || frames.size()!=types.size())
+        throw std::runtime_error("invalid YRM overlay planes");
     const auto raw=UnpackWrittenIso(DecodeBase64(iso));
+    std::vector<MapCell> decoded(cells.size());
     std::size_t at=0;
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point point{x,y};
@@ -233,14 +303,30 @@ void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,const s
             || ReadWord(raw,at+2)!=static_cast<unsigned>(y) || ReadWord(raw,at+4)!=static_cast<unsigned>(cell.tile)
             || ReadWord(raw,at+6)!=0 || raw[at+8]!=cell.subTile || raw[at+9]!=cell.elevation || raw[at+10])
             throw std::runtime_error("candidate YRM cell mismatch at ("+std::to_string(x)+","+std::to_string(y)+")");
+        decoded[ground.Index(point)]={static_cast<int>(ReadWord(raw,at+4)),raw[at+8],raw[at+9]};
+        auto& actual=decoded[ground.Index(point)];
+        // IsoMapPack5 stores no slope byte. Decode the native subcell
+        // independently so a sloped approach is not read as flat.
+        actual.slope=static_cast<std::uint8_t>(rules.Surface(actual.tile,actual.subTile).slope);
+        if (actual.slope!=cell.slope)
+            throw std::runtime_error("candidate native slope mismatch at ("+std::to_string(x)+","+std::to_string(y)+")");
+        if (x<512 && y<512) {
+            actual.overlay=std::exchange(types[512*y+x],std::uint8_t{255});
+            actual.overlayData=std::exchange(frames[512*y+x],std::uint8_t{0});
+        }
+        if (cell.overlay!=actual.overlay || cell.overlayData!=actual.overlayData)
+            throw std::runtime_error("candidate overlay mismatch at ("+std::to_string(x)+","+std::to_string(y)+")");
         at+=11;
     }
+    if (std::ranges::any_of(types,[](auto t) { return t!=255; }) || std::ranges::any_of(frames,[](auto f) { return f!=0; }))
+        throw std::runtime_error("overlay outside playable map diamond");
     if (at!=raw.size()) throw std::runtime_error("unexpected extra cells in candidate YRM");
+    return decoded;
 }
 
 namespace
 {
-void WriteState(const std::filesystem::path& path,const MapDomain& ground,const auto& cellAt)
+void WriteState(const std::filesystem::path& path,const MapDomain& ground,const auto& cellAt,bool layers=false)
 {
     auto out=Open(path);
     out << ground.Width() << ' ' << ground.Height() << " 0\n";
@@ -249,7 +335,9 @@ void WriteState(const std::filesystem::path& path,const MapDomain& ground,const 
         if (!ground.Contains(at)) continue;
         const auto cell=cellAt(at);
         out << x << ' ' << y << ' ' << cell.tile << ' ' << int(cell.subTile) << ' '
-            << int(cell.elevation) << ' ' << int(cell.slope) << '\n';
+            << int(cell.elevation) << ' ' << int(cell.slope);
+        if (layers) out << " 0 0 " << (cell.overlay==255 ? -1 : int(cell.overlay)) << ' ' << int(cell.overlayData);
+        out << '\n';
     }
     out.close();
 }
@@ -257,7 +345,10 @@ void WriteState(const std::filesystem::path& path,const MapDomain& ground,const 
 
 void SaveMapState(const std::filesystem::path& path,const MapDomain& ground,std::span<const MapCell> cells)
 {
-    WriteState(path,ground,[&](Point at) { return cells.empty() ? MapCell{} : cells[ground.Index(at)]; });
+    const auto read=[&](Point at) { return cells.empty() ? MapCell{} : cells[ground.Index(at)]; };
+    WriteState(path,ground,read);
+    if (std::ranges::any_of(cells,[](const auto& cell) { return cell.overlay!=255; }))
+        WriteState(path.parent_path()/(path.stem().wstring()+L"-layers.state"),ground,read,true);
 }
 
 void SaveLevelView(const std::filesystem::path& path,const HeightField& ground)
@@ -283,9 +374,7 @@ void SaveReliefPlan(const std::filesystem::path& path,const HeightField& domain,
     out << "region\tparent\theight-step\tarea\trims\tsource-count\tsource-region\n";
     for (std::size_t id=1; id<regions.size(); ++id) {
         const auto& region=regions[id];
-        int area=0;
-        for (const auto span : RegionInterior(region.rims,domain.Extent()))
-            for (int x=span.first; x<span.past; ++x) area+=domain.Contains({x,span.y});
+        const int area=RegionArea(domain,RegionInterior(region.rims,domain.Extent()));
         out << id << '\t' << region.parent << '\t' << region.heightDifference << '\t' << area
             << '\t' << region.rims.size() << '\t' << region.sourceCount << '\t' << (region.source ? region.source : id) << '\n';
     }
@@ -413,7 +502,7 @@ void SaveWaterBridges(const std::filesystem::path& path,std::span<const WaterBri
 }
 
 void SavePavingOwners(const std::filesystem::path& path,const HeightField& ground,const CliffRules& rules,
-    const PavingPlan& paving,std::span<const BoundaryJunction> junctions)
+    const PavingPlan& paving,std::span<const BoundaryJunction> junctions,std::span<const FixedBoundaryPiece> through)
 {
     auto out=Open(path);
     out << "x\ty\tcontour\tstructure\ttile\tsubTile\n";
@@ -427,6 +516,11 @@ void SavePavingOwners(const std::filesystem::path& path,const HeightField& groun
     for (const auto& ramp : paving.ramps) for (const auto& frame : ramp.shape->frames) {
         const auto at=ramp.origin+frame.offset;
         out << at.x << '\t' << at.y << '\t' << ramp.contour << "\tramp\t" << frame.tile << '\t' << int(frame.subTile) << '\n';
+    }
+    for (const auto& piece : through) for (const auto& frame : piece.frames) {
+        const auto at=piece.origin+frame.offset;
+        out << at.x << '\t' << at.y << '\t' << piece.arc.connection.contour << "\thead\t"
+            << frame.tile << '\t' << int(frame.subTile) << '\n';
     }
     for (const auto& bridge : paving.bridges) for (const auto& frame : bridge.shape->frames) {
         const auto at=bridge.origin+frame.offset;

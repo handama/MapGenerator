@@ -1,9 +1,11 @@
 #include "HeightField.h"
+#include "ContourEdit.h"
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <random>
@@ -15,17 +17,24 @@ namespace NewGenerator
 {
 namespace
 {
-std::vector<std::vector<int>> RegionCrossingsByRow(std::span<const Contour> rims,int extent)
+template<class Cross>
+void VisitRegionCrossings(std::span<const Contour> rims,Cross cross)
 {
-    std::vector<std::vector<int>> crossings(extent);
     for (const auto& rim : rims) {
         if (!rim.closed) throw std::runtime_error("open region guide");
         for (const auto& edge : rim.Edges()) {
             const auto a=edge.Start(),b=edge.End();
-            const int y=std::min(a.y,b.y);
-            if (a.x==b.x && y>=0 && y<extent) crossings[y].push_back(a.x);
+            if (a.x==b.x) cross(a.x,std::min(a.y,b.y));
         }
     }
+}
+
+std::vector<std::vector<int>> RegionCrossingsByRow(std::span<const Contour> rims,int extent,int top=0)
+{
+    std::vector<std::vector<int>> crossings(extent);
+    VisitRegionCrossings(rims,[&](int x,int y) {
+        if (y>=top && y-top<extent) crossings[y-top].push_back(x);
+    });
     for (auto& row : crossings) {
         if (row.size()%2) throw std::runtime_error("unpaired crossings in region guide");
         std::ranges::sort(row);
@@ -34,7 +43,8 @@ std::vector<std::vector<int>> RegionCrossingsByRow(std::span<const Contour> rims
 }
 }
 
-CurveRegionValues::CurveRegionValues(int extent,std::span<const CurveRegionSource> regions) : extent_(extent)
+CurveRegionValues::CurveRegionValues(int extent,std::span<const CurveRegionSource> regions,int background)
+    : extent_(extent),background_(background)
 {
     if (regions.empty()) return;
     auto rows=std::make_shared<Rows>(extent);
@@ -48,26 +58,44 @@ CurveRegionValues::CurveRegionValues(int extent,std::span<const CurveRegionSourc
     rows_=std::move(rows);
 }
 
-int CurveRegionValues::Planned(std::size_t index) const
-{
-    if (empty()) return 0;
-    const int x=static_cast<int>(index%extent_);
-    const auto& row=(*rows_)[index/extent_];
-    for (auto it=row.rbegin(); it!=row.rend(); ++it)
-        if ((std::ranges::upper_bound(it->x,x)-it->x.begin())%2) return it->value;
-    return 0;
-}
-
 int CurveRegionValues::operator[](std::size_t index) const
 {
-    if (const auto found=edits_.find(index); found!=edits_.end()) return found->second;
-    return Planned(index);
+    if (empty()) return background_;
+    const int x=static_cast<int>(index%extent_),y=static_cast<int>(index/extent_);
+    const auto crosses=[&](const auto& line) {return (std::ranges::upper_bound(line,x)-line.begin())%2;};
+    int value=background_;
+    for (const auto& region : (*rows_)[y]) if (crosses(region.x)) value=region.value;
+    if (auto row=arcs_.find(y); row!=arcs_.end()) for (const auto& arm : row->second)
+        if (crosses(arm.x)) value=value==arm.left ? arm.right : arm.left;
+    return value;
 }
 
-void CurveRegionValues::Set(std::size_t index,int value)
+void CurveRegionValues::Exchange(const Contour& rim,bool bank,const std::map<int,std::vector<int>>& crossings)
 {
-    if (value==Planned(index)) edits_.erase(index);
-    else edits_[index]=value;
+    // The old and new directed intervals close one swept polygon.
+    // Adjacent edits between the same two regions compose by parity.
+    const int left=bank ? int(rim.waterRegion) : rim.low;
+    const int right=bank ? 0 : rim.low+rim.heightStep;
+    for (const auto& [y,line] : crossings) {
+        if (line.empty() || y<0 || y>=extent_) continue;
+        auto& row=arcs_[y];
+        if (row.empty() || row.back().left!=left || row.back().right!=right)
+            row.push_back({left,right,{}});
+        auto& prior=row.back().x;
+        std::vector<int> next;
+        const auto toggle=[&](int x) {
+            if (!next.empty() && next.back()==x) next.pop_back();
+            else next.push_back(x);
+        };
+        auto it=prior.begin();
+        for (int x : line) {
+            while (it!=prior.end() && *it<=x) toggle(*it++);
+            toggle(x);
+        }
+        next.insert(next.end(),it,prior.end());
+        prior=std::move(next);
+        if (prior.empty()) row.pop_back();
+    }
 }
 
 MapDomain::MapDomain(int width, int height) : width_(width), height_(height), extent_(0)
@@ -94,24 +122,22 @@ void HeightField::UseRegionLevels(CurveRegionValues levels)
     regionLevels_=std::move(levels);
 }
 
+std::pair<int,int> MapDomain::AxisRange(int lane) const
+{
+    // Both diagonal bounds and the width of the diamond apply.
+    // An outside lane has an empty interval.
+    return {std::abs(width_-lane)+1,std::min(width_+lane-1,width_+2*height_-lane)};
+}
+
 bool MapDomain::Contains(Point at) const
 {
-    const int diagonal=at.x+at.y;
-    return at.x>=0 && at.y>=0 && at.x<extent_ && at.y<extent_
-        && diagonal>width_ && diagonal<=width_+2*height_ && std::abs(at.x-at.y)<width_;
+    const auto [first,last]=AxisRange(at.y);
+    return at.x>=first && at.x<=last;
 }
 
 bool MapDomain::InsideLocalSize(Point at,int level,int slope) const
 {
     return level!=Outside && Contains(at) && LocalSize().Contains(width_,{at.x,at.y},level,slope);
-}
-
-void HeightField::EditRegionLevel(Point at,int level)
-{
-    if (!Contains(at) || level < 0 || level > 12 || level%4 != 0)
-        throw std::runtime_error("invalid dry terrain cell or elevation");
-    if (HasFilledLevels()) throw std::runtime_error("cannot edit a region after filling the surface");
-    regionLevels_.Set(Index(at),level);
 }
 
 void HeightField::UseFilledLevels(std::vector<int> levels)
@@ -236,24 +262,18 @@ double ShapeNoise(int x,int y,int period,std::uint32_t seed)
 enum class InteriorSide { Right, Left };
 
 class NoiseRegion {
+    // Local noise samples have no terrain material, height or owner.
+    // Only the resulting closed outlines leave the sampler.
+    using Mask=std::vector<std::uint8_t>;
+    using Landform=std::vector<Contour>;
 public:
-    using Mask = std::vector<std::uint8_t>;
-    struct Landform {
-        Mask mask;
-        std::vector<Contour> rims;
-    };
-
-    explicit NoiseRegion(Bounds bounds)
-        : bounds_(bounds), columns_(bounds.Width()/4), rows_(bounds.Height()/4),
+    explicit NoiseRegion(Bounds bounds,int pitch=4)
+        : bounds_(bounds), columns_(bounds.Width()/pitch), rows_(bounds.Height()/pitch),
           count_(static_cast<std::size_t>(columns_)*rows_) {}
 
-    Landform SelectLandform(std::uint32_t seed,InteriorSide side,
-        const Mask& support={},const std::vector<int>& coverage={},int target=0) const
+    Landform SelectLandform(std::uint32_t seed,InteriorSide side) const
     {
-        auto mask=SelectShape(support.empty() ? Mask(count_,1) : support,seed,coverage,target);
-        if (mask.empty()) return {};
-        auto rims=Outline(mask,side);
-        return {std::move(mask),std::move(rims)};
+        return Outline(SelectShape(Mask(count_,1),seed),side);
     }
 
     Landform SelectBasin(const HeightField& map,std::uint32_t seed,int target,int openSide) const
@@ -273,53 +293,131 @@ public:
                 coverage[index]+=map.Contains({xx,yy});
             support[index]=coverage[index]>0;
         }
-        return SelectLandform(seed,InteriorSide::Left,support,coverage,target);
+        return Outline(SelectShape(support,seed,coverage,target),InteriorSide::Left);
+    }
+
+    // Choose the sampling lattice before drawing the landform.
+    // Full coarse samples can miss all of a legal anchored section.
+    template<typename CanUse>
+    bool HoldsAnchor(std::span<const RegionSpan> required,CanUse canUse,const HeightField& map,int target) const
+    {
+        if (required.empty()) return true;
+        if (columns_<3 || rows_<3) return false;
+        Mask support(count_);
+        for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x)
+            support[Index({x,y})]=canUse(CellBounds({x,y}));
+        // Only samples that can survive the cross-section clip count.
+        // A partly visible sample contributes just its in-map cells.
+        const auto cells=SupportedCells(support);
+        bool anchored=false;
+        int available=0;
+        for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
+            if (!cells[Index({x,y})]) continue;
+            const auto box=CellBounds({x,y});
+            for (int row=box.top; row<box.bottom; ++row) {
+                const auto [a,b]=map.AxisRange(row);
+                const int lo=std::max(a,box.left),past=std::min(b+1,box.right);
+                if (lo>=past) continue;
+                available+=past-lo;
+                anchored|=std::ranges::any_of(required,[&](RegionSpan r) {
+                    return r.y==row && r.first<past && r.past>lo;
+                });
+            }
+            if (anchored && available>=target) return true;
+        }
+        return false;
     }
 
     template<typename CanUse>
-    Landform SelectPlateau(std::uint32_t seed,CanUse canUse,const HeightField& boundary,int target) const
+    Landform SelectPlateau(std::uint32_t seed,CanUse canUse,const HeightField& boundary,int target,
+        std::span<const RegionSpan> required={}) const
     {
         Mask support(count_);
         std::vector<int> coverage(target ? count_ : 0);
+        std::vector<Point> anchors;
         for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
             const auto cell=Index({x,y});
             const auto box=CellBounds({x,y});
             support[cell]=canUse(box);
-            if (!target || !support[cell]) continue;
+            if (!support[cell]) continue;
+            if (std::ranges::any_of(required,[&](RegionSpan row) {
+                return box.top<=row.y && row.y<box.bottom && row.first<box.right && row.past>box.left;
+            })) anchors.push_back({x,y});
+            if (!target) continue;
             for (int yy=box.top; yy<box.bottom; ++yy) for (int xx=box.left; xx<box.right; ++xx)
                 coverage[cell]+=boundary.Contains({xx,yy});
         }
-        auto plateau=SelectLandform(seed,InteriorSide::Right,support,coverage,target);
-        if (plateau.mask.empty()) return {};
+        const auto samples=SelectShape(support,seed,coverage,target,anchors);
+        if (samples.empty()) return {};
         if (std::ranges::all_of(support,[](auto cell) { return cell!=0; }))
-            return plateau;
-
-        return SupportedPlateau(plateau.mask,support);
+            return Outline(samples,InteriorSide::Right);
+        return SupportedPlateau(samples,support);
     }
 
-    // Clip an already selected shape. A conflict along one bank must not
-    // move the noise centre, change the gain, or resample the opposite side.
     template<typename CanUse>
-    Landform ClipPlateau(const Landform& plateau,CanUse canUse,std::vector<Contour>* banks=nullptr) const
+    Landform ClipPlateau(const Landform& plateau,CanUse canUse,Landform* banks=nullptr) const
     {
-        auto support=plateau.mask;
+        auto support=SamplesInside(plateau);
+        bool changed=false;
         for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
-            auto& cell=support[Index({x,y})];
-            if (cell && !canUse(CellBounds({x,y}))) cell=0;
+            auto& sample=support[Index({x,y})];
+            if (sample && !canUse(CellBounds({x,y}))) {
+                sample=0;
+                changed=true;
+            }
         }
-        if (support==plateau.mask) return plateau;
-        return SupportedPlateau(support,support,banks);
+        return changed ? SupportedPlateau(support,support,banks) : plateau;
     }
 
-    Landform SupportedPlateau(const Mask& mask,const Mask& support,std::vector<Contour>* banks=nullptr) const
+    Landform Pit(const Landform& parent,std::uint32_t seed) const
+    {
+        return Outline(SelectShape(Interior(SamplesInside(parent),2),seed),InteriorSide::Left);
+    }
+
+    std::vector<Landform> Peaks(const Landform& parent,int inset,std::uint32_t seed,bool split=true) const
+    {
+        std::vector<Landform> rims;
+        for (const auto& sample : Summits(Interior(SamplesInside(parent),inset),seed,split))
+            rims.push_back(Outline(sample,InteriorSide::Right));
+        return rims;
+    }
+
+private:
+    // An edited parent can cut through a sample box. Only an intact
+    // box is eligible for another tier. Include the off-map closure.
+    Mask SamplesInside(const Landform& source) const
+    {
+        const auto rows=RegionCrossingsByRow(source,bounds_.Height(),bounds_.top);
+        Mask support(count_);
+        for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
+            const auto box=CellBounds({x,y});
+            bool inside=true;
+            for (int j=box.top; inside && j<box.bottom; ++j) {
+                const auto& line=rows[j-bounds_.top];
+                const auto exit=std::ranges::upper_bound(line,box.left);
+                inside=(exit-line.begin())%2 && exit!=line.end() && *exit>=box.right;
+            }
+            support[Index({x,y})]=inside;
+        }
+        return support;
+    }
+
+    static constexpr std::array<Point,4> Block{{{0,0},{1,0},{0,1},{1,1}}};
+    Mask SupportedCells(const Mask& mask) const
     {
         // Keep enough cross section for both faces of a native terrace.
         Mask supported(count_);
         for (int y=0; y+1<rows_; ++y) for (int x=0; x+1<columns_; ++x) {
-            const std::array<Point,4> group{{{x,y},{x+1,y},{x,y+1},{x+1,y+1}}};
-            if (std::ranges::all_of(group,[&](Point at) { return Has(mask,at); }))
-                for (auto at : group) supported[Index(at)]=1;
+            const Point origin{x,y};
+            if (std::ranges::all_of(Block,[&](Point d) { return Has(mask,origin+d); }))
+                for (auto d : Block) supported[Index(origin+d)]=1;
         }
+        return supported;
+    }
+
+    Landform SupportedPlateau(const Mask& mask,const Mask& support,std::vector<Contour>* banks=nullptr) const
+    {
+        auto supported=SupportedCells(mask);
         auto main=KeepMainLandform(supported,support);
         if (main.empty()) return {};
         // Both sides of a river can support the same original plateau.
@@ -329,8 +427,7 @@ public:
             for (std::size_t i=0; i<count_; ++i) supported[i]|=main[i];
             if (supported!=main) *banks=Outline(supported,InteriorSide::Right);
         }
-        auto rims=Outline(main,InteriorSide::Right);
-        return {std::move(main),std::move(rims)};
+        return Outline(main,InteriorSide::Right);
     }
 
     Bounds Extent(const Mask& support) const
@@ -346,7 +443,8 @@ public:
         return area;
     }
 
-    Mask SelectShape(const Mask& support,std::uint32_t seed,const std::vector<int>& coverage={},int target=0) const
+    Mask SelectShape(const Mask& support,std::uint32_t seed,const std::vector<int>& coverage={},int target=0,
+        std::span<const Point> anchors={}) const
     {
         const auto area=Extent(support);
         if (area.Width()<3 || area.Height()<3) return {};
@@ -378,7 +476,17 @@ public:
             scores[Index(at)]=score;
             result[Index(at)]=score>0;
         }
-        if (target) {
+        // A natural terrace already meeting the core needs no regrowth.
+        // Use the same full cross section as SupportedPlateau, since a
+        // single touching sample can disappear when the rim is clipped.
+        const bool attached=std::ranges::any_of(anchors,[&](Point p) {
+            return std::ranges::any_of(Block,[&](Point offset) {
+                return std::ranges::all_of(Block,[&](Point d) { return Has(result,p-offset+d); });
+            });
+        });
+        if (target || (!anchors.empty() && !attached)) {
+            const bool bounded=target>0;
+            if (!target) target=static_cast<int>(std::ranges::count(result,1));
             const auto rank=[&](Point at) { return std::pair{scores[Index(at)],at}; };
             const auto farther=[&](Point a,Point b) { return rank(a)<rank(b); };
             Point center{area.left,area.top};
@@ -389,20 +497,44 @@ public:
             std::priority_queue<Point,std::vector<Point>,decltype(farther)> frontier(farther);
             Mask queued(count_);
             result=Mask(count_);
-            queued[Index(center)]=1;
-            frontier.push(center);
             int areaTaken=0;
-            while (!frontier.empty() && areaTaken<target) {
-                const auto at=frontier.top();
-                frontier.pop();
+            const auto include=[&](Point at) {
+                if (Has(result,at)) return;
                 result[Index(at)]=1;
-                areaTaken+=coverage[Index(at)];
+                areaTaken+=coverage.empty() ? 1 : coverage[Index(at)];
                 for (const auto step : Direction) {
                     const auto next=at+step;
-                    if (!Has(support,next) || Has(queued,next)) continue;
+                    if (!Has(support,next) || Has(queued,next) || Has(result,next)) continue;
                     queued[Index(next)]=1;
                     frontier.push(next);
                 }
+            };
+            if (anchors.empty()) include(center);
+            for (const auto at : anchors) {
+                // A coarse block is free growth, not a mandatory cell.
+                // The exact spans are joined by SelectAnchoredPlateau.
+                if (bounded && (areaTaken>=target || Has(result,at))) continue;
+                // Start with a supported cross section at every mandatory
+                // anchor. The same condition is used when clipping a terrace.
+                Point origin=at;
+                double best=std::numeric_limits<double>::lowest();
+                for (auto offset : Block) {
+                    const auto corner=at-offset;
+                    double score=0;
+                    if (!std::ranges::all_of(Block,[&](Point d) {
+                        if (!Has(support,corner+d)) return false;
+                        score+=scores[Index(corner+d)];
+                        return true;
+                    })) continue;
+                    if (score>best) { best=score; origin=corner; }
+                }
+                if (best!=std::numeric_limits<double>::lowest())
+                    for (auto d : Block) include(origin+d);
+            }
+            while (!frontier.empty() && areaTaken<target) {
+                const auto at=frontier.top();
+                frontier.pop();
+                include(at);
             }
         }
 
@@ -418,7 +550,7 @@ public:
             const Point fill=useFirst ? first : second;
             if (Has(support,fill)) result[Index(fill)]=1;
         }
-        return KeepMainLandform(result,support);
+        return KeepMainLandform(result,support,anchors);
     }
 
     Mask Interior(const Mask& plateau,int clearance) const
@@ -463,8 +595,9 @@ public:
         return {std::move(peak)};
     }
 
-    std::vector<Contour> Outline(const Mask& mask,InteriorSide side) const
+    Landform Outline(const Mask& mask,InteriorSide side) const
     {
+        if (mask.empty()) return {};
         std::vector<RimEdge> edges;
         const auto append = [&](Point inside,int outward) {
             if (side==InteriorSide::Right) edges.push_back({inside,outward});
@@ -496,9 +629,11 @@ private:
         return at.x>=0 && at.x<columns_ && at.y>=0 && at.y<rows_ && cells[Index(at)]!=0;
     }
 
-    Mask KeepMainLandform(const Mask& mask, const Mask& support) const
+    Mask KeepMainLandform(const Mask& mask,const Mask& support,std::span<const Point> anchors={}) const
     {
-        Mask visited(count_);
+        Mask visited(count_),anchor(count_);
+        for (auto p : anchors) anchor[Index(p)]=1;
+        bool attached=false;
         std::vector<Point> main;
         std::vector<Point> queue;
         for (int y=0; y<rows_; ++y) for (int x=0; x<columns_; ++x) {
@@ -512,7 +647,11 @@ private:
                 queue.push_back(next);
                 visited[Index(next)]=1;
             }
-            if (queue.size()>main.size()) main.swap(queue);
+            const bool meets=std::ranges::any_of(queue,[&](Point p){return Has(anchor,p);});
+            if (std::pair{meets,queue.size()}>std::pair{attached,main.size()}) {
+                main.swap(queue);
+                attached=meets;
+            }
         }
         if (main.size()<4) return {};
 
@@ -536,27 +675,26 @@ private:
 };
 
 void AppendPlateau(std::vector<RegionGuide>& regions,const NoiseRegion& region,
-    NoiseRegion::Landform plateau,int top,std::mt19937& random)
+    std::vector<Contour> plateau,int top,std::mt19937& random,const std::vector<Contour>* support=nullptr)
 {
     const auto base=regions.size();
-    regions.push_back({0,4,std::move(plateau.rims)});
+    regions.push_back({0,4,std::move(plateau)});
+    const auto& parent=support ? *support : regions.back().rims;
+    if (parent.empty()) return;
     if (top==0) {
-        const auto pit=region.SelectShape(region.Interior(plateau.mask,2),random());
-        if (!pit.empty()) regions.push_back({base,-4,region.Outline(pit,InteriorSide::Left)});
-    }
-    if (top>=8) {
+        auto pit=region.Pit(parent,random());
+        if (!pit.empty()) regions.push_back({base,-4,std::move(pit)});
+    } else if (top>=8) {
         const auto layerSeed=random();
-        // A third tier needs one continuous supporting shelf before its
-        // own shape can be selected. Split only the two-tier formations.
+        // Select the next tier only from the current supporting rims.
         const bool threeTiers=top==12;
         const int inset=threeTiers || layerSeed%3 ? 1 : 2;
-        const auto summits=region.Summits(region.Interior(plateau.mask,inset),layerSeed,!threeTiers);
-        for (const auto& summit : summits) {
+        for (auto& summit : region.Peaks(parent,inset,layerSeed,!threeTiers)) {
             const auto shelf=regions.size();
-            regions.push_back({base,4,region.Outline(summit,InteriorSide::Right)});
+            regions.push_back({base,4,std::move(summit)});
             if (threeTiers) {
-                for (const auto& peak : region.Summits(region.Interior(summit,1),random()))
-                    regions.push_back({shelf,4,region.Outline(peak,InteriorSide::Right)});
+                for (auto& peak : region.Peaks(regions[shelf].rims,1,random()))
+                    regions.push_back({shelf,4,std::move(peak)});
             }
         }
     }
@@ -564,67 +702,54 @@ void AppendPlateau(std::vector<RegionGuide>& regions,const NoiseRegion& region,
 
 class PlateauRoom {
 public:
-    PlateauRoom(const HeightField& boundary,const std::vector<bool>& waterReserve)
-        : extent_(boundary.Extent()), stride_(extent_+1), blocked_(static_cast<std::size_t>(extent_)*extent_),
-          prefix_(static_cast<std::size_t>(stride_)*stride_)
-    {
-        for (int y=0; y<extent_; ++y) for (int x=0; x<extent_; ++x) {
-            const Point at{x,y};
-            const auto index=boundary.Index(at);
-            blocked_[index]=!waterReserve.empty() && waterReserve[index];
-        }
-        RebuildPrefix();
-    }
+    explicit PlateauRoom(std::vector<RegionSpan> spans={}) : rows_(std::move(spans)) {}
 
     bool IsClear(Bounds area) const
     {
-        area.left=std::clamp(area.left,0,extent_);
-        area.right=std::clamp(area.right,0,extent_);
-        area.top=std::clamp(area.top,0,extent_);
-        area.bottom=std::clamp(area.bottom,0,extent_);
-        return Prefix(area.right,area.bottom)+Prefix(area.left,area.top)
-            ==Prefix(area.left,area.bottom)+Prefix(area.right,area.top);
+        for (auto i=std::ranges::lower_bound(rows_,area.top,{},&RegionSpan::y);
+            i!=rows_.end() && i->y<area.bottom; ++i)
+            if (area.left<i->past && i->first<area.right) return false;
+        return true;
     }
 
+    bool Contains(Point p) const { return Covers(rows_,p); }
+    bool Empty() const { return rows_.empty(); }
     void Reserve(const std::vector<RegionSpan>& spans)
     {
         constexpr int separation=8;
-        for (const auto span : spans) {
-            const int left=std::max(0,span.first-separation), right=std::min(extent_,span.past+separation);
-            for (int y=std::max(0,span.y-separation); y<=std::min(extent_-1,span.y+separation); ++y)
-                std::fill(blocked_.begin()+y*extent_+left,blocked_.begin()+y*extent_+right,std::uint8_t{1});
-        }
-        RebuildPrefix();
+        for (auto s : spans) for (int j=-separation; j<=separation; ++j)
+            rows_.push_back({s.y+j,s.first-separation,s.past+separation});
+        rows_=UnionRegionSpans(std::move(rows_));
     }
 
 private:
-    int& Prefix(int x,int y) { return prefix_[static_cast<std::size_t>(y)*stride_+x]; }
-    int Prefix(int x,int y) const { return prefix_[static_cast<std::size_t>(y)*stride_+x]; }
-
-    void RebuildPrefix()
-    {
-        for (int y=0; y<extent_; ++y) {
-            int row=0;
-            for (int x=0; x<extent_; ++x) {
-                row+=blocked_[static_cast<std::size_t>(y)*extent_+x];
-                Prefix(x+1,y+1)=Prefix(x+1,y)+row;
-            }
-        }
-    }
-
-    int extent_,stride_;
-    std::vector<std::uint8_t> blocked_;
-    std::vector<int> prefix_;
+    std::vector<RegionSpan> rows_;
 };
 }
 
 std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
-    Point low,Point high,std::uint32_t seed,std::span<const Contour> parent,int inset,int target)
+    Point low,Point high,std::uint32_t seed,std::span<const Contour> parent,int inset,int target,
+    const std::function<bool(Point)>& allowed)
 {
-    const NoiseRegion region({low.x,low.y,high.x,high.y});
+    const Bounds bounds{low.x,low.y,high.x,high.y};
     const std::array source{CurveRegionSource{1,parent}};
     const CurveRegionValues inside(domain.Extent(),source);
+    // At a diagonal map edge a partially visible sample still owns
+    // its in-bounds area. Test and publish exactly the same interval.
+    const auto clip=[&](RegionSpan row) {
+        const auto [first,last]=domain.AxisRange(row.y);
+        return RegionSpan{row.y,std::max(row.first,first),std::min(row.past,last+1)};
+    };
     const auto usable=[&](Bounds box) {
+        if (allowed) {
+            bool visible=false;
+            for (int y=box.top; y<box.bottom; ++y) {
+                const auto row=clip({y,box.left,box.right});
+                visible|=row.first<row.past;
+                for (int x=row.first; x<row.past; ++x) if (!allowed({x,y})) return false;
+            }
+            if (!visible) return false;
+        }
         if (parent.empty()) return true;
         // Only the mandatory inlet may reach the map edge on a nested tier.
         for (int y=box.top-inset; y<box.bottom+inset; ++y)
@@ -632,25 +757,45 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
                 if (!domain.Contains({x,y}) || !inside[domain.Index({x,y})]) return false;
         return true;
     };
-    auto shape=region.SelectPlateau(seed,usable,domain,target);
-    auto area=RegionInterior(shape.rims,domain.Extent());
+    const NoiseRegion coarse(bounds);
+    const auto region=coarse.HoldsAnchor(required,usable,domain,target) ? coarse : NoiseRegion(bounds,1);
+    auto shape=region.SelectPlateau(seed,usable,domain,target,required);
+    auto area=RegionInterior(shape,domain.Extent());
+    if (allowed) {
+        for (auto& row : area) row=clip(row);
+        std::erase_if(area,[](const auto& row){ return row.first>=row.past; });
+    }
     if (!required.empty() && !RegionSpansMeet(required,area)) area.clear();
     area.insert(area.end(),required.begin(),required.end());
-    return UnionRegionSpans(std::move(area));
+    area=UnionRegionSpans(std::move(area));
+    // Coarse growth and the exact anchor can enclose a new hollow.
+    // Keep the entire loop if any part belongs to an excluded face.
+    if (required.empty()) return area;
+    auto rims=OutlineRegionSpans(area,true);
+    if (rims.size()>1 && std::erase_if(rims,[&](const Contour& ring) {
+        if (!IsDiscardableClosedLoop(ring) || TwiceDirectedArea(ring.Edges())>=0) return false;
+        const auto rows=RegionInterior({ring},domain.Extent());
+        return !rows.empty() && std::ranges::all_of(rows,[&](RegionSpan row) {
+            return row.first>=low.x && row.past<=high.x && row.y>=low.y && row.y<high.y &&
+                domain.Contains({row.first,row.y}) && domain.Contains({row.past-1,row.y}) &&
+                usable({row.first,row.y,row.past,row.y+1});
+        });
+    })) area=RegionInterior(rims,domain.Extent());
+    return area;
 }
 
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed)
 {
     const int left=center.x-width/2, top=center.y-height/2;
     const NoiseRegion basin({left,top,left+width,top+height});
-    return basin.SelectLandform(seed,InteriorSide::Left).rims;
+    return basin.SelectLandform(seed,InteriorSide::Left);
 }
 
 std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed)
 {
     const int left=center.x-span/2, top=center.y-span/2;
     const NoiseRegion basin({left,top,left+span,top+span});
-    return basin.SelectBasin(boundary,seed,area,openSide).rims;
+    return basin.SelectBasin(boundary,seed,area,openSide);
 }
 
 std::vector<RegionSpan> UnionRegionSpans(std::vector<RegionSpan> spans)
@@ -693,6 +838,21 @@ std::vector<Contour> OutlineRegionSpans(std::span<const RegionSpan> spans,bool i
     return TryOrderRegionRims(OutlineSpanEdges(spans,insideOnRight)).value_or(std::vector<Contour>{});
 }
 
+bool Covers(std::span<const Contour> rims,Point at)
+{
+    bool inside=false;
+    VisitRegionCrossings(rims,[&](int x,int y) { if (y==at.y && x<=at.x) inside=!inside; });
+    return inside;
+}
+
+bool Covers(std::span<const RegionSpan> spans,Point at)
+{
+    auto it=std::ranges::lower_bound(spans,at.y,{},&RegionSpan::y);
+    for (; it!=spans.end() && it->y==at.y && it->first<=at.x; ++it)
+        if (at.x<it->past) return true;
+    return false;
+}
+
 bool RegionSpansMeet(std::span<const RegionSpan> a,std::span<const RegionSpan> b)
 {
     for (const auto span : a) {
@@ -705,8 +865,99 @@ bool RegionSpansMeet(std::span<const RegionSpan> a,std::span<const RegionSpan> b
     return false;
 }
 
+int RegionArea(const MapDomain& map,std::span<const RegionSpan> spans)
+{
+    int area=0;
+    for (const auto s : spans) {
+        const auto [a,b]=map.AxisRange(s.y);
+        area+=std::max(0,std::min(b+1,s.past)-std::max(a,s.first));
+    }
+    return area;
+}
+
+PlateauLimits DryPlateauLimits(const MapDomain& map,int density,std::uint32_t seed,int waterArea)
+{
+    if (!density) return {};
+    const int width=map.Width(),height=map.Height(),scale=std::min(width,height);
+    // At the legacy 100 setting the inland planner targets about 31% raised
+    // dry land. Count each footprint once, including underneath upper tiers.
+    const int mapArea=height*(2*width-1), dryArea=mapArea-waterArea;
+    const bool largeMassif=density>=85 && scale>=82 && CoordinateHash(width,height,seed^0x6372696du)%5==0;
+    const int target=std::max(MinimumMainPlateauArea,(largeMassif ? 50 : 31)*dryArea*density/10000);
+    const int tolerance=std::max(64,target/20);
+    const int spacing=std::clamp(scale/4,17,49);
+    return {target,tolerance,spacing,largeMassif};
+}
+
+bool PreferPlateauMerge(Point center,std::uint32_t seed)
+{
+    return CoordinateHash(center.x,center.y,seed)%3==0;
+}
+
+std::optional<PlateauUnion> MergePlateaus(const MapDomain& map,std::vector<RegionGuide>& regions,
+    std::vector<std::size_t>& absorbed,std::span<const std::size_t> joins,
+    std::vector<RegionSpan> footprint,int minimum,int budget,bool retainLongArcs)
+{
+    const auto base=joins.front();
+    const bool addSource=!footprint.empty();
+    int prior=0;
+    for (auto id : joins) {
+        const auto part=RegionInterior(regions[id].rims,map.Extent());
+        footprint.insert(footprint.end(),part.begin(),part.end());
+        prior+=RegionArea(map,part);
+    }
+    auto united=UnionRegionSpans(std::move(footprint));
+    // A union of already edited owners introduces no new area.
+    // In particular their overlapping cells count only once.
+    const int added=addSource ? RegionArea(map,united)-prior : 0;
+    // The half-map limit applies to a standalone plateau. A union
+    // can connect several existing regions and consumes only its delta.
+    if (added<minimum || added>budget) return {};
+    auto rims=OutlineRegionSpans(united,true);
+    if (rims.empty() || !std::ranges::all_of(rims,&Contour::closed)) return {};
+    if (retainLongArcs) for (const auto& rim : rims) for (const auto& arc : ClipContourToMap(map,rim)) {
+        if (arc.closed) continue;
+        const auto delta=arc.Edges().back().high-arc.Edges().front().high;
+        if (arc.Edges().size()<8 || std::abs(delta.x)+std::abs(delta.y)<6) return {};
+    }
+    regions[base].rims=std::move(rims);
+    if (addSource) ++regions[base].sourceCount;
+    for (auto id : joins.subspan(1)) AbsorbRegionSource(regions,absorbed,base,id);
+    return PlateauUnion{std::move(united),added};
+}
+
+void AbsorbRegionSource(std::vector<RegionGuide>& regions,std::vector<std::size_t>& absorbed,
+    std::size_t base,std::size_t other)
+{
+    // The source ID remains addressable until compaction. Its
+    // boundary already belongs to the union, including while
+    // later fixed contacts are still editing this draft.
+    regions[other].rims.clear();
+    absorbed[other]=base;
+    regions[base].sourceCount+=regions[other].sourceCount;
+    if (!regions[base].source) regions[base].source=regions[other].source;
+}
+
+std::vector<std::size_t> CompactRegions(std::vector<RegionGuide>& regions,std::span<const std::size_t> absorbed)
+{
+    std::vector<std::size_t> reindex(regions.size());
+    std::vector<RegionGuide> active;
+    for (std::size_t i=0; i<regions.size(); ++i) if (!absorbed[i]) {
+        reindex[i]=active.size();
+        active.push_back(std::move(regions[i]));
+    }
+    for (std::size_t i=1; i<regions.size(); ++i) if (absorbed[i])
+        reindex[i]=reindex[RegionRoot(absorbed,i)];
+    for (auto& region : active) {
+        region.parent=reindex[region.parent];
+        if (region.source) region.source=reindex[region.source];
+    }
+    regions=std::move(active);
+    return reindex;
+}
+
 std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,std::uint32_t seed,
-    const std::vector<bool>& waterReserve,int waterArea,std::vector<RegionGuide> regions,const ContactPlanner& contacts)
+    int waterArea,std::vector<RegionGuide> regions,const ContactPlanner& contacts)
 {
     if (density < 0 || density > 100) throw std::runtime_error("cliffs must be in the range 0 to 100");
     if (regions.empty()) regions.push_back({0,0,{}});
@@ -715,20 +966,16 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
     const int scale = std::min(width,height);
     if (scale < 28) return regions;
 
-    // At the legacy 100 setting the inland planner targets about 31% raised
-    // dry land. Count each footprint once, including underneath upper tiers.
-    const int mapArea=height*(2*width-1), dryArea=mapArea-waterArea;
-    const bool largeMassif=density>=85 && scale>=82 && CoordinateHash(width,height,seed^0x6372696du)%5==0;
-    const int target=std::max(MinimumMainPlateauArea,(largeMassif ? 50 : 31)*dryArea*density/10000);
-    const int tolerance=std::max(64,target/20);
-    const int spacing=std::clamp(scale/4,17,49);
+    const int mapArea=height*(2*width-1);
+    const auto [target,tolerance,spacing,largeMassif]=DryPlateauLimits(boundary,density,seed,waterArea);
     const int center = (width+height)/2;
     std::mt19937 random(seed);
-    PlateauRoom room(boundary,{});
-    PlateauRoom banks(boundary,waterReserve);
-    struct Base { std::size_t region; std::vector<RegionSpan> footprint; int area; };
+    PlateauRoom room;
+    const auto survey=[&] { return PlateauRoom(contacts.envelope ? contacts.envelope() : ContactPlanner::Spans{}); };
+    auto banks=survey();
+    struct Base { std::size_t region; std::vector<RegionSpan> footprint; };
     std::vector<Base> bases;
-    std::vector<bool> merged(regions.size());
+    std::vector<std::size_t> merged(regions.size());
     int raised=0;
     const auto centered = [](Point at,int w,int h) {
         return Bounds{at.x-w/2,at.y-h/2,at.x+(w+1)/2,at.y+(h+1)/2};
@@ -752,7 +999,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         const auto spans=mapFootprint(mask);
         const auto area=areaOf(spans);
         room.Reserve(spans);
-        bases.push_back({id,std::move(mask),area});
+        bases.push_back({id,std::move(mask)});
         raised+=area;
     }
     const auto place=[&](Bounds bounds,int top,bool mayMerge=false,int regionTarget=0) {
@@ -761,14 +1008,14 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         // large massifs, pits, merging candidates and multi-tier plateaus.
         auto plateau=region.SelectPlateau(random(),[&](Bounds cell) { return mayMerge || room.IsClear(cell); },
             boundary,regionTarget);
-        if (plateau.mask.empty()) return;
-        auto footprint=RegionInterior(plateau.rims,boundary.Extent());
-        if (!waterReserve.empty() && !banks.IsClear(bounds)) {
+        if (plateau.empty()) return;
+        auto footprint=RegionInterior(plateau,boundary.Extent());
+        if (!banks.Empty() && !banks.IsClear(bounds)) {
             std::vector<Contour> bankRims;
             auto core=region.ClipPlateau(plateau,[&](Bounds cell) { return banks.IsClear(cell); },&bankRims);
-            if (core.mask.empty()) return;
-            if (core.mask!=plateau.mask) {
-                auto dry=RegionInterior(core.rims,boundary.Extent());
+            if (core.empty()) return;
+            if (!std::ranges::equal(core,plateau,{},&Contour::Edges,&Contour::Edges)) {
+                auto dry=RegionInterior(core,boundary.Extent());
                 // Existing terraces may be merged on the dry side, but their
                 // fixed terminals and the land supporting them stay intact.
                 const bool occupied=mayMerge && std::ranges::any_of(footprint,[&](RegionSpan row) {
@@ -779,7 +1026,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
                     auto fragments=contacts(footprint,separated.empty() ? dry : separated,target+tolerance-raised);
                     if (!fragments.empty()) {
                         const auto source=regions.size();
-                        const std::array original{CurveRegionSource{1,plateau.rims}};
+                        const std::array original{CurveRegionSource{1,plateau}};
                         const CurveRegionValues beforeCut(boundary.Extent(),original);
                         for (auto& fragment : fragments) {
                             auto parts=RegionInterior(fragment.rims,boundary.Extent());
@@ -787,12 +1034,12 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
                             const int fragmentArea=areaOf(visible);
                             raised+=fragmentArea;
                             room.Reserve(visible);
-                            bases.push_back({regions.size(),std::move(parts),fragmentArea});
+                            bases.push_back({regions.size(),std::move(parts)});
                             // Derive the usable interior separately on each
                             // side of a river. Higher tiers cannot span a cut.
                             const std::array owner{CurveRegionSource{1,fragment.rims}};
                             const CurveRegionValues inside(boundary.Extent(),owner);
-                            auto support=region.ClipPlateau(plateau,[&](Bounds box) {
+                            auto support=region.ClipPlateau(fragment.rims,[&](Bounds box) {
                                 // Interior leaves one coarse cell on each side.
                                 // Widen this shelf only at the new dry returns
                                 // where a ramp can land outside the shore reserve.
@@ -805,17 +1052,15 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
                                             continue;
                                         }
                                         const auto at=boundary.Index({x,y});
-                                        if (!inside[at] && (within || (!waterReserve[at] && beforeCut[at]))) return false;
+                                        if (!inside[at] && (within || (!banks.Contains({x,y}) && beforeCut[at]))) return false;
                                     }
                                 return true;
                             });
-                            support.rims=std::move(fragment.rims);
                             const auto base=regions.size();
-                            const int summit=support.mask.empty() ? 4 : top;
-                            AppendPlateau(regions,region,std::move(support),summit,random);
+                            AppendPlateau(regions,region,std::move(fragment.rims),top,random,&support);
                             regions[base].source=source;
                         }
-                        banks=PlateauRoom(boundary,waterReserve);
+                        banks=survey();
                         merged.resize(regions.size());
                         return;
                     }
@@ -827,43 +1072,19 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         auto spans=mapFootprint(footprint);
         const int area=areaOf(spans);
         std::vector<std::size_t> joins;
-        int priorArea=0;
-        if (mayMerge) for (std::size_t i=0; i<bases.size(); ++i) {
-            const auto& other=bases[i];
+        Base* base=nullptr;
+        if (mayMerge) for (auto& other : bases) {
             if (merged[other.region] || !RegionSpansMeet(footprint,other.footprint)) continue;
-            joins.push_back(i);
-            priorArea+=other.area;
+            if (!base) base=&other;
+            joins.push_back(other.region);
         }
-        if (!joins.empty()) {
-            for (const auto i : joins) footprint.insert(footprint.end(),bases[i].footprint.begin(),bases[i].footprint.end());
-            auto united=UnionRegionSpans(std::move(footprint));
-            const int extentArea=areaOf(mapFootprint(united));
-            const int added=extentArea-priorArea;
-            if (added<MinimumMainPlateauArea || extentArea>mapArea/2 || raised+added>target+tolerance) return;
-            auto rims=OutlineRegionSpans(united,true);
-            if (rims.empty() || !std::ranges::all_of(rims,&Contour::closed)) return;
-            for (const auto& rim : rims) for (const auto& arc : ClipContourToMap(boundary,rim)) {
-                if (arc.closed) continue;
-                const auto delta=arc.Edges().back().high-arc.Edges().front().high;
-                if (arc.Edges().size()<8 || std::abs(delta.x)+std::abs(delta.y)<6) return;
-            }
-            auto& base=bases[joins.front()];
-            regions[base.region].rims=std::move(rims);
-            ++regions[base.region].sourceCount;
-            for (const auto i : std::span(joins).subspan(1)) {
-                const auto id=bases[i].region;
-                merged[id]=true;
-                regions[base.region].sourceCount+=regions[id].sourceCount;
-                if (!regions[base.region].source) regions[base.region].source=regions[id].source;
-                for (auto& guide : regions) {
-                    if (guide.parent==id) guide.parent=base.region;
-                    if (guide.source==id) guide.source=base.region;
-                }
-            }
-            base.footprint=std::move(united);
-            base.area=extentArea;
+        if (base) {
+            auto result=MergePlateaus(boundary,regions,merged,joins,std::move(footprint),
+                MinimumMainPlateauArea,target+tolerance-raised);
+            if (!result) return;
+            base->footprint=std::move(result->footprint);
             room.Reserve(spans);
-            raised+=added;
+            raised+=result->added;
             return;
         }
         if (area<std::max(MinimumMainPlateauArea,bounds.Width()*bounds.Height()/7)
@@ -886,7 +1107,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         }
         room.Reserve(spans);
         merged.resize(regions.size());
-        bases.push_back({previous,std::move(footprint),area});
+        bases.push_back({previous,std::move(footprint)});
         raised+=area;
     };
     if (density>=30 && scale>=82) {
@@ -915,23 +1136,14 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
             const int w=size(), h=size();
             const int selector=static_cast<int>(random()%100);
             const int top=selector<10 ? 0 : selector<20+density/3 ? 8 : 4;
-            const bool merge=CoordinateHash(at.x,at.y,seed)%3==0;
+            const bool merge=PreferPlateauMerge(at,seed);
             place(centered(at,w,h),top,merge);
         }
     }
-    if (!raised && waterReserve.empty())
+    if (!raised && banks.Empty())
         place(centered({center,center},std::max(15,scale/3),std::max(15,scale/3)),4);
-    std::vector<std::size_t> reindex(regions.size());
-    std::vector<RegionGuide> active;
-    for (std::size_t i=0; i<regions.size(); ++i) if (!merged[i]) {
-        reindex[i]=active.size();
-        active.push_back(std::move(regions[i]));
-    }
-    for (auto& region : active) {
-        region.parent=reindex[region.parent];
-        if (region.source) region.source=reindex[region.source];
-    }
-    return active;
+    CompactRegions(regions,merged);
+    return regions;
 }
 
 std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int extent)
@@ -948,10 +1160,153 @@ std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int exte
     return interior;
 }
 
+static void ClipSpans(const MapDomain& map,std::vector<RegionSpan>& spans)
+{
+    for (auto& row : spans) {
+        const auto [a,b]=map.AxisRange(row.y);
+        row.first=std::max(a,row.first);
+        row.past=std::min(b+1,row.past);
+    }
+    std::erase_if(spans,[](RegionSpan r){ return r.first>=r.past; });
+}
+
+std::vector<RegionSpan> MapInterior(const MapDomain& map,const std::vector<Contour>& rims)
+{
+    auto result=RegionInterior(rims,map.Extent());
+    ClipSpans(map,result);
+    return result;
+}
+
+bool ConnectedInLocalSize(const MapDomain& map,const std::vector<Contour>& rims,int datum)
+{
+    // A connection beyond LocalSize may join two playable reaches. Require
+    // a single component among those intersecting LocalSize.
+    bool local=false;
+    const auto parts=RegionComponents(MapInterior(map,rims));
+    for (const auto& part : parts) {
+        const bool visible=std::ranges::any_of(part,[&](RegionSpan row) {
+            for (int x=row.first; x<row.past; ++x)
+                if (map.InsideLocalSize({x,row.y},datum)) return true;
+            return false;
+        });
+        if (visible && local) return false;
+        local|=visible;
+    }
+    return !parts.empty();
+}
+
+std::vector<Contour> MapRims(const MapDomain& map)
+{
+    std::vector<RegionSpan> spans;
+    for (int y=0; y<map.Extent(); ++y) {
+        const auto [a,b]=map.AxisRange(y);
+        if (a<=b) spans.push_back({y,a,b+1});
+    }
+    return OutlineRegionSpans(spans,true);
+}
+
+std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan> rows)
+{
+    // Scan only overlapping intervals on successive rows. The smallest
+    // incident index identifies a component even when two arms rejoin.
+    std::vector<std::size_t> groups;
+    const auto root=[&](std::size_t i) {
+        while (groups[i]!=i) i=groups[i]=groups[groups[i]];
+        return i;
+    };
+    std::size_t first=0;
+    for (std::size_t i=0; i<rows.size(); ++i) {
+        const auto& r=rows[i];
+        groups.push_back(i);
+        while (first<i && (rows[first].y<r.y-1 ||
+            (rows[first].y==r.y-1 && rows[first].past<=r.first))) ++first;
+        for (auto j=first; j<i && rows[j].y==r.y-1 && rows[j].first<r.past; ++j) {
+            const auto a=root(j),b=root(i);
+            groups[std::max(a,b)]=std::min(a,b);
+        }
+    }
+    std::vector<std::vector<RegionSpan>> result;
+    std::vector<std::size_t> ids(groups.size());
+    for (std::size_t i=0; i<rows.size(); ++i) {
+        const auto a=root(i);
+        if (i==a) {
+            ids[i]=result.size();
+            result.emplace_back();
+        }
+        result[ids[a]].push_back(rows[i]);
+    }
+    return result;
+}
+
+std::vector<Contour> ExpandRegionRims(const MapDomain& map,const std::vector<Contour>& rims,int reach,bool square)
+{
+    if (reach<0) throw std::invalid_argument("negative outline offset");
+    std::vector<RegionSpan> spans;
+    for (auto r : MapInterior(map,rims)) for (int y=-reach; y<=reach; ++y) {
+        const int delta=square ? reach : reach-std::abs(y);
+        spans.push_back({r.y+y,r.first-delta,r.past+delta});
+    }
+    ClipSpans(map,spans);
+    return OutlineRegionSpans(UnionRegionSpans(std::move(spans)),true);
+}
+
 std::vector<Contour> OrderRegionRims(std::vector<RimEdge> edges)
 {
     std::ranges::sort(edges,{},TraceOrder);
     return OrderEdges(edges,std::vector<int>(edges.size(),0));
+}
+
+std::vector<Contour> CombineRegionRims(std::span<const Contour> a,std::span<const Contour> b,
+    RimOperation operation,bool insideOnRight)
+{
+    // Sweep each family of parallel unit edges along its normal. At a
+    // coincidence both windings change together. Only a change across
+    // the combined boundary emits an edge, even at a shared corner.
+    struct Event {
+        int axis,line,position,operand,delta;
+        auto operator<=>(const Event&) const = default;
+    };
+    std::vector<Event> events;
+    const auto add=[&](std::span<const Contour> rims,int operand) {
+        for (const auto& rim : rims) {
+            if (!rim.closed) throw std::invalid_argument("open arc in region composition");
+            for (auto e : rim.Edges()) {
+                const auto v=e.Start();
+                if (e.outward%2)
+                    events.push_back({1,e.high.y,v.x,operand,e.outward==3 ? 1 : -1});
+                else
+                    events.push_back({0,e.high.x,v.y,operand,e.outward==0 ? 1 : -1});
+            }
+        }
+    };
+    add(a,0);
+    add(b,1);
+    std::ranges::sort(events);
+    std::vector<RimEdge> edges;
+    for (std::size_t i=0; i<events.size();) {
+        const auto axis=events[i].axis,line=events[i].line;
+        int winding[2]{};
+        const auto interior=[&] {
+            if (operation==RimOperation::Join) return winding[0] || winding[1];
+            if (operation==RimOperation::Intersect) return winding[0] && winding[1];
+            return winding[0] && !winding[1];
+        };
+        const auto same=[&]{ return i<events.size() && events[i].axis==axis && events[i].line==line; };
+        while (same()) {
+            const bool before=interior();
+            const int at=events[i].position;
+            do {
+                const auto& e=events[i++];
+                winding[e.operand]+=e.delta;
+            } while (same() && events[i].position==at);
+            if (before==interior()) continue;
+            RimEdge edge=axis ? RimEdge{{at,line},3} : RimEdge{{line,at},0};
+            if (before==insideOnRight) edge={edge.Low(),edge.outward^2};
+            edges.push_back(edge);
+        }
+        if (winding[0] || winding[1]) throw std::invalid_argument("unbalanced region winding");
+    }
+    return OrderRegionRims(std::move(edges));
 }
 
 std::optional<std::vector<Contour>> TryOrderRegionRims(std::vector<RimEdge> edges)
@@ -964,7 +1319,7 @@ std::vector<Contour> ClipContourToMap(const MapDomain& boundary,const Contour& r
 {
     if (rim.Edges().empty()) return {};
     const auto visible=[&](const RimEdge& edge) {
-        return boundary.Contains(edge.high) && boundary.Contains(edge.Low());
+        return edge.InMap(boundary);
     };
     const auto hidden=std::ranges::find_if_not(rim.Edges(),visible);
     if (hidden==rim.Edges().end()) return {{rim.low,rim.closed,rim.Edges(),waterRegion}};
@@ -986,11 +1341,16 @@ std::vector<Contour> ClipContourToMap(const MapDomain& boundary,const Contour& r
 
 // Inverse of ClipContourToMap. Keep the original off-map closure and reject
 // edits that change the order or the anchors of the visible intervals.
-void RejoinVisibleArcs(const MapDomain& domain,Contour& rim,std::span<const Contour> arcs)
+void RejoinVisibleArcs(const MapDomain& domain,Contour& rim,std::span<const Contour> arcs,
+    const std::set<RimEdge>& seams)
 {
-    const auto visible=[&](const RimEdge& e) { return domain.Contains(e.high) && domain.Contains(e.Low()); };
+    const auto inMap=[&](const RimEdge& e) { return e.InMap(domain); };
+    const auto visible=[&](const RimEdge& e) { return inMap(e) && !seams.contains(e); };
     const auto& source=rim.Edges();
-    const auto hidden=std::ranges::find_if_not(source,visible);
+    // Map clipping precedes the cut at fixed seams. Match its order
+    // even when a fixed seam precedes the first hidden edge.
+    auto hidden=std::ranges::find_if_not(source,inMap);
+    if (hidden==source.end()) hidden=std::ranges::find_if_not(source,visible);
     if (hidden==source.end() && rim.closed) {
         if (arcs.size()!=1 || !arcs.front().closed || arcs.front().Edges().empty())
             throw std::logic_error("lost closed region during guide edit");
@@ -1025,7 +1385,7 @@ std::vector<Contour> OutlineCellRegion(std::span<const Point> geometry,bool insi
 
 std::vector<Contour> DescribeRegionLevels(const std::vector<RegionGuide>& regions,HeightField& view)
 {
-    std::vector<int> levels(regions.size());
+    std::vector<int> levels(regions.size(),view.BaseLevel());
     std::vector<Contour> guides;
     std::vector<CurveRegionSource> sources;
     for (std::size_t i=1; i<regions.size(); ++i) {
@@ -1039,47 +1399,48 @@ std::vector<Contour> DescribeRegionLevels(const std::vector<RegionGuide>& region
             guides.insert(guides.end(),std::make_move_iterator(clipped.begin()),std::make_move_iterator(clipped.end()));
         }
     }
-    if (!sources.empty()) view.UseRegionLevels(CurveRegionValues(view.Extent(),sources));
+    view.UseRegionLevels(CurveRegionValues(view.Extent(),sources,view.BaseLevel()));
     std::ranges::sort(guides,{},[](const Contour& contour) { return TraceOrder(contour.Edges().front()); });
     return guides;
 }
 
-std::vector<Contour> TraceContours(const HeightField& ground)
-{
-    std::vector<RimEdge> edges;
-    std::vector<int> datums;
-    for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
-        const Point at{x,y};
-        const int low = ground.Level(at);
-        if (low == HeightField::Outside) continue;
-        for (int side=0; side<4; ++side) {
-            if (ground.Level(at+Direction[side]) >= low+8)
-                throw std::runtime_error("unseparated cliff tiers at ("+std::to_string(x)+","+std::to_string(y)+")");
-            if (ground.Level(at+Direction[side]) != low+4) continue;
-            const RimEdge edge{at+Direction[side],side^2};
-            edges.push_back(edge);
-            datums.push_back(low);
-        }
-    }
-    return OrderEdges(edges,datums);
-}
-
-HeightField ReadHeightField(const std::filesystem::path& path)
+HeightField ReadHeightField(const std::filesystem::path& path,std::vector<RegionGuide>& regions)
 {
     std::ifstream input(path);
     int width=0, height=0;
     if (!(input>>width>>height)) throw std::runtime_error("invalid height field header");
     HeightField ground(width,height);
+    // Import is a decoder for supplied observations. Convert their
+    // original outlines at the input boundary, before planning starts.
+    std::array<std::vector<RegionSpan>,3> tiers;
     Point at{};
     int level;
     while (input>>at.x) {
         if (!(input>>at.y>>level)) throw std::runtime_error("incomplete height field record");
-        ground.EditRegionLevel(at,level);
+        if (!ground.Contains(at) || level<0 || level>12 || level%4)
+            throw std::runtime_error("invalid dry terrain cell or elevation");
+        for (int k=0; k<level/4; ++k) tiers[k].push_back({at.y,at.x,at.x+1});
     }
     if (!input.eof()) throw std::runtime_error("invalid height field record");
-    ground.baseLevel_=12;
-    for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x)
-        if (ground.Contains({x,y})) ground.baseLevel_=std::min(ground.baseLevel_,ground.Level({x,y}));
+    const int size=(2*width-1)*height;
+    for (auto& layer : tiers) {
+        layer=UnionRegionSpans(std::move(layer));
+        if (RegionArea(ground,layer)==size) ground.baseLevel_+=4;
+    }
+    regions={{0,0,{}}};
+    std::set<RimEdge> boundaries;
+    for (int k=ground.baseLevel_/4; k<int(tiers.size()) && !tiers[k].empty(); ++k) {
+        auto rims=OutlineRegionSpans(tiers[k],true);
+        if (rims.empty()) throw std::runtime_error("invalid source region in height field");
+        // Nested tiers sharing a visible edge would jump more than one
+        // level. Check the actual contours, including open-ended ledges.
+        for (const auto& rim : rims) for (auto e : rim.Edges())
+            if (e.InMap(ground) && !boundaries.insert(e).second) {
+                const auto p=e.Low();
+                throw std::runtime_error("unseparated cliff tiers at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
+            }
+        regions.push_back({regions.size()-1,4,std::move(rims)});
+    }
     return ground;
 }
 }

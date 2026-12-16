@@ -2,6 +2,7 @@
 #include "RampGeometry.h"
 
 #include "BoundaryRules.h"
+#include "../../MapGenerator/MapGenConnectionAudit.h"
 #include <algorithm>
 #include <set>
 #include <limits>
@@ -127,16 +128,61 @@ void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> n
 }
 }
 
-bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level)
+// After fill the real shore owns its corners, including where an
+// open terminal had several choices. Keep direct bridge contacts.
+std::vector<std::size_t> ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
+    const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed)
+{
+    std::vector<std::size_t> margins;
+    for (const auto& piece : paving.placements) {
+        if (!ProfileFor(paving.contours[piece.contour]).needsFlatApron) continue;
+        for (const auto& frame : rules.Shape(piece.shape).frames) {
+            const auto face=piece.origin+frame.offset;
+            if (!ground.Contains(face)) continue;
+            for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
+                const auto at=face+Point{dx,dy};
+                if (!ground.Contains(at)) continue;
+                const auto i=ground.Index(at);
+                if (fixed.clearLandings[i] || fixed.keyFrames[i] || cells[i].tile) continue;
+                if (!fixed.excludesApron.empty() && fixed.excludesApron[i]==TerrainDraft::ApronConflict::Face) continue;
+                if (!MapGenConnections::RoadNeedsShoreSetback(cells[i].elevation,piece.datum+frame.elevation,true)) continue;
+                fixed.clearLandings[i]=true;
+                margins.push_back(i);
+            }
+        }
+    }
+    return margins;
+}
+
+bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level,
+    const CliffFrame& frame)
 {
     for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
         const Point near=at+Point{dx,dy};
         if (!ground.Contains(near)) continue;
         const auto index=ground.Index(near);
+        if (!draft.excludesApron.empty()) {
+            // A direct landing only competes with the first sand cell
+            // on an exposed land face. A wet frame has no such apron.
+            const auto claim=draft.excludesApron[index];
+            if (claim==TerrainDraft::ApronConflict::FaceOrCorner
+                || (claim==TerrainDraft::ApronConflict::Face && !WetShoreFrame(frame) && std::abs(dx)+std::abs(dy)==1)) return false;
+        }
         if (!draft.keyFrames[index]) continue;
         if (draft.supportsShoreApron[index]) continue;
         const auto& cell=draft.cells[index];
         if (!cell.tile) continue;
+        // A wet face meeting a compatible low frame has no exposed land
+        // seam. The attached sand cannot occupy either of those frames.
+        if (WetShoreFrame(frame) && cell.elevation==level && !cell.slope) {
+            const auto* piece=ground.fixtures.All().MountAt(near);
+            if (!draft.boundaryFrames[index] && piece) {
+                if (piece->onWater && cell.elevation==level) continue;
+            } else if (rules.MatchesLowFace(cell.tile,cell.subTile,true)) continue;
+        }
+        // A fixed ground image occupies the apron on its own plane,
+        // including corner contact (MapGenConnections::RoadNeedsShoreSetback).
+        if (!draft.boundaryFrames[index] && cell.elevation==level) return false;
         if (cell.slope && cell.tile==rules.TreadTile(cell.slope) && cell.elevation==level) return false;
         if (std::abs(dx)+std::abs(dy)!=1) continue;
         const int facing=dx==1 ? 3 : dx==-1 ? 1 : dy==1 ? 0 : 2;
@@ -192,7 +238,8 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
     const auto available=[&](Point at,int datum) {
         if (!flatGround(at,datum)) return false;
         const auto index=ground.Index(at);
-        return !draft.clearLandings[index] || bridgeLandings[index];
+        return !draft.clearLandings[index] || bridgeLandings[index] ||
+            (!draft.excludesApron.empty() && draft.excludesApron[index]==TerrainDraft::ApronConflict::Flexible);
     };
     const auto hasBeach=[&](Point at) {
         return ground.Contains(at) && draft.cells[ground.Index(at)].tile==rules.BeachTile();

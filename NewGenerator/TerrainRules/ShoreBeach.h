@@ -10,7 +10,10 @@ struct ShoreBeachPlan {
     std::optional<Point> blockedAt;
 };
 
-bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level);
+std::vector<std::size_t> ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
+    const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed);
+bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level,
+    const CliffFrame& frame);
 std::vector<Point> NativeBeachArea(const CliffShape& shape);
 bool NativeBeachAllows(const CliffShape& shape,Point offset);
 ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules,

@@ -1,9 +1,12 @@
 #include "ContourEdit.h"
+#include "TerrainRules/BoundaryWindows.h"
+#include "CurveConnections.h"
 #include "ContourHistory.h"
 #include "TerrainRules/BoundaryRules.h"
 #include "TerrainRules/WalkConnectivity.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -27,29 +30,12 @@ RimEdge FromCorner(Point corner,int direction)
 
 void JoinCorners(std::vector<RimEdge>& edges,Point from,Point to,bool horizontalFirst)
 {
-    const auto leg = [&](int direction,int count) {
-        for (int i=0; i<count; ++i) {
-            edges.push_back(FromCorner(from,direction));
-            from=from+Direction[direction];
-        }
-    };
-    const auto horizontal=[&] { leg(to.x>=from.x ? 1 : 3,std::abs(to.x-from.x)); };
-    const auto vertical=[&] { leg(to.y>=from.y ? 2 : 0,std::abs(to.y-from.y)); };
-    if (horizontalFirst) { horizontal(); vertical(); }
-    else { vertical(); horizontal(); }
+    VisitGridLegs(from,to,horizontalFirst,[&](Point at,int direction) {
+        edges.push_back(FromCorner(at,direction));
+    });
 }
 
 int Station(int i,int count) { return (i%count+count)%count; }
-
-int TwiceDirectedArea(std::span<const RimEdge> edges)
-{
-    int area=0;
-    for (const auto& edge : edges) {
-        const auto a=edge.Start(),b=edge.End();
-        area+=a.x*b.y-a.y*b.x;
-    }
-    return area;
-}
 
 double AreaChangeCost(int current,int added,double weight)
 {
@@ -67,21 +53,41 @@ bool Continuous(const std::vector<RimEdge>& edges,bool closed)
 }
 
 template<typename Vertex>
-int ApproachAnchor(Point port,int cut,int limit,int direction,const Vertex& vertex)
+std::pair<int,int> NearestAnchor(Point port,int cut,int limit,int direction,const Vertex& vertex,Point tangent={})
 {
+    // At equal distance retain the arm that does not fold back through
+    // the new seam. The directed tangent is local to this end of the cut.
+    const auto inward=[&](int station) {
+        const auto delta=vertex(station)-port;
+        return direction*(delta.x*tangent.x+delta.y*tangent.y)<0;
+    };
     const auto distanceSquared=[&](int station) {
         const auto delta=vertex(station)-port;
         return delta.x*delta.x+delta.y*delta.y;
     };
     int nearest=cut, distance=distanceSquared(cut);
+    bool returning=false;
     for (int i=cut; i!=limit; ) {
+        // A port already incident on the source has an exact anchor.
+        // For displaced ports, project on the outgoing arm only. A
+        // nearby return can otherwise swallow the entire intervening lobe.
+        const auto step=vertex(i+direction)-vertex(i);
+        returning|=direction*(step.x*tangent.x+step.y*tangent.y)<0;
         i+=direction;
         const int candidate=distanceSquared(i);
-        if (candidate<distance) {
+        if (returning && candidate) continue;
+        if (candidate<distance || (candidate==distance && inward(nearest) && !inward(i))) {
             nearest=i;
             distance=candidate;
         }
     }
+    return {nearest,distance};
+}
+
+template<typename Vertex>
+int ApproachAnchor(Point port,int cut,int limit,int direction,const Vertex& vertex)
+{
+    const auto [nearest,distance]=NearestAnchor(port,cut,limit,direction,vertex);
     const int reach=static_cast<int>(std::ceil(std::sqrt(distance)));
     return std::clamp(nearest+direction*reach,std::min(cut,limit),std::max(cut,limit));
 }
@@ -190,6 +196,19 @@ std::vector<RimEdge> WaveSection(std::span<const RimEdge> source,int offset,std:
     return result;
 }
 
+std::vector<RimEdge> TrimOverlappingJoins(std::span<const RimEdge> route)
+{
+    // An inward projection may lie on the source itself. Trim only the
+    // overlap at the two joins, without moving any interior source edge.
+    std::vector<RimEdge> joined;
+    for (const auto edge : route) {
+        const auto contact=std::ranges::find(joined,edge.End(),&RimEdge::Start);
+        if (contact==joined.end()) joined.push_back(edge);
+        else joined.erase(contact,joined.end());
+    }
+    return joined;
+}
+
 std::vector<RimEdge> ShiftSection(std::span<const RimEdge> source,Point offset,bool horizontalFirst)
 {
     const auto start=source.front().Start(), end=source.back().End();
@@ -270,6 +289,49 @@ double SimplicityPenalty(std::span<const RimEdge> edges)
 
 }
 
+DomainOutline::DomainOutline(const MapDomain& domain)
+{
+    std::vector<RegionSpan> rows;
+    for (int y=0; y<domain.Extent(); ++y) {
+        int first=0,past=domain.Extent();
+        while (first<past && !domain.Contains({first,y})) ++first;
+        while (past>first && !domain.Contains({past-1,y})) --past;
+        if (first<past) rows.push_back({y,first,past});
+    }
+    const auto rims=OutlineRegionSpans(rows,true);
+    if (rims.size()!=1 || !rims.front().closed) throw std::logic_error("invalid domain outline");
+    for (const auto& edge : rims.front().Edges()) {
+        const auto a=edge.Start()+edge.Start()-Point{1,1};
+        const auto b=edge.End()+edge.End()-Point{1,1};
+        const auto mid=edge.high+edge.Low();
+        prefix_[a]=area8_;
+        area8_+=DirectedAreaTerm(a,mid);
+        prefix_[mid]=area8_;
+        area8_+=DirectedAreaTerm(mid,b);
+    }
+}
+
+std::optional<std::pair<double,double>> DomainOutline::Areas(std::span<const Point> line,Point enter,Point leave) const
+{
+    if (enter==leave || !prefix_.contains(enter) || !prefix_.contains(leave)) return {};
+    const auto contains=[](Point a,Point b,Point p) {
+        const auto u=a-p,v=b-p;
+        return !DirectedAreaTerm(u,v) && u.x*v.x+u.y*v.y<=0;
+    };
+    while (line.size()>1 && !contains(line[0],line[1],enter)) line=line.subspan(1);
+    while (line.size()>1 && !contains(line[line.size()-2],line.back(),leave)) line=line.first(line.size()-1);
+    if (line.size()<2) return {};
+    long long area=prefix_.at(enter)-prefix_.at(leave);
+    auto last=enter;
+    for (std::size_t i=1; i<line.size(); ++i) {
+        const auto next=i+1==line.size() ? leave : line[i];
+        area+=DirectedAreaTerm(last,next);
+        last=next;
+    }
+    if (area<0) area+=area8_;
+    return std::pair{area/8.,(area8_-area)/8.};
+}
+
 std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after)
 {
     std::map<int,std::map<int,int>> crossings;
@@ -295,32 +357,112 @@ std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<cons
     return sweep;
 }
 
-bool RetainsConnectedLayer(const MapDomain& ground,int side,const BoundaryLayerAt& before,
-    const std::map<Point,int>& replacement)
+// Connect pieces of an interrupted outline through the available
+// geometric opening. Interior labels, tiles and ground levels are
+// deliberately absent. Grow only the arc actually needed to join them.
+bool ReconnectRims(const MapDomain& map,RimSet& rims,const RimSet& opening,bool insideOnRight)
 {
-    if (side<0) return true;
-    const auto after=[&](Point at) {
-        const auto change=replacement.find(at);
-        return change==replacement.end() ? before(at) : change->second;
-    };
-    std::set<Point> anchors;
-    bool changed=false;
-    for (const auto& [at,layer] : replacement) {
-        const int prior=before(at);
-        if (prior==layer || (prior!=side && layer!=side)) continue;
-        changed=true;
-        if (layer==side) anchors.insert(at);
-        for (const auto direction : Direction) {
-            const auto near=at+direction;
-            if (ground.Contains(near) && after(near)==side) anchors.insert(near);
+    auto groups=RegionComponents(MapInterior(map,rims));
+    if (groups.size()<2) return !groups.empty();
+    const auto free=MapInterior(map,opening);
+    auto result=rims;
+    while (groups.size()>1) {
+        std::set<Point> starts,ends;
+        for (std::size_t i=0; i<groups.size(); ++i) {
+            auto& tips=i ? ends : starts;
+            for (const auto& ring : OutlineRegionSpans(groups[i],true)) for (auto edge : ring.Edges())
+                if (Covers(free,edge.Low())) tips.insert(edge.high);
+        }
+        if (starts.empty() || ends.empty()) return false;
+        const auto guide=JoinGuideEnds(starts,ends,[&](RimEdge e) {
+            return Covers(free,e.End()) && !Covers(groups.front(),e.End());
+        });
+        if (guide.empty()) return false;
+        std::vector<Point> axis{guide.front().Start()};
+        for (auto e : guide) axis.push_back(e.End());
+        auto strip=OutlineCellRegion(axis,true);
+        result=CombineRegionRims(result,strip,RimOperation::Join,insideOnRight);
+        auto joined=RegionComponents(MapInterior(map,result));
+        if (joined.size()>=groups.size()) throw std::logic_error("guide did not join separate rings");
+        groups=std::move(joined);
+    }
+    rims=std::move(result);
+    return true;
+}
+
+void AppendRims(RimSet& into,RimSet rims)
+{
+    into.insert(into.end(),std::make_move_iterator(rims.begin()),std::make_move_iterator(rims.end()));
+}
+
+RimSides SplitEnvelope(const MapDomain& map,const RimSet& envelope,RimEdge wall)
+{
+    const auto v=wall.Start();
+    std::vector<RegionSpan> before,after;
+    for (auto r : MapInterior(map,envelope)) {
+        if (wall.outward%2==0) (r.y<v.y ? before : after).push_back(r);
+        else {
+            if (r.first<v.x) before.push_back({r.y,r.first,std::min(r.past,v.x)});
+            if (r.past>v.x) after.push_back({r.y,std::max(r.first,v.x),r.past});
         }
     }
-    if (!changed) return true;
-    if (anchors.empty()) return false;
+    if (wall.outward==1 || wall.outward==2) before.swap(after);
+    return {OutlineRegionSpans(before,true),OutlineRegionSpans(after,true)};
+}
+
+std::vector<Point> TakeFootprintComponent(std::set<Point>& remaining)
+{
+    if (remaining.empty()) return {};
+    std::vector<Point> group{*remaining.begin()};
+    remaining.erase(remaining.begin());
+    for (std::size_t i=0; i<group.size(); ++i) for (auto d : Direction) {
+        const auto p=group[i]+d;
+        if (remaining.erase(p)) group.push_back(p);
+    }
+    return group;
+}
+
+std::set<Point> ExposedClearance(const MapDomain& map,std::span<const Point> footprint,int reach,int owner)
+{
+    const auto& held=map.fixtures.All();
+    std::set<Point> seen;
+    std::vector<Point> front;
+    for (auto p : footprint) if (map.Contains(p) && seen.insert(p).second) front.push_back(p);
+    for (int n=0; n<reach && !front.empty(); ++n) {
+        std::vector<Point> next;
+        for (auto p : front) for (auto step : Direction) {
+            const auto q=p+step;
+            if (!map.Contains(q) || !seen.insert(q).second) continue;
+            const auto* mount=held.MountAt(q);
+            if (!held.InUse(q) || bool(mount && mount->onWater)==bool(owner)) next.push_back(q);
+        }
+        front.swap(next);
+    }
+    // Matching seats can carry the same clearance, but the edit
+    // does not own another fixture's supporting face.
+    std::erase_if(seen,[&](Point p) {
+        return held.InUse(p) && std::ranges::find(footprint,p)==footprint.end();
+    });
+    return seen;
+}
+
+bool RetainsConnection(const MapDomain& ground,const RegionContains& inside,
+    const std::set<Point>& sweep,int level)
+{
+    if (sweep.empty()) return true;
+    const auto after=[&](Point p) { return inside(p)!=sweep.contains(p); };
+    std::set<Point> anchors;
+    bool localChange=false;
+    for (auto at : sweep) {
+        localChange|=ground.InsideLocalSize(at,level);
+        if (after(at)) anchors.insert(at);
+        for (auto d : Direction)
+            if (ground.Contains(at+d) && after(at+d)) anchors.insert(at+d);
+    }
+    if (anchors.empty()) return !localChange;
     if (std::ranges::any_of(anchors,[&](Point at) {
-        return std::ranges::none_of(Direction,[&](Point direction) {
-            const auto near=at+direction;
-            return ground.Contains(near) && after(near)==side;
+        return ground.InsideLocalSize(at,level) && std::ranges::none_of(Direction,[&](Point d) {
+            return ground.Contains(at+d) && after(at+d);
         });
     })) return false;
     std::vector<Point> queue(anchors.begin(),anchors.end());
@@ -335,31 +477,79 @@ bool RetainsConnectedLayer(const MapDomain& ground,int side,const BoundaryLayerA
         }
         return id;
     };
+    // Keep the components reaching playable ground together. An
+    // exterior anchor can still lead back in, so flood it until it
+    // either reaches the playable area or is completely exhausted.
     std::size_t components=queue.size();
-    bool retained=std::ranges::any_of(queue,[&](Point at) { return before(at)==side; });
+    std::vector<bool> local(components);
+    bool complete=false;
+    bool retained=std::ranges::any_of(queue,[&](Point at) { return inside(at); });
     for (std::size_t i=0; i<queue.size(); ++i) {
         const auto at=queue[i];
         auto from=root(owner.at(ground.Index(at)));
+        if (ground.InsideLocalSize(at,level)) {
+            if (complete) return false;
+            local[from]=true;
+        }
         for (const auto direction : Direction) {
             const auto near=at+direction;
-            if (!ground.Contains(near) || after(near)!=side) continue;
+            if (!ground.Contains(near) || !after(near)) continue;
             const auto [known,added]=owner.try_emplace(ground.Index(near),from);
             if (added) {
                 ++pending[from];
-                retained|=before(near)==side;
+                retained|=inside(near);
                 queue.push_back(near);
             } else if (const auto other=root(known->second); from!=other) {
                 parent[other]=from;
                 pending[from]+=pending[other];
+                local[from]=local[from] || local[other];
                 --components;
             }
         }
-        if (retained && components==1) return true;
-        // If the smaller side of a cut is fully visited, no other probe
-        // can reach it. Avoid flooding the main lake to prove the same cut.
-        if (--pending[from]==0) return false;
+        if (retained && components==1 && !complete) return true;
+        if (--pending[from]==0) {
+            if (complete && local[from]) return false;
+            complete|=local[from];
+            --components;
+        }
     }
-    return false;
+    return retained || !localChange;
+}
+
+std::pair<RimEdge,RimEdge> ProjectInsertionEnds(const Contour& curve,int station,std::span<const RimEdge> replacement,
+    std::optional<CurveCut> window)
+{
+    const auto& edges=curve.Edges();
+    const int count=static_cast<int>(edges.size());
+    const auto vertex=[&](int i) { return i==count ? edges.back().End() : edges[Station(i,count)].Start(); };
+    // The crossing must remain inside the interval. Moving around a corner
+    // consumes arc length without necessarily advancing along the new chord.
+    auto bounds=window.value_or(curve.closed ? CurveCut{station+1-count,station+count} : CurveCut{0,count});
+    const auto missingArm=[&]() {
+        const auto p=edges[station].high;
+        return std::runtime_error("fixed insertion has no retained arms at ("+std::to_string(p.x)+","
+            +std::to_string(p.y)+") edge "+std::to_string(station)+" of "+std::to_string(count)
+            +(curve.closed ? " closed" : " open"));
+    };
+    // Open terminals must survive a through insertion. Project onto
+    // admissible vertices rather than discarding a valid shorter arm.
+    if (!curve.closed) {
+        if (!station || station+1>=count) throw missingArm();
+        bounds.first=std::max(1,bounds.first);
+        bounds.last=std::min(count-1,bounds.last);
+    }
+    if (bounds.first>station || bounds.last<=station) {
+        const auto p=edges[station].high;
+        throw std::runtime_error("two fixed insertions claim the same original contact at ("+
+            std::to_string(p.x)+","+std::to_string(p.y)+") edge "+std::to_string(station));
+    }
+    const auto& inlet=replacement.front();
+    const auto& outlet=replacement.back();
+    const auto first=NearestAnchor(inlet.Start(),station,bounds.first,-1,vertex,inlet.End()-inlet.Start()).first;
+    const auto past=NearestAnchor(outlet.End(),station+1,bounds.last,1,vertex,outlet.End()-outlet.Start()).first;
+    if (past-first>=count || (!curve.closed && (!first || past==count)))
+        throw missingArm();
+    return {edges[Station(first,count)],edges[Station(past-1,count)]};
 }
 
 std::vector<RimEdge> RimBetweenPorts(RimEdge entry,RimEdge exit,std::span<const Point> vertices)
@@ -446,6 +636,28 @@ std::vector<RimEdge> OffsetNativeGuide(std::span<const RimEdge> guide,Point offs
     return route;
 }
 
+std::size_t ProjectNativeJoint(std::span<const RimEdge> rim,CliffPort port,std::size_t first,std::size_t last)
+{
+    if (first==last) return first;
+    const auto vertex=[&](std::size_t i) { return i ? rim[i-1].End() : rim.front().Start(); };
+    const RimEdge face{port.cell,CliffOutward(port)};
+    return NearestAnchor(face.Start(),static_cast<int>(first),static_cast<int>(last),1,vertex).first;
+}
+
+std::vector<RimEdge> AttachNativeGuide(std::span<const RimEdge> source,Point first,Point last)
+{
+    if (first==last) return {};
+    std::vector<RimEdge> route;
+    if (source.empty()) {
+        JoinCorners(route,first,last,true);
+        return route;
+    }
+    JoinCorners(route,first,source.front().Start(),source.front().outward%2!=0);
+    route.insert(route.end(),source.begin(),source.end());
+    JoinCorners(route,source.back().End(),last,source.back().outward%2==0);
+    return TrimOverlappingJoins(route);
+}
+
 std::vector<RimEdge> RejoinNativeGuide(std::span<const RimEdge> guide,const Contour& reference)
 {
     const auto& old=reference.Edges();
@@ -512,10 +724,25 @@ std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contou
 }
 
 ContourEditor::ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
-    CurveRegionValues* wet,WalkConnectivity* walking)
-    : ground_(ground),contour_(contour),protectedCells_(protectedCells),wet_(wet),rules_(ProfileFor(contour)),walking_(walking)
+    CurveRegionValues* wet,WalkConnectivity* walking,CurveCrossings crossings)
+    : ground_(ground),contour_(contour),protectedCells_(protectedCells),wet_(wet),rules_(ProfileFor(contour)),walking_(walking),
+      crossings_(crossings)
 {
     if (contour.waterRegion && (!wet || wet->empty())) throw std::invalid_argument("shore contour edit requires water region owners");
+    if (std::ranges::none_of(crossings_.lines,[&](const CurveCrossing& line) {
+        return line.owner==contour_.waterRegion;
+    })) crossings_={};
+    TrackContacts(contour.Edges());
+}
+
+// A run can accept several replacements before publishing the whole
+// curve. Only its current contacts can supply a later replacement.
+void ContourEditor::TrackContacts(std::span<const RimEdge> edges)
+{
+    if (crossings_.lines.empty()) return;
+    for (auto edge : edges) if (std::ranges::any_of(crossings_.lines,[&](const CurveCrossing& line) {
+        return line.owner==contour_.waterRegion && line.Touches(edge);
+    })) contacts_.push_back(edge);
 }
 
 int ContourEditor::LayerAt(Point at) const
@@ -531,8 +758,8 @@ bool ContourEditor::CanChange(Point at,int layer) const
         && (protectedCells_.empty() || !protectedCells_[ground_.Index(at)]);
 }
 
-bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,const std::map<Point,int>& clearance,
-    bool keepsNativeRoom)
+bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,RimObstacle clearance,
+    bool keepsNativeRoom,std::span<const RimEdge> perimeter)
 {
     constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
     std::map<int,std::vector<int>> crossings;
@@ -544,24 +771,21 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
     };
     collect(oldEdges);
     collect(newEdges);
+    collect(perimeter);
 
-    // XOR of the old and new boundary fills gives precisely the cells that
-    // change sides. The surface and its directed edges are validated together.
-    std::map<Point,int> changes;
+    // Symmetric difference of the two outlines. Membership in the
+    // sweep changes incidence exactly once. There is no target surface.
+    std::set<Point> sweep;
     for (auto& [y,row] : crossings) {
         std::ranges::sort(row);
         if (row.size()%2) return false;
         for (std::size_t i=0; i<row.size(); i+=2) for (int x=row[i]; x<row[i+1]; ++x) {
             const Point at{x,y};
-            const int original=LayerAt(at);
-            if (!CanChange(at,original)) return false;
-            changes.emplace(at,original==left ? right : left);
+            if (!CanChange(at,LayerAt(at))) return false;
+            sweep.insert(at);
         }
     }
-    const auto layer = [&](Point at) {
-        const auto changed=changes.find(at);
-        return changed==changes.end() ? LayerAt(at) : changed->second;
-    };
+    const auto layer=[&](Point at) { return LayerAt(at)^int(sweep.contains(at)); };
     if (keepsNativeRoom) {
         const auto pinched=[&](Point at,Point axis,auto&& sideAt) {
             const int side=sideAt(at);
@@ -582,16 +806,17 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
             }
             return false;
         };
-        for (const auto& [at,side] : changes) {
+        for (auto at : sweep) {
             if (newPinch(at) || std::ranges::any_of(Direction,[&](Point step) { return newPinch(at+step); })) return false;
         }
     }
     if (std::ranges::any_of(newEdges,[&](const RimEdge& edge) {
         return layer(edge.high)!=right || layer(edge.Low())!=left;
     })) return false;
-    if (!clearance.empty()) {
+    if (!clearance.footprint.empty()) {
         bool improves=false;
-        for (const auto& [at,target] : clearance) {
+        const int target=clearance.side;
+        for (auto at : clearance.footprint) {
             const bool served=LayerAt(at)==target, willServe=layer(at)==target;
             if (served && !willServe) return false;
             improves|=!served && willServe;
@@ -599,13 +824,15 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         if (!improves) return false;
     }
 
-    if (!RetainsConnectedLayer(ground_,rules_.connectedLayer,[&](Point at) { return LayerAt(at); },changes)) return false;
+    if (rules_.connectedLayer>=0 && !RetainsConnection(ground_,[&](Point p) {
+        return LayerAt(p)==rules_.connectedLayer;
+    },sweep,contour_.low)) return false;
 
     const std::set<RimEdge> oldRim(oldEdges.begin(),oldEdges.end()), newRim(newEdges.begin(),newEdges.end());
-    for (const auto& [at,after] : changes) for (int dir=0; dir<4; ++dir) {
+    for (auto at : sweep) for (int dir=0; dir<4; ++dir) {
         const auto next=at+Direction[dir];
         if (!ground_.Contains(next)) continue;
-        const int beforeDifference=LayerAt(at)-LayerAt(next), afterDifference=after-layer(next);
+        const int beforeDifference=LayerAt(at)-LayerAt(next), afterDifference=layer(at)-layer(next);
         if (std::abs(afterDifference)>1) return false;
         if (beforeDifference==afterDifference) continue;
         if (beforeDifference && !oldRim.contains(beforeDifference>0 ? RimEdge{at,dir} : RimEdge{next,dir^2}))
@@ -613,19 +840,27 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         if (afterDifference && !newRim.contains(afterDifference>0 ? RimEdge{at,dir} : RimEdge{next,dir^2}))
             return false;
     }
-    if (walking_ && !changes.empty()) {
+    auto retained=contacts_;
+    if (!crossings_.lines.empty()) {
+        std::erase_if(retained,[&](const RimEdge& e){return oldRim.contains(e);});
+        if (!crossings_.KeepsCrossings(contour_,sweep,[&](const auto& line,Point at) {
+            return LayerAt(at)==line.side && line.Includes(at);
+        },newEdges,retained)) return false;
+    }
+    if (walking_ && !sweep.empty()) {
         WalkConnectivity::Changes proposed,previous;
-        for (const auto& [at,side] : changes) {
-            auto cell=rules_.SurfaceForSide(contour_,side);
-            if (!contour_.waterRegion && wet_ && !wet_->empty()) cell.waterOwner=(*wet_)[ground_.Index(at)];
-            walking_->AddGroundChange(proposed,at,cell);
+        for (auto at : sweep) {
+            const auto side=rules_.SurfaceForSide(contour_,layer(at));
+            const auto owner=!contour_.waterRegion && wet_ && !wet_->empty() ?
+                (*wet_)[ground_.Index(at)] : side.waterOwner;
+            walking_->AddGroundChange(proposed,at,{side.level,owner});
         }
         if (walking_->Accept(proposed,previous)) return false;
     }
-    for (const auto& [at,side] : changes) {
-        if (rules_.heightStep) ground_.EditRegionLevel(at,contour_.low+rules_.heightStep*side);
-        if (contour_.waterRegion) wet_->Set(ground_.Index(at),rules_.SurfaceForSide(contour_,side).waterOwner);
-    }
+    contacts_=std::move(retained);
+    TrackContacts(newEdges);
+    if (rules_.heightStep) ground_.regionLevels_.Exchange(contour_,false,crossings);
+    if (contour_.waterRegion) wet_->Exchange(contour_,true,crossings);
     return true;
 }
 
@@ -635,47 +870,131 @@ static bool HasDiscardableArea(const Contour& contour,std::span<const RimEdge> r
     return area && std::abs(area)<=2*MaximumDiscardedLoopArea && (!contour.waterRegion || area>0);
 }
 
+// Clip a return to the chord along the outside edge of the intersecting
+// cells. Count those cells on either cut, irrespective of travel direction.
+std::vector<Point> SmallCurveReturn(const Contour& curve,std::size_t first,std::size_t last)
+{
+    const auto& edges=curve.Edges();
+    const auto& a=edges.at(first);
+    const auto& b=edges.at(last);
+    if (a.outward!=(b.outward^2)) return {};
+    const auto delta=b.End()-a.Start();
+    if (delta.x && delta.y) return {};
+    std::vector<Point> result;
+    for (int side=0; side<2; ++side,std::swap(first,last)) {
+        if (!curve.closed && first>last) continue;
+        const auto length=(last+edges.size()-first)%edges.size()+1;
+        // A connected patch of n grid cells has at most 2n+2 outside edges.
+        if (length>2*MaximumDiscardedLoopArea+2) continue;
+        std::vector<RimEdge> ring;
+        for (std::size_t k=0; k<length; ++k) ring.push_back(edges[(first+k)%edges.size()]);
+        JoinCorners(ring,ring.back().End(),ring.front().Start(),false);
+        // This is a partial return, not a whole loop to be retired.
+        // Measure either orientation, including the tip of a wet bay.
+        const auto area=TwiceDirectedArea(ring);
+        if (!area || std::abs(area)>2*MaximumDiscardedLoopArea || !Continuous(ring,true)) continue;
+        if (curve.closed && std::abs(TwiceDirectedArea(edges)-area)<=std::abs(area)) continue;
+        const auto swept=SweptArcSides(ring,{});
+        if (!result.empty() && result.size()<=swept.size()) continue;
+        result.clear();
+        for (const auto& [p,layer] : swept) result.push_back(p);
+    }
+    return result;
+}
+
 bool IsDiscardableClosedLoop(const Contour& contour)
 {
     return contour.closed && HasDiscardableArea(contour,contour.Edges());
 }
 
-bool DiscardSmallLoop(const MapDomain& domain,Contour& contour,const std::vector<bool>& protectedCells,
-    WalkConnectivity* walking)
+static bool AppendMapPerimeter(const MapDomain& domain,std::vector<RimEdge>& ring,Point from,Point to,
+    bool clockwise,std::size_t limit)
 {
-    if (contour.Edges().empty()) return false;
-    auto ring=contour.Edges();
-    if (!contour.closed) {
-        // An open tip can enclose a small pocket with the map perimeter.
-        // The perimeter completes its geometry without owning any tiles.
-        if (ring.size()>2*MaximumDiscardedLoopArea) return false;
-        const auto start=ring.front().Start(), finish=ring.back().End();
-        const auto base=ring.size();
-        const auto close=[&](bool clockwise) {
-            auto cursor=finish;
-            while (cursor!=start && ring.size()-base<4*MaximumDiscardedLoopArea) {
-                std::optional<RimEdge> next;
-                for (int d=0; d<4; ++d) {
-                    const auto edge=FromCorner(cursor,d);
-                    const bool inside=domain.Contains(edge.high), outside=domain.Contains(edge.Low());
-                    if ((clockwise && inside && !outside) || (!clockwise && !inside && outside)) {
-                        next=edge;
-                        break;
-                    }
-                }
-                if (!next) break;
-                ring.push_back(*next);
-                cursor=next->End();
+    const auto base=ring.size();
+    auto cursor=from;
+    while (cursor!=to && ring.size()-base<limit) {
+        std::optional<RimEdge> next;
+        for (int d=0; d<4; ++d) {
+            const auto edge=FromCorner(cursor,d);
+            const bool inside=domain.Contains(edge.high), outside=domain.Contains(edge.Low());
+            if ((clockwise && inside && !outside) || (!clockwise && !inside && outside)) {
+                next=edge;
+                break;
             }
-            return cursor==start && HasDiscardableArea(contour,ring);
-        };
-        if (!close(true)) {
-            ring.resize(base);
-            if (!close(false)) return false;
         }
+        if (!next) break;
+        ring.push_back(*next);
+        cursor=next->End();
     }
-    if (!HasDiscardableArea(contour,ring)) return false;
-    const auto sweep=SweptArcSides(ring,{});
+    return cursor==to;
+}
+
+std::optional<std::map<Point,int>> SweptArcSides(const MapDomain& domain,
+    std::span<const RimEdge> before,std::span<const RimEdge> after)
+{
+    if (before.empty() || after.empty()) return {};
+    const Point a=before.front().Start(),b=after.front().Start();
+    const Point c=after.back().End(),d=before.back().End();
+    if ((a==b && c==d) || (a==d && b==c)) return SweptArcSides(before,after);
+    std::vector<RimEdge> closed(after.begin(),after.end());
+    // The two perimeter closures run in opposite endpoint coordinates.
+    // Their signed sum is how far the entry gains on the exit. Both ends
+    // may slide together, but exchanging them inverts the two regions.
+    int gain=0;
+    const auto close=[&](Point from,Point to) {
+        if (from==to) return true;
+        const auto base=closed.size();
+        const auto length=std::abs(to.x-from.x)+std::abs(to.y-from.y);
+        if (AppendMapPerimeter(domain,closed,from,to,true,length)) gain+=length;
+        else {
+            closed.resize(base);
+            if (!AppendMapPerimeter(domain,closed,from,to,false,length)) return false;
+            gain-=length;
+        }
+        return true;
+    };
+    if (!close(a,b) || !close(c,d)) return {};
+    if (gain && a!=d) {
+        std::vector<RimEdge> span;
+        if (AppendMapPerimeter(domain,span,a,d,gain>0,std::abs(gain))) return {};
+    }
+    return SweptArcSides(before,closed);
+}
+
+static bool CloseSmallTip(const MapDomain& domain,std::vector<RimEdge>& ring)
+{
+    // An open tip can enclose a small pocket with the map perimeter.
+    // The perimeter completes its geometry without owning any tiles.
+    if (ring.size()>2*MaximumDiscardedLoopArea) return false;
+    const auto start=ring.front().Start(), finish=ring.back().End();
+    const auto base=ring.size();
+    const auto close=[&](bool clockwise) {
+        return AppendMapPerimeter(domain,ring,finish,start,clockwise,4*MaximumDiscardedLoopArea)
+            && std::abs(TwiceDirectedArea(ring))<=2*MaximumDiscardedLoopArea;
+    };
+    if (!close(true)) {
+        ring.resize(base);
+        if (!close(false)) return false;
+    }
+    return true;
+}
+
+std::optional<Contour> SmallLoopRim(const MapDomain& domain,const Contour& contour)
+{
+    if (contour.Edges().empty()) return {};
+    auto ring=contour.Edges();
+    if (!contour.closed && !CloseSmallTip(domain,ring)) return {};
+    if (!HasDiscardableArea(contour,ring)) return {};
+    return Contour{contour.low,true,std::move(ring),contour.waterRegion,contour.heightStep};
+}
+
+bool DiscardSmallLoop(const MapDomain& domain,Contour& contour,const std::vector<bool>& protectedCells,
+    WalkConnectivity* walking,CurveCrossings crossings)
+{
+    const auto ring=SmallLoopRim(domain,contour);
+    if (!ring) return false;
+    const auto sweep=SweptArcSides(ring->Edges(),{});
+    if (!crossings.Retained(contour,sweep,{})) return false;
     if (sweep.empty() || std::ranges::any_of(sweep,[&](const auto& change) {
         const auto at=change.first;
         return !domain.Contains(at) || (!protectedCells.empty() && protectedCells[domain.Index(at)]);
@@ -1185,15 +1504,22 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
     auto& edges=contour_.edges_;
     if (edges.size()<19) return 0;
     int edited=0;
-    const auto excess=[](std::span<const MapGenMacroTerrain::Reach> reaches) {
+    const auto excess=[](const Contour& curve,std::span<const MapGenMacroTerrain::Reach> reaches) {
         double total=0;
-        for (const auto& reach : reaches)
-            total+=1+reach.length-MapGenMacroTerrain::MaximumSimpleReach;
+        for (const auto& reach : reaches) {
+            // The measured endpoints can shift into adjoining turns.
+            // Use the existing window measure on the offending arc so a
+            // partial edit can improve it before the entire reach breaks.
+            std::vector<RimEdge> arc;
+            for (auto i=reach.first; i<reach.last; ++i)
+                arc.push_back(curve.Edges()[i%curve.Edges().size()]);
+            total+=1+(reach.length-MapGenMacroTerrain::MaximumSimpleReach)*(1+SimplicityPenalty(arc));
+        }
         return total;
     };
     for (;;) {
         const auto reaches=MeasureMacroReaches(contour_);
-        const double before=excess(reaches);
+        const double before=excess(contour_,reaches);
         bool changed=false;
         for (const auto& reach : reaches) {
             const int count=static_cast<int>(edges.size());
@@ -1213,16 +1539,11 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             const auto anchor=edges[center].high;
             const int preferred=CoordinateHash(anchor.x,anchor.y,seed)&1u ? 1 : -1;
             const auto room=[&](Point at) { return CanChange(at,LayerAt(at)); };
-            const auto tryEdit=[&](int begin,int finish,int side,int offset) {
+            const auto tryEdit=[&](int begin,int finish,Point delta,int wave) {
                 const auto source=std::span<const RimEdge>(edges).subspan(begin,finish-begin);
-                const auto chord=source.back().End()-source.front().Start();
-                const auto delta=std::abs(chord.x)>=std::abs(chord.y) ? Point{0,side*offset} : Point{side*offset,0};
-                const bool straight=std::ranges::all_of(source,[&](const RimEdge& edge) {
-                    return edge.outward==source.front().outward;
-                });
-                const auto replacement=straight && offset>=2
-                    ? WaveSection(source,side*offset,CoordinateHash(anchor.x,anchor.y,seed))
-                    : ShiftSection(source,delta,true);
+                const auto replacement=wave
+                    ? WaveSection(source,wave,CoordinateHash(anchor.x,anchor.y,seed))
+                    : TrimOverlappingJoins(ShiftSection(source,delta,true));
                 if (!std::ranges::all_of(replacement,[&](const RimEdge& edge) {
                     const auto normal=Direction[edge.outward];
                     return (!styleWindow || styleWindow(edge)) && room(edge.high) && room(edge.Low())
@@ -1234,7 +1555,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 if (!Continuous(next,contour_.closed)) return false;
                 Contour local=contour_;
                 local.edges_=next;
-                const auto after=excess(MeasureMacroReaches(local));
+                const auto after=excess(local,MeasureMacroReaches(local));
                 if (after>=before-.05) return false;
                 if (!Apply(source,replacement,{},true)) return false;
                 edges=std::move(next);
@@ -1245,20 +1566,64 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             constexpr std::array shortDepths{3,4,2,1};
             const auto widths=broad ? std::span<const int>(broadWidths) : std::span<const int>(shortWidths);
             const auto depths=broad ? std::span<const int>(broadDepths) : std::span<const int>(shortDepths);
-            // A long ledge can be pinched between two other levels at the
-            // midpoint. Keep the same five stations but spread the outer
-            // pair over the reach when the middle lacks lateral room.
+            // A constrained reach may already bend at its midpoint.
+            // Spend the same station slots on its remaining straight runs.
             const auto span=edges[last-1].End()-edges[first].Start();
             const auto n=std::abs(span.x)>std::abs(span.y) ? Point{0,1} : Point{1,0};
-            const bool pinched=!room(anchor+Point{4*n.x,4*n.y}) && !room(anchor-Point{3*n.x,3*n.y});
+            const auto depthLimit=[&](int station,Point step) {
+                const auto& edge=edges[station];
+                int depth=0;
+                while (depth<std::ranges::max(depths)) {
+                    const Point move{step.x*(depth+1),step.y*(depth+1)};
+                    if (!room(edge.high+move) || !room(edge.Low()+move)) break;
+                    ++depth;
+                }
+                return depth;
+            };
+            const bool pinched=depthLimit(center,n)+depthLimit(center,Point{}-n)<2*depths.front();
             const int spread=pinched ? std::max(8,(last-first)/4) : 8;
-            for (const int station : {center,center-4,center+4,center-spread,center+spread}) {
+            std::array stations{center,center-4,center+4,center-spread,center+spread};
+            if (pinched && broad) {
+                // Prefer spans with room for the nominal offset. A single
+                // straight run can have free ends and a constrained middle.
+                const auto open=[&](int i) {
+                    return depthLimit(i,n)>=depths.front() || depthLimit(i,Point{}-n)>=depths.front();
+                };
+                std::vector<std::pair<int,int>> runs;
+                for (int i=first; i<last;) {
+                    int begin=i++;
+                    const bool wide=open(begin);
+                    while (i<last && edges[i].outward==edges[begin].outward && open(i)==wide) ++i;
+                    if (wide && i-begin>=std::ranges::min(widths)) runs.emplace_back(i-begin,(begin+i)/2);
+                }
+                std::ranges::stable_sort(runs,std::greater{},[](const auto& run){return run.first;});
+                for (std::size_t i=0; i<std::min(stations.size(),runs.size()); ++i) stations[i]=runs[i].second;
+            }
+            for (const int station : stations) {
                 if (changed) break;
                 for (const int width : widths) {
                     const int begin=station-width/2, finish=begin+width;
                     if (begin<first+3 || finish>last-3) continue;
+                    const auto source=std::span<const RimEdge>(edges).subspan(begin,width);
+                    const auto chord=source.back().End()-source.front().Start();
+                    const bool straight=std::ranges::all_of(source,[&](const RimEdge& edge) {
+                        return edge.outward==source.front().outward;
+                    });
+                    const auto normal=straight ? Direction[source.front().outward]
+                        : std::abs(chord.x)>=std::abs(chord.y) ? Point{0,1} : Point{1,0};
                     for (const int side : {preferred,-preferred}) {
-                        if (!std::ranges::any_of(depths,[&](int depth) { return tryEdit(begin,finish,side,depth); })) continue;
+                        // Fit the existing offsets to the available faces. A clipped
+                        // crest uses its full width instead of losing its shoulders.
+                        const auto shift=[&](int k) { return Point{normal.x*side*k,normal.y*side*k}; };
+                        const int limit=straight ? depthLimit(station,shift(1)) : std::ranges::max(depths);
+                        if (!limit) continue;
+                        bool capped=false;
+                        if (!std::ranges::any_of(depths,[&](int depth) {
+                            if (depth>=limit && capped) return false;
+                            if (depth>=limit) capped=true;
+                            return tryEdit(begin,finish,shift(std::min(depth,limit)),
+                                straight && depth>=2 && depth<=limit ? side*depth : 0);
+                        })) continue;
                         changed=true;
                         break;
                     }
@@ -1393,66 +1758,160 @@ bool ContourEditor::ConnectCut(std::span<CurveCut> cuts,std::size_t selected,std
     return false;
 }
 
-bool ContourEditor::MakeRoom(std::span<const ClearanceCell> footprint,int reach,bool exact)
+bool ContourEditor::MakeRoom(RimObstacle obstacle,int reach,ContourSweep* sweep)
 {
+    const auto [footprint,side]=obstacle;
+    if (side!=BoundaryProfile::LeftLayer && side!=BoundaryProfile::RightLayer)
+        throw std::invalid_argument("missing directed obstacle side");
     if (footprint.empty() || reach<=0) return false;
-    std::map<Point,int> desired;
+    const bool exact=sweep!=nullptr;
+    auto* fragments=exact && !sweep->owners.empty() ? &sweep->fragments : nullptr;
+    auto* returns=exact ? &sweep->returns : nullptr;
+    auto* exposed=exact ? sweep->exposed : nullptr;
     std::set<Point> conflicts;
-    Point low=footprint.front().at, high=low;
-    for (const auto& cell : footprint) {
-        low={std::min(low.x,cell.at.x),std::min(low.y,cell.at.y)};
-        high={std::max(high.x,cell.at.x),std::max(high.y,cell.at.y)};
-        int target=rules_.EditLayer(contour_,cell.level,cell.waterOwner);
-        if (rules_.heightStep && cell.level>=0)
-            target=std::clamp(target,BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer);
-        if (target!=BoundaryProfile::LeftLayer && target!=BoundaryProfile::RightLayer) continue;
-        desired.emplace(cell.at,target);
-        const int current=LayerAt(cell.at);
-        if (current!=target && CanChange(cell.at,current)) conflicts.insert(cell.at);
+    Point low=footprint.front(), high=low;
+    for (auto p : footprint) {
+        low={std::min(low.x,p.x),std::min(low.y,p.y)};
+        high={std::max(high.x,p.x),std::max(high.y,p.y)};
+        if (LayerAt(p)==(side^1) && CanChange(p,side^1)) conflicts.insert(p);
     }
     if (conflicts.empty()) return false;
     const auto& source=contour_.edges_;
     // Fit the boundary of the requested footprint directly. The proposed
     // edge exchange preserves all outside arcs and the same side identities.
-    std::map<Point,int> edits;
+    std::set<Point> edits;
     for (const auto at : conflicts) {
         const auto closeEnough=[&](Point edge) {
             const auto delta=at-edge;
             return std::abs(delta.x)+std::abs(delta.y)<=reach;
         };
         if (exact || std::ranges::any_of(source,[&](const RimEdge& edge) { return closeEnough(edge.high) || closeEnough(edge.Low()); }))
-            edits.emplace(at,desired.at(at));
+            edits.insert(at);
     }
     if (!edits.empty()) {
-        const auto withClearance=[&](Point at) {
-            const auto change=edits.find(at);
-            return change==edits.end() ? LayerAt(at) : change->second;
-        };
-        const auto between=[](Point at,int direction,int here,int there) -> std::optional<RimEdge> {
-            constexpr int left=BoundaryProfile::LeftLayer,right=BoundaryProfile::RightLayer;
-            if (here==right && there==left) return RimEdge{at,direction};
-            if (here==left && there==right) return RimEdge{at+Direction[direction],direction^2};
-            return {};
-        };
+        // Follow the obstacle perimeter. Cancel the opposite-facing
+        // part of the original arc, retaining every non-contact edge.
+        const std::vector<Point> touched(edits.begin(),edits.end());
+        const bool right=side==BoundaryProfile::RightLayer;
         std::set<RimEdge> erased,added,proposed(source.begin(),source.end());
-        for (const auto& [at,side] : edits) for (int direction=0; direction<4; ++direction) {
-            const auto near=at+Direction[direction];
-            const auto before=between(at,direction,LayerAt(at),LayerAt(near));
-            const auto after=between(at,direction,side,withClearance(near));
-            if (before==after) continue;
-            if (before) erased.insert(*before);
-            if (after) added.insert(*after);
+        for (const auto& rim : OutlineCellRegion(touched,right)) for (auto edge : rim.Edges()) {
+            const auto outside=right ? edge.Low() : edge.high;
+            const int peer=LayerAt(outside);
+            if (peer==side) erased.insert({edge.Low(),edge.outward^2});
+            if (peer==(side^1)) added.insert(edge);
+        }
+        // A common footprint may extend two rims until they touch.
+        // Include the peers that own an actual erased edge. Two open
+        // arcs can exchange tails while keeping all original terminals.
+        // The swept-area check uses all old edges in one transaction.
+        std::vector<RimEdge> combined;
+        if (fragments) for (auto edge : erased) if (!proposed.contains(edge)) {
+            const auto peer=std::ranges::find_if(sweep->owners,[&](const Contour& rim) {
+                return (rim.closed || exposed) && rim.low==contour_.low && rim.heightStep==contour_.heightStep
+                    && rim.waterRegion==contour_.waterRegion && std::ranges::find(rim.Edges(),edge)!=rim.Edges().end();
+            });
+            if (peer==sweep->owners.end()) return false;
+            if (combined.empty()) combined=source;
+            combined.insert(combined.end(),peer->Edges().begin(),peer->Edges().end());
+            proposed.insert(peer->Edges().begin(),peer->Edges().end());
+            sweep->joined.push_back(peer-sweep->owners.begin());
         }
         if (std::ranges::all_of(erased,[&](const RimEdge& edge) { return proposed.contains(edge); })) {
             for (const auto& edge : erased) proposed.erase(edge);
             proposed.insert(added.begin(),added.end());
+            // Zero surviving edges is the limiting case of a through
+            // cut. Only an unbound owner may retire an eligible small
+            // loop, and only when the exchange covers it completely.
+            if (proposed.empty() && fragments && combined.empty()) {
+                auto ring=source;
+                if (!contour_.closed && (!exposed || !CloseSmallTip(ground_,ring))) return false;
+                if (!HasDiscardableArea(contour_,ring)) return false;
+                for (const auto& [p,sweptSide] : SweptArcSides(ring,{}))
+                    if (!edits.contains(p) || sweptSide!=side) return false;
+                const auto hidden=std::span(ring).subspan(source.size());
+                if (!Apply(source,{},obstacle,false,hidden)) return false;
+                for (auto edge : hidden) exposed->push_back({edge.Low(),edge.outward^2});
+                contour_.edges_.clear();
+                return true;
+            }
             auto rims=TryOrderRegionRims({proposed.begin(),proposed.end()});
-            if (rims && rims->size()==1 && rims->front().closed==contour_.closed) {
+            // A through cut can leave a small return on either side of
+            // the curve. Include that tip in the same swept area, before
+            // checking connectivity. Keep the main arc, fixed cells and
+            // every untouched component. An unbound owner can also
+            // absorb a small pocket enclosed entirely by the new sweep.
+            // Such a loop has no original arc to publish as a fragment.
+            if (returns && rims && rims->size()>1) {
+                const auto rank=[](const Contour& c) {
+                    return c.closed ? std::abs(TwiceDirectedArea(c.Edges())) : std::numeric_limits<int>::max();
+                };
+                const auto largest=rank(*std::ranges::max_element(*rims,{},rank));
+                std::erase_if(*rims,[&](const Contour& part) {
+                    const auto& edges=part.Edges();
+                    if (part.closed && (rank(part)>=largest || rank(part)>2*MaximumDiscardedLoopArea)) return false;
+                    const auto fresh=std::ranges::count_if(edges,[&](RimEdge e){return added.contains(e);});
+                    if (!fresh || (!fragments && part.closed && fresh==std::ssize(edges))) return false;
+                    auto ring=edges;
+                    if (!part.closed && (!exposed || !CloseSmallTip(ground_,ring))) return false;
+                    const auto tip=SweptArcSides(ring,{});
+                    for (const auto& [p,sweptSide] : tip) {
+                        if (!ground_.Contains(p) || side!=sweptSide || edits.contains(p)
+                            || LayerAt(p)!=(side^1) || !CanChange(p,side^1)) return false;
+                    }
+                    for (auto e : edges) proposed.erase(e);
+                    for (const auto& [p,sweptSide] : tip) {
+                        returns->push_back(p);
+                        edits.insert(p);
+                    }
+                    return true;
+                });
+            }
+            // A through cut leaves several chains of the same directed
+            // boundary. Retain the open arm (if any) at its original index.
+            // A new loop must contain an old arc, not just the object rim.
+            if (rims && !rims->empty() && (rims->size()==1 || fragments)) {
+                const auto open=std::ranges::count(*rims,false,&Contour::closed);
+                if (open!=int(!contour_.closed) && (!fragments || !exposed)) return false;
+                if (open) std::ranges::iter_swap(rims->begin(),std::ranges::find(*rims,false,&Contour::closed));
                 auto& adjusted=rims->front().edges_;
-                const bool sameEnds=contour_.closed
-                    || (adjusted.front().Start()==source.front().Start() && adjusted.back().End()==source.back().End());
-                if (sameEnds && Apply(source,adjusted,desired)) {
+                // A free end can slide along the map boundary. Close the
+                // swept area with just the exposed sides of this edit.
+                // These sides never become cliff/shore edges or ports.
+                std::vector<RimEdge> perimeter;
+                if (open!=int(!contour_.closed) || (open && (!combined.empty()
+                    || adjusted.front().Start()!=source.front().Start() || adjusted.back().End()!=source.back().End()))) {
+                    if (!exposed) return false;
+                    std::set<Point> ends;
+                    const auto toggle=[&](Point p) { if (!ends.erase(p)) ends.insert(p); };
+                    const auto endsOf=[&](const Contour& arc) {
+                        if (arc.closed) return;
+                        toggle(arc.Edges().front().Start());
+                        toggle(arc.Edges().back().End());
+                    };
+                    endsOf(contour_);
+                    for (auto peer : sweep->joined) endsOf(sweep->owners[peer]);
+                    for (const auto& part : *rims) endsOf(part);
+                    for (auto p : edits) for (int d=0; d<4; ++d) {
+                        if (ground_.Contains(p+Direction[d])) continue;
+                        const RimEdge edge{p,d};
+                        toggle(edge.Start());
+                        toggle(edge.End());
+                        perimeter.push_back(side==BoundaryProfile::RightLayer ? edge : RimEdge{edge.Low(),d^2});
+                    }
+                    if (!ends.empty()) return false;
+                }
+                const bool retained=rims->size()==1 || std::ranges::all_of(*rims,[&](const Contour& rim) {
+                    return std::ranges::any_of(rim.Edges(),[&](const RimEdge& e){ return !added.contains(e); });
+                });
+                const std::vector<RimEdge> complete(proposed.begin(),proposed.end());
+                if (retained && Apply(combined.empty() ? source : combined,complete,obstacle,false,perimeter)) {
+                    if (fragments) for (auto peer : sweep->joined) sweep->owners[peer].edges_.clear();
+                    if (exposed) exposed->insert(exposed->end(),perimeter.begin(),perimeter.end());
+                    contour_.closed=rims->front().closed;
                     contour_.edges_=std::move(adjusted);
+                    for (std::size_t i=1; i<rims->size(); ++i)
+                        fragments->emplace_back(contour_.low,(*rims)[i].closed,std::move((*rims)[i].edges_),
+                            contour_.waterRegion,contour_.heightStep);
                     return true;
                 }
             }
@@ -1482,7 +1941,7 @@ bool ContourEditor::MakeRoom(std::span<const ClearanceCell> footprint,int reach,
             if (!contour_.closed) complete.insert(complete.end(),source.begin(),source.begin()+first);
             complete.insert(complete.end(),moved.begin(),moved.end());
             for (int i=past; i<(contour_.closed ? first+count : count); ++i) complete.push_back(edge(i));
-            if (!Continuous(complete,contour_.closed) || !Apply(section,moved,desired)) continue;
+            if (!Continuous(complete,contour_.closed) || !Apply(section,moved,obstacle)) continue;
             contour_.edges_=std::move(complete);
             return true;
         }
@@ -1490,84 +1949,199 @@ bool ContourEditor::MakeRoom(std::span<const ClearanceCell> footprint,int reach,
     return false;
 }
 
-FootprintAvoidance AvoidCurveFootprint(HeightField& source,std::span<Contour> original,
+// Expose a strip running along the map perimeter. The two ends
+// become independent open sockets. A single point of contact is
+// already an ordinary exit and leaves the curve unchanged.
+void ExposeBoundaryContacts(const MapDomain& map,std::span<const Contour> rims,
+    const std::vector<bool>& locked,std::span<const CurveFootprint> cells,CurveFootprints& seams)
+{
+    std::set<Point> retained;
+    for (const auto& group : {cells,std::span<const CurveFootprint>(seams)})
+        for (const auto& area : group) retained.insert(area.body.begin(),area.body.end());
+    for (std::size_t id=0; id<rims.size(); ++id) for (int side : {BoundaryProfile::RightLayer,BoundaryProfile::LeftLayer}) {
+        const auto& rim=rims[id];
+        const auto& profile=ProfileFor(rim);
+        const auto current=profile.SurfaceForSide(rim,side);
+        std::map<Point,RimEdge> interval;
+        std::set<Point> contacts;
+        const auto flush=[&] {
+            if (contacts.size()>1)
+                for (const auto& [p,edge] : interval) {
+                    ContactArea(seams,{id,side^1,ArcAnchor::Through,edge}).push_back(p);
+                    retained.insert(p);
+                }
+            interval.clear();
+            contacts.clear();
+        };
+        for (auto edge : rim.Edges()) {
+            const auto at=side ? edge.high : edge.Low();
+            if (!map.Contains(at) || map.InsideLocalSize(at,current.level)
+                || (!locked.empty() && locked[map.Index(at)]) || retained.contains(at)
+                || std::ranges::all_of(Direction,[&](Point d) { return map.Contains(at+d); })) {
+                flush();continue;
+            }
+            interval.try_emplace(at,edge);
+            for (const auto v : {edge.Start(),edge.End()})
+                for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}})
+                    if (!map.Contains(v+d)) contacts.insert(v);
+        }
+        flush();
+    }
+}
+
+std::set<std::size_t> MapEnds(std::span<const Contour> rims)
+{
+    std::set<std::size_t> ends;
+    for (std::size_t i=0; i<rims.size(); ++i) ends.insert(i);
+    return ends;
+}
+
+FootprintAvoidance AvoidCurveFootprint(HeightField& source,std::vector<Contour>& original,
     std::span<const Point> cells,const std::vector<bool>& protectedCells,CurveRegionValues* water)
 {
-    FootprintAvoidance result;
-    if (cells.empty() || original.empty()) return result;
-    auto ground=source;
-    std::vector<Contour> contours(original.begin(),original.end());
-    auto owners=water ? *water : CurveRegionValues{};
-    auto* wet=water ? &owners : nullptr;
-    using Surface=std::pair<int,int>; // elevation, region owner
-    using Exchange=std::pair<Surface,Surface>; // retained and displaced sides
-    const auto surface=[&](Point p) -> Surface {
-        return {ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0};
-    };
-    const auto fixed=[&](Point p) {
-        return !protectedCells.empty() && protectedCells.at(ground.Index(p));
-    };
-    std::map<Exchange,std::vector<std::pair<std::size_t,int>>> rims;
-    for (std::size_t id=0; id<contours.size(); ++id) {
-        const auto& contour=contours[id];
-        const auto side=[&](int layer) -> Surface {
-            const auto value=ProfileFor(contour).SurfaceForSide(contour,layer);
-            return {value.level,value.waterOwner};
-        };
-        for (int layer : {BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer})
-            rims[{side(layer),side(layer^1)}].emplace_back(id,layer);
-    }
+    const CurveFootprint object{{cells.begin(),cells.end()}};
+    return AvoidObstacles(source,original,std::span(&object,1),protectedCells,water);
+}
 
-    // Label an object once on the original geometry. Exact reservations
-    // take precedence. Distinct anchor planes cannot be merged.
-    std::set<Point> remaining;
-    std::set<Point> blocked;
-    for (auto p : cells) if (ground.Contains(p)) remaining.insert(p);
-    std::map<Point,Surface> objects;
-    while (!remaining.empty()) {
-        std::vector<Point> group{*remaining.begin()};
-        remaining.erase(remaining.begin());
-        std::map<Surface,int> support;
-        std::set<Surface> anchors;
-        for (std::size_t i=0; i<group.size(); ++i) {
-            const auto p=group[i];
-            ++support[surface(p)];
-            if (fixed(p)) anchors.insert(surface(p));
-            for (auto offset : Direction) if (remaining.erase(p+offset)) group.push_back(p+offset);
-        }
-        if (anchors.size()>1) {
-            // An immovable cut runs through this object. Reject this
-            // component before it can ask a neighbouring tier to move.
-            for (auto p : group) if (fixed(p)) {
-                blocked.insert(p);
-                result.lockedDepth.emplace(p,0);
+// The two arms of a bend can belong to the same ring. Only a
+// continuous run of original faces adjacent to the sweep and rooted
+// at a supplied edge travels with it. Another run is a facing arm,
+// even if the two local normals meet at a corner.
+using ContactFace=std::pair<Point,Point>;
+static std::set<ContactFace> RootedFaces(const MapDomain& domain,const Contour& rim,bool right,
+    const std::set<RimEdge>& roots,const std::set<Point>& strip)
+{
+    std::set<Point> near;
+    for (auto p : strip) VisitClearanceVicinity(domain,p,[&](Point q){ near.insert(q); },1);
+    const auto& edges=rim.Edges();
+    const auto count=std::ssize(edges);
+    std::set<ContactFace> rooted;
+    const auto include=[&](RimEdge e) {
+        const auto outer=right ? e.Low() : e.high;
+        return near.contains(outer) && rooted.emplace(outer,right ? e.high : e.Low()).second;
+    };
+    for (std::ptrdiff_t i=0; i<count; ++i) if (roots.contains(edges[i]) && include(edges[i])) {
+        for (int step : {-1,1}) {
+            auto j=i;
+            for (;;) {
+                j+=step;
+                if (rim.closed) j=(j+count)%count;
+                else if (j<0 || j>=count) break;
+                if (!include(edges[j])) break;
             }
-            continue;
         }
-        const auto side=anchors.empty() ?
-            std::ranges::max_element(support,{},[](const auto& s){return s.second;})->first : *anchors.begin();
-        for (auto p : group) objects.emplace(p,side);
     }
+    return rooted;
+}
 
-    // A swept cell needs two distinct native faces on the next terrace.
-    // Propagate that requirement before moving its parent. Each directed
-    // side/cell enters the work list only once, irrespective of rim order.
-    const auto vicinity=[&](Point p,auto visit) {
-        constexpr int faces=2;
-        for (int y=-faces; y<=faces; ++y) for (int x=-faces; x<=faces; ++x) {
-            const auto q=p+Point{x,y};
-            if (std::abs(x)+std::abs(y)<=faces && ground.Contains(q)) visit(q);
+namespace
+{
+using RimCell=std::pair<std::size_t,Point>;
+
+// Only a cut through a connected passage carries its original section.
+// Each crossing carries its local width with the part of the footprint
+// beyond the other rim. A narrow neck must not shrink a wider reach.
+// Additional width stops at independent seats, other layers and locks.
+template<class Across,class Free,class Move>
+void CarrySweptSection(const MapDomain& ground,std::map<RimCell,int>& depths,
+    const std::map<RimCell,int>& contact,std::span<const RimCell> transferred,int level,Across across,Free isFree,Move move)
+{
+    if (contact.empty() || transferred.empty()) return;
+    std::set<RimCell> moved(transferred.begin(),transferred.end());
+    for (const auto& [seed,widthAtStart] : contact) {
+        const auto [id,start]=seed;
+        if (!depths.erase(seed)) continue;
+        std::set<Point> cut;
+        std::vector<Point> cells{start};
+        std::vector<std::pair<Point,int>> front{{start,widthAtStart}};
+        for (std::size_t i=0; i<cells.size(); ++i) {
+            const auto p=cells[i];
+            cut.insert(p);
+            if (auto edge=contact.find({id,p}); p!=start && edge!=contact.end())
+                front.emplace_back(p,edge->second);
+            for (auto d : Direction) if (depths.erase({id,p+d})) cells.push_back(p+d);
         }
-    };
-    // Crossings are between surfaces, not heights. Entering an island
-    // changes owner first, even when both banks have the same elevation.
-    std::map<Surface,std::map<Surface,Surface>> towards;
-    const auto nextSide=[&](Surface from,Surface target) -> std::optional<Surface> {
+        if (RetainsConnection(ground,across,cut,level)) continue;
+        const auto original=front.size();
+        for (std::size_t i=0; i<front.size(); ++i) for (auto d : Direction) {
+            const auto [p,width]=front[i];
+            const auto q=p+d;
+            if (moved.erase({id,q})) front.emplace_back(q,width);
+        }
+        if (front.size()==original) continue;
+        std::map<Point,int> reached;
+        for (const auto& [p,width] : front) reached.emplace(p,width);
+        for (std::size_t i=0; i<front.size(); ++i) {
+            const auto [p,width]=front[i];
+            for (auto d : Direction) {
+                const auto q=p+d;
+                if (!ground.Contains(q) || !isFree(q)) continue;
+                auto [it,fresh]=reached.emplace(q,width-1);
+                if (!fresh && it->second>=width-1) continue;
+                it->second=width-1;
+                if (fresh) move(start,q);
+                if (width>1) front.emplace_back(q,width-1);
+            }
+        }
+    }
+}
+
+// Within the two native faces, both arms of a turn (or the
+// intermediate cell on a straight run) must be tested locally.
+// A remote adjacency of the same two surfaces cannot bridge a gap.
+template<class Pass>
+static bool AdjacentFaces(const MapDomain& ground,Point p,Point q,Pass pass)
+{
+    const auto d=q-p;
+    return std::abs(d.x)+std::abs(d.y)<=1 || std::ranges::any_of(Direction,[&](Point step) {
+        const auto mid=p+step,delta=mid-q;
+        return std::abs(delta.x)+std::abs(delta.y)==1 && ground.Contains(mid) && pass(mid);
+    });
+}
+
+// Adjacencies are arcs in the incident-region graph. Coordinates are
+// used only in the spatial index of bodies and in each arc's swept area.
+struct Incident {
+    std::size_t curve;
+    int side;
+    auto operator<=>(const Incident&) const = default;
+};
+
+struct ArcDependencies {
+    using Exchange=std::pair<Incident,Incident>;
+    using Claim=std::pair<Exchange,Point>;
+    std::map<Exchange,std::vector<std::pair<std::size_t,int>>> rims;
+    std::set<Point> blocked;
+    std::vector<Incident> anchors;
+    std::map<Point,std::size_t> objects;
+    std::set<Point> onSeam;
+    std::map<Incident,std::map<Incident,Incident>> towards;
+    std::map<Exchange,std::map<Point,int>> claims;
+    std::map<Claim,std::set<Claim>> depends;
+    std::map<Exchange,std::set<Point>> attached;
+
+    // Collapse coincident incidents for traversal. The concrete curve
+    // and its root edge are kept separately for each attached interval.
+    std::map<std::pair<int,int>,Incident> incidents;
+
+    Incident Region(BoundarySurfaceCell value) const {
+        const auto it=incidents.find({value.level,value.waterOwner});
+        return it==incidents.end() ? Incident{std::size_t(-1),-1} : it->second;
+    }
+    Incident AnchorAt(Point p) const { return anchors[objects.at(p)]; }
+
+    void Collect(const HeightField& ground,std::span<const Contour> contours,std::span<const CurveFootprint> cells,
+        const std::vector<bool>& protectedCells,const CurveRegionValues* wet,std::span<const CurveFootprint> faces,
+        FootprintAvoidance& result,bool restoreWidth,const std::set<std::size_t>& freeMapEnds={});
+    FootprintAvoidance Apply(HeightField& source,std::span<Contour> original,
+        std::span<const CurveFootprint> cells,const std::vector<bool>& protectedCells,CurveRegionValues* water,
+        std::span<const CurveFootprint> faces,std::vector<Contour>* owner,const std::set<std::size_t>& freeMapEnds);
+    std::optional<Incident> NextSide(Incident from,Incident target) {
         if (from==target) return {};
         auto [field,fresh]=towards.try_emplace(target);
         auto& next=field->second;
         if (fresh) {
-            std::vector<Surface> wave{target};
+            std::vector<Incident> wave{target};
             next.emplace(target,target);
             for (std::size_t i=0; i<wave.size(); ++i) {
                 const auto at=wave[i];
@@ -1578,64 +2152,559 @@ FootprintAvoidance AvoidCurveFootprint(HeightField& source,std::span<Contour> or
         const auto step=next.find(from);
         if (step==next.end()) return {};
         return step->second;
+    }
+};
+
+void ArcDependencies::Collect(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& protectedCells,const CurveRegionValues* wet,
+    std::span<const CurveFootprint> faces,FootprintAvoidance& result,bool restoreWidth,
+    const std::set<std::size_t>& freeMapEnds)
+{
+    const auto incidentAt=[&](Point p) {
+        return Region({ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0});
     };
-    std::map<Exchange,std::map<Point,int>> claims;
-    std::map<Exchange,std::set<Exchange>> depends;
+    const auto fixed=[&](Point p) {
+        return !protectedCells.empty() && protectedCells.at(ground.Index(p));
+    };
+    std::set<Incident> connected;
+    std::set<Exchange> exposed,aprons;
+    for (std::size_t id=0; id<contours.size(); ++id) {
+        const auto& contour=contours[id];
+        const auto side=[&](int layer) -> Incident {
+            const auto value=ProfileFor(contour).SurfaceForSide(contour,layer);
+            return incidents.try_emplace({value.level,value.waterOwner},Incident{id,layer}).first->second;
+        };
+        const auto& profile=ProfileFor(contour);
+        const Exchange outward{side(BoundaryProfile::RightLayer),side(BoundaryProfile::LeftLayer)};
+        if (profile.keepsExposedFootClear) exposed.insert(outward);
+        if (profile.needsFlatApron) aprons.insert(outward);
+        const int retained=profile.connectedLayer;
+        if (retained>=0) connected.insert(side(retained));
+        for (int layer : {BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer})
+            rims[{side(layer),side(layer^1)}].emplace_back(id,layer);
+    }
+
+    const auto& physical=ground.fixtures.All();
+    const auto resolve=[&](std::size_t id,int side) {
+        if (id>=contours.size() || (side!=BoundaryProfile::LeftLayer && side!=BoundaryProfile::RightLayer))
+            throw std::logic_error("invalid curve contact");
+        return Region(ProfileFor(contours[id]).SurfaceForSide(contours[id],side));
+    };
+    std::set<Point> loose;
+    const auto index=[&](std::span<const Point> body,Incident anchor,const ArcAnchor* contact=nullptr) {
+        const auto object=anchors.size();
+        anchors.push_back(anchor);
+        for (auto p : body) if (ground.Contains(p)) {
+            const auto [it,fresh]=objects.emplace(p,object);
+            if (!fresh && anchors[it->second]!=anchor) blocked.insert(p);
+            const bool frame=physical.body.contains(p) && !(contact && contact->sockets
+                && ground.fixtures.Obstacles().OwnsFrame(p,*contact->sockets));
+            if ((fixed(p) || frame) && incidentAt(p)!=anchor) {
+                blocked.insert(p);
+                result.lockedDepth.emplace(p,0);
+            }
+        }
+    };
+    const auto add=[&](std::span<const CurveFootprint> group,bool seam) {
+        for (const auto& object : group) {
+            for (auto p : object.body) if (ground.Contains(p)) {
+                if (seam) onSeam.insert(p);
+                else onSeam.erase(p);
+                if (!object.anchor) loose.insert(p);
+            }
+            if (object.anchor) index(object.body,resolve(object.anchor->curve,object.anchor->side),seam ? &*object.anchor : nullptr);
+        }
+    };
+    add(faces,true);
+    add(cells,false);
+    if (!blocked.empty()) {
+        result.blocked.assign(blocked.begin(),blocked.end());
+        return;
+    }
+
+    // A free object can move to either side. It has one incident
+    // region even if its original outline crosses several guides.
+    while (!loose.empty()) {
+        const auto group=TakeFootprintComponent(loose);
+        std::map<Incident,int> support;
+        std::set<Incident> pinned;
+        for (auto p : group) {
+            ++support[incidentAt(p)];
+            if (objects.contains(p)) pinned.insert(AnchorAt(p));
+            else if (fixed(p) || physical.body.contains(p)) pinned.insert(incidentAt(p));
+        }
+        if (pinned.size()>1) {
+            bool exact=false;
+            for (auto p : group) if (fixed(p) || physical.body.contains(p) || objects.contains(p)) {
+                blocked.insert(p);
+                result.lockedDepth.emplace(p,0);
+                exact|=objects.contains(p);
+            }
+            if (exact) {
+                result.blocked.assign(blocked.begin(),blocked.end());
+                return;
+            }
+            continue;
+        }
+        const auto rank=[&](const auto& item) {
+            const auto ref=item.first;
+            if (ref.curve>=contours.size()) return std::tuple{item.second,0,0};
+            const auto& rim=contours[ref.curve];
+            const auto region=ProfileFor(rim).SurfaceForSide(rim,ref.side);
+            return std::tuple{item.second,-region.level,-region.waterOwner};
+        };
+        index(group,pinned.empty() ? std::ranges::max_element(support,{},rank)->first : *pinned.begin());
+    }
+    // A swept cell needs two distinct native faces on the next terrace.
+    // Propagate that requirement before moving its parent. Each directed
+    // side/cell enters the work list only once, irrespective of rim order.
+    // Crossings are between surfaces, not heights. Entering an island
+    // changes owner first, even when both banks have the same elevation.
+    std::map<Point,Exchange> directed;
+    const auto orientation=[&](const ArcAnchor& arc) -> Exchange {
+        return {resolve(arc.curve,arc.side),resolve(arc.curve,arc.side^1)};
+    };
+    for (const auto& face : faces) if (face.anchor && face.anchor->kind==ArcAnchor::Through) {
+        const auto arc=orientation(*face.anchor);
+        for (auto p : face.body) if (onSeam.contains(p)) directed.emplace(p,arc);
+    }
     std::set<Exchange> pending;
-    const auto claim=[&](Point p,Surface want,int depth,const Exchange* parent) {
-        const auto old=surface(p);
-        if (old==want) return;
-        if (parent && nextSide(parent->first,old)!=want) return;
-        const auto next=nextSide(want,old);
+    const auto claim=[&](Point p,Incident want,int depth,const Claim* parent,bool ordered=false) {
+        const auto old=incidentAt(p);
+        if (old==want || (parent && old==parent->first.first)) return;
+        // A neighbouring sweep has no authority to extend its
+        // return over an already seated face on another interface.
+        if (parent && (physical.InUse(p) || (onSeam.contains(p) && AnchorAt(p)==old))) return;
+        if (parent && !ordered && NextSide(parent->first.first,old)!=want) {
+            // A graph of surface values loses location. When this
+            // sweep actually reaches the next rim, its two faces take
+            // precedence over any shortcut on a distant part of the map.
+            const auto from=parent->second;
+            if (incidentAt(from)!=want || !rims.contains({want,old})) return;
+            if (!AdjacentFaces(ground,from,p,[&](Point q){return incidentAt(q)==want || incidentAt(q)==old;})) return;
+        }
+        const auto arc=directed.find(p);
+        const auto next=arc!=directed.end() && arc->second.first==want ?
+            std::optional(arc->second.second) : NextSide(want,old);
         if (!next) return;
         const Exchange change{want,*next};
-        if (parent) depends[*parent].insert(change);
+        if (parent) depends[*parent].emplace(change,p);
         if (claims[change].emplace(p,depth).second) pending.insert(change);
     };
-    // Resolve overlapping clearance requests on the original geometry,
-    // including requests already satisfied. Each side keeps its nearest
-    // row. On a bisector leave the existing surface in place.
-    struct Nearest { int distance; Surface side; };
+    // Distance to rigid bodies. A bisector shared by independent
+    // incidents is outside both footprints and keeps its original arc.
+    struct Nearest { int distance; std::optional<std::size_t> object; };
     std::map<Point,Nearest> nearest;
-    for (const auto& [p,z] : objects) vicinity(p,[&](Point q) {
+    const auto incidentOf=[&](Point p) {
+        const auto& entry=nearest.at(p);
+        return entry.object ? anchors[*entry.object] : incidentAt(p);
+    };
+    for (const auto& [p,object] : objects) VisitClearanceVicinity(ground,p,[&](Point q) {
+        if (onSeam.contains(p) && p!=q) return;
         const auto delta=p-q;
         const int distance=std::abs(delta.x)+std::abs(delta.y);
-        auto [it,fresh]=nearest.try_emplace(q,Nearest{distance,z});
+        auto [it,fresh]=nearest.try_emplace(q,Nearest{distance,object});
         auto& best=it->second;
-        if (distance<best.distance) best={distance,z};
-        else if (!fresh && distance==best.distance && z!=best.side) best.side=surface(q);
+        if (distance<best.distance) best={distance,object};
+        else if (!fresh && distance==best.distance && anchors[object]!=incidentOf(q)) best.object.reset();
     });
-    for (const auto& [p,request] : nearest) claim(p,request.side,0,nullptr);
-    std::map<Exchange,std::set<Point>> attached;
-    while (!pending.empty()) {
-        std::set<Exchange> wave;
-        wave.swap(pending);
-        for (const auto& sides : wave) {
-            const auto& requests=claims.at(sides);
-            auto& reached=attached[sides];
-            std::vector<Point> front;
-            const auto attach=[&](Point p) {
-                const auto request=requests.find(p);
-                if (request==requests.end()) return;
-                // A cell can be swept by several tiers. The lock belongs
-                // to the boundary touching its original surface.
-                if (fixed(p) && surface(p)==sides.second) {
-                    result.lockedDepth.emplace(p,request->second);
-                    return;
+    // A fixed contact already owns its incident arm. This also covers
+    // a named endpoint in the reach of a different object's clearance.
+    // Do not require clients to duplicate it as a second seam request.
+    for (auto& [p,entry] : nearest)
+        if (entry.distance && fixed(p) && connected.contains(incidentAt(p))) entry.object.reset();
+    const auto stays=[&](Point q,Incident side) {
+        const auto it=nearest.find(q);
+        return ground.Contains(q) && incidentAt(q)==side && (it==nearest.end() || incidentOf(q)==side);
+    };
+    // On a diagonal boundary adjacent remaining faces share only one
+    // in-map neighbour. Keep that face in the outside row of the sweep.
+    for (auto& [p,request] : nearest) {
+        if (request.distance<2) continue;
+        const auto side=incidentAt(p);
+        if (side==incidentOf(p) || !connected.contains(side)) continue;
+        for (int i=0; i<4; ++i) {
+            const auto a=Direction[i],b=Direction[(i+1)%4];
+            if (!ground.Contains(p+a+b) && stays(p+a,side) && stays(p+b,side)) request.object.reset();
+        }
+    }
+    std::set<std::pair<Point,Incident>> retainedFaces;
+    // A fixed face of a connected layer must retain a neighbour.
+    // An outer clearance cell may supply that connection only if it
+    // already joins the untouched side and leaves the other native
+    // face between it and the occupied cells.
+    for (const auto& [p,entry] : nearest) {
+        if (!fixed(p)) continue;
+        const auto side=incidentAt(p);
+        if (!connected.contains(side)) continue;
+        if (std::ranges::any_of(Direction,[&](Point d) {return stays(p+d,side);})) continue;
+        for (auto d : Direction) {
+            const auto q=p+d;
+            auto it=nearest.find(q);
+            if (it==nearest.end() || it->second.distance<2) continue;
+            if (incidentAt(q)!=side) {
+                // A peer may supply this face in an earlier wave.
+                // Do not transfer it back to the incoming rim.
+                retainedFaces.emplace(q,side);
+                continue;
+            }
+            if (std::ranges::none_of(Direction,[&](Point v) {return q+v!=p && stays(q+v,side);})) continue;
+            it->second.object.reset();
+            break;
+        }
+    }
+    // A flat approach, like a seam, may extend beyond a narrow
+    // intermediate layer. Keep the supplied opposite face throughout
+    // the part of its clearance owned by this approach.
+    for (const auto& c : cells) if (c.anchor && c.anchor->kind==ArcAnchor::Through) {
+        const auto arc=orientation(*c.anchor);
+        for (auto p : c.body) if (objects.contains(p)) VisitClearanceVicinity(ground,p,[&](Point q) {
+            if (incidentOf(q)==arc.first) directed.emplace(q,arc);
+        });
+    }
+    for (const auto& [p,request] : nearest) if (request.object) claim(p,anchors[*request.object],0,nullptr);
+    std::map<Point,std::set<Claim>> intermediate;
+    const auto propagate=[&]() {
+        while (!pending.empty()) {
+            std::set<Exchange> wave;
+            wave.swap(pending);
+            for (const auto& sides : wave) {
+                const auto& requests=claims.at(sides);
+                auto& reached=attached[sides];
+                std::vector<Point> front;
+                const auto attach=[&](Point p) {
+                    const auto request=requests.find(p);
+                    if (request==requests.end()) return;
+                    // A cell can be swept by several tiers. The lock belongs
+                    // to the boundary touching its original surface.
+                    if (fixed(p) && incidentAt(p)==sides.second) {
+                        result.lockedDepth.emplace(p,request->second);
+                        return;
+                    }
+                    if (reached.insert(p).second) front.push_back(p);
+                };
+                for (auto [id,side] : rims.at(sides)) for (const auto& edge : contours[id].Edges())
+                    attach(side==BoundaryProfile::LeftLayer ? edge.high : edge.Low());
+                for (auto p : reached) for (auto d : Direction) attach(p+d);
+                for (std::size_t i=0; i<front.size(); ++i) {
+                    const auto p=front[i];
+                    for (auto d : Direction) attach(p+d);
+                    const auto arc=directed.find(p);
+                    const bool ordered=arc!=directed.end() && arc->second==sides;
+                    const Claim current{sides,p};
+                    VisitClearanceVicinity(ground,p,[&](Point q) {
+                        if (incidentAt(q)==sides.second) intermediate[q].insert(current);
+                        else claim(q,sides.second,requests.at(p)+1,&current,ordered);
+                    });
+                    // A front wall has an exposed frame on the displaced
+                    // side of the rim. An apron cannot touch that frame.
+                    // Project the same two faces from the frame itself.
+                    if (!aprons.empty() && exposed.contains(sides))
+                        for (int dir=0; dir<4; ++dir) if (CliffSide(dir)==1)
+                            VisitClearanceVicinity(ground,p+Direction[dir],[&](Point q) {
+                                const auto delta=q-p;
+                                if (std::abs(delta.x)+std::abs(delta.y)>2 && aprons.contains({sides.second,incidentAt(q)}))
+                                    claim(q,sides.second,requests.at(p)+1,&current,ordered);
+                            });
                 }
-                if (reached.insert(p).second) front.push_back(p);
+            }
+        }
+    };
+    // Each displaced rim can expose another row of the same local
+    // interface. Complete those directed contacts before the opposite
+    // sweeps. A shorter adjacency on a remote rim cannot move them.
+    while (!pending.empty()) {
+        propagate();
+        for (const auto& [parent,children] : depends) for (const auto& child : children) {
+            const auto& sides=parent.first;
+            const auto& [outer,q]=child;
+            const auto want=nearest.find(q);
+            if (outer.first!=sides.second || want==nearest.end() || incidentOf(q)!=sides.first
+                || directed.contains(q) || !attached.contains(outer) || !attached.at(outer).contains(q)) continue;
+            const Exchange direct{sides.first,incidentAt(q)};
+            if (attached.contains(direct) && attached.at(direct).contains(q)) continue;
+            directed.emplace(q,sides);
+            if (claims[sides].emplace(q,0).second) pending.insert(sides);
+        }
+    }
+    // Distinct rims can face each other across the same surface. A
+    // sweep towards the opposite rim must keep both native faces in
+    // the corridor. Its dependent exchange runs in reverse, so it
+    // cannot be inferred from a shortest path between surface values.
+    std::map<Exchange,std::set<RimCell>> sweeps;
+    std::set<RimCell> coincident;
+    std::map<RimCell,RimEdge> directedOrigin;
+    const auto datum=[&](Incident incident) {
+        const auto& rim=contours[incident.curve];
+        return ProfileFor(rim).SurfaceForSide(rim,incident.side).level;
+    };
+    const auto assign=[&](std::size_t source,Point p,Incident side) {
+        const Exchange sides{side,incidentAt(p)};
+        if (side==sides.second) coincident.emplace(source,p);
+        const auto layer=rims.find(sides);
+        if (layer!=rims.end() && std::ranges::any_of(layer->second,[&](auto v) { return v.first==source; }))
+            sweeps[sides].emplace(source,p);
+    };
+    std::set<Point> unbound;
+    const auto trace=[&](const CurveFootprint& object,bool seam) {
+        if (!object.anchor || object.anchor->kind==ArcAnchor::Region) {
+            if (!seam) unbound.insert(object.body.begin(),object.body.end());
+            return;
+        }
+        const auto& arc=*object.anchor;
+        const auto side=resolve(arc.curve,arc.side);
+        const auto carry=[&](Point p) {
+            if (!seam && incidentOf(p)!=side) return;
+            assign(arc.curve,p,side);
+            if (arc.root) directedOrigin.emplace(RimCell{arc.curve,p},*arc.root);
+        };
+        for (auto p : object.body) if (ground.Contains(p)) {
+            if (seam) carry(p);
+            else VisitClearanceVicinity(ground,p,carry);
+        }
+    };
+    for (const auto& f : faces) trace(f,true);
+    for (const auto& c : cells) trace(c,false);
+    // A footprint can reach both banks of a connected passage.
+    // Trace each contiguous cut independently. A distant bend or an
+    // outlet of the same owner cannot provide its incoming face.
+    for (const auto& [sides,points] : attached) {
+        const auto [want,other]=sides;
+        if (!connected.contains(other)) continue;
+        auto unreached=points;
+        while (!unreached.empty()) {
+            const auto group=TakeFootprintComponent(unreached);
+            std::set<Point> cut;
+            for (auto p : group) if (incidentAt(p)==other) cut.insert(p);
+            // Disjoint sides of the same footprint can close both
+            // exits of a passage. Neither may rely on the water or land
+            // that the other is about to displace.
+            const auto staysConnected=[&](Point q) {
+                return int(incidentAt(q)==other && (!points.contains(q) || cut.contains(q)));
             };
-            for (auto [id,side] : rims.at(sides)) for (const auto& edge : contours[id].Edges())
-                attach(side==BoundaryProfile::LeftLayer ? edge.high : edge.Low());
-            for (auto p : reached) for (auto d : Direction) attach(p+d);
-            for (std::size_t i=0; i<front.size(); ++i) {
-                const auto p=front[i];
-                for (auto d : Direction) attach(p+d);
-                vicinity(p,[&](Point q) { claim(q,sides.second,requests.at(p)+1,&sides); });
+            if (cut.empty() || RetainsConnection(ground,staysConnected,cut,datum(other))) continue;
+            // An exposed tip carries its own arc. Leave the other
+            // end free to slide along the same map opening.
+            bool exposedEnd=false;
+            for (auto [id,side] : rims.at(sides)) {
+                const auto& rim=contours[id];
+                if (!freeMapEnds.contains(id) || rim.closed || rim.Edges().empty()) continue;
+                for (auto edge : {rim.Edges().front(),rim.Edges().back()}) {
+                    const auto at=side ? edge.Low() : edge.high;
+                    if (fixed(at) || (nearest.contains(at) && incidentOf(at)!=want)) continue;
+                    if (!cut.contains(at) && std::ranges::none_of(Direction,[&](Point d) {
+                        const auto p=at+d;
+                        return cut.contains(p) && std::ranges::any_of(Direction,[&](Point v){return !ground.Contains(p+v);});
+                    })) continue;
+                    exposedEnd=true;
+                    directedOrigin.emplace(RimCell{id,at},edge);
+                    claim(at,want,0,nullptr);
+                    auto& strip=sweeps[sides];
+                    strip.emplace(id,at);
+                    for (auto p : group) strip.emplace(id,p);
+                    for (const auto& [p,request] : nearest) if (incidentOf(p)==want && incidentAt(p)==want)
+                        coincident.emplace(id,p);
+                }
+            }
+            if (exposedEnd) continue;
+            // For an ordinary seat the incident edge with the nearest
+            // supporting face supplies its root. Keep named roots first.
+            std::optional<std::tuple<bool,int,RimEdge,std::size_t>> anchor;
+            for (auto [id,side] : rims.at(sides)) for (auto edge : contours[id].Edges()) {
+                const auto out=side ? edge.Low() : edge.high;
+                if (!cut.contains(out)) continue;
+                const auto near=nearest.find(side ? edge.high : edge.Low());
+                if (near==nearest.end() || incidentOf(side ? edge.high : edge.Low())!=want) continue;
+                bool touches=false;
+                VisitClearanceVicinity(ground,out,[&](Point q) {touches|=unbound.contains(q);});
+                if (!touches) continue;
+                const auto key=std::tuple{!sweeps[sides].contains({id,out}),near->second.distance,edge,id};
+                if (!anchor || key<*anchor) anchor=key;
+            }
+            if (!anchor) continue;
+            const auto [fresh,distance,root,id]=*anchor;
+            for (auto p : cut) {
+                sweeps[sides].emplace(id,p);
+                directedOrigin.emplace(RimCell{id,p},root);
+                VisitClearanceVicinity(ground,p,[&](Point q) {
+                    if (stays(q,want) && nearest.contains(q)) coincident.emplace(id,q);
+                });
             }
         }
     }
+    // At a displaced intermediate layer the source is the rim
+    // touching that layer on the inside of the moving patch.
+    for (const auto& [sides,points] : attached) {
+        const auto [inside,outside]=sides;
+        for (auto [id,side] : rims.at(sides)) for (auto edge : contours[id].Edges()) {
+            const bool right=side==BoundaryProfile::RightLayer;
+            const auto p=right ? edge.Low() : edge.high;
+            if (!points.contains(p) || !claims.at(sides).at(p)) continue;
+            const auto q=right ? edge.high : edge.Low();
+            for (const auto& [parent,front] : attached)
+                if (parent.second==inside && parent.first!=outside && front.contains(q)) {
+                    sweeps[sides].emplace(id,p);
+                    break;
+                }
+        }
+    }
+    for (const auto& [sides,strip] : sweeps) {
+        const auto [want,other]=sides;
+        std::vector<RimCell> transferred;
+        std::map<RimCell,int> depth,span;
+        const auto displace=[&](std::size_t source,Point from,Point p) {
+            // Like every other induced move, a far arm stops at
+            // existing structure. A missing contact remains an error.
+            if (physical.InUse(p)) return;
+            if (auto it=nearest.find(p); it!=nearest.end() && incidentOf(p)!=other
+                && !coincident.contains({source,p}) && !intermediate.contains(p)) return;
+            depends[{sides,from}].emplace(Exchange{other,want},p);
+            claim(p,other,1,nullptr);
+            // The other rim can already have the requested surface.
+            // Once it recedes the incoming rim must actually reach p.
+            bool follows=coincident.erase({source,p})!=0;
+            if (auto layer=intermediate.find(p); layer!=intermediate.end())
+                for (const auto& parent : layer->second) if (parent.first.first!=other) {
+                    depends[parent].emplace(sides,p);
+                    follows=true;
+                }
+            if (follows && !retainedFaces.contains({p,other}) && !claims[sides].contains(p)) {
+                transferred.emplace_back(source,p);
+                claims[sides].emplace(p,0);
+                pending.insert(sides);
+            }
+        };
+        // Only a sweep attached to the incoming edge can push a peer.
+        // A pocket on the far side of the object has its own rim and
+        // may disappear, even when the two surfaces have equal values.
+        std::vector<RimCell> incoming;
+        auto detached=strip;
+        auto secondary=attached[sides];
+        const auto join=[&](std::size_t id,Point p,int distance=1) {
+            if (detached.erase({id,p})) {
+                secondary.erase(p);
+                incoming.emplace_back(id,p);
+                depth.emplace(RimCell{id,p},distance);
+            }
+        };
+        std::map<std::size_t,std::set<RimEdge>> roots;
+        for (auto cell : strip) if (auto it=directedOrigin.find(cell); it!=directedOrigin.end())
+            roots[cell.first].insert(it->second);
+        std::map<std::size_t,std::set<ContactFace>> rooted;
+        for (auto [id,side] : rims.at(sides)) if (roots.contains(id)) {
+            std::set<Point> points;
+            for (auto [ownerId,p] : strip) if (ownerId==id) points.insert(p);
+            rooted[id]=RootedFaces(ground,contours[id],side==BoundaryProfile::RightLayer,roots.at(id),points);
+        }
+        std::multimap<Point,RimCell> facing;
+        for (auto [id,side] : rims.at(sides)) for (auto edge : contours[id].Edges()) {
+            const bool right=side==BoundaryProfile::RightLayer;
+            const auto outside=right ? edge.Low() : edge.high;
+            const auto inside=right ? edge.high : edge.Low();
+            const auto arm=rooted.find(id);
+            // A separate pocket on the same datum is not swept from
+            // this attachment. Only the continuous incoming part can
+            // ask the opposite arm to move.
+            if (arm==rooted.end() || arm->second.empty() || arm->second.contains({outside,inside}))
+                join(id,outside);
+            facing.emplace(outside,RimCell{id,inside});
+        }
+        for (std::size_t i=0; i<incoming.size(); ++i) {
+            const auto [id,p]=incoming[i];
+            const int width=depth.at(incoming[i]);
+            for (auto d : Direction) {
+                const auto q=p+d;
+                if (secondary.contains(q) && claims.at(sides).at(q)) detached.emplace(id,q);
+                join(id,q,width+1);
+            }
+            // Approach a peer through the common outside. A cell at a
+            // narrow neck may also be a face of a hole on the other side.
+            VisitClearanceVicinity(ground,p,[&](Point q) {
+                const auto [first,past]=facing.equal_range(q);
+                for (auto it=first; it!=past; ++it) {
+                    const auto [peer,inside]=it->second;
+                    if (peer==id) {
+                        const auto arm=rooted.find(id);
+                        if (arm==rooted.end() || arm->second.empty() || arm->second.contains({q,inside})) continue;
+                    }
+                    if (q==p) span.emplace(RimCell{id,p},width);
+                    displace(id,p,inside);
+                    if (q==p) for (auto step : Direction) {
+                        const auto next=inside+step;
+                        if (ground.Contains(next) && incidentAt(next)==want) displace(id,p,next);
+                    }
+                }
+            },1);
+        }
+        // Keep both native faces at a third surface. Restoring optional
+        // width must never move that surface. A required transfer can
+        // only move its unbound part.
+        const auto allowsTransfer=[&](Point p,bool required) {
+            bool clear=true;
+            VisitClearanceVicinity(ground,p,[&](Point q) {
+                if (incidentAt(q)!=want && incidentAt(q)!=other && (!required || fixed(q))) clear=false;
+            });
+            return clear;
+        };
+        // Follow only the contiguous part of the displaced side. The
+        // requested sockets can extend past the old edge of that rim.
+        for (std::size_t i=0; i<transferred.size(); ++i) {
+            const auto [id,p]=transferred[i];
+            VisitClearanceVicinity(ground,p,[&](Point q) {
+                if (incidentAt(q)!=want || (!nearest.contains(q) && !allowsTransfer(q,true))) return;
+                if (!AdjacentFaces(ground,p,q,[&](Point mid){return incidentAt(mid)==want;})) return;
+                displace(id,p,q);
+            });
+        }
+        if (restoreWidth) CarrySweptSection(ground,depth,span,transferred,datum(other),
+            [&](Point p) { return int(incidentAt(p)==other); },
+            [&](Point p) {
+                if (incidentAt(p)!=want || fixed(p) || nearest.contains(p)) return false;
+                return allowsTransfer(p,false);
+            },
+            [&](Point from,Point p) {
+                depends[{sides,from}].emplace(Exchange{other,want},p);
+                claim(p,other,1,nullptr);
+            });
+        // At the outside of a turn the projected arm may meet a
+        // third layer. Keep the common neighbour of its two faces
+        // with the arm when the inside corner belongs to the sweep.
+        const Exchange reverse{other,want};
+        if (connected.contains(other) && claims.contains(reverse)) {
+            const auto staysOutside=[&](Point q) {
+                return ground.Contains(q) && !claims[sides].contains(q)
+                    && (incidentAt(q)==other || claims.at(reverse).contains(q));
+            };
+            for (const auto& [id,p] : transferred) for (int k=0; k<4; ++k) {
+                const auto a=Direction[k],b=Direction[(k+1)%4],q=p+a+b;
+                if (!ground.Contains(q) || incidentAt(q)==other || incidentAt(q)==want
+                    || nearest.contains(q) || fixed(q) || !rims.contains({want,incidentAt(q)})
+                    || !staysOutside(p+a) || !staysOutside(p+b)) continue;
+                const auto [it,inserted]=directed.emplace(q,reverse);
+                if (!inserted && it->second!=reverse) continue;
+                depends[{sides,p}].emplace(reverse,q);
+                claim(q,other,1,nullptr);
+            }
+        }
+    }
+    propagate();
+}
 
+FootprintAvoidance ArcDependencies::Apply(HeightField& source,std::span<Contour> original,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& protectedCells,CurveRegionValues* water,
+    std::span<const CurveFootprint> faces,std::vector<Contour>* owner,const std::set<std::size_t>& freeMapEnds)
+{
+    FootprintAvoidance result;
+    if ((cells.empty() && faces.empty()) || original.empty()) return result;
+    Collect(source,original,cells,protectedCells,water,faces,result,/*restoreWidth=*/true,freeMapEnds);
+    if (!result.blocked.empty()) return result;
+    auto ground=source;
+    std::vector<Contour> contours(original.begin(),original.end());
+    auto owners=water ? *water : CurveRegionValues{};
+    auto* wet=water ? &owners : nullptr;
+    const auto incidentAt=[&](Point p) {
+        return Region({ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0});
+    };
     // Conflicting anchor groups were excluded before propagation. A lock
     // reached through a neighbouring rim vetoes the joint edit before it starts.
     if (result.lockedDepth.size()>blocked.size()) {
@@ -1643,97 +2712,267 @@ FootprintAvoidance AvoidCurveFootprint(HeightField& source,std::span<Contour> or
         return result;
     }
 
+    // Already satisfied faces take no part in the exchange.
+    // Keep them visible to the editor as well. A return enclosed
+    // by a neighbouring cut may contain a required low or high row.
+    auto retained=protectedCells;
+    retained.resize(std::size_t(ground.Extent())*ground.Extent());
+    for (const auto& [p,object] : objects)
+        if (incidentAt(p)==anchors[object]) retained[ground.Index(p)]=true;
+
     // Exchange only contiguous patches actually attached to this rim.
     // A different island on the same datum cannot consume the request.
-    std::vector<Exchange> order;
-    std::set<Exchange> visited;
-    const auto schedule=[&](const auto& self,Exchange sides) -> void {
-        if (!visited.insert(sides).second) return;
-        for (const auto& child : depends[sides]) self(self,child);
-        order.push_back(sides);
+    // Two distant corridors can require opposite movements on the
+    // same pair of surfaces. Dependencies belong to connected patches,
+    // not to a map-wide pair of elevations.
+    std::map<Claim,std::size_t> component;
+    std::vector<std::vector<Claim>> patches;
+    for (const auto& [sides,points] : attached) for (auto p : points) {
+        const auto id=patches.size();
+        if (!component.emplace(Claim{sides,p},id).second) continue;
+        auto& patch=patches.emplace_back();
+        patch.emplace_back(sides,p);
+        for (std::size_t i=0; i<patch.size(); ++i) for (auto d : Direction) {
+            const auto q=patch[i].second+d;
+            if (points.contains(q) && component.emplace(Claim{sides,q},id).second) patch.emplace_back(sides,q);
+        }
+    }
+    std::vector<int> depth(patches.size(),-1);
+    const auto schedule=[&](const auto& self,std::size_t id) -> int {
+        if (depth[id]>=0) return depth[id];
+        depth[id]=0;
+        for (const auto& at : patches[id]) if (auto it=depends.find(at); it!=depends.end())
+            for (const auto& child : it->second) if (auto next=component.find(child); next!=component.end())
+                depth[id]=std::max(depth[id],1+self(self,next->second));
+        return depth[id];
     };
-    for (const auto& [sides,points] : claims) schedule(schedule,sides);
-    for (const auto& sides : order) {
+    std::map<int,std::map<Exchange,std::vector<Point>>> waves;
+    for (std::size_t id=0; id<patches.size(); ++id)
+        for (const auto& [sides,p] : patches[id]) waves[schedule(schedule,id)][sides].push_back(p);
+    for (const auto& [rank,wave] : waves) for (const auto& [sides,patchCells] : wave) {
         const auto [want,other]=sides;
         const auto& points=claims.at(sides);
         std::set<Point> available;
-        for (auto p : attached[sides]) if (surface(p)==other) {
+        for (auto p : patchCells) if (incidentAt(p)==other) {
             bool clear=true;
-            vicinity(p,[&](Point q) {
-                const auto near=surface(q);
-                if (near!=other && nextSide(want,near)==other) clear=false;
+            VisitClearanceVicinity(ground,p,[&](Point q) {
+                const auto near=incidentAt(q);
+                if (near!=other && NextSide(want,near)==other &&
+                    AdjacentFaces(ground,p,q,[&](Point mid){return incidentAt(mid)==other || incidentAt(mid)==near;}))
+                    clear=false;
             });
             if (clear) available.insert(p);
         }
         if (available.empty()) continue;
-        for (auto [id,side] : rims.at(sides)) {
-            auto& contour=contours[id];
+        auto& group=rims.at(sides);
+        // An exposed arm keeps both of its ends when a closed peer joins.
+        if (owner) std::ranges::stable_partition(group,[&](auto entry){return !contours[entry.first].closed;});
+        for (std::size_t k=0; k<group.size(); ++k) {
+            const auto [id,side]=group[k];
             std::vector<Point> seeds;
-            for (const auto& edge : contour.Edges()) {
+            for (const auto& edge : contours[id].Edges()) {
                 const auto p=side==BoundaryProfile::LeftLayer ? edge.high : edge.Low();
                 if (available.contains(p)) seeds.push_back(p);
             }
             for (const auto seed : seeds) {
                 if (!available.erase(seed)) continue;
-                std::vector<ClearanceCell> patch{{seed,want.first,want.second}};
+                std::vector<Point> patch{seed};
                 for (std::size_t i=0; i<patch.size(); ++i) for (auto offset : Direction) {
-                    const auto p=patch[i].at+offset;
-                    if (available.erase(p)) patch.push_back({p,want.first,want.second});
+                    const auto p=patch[i]+offset;
+                    if (available.erase(p)) patch.push_back(p);
                 }
-                if (!ContourEditor(ground,contour,protectedCells,wet).MakeRoom(patch,CliffPortApproach,true)) continue;
-                for (const auto& cell : patch) result.moved.push_back({id,cell.at,points.at(cell.at)});
+                ContourSweep sweep;
+                const auto root=[&](std::size_t i) { return i<original.size() ? i : result.splitFrom[i-original.size()]; };
+                const auto parent=root(id);
+                if (owner) sweep.owners=contours;
+                if (freeMapEnds.contains(parent) && (owner || !contours[id].closed))
+                    sweep.exposed=&result.perimeter[id];
+                if (!ContourEditor(ground,contours[id],retained,wet).MakeRoom({patch,side},CliffPortApproach,&sweep)) continue;
+                for (auto p : sweep.returns) result.moved.push_back({id,p,points.at(seed)});
+                for (auto p : patch) result.moved.push_back({id,p,points.at(p)});
+                for (auto peer : sweep.joined) if (root(peer)!=parent) result.joined.emplace_back(parent,root(peer));
+                if (sweep.fragments.empty() && sweep.joined.empty()) continue;
+                for (auto& rim : sweep.fragments) {
+                    group.emplace_back(contours.size(),side);
+                    rims.at({other,want}).emplace_back(contours.size(),side^1);
+                    result.splitFrom.push_back(parent);
+                    contours.push_back(std::move(rim));
+                }
+                // The remaining seeds now belong to different chains.
+                // Rebuild their membership from the surviving edges.
+                group.emplace_back(id,side);
+                break;
             }
         }
     }
     const auto excluded=blocked.size();
-    for (const auto& [p,want] : objects) if (surface(p)!=want) blocked.insert(p);
+    for (const auto& [p,object] : objects) if (incidentAt(p)!=anchors[object]) blocked.insert(p);
     for (const auto& contour : contours) for (const auto& edge : contour.Edges())
-        for (auto p : {edge.high,edge.Low()}) if (objects.contains(p)) blocked.insert(p);
+        for (auto p : {edge.high,edge.Low()}) if (objects.contains(p) && !onSeam.contains(p)) blocked.insert(p);
     result.blocked.assign(blocked.begin(),blocked.end());
-    if (blocked.size()!=excluded) result.moved.clear();
+    if (blocked.size()!=excluded) {
+        result.moved.clear();
+        result.splitFrom.clear();
+        result.joined.clear();
+        result.perimeter.clear();
+    }
     else if (!result.moved.empty()) {
         source=std::move(ground);
         if (water) *water=std::move(owners);
-        for (std::size_t i=0; i<original.size(); ++i) original[i]=std::move(contours[i]);
+        if (owner) {
+            // Keep input IDs stable during propagation and in the audit.
+            // Compact only at the unbound transaction boundary.
+            for (std::size_t i=0; i<contours.size(); ++i)
+                if (contours[i].Edges().empty() && (i>=original.size() || !original[i].Edges().empty()))
+                    result.retired.push_back(i);
+            for (auto i=result.retired.rbegin(); i!=result.retired.rend(); ++i)
+                contours.erase(contours.begin()+*i);
+            *owner=std::move(contours);
+        }
+        else std::move(contours.begin(),contours.end(),original.begin());
+    }
+    return result;
+}
+}
+
+CurveFootprints DisplacedArcs(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveFootprint> cells,const CurveRegionValues* wet,std::span<const CurveFootprint> faces)
+{
+    ArcDependencies plan;
+    FootprintAvoidance conflicts;
+    plan.Collect(ground,contours,cells,{},wet,faces,conflicts,/*restoreWidth=*/false);
+    CurveFootprints shifted;
+    for (const auto& [sides,points] : plan.attached) {
+        if (points.empty()) continue;
+        const auto& depth=plan.claims.at(sides);
+        std::vector<Point> body;
+        for (auto p : points) if (depth.at(p)>0) body.push_back(p);
+        if (body.empty()) continue;
+        const auto [curve,side]=plan.rims.at(sides).front();
+        shifted.push_back({std::move(body),ArcAnchor{curve,side,ArcAnchor::Region}});
+    }
+    return shifted;
+}
+
+FootprintAvoidance AvoidObstacles(HeightField& ground,std::vector<Contour>& contours,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& locked,CurveRegionValues* wet,
+    std::span<const CurveFootprint> faces,const std::set<std::size_t>& freeMapEnds)
+{
+    return ArcDependencies{}.Apply(ground,contours,cells,locked,wet,faces,&contours,freeMapEnds);
+}
+
+FootprintAvoidance AvoidObstacles(HeightField& ground,std::span<Contour> contours,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& locked,CurveRegionValues* wet,
+    std::span<const CurveFootprint> faces,const std::set<std::size_t>& freeMapEnds)
+{
+    return ArcDependencies{}.Apply(ground,contours,cells,locked,wet,faces,nullptr,freeMapEnds);
+}
+
+ArcAnchor CrossingArm(std::span<const Contour> rims,std::size_t index,std::size_t edge,Point contact,ArcAnchor::Kind kind)
+{
+    const auto root=rims[index].Edges().at(edge);
+    if (root.high!=contact && root.Low()!=contact) throw std::logic_error("contact is not incident to its crossing");
+    return {index,root.high==contact ? BoundaryProfile::RightLayer : BoundaryProfile::LeftLayer,kind,root};
+}
+
+std::optional<ArcAnchor> FindArm(std::span<const Contour> rims,RimEdge edge,int side)
+{
+    for (std::size_t i=0; i<rims.size(); ++i) {
+        const auto& edges=rims[i].Edges();
+        if (std::ranges::find(edges,edge)!=edges.end()) return ArcAnchor{i,side,ArcAnchor::Arm,edge};
+    }
+    return {};
+}
+
+CurveFootprints ReachCrossing(std::span<const Contour> rims,ArcAnchor source,
+    std::span<const std::vector<Point>> lines,const RegionContains& inside,const RegionContains& free)
+{
+    if (std::ranges::all_of(lines,[&](const auto& line){return std::ranges::any_of(line,inside);})) return {};
+    std::set<Point> available,starts;
+    for (const auto& line : lines) for (auto p : line)
+        if (!inside(p) && free(p)) available.insert(p);
+    // A region can have several arms. Bind a displacement to the actual
+    // edge entering this footprint, even across a cut in the original rim.
+    const auto& rim=rims[source.curve];
+    const auto region=ProfileFor(rim).SurfaceForSide(rim,source.side);
+    std::map<std::pair<Point,Point>,ArcAnchor> entrances;
+    for (std::size_t i=0; i<rims.size(); ++i) for (int side : {0,1}) {
+        const auto& arc=rims[i];
+        if (ProfileFor(arc).SurfaceForSide(arc,side)!=region) continue;
+        for (auto e : arc.Edges()) {
+            const auto from=side ? e.high : e.Low(), to=side ? e.Low() : e.high;
+            if (!available.contains(to) || !inside(from)) continue;
+            starts.insert(from);
+            entrances.emplace(std::pair{from,to},ArcAnchor{i,side,ArcAnchor::Arm,e});
+        }
+    }
+    CurveFootprints result;
+    std::set<Point> joined;
+    for (const auto& line : lines) {
+        std::set<Point> ends;
+        if (std::ranges::any_of(line,[&](Point p){return inside(p) || joined.contains(p);})) continue;
+        for (auto p : line) if (available.contains(p)) ends.insert(p);
+        if (ends.empty()) continue;
+        const auto guide=JoinGuideEnds(starts,ends,[&](RimEdge e) {
+            return available.contains(e.End()) &&
+                (!starts.contains(e.Start()) || entrances.contains({e.Start(),e.End()}));
+        });
+        if (guide.empty()) continue;
+        const auto& first=guide.front();
+        auto& body=ContactArea(result,entrances.at({first.Start(),first.End()}));
+        for (auto e : guide) if (joined.insert(e.End()).second) body.push_back(e.End());
     }
     return result;
 }
 
-void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<const ClearanceCell> footprint,
+std::vector<Point>& ContactArea(CurveFootprints& areas,ArcAnchor contact)
+{
+    const auto it=std::ranges::find(areas,contact,&CurveFootprint::anchor);
+    if (it!=areas.end()) return it->body;
+    return areas.emplace_back(CurveFootprint{{},contact}).body;
+}
+
+void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<const CurveFootprint> footprint,
     const std::vector<bool>& protectedCells,int reach,std::optional<std::size_t> boundContour,CurveRegionValues* wet,
     WalkConnectivity* walking)
 {
-    std::vector<ClearanceCell> rising,falling;
-    for (const auto& cell : footprint) {
-        if (cell.level<0 || !ground.Contains(cell.at)) continue;
-        const int current=ground.Level(cell.at);
-        if (current<cell.level) rising.push_back(cell);
-        if (current>cell.level) falling.push_back(cell);
-    }
+    // The complete landing belongs to one real incident arm. Each
+    // intervening contour bends around that same outline on its own tier.
     std::vector<std::size_t> layers;
-    for (std::size_t id=0; id<contours.size(); ++id) if (id!=boundContour) {
-        if (ProfileFor(contours[id]).heightStep) {
-            if (!rising.empty() || !falling.empty()) layers.push_back(id);
-        } else ContourEditor(ground,contours[id],protectedCells,wet,walking).MakeRoom(footprint,reach);
-    }
-    std::stable_sort(layers.begin(),layers.end(),[&](auto a,auto b) { return contours[a].low<contours[b].low; });
-    // Each layer serves the portion of a clearance request within its two
-    // planes. Raising starts at the floor; lowering starts at the summit.
-    const auto move=[&](std::span<const ClearanceCell> request,auto&& order) {
-        if (request.empty()) return;
-        auto locked=protectedCells;
-        locked.resize(static_cast<std::size_t>(ground.Extent())*ground.Extent());
-        for (const auto& cell : footprint)
-            if (ground.Contains(cell.at) && ground.Level(cell.at)==cell.level) locked[ground.Index(cell.at)]=true;
-        for (const auto id : order)
-            ContourEditor(ground,contours[id],locked,wet,walking).MakeRoom(request,reach);
+    for (std::size_t i=0; i<contours.size(); ++i) if (i!=boundContour) layers.push_back(i);
+    std::ranges::stable_sort(layers,{},[&](auto i){return contours[i].low;});
+    const auto follow=[&](auto&& order,int side) {
+        for (auto id : order) {
+            const auto& rim=contours[id];
+            const auto& profile=ProfileFor(rim);
+            std::vector<Point> obstacles;
+            for (const auto& area : footprint) {
+                if (!area.anchor || area.anchor->curve>=contours.size())
+                    throw std::logic_error("landing without a directed incident");
+                const auto& support=contours[area.anchor->curve];
+                const auto face=ProfileFor(support).SurfaceForSide(support,area.anchor->side);
+                const int relative=profile.heightStep ? int(face.level>rim.low) :
+                    profile.SurfaceLayer(rim,face);
+                if (relative!=side) continue;
+                obstacles.insert(obstacles.end(),area.body.begin(),area.body.end());
+                // In a stack, the next boundary supports the whole
+                // contact, including the exposed side of its perimeter.
+                if (!boundContour || !profile.heightStep) continue;
+                const int step=ProfileFor(contours[*boundContour]).heightStep;
+                if (!step || (side ? face.level-step<=rim.low : face.level+step>rim.low)) continue;
+                for (auto p : area.body) for (auto d : Direction)
+                    if (ground.Contains(p+d)) obstacles.push_back(p+d);
+            }
+            if (!obstacles.empty())
+                ContourEditor(ground,contours[id],protectedCells,wet,walking).MakeRoom({obstacles,side},reach);
+        }
     };
-    move(rising,layers);
-    move(falling,layers | std::views::reverse);
+    follow(layers,BoundaryProfile::RightLayer);
+    follow(layers | std::views::reverse,BoundaryProfile::LeftLayer);
 }
 
 void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std::vector<bool>& protectedCells,
-    CurveRegionValues& wet,WalkConnectivity* walking)
+    CurveRegionValues& wet,WalkConnectivity* walking,CurveCrossings crossings)
 {
     constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
     struct Contact { RimEdge before,after; };
@@ -1748,22 +2987,24 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
         const auto& first=contours[owner];
         const auto& firstProfile=ProfileFor(first);
         const int line=edge.high.x*normal.x+edge.high.y*normal.y;
-        const auto shared=firstProfile.SurfaceForSide(first,left);
-        const auto addContact=[&](RimEdge peer,int otherSide,int extraRoom) {
+        const auto addContact=[&](RimEdge peer,int side,int otherSide) {
             const auto target=faces.find(peer);
-            if (target==faces.end() || target->second==owner || (otherSide==left && target->second<owner)) return;
+            if (target==faces.end() || (target->second==owner && side!=right)) return;
+            if (side==otherSide && std::pair{target->second,peer}<std::pair{owner,edge}) return;
             const auto& second=contours[target->second];
             const auto& secondProfile=ProfileFor(second);
-            if (firstProfile.family!=secondProfile.family || shared!=secondProfile.SurfaceForSide(second,otherSide)) return;
-            corridors[{owner,target->second,edge.outward,line,otherSide,extraRoom}].push_back({edge,peer});
+            if (firstProfile.family!=secondProfile.family ||
+                firstProfile.SurfaceForSide(first,side)!=secondProfile.SurfaceForSide(second,otherSide)) return;
+            corridors[{owner,target->second,edge.outward,line,side,otherSide}].push_back({edge,peer});
         };
-        addContact({edge.high+normal+normal,edge.outward^2},left,1);
-        // One cell cannot hold both native sides. Two cells can,
-        // with no intervening flat required on the shared terrace.
-        addContact({edge.high+normal,edge.outward},right,1);
+        // Two opposite sockets sharing their own station cannot both
+        // be occupied, even on the returning arm of a single curve.
+        addContact({edge.high,edge.outward^2},right,right);
+        addContact({edge.high+normal+normal,edge.outward^2},left,left);
+        addContact({edge.high+normal,edge.outward},left,right);
     }
     for (auto& [key,contacts] : corridors) {
-        const auto [firstOwner,secondOwner,outward,line,secondSide,extraRoom]=key;
+        const auto [firstOwner,secondOwner,outward,line,firstSide,secondSide]=key;
         constexpr std::size_t minimumLength=2;
         if (contacts.size()<minimumLength) continue;
         const auto station=[](const Contact& contact) { return contact.before.high; };
@@ -1779,23 +3020,19 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
             const auto section=std::span(contacts).subspan(first,past-first);
             for (bool moveLater : {true,false}) {
                 auto& contour=contours[moveLater ? secondOwner : firstOwner];
-                const int side=moveLater ? secondSide : left;
-                const auto shared=ProfileFor(contour).SurfaceForSide(contour,side);
-                std::vector<ClearanceCell> requested;
+                const int side=moveLater ? secondSide : firstSide;
+                std::vector<Point> requested;
                 for (const auto& contact : section) {
                     const auto [before,after]=contact;
                     if (std::ranges::find(contours[firstOwner].Edges(),before)==contours[firstOwner].Edges().end()
                         || std::ranges::find(contours[secondOwner].Edges(),after)==contours[secondOwner].Edges().end()) break;
                     const auto edge=moveLater ? after : before;
-                    const auto step=Direction[edge.outward^(side==left ? 2 : 0)];
-                    Point moved=side==left ? edge.high : edge.Low();
-                    for (int offset=0; offset<extraRoom; ++offset,moved=moved+step) {
-                        if (!ground.Contains(moved) || protectedCells[ground.Index(moved)]) break;
-                        requested.push_back({moved,shared.level,shared.waterOwner});
-                    }
+                    const auto moved=side==left ? edge.high : edge.Low();
+                    if (!ground.Contains(moved) || protectedCells[ground.Index(moved)]) break;
+                    requested.push_back(moved);
                 }
-                if (requested.size()!=section.size()*extraRoom) continue;
-                if (ContourEditor(ground,contour,protectedCells,&wet,walking).MakeRoom(requested,CliffPortApproach)) break;
+                if (requested.size()!=section.size()) continue;
+                if (ContourEditor(ground,contour,protectedCells,&wet,walking,crossings).MakeRoom({requested,side},CliffPortApproach)) break;
             }
         }
     }

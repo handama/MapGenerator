@@ -226,6 +226,16 @@ def verify_landmarks(owners, widths, projections, cells, wet, beach_tile):
     return tuple(len(anchors[slot]) for slot in (41, 42))
 
 
+def shore_terminals(ports):
+    result = set()
+    for p in ports:
+        if p["family"] == 1:
+            x, y = p["x"], p["y"]
+            dx, dy = DIRECTIONS[p["facing"]]
+            result.add(((x+dx, y+dy), (x, y)))
+    return result
+
+
 def verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals=()):
     first_landmark = min(shore_tiles) + 40
     missing = []
@@ -288,7 +298,8 @@ def verify_beach(path, cells, wet, painted, contours, beach_tile):
 
 def published_walk_graph(directory, native_frames):
     _, decoded = map_cells(directory / "map.yrm")
-    cells = {(x, y): (tile, sub, level) for x, y, tile, sub, level, _ in (
+    # The packed overlay plane adds four fields on maps with road bridges.
+    cells = {(x, y): (tile, sub, level) for x, y, tile, sub, level, _, *overlay in (
         map(int, line.split()) for line in decoded.splitlines()[1:] if not line.startswith("#"))}
     bounds = local_bounds(directory)
     flat_frames, ramp_slopes = native_frames
@@ -641,17 +652,14 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             drop_ends[hi, 1].append(at)
     river_waves = []
     walls = set()
-    endpoints, terminals = defaultdict(set), set()
+    endpoints = defaultdict(set)
     ports = []
     if (directory / "junction-ports.tsv").exists():
         for p in table(directory / "junction-ports.tsv"):
             ports.append({k: int(v) for k, v in p.items()})
             i = int(p["contour"])
             endpoints[i].add(int(p["start"]))
-            if p["family"] == "1":
-                x, y = int(p["x"]), int(p["y"])
-                dx, dy = DIRECTIONS[int(p["facing"])]
-                terminals.add(((x+dx, y+dy), (x, y)))
+    terminals = shore_terminals(ports)
     for row in table(directory / "shore-owners.tsv"):
         minimum, maximum = wave[offset + int(row["shore"])]
         region = regions[int(row["water-region"])]

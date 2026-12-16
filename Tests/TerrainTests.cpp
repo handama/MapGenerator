@@ -69,7 +69,8 @@ struct TerrainTests
             "larger bends sustained for 125 cells still form a long near-straight reach");
 
         const std::vector<Point> brokenBank{{0,0},{37,0},{43,8},{49,-10},{56,7},{63,0},{100,0}};
-        Check(!SimpleReach(brokenBank.data(),brokenBank.data()+brokenBank.size()),
+        const auto* bankEnd=brokenBank.data()+brokenBank.size();
+        Check(!SimpleReach(brokenBank.data(),bankEnd,FitModelToWindow(brokenBank.data(),bankEnd),nullptr,0.),
             "a high-deviation middle breaks the fit of the full 100-cell span");
         const auto flanks=Scan(brokenBank,false);
         Check(flanks.size()==2 && !flanks[0].circular && !flanks[1].circular
@@ -6785,6 +6786,25 @@ struct TerrainTests
             trial = water;
             Check(!StageElevatedDeck(trial,first,alongX,10,2,false,openFirst,!openFirst),
                 "a wooden bridge still requires a head at both ends");
+            auto lip = water;
+            const int edge = openFirst ? 1 : 19, outward = openFirst ? -1 : 1;
+            const XY rim = alongX ? XY{edge,10} : XY{10,edge};
+            for (int lane=-1; lane<=1; ++lane) {
+                const XY at = alongX ? XY{edge,10+lane} : XY{10+lane,edge};
+                if (!OutsideMap(lip,at)) lip.cells.at(at).tile = 0;
+            }
+            auto& end = lip.cells.at(rim);
+            end.overlay = MapGenBridgeTiles::HighOverlay(alongX,true);
+            end.overlayData = MapGenBridgeTiles::IntactHighFrame(alongX);
+            Check(PavedBridgeLeavesMap(lip,rim,alongX,outward,2), "intact paved deck exits over a flat edge");
+            end.ramp = 1;
+            Check(!PavedBridgeLeavesMap(lip,rim,alongX,outward,2), "exit still requires clearance");
+            end.ramp = 0;
+            end.overlay = MapGenBridgeTiles::HighOverlay(alongX,false);
+            Check(!PavedBridgeLeavesMap(lip,rim,alongX,outward,2), "no wooden exit over flat land");
+            end.overlay = MapGenBridgeTiles::HighOverlay(alongX,true);
+            ++end.overlayData;
+            Check(!PavedBridgeLeavesMap(lip,rim,alongX,outward,2), "a missing or damaged end needs its head");
         }
         auto cropped = water;
         cropped.localSize = {2,2,6,6};

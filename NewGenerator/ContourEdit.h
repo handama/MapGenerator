@@ -1,35 +1,163 @@
 #pragma once
 
 #include "HeightField.h"
+#include "TerrainRules/BoundaryRules.h"
 #include "../MapGenerator/MapGenMacroTerrain.h"
 
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 
 namespace NewGenerator
 {
 class WalkConnectivity;
 
+// The midpoint of a diagonal unit step is a grid vertex. In addition
+// to the endpoint cells the segment touches both other closed cells.
+template<class Visit>
+void VisitVertexContacts(Point from,Point to,Visit visit)
+{
+    if (std::abs(to.x-from.x)==1 && std::abs(to.y-from.y)==1) {
+        visit(Point{from.x,to.y});
+        visit(Point{to.x,from.y});
+    }
+}
+
+// Visit each directed unit step, excluding the final point. A boundary
+// emits a rim edge per step, a centerline emits the cell itself.
+template<class Visit>
+void VisitGridSteps(Point& from,int direction,int count,Visit visit)
+{
+    const auto step=GridStep(direction);
+    for (int i=0; i<count; ++i) {
+        visit(from,direction);
+        from=from+step;
+    }
+}
+
+template<class Visit>
+void VisitGridLegs(Point from,Point to,bool horizontalFirst,Visit visit)
+{
+    const auto leg=[&](int direction,int count) { VisitGridSteps(from,direction,count,visit); };
+    const auto horizontal=[&] { leg(to.x>=from.x ? 1 : 3,std::abs(to.x-from.x)); };
+    const auto vertical=[&] { leg(to.y>=from.y ? 2 : 0,std::abs(to.y-from.y)); };
+    if (horizontalFirst) { horizontal(); vertical(); }
+    else { vertical(); horizontal(); }
+}
+
+constexpr int DirectedAreaTerm(Point a,Point b) { return a.x*b.y-a.y*b.x; }
+
+inline int TwiceDirectedArea(std::span<const RimEdge> edges)
+{
+    int area=0;
+    for (const auto& edge : edges) area+=DirectedAreaTerm(edge.Start(),edge.End());
+    return area;
+}
+
+// Coordinates are doubled relative to cell centers. The boundary includes
+// every edge midpoint, so clipped multi-lane exits use the actual center seam.
+class DomainOutline {
+public:
+    explicit DomainOutline(const MapDomain& domain);
+    std::optional<std::pair<double,double>> Areas(std::span<const Point> line,Point enter,Point leave) const;
+
+private:
+    std::map<Point,long long> prefix_;
+    long long area8_=0;
+};
+
 struct CurveCut {
     int first, last;
 };
 
+std::pair<RimEdge,RimEdge> ProjectInsertionEnds(const Contour& curve,int station,std::span<const RimEdge> replacement,
+    std::optional<CurveCut> window={});
 std::vector<RimEdge> RimBetweenPorts(RimEdge entry,RimEdge exit,std::span<const Point> vertices);
 std::vector<RimEdge> BalanceNativeGuide(std::span<const RimEdge> guide,bool horizontalFirst);
 std::vector<RimEdge> OffsetNativeGuide(std::span<const RimEdge> guide,Point offset);
+std::size_t ProjectNativeJoint(std::span<const RimEdge> rim,CliffPort port,std::size_t first,std::size_t last);
+std::vector<RimEdge> AttachNativeGuide(std::span<const RimEdge> source,Point first,Point last);
 std::vector<RimEdge> RejoinNativeGuide(std::span<const RimEdge> guide,const Contour& reference);
+// When an open end moves, close the affected area only along the
+// actual map perimeter. No part of this closure is a visible rim.
+std::optional<std::map<Point,int>> SweptArcSides(const MapDomain& domain,
+    std::span<const RimEdge> before,std::span<const RimEdge> after);
 std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after);
-using BoundaryLayerAt=std::function<int(Point)>;
-bool RetainsConnectedLayer(const MapDomain& domain,int side,const BoundaryLayerAt& before,
-    const std::map<Point,int>& replacement);
+// Connectivity is tested on the geometric difference of two boundaries.
+// The membership query reads the incident region of the original guide.
+using RegionContains=std::function<bool(Point)>;
+bool RetainsConnection(const MapDomain& domain,const RegionContains& inside,
+    const std::set<Point>& sweep,int datum);
 
-struct ClearanceCell {
-    Point at;
-    int level;
-    int waterOwner=0;
+// New supporting curves and edits to existing curves need the same
+// two native faces around the actual occupied cells.
+template<class Visit>
+void VisitClearanceVicinity(const MapDomain& ground,Point p,Visit visit,int faces=2)
+{
+    for (int y=-faces; y<=faces; ++y) for (int x=-faces; x<=faces; ++x) {
+        const auto q=p+Point{x,y};
+        if (std::abs(x)+std::abs(y)<=faces && ground.Contains(q)) visit(q);
+    }
+}
+
+// Remove one four-connected component, in stable traversal order.
+std::vector<Point> TakeFootprintComponent(std::set<Point>& remaining);
+
+// Expand a combined footprint over its exposed sides only. A held
+// face on a different medium stops propagation at its actual location.
+std::set<Point> ExposedClearance(const MapDomain& map,std::span<const Point> footprint,int reach,int owner);
+
+// Split an object's outline at its actual directed interface. Neither
+// the envelope nor the cut assigns a material or elevation to a cell.
+using RimSet=std::vector<Contour>;
+struct RimSides {
+    RimSet left,right;
 };
+RimSides SplitEnvelope(const MapDomain& map,const RimSet& envelope,RimEdge wall);
+void AppendRims(RimSet& into,RimSet rims);
+bool ReconnectRims(const MapDomain& map,RimSet& rims,const RimSet& opening,bool insideOnRight);
+
+// An anchor names a real side of an original curve. A through cut
+// carries its opposite arm. A region contact can meet any incident rim.
+struct ArcAnchor {
+    enum Kind { Region, Arm, Through };
+    std::size_t curve;
+    int side;
+    Kind kind=Arm;
+    std::optional<RimEdge> root{};
+    // Present only on the native portion of a through insertion.
+    // An ordinary arc never gains access to another fixture's body.
+    std::optional<std::array<CliffPort,2>> sockets{};
+    auto operator<=>(const ArcAnchor&) const = default;
+};
+
+struct CurveFootprint {
+    std::vector<Point> body;
+    std::optional<ArcAnchor> anchor{};
+    std::optional<FixtureId> fixture{};
+};
+using CurveFootprints=std::vector<CurveFootprint>;
+
+// Extend an incident side to meet each line of a crossing. No target
+// station or new terrain value is supplied by the owner of the lines.
+CurveFootprints ReachCrossing(std::span<const Contour> rims,ArcAnchor source,
+    std::span<const std::vector<Point>> lines,const RegionContains& inside,const RegionContains& free);
+
+// Gather a whole exposure at its originating arm. Adjacent arms
+// may use a shared footprint without merging their identities.
+std::vector<Point>& ContactArea(CurveFootprints& areas,ArcAnchor contact);
+
+// The side comes from the directed crossing itself, including a
+// level bank. No request may substitute its own surface for that side.
+ArcAnchor CrossingArm(std::span<const Contour> rims,std::size_t index,std::size_t edge,Point contact,
+    ArcAnchor::Kind kind=ArcAnchor::Arm);
+std::optional<ArcAnchor> FindArm(std::span<const Contour> rims,RimEdge edge,int side);
+
+void ExposeBoundaryContacts(const MapDomain& map,std::span<const Contour> rims,
+    const std::vector<bool>& locked,std::span<const CurveFootprint> cells,CurveFootprints& seams);
 
 struct CurveDisplacement {
     std::size_t contour;
@@ -38,22 +166,57 @@ struct CurveDisplacement {
 };
 struct FootprintAvoidance {
     std::vector<CurveDisplacement> moved;
+    // IDs refer to the input followed by the new rings in split order.
+    // Only an unbound owner compacts retired IDs at publication.
+    std::vector<std::size_t> splitFrom,retired;
+    // Pairs of original owners sharing the same edited outline.
+    std::vector<std::pair<std::size_t,std::size_t>> joined;
+    // Directed changes along the map perimeter belong to the original
+    // closed region. They never enter the visible arcs or native ports.
+    std::map<std::size_t,std::vector<RimEdge>> perimeter;
+    // A fixed seam replaces a divider or an earlier fixed seam.
+    // Both changes belong to the same owners as the incident arcs.
+    struct SeamExchange { std::vector<RimEdge> before,after; };
+    std::map<std::size_t,SeamExchange> seams;
     std::vector<Point> blocked;
     // Locks reached by an actual request, indexed by cell for lookup in the owner's plan.
     std::map<Point,int> lockedDepth;
 };
+// The owner can rejoin perimeter changes for these source arcs.
+// Only unbound collections may open a ring on first contact. Each
+// exposed end requires a matching directed change on the perimeter.
+std::set<std::size_t> MapEnds(std::span<const Contour> rims);
+
+// Survey the faces displaced beyond the requesting object. Only
+// geometric dependencies are collected. No rim, owner or cell changes.
+CurveFootprints DisplacedArcs(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveFootprint> cells,const CurveRegionValues* wet,std::span<const CurveFootprint> faces);
+
+// Each attachment is resolved once for the complete object or through cut.
+FootprintAvoidance AvoidObstacles(HeightField& ground,std::vector<Contour>& contours,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& protectedCells={},CurveRegionValues* wet=nullptr,
+    std::span<const CurveFootprint> faces={},const std::set<std::size_t>& freeMapEnds={});
+// A fixed view already has bound indices and cannot publish new rings.
+// Sliding requires explicit ownership of the exposed perimeter. An
+// attached arc must transfer that delta to its original closed region.
+FootprintAvoidance AvoidObstacles(HeightField& ground,std::span<Contour> contours,
+    std::span<const CurveFootprint> cells,const std::vector<bool>& protectedCells={},CurveRegionValues* wet=nullptr,
+    std::span<const CurveFootprint> faces={},const std::set<std::size_t>& freeMapEnds={});
+
 // Connected cells describe one object. Its preferred side is derived
 // from the original regions. Protected cells and bound ports never move.
-FootprintAvoidance AvoidCurveFootprint(HeightField& ground,std::span<Contour> contours,
+FootprintAvoidance AvoidCurveFootprint(HeightField& ground,std::vector<Contour>& contours,
     std::span<const Point> cells,const std::vector<bool>& protectedCells={},CurveRegionValues* wet=nullptr);
 
-void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<const ClearanceCell> footprint,
+void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<const CurveFootprint> footprint,
     const std::vector<bool>& protectedCells,int reach,std::optional<std::size_t> boundContour={},CurveRegionValues* wet=nullptr,
     WalkConnectivity* walking=nullptr);
 void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std::vector<bool>& protectedCells,
-    CurveRegionValues& wet,WalkConnectivity* walking=nullptr);
+    CurveRegionValues& wet,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
+// Geometry only. Includes pockets closed by the actual map perimeter.
+std::optional<Contour> SmallLoopRim(const MapDomain& domain,const Contour& contour);
 bool DiscardSmallLoop(const MapDomain& domain,Contour& contour,const std::vector<bool>& protectedCells,
-    WalkConnectivity* walking);
+    WalkConnectivity* walking,CurveCrossings crossings={});
 
 struct BoundaryProfile;
 struct CurveWave;
@@ -80,16 +243,34 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
 
 inline constexpr int MaximumDiscardedLoopArea=16;
 bool IsDiscardableClosedLoop(const Contour& contour);
+std::vector<Point> SmallCurveReturn(const Contour& curve,std::size_t first,std::size_t last);
+
+// Only a complete, editable collection can exchange edges across
+// separate outlines. A fixed view keeps its existing bindings.
+struct ContourSweep {
+    std::span<Contour> owners;
+    std::vector<RimEdge>* exposed=nullptr;
+    std::vector<std::size_t> joined;
+    std::vector<Contour> fragments;
+    std::vector<Point> returns;
+};
+
+// The obstacle is indivisible. The side is relative to this oriented
+// arc, not a property of any cell inside the footprint.
+struct RimObstacle {
+    std::span<const Point> footprint;
+    int side;
+};
 
 class ContourEditor {
 public:
     ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
-        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr);
+        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
 
     CurveWaveSections ShapeRuns(const CurveWave& wave,std::uint32_t seed);
     int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={});
     bool ConnectCut(std::span<CurveCut> cuts,std::size_t selected,std::span<const RimEdge> fixedArc,int stepLength);
-    bool MakeRoom(std::span<const ClearanceCell> footprint,int reach,bool exact=false);
+    bool MakeRoom(RimObstacle obstacle,int reach,ContourSweep* sweep=nullptr);
     bool ShapeParallelLedge(std::uint32_t seed);
     void SmoothNarrowReturns();
 
@@ -98,9 +279,9 @@ private:
     bool CanChange(Point at,int layer) const;
     void VaryRepeatedBends(const CurveWave& wave,std::uint32_t seed);
     int RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWave& wave,double areaBalance,int targetArea);
-    // Both paths cover the same edit window and share its anchors, or are closed rings.
-    bool Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,const std::map<Point,int>& clearance={},
-        bool keepsNativeRoom=false);
+    // The two rims enclose the edit, completed at free ends by the map perimeter.
+    bool Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,RimObstacle clearance={},
+        bool keepsNativeRoom=false,std::span<const RimEdge> perimeter={});
 
     HeightField& ground_;
     Contour& contour_;
@@ -108,5 +289,8 @@ private:
     CurveRegionValues* wet_;
     const BoundaryProfile& rules_;
     WalkConnectivity* walking_;
+    CurveCrossings crossings_;
+    std::vector<RimEdge> contacts_;
+    void TrackContacts(std::span<const RimEdge> edges);
 };
 }

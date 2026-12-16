@@ -1,0 +1,380 @@
+#include "BridgeService.h"
+
+#include "ContourSolver.h"
+#include "TerrainRules/AccessGroups.h"
+#include "../MapGenerator/MapGenHillSurface.h"
+#include "../MapGenerator/MapGenConnectionAudit.h"
+
+#include <algorithm>
+#include <fstream>
+
+namespace NewGenerator
+{
+std::vector<Point> RepairEnd::Sites() const
+{
+    std::vector<Point> sites;
+    for (int row=elevated ? 1 : 0; row<=(elevated ? 1 : 2); ++row)
+        for (int lane : {-3,-2,2,3}) {
+            const auto [x,y]=bank.ApronCell(lane);
+            const auto p=Point{x,y},step=Outward();
+            sites.push_back(row==1 ? p : row==0 ? p-step : p+step);
+        }
+    return sites;
+}
+
+std::array<Point,3> RepairEnd::Lanes() const
+{
+    std::array<Point,3> cells;
+    for (int lane=-1; lane<=1; ++lane) {
+        const auto [x,y]=bank.ApronCell(lane);
+        cells[lane+1]=Point{x,y}-Outward();
+    }
+    return cells;
+}
+
+int RepairEnd::DistanceSquared(Point p) const
+{
+    auto d=p-Center();
+    return d.x*d.x+d.y*d.y;
+}
+
+namespace
+{
+// Service belongs to the entire physical crossing, including both aprons.
+// Apply the same rule to the plan, the allocation and the decoded deck.
+bool Serviceable(const MapDomain& map,const CliffRules& rules,const BridgeSpan& span)
+{
+    if (span.exitSide>=0) return false;
+    for (int row=span.StartRow(); row<=span.EndRow(); ++row) for (int lane=-1; lane<=1; ++lane)
+        if (!map.InsideLocalSize(span.At(row,lane),span.level)) return false;
+    if (span.elevated) for (int row : {0,span.Length()}) {
+        const auto head=span.Head(rules,row);
+        for (const auto& frame : head.frames)
+            if (!map.InsideLocalSize(head.origin+frame.offset,head.datum+frame.elevation,frame.slope)) return false;
+    }
+    return true;
+}
+
+std::vector<RepairEnd> PhysicalEnds(const MapDomain& map,const CliffRules& rules,std::span<const BridgeSpan> spans)
+{
+    std::vector<RepairEnd> ends;
+    for (int i=0; i<int(spans.size()); ++i) {
+        const auto& span=spans[i];
+        if (!Serviceable(map,rules,span)) continue;
+        for (int row : {0,span.Length()})
+            ends.push_back({span.Landing(row),span.elevated,i,row!=0});
+    }
+    return ends;
+}
+
+struct Ground {
+    const MapDomain& map;
+    const CliffRules& rules;
+    std::span<const MapCell> cells;
+    const ServiceSpace& space;
+
+    int Overlay(int x,int y) const {
+        return map.Contains({x,y}) ? cells[map.Index({x,y})].overlay : -1;
+    }
+
+    bool Covered(Point p,NativeSurface frame) const {
+        if (frame.slope || !MapGenHills::CanBeCoveredByCliff(frame.terrain)) return false;
+        return MapGenHills::HasCliffBackAbove(p.x,p.y,cells[map.Index(p)].elevation,[&](int x,int y,int z) {
+            if (!map.Contains({x,y})) return -1;
+            const auto& cell=cells[map.Index({x,y})];
+            return cell.elevation<z ? -1 : rules.Surface(cell.tile,cell.subTile).terrain;
+        }) && !MapGenBridgeTiles::UnderHighDeck(p.x,p.y,[&](int x,int y) { return Overlay(x,y); });
+    }
+
+    LocalWalkGraph Wheels(std::span<const RepairEnd> ends) const {
+        std::vector<LocalWalkGraph::Contact> surface(cells.size());
+        for (int y=0; y<map.Extent(); ++y) for (int x=0; x<map.Extent(); ++x) {
+            const Point p{x,y};
+            if (!map.Contains(p) || space.obstacles.contains(p)) continue;
+            const auto i=map.Index(p);
+            const auto& c=cells[i];
+            if (c.overlay!=255 && !MapGenBridgeTiles::High(c.overlay)) continue;
+            const auto f=rules.Surface(c.tile,c.subTile);
+            if (!f.Wheel() || Covered(p,f)) continue;
+            if (std::ranges::find(rules.BridgeHeads(),c.tile,&BridgeHeadShape::Tile)!=rules.BridgeHeads().end()
+                || std::ranges::find(rules.WaterBridges(),c.tile,&WaterBridgeShape::tile)!=rules.WaterBridges().end()) continue;
+            surface[i]={c.elevation,f.slope};
+        }
+        // Launch from all valid end lanes. No other repair route can
+        // enter a launch cell, cross its span or jump to the deck above.
+        for (const auto& end : ends) for (auto p : end.Lanes()) {
+            if (!map.Contains(p) || space.obstacles.contains(p)) continue;
+            const auto& c=cells[map.Index(p)];
+            const auto f=rules.Surface(c.tile,c.subTile);
+            if (c.elevation!=end.bank.z || f.slope) continue;
+            if (end.elevated ? !f.Wheel() : !MapGenBridgeTiles::Low(c.overlay)) continue;
+            surface[map.Index(p)]={c.elevation,0,true};
+        }
+        return LocalWalkGraph(map,surface);
+    }
+
+    std::string_view Reject(Point p,const RepairEnd& owner,std::span<const RepairEnd> ends) const {
+        if (!map.Contains(p)) return "outside";
+        const auto i=map.Index(p);
+        const auto& c=cells[i];
+        const auto f=rules.Surface(c.tile,c.subTile);
+        if (!map.InsideLocalSize(p,c.elevation,f.slope)) return "outside";
+        if (c.elevation!=owner.bank.z) return "height";
+        if (f.slope) return "slope";
+        if (MapGenBridgeTiles::HighDeckObjectClearance(p.x,p.y,[&](int x,int y) { return Overlay(x,y); }))
+            return "deck-clearance";
+        if (c.overlay!=255 || space.obstacles.contains(p)) return "occupied";
+        if (!f.Wheel()) return "terrain";
+        if (Covered(p,f)) return "covered";
+        if (!space.reserved.empty() && space.reserved[i]) return "reserved";
+        if (!rules.IsFlatGround(c.tile,c.subTile)) {
+            const auto* shape=rules.DecodeShape(c.tile);
+            if (!shape || shape->family!=BoundaryFamily::Shore || f.terrain!=14) return "structure";
+        }
+        for (const auto& end : ends) if (&owner!=&end && owner.bank.z==end.bank.z &&
+            end.DistanceSquared(p)<=owner.DistanceSquared(p)) return "ownership";
+        return {};
+    }
+};
+}
+
+BridgeService::BridgeService(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
+    std::span<const BridgeSpan> spans,const ServiceSpace& space,const std::filesystem::path& log)
+    : ends_(PhysicalEnds(domain,rules,spans)),sites_(ends_.size()),wheels_(Ground{domain,rules,cells,space}.Wheels(ends_))
+{
+    std::ofstream out;
+    if (!log.empty()) {
+        out.exceptions(std::ios::failbit|std::ios::badbit);
+        out.open(log);
+        out<<"end-x\tend-y\tlevel\tx\ty\td2\tresult\tsteps\n";
+    }
+    const Ground ground{domain,rules,cells,space};
+    for (std::size_t i=0; i<ends_.size(); ++i) {
+        const auto& end=ends_[i];
+        for (auto p : end.Sites()) {
+            auto why=ground.Reject(p,end,ends_);
+            ServiceSite site{p};
+            int steps=-1;
+            if (why.empty()) {
+                steps=wheels_.Distance(end.Lanes(),std::array{p},-1,{},&site.walk);
+                if (steps<0) why="no-route";
+                else {
+                    site.visible=!MapGenConnections::TerrainViewBlocked({p.x,p.y},end.bank.z,[&](auto xy) {
+                        const Point at{xy.first,xy.second};
+                        return domain.Contains(at) ? cells[domain.Index(at)].elevation : -1;
+                    });
+                    if (!site.visible) why="occluded";
+                    sites_[i].push_back(std::move(site));
+                }
+            }
+            if (out.is_open()) out<<end.Center().x<<'\t'<<end.Center().y<<'\t'<<end.bank.z<<'\t'<<p.x<<'\t'<<p.y
+                <<'\t'<<end.DistanceSquared(p)<<'\t'<<(why.empty() ? "available" : why)<<'\t'<<steps<<'\n';
+        }
+    }
+}
+
+namespace
+{
+// A witness is evidence of access, never a reservation. On contact with
+// another foundation only its endpoints survive, not the original route.
+struct ServiceWalk {
+    int end;
+    Point target;
+    bool required;
+    std::vector<int> trace;
+};
+using Layout=std::vector<ServiceWalk>;
+
+struct ServiceGroup {
+    std::vector<int> ends;
+    std::vector<Layout> alternatives;
+};
+
+int Served(const Layout& layout)
+{
+    return static_cast<int>(std::ranges::count(layout,false,&ServiceWalk::required));
+}
+
+void WriteWalk(std::ostream& out,const std::vector<int>& trace,int width)
+{
+    for (int i : trace) out<<i%width<<','<<i/width<<' ';
+}
+}
+
+std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& bridges,std::span<const int> walkable,
+    std::span<const RampPlacement> ramps,const std::filesystem::path& directory)
+{
+    const auto& map=wheels_.Domain();
+    const auto reach=[&](ServiceWalk& walk,const std::vector<int>& blocked) {
+        const auto& end=ends_[walk.end];
+        const std::array goals{walk.target};
+        if (!walk.required)
+            return wheels_.Distance(end.Lanes(),goals,-1,blocked,&walk.trace)>=0;
+        // A nearby stop must still be accessible without crossing its own bridge.
+        LocalWalkGraph graph(map,walkable,ramps);
+        for (int j=0; j<int(bridges.spans.size()); ++j)
+            if (j!=ends_[walk.end].spanIndex) bridges.spans[j].span.Attach(graph);
+        return graph.Distance(std::array{Point{end.bank.x,end.bank.y}},goals,-1,blocked,&walk.trace)>=0;
+    };
+    std::vector<ServiceGroup> groups;
+    for (int i=0; i<int(ends_.size()); ++i) {
+        ServiceGroup group{{i},{}};
+        for (const auto& site : sites_[i]) if (site.visible)
+            group.alternatives.push_back({{i,site.at,false,site.walk}});
+        group.alternatives.emplace_back(); // A valid bridge never needs a building.
+        groups.push_back(std::move(group));
+        if (const auto& stop=bridges.spans[ends_[i].spanIndex].nearby[ends_[i].side]) {
+            ServiceWalk access{i,stop->terminal,true,{}};
+            if (!reach(access,{})) throw std::runtime_error("unreachable bank service before construction");
+            groups.push_back({{},{{std::move(access)}}});
+        }
+    }
+    const auto compatible=[&](Layout& layout) {
+        std::vector<int> occupied;
+        for (const auto& w : layout) if (!w.required) {
+            const int id=wheels_.Index(w.target);
+            if (std::ranges::find(occupied,id)!=occupied.end()) return false;
+            occupied.push_back(id);
+        }
+        for (auto& w : layout) {
+            const bool touched=std::ranges::any_of(occupied,[&](int cell) {
+                return (w.required || cell!=wheels_.Index(w.target)) &&
+                    std::ranges::find(w.trace,cell)!=w.trace.end();
+            });
+            if (!touched) continue;
+            auto blocked=occupied;
+            if (!w.required) std::erase(blocked,wheels_.Index(w.target));
+            if (!reach(w,blocked)) return false;
+        }
+        return true;
+    };
+    // A foundation can only invalidate a route it actually touches. Join
+    // those local groups, including any new contacts made by a detour.
+    // Each merge strictly decreases the number of independent groups.
+    std::ranges::stable_sort(groups,{},[](const auto& g) { return g.alternatives.size(); });
+    for (;;) {
+        AccessGroups links(groups.size());
+        std::map<int,int> owners;
+        for (int i=0; i<int(groups.size()); ++i) for (int end : groups[i].ends)
+            for (const auto& site : sites_[end]) if (site.visible) {
+                const auto [it,unique]=owners.emplace(wheels_.Index(site.at),i);
+                if (!unique) links.Join(i,it->second);
+            }
+        for (int i=0; i<int(groups.size()); ++i) for (const auto& layout : groups[i].alternatives)
+            for (const auto& w : layout) for (int p : w.trace)
+                if (auto it=owners.find(p); it!=owners.end()) links.Join(i,it->second);
+        std::map<int,ServiceGroup> merged;
+        for (int i=0; i<int(groups.size()); ++i) {
+            auto& part=groups[i];
+            auto [it,first]=merged.try_emplace(links.Root(i),std::move(part));
+            if (first) continue;
+            auto& group=it->second;
+            group.ends.insert(group.ends.end(),part.ends.begin(),part.ends.end());
+            std::vector<Layout> combined;
+            for (const auto& a : group.alternatives) for (const auto& b : part.alternatives) {
+                auto both=a;
+                both.insert(both.end(),b.begin(),b.end());
+                if (compatible(both)) combined.push_back(std::move(both));
+            }
+            group.alternatives=std::move(combined);
+        }
+        const bool done=merged.size()==groups.size();
+        groups.clear();
+        for (auto& [id,group] : merged) groups.push_back(std::move(group));
+        if (done) break;
+    }
+
+    std::ofstream choices,selected;
+    if (!directory.empty()) {
+        choices.exceptions(std::ios::failbit|std::ios::badbit);
+        selected.exceptions(std::ios::failbit|std::ios::badbit);
+        choices.open(directory/"repair-options.tsv");
+        selected.open(directory/"repair-huts.tsv");
+        choices<<"group\toption\tserved\twalks\n";
+        selected<<"end-x\tend-y\tlevel\tresult\tx\ty\twalk\n";
+    }
+    std::vector<RepairHut> huts;
+    for (std::size_t id=0; id<groups.size(); ++id) {
+        const auto& group=groups[id];
+        const auto& options=group.alternatives;
+        if (options.empty()) throw std::logic_error("lost empty service alternative");
+        if (choices.is_open()) for (std::size_t j=0; j<options.size(); ++j) {
+            choices<<id<<'\t'<<j<<'\t'<<Served(options[j])<<'\t';
+            for (const auto& w : options[j]) {
+                choices<<w.end<<'/'<<(w.required ? -1 : ends_[w.end].DistanceSquared(w.target))<<'/';
+                WriteWalk(choices,w.trace,map.Extent());
+            }
+            choices<<'\n';
+        }
+        const auto& best=*std::ranges::max_element(options,{},Served);
+        for (int i : group.ends) {
+            const auto& end=ends_[i];
+            const auto c=end.Center();
+            const auto hut=std::ranges::find_if(best,[&](const auto& w) { return w.end==i && !w.required; });
+            if (hut!=best.end()) huts.push_back({hut->target,c,end.bank.z});
+            if (!selected.is_open()) continue;
+            selected<<c.x<<'\t'<<c.y<<'\t'<<end.bank.z<<'\t';
+            if (hut==best.end()) selected<<(std::ranges::any_of(sites_[i],&ServiceSite::visible) ? "conflict" : "no-site")<<"\t\t\t";
+            else {
+                selected<<"placed\t"<<hut->target.x<<'\t'<<hut->target.y<<'\t';
+                WriteWalk(selected,hut->trace,map.Extent());
+            }
+            selected<<'\n';
+        }
+    }
+    return huts;
+}
+
+void BridgeService::VerifyRepairHuts(std::span<const Point> buildings,std::span<const RepairHut> expected,
+    const std::filesystem::path& directory)
+{
+    std::ofstream out;
+    if (!directory.empty()) {
+        out.exceptions(std::ios::failbit|std::ios::badbit);
+        out.open(directory/"readback-repair.tsv");
+        out<<"x\ty\tend-x\tend-y\tlevel\twalk\n";
+    }
+    const auto location=[](Point p) { return " at ("+std::to_string(p.x)+","+std::to_string(p.y)+")"; };
+    std::set<Point> served;
+    for (auto p : buildings) {
+        const auto owner=std::ranges::find_if(sites_,[&](const auto& sites) {
+            const auto site=std::ranges::find(sites,p,&ServiceSite::at);
+            return site!=sites.end() && site->visible;
+        });
+        if (owner==sites_.end()) throw std::runtime_error("invalid repair site or access"+location(p));
+        const auto& end=ends_[owner-sites_.begin()];
+        const auto c=end.Center();
+        if (!served.insert(c).second) throw std::runtime_error("duplicate service for bank"+location(c));
+        std::vector<int> blocked,trace;
+        for (auto other : buildings) if (other!=p) blocked.push_back(wheels_.Index(other));
+        if (wheels_.Distance(end.Lanes(),std::array{p},-1,blocked,&trace)<0)
+            throw std::runtime_error("blocked repair access"+location(p));
+        if (std::ranges::find(expected,RepairHut{p,c,end.bank.z})==expected.end())
+            throw std::runtime_error("unexpected repair hut or wrong bank"+location(p));
+        if (out.is_open()) {
+            out<<p.x<<'\t'<<p.y<<'\t'<<c.x<<'\t'<<c.y<<'\t'<<end.bank.z<<'\t';
+            WriteWalk(out,trace,wheels_.Domain().Extent());
+            out<<'\n';
+        }
+    }
+    for (const auto& hut : expected) if (std::ranges::find(buildings,hut.at)==buildings.end())
+        throw std::runtime_error("missing repair hut"+location(hut.at));
+}
+
+void SaveRepairEnds(const MapDomain& map,const CliffRules& rules,const PathBridges& bridges,const std::filesystem::path& file)
+{
+    std::ofstream out(file);
+    out.exceptions(std::ios::failbit|std::ios::badbit);
+    out<<"node\tx\ty\tlevel\tbank-x\tbank-y\televated\n";
+    for (const auto& bridge : bridges.spans) {
+        const auto& span=bridge.span;
+        if (!Serviceable(map,rules,span)) continue;
+        for (int i : {0,span.Length()}) {
+            const RepairEnd end{span.Landing(i),span.elevated};
+            const auto c=end.Center();
+            out<<bridge.node<<'\t'<<c.x<<'\t'<<c.y<<'\t'<<end.bank.z<<'\t'<<end.bank.x<<'\t'<<end.bank.y
+               <<'\t'<<end.elevated<<'\n';
+        }
+    }
+}
+}

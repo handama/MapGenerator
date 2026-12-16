@@ -9,7 +9,9 @@ namespace MapGenBridgeTiles
     constexpr int PavedLowShift = 131;
     constexpr int LowMaximumWater = 16;
     constexpr int HighDeckObjectOffset = 2;
-    constexpr int ApproachRows(bool paved) { return paved ? 3 : 1; }
+    // Native contact depth on the bank, indexed by material (wood, paved).
+    constexpr int HighApproachDepth[] = { 1, 3 };
+    constexpr int ApproachRows(bool paved) { return HighApproachDepth[paved]; }
     constexpr int PavedPierOffset(bool alongX) { return alongX ? 6 : 11; }
     constexpr bool PavedPier(int offset) { return offset == PavedPierOffset(true) || offset == PavedPierOffset(false); }
     // Ovrps10/15 are the isolated damaged supports visible beyond a break.

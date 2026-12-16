@@ -227,6 +227,14 @@ def rejected_joints(args):
         print(f"PASS {name}")
 
 
+def gui_export(command, root, label="gui", options=()):
+    generated = run([*command, "--out", root, "--label", label, "--progress", *options])
+    (root / (label+".log")).write_text(generated.stdout, encoding="utf-8")
+    require(generated.returncode == 0 and "PROGRESS 100" in generated.stdout
+            and "OUT " in generated.stdout and "RESULT ok terrain=inland" in generated.stdout, generated.stdout)
+    return root / (label+".yrm")
+
+
 def generated_noise(args):
     root = args.out / "noise-and-tiers"
     root.mkdir(parents=True, exist_ok=True)
@@ -240,14 +248,21 @@ def generated_noise(args):
     require(all(types[datum, "outer"] > 0 for datum in (0, 4, 8)), f"expected three nested tiers, got {types}")
     print("PASS noise-and-tiers")
 
-    gui = root / "gui.yrm"
-    generated = run(shared + ["--user-seed", seed, "--out", root, "--label", "gui", "--progress",
-                              "--land", "archipelago", "--theater", "snow", "--players", "8",
-                              "--water", "0", "--highways", "80", "--roads", "70", "--slopes", "60"])
-    require(generated.returncode == 0 and "PROGRESS 100" in generated.stdout
-            and "OUT " in generated.stdout and "RESULT ok terrain=inland" in generated.stdout, generated.stdout)
-    require(plain.read_bytes() == gui.read_bytes(), "unsupported GUI options changed the exported map")
-    print("PASS gui-parameter-compatibility")
+    # Retain the original GUI demand. Now that densities affect the map,
+    # check byte identity within each setting and verify the switch itself.
+    protocol = shared + ["--user-seed", seed]
+    common = ["--land", "archipelago", "--theater", "snow", "--players", "8", "--water", "0"]
+    off = gui_export(protocol, root, "gui-off", common+["--highways", "0", "--roads", "0", "--slopes", "60"])
+    require(plain.read_bytes() == off.read_bytes(), "unsupported GUI options changed the exported map")
+    print("PASS gui-parameter-compatibility (traffic off)")
+    density = ["--highways", "80", "--roads", "70", "--slopes", "60"]
+    gui = gui_export(protocol, root, options=common+density)
+    traffic = root / "traffic.yrm"
+    generated = run(shared + ["--seed", seed, "--players", "8", "--water", "0", *density, "--out", traffic])
+    require(generated.returncode == 0, generated.stdout)
+    require(traffic.read_bytes() == gui.read_bytes(), "equal density CLI and GUI exports differ")
+    require(traffic.read_bytes() != plain.read_bytes(), "density switches had no effect")
+    print("PASS gui-parameter-compatibility (traffic on)")
 
 
 def contour_edges(path):

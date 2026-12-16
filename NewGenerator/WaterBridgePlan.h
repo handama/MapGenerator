@@ -16,12 +16,14 @@ struct WaterBridgePlacement {
     int datum, originalWidth, routeBefore;
     std::array<CurveConnection,2> banks;
     std::array<std::array<Point,2>,2> landings;
+    FixedSpace Space() const;
 };
 
 class WaterBridgeRoute {
 public:
     WaterBridgeRoute(const MapDomain& domain,const WaterBridgePlacement& bridge);
     bool CouldChangeAt(Point at) const;
+    std::string_view CrossingIssue(LocalWalkGraph& walking) const;
     std::string_view Issue(LocalWalkGraph& walking) const;
     Point FirstLanding() const { return landings_[0][0]; }
     Point LastLanding() const { return landings_[1][0]; }
@@ -31,8 +33,9 @@ private:
     std::array<int,4> wetDeck_;
 };
 
-std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,WaterPlan& water,CurveRegionValues& wet,
-    const CliffRules& rules,const RampPlan& ramps,int connectivity,std::uint32_t seed,
+std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan& water,CurveRegionValues& wet,
+    const CliffRules& rules,std::span<const PlannedRamp> ramps,const std::vector<bool>& occupied,
+    int connectivity,std::uint32_t seed,
     std::ostream* surveyLog=nullptr);
 void CheckWaterBridgeRoutes(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
     std::span<const WaterBridgePlacement> bridges);

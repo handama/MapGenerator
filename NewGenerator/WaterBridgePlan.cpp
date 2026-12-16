@@ -1,4 +1,6 @@
 #include "WaterBridgePlan.h"
+#include "FixedSpaceProjection.h"
+#include "TerrainRules/BoundaryRules.h"
 #include "TerrainRules/WalkConnectivity.h"
 
 #include <algorithm>
@@ -15,10 +17,10 @@ constexpr int CrossingLength=5, MinimumSaving=15, CrossingSpacing=36;
 constexpr int MaximumInsufficientRoute=CrossingLength+MinimumSaving;
 constexpr int BankApproachLength=2;
 
-void AddBridgeFrames(LocalWalkGraph& graph,const WaterBridgePlacement& bridge)
+WaterBridgePlacement PlaceBridge(const WaterBridgeShape& shape,Point origin,int level,int width)
 {
-    for (const auto& frame : bridge.shape->frames)
-        graph.SetLevel(bridge.origin+frame.offset,LocalWalkGraph::FrameLevel(frame,bridge.datum));
+    const auto at=[&](int lane,int depth) { return origin+shape.Offset(lane,depth); };
+    return {&shape,origin,level,width-2,-1,{},{{{at(0,-1),at(1,-1)},{at(0,4),at(1,4)}}}};
 }
 
 using BankEdges=std::map<RimEdge,std::pair<std::size_t,int>>;
@@ -48,6 +50,21 @@ std::optional<CurveInsertion> BankInsertion(const WaterBridgeShape& shape,Point 
 }
 }
 
+// Use the same sockets, straight arms and dry landings for displacement
+// and publication. No ordinary bank image is selected here.
+FixedSpace WaterBridgePlacement::Space() const
+{
+    FixedSpace space;
+    for (const auto& frame : shape->frames) space.Occupy(origin+frame.offset);
+    for (const auto& bank : landings) space.landings.Add(datum,{bank.begin(),bank.end()});
+    const auto& profile=ProfileFor(BoundaryFamily::Shore);
+    for (const auto& bank : shape->ports) for (auto port : bank) {
+        port=At(port,origin);
+        space.ReservePort(port,datum,datum,{},profile.needsFlatApron,BankApproachLength);
+    }
+    return space;
+}
+
 WaterBridgeRoute::WaterBridgeRoute(const MapDomain& domain,const WaterBridgePlacement& bridge)
     : landings_(bridge.landings)
 {
@@ -62,40 +79,40 @@ bool WaterBridgeRoute::CouldChangeAt(Point at) const
     const auto distanceToBank=[&](const std::array<Point,2>& bank) {
         return std::min(distance(bank[0]),distance(bank[1]));
     };
-    // A route of at most 20 steps can only pass cells this close to both banks.
-    return distanceToBank(landings_[0])+distanceToBank(landings_[1])<=MaximumInsufficientRoute;
+    return distanceToBank(landings_[0])+distanceToBank(landings_[1])<=CrossingLength;
 }
 
-std::string_view WaterBridgeRoute::Issue(LocalWalkGraph& walking) const
+std::string_view WaterBridgeRoute::CrossingIssue(LocalWalkGraph& walking) const
 {
     const auto& [nearLandings,farLandings]=landings_;
     if (walking.Distance(nearLandings,farLandings,CrossingLength)!=CrossingLength)
         return "WaterBridge lost its five-cell crossing";
+    return {};
+}
+
+std::string_view WaterBridgeRoute::Issue(LocalWalkGraph& walking) const
+{
+    if (auto issue=CrossingIssue(walking); !issue.empty()) return issue;
+    const auto& [nearLandings,farLandings]=landings_;
     if (walking.Distance(nearLandings,farLandings,MaximumInsufficientRoute,wetDeck_)>=0)
         return "WaterBridge bypass saves 15 cells or fewer";
     return {};
 }
 
-std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,WaterPlan& water,CurveRegionValues& wet,
-    const CliffRules& rules,const RampPlan& ramps,int connectivity,std::uint32_t seed,
+std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan& water,CurveRegionValues& wet,
+    const CliffRules& rules,std::span<const PlannedRamp> ramps,const std::vector<bool>& occupied,
+    int connectivity,std::uint32_t seed,
     std::ostream* surveyLog)
 {
     std::vector<WaterBridgePlacement> result;
     if (!connectivity || wet.empty() || rules.WaterBridges().empty()) return result;
     if (surveyLog) *surveyLog << "x\ty\topen-water-width\troute-before\tstatus\treason\n";
     const auto wetAt=[&](Point at) { return ground.Contains(at) ? wet[ground.Index(at)] : -1; };
-    auto protectedCells=water.protectedSurface;
+    auto protectedCells=water.FixtureLocks(ground);
     protectedCells.resize(wet.size());
-    for (std::size_t i=0; i<ramps.keepElevation.size(); ++i) protectedCells[i]=protectedCells[i] || ramps.keepElevation[i];
-    for (const auto& river : water.regions) {
-        const auto protect=[&](const auto& route) {
-            for (const auto at : route) if (ground.Contains(at)) protectedCells[ground.Index(at)]=true;
-        };
-        protect(river.course);
-        for (const auto& branch : river.tributaries) protect(branch);
-        for (const auto& course : river.joinedRivers) protect(course);
-    }
-    struct Seat { Point origin; const WaterBridgeShape* shape; int region, width; unsigned rank; };
+    for (std::size_t i=0; i<occupied.size(); ++i) protectedCells[i]=protectedCells[i] || occupied[i];
+    ProtectWaterEndpoints(ground,water,protectedCells);
+    struct Seat { Point origin; const WaterBridgeShape* shape; int region, width; unsigned rank; Point delta{}; };
     std::vector<Seat> seats;
     for (const auto& shore : water.shores) {
         const auto region=static_cast<int>(shore.waterRegion);
@@ -121,7 +138,49 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,Wat
             if (fits) seats.push_back({origin,&shape,region,width,rank});
         }
     }
-    std::ranges::sort(seats,[](const Seat& a,const Seat& b) { return std::tie(a.width,a.rank)<std::tie(b.width,b.rank); });
+    if (seats.empty()) return result;
+    auto roadSpace=ground.fixtures.GroundSpace();
+    if (!occupied.empty()) for (int y=0; y<ground.Extent(); ++y) {
+        const auto [first,last]=ground.AxisRange(y);
+        for (int x=first; x<=last; ++x)
+            if (occupied[ground.Index({x,y})]) roadSpace.clearance.insert({x,y});
+    }
+    const FixedSpaceProjection claims(roadSpace);
+    const auto project=[&](const Seat& seat)->std::optional<Point> {
+        const auto& shape=*seat.shape;
+        const auto space=PlaceBridge(shape,seat.origin,ground.Level(seat.origin),seat.width).Space();
+        if (roadSpace.Fits(space)) return Point{};
+        const auto rows=claims.Offsets(space);
+        FixedOffsets offsets{rows,space};
+        const auto available=[&](Point d) {
+            const int datum=ground.Level(seat.origin);
+            for (auto p : space.body) {
+                const auto q=p+d;
+                if (!ground.Contains(q) || !ground.InsideLocalSize(q,datum) || ground.Level(q)!=datum
+                    || (!occupied.empty() && occupied[ground.Index(q)])) return false;
+            }
+            return true;
+        };
+        std::optional<Point> nearest;
+        for (auto axis : {shape.crossing,shape.alongBank}) for (int sign : {-1,1})
+            if (auto d=offsets.Project(axis,sign,false,available); d && (!nearest ||
+                std::abs(d->x)+std::abs(d->y)<std::abs(nearest->x)+std::abs(nearest->y))) nearest=d;
+        return nearest;
+    };
+    std::size_t accepted=0;
+    for (auto seat : seats) {
+        const auto d=project(seat);
+        if (!d) {
+            if (surveyLog) *surveyLog<<seat.origin.x<<'\t'<<seat.origin.y<<'\t'<<seat.width-2
+                <<"\t\trejected\tfixed space unavailable\n";
+            continue;
+        }
+        seat.delta=*d;
+        seats[accepted++]=seat;
+    }
+    seats.resize(accepted);
+    const auto order=[](const Seat& a) { return std::tuple{std::abs(a.delta.x)+std::abs(a.delta.y),a.width,a.rank}; };
+    std::ranges::sort(seats,{},order);
     const auto bankIndex=[&] {
         BankEdges edges;
         for (std::size_t id=0; id<water.shores.size(); ++id) {
@@ -130,40 +189,45 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,Wat
         }
         return edges;
     };
-    if (seats.empty()) return result;
     auto edges=bankIndex();
-    const std::vector<RampPlacement> walkingRamps(ramps.ramps.begin(),ramps.ramps.end());
+    const std::vector<RampPlacement> walkingRamps(ramps.begin(),ramps.end());
     LocalWalkGraph travel(ground,wet,walkingRamps);
-    for (const auto& seat : seats) {
+    std::set<std::pair<Point,Point>> examined;
+    for (auto seat : seats) {
         if (result.size()==2) break;
+        const auto& shape=*seat.shape;
+        const auto sourceOffset=Point{}-seat.delta;
+        seat.origin=seat.origin+seat.delta;
+        if (!examined.emplace(seat.origin,shape.crossing).second) continue;
         if (std::ranges::any_of(result,[&](const WaterBridgePlacement& bridge) {
             const auto distance=bridge.origin-seat.origin;
             return std::max(std::abs(distance.x),std::abs(distance.y))<CrossingSpacing;
         })) continue;
-        const auto& shape=*seat.shape;
-        const auto at=[&](int lane,int depth) { return seat.origin+shape.Offset(lane,depth); };
         const int datum=ground.Level(seat.origin);
         const auto fits=[&](Point point) {
             return ground.Contains(point) && ground.Level(point)==datum && ground.InsideLocalSize(point,datum)
-                && (ramps.keepElevation.empty() || !ramps.keepElevation[ground.Index(point)]);
+                && (occupied.empty() || !occupied[ground.Index(point)]);
         };
-        WaterBridgePlacement bridge{&shape,seat.origin,datum,seat.width-2,-1,{},
-            {{{at(0,-1),at(1,-1)},{at(0,4),at(1,4)}}}};
+        auto bridge=PlaceBridge(shape,seat.origin,datum,seat.width);
+        auto space=bridge.Space();
+        if (!roadSpace.Fits(space)) continue;
         if (!std::ranges::all_of(shape.frames,[&](const CliffFrame& frame) { return fits(seat.origin+frame.offset); })
             || !std::ranges::all_of(bridge.landings,[&](const auto& bank) { return std::ranges::all_of(bank,fits); })) continue;
-        auto first=BankInsertion(shape,seat.origin,0,{},datum,edges,water.shores);
-        auto second=BankInsertion(shape,seat.origin,1,shape.Offset(0,seat.width-2),datum,edges,water.shores);
+        auto first=BankInsertion(shape,seat.origin,0,sourceOffset,datum,edges,water.shores);
+        auto second=BankInsertion(shape,seat.origin,1,sourceOffset+shape.Offset(0,seat.width-2),datum,edges,water.shores);
         if (!first || !second || water.shores[first->connection.contour].waterRegion!=static_cast<std::size_t>(seat.region)
             || water.shores[second->connection.contour].waterRegion!=static_cast<std::size_t>(seat.region)) continue;
         const auto& [nearLandings,farLandings]=bridge.landings;
-        if (travel.Distance(nearLandings,farLandings,MaximumInsufficientRoute)>=0) continue;
+        if (seat.delta==Point{} && travel.Distance(nearLandings,farLandings,MaximumInsufficientRoute)>=0) continue;
         auto trial=ground;
         auto banks=water.shores;
         auto trialWet=wet;
         std::array inserts{std::move(*first),std::move(*second)};
+        // The two oriented seams meet the bridge at its native ports.
+        // The outer landings are its only additional ground contacts.
         for (std::size_t bank=0; bank<inserts.size(); ++bank)
             for (const auto landing : bridge.landings[bank])
-                inserts[bank].landingClearance.push_back({landing,datum,0});
+                inserts[bank].sides[BoundaryProfile::RightLayer].landings.push_back(landing);
         if (!ConnectCurveInsertions(trial,banks,inserts,CliffPortApproach,protectedCells,&trialWet)) continue;
         bool matches=true;
         for (std::size_t i=0; i<inserts.size(); ++i) {
@@ -176,14 +240,15 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,Wat
             ConfirmCurveConnection(trial,bank,binding);
             bridge.banks[i]=binding;
         }
-        for (const auto& frame : shape.frames) {
-            const int depth=shape.Depth(frame.offset);
-            matches&=trialWet[ground.Index(seat.origin+frame.offset)]==(depth==1 || depth==2 ? seat.region : 0);
-        }
         if (!matches) continue;
+        auto adjusted=water;
+        RejoinBankEdits(trial,adjusted,banks);
+        if (!std::ranges::all_of(adjusted.regions,[&](const WaterBody& b) { return WaterBodyConnected(trial,b); })) continue;
         LocalWalkGraph trialTravel(trial,trialWet,walkingRamps);
-        for (const auto& built : result) AddBridgeFrames(trialTravel,built);
-        AddBridgeFrames(trialTravel,bridge);
+        for (const auto& built : result) trialTravel.Attach(built);
+        const auto before=seat.delta==Point{} ? travel.Distance(nearLandings,farLandings) : trialTravel.Distance(nearLandings,farLandings);
+        if (before>=0 && before<=MaximumInsufficientRoute) continue;
+        trialTravel.Attach(bridge);
         auto issue=WaterBridgeRoute(trial,bridge).Issue(trialTravel);
         for (const auto& built : result) if (issue.empty()) issue=WaterBridgeRoute(trial,built).Issue(trialTravel);
         if (!issue.empty()) {
@@ -191,15 +256,32 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(const HeightField& ground,Wat
                 << "\t\trejected\t" << issue << '\n';
             continue;
         }
-        bridge.routeBefore=travel.Distance(nearLandings,farLandings);
+        bridge.routeBefore=before;
         // Both approaches and the footprint are ready. Native pieces join
         // these ports only when the confirmed structure reaches paving.
-        for (auto& built : result) for (auto& bank : built.banks)
-            bank.cut=LocateFixedCurveCut(banks[bank.contour],bank.ports);
         result.push_back(bridge);
-        if (surveyLog) *surveyLog << seat.origin.x << '\t' << seat.origin.y << '\t' << bridge.originalWidth << '\t'
-            << bridge.routeBefore << "\taccepted\t\n";
-        water.shores=std::move(banks);
+        // Rejoining may rotate, split or reorder the visible arcs.
+        // Their original indices are not anchors. Only the ports are.
+        for (auto& built : result) for (auto& bank : built.banks) {
+            if (bank.contour>=adjusted.shores.size()
+                || adjusted.shores[bank.contour].Edges()!=banks.at(bank.contour).Edges()) {
+                const auto edge=ApproachEdge(bank.ports[0],0);
+                const auto it=std::ranges::find_if(adjusted.shores,[&](const Contour& c) {
+                    return std::ranges::find(c.Edges(),edge)!=c.Edges().end();
+                });
+                if (it==adjusted.shores.end()) throw std::logic_error("lost the native bank of a fixed fixture");
+                bank.contour=it-adjusted.shores.begin();
+            }
+            bank.cut=LocateFixedCurveCut(adjusted.shores.at(bank.contour),bank.ports);
+            ConfirmCurveConnection(trial,adjusted.shores.at(bank.contour),bank);
+        }
+        if (surveyLog) {
+            *surveyLog<<seat.origin.x<<'\t'<<seat.origin.y<<'\t'<<bridge.originalWidth<<'\t'<<bridge.routeBefore<<"\taccepted\t";
+            if (seat.delta!=Point{}) *surveyLog<<"projected from "<<seat.origin.x-seat.delta.x<<','<<seat.origin.y-seat.delta.y;
+            *surveyLog<<'\n';
+        }
+        ground.fixtures.Set({FixtureId::WaterBridge,result.size()-1},std::move(space));
+        water=std::move(adjusted);
         wet=std::move(trialWet);
         for (const auto& frame : shape.frames) protectedCells[ground.Index(seat.origin+frame.offset)]=true;
         for (const auto& insert : inserts) for (const auto point : insert.reservation)
@@ -218,7 +300,7 @@ void CheckWaterBridgeRoutes(const MapDomain& domain,std::span<const int> walkabl
     if (bridges.empty()) return;
     LocalWalkGraph travel(domain,walkable,ramps);
     for (const auto& bridge : bridges) {
-        const auto issue=WaterBridgeRoute(domain,bridge).Issue(travel);
+        const auto issue=WaterBridgeRoute(domain,bridge).CrossingIssue(travel);
         if (!issue.empty()) throw std::runtime_error(std::string(issue)+" at "
             +std::to_string(bridge.origin.x)+","+std::to_string(bridge.origin.y));
     }

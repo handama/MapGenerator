@@ -453,8 +453,8 @@ struct TerrainConnectionTool
         MapGenConnections::AuditShoreStyle(scene, result);
         MapGenConnections::AuditMacroTerrain(scene, result);
         MapGenConnections::AuditShoreCoverage(scene, result);
-        MapGenConnections::AuditWaterShoreDirection(scene, result);
-        MapGenConnections::AuditCliffDirection(scene,result);
+        MapGenConnections::AuditWaterShoreDirection(scene,result,MapGenConnections::DirectionRule::Preferred);
+        MapGenConnections::AuditCliffDirection(scene,result,MapGenConnections::DirectionRule::Preferred);
         MapGenConnections::AuditCliffRampSpacing(scene,result);
         if (!highways.empty() && !WriteHighwayNetwork(*map,scene,highways)) return 2;
         std::ofstream report(argv[6]);report<<result.Json();if(!report)return 2;

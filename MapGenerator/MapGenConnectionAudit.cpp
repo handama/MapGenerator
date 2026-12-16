@@ -267,8 +267,7 @@ namespace MapGenConnections
 
     void ForEachTerrainViewHeightLimit(XY at, int level, const std::function<void(XY,int)>& visit)
     {
-        for (int n = 1; n <= TerrainViewDistance && level + 2*n <= RandomMapGenerator::kMaxTerrainLevel; ++n)
-            visit({at.first+n,at.second+n},level+2*n-1);
+        ForEachTerrainViewHeightLimit(at, level, RandomMapGenerator::kMaxTerrainLevel, visit);
     }
 
     void ForEachBridgeDeckCell(XY at, const Cell& cell, const ShapeCatalogue& shapes,
@@ -612,12 +611,19 @@ namespace MapGenConnections
     {
         const XY beyond{end.first + (alongX ? outward : 0), end.second + (alongX ? 0 : outward)};
         if (!OutsideMap(scene, beyond) || scene.cells.count(beyond)) return false;
+        // A real, intact highway deck may overhang a flat strip of land.
+        // Do not extend this to a scenic break or a playable-area crop.
+        const auto deck = scene.cells.find(end);
+        const bool intact = deck != scene.cells.end()
+            && deck->second.overlay == MapGenBridgeTiles::HighOverlay(alongX,true)
+            && deck->second.overlayData == MapGenBridgeTiles::IntactHighFrame(alongX);
         for (int lane = -1; lane <= 1; ++lane) {
             const XY at{end.first + (alongX ? 0 : lane), end.second + (alongX ? lane : 0)};
             if (OutsideMap(scene, at)) continue;
             const auto cell = scene.cells.find(at);
             if (cell == scene.cells.end() || cell->second.level != datum || cell->second.ramp
-                || !OrdinaryWater(scene, cell->second)) return false;
+                || (!OrdinaryWater(scene, cell->second) && !(intact && CellKind(scene,cell->second)==Kind::Ground)))
+                return false;
         }
         return true;
     }
@@ -3686,17 +3692,17 @@ namespace MapGenConnections
         return added == after.end() ? nullptr : &*added;
     }
 
-    void AuditCliffDirection(const Snapshot& scene,Audit& audit)
+    void AuditCliffDirection(const Snapshot& scene,Audit& audit,DirectionRule rule)
     {
         for(const auto& run:CliffDirectionRuns(scene,audit)) {
             const auto& p=run.steps[run.steps.size()/2].piece;
             audit.issues.push_back({"cliff_direction_length",p.x,p.y,p.tile,-1,
                 static_cast<int>(MapGenPathStyle::NativeCliffDirectionLimit),
-                static_cast<int>(run.length),-1,true,run.length});
+                static_cast<int>(run.length),-1,rule==DirectionRule::Required,run.length});
         }
     }
 
-    void AuditWaterShoreDirection(const Snapshot& scene, Audit& audit)
+    void AuditWaterShoreDirection(const Snapshot& scene,Audit& audit,DirectionRule rule)
     {
         for (const auto& run : WaterShoreDirectionRuns(scene,audit)) {
             const auto anchor = std::find_if(run.steps.begin(),run.steps.end(),[&](const auto& step) {
@@ -3704,7 +3710,7 @@ namespace MapGenConnections
             });
             const int tile = anchor == run.steps.end() ? scene.cells.at(run.at).tile : anchor->piece.tile;
             audit.issues.push_back({"shore_direction_length",run.at.first,run.at.second,tile,-1,
-                WaterShoreDirectionLimit,static_cast<int>(run.length),-1,true,run.length});
+                WaterShoreDirectionLimit,static_cast<int>(run.length),-1,rule==DirectionRule::Required,run.length});
         }
     }
 
@@ -5012,9 +5018,9 @@ namespace MapGenConnections
             if (s.family >= 0) highwayImages.push_back({x,y,s.tile,z,true});
             for(const auto& f:s.frames) {
                 const auto at=cells.find({x+f.x,y+f.y});
-                // Native straight highway lanes may be clipped at the outer
-                // diamond. Every lane that still has a cell must match.
-                if (at == cells.end() && s.straightPavement) continue;
+                // Only the map diamond can clip a native road image. An absent
+                // cell inside it (including a hole in a snapshot) is damage.
+                if (at == cells.end() && OutsideMap(scene,{x+f.x,y+f.y})) continue;
                 if(at==cells.end() || at->second.tile!=s.tile || at->second.sub!=f.sub || at->second.level!=z+f.z)
                     issue("road_incomplete",x+f.x,y+f.y,s.tile,at==cells.end()?-1:at->second.tile,f.sub,at==cells.end()?-1:at->second.sub,-1);
             }

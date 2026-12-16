@@ -30,23 +30,79 @@ struct BoundaryFrameClaim {
     bool uniformApron=false;
     BoundaryFamily family=BoundaryFamily::Cliff;
     const CliffShape* shape=nullptr;
+    const Contour* settled=nullptr; // only the rim already owned by this native frame
 };
 
 struct BoundaryFrames {
     std::map<Point,BoundaryFrameClaim> cells;
     std::vector<Point> pathOrder;
+    std::array<CliffPort,2> terminals{};
 };
 using BoundaryFrameLookup=std::function<BoundaryFrameClaim(Point)>;
 using BoundaryWindowCommit=std::function<bool(const NativeBoundaryChain&)>;
 using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>,const BoundaryPlacement&,
     const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
+std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
+    const BoundaryEdgeSupport& accepts);
 
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained);
 
 bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,Point at,int facing,int neighbor);
+
+// One record per native socket, including corner caps. Source stations
+// belong to the opening guide. Projection stations belong to the current art.
+struct PavingJoint {
+    CliffPort port;
+    std::size_t source,edge;
+    bool cap=false;
+};
+
+struct NativeArcSlice {
+    CliffPort entry,exit;
+    std::span<const RimEdge> source,edges;
+    std::vector<RimEdge> guide;
+};
+
+// A released end returns to its original guide and can find a new
+// physical socket. Every interior cut is bound to the surviving art.
+struct FreeTerminals {
+    std::optional<CliffPort> entry,exit;
+};
+
+class PavedNativeRun {
+public:
+    PavedNativeRun(const CliffRules& rules,std::span<const BoundaryPlacement> pieces,
+        std::vector<RimEdge> source,std::vector<RimEdge> edges,FreeTerminals ends={});
+    bool Free(std::size_t joint) const {
+        return (!joint && ends_.entry) || (joint==Size() && ends_.exit);
+    }
+    std::size_t Size() const { return joints_.size()-1; }
+    const PavingJoint& Joint(std::size_t i) const { return joints_[i]; }
+    std::span<const RimEdge> Edges() const { return edges_; }
+    NativeArcSlice Slice(std::size_t first,std::size_t past) const;
+    void Replace(const CliffRules& rules,std::size_t first,std::size_t past,
+        std::span<const BoundaryPlacement> pieces,std::span<const RimEdge> edges);
+
+private:
+    std::vector<RimEdge> source_,edges_;
+    std::vector<PavingJoint> joints_;
+    FreeTerminals ends_;
+};
+
+struct RetainedArc {
+    // All remaining edges can supply a crossing. Only a committed
+    // edge or a joint currently being connected fixes its vertices.
+    std::set<Point> vertices;
+    std::vector<RimEdge> edges;
+
+    void Hold(const RimEdge& edge) {
+        vertices.insert(edge.Start());
+        vertices.insert(edge.End());
+    }
+};
 
 struct ProjectedArc {
     std::vector<RimEdge> edges;
@@ -56,10 +112,10 @@ struct ProjectedArc {
 BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,
     const NativeBoundaryChain& chain);
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
-    const Contour& contour,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
-    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const std::set<Point>& retained);
+    std::span<const Contour> contours,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
+    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained);
 
-std::set<Point> RetainedArcVertices(std::span<const RimEdge> contour,std::size_t first,std::size_t length);
+RetainedArc RetainArc(std::span<const RimEdge> contour,std::size_t first,std::size_t length);
 
 std::optional<int> NearestArcSide(std::span<const RimEdge> arc,Point at);
 
@@ -95,6 +151,6 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& d
 
 bool FitBoundaryWindows(const MapDomain& ground,const CliffRules& rules,
     const TerrainDraft& fixed,std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,
-    std::span<const Point> requiredApron,std::uint32_t seed,
+    std::span<const CurveConnection> connections,std::span<const Point> requiredApron,std::uint32_t seed,
     const BoundaryWindowSearch& search,WalkConnectivity* walking);
 }

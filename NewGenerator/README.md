@@ -1,6 +1,6 @@
 # MapGenerator 独立生成器 CLI
 
-`NewGenerator.vcxproj` 是独立的 VS C++20 项目，输出 YRM。当前支持温和内陆的平地、闭合及开放陆崖、内部凹坑、多层高地、普通悬崖斜坡、河湖、普通水岸、浅水桥、同一水系内的分层水面、一至二阶瀑布、涉水悬崖和湖中岛。规划器先生成有向引导线，再按区域关系派生标高和水位。一个基座可承载多个上层高地，平行崖面可形成窄台阶。`--terrain-wave` 控制同一引导线上的实际走线。波动为 0 时优先用必要的一格折肩满足同向六格限制。共用选片读取 `滑块值 × 当地倍率`，样式侧移预算由 1 格线性增长至有效强度 100 的 8 格，再取整。陆崖倍率为 1。水岸倍率在原尺度上乘 1.30，湖岸与沿边盆地为 1.30 × 2/3。河岸按沿程断面全宽从 1 格的 0.13 到 10 格及以上的 0.65 线性插值。首铺按 10、15 和 20 格窗口评估近直线及近圆弧的程度。原生接片修复按局部净空、固定端口和原生足迹改线，可超过样式预算。
+`NewGenerator.vcxproj` 是独立的 VS C++20 项目，输出 YRM。当前支持温和内陆的平地、闭合及开放陆崖、内部凹坑、多层高地、普通悬崖斜坡、河湖、普通水岸、浅水桥、同一水系内的分层水面、一至二阶瀑布、涉水悬崖和湖中岛。规划器先生成有向引导线，再按区域关系派生标高和水位。一个基座可承载多个上层高地，平行崖面可形成窄台阶。`--terrain-wave` 控制同一引导线上的实际走线。波动为 0 时优先以一格折肩调整同向走势，超过六格只记美观提示，仍可选用。共用选片读取 `滑块值 × 当地倍率`，样式侧移预算由 1 格线性增长至有效强度 100 的 8 格，再取整。陆崖倍率为 1。水岸倍率在原尺度上乘 1.30，湖岸与沿边盆地为 1.30 × 2/3。河岸按沿程断面全宽从 1 格的 0.13 到 10 格及以上的 0.65 线性插值。首铺按 10、15 和 20 格窗口评估近直线及近圆弧的程度。原生接片修复按局部净空、固定端口和原生足迹改线，可超过样式预算。
 
 当前架构、实际阶段表、参数行为、美观规则和新旧河湖对照见 [独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)。
 
@@ -28,19 +28,86 @@ python -B NewGenerator/Tests/VerifyCurveAvoidance.py --out Release/TransportRewr
 python -B NewGenerator/Tests/DrawCurveAvoidance.py Release/TransportRewrite/step0/avoid-clean
 ```
 
+## 温和平地单路定向验证
+
+在独立 Release 构建后，从项目根目录调用生产 CLI。输入文件只有两个出图需求，每行依次为图内最后一格的 X、Y、朝向图内的方向和地表标高。公路用 `--highway-demand`，北、东、南、西依次为 0、1、2、3，支持同轴、垂直、平行错位的两端。小路用 `--trail-demand`，北、东北、东、东南、南、西南、西、西北依次为 0 到 7，支持同轴和相交于整数格的直斜引导。端点后可附 `range n` 指定原生足迹到引导线的最大格距，未指定时沿用公共窗口的 2 格。每一行 `exclude x y` 从允许范围中排除一个真实格。这个文件不提供普通片、弯点或接法。以下命令的输出目录应当尚不存在，避免覆盖冻结现场。
+
+```powershell
+$dir = "Release/PathReplay"
+python -B NewGenerator/Tests/VerifyPathCurves.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out $dir
+$d = "$dir/east"
+python -B Tools/PreviewHarness/preview_render.py "$d/roads.state" --mode normal --png "$d/normal.png" --no-analysis
+python -B Tools/PreviewHarness/preview_render.py "$d/road-plan-unfilled.state" --mode normal --path-plan $d --png "$d/plan.png" --no-analysis
+python -B Tools/PreviewHarness/preview_render.py "$d/roads.state" --mode framework --png "$d/framework.png" --no-analysis
+```
+
+单例可直接给 CLI 传入 `--width 64 --height 64 --cliffs 0 --water 0 --seed 4817 --highway-demand Release/PathReplay/east/demand.txt` 及素材、输出和阶段目录。将公路需求改为 `--highways 0 --trail-demand Release/PathReplay/trail-mixed/demand.txt` 可复查只有小路的直斜连接。单条需求不启用密度选线。核对 `planned-path-guide.tsv`、`confirmed-path-ports.tsv`、`native-selection.tsv`、`native-path.tsv`、`path-centerline.tsv`、`path-owners.tsv` 和 `readback-path.tsv`。测试在独立目录重编译带入口阻断的求解器并链接同一版 CLI 的其余目标文件，确认地貌提交后无法绕开公共选片。详见[执行记录](../docs/交通系统重写执行进度.md)。
+
+同一份需求文件可在两行坐标后指定 `stop 0 source` 或 `stop 1 target`。0、1 为首末端下标，最后一项为必填的终止理由。获准的一端改用原生终止件的口格，方向仍朝向普通段。两端都可以终止。另可用 `loop`，此时两行表示环线两侧目标及行进方向，两个方向相反且与目标连线垂直。两种模式互斥。以下命令验证两种路的出图、许可终止、闭环、封口和损坏实图回读。
+
+```powershell
+python -B NewGenerator/Tests/VerifyPathEnds.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathEnds
+```
+
+复查 `paved-1` 和 `trail-both-1` 中的终止理由、确认端口、`path-stamps.state`、`path-stops.tsv` 和普通片归属。闭环用 `paved-reverse-loop` 与 `trail-loop`。普通成图、规划和框架的命令仍同上。受损测试在独立测试目录临时编译导出前修改子格的入口，正式程序不读取故障文件。
+
+## 温和平地独立路线
+
+同一命令可重复传入 `--highway-demand 文件`、`--trail-demand 文件`，每个文件一条需求。按出现顺序给实体和路线编号，首条为 0。近邻以实际原生接缝为准。图外可裁，图内每格必查。更新旧检查器后再运行，有意覆盖图内道路子格的反例必须同时被两个检查器拒绝。
+
+```powershell
+# 在单独的 PowerShell 进程内构建，避免检查器脚本切换调用方目录
+pwsh -File Tools/BuildConnectionCheck.ps1
+python -B NewGenerator/Tests/VerifyIndependentPaths.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathPairs
+```
+
+`parallel` 核对独立公路，`touching-trails` 和 `touching-mixed` 核对直接相贴的终止件，`adjacent-trails` 核对尖角裁片与中间隔一格的路头。`overlap` 和 `pending` 查前段占位及后段未接端口，`lost-second`、`damaged-corner` 分别损坏整段和单格。阶段表、实占和回读均可按 `section` 区分。
+
+## 温和平地丁字口
+
+先提供原路需求，再用同种参数传入一个支路文件。第一行为 `branch 0`，0 是被接入的路线号。第二行只给支路远端，格式与单路相同。比如 64×64 上用公路原路 `1 64 1 0` 至 `127 64 3 0`，支路远端为 `64 1 2 0`。程序从端口方向和偏移确定原路上的切口。支路文件可另列 `exclude x y`，也可给支路远端指定 `stop 0 reason`。提案拒绝原因见 `planned-path-edits.tsv`。
+
+```powershell
+python -B NewGenerator/Tests/VerifyPathBranches.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathBranches
+```
+
+对照 `initial-path-guide.tsv`、`planned-path-sources.tsv`、`confirmed-path-mouths.tsv` 和回读的 `path-junctions.tsv`、`path-moves.tsv`、`path-transits.tsv`。渲染同视角规划图时，在读取 `road-plan-unfilled.state` 的命令中追加 `--path-plan 阶段目录`。JCT 表示路口，EXIT 表示出图口。
+
+## 温和平地路口演化
+
+用 `branch 路线号` 和一个支路远端可以对已有直路或转角提出分叉。继续向同个原路提出另一个目标，可将已规划的丁字口升级为十字口。例如在上例追加一份第一行为 `branch 0`、第二行为 `64 127 0 0` 的公路需求，将从另一侧接入。两次编辑都发生在确认前。原路通行方向见 `path-transits.tsv`，全部允许通行见 `path-moves.tsv`。
+
+```powershell
+python -B NewGenerator/Tests/VerifyPathCrossings.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathCrossings
+```
+
+传入一份 `--highway-demand` 和一份 `--trail-demand`，支路方式可验证单侧混接。两份都用两个外端时，程序从原始引导线交点产生路口提案。例如 64×64 公路为 `1 64 1 0` 至 `127 64 3 0`，小路为 `64 1 4 0` 至 `64 127 0 0`。对照 `initial-path-guide.tsv` 与 `planned-path-edits.tsv` 的两组接管区间。
+
+可重复传入 `--case` 运行单项。`upgrade` 验证第四臂，`corner` 验证从转角开叉，`diagonal` 验证斜向小路，`one-sided` 验证单侧混接，`through` 验证两条原路线共同切入，`neighbors` 验证相邻路口占位冲突，`short` 核对两个固定口间仅有一个可编辑引导点的情况。失败候选只追加提案记录。比较回滚前后全部原始状态、占位、候选记录、原生链和 YRM，计时表比较阶段和尝试编号。
+
+## 温和平地多处切口
+
+```powershell
+python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathGroups
+```
+
+给出三份完整需求，检查两条原本独立的平行路线经第三条路线接通。对照 `initial-path-components.tsv`、`planned-path-sources.tsv`、`planned-path-edits.tsv`、`path-transits.tsv` 和 `path-components.tsv`。脚本从解包的实际道路、接缝和路口重新构图，并在编码前移除两口之间的普通段验证拒绝发布。
+
+可重复指定 `--case`。用 `merge` 单独检查分量，`paved`、`trail` 检查正反引用和联动拒绝，`recut` 检查共享段再次切开，`withdraw` 在真实入口的测试目标文件中调用整条路线撤销，`borrow` 检查两个混合口之间借用公路，`measures` 比较三次切入前后的全程转弯、长度及市场终止许可。双向引用见 `routes.tsv`，各路线的原始沿程见 `planned-path-references.tsv`。同视角规划图用绿色描边和 S 编号标识共享段。
+
+以 64×64 平地为例，指定公路两端 `64 1 2 0`、`64 127 0 0`，另一个小路文件给出 `111 48 6 0`、`112 80 6 0`。同向的两个目标向内投影到同一条完整公路，平行的两段小路可以经两个实际混合口接通。对照 `initial-route-line.tsv`、`planned-route-line.tsv`、`confirmed-route-line.tsv` 和 `route-line.tsv` 查看全程半格轨迹。对应的 `route-measures.tsv` 含两端节点、中心线格长、方向变化次数和原始终止许可。
+
 ## 从现有界面生成
 
-分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立干崖」。界面使用完整参数调用 CLI，当前生效的是种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡。`--highways`、`--roads` 仅保留界面协议，数值不影响生成。预览由现有渲染器读取已导出的 YRM。
+分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立干崖」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 已产生实际需求，`--players` 参与分区。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。
 
-`--connectivity 0` 也可规划地面公路桥。小路选线前先选地面木桥及单跨高架木桥，实铺后仍可补充地面木桥。小路密度为零时，只要连通性允许，高架木桥仍能独立出现。对照 `wood-sites.tsv`、`high-wood-sites.tsv`、`planned-wood-trails.tsv`、`ground-bridge-stamps.state`、`bridge-access.tsv` 和 `bridge-huts.tsv` 核查选址、覆盖物、实际绕行及维修端。参见[交通系统计划](../docs/路径曲线、公路、小路与桥梁系统计划.md)与[快照说明](../docs/独立地图生成器流程手册.md)。
-
-木桥两端在全图选线时分别登记。`planned-wood-trails.tsv` 的 `direct` 表示小路原生端口直连桥头，`nearby` 表示原生终止块只连来路，`independent` 表示该端没有小路。核对 `trail-goals.tsv` 中单岸目标时，另一端没有坐标。`VerifyTransport.py` 包括旧版 16 个直连端口和种子 167676062 的受阻桥头测试。`VerifyRoads.py` 核对终止块本体、方向、离岸距离及桥面端口，不把空地算作道路。
-
-检查多层避让时，`road-room.tsv` 的 depth 为 0 表示占位直接引起的调整，正数表示由其他曲线传递的调整。横线表示仍贴着引导弧的格子。用 `VerifyTransport.py` 运行几何反例后，执行 `python -B NewGenerator/Tests/DrawCurveAvoidance.py <同一个输出目录>` 查看 `avoidance.png`。逐图对照 `*-before.txt`、`*-after.txt` 和 `*-cells.tsv`。 在整图快照目录执行 `python -B NewGenerator/Tests/DrawCurveAvoidance.py <种子目录> --focus X Y` 查看这个位置的原始弧、确认弧和实铺子格。坐标从 `road-room.tsv` 选取，窗口内要同时包含调整格和道路。
-
-查看同一机位的温和实图和规划标注，给 `Tools/PreviewHarness/preview_render.py` 传入阶段目录的 `wood-trails.state`、`decks.state`、`roads.state` 中最后实际生成的文件，加 `--mode normal --png normal.png --road-plan-png plan.png --no-analysis`。框架图使用 `--mode framework` 并换输出名。标注读取同目录的阶段表。预览状态未包含维修小屋建筑，按 `bridge-huts.tsv` 和 YRM 核查。`VerifyRoads.py` 包含种子 7 和 12 的悬崖密度 100 整图，按实体路段和显式端口汇总 `summary.json`。
-
-仅复核已有多层避让样本时，执行 `python -B NewGenerator/Tests/VerifyRoads.py --check-clearance-samples --out Release/TransportPhase5/banks4 --ini 相关INI/temperatmd.ini`。目标目录包含多个带水域、两项道路密度为 100 的 `seed-*` 阶段目录和各自的 `audit.json`，至少有一张图发生次生调整。脚本检查来自不同曲线的传递、确认标高、铺装次数和最终路面，把结果写入 `clearance-results.json`。此检查用于验收所选样本，不约束普通地图必须产生次生调整。
+步骤 19 的[本机测试版](../Release/TransportStep19/MapGeneratorGUI.exe)与原 GUI 目录分开。打开后默认选中「独立干崖」，沿用原配置的随机项、批量、游戏、地编与输出路径。仅验证温和内陆。需要复现已通过的 200×200 整图时关闭随机尺寸、随机种子和密度随机，设种子 2829013388、8 玩家、悬崖 100、公路 80、小路 70、斜坡 60、水量 0、连通性 0、地形波动 50。[实际调用记录](../Release/TransportRewrite/step19/gui-smoke/gui.log)含完整参数。另有 3 组原输入规划未通过，详见[执行记录](../docs/交通系统重写执行进度.md)。
 
 `--connectivity 0` 是 CLI 默认值。1 至 50 按比例从最大的干地标高区扩展通路。超过 50 时，规划器优先为主要陆崖的两侧安排坡口，51 档以上逐步加密。两侧各有至少 50 格 `LocalSize` 内连续同高干地时，登记一组连通目标。坡口自身的接边、踏面、落脚点与水桥自身的通行仍须合格。区域之间是否连通只在 YRM 回读后报告，不限制岸崖铺装或发布。斜坡参数控制坡口宽度，最窄型计 0，优先安排 10 格以内的坡口，每图最多补一个 11 或 12 格的连接坡口。
 
@@ -52,7 +119,7 @@ python -B NewGenerator/Tests/DrawCurveAvoidance.py Release/TransportRewrite/step
 
 `--cliffs 100` 按约占干地 31% 的目标规划结构高地。大型主体布局的目标约为干地的 50%。高地底部的实际占地只计一次。先按噪声和已有高地选定台地，再沿相交的河岸、湖岸或海岸确认涉水段。上层台地只使用裁切后仍有支撑的部分。贴边台地可以延伸到图外，裁切后的开放崖线沿原有接片流程铺到图边。选形时给两个图边出口留出各自的接片空间。
 
-`--water 0` 是 CLI 默认值。水量沿用旧版分段的面积目标，实际面积取决于地图边界和岸线净空。低中水量由主河、合适的支流和闭合湖泊分配预算。高水量在封闭大湖、单边开口水域、含四角布置的沿边水域之间按条件选址。普通主河从图边出发，按流向在二维空间推进，按每处局部切向决定左右两条有向岸线及沿程河宽。中低水量允许主河提前收口在封闭湖盆内，两岸与湖盆合为同一条外岸。湖岸和普通悬崖使用同一个形状函数。河湖共用同一基准水位，沿可玩边界裁切之后校验河道连续性。普通水岸在首铺中应用六格同向限制和连续两块横移一格岸块的上限，砂滩随岸块一并提交。S41 和 S42 由原生模板自己的最小与最大沙地足迹决定覆盖，分别为 7–15 格和 11–26 格。选片先验算最小足迹，裸露的同高干地在填充后铺沙。同高原生岸块的干侧可覆盖沙地。普通坡面和不同标高的陆地不能直接接岸，水崖通过三端口过渡件与岸线接续。第二层只在有净空的格子延展。
+`--water 0` 是 CLI 默认值。水量沿用旧版分段的面积目标，实际面积取决于地图边界和岸线净空。低中水量由主河、合适的支流和闭合湖泊分配预算。高水量在封闭大湖、单边开口水域、含四角布置的沿边水域之间按条件选址。普通主河从图边出发，按流向在二维空间推进，按每处局部切向决定左右两条有向岸线及沿程河宽。中低水量允许主河提前收口在封闭湖盆内，两岸与湖盆合为同一条外岸。湖岸和普通悬崖使用同一个形状函数。河湖共用同一基准水位，沿可玩边界裁切之后校验河道连续性。普通水岸在首铺中优先采用同向六格以内的走势，连续横移一格的岸块仍以两块为限，砂滩随岸块一并提交。S41 和 S42 由原生模板自己的最小与最大沙地足迹决定覆盖，分别为 7–15 格和 11–26 格。选片先验算最小足迹，裸露的同高干地在填充后铺沙。同高原生岸块的干侧可覆盖沙地。普通坡面和不同标高的陆地不能直接接岸，水崖通过三端口过渡件与岸线接续。第二层只在有净空的格子延展。
 
 普通崖坡沿引导线选址和绑定原弧。两翼可以同侧对齐或错位，宽度随可用崖线和实际占位选择。坡面支持起伏、90° 转角、180° 回转、270° 绕坡和 360° 绕坡。转角按途经真实踏面的累计转向读取。坡翼和双级坡面使用温和剧场的原生图块，坡口定稿时同时保留临近层级的崖脚或崖顶用地。用 `--ramp-moves <文件>` 可重放坡口偏移。每行写 `原入口X 原入口Y 位移X 位移Y`。规则矩形回归用 `117 74 0 10` 将坡口向高地内移 10 格，生成器保留原弧归属，在两个实际端口接回崖段。
 
@@ -64,11 +131,11 @@ python -B NewGenerator/Tests/DrawCurveAvoidance.py Release/TransportRewrite/step
 
 记录末尾可写 `parallel`，用原切口的两个端口确定原生平行坡的错位量。窄坡回放用 `0 85 96 0 95 104 4 parallel` 明确指定原坡，再用 `--ramp-moves` 对已指定的坡口施加偏移。
 
-独立 CLI 可以在当前工程树内自动找到温和素材。若随 GUI 放到其他目录，可将 `NewGeneratorCli.exe` 放在 GUI 同一目录，将 `temperatmd.ini` 放在 `NewGeneratorAssets` 下，将解包的温和 `cliff*.tem`、`ramp*.tem`、`slope*.tem`、`shore*.tem`、`water09.tem` 和 `green01.tem` 放在 `NewGeneratorAssets/tiles` 下。独立使用时也可明确传入 `--ini` 和 `--tiles`。
+独立 CLI 可以在当前工程树内自动找到温和素材。若随 GUI 放到其他目录，可将 `NewGeneratorCli.exe` 放在 GUI 同一目录，将 `temperatmd.ini` 放在 `NewGeneratorAssets` 下，把解包的温和图块目录完整复制到 `NewGeneratorAssets/tiles`，包含道路、桥头及地貌素材。GUI 预览还需同目录的 `MapGeneratorCli.exe` 和 `CncVxlRenderText.dll`，以及有效的地编和游戏目录。独立使用时也可明确传入 `--ini` 和 `--tiles`。
 
 ## 生成顺序和阶段快照
 
-从 `Main.cpp` 的 `TerrainGeneration::Generate` 可顺序读到每个阶段。`water-plan` 生成水域引导线，`plan-waterfalls` 划分上游河段与台地，`plan-guides` 完成台地选形、融合和岸崖重组，`region-levels` 提供标高和水域查询。`road-plan` 预留。`plan-ramps` 选择并定型坡位，`plan-water-bridges` 安排原生浅水桥，随后预留地面桥与高架桥规划阶段。`confirm-structure` 确认各固定件的原弧、端口与占位。`stage-key-terrain` 登记固定原生子格。`solve-contours` 按曲线、端口和足迹选择原生接片，交接实铺边界。`fill-structure-surface` 根据闭合边界和两侧属性写出普通地表，随后叠加原生结构并检查固定件。`commit-structure` 一次交接结果，候选 YRM 通过回读后，`report-connectivity` 统计终图分区，随后发布。 [流程手册](../docs/独立地图生成器流程手册.md#实际执行顺序)
+从 `Main.cpp` 的 `TerrainGeneration::Generate` 可顺序读到每个阶段。`water-plan` 生成水域引导线，`plan-waterfalls` 划分上游河段与台地，`plan-guides` 完成台地选形、融合和岸崖重组，`region-levels` 提供标高和水域查询。给出 `--highway-demand` 或 `--trail-demand` 时，`road-plan` 生成普通路径引导线。`plan-ramps` 选择并定型坡位，`plan-water-bridges` 安排原生浅水桥，地面公路桥沿用原两岸交点和已切入的路径端口。已有高地间允许规划公路或木质单跨高架，桥头共用悬崖固定件的切口与回接。`confirm-structure` 确认各固定件的原弧、端口与占位。`stage-key-terrain` 登记包括终止件的固定原生子格。`solve-contours` 按曲线、端口和足迹选择原生接片，交接实铺边界。`fill-structure-surface` 根据闭合边界和两侧属性写出普通地表，随后叠加原生结构并检查固定件。`commit-structure` 一次交接结果，有路径时 `pave-roads` 调用同一个选片器。候选 YRM 通过回读后，`report-connectivity` 统计终图分区，随后发布。 [流程手册](../docs/独立地图生成器流程手册.md#实际执行顺序)
 
 `--stages` 输出真实执行的 `pipeline.tsv`。`unimplemented` 表示预留阶段，`skipped` 表示本轮没有相应结构。`raw-guides.txt` 和 `guides.txt` 分别保存定型前后的陆崖引导线。岸线在 `water-plan` 初步定型并据此计算预留，`original-shores.txt` 保存切段前的岸线，`shore-guides.txt`、`shore-owners.tsv` 和 `water-regions.tsv` 保存定型岸线、水域归属及河道沿程。`finalize-guides` 验收全部引导线的 30 格走势约束，随后才选坡和确认结构。`planned-water.tsv` 与 `height.state` 是规划区域查询的调试快照，`paved-water.tsv` 是实际岸线闭合后填出的水面。`confirmed-contours.txt` 和 `confirmed-ramps.txt` 保存确认数据，`ramp-stamps.state` 预览已登记的固定件。`contours.txt`、`ramps.txt` 和 `cliffs.state` 记录实际接线、坡口区间及首铺子格，`paving-owners.tsv` 记录各结构子格所属的原弧，`ramp-courses.txt` 记录坡面的累计转向、两翼错位和步行路线。`--heightfield` 可导入冻结高程用例作为初始引导，首行为宽和高，每个后续记录为 `x y level`。
 
@@ -163,3 +230,133 @@ python -B NewGenerator/Tests/RunJunctionFixtures.py @assets --out Release/Island
 `VerifyLakeIslands.py` 省略 `--cli` 可复核原输出。用 `--case flat`、`rim`、`inner`、`mixed`、`multi`、`bays` 单独检查平岛、整圈水崖岛、内台地、混合岛、同湖双岛、双湾低地。一起指定 `--case wave0 --case wave100` 比对原环、临水接口、坡口计划和实铺变化。追加 `--case small --case tiny --case varied` 可定向复核小平岛、小水崖岛与同湖大小岛，检查面积预算、三个样本中小岛实铺面积为 80 至 150 格，以及同湖岛屿的面积差异。岛屿以实际干地分量及四周所属水域识别。阶段文件 `island-sites.tsv`、`lake-islands.tsv`、`island-rims.txt` 分别记录送审候选、通过的规划和原环。原有水系内环继续保留。
 
 `tiered-river` 对实铺三层陆崖同时检查间距 2、2 和 4、4 的横断面，另要求同向相邻两层间距 2 格的连续段超过 14 格。`wet-massif` 核对合流湖盆内的独立水崖环及两条河的开放水崖。`upper-lake` 使用冻结的标高 4 湖面和支撑台地，`tiers-lake` 使用双阶瀑布旁的独立湖泊。两者都通过真实入口运行后续阶段。
+
+
+### 温和平地分区路网
+
+在上级目录执行。密度为 0 至 100，未给出时为 0。`--players` 为 0 至 8，默认 4。给定两条平行路线时，在其中一份需求末尾加 `via 0` 可要求它和第 0 条路线共用一段。编号从 0 起，目标可以排在后面。查看 `planned-path-districts.tsv`、`planned-path-via.tsv`，以解包后的 `routes.tsv` 和 `path-transits.tsv` 核实两端的路线与借道方向。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyFlatNetwork.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/FlatNetworkReplay --case toggles --case full --case parallel --case circuits --case endpoints --case reorder --case combined --case levels
+```
+
+
+`circuits` 核对独立小环、普通公路环和四路口围成的环。`endpoints` 复算完整双出图路线的两侧面积，验证主路的两个独立接入点。`reorder` 穷举三条需求的六种加入顺序。`combined` 将共享、交叉和围环放在同一个五路样本里，另按反序加入。核对每个阶段的 `route-areas.tsv`、`loop-measures.tsv`、`loop-legs.tsv` 和 `loop-line.tsv`。同时保留 `VerifyPathCurves.py` 的入口阻断、`VerifyPathGroups.py` 的跨材质借道与实际终止核对。
+
+`levels` 是第 15.9 节第 11 项的异层**正例**。单独重放可以给上面的命令换一个新的输出目录，只保留 `--case levels`。输入为原 96×96 台地、种子 4817 和四个授权路头。检查路网分量、未填充阶段、真实端口、路头承载和实铺。只有发布、外部检查、无快照复跑和两条实图独立回读都通过才算成功。原异层输入在接入通用避让后已通过。查看 `levels/generate.log` 和 `levels/support-cuts.tsv`，后者仅按授权范围和提交地表列出整列缺少对应层平地的格子，用于定位。
+
+`toggles` 逐一检查密度开关，`full` 使用原 200×200、八人、80/70 需求。两者按相同交通参数分别用文件输出和 GUI 协议导出，核对进度、状态和实际 YRM。另在测试构建中仅反转分区需求送入 `PathGraph::Plan` 的顺序，核对原目标、逐臂通行、交叉关系与围合环。每个实例按自身的图块和占位独立回读。
+
+`--case full --compare-plan <同一需求的另一份阶段目录>` 比较原始分区路线与路口编辑后的计划表及未填充快照。只能证明两个输入在确认之前的规划一致。另一份现场仍须单独检查确认、铺装和发布结果。原版 `VerifyDryCliffs.py` 的界面参数回归照常保留。
+
+### 真实路幅与公共曲线避让
+
+从仓库根目录运行，使用新的输出目录。前两项依次产生独立格子对照、真实道路请求与回读检查。水岸对照只替换初始湖面，固定件对照先独立生成无路原坡，再验证道路请求被拒绝时整组恢复。
+
+```powershell
+$d='Release/PathClearanceReplay'
+python -X utf8 -B NewGenerator/Tests/VerifyCurveAvoidance.py --out "$d/grid"
+python -X utf8 -B NewGenerator/Tests/VerifyPathClearance.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --pure "$d/grid" --out "$d/road"
+python -X utf8 -B NewGenerator/Tests/VerifyPathIntersections.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --out "$d/contacts"
+```
+
+最后一项只验地貌变化前后的完整需求、规划线与原弧交点。查看 `path-intersections.tsv` 和各自的 `generate.log` 区分规划通过与实际发布。穿越例保留原路线，不能据此认定已经通车。
+
+### 普通崖坡口回归
+
+先运行上节交点对照以保存两端相同、地貌不同的输入。以下回归重用该目录中的远端需求与初始标高，再独立构造单崖、弯崖、反向、旋转和多层，最后用隔离的故障注入入口查坡面破损及翼片缺失。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyPathRamps.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --remote Release/PathClearanceReplay/contacts --out Release/PathRampReplay
+```
+
+坡口专项可追加 `--case border --case border-y --case pair --case pair-y --case tip --case tip-y`。两种路面分别检查外圈坡口、长窄山脊的共用落脚排和小块高地回缩。换轴组反向行进。每例核对实际曲线、固定占位或平地通路、YRM 和关闭快照后的结果。
+
+用相同的温和素材运行固定件顺序检查。入口由初始高地与三条路径的端点构造，不给定路口和坡口的答案。先核查原生四臂、路口本体与落脚排标高，再比较规划、回接、确认和实铺的路口及坡口，检查空阶段和 YRM。自动分区的初始平行路线暂按中心线至少 10 格检查，显式端点保持原输入。默认保留三种布局并汇总全部失败。CS 上 `--case long` 四例通过，`--case short` 四例独立审查报弯道密度错误，`--case wide` 四例在崖线近直线长度检查失败，故默认整组仍返回失败。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyPassagePriority.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PassagePriorityReplay
+```
+
+`--case single --material highway` 单测一条公路首次跨崖。`--case remote-triple` 重放原来紧贴三层的往返。公路和小路可用 `--case remote-oblique --case remote-oblique-mirror --case remote-oblique-spaced --case remote-oblique-half` 验证同一对端点上的三层斜崖。给这四个场景名分别追加 `-axis`，配合 `--material highway` 验证两轴互换。斜崖用例要求邻窗交换为零。再对包含 `remote-oblique` 的公路输出目录单独运行 `--guard-only`，拦截首次选片并与正式输出核对前置快照。比较 `planned-path-guide.tsv`、`path-intersections.tsv`、`path-bindings.tsv`、`attached-path-*.tsv` 和确认及回读的同名表。预览器的 `--path-plan` 在存在空地图的接坡规划时读取该方案，HW、TR 分别标公路和小路，数字为低端和高端标高。
+
+### 温和地面公路桥与木桥
+
+从上一级目录运行 `python -X utf8 -B NewGenerator/Tests/VerifyGroundBridges.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/GroundBridgeCheck`。输出目录每次使用新位置。可加 `--material trail` 或 `--material highway` 单独检查。初始输入由湖面轮廓或原河流参数、两端目标和必要的占格约束组成。木桥的实物对照读取 `Tests/Fixtures/TrailRhythmBridgeCliff/bridge-connections.state` 的地面端口。验证双轴正反向、原长桥、两次过河、受阻与限长、独立回读及首次原生调用。普通整图使用 `roads-layers.state`，同视角规划图使用 `road-plan-unfilled.state --path-plan <阶段目录>`。六列地表快照保留用于检查固定件与普通路面。
+
+显式设置任一道路密度时，`--connectivity` 通过分区产生可选的步行改善需求。用 `--highways 0 --roads 0 --connectivity 100` 可单独观察它。省略两种密度时不自动产生分区路网。
+
+`--access-demand <文件>` 沿用两行 `x y inward level` 的小路八向格式。两端描述希望改善通行的地区。可选的 `stop 0 名称`、`stop 1 名称` 指出哪一岸有实际的小路服务目标。没有服务目标时允许独立木桥。该入口不给定桥位或接法。必接小路仍用 `--trail-demand`。地面桥不设水面长度硬上限，保存原 21 格样本验证。
+
+水上交点定向检查使用独立空目录。仅指定初始湖面、两条路线的端点、材质和支撑许可。宽湖比较公路、混合与双小路的四个桥头、标高、直通和三列净空，窄湖核对移至陆地与地面桥。逐组记录结果，失败返回非零。DE 的普通小路在桥区外仍有方向变化，详见[执行记录](../docs/交通系统重写执行进度.md)。
+
+```powershell
+python -B NewGenerator/Tests/VerifyJunctionIslands.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/JunctionIslands
+python -B NewGenerator/Tests/VerifyJunctionSharing.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/JunctionSharing
+```
+
+`VerifyJunctionSharing.py` 只向分区入口给初始水域、两岸地形和三条路线的方向与端点需求。核验穿岛同向借道、反向借道和远距对照。陆地增加 8 格、镜像 8 格、9 格三组，按实际路线引用判断共用和独立。检查六个出图口、实体路段引用及其方向、进出路口的真实端口、桥头位置、桥面占位与 YRM 覆盖物。
+
+`NewGenerator/Tests/VerifyElevatedBridges.py` 使用与地面桥回归相同的五个路径参数，另选一个空输出目录。默认先测旱谷和桥下通行，再测普通湖与原水崖。`--material trail` 或 `--material highway` 只执行相应的旱谷组。正反向需求各自沿实铺逐端核对。单次运行开关快照须得到相同 YRM。对照 `planned-heads.tsv`、`confirmed-heads.tsv`、`head-stamps.state` 和 `bridge-stamps.tsv` 可以区分两岸原弧、桥头子格与中线覆盖物。
+
+`NewGenerator/Tests/VerifyExitBridges.py` 使用相同的五个参数和独立输出目录。固定端点组覆盖四个朝向的高架公路、地面公路桥、地面木桥、岸唇和内陆终点等反例。自动分区组使用初始水域和出图需求，测量实际连续水面 16、17、76、85 格。检查岸上收头、高架进路、全水面桥墩、无维修小屋、开关快照一致及独立 YRM 回读。
+
+`NewGenerator/Tests/VerifyHighwayRelays.py` 使用地面桥回归相同的五个路径参数。按同轴、转角、错位、连续转向和岛上中继验证已有高地。只在需求指定通行层时使用 `level-only`，默认保留通过坡口上下的选择。对照 `planned-ground-travel.tsv` 的整线端点、`planned-ground-benefit.tsv` 的两外侧桥口及新增分区，以及按引用顺序列出的跨节点。中继组两端直线距离大于 60 格时只验通行，仍核对三列底面、角点有向边、完整公路链、逐段选片记录和 YRM 回读。
+
+同一回归还会在移除中央台地后重放两跨、反向、换轴、变距、抬高与断开第二跨，随后检查主动湖岛、跨岸接合、宽谷、嵌套、同层融合、同湖双岛、两座原水崖岛之间新增中继和两端低地起建。两岛间的两轴样本分别保留不能造地、允许造地、指定同层与反转端点四份输入，核对原桥口、两跨和四个水崖桥头。比较 `before-support-intersections.tsv`、`support-sources.tsv` 与 `path-intersections.tsv` 核对原始交点。对照 `path-support.tsv` 的 `request` 和 `region` 区分请求与融合后实际区域。前者对应 `requested-编号.txt` 的选形与 `support-编号.txt` 的实际新增部分。后者对应 `supported-regions.tsv`。涉及水岸重组时，`supported/` 保留重组后、回接前的水域和岸崖来源，根目录的原始输入仍供比较。
+
+不限制通行层时，`wide` 目录内还有同一旱谷和错位地形分别走坡与两跨的对照。造地余额不足时，`unfunded-grades` 使用坡道，`unfunded` 拒绝同一个轮廓。检查 `support-declined.tsv` 和未增加的额度、占位。融合后错绑验证包括同格异层及原边反向。双岛负例在填充后故意截断两湾通道，对照 `region-fill-water.tsv` 与 `blocked-water-fill.tsv`，要求报出宿主编号且不发布。
+
+公路需求中的单行 `allow-support` 允许申请缺失支撑。分区公路会主动提出请求。仅用已有地貌的对照仍不带此行。用 `python -X utf8 -B NewGenerator/Tests/VerifyRoads.py` 和上述五个路径参数，在空输出目录中添加下列选项。两组选项可以合用。
+
+- `--check-water-cliff-support` 从双轴湖岛样本仅移除对岸，正反方向分别保留高地目标或要求回到低地。另测缺失镜像、用地额度、排除格及 396080798 的原水崖、双坡直行和两端出图。比对 `before-support.state`、`support-编号.txt`、`before-clearance.state` 与实铺、独立读图。
+- `--check-clearance-samples --pure <CurveAvoidance 的输出目录>` 重用 `VerifyPathClearance.py` 全部 11 组。先独立运行纯占格构造，再比对实际道路提交的占位和让路结果。
+
+`NewGenerator/Tests/VerifyNetworkBridges.py` 使用相同的五个路径参数和新输出目录。温和组以原始湖岸、高地和目标为输入。检查木桥两岸接网、拒绝受阻的可选支路、同向和反向共享、混合借道与两条路线分别撤回。另测同湖公路与木桥的规划顺序、邻桥对绕行的影响，以及规划与实测距离分处收益门槛两侧。高架公路组用 `planned-ground-benefit.tsv` 核对规划期绕行收益及新接入区域，其余桥跨用 `planned-ground-travel.tsv` 核对接纳依据，`ground-travel.tsv` 保存实铺后的同端点通行。对照 `before-release-*`、`attached-*`、`confirmed-*`、实际回读和 `ground-travel.tsv` 核对存续路径及唯一桥面。
+
+首次无法配对的过水目标在实铺后按已提交的岸线规划可选补充。先查 `access-survey.tsv`，再查 `supplement/access-survey.tsv` 和 `supplement/access-neighbors.tsv`。桥表按坐标正向列出两端服务方式，未接原因记入 `first-unserved`、`last-unserved`。补前的 `roads.state`、`native-path.tsv` 保留不变。增补目录中的路径规划、确认和 `roads.state` 包含全网，固定占位、覆盖物登记和选片跟踪只含增量。绘制增补规划时仍用原 `road-plan-unfilled.state`，传 `--path-plan <阶段目录>/supplement`，新增桥和路为紫色。正常图及框架图从 `supplement/roads-layers.state` 读取。
+
+整网脚本还核对 `Tests/Fixtures/WoodBridges/73-terminals-rejected.state` 的原始四处桥头错误。在其两侧高地的局部范围分别验证去除旧桥抬升、反转行进方向和保留原阶梯三组输入。局部重建与历史整图的审查分别记录。
+
+`Tests/VerifyFrozenBanks.py` 使用与地面桥回归相同的五个路径参数。先复核越界桥和越界目标。再对照 167676062 的原地貌与同一输入接路后的 1,602 个岸线和水面格、51 个桥面帧、实际终止块、步行可达和全部问题。末尾另外执行整图发布检查。旧地貌本身的 12 个走势硬错误会导致该检查返回非零，保留原判据与失败现场。新生成的定向样本始终要求全图硬错为零。
+
+### 温和桥梁维修小屋
+
+```powershell
+python -X utf8 -B -u NewGenerator/Tests/VerifyBridgeService.py `
+  --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe `
+  --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 `
+  --checker Tools/CheckTerrain.py --examples E:/YURI/地编/1.001TX --out Release/BridgeServiceCheck
+```
+
+使用新目录。脚本只在输出目录编译测试探针，读取同一 Release 的 obj 和五张示意图。对照 48 格地面桥与 16 格高架桥模板，检查轮式通行、岸格属性、归属、近桥互堵与绕行，核对每个物理端最多一座中立 CABHUT。两弯之间的小路接入分别在平原和双跨中继上验证。导出后破坏建筑、封路或错绑桥端时，必须在回读阶段报错且不发布。对应现场见 `generate.log`。无位置、单端可放、两端可放的桥面及道路记录应相同。
+
+`VerifyElevatedBridges.py` 默认的双材质组还执行 `river-valley`。原始同一河道两侧均为水崖，X、Y 两向分别检查公路和小路的正反向行进。两岸之间三列低侧格都必须属于该河的实际水面或原生水道。用 `--render-map <目录>/map.yrm` 查含建筑的成图。
+
+### 固定直路网实验
+
+温和地图用 `--grid30` 生成两个方向每隔 30 格交替的小路和公路，或用 `--grid30-clear` 固定相同的路线，让岸崖先避让。两者均保留原有出图水桥规则。普通模式不加网格参数。历史实验仍可用 `--grid20` 和 `--grid20-clear` 回放，平地回归相应传 `--pitch 20`。加 `--stages` 保存规划与曲线快照。参数和快照见[流程手册](../docs/独立地图生成器流程手册.md)。
+
+下面的平地回归检查固定交点、实际连通、全程直线和导出地图。带地貌的冻结批次另见[交通系统复测报告](../Release/TransportStep19FixAY/交通系统复测报告.html)。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyGrid20.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --pitch 30 --out Release/Grid30Replay
+```
+
+#### 一次生成后合并核查
+
+已有阶段目录且其中只有一个正式发布的 YRM 时，可在 MapGenerator 目录运行下面的命令。一次读取地图，复核阶段顺序、路网间距、开放端点、桥梁出口、撤回深度与并发窗口、占位、实铺端口、沙滩及硬错误。多个目录可顺次放在脚本名后，共用原生规则库。仅在样本应当触发相应回撤时指定两个下限。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyTrafficMap.py Release/TransportValidation/runs/PWmerged/rand39 --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --require-depth 2 --require-pending 2
+```
+
+### 单独核对道路区间和结构规划
+
+在原来的温和地图生成命令上增加以下一个停止选项，保留原输入和独立的 `--stages` 目录。
+
+- `--network-only` 在道路轴线仍完整时停止。只规划地面、高架桥、地面桥、坡口、路口和必要桥墩的区间与占位。核对 `RESULT network`、`road-intervals.tsv`、`interval-junctions.tsv`、`network-pieces.tsv`、`network-claims.tsv` 与 `network-unfilled.state`。此时尚未确认任何地貌固定件。
+- `--plan-only` 在 `stage-key-terrain` 后停止。核对 `RESULT planned`、已确认原弧、端口与固定子格。两个停止点都不会发布 YRM，不能计作成功出图。
+- 以 `--grid30-clear` 在 200×200 地图上运行 `--network-only` 时，从 NewGenerator 目录调用 `python Tests/VerifyRoadNetwork.py <阶段目录>`，可一次传入多个目录。脚本检查原轴线、全部交点、分层、桥跨、坡口、桥墩与全网连通，并核对规划前后的未填充状态。

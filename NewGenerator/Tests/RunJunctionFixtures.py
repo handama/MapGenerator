@@ -58,7 +58,7 @@ def main():
     require(objects and all(obj.is_file() for obj in objects), 'build Win32 Release first')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    compiler, env = compiler_environment()
+    compiler, env = compiler_environment(build)
     flags = [compiler, '/nologo', '/std:c++20', '/utf-8', '/permissive-', '/EHsc', '/MD', '/O2',
              '/DNDEBUG', '/I' + str(root)]
     test = root / 'Tests/JunctionContracts.cpp'

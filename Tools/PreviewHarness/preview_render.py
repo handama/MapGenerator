@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import csv
 import errno
 import importlib.util
 import json
@@ -440,10 +441,219 @@ def fit(image, max_width, max_height):
     return image.resize(size, Image.LANCZOS)
 
 
+def draw_path_plan(draw, size, directory, project):
+    """Use only plan snapshots, including explicitly requested late additions."""
+    late = directory.name == "supplement" and (directory.parent / "planned-path-nodes.tsv").exists()
+    original = directory.parent if late else directory
+    attached = (original / "attached-path-nodes.tsv").exists()
+    prefix = "attached" if attached and not late else "planned"
+    if not (directory / f"{prefix}-path-nodes.tsv").exists() and (directory / "requested-path-nodes.tsv").exists():
+        prefix = "requested"
+
+    def prior_ids(file, key):
+        if not late or not (original / file).exists():
+            return set()
+        with (original / file).open(encoding="utf-8") as stream:
+            return {row[key] for row in csv.DictReader(stream,delimiter="\t")}
+
+    prior_sections = prior_ids("confirmed-path-sections.tsv","section")
+    prior_spans = prior_ids("planned-ground-bridges.tsv","node")
+    accent = (228, 102, 232, 255)
+
+    def rows(name):
+        with (directory / f"{prefix}-path-{name}.tsv").open(encoding="utf-8") as stream:
+            yield from csv.DictReader(stream, delimiter="\t")
+
+    nodes = {n["node"]: n for n in rows("nodes")}
+    users = {}
+    with (directory / f"{prefix}-routes.tsv").open(encoding="utf-8") as stream:
+        for use in csv.DictReader(stream, delimiter="\t"):
+            users.setdefault(use["section"], set()).add(use["route"])
+    guides = {}
+    for row in rows("guide"):
+        guides.setdefault(row["section"], []).append((int(row["x"]), int(row["y"])))
+    ink = (16, 37, 52, 255)
+    levels = {}
+    passages = {}
+    banks = original / "after-clearance-water.tsv"
+    if not banks.exists():
+        banks = original / "planned-water.tsv"
+    if not banks.exists():
+        banks = original / "fixture-water.tsv"
+    water = {}
+    if banks.exists():
+        with banks.open(encoding="utf-8") as stream:
+            water = {(int(r["x"]),int(r["y"])):int(r["level"]) for r in csv.DictReader(stream,delimiter="\t")}
+        for (x,y),level in water.items():
+            cx,cy = project(x,y,level)
+            draw.polygon([(cx-30,cy),(cx,cy-15),(cx+30,cy),(cx,cy+15)], fill=(26,121,186,160))
+    if attached or late:
+        for mouth in rows("mouths") if (directory / f"{prefix}-path-mouths.tsv").exists() else ():
+            if nodes[mouth["node"]]["kind"] in ("ramp","bridge"):
+                passages.setdefault(mouth["node"], []).append(mouth)
+    # Draw only geometry available before confirmation and ordinary paving.
+    rim = original / "after-clearance.txt"
+    if not rim.exists():
+        rim = original / "before-clearance.txt"
+    if not rim.exists():
+        rim = original / "before-support.txt"
+    if rim.exists():
+        lines = iter(rim.read_text(encoding="ascii").splitlines())
+        for header in lines:
+            _, _, low, loop, count = header.split()
+            points = [list(map(int, next(lines).split())) for _ in range(int(count))]
+            wet = next((water[(x+dx,y+dy)] for x,y,d in points
+                        for dx,dy in [((0,-1),(1,0),(0,1),(-1,0))[d]] if (x+dx,y+dy) in water),None)
+            stroke = [project(x,y,wet if wet is not None else int(low)+4) for x,y,_ in points]
+            if int(loop):
+                stroke.append(stroke[0])
+            draw.line(stroke, fill=(40, 67, 52, 208), width=4, joint="curve")
+    # Show the selected support in its own plan coordinates, independently
+    # of the original contours and of the later paved rim.
+    raised = {}
+    proposals = original / "path-support.tsv"
+    if proposals.exists():
+        with proposals.open(encoding="utf-8") as stream:
+            for item in csv.DictReader(stream,delimiter="\t"):
+                region = item.get("request",item["region"])
+                source = original / f"support-{region}.txt"
+                if not source.exists():
+                    continue
+                lines = iter(source.read_text(encoding="ascii").splitlines())
+                for header in lines:
+                    points = [list(map(int,next(lines).split())) for _ in range(int(header.split()[-1]))]
+                    contour = [project(x,y,int(item["level"])) for x,y,_ in points]
+                    draw.polygon(contour, fill=(81,204,124,120))
+                    draw.line(contour+contour[:1],fill=(15,97,68,255),width=6,joint="curve")
+                    raised["s"+region] = min(contour,key=lambda p:p[1])
+    path_mouths = passages.copy()
+    # The physical centerline is independent of any offset trail socket.
+    # An access crossing may have no road node on either bank.
+    spans = directory / "planned-ground-bridges.tsv"
+    if spans.exists():
+        with spans.open(encoding="utf-8") as stream:
+            for span in csv.DictReader(stream, delimiter="\t"):
+                index = span["node"]
+                mouths = path_mouths.get(index)
+                material = span.get("kind") or (mouths[0]["kind"] if mouths else "trail")
+                ends = [dict(x=span[k+"-x"],y=span[k+"-y"],level=span["level"],kind=material)
+                        for k in ("first","last")]
+                if index not in nodes:
+                    nodes[index] = dict(ends[0],kind="bridge",node=index)
+                passages[index] = ends
+    for section in rows("sections"):
+        levels[section["section"]] = section["level"]
+        line = [project(x, y, int(section["level"])) for x, y in guides[section["section"]]]
+        if section["from"] == section["to"]:
+            line.append(line[0])
+        for key in ("from","to"):
+            n = nodes[section[key]]
+            if n["kind"] == "junction":
+                line.insert(0 if key == "from" else len(line),project(int(n["x"]),int(n["y"]),int(n["level"])))
+            if n["kind"] in ("ramp","bridge"):
+                mouth, = [m for m in path_mouths[n["node"]] if m["section"] == section["section"]]
+                line.insert(0 if key == "from" else len(line),
+                            project(int(mouth["x"]),int(mouth["y"]),int(mouth["level"])))
+        shared = len(users[section["section"]]) > 1
+        draw.line(line, fill=ink, width=15 if shared else 9, joint="curve")
+        if shared:
+            draw.line(line, fill=(48, 236, 147, 255), width=11, joint="curve")
+        color = (255, 190, 90, 255) if section["kind"] == "trail" else (104, 227, 255, 255)
+        if late and section["section"] not in prior_sections:
+            color = accent
+        draw.line(line, fill=color, width=5, joint="curve")
+    anchors = {i: project(int(n["x"]), int(n["y"]), int(n["level"])) for i,n in nodes.items()}
+    names = {}
+    heads = original / "planned-heads.tsv"
+    high = set()
+    if heads.exists():
+        with heads.open(encoding="utf-8") as stream:
+            high = {t["node"] for t in csv.DictReader(stream,delimiter="\t")}
+    landings = set()
+    for index,pair in passages.items():
+        pair.sort(key=lambda m:int(m["level"]))
+        a,b = [project(int(m["x"]),int(m["y"]),int(m["level"])) for m in pair]
+        draw.line((a,b), fill=ink, width=12)
+        span = nodes[index]["kind"] == "bridge"
+        added = late and span and index not in prior_spans
+        color = (253,226,87,255) if span else (255,118,96,255)
+        draw.line((a,b), fill=accent if added else color, width=7)
+        anchors[index] = ((a[0]+b[0])//2,(a[1]+b[1])//2)
+        tag = "HW" if pair[0]["kind"]=="highway" else "TR"
+        if span:
+            kind = "high" if index in high else "low"
+            names[index] = "ADD low" if added else f"{tag} {kind}"
+        else:
+            names[index] = f'{tag} {pair[0]["level"]}-{pair[1]["level"]}'
+            for port in pair:
+                dx,dy = ((0,-1),(1,0),(0,1),(-1,0))[int(port["facing"])]
+                landings.add((int(port["x"])+dx,int(port["y"])+dy))
+
+    def structure(index, tag, a, b, color):
+        nodes[index] = dict(kind=tag)
+        names[index] = tag
+        anchors[index] = ((a[0]+b[0])//2,(a[1]+b[1])//2)
+        draw.line((a,b), fill=ink, width=11)
+        draw.line((a,b), fill=color, width=6)
+
+    # Non-road fixtures are confirmed after the path draft, before paving.
+    ramps = original / "confirmed-ramps.txt"
+    if ramps.exists():
+        with ramps.open(encoding="ascii") as stream:
+            for i,r in enumerate(csv.DictReader(stream,delimiter=" ")):
+                upper,lower = [(int(r[k+"-x"]),int(r[k+"-y"])) for k in ("high","low")]
+                if upper in landings and lower in landings:
+                    continue
+                level = int(r["datum"])
+                structure(f"r{i}",f"R {level}-{level+4}",project(*lower,level),project(*upper,level+4),
+                          (185,244,126,255))
+    shallow = original / "confirmed-water-bridges.tsv"
+    if shallow.exists():
+        ends = {}
+        with shallow.open(encoding="utf-8") as stream:
+            for bank in csv.DictReader(stream,delimiter="\t"):
+                a,b = [(int(bank[k+"-x"]),int(bank[k+"-y"])) for k in ("entry","exit")]
+                p,q = (project(*at,water.get(at,0)) for at in (a,b))
+                ends.setdefault(bank["bridge"],[]).append(((p[0]+q[0])//2,(p[1]+q[1])//2))
+        for k,(a,b) in ends.items():
+            structure("w"+k,"Shallow",a,b,(75,248,236,255))
+    for key,anchor in raised.items():
+        nodes[key] = dict(kind="support")
+        names[key] = "NEW #"+key[1:]
+        anchors[key] = anchor
+    labels = []
+    for index, node in nodes.items():
+        x, y = anchors[index]
+        # Keep leaders for adjacent endpoints on their own side of the gap.
+        offsets = ((-74,46), (74,-46), (-74,-46), (74,46), (0,-68), (0,68))
+        def overlap(pos):
+            u,v = pos
+            other_labels = sum(abs(u-a)<102 and abs(v-b)<38 for a,b in labels)
+            other_nodes = sum(abs(u-a)<64 and abs(v-b)<32 for a,b in anchors.values())
+            return other_labels+other_nodes, (u-x)**2+(v-y)**2
+        cx,cy = min(((x+a,y+b) for a,b in offsets if 54<=x+a<=size[0]-54 and 19<=y+b<=size[1]-19),
+                    key=overlap,default=(x,y))
+        labels.append((cx,cy))
+        tag = ("JCT" if node["kind"] == "junction" else node["kind"].upper()) + " " + index
+        tag = names.get(index,tag)
+        draw.line((x, y, cx, cy), fill=ink, width=3)
+        draw.ellipse((x-9, y-9, x+9, y+9), fill=(255, 198, 72, 255), outline=ink, width=3)
+        draw.rounded_rectangle((cx-48, cy-16, cx+48, cy+16), radius=6, fill=ink)
+        draw.text((cx, cy), tag, anchor="mm", font=font(16), fill=(255, 229, 165, 255))
+    for section, routes in users.items():
+        if len(routes) < 2:
+            continue
+        stations = guides[section]
+        mid = stations[len(stations)//2]
+        x,y = project(*mid, int(levels[section]))
+        draw.rounded_rectangle((x-23,y-11,x+23,y+11), radius=7, fill=ink, outline=(48,236,147,255), width=2)
+        draw.text((x,y), "S"+section, anchor="mm", font=font(14), fill=(182,255,202,255))
+
+
 def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), starting_areas=(), show_resources=False,
-               cliff_direction_runs=()):
+               cliff_direction_runs=(), path_plan=None):
     """Draw cell annotations on top of the rendered art (scaled with the image)."""
-    if not marks and not audit_points and not starting_areas and not show_resources and not cliff_direction_runs:
+    if not marks and not audit_points and not starting_areas and not show_resources and not cliff_direction_runs and not path_plan:
         return image
     scale = image.width / float(base_width)
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
@@ -457,6 +667,12 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), star
         ox, oy = (ox - left) * scale, (oy - top) * scale
         w, h = CELL_W * scale, CELL_H * scale
         return [(ox + w / 2, oy), (ox + w, oy + h / 2), (ox + w / 2, oy + h), (ox, oy + h / 2)]
+
+    if path_plan:
+        def center(x, y, level):
+            poly = diamond(x, y, level)
+            return round(poly[0][0]), round(poly[1][1])
+        draw_path_plan(draw, image.size, path_plan, center)
 
     def minerals(cell):
         if 102 <= cell["overlay"] <= 121:
@@ -547,7 +763,7 @@ def draw_marks(image, cells, left, top, base_width, marks, audit_points=(), star
 
 def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, marks=None,
                audit_points=(), starting_areas=(), show_resources=False, *, frame_mode=True,
-               bounds=None, cliff_direction_runs=()):
+               bounds=None, cliff_direction_runs=(), path_plan=None):
     # `_title` is deliberately unused: the picture is the map alone, without a
     # caption bar. The seed and settings are shown by whoever displays it.
     layers = []
@@ -597,7 +813,7 @@ def render_art(frame, cells, _title, max_width, max_height, missing, crop=None, 
     else:
         image = fit(image, max_width, max_height)
     image = draw_marks(image, cells, left, top, base_width, marks or (), audit_points, starting_areas, show_resources,
-                       cliff_direction_runs)
+                       cliff_direction_runs, path_plan)
     return image, skipped
 
 
@@ -722,6 +938,7 @@ def main(argv=None):
                         help="outline the reserved starting areas and highlight ore and gems across the map")
     parser.add_argument("--classification", type=Path, default=None,
                         help="classification report path (default depends on --mode)")
+    parser.add_argument("--path-plan", type=Path, help="stage directory containing planned-path-*.tsv")
     parser.add_argument("--mark", action="append", default=[],
                         help="LABEL:RRGGBB:x1,y1;x2,y2 ... annotate cells on the real art")
     parser.add_argument("--cliff-direction-runs", type=Path, help="draw the measured segments from CheckTerrain.py's JSON")
@@ -887,7 +1104,7 @@ def main(argv=None):
                               missing, crop, marks=marks, audit_points=audit_points,
                               starting_areas=info.get("starting_areas", ()) if args.show_start_areas else (),
                               show_resources=args.show_start_areas, frame_mode=args.mode == "framework",
-                              cliff_direction_runs=cliff_runs)
+                              cliff_direction_runs=cliff_runs, path_plan=args.path_plan)
     art.save(png)
     print(f"art       {png}  ({art.width}x{art.height}, {len(cells)} cells, {skipped} cells without TMP)")
 

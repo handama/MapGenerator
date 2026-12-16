@@ -53,7 +53,7 @@ private:
             const int match=std::min({lag,size_-lag,static_cast<int>(suffix)});
             if (match<minimum) continue;
             const auto turns=turns_&((std::uint64_t{1}<<(match-1))-1);
-            // A straight run already has its own hard limit. Score a motif
+            // Long straights are ranked separately. Score a motif
             // with multiple turns, or a longer repeated approach to a turn.
             if ((turns&(turns-1)) || (turns && match>=12))
                 cost=std::max(cost,match-minimum+1+(match==lag ? 5 : 0));

@@ -6,18 +6,20 @@ namespace NewGenerator
 {
 class CliffRules;
 struct MapCell;
+struct RepairHut;
 struct WaterPlan;
 struct BeachStation;
 struct RampPlacement;
 struct WaterBridgePlacement;
 struct PavingPlan;
 struct BoundaryJunction;
+struct FixedBoundaryPiece;
 
 void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
-    std::uint32_t seed);
+    std::uint32_t seed,std::span<const RepairHut> huts);
 std::filesystem::path YrmCandidate(const std::filesystem::path& destination);
-void VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
-    const std::vector<MapCell>& cells);
+std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
+    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules);
 void SaveMapState(const std::filesystem::path& path,const MapDomain& ground,std::span<const MapCell> cells);
 void SaveLevelView(const std::filesystem::path& path,const HeightField& ground);
 void SaveContours(const std::filesystem::path& path,const std::vector<Contour>& contours);
@@ -31,5 +33,5 @@ void SaveRamps(const std::filesystem::path& path,const std::vector<RampPlacement
 void SaveWaterBridges(const std::filesystem::path& path,std::span<const WaterBridgePlacement> bridges);
 void SaveRampCourses(const std::filesystem::path& path,const std::vector<RampPlacement>& ramps);
 void SavePavingOwners(const std::filesystem::path& path,const HeightField& ground,const CliffRules& rules,
-    const PavingPlan& paving,std::span<const BoundaryJunction> junctions);
+    const PavingPlan& paving,std::span<const BoundaryJunction> junctions,std::span<const FixedBoundaryPiece> through);
 }

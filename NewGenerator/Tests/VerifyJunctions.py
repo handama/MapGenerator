@@ -13,12 +13,13 @@ from VerifyDryCliffs import check_stage_order, require, theater_tiles
 from VerifyWater import check_sockets, connected, contours, table
 
 
-def native_catalog(ini_path, tiles):
+def native_catalog(ini_path, tiles, families=('WaterfallEast', 'WaterfallWest', 'WaterfallSouth',
+                                             'WaterfallNorth', 'WaterCliffs', 'CliffSet')):
     ini = configparser.ConfigParser(interpolation=None, strict=False, inline_comment_prefixes=(';',))
     ini.read(ini_path, encoding='latin-1')
     sections = {int(s[7:]): s for s in ini.sections() if s.lower().startswith('tileset')}
     files = {}
-    for name in ('WaterfallEast', 'WaterfallWest', 'WaterfallSouth', 'WaterfallNorth', 'WaterCliffs', 'CliffSet'):
+    for name in families:
         prefix = ini.get(sections[ini.getint('General', name)], 'FileName')
         for slot, tile in enumerate(theater_tiles(ini_path, name), 1):
             files[tile] = tiles / f'{prefix}{slot:02}.tem'
@@ -44,12 +45,33 @@ def numeric(directory, name):
 def verify(directory, ini, read, expected):
     audit = json.loads((directory / 'audit.json').read_text(encoding='utf8'))
     require(audit['hard_errors'] == 0, f'{directory}: independent audit failed')
+    check_stage_order(directory, ini, (directory / 'ramp-stamps.state').exists(), True)
+    verify_terminals(directory, read, expected)
+    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8])
+
+
+def verify_terminals(directory, read, expected):
     ports, frames, seams, arcs = (numeric(directory, name) for name in ('ports', 'frames', 'seams', 'arcs'))
     actual = contours(directory / 'native-paving-contours.txt')
     owners = {point(row): row for row in table(directory / 'paving-owners.tsv')}
-    check_stage_order(directory, ini, (directory / 'ramp-stamps.state').exists(), True)
     check_sockets(directory, ports, actual, owners)
-    sources = [contours(directory / f'original-{name}.txt') for name in ('relief', 'shores')]
+    base = directory/'supported' if (directory/'supported/junction-arcs.tsv').exists() else directory
+    sources = [contours(base / f'original-{name}.txt') for name in ('relief', 'shores')]
+    if base!=directory:
+        # Clearance can reorder the contours. Require one bijection for all
+        # sockets, retaining every directed source, frame and fixed seam.
+        require(numeric(base, 'frames') == frames and numeric(base, 'seams') == seams,
+                'support changed fixed junction frames or seams')
+        incident = contours(directory / 'before-clearance.txt')
+        rebound = {}
+        for op, oa, p, a in zip(numeric(base, 'ports'), numeric(base, 'arcs'), ports, arcs, strict=True):
+            old, new = oa['contour'], a['contour']
+            require(op['contour'] == old and rebound.setdefault(old, new) == new
+                    and (op | {'contour': new}) == p and (oa | {'contour': new}) == a,
+                    f'{directory}: changed terminal {op} / {oa}')
+            edge = sources[oa['bank']][oa['guide']][2][oa['station']]
+            require(edge in incident[old][2], f'{directory}: missing original directed terminal edge {oa}')
+        require(len(set(rebound.values())) == len(rebound), 'distinct terminal contours coalesced')
     for p, a in zip(ports, arcs, strict=True):
         line = sources[a['bank']][a['guide']][2]
         require(p['junction'] == a['junction'] and p['contour'] == a['contour']
@@ -117,8 +139,8 @@ def verify(directory, ini, read, expected):
             require(height in (0, 4) and not slope and staged[at] == (0, 0, 0, 0)
                     and paved[at] == (tile, sub, level+height, slope),
                     f'{directory}: early or invalid water cliff at {at}')
-    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8])
     print(f'PASS {directory} {dict(observed)}, {len(ports)} terminals, {len(fixed)} fixed frames')
+    return ports
 
 
 def compare(first, second):

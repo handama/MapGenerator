@@ -16,7 +16,6 @@ namespace NewGenerator
 namespace
 {
 constexpr int ShoreClearance=6;
-constexpr int NativeShoreApproach=3;
 
 Point MapRelative(const HeightField& map,double u,double v)
 {
@@ -35,50 +34,43 @@ std::vector<Contour> ClipBanks(const HeightField& boundary,const WaterBody& regi
     return banks;
 }
 
-std::vector<Point> InsideMap(const HeightField& map,const std::vector<Contour>& rims)
-{
-    std::vector<Point> cells;
-    for (const auto span : RegionInterior(rims,map.Extent())) for (int x=span.first; x<span.past; ++x)
-        if (map.Contains({x,span.y})) cells.push_back({x,span.y});
-    return cells;
-}
-
-unsigned MapEdges(const HeightField& map,Point at)
+unsigned MapEdges(const MapDomain& map,Point at)
 {
     const int u=at.x-at.y, v=at.x+at.y;
     return (u==1-map.Width() ? 1u : 0u) | (u==map.Width()-1 ? 2u : 0u)
         | (v==map.Width()+1 ? 4u : 0u) | (v==map.Width()+2*map.Height() ? 8u : 0u);
 }
 
-bool OpenThinCoastalStrips(const HeightField& map,std::vector<bool>& wet,std::vector<bool>& protectedSurface)
+using Rings=std::vector<Contour>;
+
+unsigned TouchedEdges(const MapDomain& map,std::span<const RegionSpan> spans)
 {
-    // Work in the same projected coordinates as the playable rectangle.
-    // A long narrow ribbon between a coast and the rim belongs to the sea.
+    unsigned edges=0;
+    for (auto row : spans)
+        edges|=MapEdges(map,{row.first,row.y}) | MapEdges(map,{row.past-1,row.y});
+    return edges;
+}
+
+bool OpenThinCoastalStrips(const MapDomain& map,Rings& rims)
+{
+    // Work in the projected coordinates of the map. Find the first
+    // incident shore along each normal directly from the clipped rim.
     constexpr int maxReach=16;
     const int minU=1-map.Width(), maxU=map.Width()-1;
     const int minV=map.Width()+1, maxV=map.Width()+2*map.Height();
     struct Side { bool alongU; int rim, inward; };
     const std::array sides{Side{true,minV,1},Side{true,maxV,-1},Side{false,minU,1},Side{false,maxU,-1}};
-    const auto before=wet;
-    protectedSurface.resize(wet.size());
-    bool opened=false;
+    const auto clipped=CombineRegionRims(MapRims(map),rims,RimOperation::Intersect,false);
+    Rings extra;
     for (const auto side : sides) {
         const int first=side.alongU ? minU : minV, last=side.alongU ? maxU : maxV;
-        // Leave short approaches to an inlet mouth intact. A strip has to run
-        // along a substantial part of this side before the entire reach opens.
         const int minimumRun=std::max(16,(last-first+1)*3/10);
-        const auto ray=[&](int station,int distance) {
-            const int normal=side.rim+side.inward*distance;
-            const int u=side.alongU ? station : normal, v=side.alongU ? normal : station;
-            return (u+v)%2 ? Point{-1,-1} : Point{(v+u)/2,(v-u)/2};
-        };
         std::vector<int> depths(last-first+1,maxReach+1);
-        for (int station=first; station<=last; ++station) for (int distance=0; distance<=maxReach; ++distance) {
-            const auto at=ray(station,distance);
-            if (map.Contains(at) && before[map.Index(at)]) {
-                depths[station-first]=distance;
-                break;
-            }
+        for (const auto& ring : clipped) for (auto e : ring.Edges()) {
+            const auto p=e.Low();
+            const int u=p.x-p.y,v=p.x+p.y;
+            auto& depth=depths[(side.alongU ? u : v)-first];
+            depth=std::min(depth,side.inward*((side.alongU ? v : u)-side.rim));
         }
         const auto behindStrip=[&](int station) {
             const int depth=depths[station-first];
@@ -88,52 +80,52 @@ bool OpenThinCoastalStrips(const HeightField& map,std::vector<bool>& wet,std::ve
             if (!behindStrip(start)) { ++start; continue; }
             int stop=start+1;
             while (stop<=last && behindStrip(stop)) ++stop;
-            if (stop-start>=minimumRun) for (int station=start; station<stop; ++station)
-                for (int distance=0; distance<=maxReach; ++distance) {
-                    const auto at=ray(station,distance);
-                    if (!map.Contains(at)) continue;
-                    const auto index=map.Index(at);
-                    if (distance<depths[station-first] && !wet[index]) {
-                        wet[index]=true;
-                        opened=true;
-                    }
-                    if (wet[index]) protectedSurface[index]=true;
+            if (stop-start>=minimumRun) {
+                // Clip the outside component of this strip to the actual
+                // bank. A return behind the bank is a different component.
+                const int limit=side.rim+side.inward*maxReach;
+                const int a=std::min(side.rim,limit),b=std::max(side.rim,limit);
+                const int u0=side.alongU ? start : a,u1=side.alongU ? stop-1 : b;
+                const int v0=side.alongU ? a : start,v1=side.alongU ? b : stop-1;
+                std::vector<RegionSpan> band;
+                for (int y=0; y<map.Extent(); ++y) {
+                    const int begin=std::max(u0+y,v0-y),end=std::min(u1+y,v1-y);
+                    if (begin<=end) band.push_back({y,begin,end+1});
                 }
+                const auto cut=CombineRegionRims(OutlineRegionSpans(band,true),clipped,RimOperation::Subtract);
+                for (const auto& part : RegionComponents(MapInterior(map,cut))) {
+                    if (!TouchedEdges(map,part)) continue;
+                    auto arcs=OutlineRegionSpans(part,false);
+                    extra.insert(extra.end(),std::make_move_iterator(arcs.begin()),std::make_move_iterator(arcs.end()));
+                }
+            }
             start=stop;
         }
     }
-    return opened;
+    if (extra.empty()) return false;
+    rims=CombineRegionRims(clipped,extra,RimOperation::Join,false);
+    return true;
 }
 
 template<typename Enter>
-std::size_t VisitWater(const HeightField& map,Point first,Enter enter)
+std::vector<Point> VisitWater(const MapDomain& map,Point first,Enter enter)
 {
-    if (!map.Contains(first) || !enter(map.Index(first))) return 0;
+    if (!map.Contains(first) || !enter(map.Index(first))) return {};
     std::vector<Point> visit{first};
     for (std::size_t i=0; i<visit.size(); ++i) for (const auto step : Direction) {
         const Point next=visit[i]+step;
         if (map.Contains(next) && enter(map.Index(next))) visit.push_back(next);
     }
-    return visit.size();
+    return visit;
 }
 
-bool HasConnectedCourse(const HeightField& map,const WaterBody& river,const std::vector<Point>& cells)
+bool HasConnectedCourse(const MapDomain& map,const WaterBody& river,const std::vector<RegionSpan>& spans)
 {
-    std::vector<bool> inside(static_cast<std::size_t>(map.Extent())*map.Extent());
-    unsigned edges=0;
-    for (const auto at : cells) {
-        inside[map.Index(at)]=true;
-        edges|=MapEdges(map,at);
-    }
+    const auto edges=TouchedEdges(map,spans);
     const bool crosses=(edges&(edges-1))!=0;
-    if (!edges || (river.lakeMouths.empty() ? !crosses : crosses)
-        || !std::ranges::all_of(river.course,[&](Point at) { return inside[map.Index(at)]; }))
-        return false;
-    return VisitWater(map,river.course.front(),[&](std::size_t index) {
-        if (!inside[index]) return false;
-        inside[index]=false;
-        return true;
-    })==cells.size();
+    return edges && (river.lakeMouths.empty() ? crosses : !crosses)
+        && std::ranges::all_of(river.course,[&](Point at){ return Covers(spans,at); })
+        && RegionComponents(spans).size()==1;
 }
 
 bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBody& body)
@@ -144,15 +136,7 @@ bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBod
     const std::array sources{CurveRegionSource{static_cast<int>(owner),body.rims}};
     CurveRegionValues wet(boundary.Extent(),sources);
     auto view=boundary;
-    auto protectedCells=plan.reserve;
-    for (std::size_t i=0; i<plan.protectedSurface.size(); ++i)
-        protectedCells[i]=protectedCells[i] || plan.protectedSurface[i];
-    const auto protect=[&](const std::vector<Point>& route) {
-        for (const auto at : route) if (boundary.Contains(at)) protectedCells[boundary.Index(at)]=true;
-    };
-    protect(body.course);
-    for (const auto& route : body.tributaries) protect(route);
-    for (const auto& route : body.joinedRivers) protect(route);
+    auto protectedCells=plan.GuideLocks(boundary);
     for (auto& rim : body.rims) {
         auto banks=ClipContourToMap(boundary,rim,owner);
         if (std::ranges::none_of(banks,needsShape)) continue;
@@ -166,25 +150,8 @@ bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBod
     return true;
 }
 
-void InsertWaterBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,std::vector<Contour> shores,
-    std::span<const RegionSpan> inside,int area)
+void InsertWaterBody(WaterPlan& plan,WaterBody region,std::vector<Contour> shores,int area)
 {
-    if (plan.structureReserve.empty()) plan.structureReserve.resize(plan.reserve.size());
-    for (const auto span : inside) for (int x=span.first; x<span.past; ++x) {
-        if (!boundary.Contains({x,span.y})) continue;
-        const auto index=boundary.Index({x,span.y});
-        plan.reserve[index]=plan.structureReserve[index]=true;
-    }
-    for (const auto& shore : shores) for (const auto& edge : shore.Edges())
-        for (int dy=-ShoreClearance; dy<=ShoreClearance; ++dy) for (int dx=-ShoreClearance; dx<=ShoreClearance; ++dx) {
-            const int distance=std::abs(dx)+std::abs(dy);
-            if (distance>ShoreClearance) continue;
-            const auto at=edge.high+Point{dx,dy};
-            if (!boundary.Contains(at)) continue;
-            const auto index=boundary.Index(at);
-            plan.reserve[index]=true;
-            if (distance<=NativeShoreApproach) plan.structureReserve[index]=true;
-        }
     for (auto& shore : shores) plan.shores.push_back(std::move(shore));
     if (!region.system) region.system=plan.regions.size()+1;
     plan.regions.push_back(std::move(region));
@@ -193,11 +160,31 @@ void InsertWaterBody(const HeightField& boundary,WaterPlan& plan,WaterBody regio
 
 }
 
+// Geometry for the initial placement survey only. Later edits and
+// paving follow the current curves and actual fixed attachments.
+std::vector<RegionSpan> WaterPlan::SurveyExtent(const MapDomain& map) const
+{
+    std::vector<RegionSpan> rows;
+    for (const auto& body : regions) {
+        const auto part=MapInterior(map,body.rims);
+        rows.insert(rows.end(),part.begin(),part.end());
+    }
+    for (const auto& bank : shores) for (const auto e : bank.Edges())
+        for (int dy=-ShoreClearance; dy<=ShoreClearance; ++dy) {
+            const int y=e.high.y+dy,r=ShoreClearance-std::abs(dy);
+            const auto [left,right]=map.AxisRange(y);
+            const int a=std::max(left,e.high.x-r),b=std::min(right,e.high.x+r);
+            if (a<=b) rows.push_back({y,a,b+1});
+        }
+    return UnionRegionSpans(std::move(rows));
+}
+
 int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
 {
     if (region.rims.empty()) return 0;
     auto shores=ClipBanks(boundary,region,plan.regions.size()+1);
     auto inside=RegionInterior(region.rims,boundary.Extent());
+    const auto occupied=plan.SurveyExtent(boundary);
     const auto survey=[&]() {
         if (region.kind==WaterKind::River) {
             if (shores.size()<(region.lakeMouths.empty() ? 2u : 1u)
@@ -211,13 +198,13 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
         for (const auto span : inside) for (int x=span.first; x<span.past; ++x) {
             const Point at{x,span.y};
             if (!boundary.Contains(at)) continue;
-            if (plan.reserve[boundary.Index(at)] || boundary.Level(at)!=0) return 0;
+            if (Covers(occupied,at) || boundary.Level(at)!=0) return 0;
             ++area;
         }
         for (const auto& shore : shores) for (const auto& edge : shore.Edges())
             for (int dy=-ShoreClearance; dy<=ShoreClearance; ++dy) for (int dx=-ShoreClearance; dx<=ShoreClearance; ++dx) {
                 const auto at=edge.high+Point{dx,dy};
-                if (boundary.Contains(at) && (boundary.Level(at)!=0 || plan.reserve[boundary.Index(at)])) return 0;
+                if (boundary.Contains(at) && (boundary.Level(at)!=0 || Covers(occupied,at))) return 0;
             }
         return area;
     };
@@ -231,18 +218,17 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
         if (!area) return 0;
     }
 
-    InsertWaterBody(boundary,plan,std::move(region),std::move(shores),inside,area);
+    InsertWaterBody(plan,std::move(region),std::move(shores),area);
     return area;
 }
 
 namespace
 {
-WaterPlan EmptyWaterPlan(const HeightField& map,int target,WaterLayout layout=WaterLayout::Inland)
+WaterPlan EmptyWaterPlan(const HeightField&,int target,WaterLayout layout=WaterLayout::Inland)
 {
     WaterPlan plan;
     plan.target=target;
     plan.layout=layout;
-    plan.reserve.resize(static_cast<std::size_t>(map.Extent())*map.Extent());
     return plan;
 }
 
@@ -250,12 +236,13 @@ void AddCourses(WaterBody& body,const WaterBody& river)
 {
     if (body.course.empty()) body.course=river.course;
     else if (!river.course.empty()) body.joinedRivers.push_back(river.course);
+    body.openMouths.insert(river.openMouths.begin(),river.openMouths.end());
     body.joinedRivers.insert(body.joinedRivers.end(),river.joinedRivers.begin(),river.joinedRivers.end());
     body.tributaries.insert(body.tributaries.end(),river.tributaries.begin(),river.tributaries.end());
     body.bankWidths.insert(body.bankWidths.end(),river.bankWidths.begin(),river.bankWidths.end());
     body.lakeMouths.insert(body.lakeMouths.end(),river.lakeMouths.begin(),river.lakeMouths.end());
-    body.lakeBasins.insert(body.lakeBasins.end(),river.lakeBasins.begin(),river.lakeBasins.end());
-    body.lakeBasins=UnionRegionSpans(std::move(body.lakeBasins));
+    if (!river.lakeBasins.empty())
+        body.lakeBasins=CombineRegionRims(body.lakeBasins,river.lakeBasins,RimOperation::Join,false);
 }
 
 bool EndRiverInLake(const HeightField& map,WaterBody& river,int span,std::uint32_t seed)
@@ -265,14 +252,13 @@ bool EndRiverInLake(const HeightField& map,WaterBody& river,int span,std::uint32
     const int left=at.x-width/2, top=at.y-height/2;
     for (const int x : {left-2,left+width+1}) for (const int y : {top-2,top+height+1})
         if (!map.Contains({x,y})) return false;
-    auto basin=RegionInterior(PlanLakeRims(at,width,height,seed),map.Extent());
+    const auto lake=PlanLakeRims(at,width,height,seed);
+    auto basin=RegionInterior(lake,map.Extent());
     if (!std::ranges::any_of(basin,[&](RegionSpan row) {
         return row.y==at.y && row.first<at.x && row.past>at.x+1;
     })) return false;
-    river.lakeBasins=basin;
-    auto channel=RegionInterior(river.rims,map.Extent());
-    basin.insert(basin.end(),channel.begin(),channel.end());
-    river.rims=OutlineRegionSpans(UnionRegionSpans(std::move(basin)),false);
+    river.lakeBasins=lake;
+    river.rims=CombineRegionRims(lake,river.rims,RimOperation::Join,false);
     if (river.rims.empty() || !std::ranges::all_of(river.rims,&Contour::closed)) return false;
     river.containsLake=true;
     river.lakeMouths.push_back(at);
@@ -290,21 +276,21 @@ int PlaceLake(const HeightField& map,WaterPlan& plan,std::vector<Contour> rims,
         return PlanBody(map,plan,{WaterKind::Lake,{},std::move(rims),{},{},{}});
 
     auto network=WaterBody{WaterKind::River,{},{},{},{},{},true};
-    network.lakeBasins=basin;
+    network.lakeBasins=rims;
+    network.rims=std::move(rims);
     auto staged=EmptyWaterPlan(map,plan.target,plan.layout);
-    staged.protectedSurface=plan.protectedSurface;
+    staged.anchors=plan.anchors;
     for (std::size_t id=0; id<plan.regions.size(); ++id) {
         const auto& river=plan.regions[id];
         if (joins[id]) {
-            basin.insert(basin.end(),existing[id].begin(),existing[id].end());
+            network.rims=CombineRegionRims(network.rims,river.rims,RimOperation::Join,false);
             AddCourses(network,river);
         } else {
             auto shores=ClipBanks(map,river,staged.regions.size()+1);
-            const int area=static_cast<int>(InsideMap(map,river.rims).size());
-            InsertWaterBody(map,staged,river,std::move(shores),existing[id],area);
+            const int area=RegionArea(map,existing[id]);
+            InsertWaterBody(staged,river,std::move(shores),area);
         }
     }
-    network.rims=OutlineRegionSpans(UnionRegionSpans(std::move(basin)),false);
     if (!std::ranges::all_of(network.rims,&Contour::closed)) return 0;
     if (!PlanBody(map,staged,std::move(network))) return 0;
     const int added=staged.area-plan.area;
@@ -329,7 +315,7 @@ int PlanLake(const HeightField& map,WaterPlan& plan,const std::vector<Point>& si
                 || !map.Contains({left-2,top+height+1}) || !map.Contains({left+width+1,top+height+1})) continue;
             if (map.Level(at)!=0) continue;
             auto rings=PlanLakeRims(at,width,height,seed);
-            if (InsideMap(map,rings).size()>static_cast<std::size_t>(target+tolerance)) continue;
+            if (RegionArea(map,RegionInterior(rings,map.Extent()))>target+tolerance) continue;
             const int placed=PlaceLake(map,plan,std::move(rings),existing,target+tolerance);
             if (placed) return placed;
         }
@@ -358,29 +344,14 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
         const double u=openSide==0 ? -reach : openSide==1 ? reach : drift;
         const double v=openSide==2 ? -reach : openSide==3 ? reach : -drift;
         auto rims=PlanBroadLakeRims(map,MapRelative(map,u,v),span,target,openSide,seed);
-        const auto cells=InsideMap(map,rims);
-        unsigned edges=0;
-        for (const auto at : cells) edges|=MapEdges(map,at);
-        const int area=static_cast<int>(cells.size());
+        const auto rows=MapInterior(map,rims);
+        const unsigned edges=TouchedEdges(map,rows);
+        const int area=RegionArea(map,rows);
         if (edges==touch && std::abs(area-target)<=tolerance) {
             auto layout=enclosed ? WaterLayout::BroadLake : WaterLayout::Inlet;
-            std::vector<bool> protectedSurface;
-            if (!enclosed) {
-                std::vector<bool> wet(static_cast<std::size_t>(map.Extent())*map.Extent());
-                for (const auto at : cells) wet[map.Index(at)]=true;
-                if (OpenThinCoastalStrips(map,wet,protectedSurface)) {
-                    std::vector<Point> opened;
-                    unsigned newEdges=edges;
-                    for (int y=0; y<map.Extent(); ++y) for (int x=0; x<map.Extent(); ++x) if (wet[map.Index({x,y})]) {
-                        opened.push_back({x,y});
-                        newEdges|=MapEdges(map,{x,y});
-                    }
-                    rims=OutlineCellRegion(opened,false);
-                    if (newEdges!=touch) layout=WaterLayout::Coastal;
-                }
-            }
+            if (!enclosed && OpenThinCoastalStrips(map,rims) && TouchedEdges(map,MapInterior(map,rims))!=touch)
+                layout=WaterLayout::Coastal;
             auto plan=EmptyWaterPlan(map,target,layout);
-            plan.protectedSurface=std::move(protectedSurface);
             if (PlanBody(map,plan,{enclosed ? WaterKind::Lake : WaterKind::Coast,{},std::move(rims),{},{},{}})) return plan;
         }
         const int adjusted=ResizeBasin(span,target,area,sizeLimit);
@@ -391,34 +362,33 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
     return {};
 }
 
-void CloseNarrowGaps(const HeightField& map,std::vector<bool>& wet)
+void CloseNarrowGaps(const MapDomain& map,Rings& rims)
 {
-    // Leave enough dry room between coalescing lobes and channel banks for
-    // both native shores. An intervening pocket that cannot host them joins the basin.
-    const int extent=map.Extent();
-    for (const bool vertical : {false,true}) for (int station=0; station<extent; ++station) {
-        const auto at=[&](int across) { return vertical ? Point{station,across} : Point{across,station}; };
-        int last=-1;
-        for (int across=0; across<extent; ++across) if (wet[map.Index(at(across))]) {
-            if (last>=0 && across-last<=6) for (int run=last+1; run<across; ++run)
-                wet[map.Index(at(run))]=true;
-            last=across;
+    // The same interval operation on both axes. Transposition
+    // exchanges the two axes and reverses the winding.
+    const auto transpose=[](const Rings& source) {
+        Rings result;
+        for (const auto& ring : source) {
+            std::vector<RimEdge> edges;
+            for (auto it=ring.Edges().rbegin(); it!=ring.Edges().rend(); ++it)
+                edges.push_back({{it->high.y,it->high.x},it->outward^3});
+            result.emplace_back(0,true,std::move(edges));
         }
+        return result;
+    };
+    for (int axis=0; axis<2; ++axis) {
+        std::vector<RegionSpan> joined;
+        for (auto r : RegionInterior(rims,map.Extent())) {
+            if (!joined.empty() && r.y==joined.back().y && r.first-joined.back().past<6)
+                joined.back().past=r.past;
+            else joined.push_back(r);
+        }
+        rims=transpose(OutlineRegionSpans(joined,false));
     }
-    std::vector<bool> seen(wet.size());
-    for (int y=0; y<extent; ++y) for (int x=0; x<extent; ++x) {
-        const Point at{x,y};
-        const auto index=map.Index(at);
-        if (!map.Contains(at) || wet[index] || seen[index]) continue;
-        std::vector<Point> pocket;
-        VisitWater(map,at,[&](std::size_t next) {
-            if (wet[next] || seen[next]) return false;
-            seen[next]=true;
-            pocket.push_back({static_cast<int>(next%extent),static_cast<int>(next/extent)});
-            return true;
-        });
-        if (pocket.size()<=64 && std::ranges::none_of(pocket,[&](Point cell) { return MapEdges(map,cell); }))
-            for (const auto cell : pocket) wet[map.Index(cell)]=true;
+    const auto outside=CombineRegionRims(MapRims(map),rims,RimOperation::Subtract);
+    for (const auto& pocket : RegionComponents(MapInterior(map,outside))) {
+        if (RegionArea(map,pocket)>64 || TouchedEdges(map,pocket)) continue;
+        rims=CombineRegionRims(rims,OutlineRegionSpans(pocket,false),RimOperation::Join,false);
     }
 }
 
@@ -449,37 +419,30 @@ std::optional<WaterBody> PlanTributary(const HeightField& map,const WaterBody& r
         }
     }
     std::ranges::stable_sort(reaches,{},&Reach::rank);
-    const auto trunk=InsideMap(map,river.rims);
-    const std::size_t volume=static_cast<std::size_t>(map.Extent())*map.Extent();
+    const auto trunk=MapInterior(map,river.rims);
+    const int trunkArea=RegionArea(map,trunk);
     for (const auto& reach : std::span(reaches).first(std::min<std::size_t>(12,reaches.size()))) {
         auto branch=PlanWindingTributary(map,branchWidth,reach.seed,reach.inlet,reach.junction,river.course);
         if (branch.course.size()<8) continue;
         const auto junction=branch.course.back();
-        std::vector<bool> joined(volume);
-        for (const auto at : trunk) joined[map.Index(at)]=true;
-        bool newInlet=false, reachesTrunk=false;
-        for (const auto at : InsideMap(map,branch.rims)) {
-            auto&& owner=joined[map.Index(at)];
-            const auto offset=at-junction;
-            reachesTrunk|=owner && std::abs(offset.x)+std::abs(offset.y)<=2*branchWidth;
-            newInlet|=!owner && MapEdges(map,at)!=0;
-            owner=true;
-        }
-        if (!newInlet || !reachesTrunk) continue;
+        const auto arm=MapInterior(map,branch.rims);
+        const auto nearby=[&](RegionSpan r) {
+            const int y=std::abs(r.y-junction.y);
+            const int x=std::max({r.first-junction.x,junction.x-r.past+1,0});
+            return x+y<=2*branchWidth;
+        };
+        const auto shared=CombineRegionRims(branch.rims,river.rims,RimOperation::Intersect);
+        if (!std::ranges::any_of(MapInterior(map,shared),nearby)) continue;
+        const auto beyond=CombineRegionRims(branch.rims,river.rims,RimOperation::Subtract);
+        if (!TouchedEdges(map,MapInterior(map,beyond))) continue;
+        auto joined=CombineRegionRims(OutlineRegionSpans(trunk,false),OutlineRegionSpans(arm,false),RimOperation::Join,false);
         CloseNarrowGaps(map,joined);
-        if (!std::ranges::all_of(branch.course,[&](Point at) { return joined[map.Index(at)]; })) continue;
-        const auto area=static_cast<std::size_t>(std::ranges::count(joined,true));
-        if (area>trunk.size()+budget) continue;
-        std::vector<Point> geometry;
-        VisitWater(map,junction,[&](std::size_t i) {
-            if (!joined[i]) return false;
-            joined[i]=false;
-            geometry.push_back({static_cast<int>(i%map.Extent()),static_cast<int>(i/map.Extent())});
-            return true;
-        });
-        if (geometry.size()!=area) continue;
+        const auto rows=MapInterior(map,joined);
+        if (!std::ranges::all_of(branch.course,[&](Point at){ return Covers(rows,at); })) continue;
+        if (RegionArea(map,rows)>trunkArea+budget || RegionComponents(rows).size()!=1) continue;
         auto network=river;
-        network.rims=OutlineCellRegion(geometry,false);
+        network.rims=std::move(joined);
+        network.openMouths.insert(branch.openMouths.begin(),branch.openMouths.end());
         network.tributaries.push_back(std::move(branch.course));
         network.bankWidths.insert(network.bankWidths.end(),branch.bankWidths.begin(),branch.bankWidths.end());
         return network;
@@ -487,26 +450,14 @@ std::optional<WaterBody> PlanTributary(const HeightField& map,const WaterBody& r
     return {};
 }
 
-void TrimCoastalTips(const HeightField& map,std::vector<bool>& coast)
+Rings TrimCoastalTips(const MapDomain& map,const Rings& coast)
 {
-    // A thin lobe left by a loose noise sample cannot seat two facing shores.
-    // Keep coastal cells backed by a five-cell-wide patch in the planned shape.
-    std::vector<bool> backed(coast.size());
+    // Open the outline relative to the domain. The outer perimeter
+    // never erodes a lobe which continues beyond the edge of the map.
     constexpr int depth=2;
-    for (int y=0; y<map.Extent(); ++y) for (int x=0; x<map.Extent(); ++x) {
-        if (!coast[map.Index({x,y})]) continue;
-        bool fits=true;
-        for (int dy=-depth; dy<=depth && fits; ++dy) for (int dx=-depth; dx<=depth && fits; ++dx) {
-            const Point at{x+dx,y+dy};
-            fits=!map.Contains(at) || coast[map.Index(at)];
-        }
-        if (!fits) continue;
-        for (int dy=-depth; dy<=depth; ++dy) for (int dx=-depth; dx<=depth; ++dx) {
-            const Point at{x+dx,y+dy};
-            if (map.Contains(at)) backed[map.Index(at)]=true;
-        }
-    }
-    coast=std::move(backed);
+    auto outside=CombineRegionRims(MapRims(map),coast,RimOperation::Subtract);
+    auto interior=CombineRegionRims(coast,ExpandRegionRims(map,outside,depth),RimOperation::Subtract);
+    return ExpandRegionRims(map,interior,depth);
 }
 
 WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea,int target,std::uint32_t seed)
@@ -525,53 +476,46 @@ WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea
     const auto& anchors=layouts[layout];
     const bool corners=layout==2;
     int span=std::max(12,static_cast<int>(std::sqrt((target-riverArea)/((corners ? .24 : .38)*anchors.size()))));
-    const auto volume=static_cast<std::size_t>(map.Extent())*map.Extent();
-    std::vector<bool> riverCells(volume);
-    for (const auto& river : rivers.regions) for (const auto at : InsideMap(map,river.rims))
-        riverCells[map.Index(at)]=true;
+    Rings channels;
+    for (const auto& river : rivers.regions)
+        channels.insert(channels.end(),river.rims.begin(),river.rims.end());
+    const auto boundary=MapRims(map);
 
     // Leave room in the final water-volume tolerance for the native
     // shoreline's first-pass adjustments, which accumulate on a long coast.
     const int tolerance=std::max(60,target/40);
     for (int attempt=0; attempt<5; ++attempt) {
-        std::vector<bool> coast(volume);
+        Rings lobes;
         std::size_t lobe=0;
         for (const auto [normal,along] : anchors) {
             const double across=normal*(side%2 ? -1. : 1.);
             const auto site=MapRelative(map,.96*(side<2 ? across : along),.96*(side<2 ? along : across));
             const auto shape=PlanLakeRims(site,span,span,CoordinateHash(static_cast<int>(lobe++),side,salt));
-            for (const auto at : InsideMap(map,shape)) coast[map.Index(at)]=true;
+            lobes.insert(lobes.end(),shape.begin(),shape.end());
         }
-        TrimCoastalTips(map,coast);
-        auto remaining=coast;
-        for (std::size_t i=0; i<volume; ++i) remaining[i]=remaining[i] || riverCells[i];
-        CloseNarrowGaps(map,remaining);
-        std::vector<bool> protectedSurface;
-        OpenThinCoastalStrips(map,remaining,protectedSurface);
-        const int area=static_cast<int>(std::ranges::count(remaining,true));
+        const auto coast=TrimCoastalTips(map,CombineRegionRims(boundary,lobes,RimOperation::Intersect));
+        auto systems=CombineRegionRims(coast,CombineRegionRims(boundary,channels,RimOperation::Intersect),
+            RimOperation::Join,false);
+        CloseNarrowGaps(map,systems);
+        OpenThinCoastalStrips(map,systems);
+        const auto rows=MapInterior(map,systems);
+        const int area=RegionArea(map,rows);
         if (std::abs(area-target)<=tolerance) {
             auto candidate=EmptyWaterPlan(map,target,corners ? WaterLayout::FourCorners : WaterLayout::Coastal);
-            candidate.protectedSurface=std::move(protectedSurface);
             bool accepted=true;
-            for (int y=0; y<map.Extent() && accepted; ++y) for (int x=0; x<map.Extent() && accepted; ++x) {
-                const Point at{x,y};
-                if (!remaining[map.Index(at)]) continue;
-                std::vector<Point> geometry;
-                VisitWater(map,at,[&](std::size_t index) {
-                    if (!remaining[index]) return false;
-                    remaining[index]=false;
-                    geometry.push_back({static_cast<int>(index%map.Extent()),static_cast<int>(index/map.Extent())});
-                    return true;
-                });
-                const bool alongEdge=std::ranges::any_of(geometry,[&](Point cell) { return coast[map.Index(cell)]; });
-                if (alongEdge && geometry.size()<=36) continue;
-                WaterBody body{alongEdge ? WaterKind::Coast : WaterKind::Lake,{},OutlineCellRegion(geometry,false),{},{},{}};
+            for (const auto& part : RegionComponents(rows)) {
+                auto rings=OutlineRegionSpans(part,false);
+                auto basin=CombineRegionRims(rings,coast,RimOperation::Intersect);
+                const bool alongEdge=!basin.empty();
+                if (alongEdge && RegionArea(map,part)<=36) continue;
+                WaterBody body{alongEdge ? WaterKind::Coast : WaterKind::Lake,{},std::move(rings),{},{},{}};
+                body.seaBasins=std::move(basin);
                 for (const auto& river : rivers.regions) if (!river.course.empty()
-                    && std::ranges::find(geometry,river.course.front())!=geometry.end()) {
+                    && Covers(part,river.course.front())) {
                     if (body.kind==WaterKind::Lake) body.kind=WaterKind::River;
                     AddCourses(body,river);
                 }
-                accepted=PlanBody(map,candidate,std::move(body))!=0;
+                if (!PlanBody(map,candidate,std::move(body))) { accepted=false; break; }
             }
             if (accepted) return candidate;
         }
@@ -582,18 +526,11 @@ WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea
 
 int CountDryRegions(const HeightField& map,const WaterPlan& plan,const WaterBody& channel)
 {
-    std::vector<bool> used(plan.reserve.size());
-    for (const auto& river : plan.regions) for (const auto at : InsideMap(map,river.rims)) used[map.Index(at)]=true;
-    for (const auto at : InsideMap(map,channel.rims)) used[map.Index(at)]=true;
-    int count=0;
-    for (int y=0; y<map.Extent(); ++y) for (int x=0; x<map.Extent(); ++x) {
-        if (VisitWater(map,{x,y},[&](std::size_t i) {
-            if (used[i]) return false;
-            used[i]=true;
-            return true;
-        })) ++count;
-    }
-    return count;
+    auto channels=channel.rims;
+    for (const auto& river : plan.regions)
+        channels.insert(channels.end(),river.rims.begin(),river.rims.end());
+    const auto outside=CombineRegionRims(MapRims(map),channels,RimOperation::Subtract);
+    return int(RegionComponents(MapInterior(map,outside)).size());
 }
 }
 
@@ -648,9 +585,9 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
             if (river.course.size()<8) continue;
             const int basinSpan=std::max(14,static_cast<int>(std::sqrt(remaining*.48)));
             if (inlandMouth && !EndRiverInLake(boundary,river,basinSpan,rank^0x4c414b45u)) continue;
-            const auto cells=InsideMap(boundary,river.rims);
-            if (!HasConnectedCourse(boundary,river,cells)) continue;
-            const int area=static_cast<int>(cells.size());
+            const auto rows=MapInterior(boundary,river.rims);
+            if (!HasConnectedCourse(boundary,river,rows)) continue;
+            const int area=RegionArea(boundary,rows);
             if (area>remaining+tolerance) continue;
             const int trunkLand=high ? CountDryRegions(boundary,plan,river) : landMasses;
             if (high && (trunkLand<=landMasses || trunkLand>quota+1)) continue;
@@ -696,7 +633,6 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
         auto coast=PlanCoast(boundary,plan,target-remaining,target,seed);
         if (!coast.regions.empty()) return coast;
     }
-    if (plan.regions.empty()) plan.reserve.clear();
     return plan;
 }
 
@@ -719,40 +655,575 @@ CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan&
     return CurveRegionValues(ground.Extent(),sources);
 }
 
+// Test the actual rings before accepting a changed shore or a new hole.
+// Interior survey points can move. Each mouth and junction stays in the
+// same connected water body, including where it enters the sea.
+// Connectivity belongs to the playable part of a water body. Traversal
+// can follow the full contour, but a detached exterior tail is optional.
+namespace
+{
+struct WaterReach {
+    bool present=false;
+    Point start{};
+    std::size_t local=0;
+
+    void Include(const MapDomain& domain,int level,Point at) {
+        present=true;
+        if (!domain.InsideLocalSize(at,level)) return;
+        if (local==0) start=at;
+        ++local;
+    }
+
+    template<class Enter>
+    bool Connected(const MapDomain& domain,int level,Enter enter) const {
+        if (!local) return present;
+        const auto reached=VisitWater(domain,start,enter);
+        return std::size_t(std::ranges::count_if(reached,[&](Point at) {
+            return domain.InsideLocalSize(at,level);
+        }))==local;
+    }
+};
+}
+
+bool WaterBodyConnected(const HeightField& map,const WaterBody& body)
+{
+    const auto spans=RegionInterior(body.rims,map.Extent());
+    const auto retained=[&](Point p) { return !map.Contains(p) || Covers(spans,p); };
+    // If the survey sample is now dry, an island may surround it.
+    // The receiving basin must still meet the connected channel.
+    const auto receives=[&](Point sample) {
+        if (retained(sample)) return true;
+        if (!body.EndsInBasin(sample)) return false;
+        for (const auto& lobe : RegionComponents(MapInterior(map,body.lakeBasins))) if (Covers(lobe,sample)) {
+            const auto part=OutlineRegionSpans(lobe,true);
+            return !CombineRegionRims(part,body.rims,RimOperation::Intersect).empty();
+        }
+        return false;
+    };
+    const auto endpoints=[&](const auto& path) {
+        if (path.empty()) return true;
+        for (auto p : {path.front(),path.back()})
+            if (body.HoldsEndpoint(map,p) && !retained(p)) return false;
+        return true;
+    };
+    if (!endpoints(body.course) || !std::ranges::all_of(body.tributaries,endpoints)
+        || !std::ranges::all_of(body.joinedRivers,endpoints) || !std::ranges::all_of(body.lakeMouths,receives))
+        return false;
+    return ConnectedInLocalSize(map,body.rims,body.level);
+}
+
+// Inspect the current transition proposals, including their declared attachment space.
+std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace& space,
+    std::set<std::size_t>* affected)
+{
+    std::optional<Point> first;
+    const auto mark=[&](Point p,std::size_t id) {
+        if (!first) first=p;
+        if (affected) affected->insert(id);
+        return !affected;
+    };
+    // A proposed fixture already knows its footprint. Its index in
+    // the committed curves can be absent, stale or shared by a peer.
+    for (std::size_t id=0; id<water.junctions.size(); ++id) {
+        const auto& joint=water.junctions[id];
+        const auto seat=joint.Space();
+        if (auto conflict=space.Conflict(seat)) {
+            if (mark(conflict.cell,id)) return first;
+            continue;
+        }
+        for (auto [p,z] : space.faces.Cells()) if (seat.Blocks(p) && mark(p,id)) return first;
+    }
+    return first;
+}
+
+namespace
+{
+// Follow one wet interval along the diamond. Two consecutive edge
+// cells meet diagonally, so their one interior neighbour must be wet too.
+std::vector<Point> MouthOpening(const MapDomain& map,const CurveRegionValues& wet,int owner,Point lip)
+{
+    const auto water=[&](Point p) { return map.Contains(p) && wet[map.Index(p)]==owner; };
+    if (!water(lip)) return {};
+    // A unit diagonal step can leave the map from one cell inside the rim.
+    unsigned side=MapEdges(map,lip);
+    Point origin=lip;
+    if (!side) for (auto d : Direction) {
+        const auto p=lip+d;
+        if (!water(p) || !MapEdges(map,p)) continue;
+        if (side && side!=MapEdges(map,p)) return {};
+        origin=p;
+        side=MapEdges(map,p);
+    }
+    if (!side || (side&(side-1))) return {};
+    std::vector<Point> opening{origin};
+    for (int sign : {-1,1}) {
+        const Point step{sign,(side&3) ? sign : -sign};
+        for (Point p=origin+step; water(p) && (MapEdges(map,p)&side); p=p+step) {
+            if (!water(p-Point{step.x,0}) && !water(p-Point{0,step.y})) break;
+            opening.push_back(p);
+        }
+    }
+    return opening;
+}
+
+// The same cut may pass through an outlet lip or through an
+// interior bank. An arm carrying an original course, another
+// basin or a held surface can never be a loose return.
+template<class Inside>
+bool CarriesReach(const WaterBody& body,Inside retained)
+{
+    const auto follows=[&](const auto& path) {return std::ranges::any_of(path,retained);};
+    return follows(body.course) || std::ranges::any_of(body.tributaries,follows)
+        || std::ranges::any_of(body.joinedRivers,follows) || follows(body.lakeMouths);
+}
+
+// An outlet can retreat only on the part cut off from the survey
+// course. All proposals use the same components of the current rims.
+static std::vector<RegionSpan> DetachedReturns(const MapDomain& map,const WaterBody& body,
+    const RimSet& remaining,const std::vector<bool>& locks,std::span<const Point> opening,
+    std::span<const RegionSpan> removed,std::optional<Point> end)
+{
+    const auto basins=CombineRegionRims(body.lakeBasins,body.seaBasins,RimOperation::Join);
+    bool carried=false;
+    std::vector<RegionSpan> loose;
+    for (const auto& part : RegionComponents(MapInterior(map,remaining))) {
+        const auto inside=[&](Point p) { return Covers(part,p); };
+        if (!opening.empty() && std::ranges::none_of(opening,inside)) continue;
+        if (CarriesReach(body,[&](Point p){return (!end || p!=*end) && inside(p);})) {
+            carried=true;
+            continue;
+        }
+        if (!removed.empty() && !RegionSpansMeet(part,removed)) continue;
+        if (!basins.empty() && !CombineRegionRims(OutlineRegionSpans(part,true),basins,RimOperation::Intersect).empty())
+            continue;
+        if (!locks.empty() && std::ranges::any_of(part,[&](RegionSpan row) {
+            for (int x=row.first; x<row.past; ++x) if (locks[map.Index({x,row.y})]) return true;
+            return false;
+        })) continue;
+        loose.insert(loose.end(),part.begin(),part.end());
+    }
+    if (!carried) return {};
+    return UnionRegionSpans(std::move(loose));
+}
+}
+
+std::vector<RegionSpan> ChannelReturns(const MapDomain& map,const WaterBody& body,const std::vector<RegionSpan>& removed,
+    const std::vector<bool>& locks)
+{
+    if (removed.empty() || body.course.empty()) return {};
+    return DetachedReturns(map,body,body.rims,locks,{},removed,{});
+}
+
+std::set<Point> CoveredWaterOutlets(const MapDomain& map,const WaterPlan& water,
+    const CurveRegionValues& wet,const std::set<Point>& footprint)
+{
+    const auto covered=[&](Point p) {
+        return footprint.contains(p) || std::ranges::any_of(Direction,[&](Point d){return footprint.contains(p+d);});
+    };
+    std::set<Point> result;
+    for (std::size_t i=0; i<water.regions.size(); ++i)
+        for (const auto& [end,outlet] : water.regions[i].openMouths) {
+            if (outlet.state!=WaterBody::Outlet::Free || !covered(outlet.lip)) continue;
+            const auto opening=MouthOpening(map,wet,int(i+1),outlet.lip);
+            if (!opening.empty() && std::ranges::all_of(opening,covered)) result.insert(end);
+        }
+    return result;
+}
+
+std::optional<ArcAnchor> BankSide(std::span<const Contour> rims,std::size_t basin,int side)
+{
+    if (!basin) return {};
+    for (std::size_t i=0; i<rims.size(); ++i) {
+        if (rims[i].waterRegion!=basin || (side==BoundaryProfile::RightLayer && rims[i].heightStep)) continue;
+        return ArcAnchor{i,side,ArcAnchor::Region};
+    }
+    return {};
+}
+
+void ProjectWaterJoins(const MapDomain& ground,WaterPlan& water,const CurveRegionValues& wet,
+    const std::set<Point>& occupied,const std::vector<bool>& locks,CurveFootprints* returns,
+    std::span<const CurveFootprint> footprint,std::span<const Contour> incident)
+{
+    if (incident.empty()) incident=water.shores;
+    std::set<int> outlets;
+    if (returns) for (auto p : occupied) if (ground.Contains(p) && MapEdges(ground,p)) outlets.insert(wet[ground.Index(p)]);
+    for (std::size_t i=0; i<water.regions.size(); ++i) {
+        auto& body=water.regions[i];
+        const auto projectEnd=[&](Point& at) {
+            const auto mouth=body.openMouths.find(at);
+            if (mouth==body.openMouths.end() || mouth->second.state!=WaterBody::Outlet::Free
+                || (!locks.empty() && locks[ground.Index(at)])
+                || std::ranges::find(body.lakeMouths,at)!=body.lakeMouths.end()) return;
+            const int owner=int(i+1);
+            if (!occupied.contains(at) && !outlets.contains(owner)) return;
+            const auto opening=MouthOpening(ground,wet,owner,mouth->second.lip);
+            if (opening.empty()) return;
+            auto excluded=occupied;
+            if (!footprint.empty() && std::ranges::all_of(opening,[&](Point p){return occupied.contains(p);})) {
+                // The outer row may keep a wet face. The footprint and
+                // its immediate dry face must still remain clear.
+                excluded.clear();
+                for (const auto& area : footprint) for (auto point : area.body)
+                    VisitClearanceVicinity(ground,point,[&](Point p){excluded.insert(p);},1);
+            }
+            std::vector<Point> tips;
+            if (returns && outlets.contains(owner)) {
+                const std::vector<Point> envelope(excluded.begin(),excluded.end());
+                const auto remaining=CombineRegionRims(body.rims,OutlineCellRegion(envelope,true),RimOperation::Subtract,false);
+                for (auto row : DetachedReturns(ground,body,remaining,locks,opening,{},at))
+                    for (int x=row.first; x<row.past; ++x) tips.push_back({x,row.y});
+                excluded.insert(tips.begin(),tips.end());
+                if (std::ranges::all_of(opening,[&](Point p){ return excluded.contains(p); })) return;
+            }
+            const auto bank=BankSide(incident,i+1,BoundaryProfile::RightLayer);
+            if (!tips.empty() && !bank) return;
+            if (excluded.contains(at)) {
+                std::optional<Point> target;
+                const auto distance=[&](Point p) {
+                    const auto d=p-mouth->second.lip;
+                    return std::abs(d.x)+std::abs(d.y);
+                };
+                for (auto p : opening) if (!excluded.contains(p) && (locks.empty() || !locks[ground.Index(p)])
+                    && (!target || distance(p)<distance(*target))) target=p;
+                if (!target) return;
+                auto moved=body.openMouths.extract(mouth);
+                at=moved.key()=*target;
+                moved.mapped().state=WaterBody::Outlet::Placed;
+                body.openMouths.insert(std::move(moved));
+            }
+            if (!tips.empty()) returns->push_back({std::move(tips),bank});
+        };
+        const auto projectEnds=[&](auto& path) {
+            if (path.size()<2) return;
+            projectEnd(path.front());
+            projectEnd(path.back());
+        };
+        projectEnds(body.course);
+        for (auto& path : body.joinedRivers) projectEnds(path);
+        for (auto& branch : body.tributaries) {
+            if (!branch.empty()) projectEnd(branch.front());
+            if (branch.size()<2 || !occupied.contains(branch.back())) continue;
+            const auto at=branch.back();
+            if (std::ranges::find(body.lakeMouths,at)!=body.lakeMouths.end()) continue;
+            const auto project=[&](const std::vector<Point>& parent) {
+                const auto join=std::ranges::find(parent,at);
+                if (join==parent.end() || join==parent.begin() || join+1==parent.end()) return false;
+                // The two ends of this one occupied interval are the
+                // only adjacent attachments. Never jump a dry reach.
+                std::optional<Point> target;
+                const auto distance=[&](Point p) { return std::abs(p.x-at.x)+std::abs(p.y-at.y); };
+                for (int step : {-1,1}) {
+                    for (auto it=join+step; it!=parent.begin() && it+1!=parent.end(); it+=step) {
+                        if (!ground.Contains(*it) || wet[ground.Index(*it)]!=int(i+1)) break;
+                        if (occupied.contains(*it)) continue;
+                        if (!target || distance(*it)<distance(*target)) target=*it;
+                        break;
+                    }
+                }
+                if (target) branch.back()=*target;
+                return true;
+            };
+            if (!project(body.course)) for (const auto& parent : body.joinedRivers) if (project(parent)) break;
+        }
+    }
+}
+
+std::vector<bool> WaterPlan::FixtureLocks(const MapDomain& ground) const
+{
+    std::vector<bool> locks(static_cast<std::size_t>(ground.Extent())*ground.Extent());
+    for (auto p : anchors) if (ground.Contains(p)) locks[ground.Index(p)]=true;
+    for (auto [p,owner] : junctionOwner) locks[ground.Index(p)]=true;
+    return locks;
+}
+
+std::vector<bool> WaterPlan::GuideLocks(const MapDomain& ground) const
+{
+    std::vector<bool> locks(static_cast<std::size_t>(ground.Extent())*ground.Extent());
+    for (auto p : anchors) if (ground.Contains(p)) locks[ground.Index(p)]=true;
+    // The surrounding reservation excludes other bodies. Moving a
+    // guide inside it must retain the actual frame, the two sides of
+    // every seam and the first directed edge leaving each socket.
+    const auto hold=[&](Point p){ if (ground.Contains(p)) locks[ground.Index(p)]=true; };
+    const auto preserve=[&](RimEdge e){hold(e.high);hold(e.Low());};
+    for (const auto& j : junctions) {
+        const auto space=j.Space();
+        for (auto p : space.body) hold(p);
+        for (const auto& seam : j.seams) preserve(seam.edge);
+        for (const auto& socket : j.shape->sockets)
+            preserve(ApproachEdge(At(socket.port,j.origin),1));
+    }
+    return locks;
+}
+
+std::vector<bool> ProtectWaterApproaches(const MapDomain& map,const WaterPlan& water,std::vector<bool> locked)
+{
+    locked.resize(std::size_t(map.Extent())*map.Extent());
+    std::vector<Point> endpoints;
+    ProtectWaterEndpoints(map,water,locked,&endpoints);
+    for (auto at : endpoints)
+        VisitClearanceVicinity(map,at,[&](Point p){ locked[map.Index(p)]=true; },
+            WaterPlan::NativeShoreApproach+1);
+    return locked;
+}
+
+void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& water,std::vector<bool>& shoreLocks,
+    std::vector<Point>* retained)
+{
+    for (std::size_t i=0; i<water.regions.size(); ++i) {
+        const auto& region=water.regions[i];
+        const auto protect=[&](Point at) {
+            if (!ground.Contains(at)) return;
+            shoreLocks[ground.Index(at)]=true;
+            if (retained) retained->push_back(at);
+        };
+        const auto protectEndpoints=[&](const std::vector<Point>& path) {
+            if (path.empty()) return;
+            for (auto end : {path.front(),path.back()})
+                if (region.HoldsEndpoint(ground,end)) protect(end);
+        };
+        for (auto mouth : region.lakeMouths) if (region.HoldsEndpoint(ground,mouth)) protect(mouth);
+        // Retain mouths and junctions. The sampled centerline only
+        // describes the guide within each reach.
+        protectEndpoints(region.course);
+        for (const auto& branch : region.tributaries) protectEndpoints(branch);
+        for (const auto& course : region.joinedRivers) protectEndpoints(course);
+    }
+}
+
+void AcceptBankEdits(HeightField& ground,WaterPlan& plan,std::span<Contour> banks,
+    const std::vector<bool>& locks,CurveRegionValues& wet,std::span<const Contour> original)
+{
+    if (banks.size()!=original.size()) throw std::logic_error("lost original water arcs");
+    for (std::size_t i=0; i<banks.size(); ++i) {
+        auto& bank=banks[i];
+        if (bank.Edges()==original[i].Edges()) continue;
+        const auto start=bank.Edges().front().high;
+        ContourEditor(ground,bank,locks,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u));
+    }
+    RejoinBankEdits(ground,plan,banks);
+}
+
+// A through cut can change the number of visible arcs. Transfer each
+// edit by its original arc, including both owners of a shared edge.
+// Hidden parts stay in place except for the actual swept perimeter.
+static std::set<RimEdge> InternalWaterEdges(const WaterPlan& water)
+{
+    // Between the two water levels a hydraulic divide closes both
+    // owners. It is not an exposed shore or an ordinary cliff.
+    std::set<RimEdge> internal;
+    for (auto [upper,lower] : water.drops) for (auto e : water.DropLine(upper,lower)) {
+        internal.insert(e);
+        internal.insert({e.Low(),e.outward^2});
+    }
+    for (const auto& joint : water.junctions) for (const auto& seam : joint.seams)
+        if (seam.leftWater && seam.rightWater) {
+            internal.insert(seam.edge);
+            internal.insert({seam.edge.Low(),seam.edge.outward^2});
+        }
+    return internal;
+}
+
+// Both unbound displacement and final attachment use the same
+// exposed side of each declared apron. The adjacent water face
+// is one edge past the native landing.
+std::map<FixtureId,std::set<Point>> WaterPlan::ExposedAprons(const MapDomain& domain)
+{
+    std::map<FixtureId,std::set<Point>> result;
+    for (const auto& [id,space] : domain.fixtures.Items()) if (!space.apron.empty()) {
+        const std::vector<Point> cells(space.apron.begin(),space.apron.end());
+        result.emplace(id,ExposedClearance(domain,cells,NativeShoreApproach+1,0));
+    }
+    return result;
+}
+
+void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regions,WaterPlan& water,
+    std::span<const Contour> original,std::span<const Contour> edited,const FootprintAvoidance& edit)
+{
+    std::vector<std::size_t> absorbed(regions.size());
+    RejoinRegionEdits(ground,regions,water,original,edited,edit,absorbed);
+    if (std::ranges::any_of(absorbed,[](auto id){return id!=0;})) {
+        const auto index=CompactRegions(regions,absorbed);
+        for (auto& island : water.islands) island.relief=index.at(island.relief);
+    }
+}
+
+void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regions,WaterPlan& water,
+    std::span<const Contour> original,std::span<const Contour> edited,const FootprintAvoidance& edit,
+    std::vector<std::size_t>& absorbed)
+{
+    using Rings=std::vector<Contour>;
+    std::map<RimEdge,std::size_t> owners;
+    for (std::size_t i=1; i<regions.size(); ++i)
+        for (const auto& rim : regions[i].rims) for (auto e : rim.Edges()) {
+            // Only an edge visible on both sides can own an editable arc.
+            // Nested rings may share the same off-map closing segment.
+            if (!e.InMap(ground)) continue;
+            auto [it,inserted]=owners.emplace(e,i);
+            if (!inserted) throw std::logic_error("duplicate directed relief edge at ("+
+                std::to_string(e.high.x)+","+std::to_string(e.high.y)+") regions "+
+                std::to_string(it->second)+" and "+std::to_string(i));
+        }
+    const auto owner=[&](const Contour& curve) {
+        return RegionRoot(absorbed,owners.at(curve.Edges().front()));
+    };
+    // The edge exchange has already computed the union. Preserve the
+    // untouched rings and use the same ancestry as a plateau union.
+    if (!regions.empty()) for (auto [a,b] : edit.joined) {
+        if (!original[a].heightStep) continue;
+        const auto [keep,other]=std::minmax({owner(original[a]),owner(original[b])});
+        if (keep==other) continue;
+        if (RegionRoot(absorbed,regions[keep].parent)!=RegionRoot(absorbed,regions[other].parent)
+            || regions[keep].heightDifference!=regions[other].heightDifference)
+            throw std::logic_error("incompatible levels in curve union");
+        auto& rings=regions[keep].rims;
+        for (auto& rim : regions[other].rims) rings.push_back(std::move(rim));
+        AbsorbRegionSource(regions,absorbed,keep,other);
+    }
+    // A shared edge may move into the previous position of another
+    // edited arc. Remove the entire old set before adding any new edge.
+    struct Change {
+        std::set<RimEdge> removed,added,perimeter;
+        void apply(std::set<RimEdge>& edges) const {
+            for (auto e : removed) edges.erase(e);
+            edges.insert(added.begin(),added.end());
+            for (auto e : perimeter) if (!edges.erase({e.Low(),e.outward^2})) edges.insert(e);
+        }
+    };
+    std::map<Rings*,Change> changes;
+    Change shared;
+    bool banks=false;
+    std::size_t next=0;
+    for (std::size_t i=0; i<original.size()+edit.splitFrom.size(); ++i) {
+        const auto& source=original[i<original.size() ? i : edit.splitFrom.at(i-original.size())];
+        const auto* arc=std::ranges::binary_search(edit.retired,i) ? nullptr : &edited[next++];
+        const auto seams=edit.seams.find(i);
+        if (arc && arc->Edges()==source.Edges() && seams==edit.seams.end()) continue;
+        const auto transfer=[&](Change& change) {
+            if (i<original.size()) change.removed.insert(source.Edges().begin(),source.Edges().end());
+            if (arc) change.added.insert(arc->Edges().begin(),arc->Edges().end());
+            if (seams!=edit.seams.end()) {
+                const auto& [before,after]=seams->second;
+                change.removed.insert(before.begin(),before.end());
+                change.added.insert(after.begin(),after.end());
+            }
+            if (auto delta=edit.perimeter.find(i); &change!=&shared && delta!=edit.perimeter.end())
+                change.perimeter.insert(delta->second.begin(),delta->second.end());
+        };
+        if (source.heightStep && !regions.empty()) transfer(changes[&regions[owner(source)].rims]);
+        if (source.waterRegion) {
+            transfer(changes[&water.regions.at(source.waterRegion-1).rims]);
+            banks=true;
+            if (source.heightStep) transfer(shared);
+        }
+    }
+    for (auto& [rings,change] : changes) {
+        std::set<RimEdge> edges;
+        for (const auto& rim : *rings) edges.insert(rim.Edges().begin(),rim.Edges().end());
+        change.apply(edges);
+        auto result=OrderRegionRims({edges.begin(),edges.end()});
+        for (const auto& rim : result) if (!rim.closed) {
+            const auto a=rim.Edges().front().Start(),b=rim.Edges().back().End();
+            throw std::logic_error("curve edit left an open region from ("+std::to_string(a.x)+","+
+                std::to_string(a.y)+") to ("+std::to_string(b.x)+","+std::to_string(b.y)+")");
+        }
+        *rings=std::move(result);
+    }
+    if (water.openContacts && !regions.empty()) {
+        // A moved arm can end on an unchanged rim. Recompute common
+        // ownership from the two sets of closed, directed curves.
+        // A new overlap need not have had a shared source arc.
+        std::set<RimEdge> relief;
+        for (std::size_t i=1; i<regions.size(); ++i) if (!absorbed[i])
+            for (const auto& rim : regions[i].rims) relief.insert(rim.Edges().begin(),rim.Edges().end());
+        for (auto e : InternalWaterEdges(water)) relief.erase(e);
+        std::set<RimEdge> walls;
+        for (const auto& body : water.regions) for (const auto& rim : body.rims)
+            for (auto e : rim.Edges()) if (relief.contains(e)) walls.insert(e);
+        if (water.sharedEdges!=walls) {
+            water.sharedEdges=std::move(walls);
+            banks=true;
+        }
+    } else shared.apply(water.sharedEdges);
+    if (!banks) return;
+    RebuildWaterGuides(ground,water);
+    if (!regions.empty() || water.openContacts) return;
+    // Once the junctions are fixed, the directed visible runs own their
+    // terminals. Reclosing a body can split a run at a perimeter vertex
+    // or reorder disjoint rims. Match the complete directed face set.
+    using Face=std::tuple<std::size_t,int,int,RimEdge>;
+    std::set<Face> faces;
+    for (const auto& bank : water.shores) for (auto e : bank.Edges())
+        if (!faces.emplace(bank.waterRegion,bank.low,bank.heightStep,e).second)
+            throw std::logic_error("ambiguous directed bank face");
+    Rings visible;
+    for (const auto& bank : edited) if (bank.waterRegion) {
+        for (auto e : bank.Edges())
+            if (!faces.erase({bank.waterRegion,bank.low,bank.heightStep,e}))
+                throw std::logic_error("lost directed bank face after rejoin");
+        visible.push_back(bank);
+    }
+    if (!faces.empty()) throw std::logic_error("unclaimed directed bank face after rejoin");
+    water.shores=std::move(visible);
+}
+
+// Restore each edited visible run to its own original ring. Off-map
+// closures, fixed seams and other water owners are never reconstructed
+// from a sampled wet/dry grid. Local negotiations do not restyle the rim.
+void RejoinBankEdits(const HeightField& ground,WaterPlan& plan,std::span<Contour> banks)
+{
+    if (banks.size()!=plan.shores.size()) throw std::logic_error("lost original water arcs");
+    // Rejoin by the original directed edges. A closed bank may have
+    // several visible arcs even when no fixed seam has been removed.
+    std::vector<RegionGuide> detached;
+    RejoinRegionEdits(ground,detached,plan,plan.shores,banks,{});
+}
+
 // On a shared wall the high bank belongs to the plateau. Native shore
 // approaches apply only to flat banks. Wet interiors are queried separately.
+std::vector<RimEdge> WaterPlan::DropLine(std::size_t upper,std::size_t lower) const
+{
+    std::set<RimEdge> reversed;
+    for (const auto& c : regions.at(upper).rims) for (auto e : c.Edges())
+        reversed.insert({e.Low(),e.outward^2});
+    std::vector<RimEdge> line;
+    for (const auto& c : regions.at(lower).rims) for (auto e : c.Edges())
+        if (reversed.contains(e)) line.push_back(e);
+    return line;
+}
+
+std::vector<Contour> WaterPlan::GuideArcs(std::vector<Contour> guides) const
+{
+    auto internal=InternalWaterEdges(*this);
+    return CutFixedSeams(std::move(guides),junctions,openContacts ? &sharedEdges : nullptr,std::move(internal));
+}
+
 void RebuildWaterGuides(const HeightField& boundary,WaterPlan& plan)
 {
     auto bodies=std::move(plan.regions);
     plan.regions.clear();
     plan.shores.clear();
     plan.area=0;
-    std::fill(plan.reserve.begin(),plan.reserve.end(),false);
-    std::fill(plan.structureReserve.begin(),plan.structureReserve.end(),false);
     for (auto& region : bodies) {
         auto banks=ClipBanks(boundary,region,plan.regions.size()+1);
         for (auto& bank : banks) bank.low=region.level;
         const auto spans=RegionInterior(region.rims,boundary.Extent());
-        int area=0;
-        for (const auto& span : spans) for (int x=span.first; x<span.past; ++x) area+=boundary.Contains({x,span.y});
-        InsertWaterBody(boundary,plan,std::move(region),std::move(banks),spans,area);
+        const int area=RegionArea(boundary,spans);
+        InsertWaterBody(plan,std::move(region),std::move(banks),area);
     }
-    plan.shores=CutFixedSeams(std::move(plan.shores),plan.junctions);
+    plan.shores=plan.GuideArcs(std::move(plan.shores));
     for (auto& shore : plan.shores) {
         const auto shared=std::ranges::count_if(shore.Edges(),[&](const RimEdge& e) { return plan.sharedEdges.contains(e); });
         if (shared && static_cast<std::size_t>(shared)!=shore.Edges().size())
             throw std::logic_error("boundary changes material away from a fixed socket");
         if (shared) shore.heightStep=4;
     }
-    plan.protectedSurface.resize(plan.reserve.size());
-    for (const auto& junction : plan.junctions) for (const auto& frame : junction.shape->frames) {
-        const auto cell=junction.origin+frame.offset;
-        for (int i=-3; i<=3; ++i) for (int j=-3; j<=3; ++j) {
-            const auto at=cell+Point{i,j};
-            if (!boundary.Contains(at)) continue;
-            const auto k=boundary.Index(at);
-            plan.reserve[k]=plan.structureReserve[k]=plan.protectedSurface[k]=true;
-        }
+    plan.junctionOwner.clear();
+    for (std::size_t id=0; id<plan.junctions.size(); ++id) {
+        const auto& junction=plan.junctions[id];
+        junction.shape->VisitReservation(junction.origin,[&](Point at) {
+            if (!boundary.Contains(at)) return;
+            plan.junctionOwner.emplace(at,id);
+        });
     }
 }
 
@@ -760,24 +1231,23 @@ void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,con
 {
     const auto regionCount=levels.size();
     if (wet.empty()) return;
-    std::vector<std::size_t> areas(regionCount+1);
-    std::vector<Point> starts(areas.size());
+    std::vector<WaterReach> reaches(regionCount+1);
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point at{x,y};
         const int region=wet[ground.Index(at)];
         if (!region) continue;
         if (region<1 || region>static_cast<int>(regionCount) || ground.Level(at)!=levels[region-1])
             throw std::runtime_error("water bed no longer at its confirmed level");
-        if (areas[region]++==0) starts[region]=at;
+        reaches[region].Include(ground,levels[region-1],at);
     }
     auto remaining=wet;
-    for (std::size_t i=1; i<areas.size(); ++i) {
-        const auto connected=VisitWater(ground,starts[i],[&](std::size_t index) {
+    for (std::size_t i=1; i<reaches.size(); ++i) {
+        const auto connected=reaches[i].Connected(ground,levels[i-1],[&](std::size_t index) {
             if (remaining[index]!=static_cast<int>(i)) return false;
             remaining[index]=0;
             return true;
         });
-        if (!areas[i] || connected!=areas[i])
+        if (!connected)
             throw std::runtime_error("disconnected water region "+std::to_string(i));
     }
 }

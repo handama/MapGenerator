@@ -1,0 +1,151 @@
+#include "BridgeService.h"
+#include "ContourSolver.h"
+
+#include <fstream>
+#include <iostream>
+
+using namespace NewGenerator;
+
+static void TestSurface()
+{
+    const MapDomain map(48,48);
+    std::vector<LocalWalkGraph::Contact> floor(map.Extent()*map.Extent());
+    // Starts on a structure, crosses an up-slope and a down-slope.
+    for (int x=42; x<=48; ++x) floor[map.Index({x,47})]={int(x==45),x==44 ? 1 : x==46 ? 3 : 0,x==42};
+    LocalWalkGraph graph(map,floor);
+    const std::array starts{Point{42,47},Point{42,46}};
+    const std::array goals{Point{48,47}};
+    std::vector<int> trace;
+    if (graph.Distance(starts,goals,-1,{},&trace)!=6 || trace.size()!=7 ||
+        graph.Distance(goals,starts)!=-1 ||
+        graph.Distance(starts,goals,-1,std::array{graph.Index({45,47})},&trace)!=-1 || !trace.empty())
+        throw std::runtime_error("one-way contact or terrain obstacle");
+    floor[map.Index({44,47})].slope=2;
+    if (LocalWalkGraph(map,floor).Distance(starts,goals)!=-1)
+        throw std::runtime_error("non-matching slope edges");
+}
+
+static void TestFoundations(const CliffRules& rules,std::istream& input)
+{
+    const MapDomain map(64,64);
+    std::vector<MapCell> cells(map.Extent()*map.Extent());
+    ServiceSpace space;
+    space.reserved.resize(cells.size());
+    std::vector<BridgeSpan> bridges{{{58,58},{70,58},0}};
+    const auto at=[&](Point p) -> MapCell& { return cells[map.Index(p)]; };
+    const auto addDeck=[&](const BridgeSpan& span) {
+        for (int i=0; i<=span.Length(); ++i) for (int lane=-1; lane<=1; ++lane)
+            at(span.At(i,lane)).overlay=std::uint8_t(MapGenBridgeTiles::LowOverlay(true,span.first.x,i,span.Length(),true));
+    };
+    addDeck(bridges.front());
+    const Point site{57,61};
+    const auto check=[&](bool accepted,const char* what,int index=0) {
+        const BridgeService service(map,rules,cells,bridges,space);
+        const auto options=service.Sites(index);
+        if ((std::ranges::find(options,site,&ServiceSite::at)!=options.end())!=accepted)
+            throw std::runtime_error(what);
+    };
+    check(true,"clear ground");
+    const auto frame=[&]() {
+        int tile,sub;
+        if (!(input>>tile>>sub)) throw std::runtime_error("missing TMP sample");
+        return MapCell{tile,std::uint8_t(sub)};
+    };
+    const auto rough=frame(),wet=frame(),rock=frame(),road=frame();
+    at(site)=rough;
+    check(true,"dry rough shore");
+    at(site)=wet;
+    check(false,"wet shore");
+    at(site)=rock;
+    check(false,"rock");
+    at(site)=road;
+    check(false,"road");
+    at(site)={rules.TreadTile(1)};
+    check(false,"slope");
+    at(site)={0,0,4};
+    check(false,"wrong elevation");
+    at(site)={};
+    at(site+Point{1,1})=rock;
+    at(site+Point{1,1}).elevation=4;
+    check(false,"cliff back");
+    at(site+Point{1,1})={};
+    for (auto delta : {Point{2,2},Point{0,1},Point{0,-1},Point{0,0}}) {
+        at(site+delta).overlay=MapGenBridgeTiles::PavedHighX;
+        check(false,"high deck clearance");
+        at(site+delta)={};
+    }
+    space.reserved[map.Index(site)]=true;
+    check(false,"building reservation");
+    space.reserved[map.Index(site)]=false;
+    space.obstacles.insert(site);
+    check(false,"occupied building site");
+    space.obstacles.clear();
+    bridges.push_back({{58,64},{70,64},0});
+    addDeck(bridges.back());
+    check(false,"equidistant from near bank");
+    check(false,"equidistant from far bank",2);
+    bridges.back().level=4;
+    for (int i=0; i<=bridges.back().Length(); ++i) for (int lane=-1; lane<=1; ++lane)
+        at(bridges.back().At(i,lane)).elevation=4;
+    check(true,"different levels");
+    // The upper bridge does not own the lower site's ground. Its
+    // projected height nevertheless hides a building on that site.
+    auto isolated=space;
+    std::fill(isolated.reserved.begin(),isolated.reserved.end(),true);
+    isolated.reserved[map.Index(site)]=false;
+    PathBridges plan;
+    for (const auto& span : bridges) plan.spans.push_back({span});
+    const auto assign=[&](bool visible) {
+        BridgeService service(map,rules,cells,bridges,isolated);
+        const auto huts=service.AllocateRepairHuts(plan,{}, {},{});
+        if (huts.size()!=static_cast<std::size_t>(visible) || (visible && huts.front().at!=site))
+            throw std::runtime_error("hut visibility and foundation access mixed");
+        const std::array buildings{site};
+        bool accepted=true;
+        try {
+            const auto c=service.Ends().front().Center();
+            const std::array<RepairHut,1> expected{{{site,c,0}}};
+            service.VerifyRepairHuts(buildings,expected,{});
+        } catch (const std::runtime_error&) { accepted=false; }
+        if (accepted!=visible) throw std::runtime_error("repair hut readback accepted a hidden foundation");
+    };
+    assign(false);
+    at(site+Point{2,2}).elevation=3;
+    assign(true);
+    at(site+Point{2,2}).elevation=4;
+    space.obstacles.insert(site);
+    check(false,"occupied despite different levels");
+    space.obstacles.clear();
+    bridges.pop_back();
+    check(true,"removed bank");
+    for (int lane=-1; lane<=1; ++lane) space.obstacles.insert(bridges.front().At(0,lane));
+    check(false,"no launch lane");
+}
+
+int wmain(int argc,wchar_t** argv)
+{
+    TestSurface();
+    if (argc==4) {
+        std::ifstream input(argv[3]);
+        try {
+            TestFoundations(CliffRules::Load(argv[1],argv[2],true,true,true,{true,true}),input);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr<<error.what()<<'\n';
+            return 1;
+        }
+    }
+    if (argc!=2) return 1;
+    std::ifstream file(argv[1]);
+    int x,y,level,slot,overlay,n=0;
+    while (file>>x>>y>>level>>slot>>overlay) {
+        const auto bank=slot ? MapGenRoads::HighBridgeLanding(x,y,level,
+            *std::ranges::find(MapGenWoodBridges::Heads,slot,&MapGenWoodBridges::Head::slot))
+            : MapGenRoads::LowBridgeLanding(x,y,level,overlay);
+        const RepairEnd end{bank,slot!=0};
+        const auto at=end.Center();
+        for (auto p : end.Sites()) std::cout<<n<<'\t'<<at.x<<'\t'<<at.y<<'\t'<<bank.z<<'\t'<<p.x<<'\t'<<p.y<<'\n';
+        ++n;
+    }
+    return n && file.eof() ? 0 : 1;
+}

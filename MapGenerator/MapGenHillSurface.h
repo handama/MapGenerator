@@ -18,6 +18,11 @@ namespace MapGenHills
         return terrain == 0 || terrain == 13;
     }
 
+    constexpr bool IsCliffBack(int terrain)
+    {
+        return terrain == 7 || terrain == 8 || terrain == 15;
+    }
+
     template<class TerrainAbove>
     bool HasCliffBackAbove(int x, int y, int level, const TerrainAbove& terrainAbove)
     {
@@ -26,7 +31,7 @@ namespace MapGenHills
         // offsets even though they read TMP metadata differently.
         for (int offset : {1,2}) {
             const int terrain = terrainAbove(x+offset,y+offset,level+4);
-            if (terrain == 7 || terrain == 8 || terrain == 15) return true;
+            if (IsCliffBack(terrain)) return true;
         }
         return false;
     }

@@ -1,0 +1,506 @@
+#include "PathCurve.h"
+#include "ContourEdit.h"
+#include "TerrainRules/AccessGroups.h"
+
+#include <algorithm>
+#include <fstream>
+#include <set>
+#include <stdexcept>
+
+namespace NewGenerator
+{
+namespace
+{
+// Use the separation of the opposite targets for the transverse span.
+std::vector<Point> CircuitGuide(const MapDomain& domain,CliffPort from,CliffPort opposite)
+{
+    const int heading=from.facing^2;
+    const auto along=GridStep(heading), delta=opposite.cell-from.cell;
+    if (opposite.facing!=heading || delta==Point{} || delta.x*along.x+delta.y*along.y)
+        throw std::runtime_error("loop needs opposite tangents across the two targets");
+    const int span=std::max(std::abs(delta.x),std::abs(delta.y));
+    const int turn=along.x*delta.y>along.y*delta.x ? 1 : 3;
+    const int normal=heading/4*4+(heading+turn)%4;
+    std::vector<Point> line;
+    const auto visit=[&](Point at,int) {
+        if (!domain.Contains(at)) throw std::runtime_error("loop guide leaves the map");
+        line.push_back(at);
+    };
+    auto at=from.cell;
+    for (int reverse : {0,2}) {
+        VisitGridSteps(at,heading^reverse,span/2,visit);
+        VisitGridSteps(at,normal^reverse,span,visit);
+        VisitGridSteps(at,heading^reverse^2,span/2,visit);
+    }
+    if (line.size()<4 || at!=from.cell || line[line.size()/2]!=opposite.cell)
+        throw std::runtime_error("loop targets cannot form a circuit");
+    return line;
+}
+
+// Two parallel terminal rays need not meet each other. Their intersections
+// with the same guide supply the intervening directed arc. This only uses
+// original stations, before proposing any junctions or choosing materials.
+std::vector<Point> ViaGuide(const PathCurve& path,const PathCurve& carrier)
+{
+    const auto guide=carrier.Guide();
+    if (guide.empty() || carrier.Closed() || path.Level()!=carrier.Level()) return {};
+    const auto from=carrier.Project(path.Entry()),to=carrier.Project(path.Exit());
+    if (!from || !to || *from==*to) return {};
+    std::vector<Point> line;
+    const auto append=[&](Point at,int) { line.push_back(at); };
+    const auto leg=[&](Point start,int facing,Point finish) {
+        const auto d=finish-start;
+        VisitGridSteps(start,facing,std::max(std::abs(d.x),std::abs(d.y)),append);
+    };
+    leg(path.Entry().cell,path.Entry().facing^2,guide[*from]);
+    const auto step=*from<*to ? 1 : -1;
+    for (int i=*from; i!=*to; i+=step) {
+        const auto d=guide[i+step]-guide[i];
+        if (path.Profile().directions==4 && d.x && d.y) return {};
+        line.push_back(guide[i]);
+    }
+    leg(guide[*to],path.Exit().facing,path.Exit().cell);
+    line.push_back(path.Exit().cell);
+    return line;
+}
+}
+
+std::optional<int> PathCurve::Project(CliffPort ray) const
+{
+    const auto dir=GridStep(ray.facing^2);
+    for (int i=0; i<int(guide_.size()); ++i) {
+        const auto delta=guide_[i]-ray.cell;
+        if (delta.x*dir.y==delta.y*dir.x && delta.x*dir.x+delta.y*dir.y>0) return i;
+    }
+    return {};
+}
+
+PathIncidence::PathIncidence(std::span<const PathSection> sections)
+{
+    const auto count=sections.empty() ? 0 : sections.back().id+1;
+    AccessGroups network(count),material(count);
+    for (const auto& part : sections) sections_.emplace(part.id,&part);
+    std::map<CliffPort,Tip> bound;
+    for (const auto& part : sections) for (int i=0; i<2; ++i) {
+        const auto& end=part.ends[i];
+        if (end.fixed && !end.IsStop()) bound.emplace(end.socket,Tip{part.id,i});
+    }
+    for (const auto& [socket,tip] : bound) {
+        const auto& part=Section(tip.section);
+        const auto& end=part.ends[tip.end];
+        const auto& shape=*end.fixed;
+        if (Across(socket)!=end.Mouth() || part.profile.family!=end.Material()) continue;
+        for (std::size_t out=0; out<shape.ports.size(); ++out) {
+            if (!shape.Connects(end.port,out)) continue;
+            const auto target=bound.find(Across(At(shape.ports[out].seam,end.Origin())));
+            if (target==bound.end()) continue;
+            const auto& next=Section(target->second.section);
+            const auto& mate=next.ends[target->second.end];
+            if (mate.Datum(next.EndLevel(target->second.end))!=end.Datum(part.EndLevel(tip.end)) || mate.fixed!=end.fixed || mate.Origin()!=end.Origin()
+                || mate.port!=out || next.profile.family!=mate.Material()) continue;
+            moves.emplace(std::pair{socket,out},target->second);
+            network.Join(int(part.id),int(next.id));
+            if (!shape.IsGrade() && !shape.IsSpan() && part.profile.family==next.profile.family) material.Join(int(part.id),int(next.id));
+        }
+    }
+    for (std::size_t i=0; i<count; ++i) {
+        connected.push_back(network.Root(int(i)));
+        sameMaterial.push_back(material.Root(int(i)));
+    }
+}
+
+std::size_t PathGraph::Slot(std::size_t id) const
+{
+    const auto it=std::ranges::lower_bound(sections_,id,{},&PathCurve::Id);
+    if (it==sections_.end() || it->Id()!=id) throw std::logic_error("missing path entity");
+    return it-sections_.begin();
+}
+
+PathMaterials PathGraph::Materials(std::span<const PathDemand> demands)
+{
+    PathMaterials materials;
+    for (const auto& demand : demands) {
+        materials.highway|=demand.profile.family==BoundaryFamily::Highway;
+        materials.trail|=demand.profile.family==BoundaryFamily::Trail;
+    }
+    return materials;
+}
+
+PathGraph PathGraph::Plan(const HeightField& domain,std::span<const PathDemand> demands,
+    std::span<const PathFixture> terminals)
+{
+    PathGraph graph;
+    for (const auto& demand : demands) {
+        std::optional<std::size_t> target;
+        const auto id=demand.access ? graph.access_.size() : graph.sections_.size();
+        auto curve=PathCurve::ReadDemand(domain,id,demand,terminals,target);
+        if (demand.access) graph.access_.push_back(std::move(curve));
+        else if (target) graph.proposals_.push_back({*target,std::move(curve)});
+        else {
+            if (const auto* link=std::get_if<DistrictLink>(&demand.source)) {
+                graph.districts_.emplace(id,*link);
+                curve.ReadTerminalLevels(domain);
+            }
+            graph.routes_.push_back({{id}});
+            graph.sections_.push_back(std::move(curve));
+        }
+    }
+    // Resolve requested through service only after all remote targets are
+    // available. The demand names another route, never a cut or an image.
+    for (auto& path : graph.sections_) if (path.via_) {
+        if (*path.via_==path.Id() || *path.via_>=graph.sections_.size())
+            throw std::runtime_error("invalid required through route");
+        path.Through(graph.sections_[*path.via_]);
+    }
+    for (auto& path : graph.sections_) if (path.Guide().empty()) {
+        for (const auto& carrier : graph.sections_) {
+            path.guide_=ViaGuide(path,carrier);
+            if (!path.Guide().empty()) break;
+        }
+        if (path.Guide().empty()) throw std::runtime_error("guide cannot meet the requested terminal directions");
+    }
+    graph.nextNode_=2*graph.routes_.size();
+    return graph;
+}
+
+int PathGraph::StationLevel(const PathCurve& part,std::size_t station) const
+{
+    auto it=grades_.upper_bound({part.source_,part.first_+station});
+    if (it==grades_.begin() || (--it)->first.first!=part.source_ || it->first.second<part.first_-part.inset_[0])
+        return part.Level();
+    return it->second;
+}
+
+// Trace the contiguous common arc in the direction of the second guide.
+// A single shared station is a crossing, not a segment.
+static std::size_t CommonLength(std::span<const Point> a,std::span<const Point> b,std::size_t i,std::size_t j)
+{
+    const auto first=j;
+    const bool forward=i+1<a.size() && j+1<b.size() && a[i+1]==b[j+1];
+    while (j+1<b.size() && (forward ? i+1<a.size() : i>0)) {
+        i=forward ? i+1 : i-1;
+        if (a[i]!=b[j+1]) break;
+        ++j;
+    }
+    return j-first;
+}
+
+std::optional<Point> PathGraph::CommonEnd(std::span<const Point> a,std::span<const Point> b,Point start)
+{
+    const auto i=std::ranges::find(a,start)-a.begin(),j=std::ranges::find(b,start)-b.begin();
+    if (i==std::ssize(a) || j==std::ssize(b)) return {};
+    const auto length=CommonLength(a,b,i,j);
+    if (!length) return {};
+    return b[j+length];
+}
+
+void PathGraph::PlanLinks()
+{
+    // A later bank service contributes only new contacts. Retain the
+    // complete guides and the cuts of all previously registered routes.
+    const auto first=originals_.size();
+    for (const auto& part : sections_)
+        if (part.source_==originals_.size()) originals_.push_back(part);
+    std::vector<Proposal> meetings;
+    for (const auto& line : std::span(originals_).subspan(first)) {
+        for (const auto& previous : std::span(originals_).first(line.source_)) {
+            const auto a=line.Guide(),b=previous.Guide();
+            for (std::size_t i=0; i<a.size(); ++i) {
+                const auto hit=std::ranges::find(b,a[i]);
+                if (hit==b.end() || StationLevel(line,i)!=StationLevel(previous,hit-b.begin())) continue;
+                // Treat each contiguous common reach as one contact.
+                // The same pair may meet again beyond a bend.
+                const auto length=CommonLength(b,a,hit-b.begin(),i);
+                meetings.push_back({previous.source_,line.source_,a[i],length});
+                i+=length;
+            }
+        }
+    }
+    // Cut the outside forks first. A nested fork then splits the one
+    // shared section for all its users, before any transverse crossing.
+    std::ranges::stable_sort(meetings,std::greater{},&Proposal::common);
+    proposals_.insert(proposals_.begin(),meetings.begin(),meetings.end());
+}
+
+// Keep map exits on the full route. Only the travel query is clipped
+// to the playable rectangle. Never skip an obstructed first cell.
+std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
+{
+    std::array<Point,2> goals{ends_[0].terminal,ends_[1].terminal};
+    if (!closed_) for (int end=0; end<2; ++end) {
+        if (ends_[end].fixed || domain.InsideLocalSize(goals[end],EndLevel(end))) continue;
+        for (std::size_t i=0; i<guide_.size(); ++i) {
+            const auto p=guide_[end ? guide_.size()-1-i : i];
+            if (domain.InsideLocalSize(p,EndLevel(end))) {
+                goals[end]=p;
+                break;
+            }
+        }
+    }
+    return goals;
+}
+
+// The route owns its remote goals. A shared passage can keep the same
+// sockets when a different set of routes uses it after an edit.
+std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size_t node) const
+{
+    std::vector<RouteTrip> goals;
+    for (std::size_t id=0; id<routes_.size(); ++id) {
+        const auto& route=routes_[id];
+        for (std::size_t i=1; i<route.size(); ++i) {
+            const auto& use=route[i];
+            if (Part(use.section).nodes_[use.Begin()]!=node) continue;
+            const auto& incoming=route[i-1];
+            const auto& entry=Part(incoming.section).Ends()[incoming.End()];
+            goals.push_back({id,originals_[id].TravelGoals(domain),i,entry.port==1});
+            break;
+        }
+    }
+    return goals;
+}
+
+bool PathGraph::HasFixtures() const
+{
+    return std::ranges::any_of(sections_,&PathCurve::HasFixtures);
+}
+
+void PathGraph::RecordPaving(std::span<const PathSection> sections)
+{
+    if (paved_.size()+sections.size()!=sections_.size()) throw std::logic_error("incomplete paving batch");
+    for (const auto& physical : sections) {
+        const auto& line=sections_[paved_.size()];
+        if (physical.id!=line.Id()) throw std::logic_error("misordered paving batch");
+        auto& part=paved_.emplace_back(line.Section());
+        for (int i=0; i<2; ++i) if (physical.ends[i]!=part.ends[i]) {
+            if (!line.Movable(i) || physical.ends[i].fixed) throw std::logic_error("changed fixed path terminal");
+            part.ends[i]=physical.ends[i];
+        }
+    }
+}
+
+PathEnd PathEnd::AtBoundary(const MapDomain& domain,CliffPort socket,int lanes)
+{
+    // The outermost cross section can be clipped. Never promote a loose
+    // interior seam, or a strip whose centerline never touched the map.
+    const auto next=Across(socket);
+    VisitCrossSection(next.cell,GridStep(next.facing),lanes,[&](Point at) {
+        if (domain.Contains(at)) throw std::runtime_error("unconnected path lane at ("+
+            std::to_string(at.x)+","+std::to_string(at.y)+")");
+    });
+    auto terminal=socket.cell;
+    for (int i=0; i<lanes/2 && !domain.Contains(terminal); ++i)
+        terminal=terminal+GridStep(socket.facing^2);
+    if (!domain.Contains(terminal) || !VisibleCrossSection(domain,socket,lanes))
+        throw std::runtime_error("missing center cell at published exit");
+    return {terminal,socket};
+}
+
+PathEnd PathEnd::ToBoundary(const MapDomain& domain,Point start,int facing,int lanes)
+{
+    const auto step=GridStep(facing);
+    while (domain.Contains(start+step)) start=start+step;
+    PathEnd result{start,{start,facing,CliffPort::Center}};
+    auto& port=result.socket;
+    // The outermost visible row may contain a side lane only.
+    while (VisibleCrossSection(domain,Across(port),lanes)) port.cell=Across(port).cell;
+    return result;
+}
+
+std::optional<PathEnd> PathEnd::Stop(const MapDomain& domain,std::span<const PathFixture> terminals,
+    BoundaryFamily family,CliffPort anchor,const std::function<bool(Point)>& available,std::optional<int> gap)
+{
+    for (const auto& image : terminals) {
+        if (!image.IsStop()) continue;
+        const auto& port=image.ports.front();
+        if (port.family!=family || port.seam.facing!=anchor.facing) continue;
+        auto mouth=anchor;
+        if (gap) {
+            // Measure open rows from the anchor to the nearest actual frame.
+            const auto step=GridStep(anchor.facing);
+            int nearest=0;
+            for (const auto& frame : image.frames) {
+                const auto p=frame.offset-port.seam.cell;
+                nearest=std::min(nearest,p.x*step.x+p.y*step.y);
+            }
+            const int offset=*gap+1-nearest;
+            mouth.cell=anchor.cell+Point{step.x*offset,step.y*offset};
+        }
+        const PathEnd end{mouth.cell,Across(mouth),&image};
+        if (std::ranges::all_of(image.frames,[&](const auto& frame) {
+            const auto p=end.Origin()+frame.offset;
+            return !domain.Contains(p) || (p!=end.socket.cell && available(p));
+        })) return end;
+    }
+    return {};
+}
+
+PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const PathDemand& demand,
+    std::span<const PathFixture> terminals,std::optional<std::size_t>& target)
+{
+    const auto& profile=demand.profile;
+    std::ifstream in;
+    const auto* link=std::get_if<DistrictLink>(&demand.source);
+    if (!link) in.open(std::get<std::filesystem::path>(demand.source));
+    if (!link && (in>>std::ws).peek()=='b') {
+        std::string type;
+        std::size_t route;
+        if (!(in>>type>>route) || type!="branch") throw std::runtime_error("expected branch and target route");
+        target=route;
+    }
+    PathCurve result(id,profile);
+    result.allowSupport_=link && !demand.access;
+    const std::size_t count=target ? 1 : 2;
+    for (std::size_t i=0; i<count; ++i) {
+        auto& end=result.ends_[i].socket;
+        if (link) {
+            result.exits_[i].movable=true;
+            end=link->ends[i];
+            result.ends_[i].terminal=end.cell;
+            continue;
+        }
+        int inward,level;
+        if (!(in>>end.cell.x>>end.cell.y>>inward>>level) || inward<0 || inward>=profile.directions || !domain.Contains(end.cell))
+            throw std::runtime_error("expected two in-map terminals: x y inward level");
+        end.facing=(profile.directions==8 ? FacingFromOctant(inward) : inward)^2;
+        end.side=CliffPort::Center;
+        result.ends_[i].terminal=end.cell;
+        if (!i) result.level_=level;
+        else if (level!=result.level_) result.finishLevel_=level;
+    }
+    std::string option;
+    while (!link && in>>option) {
+        if (option=="loop") result.closed_=true;
+        else if (option=="allow-support") result.allowSupport_=true;
+        else if (option=="level-only") {
+            if (result.finishLevel_) throw std::runtime_error("level-only route requires equal terminal elevations");
+            result.levelOnly_=true;
+        }
+        else if (option=="via") {
+            std::size_t route;
+            if (target || result.via_ || !(in>>route)) throw std::runtime_error("expected one through route");
+            result.via_=route;
+        } else if (option=="stop") {
+            int node;
+            if (!(in>>node) || node<0 || node>1 || !result.reasons_[node].empty() || !(in>>result.reasons_[node]))
+                throw std::runtime_error("expected stop, endpoint index and reason");
+        } else if (option=="range") {
+            if (!(in>>result.range_) || result.range_<0)
+                throw std::runtime_error("expected a footprint range in map cells");
+            result.range_=std::min(result.range_,2*domain.Extent());
+        } else if (option=="exclude") {
+            Point at;
+            if (!(in>>at.x>>at.y) || !domain.Contains(at))
+                throw std::runtime_error("expected an in-map excluded cell");
+            result.excluded_.push_back(at);
+        } else throw std::runtime_error("expected range, exclude, via, loop, stop, allow-support or level-only after two terminals");
+    }
+    if (demand.access && (target || result.closed_ || result.via_))
+        throw std::runtime_error("walking goals cannot require a road junction or loop");
+    if (target && (result.closed_ || !result.reasons_[1].empty()))
+        throw std::runtime_error("branch must meet the original route");
+    if (result.closed_) {
+        result.nodes_[1]=result.nodes_[0];
+        if (!result.reasons_[0].empty() || !result.reasons_[1].empty())
+            throw std::runtime_error("a closed path has no endpoint to stop");
+        result.guide_=CircuitGuide(domain,result.Entry(),result.Exit());
+        const auto last=Across(result.Entry());
+        result.ends_[1]={last.cell,last};
+        return result;
+    }
+    std::set<Point> unavailable(result.excluded_.begin(),result.excluded_.end());
+    for (std::size_t i=0; i<count; ++i) {
+        auto& node=result.ends_[i];
+        auto& end=node.socket;
+        if (!result.reasons_[i].empty()) {
+            // The requested cell is the mouth of the authorized end piece.
+            // Only the opposite side of its seam belongs to the open arc.
+            const CliffPort mouth{node.terminal,end.facing^2,CliffPort::Center};
+            const auto stop=PathEnd::Stop(domain,terminals,profile.family,mouth,
+                [&](Point p) { return !unavailable.contains(p); });
+            if (!stop) throw std::runtime_error("no complete native stop at ("+
+                std::to_string(mouth.cell.x)+","+std::to_string(mouth.cell.y)+")");
+            node=*stop;
+            for (const auto& frame : node.fixed->frames) {
+                const auto at=node.Origin()+frame.offset;
+                if (domain.Contains(at)) unavailable.insert(at);
+            }
+            continue;
+        }
+        if (demand.access) continue;
+        if (domain.Contains(Across(end).cell))
+            throw std::runtime_error("terminal does not point out of the map at ("+
+                std::to_string(end.cell.x)+","+std::to_string(end.cell.y)+")");
+        node=PathEnd::ToBoundary(domain,node.terminal,end.facing,profile.lanes);
+    }
+    if (target) return result;
+    result.guide_=OpenGuide(result.Entry(),result.Exit());
+    return result;
+}
+
+void PathCurve::Through(const PathCurve& carrier)
+{
+    if (Level()!=carrier.Level()) throw std::runtime_error("required shared segment on another level");
+    const auto guide=carrier.Guide();
+    if (Closed() || carrier.Closed() || guide.size()<2)
+        throw std::runtime_error("missing through interval");
+    if (auto projected=ViaGuide(*this,carrier); !projected.empty()) {
+        guide_=std::move(projected);
+        return;
+    }
+    // Parallel rays have no transverse meeting. Give each half the same
+    // through target and tangent, then let the usual two-end construction
+    // determine where each arm changes direction.
+    const auto i=guide.size()/2;
+    const auto step=guide[i]-guide[i-1],travel=Exit().cell-Entry().cell;
+    const auto along=step.x*travel.x+step.y*travel.y;
+    const auto at=guide.size()%2 ? guide[i] : std::min(guide[i-1],guide[i]);
+    for (int facing=0; facing<profile_.directions; ++facing) {
+        if (GridStep(facing)!=step) continue;
+        const int heading=along<0 ? facing^2 : facing;
+        auto before=OpenGuide(Entry(),{at,heading,CliffPort::Center});
+        const auto after=OpenGuide({at,heading^2,CliffPort::Center},Exit());
+        if (before.empty() || after.empty()) break;
+        before.insert(before.end(),after.begin()+1,after.end());
+        guide_=std::move(before);
+        return;
+    }
+    throw std::runtime_error("terminal rays cannot reach required route");
+}
+
+std::vector<Point> PathCurve::OpenGuide(CliffPort start,CliffPort finish)
+{
+    // Two opposite seams can bound the same editable station.
+    if (start.cell==finish.cell && start.facing==(finish.facing^2)) return {start.cell};
+    std::vector<Point> line;
+    const bool horizontal=start.facing%2!=0;
+    const auto append=[&](Point at,int) { line.push_back(at); };
+    if (start.facing>=4 || finish.facing>=4) {
+        // Intersect the two directed grid rays. With a diagonal, their
+        // intersection can be half-integral and must be checked explicitly.
+        const auto u=GridStep(start.facing^2), v=GridStep(finish.facing);
+        const auto delta=finish.cell-start.cell;
+        int first=std::max(std::abs(delta.x),std::abs(delta.y)), second=0;
+        if (auto lengths=GridLegLengths(start.cell,u,finish.cell,v)) {
+            first=lengths->first;
+            second=lengths->second;
+        }
+        auto at=start.cell;
+        VisitGridSteps(at,start.facing^2,first,append);
+        VisitGridSteps(at,finish.facing,second,append);
+        if (at!=finish.cell) return {};
+    } else if (start.facing==(finish.facing^2)) {
+        // Opposite ends on different axes need a transverse leg.
+        // Use the same bisector in either travel direction.
+        const Point middle{(start.cell.x+finish.cell.x)/2,(start.cell.y+finish.cell.y)/2};
+        const auto offset=horizontal ? Point{middle.x,finish.cell.y} : Point{finish.cell.x,middle.y};
+        VisitGridLegs(start.cell,offset,horizontal,append);
+        VisitGridLegs(offset,finish.cell,horizontal,append);
+    } else VisitGridLegs(start.cell,finish.cell,horizontal,append);
+    line.push_back(finish.cell);
+    if (line.size()<2 || line[1]-line.front()!=GridStep(start.facing^2)
+        || line.back()-line[line.size()-2]!=GridStep(finish.facing))
+        return {};
+    return line;
+}
+
+}

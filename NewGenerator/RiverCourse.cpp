@@ -313,6 +313,12 @@ WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk
         const auto at=walk[i].Cell();
         if (map.Contains(at)) river.course.push_back(at);
     }
+    if (!river.course.empty()) {
+        if (!map.Contains(walk.front().Cell()))
+            river.openMouths.emplace(river.course.front(),walk[1].Cell());
+        if (!map.Contains(walk.back().Cell()))
+            river.openMouths.emplace(river.course.back(),walk[walk.size()-2].Cell());
+    }
     return river;
 }
 }

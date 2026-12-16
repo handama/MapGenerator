@@ -1,4 +1,7 @@
 #include "CliffRules.h"
+#include "../../MapGenerator/MapGenBridgeTiles.h"
+#include "../../MapGenerator/MapGenHighwayGeometry.h"
+#include "../../MapGenerator/MapGenRoadConnections.h"
 
 #include <algorithm>
 #include <charconv>
@@ -40,6 +43,7 @@ struct PortGroup {
     std::array<CliffPort,2> ports;
     std::span<const std::pair<int,int>> trace{};
     NativeBeachApron beach{};
+    std::optional<Point> center{};
 };
 
 // Native editor ports measured in generator cell coordinates. Lifted from
@@ -152,20 +156,22 @@ int Number(std::string_view text)
 struct TileSet { int base=0, count=0; std::string prefix; };
 
 struct TileFamilies {
-    TileSet cliffs, flanks, treads, shores, water, beach, waterBridges, waterCliffs;
+    TileSet cliffs, flanks, treads, shores, water, beach, transitions, waterBridges, waterCliffs;
     std::array<TileSet,4> falls;
+    TileSet highways,highwayEnds,trailBends,trailStraights,trailJoints,highwaySlopes,trailSlopes,bridgeHeads,woodHeads;
 };
 
-TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool water)
+TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool water,PathMaterials materials)
 {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open theater INI");
     std::map<int,TileSet> sets;
     std::string section, line;
     std::array<int,4> fallSets{-1,-1,-1,-1};
-    int waterCliffs=-1;
+    int waterCliffs=-1, paved=-1, ends=-1, bends=-1, straights=-1, joints=-1;
+    int highwaySlopes=-1,trailSlopes=-1,bridgeHeads=-1,woodHeads=-1;
     int cliffSet=-1, flankSet=-1, treadSet=-1;
-    int shoreSet=-1, waterSet=-1, beachSet=-1, waterBridgeSet=-1;
+    int shoreSet=-1, waterSet=-1, beachSet=-1, transitionSet=-1, waterBridgeSet=-1;
     while (std::getline(input,line)) {
         const auto value=Trim(std::string_view(line).substr(0,line.find(';')));
         if (value.empty()) continue;
@@ -180,12 +186,22 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         if (section=="general") {
             constexpr std::string_view directions[]{"waterfalleast","waterfallwest","waterfallsouth","waterfallnorth"};
             for (int i=0; i<4; ++i) if (key==directions[i]) fallSets[i]=Number(data);
+            if (key=="pavedroadslopes") highwaySlopes=Number(data);
+            if (key=="dirtroadslopes") trailSlopes=Number(data);
+            if (key=="woodbridgeset") woodHeads=Number(data);
+            if (key=="bridgeset") bridgeHeads=Number(data);
+            if (key=="pavedroads") paved=Number(data);
+            if (key=="pavedroadends") ends=Number(data);
+            if (key=="dirtroadjunction") joints=Number(data);
+            if (key=="dirtroadcurve") bends=Number(data);
+            if (key=="dirtroadstraight") straights=Number(data);
             if (key=="watercliffs") waterCliffs=Number(data);
             if (key=="cliffset") cliffSet=Number(data);
             if (key=="slopesetpieces") flankSet=Number(data);
             if (key=="rampbase") treadSet=Number(data);
             if (key=="shorepieces") shoreSet=Number(data);
             if (key=="waterset") waterSet=Number(data);
+            if (key=="cleartogreenlat") transitionSet=Number(data);
             if (key=="greentile") beachSet=Number(data);
             if (key=="waterbridge") waterBridgeSet=Number(data);
         }
@@ -213,8 +229,18 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         water ? find(shoreSet,42,"theater must define 42 native ShorePieces templates") : TileSet{},
         water ? find(waterSet,9,"theater must define the native water fill template") : TileSet{},
         water ? find(beachSet,1,"theater must define the native beach apron template") : TileSet{},
+        water && sets.contains(transitionSet) ? sets.at(transitionSet) : TileSet{},
         water && waterBridgeSet>=0 ? find(waterBridgeSet,2,"theater must define both native WaterBridge templates") : TileSet{},
-        water && waterCliffs>=0 ? find(waterCliffs,28,"missing water cliff templates") : TileSet{},falls};
+        water && waterCliffs>=0 ? find(waterCliffs,28,"missing water cliff templates") : TileSet{},falls,
+        materials.highway ? find(paved,1,"missing PavedRoads") : TileSet{},
+        materials.highway ? find(ends,1,"missing PavedRoadEnds") : TileSet{},
+        materials.trail ? find(bends,1,"missing DirtRoadCurve") : TileSet{},
+        materials.trail ? find(straights,1,"missing DirtRoadStraight") : TileSet{},
+        materials.trail ? find(joints,1,"missing DirtRoadJunction") : TileSet{},
+        ramps && materials.highway ? find(highwaySlopes,4,"missing PavedRoadSlopes") : TileSet{},
+        ramps && materials.trail ? find(trailSlopes,8,"missing DirtRoadSlopes") : TileSet{},
+        materials.highway && bridgeHeads>=0 ? find(bridgeHeads,6,"missing BridgeSet") : TileSet{},
+        materials.trail && woodHeads>=0 ? find(woodHeads,6,"missing WoodBridgeSet") : TileSet{}};
 }
 
 std::string TemplateName(const TileSet& set,int slot)
@@ -253,7 +279,7 @@ std::vector<CliffFrame> ReadFrames(const std::filesystem::path& path,Point* imag
 // Cap reference frames match the measured WaterfallCliffEnd and shore
 // ports. The back-facing lip lies on the outer edge of its high frames.
 void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,4>& sets,
-    const std::filesystem::path& tiles)
+    const auto& read)
 {
     for (int family=0; family<4; ++family) {
         const auto& set=sets[family];
@@ -264,7 +290,7 @@ void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,
         std::array<std::vector<CliffFrame>,4> parts;
         for (int i=0; i<4; ++i) {
             Point size{};
-            parts[i]=ReadFrames(tiles/TemplateName(set,i+1),&size);
+            parts[i]=read(set,i+1,&size);
             if (size!=at(i==1 ? 1 : 2,depth) || parts[i].size()!=static_cast<std::size_t>(size.x*size.y))
                 throw std::runtime_error("incomplete waterfall template");
         }
@@ -282,6 +308,9 @@ void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,
             int step=(width-4)%3==1 ? 1 : 2;
             for (int u=2; u<width-2; step=3-step) { add(step,u); u+=step; }
             add(horizontal ? 3 : 0,width-2);
+            // For a rear drop the lower face is one row outside the art.
+            for (int u=1; u<width-1; ++u) for (int v=front ? 0 : -1; v<depth; ++v)
+                shape.channel.insert(at(u,v));
             for (int u : {0,width-1}) {
                 const int along=horizontal ? 1 : 2;
                 shape.sockets.push_back({{at(u,front ? 1 : 0),u ? along : along^2,CliffSide(drop)},BoundaryFamily::Cliff,0});
@@ -296,7 +325,7 @@ void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,
 
 // W23/W28 are mirrored stepped connections. W26/W27 meet at a
 // single vertex. Their three sockets use the template's dry reference cells.
-void LoadTransitions(std::vector<JunctionShape>& catalog,const TileFamilies& sets,const std::filesystem::path& tiles)
+void LoadTransitions(std::vector<JunctionShape>& catalog,const TileFamilies& sets,const auto& read)
 {
     for (const bool back : {false,true}) for (const bool vertical : {false,true}) for (const bool leading : {false,true}) {
         const auto& set=back ? sets.cliffs : sets.waterCliffs;
@@ -318,7 +347,7 @@ void LoadTransitions(std::vector<JunctionShape>& catalog,const TileFamilies& set
             {leading ? port(1,1,1,2) : port(0,0,3,2),BoundaryFamily::WaterCliff,0},
             {leading ? port(0,1,3,2) : port(1,0,1,2),BoundaryFamily::Shore,0}},
             xy(1,leading ? 2 : 1),leading,std::array{0,1}};
-        for (const auto& frame : ReadFrames(tiles/TemplateName(set,slot))) {
+        for (const auto& frame : read(set,slot)) {
             if (frame.slope || ((back || frame.elevation) && frame.elevation!=4))
                 throw std::runtime_error("invalid transition frame");
             shape.frames.push_back({frame.offset,set.base+slot-1,frame.subTile,frame.elevation,frame.slope,false,frame.terrain});
@@ -372,6 +401,49 @@ RampShape StraightRamp(int outward,int lanes,const TileFamilies& sets,
     return ramp;
 }
 
+// Native slope art is one transverse row. The ordinary flank template
+// determines every rise, tread position and wing. Only its surface changes.
+RampShape WithPassage(RampShape ramp,int tile,std::span<const CliffFrame> row,PathMouth lower,PathMouth upper)
+{
+    const auto down=Direction[lower.seam.facing];
+    if (upper.seam.facing!=(lower.seam.facing^2) || lower.seam.cell!=upper.seam.cell)
+        throw std::runtime_error("invalid native grade sockets");
+    const auto first=std::ranges::find_if(ramp.frames,[](const auto& f) { return !f.wing && !f.elevation; });
+    if (first==ramp.frames.end()) throw std::runtime_error("missing native grade surface");
+    const auto base=first->offset;
+    lower.seam.cell=base+lower.seam.cell;
+    ramp.lowerLanding=lower.seam.cell+down;
+    PathFixture image{tile,{lower},{},{}};
+    for (auto& frame : ramp.frames) if (!frame.wing) {
+        const auto offset=frame.offset-base+Point{down.x*frame.elevation,down.y*frame.elevation};
+        const auto part=std::ranges::find(row,offset,&CliffFrame::offset);
+        if (part==row.end() || part->slope!=frame.slope || part->elevation || (part->terrain!=11 && part->terrain!=12))
+            throw std::runtime_error("native grade does not fit its tread");
+        frame.tile=tile;
+        frame.subTile=part->subTile;
+        frame.terrain=part->terrain;
+        image.frames.push_back({frame.offset,frame.subTile,frame.elevation,frame.slope,frame.terrain});
+        ramp.reserve.push_back(frame.offset);
+        const auto height=frame.elevation+1;
+        if (height>upper.elevation) {
+            upper.elevation=height;
+            upper.seam.cell=lower.seam.cell-Point{down.x*frame.elevation,down.y*frame.elevation};
+        }
+    }
+    ramp.upperLanding=upper.seam.cell-down;
+    image.ports.push_back(upper);
+    image.center=lower.seam.cell-Point{down.x*(upper.elevation/2),down.y*(upper.elevation/2)};
+    ramp.passage=std::move(image);
+    for (const auto& frame : ramp.frames) {
+        if (frame.wing) { ramp.reserve.push_back(frame.offset); continue; }
+        if (frame.elevation && frame.elevation+1!=upper.elevation) continue;
+        const auto landing=frame.elevation ? frame.offset-down : frame.offset+down;
+        ramp.treadClearance.emplace_back(landing,frame.elevation ? upper.elevation : 0);
+        ramp.reserve.push_back(landing);
+    }
+    return ramp;
+}
+
 void LoadWing(RampWing& wing,const std::array<std::vector<CliffFrame>,10>& frames,
     const TileFamilies& sets,Point port,int slot,int inner,Point innerOffset)
 {
@@ -404,27 +476,96 @@ void LoadShoreFrameFaces(std::span<CliffFrame> frames,Point size,const std::arra
 }
 }
 
-CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,
-    bool ramps,bool water,bool junctions)
+const PathProfile& CliffRules::Highway()
 {
-    const auto sets=ReadTileFamilies(theaterIni,ramps,water);
+    static constexpr PathProfile profile{BoundaryFamily::Highway,"highway",MapGenHighways::HighwayWidth,4,true,GuideFit::Follow};
+    return profile;
+}
+
+const PathProfile& CliffRules::Trail()
+{
+    static constexpr PathProfile profile{BoundaryFamily::Trail,"trail",1,8,false,GuideFit::Natural};
+    return profile;
+}
+
+const PathProfile* CliffRules::Material(BoundaryFamily family)
+{
+    for (const auto* profile : {&Highway(),&Trail()})
+        if (profile->family==family) return profile;
+    return nullptr;
+}
+
+const RampShape& CliffRules::PathRamp(BoundaryFamily family,int outward) const
+{
+    const auto found=std::ranges::find_if(passages_,[&](const auto& shape) {
+        const auto& lower=shape.passage->ports.front();
+        return lower.family==family && lower.seam.facing==outward;
+    });
+    if (found==passages_.end()) throw std::runtime_error("no native grade for the requested interface");
+    return *found;
+}
+
+const PathFixture* CliffRules::DecodeFixture(int tile) const
+{
+    if (!tile) return nullptr;
+    const auto found=std::ranges::find(fixtures_,tile,&PathFixture::tile);
+    if (found!=fixtures_.end()) return &*found;
+    for (const auto& ramp : passages_) if (ramp.passage->tile==tile) return &*ramp.passage;
+    return nullptr;
+}
+
+const CliffShape* CliffRules::DecodeShape(int tile) const
+{
+    if (!tile) return nullptr;
+    for (const auto& shape : shapes_)
+        if (std::ranges::find(shape.tileVariants,tile)!=shape.tileVariants.end()) return &shape;
+    return nullptr;
+}
+
+NativeSurface CliffRules::Surface(int tile,int sub) const
+{
+    if (!tile && !sub) return {0,0};
+    const auto it=surfaces_.find({tile,sub});
+    return it==surfaces_.end() ? NativeSurface{} : it->second;
+}
+
+CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,
+    bool ramps,bool water,bool junctions,PathMaterials materials)
+{
+    const auto sets=ReadTileFamilies(theaterIni,ramps,water,materials);
     CliffRules rules;
+    const auto read=[&](const TileSet& set,int slot,Point* size=nullptr) {
+        auto frames=ReadFrames(tiles/TemplateName(set,slot),size);
+        for (const auto& f : frames)
+            rules.surfaces_[{set.base+slot-1,f.subTile}]={f.terrain,f.slope};
+        return frames;
+    };
     const auto loadPieces=[&](const auto& groups,const TileSet& set,BoundaryFamily family,
         std::optional<NativeAnchorPreference> anchorPreference={}) {
         const bool shore=family==BoundaryFamily::Shore;
+        const auto* centered=Material(family);
         const int catalog=static_cast<int>(family);
         const auto first=rules.shapes_.size();
         for (const auto& group : groups) for (int slot=group.first; slot<=group.last; ++slot) {
+            if (slot>set.count) throw std::runtime_error("missing declared native tile");
             const auto tile=set.base+slot-1;
             const auto name=TemplateName(set,slot);
             Point size{};
-            auto frames=ReadFrames(tiles/name,anchorPreference ? &size : nullptr);
+            auto frames=read(set,slot,anchorPreference ? &size : nullptr);
             if (anchorPreference) LoadShoreFrameFaces(frames,size,group.ports);
             if (std::ranges::any_of(frames,[&](const auto& frame) {
                 if (frame.slope) return true;
+                if (centered) return frame.elevation!=0;
                 if (shore) return frame.elevation!=0 || (!WetShoreFrame(frame) && frame.terrain!=14);
                 return frame.elevation!=0 && frame.elevation!=4;
             })) throw std::runtime_error("invalid native boundary TMP frame in "+name);
+            // An ordinary paved link must carry every lane on Road land.
+            // PavedRoads also contains damaged art with sand or solid rock
+            // across the carriageway. TMP terrain 11 and 12 map to Road
+            // (MapGenRecalc.cpp, kLandTypeFromTerrainType).
+            if (family==BoundaryFamily::Highway && !std::ranges::all_of(frames,[](const CliffFrame& frame) {
+                return frame.terrain==11 || frame.terrain==12;
+            })) continue;
             for (const auto& port : group.ports) if (std::none_of(frames.begin(),frames.end(),[&](const auto& frame) {
                 return frame.offset==port.cell;
             })) throw std::runtime_error("native boundary port has no effective frame in "+name);
@@ -435,6 +576,25 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             if (same!=rules.shapes_.end()) {
                 same->tileVariants.push_back(tile);
                 continue;
+            }
+            if (centered) for (const auto& port : group.ports) {
+                const auto axis=GridStep(port.facing);
+                const auto& other=group.ports[port==group.ports.front() ? 1 : 0];
+                const auto out=GridStep(other.facing);
+                const auto legs=GridLegLengths(port.cell,Point{}-axis,other.cell,out);
+                if (legs && legs->first>=0 && legs->second>=0) {
+                    auto [reach,inserted]=rules.turnReach_.try_emplace(std::tuple{family,axis,out},legs->first);
+                    if (!inserted) reach->second=std::min(reach->second,legs->first);
+                }
+                auto [row,firstRow]=rules.crossSections_.try_emplace(std::pair{family,axis});
+                if (firstRow) {
+                    for (const auto& frame : frames) {
+                        const auto d=frame.offset-port.cell;
+                        if (d.x*axis.x+d.y*axis.y==0) row->second.push_back(d);
+                    }
+                } else std::erase_if(row->second,[&](Point d) {
+                    return std::ranges::find(frames,port.cell+d,&CliffFrame::offset)==frames.end();
+                });
             }
             const auto index=rules.shapes_.size();
             if (anchorPreference) rules.windowAnchors_[catalog].push_back(index);
@@ -448,20 +608,33 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             const bool lateralOffset=shore && entry.facing==(exit.facing^2) && entry.side==exit.side && std::abs(sideways)==1;
             std::vector<Point> nativeTrace;
             for (const auto& [x,y] : group.trace) nativeTrace.push_back({x,y});
+            if (family==BoundaryFamily::Trail) {
+                nativeTrace.push_back(InterfacePoint(entry));
+                for (const auto& port : group.ports) {
+                    const Point at{2*port.cell.x,2*port.cell.y};
+                    if (nativeTrace.back()!=at) nativeTrace.push_back(at);
+                }
+                nativeTrace.push_back(InterfacePoint(exit));
+            }
+            if (group.center) {
+                const auto center=*group.center;
+                nativeTrace={InterfacePoint(entry),Point{2*center.x,2*center.y},InterfacePoint(exit)};
+            }
             if (!nativeTrace.empty()) {
                 if (nativeTrace.back()==InterfacePoint(entry)) std::ranges::reverse(nativeTrace);
                 if (nativeTrace.front()!=InterfacePoint(entry) || nativeTrace.back()!=InterfacePoint(exit))
                     throw std::runtime_error("native trace endpoints disagree with tile ports in "+name);
             }
+            const auto corner=shore || centered ? NativeCornerStyle{} : CliffCornerStyle(slot);
             rules.shapes_.push_back({group.ports,std::move(frames),{tile},anchorPreference,lateralOffset,
-                std::move(nativeTrace),shore ? NativeCornerStyle{} : CliffCornerStyle(slot),group.beach,family});
+                std::move(nativeTrace),corner,group.beach,family,centered ? centered->lanes : 0});
         }
     };
     loadPieces(cliffPorts,sets.cliffs,BoundaryFamily::Cliff);
     if (water) {
-        if (junctions) LoadWaterfalls(rules.waterfalls_,sets.falls,tiles);
+        if (junctions) LoadWaterfalls(rules.waterfalls_,sets.falls,read);
         if (junctions && sets.waterCliffs.count) {
-            LoadTransitions(rules.transitions_,sets,tiles);
+            LoadTransitions(rules.transitions_,sets,read);
             // The rear wall has no water-specific artwork. Its neutral
             // ports continue both families through the same catalog search.
             const auto front=std::ranges::find(cliffPorts,23,&PortGroup::first);
@@ -470,14 +643,30 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         }
         loadPieces(shorePorts,sets.shores,BoundaryFamily::Shore);
         loadPieces(shoreLandmarkPorts,sets.shores,BoundaryFamily::Shore,NativeAnchorPreference{45,60});
-        const auto fill=ReadFrames(tiles/TemplateName(sets.water,9));
+        const auto fill=read(sets.water,9);
         if (fill.size()!=1 || fill.front()!=CliffFrame{{0,0},0,0,0,9})
             throw std::runtime_error("invalid native water fill template");
         rules.waterTile_=sets.water.base+8;
-        const auto beach=ReadFrames(tiles/TemplateName(sets.beach,1));
+        // Existing maps can use single-cell or multi-cell WaterSet variants.
+        for (int slot=1; slot<=sets.water.count; ++slot) {
+            const auto path=tiles/TemplateName(sets.water,slot);
+            if (!std::filesystem::exists(path)) continue;
+            for (const auto& f : read(sets.water,slot))
+                if (WetShoreFrame(f) && !f.elevation && !f.slope)
+                    rules.waterFrames_.emplace(sets.water.base+slot-1,f.subTile);
+        }
+        const auto beach=read(sets.beach,1);
         if (beach.size()!=1 || beach.front()!=CliffFrame{{0,0},0,0,0,14})
             throw std::runtime_error("invalid native beach apron template");
         rules.beachTile_=sets.beach.base;
+        // A finished map can carry LAT between the beach fill and clear land.
+        // Only actual, level single-cell templates support a flat landing.
+        for (int slot=1; slot<=sets.transitions.count; ++slot) {
+            const auto path=tiles/TemplateName(sets.transitions,slot);
+            if (!std::filesystem::exists(path)) continue;
+            const auto frames=read(sets.transitions,slot);
+            if (frames==beach) rules.flatTransitions_.insert(sets.transitions.base+slot-1);
+        }
         if (sets.waterBridges.count) {
             const auto bank=[](CliffPort entry,CliffPort exit) { return std::array{entry,exit}; };
             std::array<WaterBridgeShape,2> bridges{{
@@ -486,7 +675,7 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             }};
             for (std::size_t i=0; i<bridges.size(); ++i) {
                 auto& shape=bridges[i];
-                shape.frames=ReadFrames(tiles/TemplateName(sets.waterBridges,static_cast<int>(i)+1));
+                shape.frames=read(sets.waterBridges,static_cast<int>(i)+1);
                 if (shape.frames.size()!=8 || std::ranges::any_of(shape.frames,[](const CliffFrame& frame) {
                     return frame.elevation || frame.slope || frame.terrain!=14;
                 })) throw std::runtime_error("invalid native WaterBridge footprint");
@@ -494,11 +683,91 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             }
         }
     }
+    // Heads are fixed native inserts. They never enter the ordinary shape catalogue.
+    for (bool paved : {false,true}) {
+        const auto& set=paved ? sets.bridgeHeads : sets.woodHeads;
+        if (!set.count) continue;
+        if (paved) for (bool alongX : {false,true}) {
+            const int slot=MapGenBridgeTiles::PavedPierOffset(alongX)+1;
+            if (slot>set.count) continue;
+            for (const auto& frame : read(set,slot))
+                rules.bridgePiers_[alongX].push_back({frame.offset,set.base+slot-1,frame.subTile,
+                    frame.elevation,frame.slope,false,frame.terrain});
+        }
+        for (const auto head : MapGenWoodBridges::Heads) {
+            BridgeHeadShape shape{head,paved,{}};
+            for (const auto& frame : read(set,head.slot))
+                shape.frames.push_back({frame.offset,set.base+head.slot-1,frame.subTile,
+                    frame.elevation,frame.slope,false,frame.terrain});
+            if (shape.frames.empty()) throw std::runtime_error("empty bridge head template");
+            for (const auto& frame : shape.frames) {
+                if (MapGenBridgeTiles::WetHeadChannelFrame(head.slot,frame.offset.x,frame.offset.y,frame.elevation))
+                    rules.waterFrames_.emplace(frame.tile,frame.subTile);
+                if (shape.NeutralBank() && !frame.elevation)
+                    rules.neutralFrames_.emplace(frame.tile,frame.subTile);
+            }
+            rules.bridgeHeads_.push_back(std::move(shape));
+        }
+    }
+    const auto loadFixture=[&](const TileSet& set,int slot,std::vector<PathMouth> ports,
+            std::optional<Point> center=std::nullopt) {
+        if (slot<1 || slot>set.count) throw std::runtime_error("missing native path fixture");
+        auto frames=read(set,slot);
+        for (const auto& port : ports)
+            if (std::ranges::find(frames,port.seam.cell,&CliffFrame::offset)==frames.end())
+                throw std::runtime_error("missing path fixture mouth");
+        if (std::ranges::any_of(frames,[](const CliffFrame& f) { return f.slope || f.elevation; }))
+            throw std::runtime_error("invalid flat path fixture");
+        rules.fixtures_.push_back({set.base+slot-1,std::move(ports),std::move(frames),center});
+    };
+    if (materials.highway) {
+        std::vector<PortGroup> groups;
+        for (const auto& native : MapGenHighways::Pieces) {
+            const auto port=[](MapGenHighways::Port p) {
+                return CliffPort{{p.x,p.y},FacingFromOctant(p.direction),CliffPort::Center};
+            };
+            if (native.family==MapGenHighways::Family::End && native.roadCount==1)
+                loadFixture(sets.highwayEnds,native.slot+1,{{port(native.road[0]),BoundaryFamily::Highway}});
+            if (native.family==MapGenHighways::Family::Road && native.roadCount+native.trailCount>=3
+                && (!native.trailCount || materials.trail)) {
+                std::vector<PathMouth> mouths;
+                for (int i=0; i<native.roadCount; ++i) mouths.push_back({port(native.road[i]),BoundaryFamily::Highway});
+                for (int i=0; i<native.trailCount; ++i) mouths.push_back({port(native.trail[i]),BoundaryFamily::Trail});
+                loadFixture(sets.highways,native.slot+1,std::move(mouths),Point{native.centerX,native.centerY});
+            }
+            if (native.family!=MapGenHighways::Family::Road || native.roadCount!=2 || native.trailCount) continue;
+            auto& group=groups.emplace_back(PortGroup{native.slot+1,native.slot+1,
+                {port(native.road[0]),port(native.road[1])}});
+            if (group.ports[0].facing!=(group.ports[1].facing^2))
+                group.center=Point{native.centerX,native.centerY};
+        }
+        loadPieces(groups,sets.highways,BoundaryFamily::Highway);
+    }
+    if (materials.trail) {
+        const auto catalog=MapGenRoads::Catalogue(sets.trailBends.base,sets.trailStraights.base,-1,sets.trailJoints.base);
+        for (const auto* set : {&sets.trailBends,&sets.trailStraights,&sets.trailJoints}) {
+            std::vector<PortGroup> groups;
+            for (const auto& art : catalog) {
+                if (art.tile<set->base || art.tile>=set->base+set->count) continue;
+                const auto port=[](MapGenRoads::Port p) {
+                    return CliffPort{{p.x,p.y},FacingFromOctant(p.dir),CliffPort::Center};
+                };
+                const int slot=art.tile-set->base+1;
+                if (art.ports.size()==1 || art.ports.size()>=3) {
+                    std::vector<PathMouth> mouths;
+                    for (auto p : art.ports) mouths.push_back({port(p),BoundaryFamily::Trail});
+                    loadFixture(*set,slot,std::move(mouths));
+                }
+                if (art.ports.size()==2) groups.push_back({slot,slot,{port(art.ports[0]),port(art.ports[1])}});
+            }
+            loadPieces(groups,*set,BoundaryFamily::Trail);
+        }
+    }
     if (ramps) {
         std::array<std::vector<CliffFrame>,10> flanks;
-        for (int slot=1; slot<=10; ++slot) flanks[slot-1]=ReadFrames(tiles/TemplateName(sets.flanks,slot));
+        for (int slot=1; slot<=10; ++slot) flanks[slot-1]=read(sets.flanks,slot);
         for (int slot=1; slot<=18; ++slot) {
-            const auto tread=ReadFrames(tiles/TemplateName(sets.treads,slot));
+            const auto tread=read(sets.treads,slot);
             if (tread.size()!=1 || tread.front().offset!=Point{0,0} || tread.front().elevation!=0 || tread.front().slope!=slot)
                 throw std::runtime_error("invalid native ramp tread TMP");
         }
@@ -514,6 +783,28 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             LoadWing(rules.wings_[PortIndex(entry.port)],flanks,sets,entry.port.cell,entry.slot,entry.inner,entry.innerOffset);
         for (int outward=0; outward<4; ++outward)
             for (int lanes=0; lanes<=9; ++lanes) rules.ramps_[outward].push_back(StraightRamp(outward,lanes,sets,flanks));
+    }
+    if (ramps) {
+        const auto passage=[&](const TileSet& set,int slot,BoundaryFamily family,CliffPort a,CliffPort b,int rise) {
+            if (rise) std::swap(a,b);
+            const auto row=read(set,slot+1);
+            const auto& shape=rules.Ramps(a.facing).at(row.size());
+            rules.passages_.push_back(WithPassage(shape,set.base+slot,row,{a,family},{b,family}));
+        };
+        if (materials.highway) for (const auto& art : MapGenHighways::Pieces) {
+            if (art.family!=MapGenHighways::Family::Slope) continue;
+            const auto seam=[](MapGenHighways::Port p) {
+                return CliffPort{{p.x,p.y},FacingFromOctant(p.direction),CliffPort::Center};
+            };
+            passage(sets.highwaySlopes,art.slot,BoundaryFamily::Highway,seam(art.road[0]),seam(art.road[1]),art.road[0].rise);
+        }
+        if (materials.trail) for (const auto& art : MapGenRoads::Catalogue(-1,-1,sets.trailSlopes.base)) {
+            const auto seam=[](MapGenRoads::Port p) {
+                return CliffPort{{p.x,p.y},FacingFromOctant(p.dir),CliffPort::Center};
+            };
+            passage(sets.trailSlopes,art.tile-sets.trailSlopes.base,BoundaryFamily::Trail,
+                seam(art.ports[0]),seam(art.ports[1]),art.ports[0].z);
+        }
     }
     return rules;
 }

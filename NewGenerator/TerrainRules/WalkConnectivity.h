@@ -31,12 +31,23 @@ public:
     LocalWalkGraph(const HeightField& ground,const CurveRegionValues& wet,std::span<const RampPlacement> ramps);
     LocalWalkGraph(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps);
 
+    // Actual surface contacts are checked on their shared edge. A source
+    // may leave a structure without opening it to traffic from the ground.
+    struct Contact {
+        int level=MapDomain::Outside, slope=0;
+        bool sourceOnly=false;
+    };
+    LocalWalkGraph(const MapDomain& domain,std::span<const Contact> surface);
+
     const MapDomain& Domain() const { return domain_; }
-    std::size_t Size() const { return levels_.size(); }
+    std::size_t Size() const { return neighbors_.size(); }
     int Index(Point at) const { return static_cast<int>(domain_.Index(at)); }
-    int Level(int index) const { return levels_[index]; }
+    int Level(int index) const;
     int PlayableLevel(Point at,int level) const;
     void SetLevel(Point at,int level);
+    void Connect(Point from,int fromLevel,Point to,int toLevel,int length);
+    void RestrictToAxis(std::vector<Point> deck,int level,bool alongX);
+    void Attach(const WaterBridgePlacement& bridge);
     static int GroundLevel(BoundarySurfaceCell cell);
     static int FrameLevel(const CliffFrame& frame,int datum);
 
@@ -51,17 +62,41 @@ public:
         return VisitSteps(at,[&](Step step) { return step.Open(from,Level(step.peer)) && visit(step); });
     }
 
-    int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={});
+    struct Regions {
+        std::vector<std::size_t> label; // zero is unwalkable
+        std::vector<std::pair<int,std::size_t>> flats; // representative and size
+    };
+    Regions Components() const;
+
+    enum class Status { Reached, Disconnected, Blocked, Limited };
+    struct Trip {
+        Status status;
+        int length;
+    };
+    Trip Measure(Point first,Point last,int limit=-1);
+    int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={},
+        std::vector<int>* trace=nullptr);
 
 private:
-    template<class ReadLevel>
-    LocalWalkGraph(const MapDomain& domain,std::span<const RampPlacement> ramps,ReadLevel readLevel);
+    friend class WalkConnectivity;
+    struct Guides {
+        HeightField land;
+        CurveRegionValues water;
+        FixturePlanes frames;
+        int At(Point at,int index) const;
+    };
+    LocalWalkGraph(const MapDomain& domain,std::span<const RampPlacement> ramps);
+    void ApplyPavingContact(Point at,int level);
 
     MapDomain domain_;
-    std::vector<int> levels_;
+    std::optional<Guides> guides_;
+    // Available only to the paving transaction after key frames lock.
+    std::map<int,int> paving_;
+    // Filled terrain and imported walk tests use the actual contacts.
+    std::vector<int> actual_;
     std::vector<std::array<int,4>> neighbors_;
     std::vector<std::vector<Step>> crossings_;
-    std::vector<int> distances_;
+    std::vector<int> distances_,parents_;
     std::vector<std::uint32_t> reached_;
     std::uint32_t traversal_=0;
 };
@@ -70,10 +105,10 @@ struct ConnectivityReport {
     std::size_t components=0, majorComponents=0, disconnected=0, unavailable=0;
 };
 
-ConnectivityReport ReportConnectivity(const MapDomain& domain,std::span<const int> walkable,
-    std::span<const RampPlacement> ramps,std::span<const MainCliffAccess> targets,const std::filesystem::path& stages);
+ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
+    std::span<const MainCliffAccess> targets,const std::filesystem::path& stages);
 
-// The only paths constrained during paving belong to fixed water bridges.
+// Fixed structures may require a landing or a route, never a chosen walk trace.
 class WalkConnectivity {
 public:
     using Changes=std::map<Point,int>;
@@ -81,7 +116,7 @@ public:
     WalkConnectivity(const HeightField& ground,const CurveRegionValues& wet,const TerrainDraft& fixed,
         std::span<const RampPlacement> ramps,
         std::span<const WaterBridgePlacement> bridges={});
-    bool Active() const { return !bridgeRoutes_.empty(); }
+    bool Active() const;
     static int FrameLevel(const CliffFrame& frame,int datum) { return LocalWalkGraph::FrameLevel(frame,datum); }
     void AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const;
     std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous);

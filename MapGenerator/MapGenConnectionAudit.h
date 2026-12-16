@@ -419,6 +419,12 @@ namespace MapGenConnections
     bool TerrainViewBlocked(const Snapshot& scene, XY at, int level, XY* obstruction = nullptr);
     bool StartingViewBlocked(const Snapshot& scene, XY center, XY* hidden = nullptr);
     bool HighBridgeObjectAt(const Snapshot& scene, XY at);
+    template<typename Visit>
+    void ForEachTerrainViewHeightLimit(XY at, int level, int maximum, const Visit& visit)
+    {
+        for (int n = 1; n <= TerrainViewDistance && level + 2*n <= maximum; ++n)
+            visit({at.first+n,at.second+n},level+2*n-1);
+    }
     void ForEachTerrainViewHeightLimit(XY at, int level, const std::function<void(XY,int)>& visit);
     void ForEachBridgeDeckCell(XY at, const Cell& cell, const ShapeCatalogue& shapes,
         const std::function<void(XY,int)>& visit);
@@ -642,8 +648,9 @@ namespace MapGenConnections
     inline bool PreservesNativeDirections(const std::vector<NativeDirectionRun>& before,const std::vector<NativeDirectionRun>& after) {
         return FirstNewNativeDirection(before,after) == nullptr;
     }
-    void AuditCliffDirection(const Snapshot& scene,Audit& audit);
-    void AuditWaterShoreDirection(const Snapshot& scene, Audit& audit);
+    enum class DirectionRule { Required, Preferred };
+    void AuditCliffDirection(const Snapshot& scene,Audit& audit,DirectionRule rule=DirectionRule::Required);
+    void AuditWaterShoreDirection(const Snapshot& scene,Audit& audit,DirectionRule rule=DirectionRule::Required);
     void AuditShoreStyle(const Snapshot& scene, Audit& audit);
     std::vector<std::vector<Placement>> ClosedNativeShoreRings(const Snapshot& scene, const Audit& audit);
     enum class RepairScope { All, Cliffs, Shores };
