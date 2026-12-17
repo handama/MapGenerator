@@ -154,8 +154,18 @@ struct CliffShape {
     NativeCornerStyle corner;
     NativeBeachApron beach;
     BoundaryFamily family=BoundaryFamily::Cliff;
-    // A clipped image still has to carry its sockets. Boundary edges
-    // have no carriageway and use the open-end rule of the arc.
+    // Only an actual frame of the terminal image can reach the edge.
+    // Its socket may point along the map or already be outside.
+    std::optional<Point> EdgeContact(MapBounds bounds,Point origin,Point socket) const {
+        std::optional<Point> hit;
+        const auto distance=[&](Point p) { return std::abs(p.x-socket.x)+std::abs(p.y-socket.y); };
+        for (const auto& frame : frames) {
+            const auto p=origin+frame.offset;
+            if (bounds.PerimeterCell(p) && (!hit || distance(p)<distance(*hit))) hit=p;
+        }
+        return hit;
+    }
+    // A continuing image must still carry both sockets.
     int portWidth=0;
     bool VisiblePorts(const MapDomain& domain,Point origin) const {
         if (!portWidth) return true;
@@ -266,12 +276,6 @@ struct JunctionShape {
     std::optional<std::array<int,2>> traceSockets{};
     // Physical channel including both lip faces. The end caps stay on land.
     std::set<Point> channel{};
-    template<class F> void VisitReservation(Point origin,F visit) const {
-        for (const auto& frame : frames)
-            for (int x=-CliffPortApproach; x<=CliffPortApproach; ++x)
-                for (int y=-CliffPortApproach; y<=CliffPortApproach; ++y)
-                    visit(origin+frame.offset+Point{x,y});
-    }
 };
 
 // Attributes of a single native subcell, independent of the chosen placement.

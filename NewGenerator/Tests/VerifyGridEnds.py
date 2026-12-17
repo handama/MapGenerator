@@ -50,7 +50,7 @@ def trace_grid_ends(d, ini=Path('相关INI/temperatmd.ini')):
     return trace_decoded_ends(d, cells, decoded_decks(d, cells, overlays, ini))
 
 
-def trace_decoded_ends(d, cells, decks):
+def trace_decoded_ends(d, cells, decks, *, retained=False):
     def rows(name):
         return table(d / (name + '.tsv'))
 
@@ -92,6 +92,12 @@ def trace_decoded_ends(d, cells, decks):
 
     require(uses.keys() == before.keys() == source.keys(), 'missing route')
     totals = Counter()
+    if retained:
+        def seams(records):
+            return {(r['node'], r['section']): (r['facing'], r['seam-x2'], r['seam-y2']) for r in records}
+        original = {r['node']: r['kind'] for r in rows('initial-path-nodes')}
+        tips = seams(rows('initial-path-ports'))
+        actual = seams(confirmed('path-ports'))
     for route, chain in uses.items():
         for left, right in zip(chain, chain[1:]):
             require(left[2] == right[1] and left[4] < right[3], f'detached route {route}')
@@ -100,6 +106,12 @@ def trace_decoded_ends(d, cells, decks):
             node = a if start else b
             require(node == before[route][key], f'changed terminal of route {route}')
             tail = source[route][:lo][::-1] if start else source[route][hi:]
+            if retained and original[node] != 'exit':
+                role = original[node]
+                require(not tail and role in ('stop', 'junction') and nodes[node]['kind'] == role
+                        and tips[node, route] == actual[node, section], f'changed {role} contact of route {route}')
+                totals[role] += 1
+                continue
             if not tail:
                 require(nodes[node]['kind'] == 'exit', f'wrong exit at {node}')
                 totals['ordinary'] += 1

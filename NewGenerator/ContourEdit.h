@@ -73,18 +73,28 @@ struct CurveCut {
     int first, last;
 };
 
+// A through piece consumes an interior contact. An open terminal
+// cannot supply an original arm on its outside.
+inline bool HasThroughArms(const Contour& curve,std::size_t station) {
+    const auto size=curve.Edges().size();
+    return station<size && (curve.closed || (station>0 && station+1<size));
+}
+
 std::pair<RimEdge,RimEdge> ProjectInsertionEnds(const Contour& curve,int station,std::span<const RimEdge> replacement,
     std::optional<CurveCut> window={});
 std::vector<RimEdge> RimBetweenPorts(RimEdge entry,RimEdge exit,std::span<const Point> vertices);
 std::vector<RimEdge> BalanceNativeGuide(std::span<const RimEdge> guide,bool horizontalFirst);
 std::vector<RimEdge> OffsetNativeGuide(std::span<const RimEdge> guide,Point offset);
-std::size_t ProjectNativeJoint(std::span<const RimEdge> rim,CliffPort port,std::size_t first,std::size_t last);
+std::size_t ProjectGuideVertex(std::span<const RimEdge> rim,Point p,std::size_t first,std::size_t last);
 std::vector<RimEdge> AttachNativeGuide(std::span<const RimEdge> source,Point first,Point last);
+bool ContinuousGuide(const std::vector<RimEdge>& edges,bool closed);
+std::vector<RimEdge> ProjectGuideEnds(std::span<const RimEdge> source,Point first,Point last);
 std::vector<RimEdge> RejoinNativeGuide(std::span<const RimEdge> guide,const Contour& reference);
 // When an open end moves, close the affected area only along the
 // actual map perimeter. No part of this closure is a visible rim.
 std::optional<std::map<Point,int>> SweptArcSides(const MapDomain& domain,
-    std::span<const RimEdge> before,std::span<const RimEdge> after);
+    std::span<const RimEdge> before,std::span<const RimEdge> after,
+    const std::function<bool(Point)>& occupiedEnd={});
 std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after);
 // Connectivity is tested on the geometric difference of two boundaries.
 // The membership query reads the incident region of the original guide.
@@ -174,8 +184,8 @@ struct FootprintAvoidance {
     // Directed changes along the map perimeter belong to the original
     // closed region. They never enter the visible arcs or native ports.
     std::map<std::size_t,std::vector<RimEdge>> perimeter;
-    // A fixed seam replaces a divider or an earlier fixed seam.
-    // Both changes belong to the same owners as the incident arcs.
+    // Reassign directed edges between adjacent boundaries, including
+    // fixed dividers. Each entry uses the owners of its original arc.
     struct SeamExchange { std::vector<RimEdge> before,after; };
     std::map<std::size_t,SeamExchange> seams;
     std::vector<Point> blocked;
@@ -253,6 +263,7 @@ struct ContourSweep {
     std::vector<std::size_t> joined;
     std::vector<Contour> fragments;
     std::vector<Point> returns;
+    bool clearanceOnly=false;
 };
 
 // The obstacle is indivisible. The side is relative to this oriented
@@ -275,6 +286,7 @@ public:
     void SmoothNarrowReturns();
 
 private:
+    bool ShiftLoop(RimObstacle obstacle,std::span<const Contour> neighbours);
     int LayerAt(Point at) const;
     bool CanChange(Point at,int layer) const;
     void VaryRepeatedBends(const CurveWave& wave,std::uint32_t seed);

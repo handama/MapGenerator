@@ -45,9 +45,10 @@ void DividePlatform(std::span<const Point> line,int start,int finish,int scale,
 // Only road stations and their crossing commitments take part
 // here. The common plateau builder receives these same cuts later.
 bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
-    PathIntervals& plan,const MapDomain& domain,const PathSurface& surface,FixedSpace& occupied,
+    PathIntervals& plan,const TerrainPlan& terrain,const PathSurface& surface,FixedSpace& occupied,
     bool openFirst,bool openLast)
 {
+    const auto& domain=terrain.levels;
     const auto reach=path.Guide().subspan(cut.first,cut.last-cut.first+1);
     const auto level=plan.At(cut.first).level;
     const int last=int(reach.size())-1;
@@ -56,7 +57,7 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
     // shorten the unsupported distance where all its cells fit.
     const auto capacity=[&](int start,int finish) {
         const int open=(start==0 && openFirst)+(finish==last && openLast);
-        return BridgeSpan::MaximumHighLength-open*BridgeSpan::HeadDepth;
+        return BridgeSpan::SingleSpan(open);
     };
     if (openFirst || openLast) {
         if (openFirst && openLast) return false;
@@ -81,6 +82,9 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
     };
     const int left=straight(0,1),right=last-straight(last,-1);
     if (left==last && right==0) return true;
+    // A deck at the edge may have piers. A relay plateau, however,
+    // is only possible in a dry valley on the original guide.
+    if (BridgeSpan::OverWater(terrain,path.Guide(),cut)) return false;
     const int start=std::min(left,(left+right)/2),end=std::max(right,(left+right+1)/2);
     std::vector<std::pair<int,int>> platforms;
     DividePlatform(reach,start,end,IslandSpan(SmallIslandArea),platforms);
@@ -116,9 +120,7 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
         const auto next=pins.lower_bound(cut.first+p.a-BridgeSpan::HeadDepth+1);
         if (next!=pins.end() && *next<=cut.first+p.b+BridgeSpan::HeadDepth-1) return false;
         const auto space=platformSpace(p);
-        return space.HasSocketRoom(domain) &&
-            std::ranges::all_of(space.body,[&](Point q){return domain.Contains(q);})
-            && occupied.Fits(space) && occupied.AllowsApproaches(space);
+        return !occupied.PlacementConflict(domain,space);
     };
     std::vector<Platform> placed;
     // Project the interval along its original straight run. The two
@@ -189,6 +191,8 @@ struct Change {
     PathRun before,after;
     CurveCut seat;
     int Width() const { return seat.last-seat.first; }
+    bool Head() const { return before.form==PathRun::HighBridge || after.form==PathRun::HighBridge; }
+    int Contact(CurveCut at) const { return Station(at)-int(before.form==PathRun::HighBridge); }
     int Station(CurveCut at) const {
         if (before.form==PathRun::HighBridge) return at.last;
         if (after.form==PathRun::HighBridge) return at.first+1;
@@ -199,8 +203,7 @@ struct Change {
 };
 
 // A declaration borrows only the footprint of a fixed interface.
-FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,
-    const PathSurface& surface)
+FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,bool wet)
 {
     const auto line=path.Guide();
     const auto [before,after,goal]=change;
@@ -220,7 +223,7 @@ FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,
     if ((entry ? after : before).form==PathRun::HighBridge) {
         const auto side=int(std::ranges::find(Direction,step)-Direction.begin());
         const RimEdge face{bank,side};
-        return BridgeSpan::HeadSpace(rules,face,before.level-4,path.Profile().family==BoundaryFamily::Highway,surface);
+        return BridgeSpan::HeadSpace(rules,face,before.level-4,path.Profile().family==BoundaryFamily::Highway,wet);
     } else {
         std::vector<Point> row;
         VisitCrossSection(line[landing],step,3,[&](Point p){row.push_back(p);});
@@ -287,60 +290,58 @@ bool FoldReturn(std::vector<Change>& changes)
 }
 }
 
-void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDomain& map,const CliffRules& rules,
-    const PathSurface& surface,FixedSpace& occupied)
+void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const TerrainPlan& terrain,
+    const CliffRules& rules,FixedSpace& occupied)
 {
+    const auto& map=terrain.levels;
+    const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
     const auto line=path.Guide();
     if (path.Closed() || line.size()<2) return;
     int first=0,last=int(line.size())-1;
     while (first<last && !map.Contains(line[first])) ++first;
     while (last>first && !map.Contains(line[last])) --last;
     if (last<=first) return;
+    const auto allowed=[&](int p,int q) {
+        const auto d=line[q]-line[p];
+        const int open=(p==first)+(q==last);
+        if ((open==1 || q-p<=BridgeSpan::MaximumHighLength) && std::max(std::abs(d.x),std::abs(d.y))==q-p &&
+            !path.CarriesDeck(line.subspan(p,q-p+1))) return true;
+        return !BridgeSpan::OverWater(terrain,line,{p,q});
+    };
     for (int k : {0,1}) {
         const int i=k ? last : first;
         const auto run=plan.At(i);
         if (run.form==PathRun::HighBridge && path.Profile().family==BoundaryFamily::Trail)
             plan.Set({i,i},{PathRun::Land,run.level});
     }
-    // A common landing may consume a complete water crossing.
-    // Retain its incidence when the dry cut would separate the two
-    // sides. Project the reach to an adjacent arm, not across another
-    // contact. The ordinary interval fit supplies the two landings.
-    std::map<int,int> moved;
-    for (int i=first; i<=last;) {
-        const auto side=surface(line[i]);
-        if (!side.waterOwner) { ++i; continue; }
-        const int begin=i;
-        std::set<Point> cut;
-        while (i<=last && surface(line[i])==side) cut.insert(line[i++]);
-        const auto dry=plan.Range(begin);
-        const auto land=plan.At(begin);
-        if (land.form!=PathRun::Land || dry.last<i-1 ||
-            (land.level!=side.level && land.level!=side.level+4)) continue;
-        if (RetainsConnection(map,[&](Point p){return surface(p).waterOwner==side.waterOwner;},cut,side.level)) continue;
-        const bool high=land.level!=side.level;
-        const int extent=high ? BridgeSpan::MinimumHighLength+1 : 3;
-        const int width=std::max(extent,i-begin);
-        std::array choice{CurveCut{begin,begin+width-1}};
-        const auto room=[&](std::size_t,CurveCut at) {
-            if (at.first<=std::max(first,dry.first) || at.last>=std::min(last,dry.last)) return false;
-            const auto fixed=plan.Anchors().lower_bound(at.first);
-            if (fixed!=plan.Anchors().end() && *fixed<=at.last) return false;
-            const int a=std::min(begin,at.first),b=std::max(i-1,at.last);
-            if (line[b]-line[a]!=Point{(line[a+1].x-line[a].x)*(b-a),(line[a+1].y-line[a].y)*(b-a)}) return false;
-            // A request can pass through its own mouth or approach
-            // but never through an unrelated junction.
-            for (int j=a; j<=b; ++j) if (!cut.contains(line[j]) && plan.Anchors().contains(j) &&
-                occupied.body.contains(line[j])) return false;
-            return true;
-        };
-        if (TrySeparateCurveIntervals(choice,int(line.size()),room)) {
-            auto at=choice.front();
-            if (!high) { ++at.first; --at.last; }
-            plan.Set(at,{high ? PathRun::HighBridge : PathRun::LowBridge,land.level});
-            moved.emplace(at.first,side.waterOwner);
+    // A high crossing ending at a lower fixed landing would have
+    // to descend inside the water. Keep the grade on the high bank
+    // and let the ordinary bridge start at its foot.
+    const auto surveyed=plan;
+    for (const auto& [a,run] : surveyed.Starts()) if (run.form==PathRun::HighBridge) {
+        const auto cut=surveyed.Range(a);
+        if (cut.first<=first || cut.last>=last ||
+            path.CarriesDeck(line.subspan(a,cut.last-a+1))) continue;
+        const PathRun low{PathRun::Land,run.level-4};
+        for (auto [at,sign] : {std::pair{cut.first,-1},std::pair{cut.last,1}}) {
+            const auto stop=surveyed.NextLand(at,sign);
+            if (!stop || surveyed.At(*stop)!=low || surveyed.At(at+sign)!=low) continue;
+            const auto step=line[at+sign]-line[at];
+            const int side=int(std::ranges::find(Direction,step)-Direction.begin());
+            if (std::abs(*stop-at)>rules.PathRamp(path.Profile().family,side).LandingDistance()) continue;
+            const auto guide=line.subspan(cut.first,cut.last-cut.first+1);
+            if (std::ranges::none_of(guide,[&](Point p){return surface(p).waterOwner;})) continue;
+            plan.Set(cut,{PathRun::LowBridge,low.level});
+            break;
         }
     }
+    const auto adjacent=[&](int at,int sign,PathRun run) {
+        // An open interval can have just one visible station before
+        // projecting its head. Only its in-map reach has a facing side.
+        const auto side=surface(line[std::clamp(at+sign,first,last)]);
+        return side.level==run.level-4 ? side.waterOwner : 0;
+    };
+    std::map<int,int> projected;
     std::vector<int> ends{first};
     for (int i : plan.Anchors()) if (i>first && i<last) ends.push_back(i);
     ends.push_back(last);
@@ -352,13 +353,62 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDoma
         // Determine whether the ordered transitions have physical
         // support before projecting their targets. Clearances already
         // held by perpendicular roads belong to this same domain.
+        const auto faceOwner=[&](const Change& step,CurveCut cut) {
+            const bool entry=step.after.form==PathRun::HighBridge;
+            const int at=step.Contact(step.seat);
+            const int sign=entry ? 1 : -1;
+            const auto run=entry ? step.after : step.before;
+            const int owner=adjacent(at,sign,run);
+            return owner ? owner : adjacent(a+step.Contact(cut),sign,run);
+        };
         const auto declare=[&](const Change& step,CurveCut cut) {
-            return Declaration(path,step,{a+cut.first,a+cut.last},rules,surface);
+            return Declaration(path,step,{a+cut.first,a+cut.last},rules,step.Head() && faceOwner(step,cut));
+        };
+        // Bank declarations alone say nothing about an obstacle partway
+        // across the deck. Project the whole cross section onto the same
+        // station axis, including a deck open at either map boundary.
+        std::vector<int> blocked;
+        if (std::ranges::any_of(steps,[](const Change& c) {
+            return c.before.form==PathRun::LowBridge || c.after.form==PathRun::LowBridge;
+        })) {
+            for (int i=a; i<=b; ++i) {
+                FixedSpace row;
+                const auto step=i==b ? line[i]-line[i-1] : line[i+1]-line[i];
+                VisitCrossSection(line[i],step,2*MapGenWoodBridges::RoadHalfWidth+1,[&](Point p) {
+                    if (map.Contains(p)) row.OccupyOverlay(p);
+                });
+                if (occupied.PlacementConflict(map,row)) blocked.push_back(i-a);
+            }
+        }
+        const auto clearDeck=[&](int begin,int end) {
+            const auto firstBlock=std::ranges::lower_bound(blocked,begin);
+            return firstBlock==blocked.end() || *firstBlock>end;
         };
         const auto fits=[&](const Change& step,CurveCut cut) {
+            for (int side : {0,1}) {
+                if ((side ? step.after : step.before).form!=PathRun::Land) continue;
+                const int i=a+(side ? cut.last : cut.first);
+                if (!path.Ends()[side].AcceptsContact(line[i],line[i]-line[i+(side ? -1 : 1)])) return false;
+            }
             const auto item=declare(step,cut);
-            return std::ranges::all_of(item.body,[&](Point p){return map.Contains(p);})
-                && item.HasSocketRoom(map) && occupied.Fits(item) && occupied.AllowsApproaches(item);
+            if (occupied.PlacementConflict(map,item)) return false;
+            if (step.before.form==PathRun::HighBridge && &step==&steps.front() &&
+                !allowed(a,a+step.Contact(cut))) return false;
+            if (step.after.form==PathRun::HighBridge && &step==&steps.back() &&
+                !allowed(a+step.Contact(cut),b)) return false;
+            // The landing is the last unbroken row of the road. Every
+            // lane that crosses a two-sided boundary needs both incident
+            // faces under the deck. At a clipped end the centre line
+            // alone can overstate the space available to an outer lane.
+            if (step.before.form==PathRun::LowBridge || step.after.form==PathRun::LowBridge) {
+                const bool enter=step.after.form==PathRun::LowBridge;
+                if (!enter && &step==&steps.front() && !clearDeck(0,cut.first)) return false;
+                if (enter && &step==&steps.back() && !clearDeck(cut.last,length)) return false;
+                const int landing=a+(enter ? cut.first : cut.last);
+                const auto stepIn=line[landing+(enter ? 1 : -1)]-line[landing];
+                if (!BridgeSpan::LowBankFits(map,line[landing],stepIn)) return false;
+            }
+            return true;
         };
         const auto capacity=[&]() {
             int start=0;
@@ -395,15 +445,75 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDoma
         for (std::size_t j=0; j<steps.size(); ++j) priority.push_back(j);
         std::ranges::stable_sort(priority,{},[&](std::size_t j){
             const auto& step=steps[j];
-            return step.before.form!=PathRun::HighBridge && step.after.form!=PathRun::HighBridge;
+            // A freely sliding opposite contact yields to the one
+            // already next to an anchored station, in either direction.
+            const auto target=step.Contact(step.seat);
+            int distance=plan.Size();
+            if (plan.Anchors().contains(a) || (a==first && path.Ends()[0].fixed))
+                distance=std::min(distance,std::max(0,target-a));
+            if (plan.Anchors().contains(b) || (b==last && path.Ends()[1].fixed))
+                distance=std::min(distance,std::max(0,b-target));
+            return std::pair{!step.Head(),distance};
         });
-        if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},priority))
+        // The interval between two heads must accommodate the
+        // boundary implied by their two exposed sides. There is no
+        // separate setback when the two sides already coincide.
+        const auto compatible=[&](std::size_t i,CurveCut x,std::size_t j,CurveCut y) {
+            if (j!=i+1) return true;
+            if (steps[i].after.form==PathRun::LowBridge) return clearDeck(x.last,y.first);
+            if (steps[i].after.form!=PathRun::HighBridge) return true;
+            const int p=a+steps[i].Contact(x),q=a+steps[j].Contact(y);
+            if (!allowed(p,q)) return false;
+            const auto step=line[p+1]-line[p];
+            if (line[q]-line[p]!=Point{step.x*(q-p),step.y*(q-p)}) return true;
+            const int datum=steps[i].after.level-4;
+            const auto left=faceOwner(steps[i],x),right=faceOwner(steps[j],y);
+            if (left==right) return true;
+            const int side=int(std::ranges::find(Direction,step)-Direction.begin());
+            return q-p>=BridgeSpan::RequiredSpan(rules,{line[p],side},{line[q],side^2},datum,
+                path.Profile().family==BoundaryFamily::Highway,{left,right});
+        };
+        // Both banks can sit under a surface deck. Request only
+        // the part of their real width not already covered by the
+        // two head rows and the shared station of the two changes.
+        std::vector<CurveGap> gaps;
+        for (std::size_t i=1; i<steps.size(); ++i) {
+            auto& gap=gaps.emplace_back();
+            if (steps[i].before.form==PathRun::LowBridge) {
+                const int width=ProfileFor(BoundaryFamily::Shore).ContactWidth();
+                const int rows=steps[i-1].Width()+steps[i].Width()-1;
+                gap.requested=std::max(0,2*width-rows);
+            }
+        }
+        // Project the same socket-room preference here, before the
+        // chosen stations become the immutable plan. The later binding
+        // checks their positions but never reseats a planned grade.
+        const auto touches=[&](std::size_t j,CurveCut cut) -> CurveSeatCost {
+            // Moving a contact past the far end of its source reach
+            // also disturbs the neighbouring interval. Count that
+            // alongside the turn preference, never as a hard limit.
+            const auto& change=steps[j];
+            const bool displaced=(change.after.form!=PathRun::Land &&
+                a+cut.first+1>plan.Range(change.Station(change.seat)).last)
+                || (change.before.form!=PathRun::Land &&
+                a+cut.last-1<plan.Range(change.Station(change.seat)-1).first);
+            for (int side : {0,1}) {
+                if (side ? j+1!=steps.size() || b!=last : j || a!=first) continue;
+                if ((side ? steps[j].after : steps[j].before).form!=PathRun::Land) continue;
+                const int i=a+(side ? cut.last : cut.first);
+                if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
+            }
+            return {0,displaced || occupied.MeetsOtherApproach(map,declare(steps[j],cut))};
+        };
+        if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},
+            priority,gaps,compatible,touches))
             throw std::runtime_error("no ordered placement along road");
         for (std::size_t j=0; j<steps.size(); ++j) occupied.Add(declare(steps[j],cuts[j]));
         int begin=a;
         for (std::size_t j=0; j<cuts.size(); ++j) {
             const auto& step=steps[j];
             const int station=a+step.Station(cuts[j]);
+            if (step.Head()) projected.emplace(a+step.Contact(cuts[j]),faceOwner(step,cuts[j]));
             result.Set({begin,station-1},state);
             begin=station;
             state=step.after;
@@ -422,9 +532,10 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDoma
         auto cut=reaches.Range(start);
         cut.first=std::max(cut.first,first);
         cut.last=std::min(cut.last,last);
-        if (!DivideHighReach(path,rules,cut,result,map,surface,occupied,cut.first==first,cut.last==last)) {
+        if (!allowed(cut.first,cut.last)) throw std::logic_error("projected deck crosses a water contact");
+        if (!DivideHighReach(path,rules,cut,result,terrain,surface,occupied,cut.first==first,cut.last==last)) {
             const auto p=line[cut.first];
-            throw std::runtime_error("no road interval for relay at ("+std::to_string(p.x)+","+
+            throw std::runtime_error("no complete elevated span at ("+std::to_string(p.x)+","+
                 std::to_string(p.y)+") section "+std::to_string(path.Id()));
         }
     }
@@ -434,12 +545,6 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDoma
         for (int i=first; i<=last && gap; ++i) {
             const int d=std::max({0,range.first-i,i-range.last});
             if (d>=gap || plan.At(i)!=run) continue;
-            const auto it=moved.find(plan.Range(i).first);
-            if (it!=moved.end()) {
-                gap=d;
-                owner=it->second;
-                continue;
-            }
             const auto side=surface(line[i]);
             if (!side.waterOwner || side.level!=run.level) continue;
             gap=d;
@@ -447,58 +552,15 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDoma
         }
         result.BindChannel(a,owner);
     }
-    // The water that was crossed by a displaced interval stays
-    // associated with that crossing. Attribute an entirely displaced
-    // reach to the nearest exposed bank on either incident road arm.
-    std::map<int,int> sides;
     for (auto [a,run] : result.Starts()) if (run.form==PathRun::HighBridge) {
         const auto range=result.Range(a);
         const int lo=std::max(first,range.first),hi=std::min(last,range.last);
-        for (auto [head,step] : {std::pair{lo,1},std::pair{hi,-1}}) {
-            if (head==first || head==last) continue;
-            const auto side=surface(line[head+step]);
-            sides.emplace(head,side.level==run.level-4 ? side.waterOwner : 0);
+        for (auto [at,sign] : {std::pair{lo,1},std::pair{hi,-1}}) {
+            if (at==first || at==last) continue;
+            const auto source=projected.find(at);
+            result.BindChannel(at,source==projected.end() ? adjacent(at,sign,run) : source->second);
         }
     }
-    for (int i=first; i<=last;) {
-        const auto side=surface(line[i]);
-        if (!side.waterOwner) { ++i; continue; }
-        const int start=i;
-        bool carried=false,touches=false;
-        std::set<Point> crossing;
-        while (i<=last && surface(line[i])==side) {
-            const auto run=result.At(i);
-            if (run.form==PathRun::LowBridge && result.Channel(i)==side.waterOwner) carried=true;
-            if (run.form==PathRun::HighBridge && run.level==side.level+4) {
-                if (sides.contains(i)) touches=true;
-                else carried=true;
-            }
-            crossing.insert(line[i]);
-            ++i;
-        }
-        if (carried || (touches && RetainsConnection(map,[&](Point p){return surface(p).waterOwner==side.waterOwner;},crossing,side.level))) continue;
-        int nearest=-1,gap=int(line.size());
-        for (int sign : {-1,1}) {
-            int j=sign>0 ? i-1 : start;
-            const int pivot=j;
-            while (first<=j && j<=last) {
-                const auto run=result.At(j);
-                if (run.form!=PathRun::Land) {
-                    if (sides.contains(j) && run.level==side.level+4 && std::abs(j-pivot)<gap && !sides.at(j)) {
-                        gap=std::abs(j-pivot);
-                        nearest=j;
-                    }
-                    break;
-                }
-                j+=sign;
-                // The approach itself is the last land anchor of
-                // the same bridge. A different node ends this arm.
-                if (result.Anchors().contains(j) && !result.Anchors().contains(j-sign) && !sides.contains(j+sign)) break;
-            }
-        }
-        if (nearest>=0) sides.at(nearest)=side.waterOwner;
-    }
-    for (const auto& [head,owner] : sides) result.BindChannel(head,owner);
     plan=std::move(result);
 }
 // Reconstruct complete claims from the final runs. This also includes
@@ -530,17 +592,21 @@ void PathGraph::CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rule
         out.open(directory/"network-pieces.tsv");
         out<<"id\tkind\tsection\tfirst\tlast\tlevel\tend-level\tcells\tapproaches\texit\tpiers\n";
     }
-    FixtureLayout snapshot,heads;
+    FixtureLayout snapshot(domain.Bounds()),heads(domain.Bounds());
     FixedSpace required;
+    for (const auto& [key,node] : domain.fixtures.Items()) if (key.kind==FixtureId::PathNode) {
+        if (const auto conflict=required.PlacementConflict(domain,node))
+            throw std::runtime_error("road terminal "+std::to_string(key.source)+" "+conflict.Describe());
+        required.Add(node);
+    }
+    if (!directory.empty()) domain.fixtures.Save(directory/"network-nodes.tsv");
     std::size_t id=0;
     const auto add=[&](const char* kind,std::size_t section,int a,int b,int from,int to,
         FixedSpace piece,const BridgeSpan* bridge=nullptr) {
-        auto conflict=required.Conflict(piece);
-        if (!conflict) conflict=required.ApproachConflict(piece);
-        if (!conflict) conflict=piece.SocketConflict(domain);
-        for (Point p : piece.body) if (!domain.Contains(p)) { conflict={p,"body outside map"}; break; }
+        const auto conflict=required.PlacementConflict(domain,piece);
         if (conflict) throw std::runtime_error("road "+std::to_string(section)+" "+kind+" "+
             std::to_string(a)+".."+std::to_string(b)+" "+conflict.Describe());
+        piece.Clip(domain.Bounds());
         required.Add(piece);
         if (!out.is_open()) return;
         out<<id<<'\t'<<kind<<'\t'<<section<<'\t'<<a<<'\t'<<b<<'\t'<<from<<'\t'<<to<<'\t'
@@ -565,6 +631,13 @@ void PathGraph::CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rule
                 const auto span=BridgeSpan::FromPath(path,a,domain);
                 const auto index=[&](Point p){return int(std::ranges::find(line,p)-line.begin());};
                 const int i=index(span.first),j=index(span.last);
+                if (span.elevated && span.exitSide<0) {
+                    const auto axis=span.At(1)-span.first;
+                    const auto side=int(std::ranges::find(Direction,axis)-Direction.begin());
+                    if (span.Length()<BridgeSpan::RequiredSpan(rules,{span.first,side},{span.last,side^2},
+                        span.Floor(),span.paved,{plan.Channel(i),plan.Channel(j)}))
+                        throw std::runtime_error("intervening shore cannot fit between declared heads");
+                }
                 if (span.elevated) heads.Set({FixtureId::Bridge,path.Id(),id},span.Declaration(rules,domain,surface));
                 add(span.elevated ? "high" : "low",path.Id(),std::min(i,j),std::max(i,j),run.level,run.level,
                     span.Space(rules,domain,surface),&span);
@@ -574,7 +647,7 @@ void PathGraph::CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rule
                 const auto& step=grade.front();
                 if (step.seat.first<0 || step.seat.last>=plan.Size()) throw std::logic_error("grade outside road");
                 add("ramp",path.Id(),step.seat.first,step.seat.last,prev.level,run.level,
-                    Declaration(path,step,step.seat,rules,surface));
+                    Declaration(path,step,step.seat,rules,false));
             }
         }
     }

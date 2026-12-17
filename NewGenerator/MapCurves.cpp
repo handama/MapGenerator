@@ -11,6 +11,13 @@ const Contour& MapCurves::Boundary(std::size_t id) const
     return id<count ? terrain.relief[id] : terrain.water.shores.at(id-count);
 }
 
+CurveArrangement MapCurves::Arrangement() const
+{
+    const auto& water=terrain.water;
+    if (paved) return {terrain.levels,paved->contours,water.BoundarySeams()};
+    return {terrain.levels,terrain.Boundaries(),water.BoundarySeams()};
+}
+
 static void RefreshCut(CurveConnection& link,const Contour& line)
 {
     if (link.Through()) link.cut=LocateFixedCurveCut(line,link.ports);

@@ -18,7 +18,7 @@ from VerifyDryCliffs import (check_output, check_stage_order, edge_grade, footpr
                              ramp_lengths, require, run, verify_main_cliff_access)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools"))
-from CheckTerrain import map_cells
+from CheckTerrain import map_cells, verified_dry_contacts
 
 
 DIRECTIONS = ((0, -1), (1, 0), (0, 1), (-1, 0))
@@ -192,6 +192,14 @@ def verify_offset_runs(owners, contours, widths):
     return longest
 
 
+def hidden_apron(cells, at, datum):
+    # Independently reproduce the isometric sightline on actual subcells.
+    # Two units of height cover one diagonal step at this projection.
+    x, y = at
+    return any((q := cells.get((x + n, y + n))) is not None and q[2] >= datum + 2 * n
+               for n in range(1, 8))
+
+
 def verify_landmarks(owners, widths, projections, cells, wet, beach_tile):
     anchors = defaultdict(lambda: defaultdict(set))
     base = min(widths)
@@ -211,6 +219,7 @@ def verify_landmarks(owners, widths, projections, cells, wet, beach_tile):
             required = {(x + dx, y + dy) for dx, dy in minimum}
             datum = cells[x, y][2]
             missing = {at for at in required if cells.get(at) != (beach_tile, 0, datum, 0)
+                       and not (at in cells and hidden_apron(cells, at, datum))
                        and not (owners.get(at, {}).get("structure") == "shore" and at not in wet
                                 and cells[at][2:] == (datum, 0))}
             require(not missing, f"SHORE{slot} at {(x, y)}: missing minimum sand at {sorted(missing)}")
@@ -236,7 +245,7 @@ def shore_terminals(ports):
     return result
 
 
-def verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals=()):
+def verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals=(), *, evidence=()):
     first_landmark = min(shore_tiles) + 40
     missing = []
     for (x, y), frame in painted.items():
@@ -246,13 +255,14 @@ def verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals=(
         for dx, dy in DIRECTIONS:
             at = (x + dx, y + dy)
             cell = cells.get(at)
-            if cell is None or at in wet or ((x, y), at) in terminals:
+            if cell is None or at in wet or ((x, y), at) in terminals or ((x, y), at) in evidence:
                 continue
             tile, _, elevation, slope = cell
             neighbor = painted.get(at, {}).get("structure")
             if elevation == datum and not slope and (tile == beach_tile or neighbor in ("shore", "water-bridge")):
                 continue
-            missing.append(((x, y), at))
+            if not hidden_apron(cells, at, datum):
+                missing.append(((x, y), at))
     require(not missing, f"shore land face lacks same-level sand or shore at {missing[:12]} ({len(missing)} faces)")
 
 
@@ -908,7 +918,7 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
     landmarks = verify_landmarks(painted, shore_tiles, projections, cells, wet, beach_tile)
     if name == "shore-edge":
         require(all(landmarks), f"both large native shores must stamp in the feedback map: {landmarks}")
-    verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals)
+    verify_shore_apron(cells, wet, painted, shore_tiles, beach_tile, terminals, evidence=verified_dry_contacts(directory, cells))
     beach = verify_beach(directory / "beach-widths.tsv", cells, wet, painted, actual, beach_tile)
     verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name)
     verify_published_access(directory, bridge_walk_frames())

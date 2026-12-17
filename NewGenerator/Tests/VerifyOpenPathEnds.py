@@ -8,6 +8,12 @@ from VerifyBoundaryFill import state
 from VerifyDryCliffs import check_output, require, run
 from VerifyPathCurves import OCTANTS, instrumented_cli
 from VerifyWater import DIRECTIONS, table
+from VerifyRoadNetwork import inside
+
+
+def physical_size(d):
+    with (d / 'roads.state').open(encoding='ascii') as source:
+        return tuple(map(int, source.readline().split()[:2]))
 
 
 def bindings(d):
@@ -30,7 +36,22 @@ def bindings(d):
     for r in rows('readback-path'):
         trace[r['section']].append(r)
     cells = state(d / 'roads.state')
-    claims = {(int(r['x']), int(r['y'])): r['section'] for r in rows('path-owners')}
+    size = physical_size(d)
+
+    def perimeter(x, y):
+        return inside((x, y), size) and any(not inside((x + dx, y + dy), size) for dx, dy in DIRECTIONS)
+
+    placements = defaultdict(list)
+    for row in rows('native-path'):
+        placements[row['section']].append(row)
+    frames, claims = defaultdict(set), {}
+    for row in rows('path-owners'):
+        at = int(row['x']), int(row['y'])
+        owner = row['section'], row['piece']
+        require(at not in claims and at in cells and
+                cells[at][:2] == (int(row['tile']), int(row['subtile'])), f'wrong native frame at {at}')
+        claims[at] = owner
+        frames[owner].add(at)
     moved, seen = set(), set()
     for r in rows('path-terminal-bindings'):
         s, i = r['section'], int(r['end'])
@@ -49,17 +70,22 @@ def bindings(d):
         if r['movable'] != '1':
             continue
         p = nodes[node]
-        x, y, width = int(r['x']), int(r['y']), int(r['lanes'])
-        cx, cy = int(r['center-x']), int(r['center-y'])
-        require(p['kind'] == 'exit' and (cx, cy) == (int(p['x']), int(p['y'])) and (cx, cy) in cells,
-                f'wrong visible center {key}')
+        # The native end image can be complete and tangent to the
+        # diamond, or partly clipped in any orientation. Never infer a
+        # physical exit from a missing neighbour in the snapshot.
+        image = placements[s][-1 if i else 0]
+        require(all(image[k] == tip[k] for k in ('origin-x', 'origin-y', 'tile')),
+                f'wrong YRM terminal image {key}')
+        visible = frames[s, image['piece']]
+        contact = int(r['center-x']), int(r['center-y'])
+        require(p['kind'] == 'exit' and contact == (int(p['x']), int(p['y'])) and
+                contact in visible and perimeter(*contact), f'missing visible perimeter contact {key}')
+        x, y, lanes = int(r['x']), int(r['y']), int(r['lanes'])
         dx, dy = x2 - 2 * x, y2 - 2 * y
-        require((cx + dx, cy + dy) not in cells, f'center stops inside {key}')
-        for lane in range(-(width // 2), width // 2 + 1):
-            a, b = x - lane * dy, y + lane * dx
-            require((a + dx, b + dy) not in cells, f'lane stops inside {key}')
-            if (a, b) in cells:
-                require(claims.get((a, b)) == s, f'missing outer lane {key}')
+        for lane in range(-(lanes // 2), lanes // 2 + 1):
+            at = x - lane * dy, y + lane * dx
+            if inside(at, size):
+                require(at in visible, f'missing outer lane {key}')
     require(seen == before.keys() == after.keys(), 'missing or extra physical port')
     return moved
 

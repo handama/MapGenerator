@@ -1,4 +1,4 @@
-"""Read the uncut 200 x 200, grid-30 road network independently of terrain placement."""
+"""Read 200 x 200, grid-30 network demands and retained links before terrain placement."""
 from collections import Counter, defaultdict
 from pathlib import Path
 import sys
@@ -57,6 +57,236 @@ def check_grid(directory, lines, kind, pitch):
     return shared
 
 
+def covers_drop(g, a, b, k, kind, wet, levels):
+    """Rebuild the continuous lip and both banks from the unedited river."""
+    dx, dy = g[a+1][0]-g[a][0], g[a+1][1]-g[a][1]
+    def row(p):
+        x, y = p
+        width = int(p in wet or kind == 'highway')
+        return {(x-t*dy, y+t*dx) for t in range(-width, width+1)}
+    used = set().union(*(row(p) for p in g[a:b+1]))
+    for x, y in row(g[k]) & wet.keys():
+        for u, v in [(0, 1), (0, -1), (1, 0), (-1, 0)]:
+            q = x+u, y+v
+            if q not in wet or levels[x, y] == levels[q]:
+                continue
+            def pair(t):
+                return (x-v*t, y+u*t), (x-v*t+u, y+u*t+v)
+            def bank(step):
+                t = step
+                while tuple(wet.get(p) for p in pair(t)) == (wet[x, y], wet[q]):
+                    t += step
+                return t
+            # The smallest real mouth spans four columns, banks included.
+            free = 0
+            for t in range(bank(-1), bank(1)+1):
+                free = free+1 if used.isdisjoint(pair(t)) else 0
+                if free >= 4:
+                    break
+            else:
+                return True
+    return False
+
+
+def check_water_decisions(d, raw, sites, wet, families):
+    mouths = defaultdict(set)
+    for r in table(d / 'requested-mouths.tsv'):
+        mouths[point(r)].add(point(r, 'cell-'))
+    levels = {point(r): int(r['level']) for r in table(d / 'planned-water.tsv')}
+    terrain = {}
+    for p, site in sites.items():
+        sample = point(site, 'sample-')
+        require(int(site['owner']) == wet.get(sample, 0)
+                and (site['water'] == 'dry') == (sample not in wet), f'wrong region at {p}')
+        if sample == p:
+            continue
+        # A dry centre qualifies only if this whole crossing would
+        # be consumed by the prospective junction and its sockets.
+        dx, dy = sample[0]-p[0], sample[1]-p[1]
+        require(p not in wet and sample in wet and not dx*dy and sample in mouths[p], f'false contact at {p}')
+        step = ((dx > 0)-(dx < 0), (dy > 0)-(dy < 0))
+        q = p
+        while q != sample:
+            require(q in mouths[p] and q not in wet, f'invalid mouth at {p}')
+            q = q[0]+step[0], q[1]+step[1]
+        while q in wet and q in mouths[p]:
+            q = q[0]+step[0], q[1]+step[1]
+        if q in wet:
+            if not terrain:
+                rows = (d / 'junction-layout.state').read_text().splitlines()[1:]
+                terrain = {(x, y): z for x, y, _, _, z, _ in (map(int, row.split()) for row in rows)}
+            require(terrain[p] > levels[sample], f'spurious high head at {p}')
+            for _ in range(2):
+                if q not in wet:
+                    break
+                q = q[0]+step[0], q[1]+step[1]
+            require(q not in wet, f'water extends beyond the abutment at {p}')
+
+    declined = set()
+    for r in table(d / 'declined-links.tsv'):
+        i = r['original']
+        g = raw[i]
+        a, b, k = (int(r[key]) for key in ('first', 'last', 'station'))
+        dry = {0, len(g)-1} | {j for j, p in enumerate(g) if p in sites and sites[p]['water'] == 'dry'}
+        require(a in dry and b in dry and a <= k <= b and a < b and not any(a < j < b for j in dry)
+                and (i, a, b) not in declined, f'not one original link on {i} at {a}..{b}')
+        if r['reason'] == 'drop':
+            require(a < k and g[k] in wet and g[k-1] in wet and levels[g[k]] != levels[g[k-1]],
+                    f'no fall between consecutive water contacts of {i} at {k}')
+        elif r['reason'] == 'drop-lane':
+            require(covers_drop(g, a, b, k, families[i], wet, levels),
+                    f'no obstruction across the fall on {i} at {k}')
+        else:
+            require(r['reason'] == 'outlet' and ((a == 0) != (b == len(g)-1)), f'unknown cut on {i}')
+            home, end = (a, b) if a else (b, a)
+            step = 1 if a else -1
+            while end != home and not inside(g[end], (200, 200)):
+                end -= step
+            seat = home
+            while seat != end and g[seat+step] in mouths[g[home]]:
+                seat += step
+            require(k == seat and g[end] in wet and abs(end-seat) <= 2, f'high outlet fits on {i}')
+            if abs(end-seat) == 2:
+                dx, dy = g[end][0]-g[end-step][0], g[end][1]-g[end-step][1]
+                require(not all(inside((x-j*dy, y+j*dx), (200, 200)) for j in (-1, 0, 1)
+                                for x, y in [g[seat], g[seat+step], g[end]]), f'low outlet fits on {i}')
+        declined.add((i, a, b))
+    return declined
+
+
+def check_retained_grid(d, lines, kind, pitch):
+    """Rebuild every demanded arm from the uncut axes and the water decision at its ends."""
+    raw = guides(d, 'requested')
+    families = {r['section']: r['kind'] for r in table(d / 'requested-path-sections.tsv')}
+    grid = check_grid(d, raw, families, pitch)
+    sites = {point(r): r for r in table(d / 'water-nodes.tsv')}
+    wet = {point(r): int(r['region']) for r in table(d / 'planned-water.tsv')}
+    require(sites.keys() == grid.keys(), 'incomplete water survey')
+    declined = check_water_decisions(d, raw, sites, wet, families)
+    sections = {r['section']: r for r in table(d / 'network-path-sections.tsv')}
+    origins = {r['section']: r['original'] for r in table(d / 'retained-links.tsv')}
+    require(lines.keys() == origins.keys() == sections.keys() == kind.keys() and set(origins.values()) <= raw.keys(),
+            'orphan section')
+    actual_water = defaultdict(list)
+    for i, path in lines.items():
+        for p in path:
+            if p in sites and sites[p]['water'] != 'dry':
+                actual_water[p].append(origins[i])
+    for p, ids in grid.items():
+        info = sites[p]
+        owner = int(info['owner'])
+        require(info['kept'] in {'dry': ('both',), 'basin': ('none',), 'river': ('x', 'y', 'none')}[info['water']],
+                f'illegal crossing at {p}')
+        for i in ids:
+            axis = 'x' if raw[i][0][0] != raw[i][-1][0] else 'y'
+            require(info[axis+'-axis'] == i, f'wrong original axis at {p}')
+        if owner:
+            actual = actual_water[p]
+            want = [] if info['kept'] == 'none' else [info[info['kept']+'-axis']]
+            require(actual == want, f'open water at {p} expected {want}, got {actual}')
+
+    # A dropped reach must have a geometric reason. A retained
+    # trail can never be the reason for dropping a highway.
+    for i, g in raw.items():
+        reach = []
+        axis = 'x' if g[0][0] != g[-1][0] else 'y'
+        start = 0
+        for station, p in [(j, q) for j, q in enumerate(g) if q in sites] + [(len(g)-1, None)]:
+            if p and sites[p]['water'] != 'dry':
+                reach.append(sites[p])
+                continue
+            rejected = (i, start, station) in declined
+            start = station
+            if not reach:
+                continue
+            kept = {r['kept'] == axis for r in reach}
+            if rejected:
+                require(kept == {False}, f'declined crossing survived on {i}')
+            require(len(kept) == 1, f'partial water link on axis {i}')
+            if not rejected and True not in kept and not any(r['water'] == 'basin' for r in reach):
+                winners = [families[r[r['kept']+'-axis']] for r in reach if r['kept'] != 'none']
+                require(winners and (families[i] == 'trail' or 'highway' in winners),
+                        f'no competing route with priority on axis {i}')
+            reach.clear()
+
+    arms = defaultdict(list)
+    spans = defaultdict(list)
+    for i, g in raw.items():
+        axis = 'x' if g[0][0] != g[-1][0] else 'y'
+        nodes = [0] + [j for j, p in enumerate(g) if p in grid] + [len(g)-1]
+        def survives(j):
+            return g[j] not in grid or sites[g[j]]['kept'] in (axis, 'both')
+        for a, b in zip(nodes, nodes[1:]):
+            if survives(a) and survives(b) and (i, a, b) not in declined:
+                spans[i].append((a, b))
+                arms[g[a]].append(i)
+                arms[g[b]].append(i)
+    tees = set()
+    for p, ids in arms.items():
+        if len(ids) == 3:
+            trunk = Counter(ids).most_common()[0][0]
+            if families[trunk] == 'highway' or all(families[i] == 'trail' for i in ids):
+                tees.add(p)
+    ports = {(r['node'], r['section']): (int(r['seam-x2']), int(r['seam-y2']))
+             for r in table(d / 'network-path-ports.tsv')}
+    nodes = {r['node']: r['kind'] for r in table(d / 'network-path-nodes.tsv')}
+    frames = {point(r): r['source'] for r in table(d / 'network-nodes.tsv') if r['kind']=='node' and r['role']=='body'}
+    permits = {r['node']: r['reason'] for r in table(d/'network-stop-permits.tsv')} if (d/'network-stop-permits.tsv').exists() else {}
+    moves = defaultdict(set)
+    if (d/'network-path-moves.tsv').exists():
+        for r in table(d/'network-path-moves.tsv'):
+            moves[r['node']].add((r['in'], r['out']))
+    joined = defaultdict(set)
+    for i, g in raw.items():
+        want = []
+        for a, b in spans[i]:
+            if want and a == want[-1][1] and g[a] not in tees:
+                want[-1] = (want[-1][0], b)
+            else:
+                want.append((a, b))
+        parts = sorted((g.index(h[0]), k) for k, h in lines.items() if origins[k] == i)
+        require(len(parts) == len(want), f'link count on {i}: {parts} vs {want}')
+        for (start, k), (a, b) in zip(parts, want):
+            h = lines[k]
+            end = start+len(h)-1
+            require(a <= start <= end <= b and kind[k] == families[i] and g[start:end+1] == h,
+                    f'changed axis {i}, section {k}, expected {a}..{b}, got {start}..{end}')
+            for field, station, p in [('from', a, h[0]), ('to', b, h[-1])]:
+                node = sections[k][field]
+                if station in (0, len(g)-1):
+                    if nodes[node] == 'exit':
+                        require(p == g[station], f'lost exit of section {k}')
+                        continue
+                    require(permits.get(node) == 'shore', f'unauthorized stop at edge of {i}')
+                elif g[station] in tees:
+                    require(nodes[node] == 'junction', f'no tee at {g[station]}')
+                    joined[g[station]].add(node)
+                else:
+                    require(nodes[node] == 'stop' and permits.get(node) == 'water-node', f'no stop at {g[station]} on {i}')
+                sx, sy = ports[node, k]
+                q = (sx-p[0], sy-p[1])
+                require(max(abs(u-v) for u, v in zip(p, q)) == 1 and frames.get(q) == node,
+                        f'wrong seam or missing end piece at {p}, node {node}')
+    require(joined.keys() == tees and all(len(ns) == 1 for ns in joined.values()), 'disconnected tee')
+    used = Counter(n for n, _ in ports)
+    require(all(used[n] == (3 if role == 'junction' else 1) for n, role in nodes.items()), 'inactive or shared stop')
+    for ns in joined.values():
+        n, = ns
+        require(len(moves[n]) == 6 and all(a != b for a, b in moves[n]), f'incomplete turns at {n}')
+    stamps = {}
+    for part in ('junctions', 'stops'):
+        f = d/f'network-path-{part}.tsv'
+        if f.exists():
+            for stamp in table(f):
+                p = point(stamp)
+                require(p not in stamps and stamp['node'] in used, f'unclaimed or overlapping fixed piece at {p}')
+                stamps[p] = stamp['node']
+    require(frames == stamps, 'missing or stale terminal footprint')
+    actual = intersections(lines)
+    require(set(actual) == {p for p, ids in arms.items() if len(ids) == 4}, 'wrong remaining crossings')
+    return actual
+
+
 def read_profile(directory, lines):
     runs = {i: [] for i in lines}
     pieces = Counter()
@@ -87,6 +317,16 @@ def check_crossings(directory, lines, kind, shared, runs, pieces):
         mouths[point(r)].add(point(r, 'cell-'))
     require(mouths.keys() == shared.keys(), 'survey differs from original intersections')
     groups = {i: {i} for i in lines}
+    cropped = (directory / 'retained-links.tsv').exists()
+    requested = list(shared.values())
+    if cropped:
+        branches = defaultdict(set)
+        for entry in table(directory / 'network-path-ports.tsv'):
+            branches[entry['node']].add(entry['section'])
+        for ids in branches.values():
+            union = set().union(*(groups[i] for i in ids))
+            for i in union:
+                groups[i] = union
     lower = set()
     over = 0
     for r in table(directory / 'interval-junctions.tsv'):
@@ -120,8 +360,55 @@ def check_crossings(directory, lines, kind, shared, runs, pieces):
             else:
                 require(all(runs[i][j] == ('land', h) for j, q in enumerate(lines[i]) if q in mouths[p]),
                         f'junction lacks continuous land at {p}')
-    require(not shared and all(len(v) == len(lines) for v in groups.values()), 'isolated path')
+    if cropped:
+        require(not shared and all(ids <= groups[next(iter(ids))] for ids in requested),
+                'unserved dry contact after river or basin removal')
+    else:
+        require(not shared and all(len(v) == len(lines) for v in groups.values()), 'isolated path')
     return over, lower
+
+
+def check_water_order(directory, section, guide, water, spans):
+    """Keep the order and source of crossings when the banks move with a low span."""
+    spans = sorted(spans)
+    reaches = []
+    for at, p in enumerate(guide):
+        if p not in water:
+            continue
+        if not reaches or reaches[-1][1] + 1 != at:
+            reaches.append([at, at])
+        reaches[-1][1] = at
+    matched = []
+    for a, b in reaches:
+        hits = [n for n, (u, v, _, _) in enumerate(spans) if u <= b and a <= v]
+        require(len(hits) <= 1, f'multiple bridges for {section} at {guide[a]}..{guide[b]}')
+        matched.append(hits[0] if hits else None)
+    # Elevated spans and spans still crossing their source remain anchored.
+    # Pair the gaps in route order, never by nearest old water cell.
+    shifted = [n for n, (_, _, form, _) in enumerate(spans) if form == 'low' and n not in matched]
+    require(len(shifted) == matched.count(None), f'missing or extra crossing on path {section}')
+    if not shifted:
+        return
+    missing = iter(shifted)
+    order = [next(missing) if n is None else n for n in matched]
+    require(order == sorted(order), f'crossing order changed on path {section}')
+    for n, (a, b) in zip(order, reaches):
+        if n not in shifted:
+            continue
+        u, v, _, level = spans[n]
+        origin = {water[p] for p in guide[a:b+1]}
+        require(len(origin) == 1 and water[guide[a]][1] == level, f'ambiguous water reach on path {section}')
+        lo, hi = sorted((guide[u], guide[v]))
+        # At road-network the banks have not yet been attached. The later
+        # declarations include the owner and any extension of the approaches.
+        for phase in ('planned', 'confirmed'):
+            source = directory / f'{phase}-ground-bridges.tsv'
+            if not source.exists():
+                continue
+            owners = [(int(r['water']), int(r['level'])) for r in table(source)
+                      if all(x <= y <= z <= w for x, y, z, w in
+                             zip(point(r, 'first-'), lo, hi, point(r, 'last-')))]
+            require(owners == [water[guide[a]]], f'{phase} wrong water for path {section} at {lo}..{hi}')
 
 
 def check_pieces(directory, size, lines, kind, runs, expected, lower):
@@ -153,6 +440,16 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
             mounts[p] = (index, int(r['water']), z)
         if role == 'body' or role == 'deck':
             claims.add((index, role, p))
+    if (directory / 'network-nodes.tsv').exists():
+        for r in table(directory / 'network-nodes.tsv'):
+            if r['kind'] != 'node':
+                continue
+            p = point(r)
+            if r['role'] == 'body':
+                require(p not in bodies and inside(p, size), f'terminal collision at {p}')
+                bodies[p] = ('node', r['source'])
+            elif r['role'] == 'landing':
+                require(landings.setdefault(p, int(r['level'])) == int(r['level']), f'terminal landing conflict at {p}')
     require(not lower.intersection(bodies), 'a ground-level fixture blocks an underpass')
     for p, owner in bodies.items():
         require(p not in landings and p not in approaches and not (sockets.get(p, set())-{owner}),
@@ -161,6 +458,7 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
     water = {point(r): (int(r['region']), int(r['level'])) for r in table(wet)} if wet.exists() else {}
     require(bool(water) or not any(r['kind'] == 'low' or r['piers'] for r in pieces),
             'wet structure without a water region')
+    decks = defaultdict(list)
     posts = set()
     for n, item in enumerate(pieces):
         form, i = item['kind'], item['section']
@@ -173,6 +471,7 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
                     f'grade or junction has no matching landing on path {i} at {a}')
             continue
         path = lines[i]
+        decks[i].append((a, b, form, int(item['level'])))
         first, last = sorted((path[a], path[b]))
         axis = int(first[0] == last[0])
         end = int(item['exit'])
@@ -195,6 +494,9 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
         piers = list(map(int, item['piers'].split()))
         require(not piers or high and end >= 0, f'illegal supports on span {n}')
         if high:
+            footprint = {cell(j, lane) for j in range(length+1) for lane in (-1, 0, 1)}
+            require(not lower.intersection(footprint) or not water.keys() & footprint,
+                    f'water and an underpass share bridge {n}')
             previous = start
             for row in piers+[past]:
                 require(1 <= row-previous <= 29, f'unsupported span {n} at {previous}..{row-1}')
@@ -218,6 +520,10 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
                 p = cell(row, lane)
                 if inside(p, size):
                     require((n, 'deck' if high else 'body', p) in claims, f'missing lane at {p}')
+    # A water crossing can move along the original banks but cannot
+    # acquire a relay or be replaced wholesale by an extended road.
+    for i, guide in lines.items():
+        check_water_order(directory, i, guide, water, decks[i])
     require(posts == mounts.keys(), 'unattributed pier origins')
     require(expected == actual, f'interval and piece mismatch {expected-actual} / {actual-expected}')
     return Counter(r['kind'] for r in pieces) + Counter(piers=len(posts))
@@ -230,6 +536,102 @@ def bridge_claims(file, field):
             key = int(r[field])
             pieces[key][r['role'], point(r), int(r['level']), int(r['water'])] += 1
     return pieces
+
+
+def verify_grades(d, lines, pieces):
+    """The same physical landings must survive every junction cut."""
+    kinds = {r['section']: r['kind'] for r in table(d / 'network-path-sections.tsv')}
+    expected = Counter()
+    for p in pieces:
+        if p['kind'] != 'ramp':
+            continue
+        line = lines[p['section']]
+        a, b = line[int(p['first'])], line[int(p['last'])]
+        start, end = int(p['level']), int(p['end-level'])
+        high, low = (a, b) if start > end else (b, a)
+        lanes = 3 if kinds[p['section']] == 'highway' else 2
+        expected[min(start, end), lanes, *high, *low] += 1
+    actual = Counter()
+    f = d / 'required-ramps.txt'
+    if f.exists():
+        for row in f.read_text(encoding='utf-8-sig').splitlines()[1:]:
+            _, datum, _, _, *geometry = map(int, row.split())
+            actual[datum, *geometry] += 1
+    require(actual == expected, f'changed grade after road cuts, missing {expected-actual}, extra {actual-expected}')
+    return sum(actual.values())
+
+
+def check_head_faces(i, claims, a, b, level, exit_end, counts):
+    walls = {(role, p): (z, owner) for role, p, z, owner in claims if role.startswith('wall-')}
+    sockets = {p for role, p, z, owner in claims if role == 'socket'}
+    for end, (x, y) in enumerate((a, b)):
+        if end == exit_end:
+            continue
+        sign = 1 if end == 0 else -1
+        dx, dy = (0, sign) if a[0] == b[0] else (sign, 0)
+        def cell(t, side):
+            return x + t*dx + side*dy, y + t*dy + side*dx
+        upper = {walls.get(("wall-right", cell(0, j))) for j in range(-2, 3)}
+        lower = {walls.get(("wall-left", cell(1, j))) for j in range(-2, 3)}
+        require(upper == {(level, 0)} and len(lower) == 1 and None not in lower,
+                f'incomplete or mixed head at {(x, y)}')
+        z, owner = lower.pop()
+        require(z == level-4 and owner in (0, 1), f'wrong head base at {(x, y)}')
+        for j in (-3, 3):
+            require(cell(0, j) in sockets, f'missing cliff port at {cell(0, j)}')
+            sockets.remove(cell(0, j))
+            dry = ('socket-dry', cell(1, j), z, -1) in claims
+            require(dry == (owner == 0), f'wrong socket medium at {cell(1, j)}')
+        counts['wet-head' if owner else 'dry-head'] += 1
+    require(not sockets, f'spurious bridge sockets on span {i}')
+
+
+def independent_decks(d):
+    """Identify independent high wood spans by their own plan, before reading the placed fixtures."""
+    heads = defaultdict(list)
+    for r in table(d / 'planned-heads.tsv'):
+        heads[r['node']].append(r)
+    for span in table(d / 'planned-ground-bridges.tsv'):
+        node = span['node']
+        if span['purpose'] != 'optional' or node not in heads:
+            continue
+        def rows(name):
+            return [r for r in table(d / f'{name}.tsv') if r['node'] == node]
+        require(span['kind'] == 'trail' and rows('confirmed-ground-bridges') == [span],
+                f'undeclared or changed independent bridge {node}')
+        # Binding the same walls can renumber curves and stations.
+        def frames(records):
+            return Counter((point(r), r['tile'], r['datum'], r['frames'], point(r, 'entry-'),
+                            point(r, 'exit-')) for r in records)
+        require(len(heads[node]) == 2 and frames(heads[node]) == frames(rows('confirmed-heads')),
+                f'changed independent heads {node}')
+        a, b = sorted((point(span, 'first-'), point(span, 'last-')))
+        dx, dy = int(a[1] == b[1]), int(a[0] == b[0])
+        distance = b[0] - a[0] + b[1] - a[1]
+        level = int(span['level'])
+        require(dx + dy == 1 and distance > 3, f'bad independent axis {node}')
+        def cell(i, lane=0):
+            return a[0] + dx*i + dy*lane, a[1] + dy*i + dx*lane
+        require({frozenset((point(h, 'entry-'), point(h, 'exit-'))) for h in heads[node]}
+                == {frozenset((cell(i, -2), cell(i, 2))) for i in (0, distance)},
+                f'independent walls off axis {node}')
+        trips = rows('planned-ground-travel')
+        require(len(trips) == 1, f'missing independent travel {node}')
+        t, = trips
+        before, after = int(t['without']), int(t['with'])
+        require({point(t, 'from-'), point(t, 'to-')} == {cell(-1), cell(distance+1)}
+                and after == distance + 2 and ((t['result'] == 'connected' and before == -1)
+                or (t['result'] == 'shortened' and before-after >= 30)),
+                f'no independent bridge benefit {node}')
+        survey = [r for r in table(d / 'access-survey.tsv') if r['result'] == 'accepted'
+                  and r['request'] == span['section'] and r['enter'] == span['enter']]
+        require(len(survey) == 1 and int(survey[0]['with']) == after
+                and (int(survey[0]['without']) == -1 or int(survey[0]['without'])-after >= 30),
+                f'no accepted independent survey {node}')
+        deck = frozenset(cell(i, k) for i in range(2, distance-1) for k in (-1, 0, 1))
+        require(Counter((point(r), int(r['level'])) for r in rows('bridge-clearance'))
+                == Counter((p, level) for p in deck), f'wrong independent clearance {node}')
+        yield node, deck, a, b, level
 
 
 def verify_heads(directory, stages=()):
@@ -246,28 +648,7 @@ def verify_heads(directory, stages=()):
         line = lines[item['section']]
         a, b = sorted((line[int(item['first'])], line[int(item['last'])]))
         level = int(item['level'])
-        walls = {(role, p): (z, owner) for role, p, z, owner in claims if role.startswith('wall-')}
-        sockets = {p for role, p, z, owner in claims if role == 'socket'}
-        for end, (x, y) in enumerate((a, b)):
-            if end == int(item['exit']):
-                continue
-            sign = 1 if end == 0 else -1
-            dx, dy = (0, sign) if a[0] == b[0] else (sign, 0)
-            def cell(t, side):
-                return x + t*dx + side*dy, y + t*dy + side*dx
-            upper = {walls.get(("wall-right", cell(0, j))) for j in range(-2, 3)}
-            lower = {walls.get(("wall-left", cell(1, j))) for j in range(-2, 3)}
-            require(upper == {(level, 0)} and len(lower) == 1 and None not in lower,
-                    f'incomplete or mixed head at {(x, y)}')
-            z, owner = lower.pop()
-            require(z == level-4 and owner in (0, 1), f'wrong head base at {(x, y)}')
-            for j in (-3, 3):
-                require(cell(0, j) in sockets, f'missing cliff port at {cell(0, j)}')
-                sockets.remove(cell(0, j))
-                dry = ('socket-dry', cell(1, j), z, -1) in claims
-                require(dry == (owner == 0), f'wrong socket medium at {cell(1, j)}')
-            counts['wet-head' if owner else 'dry-head'] += 1
-        require(not sockets, f'spurious bridge sockets on span {i}')
+        check_head_faces(i, claims, a, b, level, int(item['exit']), counts)
     def elevated(claims):
         result = {}
         for rows in claims.values():
@@ -276,27 +657,49 @@ def verify_heads(directory, stages=()):
                 require(deck not in result, 'duplicated bridge footprint')
                 result[deck] = rows
         return result
-    for stage in stages:
-        after = bridge_claims(d / f'{stage}-fixtures.tsv', 'source')
-        require(elevated(before) == elevated(after), f'{stage} changed elevated bridge declarations')
+    if stages:
+        counts['confirmed-grades'] = verify_grades(d, lines, pieces)
+        expected = elevated(before)
+        extras = list(independent_decks(d))
+        if extras:
+            stages = dict.fromkeys(('road-structures', 'water-contacts', *stages, 'confirmed'))
+        for stage in stages:
+            actual = elevated(bridge_claims(d / f'{stage}-fixtures.tsv', 'source'))
+            if stage == 'road-structures':
+                for node, deck, a, b, level in extras:
+                    require(deck in actual and not any(deck & other for other in expected),
+                            f'absent or overlapping independent bridge {node}')
+                    claims = actual[deck]
+                    require(Counter((p, z) for role, p, z, w in claims.elements() if role == 'deck')
+                            == Counter((p, level) for p in deck), f'wrong independent deck {node}')
+                    check_head_faces(node, claims, a, b, level, -1, counts)
+                    expected[deck] = claims
+                    counts['independent-high'] += 1
+            require(expected == actual, f'{stage} changed elevated bridge declarations')
     return counts
 
 
-def verify(directory):
-    d = Path(directory)
+def check_network(d, stages=()):
+    """Replay the immutable station plan, including its original grid and water decisions."""
     state = (d / 'network-unfilled.state').read_bytes()
     require(state == (d / 'road-plan-unfilled.state').read_bytes(), 'terrain changed while planning intervals')
     size = tuple(map(int, state.split(b'\n', 1)[0].split()[:2]))
     require(size == (200, 200), 'wrong regression map size')
-    require(not table(d / 'fixed-plan-order.tsv') and not list(d.glob('*.yrm')), 'premature placement or output')
-    require(table(d / 'pipeline.tsv')[-1] == {'stage':'road-network', 'status':'done'}, 'wrong stopping stage')
     kind = {r['section']: r['kind'] for r in table(d / 'network-path-sections.tsv')}
     lines = guides(d, 'network')
-    shared = check_grid(d, lines, kind, 30)
+    check = check_retained_grid if (d / 'retained-links.tsv').exists() else check_grid
+    shared = check(d, lines, kind, 30)
     runs, expected = read_profile(d, lines)
     over, lower = check_crossings(d, lines, kind, shared, runs, expected)
     counts = check_pieces(d, size, lines, kind, runs, expected, lower)
-    return counts + verify_heads(d) + Counter(paths=len(lines), over=over, maps=1)
+    return counts + verify_heads(d, stages) + Counter(paths=len(lines), over=over, maps=1)
+
+
+def verify(directory):
+    d = Path(directory)
+    require(not table(d / 'fixed-plan-order.tsv') and not list(d.glob('*.yrm')), 'premature placement or output')
+    require(table(d / 'pipeline.tsv')[-1] == {'stage':'road-network', 'status':'done'}, 'wrong stopping stage')
+    return check_network(d)
 
 
 if __name__ == '__main__':

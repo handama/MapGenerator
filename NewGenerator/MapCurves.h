@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CurveArrangement.h"
 #include "GroundBridge.h"
 #include "ContourSolver.h"
 
@@ -15,6 +16,7 @@ struct MapCurves {
     PavingPlan& Accept(PavingPlan result);
 
     const Contour& Boundary(std::size_t id) const;
+    CurveArrangement Arrangement() const;
     void Connect(const RampPlan& plan,const PathBridges& spans,std::span<const WaterBridgePlacement> bridges);
 };
 }

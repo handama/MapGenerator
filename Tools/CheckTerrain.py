@@ -7,6 +7,7 @@ from pathlib import Path
 import argparse
 import base64
 import configparser
+import csv
 import json
 import struct
 import subprocess
@@ -167,7 +168,57 @@ def overlays(ini, section):
     return out
 
 
-def map_cells(path, *, include_bridge_repair_huts=False):
+def verified_dry_contacts(directory, cells):
+    """Only a committed return and both actual native subcells can attest a missing apron."""
+    log, frames = directory / "paving-local-exchanges.tsv", directory / "paving-owners.tsv"
+    if not log.is_file() or not frames.is_file():
+        return set()
+
+    def rows(file):
+        with file.open(encoding="utf-8-sig", newline="") as source:
+            yield from csv.DictReader(source, delimiter="\t")
+
+    pending = {}
+    evidence = []
+    try:
+        for edit in rows(log):
+            if edit["committed"] != "1":
+                continue
+            active, neighbor = edit["active"], edit["neighbor"]
+            depth, count, limit = (int(edit[k]) for k in ("depth", "ordinary", "limit"))
+            key = active, neighbor, depth, limit
+            if not 1 <= depth <= 5 or not 0 < count <= min(limit, int(edit["withdrawn"])):
+                return set()
+            if edit["outcome"] == "withdrawing":
+                if limit != max(15, 3 * count):
+                    return set()
+                pending[key] = pending.get(key, 0) + 1
+            elif edit["outcome"] == "reconnected":
+                if not pending.get(key) or int(edit["restored"]) <= 0 or int(edit["projected-edges"]) <= 0:
+                    return set()
+                pending[key] -= 1
+                for contact in edit.get("dry-contacts", "").split():
+                    x, y, a, b = map(int, contact.split(","))
+                    evidence.append(((x, y), (a, b), {active, neighbor}))
+            if sum(pending.values()) != int(edit["pending"]):
+                return set()
+        if not evidence or any(pending.values()):
+            return set()
+        actual = {}
+        for r in rows(frames):
+            p = int(r["x"]), int(r["y"])
+            if p in cells and cells[p][:2] == (int(r["tile"]), int(r["subTile"])):
+                actual[p] = r["structure"], r["contour"]
+        return {(bank, face) for bank, face, owners in evidence
+                if bank in actual and face in actual and actual[bank][0] == "shore"
+                and actual[face][0] == "cliff" and {actual[bank][1], actual[face][1]} == owners
+                and abs(bank[0] - face[0]) + abs(bank[1] - face[1]) == 1
+                and cells[bank][2] == cells[face][2]}
+    except (OSError, KeyError, ValueError, TypeError, csv.Error):
+        return set()
+
+
+def map_cells(path, *, include_bridge_repair_huts=False, apron_contacts=None):
     ini = configparser.ConfigParser(interpolation=None, strict=False)
     ini.read_string(path.read_bytes().decode("utf-8-sig", errors="replace"))
     _, _, width, height = map(int, ini["Map"]["Size"].split(","))
@@ -200,6 +251,8 @@ def map_cells(path, *, include_bridge_repair_huts=False):
         if (x, y) in cells:
             raise ValueError(f"duplicate map cell ({x},{y})")
         cells[x, y] = (0 if tile in (0xFFFF, 0xFFFFFFFF) else tile, sub, level)
+    if apron_contacts is not None:
+        apron_contacts.update(verified_dry_contacts(path.parent, cells))
     overlay = {}
     if ini.has_section('OverlayPack') and ini.has_section('OverlayDataPack'):
         types, frames = overlays(ini, 'OverlayPack'), overlays(ini, 'OverlayDataPack')
@@ -285,7 +338,8 @@ def main():
     if not exe.exists():
         parser.error("Run MapGenerator/Tools/BuildConnectionCheck.ps1 first")
     ini_dir = args.ini_dir or next(p for p in (root / "MapGenerator").iterdir() if (p / "temperatmd.ini").exists())
-    theater, text = (map_cells(args.map, include_bridge_repair_huts=True) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
+    aprons = set()
+    theater, text = (map_cells(args.map, include_bridge_repair_huts=True, apron_contacts=aprons) if args.map.suffix.lower() in (".map", ".yrm", ".mpr")
                      else (args.theater == "snow", args.map.read_text(encoding="utf-8-sig")))
     tile_dir = args.tile_dir or root / "Release/MapGenerator-master/Tile资源" / ("雪地" if theater else "温和")
     files = [p.resolve() for p in (args.map, args.report, args.repair_snapshot, args.contour_preview, args.cliff_direction_runs,
@@ -303,6 +357,10 @@ def main():
         snapshot = Path(temp) / "terrain.txt"
         snapshot.write_text(text, encoding="utf-8")
         command = [exe, ini_dir, tile_dir, args.ramp_dir, str(int(theater)), snapshot, args.report]
+        if aprons:
+            evidence = Path(temp) / "dry-contacts.txt"
+            evidence.write_text("".join(f"{x} {y} {a} {b}\n" for (x, y), (a, b) in sorted(aprons)), encoding="ascii")
+            command[1:1] = ["--dry-apron-contacts", evidence]
         if args.starting_routes:
             args.starting_routes.parent.mkdir(parents=True, exist_ok=True)
             command[1:1] = ["--starting-routes", args.starting_routes]

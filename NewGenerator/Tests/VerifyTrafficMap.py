@@ -11,9 +11,10 @@ from VerifyFixtureLayout import verify_layout, verify_bridge_width, verify_conne
 from VerifyGrid20 import check_requests
 from VerifyGridEnds import decoded_decks, trace_decoded_ends
 from VerifyGroundBridges import read_map
-from VerifyOpenPathEnds import bindings
+from VerifyOpenPathEnds import bindings, physical_size
+from VerifyRoadNetwork import inside
 from VerifyPavingExchanges import verify_exchanges
-from VerifyWater import check_sockets, contours, native_water_frames, shore_terminals, table, verify_shore_apron
+from VerifyWater import verified_dry_contacts, check_sockets, contours, native_water_frames, shore_terminals, table, verify_shore_apron
 
 
 def verify_landings(rows, fixed, filled, wet):
@@ -43,7 +44,7 @@ def wet_head_frames(ini, tiles):
     return frames
 
 
-def verify_heads(optional, painted, cells, wet, water_frames):
+def verify_heads(optional, painted, cells, wet, water_frames, size):
     planned = optional('planned-heads')
     fixed = optional('confirmed-heads')
     key = ('node', 'x', 'y', 'tile', 'datum', 'entry-x', 'entry-y', 'exit-x', 'exit-y')
@@ -54,7 +55,13 @@ def verify_heads(optional, painted, cells, wet, water_frames):
     for r in sockets:
         at = point(r)
         socket = int(r['socket-x']), int(r['socket-y'])
-        head, mate = painted[at], painted[socket]
+        head = painted[at]
+        if not inside(socket, size):
+            require(inside(at, size) and head['structure'] == 'head' and socket not in cells and
+                    abs(at[0] - socket[0]) + abs(at[1] - socket[1]) == 1,
+                    f'head missing its physical edge at {at}')
+            continue
+        mate = painted[socket]
         # Rim indices can change when two contours join. Compare the
         # two live owners, not a final index against an earlier snapshot.
         require(head['structure'] == 'head' and mate['contour'] == head['contour'] and
@@ -71,6 +78,8 @@ def verify_heads(optional, painted, cells, wet, water_frames):
         origin = int(r['first-x']), int(r['first-y'])
         dx, dy = int(r['first-x'] == r['last-x']), int(r['first-y'] == r['last-y'])
         points = deck.get(r['node'], [])
+        exits = [(int(r[f'{end}-x']), int(r[f'{end}-y'])) for end in ('first', 'last')
+                 if r[f'{end}-service'] == 'exit']
         for lane in (-1, 0, 1):
             # An elevated overlay represents a full row. Ground overlays
             # already name each visible cell on all three lanes.
@@ -78,6 +87,10 @@ def verify_heads(optional, painted, cells, wet, water_frames):
                 line = [(x + lane * dx, y + lane * dy) for x, y in points]
             else:
                 line = [(x, y) for x, y in points if (x - origin[0]) * dx + (y - origin[1]) * dy == lane]
+            # Test actual map membership at the physical exit. A missing
+            # overlay inside the map must never count as a clipped side lane.
+            if lane and any((x + lane * dx, y + lane * dy) not in cells for x, y in exits):
+                continue
             require(any(wet.get(p) == r['water'] and cells[p][:2] in water_frames for p in line),
                     f'lost channel below node {r["node"]}, lane {lane}, from {line[:1]}')
             tested[high] += 1
@@ -115,7 +128,40 @@ def check_paved_paths(directory, actual, optional):
     return len(retired)
 
 
-def check_fixed_order(directory, crossings):
+def retained_sites(directory, cells, pitch):
+    from VerifyRoadNetwork import check_network
+
+    require(pitch == 30 and (directory / 'retained-links.tsv').is_file(), 'expected retained grid 30')
+    counts = check_network(directory, ['road-structures', 'water-contacts', 'confirmed'])
+    def records(name):
+        path = directory / (name + '.tsv')
+        return table(path) if path.exists() else []
+
+    for suffix in ('nodes', 'guide', 'sections', 'ports', 'junctions', 'stops'):
+        require(records('network-path-' + suffix) == records('initial-path-' + suffix),
+                f'changed network {suffix} before binding')
+    fixed = {tuple(r.values()) for r in records('network-nodes')}
+    for phase in ('junction-sites', 'road-structures', 'water-contacts', 'confirmed'):
+        current = {tuple(r.values()) for r in records(phase + '-fixtures') if r['kind'] == 'node'}
+        require(fixed == current if phase == 'junction-sites' else fixed <= current,
+                f'changed retained node declaration in {phase}')
+    initial = set()
+    for kind in ('junctions', 'stops'):
+        original = records('initial-path-' + kind)
+        initial.update(r['node'] for r in original)
+        planned = records('planned-path-' + kind)
+        require({tuple(r.values()) for r in original} <= {tuple(r.values()) for r in planned}
+                and planned == records('confirmed-path-' + kind), f'missing or moved {kind}')
+        for row in planned:
+            require(cells[point(row)][:3] == tuple(int(row[k]) for k in ('tile', 'subtile', 'level')),
+                    f'wrong published {kind} cell at {point(row)}')
+    contacts = records('interval-junctions')
+    upper = {point(r) for r in contacts if r['upper']}
+    require(len(upper) == counts['over'], 'duplicate overpass')
+    return initial, {point(r) for r in contacts}, upper, counts['paths']
+
+
+def check_fixed_order(directory, crossings, initial_nodes=frozenset()):
     order = table(directory / 'fixed-plan-order.tsv')
     require([r['step'] for r in order] == ['junction-sites', 'road-structures', 'water-contacts'],
             'fixed structures planned out of order')
@@ -126,7 +172,8 @@ def check_fixed_order(directory, crossings):
     require(initial['open-drops'] == roads['open-drops'] == bound['waterfalls']
             and int(bound['open-drops']) == 0, 'open water drop lost or bound twice')
     for key in ('road-nodes', 'passages'):
-        require(int(initial[key]) == 0 and roads[key] == bound[key], f'changed {key} binding water contacts')
+        expected = len(initial_nodes) if key == 'road-nodes' else 0
+        require(int(initial[key]) == expected and roads[key] == bound[key], f'changed {key} binding water contacts')
 
     sites = table(directory / 'junction-sites.tsv')
     key = lambda r: (r['origin-x'], r['origin-y'])
@@ -134,8 +181,9 @@ def check_fixed_order(directory, crossings):
     require(set(centers.values()) == crossings and len(centers) == len(crossings),
             'missing or aliased initial grid site')
     nodes = table(directory / 'planned-path-junctions.tsv')
+    nodes = [r for r in nodes if r['node'] not in initial_nodes]
     used = {key(r) for r in nodes}
-    require(len(used) == int(roads['road-nodes']), 'untracked road node')
+    require(len(used) + len(initial_nodes) == int(roads['road-nodes']), 'untracked road node')
     proposed = {(key(r), r['cell-x'], r['cell-y']) for r in sites if r['part'] == 'body' and key(r) in used}
     require(proposed == {(key(r), r['x'], r['y']) for r in nodes}, 'planned junction moved or changed footprint')
     spans = directory / 'elevated-before-links.tsv'
@@ -143,15 +191,16 @@ def check_fixed_order(directory, crossings):
     def tip(row, prefix):
         return tuple(int(row[prefix + '-' + k]) for k in ('x', 'y'))
 
+    overpasses = {centers[key] for key in centers.keys() - used}
     for origin in centers.keys() - used:
         x, y = centers[origin]
         require(any(all(min(a, b) <= pos <= max(a, b)
                         for a, b, pos in zip(tip(r, 'first'), tip(r, 'last'), (x, y)))
                     for r in elevated), f'missing crossing or upper deck at {(x, y)}')
-    return 3 * int(bound['transitions']) + 6 * int(bound['waterfalls'])
+    return 3 * int(bound['transitions']) + 6 * int(bound['waterfalls']), overpasses
 
 
-def verify(directory, catalog, pitch, ini):
+def verify(directory, catalog, pitch, ini, *, retained=False):
     stages = table(directory / 'pipeline.tsv')
     done = [r['stage'] for r in stages if r['status'] == 'done']
     required = ('parameters', 'plan-guides', 'region-levels', 'road-plan', 'path-clearance',
@@ -160,16 +209,28 @@ def verify(directory, catalog, pitch, ini):
                 'readback-yrm', 'publish-yrm')
     require([s for s in done if s in required] == list(required), 'missing or unordered structural stages')
     axes, crossings = check_requests(directory, pitch)
-    expected_ports = check_fixed_order(directory, crossings)
-    verify_layout(directory)
-    require(verify_connections(directory, 'confirmed') == verify_connections(directory, 'paved'),
-            'paving moved a fixture mouth or reassigned an endpoint')
     artifact, = directory.glob('*.yrm')
     cells, overlays = read_map(directory, artifact=artifact)
+    initial, upper, routes = set(), set(), len(axes)
+    if retained:
+        initial, crossings, upper, routes = retained_sites(directory, cells, pitch)
+    expected_ports, decks_at_sites = check_fixed_order(directory, crossings, initial)
+    # A full uncut grid also has roads passing under elevated spans.
+    # Match the declared stations to actual decks before checking sites.
+    if not retained and (directory / 'interval-junctions.tsv').exists():
+        contacts = table(directory / 'interval-junctions.tsv')
+        upper = {point(r) for r in contacts if r['upper']}
+        require(len(contacts) == len(crossings) and {point(r) for r in contacts} == crossings,
+                'missing or duplicate uncut grid crossing')
+    require(decks_at_sites == upper, 'declared and physical overpasses differ')
+    verify_layout(directory, overpasses=decks_at_sites)
+    require(verify_connections(directory, 'confirmed') == verify_connections(directory, 'paved'),
+            'paving moved a fixture mouth or reassigned an endpoint')
     decks = decoded_decks(directory, cells, overlays, ini)
     verify_bridge_width(directory, decks)
-    ends = trace_decoded_ends(directory, cells, decks)
-    require(ends.get('ordinary', 0) + ends.get('bridge', 0) == len(axes) * 2, 'missing terminal')
+    ends = trace_decoded_ends(directory, cells, decks, retained=retained)
+    roles = ('ordinary', 'bridge', 'junction', 'stop') if retained else ('ordinary', 'bridge')
+    require(sum(ends.get(k, 0) for k in roles) == routes * 2, 'missing terminal')
     moved = bindings(directory)
 
     def optional(name):
@@ -196,7 +257,7 @@ def verify(directory, catalog, pitch, ini):
     ramps = ramp_ports(directory, 'confirmed')
     require(ramps == ramp_ports(directory, 'paving-draft') == ramp_ports(directory),
             'a ramp lost a directed port or changed its supporting rim during paving')
-    heads, channels, ground_channels = verify_heads(optional, painted, cells, owners_by_cell, catalog[0])
+    heads, channels, ground_channels = verify_heads(optional, painted, cells, owners_by_cell, catalog[0], physical_size(directory))
     landings = verify_landings(table(directory / 'path-clearance.tsv'), fixed, filled, wet)
     require(bool(wet) == ('water-plan' in done), 'water stage and actual water disagree')
     ports = [{k: int(v) for k, v in r.items()} for r in optional('junction-ports')]
@@ -205,7 +266,7 @@ def verify(directory, catalog, pitch, ini):
     require(len(ports) == expected_ports, 'water contact lost an arm after binding')
     check_sockets(directory, ports, actual, painted)
     _, shore, _, beach, _, _ = catalog
-    verify_shore_apron(filled, wet, painted, shore, beach, shore_terminals(ports))
+    verify_shore_apron(filled, wet, painted, shore, beach, shore_terminals(ports), evidence=verified_dry_contacts(directory, cells))
 
     report = json.loads((directory / 'audit.json').read_text('utf-8'))
     require(report['hard_errors'] == 0 and not any(r['hard'] for r in report['issues']), 'terrain hard errors')
@@ -221,13 +282,14 @@ if __name__ == '__main__':
     parser.add_argument('--ini', type=Path, required=True)
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--pitch', type=int, default=30)
+    parser.add_argument('--retained', action='store_true', help='verify water decisions, actual stops and every retained link')
     parser.add_argument('--require-depth', type=int, default=0)
     parser.add_argument('--require-pending', type=int, default=0)
     args = parser.parse_args()
     assets = native_water_frames(args.ini, args.tiles)
     assets[0].update(wet_head_frames(args.ini, args.tiles))
     for directory in args.stages:
-        result = verify(directory, assets, args.pitch, args.ini)
+        result = verify(directory, assets, args.pitch, args.ini, retained=args.retained)
         require(result['depth'] >= args.require_depth and result['simultaneous'] >= args.require_pending,
                 'sample did not exercise the requested withdrawals')
         print(directory, json.dumps(result), flush=True)

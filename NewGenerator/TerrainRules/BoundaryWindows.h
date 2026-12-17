@@ -27,8 +27,6 @@ struct BoundaryFrameClaim {
     const CliffFrame* frame=nullptr;
     std::size_t contour=0;
     int side=-1;
-    bool uniformApron=false;
-    BoundaryFamily family=BoundaryFamily::Cliff;
     const CliffShape* shape=nullptr;
     const Contour* settled=nullptr; // only the rim already owned by this native frame
 };
@@ -37,6 +35,7 @@ struct BoundaryFrames {
     std::map<Point,BoundaryFrameClaim> cells;
     std::vector<Point> pathOrder;
     std::array<CliffPort,2> terminals{};
+    std::array<std::vector<Point>,2> edgeFrames;
 };
 using BoundaryFrameLookup=std::function<BoundaryFrameClaim(Point)>;
 using BoundaryWindowCommit=std::function<bool(const NativeBoundaryChain&)>;
@@ -44,13 +43,27 @@ using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>
     const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
-    const BoundaryEdgeSupport& accepts);
+    const BoundaryEdgeSupport& accepts,const std::set<Point>& movable={});
 
+// Optional incidence for free guides. An end without a slide is fixed.
+// Movable vertices of another arc are yielded only when necessary.
+using BorderSlides=std::array<std::map<Point,RimEdge>,2>;
+struct GuideIncidence {
+    const std::set<Point>& movable;
+    const BorderSlides& slides;
+    // Each nested cycle and retained seam has its own winding.
+    // These points do not reserve cells or prescribe their surface.
+    std::vector<Point> witnesses;
+};
+
+// An editable neighbourhood exposes the unblocked ends of the guide
+// as movable splice points. Materialized chains retain their actual ends.
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
-    const std::set<Point>& retained);
+    const std::set<Point>& retained,const GuideIncidence* incident=nullptr);
 
-bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,Point at,int facing,int neighbor);
+bool OwnsBoundaryFrame(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at);
+bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at,int facing,int neighbor);
 
 // One record per native socket, including corner caps. Source stations
 // belong to the opening guide. Projection stations belong to the current art.
@@ -151,6 +164,6 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& d
 
 bool FitBoundaryWindows(const MapDomain& ground,const CliffRules& rules,
     const TerrainDraft& fixed,std::vector<Contour>& contours,std::vector<BoundaryPlacement>& placements,
-    std::span<const CurveConnection> connections,std::span<const Point> requiredApron,std::uint32_t seed,
+    std::uint32_t seed,
     const BoundaryWindowSearch& search,WalkConnectivity* walking);
 }

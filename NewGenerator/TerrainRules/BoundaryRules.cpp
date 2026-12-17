@@ -7,16 +7,6 @@
 
 namespace NewGenerator
 {
-bool CurveCrossings::Rejoined(const Contour& active,const CurveCrossing& line,
-    std::span<const RimEdge> incoming,std::span<const RimEdge> retained) const
-{
-    const auto touches=[&](const RimEdge& e) { return line.Touches(e); };
-    return std::ranges::any_of(incoming,touches) || std::ranges::any_of(retained,touches) ||
-        std::ranges::any_of(rims,[&](const Contour& other) {
-            return &other!=&active && other.waterRegion==line.owner && std::ranges::any_of(other.Edges(),touches);
-        });
-}
-
 double CurveWave::MultiplierAt(Point at) const
 {
     int nearest=sampleReach ? sampleReach*sampleReach+1 : std::numeric_limits<int>::max();

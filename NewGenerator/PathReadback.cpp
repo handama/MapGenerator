@@ -79,7 +79,6 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
     }
     std::map<CliffPort,const Instance*> sockets;
     for (const auto& [key,piece] : instances) {
-        if (!piece.shape->VisiblePorts(domain,piece.origin)) throw std::runtime_error("path socket outside the map");
         for (const auto port : piece.shape->ports)
             if (!sockets.emplace(At(port,piece.origin),&piece).second)
                 throw std::runtime_error("duplicate published path socket");
@@ -124,13 +123,13 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
     for (const auto* link : paths.AccessLinks()) if (link->passage.ports.empty())
         if (std::erase(spans,link->span)!=1) throw std::runtime_error("missing access crossing");
     if (!spans.empty()) throw std::runtime_error("unclaimed published bridge");
-    // A loose socket is an exit only when all lanes leave the map.
-    // Recover the terminal from the last visible center cell, independently
-    // of the demand. The demand may choose the traversal direction only.
+    // Derive open ends from the actual visible image. A clipped internal
+    // joint must still carry a visible section on both sides of the seam.
     std::map<CliffPort,PathEnd> ends;
     for (const auto& [socket,piece] : sockets) {
         if (const auto peer=sockets.find(Across(socket)); peer!=sockets.end()) {
-            if (piece->shape->family!=peer->second->shape->family || piece->datum!=peer->second->datum)
+            if (!VisibleCrossSection(domain,socket,piece->shape->portWidth)
+                || piece->shape->family!=peer->second->shape->family || piece->datum!=peer->second->datum)
                 throw std::runtime_error("incompatible published path seam");
             continue;
         }
@@ -141,8 +140,7 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
             mouths.erase(stop);
             continue;
         }
-        const auto lanes=CliffRules::Material(piece->shape->family)->lanes;
-        ends.emplace(socket,PathEnd::AtBoundary(domain,socket,lanes));
+        ends.emplace(socket,PathEnd::AtBoundary(domain,socket,*piece->shape,piece->origin));
     }
     if (!mouths.empty()) {
         const auto& missing=mouths.begin()->second.end;

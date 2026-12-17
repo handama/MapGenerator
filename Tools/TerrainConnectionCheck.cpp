@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -296,10 +296,11 @@ struct TerrainConnectionTool
     {
         const bool corpus = argc == 7 && std::wstring(argv[1]) == L"--corpus";
         if (corpus) { --argc; ++argv; }
-        std::filesystem::path contourPath, directionRuns, startingRoutes, highways;
+        std::filesystem::path contourPath, directionRuns, startingRoutes, highways, aprons;
         while (argc >= 3) {
             const std::wstring option = argv[1];
             if (option == L"--contour-paths") contourPath = argv[2];
+            else if (option == L"--dry-apron-contacts") aprons = argv[2];
             else if (option == L"--cliff-direction-runs") directionRuns = argv[2];
             else if (option == L"--starting-routes") startingRoutes = argv[2];
             else if (option == L"--highway-network") highways = argv[2];
@@ -385,7 +386,16 @@ struct TerrainConnectionTool
             scene.cells[at]=cell;
         }
         if (!wheelObstacles.empty()) scene.terrainObjects = std::make_shared<const std::set<MapGenConnections::XY>>(wheelObstacles);
-        auto result=MapGenConnections::Check(scene);
+        MapGenConnections::DryApronContacts contacts;
+        if (!aprons.empty()) {
+            std::ifstream records(aprons);
+            if (!records) return 2;
+            MapGenConnections::XY bank,face;
+            while (records >> bank.first >> bank.second >> face.first >> face.second)
+                contacts.emplace(bank,face);
+            if (!records.eof()) return 2;
+        }
+        auto result=MapGenConnections::CheckWithApronEvidence(scene,contacts);
         if (corpus) {
             MapGenConnections::WriteCorpusContours(std::cout,scene,result,theater!=0);
             return std::cout ? 0 : 2;

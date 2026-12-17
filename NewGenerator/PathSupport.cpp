@@ -18,12 +18,8 @@ void PathCurve::SetShoreStop(int end,const PathEnd& stop,int level)
     const auto socket=std::ranges::find(guide_,stop.socket.cell);
     if (socket==guide_.end()) throw std::runtime_error("shore terminal misses guide at ("+
         std::to_string(stop.socket.cell.x)+","+std::to_string(stop.socket.cell.y)+")");
-    if (intervals_.Size()) {
-        const int i=int(socket-guide_.begin());
-        intervals_=intervals_.Slice(end ? CurveCut{0,i} : CurveCut{i,int(guide_.size())-1});
-    }
-    if (end) guide_.erase(socket+1,guide_.end());
-    else guide_.erase(guide_.begin(),socket);
+    const auto i=std::size_t(socket-guide_.begin());
+    KeepGuide(end ? 0 : i,end ? i+1 : guide_.size());
     ends_[end]=stop;
     reasons_[end]="shore";
     if (end) finishLevel_=level;
@@ -33,13 +29,14 @@ void PathCurve::SetShoreStop(int end,const PathEnd& stop,int level)
 // Only automatic district goals are negotiable. Measure the consecutive
 // water run from the real terminal, never the length of the entire guide.
 void PathGraph::PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
-    const std::filesystem::path& directory)
+    const std::set<Point>& through,const std::filesystem::path& directory)
 {
     if (wet.empty()) return;
     std::ofstream log;
     for (const auto& [id,district] : districts_) for (int end : {0,1}) {
         auto& path=Part(id);
         const auto& tip=path.Ends()[end];
+        if (tip.fixed) continue;
         const auto inland=GridStep(tip.socket.facing^2);
         auto bank=tip.terminal;
         // An automatic highway can leave on the deck even if a dry
@@ -90,6 +87,10 @@ void PathGraph::PlanWaterExits(const HeightField& ground,const CurveRegionValues
             // land before the trail can stop. Do not demand a dry stop
             // on the opposite side of an intervening junction.
             int limit=end ? 0 : int(line.size())-1;
+            // A retained river link has no junction stamp. Its through
+            // demand still limits an optional stop at the map edge.
+            for (int i=0; i<int(line.size()); ++i) if (through.contains(line[i]))
+                limit=end ? std::max(limit,i) : std::min(limit,i);
             for (const auto& [ids,crossing] : sites_) {
                 if (ids.first!=path.source_ && ids.second!=path.source_) continue;
                 for (auto p : crossing.footprint) {
@@ -504,6 +505,11 @@ static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve
             continue;
         }
         const auto span=BridgeSpan::FromPath(path,a,domain);
+        // A bridge approach can be wider than the adjoining path.
+        // Carry the same physical landing through the region exchange.
+        const auto surface=[&](Point p){ return ReadBoundaryCell(domain,terrain.wet,p); };
+        const auto interfacePlan=span.Declaration(rules,domain,surface);
+        edit.Project(interfacePlan);
         if (!span.elevated) {
             std::vector<Point> crossing;
             for (int i=0; i<=span.Length(); ++i) {
@@ -515,20 +521,18 @@ static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve
             }
             edit.Passage(OccupiedOutline(domain,crossing),span.level,plan.Channel(a));
         } else {
-            const auto surface=[&](Point p){ return ReadBoundaryCell(domain,terrain.wet,p); };
-            // Only the directed through cuts exist on the intact road.
-            // Project the complete head envelope after splitting at the
-            // actual abutment, together with its lower crossing.
-            const auto interfacePlan=span.Declaration(rules,domain,surface);
-            edit.Project(interfacePlan);
+            // A wall joined to a water face carries that face across
+            // the frame. Otherwise only the seam is on the intact
+            // road. Clear the exposed shoulder after binding the head.
             for (const auto& wall : interfacePlan.walls) {
-                std::vector<Point> seam;
-                for (auto edge : wall.through) {
-                    seam.push_back(edge.high);
-                    seam.push_back(edge.Low());
-                }
                 const auto at=wall.source.high==line[a] ? a : cut.last;
-                edit.Wall({wall.source,wall.datum,span.level,plan.Channel(at),0},OccupiedOutline(domain,seam));
+                const int owner=plan.Channel(at);
+                auto frame=owner ? wall.outline : std::set<Point>{};
+                for (auto edge : wall.through) {
+                    frame.insert(edge.high);
+                    frame.insert(edge.Low());
+                }
+                edit.Wall({wall.source,wall.datum,span.level,owner,0},OccupiedOutline(domain,frame));
                 terrain.relayBanks.push_back(wall.source);
             }
         }
@@ -553,6 +557,11 @@ std::optional<TerrainPlan> PathGraph::PlanSupports(const TerrainPlan& landscape,
     GuideAvoidance edit(ground);
     for (const auto& [pair,site] : sites_) if (!site.upper)
         edit.Passage(OccupiedOutline(ground,site.footprint),site.level);
+    // A bound end no longer lies on the guide. Its original vertex
+    // still contributes its real body and mouths to the same edit.
+    std::map<int,std::vector<Point>> frames;
+    VisitNodeCells(FixedNodes(),[&](std::size_t,Point p,int z,bool) { frames[z].push_back(p); });
+    for (const auto& [z,frame] : frames) edit.FlatFixture(OccupiedOutline(ground,frame),z);
     for (const auto& path : sections_) if (path.AllowsSupport())
         FollowPath(edit,draft,path,rules);
     edit.Apply(draft);
@@ -560,8 +569,7 @@ std::optional<TerrainPlan> PathGraph::PlanSupports(const TerrainPlan& landscape,
         SaveContours(directory/"terraces.txt",draft.relief);
         SaveContours(directory/"open-shores.txt",draft.water.shores);
     }
-    for (const auto& w : draft.water.regions) if (!WaterBodyConnected(draft.levels,w))
-        throw std::runtime_error("lost water connection");
+    draft.water.CheckConnections(draft.levels,"lost water connection");
     const auto raw=DescribeRegionLevels(draft.regions,draft.levels);
     draft.relief=BindRegionGuides(draft.levels,draft.water,raw,draft.sourceBanks);
     if (!directory.empty()) {

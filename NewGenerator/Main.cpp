@@ -266,7 +266,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         !water.regions.empty(),settings.density>0 || importedRegions.size()>1,materials);
     recordTime(stage);
     originalBanks=water.shores;
-    water.openContacts=generateGuides && !water.regions.empty();
+    water.openContacts=generateGuides && (!water.regions.empty() || materials.highway || materials.trail);
     stage="plan-waterfalls";
     auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed,
         [&](int outward){return FixedAxisSpace(ground,density,rules,water,outward);})
@@ -291,7 +291,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (snapshots && !water.junctions.empty()) {
         SaveContours(settings.stages/"original-relief.txt",originalRelief);
         SaveWaterPlan(settings.stages,water);
-        SaveJunctions(settings.stages,water.junctions);
+        SaveJunctions(settings.stages,ground,water.junctions);
     }
     if (snapshots) SaveContours(settings.stages/"raw-guides.txt",sourceGuides);
     record(stage);
@@ -379,6 +379,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     // Keep the original terrain draw. Only the later adjustment of
     // structural supports can depart from area and macro shape targets.
     water.enforceDesignTargets=!settings.geometryOnly;
+    water.requireContinuity=!settings.geometryOnly;
     wet=DescribeWaterOwners(ground,water);
     if (snapshots && !wet.empty()) SaveWaterSurface(settings.stages/"planned-water.tsv",ground,wet);
     record(stage);
@@ -426,8 +427,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             fixtures<<name<<'\t'<<path->FixedNodes().size()<<'\t'<<pendingPassages.size()<<'\t'<<state.drops.size()
                 <<'\t'<<state.junctions.size()-turns<<'\t'<<turns<<'\t'<<state.junctionOwner.size()<<std::endl;
         };
+        const auto through=path->RetainGridLinks(ground,wet,water,rules,settings.stages);
         path->PlanJunctionSites(ground,rules.PathFixtures(),settings.stages);
-        if (joint) path->PlanWaterExits(ground,wet,rules,settings.stages);
+        if (joint) {
+            path->PlanWaterExits(ground,wet,rules,through,settings.stages);
+            path->DeclareNodes(ground);
+        }
         path->PlanIntervals(landscape,rules,settings.stages,settings.seed);
         path->CheckRoadSpace(landscape,rules,settings.stages);
         requireUnfilled();
@@ -586,12 +591,19 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     ConfirmRampBindings(ground,contours,plan.ramps,water.GuideLocks(ground));
     BindJunctions(ground,water.junctions,contours,water.shores);
     curves.Connect(plan,pathBridges,bridges);
-    if (snapshots) ground.fixtures.SaveLinks(settings.stages,"confirmed");
+    {
+        const auto faces=curves.Arrangement();
+        if (snapshots) {
+            ground.fixtures.SaveLinks(settings.stages,"confirmed");
+            faces.Save(settings.stages/"confirmed-boundary-sides.tsv");
+        }
+        if (const auto why=faces.CheckSides()) throw std::runtime_error(why.Describe());
+    }
     if (snapshots) {
         SaveLevelView(settings.stages/"height.state",ground);
         SaveContours(settings.stages/"confirmed-contours.txt",contours);
         SaveRamps(settings.stages/"confirmed-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
-        if (!water.junctions.empty()) SaveJunctions(settings.stages,water.junctions);
+        if (!water.junctions.empty()) SaveJunctions(settings.stages,ground,water.junctions);
         if (!bridges.empty() || !water.junctions.empty() || ((hasDecks || !pathClearance.empty()) && !wet.empty())) {
             SaveContours(settings.stages/"confirmed-shore-guides.txt",water.shores);
             SaveWaterSurface(settings.stages/"confirmed-water.tsv",ground,wet);
@@ -623,12 +635,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     const bool hasPathFixtures=path && path->HasFixtures();
     auto terrain=StageKeyTerrain(ground,plan.ramps,bridges,water.junctions,hasPathFixtures ? &*path : nullptr,pathBridges.heads,0,pathBridges.piers);
     const auto decks=StageGroundBridges(pathBridges,ground,terrain.overhead,terrain.viewCeiling,settings.stages);
-    for (const auto& bridge : pathBridges.spans) for (int owner : bridge.waters) {
-        const auto& span=bridge.span;
-        for (int lane=-1; lane<=1; ++lane)
-            terrain.crossings.push_back({std::size_t(owner),BoundaryProfile::LeftLayer,
-                span.At(span.DeckFirst(),lane),span.At(span.DeckPast()-1,lane)});
-    }
+    terrain.crossings=ground.fixtures.All().crossings;
     for (const auto& bridge : pathBridges.spans) for (int row : {0,bridge.span.Length()}) {
         if (bridge.span.Open(row) || bridge.Direct(row)) continue;
         const auto landing=bridge.span.Landing(row);
@@ -682,7 +689,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
                 terrain.excludesApron[i]=TerrainDraft::ApronConflict::Face;
         }
     }
+    if (path) ReserveNativeContacts(ground,rules,terrain,*path);
     auto native=SolveContours(ground,contours,rules,plan,bridges,terrain,water,wet,settings.wave,settings.seed,settings.stages);
+    {
+        const CurveArrangement connected(ground,native.contours,water.BoundarySeams());
+        if (snapshots) connected.Save(settings.stages/"paved-boundary-sides.tsv");
+        if (auto why=connected.CheckEnclosures(curves.Arrangement(),{})) throw std::runtime_error(why.Describe());
+    }
     record(stage);
 
     stage="fill-structure-surface";
@@ -712,6 +725,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         }
     };
     applyDecks(decks);
+    const auto finishBeach=[&]() {
+        FinishBeachWidths(ground,rules,paving.beach,mapCells);
+        if (snapshots && !paving.wet.empty()) SaveBeachWidths(settings.stages/"beach-widths.tsv",paving.beach);
+    };
+    if (!path || path->Sections().empty()) finishBeach();
     if (snapshots) {
         SaveMapState(settings.stages/"cliffs.state",ground,mapCells);
         SaveContours(settings.stages/"contours.txt",paving.contours);
@@ -741,9 +759,6 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             const auto [windows,line,circle]=MeasureCurveSimplicity(paving.contours[id]);
             profile << id << '\t' << windows << '\t' << line << '\t' << circle << '\n';
         }
-        if (!paving.wet.empty()) {
-            SaveBeachWidths(settings.stages/"beach-widths.tsv",paving.beach);
-        }
     }
     record(stage);
 
@@ -754,9 +769,9 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             for (const auto& [offset,level] : ramp.shape->treadClearance)
                 terrain.clearLandings[ground.Index(ramp.origin+offset)]=false;
         for (const auto& [p,frame] : decks) if (MapGenBridgeTiles::Low(frame.type)) terrain.clearLandings[ground.Index(p)]=true;
-        const auto margins=ReserveShoreContacts(ground,rules,paving,mapCells,terrain);
+        ReserveShoreContacts(ground,rules,paving,mapCells,terrain);
         path->RecordPaving(PavePaths(ground,rules,terrain,*path,mapCells,settings.seed,settings.stages));
-        for (auto i : margins) terrain.clearLandings[i]=false;
+        finishBeach();
         record(stage);
     } else if (path) record(stage,"skipped");
     if (path && snapshots) SaveMapState(settings.stages/"roads.state",ground,mapCells);
@@ -781,7 +796,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         const auto before=pathBridges.spans.size(),first=path->Sections().size();
         const auto extra=snapshots ? settings.stages/"supplement" : fs::path{};
         if (snapshots) fs::create_directories(extra);
-        path->PlanSupplement(LocalWalkGraph(ground,walkable,paving.ramps),mapCells,paving.wet,
+        path->PlanSupplement(ground,LocalWalkGraph(ground,walkable,paving.ramps),mapCells,paving.wet,
             terrain.clearLandings,paving.contours,pathBridges,rules,extra);
         if (snapshots) {
             pathBridges.Save(extra/"planned-ground-bridges.tsv");
@@ -790,10 +805,6 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         }
         const bool arms=first<path->Sections().size();
         if (before<pathBridges.spans.size()) {
-            pathBridges.Declare(ground,rules,[&](Point p) {
-                const auto i=ground.Index(p);
-                return BoundarySurfaceCell{mapCells[i].elevation,paving.wet[i]};
-            },before);
             if (arms) path->DeclareNodes(ground);
             curves.Connect(plan,pathBridges,bridges);
             if (snapshots) {

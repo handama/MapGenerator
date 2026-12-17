@@ -278,21 +278,18 @@ void PathGraph::RecordPaving(std::span<const PathSection> sections)
     }
 }
 
-PathEnd PathEnd::AtBoundary(const MapDomain& domain,CliffPort socket,int lanes)
+PathEnd PathEnd::AtBoundary(const MapDomain& domain,CliffPort socket,const CliffShape& shape,Point origin)
 {
-    // The outermost cross section can be clipped. Never promote a loose
-    // interior seam, or a strip whose centerline never touched the map.
-    const auto next=Across(socket);
-    VisitCrossSection(next.cell,GridStep(next.facing),lanes,[&](Point at) {
-        if (domain.Contains(at)) throw std::runtime_error("unconnected path lane at ("+
-            std::to_string(at.x)+","+std::to_string(at.y)+")");
-    });
-    auto terminal=socket.cell;
-    for (int i=0; i<lanes/2 && !domain.Contains(terminal); ++i)
-        terminal=terminal+GridStep(socket.facing^2);
-    if (!domain.Contains(terminal) || !VisibleCrossSection(domain,socket,lanes))
-        throw std::runtime_error("missing center cell at published exit");
-    return {terminal,socket};
+    const auto hit=shape.EdgeContact(domain.Bounds(),origin,socket.cell);
+    if (!hit) throw std::runtime_error("unconnected path socket at ("+
+        std::to_string(socket.cell.x)+","+std::to_string(socket.cell.y)+")");
+    // Keep the center cell for a clipped multi-lane exit when it exists.
+    auto center=socket.cell;
+    for (int i=0; i<shape.portWidth/2 && !domain.Contains(center); ++i)
+        center=center+GridStep(socket.facing^2);
+    if (domain.Bounds().PerimeterCell(center) &&
+        std::ranges::find(shape.frames,center-origin,&CliffFrame::offset)!=shape.frames.end()) return {center,socket};
+    return {*hit,socket};
 }
 
 PathEnd PathEnd::ToBoundary(const MapDomain& domain,Point start,int facing,int lanes)

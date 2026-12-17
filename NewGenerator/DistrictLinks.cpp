@@ -1,6 +1,7 @@
 #include "PathCurve.h"
 #include "CurveConnections.h"
 #include "GroundBridge.h"
+#include <algorithm>
 
 #include <cmath>
 #include <fstream>
@@ -37,6 +38,331 @@ void VisitGridAxes(const MapDomain& domain,const PathDensity& density,Visit visi
         }
     }
 }
+int ChannelAt(Point p,const MapDomain& map,const CurveRegionValues& wet,const WaterPlan& water)
+{
+    if (!map.Contains(p)) return 0;
+    const int id=wet[map.Index(p)];
+    if (!id) return 0;
+    const auto& body=water.regions[id-1];
+    return body.bankWidths.empty() || Covers(body.lakeBasins,p) || Covers(body.seaBasins,p) ? 0 : id;
+}
+
+// Decide on original guide intersections, before either structure
+// selection or road cuts. An interval crossing a basin between two
+// dry nodes remains a complete link, including its water crossings.
+struct AxisLine {
+    std::span<const Point> guide;
+    bool highway;
+    std::size_t source;
+    std::map<int,int> contacts{};
+    int Axis() const { return guide.front().x!=guide.back().x; }
+    void Declare(FixedSpace& space,const MapDomain& domain,const CurveRegionValues& wet,
+        const CliffRules& rules,int station) const {
+        const auto step=Direction[Axis()^2],p=guide[station];
+        if (BridgeSpan::DeclareCrossing(space,domain,wet,p,step)) return;
+        const auto& profile=highway ? CliffRules::Highway() : CliffRules::Trail();
+        for (auto offset : rules.CrossSection(profile.family,step))
+            if (domain.Contains(p+offset)) space.Occupy(p+offset);
+    }
+};
+
+// Test only the shared fall line and its two banks. A side lane
+// consuming part of the lip need not lose a link if a native mouth
+// still fits on a continuous part of the original line.
+std::optional<int> CoveredDrop(const AxisLine& line,int first,int last,const MapDomain& map,
+    const CurveRegionValues& wet,const CliffRules& rules,std::span<const RimEdge> lip)
+{
+    if (lip.empty()) return {};
+    const auto start=line.guide[first],step=line.guide[first+1]-start;
+    const auto hit=[&](Point p) {
+        const auto offset=p-start;
+        const int at=first+step.x*offset.x+step.y*offset.y;
+        if (at<first || at>last) return -1;
+        FixedSpace row;
+        line.Declare(row,map,wet,rules,at);
+        return row.body.contains(p) ? at : -1;
+    };
+    const auto origin=*std::ranges::min_element(lip,{},[](auto e){return e.high.x+e.high.y;});
+    const auto along=origin.outward%2 ? Point{0,1} : Point{1,0};
+    int width=0,room=0;
+    std::optional<int> contact;
+    auto p=origin.high-along;
+    for (int i=-1; i<=int(lip.size()); ++i,p=p+along) {
+        const int at=std::max(hit(p),hit(p+Direction[origin.outward]));
+        if (at<0) room=std::max(room,++width);
+        else {
+            width=0;
+            if (i>=0 && i<int(lip.size())) contact=at;
+        }
+    }
+    if (contact) for (const auto& shape : rules.Waterfalls())
+        if (shape.direction==origin.outward && shape.width<=room) return {};
+    return contact;
+}
+
+struct WaterContact {
+    Point at,sample;
+    int owner;
+    bool river;
+    std::array<int,2> line;
+    std::set<Point> footprint;
+    int through=-1;
+};
+
+using JunctionFootprint=std::function<std::set<Point>(std::size_t,std::size_t,Point,int)>;
+
+// If the actual mouth and its bank consume the complete crossing,
+// the two axes compete for that water even with a dry centre.
+Point CrossingSample(Point at,const std::set<Point>& footprint,const auto& waterAt,
+    const HeightField& map,const WaterPlan& water)
+{
+    for (auto step : Direction) {
+        Point p=at+step;
+        while (footprint.contains(p) && !waterAt(p)) p=p+step;
+        if (!footprint.contains(p)) continue;
+        const auto first=p;
+        while (footprint.contains(p) && waterAt(p)) p=p+step;
+        // From a raised bank the abutment occupies the rows before
+        // the first overlay. Descending to a low bridge takes more.
+        if (map.Level(at)>water.regions[waterAt(first)-1].level)
+            for (int j=0; j<BridgeSpan::HeadDepth && waterAt(p); ++j) p=p+step;
+        if (!waterAt(p)) return first;
+    }
+    return at;
+}
+
+struct GridLink {
+    int line;
+    CurveCut cut;
+    int width=0,preferred=0;
+    std::vector<int> crossings{};
+};
+
+// An open deck must still attach to a complete bank. Use the
+// physical outlet and the last row of the actual mouth.
+bool OpenBankFits(std::span<const Point> guide,int end,int junction,const WaterContact& site,
+    const MapDomain& map,const auto& waterAt,int& landing)
+{
+    const int sign=end>junction ? 1 : -1;
+    while (end!=junction && !map.Contains(guide[end])) end-=sign;
+    if (!waterAt(guide[end])) return true;
+    landing=junction;
+    while (landing!=end && site.footprint.contains(guide[landing+sign])) landing+=sign;
+    if (landing==end) return false;
+    const auto d=guide[landing+sign]-guide[landing];
+    return std::abs(end-landing)>BridgeSpan::HeadDepth || BridgeSpan::LowBankFits(map,guide[landing],d);
+}
+
+std::set<const GridLink*> SelectGridArms(std::span<const AxisLine> axes,std::span<const GridLink> links,
+    std::span<WaterContact> sites,const HeightField& map,const CurveRegionValues& wet,
+    const WaterPlan& water,const JunctionFootprint& landing)
+{
+    const auto waterAt=[&](Point p){return map.Contains(p) ? wet[map.Index(p)] : 0;};
+    std::vector<std::set<const GridLink*>> incident(sites.size());
+    const auto ends=[&](const GridLink& link,const auto& visit) {
+        const auto& contacts=axes[link.line].contacts;
+        for (const int end : {link.cut.first,link.cut.last})
+            if (auto it=contacts.find(end);it!=contacts.end()) visit(it->second);
+    };
+    std::set<const GridLink*> retained;
+    for (const auto& link : links) {
+        if (std::ranges::any_of(link.crossings,[&](int id){return sites[id].through>=0;})) continue;
+        for (int id : link.crossings) sites[id].through=axes[link.line].Axis();
+        retained.insert(&link);
+        ends(link,[&](int id){incident[id].insert(&link);});
+    }
+    // A lost arm changes the native junction and therefore the length
+    // of the crossing it consumes. Follow only the affected endpoints.
+    // Each site can lose its third arm just once.
+    std::set<int> branches;
+    if (landing) for (int id=0; id<int(sites.size()); ++id)
+        if (incident[id].size()==3) branches.insert(id);
+    while (!branches.empty()) {
+        const auto id=*branches.begin();
+        branches.erase(branches.begin());
+        auto& site=sites[id];
+        const auto arms=incident[id];
+        if (arms.size()!=3) continue;
+        const int trunk=std::ranges::count(arms,site.line[1],&GridLink::line)==2;
+        const auto& main=axes[site.line[trunk]];
+        const auto& side=axes[site.line[1-trunk]];
+        const auto* arm=*std::ranges::find(arms,site.line[1-trunk],&GridLink::line);
+        const auto sign=side.guide[arm->cut.first]==site.at ? 1 : -1;
+        auto footprint=landing(main.source,side.source,site.at,sign);
+        const auto sample=CrossingSample(site.at,footprint,waterAt,map,water);
+        if (sample==site.at) continue;
+        // Keep the original decision witness unless this contact has
+        // actually acquired a different crossing in the retained graph.
+        site.footprint=std::move(footprint);
+        site.sample=sample;
+        site.owner=waterAt(sample);
+        site.river=ChannelAt(site.sample,map,wet,water)!=0;
+        if (site.river) site.through=trunk;
+        // A water contact cannot terminate an axis. Remove a whole
+        // link up to the next dry vertex, even across other wet sites.
+        std::vector<const GridLink*> remove{arm};
+        if (!site.river) remove.assign(arms.begin(),arms.end());
+        while (!remove.empty()) {
+            const auto* lost=remove.back();
+            remove.pop_back();
+            if (!retained.erase(lost)) continue;
+            for (int k : lost->crossings) sites[k].through=-1;
+            ends(*lost,[&](int k) {
+                incident[k].erase(lost);
+                if (incident[k].size()==3) branches.insert(k);
+                if (sites[k].through==axes[lost->line].Axis()) {
+                    sites[k].through=-1;
+                    remove.insert(remove.end(),incident[k].begin(),incident[k].end());
+                }
+            });
+        }
+    }
+    return retained;
+}
+
+std::vector<std::vector<CurveCut>> SelectLinks(std::span<AxisLine> axes,const HeightField& map,
+    const CurveRegionValues& wet,const WaterPlan& water,const CliffRules& rules,
+    const std::filesystem::path& directory={},
+    std::set<Point>* through=nullptr,const JunctionFootprint& landing={})
+{
+    const auto waterAt=[&](Point p){return map.Contains(p) ? wet[map.Index(p)] : 0;};
+    std::vector<WaterContact> sites;
+    for (int i=0; i<int(axes.size()); ++i) for (int j=0; j<i; ++j) {
+        if (axes[i].Axis()==axes[j].Axis()) continue;
+        const int a=axes[i].Axis() ? j : i,b=axes[i].Axis() ? i : j;
+        const auto u=axes[a].guide,v=axes[b].guide;
+        const Point at{u.front().x,v.front().y};
+        if (!map.Contains(at)) continue;
+        const auto x=std::ranges::find(u,at),y=std::ranges::find(v,at);
+        if (x==u.end() || y==v.end() || x==u.begin() || y==v.begin() || x+1==u.end() || y+1==v.end()) continue;
+        const int key=int(sites.size());
+        axes[a].contacts.emplace(int(x-u.begin()),key);
+        axes[b].contacts.emplace(int(y-v.begin()),key);
+        std::set<Point> footprint;
+        if (!waterAt(at) && landing) footprint=landing(axes[a].source,axes[b].source,at,0);
+        const auto sample=CrossingSample(at,footprint,waterAt,map,water);
+        sites.push_back({at,sample,waterAt(sample),ChannelAt(sample,map,wet,water)!=0,{a,b},std::move(footprint)});
+    }
+
+    std::ofstream declined;
+    if (!directory.empty()) {
+        declined.open(directory/"declined-links.tsv");
+        declined<<"original\tfirst\tlast\treason\tstation\n";
+    }
+    std::vector<std::vector<RimEdge>> drops;
+    for (auto [upper,lower] : water.drops) drops.push_back(water.DropLine(upper,lower));
+    // Decide a whole link between two dry nodes at once. A bridge
+    // cannot change levels partway across an uninterrupted channel.
+    std::vector<GridLink> links;
+    for (int i=0; i<int(axes.size()); ++i) {
+        const auto& line=axes[i];
+        const auto guide=line.guide;
+        const int end=int(guide.size())-1;
+        GridLink link{i,{0,0}};
+        const auto finish=[&](int last) {
+            link.cut.last=last;
+            const int start=link.cut.first;
+            if (start==last || std::ranges::any_of(link.crossings,[&](int id){return !sites[id].river;})) return;
+            const auto refuse=[&](const char* reason,int at) {
+                if (declined.is_open()) declined<<line.source<<'\t'<<start<<'\t'<<last<<'\t'<<reason<<'\t'<<at<<'\n';
+            };
+            int prev=0;
+            for (int j=start; j<=last; ++j) {
+                const int owner=waterAt(guide[j]);
+                if (prev && owner && water.regions[prev-1].level!=water.regions[owner-1].level)
+                    return refuse("drop",j);
+                prev=owner;
+            }
+            for (const auto& lip : drops)
+                if (auto at=CoveredDrop(line,start,last,map,wet,rules,lip)) return refuse("drop-lane",*at);
+            if (landing && ((start==0)!=(last==end))) {
+                const int at=start ? start : last;
+                int seat;
+                if (!OpenBankFits(guide,start ? end : 0,at,sites[line.contacts.at(at)],map,waterAt,seat))
+                    return refuse("outlet",seat);
+            }
+            links.push_back(std::move(link));
+        };
+        for (const auto& [station,id] : line.contacts) {
+            const auto& node=sites[id];
+            if (!node.owner) {
+                finish(station);
+                link={i,{station,station}};
+                continue;
+            }
+            link.crossings.push_back(id);
+            if (line.highway && !axes[node.line[1-line.Axis()]].highway) ++link.preferred;
+            if (node.river) for (int sign : {-1,1})
+                for (int j=station+sign; j>=0 && j<int(guide.size())
+                    && ChannelAt(guide[j],map,wet,water)==node.owner; j+=sign) ++link.width;
+        }
+        finish(end);
+    }
+    // The uninterrupted highway wins. Among its peers prefer the
+    // link that serves more mixed contacts, then the shorter crossing.
+    std::ranges::stable_sort(links,{},[&](const GridLink& link) {
+        const auto& line=axes[link.line];
+        return std::tuple{!line.highway,-link.preferred,link.width,line.Axis()};
+    });
+    const auto retained=SelectGridArms(axes,links,sites,map,wet,water,landing);
+    std::vector<std::vector<CurveCut>> result(axes.size());
+    for (const auto* link : retained) result[link->line].push_back(link->cut);
+    for (auto& pieces : result) {
+        std::ranges::sort(pieces,{},&CurveCut::first);
+        std::size_t size=0;
+        for (auto cut : pieces) {
+            if (size && pieces[size-1].last==cut.first) pieces[size-1].last=cut.last;
+            else pieces[size++]=cut;
+        }
+        pieces.resize(size);
+    }
+    std::ofstream log,claims;
+    if (!directory.empty()) {
+        log.open(directory/"water-nodes.tsv");
+        log<<"x\ty\towner\twater\ty-axis\tx-axis\tkept\tsample-x\tsample-y\n";
+        claims.open(directory/"requested-mouths.tsv");
+        claims<<"x\ty\tcell-x\tcell-y\n";
+    }
+    for (const auto& site : sites) {
+        if (through && site.through>=0) through->insert(site.at);
+        if (!log.is_open()) continue;
+        log<<site.at.x<<'\t'<<site.at.y<<'\t'<<site.owner<<'\t'
+            <<(!site.owner ? "dry" : site.river ? "river" : "basin")<<'\t'<<axes[site.line[0]].source<<'\t'<<axes[site.line[1]].source
+            <<'\t'<<(!site.owner ? "both" : site.through<0 ? "none" : site.through ? "x" : "y")
+            <<'\t'<<site.sample.x<<'\t'<<site.sample.y<<'\n';
+        for (auto p : site.footprint)
+            claims<<site.at.x<<'\t'<<site.at.y<<'\t'<<p.x<<'\t'<<p.y<<'\n';
+    }
+    return result;
+}
+
+}
+
+std::set<Point> PathGraph::RetainGridLinks(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
+    const CliffRules& rules,const std::filesystem::path& directory)
+{
+    std::set<Point> through;
+    std::vector<AxisLine> axes;
+    for (const auto& [id,link] : districts_) if (link.straight) {
+        const auto& path=Part(id);
+        axes.push_back({path.Guide(),path.Profile().family==BoundaryFamily::Highway,id});
+    }
+    if (axes.size()>=2 && !water.regions.empty()) {
+        const auto landing=[&](std::size_t i,std::size_t j,Point at,int sign) {
+            if (sign) return BranchFootprint(domain,rules,i,j,at,sign);
+            auto site=ContactOf(Part(i),Part(j),rules.PathFixtures());
+            return site ? std::move(site->footprint) : std::set<Point>{};
+        };
+        const auto cuts=SelectLinks(axes,domain,wet,water,rules,directory,&through,landing);
+        std::map<std::size_t,std::vector<CurveCut>> changes;
+        for (std::size_t i=0; i<axes.size(); ++i) {
+            const auto& pieces=cuts[i];
+            if (pieces.size()!=1 || pieces.front().first || pieces.front().last+1!=int(axes[i].guide.size()))
+                changes.emplace(axes[i].source,pieces);
+        }
+        if (!changes.empty()) RetainLinks(domain,rules,changes,directory);
+    }
+    return through;
 }
 
 FixedSpace FixedAxisSpace(const HeightField& domain,const PathDensity& density,const CliffRules& rules,
@@ -45,7 +371,17 @@ FixedSpace FixedAxisSpace(const HeightField& domain,const PathDensity& density,c
     FixedSpace space;
     if (!density.gridPitch || water.regions.empty()) return space;
     const auto wet=DescribeWaterOwners(domain,water);
+    std::vector<std::vector<Point>> guides;
+    std::vector<AxisLine> axes;
     VisitGridAxes(domain,density,[&](int axis,int t,int first,int last,const PathProfile& profile) {
+        auto& line=guides.emplace_back();
+        for (int i=first; i<=last; ++i) line.push_back(axis ? Point{i,t} : Point{t,i});
+        axes.push_back({line,profile.family==BoundaryFamily::Highway,axes.size()});
+    });
+    const auto links=SelectLinks(axes,domain,wet,water,rules);
+    for (std::size_t k=0; k<axes.size(); ++k) {
+        const int axis=axes[k].Axis();
+        const auto& profile=axes[k].highway ? CliffRules::Highway() : CliffRules::Trail();
         // A transverse wall moves along the axis. Its approach is the
         // lateral projection of the actual grade, independent of where
         // the wall is seated. No longitudinal interval is locked.
@@ -57,18 +393,15 @@ FixedSpace FixedAxisSpace(const HeightField& domain,const PathDensity& density,c
                 across.insert(axis ? offset.y : offset.x);
             }
         }
-        const auto step=Direction[axis^2];
-        const auto offsets=rules.CrossSection(profile.family,step);
-        for (int i=first; i<=last; ++i) {
-            const auto p=axis ? Point{i,t} : Point{t,i};
+        for (auto piece : links[k]) for (int i=piece.first; i<=piece.last; ++i) {
+            const auto p=axes[k].guide[i];
             for (auto u : across) {
                 const auto q=p+(axis ? Point{0,u} : Point{u,0});
                 if (domain.Contains(q)) space.Occupy(q);
             }
-            if (BridgeSpan::DeclareCrossing(space,domain,wet,p,step)) continue;
-            for (auto offset : offsets) if (domain.Contains(p+offset)) space.Occupy(p+offset);
+            axes[k].Declare(space,domain,wet,rules,i);
         }
-    });
+    }
     return space;
 }
 
@@ -178,15 +511,6 @@ struct RiverReach {
     int first,last,owner,width;
     int Length() const { return last-first+1; }
 };
-
-int ChannelAt(Point p,const MapDomain& map,const CurveRegionValues& wet,const WaterPlan& water)
-{
-    if (!map.Contains(p)) return 0;
-    const int id=wet[map.Index(p)];
-    if (!id) return 0;
-    const auto& body=water.regions[id-1];
-    return body.bankWidths.empty() || Covers(body.lakeBasins,p) || Covers(body.seaBasins,p) ? 0 : id;
-}
 
 // RiverCourse records the two opposite banks of each section together.
 // Measure normal to that course, including on a tributary or a bend.

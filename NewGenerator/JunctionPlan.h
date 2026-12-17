@@ -29,6 +29,7 @@ class GuideAvoidance {
 public:
     explicit GuideAvoidance(const MapDomain& domain) : domain_(domain) {}
     void Passage(RimSet envelope,int datum,int channel=0);
+    void FlatFixture(RimSet envelope,int datum);
     void Overhang(RimSet envelope,int ceiling);
     void Wall(const FixedSeam& seam,const RimSet& envelope);
     void Project(const FixedSpace& fixture);
@@ -36,7 +37,8 @@ public:
 
 private:
     const MapDomain& domain_;
-    std::map<int,RimSet> routes_,channels_,overhangs_;
+    std::map<std::pair<int,int>,RimSet> routes_;
+    std::map<int,RimSet> channels_;
     RimSides Tier(int top) const;
     void FollowTerraces(TerrainPlan& landscape) const;
     void FollowShores(TerrainPlan& landscape,const std::vector<RimSet>& prior) const;
@@ -119,5 +121,5 @@ std::vector<RegionGuide> IntersectPlateau(const HeightField& map,WaterPlan& wate
 std::vector<Contour> BindRegionGuides(const MapDomain& map,WaterPlan& water,
     const std::vector<Contour>& original,std::span<const Contour> banks);
 std::vector<Contour> ReliefArcs(std::vector<Contour> relief,const WaterPlan& water);
-void SaveJunctions(const std::filesystem::path& directory,std::span<const BoundaryJunction> junctions);
+void SaveJunctions(const std::filesystem::path& directory,const MapDomain& map,std::span<const BoundaryJunction> junctions);
 }

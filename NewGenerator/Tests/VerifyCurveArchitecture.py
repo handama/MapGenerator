@@ -27,6 +27,7 @@ PAVING_CALLERS = {
     'PlanSupplement': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
     'CenterDistricts': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
     'DivertRivers': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
+    'RetainGridLinks': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
     'PlanJunctionSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterExits': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
     'PlanIntervals': ('PathIntervals.cpp', ('Main.cpp', 'Generate')),
@@ -83,6 +84,7 @@ GENERATION_PHASES = {
     'AddDistrictDemands': 'road-plan',
     'CenterDistricts': 'road-plan',
     'DivertRivers': 'road-plan',
+    'RetainGridLinks': 'road-plan',
     'PlanJunctionSites': 'road-plan',
     'PlanWaterExits': 'road-plan',
     'PlanIntervals': 'road-plan',
@@ -239,7 +241,7 @@ def paving_phase_violations(sources, main_text):
             yield f'Main.cpp: missing stage boundary for {stage}'
             return
         phases[name] = (phase.end(), phase.end() + next_phase.start())
-    ordered = ('CenterDistricts','DivertRivers','PlanJunctionSites','PlanWaterExits','PlanIntervals',
+    ordered = ('CenterDistricts','DivertRivers','RetainGridLinks','PlanJunctionSites','PlanWaterExits','PlanIntervals',
                'CheckRoadSpace','DeclareSites','ClearCrossings','PlanBridgeIslands','PlanSupports','PlanElevated','ProjectJunctions','PlanLinks',
                'AttachBranches','ClearJunctions','PlanAccess','FinishContacts')
     begin, end = phases['PlanSupports']

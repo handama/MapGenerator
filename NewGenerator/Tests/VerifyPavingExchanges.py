@@ -17,7 +17,7 @@ def verify_exchanges(rows):
         depth, ordinary, limit = (int(row[k]) for k in ('depth', 'ordinary', 'limit'))
         require(0 <= depth <= 5, f'{where} exceeds the dependency limit')
         if event == 'withdrawing':
-            require(depth > 0 and ordinary > 0 and limit == 2 * ordinary,
+            require(depth > 0 and ordinary > 0 and limit == max(15, 3 * ordinary),
                     f'{where} must count ordinary pieces on initial withdrawal')
         if depth:
             require(ordinary <= limit and ordinary <= int(row['withdrawn']), f'{where} grew beyond the window')

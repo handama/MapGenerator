@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <iterator>
+#include <iostream>
 #include <optional>
 #include <random>
 #include <span>
@@ -712,6 +713,14 @@ bool WaterBodyConnected(const HeightField& map,const WaterBody& body)
     return ConnectedInLocalSize(map,body.rims,body.level);
 }
 
+void WaterPlan::CheckConnections(const HeightField& map,const char* context) const
+{
+    for (std::size_t i=0; i<regions.size(); ++i) if (!WaterBodyConnected(map,regions[i])) {
+        if (requireContinuity) throw std::runtime_error(context);
+        std::cout<<"ADVISORY "<<context<<" region="<<i+1<<'\n';
+    }
+}
+
 // Inspect the current transition proposals, including their declared attachment space.
 std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace& space,
     std::set<std::size_t>* affected)
@@ -955,26 +964,13 @@ std::vector<bool> WaterPlan::GuideLocks(const MapDomain& ground) const
     return locks;
 }
 
-std::vector<bool> ProtectWaterApproaches(const MapDomain& map,const WaterPlan& water,std::vector<bool> locked)
-{
-    locked.resize(std::size_t(map.Extent())*map.Extent());
-    std::vector<Point> endpoints;
-    ProtectWaterEndpoints(map,water,locked,&endpoints);
-    for (auto at : endpoints)
-        VisitClearanceVicinity(map,at,[&](Point p){ locked[map.Index(p)]=true; },
-            WaterPlan::NativeShoreApproach+1);
-    return locked;
-}
-
-void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& water,std::vector<bool>& shoreLocks,
-    std::vector<Point>* retained)
+void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& water,std::vector<bool>& shoreLocks)
 {
     for (std::size_t i=0; i<water.regions.size(); ++i) {
         const auto& region=water.regions[i];
         const auto protect=[&](Point at) {
             if (!ground.Contains(at)) return;
             shoreLocks[ground.Index(at)]=true;
-            if (retained) retained->push_back(at);
         };
         const auto protectEndpoints=[&](const std::vector<Point>& path) {
             if (path.empty()) return;
@@ -1030,8 +1026,14 @@ std::map<FixtureId,std::set<Point>> WaterPlan::ExposedAprons(const MapDomain& do
 {
     std::map<FixtureId,std::set<Point>> result;
     for (const auto& [id,space] : domain.fixtures.Items()) if (!space.apron.empty()) {
-        const std::vector<Point> cells(space.apron.begin(),space.apron.end());
-        result.emplace(id,ExposedClearance(domain,cells,NativeShoreApproach+1,0));
+        // The approach belongs to this fixture. A blanket dilation
+        // could cross a different, already bound wall and transfer
+        // its far side to this seat. Include only the exposed foot
+        // of a socket that actually declares a dry contact.
+        auto& exposed=result[id];
+        for (auto p : space.apron) if (domain.Contains(p)) exposed.insert(p);
+        for (auto [p,z] : space.room.dryFeet.Cells())
+            if (domain.Contains(p) && !domain.fixtures.All().SurfaceUse(p,z)) exposed.insert(p);
     }
     return result;
 }
@@ -1085,8 +1087,10 @@ void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regio
         std::set<RimEdge> removed,added,perimeter;
         void apply(std::set<RimEdge>& edges) const {
             for (auto e : removed) edges.erase(e);
-            edges.insert(added.begin(),added.end());
+            // Transfer the old hidden closure before adding the new rim.
+            // The terminal seam can occupy the very edge being retired.
             for (auto e : perimeter) if (!edges.erase({e.Low(),e.outward^2})) edges.insert(e);
+            edges.insert(added.begin(),added.end());
         }
     };
     std::map<Rings*,Change> changes;
@@ -1097,10 +1101,11 @@ void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regio
         const auto& source=original[i<original.size() ? i : edit.splitFrom.at(i-original.size())];
         const auto* arc=std::ranges::binary_search(edit.retired,i) ? nullptr : &edited[next++];
         const auto seams=edit.seams.find(i);
-        if (arc && arc->Edges()==source.Edges() && seams==edit.seams.end()) continue;
+        const bool replace=!arc || i>=original.size() || arc->Edges()!=source.Edges();
+        if (!replace && seams==edit.seams.end() && !edit.perimeter.contains(i)) continue;
         const auto transfer=[&](Change& change) {
-            if (i<original.size()) change.removed.insert(source.Edges().begin(),source.Edges().end());
-            if (arc) change.added.insert(arc->Edges().begin(),arc->Edges().end());
+            if (replace && i<original.size()) change.removed.insert(source.Edges().begin(),source.Edges().end());
+            if (replace && arc) change.added.insert(arc->Edges().begin(),arc->Edges().end());
             if (seams!=edit.seams.end()) {
                 const auto& [before,after]=seams->second;
                 change.removed.insert(before.begin(),before.end());
@@ -1191,10 +1196,20 @@ std::vector<RimEdge> WaterPlan::DropLine(std::size_t upper,std::size_t lower) co
     return line;
 }
 
+std::vector<FixedSeam> WaterPlan::BoundarySeams() const
+{
+    std::vector<FixedSeam> seams;
+    for (auto [upper,lower] : drops) for (auto edge : DropLine(upper,lower))
+        seams.push_back({edge,regions.at(lower).level,regions.at(upper).level,int(lower+1),int(upper+1)});
+    for (const auto& joint : junctions)
+        seams.insert(seams.end(),joint.seams.begin(),joint.seams.end());
+    return seams;
+}
+
 std::vector<Contour> WaterPlan::GuideArcs(std::vector<Contour> guides) const
 {
     auto internal=InternalWaterEdges(*this);
-    return CutFixedSeams(std::move(guides),junctions,openContacts ? &sharedEdges : nullptr,std::move(internal));
+    return CutFixedSeams(std::move(guides),junctions,&sharedEdges,std::move(internal));
 }
 
 void RebuildWaterGuides(const HeightField& boundary,WaterPlan& plan)
@@ -1220,10 +1235,9 @@ void RebuildWaterGuides(const HeightField& boundary,WaterPlan& plan)
     plan.junctionOwner.clear();
     for (std::size_t id=0; id<plan.junctions.size(); ++id) {
         const auto& junction=plan.junctions[id];
-        junction.shape->VisitReservation(junction.origin,[&](Point at) {
-            if (!boundary.Contains(at)) return;
-            plan.junctionOwner.emplace(at,id);
-        });
+        const auto space=junction.Space();
+        for (const auto* footprint : {&space.body,&space.clearance})
+            for (auto p : *footprint) if (boundary.Contains(p)) plan.junctionOwner.emplace(p,id);
     }
 }
 

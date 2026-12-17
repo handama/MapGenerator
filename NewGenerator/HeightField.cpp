@@ -98,7 +98,7 @@ void CurveRegionValues::Exchange(const Contour& rim,bool bank,const std::map<int
     }
 }
 
-MapDomain::MapDomain(int width, int height) : width_(width), height_(height), extent_(0)
+MapDomain::MapDomain(int width, int height) : fixtures(MapBounds{width,height}),bounds_{width,height},extent_(0)
 {
     if (width < 12 || height < 12 || width > 499 || height > 499 || width+height >= 512)
         throw std::runtime_error("map dimensions must be at least 12 and their sum must be below 512");
@@ -122,22 +122,22 @@ void HeightField::UseRegionLevels(CurveRegionValues levels)
     regionLevels_=std::move(levels);
 }
 
-std::pair<int,int> MapDomain::AxisRange(int lane) const
+std::pair<int,int> MapBounds::AxisRange(int lane) const
 {
-    // Both diagonal bounds and the width of the diamond apply.
-    // An outside lane has an empty interval.
-    return {std::abs(width_-lane)+1,std::min(width_+lane-1,width_+2*height_-lane)};
+    return Diamond().AxisRange(lane);
 }
 
-bool MapDomain::Contains(Point at) const
+bool MapBounds::Contains(Point at) const
 {
-    const auto [first,last]=AxisRange(at.y);
-    return at.x>=first && at.x<=last;
+    return Diamond().Contains(at.x,at.y);
 }
+
+std::pair<int,int> MapDomain::AxisRange(int lane) const { return bounds_.AxisRange(lane); }
+bool MapDomain::Contains(Point at) const { return bounds_.Contains(at); }
 
 bool MapDomain::InsideLocalSize(Point at,int level,int slope) const
 {
-    return level!=Outside && Contains(at) && LocalSize().Contains(width_,{at.x,at.y},level,slope);
+    return level!=Outside && Contains(at) && LocalSize().Contains(Width(),{at.x,at.y},level,slope);
 }
 
 void HeightField::UseFilledLevels(std::vector<int> levels)

@@ -59,6 +59,7 @@
     <ClCompile Include="ContourSolver.cpp" />
     <ClCompile Include="ContourEdit.cpp" />
     <ClCompile Include="CurveConnections.cpp" />
+    <ClCompile Include="CurveArrangement.cpp" />
     <ClCompile Include="MapCurves.cpp" />
     <ClCompile Include="RampPlan.cpp" />
     <ClCompile Include="GroundBridge.cpp" />
@@ -84,6 +85,7 @@
     <ClInclude Include="ContourSolver.h" />
     <ClInclude Include="ContourEdit.h" />
     <ClInclude Include="CurveConnections.h" />
+    <ClInclude Include="CurveArrangement.h" />
     <ClInclude Include="MapCurves.h" />
     <ClInclude Include="FixedSpaceProjection.h" />
     <ClInclude Include="ContourHistory.h" />

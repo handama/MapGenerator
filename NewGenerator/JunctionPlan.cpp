@@ -1,3 +1,4 @@
+#include "CurveArrangement.h"
 #include "JunctionPlan.h"
 #include "FixedSpaceProjection.h"
 #include "CurveConnections.h"
@@ -101,10 +102,12 @@ struct JointSource {
 };
 using JointSources=std::map<std::size_t,JointSource>;
 void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int datum,
-    const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints);
+    const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints,
+    const CurveArrangement& faces,std::span<const Contour> guides,const JointSources& sources);
 
 void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
-    const WallSpace& space,JointSources& sources,std::span<const RimEdge> retained={})
+    const WallSpace& space,JointSources& sources,const CurveArrangement& faces,std::span<const Contour> guides,
+    std::span<const RimEdge> retained={})
 {
     for (auto [upper,lower] : water.drops) {
         const auto lip=water.DropLine(upper,lower);
@@ -122,7 +125,6 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
         const int datum=water.regions[lower].level;
         const int first=mouth.Front() ? -shape.depth/2 : 0;
         const auto section=mouth;
-        SeatDrop(map,mouth,shape,datum,space(dir),retained,water.junctions);
         BoundaryJunction joint{&shape,mouth.XY(-1,first),datum,{},{}};
         auto& origin=sources[water.junctions.size()];
         for (const auto& socket : shape.sockets) {
@@ -132,6 +134,8 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
             origin.vertices.push_back(section.U(edge.Start())==side ? edge.Start() : edge.End());
         }
         for (auto e : lip) origin.seams.push_back({e,datum,datum+4,int(lower+1),int(upper+1)});
+        SeatDrop(map,mouth,shape,datum,space(dir),retained,water.junctions,faces,guides,sources);
+        joint.origin=mouth.XY(-1,first);
         const auto mid=mouth.Edge(mouth.width/2);
         water.regions.at(upper).course.back()=mid.high;
         water.regions.at(lower).course.front()=mid.Low();
@@ -267,7 +271,7 @@ std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,cons
 }
 
 static void ConnectBankArms(HeightField&,WaterPlan&,std::vector<RegionGuide>&,
-    std::span<const Contour>,const JointSources&,std::span<const RimEdge>);
+    std::span<const Contour>,const JointSources&,const CurveArrangement&,std::span<const RimEdge>);
 
 std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     int density,std::uint32_t seed,const WallSpace& projected)
@@ -308,9 +312,10 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
             auto originalArms=ReliefArcs(DescribeRegionLevels(terraces,draft),water);
             originalArms.insert(originalArms.end(),water.shores.begin(),water.shores.end());
             JointSources sources;
-            BindDrops(draft,water,rules,projected,sources);
+            const CurveArrangement faces(draft,originalArms,water.BoundarySeams());
+            BindDrops(draft,water,rules,projected,sources,faces,originalArms);
             water.DeclareContacts(draft,rules);
-            ConnectBankArms(draft,water,terraces,originalArms,sources,{});
+            ConnectBankArms(draft,water,terraces,originalArms,sources,faces,{});
         }
         break;
     }
@@ -781,11 +786,13 @@ static void ReserveContactOffsets(Spans& rows,const FixedSpace& space,
 
 static std::vector<Point> ContactPositions(const MapDomain& map,Point point,Point normal,int datum,
     const FixedSpace& required,const FixedSpaceProjection& claims,Point along,std::optional<int> stop,
-    const FixedSpace& space,const std::set<Point>& frame,std::span<const BoundaryJunction> joints={},
-    const BoundaryJunction* site=nullptr,const std::set<const BoundaryJunction*>* pending=nullptr)
+    const FixedSpace& space,const std::set<Point>& frame,const Spans& exterior,std::span<const BoundaryJunction> joints={},
+    const BoundaryJunction* site=nullptr,const std::set<const BoundaryJunction*>* pending=nullptr,
+    const Spans& ordinary={})
 {
     auto rows=claims.Offsets(space);
-    if (!joints.empty()) ReserveContactOffsets(rows,space,joints,site,pending);
+    FixedSpaceProjection::Exclude(rows,frame,exterior);
+    ReserveContactOffsets(rows,space,joints,site,pending);
     // A retained wall keeps its incident approach. A free
     // vertex releases the former apron when it moves. The full
     // reservation against other fixtures was projected above.
@@ -794,30 +801,59 @@ static std::vector<Point> ContactPositions(const MapDomain& map,Point point,Poin
         if (stop) for (auto [p,z] : space.room.aprons.Cells()) footprint.clearance.insert(p);
         else footprint.clearance.clear();
     }
+    // Compare the nearest physical fit with a projection leaving both
+    // faces of an ordinary edge free to turn. This is a preference only:
+    // the original fit remains eligible, even in a confined opening.
+    auto quiet=rows;
+    std::set<Point> opening;
+    for (const auto& [port,area] : space.portSpace)
+        for (auto p : area) VisitClearanceVicinity(map,p,[&](Point q){opening.insert(q);});
+    FixedSpaceProjection::Exclude(quiet,opening,claims.occupied);
+    for (const auto& other : joints) {
+        if (&other==site || (pending && pending->contains(&other))) continue;
+        FixedSpaceProjection::Exclude(quiet,opening,FixedSpaceProjection::Rows(other.Space().Claims()));
+    }
+    if (!ordinary.empty())
+        FixedSpaceProjection::Exclude(quiet,space.Claims(),ordinary);
+    quiet=UnionRegionSpans(std::move(quiet));
     FixedOffsets offsets{rows,footprint};
+    FixedOffsets undisturbed{quiet,footprint};
     std::optional<int> plane;
     for (const auto* part : {&space.body,&space.clearance}) for (auto a : *part)
         if (auto seat=required.landings.Plane(a)) plane=*seat;
     const int side=plane && *plane==datum ? 1 : -1;
+    // A projection keeping the existing guides intact can be closer
+    // than the nearest frame on the opposite side. Compare the two
+    // envelopes together without treating a movable edge as a wall.
     std::vector<Point> positions;
     const auto project=[&](Point axis,int sign) {
-        const auto offset=offsets.Project(axis,sign,stop.has_value(),[&](Point d) {
+        const auto allows=[&](Point d) {
             if (stop && d.x*along.x+d.y*along.y>=*stop) return false;
-            for (auto p : frame) if (!map.Contains(p+d)) return false;
-            return true;
-        });
-        if (!offset) return;
-        const auto q=point+*offset;
-        if (std::ranges::find(positions,q)==positions.end()) positions.push_back(q);
+            return space.VisibleAt(map.Bounds(),d);
+        };
+        const auto admit=[&](FixedOffsets& candidate) {
+            const auto offset=candidate.Project(axis,sign,stop.has_value(),allows);
+            if (!offset) return;
+            const auto q=point+*offset;
+            if (std::ranges::find(positions,q)==positions.end()) positions.push_back(q);
+        };
+        admit(offsets);
+        if (!opening.empty() || !ordinary.empty()) admit(undisturbed);
     };
     for (int sign : {side,-side}) project(along,sign);
     if (!stop) for (int sign : {-side,side}) project(normal,sign);
+    std::ranges::stable_sort(positions,{},[&](Point p) {
+        auto [x,y]=p-point;
+        return x*x+y*y;
+    });
+    if (positions.size()>4) positions.resize(4);
     return positions;
 }
 
 static std::vector<Point> ContactPositions(const MapDomain& map,const BoundaryJunction& j,std::span<const BoundaryJunction> joints,
     const FixedSpace& required,const FixedSpaceProjection& claims,
-    Point along,std::optional<int> stop,const FixedSpace& space,const std::set<const BoundaryJunction*>& pending)
+    Point along,std::optional<int> stop,const FixedSpace& space,const std::set<const BoundaryJunction*>& pending,
+    const Spans& exterior,const Spans& ordinary={})
 {
     const auto point=j.origin+j.shape->vertex,normal=Direction[j.shape->direction];
     auto frame=space.body;
@@ -826,38 +862,9 @@ static std::vector<Point> ContactPositions(const MapDomain& map,const BoundaryJu
         frame.insert(first.high);
         frame.insert(first.Low());
     }
-    return ContactPositions(map,point,normal,j.datum,required,claims,along,stop,space,frame,joints,&j,&pending);
+    return ContactPositions(map,point,normal,j.datum,required,claims,along,stop,space,frame,exterior,joints,&j,&pending,ordinary);
 }
 
-namespace
-{
-// The divider already split the source river. Only the fixed body
-// and the actual retained contacts constrain its placement. The six
-// incident arms carry the change to the three closed owners.
-void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int datum,
-    const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints)
-{
-    const auto site=[&]() {
-        return BoundaryJunction{&shape,mouth.XY(-1,mouth.Front() ? -shape.depth/2 : 0),datum,{},{}};
-    };
-    const auto fixed=site().Space();
-    const auto along=mouth.Horizontal() ? Point{1,0} : Point{0,1};
-    auto positions=ContactPositions(map,mouth.origin,Direction[mouth.direction],datum,
-        required,FixedSpaceProjection(required),along,{},fixed,fixed.body,joints);
-    std::erase_if(positions,[&](Point p) {
-        const auto d=p-mouth.origin;
-        return std::ranges::any_of(retained,[&](RimEdge e) {
-            return fixed.body.contains(e.high-d) || fixed.body.contains(e.Low()-d);
-        });
-    });
-    if (positions.empty()) throw std::runtime_error(SpaceConflict{mouth.origin,"occupied divider"}.Describe());
-    mouth.origin=*std::ranges::min_element(positions,{},[&](Point p) {
-        const auto d=p-mouth.origin;
-        return std::abs(d.x)+std::abs(d.y);
-    });
-    if (const auto conflict=required.Conflict(site().Space())) throw std::runtime_error(conflict.Describe());
-}
-}
 
 static std::map<RimEdge,int> SharedBankOwners(const WaterPlan& water)
 {
@@ -903,13 +910,30 @@ static RimSet WithLandings(RimSet outline,const FixedSpace& space)
 void GuideAvoidance::Passage(RimSet envelope,int datum,int channel)
 {
     if (envelope.empty()) return;
-    AppendRims(routes_[datum],envelope);
+    AppendRims(routes_[{datum,datum}],envelope);
     AppendRims(channels_[channel],std::move(envelope));
+}
+
+void GuideAvoidance::FlatFixture(RimSet envelope,int datum)
+{
+    // Both faces of an ordinary edge must be outside the physical
+    // frame. Only exposed faces move. A shared landing stays shared.
+    const auto& fixed=domain_.fixtures.All();
+    std::vector<Point> exposed;
+    for (const auto& rim : envelope) for (auto edge : rim.Edges())
+        if (fixed.SurfaceBody(edge.high) && domain_.Contains(edge.Low()) && !fixed.InUse(edge.Low()))
+            exposed.push_back(edge.Low());
+    if (!exposed.empty()) envelope=CombineRegionRims(envelope,OutlineCellRegion(exposed,true),RimOperation::Join);
+    Passage(std::move(envelope),datum);
 }
 
 void GuideAvoidance::Overhang(RimSet envelope,int ceiling)
 {
-    AppendRims(overhangs_[ceiling],std::move(envelope));
+    // The opening projects onto the tier below the deck, with
+    // the same separation between successive contours as a passage.
+    // It has no bearing on which shore can pass underneath.
+    const int floor=ceiling-ProfileFor(BoundaryFamily::Cliff).heightStep;
+    AppendRims(routes_[{floor,floor}],std::move(envelope));
 }
 
 void GuideAvoidance::Wall(const FixedSeam& seam,const RimSet& envelope)
@@ -925,21 +949,31 @@ void GuideAvoidance::Project(const FixedSpace& fixture)
         Passage(OutlineCellRegion(part.footprint,true),part.datum);
     for (const auto& part : fixture.overhead.Parts())
         Overhang(OutlineCellRegion(part.footprint,true),part.datum);
+    // The incident contour can use either side of its own opening.
+    // Other tiers have to leave the complete declared socket free.
+    for (const auto& [port,room] : fixture.portSpace) {
+        const RimEdge seam{port.cell,CliffOutward(port)};
+        const auto high=fixture.faces.Plane(seam.high),low=fixture.faces.Plane(seam.Low());
+        if (!high || !low || *high==*low) continue;
+        const std::vector<Point> cells(room.begin(),room.end());
+        AppendRims(routes_[std::minmax(*low,*high)],OutlineCellRegion(cells,true));
+    }
 }
 
 RimSides GuideAvoidance::Tier(int top) const
 {
     RimSides tier;
-    for (const auto& [z,arcs] : routes_) {
-        const bool above=z>=top;
+    for (const auto& [range,arcs] : routes_) {
+        const auto [low,high]=range;
+        const bool above=low>=top;
+        if (!above && high>=top) continue;
         // Each intervening contour needs its own edge. On the
         // incident tier the physical outline alone is sufficient.
-        const int depth=(above ? z-top : top-4-z)/4;
+        const int depth=(above ? low-top : top-4-high)/4;
         AppendRims(above ? tier.right : tier.left,depth
             ? ExpandRegionRims(domain_,CombineRegionRims(arcs,{},RimOperation::Join),depth,false)
             : arcs);
     }
-    for (const auto& [z,arcs] : overhangs_) if (top>=z) AppendRims(tier.left,arcs);
     tier.left=CombineRegionRims(tier.left,{},RimOperation::Join);
     tier.right=CombineRegionRims(tier.right,{},RimOperation::Join);
     const auto overlap=CombineRegionRims(tier.left,tier.right,RimOperation::Intersect);
@@ -967,7 +1001,7 @@ void GuideAvoidance::FollowTerraces(TerrainPlan& draft) const
     if (regions.empty()) regions.push_back({0,0,{}});
     auto levels=TerraceLevels(draft);
     int top=std::ranges::max(levels);
-    if (!routes_.empty()) top=std::max(top,routes_.rbegin()->first);
+    if (!routes_.empty()) top=std::max(top,routes_.rbegin()->first.first);
     std::vector<std::size_t> absorbed(regions.size());
     for (int z=map.BaseLevel()+4; z<=top; z+=4) {
         auto sides=Tier(z);
@@ -1029,11 +1063,16 @@ void GuideAvoidance::FollowTerraces(TerrainPlan& draft) const
 void GuideAvoidance::FollowShores(TerrainPlan& draft,const std::vector<RimSet>& prior) const
 {
     auto& [map,regions,relief,water,wet,relays,source]=draft;
-    const auto levels=TerraceLevels(draft);
-    std::map<int,RimSet> terraces;
-    for (std::size_t i=1; i<regions.size(); ++i)
-        AppendRims(terraces[std::max(levels[i],levels[regions[i].parent])],regions[i].rims);
+    const auto tiers=[&]() {
+        const auto levels=TerraceLevels(draft);
+        std::map<int,RimSet> rims;
+        for (std::size_t i=1; i<regions.size(); ++i)
+            AppendRims(rims[std::max(levels[i],levels[regions[i].parent])],regions[i].rims);
+        return rims;
+    };
+    auto terraces=tiers();
     std::vector<RimSet> original;
+    std::vector<RimSet> reserved;
     if (const auto occupied=channels_.find(0); occupied!=channels_.end()) {
         const auto envelope=CombineRegionRims(occupied->second,{},RimOperation::Join);
         std::set<Point> footprint;
@@ -1052,14 +1091,11 @@ void GuideAvoidance::FollowShores(TerrainPlan& draft,const std::vector<RimSet>& 
             banks=CombineRegionRims(banks,it->second,RimOperation::Join,false);
         RimSet outside;
         for (const auto& [owner,arcs] : channels_) if (owner!=id) AppendRims(outside,arcs);
-        const auto reserved=CombineRegionRims(outside,{},RimOperation::Join);
+        reserved.push_back(CombineRegionRims(outside,{},RimOperation::Join));
         AppendRims(outside,terraces[body.level+4]);
         if (body.level>map.BaseLevel())
             banks=CombineRegionRims(banks,terraces.at(body.level),RimOperation::Intersect,false);
-        const auto previous=CombineRegionRims(body.rims,prior.at(id-1),RimOperation::Join);
         body.rims=CombineRegionRims(banks,outside,RimOperation::Subtract,false);
-        const auto high=CombineRegionRims(terraces[body.level+4],{},RimOperation::Join);
-        CloseBankReturns(map,high,body.rims,{},previous,reserved);
     }
     const auto border=MapRims(map);
     GuideAvoidance newArcs(map);
@@ -1098,7 +1134,19 @@ void GuideAvoidance::FollowShores(TerrainPlan& draft,const std::vector<RimSet>& 
         if (!addition.empty()) newArcs.Passage(std::move(addition),body.level,int(i+1));
         body.rims=std::move(candidate);
     }
-    if (!newArcs.routes_.empty()) newArcs.FollowTerraces(draft);
+    if (!newArcs.routes_.empty()) {
+        newArcs.FollowTerraces(draft);
+        terraces=tiers();
+    }
+    // A return may only become a closed pocket after the last incident
+    // curve has moved. Resolve on the paired final rims, before cutting
+    // them at the contacts. Retain the original comparison and claims.
+    for (std::size_t i=0; i<water.regions.size(); ++i) {
+        auto& body=water.regions[i];
+        const auto previous=CombineRegionRims(original[i],prior[i],RimOperation::Join);
+        const auto high=CombineRegionRims(terraces[body.level+4],{},RimOperation::Join);
+        CloseBankReturns(map,high,body.rims,{},previous,reserved[i]);
+    }
 }
 
 void GuideAvoidance::Apply(TerrainPlan& draft) const
@@ -1118,79 +1166,171 @@ void GuideAvoidance::Apply(TerrainPlan& draft) const
     wet=DescribeWaterOwners(map,water);
 }
 
+// Attach a physical declaration to its incident ends on this revision.
+// A changed tangent is not a missing socket.
+static void BindContact(std::span<const Contour> original,const CurveArrangement& faces,
+    FixtureLayout::Curves& lines,FootprintAvoidance& edit,const BoundaryJunction& joint,
+    std::size_t id,const JointSource* source)
+{
+    std::size_t number=0;
+    for (const auto& socket : joint.shape->sockets) {
+        const auto port=At(socket.port,joint.origin);
+        const auto tip=ApproachEdge(port,1);
+        const bool first=PortAtEdge(tip,true)==Across(port);
+        // Existing seams already expose a vertex but the ordinary
+        // arm need not yet face the socket. Align it in this exchange.
+        const auto point=!source ? (first ? tip.Start() : tip.End()) :
+            source->vertices.at(number);
+        const auto match=faces.Incident(point,socket.family,joint.datum+socket.level,first);
+        if (!match) throw std::runtime_error("no incident boundary at ("+
+            std::to_string(point.x)+","+std::to_string(point.y)+") family "+std::to_string(int(socket.family))+
+            " entering "+std::to_string(first));
+        const auto i=match->curve;
+        lines.at({CurveId::Boundary,i}).links.push_back(
+            {{FixtureId::Junction,id},number++,TerminalConnection(i,original[i],port,first)});
+        if (!source) continue;
+        const auto& origin=*source;
+        const int basin=int(original[i].waterRegion);
+        if (origin.basin && basin && origin.basin!=basin)
+            throw std::runtime_error("terminal faces another boundary owner");
+        auto& exchange=edit.seams[i];
+        const auto collect=[&](std::span<const FixedSeam> seams,std::vector<RimEdge>& edges) {
+            for (const auto& seam : seams) {
+                const auto e=seam.edge;
+                if (basin && seam.rightWater==basin) edges.push_back({e.Low(),e.outward^2});
+                if (seam.leftWater==basin && (seam.rightWater ||
+                    seam.rightLevel-seam.leftLevel==original[i].heightStep)) edges.push_back(e);
+                if (!basin && seam.leftWater && seam.rightWater &&
+                    seam.rightLevel-seam.leftLevel==original[i].heightStep) edges.push_back(e);
+            }
+        };
+        collect(origin.seams,exchange.before);
+        collect(joint.seams,exchange.after);
+    }
+}
+
+static FootprintAvoidance ConnectContacts(MapDomain& map,std::span<const BoundaryJunction> joints,
+    std::span<const Contour> original,const JointSources& sources,const CurveArrangement& faces)
+{
+    auto lines=ReindexPassages(map,original,{},false);
+    FootprintAvoidance edit;
+    for (std::size_t id=0; id<joints.size(); ++id) {
+        const auto it=sources.find(id);
+        BindContact(original,faces,lines,edit,joints[id],id,it==sources.end() ? nullptr : &it->second);
+    }
+    map.fixtures.Connect(std::move(lines));
+    return edit;
+}
+
+static void ExtendContacts(MapDomain& draft,std::span<const Contour> guides,const CurveArrangement& faces,
+    FootprintAvoidance& edit,const BoundaryJunction& joint,std::size_t index,const JointSource& source,FixedSpace space)
+{
+    draft.fixtures.Set({FixtureId::Junction,index},std::move(space));
+    auto lines=draft.Curves();
+    BindContact(guides,faces,lines,edit,joint,index,&source);
+    draft.fixtures.Connect(std::move(lines));
+}
+
+namespace
+{
+// The divider already split the source river. Only the fixed body
+// and the actual retained contacts constrain its placement. The six
+// incident arms carry the change to the three closed owners.
+void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int datum,
+    const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints,
+    const CurveArrangement& faces,std::span<const Contour> guides,const JointSources& sources)
+{
+    const auto site=[&]() {
+        return BoundaryJunction{&shape,mouth.XY(-1,mouth.Front() ? -shape.depth/2 : 0),datum,{},{}};
+    };
+    const auto fixed=site().Space();
+    const auto along=mouth.Horizontal() ? Point{1,0} : Point{0,1};
+    const std::array lips{mouth.Edge(0).Start(),mouth.Edge(0).End(),
+        mouth.Edge(mouth.width-1).Start(),mouth.Edge(mouth.width-1).End()};
+    auto positions=ContactPositions(map,mouth.origin,Direction[mouth.direction],datum,
+        required,FixedSpaceProjection(required),along,{},fixed,fixed.body,faces.Outside(lips),joints);
+    std::erase_if(positions,[&](Point p) {
+        const auto d=p-mouth.origin;
+        return std::ranges::any_of(retained,[&](RimEdge e) {
+            return fixed.body.contains(e.high-d) || fixed.body.contains(e.Low()-d);
+        });
+    });
+    if (positions.empty()) throw std::runtime_error(SpaceConflict{mouth.origin,"occupied divider"}.Describe());
+    auto initial=map;
+    for (std::size_t k=0; k<joints.size(); ++k)
+        initial.fixtures.Set({FixtureId::Junction,k},joints[k].Space());
+    const auto edit=ConnectContacts(initial,joints,guides,sources,faces);
+    const auto point=mouth.origin;
+    std::optional<TerminalFit> best;
+    Point chosen{};
+    for (auto candidate : positions) {
+        mouth.origin=candidate;
+        const auto joint=site();
+        auto draft=initial;
+        auto next=edit;
+        ExtendContacts(draft,guides,faces,next,joint,joints.size(),sources.at(joints.size()),joint.Space());
+        if (auto fit=MeasureTerminals(draft,guides,retained,faces,{},candidate-point,best ? &*best : nullptr)) {
+            best=std::move(fit);
+            chosen=candidate;
+        }
+    }
+    if (!best) throw std::runtime_error("no exposed divider ports");
+    mouth.origin=chosen;
+    if (const auto conflict=required.Conflict(site().Space())) throw std::runtime_error(conflict.Describe());
+}
+}
+
+static void RejoinContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
+    std::span<const Contour> original,FootprintAvoidance edit,const CurveArrangement& faces,
+    std::span<const RimEdge> retained)
+{
+    // A through passage has two live contacts even if this revision
+    // has no terminal frames at all.
+    if (std::ranges::none_of(map.Curves(),[](const auto& entry) {
+        return entry.first.family==CurveId::Boundary && !entry.second.links.empty();
+    })) return;
+    std::vector<Contour> connected(original.begin(),original.end());
+    if (const auto conflict=ReconnectTerminals(map,connected,retained,BorderEdit{faces,edit}))
+        throw std::runtime_error(conflict.Describe());
+    const CurveArrangement next(map,connected,water.BoundarySeams());
+    for (auto id : next.JoinedLoops(faces,map.fixtures,connected,retained)) edit.retired.push_back(id);
+    if (auto why=next.CheckEnclosures(faces,edit.retired)) throw std::runtime_error(why.Describe());
+    std::ranges::sort(edit.retired);
+    for (auto i : edit.retired | std::views::reverse) connected.erase(connected.begin()+i);
+    const auto sides=edit.retired.empty() ? next.CheckSides() :
+        CurveArrangement(map,connected,water.BoundarySeams()).CheckSides();
+    if (sides) throw std::runtime_error(sides.Describe());
+    RejoinRegionEdits(map,regions,water,original,connected,edit);
+    water.CheckConnections(map,"terminal edit cuts channel");
+}
+
 // Bind all arms using the old directed endpoints, then emit one
 // exchange. A changed tangent is not a missing socket.
 static void ConnectBankArms(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
-    std::span<const Contour> original,const JointSources& sources,std::span<const RimEdge> retained)
+    std::span<const Contour> original,const JointSources& sources,const CurveArrangement& faces,
+    std::span<const RimEdge> retained)
 {
     if (water.junctions.empty()) return;
-    using End=std::tuple<Point,BoundaryFamily,int,bool>;
-    std::map<End,std::size_t> incident;
-    for (std::size_t i=0; i<original.size(); ++i) {
-        const auto& arc=original[i];
-        if (arc.closed || arc.Edges().empty()) continue;
-        for (bool first : {true,false}) {
-            const auto p=first ? arc.Edges().front().Start() : arc.Edges().back().End();
-            const End end{p,ProfileFor(arc).family,arc.low,first};
-            if (!incident.emplace(end,i).second) throw std::logic_error("ambiguous original boundary end");
-        }
+    auto edit=ConnectContacts(map,water.junctions,original,sources,faces);
+    RejoinContacts(map,water,regions,original,std::move(edit),faces,retained);
+}
+
+static std::vector<Contour> ResolveBoundarySources(const MapDomain& map,WaterPlan& water,
+    const std::vector<Contour>& original,std::span<const Contour> banks,std::optional<BoundaryRevision> previous)
+{
+    auto arcs=ReliefArcs(original,water);
+    if (!water.junctions.empty()) {
+        BindJunctions(map,water.junctions,arcs,water.shores);
+        CaptureJunctionSources(water.junctions,arcs,water.shores,original,banks,previous);
     }
-    auto lines=ReindexPassages(map,original,{},false);
-    FootprintAvoidance edit;
-    for (std::size_t id=0; id<water.junctions.size(); ++id) {
-        const auto& joint=water.junctions[id];
-        std::size_t number=0;
-        for (const auto& socket : joint.shape->sockets) {
-            const auto port=At(socket.port,joint.origin);
-            const auto tip=ApproachEdge(port,1);
-            const bool first=PortAtEdge(tip,true)==Across(port);
-            // Existing seams already expose a vertex but the ordinary
-            // arm need not yet face the socket. Align it in this exchange.
-            const auto source=sources.find(id);
-            const auto point=source==sources.end() ? (first ? tip.Start() : tip.End()) :
-                source->second.vertices.at(number);
-            const End key{point,socket.family,joint.datum+socket.level,first};
-            const auto match=incident.find(key);
-            if (match==incident.end()) throw std::runtime_error("no incident boundary at ("+
-                std::to_string(point.x)+","+std::to_string(point.y)+") family "+std::to_string(int(socket.family))+
-                " entering "+std::to_string(first));
-            const auto i=match->second;
-            incident.erase(match);
-            lines.at({CurveId::Boundary,i}).links.push_back(
-                {{FixtureId::Junction,id},number++,TerminalConnection(i,original[i],port,first)});
-            if (source==sources.end()) continue;
-            const auto& origin=source->second;
-            const int basin=int(original[i].waterRegion);
-            if (origin.basin && basin && origin.basin!=basin)
-                throw std::runtime_error("terminal faces another boundary owner");
-            auto& exchange=edit.seams[i];
-            const auto collect=[&](std::span<const FixedSeam> seams,std::vector<RimEdge>& edges) {
-                for (const auto& seam : seams) {
-                    const auto e=seam.edge;
-                    if (basin && seam.rightWater==basin) edges.push_back({e.Low(),e.outward^2});
-                    if (seam.leftWater==basin && (seam.rightWater ||
-                        seam.rightLevel-seam.leftLevel==original[i].heightStep)) edges.push_back(e);
-                    if (!basin && seam.leftWater && seam.rightWater &&
-                        seam.rightLevel-seam.leftLevel==original[i].heightStep) edges.push_back(e);
-                }
-            };
-            collect(origin.seams,exchange.before);
-            collect(joint.seams,exchange.after);
-        }
-    }
-    map.fixtures.Connect(std::move(lines));
-    std::vector<Contour> connected(original.begin(),original.end());
-    if (const auto conflict=ReconnectTerminals(map,connected,retained))
-        throw std::runtime_error(conflict.Describe());
-    RejoinRegionEdits(map,regions,water,original,connected,edit);
-    for (const auto& body : water.regions)
-        if (!WaterBodyConnected(map,body)) throw std::runtime_error("terminal edit cuts channel");
+    return arcs;
 }
 
 static std::vector<Contour> PublishBoundaryLinks(HeightField& map,WaterPlan& water,
-    const std::vector<RegionGuide>& regions,std::span<const Contour> sourceBanks)
+    const std::vector<RegionGuide>& regions,std::span<const Contour> sourceBanks,std::span<const Contour> previous)
 {
-    auto relief=BindRegionGuides(map,water,DescribeRegionLevels(regions,map),sourceBanks);
+    auto relief=ResolveBoundarySources(map,water,DescribeRegionLevels(regions,map),sourceBanks,
+        BoundaryRevision{map.fixtures,previous});
     auto lines=ReindexPassages(map,relief,water.shores,true);
     for (std::size_t id=0; id<water.junctions.size(); ++id) {
         std::size_t port=0;
@@ -1224,6 +1364,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
     // arm. Keep those incidences even when all three tangents change.
     JointSources sources;
     const FixedSpaceProjection claims(required);
+    const CurveArrangement faces(draft,original,water.BoundarySeams());
     std::set<const BoundaryJunction*> pending;
     for (auto id : conflicts) pending.insert(&proposal.junctions.at(id));
     for (auto id : conflicts) {
@@ -1248,7 +1389,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
         }
         const auto point=joint.origin+joint.shape->vertex;
         const auto space=joint.Space();
-        auto positions=ContactPositions(draft,joint,proposal.junctions,required,claims,tangent,stop,space,pending);
+        auto positions=ContactPositions(draft,joint,proposal.junctions,required,claims,tangent,stop,space,pending,faces.Outside(origin.vertices));
         std::erase_if(positions,[&](Point target) {
             const auto delta=target-point;
             return std::ranges::any_of(anchors,[&](auto e) {
@@ -1264,36 +1405,64 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
         for (auto& seam : joint.seams) seam.edge.high=seam.edge.high+delta;
     }
     proposal.DeclareContacts(draft,rules);
-    ConnectBankArms(draft,proposal,owners,original,sources,anchors);
+    ConnectBankArms(draft,proposal,owners,original,sources,faces,anchors);
     RebuildWaterGuides(draft,proposal);
     if (auto p=TransitionConflict(proposal,required))
         throw std::runtime_error(SpaceConflict{*p,"relocated bank fixture still occupied"}.Describe());
-    auto arcs=PublishBoundaryLinks(draft,proposal,owners,sourceBanks);
+    auto arcs=PublishBoundaryLinks(draft,proposal,owners,sourceBanks,original);
     map=std::move(draft);
     water=std::move(proposal);
     regions=std::move(owners);
     return arcs;
 }
 
-static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
-    const CliffRules& rules,const FixedSpace& required,std::span<const RimEdge> retained,
-    std::span<const Contour> sourceBanks)
+static bool SeparateCoincidentArms(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
+    const FixedSpace& required,std::span<const RimEdge> retained,std::span<const Contour> guides,
+    const CurveArrangement& graph)
 {
-    if (!water.openContacts) throw std::logic_error("bank contacts already closed");
-    RebuildWaterGuides(map,water);
-    auto original=ReliefArcs(DescribeRegionLevels(regions,map),water);
-    original.insert(original.end(),water.shores.begin(),water.shores.end());
-    JointSources sources;
-    const auto assigned=FixedSeamEdges(water.junctions);
-    BindDrops(map,water,rules,[&](int){return required;},sources,retained);
-    water.DeclareContacts(map,rules);
-    const FixedSpaceProjection claims(required);
+    const auto bends=graph.SeparateTouches([&](const auto& bend) {
+        const auto a=graph.Edge(bend.before[0]),b=graph.Edge(bend.before[1]);
+        const auto swept=a.high==b.high ? a.high : a.Low();
+        // The sweep can release an occupied socket. It cannot change
+        // the actual face of a fixed volume or a retained station.
+        const auto& curve=guides[graph.Half(bend.before[0]).curve];
+        const auto level=curve.low+(a.high==b.high ? 0 : curve.heightStep);
+        if (water.anchors.contains(swept) || required.SurfaceUse(swept,level)
+            || map.fixtures.All().SurfaceUse(swept,level)) return false;
+        for (auto edge : {a,b})
+            if (std::ranges::find(retained,edge)!=retained.end()) return false;
+        return std::ranges::all_of(bend.after,[&](auto e){return e.InMap(map);});
+    });
+    if (bends.empty()) return false;
+    std::vector<Contour> before,after;
+    FootprintAvoidance change;
+    for (const auto& bend : bends) {
+        change.joined.emplace_back(before.size(),before.size()+1);
+        for (int i : {0,1}) {
+            const auto h=bend.before[i];
+            const auto& source=guides[graph.Half(h).curve];
+            const auto copy=[&](RimEdge e){return Contour(source.low,false,{e},source.waterRegion,source.heightStep);};
+            before.push_back(copy(graph.Edge(h)));
+            after.push_back(copy(bend.after[i]));
+        }
+    }
+    RejoinRegionEdits(map,regions,water,before,after,change);
+    return true;
+}
+
+struct ContactSite { Crossing turn; int owner; };
+using ContactSites=std::vector<std::vector<ContactSite>>;
+
+static ContactSites SurveyContacts(const HeightField& map,const WaterPlan& water,
+    const std::vector<RegionGuide>& regions,const CurveArrangement& faces)
+{
+    ContactSites sites(regions.size());
     // Water and land may have fused or split since the first survey.
     // Resolve ownership directly on the two closed sets of rings.
     const auto owners=SharedBankOwners(water);
+    const auto assigned=FixedSeamEdges(water.junctions);
     EdgeSet shared;
     for (std::size_t id=1; id<regions.size(); ++id) {
-        const auto first=water.junctions.size();
         for (const auto& rim : regions[id].rims) {
             const auto& edges=rim.Edges();
             std::map<Point,int> ends;
@@ -1328,41 +1497,208 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             for (const auto& turn : turns) {
                 // Off-map closing edges are not incident arms. A clipped
                 // curve may simply end at the map perimeter.
-                if (clipped.contains(turn.vertex)) continue;
+                if (clipped.contains(turn.vertex) || faces.OnPerimeter(turn.vertex)) continue;
                 const auto owner=ends.at(turn.vertex);
-                const auto& shape=turn.Shape(rules);
-                const auto datum=water.regions[owner-1].level;
-                const auto joint=ConnectVertex(turn,shape,owner,datum);
-                const auto along=Direction[(shape.direction+1)%4];
-                const auto positions=ContactPositions(map,joint,water.junctions,required,claims,along,{},joint.Space(),{});
-                if (positions.empty()) throw std::runtime_error("no available frame at ("+
-                    std::to_string(turn.vertex.x)+","+std::to_string(turn.vertex.y)+")");
-                const auto nearest=std::ranges::min_element(positions,{},[&](Point p) {
-                    const auto d=p-turn.vertex;
-                    return d.x*d.x+d.y*d.y;
-                });
-                auto placed=turn;
-                placed.vertex=*nearest;
-                auto candidate=ConnectVertex(placed,shape,owner,datum);
-                auto space=candidate.Space();
-                if (auto why=required.Conflict(space)) throw std::runtime_error(why.Describe());
-                map.fixtures.Set({FixtureId::Junction,water.junctions.size()},std::move(space));
-                sources.emplace(water.junctions.size(),JointSource{
-                    std::vector<Point>(shape.sockets.size(),turn.vertex),{},owner});
-                water.junctions.push_back(std::move(candidate));
+                sites[id].push_back({turn,owner});
             }
-        }
-        for (auto& island : water.islands) if (island.relief==id) {
-            island.firstJunction=first;
-            island.junctions=water.junctions.size()-first;
         }
     }
     if (shared!=water.sharedEdges) throw std::runtime_error("bank contact lost its opposite owner");
-    ConnectBankArms(map,water,regions,original,sources,retained);
+    return sites;
+}
+
+static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
+    const CliffRules& rules,const FixedSpace& required,std::span<const RimEdge> retained,
+    std::span<const Contour> sourceBanks)
+{
+    if (!water.openContacts) throw std::logic_error("bank contacts already closed");
+    RebuildWaterGuides(map,water);
+    const auto current=[&]() {
+        auto guides=ReliefArcs(DescribeRegionLevels(regions,map),water);
+        guides.insert(guides.end(),water.shores.begin(),water.shores.end());
+        CurveArrangement graph(map,guides,water.BoundarySeams());
+        return std::pair{std::move(guides),std::move(graph)};
+    };
+    auto [original,faces]=current();
+    if (SeparateCoincidentArms(map,water,regions,required,retained,original,faces))
+        std::tie(original,faces)=current();
+
+    auto sites=SurveyContacts(map,water,regions,faces);
+    const FixedSpaceProjection claims(required);
+    std::map<Point,FixedSpace> spaces,projected;
+    std::map<Point,Spans> shifts;
+    for (const auto& group : sites) for (const auto& [turn,owner] : group) {
+        auto joint=ConnectVertex(turn,turn.Shape(rules),owner,water.regions[owner-1].level);
+        const auto p=turn.vertex;
+        const auto& space=spaces.emplace(p,joint.Space()).first->second;
+        if (required.Fits(space)) continue;
+        const auto& rows=shifts.emplace(p,claims.Offsets(space)).first->second;
+        const auto shift=FixedOffsets{rows,space}.Nearest([&](Point d) {
+            return space.VisibleAt(map.Bounds(),d);
+        });
+        if (!shift) continue;
+        joint.origin=joint.origin+*shift;
+        projected.emplace(p,joint.Space());
+    }
+    const std::set<RimEdge> pins(retained.begin(),retained.end());
+    const auto& fixed=map.fixtures.All();
+    const auto edit=faces.JoinContacts(map,[&](Point p,Point q,std::size_t id) {
+        if (!spaces.contains(p) || !spaces.contains(q)) {
+            const auto site=spaces.contains(p) ? p : q;
+            if (!shifts.contains(site) || !faces.OnPerimeter(site==p ? q : p)) return false;
+            const auto& rows=shifts.at(site);
+            return Covers(rows,(site==p ? q : p)-site) && std::ranges::all_of(original[id].Edges(),[&](RimEdge e) {
+                return Covers(rows,e.Start()-site);
+            });
+        }
+        const auto& a=spaces.at(p);
+        const auto& b=spaces.at(q);
+        // A pair can coalesce when its two declarations collide.
+        // Independent obstacles at the ends of an otherwise free arc
+        // displace the two contacts separately, preserving the arc.
+        if (!a.Fits(b)) return true;
+        if (projected.contains(p) && projected.contains(q) && !projected.at(p).Fits(projected.at(q))) return true;
+        if (!shifts.contains(p) || !shifts.contains(q)) return false;
+        // Two contacts inside the same continuous forbidden interval
+        // have no independent station left on the common reach.
+        const auto taken=[&](Point v) {
+            return Covers(shifts.at(p),v-p) && Covers(shifts.at(q),v-q);
+        };
+        return taken(q) && std::ranges::all_of(original[id].Edges(),[&](auto e){return taken(e.Start());});
+    },[&](RimEdge e){return pins.contains(e);},[&](Point p,int level) {
+        return required.SurfaceUse(p,level) || fixed.SurfaceUse(p,level) || water.anchors.contains(p);
+    },[&](Point vertex,Point p) {
+        auto it=spaces.find(vertex);
+        return it!=spaces.end() && (it->second.Blocks(p) || it->second.approaches.contains(p))
+            && !required.Fits(it->second);
+    });
+    if (!edit.seams.empty()) {
+        RejoinRegionEdits(map,regions,water,original,original,edit);
+        std::tie(original,faces)=current();
+        sites=SurveyContacts(map,water,regions,faces);
+    }
+
+    JointSources sources;
+    BindDrops(map,water,rules,[&](int){return required;},sources,faces,original,retained);
+    water.DeclareContacts(map,rules);
+    auto changes=ConnectContacts(map,water.junctions,original,sources,faces);
+    TerminalFit prior;
+    std::set<Point> moving;
+    for (const auto& group : sites) for (const auto& site : group) moving.insert(site.turn.vertex);
+    const auto exterior=[&](Point p) {
+        std::vector<Point> cluster{p};
+        for (std::size_t k=0; k<cluster.size(); ++k) for (auto arm : faces.Ends(cluster[k])) {
+            const auto& edges=original[arm.curve].Edges();
+            const auto other=arm.first ? edges.back().End() : edges.front().Start();
+            if (!moving.contains(other) || std::ranges::find(cluster,other)!=cluster.end()) continue;
+            const auto& line=map.fixtures.Lines().at({CurveId::Boundary,arm.curve});
+            if (std::ranges::any_of(line.links,[](const auto& link){return link.arc.Through();}) ||
+                std::ranges::any_of(edges,[&](auto edge){return pins.contains(edge);})) continue;
+            cluster.push_back(other);
+        }
+        return faces.Outside(cluster,[&](auto id,auto station) {
+            const auto& line=map.fixtures.Lines().at({CurveId::Boundary,id});
+            if (pins.contains(original[id].Edges()[station])) return false;
+            return std::ranges::none_of(line.links,[&](const auto& item) {
+                return item.arc.Through() && int(station)>=item.arc.cut.first && int(station)<=item.arc.cut.last;
+            });
+        });
+    };
+    // An island's contacts occupy a contiguous range in the record,
+    // independent of when they acquire their frame. Recompute priority
+    // against the current sockets after each insertion.
+    const auto base=water.junctions.size();
+    std::vector<const ContactSite*> order;
+    for (std::size_t id=1; id<sites.size(); ++id) if (!sites[id].empty()) {
+        for (auto& island : water.islands) if (island.relief==id) {
+            island.firstJunction=base+order.size();
+            island.junctions=sites[id].size();
+        }
+        for (const auto& site : sites[id]) order.push_back(&site);
+    }
+    water.junctions.resize(base+order.size());
+    std::set<const BoundaryJunction*> pending;
+    for (std::size_t i=base; i<water.junctions.size(); ++i) pending.insert(&water.junctions[i]);
+    while (!pending.empty()) {
+        const auto nextSite=std::ranges::min_element(pending,{},[&](auto site) {
+            const auto p=order[site-water.junctions.data()-base]->turn.vertex;
+            return faces.ContactDistance(p,map.fixtures,pins);
+        });
+        const auto index=std::size_t(*nextSite-water.junctions.data());
+        const auto& [turn,owner]=*order[index-base];
+        const auto datum=water.regions[owner-1].level;
+        const auto outside=exterior(turn.vertex);
+        std::set<Point> adjacent;
+        for (const auto& [ends,edges] : prior.routes) for (auto e : edges) {
+            adjacent.insert(e.high);
+            adjacent.insert(e.Low());
+        }
+        const auto ordinary=FixedSpaceProjection::Rows(adjacent);
+        const JointSource at{std::vector<Point>(turn.Shape(rules).sockets.size(),turn.vertex),{},owner};
+        std::optional<TerminalFit> accepted;
+        bool crowded=false;
+        FixtureLayout layout;
+        FootprintAvoidance selected;
+        BoundaryJunction best{};
+        // The vertex can turn. Preserve the cyclic order of its
+        // incident faces while projecting each compatible frame.
+        const bool enters=(turn.direction<2)==turn.leading;
+        const auto& initial=turn.Shape(rules);
+        for (int rotation=0; rotation<4; ++rotation) {
+            const int side=(turn.direction+rotation)%4;
+            Crossing shifted{turn.vertex,side,(side<2)==enters};
+            const auto& frame=shifted.Shape(rules);
+            const auto joint=ConnectVertex(shifted,frame,owner,datum);
+            // Compare headings at the same vertex. Translation moves
+            // the contact once; a rotation also moves each socket away
+            // from the original direction of its incident arm.
+            int turnLength=0;
+            for (const auto& socket : initial.sockets) {
+                const auto other=std::ranges::find(frame.sockets,socket.family,&JunctionSocket::family);
+                if (other==frame.sockets.end()) throw std::logic_error("rotated junction lost a socket");
+                const auto a=Across(socket.port).cell-initial.vertex;
+                const auto b=Across(other->port).cell-frame.vertex;
+                const auto d=b-a;
+                turnLength+=std::max(std::abs(d.x),std::abs(d.y));
+            }
+            const auto along=Direction[(frame.direction+1)%4];
+            for (auto position : ContactPositions(map,joint,water.junctions,required,claims,along,{},
+                joint.Space(),pending,outside,ordinary)) {
+                shifted.vertex=position;
+                auto candidate=ConnectVertex(shifted,frame,owner,datum);
+                auto space=candidate.Space();
+                if (required.Conflict(space)) continue;
+                const bool touches=required.BesideLanding(space);
+                MapDomain draft=map;
+                auto next=changes;
+                ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
+                auto fit=MeasureTerminals(draft,original,retained,faces,prior,position-turn.vertex,
+                    accepted && crowded==touches ? &*accepted : nullptr);
+                if (!fit) continue;
+                fit->length+=turnLength;
+                if (accepted && accepted->Rank(crowded)<=fit->Rank(touches)) continue;
+                crowded=touches;
+                best=std::move(candidate);
+                accepted=std::move(fit);
+                layout=std::move(draft.fixtures);
+                selected=std::move(next);
+            }
+            if (accepted && !crowded && !accepted->displaced && !accepted->unreachable && !accepted->separated &&
+                !accepted->intersections && !accepted->reverse) break;
+        }
+        if (!accepted) throw std::runtime_error("no physical contact position");
+        if (best.origin+best.shape->vertex==turn.vertex) moving.erase(turn.vertex);
+        water.junctions[index]=std::move(best);
+        prior=std::move(*accepted);
+        changes=std::move(selected);
+        map.fixtures=std::move(layout);
+        pending.erase(nextSite);
+    }
+    RejoinContacts(map,water,regions,original,std::move(changes),faces,retained);
     water.openContacts=false;
     RebuildWaterGuides(map,water);
     water.pendingBankReach.clear();
-    return PublishBoundaryLinks(map,water,regions,sourceBanks);
+    return PublishBoundaryLinks(map,water,regions,sourceBanks,original);
 }
 
 std::vector<Contour> BindBankContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
@@ -2496,15 +2832,10 @@ std::vector<Contour> ReliefArcs(std::vector<Contour> relief,const WaterPlan& wat
 std::vector<Contour> BindRegionGuides(const MapDomain& map,WaterPlan& water,
     const std::vector<Contour>& original,std::span<const Contour> banks)
 {
-    auto arcs=ReliefArcs(original,water);
-    if (!water.junctions.empty()) {
-        BindJunctions(map,water.junctions,arcs,water.shores);
-        CaptureJunctionSources(water.junctions,arcs,water.shores,original,banks);
-    }
-    return arcs;
+    return ResolveBoundarySources(map,water,original,banks,{});
 }
 
-void SaveJunctions(const std::filesystem::path& directory,std::span<const BoundaryJunction> junctions)
+void SaveJunctions(const std::filesystem::path& directory,const MapDomain& map,std::span<const BoundaryJunction> junctions)
 {
     std::ofstream ports(directory/"junction-ports.tsv"),seams(directory/"junction-seams.tsv"),frames(directory/"junction-frames.tsv");
     std::ofstream arcs(directory/"junction-arcs.tsv");
@@ -2531,7 +2862,7 @@ void SaveJunctions(const std::filesystem::path& directory,std::span<const Bounda
         for (const auto& [edge,a,b,c,d] : j.seams)
             seams << i << '\t' << edge.high.x << '\t' << edge.high.y << '\t' << edge.outward << '\t' << a << '\t'
                 << b << '\t' << c << '\t' << d << '\n';
-        for (const auto& f : j.shape->frames)
+        for (const auto& f : j.shape->frames) if (map.Contains(j.origin+f.offset))
             frames << i << '\t' << j.origin.x+f.offset.x << '\t' << j.origin.y+f.offset.y << '\t' << f.tile << '\t'
                 << int(f.subTile) << '\t' << j.datum+f.elevation << '\t' << int(f.terrain) << '\n';
     }

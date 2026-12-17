@@ -31,7 +31,10 @@ struct BridgeSpan {
     // Derive the real banks, direction and open side from the intact
     // road. No boundary or map cell has been changed at this point.
     static BridgeSpan FromPath(const PathCurve& line,int first,const MapDomain& map);
-    static FixedSpace HeadSpace(const CliffRules& rules,RimEdge face,int datum,bool paved,const PathSurface& surface);
+    static FixedSpace HeadSpace(const CliffRules& rules,RimEdge face,int datum,bool paved,bool wet);
+    static FixedSpace HeadSpace(const CliffRules& rules,RimEdge face,int datum,bool paved,const PathSurface& surface) {
+        return HeadSpace(rules,face,datum,paved,surface(face.Low()).waterOwner!=0);
+    }
     bool Open(int row) const { return exitSide>=0 && row==(exitSide ? Length() : 0); }
     int StartRow() const { return Open(0) ? 0 : -1; }
     int EndRow() const { return Open(Length()) ? Length() : Length()+1; }
@@ -39,6 +42,8 @@ struct BridgeSpan {
     static constexpr int HeadDepth=2;
     static constexpr int MinimumHighLength=2*HeadDepth; // two heads and one overlay
     static constexpr int MaximumHighLength=MapGenWoodBridges::MaxOverlayCells+2*HeadDepth-1;
+    static constexpr int SingleSpan(int openEnds) { return MaximumHighLength-openEnds*HeadDepth; }
+    static bool OverWater(const TerrainPlan& terrain,std::span<const Point> line,CurveCut cut);
     int DeckFirst() const { return elevated && !Open(0) ? HeadDepth : 0; }
     int DeckPast() const { return Length()+1-(elevated && !Open(Length()) ? HeadDepth : 0); }
     int Floor() const { return level-(elevated ? 4 : 0); }
@@ -50,6 +55,14 @@ struct BridgeSpan {
     MapGenRoads::BridgeLanding Landing(int station) const;
     FixedSpace Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const;
     FixedSpace Declaration(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const;
+    static bool LowBankFits(const MapDomain& map,Point landing,Point step) {
+        bool fits=true;
+        const auto& shore=ProfileFor(BoundaryFamily::Shore);
+        VisitCrossSection(landing+step,step,2*MapGenWoodBridges::RoadHalfWidth+1,[&](Point p) {
+            if (!map.Contains(p-step) || !shore.CoversEdge(map.Contains(p),map.Contains(p+step))) fits=false;
+        });
+        return fits;
+    }
     // A wet station carries the native overlay width even on a narrow path.
     static bool DeclareCrossing(FixedSpace& space,const MapDomain& map,const CurveRegionValues& wet,Point at,Point step) {
         if (wet.empty() || !map.Contains(at) || !wet[map.Index(at)]) return false;
@@ -68,6 +81,8 @@ struct BridgeSpan {
     // actual native depth of both heads and the intervening contacts.
     static int RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
         int datum,bool paved,const PathSurface& surface,int contacts);
+    static int RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
+        int datum,bool paved,std::array<int,2> owners);
     static void ReserveHead(FixedSpace& space,RimEdge bank,const FixedTerrainPiece& head);
     static std::optional<FixedTerrainPiece> HeadAt(const CliffRules& rules,RimEdge bank,int datum,bool paved,bool wet);
     FixedTerrainPiece Head(const CliffRules& rules,int row) const;
@@ -106,7 +121,7 @@ struct PathBridge {
     std::optional<FixtureId> fixture{};
     std::optional<std::size_t> firstHead{};
     std::vector<FixedBoundaryPiece> ProjectHeads(const CliffRules& rules,std::span<const Contour> rims) const;
-    void FitApproaches(const PathCurve& part,const MapDomain& domain,const PathSurface& surface,
+    void FitApproaches(const PathCurve& part,const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
         std::span<const Contour> rims,
         const std::vector<bool>& locked,const std::function<bool(const FixedSpace&)>& fits);
     bool Direct(int row) const;

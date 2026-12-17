@@ -188,10 +188,17 @@ void RecordWaters(PathBridge& bridge,std::span<const PathIntersection> reach)
             bridge.waters.push_back(owner);
 }
 
-void RequireWater(const BridgeSpan& span,const auto& water)
+// The centreline and each full side lane must cross the channel.
+// Only a physical exit can lose its last side frame beyond the diamond.
+bool ClippedLane(const MapDomain& domain,const BridgeSpan& span,int lane)
+{
+    return lane && span.exitSide>=0 && !domain.Contains(span.At(span.exitSide ? span.Length() : 0,lane));
+}
+
+void RequireWater(const MapDomain& domain,const BridgeSpan& span,const auto& water)
 {
     for (int lane=-1; lane<=1; ++lane)
-        if (!span.LaneIntersects(lane,water))
+        if (!ClippedLane(domain,span,lane) && !span.LaneIntersects(lane,water))
             throw std::runtime_error("missing water under bridge lane at "+Location(span.At(0,lane)));
 }
 }
@@ -335,6 +342,9 @@ std::optional<PathBridge> PathBridges::Propose(const MapDomain& map,const PathSu
         span.first=span.first+offset;
         span.last=span.last+offset;
         if (!FitBanks(span,map,surface,enter.toOwner,section,optional,rules,conflict,committed,served)) continue;
+        // A supplemental demand has no prior seat in the road plan.
+        // Check its complete declaration before choosing an attachment.
+        if (optional && map.fixtures.All().PlacementConflict(map,span.Declaration(rules,map,surface))) continue;
         PathBridge link{span,span.Passage(offset),{enter,leave},0,optional};
         if (span.exitSide>=0) link.banks={span.exitSide==int(enter.from==a) ? enter : leave};
         RecordWaters(link,interval);
@@ -367,9 +377,9 @@ FixedTerrainPiece BridgeSpan::Pier(const CliffRules& rules,int row) const
     return {PierOrigin(*this,row),rules.BridgePier(AlongX()),Floor(),true};
 }
 
-FixedSpace BridgeSpan::HeadSpace(const CliffRules& rules,RimEdge face,int datum,bool paved,const PathSurface& surface)
+FixedSpace BridgeSpan::HeadSpace(const CliffRules& rules,RimEdge face,int datum,bool paved,bool wet)
 {
-    const auto piece=HeadAt(rules,face,datum,paved,surface(face.Low()).waterOwner!=0);
+    const auto piece=HeadAt(rules,face,datum,paved,wet);
     if (!piece) throw std::runtime_error("missing abutment declaration at "+Location(face.high));
     FixedSpace space;
     ReserveHead(space,face,*piece);
@@ -470,7 +480,7 @@ std::optional<PathBridge> PathBridges::ProposeExit(const MapDomain& map,const Pa
 
 // Adjust a low span only along its existing guide. A blocked end can
 // leave the other end free to cover the remaining native bank faces.
-void PathBridge::FitApproaches(const PathCurve& part,const MapDomain& domain,const PathSurface& surface,
+void PathBridge::FitApproaches(const PathCurve& part,const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
     std::span<const Contour> rims,
     const std::vector<bool>& locked,const std::function<bool(const FixedSpace&)>& fits)
 {
@@ -514,7 +524,10 @@ void PathBridge::FitApproaches(const PathCurve& part,const MapDomain& domain,con
         const auto next=lip-offset+out;
         const int step=at+1<int(guide.size()) && guide[at+1]==next ? 1 : -1;
         if (at+2*step<0 || at+2*step>=int(guide.size()) || guide[at+step]!=next
-            || guide[at+2*step]!=next+out) return false;
+            || guide[at+2*step]!=next+out || !part.Ends()[step>0].AcceptsContact(next+out,out)) return false;
+        // A discretionary extension must leave the same turning room
+        // used when projecting the two sockets onto the guide.
+        if (!needsSpace && part.Ends()[step>0].CrowdsTurn(next+out,out,rules)) return false;
         FixedSpace added;
         const auto available=[&](Point p) {
             return domain.Contains(p) && (locked.empty() || !locked[domain.Index(p)])
@@ -542,10 +555,10 @@ void PathBridge::FitApproaches(const PathCurve& part,const MapDomain& domain,con
         const auto& profile=ProfileFor(rims[bank.contour]);
         faces+=profile.ContactWidth();
     }
-    // Each transverse contact has to fit on every visible lane. At
-    // the perimeter the outer lane can stop before the centreline.
+    // Every full lane must have room for the transverse contacts.
     const auto fitsContacts=[&] {
         for (int lane=-1; lane<=1; ++lane) {
+            if (ClippedLane(domain,span,lane)) continue;
             int count=0;
             for (int row=span.DeckFirst(); row<span.DeckPast() && count<faces; ++row)
                 count+=domain.Contains(span.At(row,lane));
@@ -557,17 +570,17 @@ void PathBridge::FitApproaches(const PathCurve& part,const MapDomain& domain,con
         if (!extend(0,true) && !extend(1,true)) break;
 }
 
-int BridgeSpan::RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
-    int datum,bool paved,const PathSurface& surface,int contacts)
+static int HeadSpan(const CliffRules& rules,RimEdge first,RimEdge last,
+    int datum,bool paved,std::array<bool,2> wet,int contacts)
 {
     // A dry head can extend beyond the high rows that carry the deck.
     // Where there is no intervening boundary, its foot may sit below it.
-    if (!contacts) return MinimumHighLength;
+    if (!contacts) return BridgeSpan::MinimumHighLength;
     int rows=contacts;
-    for (auto wall : {first,last}) {
+    for (auto [wall,onWater] : {std::pair{first,wet[0]},std::pair{last,wet[1]}}) {
         const auto step=Direction[wall.outward];
-        int depth=HeadDepth;
-        if (const auto piece=HeadAt(rules,wall,datum,paved,surface(wall.Low()).waterOwner!=0)) {
+        int depth=BridgeSpan::HeadDepth;
+        if (const auto piece=BridgeSpan::HeadAt(rules,wall,datum,paved,onWater)) {
             for (const auto& frame : piece->frames) {
                 const auto d=piece->origin+frame.offset-wall.high;
                 depth=std::max(depth,1+d.x*step.x+d.y*step.y);
@@ -575,7 +588,24 @@ int BridgeSpan::RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
         }
         rows+=depth;
     }
-    return std::max(MinimumHighLength,rows-1);
+    return std::max(BridgeSpan::MinimumHighLength,rows-1);
+}
+
+int BridgeSpan::RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
+    int datum,bool paved,const PathSurface& surface,int contacts)
+{
+    if (!contacts) return MinimumHighLength;
+    return HeadSpan(rules,first,last,datum,paved,
+        {surface(first.Low()).waterOwner!=0,surface(last.Low()).waterOwner!=0},contacts);
+}
+
+int BridgeSpan::RequiredSpan(const CliffRules& rules,RimEdge first,RimEdge last,
+    int datum,bool paved,std::array<int,2> owners)
+{
+    if (owners[0]==owners[1]) return MinimumHighLength;
+    const bool left=owners[0]!=0,right=owners[1]!=0;
+    const int contacts=ProfileFor(BoundaryFamily::Shore).ContactWidth()*(left+right);
+    return HeadSpan(rules,first,last,datum,paved,{left,right},contacts);
 }
 
 void BridgeSpan::ReserveHead(FixedSpace& space,RimEdge bank,const FixedTerrainPiece& head)
@@ -706,7 +736,14 @@ void PathBridges::Declare(MapDomain& map,const CliffRules& rules,const PathSurfa
         auto& link=spans[i];
         if (!link.fixture) link.fixture=FixtureId{FixtureId::Bridge,next++};
         if (updated.Items().contains(*link.fixture)) throw std::logic_error("duplicate physical span");
-        updated.Set(*link.fixture,link.span.Declaration(rules,map,surface));
+        const auto& span=link.span;
+        auto space=span.Declaration(rules,map,surface);
+        for (int owner : link.waters) for (int lane=-1; lane<=1; ++lane) {
+            if (ClippedLane(map,span,lane)) continue;
+            space.crossings.emplace_back(owner,BoundaryProfile::LeftLayer,
+                span.At(span.DeckFirst(),lane),span.At(span.DeckPast()-1,lane));
+        }
+        updated.Set(*link.fixture,std::move(space));
     }
     map.fixtures=std::move(updated);
 }
@@ -719,13 +756,16 @@ void PathBridges::DeclareClearance(const HeightField& ground,const PathSurface& 
     for (const auto& part : seams) reserved.insert(part.body.begin(),part.body.end());
     // The underside is a volume, not a road footprint. An outer lane
     // intruding into high ground takes the adjacent low face at that
-    // station. Retain the original water crossings through all lanes.
+    // station. Retain water crossings on every full lane.
     for (const auto& bridge : spans) {
         const auto& span=bridge.span;
-        std::array<std::vector<Point>,3> lanes;
-        for (int lane=-1; lane<=1; ++lane)
+        std::vector<std::vector<Point>> lanes;
+        for (int lane=-1; lane<=1; ++lane) {
+            if (ClippedLane(ground,span,lane)) continue;
+            auto& line=lanes.emplace_back();
             for (int i=span.DeckFirst(); i<span.DeckPast(); ++i)
-                if (const auto p=span.At(i,lane); ground.Contains(p)) lanes[lane+1].push_back(p);
+                if (const auto p=span.At(i,lane); ground.Contains(p)) line.push_back(p);
+        }
         for (int owner : bridge.waters) {
             const auto bank=BankSide(rims,owner,BoundaryProfile::LeftLayer);
             if (!bank) continue;
@@ -822,7 +862,7 @@ void PathBridges::ConfirmSpans(const HeightField& ground,const CurveRegionValues
                 throw std::runtime_error("invalid bridge surface at "+Location(p));
         }
         for (int owner : bridge.waters)
-            RequireWater(span,[&](Point p) { return ground.Contains(p) && wet[ground.Index(p)]==owner; });
+            RequireWater(ground,span,[&](Point p) { return ground.Contains(p) && wet[ground.Index(p)]==owner; });
     }
     if (used.size()!=heads.size()) throw std::runtime_error("unpaired fixed bridge head");
 }
@@ -973,6 +1013,21 @@ bool WaterBelow(const MapDomain& domain,const CliffRules& rules,std::span<const 
     throw std::runtime_error((elevated ? "blocked under elevated deck at " : "blocked bridge base at ")+Location(p));
 }
 
+// An approach can continue onto the raised carriageway of the next
+// head. Its mounting wall and shoulders are not a traffic surface.
+bool HeadContact(const CliffRules& rules,const MapCell& cell)
+{
+    const auto head=std::ranges::find(rules.BridgeHeads(),cell.tile,&BridgeHeadShape::Tile);
+    if (head==rules.BridgeHeads().end()) return false;
+    const auto frame=std::ranges::find(head->frames,cell.subTile,&RampFrame::subTile);
+    if (frame==head->frames.end() || !frame->elevation || frame->slope) return false;
+    const auto& axis=head->native;
+    const auto [x,y]=MapGenWoodBridges::ApproachCell(axis,0,0,0,0);
+    const auto d=frame->offset-Point{x,y};
+    const int lane=d.x*axis.dy-d.y*axis.dx;
+    return std::abs(lane)<=MapGenWoodBridges::RoadHalfWidth;
+}
+
 // Check the supporting surface, not the choice of straight or turning art.
 void CheckApproach(const BridgeSpan& span,int row,const MapDomain& domain,
     const CliffRules& rules,std::span<const MapCell> cells)
@@ -984,6 +1039,7 @@ void CheckApproach(const BridgeSpan& span,int row,const MapDomain& domain,
         return Point{x,y};
     };
     const auto connected=[&](Point a,Point b) {
+        if (!domain.Contains(b)) return true; // no seam beyond the physical map edge
         const auto dir=int(std::ranges::find(Direction,b-a)-Direction.begin());
         const auto& first=cells[domain.Index(a)];
         const auto& second=cells[domain.Index(b)];
@@ -991,12 +1047,17 @@ void CheckApproach(const BridgeSpan& span,int row,const MapDomain& domain,
     };
     for (int distance=0; distance<Art::HighApproachDepth[span.paved]; ++distance) for (int lane=-1; lane<=1; ++lane) {
         const auto p=at(distance,lane);
-        if (!domain.Contains(p)) throw std::runtime_error("missing approach at "+Location(p));
+        // The head owns its full landing. Beyond it a native road may
+        // leave the diamond one lane at a time, just like any open end.
+        if (!domain.Contains(p)) {
+            if (!distance) throw std::runtime_error("missing approach at "+Location(p));
+            continue;
+        }
         const auto& cell=cells[domain.Index(p)];
         const auto* shape=rules.DecodeShape(cell.tile);
         if ((!distance && (cell.elevation!=span.level || cell.slope))
             || (!rules.IsFlatGround(cell.tile,cell.subTile) && !rules.DecodeFixture(cell.tile)
-                && !(shape && (CliffRules::Material(shape->family) ||
+                && !HeadContact(rules,cell) && !(shape && (CliffRules::Material(shape->family) ||
                     std::ranges::any_of(shape->frames,[&](const auto& f) {
                         return f.subTile==cell.subTile && IsWalkableBoundaryFrame(f);
                     }))))
@@ -1016,7 +1077,7 @@ bool PathBridge::FitsSurface(const MapDomain& domain,const CliffRules& rules,std
         if (cell.overlay!=255 || cell.slope || cell.elevation!=span.level) return false;
     }
     try {
-        RequireWater(span,[&](Point p) { return WaterBelow(domain,rules,cells,p,false); });
+        RequireWater(domain,span,[&](Point p) { return WaterBelow(domain,rules,cells,p,false); });
         for (const auto i : {0,span.Length()}) {
             auto landing=span.Landing(i);
             landing.direct=false;
@@ -1159,7 +1220,7 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
             if (cell.overlayData!=lane+1 || cell.overlay!=RowType(span,row) || cell.elevation!=span.level || cell.slope)
                 throw std::runtime_error("invalid bridge lane at "+Location(p));
         }
-        RequireWater(span,[&](Point p) { return domain.Contains(p) && WaterBelow(domain,rules,cells,p,false); });
+        RequireWater(domain,span,[&](Point p) { return domain.Contains(p) && WaterBelow(domain,rules,cells,p,false); });
         for (int i : {0,span.Length()}) {
             if (span.Open(i)) continue;
             auto landing=span.Landing(i);
@@ -1181,7 +1242,7 @@ void PathBridges::CheckChannels(const MapDomain& domain,const CliffRules& rules,
             throw std::runtime_error("changed bank material at "+Location(p));
     }
     for (const auto& bridge : spans) if (bridge.span.elevated && !bridge.waters.empty())
-        RequireWater(bridge.span,[&](Point p) {
+        RequireWater(domain,bridge.span,[&](Point p) {
             if (!domain.Contains(p)) return false;
             const auto& cell=cells[domain.Index(p)];
             const auto pier=rules.BridgePier(bridge.span.AlongX());
@@ -1345,7 +1406,11 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
     // A walking distance exists only between two playable gates.
     const auto& domain=terrain.Domain();
     const auto first=span.At(-1),last=span.At(span.Length()+1);
-    if (span.exitSide>=0 || !domain.InsideLocalSize(first,span.level) || !domain.InsideLocalSize(last,span.level)) {
+    const auto local=[&](const BridgeSpan& deck) {
+        return deck.exitSide<0 && domain.InsideLocalSize(deck.At(-1),deck.level)
+            && domain.InsideLocalSize(deck.At(deck.Length()+1),deck.level);
+    };
+    if (!local(span)) {
         for (auto gate : {first,last})
             if (domain.InsideLocalSize(gate,span.level) && terrain.Level(domain.Index(gate))!=span.level)
                 return "blocked exit approach at "+Location(gate);
@@ -1394,7 +1459,9 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
         for (const auto& other : network) {
             const auto& deck=other.crossing->span;
             const auto ref=std::ranges::find(other.routes,route.route,&RouteTrip::route);
-            if (!deck.elevated || !deck.paved || deck.exitSide>=0 || ref==other.routes.end()) {
+            // An off-play approach has no vertex in the walking graph.
+            // Its physical deck and local gate are checked above.
+            if (!deck.elevated || !deck.paved || !local(deck) || ref==other.routes.end()) {
                 group.other.push_back(&deck);
                 continue;
             }

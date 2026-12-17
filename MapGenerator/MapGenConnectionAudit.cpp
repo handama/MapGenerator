@@ -602,9 +602,29 @@ namespace MapGenConnections
     bool OutsideMap(const Snapshot& scene, XY at)
     {
         if (!scene.mapWidth || !scene.mapHeight) return false;
-        const int sum = at.first + at.second;
-        return sum <= scene.mapWidth || sum > scene.mapWidth + 2 * scene.mapHeight
-            || std::abs(at.first - at.second) >= scene.mapWidth;
+        return !MapDiamond{scene.mapWidth,scene.mapHeight}.Contains(at.first,at.second);
+    }
+
+    // A loose end is witnessed by an actual subtile on the physical
+    // perimeter, never by the boundary of a cropped audit snapshot.
+    static bool ImageMeetsEdge(const Snapshot& scene, const Shape& shape, int x, int y)
+    {
+        if (!scene.mapWidth || !scene.mapHeight) return false;
+        const MapDiamond map{scene.mapWidth,scene.mapHeight};
+        for (const auto& f : shape.frames) {
+            if (!map.PerimeterCell(x+f.x,y+f.y)) continue;
+            const auto cell=scene.cells.find({x+f.x,y+f.y});
+            if (cell!=scene.cells.end() && cell->second.tile==shape.tile && cell->second.sub==f.sub)
+                return true;
+        }
+        return false;
+    }
+
+    static bool BorderEnd(const Snapshot& scene, const Shape& shape, const Placement& piece, XY next)
+    {
+        if (!scene.mapWidth || !scene.mapHeight) return !scene.cells.count(next);
+        if (OutsideMap(scene,next)) return true;
+        return piece.complete && IsOrdinaryContour(shape) && ImageMeetsEdge(scene,shape,piece.x,piece.y);
     }
 
     bool PavedBridgeLeavesMap(const Snapshot& scene, XY end, bool alongX, int outward, int datum)
@@ -621,9 +641,15 @@ namespace MapGenConnections
             const XY at{end.first + (alongX ? 0 : lane), end.second + (alongX ? lane : 0)};
             if (OutsideMap(scene, at)) continue;
             const auto cell = scene.cells.find(at);
-            if (cell == scene.cells.end() || cell->second.level != datum || cell->second.ramp
-                || (!OrdinaryWater(scene, cell->second) && !(intact && CellKind(scene,cell->second)==Kind::Ground)))
-                return false;
+            if (cell == scene.cells.end() || cell->second.level != datum || cell->second.ramp) return false;
+            const auto& base = cell->second;
+            if (OrdinaryWater(scene, base)) continue;
+            if (!intact) return false;
+            // A shoreline TMP can straddle the exit. Inspect the frame
+            // actually under each visible lane, including its dry sand.
+            const auto kind = CellKind(scene, base);
+            if (kind == Kind::Ground) continue;
+            if (kind != Kind::Shore || (!IsWetSurface(scene, base) && !Walkable(scene, base))) return false;
         }
         return true;
     }
@@ -2008,7 +2034,8 @@ namespace MapGenConnections
                     const auto edge = RampEdgeLevels(cell.level, cell.ramp, facing);
                     if (edge.first > level || edge.second < level) continue;
                     if (kind == Kind::Ground) beach.emplace(neighbor, shore);
-                    else if (kind == Kind::Ramp && rampObstructions) rampObstructions->emplace(at, cell.tile);
+                    else if (kind == Kind::Ramp && rampObstructions && !TerrainViewBlocked(scene,neighbor,level))
+                        rampObstructions->emplace(at, cell.tile);
                 }
         };
         if (pieces) {
@@ -3368,7 +3395,7 @@ namespace MapGenConnections
                     const auto cell=scene.cells.find({x,y});
                     audit.issues.push_back({domain==Domain::Shore ? "shore_macro_monotony" : "cliff_macro_monotony",
                         x,y,cell==scene.cells.end() ? -1 : cell->second.tile,-1,MapGenMacroTerrain::MaximumSimpleReach,
-                        static_cast<int>(std::ceil(reach.length)),-1,true});
+                        static_cast<int>(std::ceil(reach.length)),-1,false});
                 }
             },nullptr,false,true,false);
     }
@@ -5008,6 +5035,7 @@ namespace MapGenConnections
         std::vector<Placement> highwayImages;
         using RoadKey=std::tuple<int,int,int,int,bool>;
         std::map<RoadKey,int> roadPorts;
+        std::set<RoadKey> edgePorts;
         for (const auto item : roadCells) {
             const auto& entry = *item;
             const auto shape=scene.roadShapes.find(entry.second.tile);
@@ -5024,6 +5052,7 @@ namespace MapGenConnections
                 if(at==cells.end() || at->second.tile!=s.tile || at->second.sub!=f.sub || at->second.level!=z+f.z)
                     issue("road_incomplete",x+f.x,y+f.y,s.tile,at==cells.end()?-1:at->second.tile,f.sub,at==cells.end()?-1:at->second.sub,-1);
             }
+            const bool atEdge=ImageMeetsEdge(scene,s,x,y);
             for (const auto& p : s.ports) {
                 if (p.highway) {
                     const auto lane = cells.find({x+p.x, y+p.y});
@@ -5031,19 +5060,23 @@ namespace MapGenConnections
                     // a mate merely because the other TMP frames still exist.
                     if (lane == cells.end() || lane->second.tile != s.tile) continue;
                 }
-                ++roadPorts[{x+p.x,y+p.y,p.dir,z+p.datum,p.highway}];
+                const RoadKey key{x+p.x,y+p.y,p.dir,z+p.datum,p.highway};
+                ++roadPorts[key];
+                if (atEdge) edgePorts.insert(key);
             }
         }
         for(const auto& entry:roadPorts) {
             const int x=std::get<0>(entry.first),y=std::get<1>(entry.first),d=std::get<2>(entry.first),z=std::get<3>(entry.first);
             const XY outside{x+MapGenRoads::DX[d],y+MapGenRoads::DY[d]};
-            if(entry.second==1 && cells.count({x,y}) && !cells.count(outside))continue;
+            if(entry.second==1 && cells.count({x,y}) && (OutsideMap(scene,outside)
+                || (!scene.mapWidth && !cells.count(outside))))continue;
             const bool highway=std::get<4>(entry.first);
             const auto mate=roadPorts.find({outside.first,outside.second,(d+4)%8,z,highway});
             bool bridge=false;
             for(const auto& bank:bridgeLandings) if (bank.paved == highway)
                 bridge |= highway ? bank.Contains(x,y,z) && d == (bank.dir+4)%8 : bank.Matches(x,y,d,z);
             if(entry.second==1 && bridge)continue;
+            if(entry.second==1 && mate==roadPorts.end() && edgePorts.count(entry.first))continue;
             if(entry.second!=1 || mate==roadPorts.end() || mate->second!=1)
                 issue("road_port",x,y,-1,-1,1,mate==roadPorts.end()?0:mate->second,-1);
         }
@@ -5125,7 +5158,8 @@ namespace MapGenConnections
     }
 
     static std::optional<Audit> CheckScene(const Snapshot& scene, const Audit* prior, bool closeCliff,
-        CheckScope scope = CheckScope::All, bool mayRefitCoast = false)
+        CheckScope scope = CheckScope::All, bool mayRefitCoast = false,
+        const DryApronContacts* contacts = nullptr)
     {
         const auto& cells = scene.cells;
         const MapGenTiming::MapOperationTimer mapAudit(scope == CheckScope::NativeImages
@@ -5619,7 +5653,8 @@ namespace MapGenConnections
             }
             if(matches==1){++out.matchedPorts;endpoint.neighbor=neighbor;}
             else if(matches>1)issue("ambiguous_port",e.x,e.y,piece.tile,-1,1,matches,endpoint.owner);
-            else if(!cells.count({x,y}))++out.borderPorts;
+            else if(BorderEnd(scene,shapes.at(piece.tile),piece,{x,y}))++out.borderPorts;
+            else if(!cells.count({x,y}))issue("missing_frame",x,y,piece.tile,-1,1,0,endpoint.owner);
             else issue(e.domain==Domain::Cliff?"cliff_port":e.domain==Domain::Shore?"shore_port":"waterfall_body",
                        e.x,e.y,piece.tile,cells.at({x,y}).tile,e.datum,cells.at({x,y}).level,endpoint.owner);
         }
@@ -5765,15 +5800,19 @@ namespace MapGenConnections
         // dry part of a shore. Shared upper back faces may still hide a
         // lower shoreline; the six WaterCliff transition images own their
         // native mixed shoreline footprint instead.
-        std::set<XY> cliffShoreErrors;
+        std::set<XY> cliffShoreErrors,cliffShoreNotes;
         for (const auto n : nonWaterPieces) {
             const auto& p=out.pieces[n];const auto& s=shapes.at(p.tile);
-            ForEachDryCliffApronCell(s, p, [&](XY at, int level) {
+            ForEachDryCliffApronFace(s, p, [&](XY face, XY at, int level) {
                 const auto c=cells.find(at);
                 if(c==cells.end() || c->second.level!=level || cellKind(c->second)!=Kind::Shore)return;
                 const auto& shore=shapes.at(c->second.tile);const auto* frame=FindFrame(shore,c->second.sub);
-                if(frame && frame->terrain==14 && cliffShoreErrors.insert(at).second)
-                    issue("cliff_shore_clearance",at.first,at.second,p.tile,c->second.tile,1,0,static_cast<int>(n));
+                // The missing sand belongs between this shore and the
+                // cliff. Test the apron on the shore plane, not its bank.
+                if(!frame || frame->terrain!=14 || TerrainViewBlocked(scene,face,level)) return;
+                const bool proven=contacts && contacts->count({at,face});
+                if ((proven ? cliffShoreNotes : cliffShoreErrors).insert(at).second)
+                    issue("cliff_shore_clearance",at.first,at.second,p.tile,c->second.tile,1,0,static_cast<int>(n),!proven);
             });
         }
         // A fully dry TMP frame cannot share an edge with pure open water.
@@ -5782,7 +5821,9 @@ namespace MapGenConnections
         std::set<XY> drySideErrors;
         for (const auto n : nonWaterPieces) {
             const auto& p=out.pieces[n];const auto& s=shapes.at(p.tile);
-            ForEachDryShoreNeighbor(s, p, [&](XY at, int level) {
+            ForEachDryShoreFace(s, p, [&](XY face, XY at, int level) {
+                // A clipped image has no face beyond the physical map.
+                if (cells.find(face)==cells.end()) return;
                 const auto c=cells.find(at);
                 if(c!=cells.end() && c->second.level==level
                     && cellKind(c->second)==Kind::Water && drySideErrors.insert(at).second)
@@ -5837,6 +5878,7 @@ namespace MapGenConnections
         {
             const auto& at = beach.first;
             const auto& land = cells.at(at);
+            if (TerrainViewBlocked(scene,at,land.level)) continue;
             if (land.ramp)
                 issue("beach_blocked",at.first,at.second,beach.second,land.tile,0,land.ramp,-1);
             else if (!land.sand && MapGenOre::OverlayKind(land.overlay) != MapGenOre::Kind::None)
@@ -5933,7 +5975,8 @@ namespace MapGenConnections
                     reserved=true;break;
                 }
             }
-            if(reserved && !PavingLeavesNearMapEdge(scene,e.first,e.second,road->second))
+            if(reserved && !TerrainViewBlocked(scene,e.first,e.second.level)
+                && !PavingLeavesNearMapEdge(scene,e.first,e.second,road->second))
                 issue("road_shore_reservation",e.first.first,e.first.second,e.second.tile,-1,0,1,-1);
         }
         for(const auto& group:scene.foundations) {
@@ -5967,6 +6010,11 @@ namespace MapGenConnections
     Audit Check(const Snapshot& scene)
     {
         return *CheckScene(scene, nullptr, false);
+    }
+
+    Audit CheckWithApronEvidence(const Snapshot& scene, const DryApronContacts& contacts)
+    {
+        return *CheckScene(scene,nullptr,false,CheckScope::All,false,&contacts);
     }
 
     std::vector<Placement> InventoryNativeImages(const Snapshot& scene)
@@ -6005,7 +6053,9 @@ namespace MapGenConnections
         for (const auto& endpoint : index.endpoints) {
             const auto& port = endpoint.p;
             const XY across{port.x + dx[port.dir],port.y + dy[port.dir]};
-            if (scene.cells.count(across) && !index.Match(endpoint,shapes,images->pieces,across).first)
+            const auto& piece=images->pieces[endpoint.owner];
+            if (!index.Match(endpoint,shapes,images->pieces,across).first
+                && !BorderEnd(scene,shapes.at(piece.tile),piece,across))
                 missing.emplace(port.x,port.y,port.datum);
         }
         return missing;

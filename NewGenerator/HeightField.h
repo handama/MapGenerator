@@ -98,6 +98,7 @@ private:
 struct FixedSpace;
 struct FixedFixture;
 struct CurveRecord;
+class FixturePlanes;
 
 struct CurveId {
     enum Family { Boundary, Path };
@@ -120,14 +121,28 @@ struct FixtureId {
 // A write detaches only the draft being edited. No process-wide state.
 class FixtureObstacles;
 struct SocketJoin;
+struct SocketKey;
+// The physical diamond, independent of the mutable curves and of LocalSize.
+struct MapBounds {
+    int width,height;
+    std::pair<int,int> AxisRange(int lane) const;
+    bool Contains(Point at) const;
+    MapGenConnections::MapDiamond Diamond() const { return {width,height}; }
+    bool PerimeterCell(Point at) const { return Diamond().PerimeterCell(at.x,at.y); }
+};
+
 class FixtureLayout {
 public:
+    FixtureLayout()=default;
+    explicit FixtureLayout(MapBounds bounds);
     using Entries=std::map<FixtureId,FixedFixture>;
     using Curves=std::map<CurveId,CurveRecord>;
     // Geometry lives on the directed guides. These two indexes share
     // one transaction. No pointers into a resizable guide container.
     const Curves& Lines() const;
+    const FixturePlanes& Strips() const;
     void Connect(Curves curves);
+    void RequireContact(const SocketKey& socket,Point at);
     void SaveLinks(const std::filesystem::path& directory,std::string_view stage) const;
     const Entries& Items() const;
     const FixedSpace& All() const;
@@ -157,18 +172,20 @@ public:
     FixtureLayout fixtures;
     void ProtectFootprints(FixtureId::Kind kind,std::vector<bool>& occupied) const;
     const FixtureLayout::Curves& Curves() const { return fixtures.Lines(); }
-    int Width() const { return width_; }
-    int Height() const { return height_; }
+    MapBounds Bounds() const { return bounds_; }
+    int Width() const { return bounds_.width; }
+    int Height() const { return bounds_.height; }
     int Extent() const { return extent_; }
     // Inclusive X range for a fixed Y, equivalently Y for a fixed X.
     std::pair<int,int> AxisRange(int lane) const;
     bool Contains(Point at) const;
-    MapGenConnections::LocalSizeRect LocalSize() const { return {3,5,width_-6,height_-11}; }
+    MapGenConnections::LocalSizeRect LocalSize() const { return {3,5,Width()-6,Height()-11}; }
     bool InsideLocalSize(Point at,int level,int slope=0) const;
     std::size_t Index(Point at) const;
 
 private:
-    int width_, height_, extent_;
+    MapBounds bounds_;
+    int extent_;
 };
 
 class HeightField : public MapDomain {

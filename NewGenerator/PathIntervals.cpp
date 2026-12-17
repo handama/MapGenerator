@@ -88,12 +88,28 @@ PathIntervals PathIntervals::Slice(CurveCut cut) const
     return result;
 }
 
+// Both kinds of bridge use three lanes. Survey the intact guide
+// against its incident faces before the banks move to the heads.
+bool BridgeSpan::OverWater(const TerrainPlan& terrain,std::span<const Point> line,CurveCut cut)
+{
+    if (terrain.wet.empty() || line.size()<2) return false;
+    for (int i=cut.first; i<=cut.last; ++i) {
+        const auto step=i ? line[i]-line[i-1] : line[1]-line[0];
+        bool water=false;
+        VisitCrossSection(line[i],step,2*MapGenWoodBridges::RoadHalfWidth+1,[&](Point p) {
+            if (terrain.levels.Contains(p) && terrain.wet[terrain.levels.Index(p)]) water=true;
+        });
+        if (water) return true;
+    }
+    return false;
+}
+
 namespace
 {
 // An interval ends at the next material or level change on this
 // guide. A change between two land levels requests a grade.
 PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersection> hits,
-    BoundarySurfaceCell start,std::uint32_t seed)
+    BoundarySurfaceCell start,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction)
 {
     const int size=int(path.Guide().size());
     const auto road=[](BoundarySurfaceCell p) -> PathRun {
@@ -109,17 +125,28 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
     const auto initial=result;
     for (auto [first,run] : initial.Starts()) {
         if (run.form!=PathRun::LowBridge) continue;
-        const auto cut=initial.Range(first);
+        auto cut=initial.Range(first);
         const auto bank=[&](int i,int end) {
-            if (i<0 || i>=size) return path.PrefersHighExit(end);
+            if (i<0 || i>=size) {
+                if (path.Ends()[end].fixed) return path.EndLevel(end)==run.level+4;
+                return path.PrefersHighExit(end);
+            }
             const auto other=initial.At(i);
             return other.form==PathRun::Land && other.level==run.level+4;
         };
-        if (bank(first-1,0) || bank(cut.last+1,1))
-            result.Set(cut,{PathRun::HighBridge,run.level+4});
+        // The outlet survey includes a dry lip that cannot host the
+        // opposite head and descent. Finish on that same open end.
+        if (first && path.PrefersHighExit(0) && initial.Range(first-1).first==0) cut.first=0;
+        if (cut.last+1<size && path.PrefersHighExit(1) && initial.Range(cut.last+1).last+1==size) cut.last=size-1;
+        if (!bank(cut.first-1,0) && !bank(cut.last+1,1)) continue;
+        // Use one span across water. A long reach can descend to a
+        // low bridge. A highway can continue on piers at the map edge.
+        const bool open=(!cut.first && !path.Ends()[0].fixed) || (cut.last+1==size && !path.Ends()[1].fixed);
+        if (!open && cut.last-cut.first>BridgeSpan::MaximumHighLength) continue;
+        result.Set(cut,{PathRun::HighBridge,run.level+4});
     }
-    // Use the existing directed bank pairing for a continuous
-    // viaduct over a valley, including its interior shore contacts.
+    // A valley can include dry shoulders between the water and
+    // two existing cliffs. Use them only for a direct water span.
     for (auto pending=hits; !pending.empty(); pending=pending.subspan(1)) {
         const auto interval=BankInterval(pending);
         if (interval.empty() || interval.front().fromLevel<=interval.front().toLevel) continue;
@@ -131,7 +158,11 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         if (length<BridgeSpan::MinimumHighLength) continue;
         if (!NeedsElevatedSpan(path,interval) &&
             (length!=std::max(std::abs(shift.x),std::abs(shift.y)) || !PreferBridge(interval,seed))) continue;
-        result.Set({int(a.station)-1,int(b.station)},{PathRun::HighBridge,a.fromLevel});
+        const CurveCut cut{int(a.station)-1,int(b.station)};
+        if (BridgeSpan::OverWater(terrain,path.Guide(),cut) &&
+            (length>BridgeSpan::MaximumHighLength || length!=std::max(std::abs(shift.x),std::abs(shift.y))
+                || hasJunction(cut))) continue;
+        result.Set(cut,{PathRun::HighBridge,a.fromLevel});
         pending=pending.subspan(interval.size()-1);
     }
     return result;
@@ -164,9 +195,23 @@ struct Axis {
         };
         return room(-1,reach.first,mouth.first) && room(1,reach.last,mouth.last);
     }
+    FixedSpace LowerPassage(const CliffRules& rules) const {
+        const int width=MapGenWoodBridges::RoadHalfWidth;
+        const auto part=path.Guide().subspan(at-width,2*width+1);
+        std::vector<Point> strip;
+        path.VisitFootprint(rules,[&](Point p){strip.push_back(p);},part);
+        FixedSpace space;
+        space.landings.Add(run.level,std::move(strip));
+        return space;
+    }
     // A lifted crossing has to leave a physical seat between each
     // deck edge and the terminal. Only a paved deck can be open.
-    bool Through(int half,const MapDomain& map,const CliffRules& rules,const PathSurface& surface) const {
+    bool Through(const Axis& lower,const MapDomain& map,const CliffRules& rules,const PathSurface& surface) const {
+        const int width=MapGenWoodBridges::RoadHalfWidth;
+        const int half=lower.path.Profile().lanes/2;
+        if (lower.at<width || lower.at+width>=int(lower.path.Guide().size()) ||
+            at<half || at+half>=int(path.Guide().size())) return false;
+        const auto strip=lower.LowerPassage(rules);
         const auto line=path.Guide();
         const bool paved=path.Profile().family==BoundaryFamily::Highway;
         for (int sign : {-1,1}) {
@@ -181,7 +226,7 @@ struct Axis {
                 if (axis==Direction.end()) break;
                 RimEdge face{line[i],int(axis-Direction.begin())};
                 const auto space=BridgeSpan::HeadSpace(rules,face,run.level-4,paved,surface);
-                if (space.HasSocketRoom(map) &&
+                if (!strip.PlacementConflict(map,space) &&
                     std::ranges::all_of(space.body,[&](Point p){return map.Contains(p);})) {
                     fits=true;
                     break;
@@ -298,7 +343,57 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         const auto guide=line.Guide();
         const auto start=std::ranges::find_if(guide,[&](Point p){return domain.Contains(p);});
         if (start==guide.end()) throw std::logic_error("route misses the map");
-        line.intervals_=TraceIntervals(line,part,surface(*start),seed);
+        const auto hasJunction=[&](CurveCut cut) {
+            const auto reach=guide.subspan(cut.first,cut.last-cut.first+1);
+            return std::ranges::any_of(sites_,[&](const auto& contact) {
+                const auto [i,j]=contact.first;
+                return (i==line.Id() || j==line.Id()) && std::ranges::find(reach,contact.second.at)!=reach.end();
+            });
+        };
+        line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction);
+        if (line.AllowsSupport()) for (int side : {0,1}) if (line.Ends()[side].fixed) {
+            const int station=side ? int(guide.size())-1 : 0;
+            line.intervals_.Anchor({station,station},{PathRun::Land,line.EndLevel(side)});
+        }
+    }
+    // An unconnected, adjacent fixture can still touch the same
+    // land. Moving a grade across it would require an impossible rim.
+    const auto stamps=FixedNodes();
+    for (auto& line : sections_) if (line.AllowsSupport()) {
+        FixturePlanes adjacent;
+        for (const auto& s : stamps) {
+            if (s.node==line.nodes_[0] || s.node==line.nodes_[1]) continue;
+            adjacent.AddSections(s.origin,s.shape->frames,[&](const auto& f){return s.level+f.elevation;});
+        }
+        if (adjacent.empty()) continue;
+        const auto guide=line.Guide();
+        for (int i=1; i+1<int(guide.size()); ++i) {
+            auto run=line.intervals_.At(i);
+            // The head of a proposed span can slide along the guide.
+            // It may not lift a dry bank shared with another fixture.
+            if (run.form==PathRun::HighBridge) {
+                const auto below=surface(guide[i]);
+                if (below.waterOwner || below.level==run.level) continue;
+                // A surface sharing an upper fixture cannot descend
+                // inside the deck. Include the outer lanes even when
+                // the originating path has a single ground lane.
+                bool shared=false;
+                VisitCrossSection(guide[i],guide[i+1]-guide[i],2*MapGenWoodBridges::RoadHalfWidth+1,[&](Point p) {
+                    if (adjacent.SharesSurface(p,run.level)) shared=true;
+                });
+                if (shared) {
+                    line.intervals_.Anchor({i,i},{PathRun::Land,run.level});
+                    continue;
+                }
+                run={PathRun::Land,below.level};
+            }
+            if (run.form!=PathRun::Land) continue;
+            for (auto offset : rules.CrossSection(line.Profile().family,guide[i+1]-guide[i]))
+                if (adjacent.SharesSurface(guide[i]+offset,run.level)) {
+                    line.intervals_.Anchor({i,i},run);
+                    break;
+                }
+        }
     }
     if (!directory.empty()) SaveIntervals(directory/"initial-intervals.tsv");
     std::ofstream log;
@@ -312,55 +407,20 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     for (auto& [ids,site] : sites_)
         meetings.push_back({site,AtCrossing(Part(ids.first),site.at,site.footprint),
             AtCrossing(Part(ids.second),site.at,site.footprint)});
-    // A blocked open outlet can carry a highway over a dry lower
-    // road. Keep the exit on the same edge and the same original axis.
-    for (const auto& [site,a,b] : meetings) {
-        if (!surface(site.at).waterOwner) continue;
-        const auto covered=CoveredWaterOutlets(domain,terrain.water,terrain.wet,site.footprint);
-        if (covered.empty()) continue;
-        const auto open=[&](const Axis& upper,const Axis& lower) {
-            auto& line=upper.path;
-            if (!line.AllowsSupport() || line.Profile().family!=BoundaryFamily::Highway
-                || !districts_.contains(line.Id())) return false;
-            for (int i : {0,1}) {
-                const auto& tip=line.Ends()[i];
-                const auto step=GridStep(tip.socket.facing);
-                if (tip.fixed || domain.Contains(tip.terminal+step) || line.ExitUnderpass(i)) continue;
-                const auto delta=tip.terminal-site.at;
-                if (delta.x*step.y!=delta.y*step.x || delta.x*step.x+delta.y*step.y<=0) continue;
-                const auto p=line.Guide()[i ? upper.reach.last : upper.reach.first];
-                if (domain.Contains(p+step) && !site.footprint.contains(p+step)) continue;
-                std::set<Point> strip;
-                lower.path.VisitFootprint(rules,[&](Point q){if (domain.Contains(q)) strip.insert(q);});
-                const auto lost=CoveredWaterOutlets(domain,terrain.water,terrain.wet,strip);
-                if (std::ranges::any_of(covered,[&](Point q){return lost.contains(q);})) return false;
-                line.exits_[i].over=site.at;
-                line.intervals_.Set(upper.reach,{PathRun::HighBridge,surface(site.at).level+4});
-                return true;
-            }
-            return false;
-        };
-        if (!open(a,b)) open(b,a);
-    }
     // All junctions read the same uncut network. A raised meeting
     // can change either arm, never a third crossing on the same reach.
     for (auto& [site,a,b] : meetings) {
-        for (auto* axis : {&a,&b}) {
-            const auto& runs=axis->path.Intervals();
-            axis->run=runs.At(axis->at);
-            axis->reach=runs.Range(axis->at);
-        }
         const auto here=surface(site.at);
         const bool raised=a.run.form==PathRun::HighBridge && b.run.form==PathRun::HighBridge;
         auto& high=a.run.form==PathRun::HighBridge ? a : b;
         auto& low=&high==&a ? b : a;
-        const bool outlet=high.path.ExitUnderpass(0)==site.at || high.path.ExitUnderpass(1)==site.at;
-        const bool shared=here.waterOwner && !outlet && a.CanRaise(here.level+4,domain) && b.CanRaise(here.level+4,domain);
+        const bool shared=here.waterOwner && a.CanRaise(here.level+4,domain) && b.CanRaise(here.level+4,domain);
         if (raised || shared) {
             site.level=raised ? std::max(a.run.level,b.run.level) : here.level+4;
         } else if (high.run.form==PathRun::HighBridge && high.run.level>low.run.level &&
-            (outlet || low.run.form==PathRun::Land || high.CanRaise(high.run.level,domain))) {
-            if (high.Through(low.path.Profile().lanes/2,domain,rules,surface)) {
+            low.run.form==PathRun::Land) {
+            if (!BridgeSpan::OverWater(terrain,high.path.Guide(),high.reach) &&
+                high.Through(low,domain,rules,surface)) {
                 site.upper=high.path.Id();
                 site.level=low.run.level;
             } else site.level=high.run.level;
@@ -374,6 +434,8 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     for (auto& [site,a,b] : meetings) {
         if (site.upper || a.run.form!=PathRun::Land || b.run.form!=PathRun::Land) continue;
         const int level=site.level;
+        bool descend=false;
+        std::vector<std::pair<PathIntervals*,CurveCut>> raised;
         for (auto* axis : {&a,&b}) for (int sign : {-1,1}) {
             auto& plan=axis->path.intervals_;
             const int start=sign<0 ? axis->mouth.first : axis->mouth.last;
@@ -388,24 +450,33 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
                 if (j<0 || j>=plan.Size() || line[j]+step!=line[j-sign]) break;
                 const auto run=plan.At(j);
                 if (run==PathRun{PathRun::Land,level} || run==PathRun{PathRun::Land,level+4}) continue;
-                if (run==PathRun{PathRun::HighBridge,level+4}) {
-                    site.level=run.level;
-                    plan.Set({std::min(start,j-sign),std::max(start,j-sign)},{PathRun::Land,run.level});
-                }
+                if (run==PathRun{PathRun::LowBridge,level}) descend=true;
+                if (run==PathRun{PathRun::HighBridge,level+4})
+                    raised.emplace_back(&plan,CurveCut{std::min(start,j-sign),std::max(start,j-sign)});
                 break;
             }
         }
+        // Raising the entire junction must leave a real descent
+        // on every arm before the next low crossing.
+        if (descend || raised.empty()) continue;
+        site.level=level+4;
+        for (auto [plan,cut] : raised) plan->Set(cut,{PathRun::Land,site.level});
     }
     // A crossing on different levels is not a connection. Keep the
     // incident district routes in the same network as their peers.
     AccessGroups groups(sections_.empty() ? 0 : sections_.back().Id()+1);
+    // A bound tee already connects its three real mouths. Its branches
+    // are separate guide intervals by the time the deck survey starts.
+    std::vector<PathSection> bound;
+    for (const auto& line : sections_) if (line.HasFixtures()) bound.push_back(line.Section());
+    const PathIncidence incidence(bound);
+    for (const auto& part : bound) groups.Join(int(part.id),incidence.connected[part.id]);
     for (const auto& [site,a,b] : meetings)
         if (!site.upper) groups.Join(int(a.path.Id()),int(b.path.Id()));
     for (auto& [site,a,b] : meetings) if (site.upper) {
         const int i=int(a.path.Id()),j=int(b.path.Id());
         auto& upper=*site.upper==a.path.Id() ? a : b;
-        if (!groups.Connected(i,j) && districts_.contains(i) && districts_.contains(j)
-            && upper.path.ExitUnderpass(0)!=site.at && upper.path.ExitUnderpass(1)!=site.at) {
+        if (!groups.Connected(i,j) && districts_.contains(i) && districts_.contains(j)) {
             groups.Join(i,j);
             site.upper.reset();
             site.level=upper.run.level;
@@ -449,14 +520,12 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     }
     if (!directory.empty()) SaveIntervals(directory/"contact-intervals.tsv");
     FixedSpace occupied;
+    for (const auto& [id,fixture] : domain.fixtures.Items())
+        if (id.kind==FixtureId::PathNode) occupied.Add(fixture);
     for (const auto& [site,a,b] : meetings) {
         if (site.upper) {
             const auto& lower=*site.upper==a.path.Id() ? b : a;
-            const int width=MapGenWoodBridges::RoadHalfWidth;
-            const auto part=lower.path.Guide().subspan(lower.at-width,2*width+1);
-            std::vector<Point> strip;
-            lower.path.VisitFootprint(rules,[&](Point p){strip.push_back(p);},part);
-            occupied.landings.Add(site.level,std::move(strip));
+            occupied.Add(lower.LowerPassage(rules));
         } else {
             occupied.Add(site.Space());
         }
@@ -476,8 +545,12 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         order.emplace_back(distance,&line);
     }
     std::ranges::stable_sort(order,{},[](const auto& item){return item.first;});
-    for (auto [distance,line] : order)
-        ProjectPathStations(*line,line->intervals_,domain,rules,surface,occupied);
+    for (auto [distance,line] : order) {
+        auto& plan=line->intervals_;
+        ProjectPathStations(*line,plan,terrain,rules,occupied);
+        line->level_=plan.At(0).level;
+        line->finishLevel_=plan.At(plan.Size()-1).level;
+    }
     for (const auto& [site,a,b] : meetings) {
         if (log.is_open()) {
             log<<a.path.Id()<<'\t'<<b.path.Id()<<'\t'<<site.at.x<<'\t'<<site.at.y<<'\t'<<a.at<<'\t'<<b.at<<'\t';

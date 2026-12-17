@@ -32,8 +32,10 @@ void PathCurve::VisitFootprint(const CliffRules& rules,const std::function<void(
         return;
     }
     if (interval.empty() && !loop) {
-        cross(Entry().cell,GridStep(Entry().facing));
-        cross(Exit().cell,GridStep(Exit().facing));
+        for (const auto& end : Ends()) {
+            cross(end.socket.cell,GridStep(end.socket.facing));
+            if (end.fixed) VisitVertexContacts(end.socket.cell,end.Mouth().cell,claim);
+        }
     }
     for (std::size_t i=loop ? 0 : 1; i<line.size(); ++i) {
         const auto a=i ? line[i-1] : line.back(),b=line[i];
@@ -63,12 +65,15 @@ std::set<Point> PathGraph::OpenShoulders(const MapDomain& ground,const CliffRule
         const auto step=GridStep(path.Ends()[end].socket.facing);
         const auto offsets=rules.CrossSection(path.Profile().family,step);
         if (offsets.size()<=std::size_t(path.Profile().lanes)) continue;
-        for (std::size_t j=0; j<guide.size(); ++j) {
-            const auto station=guide[end ? guide.size()-1-j : j];
-            if (ground.InsideLocalSize(station,path.Level())) break;
-            // A landing needs the whole native mouth at its station.
-            // Skip its row even when approached from a free terminal.
-            if (landings.contains(station)) continue;
+        const auto at=[&](std::size_t j){return guide[end ? guide.size()-1-j : j];};
+        std::size_t free=0;
+        while (free<guide.size() && !ground.InsideLocalSize(at(free),path.Level())
+            && !landings.contains(at(free))) ++free;
+        // Only an actual free segment can turn. A single exposed
+        // station still belongs to the cross-section of the fixed end.
+        if (free<2) continue;
+        for (std::size_t j=0; j<free; ++j) {
+            const auto station=at(j);
             for (const auto offset : offsets) {
                 const auto p=station+offset;
                 if (ground.Contains(p) && !landings.contains(p) && !ground.InsideLocalSize(p,path.Level())) margins.insert(p);
@@ -80,45 +85,6 @@ std::set<Point> PathGraph::OpenShoulders(const MapDomain& ground,const CliffRule
 
 namespace
 {
-// Every cut separating the two sockets must admit the declared width
-// somewhere in the editable band. Project the whole band onto that cut,
-// allowing all lateral choices. This neither chooses nor chains pieces.
-void CheckCutWidth(const PathCurve& path)
-{
-    if (path.Excluded().empty()) return;
-    for (bool swap : {false,true}) {
-        const auto uv=[&](Point p) { return swap ? Point{p.y,p.x} : p; };
-        const auto [first,last]=std::minmax({uv(path.Entry().cell).x,uv(path.Exit().cell).x});
-        std::map<int,std::set<int>> cuts;
-        for (auto at : path.Excluded()) {
-            const auto [u,v]=uv(at);
-            if (first<u && u<last) cuts[u].insert(v);
-        }
-        for (const auto& [u,blocked] : cuts) {
-            std::set<int> available;
-            const auto project=[&](Point at) {
-                const auto [x,y]=uv(at);
-                const int reach=path.Range()-std::abs(u-x);
-                for (int v=y-reach; v<=y+reach; ++v) if (!blocked.contains(v)) available.insert(v);
-            };
-            const auto line=path.Guide();
-            for (std::size_t i=0; i<line.size(); ++i) {
-                project(line[i]);
-                if (i) VisitVertexContacts(line[i-1],line[i],project);
-            }
-            int width=0,run=0;
-            for (int v : available) {
-                run=available.contains(v-1) ? run+1 : 1;
-                width=std::max(width,run);
-            }
-            if (width<path.Profile().lanes)
-                throw std::runtime_error("insufficient path width on section "+std::to_string(path.Id())
-                    +(swap ? " y=" : " x=")+std::to_string(u)+" available="+std::to_string(width)
-                    +" required="+std::to_string(path.Profile().lanes));
-        }
-    }
-}
-
 // New mouths borrow deque elements. On rejection keep the original
 // elements at their original addresses, including any prior access links.
 struct SpanBatch {
@@ -567,9 +533,8 @@ CurveFootprints FlatPassages(const HeightField& domain,std::span<const PathCurve
 }
 
 static std::vector<CurveProjection> PassageWindows(std::span<const Contour> contours,
-    std::span<PathPassage> requests,const CliffRules& rules)
+    std::span<PathPassage> requests,const CliffRules& rules,std::vector<CurveConnection>& contacts)
 {
-    std::vector<CurveConnection> contacts;
     for (auto& item : requests) {
         if (auto* ramp=std::get_if<PlannedRamp>(&item.piece)) contacts.push_back(RampConnection(*ramp));
         else if (const auto& bridge=std::get<PathBridge>(item.piece); bridge.span.elevated)
@@ -595,11 +560,17 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         const auto& shape=rules.PathRamp(group.part.Profile().family,rim.Edges()[hit.edge].outward);
         auto& ramp=std::get<PlannedRamp>(item.piece);
         static_cast<RampPlacement&>(ramp)=ProjectCrossing(rim,hit.contour,hit.edge,shape);
+        if (group.part.Intervals().Size()) {
+            const auto seat=RoadGrade(group.part,int(hit.station),rules);
+            if (seat.origin!=ramp.origin || seat.shape!=ramp.shape || seat.datum!=ramp.datum)
+                throw std::runtime_error("grade displaced from road at ("+std::to_string(hit.to.x)+","+std::to_string(hit.to.y)+")");
+        }
     }
     // An exact vertex on a returning arm can lie beyond another fixed
     // contact. Its original interval bounds projection just like its body
     // bounds placement. Only the new seats consume projected shifts.
-    const auto projection=PassageWindows(contours,requests,rules);
+    std::vector<CurveConnection> contacts;
+    const auto projection=PassageWindows(contours,requests,rules,contacts);
     // When the landings consume a complete reach, its frames are
     // already fixed by the two end sockets. Other reaches must see
     // those frames and their port clearances before choosing a cut.
@@ -610,7 +581,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         std::size_t used=1;
         for (auto& item : requests.subspan(group.begin,group.count))
             used+=std::get<PlannedRamp>(item.piece).shape->LandingDistance();
-        seats.push_back({&group,offset,group.first+used==group.past});
+        seats.push_back({&group,offset,group.part.Intervals().Size() || group.first+used==group.past});
         offset+=group.count;
     }
     std::ranges::stable_partition(seats,&Seat::fixed);
@@ -619,13 +590,17 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         const auto& [part,begin,count,first,past]=*seat.group;
         const auto grades=requests.subspan(begin,count);
         const auto line=part.Guide();
+        // Once the road has a profile it owns the physical grade. The
+        // contour projection can trim its source arc, never move the seat.
+        const bool seated=part.Intervals().Size()!=0;
         std::vector<CurveCut> occupied;
         for (const auto& item : grades) {
             const auto& hit=item.hit;
             const auto& shape=*std::get<PlannedRamp>(item.piece).shape;
             const int length=shape.LandingDistance();
             const auto station=std::min(hit.station,line.size()-1);
-            const auto delta=hit.to+projection[next++].offset-line[station],step=hit.to-hit.from;
+            const auto shift=projection[next++].offset;
+            const auto delta=hit.to+(seated ? Point{} : shift)-line[station],step=hit.to-hit.from;
             const int start=int(station)-int(first)-(length+1)/2+delta.x*step.x+delta.y*step.y;
             occupied.push_back({start,start+length});
         }
@@ -643,6 +618,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         const auto translation=[&](const PathIntersection& hit,CurveCut interval) {
             return line[first+(interval.first+interval.last+1)/2]-hit.to;
         };
+        std::set<std::pair<std::size_t,int>> touching;
         const auto conflict=[&](std::size_t i,CurveCut at) -> SpaceConflict {
             const auto& placement=std::get<PlannedRamp>(grades[i].piece);
             RampPlacement projected=placement;
@@ -673,12 +649,12 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
             // A through cut needs the adjacent socket on both retained
             // arms. Ordinary road sections may still leave the diamond.
             const auto space=projected.Space();
-            if (auto why=space.SocketConflict(domain)) return why;
-            if (auto why=fixed.Conflict(space)) return why;
-            if (auto why=fixed.ApproachConflict(space)) return why;
+            const auto mates=projection[seat.index+i].Mates(RampConnection(projected),contacts);
+            if (auto why=fixed.PlacementConflict(domain,space,&mates)) return why;
+            if (fixed.MeetsOtherApproach(domain,space,&mates)) touching.emplace(i,at.first);
             for (auto offset : placement.shape->reserve) {
                 const auto p=origin+offset;
-                if (!domain.Contains(p)) return {p,"ramp reserve outside map"};
+                if (!domain.Contains(p)) continue;
                 if (!locked.empty() && locked[domain.Index(p)]) return {p,"locked ramp reserve"};
             }
             return {};
@@ -695,7 +671,15 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
             }
             return !why;
         };
-        if (!TrySeparateCurveIntervals(occupied,int(past-first),available)) {
+        const auto touches=[&](std::size_t i,CurveCut at){return CurveSeatCost{0,touching.contains({i,at.first})};};
+        if (seated) {
+            for (std::size_t i=0; i<count; ++i) {
+                const auto cut=occupied[i];
+                if (cut.first<0 || cut.last>=int(past-first) || (i && occupied[i-1].last>cut.first))
+                    throw std::runtime_error("fixed grade outside its road interval");
+                if (auto why=conflict(i,cut)) throw std::runtime_error("fixed grade meets "+why.Describe());
+            }
+        } else if (!TrySeparateCurveIntervals(occupied,int(past-first),available,{},{},{},touches)) {
             const auto it=std::ranges::find_if(options,[](const Options& o){return !o.found && o.nearest;});
             const auto p=grades[it==options.end() ? 0 : it-options.begin()].hit.from;
             const auto reason=it==options.end() ? "no ordered placement for ramp intervals" :
@@ -709,9 +693,8 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
             const auto shift=translation(hit,occupied[i]);
             auto& ramp=std::get<PlannedRamp>(grades[i].piece);
             ramp=PlaceCrossing(contours[hit.contour],ramp,shift,projection[seat.index+i].window);
+            contacts[seat.index+i]=RampConnection(ramp);
             fixed.Add(ramp.Space());
-            for (const auto at : ramp.shape->reserve) if (!domain.Contains(at+ramp.origin))
-                throw std::runtime_error("incomplete ramp footprint");
         }
     }
 }
@@ -795,8 +778,7 @@ static void PublishCurveEdits(HeightField& ground,std::vector<RegionGuide>& regi
 {
     if (edit.moved.empty()) return;
     RejoinRegionEdits(ground,regions,water,original,rims,edit);
-    for (const auto& body : water.regions) if (!WaterBodyConnected(ground,body))
-        throw std::runtime_error("curve clearance disconnects a water body");
+    water.CheckConnections(ground,"curve clearance disconnects a water body");
     if (water.openContacts) relief=ReliefArcs(DescribeRegionLevels(regions,ground),water);
     else {
         std::erase_if(rims,[](const auto& rim){return rim.waterRegion;});
@@ -1194,7 +1176,7 @@ void PathGraph::ClearCrossings(TerrainPlan& landscape,const RampPlan& plan,const
         if (!directory.empty()) {
             const auto out=directory/"crossing-contacts";
             std::filesystem::create_directories(out);
-            SaveJunctions(out,water.junctions);
+            SaveJunctions(out,ground,water.junctions);
         }
     }
     auto locks=water.FixtureLocks(ground);
@@ -1437,7 +1419,7 @@ void PathGraph::ClearCrossings(TerrainPlan& landscape,const RampPlan& plan,const
         if (!directory.empty()) {
             const auto out=directory/"interval-contacts";
             std::filesystem::create_directories(out);
-            SaveJunctions(out,water.junctions);
+            SaveJunctions(out,ground,water.junctions);
         }
     }
     ProtectWaterEndpoints(ground,water,locks);
@@ -1597,8 +1579,11 @@ void PathGraph::VisitNodeCells(std::span<const PathStamp> stamps,
 static void RegisterPathNodes(MapDomain& map,std::span<const PathStamp> stamps,
     std::map<std::size_t,FixedSpace> nodes)
 {
-    for (const auto& stamp : stamps) if (auto it=nodes.find(stamp.node); it!=nodes.end())
-        it->second.ReserveMouths(*stamp.shape,stamp.origin);
+    for (const auto& stamp : stamps) if (auto it=nodes.find(stamp.node); it!=nodes.end()) {
+        auto& space=it->second;
+        space.ReserveMouths(*stamp.shape,stamp.origin);
+        space.faces.AddSections(stamp.origin,stamp.shape->frames,[&](const auto& f){ return stamp.level+f.elevation; });
+    }
     auto updated=map.fixtures;
     updated.Erase(FixtureId::PathNode);
     for (auto& [id,node] : nodes) updated.Set({FixtureId::PathNode,id},std::move(node));
@@ -1670,6 +1655,7 @@ void PathGraph::ClearJunctions(TerrainPlan& landscape,const RampPlan& plan,const
     // The cut graph now owns these sites, including grade-separated
     // crossings that never became a path node.
     ground.fixtures.Erase(FixtureId::Crossing);
+    ground.fixtures.Erase(FixtureId::PathNode);
     const auto& existing=ground.fixtures.All();
     for (const auto& stamp : stamps) if (stamp.shape->ports.size()>=3) flexible.insert(stamp.node);
     for (const auto& part : Sections()) if (!districts_.contains(part.source_) || part.LevelOnly() || part.Intervals().Size())
@@ -1899,7 +1885,7 @@ struct FixedSpaceLog {
 // The intact graph already owns the bridge intervals and the actual
 // changes of grade. A neighbouring shore cannot turn a path into a
 // bridge a second time or change a lane's plane.
-static FixturePlanes GroundStrips(std::span<const PathCurve> paths,const MapDomain& domain,
+static FixtureLayout::Curves GroundStrips(std::span<const PathCurve> paths,const MapDomain& domain,
     const PathBridges& elevated,std::span<const PathPassage> pending,const CliffRules& rules,
     const auto& stationLevel)
 {
@@ -1907,9 +1893,10 @@ static FixturePlanes GroundStrips(std::span<const PathCurve> paths,const MapDoma
     for (const auto& item : pending) if (const auto* bridge=std::get_if<PathBridge>(&item.piece))
         if (!bridge->span.elevated) crossings.push_back(*bridge);
     const auto& fixed=domain.fixtures.All();
-    FixturePlanes strips;
+    FixtureLayout::Curves lines;
     for (const auto& path : paths) {
         const auto line=path.Guide();
+        auto strips=std::make_shared<FixturePlanes>();
         for (const auto& reach : GroundReaches(path,{},elevated,{},crossings)) {
             for (auto first=reach.begin; first<reach.end;) {
                 const auto level=stationLevel(path,first);
@@ -1919,12 +1906,16 @@ static FixturePlanes GroundStrips(std::span<const PathCurve> paths,const MapDoma
                 path.VisitFootprint(rules,[&](Point p) {
                     if (domain.Contains(p) && !fixed.InUse(p)) area.push_back(p);
                 },first==0 && past==line.size() ? std::span<const Point>{} : line.subspan(first,past-first));
-                strips.Add(level,std::move(area));
+                strips->Add(level,std::move(area));
                 first=past;
             }
         }
+        auto& record=lines[{CurveId::Path,path.Id()}];
+        record.stations=int(line.size());
+        record.closed=path.Closed();
+        record.strip=std::move(strips);
     }
-    return strips;
+    return lines;
 }
 
 PathBridges PathGraph::PlanElevated(TerrainPlan& landscape,BridgeIslands& islands,const CliffRules& rules,const std::filesystem::path& directory,std::uint32_t)
@@ -1963,10 +1954,6 @@ PathBridges PathGraph::PlanElevated(TerrainPlan& landscape,BridgeIslands& island
             }
             if (bridge.banks.size()!=std::size_t(span.exitSide<0 ? 2 : 1))
                 throw std::runtime_error("incomplete planned head pair");
-            for (int i=first; i<=end; ++i) if (ground.Contains(g[i])) {
-                const auto owner=surface(g[i]).waterOwner;
-                if (owner && std::ranges::find(bridge.waters,owner)==bridge.waters.end()) bridge.waters.push_back(owner);
-            }
             spans.push_back(std::move(bridge));
         }
     }
@@ -2132,7 +2119,7 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
     for (std::size_t i=0; i<result.size(); ++i) {
         auto* link=std::get_if<PathBridge>(&result[i].piece);
         if (!link || link->span.elevated) continue;
-        link->FitApproaches(Part(result[i].hit.section),domain,surface,rims,locked,[&](const FixedSpace& added) {
+        link->FitApproaches(Part(result[i].hit.section),rules,domain,surface,rims,locked,[&](const FixedSpace& added) {
             const auto clear=[&](const FixedSpace& fixed) {
                 if (!fixed.Fits(added) || !fixed.AllowsApproaches(added)) return false;
                 if (std::ranges::any_of(fixed.overhead.Cells(),[&](auto cell){return added.body.contains(cell.first);})) return false;
@@ -2172,7 +2159,9 @@ std::vector<PathPassage> PathGraph::PlanAccess(TerrainPlan& landscape,const Ramp
     for (const auto& ramp : plan.ramps) log.Write(ramp.Space(),"ramp");
     std::size_t nextRamp=plan.ramps.size(),nextBridge=elevated.spans.size();
     grades_.clear();
-    auto requests=ProposePassages(required,ground,surface,rims,rules,ProtectWaterApproaches(ground,water,water.FixtureLocks(ground)),elevated);
+    // Only physical mounts and explicit anchors can exclude a fixture.
+    // River survey points remain part of the movable water guide.
+    auto requests=ProposePassages(required,ground,surface,rims,rules,water.FixtureLocks(ground),elevated);
     for (auto& item : requests) {
         auto& part=Part(item.hit.section);
         if (auto* bridge=std::get_if<PathBridge>(&item.piece)) {
@@ -2203,13 +2192,9 @@ std::vector<PathPassage> PathGraph::PlanAccess(TerrainPlan& landscape,const Ramp
     if (!directory.empty() && !ramps.empty()) SaveRamps(directory/"required-ramps.txt",ramps);
     if (!access_.empty()) {
         const LocalWalkGraph terrain(ground,wet,ramps);
-        SurveyAccess(terrain,surface,rims,std::move(network),spans,rules,directory);
-        for (auto& bridge : spans.spans) {
-            auto space=bridge.span.Declaration(rules,ground,surface);
-            log.Write(space,"service");
-            bridge.fixture=FixtureId{FixtureId::Bridge,nextBridge++};
-            ground.fixtures.Set(*bridge.fixture,std::move(space));
-        }
+        SurveyAccess(ground,terrain,surface,rims,std::move(network),spans,rules,directory);
+        for (const auto& bridge : spans.spans)
+            log.Write(ground.fixtures.Items().at(*bridge.fixture),"service");
     }
     return requests;
 }
@@ -2221,9 +2206,6 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
     auto& [ground,regions,relief,water,wet,relayBanks,sourceBanks]=landscape;
     if (!water.openContacts) return;
     auto required=ground.fixtures.All();
-    const auto strips=GroundStrips(Sections(),ground,elevated,pending,rules,
-        [&](const PathCurve& path,std::size_t station) {return StationLevel(path,station);});
-    DeclareRoadApproaches(required,ground,water,strips);
     auto before=landscape.Boundaries();
     // A declared apron remains part of the same physical fixture
     // whichever incident guide happens to cross it now.
@@ -2234,7 +2216,8 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
     std::vector<RimEdge> retained;
     {
         const auto& guides=before;
-        FixtureLayout::Curves lines;
+        auto lines=GroundStrips(Sections(),ground,elevated,pending,rules,
+            [&](const PathCurve& path,std::size_t station) {return StationLevel(path,station);});
         for (std::size_t i=0; i<guides.size(); ++i)
             lines[{CurveId::Boundary,i}]={int(guides[i].Edges().size()),guides[i].closed};
         const auto insert=[&](FixtureId owner,std::size_t port,CurveConnection c,
@@ -2271,6 +2254,7 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
         for (const auto& bridge : spans.spans) bridgeCuts(bridge,std::span(spans.heads).subspan(bridge.firstHead.value_or(0)));
         ground.fixtures.Connect(std::move(lines));
     }
+    DeclareRoadApproaches(required,ground,water,ground.fixtures.Strips());
     if (!directory.empty()) {
         SaveContours(directory/"before-bank-contacts.txt",before);
         FixedSpaceLog(directory,"road-contact-space.tsv").Write(required,"road");
@@ -2343,11 +2327,11 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
         if (!water.junctions.empty()) {
             const auto out=directory/"supported";
             std::filesystem::create_directories(out);
-            SaveJunctions(out,water.junctions);
+            SaveJunctions(out,ground,water.junctions);
             SaveContours(out/"original-shores.txt",input);
             auto view=ground;
             SaveContours(out/"original-relief.txt",DescribeRegionLevels(regions,view));
-            SaveJunctions(directory,water.junctions);
+            SaveJunctions(directory,ground,water.junctions);
         }
         SaveWaterPlan(directory,water);
         SaveContours(directory/"after-bank-relief.txt",relief);
@@ -2390,24 +2374,25 @@ std::vector<PathPassage> PathGraph::RebindPassages(std::span<const PathPassage> 
     return result;
 }
 
-void PathGraph::PlanSupplement(const LocalWalkGraph& terrain,std::span<const MapCell> cells,std::span<const int> wet,
+void PathGraph::PlanSupplement(MapDomain& domain,const LocalWalkGraph& terrain,std::span<const MapCell> cells,std::span<const int> wet,
     const std::vector<bool>& reserved,
     std::span<const Contour> rims,PathBridges& spans,const CliffRules& rules,const std::filesystem::path& directory)
 {
-    const auto& domain=terrain.Domain();
     const auto surface=[&](Point p) {
         const auto i=domain.Index(p);
         return BoundarySurfaceCell{cells[i].elevation,wet[i]};
     };
-    SurveyAccess(terrain,surface,rims,spans.TravelNetwork(domain,*this),spans,rules,directory,cells,reserved);
+    SurveyAccess(domain,terrain,surface,rims,spans.TravelNetwork(domain,*this),spans,rules,directory,cells,reserved);
 }
 
-void PathGraph::SurveyAccess(const LocalWalkGraph& terrain,const PathSurface& surface,std::span<const Contour> rims,
+void PathGraph::SurveyAccess(MapDomain& ground,const LocalWalkGraph& terrain,const PathSurface& surface,std::span<const Contour> rims,
     std::vector<BridgeTravel> network,PathBridges& spans,const CliffRules& rules,
     const std::filesystem::path& directory,std::span<const MapCell> cells,std::vector<bool> occupied)
 {
-    const auto& ground=terrain.Domain();
     const bool late=!cells.empty();
+    std::size_t nextBridge=0;
+    for (const auto& [id,space] : ground.fixtures.Items())
+        if (id.kind==FixtureId::Bridge) nextBridge=std::max(nextBridge,id.source+1);
     const auto hits=Intersections(access_,ground,surface,rims);
     std::ofstream survey,neighbors;
     if (!directory.empty()) {
@@ -2453,6 +2438,14 @@ void PathGraph::SurveyAccess(const LocalWalkGraph& terrain,const PathSurface& su
                 report(enter.station,-1,-1,"blocked");
                 continue;
             }
+            // An independent crossing may use the settled banks. It
+            // cannot consume a junction or move an end to create a bank.
+            if (bridge->span.elevated && std::ranges::any_of(bridge->banks,[&](const auto& hit) {
+                return !HasThroughArms(rims[hit.contour],hit.edge);
+            })) {
+                report(enter.station,-1,-1,"no-through-arms");
+                continue;
+            }
             if (late && !bridge->FitsSurface(ground,rules,cells)) {
                 report(enter.station,-1,-1,"occupied-surface");
                 continue;
@@ -2487,6 +2480,8 @@ void PathGraph::SurveyAccess(const LocalWalkGraph& terrain,const PathSurface& su
             }
             report(enter.station,before.length,after.length,compatible ? "accepted" : "neighbor");
             if (!compatible) continue;
+            bridge->fixture=FixtureId{FixtureId::Bridge,nextBridge++};
+            ground.fixtures.Set(*bridge->fixture,span.Declaration(rules,ground,surface));
             auto& link=spans.spans.emplace_back(std::move(*bridge));
             network.emplace_back(&link);
             baseline=std::move(graph);
@@ -2527,8 +2522,7 @@ static std::size_t RejoinInsertionEdits(const HeightField& ground,std::span<cons
     previous.insert(previous.end(),water.shores.begin(),water.shores.end());
     std::vector<RegionGuide> detached;
     RejoinRegionEdits(ground,detached,water,previous,rims,changes);
-    for (const auto& body : water.regions) if (!WaterBodyConnected(ground,body))
-        throw std::runtime_error("fixed insertion disconnects a water body");
+    water.CheckConnections(ground,"fixed insertion disconnects a water body");
     const auto reliefCount=std::size_t(std::ranges::count_if(rims,[](const Contour& c){return !c.waterRegion;}));
     std::map<RimEdge,std::size_t> banks;
     for (std::size_t i=0; i<water.shores.size(); ++i)
@@ -2633,7 +2627,6 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
             if (bridge.span.elevated) spans.InsertHeads(bridge,rules,std::move(item.heads));
         }
     }
-    if (!passages.empty()) for (const auto& part : path.Sections()) CheckCutWidth(part);
     if (!directory.empty() && !dryHits.empty()) SavePassageBindings(directory,dryHits,plan);
     const bool attached=!dryHits.empty() || !spans.heads.empty();
     if (attached) {
@@ -2722,6 +2715,17 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
                 if (ground.Contains(edge.high) && ground.Contains(edge.Low()) &&
                     locks[ground.Index(edge.high)] && locks[ground.Index(edge.Low())]) retainEdge(edge);
             }
+        }
+    }
+    // The footprint of a high deck fixes the clearance below it, not
+    // the bank position. Bind the crossing to the current span
+    // once both heads, adjacent junctions and grades are connected.
+    for (auto& bridge : spans.spans) if (bridge.span.elevated) {
+        const auto& deck=bridge.span;
+        for (int i=0; i<=deck.Length(); ++i) {
+            const auto p=deck.At(i);
+            const int owner=ground.Contains(p) ? surface(p).waterOwner : 0;
+            if (owner && std::ranges::find(bridge.waters,owner)==bridge.waters.end()) bridge.waters.push_back(owner);
         }
     }
     spans.Declare(ground,rules,surface);

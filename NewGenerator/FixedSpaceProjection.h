@@ -19,8 +19,8 @@ inline std::vector<RegionSpan> TransposeSpans(const std::vector<RegionSpan>& spa
 // separately. A new and a pre-existing vertex obey the same limits.
 struct FixedSpaceProjection {
     using Spans=std::vector<RegionSpan>;
-    Spans occupied,exclusive;
-    std::map<int,Spans> overhead,landings,faces;
+    Spans occupied,exclusive,solid;
+    std::map<int,Spans> overhead,landings,faces,approaches,aprons;
 
     static Spans Rows(const std::set<Point>& cells) {
         Spans rows;
@@ -29,7 +29,10 @@ struct FixedSpaceProjection {
     }
 
     explicit FixedSpaceProjection(const FixedSpace& required) {
-        auto local=required.Claims();
+        auto local=required.body;
+        for (auto p : required.overlays) local.erase(p);
+        solid=Rows(local);
+        local=required.Claims();
         local.insert(required.sockets.begin(),required.sockets.end());
         exclusive=Rows(local);
         for (auto [p,z] : required.landings.Cells()) {
@@ -42,7 +45,13 @@ struct FixedSpaceProjection {
             faces[z].push_back({p.y,p.x,p.x+1});
         }
         for (auto& [z,rows] : faces) rows=UnionRegionSpans(std::move(rows));
-        for (auto [p,z] : required.approaches.Cells()) local.insert(p);
+        for (auto [p,z] : required.approaches.Cells()) {
+            local.insert(p);
+            approaches[z].push_back({p.y,p.x,p.x+1});
+        }
+        for (auto [p,z] : required.room.aprons.Cells()) aprons[z].push_back({p.y,p.x,p.x+1});
+        for (auto* layers : {&approaches,&aprons}) for (auto& [z,rows] : *layers)
+            rows=UnionRegionSpans(std::move(rows));
         occupied=Rows(local);
         for (auto [p,z] : required.overhead.Cells()) overhead[z].push_back({p.y,p.x,p.x+1});
         for (auto& [z,rows] : overhead) rows=UnionRegionSpans(std::move(rows));
@@ -51,14 +60,23 @@ struct FixedSpaceProjection {
     // In each pair of scan lines two intervals touch over one full
     // interval of translations. Bodies and socket room have different
     // counterparts, but the same geometry.
-    Spans Offsets(const FixedSpace& space) const {
+    static void Exclude(Spans& shifts,const std::set<Point>& part,const Spans& blocked) {
+        for (auto a : Rows(part)) for (auto b : blocked)
+            shifts.push_back({b.y-a.y,b.first-a.past+1,b.past-a.first});
+    }
+
+    Spans Offsets(const FixedSpace& space,bool freeMouths=false) const {
         Spans shifts;
         const auto exclude=[&](const std::set<Point>& part,const Spans& blocked) {
-            for (auto a : Rows(part)) for (auto b : blocked)
-                shifts.push_back({b.y-a.y,b.first-a.past+1,b.past-a.first});
+            Exclude(shifts,part,blocked);
         };
         exclude(space.body,occupied);
         exclude(space.clearance,occupied);
+        if (freeMouths) {
+            std::set<Point> mouths;
+            for (const auto& [p,z] : space.approaches.Cells()) mouths.insert(p);
+            exclude(mouths,occupied);
+        }
         // Match FixedSpace::Conflict for a translated landing. A flat
         // contact can share an existing face or landing on its own plane.
         for (auto [p,z] : space.landings.Cells()) {
@@ -76,6 +94,25 @@ struct FixedSpaceProjection {
             for (auto [p,z] : room.aprons.Cells()) if (SocketRoom::Conflicts(level,z)) apron.insert(p);
             exclude(apron,rows);
         }
+        const auto separate=[&](const FixturePlanes& ends,const auto& held) {
+            for (const auto& [level,rows] : held) {
+                std::set<Point> same;
+                for (auto [p,z] : ends.Cells()) if (z==level) same.insert(p);
+                exclude(same,rows);
+            }
+        };
+        if (!space.room.aprons.empty()) {
+            std::set<Point> lips;
+            for (auto [p,z] : space.room.aprons.Cells()) lips.insert(p);
+            exclude(lips,solid);
+        }
+        if (!aprons.empty()) {
+            auto frames=space.body;
+            for (auto p : space.overlays) frames.erase(p);
+            for (const auto& [z,rows] : aprons) exclude(frames,rows);
+        }
+        separate(space.room.aprons,approaches);
+        separate(space.approaches,aprons);
         for (const auto& [level,rows] : overhead) {
             std::set<Point> upper;
             for (auto [p,z] : space.faces.Cells()) if (z>=level) upper.insert(p);
@@ -139,6 +176,17 @@ struct FixedOffsets {
             }
         }
         return best;
+    }
+
+    // Rigid motion is a single projection of the complete shape.
+    // All four directions use the same forbidden translations.
+    template<class Allows>
+    std::optional<Point> Nearest(const Allows& clear) {
+        std::optional<Point> shift;
+        const auto cost=[](Point d){return d.x*d.x+d.y*d.y;};
+        for (auto axis : Direction) if (auto d=Project(axis,1,false,clear))
+            if (!shift || cost(*d)<cost(*shift)) shift=d;
+        return shift;
     }
 };
 }

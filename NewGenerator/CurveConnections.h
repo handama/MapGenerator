@@ -2,6 +2,7 @@
 
 #include "ContourEdit.h"
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <ranges>
 #include "TerrainRules/CliffRules.h"
@@ -68,6 +69,7 @@ public:
     }
     void AddFrames(Point origin,int datum,std::span<const RampFrame> frames);
     void Include(const FixturePlanes& other);
+    void Clip(MapBounds bounds);
     const auto& Parts() const { return parts_; }
     bool empty() const { return parts_.empty(); }
     std::size_t size() const { return owners_.size(); }
@@ -75,6 +77,16 @@ public:
     bool Meets(Point p,int datum) const;
     std::optional<int> Plane(Point p) const;
     bool Reaches(Point p,int datum) const;
+    // Along a shortest transversal the first and last edges touch
+    // occupied faces. Only interior edges can carry ordinary dividers.
+    static int InteriorEdges(Point a,Point b) {
+        return std::max(0,std::abs(a.x-b.x)+std::abs(a.y-b.y)-2);
+    }
+    bool SharesSurface(Point p,int level) const {
+        for (const auto& part : parts_) if (part.datum==level)
+            for (auto face : part.footprint) if (!InteriorEdges(p,face)) return true;
+        return false;
+    }
     auto Cells() const {
         return owners_ | std::views::transform([this](const auto& entry) {
             return std::pair{entry.first,parts_[entry.second].datum};
@@ -125,6 +137,8 @@ struct FixedSpace {
     std::set<Point> apron;
     bool Blocks(Point p) const { return body.contains(p) || clearance.contains(p); }
     void Occupy(Point p) { body.insert(p); }
+    void Clip(MapBounds bounds);
+    bool VisibleAt(MapBounds bounds,Point offset={}) const;
     std::set<Point> Claims() const {
         auto cells=body;
         cells.insert(clearance.begin(),clearance.end());
@@ -136,7 +150,20 @@ struct FixedSpace {
         return nullptr;
     }
     bool InUse(Point p) const { return body.contains(p) || landings.contains(p); }
+    // A retained boundary under an overlay has a declared landing
+    // on its inward normal. Its side must survive the reattachment.
+    std::optional<Point> InwardLanding(RimEdge edge) const;
+    // Every uninterrupted span keeps its supporting tier, but its
+    // contact with a boundary on that tier is free to move.
+    bool HoldsTier(Point p) const { return overlays.contains(p) || overhead.contains(p); }
+    bool SurfaceBody(Point p) const { return body.contains(p) && !overlays.contains(p); }
+    bool SurfaceUse(Point p,int level) const {
+        return landings.contains(p) || SurfaceBody(p) || HitsOverhead(p,level);
+    }
     FixturePlanes landings,overhead;
+    // A crossing requires contact anywhere on the interval. Its
+    // station follows the edited curve until the final connection.
+    std::vector<CurveCrossing> crossings;
 
     // Record the two faces of the fixed edge separately from the
     // adjacent socket. The outgoing ordinary arc remains editable.
@@ -154,11 +181,7 @@ struct FixedSpace {
     // A through port must leave the map boundary beyond the seam.
     // The other face is a domain query only. It is not a fixed low cell.
     std::set<Point> socketPeers;
-    SpaceConflict SocketConflict(const MapDomain& domain) const {
-        for (const auto* part : {&sockets,&socketPeers}) for (auto p : *part)
-            if (!domain.Contains(p)) return {p,"socket outside map"};
-        return {};
-    }
+    SpaceConflict SocketConflict(const MapDomain& domain) const;
     bool HasSocketRoom(const MapDomain& domain) const { return !SocketConflict(domain); }
     // Project a declared outgoing arm before the editable arc has been
     // rejoined. Same-level arms may share a corner on their common rim.
@@ -168,7 +191,14 @@ struct FixedSpace {
         for (int i=0; i<2; ++i) if (arc.Uses(i))
             ReservePort(arc.ports[i],high,arc.datum,arc.seatWidths);
     }
-    SpaceConflict ApproachConflict(const FixedSpace& other) const;
+    using Mates=std::array<std::pair<CliffPort,CliffPort>,2>;
+    bool BesideLanding(const FixedSpace& proposal) const;
+    bool MeetsOtherApproach(const MapDomain& domain,const FixedSpace& proposal,const Mates* mates=nullptr) const;
+    SpaceConflict ApproachConflict(const FixedSpace& other,const Mates* mates=nullptr) const;
+    // A complete proposal is tested against the same declarations as
+    // the next one, including its sockets on both sides of the seam.
+    SpaceConflict PlacementConflict(const MapDomain& map,const FixedSpace& proposal,const Mates* mates=nullptr) const;
+    SpaceConflict OccludedSocket(const FixedSpace& other) const;
     bool AllowsApproaches(const FixedSpace& other) const { return !ApproachConflict(other); }
     int Distance(Point p) const;
     bool Matches(Point p,int level) const {
@@ -198,6 +228,7 @@ struct FixedSpace {
         mounted.insert(mounted.end(),space.mounted.begin(),space.mounted.end());
         landings.Include(space.landings);
         overhead.Include(space.overhead);
+        crossings.insert(crossings.end(),space.crossings.begin(),space.crossings.end());
         faces.Include(space.faces);
         approaches.Include(space.approaches);
         tops.Include(space.tops);
@@ -234,11 +265,38 @@ struct ArcAccess {
 };
 
 CurveConnection TerminalConnection(std::size_t id,const Contour& line,CliffPort port,bool first);
+class CurveArrangement;
+struct BorderEdit {
+    const CurveArrangement& graph;
+    FootprintAvoidance& changes;
+};
+// Placement and attachment both use the same interval between
+// consecutive actual contacts. Pending ends meet at their common
+// vertex, without fixing that vertex at its old position.
+struct TerminalFit {
+    std::size_t separated=0,unreachable=0;
+    bool displaced=false;
+    std::size_t length=0;
+    int offset=0,reverse=0;
+    // Reuse only within an additive projection of this same graph.
+    // Each witness is a guide, not a reserved path or a selected tile.
+    using Ends=std::tuple<std::size_t,RimEdge,RimEdge>;
+    std::map<Ends,std::vector<RimEdge>> routes;
+    std::size_t intersections=0;
+    // A measured connection between declared contacts takes
+    // precedence over the envelope of a still mobile junction.
+    auto Rank(bool crowded=false) const {
+        return std::tuple{unreachable,intersections,separated,crowded,length+reverse,reverse,offset};
+    }
+};
+std::optional<TerminalFit> MeasureTerminals(const MapDomain& domain,std::span<const Contour> guides,
+    std::span<const RimEdge> retained,const CurveArrangement& graph,
+    const TerminalFit& previous,Point shift,const TerminalFit* best);
 // Reattach the registered ends without changing any retained crossing.
 // The old guide is a preference. Physical frames, ports and the already
 // connected portions of the other curves come from the shared layout.
 SpaceConflict ReconnectTerminals(const MapDomain& domain,std::span<Contour> guides,
-    std::span<const RimEdge> retained);
+    std::span<const RimEdge> retained,std::optional<BorderEdit> border={});
 
 class FixtureObstacles {
 public:
@@ -261,6 +319,27 @@ public:
         }
         return blocked;
     }
+    // A center socket declares the physical first row of its mate.
+    // Only a live, unjoined connection needs the row. Side sockets
+    // declare alternative turning space instead of a full cross-section.
+    bool RequiresFrame(Point p,const ArcAccess& active={}) const {
+        const auto it=coverage_.find(p);
+        return it!=coverage_.end() && std::ranges::any_of(it->second.users,[&](const auto& use) {
+            return use.line && use.key.port.side==CliffPort::Center && !active.Uses(use.key);
+        });
+    }
+    bool ReachesCeiling(Point p,int level) const {
+        const auto it=coverage_.find(p);
+        return it!=coverage_.end() && it->second.ceiling && level>=*it->second.ceiling;
+    }
+    bool GuideBlocked(Point p,const ArcAccess& active) const {
+        const auto it=coverage_.find(p);
+        return it!=coverage_.end() && (it->second.landing || Blocks(p,active));
+    }
+    template<class Visit>
+    void VisitBlocked(Visit visit) const {
+        for (const auto& [p,claim] : coverage_) if (claim.solid || claim.landing || !claim.users.empty()) visit(p);
+    }
     bool Blocks(Point p,const ArcAccess& active={}) const {
         return Blocks(p,active,[](CurveId,CliffPort) {return false;});
     }
@@ -270,7 +349,8 @@ private:
         std::optional<CurveId> line;
     };
     struct Occupation {
-        bool solid=false,socketFace=false;
+        bool solid=false,socketFace=false,landing=false;
+        std::optional<int> ceiling;
         std::optional<FixtureId> owner;
         std::vector<Claim> users;
     };
@@ -324,6 +404,9 @@ struct CurveRecord {
     bool closed;
     std::vector<CurveBinding> links;
     std::array<CurveEnd::Kind,2> freeEnds{CurveEnd::Edge,CurveEnd::Edge};
+    // Only the intervals running on the surface during placement.
+    // A new record replaces their footprint when the axis is split.
+    std::shared_ptr<const FixturePlanes> strip;
     std::vector<CurveStretch> Stretches() const;
 };
 
@@ -349,8 +432,15 @@ struct BoundaryJunction {
     FixedSpace Space() const;
 };
 
+// The layout and the lines it indexes are one revision. Its sockets
+// still identify the source of an arm even if every edge moved.
+struct BoundaryRevision {
+    const FixtureLayout& layout;
+    std::span<const Contour> lines;
+};
 void CaptureJunctionSources(std::span<BoundaryJunction> junctions,std::span<const Contour> relief,
-    std::span<const Contour> shores,std::span<const Contour> originalRelief,std::span<const Contour> originalBanks);
+    std::span<const Contour> shores,std::span<const Contour> originalRelief,std::span<const Contour> originalBanks,
+    std::optional<BoundaryRevision> before={});
 void BindJunctions(const MapDomain& domain,std::span<BoundaryJunction> junctions,
     std::span<const Contour> relief,std::span<const Contour> shores);
 std::set<RimEdge> FixedSeamEdges(std::span<const BoundaryJunction> junctions);
@@ -369,6 +459,9 @@ struct CurveInsertion {
         std::vector<Point> support;
     };
     std::array<Side,2> sides;
+    // The cut still refers to the source arc. Translate only the
+    // physical proposal, including any attachments already declared.
+    void Translate(Point d);
 };
 
 // A through fixture keeps its original cut and its physical stamp together.
@@ -396,9 +489,16 @@ std::optional<CurveCut> AnchorCurveInsertion(std::span<const Station> guide,Stat
 struct CurveProjection {
     Point offset{};
     CurveCut window{}; // available source vertices, unwrapped about the original station
+    std::array<std::optional<std::size_t>,2> neighbours;
+    FixedSpace::Mates Mates(const CurveConnection& seat,std::span<const CurveConnection> current) const;
 };
 std::vector<CurveProjection> SeparateCurvePorts(std::span<const Contour> curves,
     std::span<const CurveConnection> contacts);
+
+// Rigid translation that unfolds straight approaches facing a fixed
+// terminal. This is a placement preference, not a bound on the arc.
+Point AlignCurveApproaches(std::span<const Contour> curves,
+    std::span<const CurveInsertion> inserts,const FixedSpace& fixed);
 
 // Adjacent proposed seats can request free stations, or carry a
 // facing arm along when a sweep reaches it. The physical intervals
@@ -414,9 +514,19 @@ struct CurveGap {
 // physical footprints still meet. Compare translated positions, not
 // the original targets, as each interval is pinned.
 using CurvePairFit=std::function<bool(std::size_t,CurveCut,std::size_t,CurveCut)>;
+using CurveSeatTest=std::function<bool(std::size_t,CurveCut)>;
+// A usable approach takes priority over retaining its original
+// station. Neither preference removes an otherwise legal interval.
+struct CurveSeatCost {
+    int approach=0,displaced=0;
+    auto operator<=>(const CurveSeatCost&) const = default;
+    explicit operator bool() const { return approach || displaced; }
+    void Include(CurveSeatCost other) { approach+=other.approach; displaced+=other.displaced; }
+};
+using CurveSeatPreference=std::function<CurveSeatCost(std::size_t,CurveCut)>;
 bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,
-    const std::function<bool(std::size_t,CurveCut)>& available={},
-    std::span<const std::size_t> priority={},std::span<const CurveGap> gaps={},const CurvePairFit& compatible={});
+    const CurveSeatTest& available={},std::span<const std::size_t> priority={},std::span<const CurveGap> gaps={},
+    const CurvePairFit& compatible={},const CurveSeatPreference& touches={});
 void SeparateCurveIntervals(std::span<CurveCut> intervals,int stations,
     const std::function<bool(std::size_t,CurveCut)>& available={});
 CurveCut LocateFixedCurveCut(const Contour& contour,const std::array<CliffPort,2>& ports);

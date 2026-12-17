@@ -1,3 +1,4 @@
+#include "CurveArrangement.h"
 // Exercise the public edit with geometric fixtures only. No road, slope,
 // bridge, native tile catalogue, selection context or map cells.
 #include "CurveConnections.h"
@@ -697,9 +698,23 @@ void TerminalGuide(int turn,Surface family,bool conflict,bool through)
     obstacle.Occupy(source[7].high);
     const auto peer=source[23].high;
     obstacle.ReserveMouth(Across(PortAtEdge(source[23],false)),1);
-    if (conflict) obstacle.Occupy(a.high);
     map.fixtures.Set(from,first);
     map.fixtures.Set(to,last);
+    if (conflict) {
+        // A solid frame on the mate must fail even before attachment.
+        // An independent unjoined mouth on that same cell reaches the
+        // guide exchange and must reject it without changing the guide.
+        auto frame=obstacle;
+        frame.Occupy(a.high);
+        bool rejected=false;
+        try { map.fixtures.Set(other,std::move(frame)); }
+        catch (const std::runtime_error& e) {
+            rejected=SpaceConflict{a.high,"fixed socket covered by frame"}.Describe()==e.what();
+        }
+        Check(rejected && !map.fixtures.Items().contains(other) && source==arms[0].Edges(),
+            "registered a frame on a terminal mate");
+        obstacle.ReserveMouth(Across(PortAtEdge(a,false)),1);
+    }
     map.fixtures.Set(other,obstacle);
     CurveRecord record{int(source.size()),false};
     record.links.push_back({from,0,TerminalConnection(0,arms[0],start,true)});
@@ -739,6 +754,116 @@ void TerminalGuide(int turn,Surface family,bool conflict,bool through)
     }
     Check(std::ranges::adjacent_find(changed,[](RimEdge u,RimEdge v){return u.End()!=v.Start();})==changed.end(),
         "disconnected terminal guide");
+}
+
+// Both ends of this guide reach the rim. Keep one on a physical
+// socket and block the exit of the other, without choosing a new exit.
+void SlideToEdge(bool shore,bool first)
+{
+    HeightField field(84,84);
+    std::vector<RegionSpan> rows;
+    for (int y=49; y<=90; ++y) rows.push_back({y,20,75});
+    const auto ring=OutlineRegionSpans(rows,!shore);
+    WaterPlan water;
+    std::vector<RegionGuide> regions{{}};
+    if (shore) {
+        water.regions.push_back({WaterKind::Lake,{},ring});
+        RebuildWaterGuides(field,water);
+    } else regions.push_back({0,4,ring});
+    auto curves=shore ? water.shores : DescribeRegionLevels(regions,field);
+    const auto original=curves;
+    const auto& line=original.at(0);
+    Check(curves.size()==1 && !line.closed,"expected exposed ends");
+    const auto& edges=line.Edges();
+    const auto tip=first ? edges.front() : edges.back();
+    const auto fixed=first ? edges.back() : edges.front();
+    const auto port=Across(PortAtEdge(fixed,!first));
+    const FixtureId owner{FixtureId::Junction,0};
+    FixedSpace contact,obstacle;
+    contact.ReservePort(port,shore ? 0 : 4,0);
+    obstacle.Occupy(tip.high);
+    obstacle.Occupy(tip.Low());
+    field.fixtures.Set(owner,std::move(contact));
+    field.fixtures.Set({FixtureId::Ramp,0},std::move(obstacle));
+    CurveRecord record{int(edges.size()),false};
+    record.links.push_back({owner,0,TerminalConnection(0,line,port,!first)});
+    field.fixtures.Connect({{{CurveId::Boundary,0},record}});
+    const CurveArrangement graph(field,original);
+    const auto exposed=first ? tip.Start() : tip.End();
+    const auto span=Across(port).cell-exposed;
+    Check(graph.ContactDistance(exposed,field.fixtures,{})==std::abs(span.x)+std::abs(span.y),
+        "missed opposite physical socket without a pinned guide edge");
+    FootprintAvoidance delta;
+    if (auto why=ReconnectTerminals(field,curves,{},BorderEdit{graph,delta}))
+        throw std::runtime_error(why.Describe());
+    const auto& changed=curves.front().Edges();
+    Check((first ? changed.back() : changed.front())==fixed && !delta.perimeter.at(0).empty(),
+        "moved physical end or kept blocked exit");
+    Check(std::ranges::none_of(changed,[&](RimEdge e){return e.high==tip.high || e.Low()==tip.high ||
+        e.high==tip.Low() || e.Low()==tip.Low();}),
+        "open arc crosses fixed body");
+    RejoinRegionEdits(field,regions,water,original,curves,delta);
+    const auto& closed=shore ? water.regions.front().rims : regions.back().rims;
+    Check(closed.size()==1 && closed.front().closed,"unclosed perimeter after slide");
+    const auto visible=ClipContourToMap(field,closed.front());
+    Check(visible.size()==1 && visible.front().Edges()==changed,"slid end differs from visible boundary");
+}
+
+void EnclosedLoop(bool shore)
+{
+    HeightField map(64,64);
+    const auto rectangle=[&](int a,int b,bool hole) {
+        std::vector<RegionSpan> rows;
+        for (int y=a; y<b; ++y) rows.push_back({y,a,b});
+        auto edges=OutlineRegionSpans(rows,shore==hole).at(0).Edges();
+        return Contour(0,true,std::move(edges),shore ? 1 : 0);
+    };
+    std::vector original{rectangle(45,80,false),rectangle(64,67,true),rectangle(52,55,true)};
+    FixtureLayout::Curves lines;
+    for (std::size_t i=0; i<original.size(); ++i)
+        lines[{CurveId::Boundary,i}]={int(original[i].Edges().size()),true};
+    map.fixtures.Connect(std::move(lines));
+    const CurveArrangement before(map,original);
+    Check(!before.CheckSides(),"contradictory nested sides before edit");
+    auto changed=original;
+    changed.front()=rectangle(45,60,false);
+    const CurveArrangement after(map,changed);
+    Check(bool(after.CheckSides()),"missed a complete sweep over an island");
+    Check(after.JoinedLoops(before,map.fixtures,changed,std::array{original[1].Edges().front()}).empty(),
+        "absorbed a retained crossing");
+    const auto merged=after.JoinedLoops(before,map.fixtures,changed,{});
+    Check(merged==std::vector<std::size_t>{1},"lost an independent inner cycle");
+    changed.erase(changed.begin()+merged.front());
+    Check(!CurveArrangement(map,changed).CheckSides(),"disputed face after loop union");
+
+    // The two containing regions have the same labels. Moving all rings
+    // is legal. Swapping the contents only is a topological change.
+    std::vector pairs{rectangle(38,51,false),rectangle(42,46,true),
+        rectangle(58,69,false),rectangle(62,65,true)};
+    const CurveArrangement nested(map,pairs);
+    const std::array vertex{pairs[1].Edges().front().Start()};
+    const auto free=nested.Outside(vertex,[](auto,auto){return true;});
+    const auto held=nested.Outside(vertex,[](auto id,auto){return id!=2;});
+    Check(!Covers(free,{63,63}) && Covers(held,{63,63}),
+        "mobile projection stopped at a free intermediate face or crossed a fixed one");
+
+    std::set<Point> projected;
+    for (auto edge : pairs[0].Edges()) projected.insert(edge.Start());
+    const auto open=[](RimEdge){return true;};
+    Check(!CurveArrangement::Barriers(map,projected).Connected({43,43},{60,60},{},open),
+        "a measured arm cut off another terminal unnoticed");
+    projected.erase({44,38}); // expose a straight passage, not just a diagonal touch
+    Check(CurveArrangement::Barriers(map,projected).Connected({43,43},{60,60},{},open),
+        "ordinary passage remained blocked after its guide moved");
+    std::vector moved{rectangle(58,69,false),rectangle(62,65,true),
+        rectangle(75,88,false),rectangle(80,83,true)};
+    const CurveArrangement translated(map,moved);
+    Check(!nested.CheckSides() && !translated.CheckSides() && !translated.CheckEnclosures(nested,{}),
+        "enclosure tied to the original coordinates");
+    std::swap(moved[1],moved[3]);
+    const CurveArrangement exchanged(map,moved);
+    Check(!exchanged.CheckSides() && exchanged.CheckEnclosures(nested,{}),
+        "same labels hid an exchange between enclosing cycles");
 }
 
 void RejoinedEnds(bool shore,bool advance)
@@ -798,6 +923,10 @@ try {
     for (bool shore : {false,true}) for (int side=0; side<4; ++side)
         for (bool pin : {false,true}) for (bool bound : {false,true}) ReachPerimeter(shore,side,pin,bound);
     std::cout<<"32 new perimeter contacts, wet/dry and pinned/bound passed"<<std::endl;
+    for (bool shore : {false,true}) for (bool first : {false,true}) SlideToEdge(shore,first);
+    std::cout<<"both open ends slid on a shore and a cliff with the opposite socket retained"<<std::endl;
+    for (bool shore : {false,true}) EnclosedLoop(shore);
+    std::cout<<"enclosed loops, retained contacts and merged faces passed"<<std::endl;
     for (bool shore : {false,true}) for (bool advance : {false,true}) RejoinedEnds(shore,advance);
     for (bool shore : {false,true}) for (bool locked : {false,true}) PerimeterTip(shore,locked);
     const HeightField map(84,84);
@@ -806,6 +935,24 @@ try {
         const Point mid{84,84};
         auto at=mid;
         while (map.Contains(at+normal+along)) at=at+normal+along;
+        // The last visible frame keeps its native address. An overhang
+        // outside the physical map cannot reserve space in the next edit.
+        const auto beyond=at+normal+along;
+        auto draft=map;
+        FixedSpace tip,empty;
+        tip.Occupy(at);
+        tip.Occupy(beyond);
+        tip.tops.Add(4,{at,beyond});
+        tip.clearance.insert(beyond+along+normal);
+        Check(!empty.PlacementConflict(draft,tip),"partially visible frame rejected");
+        draft.fixtures.Set({FixtureId::Ramp,0},tip);
+        const auto& visible=draft.fixtures.All();
+        Check(visible.body==std::set{at} && visible.tops.Meets(at,4) &&
+            !visible.tops.contains(beyond) && visible.clearance.empty(),"overhang reserved outside the map");
+        Check(bool(visible.PlacementConflict(draft,tip)),"missed visible overlap at border");
+        tip.body.erase(at);
+        Check(bool(empty.PlacementConflict(draft,tip)) && map.fixtures.Items().empty(),
+            "invisible fixture or leaked edge edit");
         for (int n : {0,1}) {
             const auto p=n ? at-normal : at;
             FixedSpace space;

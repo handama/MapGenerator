@@ -1,0 +1,875 @@
+#include "CurveArrangement.h"
+#include "ContourEdit.h"
+#include "TerrainRules/BoundaryWindows.h"
+
+#include <algorithm>
+#include <deque>
+#include <fstream>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+
+namespace NewGenerator
+{
+RimEdge CurveArrangement::Edge(Id side) const
+{
+    const auto edge=supports_.at(side/2);
+    return side%2 ? RimEdge{edge.Low(),edge.outward^2} : edge;
+}
+
+CurveArrangement::Id CurveArrangement::Add(RimEdge edge)
+{
+    auto& from=vertices_[edge.Start()].outgoing[edge.outward];
+    if (from!=none) return from;
+    from=sides_.size();
+    vertices_[edge.End()].outgoing[edge.outward^2]=Twin(from);
+    supports_.push_back(edge);
+    sides_.resize(from+2);
+    return from;
+}
+
+CurveArrangement::CurveArrangement(const MapDomain& domain,std::span<const Contour> curves,
+    std::span<const FixedSeam> seams)
+{
+    for (const auto& curve : curves) {
+        auto& path=paths_.emplace_back();
+        path.reserve(curve.Edges().size());
+        for (auto e : curve.Edges()) {
+            const auto h=Add(e);
+            auto& side=sides_[h];
+            if (side.curve!=none) throw std::logic_error("duplicate directed guide edge");
+            side.curve=paths_.size()-1;
+            side.station=path.size();
+            path.push_back(h);
+        }
+        if (!path.empty() && !curve.closed) {
+            const auto family=ProfileFor(curve).family;
+            vertices_.at(Edge(path.front()).Start()).ends.push_back({paths_.size()-1,true,family,curve.low});
+            vertices_.at(Edge(path.back()).End()).ends.push_back({paths_.size()-1,false,family,curve.low});
+        }
+    }
+    std::vector<Id> fixed;
+    for (const auto& seam : seams) {
+        const auto h=Add(seam.edge);
+        sides_[h].fixed=sides_[Twin(h)].fixed=true;
+        fixed.push_back(h);
+    }
+    for (const auto& border : MapRims(domain)) for (auto e : border.Edges()) Add(e);
+    Close();
+    for (Id i=0; i<curves.size(); ++i) {
+        const auto& curve=curves[i];
+        const auto& rule=ProfileFor(curve);
+        const auto left=rule.SurfaceForSide(curve,BoundaryProfile::LeftLayer);
+        const auto right=rule.SurfaceForSide(curve,BoundaryProfile::RightLayer);
+        for (auto h : paths_[i]) {
+            Describe(h,left);
+            Describe(Twin(h),right);
+        }
+    }
+    for (Id i=0; i<seams.size(); ++i) {
+        const auto& seam=seams[i];
+        Describe(fixed[i],{seam.leftLevel,seam.leftWater});
+        Describe(Twin(fixed[i]),{seam.rightLevel,seam.rightWater});
+    }
+}
+
+void CurveArrangement::Save(const std::filesystem::path& file) const
+{
+    std::ofstream out(file);
+    out.exceptions(std::ios::failbit|std::ios::badbit);
+    out<<"half\ttwin\tprevious\tnext\tface\tcycles\tlevel\twater\tdisputed\tcurve\tstation\tx\ty\tdirection\tperimeter\tfixed\n";
+    for (Id h=0; h<sides_.size(); ++h) {
+        const auto& s=Half(h);
+        const auto& face=Region(s.face);
+        const auto& a=face.surface;
+        const auto e=Edge(h);
+        const auto origin=e.Start();
+        out<<h<<'\t'<<Twin(h)<<'\t'<<s.previous<<'\t'<<s.next<<'\t'<<s.face<<'\t'<<face.cycles.size()
+            <<'\t'<<(a ? a->level : -1)<<'\t'<<(a ? a->waterOwner : -1)<<'\t'<<face.disputed
+            <<'\t'<<(s.curve==none ? -1 : int(s.curve))<<'\t'<<(s.station==none ? -1 : int(s.station))
+            <<'\t'<<origin.x<<'\t'<<origin.y<<'\t'<<e.outward<<'\t'<<OnPerimeter(origin)<<'\t'<<s.fixed<<'\n';
+    }
+}
+
+void CurveArrangement::Label::Observe(BoundarySurfaceCell incoming)
+{
+    if (!surface) surface.emplace(incoming);
+    else if (*surface!=incoming) disputed=true;
+}
+
+void CurveArrangement::Describe(Id side,BoundarySurfaceCell surface)
+{
+    auto& face=faces_[Half(side).face];
+    face.Observe(surface);
+    if (face.disputed && face.conflict==none) face.conflict=side;
+}
+
+SpaceConflict CurveArrangement::CheckSides() const
+{
+    for (Id i=1; i<faces_.size(); ++i)
+        if (faces_[i].disputed) return {Edge(faces_[i].conflict).Start(),"inconsistent incident sides"};
+    return {};
+}
+
+// A boundary walk may revisit a corner where two rings touch.
+// Report the simple rings separately, keeping the directed half-edges.
+void CurveArrangement::VisitRings(const Face& face,const std::function<void(std::span<const Id>,int)>& visit) const
+{
+    for (auto seed : face.cycles) {
+        std::vector<Id> trail;
+        std::map<Point,Id> open;
+        auto h=seed;
+        do {
+            const auto edge=Edge(h);
+            open.emplace(edge.Start(),trail.size());
+            trail.push_back(h);
+            if (const auto end=open.find(edge.End()); end!=open.end()) {
+                const auto first=end->second;
+                const auto ring=std::span(trail).subspan(first);
+                std::vector<RimEdge> cycle;
+                for (Id u : ring) {
+                    cycle.push_back(Edge(u));
+                    open.erase(cycle.back().Start());
+                }
+                if (const int area=TwiceDirectedArea(cycle)) visit(ring,area);
+                trail.resize(first);
+            }
+            h=Half(h).next;
+        } while (h!=seed);
+    }
+}
+
+SpaceConflict CurveArrangement::CheckEnclosures(const CurveArrangement& before,std::span<const Id> retired) const
+{
+    // The surrounding cycle and all its holes belong to the same face.
+    // A hole can itself be assembled from several arms and fixed seams.
+    // Use directed owners as its identity so a complete translation of
+    // the drawing does not change this relation.
+    if (paths_.size()!=before.paths_.size()) throw std::logic_error("inconsistent curve identities");
+    using Owner=std::pair<Id,bool>;
+    // An arm split between several faces (for example at a moving
+    // junction) cannot identify any one of those faces on its own.
+    const auto single=[](const CurveArrangement& graph,Id id,bool back) {
+        Id face=none;
+        for (Id h : graph.Path(id)) {
+            const auto f=graph.Half(back ? Twin(h) : h).face;
+            if (!f || (face!=none && face!=f)) return false;
+            face=f;
+        }
+        return face!=none;
+    };
+    std::set<Owner> labels;
+    for (Id i=0; i<paths_.size(); ++i) if (std::ranges::find(retired,i)==retired.end())
+        for (bool back : {false,true}) if (single(before,i,back) && single(*this,i,back)) labels.emplace(i,back);
+    const auto relations=[&](const CurveArrangement& graph) {
+        // A contact moving to the perimeter may take a short outside
+        // edge with it. Identify the containing face by its inner cycles
+        // and a surviving directed side of the surrounding ring.
+        std::map<std::set<Owner>,std::set<Owner>> parents;
+        for (Id i=1; i<graph.faces_.size(); ++i) {
+            const auto& face=graph.Region(i);
+            std::set<Owner> inside,outside;
+            graph.VisitRings(face,[&](std::span<const Id> ring,int area) {
+                auto& owners=area>0 ? inside : outside;
+                for (Id u : ring) for (bool back : {false,true}) {
+                    const auto id=graph.Half(back ? Twin(u) : u).curve;
+                    if (id!=none && labels.contains({id,back})) owners.emplace(id,back);
+                }
+            });
+            if (!inside.empty()) parents.emplace(std::move(inside),std::move(outside));
+        }
+        return parents;
+    };
+    const auto actual=relations(*this),original=relations(before);
+    for (const auto& [holes,surrounding] : original) {
+        const auto it=actual.find(holes);
+        if (it!=actual.end() && ((surrounding.empty() && it->second.empty()) ||
+            std::ranges::any_of(surrounding,[&](Owner side){return it->second.contains(side);}))) continue;
+        const auto& path=before.Path(holes.begin()->first);
+        return {before.Edge(path.front()).Start(),"inner cycle changed enclosing face"};
+    }
+    for (const auto& [holes,surrounding] : actual) if (!original.contains(holes))
+        return {Edge(Path(holes.begin()->first).front()).Start(),"new inner cycle on enclosing face"};
+    return {};
+}
+
+std::vector<CurveArrangement::Id> CurveArrangement::JoinedLoops(const CurveArrangement& previous,
+    const FixtureLayout& layout,std::span<const Contour> guides,std::span<const RimEdge> retained) const
+{
+    std::vector<Id> joined;
+    if (!CheckSides()) return joined;
+    const std::set<RimEdge> pins(retained.begin(),retained.end());
+    std::map<std::pair<Id,Id>,Label> transfers;
+    std::vector<Id> loops;
+    for (Id id=0; id<guides.size(); ++id) {
+        const auto& curve=guides[id];
+        if (std::ranges::equal(Path(id),previous.Path(id),{},[&](Id h){return Edge(h);},
+            [&](Id h){return previous.Edge(h);})) {
+            if (curve.closed && !Path(id).empty() && layout.Lines().at({CurveId::Boundary,id}).links.empty())
+                loops.push_back(id);
+            continue;
+        }
+        // A retreating arc exposes its opposite side. Trace that
+        // transfer by the unchanged curve identity, even when an open
+        // side reaches the map perimeter and has no containing ring.
+        for (int side : {0,1}) {
+            std::set<Id> offered;
+            for (auto h : Path(id)) {
+                const auto to=Half(side ? Twin(h) : h).face;
+                if (to && Region(to).disputed) offered.insert(to);
+            }
+            if (offered.empty()) continue;
+            const auto label=ProfileFor(curve).SurfaceForSide(curve,side);
+            for (auto h : previous.Path(id)) {
+                const auto from=previous.Half(side ? h : Twin(h)).face;
+                for (auto to : offered) transfers[{from,to}].Observe(label);
+            }
+        }
+    }
+    for (auto id : loops) {
+        const auto& path=Path(id);
+        const bool clockwise=TwiceDirectedArea(guides[id].Edges())>0;
+        const auto outside=[&](Id h) {return clockwise ? h : Twin(h);};
+        const auto from=previous.Half(outside(previous.Path(id).front())).face;
+        const auto h=outside(path.front());
+        const auto offered=transfers.find({from,Half(h).face});
+        const auto& inner=Region(Half(Twin(h)).face);
+        if (offered==transfers.end() || offered->second.disputed || !inner.surface || inner.disputed ||
+            previous.Region(from).disputed) continue;
+        if (offered->second.surface!=inner.surface) {
+            // Moving the parent past a free tip can remove its last
+            // supporting face. Only a disposable, empty loop can move
+            // out with it, never an occupied island or another cycle.
+            const auto& loop=guides[id];
+            if (inner.cycles.size()!=1 || !IsDiscardableClosedLoop(loop)) continue;
+            const auto sweep=SweptArcSides(loop.Edges(),{});
+            if (std::ranges::any_of(sweep,[&](const auto& cell) {
+                return layout.All().InUse(cell.first) || layout.Strips().contains(cell.first);
+            })) continue;
+        }
+        // A retained crossing, a fixed wall or another terminal
+        // gives the loop its own identity. Merely touching
+        // a displaced neighbour at a corner creates no attachment.
+        if (std::ranges::all_of(path,[&](Id u) {
+            return !Half(u).fixed && !pins.contains(Edge(u)) &&
+                Ends(Edge(u).Start()).empty() && previous.Ends(Edge(u).Start()).empty();
+        })) joined.push_back(id);
+    }
+    return joined;
+}
+
+std::span<const CurveArrangement::Arm> CurveArrangement::Ends(Point vertex) const
+{
+    const auto it=vertices_.find(vertex);
+    if (it==vertices_.end()) return {};
+    return it->second.ends;
+}
+
+// Measure to the first actual contact on each arm. A translated
+// passage owns its two new sockets, not its old survey station.
+int CurveArrangement::ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const
+{
+    int distance=std::numeric_limits<int>::max();
+    for (const auto& arm : Ends(vertex)) {
+        const auto& path=Path(arm.curve);
+        const auto& line=layout.Lines().at({CurveId::Boundary,arm.curve});
+        for (Id i=0; i<path.size(); ++i) {
+            const int k=int(arm.first ? i : path.size()-1-i);
+            const auto edge=Edge(path[k]);
+            const auto at=std::ranges::find_if(line.links,[&](const auto& link) {
+                const auto& arc=link.arc;
+                if (arc.Through()) return k>=arc.cut.first && k<=arc.cut.last;
+                return i+1==path.size() && arc.Uses(arm.first ? 0 : 1);
+            });
+            if (at==line.links.end() && !pins.contains(edge)) continue;
+            const auto tip=at!=line.links.end() ? Across(at->arc.ports[arm.first ? 0 : 1]).cell :
+                (arm.first ? edge.Start() : edge.End());
+            const auto delta=tip-vertex;
+            distance=std::min(distance,std::abs(delta.x)+std::abs(delta.y));
+            break;
+        }
+    }
+    return distance;
+}
+
+CurveArrangement::CycleWitnesses CurveArrangement::InnerCycles(
+    std::span<const Contour> guides) const
+{
+    CycleWitnesses result;
+    for (Id i=0; i<guides.size(); ++i) {
+        const auto& loop=guides[i];
+        if (!loop.closed || Path(i).empty() || IsDiscardableClosedLoop(loop)) continue;
+        const bool clockwise=TwiceDirectedArea(loop.Edges())>0;
+        const auto exterior=[&](Id h) {return Half(clockwise ? h : Twin(h)).face;};
+        const auto face=exterior(Path(i).front());
+        if (!face || Region(face).cycles.size()<2 ||
+            !std::ranges::all_of(Path(i),[&](Id h) {return exterior(h)==face;})) continue;
+        // Use a point inside the cycle even when its centroid is outside
+        // a concave return. No classification of terrain is involved.
+        const auto inside=SweptArcSides({},loop.Edges());
+        if (inside.empty()) continue;
+        long long x=0,y=0;
+        for (const auto& [p,side] : inside) { x+=p.x; y+=p.y; }
+        const long long count=inside.size();
+        const auto middle=std::ranges::min_element(inside,{},[&](const auto& entry) {
+            return std::abs(entry.first.x*count-x)+std::abs(entry.first.y*count-y);
+        });
+        result[face].emplace(i,middle->first);
+    }
+    return result;
+}
+
+bool CurveArrangement::OnPerimeter(Point vertex) const
+{
+    const auto it=vertices_.find(vertex);
+    return it!=vertices_.end() && std::ranges::any_of(it->second.outgoing,[&](Id h) {
+        return h!=none && !Half(h).face;
+    });
+}
+
+std::map<Point,RimEdge> CurveArrangement::BorderMoves(Point origin,Id curve,Id first,Id past,
+    const std::set<Point>& movingEnds,const std::set<Id>& freeLoops) const
+{
+    std::map<Point,RimEdge> moves;
+    const auto found=vertices_.find(origin);
+    if (found==vertices_.end()) return moves;
+    // When every mouth on this rim is mobile both directions can
+    // reach the same vertex. Store the nearest oriented predecessor,
+    // or a one-edge slide would transfer the rest of the map border.
+    std::deque<Id> pending;
+    for (auto h : found->second.outgoing)
+        if (h!=none && (!Half(h).face)!=(!Half(Twin(h)).face)) pending.push_back(h);
+    while (!pending.empty()) {
+        const auto h=pending.front();
+        pending.pop_front();
+        if (Half(h).fixed) continue;
+        const auto e=Edge(h);
+        const auto p=e.End();
+        const auto& rays=vertices_.at(p).outgoing;
+        // An ordinary bend of the end being replaced may itself
+        // touch the map. Only a surviving incidence stops the slide.
+        const auto held=[&](Id t) {
+            if (t==none) return false;
+            if (Half(t).fixed) return true;
+            if (!Half(t).face || !Half(Twin(t)).face) return false;
+            const auto& arc=Half(Half(t).curve==none ? Twin(t) : t);
+            // An unbound loop can move with this exchange. Its old
+            // contact with the perimeter is not a fixed terminal.
+            if (freeLoops.contains(arc.curve)) return false;
+            if (movingEnds.contains(p) && std::ranges::any_of(Ends(p),[&](auto end){
+                return end.curve==arc.curve && arc.station==(end.first ? 0 : Path(arc.curve).size()-1);
+            })) return false;
+            return arc.curve!=curve || arc.station<first || arc.station>=past;
+        };
+        // The two ends of one arm must not pass each other, even
+        // when both may slide. That would invert the hidden closure.
+        if (p==origin || std::ranges::any_of(Ends(p),[&](auto end) {
+                return end.curve==curve || !movingEnds.contains(p);
+            }) || std::ranges::any_of(rays,held) || !moves.emplace(p,e).second) continue;
+        pending.push_back(!Half(h).face ? Half(h).next : Twin(Half(Twin(h)).previous));
+    }
+    return moves;
+}
+
+const CurveArrangement::Arm* CurveArrangement::Incident(Point vertex,BoundaryFamily family,int datum,bool first) const
+{
+    const Arm* hit=nullptr;
+    for (const auto& arm : Ends(vertex)) {
+        if (arm.family!=family || arm.datum!=datum || arm.first!=first) continue;
+        if (hit) throw std::logic_error("ambiguous original boundary end");
+        hit=&arm;
+    }
+    return hit;
+}
+
+CurveArrangement::Id CurveArrangement::Containing(Point p) const
+{
+    const auto it=std::ranges::lower_bound(sections_,std::pair{p.y,p.x+1},{},[](const auto& section) {
+        return std::pair{section.span.y,section.span.past};
+    });
+    return it!=sections_.end() && it->span.y==p.y && it->span.first<=p.x ? it->face : 0;
+}
+
+static RimEdge CrossStep(RimEdge e)
+{
+    return {e.Start(),(e.outward+1)%4};
+}
+
+CurveArrangement CurveArrangement::Barriers(const MapDomain& domain,const std::set<Point>& vertices)
+{
+    CurveArrangement dual;
+    const auto add=[&](Point p) {
+        for (int d=0; d<4; ++d) dual.Add(CrossStep({p,d}));
+    };
+    domain.fixtures.Obstacles().VisitBlocked(add);
+    for (auto [p,level] : domain.fixtures.Strips().Cells()) add(p);
+    // A guide can end at the map rim, but cannot cross the exterior
+    // to reach the other side of a full-width obstacle.
+    for (const auto& rim : MapRims(domain)) for (auto e : rim.Edges())
+        add(domain.Contains(e.high) ? e.Low() : e.high);
+    // Adjacent cells of one uninterrupted frame share their tier.
+    // Only its internal steps form the barrier, never the exposed rim.
+    for (const auto& [id,object] : domain.fixtures.Items()) {
+        const auto span=[&](Point p) {
+            for (int d=0; d<2; ++d) {
+                const RimEdge edge{p,d};
+                if (object.HoldsTier(edge.Low())) dual.Add(CrossStep(edge));
+            }
+        };
+        for (auto p : object.overlays) span(p);
+        for (auto [p,z] : object.overhead.Cells()) span(p);
+    }
+    // A connected arm occupies grid vertices. Its projected passage
+    // can already separate the remaining ends of a mobile junction.
+    for (auto v : vertices) for (int d=0; d<4; ++d) {
+        RimEdge step{{},d};
+        step.high=v-step.Start();
+        dual.Add(CrossStep(step));
+    }
+    dual.Close();
+    return dual;
+}
+
+bool CurveArrangement::Connected(Point first,Point last,std::span<const Point> release,
+    const std::function<bool(RimEdge)>& supports) const
+{
+    const auto u=Containing(first),v=Containing(last);
+    if (u==v) return true;
+    // Merge only across steps actually released for this arc. The
+    // embedding remains immutable for every other pair of terminals.
+    std::map<Id,Id> parent;
+    const auto root=[&](Id h) {
+        while (parent.contains(h)) h=parent.at(h);
+        return h;
+    };
+    for (auto p : release) for (int d=0; d<4; ++d) {
+        const RimEdge step{p,d};
+        const auto cross=CrossStep(step);
+        const auto it=vertices_.find(cross.Start());
+        if (it==vertices_.end()) continue;
+        const auto h=it->second.outgoing[cross.outward];
+        if (h==none) continue;
+        const auto a=root(Half(h).face),b=root(Half(Twin(h)).face);
+        if (a==b) continue;
+        if (!supports(step) && !supports({step.Low(),d^2})) continue;
+        parent[std::max(a,b)]=std::min(a,b);
+        if (root(u)==root(v)) return true;
+    }
+    return false;
+}
+
+void CurveArrangement::Close()
+{
+    // Rotate around the common vertex. With Y pointing down the first
+    // left turn is one less than the incoming normal. A free end turns
+    // onto its twin and has the same face on both sides.
+    const Id exterior=sides_.size();
+    std::vector<Id> parent(exterior+1);
+    std::iota(parent.begin(),parent.end(),Id{});
+    const auto root=[&](Id i) {
+        while (i!=parent[i]) i=parent[i]=parent[parent[i]];
+        return i;
+    };
+    const auto join=[&](Id a,Id b) {
+        a=root(a);
+        b=root(b);
+        parent[std::max(a,b)]=std::min(a,b);
+    };
+    for (Id h=0; h<exterior; ++h) {
+        const auto e=Edge(h);
+        const auto& star=vertices_.at(e.End()).outgoing;
+        for (int i=0; i<4; ++i) {
+            const auto next=star[(e.outward+3+i)%4];
+            if (next==none) continue;
+            sides_[h].next=next;
+            if (sides_[next].previous!=none) throw std::logic_error("ambiguous boundary rotation");
+            sides_[next].previous=h;
+            join(h,next);
+            break;
+        }
+    }
+
+    // Join disjoint cycles looking into the same face. Consecutive
+    // intersections on a sweep line expose two sides of one open strip.
+    // Sweep both axes so a detached, straight open arc is also attached.
+    std::array<std::map<int,std::vector<std::pair<int,Id>>>,2> cuts;
+    for (Id h=0; h<exterior; h+=2) {
+        const auto e=Edge(h);
+        const auto positive=e.outward==1 || e.outward==2 ? h : Twin(h);
+        if (e.outward%2) cuts[0][e.high.y].emplace_back(e.Start().x,positive);
+        else cuts[1][e.high.x].emplace_back(e.Start().y,positive);
+    }
+    for (int axis : {0,1}) for (auto& [line,ordered] : cuts[axis]) {
+        std::ranges::sort(ordered);
+        Id previous=exterior;
+        int first=0;
+        for (auto [position,side] : ordered) {
+            join(previous,Twin(side));
+            if (!axis && previous!=exterior) sections_.push_back({{line,first,position},previous});
+            first=position;
+            previous=side;
+        }
+        join(previous,exterior);
+    }
+    std::vector<Id> names(parent.size(),none);
+    names[root(exterior)]=0;
+    faces_.emplace_back();
+    for (Id h=0; h<exterior; ++h) if (sides_[h].face==none) {
+        auto& id=names[root(h)];
+        if (id==none) {
+            id=faces_.size();
+            faces_.emplace_back();
+        }
+        faces_[id].cycles.push_back(h);
+        auto current=h;
+        do {
+            auto& side=sides_.at(current);
+            if (side.face!=none || root(current)!=root(h)) throw std::logic_error("open boundary cycle");
+            side.face=id;
+            current=side.next;
+        } while (current!=h);
+    }
+    for (auto& s : sections_) s.face=sides_[s.face].face;
+}
+
+std::vector<CurveArrangement::Bend> CurveArrangement::SeparateTouches(
+    const std::function<bool(const Bend&)>& allows) const
+{
+    std::vector<Bend> edits;
+    std::set<Point> changed;
+    for (const auto& [point,vertex] : vertices_) {
+        if (vertex.ends.empty() || std::ranges::find(vertex.outgoing,none)!=vertex.outgoing.end()) continue;
+        for (auto ray : vertex.outgoing) {
+            auto a=Twin(ray),b=Half(a).next;
+            const auto& middle=Region(Half(a).face);
+            if (!middle.surface || middle.disputed) continue;
+            const auto& one=Region(Half(ray).face);
+            const auto& two=Region(Half(Twin(b)).face);
+            if (!one.surface || one.disputed || two.disputed || one.surface!=two.surface) continue;
+            if (Half(a).curve==none) {
+                std::swap(a,b);
+                a=Twin(a);
+                b=Twin(b);
+            }
+            if (Half(a).curve==none || Half(b).curve==none || Half(a).fixed || Half(b).fixed) continue;
+            const auto u=Edge(a),v=Edge(b);
+            const auto d=u.End()-u.Start(),e=v.End()-v.Start();
+            const Point corner=u.Start()+e;
+            if (vertices_.contains(corner) || changed.contains(corner) || changed.contains(point) ||
+                changed.contains(u.Start()) || changed.contains(v.End())) continue;
+            Bend bend{{a,b},{RimEdge{v.high-d,v.outward},RimEdge{u.high+e,u.outward}}};
+            if (!allows(bend)) continue;
+            edits.push_back(bend);
+            changed.insert(point);
+            changed.insert(corner);
+            break;
+        }
+    }
+    return edits;
+}
+
+FootprintAvoidance CurveArrangement::JoinContacts(const MapDomain& domain,
+    const std::function<bool(Point,Point,Id)>& conflict,const std::function<bool(RimEdge)>& pinned,
+    const std::function<bool(Point,int)>& blocked,
+    const std::function<bool(Point,Point)>& displaced) const
+{
+    FootprintAvoidance edit;
+    std::set<Point> changed;
+    const auto original=[&](Id h) { return Half(h).curve==none ? Twin(h) : h; };
+    const auto movable=[&](Id h) {
+        const auto k=original(h);
+        return !Half(h).fixed && Half(k).curve!=none && !pinned(Edge(k))
+            && !changed.contains(Edge(h).Start()) && !changed.contains(Edge(h).End());
+    };
+    const auto trivalent=[&](Point p) {
+        const auto& vertex=vertices_.at(p);
+        return vertex.ends.size()==3 && std::ranges::count(vertex.outgoing,none)==1;
+    };
+    const auto replace=[&](Id like,RimEdge e) {
+        const auto t=original(like);
+        if (t!=like) e={e.Low(),e.outward^2};
+        edit.seams[Half(t).curve].after.push_back(e);
+    };
+    const auto release=[&](Id t) {
+        const auto r=original(t);
+        edit.seams[Half(r).curve].before.push_back(Edge(r));
+    };
+    std::vector<Id> candidates;
+    for (Id i=0; i<paths_.size(); ++i) {
+        const auto& path=paths_[i];
+        if (path.empty()) continue;
+        const auto p=Edge(path.front()).Start(),q=Edge(path.back()).End();
+        const auto open=[&](Point v){return OnPerimeter(v) && Ends(v).size()==1;};
+        if (p!=q && ((trivalent(p) && (trivalent(q) || open(q))) || (open(p) && trivalent(q)))
+            && conflict(p,q,i)) candidates.push_back(i);
+    }
+    std::ranges::stable_sort(candidates,{},[&](Id i){return paths_[i].size();});
+    for (auto i : candidates) {
+        auto path=paths_[i];
+        if (!std::ranges::all_of(path,movable)) continue;
+        // Along u, path, v the same face B is on the left. Traverse
+        // the two incident cycles to identify a common third face C.
+        // The stationary boundary changes neighbours from B/A to C/A.
+        for (int reversed : {0,1}) {
+            if (reversed) {
+                std::ranges::reverse(path);
+                for (auto& h : path) h=Twin(h);
+            }
+            const Id h=path.front(),k=path.back();
+            const Id u=Half(h).previous,v=Half(k).next;
+            const Id a=Twin(Half(Twin(h)).next),b=Twin(Half(Twin(k)).previous);
+            const Id left=Half(h).face,right=Half(Twin(h)).face,third=Half(Twin(u)).face;
+            const Id peer=Half(Twin(v)).face;
+            const auto target=third ? third : peer;
+            if (!left || !right || !target || left==right || third==left || third==right ||
+                peer==left || peer==right || Half(a).face!=third || Half(b).face!=peer ||
+                Region(left).disputed || Region(right).disputed || Region(target).disputed ||
+                !Region(target).surface) continue;
+            // On an exposed rim the third face is the exterior. The two
+            // other arms end on the perimeter and need no physical vertex.
+            const bool clipped=!third || !peer;
+            const auto sideFree=[&](Id t) {
+                if (Half(original(t)).curve!=none) return movable(t);
+                return clipped && !Half(t).fixed && !Half(Twin(t)).face && !pinned(Edge(t)) &&
+                    !changed.contains(Edge(t).Start()) && !changed.contains(Edge(t).End());
+            };
+            if (!sideFree(u) || !sideFree(v)) continue;
+            if (!clipped && (Region(peer).disputed || Region(third).surface!=Region(peer).surface ||
+                Half(original(a)).curve==none || Half(original(b)).curve==none ||
+                (original(a)==a)!=(original(b)==b) || (original(u)==u)!=(original(v)==v))) continue;
+            const Id along=third ? a : b,across=third ? u : v;
+            if (Half(original(along)).curve==none || Half(original(across)).curve==none) continue;
+            if (std::ranges::any_of(path,[&](auto t){
+                return Half(t).face!=left || Half(Twin(t)).face!=right;
+            })) continue;
+
+            // The merged face inherits the two same-sided surfaces.
+            // Test its new volume as well as the old contact positions.
+            const auto occupied=[&](Point p){return blocked(p,Region(target).surface->level);};
+            const auto merge=[&] {
+                if (clipped || third==peer) return;
+                const auto pair=[&](Id x,Id y) {
+                    if (original(x)==Twin(x))
+                        edit.joined.emplace_back(Half(Twin(x)).curve,Half(Twin(y)).curve);
+                };
+                pair(a,b);
+                pair(Twin(u),Twin(v));
+            };
+            // Both ends of the return arc may already be incident
+            // to the contacts being removed. With no ordinary edge
+            // left between them, the face itself closes the exchange.
+            if (v==u || Half(v).next==u) {
+                if (clipped || Region(left).cycles.size()!=1) continue;
+                if (std::ranges::any_of(sections_,[&](const Section& s) {
+                    if (s.face!=left) return false;
+                    for (int x=s.span.first; x<s.span.past; ++x)
+                        if (occupied({x,s.span.y})) return true;
+                    return false;
+                })) continue;
+                merge();
+                for (auto t : path) {
+                    release(t);
+                    replace(a,Edge(t));
+                    changed.insert(Edge(t).Start());
+                }
+                release(u);
+                if (u!=v) release(v);
+                changed.insert(Edge(u).Start());
+                changed.insert(Edge(v).Start());
+                break;
+            }
+
+            const auto enters=[&](Point p,int d) {
+                const auto& star=vertices_.at(p).outgoing;
+                if (star[d]!=none) return false;
+                for (int j=1; j<4; ++j) {
+                    const auto t=star[(d+j)%4];
+                    if (t!=none) return Half(t).face==left;
+                }
+                return false;
+            };
+            // A bend can back into the common wall. Expose the
+            // nearest ordinary vertex with a free departure into this
+            // face, stopping at the next connection or retained seam.
+            const auto expose=[&](Id initial,bool incoming) {
+                std::vector<Id> end{initial};
+                for (;;) {
+                    const Id at=end.back();
+                    const Point p=incoming ? Edge(at).Start() : Edge(at).End();
+                    for (int d=0; d<4; ++d) {
+                        if (!enters(p,d)) continue;
+                        const RimEdge e{p-RimEdge{{},d}.Start(),d};
+                        if (!vertices_.contains(e.End()) && !changed.contains(e.End()) &&
+                            e.InMap(domain) && !occupied(e.high) && !occupied(e.Low())) return end;
+                    }
+                    const auto next=incoming ? Half(at).previous : Half(at).next;
+                    if (Half(original(next)).curve!=Half(original(initial)).curve || !sideFree(next) ||
+                        Half(Twin(at)).face!=Half(Twin(next)).face || !Ends(p).empty() || next==initial) return end;
+                    end.push_back(next);
+                }
+            };
+            auto prefix=expose(u,true),suffix=expose(v,false);
+            // A narrow face can be crossed in one edge. Its whole
+            // interior may have no free vertex. Both ends then splice
+            // directly into the two ordinary runs being withdrawn.
+            std::set<Point> entries,exits;
+            for (auto t : prefix) entries.insert(Edge(t).Start());
+            for (auto t : suffix) exits.insert(Edge(t).End());
+            const auto bridge=JoinGuideEnds(entries,exits,[&](RimEdge e) {
+                if (!e.InMap(domain) || occupied(e.high) || occupied(e.Low())) return false;
+                if (entries.contains(e.Start())) {
+                    if (!enters(e.Start(),e.outward)) return false;
+                } else if (vertices_.contains(e.Start()) || changed.contains(e.Start())) return false;
+                if (exits.contains(e.End())) return enters(e.End(),e.outward^2);
+                return !vertices_.contains(e.End()) && !changed.contains(e.End());
+            });
+            if (bridge.empty()) continue;
+            while (Edge(prefix.back()).Start()!=bridge.front().Start()) prefix.pop_back();
+            while (Edge(suffix.back()).End()!=bridge.back().End()) suffix.pop_back();
+            if (std::ranges::find(prefix,suffix.back())!=prefix.end()) continue;
+            std::vector<RimEdge> old;
+            for (auto t : std::views::reverse(prefix)) old.push_back(Edge(t));
+            for (auto t : path) old.push_back(Edge(t));
+            for (auto t : suffix) old.push_back(Edge(t));
+            // Do not pass over an inner cycle or a fixed footprint. The
+            // temporary sweep is a geometric difference, never a surface.
+            const auto swept=SweptArcSides(old,bridge);
+            if (swept.empty() || std::ranges::any_of(swept,[&](const auto& cell) {
+                const auto [p,side]=cell;
+                if (occupied(p) || side!=BoundaryProfile::RightLayer) return true;
+                for (int d=0; d<4; ++d) {
+                    const RimEdge e{p,d};
+                    const auto t=vertices_.find(e.Start());
+                    if (changed.contains(e.Start()) || (t!=vertices_.end() &&
+                        t->second.outgoing[d]!=none && swept.contains(e.Low()))) return true;
+                }
+                return false;
+            })) continue;
+            merge();
+            for (auto t : path) {
+                release(t);
+                replace(along,Edge(t));
+            }
+            const auto trim=[&](Id t) {
+                if (Half(original(t)).curve!=none) release(t);
+                else edit.perimeter[Half(original(across)).curve].push_back(Edge(original(across)==across ? Twin(t) : t));
+            };
+            for (auto t : prefix) trim(t);
+            for (auto t : suffix) trim(t);
+            for (auto e : bridge) replace(across,e);
+            for (auto edges : {std::span<const RimEdge>(old),std::span<const RimEdge>(bridge)}) for (auto e : edges) {
+                changed.insert(e.Start());
+                changed.insert(e.End());
+            }
+            break;
+        }
+    }
+    // A return can also close on itself or on the perimeter. If the
+    // displaced frame covers that entire free face, transfer the two
+    // ordinary arms to their common neighbour. No inner cycle may move.
+    for (Id f=1; f<faces_.size(); ++f) {
+        const auto& cap=Region(f);
+        if (cap.disputed || !cap.surface || cap.cycles.size()!=1) continue;
+        std::vector<Id> border,arcs;
+        Id h=none;
+        const auto seed=cap.cycles.front();
+        for (auto t=seed;;) {
+            if (!Half(Twin(t)).face) border.push_back(t);
+            else {
+                if (!movable(t)) {h=none; break;}
+                arcs.push_back(t);
+                const auto q=Edge(t).Start();
+                if (trivalent(q) && !OnPerimeter(q) && displaced(q,Edge(t).Low())) h=t;
+            }
+            t=Half(t).next;
+            if (t==seed) break;
+        }
+        if (h==none) continue;
+        const auto vertex=Edge(h).Start();
+        const auto j=Half(h).previous,k=Half(Twin(h)).next;
+        const auto a=Half(Twin(h)).face,b=Half(Twin(j)).face;
+        if (!a || !b || a==b || Half(original(k)).curve==none ||
+            Region(a).disputed || Region(b).disputed || !Region(a).surface || !Region(b).surface) continue;
+        const auto peer=[&](Id t){return Half(Twin(t)).face;};
+        if (std::ranges::any_of(arcs,[&](Id t){return peer(t)!=a && peer(t)!=b;})) continue;
+        // Prefer the adjacent face on the same tier, then the longer
+        // common boundary. Only the opposite arc will need a new owner.
+        const bool sameA=Region(a).surface->level==cap.surface->level;
+        const bool sameB=Region(b).surface->level==cap.surface->level;
+        const bool along=sameA!=sameB ? sameA : std::ranges::count(arcs,a,peer)>=std::ranges::count(arcs,b,peer);
+        const auto target=along ? a : b;
+        if (std::ranges::any_of(sections_,[&](const Section& area) {
+            if (area.face!=f) return false;
+            for (int x=area.span.first; x<area.span.past; ++x) {
+                const Point p{x,area.span.y};
+                if (!displaced(vertex,p) || blocked(p,Region(target).surface->level)) return true;
+            }
+            return false;
+        })) continue;
+        for (auto t : arcs) {
+            release(t);
+            if (peer(t)!=target) replace(along ? k : Twin(k),Edge(t));
+            changed.insert(Edge(t).Start());
+            changed.insert(Edge(t).End());
+        }
+        const auto divider=along ? h : j;
+        for (auto t : border)
+            edit.perimeter[Half(original(divider)).curve].push_back(Edge(original(divider)==divider ? Twin(t) : t));
+    }
+    return edit;
+}
+
+std::optional<std::vector<RegionSpan>> CurveArrangement::OutsideLoop(Id curve,bool clockwise) const
+{
+    const auto& path=Path(curve);
+    if (path.empty()) return {};
+    const auto outer=[&](Id h){return clockwise ? h : Twin(h);};
+    const auto h=outer(path.front());
+    const auto parent=Half(h).face,child=Half(Twin(h)).face;
+    if (!parent || !child || parent==child || Region(child).cycles.size()!=1) return {};
+    for (auto side : path) {
+        const auto t=outer(side);
+        if (Half(t).face!=parent || Half(Twin(t)).face!=child || Half(t).fixed) return {};
+    }
+    std::vector<RegionSpan> outside;
+    for (const auto& [span,region] : sections_)
+        if (region!=parent && region!=child) outside.push_back(span);
+    return UnionRegionSpans(std::move(outside));
+}
+
+std::vector<RegionSpan> CurveArrangement::Outside(std::span<const Point> vertices,
+    const std::function<bool(Id,Id)>& canYield) const
+{
+    std::set<Id> adjacent;
+    for (auto p : vertices) {
+        const auto v=vertices_.find(p);
+        if (v==vertices_.end()) throw std::logic_error("missing vertex in boundary arrangement");
+        for (auto h : v->second.outgoing) if (h!=none) {
+            adjacent.insert(Half(h).face);
+        }
+    }
+    // The movable component can span more than one face. Traverse
+    // only ordinary arcs, never the outside of the physical map.
+    if (canYield) {
+        std::vector<Id> visit(adjacent.begin(),adjacent.end());
+        for (Id i=0; i<visit.size(); ++i) {
+            if (!visit[i]) continue;
+            for (const auto h : Region(visit[i]).cycles) {
+                auto t=h;
+                do {
+                    const auto peer=Half(Twin(t)).face;
+                    const auto& e=Half(Half(t).curve!=none ? t : Twin(t));
+                    if (peer && !adjacent.contains(peer) && e.curve!=none && !e.fixed && canYield(e.curve,e.station)) {
+                        adjacent.insert(peer);
+                        visit.push_back(peer);
+                    }
+                    t=Half(t).next;
+                } while (t!=h);
+            }
+        }
+    }
+    std::vector<RegionSpan> outside;
+    for (auto& [span,region] : sections_) if (!adjacent.contains(region)) outside.push_back(span);
+    return UnionRegionSpans(std::move(outside));
+}
+}

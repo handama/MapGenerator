@@ -24,7 +24,15 @@ def verify_exposure(directory, confirmed):
     rows = table(directory / 'clearance-faces.tsv')
     if not rows:
         return 0
+    # BindSeatClearance returns the exposed apron (including a socket's
+    # dry foot). ReachCrossing follows the water into physical deck lanes.
+    # These are different declarations even when they use the same edge.
     aprons = {r[:3] for r in confirmed if r[3] == 'apron'}
+    contacts = {(r[:3], r[4:6]) for r in confirmed
+                if r[3] in ('apron', 'socket-dry')}
+    deck = {(r[:3], r[4:6]) for r in confirmed if r[0] == 'bridge' and r[3] in ('body', 'deck')}
+    crossings = set()
+    entrances = set()
     source = directory / 'rejoined-contours.txt'
     if not source.exists():
         source = directory / 'before-clearance.txt'
@@ -33,12 +41,21 @@ def verify_exposure(directory, confirmed):
         fixture = r['kind'], int(r['source']), int(r['part'])
         edge = int(r['high-x']), int(r['high-y']), int(r['normal'])
         curve = int(r['curve'])
-        require(fixture in aprons, f'unknown apron on {fixture}')
         require(edge in arcs.get(curve, ()), f'stale return edge {edge} on curve {curve} for {fixture}')
+        cell = int(r['x']), int(r['y'])
+        if fixture[0] == 'bridge':
+            require((fixture, cell) in deck, f'undeclared bridge lane {cell} on {fixture}')
+            crossings.add((fixture, cell))
+            dx, dy = DIRECTIONS[edge[2]]
+            entrances.update(((fixture, edge[:2]), (fixture, (edge[0] + dx, edge[1] + dy))))
+        else:
+            require(fixture in aprons, f'unknown apron on {fixture}')
+            require((fixture, cell) in contacts, f'undeclared approach {cell} on {fixture}')
+    require(entrances <= crossings, f'incomplete bridge contact {entrances - crossings}')
     return len(rows)
 
 
-def verify_layout(directory):
+def verify_layout(directory, *, overpasses=frozenset()):
     def optional(name):
         file = directory / f'{name}.tsv'
         return table(file) if file.exists() else []
@@ -48,7 +65,7 @@ def verify_layout(directory):
     verify_exposure(directory, confirmed)
     sites = {('crossing', *sorted((int(r['first']), int(r['second']))),
               'body' if r['part'] == 'body' else 'landing', int(r['cell-x']), int(r['cell-y']))
-             for r in table(directory / 'junction-sites.tsv')}
+             for r in table(directory / 'junction-sites.tsv') if (int(r['x']), int(r['y'])) not in overpasses}
     require(sites == {r[:6] for r in initial if r[0] == 'crossing' and r[3] in ('body', 'landing')},
             'incomplete tentative intersection footprint')
     accepted = {(int(r['section']), int(r['request'])) for r in optional('path-support')}

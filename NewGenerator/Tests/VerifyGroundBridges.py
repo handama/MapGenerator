@@ -11,7 +11,7 @@ from VerifyPathCurves import audit_chain, check_published, instrumented_cli, pav
 from VerifyPathRamps import selection_guard
 from VerifyPathEnds import locked_stops, terminal_ports
 from VerifyPathIntersections import verify_crossings
-from VerifyWater import DIRECTIONS, map_cells, native_water_frames, neighbors, table, verify_shore_apron
+from VerifyWater import verified_dry_contacts, DIRECTIONS, map_cells, native_water_frames, neighbors, table, verify_shore_apron
 
 
 def lake_cli(args,damage=False):
@@ -167,7 +167,7 @@ def audit(args,d,ends,count=1,trail=False,independent=False,service=None):
     painted = {position(r):r for r in table(d/'paving-owners.tsv')}
     water = {p for p,v in roads.items() if v[:2] in wet}
     require(water==set(map(position,table(d/'region-fill-water.tsv'))),'published wet side changed')
-    verify_shore_apron(roads,water,painted,shore,sand)
+    verify_shore_apron(roads,water,painted,shore,sand,evidence=verified_dry_contacts(d,roads))
     families = ('DirtRoadStraight','DirtRoadCurve','DirtRoadSlopes') if trail else ('PavedRoads','PavedRoadEnds')
     read = native_catalog(args.ini,args.tiles,families)
     if service:

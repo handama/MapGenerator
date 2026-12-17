@@ -515,21 +515,25 @@ void SavePavingOwners(const std::filesystem::path& path,const HeightField& groun
     }
     for (const auto& ramp : paving.ramps) for (const auto& frame : ramp.shape->frames) {
         const auto at=ramp.origin+frame.offset;
+        if (!ground.Contains(at)) continue;
         out << at.x << '\t' << at.y << '\t' << ramp.contour << "\tramp\t" << frame.tile << '\t' << int(frame.subTile) << '\n';
     }
     for (const auto& piece : through) for (const auto& frame : piece.frames) {
         const auto at=piece.origin+frame.offset;
+        if (!ground.Contains(at)) continue;
         out << at.x << '\t' << at.y << '\t' << piece.arc.connection.contour << "\thead\t"
             << frame.tile << '\t' << int(frame.subTile) << '\n';
     }
     for (const auto& bridge : paving.bridges) for (const auto& frame : bridge.shape->frames) {
         const auto at=bridge.origin+frame.offset;
+        if (!ground.Contains(at)) continue;
         const auto id=bridge.banks[bridge.shape->Depth(frame.offset)>=2].contour;
         out << at.x << '\t' << at.y << '\t' << id << "\twater-bridge\t" << bridge.shape->tile << '\t'
             << int(frame.subTile) << '\n';
     }
     for (std::size_t i=0; i<junctions.size(); ++i) for (const auto& frame : junctions[i].shape->frames) {
         const auto at=junctions[i].origin+frame.offset;
+        if (!ground.Contains(at)) continue;
         out << at.x << '\t' << at.y << '\t' << i << "\tjunction\t" << frame.tile << '\t' << int(frame.subTile) << '\n';
     }
     out.close();

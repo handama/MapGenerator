@@ -1,5 +1,6 @@
 #include "ShoreBeach.h"
 #include "RampGeometry.h"
+#include "../CurveConnections.h"
 
 #include "BoundaryRules.h"
 #include "../../MapGenerator/MapGenConnectionAudit.h"
@@ -17,13 +18,12 @@ constexpr int MaximumBeachRun=6;
 constexpr int WidthStates=2*MaximumBeachRun;
 constexpr int Unreachable=std::numeric_limits<int>::max()/2;
 
-std::optional<Point> PlanWidths(std::span<BeachStation> stations,bool closed,std::uint32_t seed)
+void PlanWidths(std::span<BeachStation> stations,bool closed,std::uint32_t seed)
 {
     closed=closed && stations.size()>MaximumBeachRun;
     std::vector<std::array<int,WidthStates>> previous(stations.size());
     std::vector<int> widths(stations.size());
     auto best=Unreachable;
-    std::size_t reachable=0;
     for (int opening=0; opening<(closed ? WidthStates : 1); ++opening) {
         std::array<int,WidthStates> costs;
         costs.fill(Unreachable);
@@ -40,8 +40,7 @@ std::optional<Point> PlanWidths(std::span<BeachStation> stations,bool closed,std
                 for (int width=station.width-1; width<(station.outer ? 2 : 1); ++width) {
                     const bool same=from/MaximumBeachRun==width;
                     const int run=same ? from%MaximumBeachRun+1 : 0;
-                    const bool forcedExtension=run==MaximumBeachRun && !width && !station.outer;
-                    if (run==MaximumBeachRun && !forcedExtension) continue;
+                    const bool forcedExtension=run==MaximumBeachRun;
                     const int to=width*MaximumBeachRun+std::min(run,MaximumBeachRun-1);
                     const int cost=costs[from]+(width ? preference : -preference)+(same ? 0 : 3)+(forcedExtension ? 32 : 0);
                     if (cost>=next[to]) continue;
@@ -51,7 +50,6 @@ std::optional<Point> PlanWidths(std::span<BeachStation> stations,bool closed,std
             }
             costs=next;
             if (std::ranges::min(costs)==Unreachable) break;
-            reachable=std::max(reachable,i+1);
         }
         int tail=closed ? opening : static_cast<int>(std::ranges::min_element(costs)-costs.begin());
         if (costs[tail]>=best) continue;
@@ -61,12 +59,10 @@ std::optional<Point> PlanWidths(std::span<BeachStation> stations,bool closed,std
             tail=previous[i-1][tail];
         }
     }
-    if (best==Unreachable) return stations[reachable%stations.size()].inner;
     for (std::size_t i=0; i<stations.size(); ++i) stations[i].width=widths[i];
-    return {};
 }
 
-std::optional<Point> PlanBeachCourse(std::vector<BeachStation>& course,bool closed,std::uint32_t seed)
+void PlanBeachCourse(std::vector<BeachStation>& course,bool closed,std::uint32_t seed)
 {
     const auto gap=std::ranges::find(course,0,&BeachStation::width);
     if (closed && gap!=course.end()) std::rotate(course.begin(),gap,course.end());
@@ -74,11 +70,10 @@ std::optional<Point> PlanBeachCourse(std::vector<BeachStation>& course,bool clos
     while (!remaining.empty()) {
         const auto next=std::ranges::find(remaining,0,&BeachStation::width);
         const auto length=static_cast<std::size_t>(next-remaining.begin());
-        if (length) if (const auto blocked=PlanWidths(remaining.first(length),closed && length==course.size(),seed)) return blocked;
+        if (length) PlanWidths(remaining.first(length),closed && length==course.size(),seed);
         if (next==remaining.end()) break;
         remaining=remaining.subspan(length+1);
     }
-    return {};
 }
 
 void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> normals,bool closed)
@@ -130,10 +125,47 @@ void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> n
 
 // After fill the real shore owns its corners, including where an
 // open terminal had several choices. Keep direct bridge contacts.
-std::vector<std::size_t> ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
+void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,
+    std::span<BeachStation> stations,std::span<MapCell> cells)
+{
+    for (auto& station : stations) if (station.outer && station.width==2) {
+        auto& cell=cells[domain.Index(*station.outer)];
+        if (!cell.tile && !cell.slope) cell.tile=rules.BeachTile();
+        else if (cell.tile!=rules.BeachTile()) {
+            station.outer.reset();
+            station.width=1;
+        }
+    }
+}
+
+// A sand cell is visible on its own plane. During placement the only
+// available heights are actual fixed and native subframes. The final
+// pass reads the closed, materialized surface instead.
+static bool HiddenBeach(const MapDomain& map,Point at,int level,const auto& height)
+{
+    return MapGenConnections::TerrainViewBlocked({at.x,at.y},level,[&](const auto& next) {
+        const Point p{next.first,next.second};
+        return map.Contains(p) ? height(p) : -1;
+    });
+}
+
+static bool BehindNativeFace(const MapDomain& map,const TerrainDraft& fixed,Point at,int level,
+    const BoundaryFrameLookup& frames,int datum)
+{
+    return HiddenBeach(map,at,level,[&](Point p) -> int {
+        const auto i=map.Index(p);
+        if (fixed.keyFrames[i]) return fixed.cells[i].elevation;
+        if (!frames) return -1;
+        const auto claim=frames(p);
+        if (!claim.frame) return -1;
+        return (claim.settled ? claim.settled->low : datum)+claim.frame->elevation;
+    });
+}
+
+void ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed)
 {
-    std::vector<std::size_t> margins;
+    if (fixed.excludesApron.empty()) fixed.excludesApron.resize(cells.size());
     for (const auto& piece : paving.placements) {
         if (!ProfileFor(paving.contours[piece.contour]).needsFlatApron) continue;
         for (const auto& frame : rules.Shape(piece.shape).frames) {
@@ -143,33 +175,43 @@ std::vector<std::size_t> ReserveShoreContacts(const MapDomain& ground,const Clif
                 const auto at=face+Point{dx,dy};
                 if (!ground.Contains(at)) continue;
                 const auto i=ground.Index(at);
-                if (fixed.clearLandings[i] || fixed.keyFrames[i] || cells[i].tile) continue;
-                if (!fixed.excludesApron.empty() && fixed.excludesApron[i]==TerrainDraft::ApronConflict::Face) continue;
+                if (fixed.keyFrames[i] || cells[i].tile) continue;
+                if (fixed.excludesApron[i]==TerrainDraft::ApronConflict::Face) continue;
                 if (!MapGenConnections::RoadNeedsShoreSetback(cells[i].elevation,piece.datum+frame.elevation,true)) continue;
-                fixed.clearLandings[i]=true;
-                margins.push_back(i);
+                if (!HiddenBeach(ground,at,cells[i].elevation,[&](Point p){return cells[ground.Index(p)].elevation;}))
+                    fixed.excludesApron[i]=TerrainDraft::ApronConflict::Attached;
             }
         }
     }
-    return margins;
+}
+
+// Back-facing caps can be above their socket's own water datum.
+static bool TerminatesBank(const TerrainDraft& draft,Point face,Point at)
+{
+    for (const auto& joint : draft.junctions) for (const auto& socket : joint.shape->sockets) {
+        if (!ProfileFor(socket.family).needsFlatApron) continue;
+        const auto port=At(socket.port,joint.origin);
+        if (port.cell==at && Across(port).cell==face) return true;
+    }
+    return false;
 }
 
 bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level,
-    const CliffFrame& frame)
+    const CliffFrame& frame,const BoundaryFrameLookup& frames)
 {
     for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
         const Point near=at+Point{dx,dy};
         if (!ground.Contains(near)) continue;
         const auto index=ground.Index(near);
-        if (!draft.excludesApron.empty()) {
-            // A direct landing only competes with the first sand cell
-            // on an exposed land face. A wet frame has no such apron.
-            const auto claim=draft.excludesApron[index];
-            if (claim==TerrainDraft::ApronConflict::FaceOrCorner
-                || (claim==TerrainDraft::ApronConflict::Face && !WetShoreFrame(frame) && std::abs(dx)+std::abs(dy)==1)) return false;
-        }
         if (!draft.keyFrames[index]) continue;
-        if (draft.supportsShoreApron[index]) continue;
+        if (BehindNativeFace(ground,draft,near,level,frames,level-frame.elevation)) continue;
+        if (draft.supportsShoreApron[index]) {
+            // A flat crossing carries the bank. A junction only terminates
+            // it at the declared face, never at the rest of the cliff.
+            if (draft.walkableFrames[index] || WetShoreFrame(frame) || std::abs(dx)+std::abs(dy)!=1) continue;
+            if (!TerminatesBank(draft,at,near)) return false;
+            continue;
+        }
         const auto& cell=draft.cells[index];
         if (!cell.tile) continue;
         // A wet face meeting a compatible low frame has no exposed land
@@ -192,39 +234,133 @@ bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainD
     return true;
 }
 
-std::vector<Point> NativeBeachArea(const CliffShape& shape)
+// Invoked on a concrete placed prefix. A margin may be shared by
+// compatible native frames. Conflict reports the actual blocking
+// frame so a withdrawal can release both the owner and its margin.
+FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& fixed,
+    const BoundaryProfile& profile,const CliffShape& shape,Point origin,int datum,const BoundaryFrameLookup& settled,
+    std::set<Point>* competing)
 {
+    FrameAttachment result;
+    for (const auto& frame : shape.frames) {
+        const auto at=origin+frame.offset;
+        if (!ground.Contains(at)) continue;
+        const bool dry=profile.needsFlatApron && !WetShoreFrame(frame);
+        if (profile.needsFlatApron) {
+            if (!HasFlatApron(ground,rules,fixed,at,datum+frame.elevation,frame,settled)) return {at};
+            // An unpaved path can move. Prefer a free landing but never
+            // treat its guide as occupied ground.
+            if (!fixed.excludesApron.empty()) for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+                const auto p=at+Point{dx,dy};
+                if (!ground.Contains(p)) continue;
+                const auto contact=fixed.excludesApron[ground.Index(p)];
+                const bool face=dry && std::abs(dx)+std::abs(dy)==1;
+                // A diagonal mouth can need a cell outside the nominal
+                // path strip as well. Its actual mandatory contact has
+                // the same corner rule as the rest of the mouth.
+                if ((face || contact!=TerrainDraft::ApronConflict::Face)
+                    && ground.fixtures.Obstacles().RequiresFrame(p)
+                    && !BehindNativeFace(ground,fixed,p,datum+frame.elevation,settled,datum)) return {p};
+                if (contact!=TerrainDraft::ApronConflict::FaceOrCorner &&
+                    contact!=TerrainDraft::ApronConflict::Flexible && !face) continue;
+                if (contact!=TerrainDraft::ApronConflict::None) {
+                    result.competes=true;
+                    if (competing) competing->insert(p);
+                }
+            }
+            if (!dry || !shape.beach.minimum.empty()) continue;
+        }
+        for (const auto delta : Direction) {
+            const auto peer=at+delta;
+            if (!ground.Contains(peer)) continue;
+            const auto other=settled(peer);
+            if (!other.frame || !other.shape) continue;
+            const auto& adjoining=ProfileFor(other.shape->family);
+            if (profile.needsFlatApron==adjoining.needsFlatApron) continue;
+            if (dry) {
+                if (!BehindNativeFace(ground,fixed,peer,datum+frame.elevation,settled,datum)) {
+                    result.conflict=peer;
+                    result.dryContacts.emplace_back(at,peer);
+                }
+            } else if (!WetShoreFrame(*other.frame) && other.shape->beach.minimum.empty()) {
+                const int level=(other.settled ? other.settled->low : datum)+other.frame->elevation;
+                const auto withCurrent=[&](Point p) {
+                    const auto part=std::ranges::find(shape.frames,p-origin,&CliffFrame::offset);
+                    return part==shape.frames.end() ? settled(p) : BoundaryFrameClaim{&*part};
+                };
+                if (!BehindNativeFace(ground,fixed,at,level,withCurrent,datum)) {
+                    result.conflict=peer;
+                    result.dryContacts.emplace_back(peer,at);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+void BeachFootprint::Include(const CliffShape& shape,Point origin,int datum)
+{
+    if (shape.beach.minimum.empty()) return;
     Point first{},last{};
     const auto include=[&](Point at) {
         first={std::min(first.x,at.x),std::min(first.y,at.y)};
         last={std::max(last.x,at.x),std::max(last.y,at.y)};
     };
     for (const auto& frame : shape.frames) include(frame.offset);
-    for (const auto offset : shape.beach.minimum) include(offset);
-    for (const auto offset : shape.beach.extension) include(offset);
-    std::vector<Point> area;
+    for (const auto offset : shape.beach.minimum) required_.emplace(origin+offset,datum);
+    for (const auto& offsets : {shape.beach.minimum,shape.beach.extension}) for (const auto offset : offsets) {
+        include(offset);
+        allowed_.insert(origin+offset);
+    }
     for (int y=first.y; y<=last.y; ++y) for (int x=first.x; x<=last.x; ++x) {
         const Point at{x,y};
         if (std::ranges::find(shape.beach.minimum,at)!=shape.beach.minimum.end()
             || std::ranges::any_of(shape.frames,[&](const CliffFrame& frame) {
                 const auto offset=at-frame.offset;
                 return std::abs(offset.x)<=2 && std::abs(offset.y)<=2;
-            })) area.push_back(at);
+            })) area_.insert(origin+at);
     }
-    return area;
 }
 
-bool NativeBeachAllows(const CliffShape& shape,Point offset)
+bool BeachFootprint::Meets(const MapDomain& map,const TerrainDraft& fixed,const BoundaryFrameLookup& frames,
+    const ProjectedArc& replacement,int datum) const
 {
-    return std::ranges::find(shape.beach.minimum,offset)!=shape.beach.minimum.end()
-        || std::ranges::find(shape.beach.extension,offset)!=shape.beach.extension.end();
+    const auto& [edges,changed]=replacement;
+    const auto wet=[&](Point p) {
+        if (const auto side=changed.find(p); side!=changed.end()) return side->second==BoundaryProfile::LeftLayer;
+        return std::ranges::any_of(edges,[&](const RimEdge& edge) { return edge.Low()==p; });
+    };
+    const auto dry=[](const BoundaryFrameClaim& other) {
+        return other.frame && other.shape && ProfileFor(other.shape->family).needsFlatApron
+            && !WetShoreFrame(*other.frame) && !other.frame->slope;
+    };
+    for (const auto& [at,level] : required_) {
+        if (!map.Contains(at)) return false;
+        if (BehindNativeFace(map,fixed,at,level,frames,datum)) continue;
+        const auto other=frames(at);
+        if (other.frame) {
+            if (!dry(other) || (other.settled ? other.settled->low : datum)+other.frame->elevation!=level) return false;
+        } else if (wet(at) || fixed.keyFrames[map.Index(at)] || map.fixtures.Obstacles().RequiresFrame(at)) return false;
+    }
+    // A decorative replacement may not erase an exposed first row
+    // just because its own maximum has a notch there.
+    for (const auto at : area_) {
+        if (!map.Contains(at) || allowed_.contains(at) || frames(at).frame || wet(at)) continue;
+        for (const auto d : Direction) if (map.Contains(at+d)) {
+            const auto other=frames(at+d);
+            if (dry(other) && other.shape->beach.minimum.empty() &&
+                !BehindNativeFace(map,fixed,at,(other.settled ? other.settled->low : datum)+other.frame->elevation,
+                    frames,datum)) return false;
+        }
+    }
+    return true;
 }
 
-ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules,
+std::vector<BeachStation> PaintShoreBeach(const HeightField& ground,const CliffRules& rules,
     const std::vector<Contour>& contours,const std::vector<BoundaryPlacement>& placements,
     std::span<const WaterBridgePlacement> bridges,TerrainDraft& draft,std::uint32_t seed)
 {
-    ShoreBeachPlan result;
+    std::vector<BeachStation> result;
     if (!rules.BeachTile() || (placements.empty() && bridges.empty())) return result;
     std::vector<bool> bridgeLandings(draft.cells.size());
     for (const auto& bridge : bridges) for (const auto& bank : bridge.landings) for (const auto at : bank)
@@ -233,10 +369,11 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
         if (!ground.Contains(at)) return false;
         const auto index=ground.Index(at);
         const auto& cell=draft.cells[index];
-        return !cell.tile && !cell.slope && cell.elevation==datum && !draft.keyFrames[index];
+        return !cell.tile && !cell.slope && cell.elevation==datum && !draft.keyFrames[index]
+            && !HiddenBeach(ground,at,datum,[&](Point p){return draft.cells[ground.Index(p)].elevation;});
     };
     const auto available=[&](Point at,int datum) {
-        if (!flatGround(at,datum)) return false;
+        if (!flatGround(at,datum) || ground.fixtures.Obstacles().RequiresFrame(at)) return false;
         const auto index=ground.Index(at);
         return !draft.clearLandings[index] || bridgeLandings[index] ||
             (!draft.excludesApron.empty() && draft.excludesApron[index]==TerrainDraft::ApronConflict::Flexible);
@@ -245,23 +382,13 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
         return ground.Contains(at) && draft.cells[ground.Index(at)].tile==rules.BeachTile();
     };
     const auto paint=[&](Point at) { draft.cells[ground.Index(at)].tile=rules.BeachTile(); };
-    std::vector<bool> nativeApron(draft.cells.size());
-    std::vector<bool> nativeApronAllowed(draft.cells.size());
+    BeachFootprint margins;
     std::vector<bool> requiredFirst(draft.cells.size());
-    const auto requireFirstLayer=[&](Point at,int datum,std::size_t contour,bool free,bool allowed=true) {
-        const auto alreadyCovered=[&] {
-            if (!hasBeach(at)) return false;
-            const auto& cell=draft.cells[ground.Index(at)];
-            return cell.elevation==datum && !cell.slope;
-        };
-        if (!allowed || (!free && !alreadyCovered())) {
-            result.blockedContour=contour;
-            result.blockedAt=at;
-            return false;
-        }
-        paint(at);
-        requiredFirst[ground.Index(at)]=true;
-        return true;
+    // Only the exposed face of an actual bank creates the first row.
+    // An ordinary guide can still move. Flat sand itself is walkable.
+    const auto firstLayer=[&](Point at,int datum) {
+        if (flatGround(at,datum)) paint(at);
+        if (hasBeach(at)) requiredFirst[ground.Index(at)]=true;
     };
     std::vector<bool> wetShore(draft.cells.size());
     std::vector<std::size_t> dryShore(draft.cells.size(),contours.size());
@@ -280,14 +407,6 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             }
         }
     }
-    // An actual shore socket terminates the bank. On a back-facing cap
-    // its reference frame is above the socket's own water datum.
-    std::set<std::pair<Point,Point>> terminalFaces;
-    for (const auto& joint : draft.junctions) for (const auto& binding : joint.bindings) {
-        const auto port=binding.ports[binding.Uses(1)];
-        if (ProfileFor(contours[binding.contour]).needsFlatApron)
-            terminalFaces.emplace(Across(port).cell,port.cell);
-    }
     for (const auto& bridge : bridges) for (std::size_t i=0; i<bridge.banks.size(); ++i) {
         const int depth=i ? 3 : 0;
         const auto id=bridge.banks[i].contour;
@@ -296,7 +415,7 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             dryShore[ground.Index(dry)]=id;
             wetShore[ground.Index(bridge.origin+bridge.shape->Offset(lane,i ? 2 : 1))]=true;
             const auto landing=bridge.landings[i][lane];
-            if (!requireFirstLayer(landing,bridge.datum,id,available(landing,bridge.datum))) return result;
+            firstLayer(landing,bridge.datum);
         }
     }
     for (const auto& piece : placements) {
@@ -305,23 +424,14 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
         if (shape.beach.minimum.empty()) continue;
         for (const auto offset : shape.beach.minimum) {
             const auto at=piece.origin+offset;
-            const bool coveredByBank=ground.Contains(at) && dryShore[ground.Index(at)]!=contours.size()
-                && draft.cells[ground.Index(at)].elevation==piece.datum;
-            if (!coveredByBank && !requireFirstLayer(at,piece.datum,piece.contour,available(at,piece.datum))) return result;
-            if (ground.Contains(at)) nativeApronAllowed[ground.Index(at)]=true;
+            firstLayer(at,piece.datum);
         }
         std::vector<Point> options;
         for (const auto offset : shape.beach.extension) {
             const auto at=piece.origin+offset;
-            if (ground.Contains(at)) nativeApronAllowed[ground.Index(at)]=true;
             if (available(at,piece.datum)) options.push_back(at);
         }
-        // Leave corners of the bounding box that are outside the footprint's
-        // two-cell neighborhood available to nearby ordinary banks.
-        for (const auto offset : NativeBeachArea(shape)) {
-            const auto at=piece.origin+offset;
-            if (ground.Contains(at)) nativeApron[ground.Index(at)]=true;
-        }
+        margins.Include(shape,piece.origin,piece.datum);
         const auto rank=[&](Point at) { return CoordinateHash(at.x,at.y,seed^0x62656163u); };
         std::ranges::stable_sort(options,{},rank);
         const auto extra=rank(piece.origin)%(shape.beach.extension.size()+1);
@@ -331,21 +441,20 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             });
             if (next==options.end()) break;
             paint(*next);
-            nativeApron[ground.Index(*next)]=true;
             options.erase(next);
         }
     }
-    // Every exposed land face claims its first layer before width matching.
+    // Mark the available first row before matching the outer row.
     for (const auto& [face,id] : ordinaryLandFaces) for (const auto step : Direction) {
         const auto at=face+step;
         if (!ground.Contains(at)) continue;
         const auto index=ground.Index(at);
         const auto& cell=draft.cells[index];
         const int datum=contours[id].low;
-        if (wetShore[index] || cell.tile==rules.WaterTile() || terminalFaces.contains({face,at})) continue;
+        if (wetShore[index] || cell.tile==rules.WaterTile()
+            || (draft.keyFrames[index] && TerminatesBank(draft,face,at))) continue;
         if (dryShore[index]!=contours.size() && cell.elevation==datum && !cell.slope) continue;
-        if (!requireFirstLayer(at,datum,id,flatGround(at,datum),!nativeApron[index] || nativeApronAllowed[index]))
-            return result;
+        if (!margins.Outside(at)) firstLayer(at,datum);
     }
     for (const auto& piece : placements) {
         if (!ProfileFor(contours[piece.contour]).needsFlatApron) continue;
@@ -356,7 +465,7 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             if (!ground.Contains(at)) continue;
             for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
                 const auto near=at+Point{dx,dy};
-                if (available(near,piece.datum) && !nativeApron[ground.Index(near)]) paint(near);
+                if (available(near,piece.datum) && !margins.Contains(near)) paint(near);
             }
         }
     }
@@ -395,7 +504,7 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
             const auto normal=Direction[edge.outward];
             auto inner=edge.high;
             while (ground.Contains(inner) && dryShore[ground.Index(inner)]==id) inner=inner-normal;
-            if (!hasBeach(inner) || (nativeApron[ground.Index(inner)] && !bridgeLandings[ground.Index(inner)])) {
+            if (!hasBeach(inner) || (margins.Contains(inner) && !bridgeLandings[ground.Index(inner)])) {
                 if (course.empty() || course.back().width) {
                     course.push_back({id,inner,{},0});
                     normals.push_back(normal);
@@ -433,7 +542,7 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
                 if (bridgeLandings[ground.Index(inner)] && candidate!=inner-normal) continue;
                 if (!ground.Contains(candidate)) continue;
                 const auto index=ground.Index(candidate);
-                if (innerUsed[index] || requiredFirst[index] || nativeApron[index]) continue;
+                if (innerUsed[index] || requiredFirst[index] || margins.Contains(candidate)) continue;
                 const auto& cell=draft.cells[index];
                 const bool apron=cell.tile==rules.BeachTile() && cell.elevation==contour.low
                     && !draft.keyFrames[index] && !draft.clearLandings[index];
@@ -461,18 +570,14 @@ ShoreBeachPlan PaintShoreBeach(const HeightField& ground,const CliffRules& rules
         const auto& contour=contours[id];
         auto& course=courses[id].stations;
         ShareBendApron(course,courses[id].normals,contour.closed);
-        if (const auto blocked=PlanBeachCourse(course,contour.closed,seed)) {
-            result.blockedContour=id;
-            result.blockedAt=blocked;
-            result.stations=course;
-            return result;
-        }
-        result.stations.insert(result.stations.end(),course.begin(),course.end());
+        PlanBeachCourse(course,contour.closed,seed);
+        result.insert(result.end(),course.begin(),course.end());
     }
-    for (const auto& station : result.stations) if (station.outer) {
+    // Match the optional second row now, but keep those cells out of
+    // the committed footprint until the other native curves are in place.
+    for (const auto& station : result) if (station.outer) {
         const auto index=ground.Index(*station.outer);
-        if (station.width==2) paint(*station.outer);
-        else if (!requiredFirst[index]) draft.cells[index].tile=0;
+        if (!requiredFirst[index]) draft.cells[index].tile=0;
     }
     return result;
 }

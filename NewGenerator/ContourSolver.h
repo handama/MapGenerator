@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WaterBridgePlan.h"
+#include "../MapGenerator/MapGenHillSurface.h"
 #include "TerrainRules/BoundaryRules.h"
 #include "TerrainRules/WalkConnectivity.h"
 
@@ -31,7 +32,9 @@ struct TerrainDraft {
     // A walkable landing alone can, so clearLandings is insufficient.
     // Flexible shoulders must stay on dry ground. The first sand row
     // can occupy them if the unfixed terminal has lateral alternatives.
-    enum class ApronConflict : std::uint8_t { None, Face, FaceOrCorner, Flexible };
+    // Once the native boundary has been committed, Attached records
+    // the contact of a real piece, independent of any guiding strip.
+    enum class ApronConflict : std::uint8_t { None, Face, FaceOrCorner, Flexible, Attached };
     std::vector<ApronConflict> excludesApron{};
     // Only the walkable elevation is required. Dry native frames are allowed.
     struct Landing { Point at; int level; std::optional<Point> destination; };
@@ -45,8 +48,28 @@ struct TerrainDraft {
     // a visible fixture. Zero denotes an unobstructed projection.
     std::vector<FrameCeiling> viewCeiling{};
 
+    // An unfilled landing is a preference, not a physical frame. Use
+    // this predicate at both selection and placement of ordinary pieces.
+    bool OverlapsNative(std::size_t index,int datum,const CliffShape& shape,const CliffFrame& frame) const {
+        if (keyFrames[index] || (!excludesApron.empty() && excludesApron[index]==ApronConflict::Attached)) return true;
+        // Project the actual subcell against registered fixture faces.
+        // No planned surface, neighbour level or guide width is involved.
+        if (!viewCeiling.empty()) {
+            const auto [visible,back]=viewCeiling[index];
+            const int top=datum+frame.elevation;
+            if ((visible && top>=visible) ||
+                (back && top>=back && MapGenHills::IsCliffBack(frame.terrain))) return true;
+        }
+        if (overhead.empty() || !overhead[index]) return false;
+        // A face with a low foot can still rise into the occupied deck.
+        // The native image supplies the vertical extent, not the old surface.
+        return std::ranges::any_of(shape.frames,[&](const CliffFrame& part) {
+            return datum+part.elevation>=overhead[index];
+        });
+    }
+
     bool Occupied(std::size_t index,int top) const {
-        return keyFrames[index] || clearLandings[index]
+        return clearLandings[index] || keyFrames[index]
             || (!overhead.empty() && overhead[index] && top>=overhead[index]);
     }
 
@@ -117,6 +140,8 @@ private:
         const PathGraph* path=nullptr,std::span<const FixedBoundaryPiece> through={},std::size_t firstSection=0,
         std::span<const FixedTerrainPiece> standalone={});
     static void PlaceFixedTerrain(const TerrainDraft& reserved,std::span<MapCell> cells);
+    static void ReserveNativeContacts(MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
+        const PathGraph& paths);
     static NativePaving SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
         const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& fixed,
         const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,const std::filesystem::path& stages);

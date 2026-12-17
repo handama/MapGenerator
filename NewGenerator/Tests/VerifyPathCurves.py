@@ -257,7 +257,6 @@ def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fix
                           and all(beyond_mouth(p,i) for i in stops)},
                 'unexpected turn, gap or clipped lane')
     limits = records('confirmed-path-limits')
-    radius = int(limits[0]['range'])
     excluded = {(int(r['x']), int(r['y'])) for r in limits if r['constraint'] == 'exclude'}
     plan = [(int(r['x']), int(r['y'])) for r in records('planned-path-guide')]
     # The midpoint of each unit segment is a center, edge or vertex of
@@ -274,8 +273,7 @@ def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fix
             'incorrect guide contact set')
     if not trail:
         require(contacts == set(plan), 'widened orthogonal guide')
-    require(strip.isdisjoint(excluded) and all(any(abs(x-a)+abs(y-b) <= radius for a,b in contacts) for x,y in strip),
-            'written outside the confirmed window')
+    require(strip.isdisjoint(excluded), 'a native frame overlaps an excluded cell')
     instances = {}
     for a, b in sorted(strip):
         tile, sub, elevation = cells[a, b]
@@ -409,7 +407,7 @@ def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fix
 
 
 def audit_obstruction(args, name, pair, read, catalog):
-    # Freeze the demand and permitted extent before observing any selection.
+    # The guide is fixed. Its width does not clip the search.
     limits = [('range', 3)]
     original = generate(args, name, pair, constraints=limits)
     strip = audit_path(original, pair, read, catalog, 2)
@@ -433,17 +431,23 @@ def audit_obstruction(args, name, pair, read, catalog):
     require(any(all(r[k] == first[k] for k in ('shape','origin-x','origin-y'))
                 for r in refused(alternate, {blocked})), 'missing rejection of the original chosen footprint')
     wall = [(x,y) for x in range(xs[0]-limits[0][1], xs[0]+limits[0][1]+1)]
-    sealed = generate(args, name+'-wall', pair, constraints=limits+[('exclude', *p) for p in wall],
+    bypass = generate(args, name+'-wall', pair, constraints=limits+[('exclude', *p) for p in wall])
+    detour = audit_path(bypass, pair, read, catalog, 2)
+    crossing = {p for p in detour if p[1] == y}
+    require(len(crossing) >= 3 and crossing.isdisjoint(wall) and refused(bypass, wall),
+            'failed to carry all three lanes beyond the short wall')
+    barrier = [(a,b) for a,b in state(original / 'cliffs.state') if b == y]
+    sealed = generate(args, name+'-sealed', pair, constraints=limits+[('exclude', *p) for p in barrier],
                       rejection='excluded cell at')
-    reasons = refused(sealed, wall)
+    reasons = refused(sealed, barrier)
     message = (sealed / 'generate.log').read_text()
     require('failed stage=pave-roads' in message and any(
         f"excluded cell at ({r['blocked-x']},{r['blocked-y']})" in message for r in reasons),
-        'no conflict located inside the sealed window')
+        'no conflict located on the full-width barrier')
     require(not any(r['event']=='accept' for r in table(sealed / 'native-selection.tsv'))
             and not any((sealed / f).exists() for f in ('native-path.tsv', 'path-owners.tsv', 'path-centerline.tsv')),
             'retained a partial or terminated chain')
-    print(f'PASS {name}: original cell {blocked} excluded, same guide and exits, wall rejected without writes')
+    print(f'PASS {name}: cell {blocked} excluded, short wall bypassed, full barrier rejected without writes')
 
 
 def main():

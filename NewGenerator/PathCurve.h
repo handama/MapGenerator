@@ -31,9 +31,33 @@ struct PathEnd {
     BoundaryFamily Material() const { return fixed->ports.at(port).family; }
     int Datum(int level) const { return fixed ? level-fixed->ports.at(port).elevation : level; }
     bool IsStop() const { return fixed && fixed->IsStop(); }
+    // A shared landing has no intermediate edge on which to turn.
+    bool AcceptsContact(Point landing,Point towardFixture) const {
+        return !fixed || socket.cell!=landing || GridStep(socket.facing)==towardFixture;
+    }
+    // When a fixed ray leaves the axis, project the minimum bend
+    // onto it. An offset still needs a transverse leg back to the
+    // axis before the second contact. This is a station preference.
+    bool CrowdsTurn(Point landing,Point towardFixture,const CliffRules& rules) const {
+        if (!fixed) return false;
+        const auto axis=GridStep(socket.facing);
+        const Point forward=Point{}-towardFixture;
+        const auto legs=GridLegLengths(socket.cell,Point{}-axis,landing,forward);
+        if (!legs || legs->first<0 || legs->second<0) return false;
+        const int bend=rules.TurnReach(Material(),axis,forward);
+        const int finish=rules.TurnReach(Material(),forward,axis);
+        const int across=std::abs(axis.x*forward.y-axis.y*forward.x);
+        const int miss=std::max(0,bend-legs->first);
+        if (!miss) return legs->second<finish;
+        const int along=axis.x*towardFixture.x+axis.y*towardFixture.y;
+        const auto offset=axis-Point{along*towardFixture.x,along*towardFixture.y};
+        const auto returning=towardFixture-offset;
+        const int recovery=rules.TurnReach(Material(),forward,returning);
+        return legs->second<miss*(along+across)+recovery;
+    }
     Point GroundContact() const { return IsStop() ? socket.cell : terminal; }
     bool operator==(const PathEnd&) const = default;
-    static PathEnd AtBoundary(const MapDomain& domain,CliffPort socket,int lanes);
+    static PathEnd AtBoundary(const MapDomain& domain,CliffPort socket,const CliffShape& shape,Point origin);
     static PathEnd ToBoundary(const MapDomain& domain,Point start,int facing,int lanes);
     static std::optional<PathEnd> Stop(const MapDomain& domain,std::span<const PathFixture> terminals,
         BoundaryFamily family,CliffPort anchor,const std::function<bool(Point)>& available,std::optional<int> gap={});
@@ -184,9 +208,13 @@ public:
     bool AllowsSupport() const { return allowSupport_; }
     const PathIntervals& Intervals() const { return intervals_; }
     bool Movable(int end) const { return !closed_ && !ends_[end].fixed && exits_[end].movable; }
-    bool PrefersHighExit(int end) const { return exits_[end].preferred || exits_[end].over.has_value(); }
-    std::optional<Point> ExitUnderpass(int end) const { return exits_[end].over; }
-    bool PassesOver(Point p) const { return exits_[0].over==p || exits_[1].over==p || underpasses_.contains(p); }
+    // Before projection this is an intention. On a resolved guide the
+    // actual end interval is authoritative, even over a dry bank.
+    bool PrefersHighExit(int end) const {
+        if (intervals_.Size()) return !ends_[end].fixed &&
+            intervals_.At(end ? intervals_.Size()-1 : 0).form==PathRun::HighBridge;
+        return exits_[end].preferred;
+    }
     bool CarriesDeck(std::span<const Point> reach) const {
         return !underpasses_.empty() && std::ranges::any_of(reach,[&](Point p){return underpasses_.contains(p);});
     }
@@ -198,8 +226,11 @@ private:
     friend class PathGraph;
     static std::vector<Point> OpenGuide(CliffPort start,CliffPort finish);
     void Through(const PathCurve& carrier);
+    void KeepGuide(std::size_t first,std::size_t past);
     void SetShoreStop(int end,const PathEnd& stop,int level);
     void ReadTerminalLevels(const HeightField& domain) {
+        // After projection the two ends belong to the road intervals.
+        if (intervals_.Size()) return;
         const auto at=[&](const PathEnd& tip) {
             return domain.Level(tip.GroundContact());
         };
@@ -219,7 +250,6 @@ private:
     struct ExitBinding {
         bool preferred=false;
         bool movable=false; // belongs to this end, even after splitting a route
-        std::optional<Point> over; // a lower road that must remain on the ground
     };
     std::array<ExitBinding,2> exits_{};
     PathIntervals intervals_;
@@ -260,9 +290,13 @@ public:
         std::vector<bool>* occupied=nullptr);
     std::span<const PathCurve> AccessRequests() const { return access_; }
     bool HasUnpairedAccess() const { return !unpaired_.empty(); }
-    void PlanSupplement(const LocalWalkGraph& terrain,std::span<const MapCell> cells,std::span<const int> wet,
+    void PlanSupplement(MapDomain& domain,const LocalWalkGraph& terrain,std::span<const MapCell> cells,std::span<const int> wet,
         const std::vector<bool>& reserved,
         std::span<const Contour> rims,PathBridges& spans,const CliffRules& rules,const std::filesystem::path& directory);
+    void PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
+        const std::set<Point>& through,const std::filesystem::path& directory);
+    std::set<Point> RetainGridLinks(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
+        const CliffRules& rules,const std::filesystem::path& directory);
     void PlanJunctionSites(HeightField& domain,std::span<const PathFixture> fixtures,
         const std::filesystem::path& directory);
     void CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rules,
@@ -270,8 +304,6 @@ public:
     void DeclareSites(HeightField& domain) const;
     void PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules,
         const std::filesystem::path& directory,std::uint32_t seed);
-    void PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
-        const std::filesystem::path& directory);
     void CenterDistricts(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
         const CliffRules& rules,const std::filesystem::path& directory);
     void DivertRivers(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
@@ -305,7 +337,7 @@ public:
 
 private:
     friend std::set<Point> PreparePathClearance(PathGraph&,TerrainPlan&,RampPlan&,PathBridges&,std::span<PathPassage>,const PathBridges&,const CliffRules&,const std::filesystem::path&,bool);
-    void SurveyAccess(const LocalWalkGraph& terrain,const PathSurface& surface,std::span<const Contour> rims,
+    void SurveyAccess(MapDomain& ground,const LocalWalkGraph& terrain,const PathSurface& surface,std::span<const Contour> rims,
         std::vector<BridgeTravel> network,PathBridges& spans,const CliffRules& rules,
         const std::filesystem::path& directory,std::span<const MapCell> cells={},std::vector<bool> occupied={});
     void VisitPathEdges(std::span<const PathCurve> sections,const MapDomain& ground,const PathSurface& surface,
@@ -364,6 +396,10 @@ private:
         const std::function<void(std::size_t,Point,int,bool)>& add) const;
     std::optional<ContactSpace> ContactOf(const PathCurve& line,const PathCurve& other,
         std::span<const PathFixture> fixtures) const;
+    std::set<Point> BranchFootprint(const HeightField& domain,const CliffRules& rules,
+        std::size_t trunk,std::size_t branch,Point at,int sign) const;
+    void RetainLinks(const HeightField& domain,const CliffRules& rules,
+        const std::map<std::size_t,std::vector<CurveCut>>& intervals,const std::filesystem::path& directory);
     static constexpr int MergeDistance=8;
     static std::vector<Point> ShiftLeg(std::span<const Point> line,int first,int last,Point from,Point to);
     std::size_t Slot(std::size_t id) const;
@@ -414,8 +450,8 @@ struct PathIntersection {
     bool fixedBank=false;
 };
 std::span<const PathIntersection> BankInterval(std::span<const PathIntersection> hits);
-void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const MapDomain& map,const CliffRules& rules,
-    const PathSurface& surface,FixedSpace& occupied);
+void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const TerrainPlan& terrain,
+    const CliffRules& rules,FixedSpace& occupied);
 bool PlannedDeck(const PathCurve& path,std::span<const PathIntersection> reach);
 bool NeedsElevatedSpan(const PathCurve& path,std::span<const PathIntersection> interval);
 bool ShortBankGap(const PathCurve& path,std::span<const PathIntersection> interval);

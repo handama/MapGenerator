@@ -10,7 +10,7 @@ from VerifyPathCurves import instrumented_cli, audit_chain, check_published, pav
 from VerifyPathEnds import locked_stops, terminal_ports
 from VerifyPathIntersections import verify_crossings
 from VerifyPathRamps import audit_passages, selection_guard
-from VerifyWater import DIRECTIONS, contours, table, native_water_frames, verify_shore_apron, shore_terminals
+from VerifyWater import verified_dry_contacts, DIRECTIONS, contours, table, native_water_frames, verify_shore_apron, shore_terminals
 
 
 def valley(args,name,seed,axis=False,reverse=False,far=80,trail=False,extra=(),bend=0,under=False,services=None,detour=None,terminals=None):
@@ -251,7 +251,7 @@ def inspect_span(args,d,roads,trail,crossing,count,*,joined_rim=None,spaced=Fals
             require(len(channel)==sum(2 if k in (3,6) else 7 for k in wet_heads) and
                     all(v.get(p)==row['water'] for p in channel
                     for v in (original,confirmed_water,filled)),'lost original native water channel')
-        verify_shore_apron(roads,filled.keys(),all_owners,shore,sand,terminals)
+        verify_shore_apron(roads,filled.keys(),all_owners,shore,sand,terminals,evidence=verified_dry_contacts(d,roads))
         crossing = {r['to-owner'] for r in hits if int(r['to-owner'])}
         if not crossing and count>1:
             require(row['water']=='0' and not channel and all(point(i,lane) not in water

@@ -79,9 +79,10 @@ struct CurveCrossing {
     bool Includes(Point p) const {
         return p.x>=first.x && p.x<=last.x && p.y>=first.y && p.y<=last.y;
     }
-    bool Touches(const RimEdge& e) const {
-        return Includes(side==BoundaryProfile::LeftLayer ? e.Low() : e.high);
+    Point Contact(const RimEdge& e) const {
+        return side==BoundaryProfile::LeftLayer ? e.Low() : e.high;
     }
+    bool Touches(const RimEdge& e) const { return Includes(Contact(e)); }
 };
 
 struct CurveCrossings {
@@ -97,7 +98,20 @@ struct CurveCrossings {
             if (line.owner!=active.waterRegion) continue;
             if (std::none_of(sweep.lower_bound(line.first),sweep.upper_bound(line.last),
                 [&](const auto& item){ return lost(line,item); })) continue;
-            if (!Rejoined(active,line,incoming,retained)) return false;
+            if (std::ranges::any_of(incoming,[&](const auto& e){return line.Touches(e);})) continue;
+            // A neighbouring arc can share the same contact. It cannot
+            // supply a second crossing at a point this edit just removed.
+            const auto stays=[&](const RimEdge& edge) {
+                const auto p=line.Contact(edge);
+                if (!line.Includes(p)) return false;
+                const auto it=sweep.find(p);
+                return it==sweep.end() || !lost(line,*it);
+            };
+            if (!std::ranges::any_of(retained,stays) &&
+                !std::ranges::any_of(rims,[&](const Contour& other) {
+                    return &other!=&active && other.waterRegion==line.owner &&
+                        std::ranges::any_of(other.Edges(),stays);
+                })) return false;
         }
         return true;
     }
@@ -107,25 +121,7 @@ struct CurveCrossings {
             return delta.second!=line.side && line.Includes(delta.first);
         },incoming,retained);
     }
-    bool Rejoined(const Contour& active,const CurveCrossing& line,
-        std::span<const RimEdge> incoming,std::span<const RimEdge> retained) const;
 };
-
-// Contact is shared by the settled footprint and every exposed
-// continuation. A flat outer apron cannot finish against a solid face.
-enum FaceUse : unsigned char { UnusedFace, SharedFace, SolidFace, ApronFace };
-
-inline FaceUse FrameUse(const BoundaryProfile* profile,const CliffFrame& frame,bool plain)
-{
-    if (!profile) return SharedFace;
-    if (!profile->needsFlatApron) return SolidFace;
-    return plain && profile->FrameSide(frame)==BoundaryProfile::RightLayer ? ApronFace : SharedFace;
-}
-
-inline bool AdjacentConflict(FaceUse a,FaceUse b)
-{
-    return (a==ApronFace && b==SolidFace) || (a==SolidFace && b==ApronFace);
-}
 
 const BoundaryProfile& ProfileFor(BoundaryFamily family);
 const BoundaryProfile& ProfileFor(const Contour& contour);

@@ -434,7 +434,7 @@ namespace MapGenConnections
     // by the plane of the relevant face. The planner and the audit use the
     // same footprint, including the lower plane in front of a visible face.
     template<typename Visit>
-    void ForEachDryCliffApronCell(const Shape& shape, const Placement& piece, Visit visit)
+    void ForEachDryCliffApronFace(const Shape& shape, const Placement& piece, Visit visit)
     {
         if (!piece.complete || shape.kind != Kind::Cliff) return;
         constexpr int dx[]{0, 1, 0, -1}, dy[]{-1, 0, 1, 0};
@@ -445,21 +445,33 @@ namespace MapGenConnections
         for (const auto& frame : shape.frames)
             for (int dir = 0; dir < 4; ++dir)
             {
-                const XY at{piece.x + frame.x + dx[dir], piece.y + frame.y + dy[dir]};
-                visit(at, piece.datum + frame.z);
-                if (frame.z != 0 && (front & (1 << dir))) visit(at, piece.datum);
+                const XY face{piece.x + frame.x, piece.y + frame.y};
+                const XY at{face.first + dx[dir], face.second + dy[dir]};
+                visit(face, at, piece.datum + frame.z);
+                if (frame.z != 0 && (front & (1 << dir))) visit(face, at, piece.datum);
             }
+    }
+    template<typename Visit>
+    void ForEachDryCliffApronCell(const Shape& shape, const Placement& piece, Visit visit)
+    {
+        ForEachDryCliffApronFace(shape,piece,[&](XY,XY at,int level) { visit(at,level); });
     }
     // The dry subframe of a native shore cannot border bare water at its
     // own level. Both the shore planner and the checker use these neighbors.
     template<typename Visit>
-    void ForEachDryShoreNeighbor(const Shape& shape, const Placement& piece, Visit visit)
+    void ForEachDryShoreFace(const Shape& shape, const Placement& piece, Visit visit)
     {
         if (!piece.complete || shape.kind != Kind::Shore) return;
         constexpr int dx[]{0,1,0,-1}, dy[]{-1,0,1,0};
         for (const auto& frame : shape.frames) if (frame.terrain == 14)
             for (int dir = 0; dir < 4; ++dir)
-                visit(XY{piece.x + frame.x + dx[dir], piece.y + frame.y + dy[dir]}, piece.datum + frame.z);
+                visit(XY{piece.x + frame.x, piece.y + frame.y},
+                    XY{piece.x + frame.x + dx[dir], piece.y + frame.y + dy[dir]}, piece.datum + frame.z);
+    }
+    template<typename Visit>
+    void ForEachDryShoreNeighbor(const Shape& shape, const Placement& piece, Visit visit)
+    {
+        ForEachDryShoreFace(shape,piece,[&](XY,XY at,int level) { visit(at,level); });
     }
     std::vector<MapGenRoads::BridgeLanding> RoadBridgeLandings(const Snapshot& scene);
     struct BridgeRepairEnd {
@@ -678,6 +690,10 @@ namespace MapGenConnections
     // A lower shore can terminate against specific high frames of a back wall.
     bool ShoreCanEndAtBack(const Shape& shape, const Placement& wall, const Port& shore);
     Audit Check(const Snapshot& scene);
+    // Ordered pairs of actual dry shore and neighbouring cliff frames
+    // from a verified, committed local reconstruction.
+    using DryApronContacts=std::set<std::pair<XY,XY>>;
+    Audit CheckWithApronEvidence(const Snapshot& scene, const DryApronContacts& contacts);
     std::vector<Placement> InventoryNativeImages(const Snapshot& scene);
     void WriteNativeContourPaths(std::ostream& out, const Snapshot& scene, const Audit& audit);
     // Offline training records use native endpoint tangents and accepted local

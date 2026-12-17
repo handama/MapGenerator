@@ -71,7 +71,6 @@ struct LakeIsland {
 };
 
 struct WaterPlan {
-    static constexpr int NativeShoreApproach=3;
     static std::map<FixtureId,std::set<Point>> ExposedAprons(const MapDomain& domain);
     std::vector<WaterBody> regions;
     std::vector<Contour> shores;
@@ -90,6 +89,10 @@ struct WaterPlan {
     std::vector<LakeIsland> islands;
     std::vector<IslandSurvey> islandSurvey;
     bool enforceDesignTargets=true;
+    // Geometry reviews can retain separate reaches. The directed rims
+    // and the actual ports of every reach are still mandatory.
+    bool requireContinuity=true;
+    void CheckConnections(const HeightField& map,const char* context) const;
     // During structural planning the shared edges own the cut, with
     // no transition frames, approach locks or native ports yet.
     bool openContacts=false;
@@ -101,6 +104,7 @@ struct WaterPlan {
     std::vector<std::pair<std::size_t,std::size_t>> drops;
     std::vector<RimEdge> DropLine(std::size_t upper,std::size_t lower) const;
     std::vector<Contour> GuideArcs(std::vector<Contour> guides) const;
+    std::vector<FixedSeam> BoundarySeams() const;
 };
 
 // A planning transaction owns one set of directed boundaries, their
@@ -151,12 +155,7 @@ void ProjectWaterJoins(const MapDomain& ground,WaterPlan& water,const CurveRegio
     const std::set<Point>& occupied,const std::vector<bool>& locks={},
     CurveFootprints* returns=nullptr,std::span<const CurveFootprint> footprint={},
     std::span<const Contour> incident={});
-// Protect the approach of a named water endpoint before a new
-// fixture can consume its first native continuation.
-std::vector<bool> ProtectWaterApproaches(const MapDomain& map,const WaterPlan& water,
-    std::vector<bool> locked={});
-void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& plan,std::vector<bool>& locks,
-    std::vector<Point>* retained=nullptr);
+void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& plan,std::vector<bool>& locks);
 void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regions,WaterPlan& water,
     std::span<const Contour> original,std::span<const Contour> edited,const FootprintAvoidance& edit);
 // During joint planning, keep every source addressable until the

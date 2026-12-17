@@ -250,6 +250,16 @@ struct Meeting {
     Point origin{};
 };
 
+std::set<Point> JunctionFootprint(std::span<const PathEnd> ends,std::set<Point> cells)
+{
+    for (const auto& end : ends) {
+        const auto& socket=end.socket;
+        const auto& profile=*CliffRules::Material(end.Material());
+        VisitCrossSection(socket.cell,GridStep(socket.facing),profile.lanes,[&](Point p){cells.insert(p);});
+    }
+    return cells;
+}
+
 std::optional<Meeting> CrossingFootprint(const PathCurve& line,const PathCurve& other,
     std::span<const PathFixture> fixtures)
 {
@@ -271,12 +281,7 @@ std::optional<Meeting> CrossingFootprint(const PathCurve& line,const PathCurve& 
         if (!cut || !base) continue;
         Meeting result{other,at,*cut,*base,{},{},&fixture,ends.front().Origin()};
         for (const auto& frame : fixture.frames) result.body.insert(ends.front().Origin()+frame.offset);
-        result.footprint=result.body;
-        for (int k=0; k<4; ++k) {
-            const auto& mouth=ends[k].socket;
-            VisitCrossSection(mouth.cell,GridStep(mouth.facing),arms[k].path.Profile().lanes,
-                [&](Point p) { result.footprint.insert(p); });
-        }
+        result.footprint=JunctionFootprint(ends,result.body);
         return result;
     }
     return {};
@@ -413,6 +418,206 @@ std::optional<PathGraph::ContactSpace> PathGraph::ContactOf(const PathCurve& lin
     auto m=CrossingFootprint(line,other,fixtures);
     if (!m) return {};
     return ContactSpace{m->at,m->origin,m->shape,std::move(m->footprint)};
+}
+
+static std::vector<PathEnd> BranchMouths(const HeightField& domain,const CliffRules& rules,
+    const std::array<JointArm,3>& rays)
+{
+    const int level=domain.Level(rays.front().ray.cell);
+    for (const auto& shape : rules.PathFixtures()) {
+        auto joins=BindMouths(shape,rays);
+        if (!joins.empty() && JointCut(rays.front().path,joins)
+            && CheckJoint(domain,domain.fixtures.Established(),level,{},0,rays,joins,nullptr).empty())
+            return joins;
+    }
+    return {};
+}
+
+std::set<Point> PathGraph::BranchFootprint(const HeightField& domain,const CliffRules& rules,
+    std::size_t trunk,std::size_t branch,Point at,int sign) const
+{
+    const auto arms=IncidentArms(Part(trunk),at);
+    const auto& side=Part(branch);
+    const auto line=side.Guide();
+    const int station=int(std::ranges::find(line,at)-line.begin());
+    const auto ends=BranchMouths(domain,rules,{arms[0],arms[1],LocalRay(side,station,sign)});
+    if (ends.empty()) return {};
+    std::set<Point> body;
+    for (const auto& f : ends.front().fixed->frames) body.insert(ends.front().Origin()+f.offset);
+    return JunctionFootprint(ends,std::move(body));
+}
+
+// Build the remaining demand graph once. Both sides of every removed
+// link end at an existing vertex. Bind only the arms which still exist.
+void PathGraph::RetainLinks(const HeightField& domain,const CliffRules& rules,
+    const std::map<std::size_t,std::vector<CurveCut>>& intervals,const std::filesystem::path& directory)
+{
+    struct Arm { std::size_t route; int at,end,room; };
+    struct Binding { PathEnd tip; int station,level; std::size_t node; };
+    std::map<Point,std::vector<Arm>> terminals;
+    std::map<std::size_t,std::vector<CurveCut>> runs;
+    for (const auto& path : sections_) {
+        const auto guide=path.Guide();
+        const auto change=intervals.find(path.Id());
+        auto& parts=runs[path.Id()];
+        if (change==intervals.end()) parts.push_back({0,int(guide.size())-1});
+        else parts=change->second;
+        for (auto cut : parts) {
+            if (cut.first) terminals.try_emplace(guide[cut.first]);
+            if (cut.last+1<int(guide.size())) terminals.try_emplace(guide[cut.last]);
+        }
+    }
+    for (const auto& [id,parts] : runs) {
+        if (!districts_.contains(id) || !districts_.at(id).straight) continue;
+        const auto guide=Part(id).Guide();
+        for (auto cut : parts) for (int at=cut.first; at<=cut.last; ++at) {
+            auto it=terminals.find(guide[at]);
+            if (it==terminals.end()) continue;
+            auto& arms=it->second;
+            if (at>cut.first && at<cut.last) {
+                arms.insert(arms.begin(),{{id,at,1,at-cut.first},{id,at,0,cut.last-at}});
+            } else arms.push_back({id,at,int(at==cut.last),cut.last-cut.first});
+        }
+    }
+    std::ofstream log;
+    if (!directory.empty()) {
+        log.open(directory/"retained-links.tsv");
+        log<<"original\tsection\tfirst\tlast\tstart-node\tend-node\tstart-kind\tend-kind\n";
+    }
+    std::map<std::size_t,std::map<int,std::array<std::optional<Binding>,2>>> seats;
+    auto next=nextNode_;
+    for (auto& [at,arms] : terminals) {
+        const auto ray=[&](const Arm& arm){return LocalRay(Part(arm.route),arm.at,arm.end ? -1 : 1);};
+        const auto bind=[&](const Arm& arm,PathEnd end,int level,std::size_t id) {
+            const auto guide=Part(arm.route).Guide();
+            const auto socket=std::ranges::find(guide,end.socket.cell);
+            if (socket==guide.end()) throw std::logic_error("terminal "+std::to_string(arm.route)+" socket at ("+
+                std::to_string(end.socket.cell.x)+","+std::to_string(end.socket.cell.y)+") not on its original axis near ("+
+                std::to_string(at.x)+","+std::to_string(at.y)+")");
+            seats[arm.route][arm.at][arm.end]=Binding{end,int(socket-guide.begin()),level,id};
+        };
+        const bool through=arms.size()==3;
+        if (through) {
+            const std::array rays{ray(arms[0]),ray(arms[1]),ray(arms[2])};
+            const auto joins=BranchMouths(domain,rules,rays);
+            if (!joins.empty()) {
+                for (int i=0; i<3; ++i) bind(arms[i],joins[i],domain.Level(at),next);
+                ++next;
+                continue;
+            }
+        }
+
+        // If there is no native combination, nothing is connected by
+        // proximity. Each terminal owns one real end and one socket.
+        // Independent stops share no socket. Seat the shorter arm
+        // first so a longer one can give way along its own guide.
+        if (!through) std::ranges::stable_sort(arms,{},&Arm::room);
+        FixturePlanes taken;
+        if (through) {
+            const auto trunk=ray(arms.front());
+            std::vector<Point> row;
+            for (auto p : rules.CrossSection(trunk.path.Profile().family,GridStep(trunk.ray.facing)))
+                row.push_back(at+p);
+            taken.Add(domain.Level(at),std::move(row));
+        }
+        for (std::size_t i=through ? 2 : 0; i<arms.size(); ++i) {
+            const auto& arm=arms[i];
+            const auto leg=ray(arm);
+            const auto step=GridStep(leg.ray.facing);
+            std::optional<int> gap;
+            if (arms.size()>1) {
+                gap=-1;
+                for (auto [p,z] : taken.Cells()) {
+                    const auto d=p-at;
+                    *gap=std::max(*gap,d.x*step.x+d.y*step.y);
+                }
+            }
+            using Seat=std::pair<PathEnd,int>;
+            std::optional<Seat> shared;
+            const auto seat=[&](int offset) -> std::optional<Seat> {
+                auto end=PathEnd::Stop(domain,rules.PathFixtures(),leg.path.Profile().family,leg.ray,
+                    [&](Point p){return !domain.fixtures.Established().Blocks(p);},
+                    gap ? std::optional<int>(*gap+offset) : gap);
+                if (!end || !domain.Contains(end->GroundContact())) return {};
+                const auto level=domain.Level(end->GroundContact());
+                const auto rise=ProfileFor(BoundaryFamily::Cliff).heightStep;
+                const auto fits=[&](int datum) {
+                    for (auto [p,z] : taken.Cells()) for (const auto& frame : end->fixed->frames) {
+                        const int n=FixturePlanes::InteriorEdges(p,end->Origin()+frame.offset);
+                        if (std::abs(z-datum-frame.elevation)>n*rise) return false;
+                    }
+                    return true;
+                };
+                if (fits(level)) return Seat{*end,level};
+                // A short surviving arm may have no room for a divider.
+                // Keep both stops on the existing face in that case.
+                if (!offset) for (const auto& part : taken.Parts()) if (fits(part.datum)) {
+                    shared.emplace(*end,part.datum);
+                    break;
+                }
+                return {};
+            };
+            std::array shifts{CurveCut{0,0}};
+            const bool separate=TrySeparateCurveIntervals(shifts,gap ? arm.room : 1,
+                [&](std::size_t,CurveCut cut){return seat(cut.first).has_value();});
+            if (!separate && !shared)
+                throw std::runtime_error(SpaceConflict{at,"no available native road end"}.Describe());
+            const auto [end,level]=separate ? *seat(shifts.front().first) : *shared;
+            taken.AddSections(end.Origin(),end.fixed->frames,[&](const auto& f){return level+f.elevation;});
+            bind(arm,end,level,next++);
+        }
+    }
+
+    std::vector<PathCurve> paths;
+    std::vector<PathRoute> routes;
+    std::map<std::size_t,DistrictLink> districts;
+    for (auto& [id,parts] : runs) {
+        const auto& original=Part(id);
+        const auto& contacts=seats[id];
+        const auto retain=[&](int a,int b) {
+            const auto index=paths.size();
+            auto& line=paths.emplace_back(original);
+            line.id_=line.source_=index;
+            int limits[]={a,b};
+            for (int side : {0,1}) {
+                const auto it=contacts.find(limits[side]);
+                if (it==contacts.end()) continue;
+                const auto& seat=it->second[side].value();
+                line.ends_[side]=seat.tip;
+                line.nodes_[side]=seat.node;
+                line.exits_[side]={};
+                if (seat.tip.IsStop()) line.reasons_[side]="water-node";
+                if (side) line.finishLevel_=seat.level;
+                else line.level_=seat.level;
+                limits[side]=seat.station;
+            }
+            if (limits[0]>limits[1]) throw std::runtime_error("reversed link after binding terminal sockets");
+            line.KeepGuide(limits[0],limits[1]+1);
+            if (auto d=districts_.find(id);d!=districts_.end()) {
+                auto& link=districts.emplace(index,d->second).first->second;
+                for (int side : {0,1}) if (line.ends_[side].fixed)
+                    link.ends[side]=line.ends_[side].Mouth();
+            }
+            routes.push_back({{index}});
+            if (log.is_open()) {
+                const auto kind=[](const PathEnd& e) {return !e.fixed ? "edge" : e.IsStop() ? "stop" : "joint";};
+                log<<id<<'\t'<<index<<'\t'<<limits[0]<<'\t'<<limits[1]<<'\t'<<line.nodes_[0]<<'\t'<<line.nodes_[1]<<'\t'
+                    <<kind(line.ends_[0])<<'\t'<<kind(line.ends_[1])<<'\n';
+            }
+        };
+        for (const auto [a,b] : parts) {
+            int from=a;
+            for (auto it=contacts.upper_bound(a);it!=contacts.end() && it->first<b;++it) {
+                retain(from,it->first);
+                from=it->first;
+            }
+            retain(from,b);
+        }
+    }
+    nextNode_=next;
+    routes_=std::move(routes);
+    sections_=std::move(paths);
+    districts_=std::move(districts);
 }
 
 // Resolve the native joint on intact axes. Leave the graph unsplit
@@ -1139,8 +1344,8 @@ void PathGraph::SeparateAtWater(std::size_t route,Point at,const HeightField& do
     tail.level_=domain.Level(guide[b]);
     if (log.is_open()) log<<route<<'\t'<<tail.Id()<<'\t'<<at.x<<'\t'<<at.y<<'\t'<<guide[a].x<<'\t'
         <<guide[a].y<<'\t'<<guide[b].x<<'\t'<<guide[b].y<<'\n';
-    path.guide_.resize(a);
-    tail.guide_.erase(tail.guide_.begin(),tail.guide_.begin()+b+1);
+    path.KeepGuide(0,a);
+    tail.KeepGuide(b+1,tail.Guide().size());
     routes_.push_back({{tail.Id()}});
     sections_.push_back(std::move(tail));
 }
@@ -1185,6 +1390,19 @@ void PathGraph::AttachBranches(const MapDomain& domain,std::span<const PathFixtu
         throw std::runtime_error("cannot detach conflicting optional service "+std::to_string(route));
 }
 
+// Road stations are local to the current section. A cut retains its
+// interval attributes, including both channel contacts and fixed seats.
+void PathCurve::KeepGuide(std::size_t first,std::size_t past)
+{
+    if (past<first || past>guide_.size()) throw std::out_of_range("invalid path cut");
+    if (intervals_.Size()) {
+        if (intervals_.Size()!=int(guide_.size())) throw std::logic_error("path profile no longer follows its guide");
+        intervals_=past==first ? PathIntervals{} : intervals_.Slice({int(first),int(past)-1});
+    }
+    guide_.resize(past);
+    guide_.erase(guide_.begin(),guide_.begin()+first);
+}
+
 std::size_t PathGraph::Split(std::size_t target,std::size_t id,CurveCut cut,std::size_t node,
     std::span<const PathEnd> joins,std::optional<PathUse> shared)
 {
@@ -1218,12 +1436,12 @@ std::size_t PathGraph::Split(std::size_t target,std::size_t id,CurveCut cut,std:
     before.exits_[1]=after.exits_[0]={};
     before.nodes_[1]=shared ? Part(shared->section).nodes_[shared->Begin()] : node;
     before.reasons_[1].clear();
-    before.guide_.resize(cut.first);
+    before.KeepGuide(0,cut.first);
     after.ends_[0]=joins[1];
     after.nodes_[0]=shared ? Part(shared->section).nodes_[shared->End()] : node;
     after.reasons_[0].clear();
     after.first_+=cut.last+1;
-    after.guide_.erase(after.guide_.begin(),after.guide_.begin()+cut.last+1);
+    after.KeepGuide(cut.last+1,after.Guide().size());
     after.id_=sections_.back().Id()+1;
     const auto removed=cut.last+1-cut.first;
     for (auto& route : routes_) {
@@ -1270,11 +1488,8 @@ std::pair<std::size_t,std::size_t> PathGraph::InsertPassage(std::size_t section,
         const auto count=end ? guide.size()-index : index+1;
         for (auto& route : routes_) for (auto& use : route)
             if (use.section==section && use.Begin()==end) use.first+=count;
-        if (end) path.guide_.resize(index);
-        else {
-            path.first_+=count;
-            path.guide_.erase(path.guide_.begin(),path.guide_.begin()+index+1);
-        }
+        if (!end) path.first_+=count;
+        path.KeepGuide(end ? 0 : index+1,end ? index : guide.size());
         path.ends_[end]={mouth.cell,socket,&image,0};
         return {path.nodes_[end],section};
     }
@@ -1569,7 +1784,7 @@ bool PathGraph::Withdraw(std::size_t route)
                     part.id_=id;
                     part.source_=i;
                     part.first_=first.first;
-                    part.guide_.assign(original.guide_.begin()+first.first,original.guide_.begin()+past);
+                    part.KeepGuide(first.first,past);
                     part.nodes_={entry,exit};
                     part.inset_={head.inset_[first.Begin()],tail.inset_[last.End()]};
                     part.level_=head.EndLevel(first.Begin());

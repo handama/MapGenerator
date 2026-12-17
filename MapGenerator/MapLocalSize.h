@@ -4,6 +4,25 @@
 
 namespace MapGenConnections
 {
+    // Physical map in generator coordinates. LocalSize clips gameplay
+    // separately and never determines whether a native frame exists.
+    struct MapDiamond {
+        int width, height;
+        constexpr std::pair<int,int> AxisRange(int row) const {
+            const int first = 1 + (row < width ? width - row : row - width);
+            const int a = width + row - 1, b = width + 2 * height - row;
+            return {first, a < b ? a : b};
+        }
+        constexpr bool Contains(int x, int y) const {
+            const auto row = AxisRange(y);
+            return row.first <= x && x <= row.second;
+        }
+        constexpr bool PerimeterCell(int x, int y) const {
+            const auto row = AxisRange(y);
+            return row.first <= row.second && (x == row.first || x == row.second);
+        }
+    };
+
     struct LocalSizeRect {
         int left = 0, top = 0, width = 0, height = 0;
 

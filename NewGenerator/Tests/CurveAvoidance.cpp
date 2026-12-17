@@ -265,6 +265,33 @@ void ProjectedRings()
     std::cout<<"PASS projected closure on both sides, reverse and obstruction rejected"<<std::endl;
 }
 
+
+void KeepFreeBend()
+{
+    const MapDomain map(96,96);
+    for (int turn=0; turn<4; ++turn) {
+        std::vector<RimEdge> arc;
+        Point p{93,90};
+        const auto leg=[&](int d,int length) {
+            d=(d+turn)%4;
+            for (int i=0; i<length; ++i) {
+                arc.push_back({p-RimEdge{{},d}.Start(),d});
+                p=arc.back().End();
+            }
+        };
+        leg(0,12); leg(1,24); leg(2,12);
+        leg(3,18);
+        const std::set<Point> held{arc[3].Start(),arc[arc.size()-3].Start()};
+        const auto clear=[&](RimEdge edge){return edge.InMap(map);};
+        const auto connected=TraceNativeArc(map,arc,arc,{},clear,held);
+        const auto shared=std::ranges::count_if(connected,[&](auto e){return std::ranges::find(arc,e)!=arc.end();});
+        Check(!connected.empty() && connected.front().Start()==arc.front().Start() && connected.back().End()==arc.back().End() &&
+            ContinuousGuide(connected,false) && std::ranges::none_of(connected,[&](auto e){return held.contains(e.End());}),"missed a port or retained contact");
+        Check(shared>int(arc.size())/2,"shortcut erased an unobstructed return");
+    }
+    std::cout<<"PASS free return in four orientations with two blocked corners"<<std::endl;
+}
+
 void FreeDetours()
 {
     const MapDomain domain(84,84);
@@ -1506,6 +1533,23 @@ void SharedFixtureLayout()
         catch (const std::runtime_error& e) { rejected=std::string(e.what()).find("duplicate fixed body")!=std::string::npos; }
         Check(rejected && !map.fixtures.Items().contains(rival) && map.fixtures.Items().contains(head),
             "two owners of the same native cell");
+        const auto port=PortAtEdge({p,int(std::ranges::find(Direction,d)-Direction.begin())},true);
+        FixedSpace arm;
+        arm.ReservePort(port,4,0);
+        FixedSpace cover;
+        cover.Occupy(Across(port).cell);
+        for (bool invert : {false,true}) {
+            FixtureLayout trial;
+            const auto& a=invert ? arm : cover;
+            const auto& b=invert ? cover : arm;
+            trial.Set(head,a);
+            Check(bool(trial.All().PlacementConflict(map,b)),"candidate hides a declared socket");
+            bool blocked=false;
+            try { trial.Set(rival,b); }
+            catch (const std::runtime_error&) { blocked=true; }
+            Check(blocked && trial.Items().size()==1 && !trial.Items().contains(rival),
+                "covered socket committed or leaked on rejection");
+        }
         barrier.mounted.clear();
         map.fixtures.Set(head,barrier);
         Check(ExposedClearance(map,std::array{p},2,0).contains(behind),"replaced seat retained its former claim");
@@ -1581,6 +1625,7 @@ int main()
         PortReservations();
     SharedFixtureLayout();
         MovingCrossings();
+        KeepFreeBend();
         FreeDetours();
         ProjectedRings();
         SharedRows();
