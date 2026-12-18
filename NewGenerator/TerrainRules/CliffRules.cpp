@@ -495,6 +495,15 @@ const PathProfile* CliffRules::Material(BoundaryFamily family)
     return nullptr;
 }
 
+// Fast path for the exact native template. Other shapes need a fitted strip.
+const RampShape* CliffRules::TrailGrade(const RampShape& slope,int outward) const
+{
+    if (slope.passage || slope.turn || slope.stagger) return nullptr;
+    const auto& grade=PathRamp(BoundaryFamily::Trail,outward);
+    if (&slope!=&Ramps(outward).at(grade.lanes)) return nullptr;
+    return &grade;
+}
+
 const RampShape& CliffRules::PathRamp(BoundaryFamily family,int outward) const
 {
     const auto found=std::ranges::find_if(passages_,[&](const auto& shape) {

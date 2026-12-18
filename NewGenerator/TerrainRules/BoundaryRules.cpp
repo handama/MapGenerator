@@ -22,6 +22,14 @@ double CurveWave::MultiplierAt(Point at) const
     return scale;
 }
 
+// Common cadence of a free guide. A full-strength wave chooses shorter,
+// varied reaches. Native selection measures the final line in half cells.
+int CurveWave::RunWidth(Point at,std::uint32_t variation) const
+{
+    const double fraction=std::clamp(At(at)/100.,0.,1.);
+    return int(std::lround(std::lerp(double(MaximumBoundaryDirectionLength),3.+variation%3,fraction)));
+}
+
 int CurveShapingRules::StyleOffset(double wave) const
 {
     return static_cast<int>(std::lround(std::lerp(static_cast<double>(minimumOffset),static_cast<double>(maximumOffset),wave/100.)));

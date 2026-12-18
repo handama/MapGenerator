@@ -992,7 +992,9 @@ void AcceptBankEdits(HeightField& ground,WaterPlan& plan,std::span<Contour> bank
     if (banks.size()!=original.size()) throw std::logic_error("lost original water arcs");
     for (std::size_t i=0; i<banks.size(); ++i) {
         auto& bank=banks[i];
-        if (bank.Edges()==original[i].Edges()) continue;
+        // Rejoining a displaced perimeter can replace the reference
+        // itself. Such a new, unshaped arc still needs the same survey.
+        if (bank.Edges()==original[i].Edges() && MeasureMacroReaches(bank).empty()) continue;
         const auto start=bank.Edges().front().high;
         ContourEditor(ground,bank,locks,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u));
     }

@@ -446,7 +446,8 @@ def draw_path_plan(draw, size, directory, project):
     late = directory.name == "supplement" and (directory.parent / "planned-path-nodes.tsv").exists()
     original = directory.parent if late else directory
     attached = (original / "attached-path-nodes.tsv").exists()
-    prefix = "attached" if attached and not late else "planned"
+    complete = (original / "plan-trails-unfilled.state").exists()
+    prefix = "attached" if attached and not (late or complete) else "planned"
     if not (directory / f"{prefix}-path-nodes.tsv").exists() and (directory / "requested-path-nodes.tsv").exists():
         prefix = "requested"
 
@@ -487,7 +488,7 @@ def draw_path_plan(draw, size, directory, project):
         for (x,y),level in water.items():
             cx,cy = project(x,y,level)
             draw.polygon([(cx-30,cy),(cx,cy-15),(cx+30,cy),(cx,cy+15)], fill=(26,121,186,160))
-    if attached or late:
+    if attached or late or complete:
         for mouth in rows("mouths") if (directory / f"{prefix}-path-mouths.tsv").exists() else ():
             if nodes[mouth["node"]]["kind"] in ("ramp","bridge"):
                 passages.setdefault(mouth["node"], []).append(mouth)

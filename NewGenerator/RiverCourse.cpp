@@ -1,4 +1,5 @@
 #include "RiverCourse.h"
+#include "ContourEdit.h"
 #include "../MapGenerator/MapGenLandformOutline.h"
 
 #include <numbers>
@@ -241,21 +242,19 @@ std::vector<RiverSection> SurveyBanks(const std::vector<Position>& course,int wi
     return sections;
 }
 
-std::vector<Contour> QuantizeBanks(const HeightField& map,const std::vector<RiverSection>& sections)
+std::vector<Contour> QuantizeBanks(const HeightField& map,const std::vector<RiverSection>& sections,std::uint32_t seed)
 {
     // Intersect the continuous banks with grid-spaced scanlines and keep
     // only the directed perimeter. These spans carry no cells or material.
-    constexpr int spacing=3;
-    const int count=(map.Extent()+spacing-1)/spacing;
-    using Interval=std::pair<int,int>;
-    std::vector<std::vector<Interval>> cuts(count);
-    const auto rowAt=[](double at) { return static_cast<int>(std::ceil(at/spacing-.5)); };
+    const int count=map.Extent();
+    std::vector<RegionSpan> cuts;
+    const auto rowAt=[](double at) { return static_cast<int>(std::ceil(at-.5)); };
     const auto cutTriangle=[&](std::array<Position,3> triangle) {
         const auto [a,b,c]=triangle;
         const int first=std::max(0,rowAt(std::min({a.y,b.y,c.y})));
         const int past=std::min(count,rowAt(std::max({a.y,b.y,c.y})));
         for (int row=first; row<past; ++row) {
-            const double at=(row+.5)*spacing;
+            const double at=row+.5;
             std::array<double,2> intersections{};
             int hits=0;
             for (int edge=0; edge<3; ++edge) {
@@ -266,7 +265,7 @@ std::vector<Contour> QuantizeBanks(const HeightField& map,const std::vector<Rive
             if (hits!=2) continue;
             const auto [left,right]=std::minmax(intersections[0],intersections[1]);
             const int start=std::max(0,rowAt(left)), end=std::min(count,rowAt(right));
-            if (start<end) cuts[row].emplace_back(start*spacing,end*spacing);
+            if (start<end) cuts.push_back({row,start,end});
         }
     };
     for (std::size_t i=1; i<sections.size(); ++i) {
@@ -276,35 +275,22 @@ std::vector<Contour> QuantizeBanks(const HeightField& map,const std::vector<Rive
         cutTriangle({a,b,d});
         cutTriangle({a,d,c});
     }
-    std::set<RimEdge> edges;
-    const auto append=[&](RimEdge edge) {
-        if (!edges.erase({edge.Low(),edge.outward^2})) edges.insert(edge);
-    };
-    for (int row=0; row<count; ++row) {
-        auto& intervals=cuts[row];
-        std::ranges::sort(intervals);
-        for (std::size_t i=0; i<intervals.size();) {
-            auto [left,right]=intervals[i++];
-            while (i<intervals.size() && intervals[i].first<=right) right=std::max(right,intervals[i++].second);
-            const int top=row*spacing, bottom=top+spacing;
-            for (int x=left; x<right; ++x) {
-                append({{x,top-1},2});
-                append({{x,bottom},0});
-            }
-            for (int y=top; y<bottom; ++y) {
-                append({{left-1,y},1});
-                append({{right,y},3});
-            }
-        }
-    }
-    return OrderRegionRims(std::vector<RimEdge>(edges.begin(),edges.end()));
+    auto rows=UnionRegionSpans(std::move(cuts));
+    VaryDiagonalRuns(rows,seed);
+    auto rims=OutlineRegionSpans(rows,false);
+    // Intersecting bank sections can surround a sub-tile gap. A river
+    // survey owns no islands yet, so omit tiny inner loops at the source.
+    std::erase_if(rims,[](const Contour& rim) {
+        return TwiceDirectedArea(rim.Edges())>0 && IsDiscardableClosedLoop(rim);
+    });
+    return rims;
 }
 WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk,int width,std::uint32_t seed)
 {
     WaterBody river{WaterKind::River,{},{},{},{},{}};
     if (walk.empty()) return river;
     const auto sections=SurveyBanks(walk,width,seed);
-    river.rims=QuantizeBanks(map,sections);
+    river.rims=QuantizeBanks(map,sections,seed);
     for (const auto& section : sections) {
         river.bankWidths.push_back({section.left.Cell(),section.width});
         river.bankWidths.push_back({section.right.Cell(),section.width});

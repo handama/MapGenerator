@@ -35,6 +35,7 @@ struct CurveWave {
     int targetAreaDelta=0;
 
     double MultiplierAt(Point at) const;
+    int RunWidth(Point at,std::uint32_t variation) const;
     double At(Point at) const { return strength ? strength*MultiplierAt(at) : 0.; }
 };
 

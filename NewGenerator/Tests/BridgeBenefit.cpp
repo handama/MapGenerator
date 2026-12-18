@@ -18,9 +18,9 @@ int main()
     static_assert(!BridgeBenefit({Status::Limited,-1},crossing));
     static_assert(!BridgeBenefit({Status::Disconnected,-1},{Status::Blocked,-1}));
 
-    static_assert(!BridgeBenefit({Status::Reached,42},crossing,false));
-    static_assert(!BridgeBenefit({Status::Reached,43},crossing,false));
-    static_assert( BridgeBenefit({Status::Reached,44},crossing,false));
+    static_assert(!BridgeBenefit({Status::Reached,32},crossing,false));
+    static_assert( BridgeBenefit({Status::Reached,33},crossing,false));
+    static_assert( BridgeBenefit({Status::Reached,34},crossing,false));
     static_assert(!BridgeBenefit({Status::Limited,-1},crossing,false));
     static_assert(!BridgeBenefit({Status::Blocked,-1},crossing,false));
     static_assert(!BridgeBenefit({Status::Reached,42},crossing,false,true));
@@ -33,7 +33,7 @@ int main()
     const BridgeSpan deck{{77,78},{88,78},0};
     const auto first=deck.At(-1),last=deck.At(deck.Length()+1);
     const auto require=[](bool ok) { if (!ok) throw std::runtime_error("travel classification"); };
-    for (const int away : {7,8,14,15,16,0}) {
+    for (const int away : {7,8,9,10,11,14,15,16,0}) {
         std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
         for (int row=0; row<=away; ++row)
             for (const auto at : {first,last}) levels[map.Index(at+Point{0,row})]=0;
@@ -48,7 +48,7 @@ int main()
         deck.Attach(graph);
         const auto after=graph.Measure(first,last);
         require(after.length==13 && BridgeBenefit(before,after)==(away!=7));
-        require(BridgeBenefit(before,after,false)==(away==0 || away>15));
+        require(BridgeBenefit(before,after,false)==(away==0 || away>=10));
         graph.SetLevel(first,MapDomain::Outside);
         const auto blocked=graph.Measure(first,last);
         require(blocked.status==Status::Blocked && !BridgeBenefit(blocked,after));
@@ -65,7 +65,7 @@ int main()
         PathBridges plan;
         plan.spans.push_back({span,{}, {},0,!paved});
         const PathGraph paths;
-        const int away=paved ? 8 : 16;
+        const int away=paved ? 8 : 10;
         std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
         for (int row=0; row<=away; ++row)
             for (const auto at : {first,last}) levels[map.Index(at+Point{0,row})]=0;
@@ -89,7 +89,7 @@ int main()
         require(rejected(TravelStage::AsBuilt,"bridge transit failed"));
         require(rejected(TravelStage::PlanningAdvisory,"bridge transit failed"));
     }
-    std::cout<<"PASS planned savings 16/32, observed 14/30, missing landing rejected\n";
+    std::cout<<"PASS planned savings 16/20, observed 14/18, missing landing rejected\n";
     {
         // Two separate bypasses each cost twelve extra steps. Removing
         // only one span would measure 52, not the true baseline of 64.
@@ -189,5 +189,5 @@ int main()
         require(graph.Measure(high.At(-1),high.At(high.Length()+1)).status==Status::Blocked);
     }
     std::cout<<"PASS two axes, all three lanes, independent surface below the deck\n";
-    std::cout<<"PASS savings 14/15/16 and optional 28/30/32, blocked, limited, disconnected, axis-only\n";
+    std::cout<<"PASS savings 14/15/16 and optional 19/20/21, blocked, limited, disconnected, axis-only\n";
 }

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <execution>
+#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
@@ -76,6 +78,11 @@ std::optional<Mouth> SelectSection(const MapDomain& map,const WaterBody& river,c
         if (width<minWidth || width>maxWidth) continue;
         Mouth mouth{horizontal ? Point{first,v} : Point{v,first},dir,width};
         if (!mouth.High(mouth.V(line.front())) || mouth.High(mouth.V(line.back()))) continue;
+        // On the lower bank the whole lip must face the upper
+        // channel. A wider lower row exposes a strip of water cliff
+        // at the drop socket, leaving no independent dry approach.
+        const auto& below=mouth.Front() ? *section : *prior;
+        if (below.first<first || below.past>first+width) continue;
         int drift=std::abs(section->first-prior->first)+std::abs(section->past-prior->past);
         bool fits=true;
         for (int j=-5; j<5; ++j) {
@@ -228,7 +235,10 @@ std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,cons
         return (!region || region==owner) && (parent.empty() || inside[map.Index(p)]);
     };
     required=UnionRegionSpans(std::move(required));
-    auto area=SelectAnchoredPlateau(map,required,lo,hi,seed,parent,6,0,permits);
+    // Only the mandatory inlet may meet the perimeter. A remote
+    // optional tip would split the open terrace into separate arcs.
+    const auto growth=[&](Point p) { return !map.Bounds().PerimeterCell(p) && permits(p); };
+    auto area=SelectAnchoredPlateau(map,required,lo,hi,seed,parent,6,0,growth);
     const int plane=mouth.Horizontal() ? mouth.origin.y : mouth.origin.x;
     for (auto& row : area) {
         if (mouth.Horizontal()) {
@@ -665,6 +675,31 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
         if (!std::ranges::all_of(banks,&Contour::closed) ||
             (banks.size()!=original.size() && !(merging && JoinedBankRings(original,banks,required))))
             return reject("water topology");
+        // A second contact can trap an unbuildably thin dry pocket
+        // between the same two rims. Require a usable cross section in a
+        // new return before committing either of the two raw contacts.
+        if (water.enforceDesignTargets && required.empty()) {
+            const auto both=CombineRegionRims(joined,banks,RimOperation::Join);
+            for (const auto& ring : both) if (TwiceDirectedArea(ring.Edges())<0) {
+                bool touchesHigh=false,touchesWater=false;
+                for (const auto e : ring.Edges()) {
+                    touchesHigh|=Covers(high,e.high);
+                    touchesWater|=Covers(basins[id],e.high);
+                }
+                if (!touchesHigh || !touchesWater) continue;
+                const auto gap=RegionInterior({ring},map.Extent());
+                const bool open=std::ranges::any_of(gap,[&](RegionSpan row) {
+                    for (int x=row.first; x+6<=row.past; ++x) {
+                        bool fits=true;
+                        for (int dy=1; dy<6 && fits; ++dy)
+                            fits=Covers(gap,{x,row.y+dy}) && Covers(gap,{x+5,row.y+dy});
+                        if (fits) return true;
+                    }
+                    return false;
+                });
+                if (!open) return reject("narrow dry return");
+            }
+        }
         const auto shared=SharedRim(joined,banks);
         if (shared.empty()) return reject("lost shared bank");
         common.insert(shared.begin(),shared.end());
@@ -678,10 +713,7 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
         auto inside=RegionInterior({rim},map.Extent());
         if (!Covers(inside,rim.Edges().front().high)) continue;
         if (water.enforceDesignTargets && RegionArea(map,inside)<MinimumMainPlateauArea) return reject("small high region");
-        if (water.enforceDesignTargets) for (const auto& arc : ClipContourToMap(map,rim)) if (!arc.closed) {
-            const auto d=arc.Edges().back().high-arc.Edges().front().high;
-            if (arc.Edges().size()<10 || std::abs(d.x)+std::abs(d.y)<6) return reject("short open rim");
-        }
+        if (water.enforceDesignTargets && !SeparatedExits(map,rim,10)) return reject("short open rim");
         result.push_back({0,4,{rim}});
         interiors.push_back(std::move(inside));
     }
@@ -1182,9 +1214,16 @@ static void BindContact(std::span<const Contour> original,const CurveArrangement
         const auto point=!source ? (first ? tip.Start() : tip.End()) :
             source->vertices.at(number);
         const auto match=faces.Incident(point,socket.family,joint.datum+socket.level,first);
-        if (!match) throw std::runtime_error("no incident boundary at ("+
+        if (!match) {
+            std::string nearby;
+            for (auto v : faces.Ends(point)) nearby+=" ["+std::to_string(v.curve)+","+
+                std::to_string(int(ProfileFor(original[v.curve]).family))+","+std::to_string(original[v.curve].low)+","+
+                std::to_string(v.first)+"]";
+            throw std::runtime_error("no incident boundary at ("+
             std::to_string(point.x)+","+std::to_string(point.y)+") family "+std::to_string(int(socket.family))+
-            " entering "+std::to_string(first));
+            " entering "+std::to_string(first)+" level "+std::to_string(joint.datum+socket.level)+
+            (source ? " movable" : " fixed")+nearby);
+        }
         const auto i=match->curve;
         lines.at({CurveId::Boundary,i}).links.push_back(
             {{FixtureId::Junction,id},number++,TerminalConnection(i,original[i],port,first)});
@@ -1637,8 +1676,6 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         const JointSource at{std::vector<Point>(turn.Shape(rules).sockets.size(),turn.vertex),{},owner};
         std::optional<TerminalFit> accepted;
         bool crowded=false;
-        FixtureLayout layout;
-        FootprintAvoidance selected;
         BoundaryJunction best{};
         // The vertex can turn. Preserve the cyclic order of its
         // incident faces while projecting each compatible frame.
@@ -1662,36 +1699,52 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 turnLength+=std::max(std::abs(d.x),std::abs(d.y));
             }
             const auto along=Direction[(frame.direction+1)%4];
-            for (auto position : ContactPositions(map,joint,water.junctions,required,claims,along,{},
-                joint.Space(),pending,outside,ordinary)) {
-                shifted.vertex=position;
-                auto candidate=ConnectVertex(shifted,frame,owner,datum);
-                auto space=candidate.Space();
-                if (required.Conflict(space)) continue;
-                const bool touches=required.BesideLanding(space);
-                MapDomain draft=map;
-                auto next=changes;
-                ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
-                auto fit=MeasureTerminals(draft,original,retained,faces,prior,position-turn.vertex,
-                    accepted && crowded==touches ? &*accepted : nullptr);
-                if (!fit) continue;
-                fit->length+=turnLength;
-                if (accepted && accepted->Rank(crowded)<=fit->Rank(touches)) continue;
-                crowded=touches;
-                best=std::move(candidate);
-                accepted=std::move(fit);
-                layout=std::move(draft.fixtures);
-                selected=std::move(next);
+            // Each projection reads the same immutable graph and
+            // edits only its own fixture layout. Reduce in survey order
+            // so equal ranks are independent of scheduling.
+            const auto positions=ContactPositions(map,joint,water.junctions,required,claims,along,{},
+                joint.Space(),pending,outside,ordinary);
+            struct Projection {
+                Point position;
+                std::optional<TerminalFit> fit;
+                bool touches=false;
+                std::exception_ptr error;
+            };
+            std::vector<Projection> projections;
+            for (auto position : positions) projections.push_back({position});
+            std::for_each(std::execution::par,projections.begin(),projections.end(),[&](Projection& entry) {
+                try {
+                    auto moved=shifted;
+                    moved.vertex=entry.position;
+                    const auto candidate=ConnectVertex(moved,frame,owner,datum);
+                    auto space=candidate.Space();
+                    if (required.Conflict(space)) return;
+                    entry.touches=required.BesideLanding(space);
+                    MapDomain draft=map;
+                    auto next=changes;
+                    ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
+                    entry.fit=MeasureTerminals(draft,original,retained,faces,prior,entry.position-turn.vertex,
+                        accepted && crowded==entry.touches ? &*accepted : nullptr);
+                } catch (...) { entry.error=std::current_exception(); }
+            });
+            for (auto& entry : projections) {
+                if (entry.error) std::rethrow_exception(entry.error);
+                if (!entry.fit) continue;
+                entry.fit->length+=turnLength;
+                if (accepted && accepted->Rank(crowded)<=entry.fit->Rank(entry.touches)) continue;
+                crowded=entry.touches;
+                shifted.vertex=entry.position;
+                best=ConnectVertex(shifted,frame,owner,datum);
+                accepted=std::move(entry.fit);
             }
             if (accepted && !crowded && !accepted->displaced && !accepted->unreachable && !accepted->separated &&
                 !accepted->intersections && !accepted->reverse) break;
         }
         if (!accepted) throw std::runtime_error("no physical contact position");
         if (best.origin+best.shape->vertex==turn.vertex) moving.erase(turn.vertex);
+        ExtendContacts(map,original,faces,changes,best,index,at,best.Space());
         water.junctions[index]=std::move(best);
         prior=std::move(*accepted);
-        changes=std::move(selected);
-        map.fixtures=std::move(layout);
         pending.erase(nextSite);
     }
     RejoinContacts(map,water,regions,original,std::move(changes),faces,retained);
@@ -2810,6 +2863,12 @@ ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffR
 {
     ContactPlanner planner;
     planner.envelope=[&] { return water.SurveyExtent(map); };
+    planner.waterArea=[&] {
+        int wet=0;
+        for (const auto& body : water.regions)
+            wet+=RegionArea(map,MapInterior(map,body.rims));
+        return wet;
+    };
     if (rules.Transitions().empty() || std::ranges::none_of(water.regions,[](const auto& b) { return !b.level; }))
         return planner;
     planner.intersect=[&](const Spans& footprint,const Spans& core,int budget) {

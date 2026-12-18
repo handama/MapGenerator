@@ -178,10 +178,14 @@ inline double ResidualLimit(double length,bool circular)
 // Fitted length excludes little zigzags. A longer reach can visually remain
 // monotonous with greater lateral departures than a shorter one.
 inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last,FitModel model,
-    const double* masses,double weight)
+    const double* masses,double weight,bool guide=false)
 {
     const auto& fit=model.measures;
-    const double lineLimit=ResidualLimit(fit.chord,false);
+    // A small local zigzag should not mask a long, nearly uniform
+    // alignment. Leave extra room for the guide to change direction
+    // before fitting individual native pieces to it.
+    const double margin=guide ? std::clamp((fit.chord-45.)*.026,0.,2.1) : 0.;
+    const double lineLimit=ResidualLimit(fit.chord,false)+margin;
     if (fit.chord>MaximumSimpleReach && fit.line<=lineLimit) return SimpleFit{fit.chord,fit.line,lineLimit,false};
     constexpr double minArcTurn=.28, maxArcTurn=2.8;
     if (!model.center) return {};
@@ -193,8 +197,8 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
     const double dot=a*x+b*y;
     static const double closest=std::cos(minArcTurn-1e-8), widest=std::cos(maxArcTurn+1e-8);
     if (dot>radii*closest || dot<radii*widest) return {};
-    MeasureCircle(model,first,last,ResidualLimit(FullToleranceReach,true),masses,weight);
-    const double arcLimit=ResidualLimit(fit.arcLength,true);
+    MeasureCircle(model,first,last,ResidualLimit(FullToleranceReach,true)+.5*margin,masses,weight);
+    const double arcLimit=ResidualLimit(fit.arcLength,true)+.5*margin;
     if (fit.angle>=minArcTurn && fit.angle<=maxArcTurn && fit.arcProgress>=.90 && fit.arcLength>MaximumSimpleReach && fit.circle<=arcLimit)
         return SimpleFit{fit.arcLength,fit.circle,arcLimit,true};
     return {};
@@ -203,7 +207,7 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
 // Closed chains repeat their first point at the end. Returned indices are
 // in input order and may cross that seam.
 inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::size_t verifiedThrough=0,
-    bool stopAtFirst=false)
+    bool stopAtFirst=false,bool guide=false)
 {
     constexpr std::size_t detailedWindow=48, longWindow=200, longStride=6;
     std::vector<Reach> reaches;
@@ -268,7 +272,7 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         if (chord<20) return {};
         return SimpleReach(course+first,course+end+1,
             moments[end+1].FitSince(moments[first],smooth.front(),chord),
-            masses.data()+first,moments[end+1].weight-moments[first].weight);
+            masses.data()+first,moments[end+1].weight-moments[first].weight,guide);
     };
     const auto verifiedStation=vertices[verifiedThrough];
     const auto firstWindow=!closed && verifiedStation>longWindow+3

@@ -59,11 +59,15 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
         const int open=(start==0 && openFirst)+(finish==last && openLast);
         return BridgeSpan::SingleSpan(open);
     };
+    const auto delta=reach.back()-reach.front();
+    const bool straightWater=path.Profile().family==BoundaryFamily::Highway
+        && last>BridgeSpan::MaximumHighLength && std::max(std::abs(delta.x),std::abs(delta.y))==last
+        && BridgeSpan::OverWater(terrain,path.Guide(),cut);
     if (openFirst || openLast) {
         if (openFirst && openLast) return false;
         const auto [lo,hi]=std::minmax(reach.front(),reach.back());
         BridgeSpan span{lo,hi,level,path.Profile().family==BoundaryFamily::Highway,true};
-        span.exitSide=int((openFirst ? reach.front() : reach.back())==hi);
+        if (openFirst || openLast) span.exitSide=int((openFirst ? reach.front() : reach.back())==hi);
         if (span.PlanPiers(domain,surface,path,rules,&occupied)) {
             for (int row : span.piers) {
                 plan.AddPier(cut.first+(reach.front()==lo ? row : last-row));
@@ -82,12 +86,24 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
     };
     const int left=straight(0,1),right=last-straight(last,-1);
     if (left==last && right==0) return true;
-    // A deck at the edge may have piers. A relay plateau, however,
-    // is only possible in a dry valley on the original guide.
-    if (BridgeSpan::OverWater(terrain,path.Guide(),cut)) return false;
-    const int start=std::min(left,(left+right)/2),end=std::max(right,(left+right+1)/2);
+    // A pier has no repair apron. Interior water crossings use
+    // separate spans, just like a dry valley. Balance the free runs
+    // between the two original banks, leaving room for opposed heads.
     std::vector<std::pair<int,int>> platforms;
-    DividePlatform(reach,start,end,IslandSpan(SmallIslandArea),platforms);
+    if (straightWater) {
+        constexpr int width=2*(BridgeSpan::HeadDepth+3);
+        const int span=BridgeSpan::MaximumHighLength;
+        const int count=(last+width-1)/(span+width);
+        const int free=last-count*width;
+        for (int i=1;i<=count;++i) {
+            const int a=free*i/(count+1)+(i-1)*width;
+            platforms.emplace_back(a+2,a+width-2);
+        }
+    } else {
+        if (BridgeSpan::OverWater(terrain,path.Guide(),cut)) return false;
+        const int start=std::min(left,(left+right)/2),end=std::max(right,(left+right+1)/2);
+        DividePlatform(reach,start,end,IslandSpan(SmallIslandArea),platforms);
+    }
     struct Platform { int a,b; };
     const auto describe=[&](int first,int past) {
         Point lo=reach[first],hi=lo;
@@ -304,7 +320,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     const auto allowed=[&](int p,int q) {
         const auto d=line[q]-line[p];
         const int open=(p==first)+(q==last);
-        if ((open==1 || q-p<=BridgeSpan::MaximumHighLength) && std::max(std::abs(d.x),std::abs(d.y))==q-p &&
+        if ((open==1 || q-p<=BridgeSpan::MaximumHighLength || path.Profile().family==BoundaryFamily::Highway) && std::max(std::abs(d.x),std::abs(d.y))==q-p &&
             !path.CarriesDeck(line.subspan(p,q-p+1))) return true;
         return !BridgeSpan::OverWater(terrain,line,{p,q});
     };
@@ -331,6 +347,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             if (std::abs(*stop-at)>rules.PathRamp(path.Profile().family,side).LandingDistance()) continue;
             const auto guide=line.subspan(cut.first,cut.last-cut.first+1);
             if (std::ranges::none_of(guide,[&](Point p){return surface(p).waterOwner;})) continue;
+            if (path.Profile().family==BoundaryFamily::Highway && cut.last-cut.first+3>BridgeSpan::MaximumGroundRows) continue;
             plan.Set(cut,{PathRun::LowBridge,low.level});
             break;
         }
@@ -460,7 +477,10 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
         // separate setback when the two sides already coincide.
         const auto compatible=[&](std::size_t i,CurveCut x,std::size_t j,CurveCut y) {
             if (j!=i+1) return true;
-            if (steps[i].after.form==PathRun::LowBridge) return clearDeck(x.last,y.first);
+            if (steps[i].after.form==PathRun::LowBridge) {
+                if (path.Profile().family==BoundaryFamily::Highway && y.first-x.last+3>BridgeSpan::MaximumGroundRows) return false;
+                return clearDeck(x.last,y.first);
+            }
             if (steps[i].after.form!=PathRun::HighBridge) return true;
             const int p=a+steps[i].Contact(x),q=a+steps[j].Contact(y);
             if (!allowed(p,q)) return false;
@@ -648,6 +668,21 @@ void PathGraph::CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rule
                 if (step.seat.first<0 || step.seat.last>=plan.Size()) throw std::logic_error("grade outside road");
                 add("ramp",path.Id(),step.seat.first,step.seat.last,prev.level,run.level,
                     Declaration(path,step,step.seat,rules,false));
+            }
+        }
+    }
+    // A dry relay between two spans occupies the deck plane as well.
+    // It may carry a junction on land but cannot pass through another deck.
+    for (const auto& path : sections_) if (path.AllowsSupport()) {
+        const auto& plan=path.Intervals();
+        for (const auto& [first,run] : plan.Starts()) if (first && run.form==PathRun::Land &&
+            plan.At(first-1).form==PathRun::HighBridge) {
+            const int last=plan.Range(first).last;
+            if (last+1>=plan.Size() || plan.At(last+1).form!=PathRun::HighBridge) continue;
+            for (int i=first;i<=last;++i) {
+                const auto p=path.Guide()[i];
+                if (required.overhead.Meets(p,run.level))
+                    throw std::runtime_error("intersecting decks at relay ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
             }
         }
     }

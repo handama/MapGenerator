@@ -43,7 +43,8 @@ using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>
     const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
-    const BoundaryEdgeSupport& accepts,const std::set<Point>& movable={});
+    const BoundaryEdgeSupport& accepts,const std::set<Point>& movable={},
+    std::optional<std::size_t> maximumLength={});
 
 // Optional incidence for free guides. An end without a slide is fixed.
 // Movable vertices of another arc are yielded only when necessary.

@@ -21,20 +21,19 @@ PAVING_CALLERS = {
     'PlanWaterfalls': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanContacts': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanLakeIslands': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
-    'AddDistrictDemands': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
     'BindAccess': ('BridgeAccess.cpp', ('PathClearance.cpp', 'SurveyAccess')),
     'SurveyAccess': ('PathClearance.cpp', ('PathClearance.cpp', 'PlanAccess')),
     'PlanSupplement': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
-    'CenterDistricts': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
-    'DivertRivers': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
-    'RetainGridLinks': ('DistrictLinks.cpp', ('Main.cpp', 'Generate')),
+    'PlanHighways': ('RoadLayout.cpp', ('Main.cpp', 'Generate')),
+    'PlanWoodBridges': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
+    'PlanTrails': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
+    'PlanWaterBridges': ('WaterBridgePlan.cpp', ('Main.cpp', 'Generate')),
     'PlanJunctionSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterExits': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
     'PlanIntervals': ('PathIntervals.cpp', ('Main.cpp', 'Generate')),
     'CheckRoadSpace': ('PathStations.cpp', ('Main.cpp', 'Generate')),
     'DeclareSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'FinishContacts': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
-    'ClearCrossings': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
     'PlanBridgeIslands': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'PlanSupports': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
     'PlanElevated': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
@@ -81,17 +80,13 @@ GENERATION_PHASES = {
     'PlanContacts': 'plan-guides',
     'PlanLakeIslands': 'plan-guides',
     'Plan': 'road-plan',
-    'AddDistrictDemands': 'road-plan',
-    'CenterDistricts': 'road-plan',
-    'DivertRivers': 'road-plan',
-    'RetainGridLinks': 'road-plan',
+    'PlanHighways': 'road-plan',
     'PlanJunctionSites': 'road-plan',
     'PlanWaterExits': 'road-plan',
     'PlanIntervals': 'road-plan',
     'CheckRoadSpace': 'road-plan',
     'DeclareSites': 'road-plan',
     'FinishContacts': 'road-plan',
-    'ClearCrossings': 'road-plan',
     'PlanBridgeIslands': 'road-plan',
     'PlanSupports': 'road-plan',
     'PlanElevated': 'road-plan',
@@ -103,6 +98,9 @@ GENERATION_PHASES = {
     'PreparePathClearance': 'path-clearance',
     'PlanRamps': 'plan-ramps',
     'FinalizeRampPlan': 'plan-ramps',
+    'PlanWaterBridges': 'plan-water-bridges',
+    'PlanWoodBridges': 'plan-wood-bridges',
+    'PlanTrails': 'plan-trails',
     'Confirm': 'confirm-structure',
     'ConfirmSpans': 'confirm-structure',
     'StageGroundBridges': 'stage-key-terrain',
@@ -241,8 +239,8 @@ def paving_phase_violations(sources, main_text):
             yield f'Main.cpp: missing stage boundary for {stage}'
             return
         phases[name] = (phase.end(), phase.end() + next_phase.start())
-    ordered = ('CenterDistricts','DivertRivers','RetainGridLinks','PlanJunctionSites','PlanWaterExits','PlanIntervals',
-               'CheckRoadSpace','DeclareSites','ClearCrossings','PlanBridgeIslands','PlanSupports','PlanElevated','ProjectJunctions','PlanLinks',
+    ordered = ('PlanHighways','PlanJunctionSites','PlanWaterExits','PlanIntervals',
+               'CheckRoadSpace','DeclareSites','PlanBridgeIslands','PlanSupports','PlanElevated','ProjectJunctions','PlanLinks',
                'AttachBranches','ClearJunctions','PlanAccess','FinishContacts')
     begin, end = phases['PlanSupports']
     calls = re.findall(r'\b(' + '|'.join(ordered) + r')\s*\(', main_text[begin:end])
@@ -331,7 +329,7 @@ def paving_phase_violations(sources, main_text):
     calls = re.findall(r'\b(SelectTiles|PlaceSolvedBoundaries)\s*\(', body)
     if calls != ['SelectTiles', 'PlaceSolvedBoundaries'] or not re.search(r'\bchain\.Pieces\(\)', body):
         yield 'ContourSolver.cpp: path must write a native chain from SelectTiles'
-    for path in ('DistrictLinks.cpp', 'PathCurve.cpp', 'PathIntervals.cpp', 'PathStations.cpp', 'PathEdit.cpp', 'PathClearance.cpp', 'PathSupport.cpp', 'ElevatedBridge.cpp', 'GroundBridge.cpp', 'BridgeAccess.cpp', 'BridgeService.cpp', 'PathSnapshots.cpp', 'PathReadback.cpp'):
+    for path in ('DistrictLinks.cpp', 'RoadLayout.cpp', 'TrailLayout.cpp', 'PathCurve.cpp', 'PathIntervals.cpp', 'PathStations.cpp', 'PathEdit.cpp', 'PathClearance.cpp', 'PathSupport.cpp', 'ElevatedBridge.cpp', 'GroundBridge.cpp', 'BridgeAccess.cpp', 'BridgeService.cpp', 'PathSnapshots.cpp', 'PathReadback.cpp'):
         if re.search(r'\b(?:TerrainDraft|BoundaryPlacement|NativeBoundaryChain|TerrainCurve|AssignNativeArt)\b'
                      r'|(?:\.|->)\s*Shape\s*\(|\.\s*tile\s*=(?!=)', sources[path]):
             yield f'{path}: planner or diagnostic has native write or search access'
@@ -481,7 +479,9 @@ def verify_curve_architecture():
         raise AssertionError('\n'.join(problems))
 
     # Exercise the rejection paths without editing the workspace.
-    for file, bypass in [('DistrictLinks.cpp', 'void Probe() { curve.SelectTiles(); }'),
+    for file, bypass in [('RoadLayout.cpp', 'void Probe() { curve.SelectTiles(); }'),
+                         ('TrailLayout.cpp', 'void Probe() { curve.SelectTiles(); }'),
+                         ('DistrictLinks.cpp', 'void Probe() { curve.SelectTiles(); }'),
                          ('PathCurve.cpp', 'void Preview() { curve.SelectTiles(); }'),
                          ('PathIntervals.cpp', 'void Survey() { curve.SelectTiles(); }'),
                          ('PathStations.cpp', 'void Project() { cells[i].tile=preview; }'),

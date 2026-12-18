@@ -41,7 +41,7 @@ public:
     BridgeService(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
         std::span<const BridgeSpan> spans,const ServiceSpace& space,const std::filesystem::path& log={});
     std::vector<RepairHut> AllocateRepairHuts(const PathBridges& bridges,std::span<const int> walkable,
-        std::span<const RampPlacement> ramps,const std::filesystem::path& directory);
+        std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed=0);
     void VerifyRepairHuts(std::span<const Point> buildings,std::span<const RepairHut> expected,
         const std::filesystem::path& directory);
     std::span<const RepairEnd> Ends() const { return ends_; }

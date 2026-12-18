@@ -88,33 +88,33 @@ def priority(args,cli):
 
 def changed_detour(args,cli):
     flat,_=b.native_water_frames(args.ini,args.tiles)[-1]()
-    for row in (72,73):
+    for row in (66,67):
         d,c,r=neighboring(args,cli,'tip/'+str(row),[('access',row)],tapered=True)
         check_published(args,d,c,r)
         a,z=table(d/'access-intersections.tsv')
         start=(int(a['from-x'])-1,row)
         end=(int(z['to-x'])+1,row)
         survey,=table(d/'access-survey.tsv')
-        accepted=row==73
+        accepted=row==67
         require((survey['without'],survey['with'],survey['result'])==
-                ('45' if accepted else '43','13','accepted' if accepted else 'insufficient'),
+                ('33' if accepted else '31','13','accepted' if accepted else 'insufficient'),
                 'decision does not match initial shoreline')
         cells=state(d/'roads.state')
         bounds=b.local_bounds(d)
         land={p for p,v in cells.items() if v[:2] in flat and v[2:]==(0,0) and b.inside_local_size(p,0,0,bounds)}
-        require(b.distance(land,{},start,end)==49,'wrong no-bridge detour on actual frames')
+        require(b.distance(land,{},start,end)==(31 if accepted else 29),'wrong no-bridge detour on actual frames')
         if accepted:
             b.audit(args,d,[],trail=True,independent=True)
         else:
             require(not any((d/f).exists() for f in ('bridge-stamps.tsv','ground-travel.tsv','supplement')),
                     'rejected bridge reconsidered after paving')
-        print('PASS original decision',row,survey['result'],'same landing pair, observed detour 49',flush=True)
+        print('PASS original decision',row,survey['result'],'observed detour',31 if accepted else 29,flush=True)
 
 
 def neighboring_spans(args,cli):
     # One body with unequal widths. Either crossing alone pays for itself.
     # The same change can invalidate a wooden neighbor but retain a highway.
-    w,n = ('access',85),('access',73)
+    w,n = ('access',85),('access',75)
     road = ('highway',85)
     for name,demands,expected in [
             ('wide',[w],['accepted']),('narrow',[n],['accepted']),
@@ -127,9 +127,9 @@ def neighboring_spans(args,cli):
         prior = table(d/'access-neighbors.tsv')
         if name in ('both','primary','twins'):
             old, = prior
-            require((old['without'],old['with'])==('45','23') and
+            require((old['without'],old['with'])==(('41','23') if name=='both' else ('43','25')) and
                     old['result']==('insufficient' if name=='both' else 'shortened'),'wrong former user or threshold')
-            require((survey[-1]['without'],survey[-1]['with'])==('57','11'),'incorrect new travel')
+            require((survey[-1]['without'],survey[-1]['with'])==(('53','11') if name=='both' else ('57','11')),'incorrect new travel')
         if name=='twins':
             # Two independent fixed terminals cannot own the same physical cells.
             require(r.returncode and 'failed stage=path-clearance reason=overlapping decks at' in r.stdout and
@@ -242,7 +242,7 @@ def deck_network(args,d,demands,*,trail,optional,missing=(),source="initial-"):
     require(len({r['network'] for r in rows})==(2 if missing else 1),'unconnected remote goal')
     trip, = table(d/'ground-travel.tsv')
     require(trip['node']==node and int(trip['with'])==len(deck)//3+1 and
-            (int(trip['without'])==-1 or int(trip['without'])-int(trip['with'])>=(31 if optional else 15)),
+            (int(trip['without'])==-1 or int(trip['without'])-int(trip['with'])>=(20 if optional else 15)),
             'incorrect span travel')
     return routes,node
 
@@ -862,7 +862,7 @@ def verify_late(args,d,cmd,result,control):
     (banks,deck,a,z),=b.decode_spans(overlays,True)
     require(banks==tuple((int(link[k+'-x']),int(link[k+'-y'])) for k in ('first','last'))
             and len(deck)==len(overlays),'invalid supplemental lanes')
-    require(int(status['without'])-int(status['with'])>30 and
+    require(int(status['without'])-int(status['with'])>=20 and
             (travel['without'],travel['with'])==(status['without'],status['with']),'wrong planning graph')
     return link['first-service'],link['last-service']
 
@@ -969,7 +969,7 @@ def late_neighbors(args,cli):
         first=[(kind,85)]
         control,c,r=neighboring(args,cli,'supplement/'+kind+'-alone',first,unequal=True)
         check_published(args,control,c,r)
-        d,c,r=neighboring(args,cli,'supplement/'+kind+'-second',first+[('access',73)],unequal=True,starts={1:77})
+        d,c,r=neighboring(args,cli,'supplement/'+kind+'-second',first+[('access',75)],unequal=True,starts={1:77})
         check_published(args,d,c,r)
         for key in ('cliffs-layers.state','roads-layers.state','bridge-stamps.tsv','confirmed-ground-bridges.tsv',
                     'planned-ground-travel.tsv','path-ports.tsv','path-sections.tsv','routes.tsv'):
@@ -978,9 +978,9 @@ def late_neighbors(args,cli):
         goal,=table(extra/'access-survey.tsv')
         prior,=table(extra/'access-neighbors.tsv')
         accepted=kind=='highway'
-        require(int(goal['without'])-int(goal['with'])>30 and goal['result']==('accepted' if accepted else 'neighbor'),
+        require(int(goal['without'])-int(goal['with'])>=20 and goal['result']==('accepted' if accepted else 'neighbor'),
                 'wrong decision for an otherwise profitable crossing')
-        require((prior['without'],prior['with'],prior['result'])==('45','23','shortened' if accepted else 'insufficient'),
+        require((prior['without'],prior['with'],prior['result'])==(('43','25','shortened') if accepted else ('41','23','insufficient')),
                 'inconsistent neighbor graph or threshold')
         require((extra/'bridge-stamps.tsv').exists()==accepted and
                 len(table(d/'ground-travel.tsv'))==1+accepted,'wrong supplemental overlay count')

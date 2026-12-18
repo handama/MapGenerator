@@ -982,6 +982,7 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
     const ArcAccess& access,const BoundaryFrameLookup& remaining,bool* reserved) const
 {
     const auto i=work.domain.Index(at);
+    if (work.fixed.clearLandings[i] && !CliffRules::Material(shape.family)) return false;
     if (work.fixed.OverlapsNative(i,datum_,shape,frame) || (remaining && remaining(at).frame)) return false;
     // The fixture also requires a flat passage below its occupied
     // plane. The upper lip of a lower step is not a flat passage.
@@ -1278,7 +1279,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     firstFixed=p;
                 return reject("occupied native frame",p);
             }
-            value.distance+=deviation(p);
+            const int displacement=deviation(p);
+            if (anchor && displacement>CliffPortApproach) return reject("outside exchange window",p);
+            value.distance+=displacement;
             value.room+=claims[i]+reserved;
             if (!work.upcoming.empty() && work.upcoming[i] && !claims[i]) ++value.room;
             // A flexible guide may yield once alternatives are exhausted.
@@ -1433,15 +1436,35 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     std::unordered_set<CliffPort,decltype(portHash)> seen(entries.begin(),entries.end());
     NativeCollisions entered,returned;
     bool connected=returns.contains(start),separated=false;
+    std::unordered_set<CliffPort,decltype(portHash)> enclosed;
+    std::unordered_map<CliffPort,int,decltype(portHash)> pendingSteps;
+    bool probing=false;
     const auto advance=[&](CliffPort requested,Cost limit) {
         if (const auto it=returns.find(requested); it!=returns.end() && it->second.settled) return true;
+        // The two fronts may meet on one branch while a different
+        // prefix runs into an isolated pocket. Keep the forward side
+        // of this same expansion at the requested socket until it has
+        // a finite suffix. An exhausted pocket rules out only its own
+        // exits. Subsequent physical attachments can only close edges.
+        auto& settledCount=pendingSteps[requested];
         while (!queue.empty() && queue.top().first<=limit) {
             const auto [cost,cursor]=queue.top();
             queue.pop();
             auto& record=returns.at(cursor);
             if (record.settled || record.cost!=cost) continue;
             record.settled=true;
-            if (!connected) {
+            const auto reached=[&](CliffPort port) {
+                const auto it=returns.find(port);
+                return it!=returns.end() && it->second.cost!=std::numeric_limits<Cost>::max();
+            };
+            if (connected && !probing && ++settledCount==256 && !reached(requested)) {
+                probing=true;
+                reach.clear();
+                seen.clear();
+                reach.push_back(requested);
+                seen.insert(requested);
+            }
+            if (!connected || probing) {
                 if (reach.empty()) {
                     separated=true;
                     IncludeContacts(selection.blockers,entered);
@@ -1449,17 +1472,23 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 }
                 const auto first=reach.front();
                 reach.pop_front();
-                if (returns.contains(first)) connected=true;
-                else visitSteps(first,false,&entered,[&](const auto&,Point,Placement,CliffPort next) {
-                    if (returns.contains(next)) connected=true;
+                const auto meet=[&]() { connected=true; probing=false; };
+                if (reached(first)) meet();
+                else visitSteps(first,false,probing ? nullptr : &entered,[&](const auto&,Point,const Placement&,CliffPort next) {
+                    if (reached(next)) meet();
                     if (seen.insert(next).second) reach.push_back(next);
                 });
+                if (probing && reach.empty()) {
+                    enclosed.insert(seen.begin(),seen.end());
+                    probing=false;
+                }
             }
             visitSteps(cursor,true,connected ? nullptr : &returned,[&](const auto&,Point,const Placement& place,CliffPort previous) {
-                if (!connected && seen.contains(previous)) connected=true;
+                if ((!connected || probing) && seen.contains(previous)) { connected=true; probing=false; }
                 offer(previous,cost+rank(place),&place);
             });
             if (cursor==requested) return true;
+            if (!probing && enclosed.contains(requested)) return false;
         }
         if (queue.empty() && !connected) {
             separated=true;
@@ -1477,6 +1506,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             const auto it=returns.find(port);
             if (it==returns.end() || it->second.via!=&edge) return;
             it->second={};
+            pendingSteps.erase(port);
             stale.push_back(port);
         };
         for (auto socket : catalog.Shape(step.shape).ports)
@@ -1781,7 +1811,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         const auto spread=done || !prefix.parent ? 0 : expanded[next];
         const auto limit=choices.empty() ? std::numeric_limits<Cost>::max() :
             std::max(total,std::get<0>(choices.front()))-prefix.distance;
+        if (!done && enclosed.contains(next)) continue;
         const bool settled=done || advance(next,limit);
+        if (!settled && enclosed.contains(next)) continue;
         const auto expected=done ? std::optional<Cost>{suffix} : estimate(next);
         if (!expected) continue;
         if (!settled || total!=prefix.distance+*expected+spread) {
@@ -3308,6 +3340,46 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
 
 }
 
+// At a multi-way joint a returning arm can leave a narrow slot around a
+// third arm. A free first mate at the socket is then insufficient. Find
+// the two walls across the guide, before either can freeze the opening.
+static void OrderJunctionApproaches(std::span<const Contour> lines,
+    std::span<const BoundaryJunction> joints,std::vector<std::size_t>& order)
+{
+    constexpr int reach=2*MaximumBoundaryDirectionLength;
+    const auto approach=[&](const CurveConnection& arm) {
+        const std::span<const RimEdge> edges=lines[arm.contour].Edges();
+        const auto n=std::min<std::size_t>(edges.size(),reach);
+        return arm.Uses(1) ? edges.first(n) : edges.last(n);
+    };
+    for (const auto& joint : joints) {
+        if (joint.bindings.size()<3) continue;
+        for (const auto& arm : joint.bindings) {
+            if (arm.Through()) continue;
+            for (const auto edge : approach(arm)) {
+                const auto normal=Direction[edge.outward];
+                const auto middle=edge.high+edge.Low();
+                const CurveConnection* sides[2]{};
+                for (const auto& other : joint.bindings) {
+                    if (other.Through() || other.contour==arm.contour) continue;
+                    for (const auto wall : approach(other)) {
+                        const auto delta=wall.high+wall.Low()-middle;
+                        if (delta.x*normal.y!=delta.y*normal.x) continue;
+                        const int gap=delta.x*normal.x+delta.y*normal.y;
+                        if (gap && std::abs(gap)<=2*CliffPortApproach) sides[gap>0]=&other;
+                    }
+                }
+                if (!sides[0] || !sides[1] || sides[0]==sides[1]) continue;
+                const auto here=std::ranges::find(order,arm.contour);
+                const auto first=std::min(std::ranges::find(order,sides[0]->contour),
+                    std::ranges::find(order,sides[1]->contour));
+                if (first<here) std::rotate(first,here,here+1);
+                break;
+            }
+        }
+    }
+}
+
 static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& ground,std::vector<Contour>& contours,
     const CliffRules& rules,std::span<CurveConnection> connections,const TerrainDraft& draft,
     std::span<const CurveWave> styles,std::span<BoundaryFill> fills,
@@ -3363,6 +3435,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     std::ranges::stable_sort(order,{},[&](std::size_t id) {
         return std::pair{group[id],contours[id].Edges().size()};
     });
+    OrderJunctionApproaches(contours,draft.junctions,order);
     CurvePavingWork work{ground,rules,draft,owners,result,joinedWindows,projectedArcs,cornerMerges,{},connections};
     std::vector<FixedPortSeats> fixedPortSeats;
     for (const auto id : order) if (!keys[id].empty()) {
@@ -3470,12 +3543,12 @@ void TerrainGeneration::RecordNativeMates(MapDomain& domain,CurveId::Family fami
 
 std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
     const PathGraph& paths,std::vector<MapCell>& cells,std::uint32_t seed,const std::filesystem::path& stages,
-    std::size_t firstSection,std::string_view stage)
+    std::size_t firstSection,std::string_view stage,int strength)
 {
     const auto sections=paths.Sections().subspan(firstSection);
     std::vector<PathSection> paved;
     paved.reserve(sections.size());
-    const CurveWave wave{0};
+    const CurveWave wave{strength};
     std::vector<BoundaryPlacement> placed;
     std::vector<std::size_t> owners(cells.size(),NoBoundaryPiece);
     std::vector<std::pair<std::size_t,Point>> joined,projected,merged;
@@ -3503,6 +3576,8 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
               "\tblocked-x\tblocked-y\tfirst-piece\tpast-piece\n";
         work.trace=&log;
     }
+    std::map<Point,HeadingRun> arrivals;
+    const CurveWave steady{0};
     auto nextCurve=curves.begin();
     for (const auto& path : sections) {
         work.section=path.Id();
@@ -3521,8 +3596,34 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
         EditableArc edit{{},nullptr,accept};
         edit.excluded=path.Excluded();
         edit.open={path.Movable(0),path.Movable(1),path.Profile().lanes,path.Profile().directions};
-        const auto selected=curve.SelectTiles(work,path.Entry(),Across(path.Exit()),stations,{},{},{},{},
-            path.Closed(),edit,wave,seed,path.Profile().fit);
+        // Continue the measured line through a fixed mouth, including the
+        // half-cell between the terminal image and the ordinary section.
+        // A long deck or a grade has its own prescribed axis.
+        const auto approach=[&](int side) {
+            RunState state;
+            const auto& end=path.Ends()[side];
+            if (!end.fixed || path.Profile().fit==GuideFit::Follow) return state;
+            const auto tip=end.terminal+end.terminal;
+            state.heading=StepHeading(tip,InterfacePoint(end.socket));
+            if (end.fixed->ports.size()>=3) {
+                const auto center=end.Origin()+end.fixed->Anchor();
+                state.heading=ContinueRun(StepHeading(center+center,tip),state.heading);
+                // When the opposite approach is already paved, count its
+                // actual last straight run through the whole junction.
+                for (const auto& peer : end.fixed->ports) {
+                    const auto socket=At(peer.seam,end.Origin());
+                    const auto it=arrivals.find(InterfacePoint(socket));
+                    if (it==arrivals.end()) continue;
+                    const auto across=StepHeading(socket,end.socket);
+                    if (across.direction==state.heading.direction && GridStep(socket.facing)==Point{}-across.direction)
+                        state.heading=ContinueRun(it->second,across);
+                }
+            }
+            if (side) state.heading.direction=Point{}-state.heading.direction;
+            return state;
+        };
+        const auto selected=curve.SelectTiles(work,path.Entry(),Across(path.Exit()),stations,approach(0),approach(1),{},{},
+            path.Closed(),edit,path.Profile().fit==GuideFit::Follow ? steady : wave,seed,path.Profile().fit);
         if (!selected.failure.empty()) {
             auto message="native curve at "+Coordinate(path.Entry().cell)+": "+selected.failure;
             if (!selected.blockers.empty()) {
@@ -3537,6 +3638,18 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
         for (int i=0; i<2; ++i) {
             if (!path.Movable(i)) {
                 if (physical[i]!=section.ends[i].socket) throw std::logic_error("displaced fixed path socket");
+                const auto* joint=section.ends[i].fixed;
+                if (joint && joint->ports.size()>=3 && path.Profile().fit==GuideFit::Natural) {
+                    // Trace from this socket into the section until the first turn.
+                    CourseStart start;
+                    for (std::size_t k=0; k<placed.size()-first && start.singleHeading; ++k) {
+                        const auto& piece=placed[i ? placed.size()-1-k : first+k];
+                        start.Append(NativeRun(rules.Shape(piece.shape),piece.entry^i).start);
+                    }
+                    auto run=start.run.heading;
+                    run.direction=Point{}-run.direction;
+                    arrivals[InterfacePoint(physical[i])]=run;
+                }
                 continue;
             }
             const auto& tip=i ? placed.back() : placed[first];
@@ -3615,7 +3728,7 @@ void TerrainGeneration::CheckRampLandings(const MapDomain& ground,const std::vec
                 throw std::runtime_error("ramp has no continuous native grade at "+Coordinate(a));
         };
         if (passage) {
-            const auto down=Direction[ramp.outward];
+            const auto down=Direction[passage->ports.front().seam.facing];
             for (const auto& frame : passage->frames) {
                 const auto at=ramp.origin+frame.offset;
                 const auto& actual=cells[ground.Index(at)];

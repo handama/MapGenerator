@@ -86,6 +86,7 @@ std::vector<RimEdge> RimBetweenPorts(RimEdge entry,RimEdge exit,std::span<const 
 std::vector<RimEdge> BalanceNativeGuide(std::span<const RimEdge> guide,bool horizontalFirst);
 std::vector<RimEdge> OffsetNativeGuide(std::span<const RimEdge> guide,Point offset);
 std::size_t ProjectGuideVertex(std::span<const RimEdge> rim,Point p,std::size_t first,std::size_t last);
+std::size_t ProjectGuideVertex(std::span<const Point> vertices,Point p);
 std::vector<RimEdge> AttachNativeGuide(std::span<const RimEdge> source,Point first,Point last);
 bool ContinuousGuide(const std::vector<RimEdge>& edges,bool closed);
 std::vector<RimEdge> ProjectGuideEnds(std::span<const RimEdge> source,Point first,Point last);
@@ -240,7 +241,7 @@ struct CurveSimplicity {
 };
 
 CurveSimplicity MeasureCurveSimplicity(const Contour& contour);
-std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour);
+std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide=false);
 
 struct GuideMacroFault {
     Point at;
@@ -279,7 +280,7 @@ public:
         CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
 
     CurveWaveSections ShapeRuns(const CurveWave& wave,std::uint32_t seed);
-    int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={});
+    int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={},bool wholeGuide=false);
     bool ConnectCut(std::span<CurveCut> cuts,std::size_t selected,std::span<const RimEdge> fixedArc,int stepLength);
     bool MakeRoom(RimObstacle obstacle,int reach,ContourSweep* sweep=nullptr);
     bool ShapeParallelLedge(std::uint32_t seed);

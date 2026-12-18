@@ -16,10 +16,9 @@ from VerifyWater import verified_dry_contacts, DIRECTIONS, map_cells, native_wat
 
 def lake_cli(args,damage=False):
     source = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    auto water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);'
+    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);'
     require(source.count(anchor)==1,'missing water source')
     body = """
-    WaterPlan water;
     WaterBody body{};
     body.kind=WaterKind::Lake;
     std::vector<RegionSpan> basin;
@@ -201,7 +200,9 @@ def audit(args,d,ends,count=1,trail=False,independent=False,service=None):
         if not trail:
             require(before==-1 or before-after>=15,'bridge benefit insufficient')
         if access:
-            require(before==-1 or before-after>30,'insufficient optional wood crossing benefit')
+            planned, = [t for t in table(d/'planned-ground-travel.tsv') if t['node']==node]
+            require(planned['without']=='-1' or int(planned['without'])-int(planned['with'])>=20,
+                    'insufficient planned optional wood crossing benefit')
         require(trip['result']==('connected' if before==-1 else 'required' if trail and not access else 'shortened'),
                 'wrong isolated status')
         print('PASS',node,len(deck),'overlays, travel',before,'->',after)
@@ -407,7 +408,7 @@ def independent_links(args,cli):
         survey, = table(d/'access-survey.tsv')
         require(survey['result']==expected,'wrong access classification')
         if expected=='accepted':
-            require(int(survey['without'])-int(survey['with'])>30,'selected without projected benefit')
+            require(int(survey['without'])-int(survey['with'])>=20,'selected without projected benefit')
             audit(args,d,ends,trail=True,independent=True)
         else:
             require(not (d/'bridge-stamps.tsv').exists() and not (d/'roads-layers.state').exists()

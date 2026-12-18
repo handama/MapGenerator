@@ -12,6 +12,7 @@ struct CurveCut;
 struct MapCell;
 struct FootprintAvoidance;
 struct PathBridge;
+struct WaterBridgePlacement;
 struct PathPassage;
 struct PathBridges;
 struct RampPlan;
@@ -64,15 +65,10 @@ struct PathEnd {
 };
 
 struct PathDensity {
-    // An explicit zero disables that family, including its grid axes.
-    // Unspecified grid families retain the regular alternating pattern.
     std::optional<int> highways,trails;
     int players=4,walking=0;
-    int gridPitch=0;
-    bool clearCrossings=false;
-
-    int Highways() const { return highways.value_or(gridPitch ? 100 : 0); }
-    int Trails() const { return trails.value_or(gridPitch ? 100 : 0); }
+    int Highways() const { return highways.value_or(0); }
+    int Trails() const { return trails.value_or(0); }
 };
 
 struct DistrictLink {
@@ -87,13 +83,6 @@ struct PathDemand {
     PathProfile profile;
     bool access=false; // walking goals, no promised road between them
 };
-
-// Project the physical cross sections of fixed axes onto an unbound
-// wall, without constructing routes or committing the grade stations.
-FixedSpace FixedAxisSpace(const HeightField& domain,const PathDensity& density,const CliffRules& rules,
-    const WaterPlan& water,std::optional<int> outward={});
-void AddDistrictDemands(const MapDomain& domain,PathDensity density,std::uint32_t seed,
-    std::vector<PathDemand>& demands);
 
 struct PathSection {
     std::size_t id;
@@ -274,6 +263,14 @@ using BridgeIslands=std::map<Point,BridgeIsland>;
 
 class PathGraph {
 public:
+    void PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
+        PathBridges& bridges,const std::set<Point>& clearance,const CliffRules& rules,int density,std::uint32_t seed,
+        const std::filesystem::path& directory);
+    void PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
+        PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules,int density,int wave,std::uint32_t seed,
+        const std::filesystem::path& directory);
+    void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
+        const std::filesystem::path& directory);
     static PathMaterials Materials(std::span<const PathDemand> demands);
     static PathGraph Plan(const HeightField& domain,std::span<const PathDemand> demands,
         std::span<const PathFixture> terminals);
@@ -294,9 +291,7 @@ public:
         const std::vector<bool>& reserved,
         std::span<const Contour> rims,PathBridges& spans,const CliffRules& rules,const std::filesystem::path& directory);
     void PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
-        const std::set<Point>& through,const std::filesystem::path& directory);
-    std::set<Point> RetainGridLinks(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
-        const CliffRules& rules,const std::filesystem::path& directory);
+        const std::filesystem::path& directory);
     void PlanJunctionSites(HeightField& domain,std::span<const PathFixture> fixtures,
         const std::filesystem::path& directory);
     void CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rules,
@@ -304,12 +299,6 @@ public:
     void DeclareSites(HeightField& domain) const;
     void PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules,
         const std::filesystem::path& directory,std::uint32_t seed);
-    void CenterDistricts(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
-        const CliffRules& rules,const std::filesystem::path& directory);
-    void DivertRivers(const HeightField& domain,const CurveRegionValues& wet,const WaterPlan& water,
-        const CliffRules& rules,const std::filesystem::path& directory);
-    void ClearCrossings(TerrainPlan& landscape,const RampPlan& plan,const CliffRules& rules,
-        const std::filesystem::path& directory);
     BridgeIslands PlanBridgeIslands(TerrainPlan& landscape,const RampPlan& plan,
         const CliffRules& rules,const std::filesystem::path& directory,std::uint32_t seed);
     void ProjectJunctions(const TerrainPlan& landscape,const BridgeIslands& islands,const PathBridges& elevated,const CliffRules& rules,const std::filesystem::path& directory);
@@ -396,14 +385,12 @@ private:
         const std::function<void(std::size_t,Point,int,bool)>& add) const;
     std::optional<ContactSpace> ContactOf(const PathCurve& line,const PathCurve& other,
         std::span<const PathFixture> fixtures) const;
-    std::set<Point> BranchFootprint(const HeightField& domain,const CliffRules& rules,
-        std::size_t trunk,std::size_t branch,Point at,int sign) const;
-    void RetainLinks(const HeightField& domain,const CliffRules& rules,
-        const std::map<std::size_t,std::vector<CurveCut>>& intervals,const std::filesystem::path& directory);
     static constexpr int MergeDistance=8;
     static std::vector<Point> ShiftLeg(std::span<const Point> line,int first,int last,Point from,Point to);
     std::size_t Slot(std::size_t id) const;
-    const PathCurve& OriginalOf(const PathCurve& part) const { return originals_.at(part.source_); }
+    const PathCurve& OriginalOf(const PathCurve& part) const {
+        return part.source_<originals_.size() ? originals_[part.source_] : sharedHighways_.at(part.source_);
+    }
     const PathCurve& Part(std::size_t id) const { return sections_[Slot(id)]; }
     PathCurve& Part(std::size_t id) { return sections_[Slot(id)]; }
     const PathCurve* Locate(std::size_t target,std::optional<Point> contact) const;
@@ -418,6 +405,9 @@ private:
     // Keep the uncut guides and per-demand constraints independently of
     // entity ownership, so releasing a user never requires replanning.
     std::vector<PathCurve> originals_,access_;
+    // Intact itineraries of highways already split at both banks
+    // before the single physical deck enters the interval survey.
+    std::map<std::size_t,PathCurve> sharedHighways_;
     std::set<RimEdge> bridgeHeads_;
     void ClearBankApproaches(HeightField& ground,CurveRegionValues& wet,std::vector<RegionGuide>& regions,
         std::vector<Contour>& relief,WaterPlan& water,const FixedSpace& references,const std::filesystem::path& directory) const;
@@ -471,5 +461,5 @@ std::set<Point> PreparePathClearance(PathGraph& path,TerrainPlan& landscape,
 
 void SaveConnectionPorts(const std::filesystem::path& file,const RampPlan& plan,const PathBridges& spans);
 void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded,
-    const PathGraph& paths,const std::filesystem::path& directory);
+    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps);
 }

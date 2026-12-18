@@ -138,15 +138,19 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         // opposite head and descent. Finish on that same open end.
         if (first && path.PrefersHighExit(0) && initial.Range(first-1).first==0) cut.first=0;
         if (cut.last+1<size && path.PrefersHighExit(1) && initial.Range(cut.last+1).last+1==size) cut.last=size-1;
-        if (!bank(cut.first-1,0) && !bank(cut.last+1,1)) continue;
-        // Use one span across water. A long reach can descend to a
-        // low bridge. A highway can continue on piers at the map edge.
-        const bool open=(!cut.first && !path.Ends()[0].fixed) || (cut.last+1==size && !path.Ends()[1].fixed);
-        if (!open && cut.last-cut.first>BridgeSpan::MaximumHighLength) continue;
+        // Count both dry deck ends. A long paved crossing needs
+        // abutments even when both approaches start at water level.
+        const int rows=cut.last-cut.first+1+(cut.first>0)+(cut.last+1<size);
+        const bool paved=path.Profile().family==BoundaryFamily::Highway;
+        if ((!paved || rows<=BridgeSpan::MaximumGroundRows)
+            && !bank(cut.first-1,0) && !bank(cut.last+1,1)) continue;
+        if (!paved && cut.last-cut.first>BridgeSpan::MaximumHighLength) continue;
         result.Set(cut,{PathRun::HighBridge,run.level+4});
     }
     // A valley can include dry shoulders between the water and
     // two existing cliffs. Use them only for a direct water span.
+    // Never extend a pier-supported crossing over a dry shoulder:
+    // the dry return and the water interval need separate supports.
     for (auto pending=hits; !pending.empty(); pending=pending.subspan(1)) {
         const auto interval=BankInterval(pending);
         if (interval.empty() || interval.front().fromLevel<=interval.front().toLevel) continue;
@@ -347,7 +351,7 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
             const auto reach=guide.subspan(cut.first,cut.last-cut.first+1);
             return std::ranges::any_of(sites_,[&](const auto& contact) {
                 const auto [i,j]=contact.first;
-                return (i==line.Id() || j==line.Id()) && std::ranges::find(reach,contact.second.at)!=reach.end();
+                return (i==line.source_ || j==line.source_) && std::ranges::find(reach,contact.second.at)!=reach.end();
             });
         };
         line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction);
@@ -404,9 +408,14 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     // Survey every contact on the same intact input before writing cuts.
     struct Meeting { ContactSpace& site; Axis a,b; };
     std::vector<Meeting> meetings;
-    for (auto& [ids,site] : sites_)
-        meetings.push_back({site,AtCrossing(Part(ids.first),site.at,site.footprint),
-            AtCrossing(Part(ids.second),site.at,site.footprint)});
+    for (auto& [ids,site] : sites_) {
+        const auto axis=[&](std::size_t route) {
+            const auto* owner=Locate(route,site.at);
+            if (!owner) throw std::logic_error("crossing lies outside its route");
+            return AtCrossing(Part(owner->Id()),site.at,site.footprint);
+        };
+        meetings.push_back({site,axis(ids.first),axis(ids.second)});
+    }
     // All junctions read the same uncut network. A raised meeting
     // can change either arm, never a third crossing on the same reach.
     for (auto& [site,a,b] : meetings) {

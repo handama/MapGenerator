@@ -248,13 +248,19 @@ void PathGraph::SavePathSections(const MapDomain& domain,const std::filesystem::
         const auto& permits=request.reasons_;
         const auto& first=incidence.Section(a.section).ends[a.Begin()];
         const auto& last=incidence.Section(b.section).ends[b.End()];
-        if (!request.Closed() && !first.fixed && !last.fixed) {
+        if (!request.Closed() && (!first.fixed || first.fixed->exitsMap) && (!last.fixed || last.fixed->exitsMap)) {
             if (!outline) outline.emplace(domain);
             const auto edge=[](const PathEnd& end) {
-                return end.terminal+end.terminal+GridStep(end.socket.facing);
+                const auto point=end.fixed ? end.Origin()+end.fixed->Anchor() : end.terminal;
+                return point+point+GridStep(end.socket.facing);
             };
             const auto start=edge(first),finish=edge(last);
-            const auto areas=outline->Areas(line,start,finish);
+            // A fixed exit trace ends at the centre of the outermost
+            // deck cell. Close its final half-cell on the domain rim.
+            auto partition=line;
+            if (first.fixed) partition.insert(partition.begin(),start);
+            if (last.fixed) partition.push_back(finish);
+            const auto areas=outline->Areas(partition,start,finish);
             if (!partitions.is_open()) partitions=Table(directory/(prefix+"route-areas.tsv"),
                 "route\tstart-x2\tstart-y2\tend-x2\tend-y2\tright\tleft");
             partitions<<route<<'\t'<<start.x<<'\t'<<start.y<<'\t'<<finish.x<<'\t'<<finish.y<<'\t';

@@ -659,7 +659,7 @@ def ordinary_lake(args):
 
 def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,district=False,district_file=False,river=False,upper=False):
     original=(Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf8')
-    s=original.replace('    auto water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);',r'''
+    s=original.replace('    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);',r'''
     const auto area=[&](const char* file) {
         std::ifstream input(settings.out.parent_path()/file);
         std::vector<RegionSpan> spans;
@@ -667,7 +667,6 @@ def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,distr
         while (input>>y>>first>>past) spans.push_back({y,first,past});
         return OutlineRegionSpans(spans,true);
     };
-    WaterPlan water;
     WaterBody lake{};
     lake.kind=WaterKind::Lake;
     std::ifstream input(settings.out.parent_path()/"lake.txt");
@@ -684,9 +683,9 @@ def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,distr
         water.regions.front().rims.push_back(std::move(rim));
     }
     RebuildWaterGuides(ground,water);''')
-    i=s.index('    auto regions=generateGuides ?')
+    i=s.index('    regions=generateGuides ?')
     j=s.index('    if (snapshots && !water.islandSurvey.empty())',i)
-    s=s[:i]+'''    auto regions=generateGuides ? std::vector<RegionGuide>{{0,0,{}},{0,4,island},{0,4,plateau}}
+    s=s[:i]+'''    regions=generateGuides ? std::vector<RegionGuide>{{0,0,{}},{0,4,island},{0,4,plateau}}
                                 : std::move(importedRegions);
 '''+s[j:]
     if damage:
@@ -720,10 +719,13 @@ def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,distr
         require(s.count(anchor)==1,'missing parent plateau')
         s=s.replace(anchor,'{0,4,plateau},{2,4,area("upper.txt")}}')
     if district or district_file:
-        key='    AddDistrictDemands(ground,density,settings.seed,demands);'
+        # Supply the original district instead of adding a second automatic network.
+        declaration='    auto demands=settings.demands;'
+        key='    density={};'
+        s=s.replace(declaration,declaration+'\n'+key)
         require(s.count(key)==1, 'missing request source')
         if district_file:
-            s=s.replace(key,"""
+            s=s.replace(key,key+"""
     std::ifstream goals(settings.out.parent_path()/"goals.txt");
     int x,cy,dir;
     for (int i=0;goals>>x>>cy>>dir;++i) {
@@ -736,7 +738,8 @@ def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,distr
         demands.push_back({link,profile});
     }""")
             return instrumented_cli(args.out/'input',args.cli,'Main.cpp',s)
-        s=s.replace(key,"""    DistrictLink link{0,2,0,{104,103}};
+        s=s.replace(key,key+"""
+    DistrictLink link{0,2,0,{104,103}};
     link.ends={CliffPort{{2,103},3,CliffPort::Center},CliffPort{{206,103},1,CliffPort::Center}};
     demands.push_back({link,materials.highway ? CliffRules::Highway() : CliffRules::Trail()});""")
         return instrumented_cli(args.out/'district',args.cli,'Main.cpp',s)

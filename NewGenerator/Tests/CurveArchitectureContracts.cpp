@@ -34,13 +34,13 @@ static_assert([] {
 }());
 
 using PathAudit = void (*)(const MapDomain&,const CliffRules&,std::span<const MapCell>,
-    const PathGraph&,const std::filesystem::path&);
+    const PathGraph&,const std::filesystem::path&,std::span<const RampPlacement>);
 static_assert(std::same_as<decltype(&VerifyPath),PathAudit>);
 static_assert(std::same_as<decltype(std::declval<PathGraph&>().Sections()),std::span<const PathCurve>>);
 static_assert(std::same_as<decltype(std::declval<PathCurve&>().Guide()),std::span<const Point>>);
 
 using TraceArc = std::vector<RimEdge> (*)(const MapDomain&,std::span<const RimEdge>,std::span<const RimEdge>,
-    std::span<const Point>,const BoundaryEdgeSupport&,const std::set<Point>&);
+    std::span<const Point>,const BoundaryEdgeSupport&,const std::set<Point>&,const GuideIncidence*);
 static_assert(std::same_as<decltype(&TraceNativeArc),TraceArc>);
 
 }

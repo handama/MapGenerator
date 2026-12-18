@@ -646,6 +646,15 @@ std::size_t ProjectGuideVertex(std::span<const RimEdge> rim,Point p,std::size_t 
     return NearestAnchor(p,static_cast<int>(first),static_cast<int>(last),1,vertex).first;
 }
 
+// A guide under repeated projection has already materialized the same
+// ordered vertex sequence. Keep the same first-station tie break.
+std::size_t ProjectGuideVertex(std::span<const Point> vertices,Point p)
+{
+    if (vertices.empty()) return 0;
+    return NearestAnchor(p,0,static_cast<int>(vertices.size()-1),1,
+        [&](int i){return vertices[i];}).first;
+}
+
 std::vector<RimEdge> AttachNativeGuide(std::span<const RimEdge> source,Point first,Point last)
 {
     if (first==last) return {};
@@ -725,7 +734,7 @@ CurveSimplicity MeasureCurveSimplicity(const Contour& contour)
     return result;
 }
 
-std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour)
+std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide)
 {
     std::vector<MapGenMacroTerrain::Point> path;
     path.reserve(contour.Edges().size()+1);
@@ -737,7 +746,7 @@ std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contou
         const auto at=contour.Edges().back().End();
         path.emplace_back(at.x,at.y);
     }
-    return MapGenMacroTerrain::Scan(path,contour.closed);
+    return MapGenMacroTerrain::Scan(path,contour.closed,0,false,wholeGuide);
 }
 
 ContourEditor::ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
@@ -1496,7 +1505,7 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
             const int reach=shaping.StyleOffset(strengths[at]);
             const bool broad=reach>=3 && available>=broadSpan;
             const auto variation=random();
-            const int fineWidth=static_cast<int>(std::lround(std::lerp(6.,3.+variation%3,strength)));
+            const int fineWidth=wave.RunWidth(guide[at].high,variation);
             const int preferredWidth=std::min(available,broad ? 16+static_cast<int>(variation%7) : fineWidth);
             std::vector<int> widths{preferredWidth};
             if (broad) for (const int width : {15,10,8}) if (width<preferredWidth) widths.push_back(width);
@@ -1523,7 +1532,7 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
     return sections;
 }
 
-int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow)
+int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow,bool wholeGuide)
 {
     auto& edges=contour_.edges_;
     if (edges.size()<19) return 0;
@@ -1542,7 +1551,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
         return total;
     };
     for (;;) {
-        const auto reaches=MeasureMacroReaches(contour_);
+        const auto reaches=MeasureMacroReaches(contour_,wholeGuide);
         const double before=excess(contour_,reaches);
         bool changed=false;
         for (const auto& reach : reaches) {
@@ -1579,7 +1588,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 if (!ContinuousGuide(next,contour_.closed)) return false;
                 Contour local=contour_;
                 local.edges_=next;
-                const auto after=excess(local,MeasureMacroReaches(local));
+                const auto after=excess(local,MeasureMacroReaches(local,wholeGuide));
                 if (after>=before-.05) return false;
                 if (!Apply(source,replacement,{},true)) return false;
                 edges=std::move(next);
@@ -1665,8 +1674,18 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
 std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& contour,
     const std::vector<bool>& protectedCells,std::span<const CurveCut> fixedCuts,std::uint32_t seed)
 {
+    // Judge the silhouette across the original cuts before measuring
+    // separate exposed runs. Keep every fixed edge and its two faces.
+    std::set<RimEdge> fixed;
+    auto locked=protectedCells;
+    if (!fixedCuts.empty()) locked.resize(std::size_t(ground.Extent())*ground.Extent());
+    for (const auto cut : fixedCuts) for (int i=cut.first;i<=cut.last;++i) {
+        const auto edge=contour.Edges()[i%contour.Edges().size()];
+        fixed.insert(edge);
+        for (auto p : {edge.high,edge.Low()}) if (ground.Contains(p)) locked[ground.Index(p)]=true;
+    }
+    ContourEditor(ground,contour,locked).ShapeMacroGuide(seed,{},true);
     const auto shape=[&](Contour& arc) -> std::optional<GuideMacroFault> {
-        ContourEditor(ground,arc,protectedCells).ShapeMacroGuide(seed);
         const auto reaches=MeasureMacroReaches(arc);
         if (reaches.empty()) return {};
         const auto& reach=reaches.front();
@@ -1678,7 +1697,8 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
     // Keep those anchors for rebinding and shape the actual cliff arcs between them.
     const int count=static_cast<int>(contour.Edges().size());
     std::vector<bool> replaced(count);
-    for (const auto cut : fixedCuts) for (int i=cut.first; i<=cut.last; ++i) replaced[i%count]=true;
+    for (int i=0;i<count;++i) replaced[i]=fixed.contains(contour.Edges()[i]);
+    if (std::size_t(std::ranges::count(replaced,true))!=fixed.size()) throw std::logic_error("moved a fixed macro cut");
     const int start=contour.closed ? static_cast<int>(std::ranges::find(replaced,true)-replaced.begin()) : 0;
     const auto& edges=contour.Edges();
     std::vector<RimEdge> joined;
@@ -3099,6 +3119,14 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
     for (std::size_t id=0; id<contours.size(); ++id) {
         for (const auto& edge : contours[id].Edges()) faces.emplace(edge,id);
     }
+    // A free strip must not be widened through the approach of
+    // another arm. Keep the socket fan of a nearby open end intact.
+    const auto nearMouth=[](const Contour& line,Point at) {
+        if (line.closed) return false;
+        for (auto p : {line.Edges().front().Start(),line.Edges().back().End()})
+            if (std::max(std::abs(at.x-p.x),std::abs(at.y-p.y))<=CliffPortApproach) return true;
+        return false;
+    };
     for (const auto& [edge,owner] : faces) {
         const auto normal=Direction[edge.outward];
         const auto& first=contours[owner];
@@ -3110,8 +3138,9 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
             if (side==otherSide && std::pair{target->second,peer}<std::pair{owner,edge}) return;
             const auto& second=contours[target->second];
             const auto& secondProfile=ProfileFor(second);
-            if (firstProfile.family!=secondProfile.family ||
-                firstProfile.SurfaceForSide(first,side)!=secondProfile.SurfaceForSide(second,otherSide)) return;
+            // The shared strip belongs to the same surface even
+            // when the two boundaries describe different transitions.
+            if (firstProfile.SurfaceForSide(first,side)!=secondProfile.SurfaceForSide(second,otherSide)) return;
             corridors[{owner,target->second,edge.outward,line,side,otherSide}].push_back({edge,peer});
         };
         // Two opposite sockets sharing their own station cannot both
@@ -3135,6 +3164,10 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
             }
             if (past-first<minimumLength) continue;
             const auto section=std::span(contacts).subspan(first,past-first);
+            if (std::ranges::any_of(section,[&](const Contact& contact) {
+                return nearMouth(contours[firstOwner],contact.before.high)
+                    || nearMouth(contours[secondOwner],contact.after.high);
+            })) continue;
             for (bool moveLater : {true,false}) {
                 auto& contour=contours[moveLater ? secondOwner : firstOwner];
                 const int side=moveLater ? secondSide : firstSide;

@@ -94,7 +94,7 @@ def claims_cli(out, cli):
     # Only a clearance footprint is added. Both demand types use the
     # same production planner, native selector, publisher and readback.
     main = (Path(__file__).resolve().parents[1] / 'Main.cpp').read_text('utf-8-sig')
-    before = '        path->RecordPaving(PavePaths(ground,rules,terrain,*path,mapCells,settings.seed,settings.stages));'
+    before = '        path->RecordPaving(PavePaths(ground,rules,terrain,*path,mapCells,settings.seed,settings.stages,0,stage,settings.wave));'
     require(main.count(before) == 1, 'missing first paving call')
     addition = '''        std::ifstream claims(settings.stages/"claims.txt");
         for (Point p; claims>>p.x>>p.y;) terrain.clearLandings.at(ground.Index(p))=true;
@@ -110,7 +110,7 @@ def exercise(args):
         d.mkdir(parents=True)
         yrm = d / 'map.yrm'
         command = [cli if claims else args.cli, '--ini', args.ini, '--tiles', args.tiles,
-                   '--width', '64', '--height', '64', '--cliffs', '0', '--water', '0',
+                   '--width', '96', '--height', '96', '--cliffs', '0', '--water', '0',
                    '--seed', '4817', '--out', yrm, '--stages', d]
         (d / 'claims.txt').write_text(''.join(f'{x} {y}\n' for x, y in claims), encoding='ascii')
         if kind:
@@ -118,7 +118,7 @@ def exercise(args):
             demand.write_text(''.join(f'{x} {y} {f} 0\n' for x, y, f in goals), encoding='ascii')
             command.extend(['--' + kind + '-demand', demand])
         else:
-            command.append('--grid30-clear')
+            command.extend(['--highways', '50', '--roads', '60'])
         result = run(command)
         (d / 'generate.log').write_text(result.stdout, encoding='utf8')
         if kind:
@@ -134,29 +134,49 @@ def exercise(args):
         require(physical.isdisjoint(claims), 'occupied clearance')
         return d
 
-    base = generate('grid')
-    require(not bindings(base), 'unobstructed grid changed exits')
-    initial = table(base / 'initial-path-sections.tsv')
-    ports = {r['node']: int(r['facing']) for r in table(base / 'initial-path-ports.tsv')}
-    nodes = {r['node']: (int(r['x']), int(r['y'])) for r in table(base / 'initial-path-nodes.tsv')}
+    base = generate('network')
+    def exits(d):
+        nodes = {r['node'] for r in table(d / 'path-nodes.tsv') if r['kind'] == 'exit'}
+        return {r['node']: (int(r['seam-x2']), int(r['seam-y2']), int(r['facing']))
+                for r in table(d / 'path-ports.tsv') if r['node'] in nodes}
+
+    moved = bindings(base)
+    ports = exits(base)
+    nodes = {r['node']: (int(r['x']), int(r['y'])) for r in table(base / 'path-nodes.tsv')}
     cells = state(base / 'roads.state')
     for kind in ('trail', 'highway'):
-        line = next(r for r in initial if r['kind'] == kind)
-        ends = line['from'], line['to']
-        goals = [(*nodes[p], (ports[p] ^ 2) * (2 if kind == 'trail' else 1)) for p in ends]
+        sections = [r for r in table(base / 'path-sections.tsv') if r['kind'] == kind]
+        ends = [r[k] for r in sections for k in ('from', 'to') if r[k] in ports and r[k] not in moved]
+        require(ends, f'missing stable {kind} exit')
         if kind == 'trail':
-            claims = [nodes[p] for p in ends]
-            blocked = set(ends)
+            # A trail may already have moved while following the wave.
+            # Obstruct one stable socket and pin the same axis independently.
+            end = ends[0]
+            x, y = nodes[end]
+            f = ports[end][2]
+            inward = ((2*f if f < 4 else 2*(f-4)+1) + 4) % 8
+            dx, dy = OCTANTS[inward]
+            u, v = x, y
+            while (u+dx, v+dy) in cells:
+                u, v = u+dx, v+dy
+            goals = [(x, y, inward), (u, v, inward ^ 4)]
+            claims = [(x, y)]
+            blocked = {end}
         else:
             # Block only the side lane in the last, clipped row.
             x, y = nodes[ends[0]]
-            dx, dy = DIRECTIONS[ports[ends[0]]]
-            claims = [(x + dx - k * dy, y + dy + k * dx) for k in (-1, 1)
-                      if (x + dx - k * dy, y + dy + k * dx) in cells]
+            goals = [(*nodes[p], ports[p][2] ^ 2) for p in ends]
+            dx, dy = DIRECTIONS[ports[ends[0]][2]]
+            owned = {(int(r['x']), int(r['y'])) for r in table(base / 'path-owners.tsv')}
+            claims = [(x - k * dy, y + k * dx) for k in (-1, 1)
+                      if (x - k * dy, y + k * dx) in owned]
             require(len(claims) == 1, 'missing clipped row')
             blocked = {ends[0]}
         d = generate(kind, claims)
-        require(bindings(d) == blocked, f'wrong affected terminals of {kind}')
+        bindings(d)
+        actual = exits(d)
+        require(ports.keys() == actual.keys() and {k for k in ports if ports[k] != actual[k]} == blocked,
+                f'wrong affected terminals of {kind}')
         require((base / 'confirmed-path-guide.tsv').read_bytes() == (d / 'confirmed-path-guide.tsv').read_bytes(),
                 'automatic input axes changed')
         generate(kind + '-pinned', claims, kind, goals)

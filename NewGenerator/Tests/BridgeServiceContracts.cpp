@@ -46,6 +46,34 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
             throw std::runtime_error(what);
     };
     check(true,"clear ground");
+    // Only the named foundations are free. No walk is prescribed.
+    const auto choose=[&](std::set<Point> available,std::uint32_t seed=1) {
+        auto free=space;
+        std::fill(free.reserved.begin(),free.reserved.end(),true);
+        for (auto p : available) free.reserved[map.Index(p)]=false;
+        PathBridges source;
+        for (const auto& span : bridges) source.spans.push_back({span});
+        BridgeService service(map,rules,cells,bridges,free);
+        const auto huts=service.AllocateRepairHuts(source,{},{},{},seed);
+        std::set<Point> result;
+        for (const auto& hut : huts) result.insert(hut.at);
+        return result;
+    };
+    const auto expect=[&](std::set<Point> offered,std::set<Point> expected,const char* what) {
+        if (choose(offered)!=expected) throw std::runtime_error(what);
+    };
+    const Point left{57,61},opposite{71,55},mirror{71,61},other{71,56};
+    expect({left,opposite,mirror,other},{left,opposite},"central before mirror");
+    expect({left,mirror,other},{left,mirror},"mirror before asymmetric");
+    expect({left,other},{left,other},"asymmetric pair before single");
+    expect({left},{left},"one bank");
+    expect({},{},"no building");
+    const std::set<Point> both{left,opposite,mirror,{57,55}};
+    const auto first=choose(both);
+    if (choose(both)!=first) throw std::runtime_error("unstable hut assignment");
+    bool changed=false;
+    for (unsigned seed=2; seed<20; ++seed) changed|=choose(both,seed)!=first;
+    if (!changed) throw std::runtime_error("fixed side of bridge");
     const auto frame=[&]() {
         int tile,sub;
         if (!(input>>tile>>sub)) throw std::runtime_error("missing TMP sample");
@@ -84,6 +112,13 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
     addDeck(bridges.back());
     check(false,"equidistant from near bank");
     check(false,"equidistant from far bank",2);
+    // The intermediate site is exactly equidistant. Keep both banks
+    // even when their only two huts are less than five cells apart.
+    expect({{57,60},{57,61},{57,62}},{{57,60},{57,62}},"nearby unique foundations");
+    expect({{57,55},{57,56},{57,62}},{{57,55},{57,62}},"crowding within eight cells");
+    expect({{57,55},{57,56},{57,66}},{{57,56},{57,66}},"no penalty beyond eight cells");
+    expect({{57,56},{57,60},{57,62},{57,66},{71,56},{71,60},{71,62},{71,66}},
+        {{57,56},{57,66},{71,56},{71,66}},"coordinated mirror pairs");
     bridges.back().level=4;
     for (int i=0; i<=bridges.back().Length(); ++i) for (int lane=-1; lane<=1; ++lane)
         at(bridges.back().At(i,lane)).elevation=4;

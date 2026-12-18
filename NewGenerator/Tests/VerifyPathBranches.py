@@ -160,8 +160,10 @@ def main():
             refusal, = table(blocked/'planned-path-edits.tsv')
             require(refusal['result']=='blocked arm 3', 'blocked junction was not rejected at its third mouth')
             for f in d.glob('initial-*.tsv'):
-                require(f.read_bytes()==(blocked/f.name).read_bytes()==(blocked/f.name.replace('initial-','planned-')).read_bytes()
-                        ==(straight/f.name.replace('initial-','planned-')).read_bytes(), 'not restored: '+f.name)
+                # PlanIntervals exports its final partition before graph edits.
+                final = 'road-intervals.tsv' if f.name=='initial-intervals.tsv' else f.name.replace('initial-','planned-')
+                require(f.read_bytes()==(blocked/f.name).read_bytes()==(blocked/final).read_bytes()
+                        ==(straight/final).read_bytes(), 'not restored: '+f.name)
             for file in ('native-selection.tsv','path-owners.tsv','path-centerline.tsv','native-path.tsv','readback-path.tsv',
                          'pipeline.tsv','path-sections.tsv','path-nodes.tsv','path-ports.tsv','routes.tsv','roads.state','map.yrm'):
                 require((blocked/file).read_bytes()==(straight/file).read_bytes(),'rollback changed '+file)

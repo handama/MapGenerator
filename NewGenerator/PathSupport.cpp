@@ -29,7 +29,7 @@ void PathCurve::SetShoreStop(int end,const PathEnd& stop,int level)
 // Only automatic district goals are negotiable. Measure the consecutive
 // water run from the real terminal, never the length of the entire guide.
 void PathGraph::PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
-    const std::set<Point>& through,const std::filesystem::path& directory)
+    const std::filesystem::path& directory)
 {
     if (wet.empty()) return;
     std::ofstream log;
@@ -87,10 +87,6 @@ void PathGraph::PlanWaterExits(const HeightField& ground,const CurveRegionValues
             // land before the trail can stop. Do not demand a dry stop
             // on the opposite side of an intervening junction.
             int limit=end ? 0 : int(line.size())-1;
-            // A retained river link has no junction stamp. Its through
-            // demand still limits an optional stop at the map edge.
-            for (int i=0; i<int(line.size()); ++i) if (through.contains(line[i]))
-                limit=end ? std::max(limit,i) : std::min(limit,i);
             for (const auto& [ids,crossing] : sites_) {
                 if (ids.first!=path.source_ && ids.second!=path.source_) continue;
                 for (auto p : crossing.footprint) {
@@ -482,7 +478,7 @@ static RimSet OccupiedOutline(const MapDomain& map,const auto& points)
     return OutlineCellRegion(footprint,true);
 }
 
-static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve& path,const CliffRules& rules)
+static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve& path,const CliffRules& rules,std::uint32_t seed)
 {
     const auto& domain=terrain.levels;
     const auto line=path.Guide();
@@ -494,6 +490,31 @@ static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve
             // continuous interval. Its endpoints come from the profile.
             std::vector<Point> strip;
             path.VisitFootprint(rules,[&](Point p){ strip.push_back(p); },line.subspan(a,cut.last-a+1));
+            // Retain full-width dry shoulders for both sets of
+            // service sites on an intervening island. Grow outside
+            // the approach footprint only inside its host water.
+            if (a && cut.last+1<plan.Size() && plan.At(a-1).form==PathRun::HighBridge
+                && plan.At(cut.last+1).form==PathRun::HighBridge && !terrain.wet.empty()) {
+                const auto axis=line[a]-line[a-1];
+                const auto center=line[(a+cut.last)/2];
+                const int host=terrain.wet[domain.Index(center)];
+                if (host && domain.Level(center)==run.level-4
+                    && line[cut.last+1]-line[cut.last]==axis &&
+                    std::max(std::abs(line[cut.last].x-line[a].x),std::abs(line[cut.last].y-line[a].y))==cut.last-a) {
+                    for (int i=a;i<=cut.last;++i) VisitCrossSection(line[i],axis,9,[&](Point p) {
+                        if (domain.Contains(p) && terrain.wet[domain.Index(p)]==host) strip.push_back(p);
+                    });
+                    const auto core=MapInterior(domain,OccupiedOutline(domain,strip));
+                    const auto [lo,hi]=std::minmax(line[a],line[cut.last]);
+                    const auto outline=SelectAnchoredPlateau(domain,core,lo-Point{5,5},hi+Point{6,6},
+                        CoordinateHash(center.x,center.y,seed),{},0,SmallIslandArea,[&](Point p) {
+                            const auto d=p-line[a];
+                            const int along=d.x*axis.x+d.y*axis.y;
+                            return along>=0 && along<=cut.last-a && terrain.wet[domain.Index(p)]==host;
+                        });
+                    if (!outline.empty()) edit.Passage(OutlineRegionSpans(outline,true),run.level);
+                }
+            }
             edit.Passage(OccupiedOutline(domain,strip),run.level);
             if (a && plan.At(a-1).form==PathRun::Land && plan.At(a-1).level!=run.level) {
                 const auto grade=RoadGrade(path,a,rules);
@@ -540,7 +561,7 @@ static void FollowPath(GuideAvoidance& edit,TerrainPlan& terrain,const PathCurve
 }
 
 std::optional<TerrainPlan> PathGraph::PlanSupports(const TerrainPlan& landscape,const CliffRules& rules,const std::filesystem::path& directory,
-    PlateauLimits,int,std::uint32_t) const
+    PlateauLimits,int,std::uint32_t seed) const
 {
     const auto& [ground,regions,relief,water,wet,relayBanks,originalBanks]=landscape;
     if (std::ranges::none_of(sections_,&PathCurve::AllowsSupport)) return {};
@@ -563,7 +584,7 @@ std::optional<TerrainPlan> PathGraph::PlanSupports(const TerrainPlan& landscape,
     VisitNodeCells(FixedNodes(),[&](std::size_t,Point p,int z,bool) { frames[z].push_back(p); });
     for (const auto& [z,frame] : frames) edit.FlatFixture(OccupiedOutline(ground,frame),z);
     for (const auto& path : sections_) if (path.AllowsSupport())
-        FollowPath(edit,draft,path,rules);
+        FollowPath(edit,draft,path,rules,seed);
     edit.Apply(draft);
     if (!directory.empty()) {
         SaveContours(directory/"terraces.txt",draft.relief);

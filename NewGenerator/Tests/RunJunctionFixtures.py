@@ -22,7 +22,12 @@ def island(directory):
     before, after = wet('planned-water.tsv'), wet('paved-water.tsv')
     original_loop, = [path for loop, _, path in original.values() if loop and len(path) == 12
                       and {(x, y) for x, y, _ in path} == cells - {(283, 163)}]
-    require(cells.isdisjoint(before) and connected({p for p in after if after[p] == 3}), 'lost river 3')
+    # A waterfall may split river system 3 into regions at different levels.
+    # Bind the island to the region on the wet side of its original loop.
+    region, = {before[edge_cells(edge)[1]] for edge in original_loop}
+    systems = {int(r['region']): int(r['system']) for r in table(directory / 'water-regions.tsv')}
+    require(systems[region] == 3 and cells.isdisjoint(before)
+            and connected({p for p in after if after[p] == region}), 'lost island reach of river 3')
     frames = {(int(r['x']), int(r['y'])): r for r in table(directory / 'paving-owners.tsv')}
     # The centre can be ordinary sand. Follow the original bank through
     # splitting and check both faces of its actual perimeter instead.
@@ -34,7 +39,7 @@ def island(directory):
             and cells - after.keys(), 'missing actual island loop')
     for edge in edges:
         dry, wet_cell = edge_cells(edge)
-        require(dry not in after and after.get(wet_cell) == 3, f'wrong island face at {edge}')
+        require(dry not in after and after.get(wet_cell) == region, f'wrong island face at {edge}')
         require(all(frames.get(p, {}).get('structure') == 'shore' and int(frames[p]['contour']) == owner
                     for p in (dry, wet_cell)), f'incomplete native island at {edge}')
     print('PASS original 3x3 island retained as a complete native loop in river 3')

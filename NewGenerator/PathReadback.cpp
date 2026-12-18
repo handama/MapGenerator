@@ -12,7 +12,7 @@ namespace NewGenerator
 // Recover native instances from the published tile and sub-tile numbers.
 // Only the bound terminals are supplied. Recover every intermediate joint independently.
 void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded,
-    const PathGraph& paths,const std::filesystem::path& directory)
+    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps)
 {
     // Decode the structure before the incident strips. A bad landing cell
     // should be located at the damaged seam, not an adjacent frame of its TMP.
@@ -49,14 +49,30 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
                     throw std::runtime_error("overlapping path fixture mouths");
             }
             if (fixture->IsGrade()) {
-                const auto& lower=fixture->ports.front();
-                const auto& ramp=rules.PathRamp(lower.family,lower.seam.facing);
-                for (const auto& wing : ramp.frames) if (wing.wing) {
-                    const auto p=origin+wing.offset;
+                // Decode the strip independently, then check the actual surrounding
+                // slope. Its wings can be offset or much wider than the road art.
+                const auto seam=At(fixture->ports.front().seam,origin);
+                const auto ramp=std::ranges::find_if(ramps,[&](const RampPlacement& r) {
+                    const auto& image=r.shape->passage;
+                    return image && image->tile==fixture->tile && r.datum==datum &&
+                        At(image->ports.front().seam,r.origin)==seam;
+                });
+                if (ramp==ramps.end()) throw std::runtime_error("unplanned ramp strip");
+                const auto& strip=*ramp->shape->passage;
+                for (std::size_t i=0;i<fixture->ports.size();++i) {
+                    const auto seamAt=At(fixture->ports[i].seam,origin);
+                    if (At(strip.ports.at(i).seam,ramp->origin)!=seamAt ||
+                        strip.ports[i].elevation!=fixture->ports[i].elevation)
+                        throw std::runtime_error("shifted ramp mouth");
+                    // PathEnd identity includes the owner of the two sockets.
+                    mouths.at(Across(seamAt)).end.fixed=&strip;
+                }
+                for (const auto& wing : ramp->shape->frames) {
+                    const auto p=ramp->origin+wing.offset;
                     if (!domain.Contains(p)) throw std::runtime_error("missing ramp wing");
                     const auto& actual=decoded[domain.Index(p)];
                     if (actual.tile!=wing.tile || actual.subTile!=wing.subTile || actual.elevation!=datum+wing.elevation)
-                        throw std::runtime_error("incomplete wing at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
+                        throw std::runtime_error("incomplete ramp frame at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
                 }
             }
             for (const auto& f : fixture->frames) {
@@ -209,6 +225,24 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
         }
         if (route.Closed() && std::abs(winding)!=1)
             throw std::runtime_error("published circuit missed its enclosed target");
+        // A fixed three-lane outlet names the last in-map centre cell.
+        // The outermost image can contain only a side lane. Recover that
+        // centre only when the next physical image on this strip owns it.
+        for (int i : {0,1}) {
+            auto& end=observed[i];
+            if (cycle || end.fixed || route.Movable(i) || domain.Contains(end.socket.cell)) continue;
+            const auto rimCenter=end.socket.cell+GridStep(end.socket.facing^2);
+            if (!domain.Bounds().PerimeterCell(rimCenter)) continue;
+            const auto* tip=sockets.at(end.socket);
+            const auto& ports=tip->shape->ports;
+            const int inner=At(ports[0],tip->origin)==end.socket ? 1 : 0;
+            const auto mate=sockets.find(Across(At(ports[inner],tip->origin)));
+            if (mate==sockets.end() || mate->first.cell!=rimCenter) continue;
+            const auto* adjacent=mate->second;
+            if (std::ranges::find(adjacent->shape->frames,rimCenter-adjacent->origin,&CliffFrame::offset)
+                    !=adjacent->shape->frames.end())
+                end.terminal=rimCenter;
+        }
         if (observed!=bound) throw std::runtime_error("published ends disagree with the confirmed path");
         recovered.push_back({route.Id(),observed,level,profile,route.Section().nodes,{}});
     }

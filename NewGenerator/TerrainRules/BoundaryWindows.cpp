@@ -13,6 +13,7 @@
 #include <ranges>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 namespace NewGenerator
 {
@@ -180,7 +181,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const BoundaryEdgeSupport& accepts,const std::set<RimEdge>& preferred,
     const auto& follows,const auto& crossing,const std::map<Point,std::vector<RimEdge>>* departures,
     const Point* source=nullptr,const Point* target=nullptr,std::size_t marks=0,
-    const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr)
+    const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr,
+    std::optional<std::size_t> maximumLength={})
 {
     // One parity per independent cycle. Keep the usual few flags
     // inline and share the same frontier for every number of contacts.
@@ -237,23 +239,36 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // Charge both sides of an edit: leaving a guide adds an edge,
     // jumping across its mouth also loses the intervening stations.
     // There is no distance gate. Only the frontier needs a projection.
-    std::map<Point,std::size_t> projected;
+    struct VertexHash {
+        std::size_t operator()(Point p) const noexcept {
+            return unsigned(p.x)*73856093u ^ unsigned(p.y)*19349663u;
+        }
+    };
+    std::vector<Point> guideVertices;
+    if (!editable.empty()) {
+        guideVertices.reserve(editable.size()+1);
+        guideVertices.push_back(editable.front().Start());
+        for (auto edge : editable) guideVertices.push_back(edge.End());
+    }
+    std::unordered_map<Point,std::size_t,VertexHash> projected;
     const auto station=[&](Point p) {
         const auto [it,fresh]=projected.try_emplace(p);
-        if (fresh) it->second=ProjectGuideVertex(editable,p,0,editable.size());
+        if (fresh) it->second=ProjectGuideVertex(guideVertices,p);
         return it->second;
-    };
-    const auto costOf=[&](RimEdge e) -> std::size_t {
-        if (preferred.contains(e)) return 1;
-        if (editable.empty()) return deviation;
-        const auto a=station(e.Start()),b=station(e.End());
-        return deviation*(1+(a<b ? b-a : a-b));
     };
     using Node=std::tuple<Cost,Cost,State>;
     std::priority_queue<Node,std::vector<Node>,std::greater<>> pending;
-    std::map<State,Cost> distance;
+    // One record per directed state. Heap order still breaks ties on
+    // the full state, independently of hash buckets and insertion order.
+    struct Hash {
+        std::size_t operator()(const State& s) const {
+            const auto xy=VertexHash{}(s.point);
+            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<Winding>{}(s.winding);
+        }
+    };
     struct Arrival { State parent; RimEdge edge; };
-    std::map<State,Arrival> arrival;
+    struct Label { Cost cost; std::optional<Arrival> arrival; };
+    std::unordered_map<State,Label,Hash> labels;
     // Include the intact prefix and suffix in the winding of the
     // replacement. Every splice keeps the same side of the winding witness.
     std::vector<Winding> parity(editable.size()+1,zero);
@@ -285,7 +300,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
         const Cost cost{movable.contains(p),loss};
-        distance.emplace(initial,cost);
+        labels.emplace(initial,Label{cost,{}});
         pending.emplace(Cost{cost.first,loss+lowerBound(p)},cost,initial);
     };
     if (editable.empty()) for (const auto entry : entries) seed(entry,source && entry!=*source);
@@ -311,8 +326,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         const auto [estimate,length,state]=pending.top();
         pending.pop();
         if (best && best->first<=estimate) break;
-        if (distance.at(state)!=length) continue;
-        if (arrival.contains(state) && finished(state)) {
+        if (maximumLength && estimate.second>*maximumLength) continue;
+        const auto& current=labels.at(state);
+        if (current.cost!=length) continue;
+        if (current.arrival && finished(state)) {
             auto score=length;
             if (!editable.empty()) {
                 const auto i=suffix.at(state.point);
@@ -326,26 +343,34 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             // point after appending the rest of the same suffix.
             continue;
         }
+        const auto from=editable.empty() ? 0 : station(state.point);
+        const bool onContact=movable.contains(state.point);
         const auto advance=[&](const RimEdge& edge) {
             // Every entry already owns the intact prefix up to it.
             if (prefix.contains(edge.End())) return;
-            if (auto prior=arrival.find(state); prior!=arrival.end() && !follows(prior->second.edge,edge)) return;
+            if (current.arrival && !follows(current.arrival->edge,edge)) return;
             // Displacing a continuous piece costs one contact, even
             // when its replacement temporarily follows the same run.
-            const bool entering=movable.contains(edge.End()) && !movable.contains(edge.Start());
-            const Cost cost{length.first+entering,
-                length.second+costOf(edge)};
+            const bool entering=!onContact && movable.contains(edge.End());
             const State to{edge.End(),cross(state.winding,edge),freeGuide ? -1 : edge.outward};
-            const auto previous=distance.find(to);
-            if (previous!=distance.end() && previous->second<=cost) return;
-            distance[to]=cost;
-            arrival.insert_or_assign(to,Arrival{state,edge});
+            const auto previous=labels.find(to);
+            // Charge at least one step before projecting the far end.
+            // Most back edges already have a cheaper directed label.
+            Cost cost{length.first+entering,length.second+1};
+            if (previous!=labels.end() && previous->second.cost<=cost) return;
+            if (!preferred.contains(edge)) {
+                const auto dest=editable.empty() ? 0 : station(to.point);
+                cost.second=length.second+deviation*(1+(from<dest ? dest-from : from-dest));
+                if (previous!=labels.end() && previous->second.cost<=cost) return;
+            }
+            if (freeGuide && !accepts(edge)) return;
+            labels.insert_or_assign(to,Label{cost,Arrival{state,edge}});
             pending.emplace(Cost{cost.first,cost.second+lowerBound(to.point)},cost,to);
         };
         if (freeGuide) {
             for (int facing=0; facing<4; ++facing) {
                 const RimEdge edge{state.point-RimEdge{{},facing}.Start(),facing};
-                if (accepts(edge)) advance(edge);
+                advance(edge);
             }
         } else if (const auto next=departures->find(state.point); next!=departures->end()) {
             for (const auto edge : next->second) advance(edge);
@@ -356,8 +381,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     std::set<Point> vertices;
     auto cursor=best->second;
     const auto finish=cursor.point;
-    while (arrival.contains(cursor)) {
-        const auto& current=arrival.at(cursor);
+    while (labels.at(cursor).arrival) {
+        const auto& current=*labels.at(cursor).arrival;
         arc.push_back(current.edge);
         if (!vertices.insert(cursor.point).second) return {};
         cursor=current.parent;
@@ -371,10 +396,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
 }
 
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
-    const BoundaryEdgeSupport& accepts,const std::set<Point>& movable)
+    const BoundaryEdgeSupport& accepts,const std::set<Point>& movable,std::optional<std::size_t> maximumLength)
 {
     return TraceGuide(entries,exits,accepts,{},[](RimEdge,RimEdge){return true;},
-        [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable);
+        [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable,{},nullptr,maximumLength);
 }
 
 static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const RimEdge> original,
@@ -892,7 +917,11 @@ private:
             const auto& old=course[i];
             if (rules_.Shape(old.shape).anchorPreference || Distance(old.origin,anchor.origin)>15) break;
             const auto exit=Port(old,old.entry^1);
-            if (ground_.Contains(exit.cell) && ground_.Contains(Across(exit).cell)) targets.emplace_back(Distance(source,exit.cell),i+1);
+            // A picture exchange is local to the withdrawn arc. A distal
+            // mismatch is not a reason to re-route the surrounding course.
+            const int gap=Distance(source,exit.cell);
+            if (gap<=CliffPortApproach && ground_.Contains(exit.cell) && ground_.Contains(Across(exit).cell))
+                targets.emplace_back(gap,i+1);
         }
         std::ranges::stable_sort(targets,{},&std::pair<int,std::size_t>::first);
         for (const auto& [distance,past] : targets) {

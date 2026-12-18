@@ -152,7 +152,7 @@ private:
         std::span<const BoundaryPlacement> placements);
     static std::vector<PathSection> PavePaths(MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
         const PathGraph& path,std::vector<MapCell>& cells,std::uint32_t seed,const std::filesystem::path& stages,
-        std::size_t firstSection=0,std::string_view stage="pave-roads");
+        std::size_t firstSection=0,std::string_view stage="pave-roads",int strength=0);
     static void CheckRampLandings(const MapDomain& ground,const std::vector<MapCell>& cells,
         const std::vector<RampPlacement>& ramps,const CliffRules& rules);
 };

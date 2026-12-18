@@ -3,6 +3,7 @@
 #include "ContourEdit.h"
 #include <algorithm>
 #include <cstdlib>
+#include <unordered_map>
 #include <string>
 #include <ranges>
 #include "TerrainRules/CliffRules.h"
@@ -328,6 +329,10 @@ public:
             return use.line && use.key.port.side==CliffPort::Center && !active.Uses(use.key);
         });
     }
+    bool HoldsTier(Point p) const {
+        const auto it=coverage_.find(p);
+        return it!=coverage_.end() && (it->second.overlay || it->second.ceiling.has_value());
+    }
     bool ReachesCeiling(Point p,int level) const {
         const auto it=coverage_.find(p);
         return it!=coverage_.end() && it->second.ceiling && level>=*it->second.ceiling;
@@ -349,12 +354,17 @@ private:
         std::optional<CurveId> line;
     };
     struct Occupation {
-        bool solid=false,socketFace=false,landing=false;
+        bool solid=false,socketFace=false,landing=false,overlay=false;
         std::optional<int> ceiling;
         std::optional<FixtureId> owner;
         std::vector<Claim> users;
     };
-    std::map<Point,Occupation> coverage_;
+    struct CellHash {
+        std::size_t operator()(Point p) const noexcept {
+            return unsigned(p.x)*73856093u ^ unsigned(p.y)*19349663u;
+        }
+    };
+    std::unordered_map<Point,Occupation,CellHash> coverage_;
     std::set<SocketKey> declared_;
     std::map<std::pair<CurveId,CliffPort>,SocketKey> connected_;
 };

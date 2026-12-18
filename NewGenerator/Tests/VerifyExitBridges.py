@@ -58,7 +58,9 @@ def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=Fa
     (d/'generate.log').write_text(result.stdout, encoding='utf8')
     print(name, result.stdout.strip(), flush=True)
     if wood or inside or dry:
-        require(result.returncode and 'route has no opposite bank' in result.stdout, 'invalid exit accepted')
+        require(result.returncode and ('route has no opposite bank' in result.stdout or
+                (inside and 'curve clearance blocked at (185,102) by junction or flat passage' in result.stdout)),
+                'invalid exit accepted')
         require(not any((d/f).exists() for f in ('map.yrm', 'bridge-stamps.tsv', 'bridge-piers.tsv')),
                 'unpaired or dry crossing left a stamp')
         return
@@ -108,7 +110,7 @@ def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, woo
     d.mkdir(parents=True)
     def xy(u,v):
         return (v,u) if axis else (u,v)
-    lo,hi = 126,(201 if lip else 209)
+    lo,hi = (184 if not wood and not inside else 126),(201 if lip else 209)
     if minus:
         lo,hi = 209-hi,209-lo
     left,top = xy(lo,70)
@@ -133,13 +135,25 @@ def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, woo
     (d/'generate.log').write_text(result.stdout,encoding='utf8')
     print(name, result.stdout.strip()[-350:], flush=True)
     if inside:
-        require(result.returncode and 'route has no opposite bank' in result.stdout, 'accepted interior terminus')
+        require(result.returncode and ('route has no opposite bank' in result.stdout or
+                'junction lacks a common dry plane at (186,102)' in result.stdout), 'accepted interior terminus')
         require(not (d/'map.yrm').exists() and not (d/'bridge-stamps.tsv').exists(),'rejected deck leaked')
         return
     check_published(args,d,cmd,result)
     cells,overlays = read_map(d)
     span, = table(d/'confirmed-ground-bridges.tsv')
     land,edge = ('last','first') if minus else ('first','last')
+    if lip:
+        # The five dry cells beyond the water now fit a real second bank.
+        # The road leaves the map, but its bridge ends on the island.
+        require(span['leave'] and span['to-contour'] and span[edge+'-service']=='direct'
+                and span[land+'-service']=='direct', 'lost the dry landing before the exit')
+        ends={(int(span[k+'-x']),int(span[k+'-y'])) for k in ('first','last')}
+        huts=table(d/'readback-repair.tsv')
+        require(huts and all((int(r['end-x']),int(r['end-y'])) in ends for r in huts)
+                and xy(limit,103) not in overlays,'dry landing lacks service or deck continued to edge')
+        print('PASS',name,'closed deck before road exit, repair confirmed',flush=True)
+        return
     require(span[edge+'-service']=='exit' and span[land+'-service']=='direct' and not span['leave'],
             'wrong single bank or exit')
     require(not table(d/'confirmed-repair-ends.tsv') and not table(d/'repair-huts.tsv') and not table(d/'readback-repair.tsv'),
@@ -214,7 +228,8 @@ def automatic_exit(args,cli,name,length,wood,reverse=False,lip=0):
             require(intent['intent']=='ground' and int(span['level'])==0 and not (d/'bridge-piers.tsv').exists(),
                     'short water exit should have stayed at ground level')
         else:
-            require(intent['intent']=='prefer-elevated' and int(span['level'])==4 and len(table(d/'path-support.tsv'))==1
+            raised=[r for r in table(d/'supported-regions.tsv') if int(r['area']) and int(r['height-step'])==4]
+            require(intent['intent']=='prefer-elevated' and int(span['level'])==4 and len(raised)==1
                     and len(table(d/'confirmed-heads.tsv'))==1 and 'ramps=1' in result.stdout,'missing raised approach')
             piers=table(d/'bridge-piers.tsv')
             water={position(r) for r in table(d/'region-fill-water.tsv')}
@@ -238,8 +253,9 @@ def local_crossings(args):
         require(span['leave'] and span['level']=='4' and span['to-contour'], 'lost the second bank')
         inside=[inside_local_size((int(span[k+'-x']),int(span[k+'-y'])),4,0,bounds) for k in ('first','last')]
         require(inside==[bool(shift),True], 'fixture no longer straddles LocalSize')
-        for name in ('confirmed-repair-ends','repair-huts','readback-repair'):
-            require(len(table(d/(name+'.tsv')))==(2 if shift else 0),'wrong hut eligibility at '+name)
+        for name in ('confirmed-repair-ends','repair-huts'):
+            require(len(table(d/(name+'.tsv')))==2,'lost a closed repair end at '+name)
+        require(len(table(d/'readback-repair.tsv')) >= (2 if shift else 1), 'unserved closed bridge at LocalSize')
         print('PASS',d.name,'closed deck, YRM and repair policy',flush=True)
 
 

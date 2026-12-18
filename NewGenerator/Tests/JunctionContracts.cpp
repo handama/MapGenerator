@@ -949,63 +949,60 @@ void CheckContact(const CliffRules& rules,bool river)
     CheckBindings(map,water,regions);
 }
 
-void CheckDistrictSwitches(const CliffRules& rules)
+void CheckRepairableIntervals(const PathIntervals& plan)
 {
-    HeightField map(200,200);
-    const auto water=CrossMapRiver(map,0,6);
-    for (int pitch : {0,30}) {
-        PathDensity density;
-        density.gridPitch=pitch;
-        density.walking=100;
-        const auto routes=[&](int highways,int trails) {
-            density.highways=highways;
-            density.trails=trails;
-            std::vector<PathDemand> goals;
-            AddDistrictDemands(map,density,1,goals);
-            std::array<std::set<Point>,2> centers;
-            int walks=0;
-            for (const auto& goal : goals) {
-                if (goal.access) { ++walks; continue; }
-                centers[goal.profile.family==BoundaryFamily::Highway ? 0 : 1].insert(std::get<DistrictLink>(goal.source).center);
-            }
-            Require(walks>0,"zero density disabled walking");
-            Require(!centers[0].empty()==(highways!=0) && !centers[1].empty()==(trails!=0),"disabled road family");
-            if (!highways && !trails) {
-                const auto axes=FixedAxisSpace(map,density,rules,water);
-                Require(axes.body.empty(),"disabled family left an axis");
-                const auto plan=PathGraph::Plan(map,goals,rules.PathFixtures());
-                Require(plan.Sections().empty() && plan.FixedNodes().empty(),"walking generated a road");
-            }
-            return centers;
-        };
-        const auto both=routes(100,100),roads=routes(100,0),paths=routes(0,100);
-        if (pitch) Require(roads[0]==both[0] && paths[1]==both[1],"disabled family moved another grid axis");
-        routes(0,0);
+    int spans=0,last=-1;
+    Require(plan.Piers().empty(),"an interior pier has no repair apron");
+    for (const auto& [station,run] : plan.Starts()) if (run.form==PathRun::HighBridge) {
+        const auto cut=plan.Range(station);
+        Require(cut.last-cut.first<=BridgeSpan::MaximumHighLength,"oversized internal free span");
+        Require(last<0 || (cut.first-last>1 && plan.At(last+1).form==PathRun::Land),
+            "missing dry relay between repairable spans");
+        ++spans;
+        last=cut.last;
     }
+    Require(spans>=2,"a long internal crossing must split into separate elevated spans");
 }
 
-void CheckCrossingWidth(const CliffRules& rules,bool horizontal)
+void CheckDistrictSwitches(const CliffRules& rules)
 {
-    HeightField map(200,200);
-    PathDensity density;
-    density.gridPitch=30;
-    const auto at=[&](int i,int j) {return horizontal ? Point{200+i,210+j} : Point{195+j,200+i};};
-    Spans basin;
-    for (int i=-3; i<=3; ++i) for (int j=-5; j<=5; ++j) {
-        const auto p=at(i,j);
-        basin.push_back({p.y,p.x,p.x+1});
+    for (bool explicitBasin : {false,true}) {
+        TerrainPlan land{HeightField(200,200)};
+        land.regions={{0,0,{}}};
+        Spans basin;
+        for (int y=140;y<260;++y) basin.push_back({y,140,260});
+        land.water=Body(land.levels,std::move(basin),WaterKind::Lake);
+        auto& lake=land.water.regions.front();
+        if (explicitBasin) lake.lakeBasins=lake.rims;
+        land.wet=DescribeWaterOwners(land.levels,land.water);
+        PathGraph paths;
+        paths.PlanHighways(land,rules,75,1,{});
+        const auto routes=paths.Routes();
+        Require(routes.size()==2 && routes[0].size()==3 && routes[1].size()==3 &&
+            routes[0][1].section==routes[1][1].section && paths.Sections().size()==5,
+            "parallel lake crossings must own one common section and two tees");
+        paths.PlanJunctionSites(land.levels,rules.PathFixtures(),{});
+        paths.DeclareNodes(land.levels);
+        paths.PlanIntervals(land,rules,{},1);
+        for (const auto& section : paths.Sections()) if (section.Id()==routes[0][1].section)
+            CheckRepairableIntervals(section.Intervals());
+        paths.CheckRoadSpace(land,rules,{});
+        paths.PlanLinks();
+        Require(!paths.HasProposals(),"shared crossing was cut twice");
     }
-    const auto water=Body(map,std::move(basin),WaterKind::Lake);
-    const auto axes=FixedAxisSpace(map,density,rules,water);
-    const auto owners=DescribeWaterOwners(map,water);
-    for (int j=-2; j<=2; ++j) {
-        const auto q=at(0,j);
-        Require(axes.body.contains(q)==(std::abs(j)<=1) && (axes.body.contains(q) && owners[map.Index(q)]!=0)==axes.body.contains(q),
-            "wet axis lost its overlay width or expanded into another lane");
+    for (int percent : {0,20,50,100}) {
+        TerrainPlan terrain{HeightField(128,128)};
+        PathGraph paths;
+        if (percent) paths.PlanHighways(terrain,rules,percent,1,{});
+        if (!percent) Require(paths.Sections().empty(),"disabled family left an axis");
+        else {
+            Require(!paths.Sections().empty(),"missing automatic highway");
+            for (const auto& p : paths.Sections()) for (const auto& end : p.Ends()) {
+                Require(end.IsStop()==(percent<50),"incorrect highway density transition");
+                if (!end.fixed) Require(!terrain.levels.Contains(Across(end.socket).cell),"false map outlet");
+            }
+        }
     }
-    const auto dry=at(6,0);
-    for (auto delta : rules.CrossSection(CliffRules::Trail().family,at(0,0)-at(1,0)))
-        Require(axes.body.contains(dry+delta) && !owners[map.Index(dry+delta)],"dry axis lost a native face");
 }
 
 void CheckReservedDrop(const CliffRules& rules,int direction)
@@ -2127,22 +2124,98 @@ void CheckCrossingIntervals(const CliffRules& rules)
     }
 }
 
+void CheckLongGuides()
+{
+    // Frozen raw cliff and unsplit trail from 1332753218. Both have
+    // local direction changes but very little lateral displacement.
+    std::vector<MapGenMacroTerrain::Point> cliff{{0,0}},trail{{0,0}};
+    for (char d : std::string_view("11111111111111211122211100111111111111122221111111111112222111111110000111111111111111111111111222211111111111112222111")) {
+        const auto [x,y]=cliff.back();
+        cliff.emplace_back(x+(d=='0')-(d=='2'),y+(d=='1'));
+    }
+    for (char d : std::string_view("00111110000011111100000011111000000111111000001111100000111110000001111")) {
+        const auto [x,y]=trail.back();
+        trail.emplace_back(x+(d=='1'),y-1);
+    }
+    for (const auto& line : {cliff,trail}) {
+        const auto reaches=MapGenMacroTerrain::Scan(line,false,0,false,true);
+        Require(std::ranges::any_of(reaches,[](const auto& r) { return r.length>=60; }),
+            "short bends masked a long straight course");
+    }
+}
+
+void CheckGuideSamples()
+{
+    // Both screen axes, with and without a hard support. The river
+    // variant must preserve every original cross section.
+    for (int direction : {-1,1}) for (bool restricted : {false,true}) {
+        std::vector<RegionSpan> rows;
+        for (int y=0; y<48; ++y) rows.push_back({y,64+y*direction,84+y*direction});
+        const auto allowed=[](Point p) { return p.x>=28 && p.x<120; };
+        if (restricted) VaryDiagonalRuns(rows,3103,allowed);
+        else VaryDiagonalRuns(rows,3103);
+        int moved=0;
+        for (const auto row : rows) {
+            const int first=64+row.y*direction,past=first+20;
+            if (!restricted) Require(row.first<=first && row.past>=past,"narrowed river");
+            for (int x=row.first; x<row.past; ++x)
+                if (restricted && (x<first || x>=past)) Require(allowed({x,row.y}),"left support");
+            moved+=row.first!=first || row.past!=past;
+        }
+        Require(moved>=12,"unbroken diagonal sampling staircase");
+    }
+    // Two individually long clipped arcs can still share a single
+    // cell of perimeter. Keep the wide return and exclude the pinch.
+    const MapDomain map(64,64);
+    for (int width : {1,8}) {
+        std::vector<RegionSpan> rows;
+        for (int y=10; y<60; ++y) {
+            if (y>=47) rows.push_back({y,15,54});
+            else {
+                rows.push_back({y,15,32});
+                rows.push_back({y,32+width,54});
+            }
+        }
+        const auto rims=OutlineRegionSpans(rows,true);
+        Require(rims.size()==1 && ClipContourToMap(map,rims.front()).size()==2 &&
+            SeparatedExits(map,rims.front(),8)==(width==8),"neighboring exits of a clipped plateau");
+    }
+}
+
+void CheckPlanningAreas()
+{
+    HeightField map(100,100);
+    std::vector<RegionGuide> regions{{0,0,{}}};
+    for (auto [tier,w,h] : {std::tuple{1,40,25},{2,36,22},{3,25,20}})
+        regions.push_back({std::size_t(tier-1),4,OutlineRegionSpans(UnionBox(false,80+tier,85+tier,w,h),false)});
+    const auto dry=MeasureRelief(map,regions,0);
+    Require(dry.base==1000 && dry.second==792 && dry.third==500 && dry.Score()==19044,
+        "weighted relief did not preserve lower tiers");
+    const auto wet=MeasureRelief(map,regions,80);
+    Require(wet.land==dry.land-80 && wet.Score()==dry.Score(),
+        "upper water changed the footprint or remained in the denominator");
+    Require(ReliefCoverage{1000,500}.Deficit(100)==0 && ReliefCoverage{1000,499}.Deficit(100)==1 &&
+        ReliefCoverage{3820,1000,800,500}.Score()==19100,
+        "incorrect dense relief threshold");
+}
+
 void CheckUncutRoads(const CliffRules& rules)
 {
     const Point center{200,200};
-    for (int shift : {-9,0,7}) {
+    for (int shift : {-9,0,7}) for (bool elevated : {false,true}) {
         TerrainPlan land{HeightField(200,200)};
         auto& map=land.levels;
         land.regions={{0,0,{}}};
-        land.water=Body(map,UnionBox(false,177+shift,175-shift,48,50),WaterKind::Lake);
+        land.water=Body(map,elevated ? UnionBox(false,177+shift,175-shift,48,50) :
+            UnionBox(false,187+shift,187-shift,26,26),WaterKind::Lake);
         land.wet=DescribeWaterOwners(map,land.water);
         const auto before=land.Boundaries();
         auto graph=CrossedRoads(map,rules,center);
         graph.PlanIntervals(land,rules,{},42);
         bool crossed=false;
         try { graph.CheckRoadSpace(land,rules,{}); }
-        catch (const std::runtime_error& e) { crossed=std::string(e.what()).find("fixed body")!=std::string::npos; }
-        Require(crossed,"unresolved ground decks may not cross");
+        catch (const std::runtime_error& e) { crossed=std::string(e.what()).find(elevated ? "intersecting decks" : "fixed body")!=std::string::npos; }
+        Require(crossed,elevated ? "unresolved elevated decks may not cross" : "unresolved ground decks may not cross");
         const auto after=land.Boundaries();
         Require(before.size()==after.size() && map.fixtures.Items().empty()
             && graph.Sections().size()==2 && graph.FixedNodes().empty() && !map.HasFilledLevels(),
@@ -2153,6 +2226,10 @@ void CheckUncutRoads(const CliffRules& rules)
             const auto& plan=line.Intervals();
             const auto guide=line.Guide();
             const auto station=int(std::ranges::find(guide,center)-guide.begin());
+            if (elevated) {
+                CheckRepairableIntervals(plan);
+                continue;
+            }
             Require(plan.Size()==int(guide.size()) && plan.Starts().size()==3 &&
                 plan.At(station)==PathRun{PathRun::LowBridge,0},"water crossing not on the intact alignment");
             const auto cut=plan.Range(station);
@@ -2343,7 +2420,8 @@ void CheckLowSeat(const CliffRules& rules,int side)
     for (int y=-42; y<=42; ++y) for (int x=-42; x<=42; ++x) {
         const int along=x*d.x+y*d.y,across=x*d.y-y*d.x;
         const RegionSpan row{200+y,200+x,201+x};
-        if (along>=-5 && std::abs(across)<=22) basin.push_back(row);
+        // The transverse arm must fit a ground deck with two dry ends.
+        if (along>=-5 && std::abs(across)<=14) basin.push_back(row);
         if (along>=20 && along<=35 && std::abs(across)<=8) bank.push_back(row);
     }
     water=Body(map,std::move(basin),WaterKind::Lake);
@@ -3157,6 +3235,9 @@ try {
     for (int side=0;side<4;++side) CheckTurnBesideLanding(roads,side);
     std::cout<<"PASS turn beside an outer lane, straight and remote controls, four directions"<<std::endl;
     CheckCrossingIntervals(roads);
+    CheckLongGuides();
+    CheckGuideSamples();
+    CheckPlanningAreas();
     CheckUncutRoads(roads);
     CheckPathIntervals();
     std::cout<<"PASS directed bridge intervals, partial cuts and adjacent landings"<<std::endl;
@@ -3168,9 +3249,7 @@ try {
     CheckOpenRows(roads);
     std::cout<<"PASS free ends retain the full declared native contact and release it with its owner"<<std::endl;
     CheckDistrictSwitches(roads);
-    std::cout<<"PASS independent road density switches and walking"<<std::endl;
-    for (bool horizontal : {false,true}) CheckCrossingWidth(roads,horizontal);
-    std::cout<<"PASS deck planes, waterfall mouths and physical dry and wet cross sections"<<std::endl;
+    std::cout<<"PASS automatic highway density and genuine outlets"<<std::endl;
     for (int side=0; side<4; ++side) for (bool raised : {false,true}) CheckHeadReturn(roads,side,raised);
     std::cout<<"PASS mixed abutments, retained opposite walls and raised neighbours, four rotations"<<std::endl;
     for (int side=0; side<4; ++side) {

@@ -39,6 +39,7 @@ struct BridgeSpan {
     int StartRow() const { return Open(0) ? 0 : -1; }
     int EndRow() const { return Open(Length()) ? Length() : Length()+1; }
     // Native abutments carry the first and last two high rows.
+    static constexpr int MaximumGroundRows=32;
     static constexpr int HeadDepth=2;
     static constexpr int MinimumHighLength=2*HeadDepth; // two heads and one overlay
     static constexpr int MaximumHighLength=MapGenWoodBridges::MaxOverlayCells+2*HeadDepth-1;
@@ -104,7 +105,7 @@ constexpr bool BridgeBenefit(LocalWalkGraph::Trip before,LocalWalkGraph::Trip af
     using Status=LocalWalkGraph::Status;
     const int saved=before.length-after.length;
     return after.status==Status::Reached && (before.status==Status::Disconnected
-        || (before.status==Status::Reached && (paved ? saved>=15 : elevated ? saved>=30 : saved>30)));
+        || (before.status==Status::Reached && (paved ? saved>=15 : elevated ? saved>=30 : saved>=20)));
 }
 
 struct PathBridge {

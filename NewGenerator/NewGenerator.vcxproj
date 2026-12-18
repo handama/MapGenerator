@@ -9,6 +9,10 @@
       <Configuration>Release</Configuration>
       <Platform>Win32</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{11C79F1D-7558-472D-9B43-06CDD85BE1DB}</ProjectGuid>
@@ -47,6 +51,8 @@
     <ClCompile Include="JunctionPlan.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="DistrictLinks.cpp" />
+    <ClCompile Include="RoadLayout.cpp" />
+    <ClCompile Include="TrailLayout.cpp" />
     <ClCompile Include="PathCurve.cpp" />
     <ClCompile Include="PathIntervals.cpp" />
     <ClCompile Include="PathStations.cpp" />

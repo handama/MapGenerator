@@ -252,6 +252,8 @@ struct RegionSpan {
     int y, first, past;
 };
 
+bool SeparatedExits(const MapDomain& map,const Contour& rim,int minimum);
+void VaryDiagonalRuns(std::span<RegionSpan> rows,std::uint32_t seed,const std::function<bool(Point)>& allowed={});
 int RegionArea(const MapDomain& map,std::span<const RegionSpan> spans);
 struct PlateauLimits {
     int target,tolerance,spacing;
@@ -285,9 +287,24 @@ void AbsorbRegionSource(std::vector<RegionGuide>& regions,std::vector<std::size_
     std::size_t base,std::size_t other);
 std::vector<std::size_t> CompactRegions(std::vector<RegionGuide>& regions,std::span<const std::size_t> absorbed);
 
+// Areas are cumulative. Each raised tier contributes its footprint
+// even below the next tier. Keep the score in tenths of a cell.
+struct ReliefCoverage {
+    int land=0,base=0,second=0,third=0;
+    int Score() const { return 10*base+7*(second+third); }
+    // At density 100 the weighted footprint must cover half the land.
+    // Round the remaining first-tier budget up to a whole cell.
+    int Deficit(int density) const {
+        const auto missing=1LL*land*density-20LL*Score();
+        return missing>0 ? int((missing+199)/200) : 0;
+    }
+};
+ReliefCoverage MeasureRelief(const MapDomain& domain,std::span<const RegionGuide> regions,int waterArea);
+
 struct ContactPlanner {
     using Spans=std::vector<RegionSpan>;
     std::function<Spans()> envelope;
+    std::function<int()> waterArea;
     std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int)> intersect;
     explicit operator bool() const { return bool(intersect); }
     std::vector<RegionGuide> operator()(const Spans& region,const Spans& core={},int budget=0) const {

@@ -53,7 +53,7 @@ public:
 
     template<class Visit> bool VisitSteps(int at,const Visit& visit) const {
         for (const int peer : neighbors_[at]) if (peer>=0 && visit(Step{peer})) return true;
-        for (const auto step : crossings_[at]) if (visit(step)) return true;
+        for (int i=crossings_[at]; i>=0; i=links_[i].next) if (visit(links_[i].step)) return true;
         return false;
     }
 
@@ -95,7 +95,16 @@ private:
     // Filled terrain and imported walk tests use the actual contacts.
     std::vector<int> actual_;
     std::vector<std::array<int,4>> neighbors_;
-    std::vector<std::vector<Step>> crossings_;
+    // Most cells have only the four grid neighbours. Store extra links
+    // sparsely so a bridge survey can copy just the actual crossings.
+    struct Link { Step step; int next; };
+    std::vector<int> crossings_;
+    std::vector<Link> links_;
+    bool gridMetric_=true;
+    void AddLink(int at,Step step) {
+        links_.push_back({step,crossings_[at]});
+        crossings_[at]=int(links_.size())-1;
+    }
     std::vector<int> distances_,parents_;
     std::vector<std::uint32_t> reached_;
     std::uint32_t traversal_=0;

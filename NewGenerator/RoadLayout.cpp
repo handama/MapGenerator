@@ -1,0 +1,470 @@
+#include "GroundBridge.h"
+#include "TerrainRules/BoundaryWindows.h"
+#include "ContourEdit.h"
+#include <algorithm>
+#include <fstream>
+#include <limits>
+
+namespace NewGenerator
+{
+namespace
+{
+struct Corridor {
+    int axis,lane,begin,end,terminalCost=0;
+    Point At(int s) const { return axis ? Point{s,lane} : Point{lane,s}; }
+};
+
+// Compare the space around contacts on the original curves. Crossing a
+// river, lake or plateau is free. A bend can separate two crowded contacts
+// or move a junction off a bank. No deck or ordinary piece is chosen here.
+struct Survey {
+    const TerrainPlan& terrain;
+    LocalWalkGraph& walking;
+    bool local;
+    const HeightField& map=terrain.levels;
+    int half=CliffRules::Highway().lanes/2;
+    mutable std::map<std::pair<Point,Point>,int> detours;
+
+    BoundarySurfaceCell At(Point p) const { return ReadBoundaryCell(map,terrain.wet,p); }
+    bool LevelGround(Point p,int margin) const {
+        if (!map.Contains(p) || At(p).waterOwner) return false;
+        const auto center=At(p);
+        for (int y=-margin;y<=margin;++y) for (int x=-margin;x<=margin;++x) {
+            const auto q=p+Point{x,y};
+            if (!map.Contains(q) || At(q)!=center) return false;
+        }
+        return true;
+    }
+    int Conflict(const Corridor& c,int a,int b) const {
+        int start=a,value=0;
+        const auto side=Direction[c.axis^1];
+        for (int i=a;i<=b;++i) {
+            const auto p=c.At(i);
+            const auto sample=At(p),current=At(c.At(start));
+            if (current!=sample) {
+                // An abutment with a short approach needs dry shoulders
+                // behind the shore, including the returns of both wings.
+                // A finger of land between two shore arms can look clear
+                // down the centre while leaving no room on one side.
+                if (bool(current.waterOwner)!=bool(sample.waterOwner)) {
+                    const int towardLand=sample.waterOwner ? -1 : 1;
+                    const int bank=sample.waterOwner ? i-1 : i;
+                    for (int sign : {-1,1}) {
+                        const auto margin=Point{sign*CliffPortApproach*side.x,sign*CliffPortApproach*side.y};
+                        int blocked=0;
+                        for (int j=1;j<=4;++j) {
+                            const auto q=c.At(bank+j*towardLand)+margin;
+                            if (map.Contains(q) && At(q).waterOwner) ++blocked;
+                        }
+                        if (blocked>=3) value+=24*blocked;
+                    }
+                }
+                // A short interior route should not spend most of its
+                // length climbing onto a plateau and descending again.
+                if (local && current.level!=sample.level) value+=6;
+                if (current.waterOwner && !sample.waterOwner && start>a+1 && i<b &&
+                    At(c.At(start-1))==sample && current.level==sample.level) {
+                    // A short known bypass already rules out a useful
+                    // ground crossing. A limited query proves nothing.
+                    const int via=i-start+3;
+                    const auto pair=std::pair{c.At(start-2),c.At(i+1)};
+                    auto [pos,fresh]=detours.try_emplace(pair);
+                    if (fresh) {
+                        const auto trip=walking.Measure(pair.first,pair.second,via+14);
+                        if (trip.status==LocalWalkGraph::Status::Reached &&
+                            !BridgeBenefit(trip,{LocalWalkGraph::Status::Reached,via})) pos->second=10000;
+                    }
+                    value+=pos->second;
+                }
+                if (start==a && !current.waterOwner && current.level!=sample.level &&
+                    !map.InsideLocalSize(c.At(i-1),current.level)) value+=100;
+                if (current.waterOwner) {
+                    const int rows=i-start+2;
+                    if (start>a && !sample.waterOwner) {
+                        const auto bank=At(c.At(start-1));
+                        // On a short asymmetric crossing the opposite
+                        // abutment, grade and transition compete for
+                        // the same bank. Avoid isolated wet notches.
+                        if (!bank.waterOwner && bank.level!=sample.level && rows<=12) value+=240;
+                        if (rows<=4) value+=160;
+                    }
+                    if (rows>BridgeSpan::MaximumGroundRows) value+=18;
+                    else if (rows+4>BridgeSpan::MaximumGroundRows) value+=32;
+                    // A glancing clip may touch the centre without
+                    // crossing either outer lane. Price the complete
+                    // three-lane footprint before committing the axis.
+                    for (auto offset : {side,Point{}-side}) {
+                        // If an outer lane runs along the shore, the
+                        // real bridge ends can be far beyond the chord.
+                        int lip=0;
+                        for (int end : {-1,1}) {
+                            for (int j=end<0 ? start-1 : i;j>=a && j<=b;j+=end) {
+                                const auto q=c.At(j)+offset;
+                                if (!map.Contains(q) || At(q).waterOwner!=current.waterOwner) break;
+                                ++lip;
+                            }
+                        }
+                        if (rows<=12 && lip>=std::max(6,i-start)) value+=240;
+                        int coverage=0;
+                        for (int j=start;j<i;++j) {
+                            const auto q=c.At(j)+offset;
+                            if (map.Contains(q) && At(q).waterOwner==current.waterOwner) ++coverage;
+                        }
+                        if (!coverage) value+=120;
+                        else if (coverage*2<i-start) value+=36;
+                    }
+                }
+                const int need=current.waterOwner ? 3 : 10;
+                value+=std::max(0,need-i+start)*5;
+                if (current.waterOwner && sample.waterOwner && current.level!=sample.level) value+=240;
+                start=i;
+            }
+            // Tangencies need lateral edits. Prefer a transverse contact
+            // with room across the complete road section.
+            for (int d : {-half-1,half+1}) {
+                const auto q=p+Point{d*side.x,d*side.y};
+                if (map.Contains(q) && At(q)!=sample) ++value;
+            }
+        }
+        const auto last=At(c.At(start));
+        if (start!=a && !last.waterOwner && !map.InsideLocalSize(c.At(start),last.level)) value+=100;
+        return value+std::max(0,8-b+start)*5;
+    }
+};
+}
+
+void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,
+    std::uint32_t seed,const std::filesystem::path& directory)
+{
+    const auto& map=terrain.levels;
+    const auto profile=CliffRules::Highway();
+    LocalWalkGraph walking(map,terrain.wet,{});
+    const bool through=density>=50;
+    const Survey survey{terrain,walking,!through};
+    const int extent=map.Extent();
+    const int count=1+std::max(0,density-50)*std::max(2,(map.Width()+map.Height())/110)/50;
+    std::vector<int> area(extent+1);
+    for (int t=0;t<extent;++t) {
+        const auto [a,b]=map.AxisRange(t);
+        area[t+1]=area[t]+std::max(0,b-a+1);
+    }
+    // A bank transition needs room for all three approaches.
+    // Survey its original incident arms before the road seals a bank.
+    std::map<Point,int> incidents;
+    for (const auto& rim : terrain.Boundaries()) if (!rim.closed && !rim.Edges().empty()) {
+        ++incidents[rim.Edges().front().Start()];
+        ++incidents[rim.Edges().back().End()];
+    }
+    std::erase_if(incidents,[](const auto& e){ return e.second<3; });
+    std::vector<Corridor> chosen;
+    // The river network may have a single owner for a lake, an
+    // estuary and several tributaries. Price only the original basins.
+    std::vector<std::vector<RegionSpan>> basins;
+    for (const auto& region : terrain.water.regions) {
+        // A standalone lake or coast has no river network to split.
+        // Its directed rim already describes the complete basin.
+        const auto add=[&](const auto& rims) {
+            if (!rims.empty()) for (auto& part : RegionComponents(RegionInterior(rims,extent)))
+                basins.push_back(std::move(part));
+        };
+        if (region.kind!=WaterKind::River && region.lakeBasins.empty() && region.seaBasins.empty())
+            add(region.rims);
+        else {
+            add(region.lakeBasins);
+            add(region.seaBasins);
+        }
+    }
+    using Reaches=std::map<std::size_t,CurveCut>;
+    std::map<std::pair<int,int>,Reaches> reaches;
+    const auto crossings=[&](Corridor c) -> const Reaches& {
+        auto [it,fresh]=reaches.try_emplace({c.axis,c.lane});
+        if (fresh && !basins.empty()) {
+            const auto [lo,hi]=map.AxisRange(c.lane);
+            for (int j=lo;j<=hi;++j) {
+                const auto p=c.At(j);
+                if (!survey.At(p).waterOwner) continue;
+                for (std::size_t id=0;id<basins.size();++id) if (Covers(basins[id],p))
+                    it->second.try_emplace(id,CurveCut{j,j}).first->second.last=j;
+            }
+        }
+        return it->second;
+    };
+    struct ThroughRoad { Corridor lane; std::size_t route; };
+    std::vector<ThroughRoad> straight;
+    std::set<std::pair<int,std::size_t>> occupied;
+    const auto visit=[&](Corridor c,int first,int last,const auto& use) {
+        for (auto [id,cut] : crossings(c))
+            if (cut.first<=last && first<=cut.last) use(std::pair{c.axis,id});
+    };
+    // Many candidate pairs use the same approach cells.
+    std::vector<signed char> shelves(extent*extent,-1);
+    const auto onShelf=[&](Point p) {
+        if (!map.Contains(p)) return false;
+        auto& clear=shelves[map.Index(p)];
+        if (clear<0) clear=survey.LevelGround(p,4);
+        return clear!=0;
+    };
+    const auto commonSpan=[&](Corridor guest,Corridor host) -> std::optional<std::pair<int,int>> {
+        int first=extent,last=-1;
+        for (auto [key,cut] : crossings(guest)) if (auto found=crossings(host).find(key);found!=crossings(host).end()) {
+            first=std::min({first,cut.first,found->second.first});
+            last=std::max({last,cut.last,found->second.last});
+        }
+        if (first>last) return {};
+        const auto [low,high]=std::minmax(guest.lane,host.lane);
+        if (std::ranges::any_of(chosen,[&](auto c) {
+            return c.axis==host.axis && low<c.lane && c.lane<high;
+        })) return {};
+        const auto shelf=[&](int station,int step) -> std::optional<int> {
+            const int lo=std::max(guest.begin,host.begin)+12,hi=std::min(guest.end,host.end)-12;
+            for (int i=station+step*10;i>=lo && i<=hi;i+=step) {
+                if (std::ranges::any_of(chosen,[&](auto c) {
+                    return c.axis!=host.axis && std::abs(c.lane-i)<=30+profile.lanes;
+                })) continue;
+                const int level=map.Level(host.At(i));
+                const Corridor across{host.axis^1,i,low,high};
+                bool clear=true;
+                for (int j=low;j<=high && clear;++j)
+                    clear=map.Level(across.At(j))==level && onShelf(across.At(j));
+                if (clear && survey.LevelGround(host.At(i),8) && survey.LevelGround(guest.At(i),7)) return i;
+            }
+            return {};
+        };
+        const auto left=shelf(first,-1),right=shelf(last,1);
+        if (!left || !right || *right-*left<=30+profile.lanes) return {};
+        return std::pair{*left,*right};
+    };
+    std::ofstream log;
+    if (!directory.empty()) {
+        log.open(directory/"highway-layout.tsv");
+        log<<"route\taxis\tlane\tend-lane\tfirst\tlast\tturn\tconflict\n";
+    }
+    // When the lake fills the centre, a cheap first crossing can
+    // leave no dry junction for a transverse road. Survey both axes
+    // before choosing the first trunk, including the full joint apron.
+    std::map<std::pair<int,int>,int> fullCost;
+    std::array<std::vector<int>,2> viable;
+    if (count>1 && !basins.empty()) for (int axis : {0,1}) for (int t=1;t<extent-1;++t) {
+        const auto [lo,hi]=map.AxisRange(t);
+        if (hi-lo<16 || 100*std::min(area[t],area.back()-area[t+1])<31*area.back()) continue;
+        const int risk=survey.Conflict({axis,t,lo,hi},lo,hi);
+        fullCost[{axis,t}]=risk;
+        if (risk<10000) viable[axis].push_back(t);
+    }
+    std::map<std::pair<int,int>,bool> dry;
+    const auto junction=[&](Corridor c,int station) {
+        auto [it,fresh]=dry.try_emplace({c.axis ? station : c.lane,c.axis ? c.lane : station});
+        if (fresh) it->second=survey.LevelGround(c.At(station),5);
+        return it->second;
+    };
+    for (int n=0;n<count;++n) {
+        struct Option {
+            Corridor a,b;
+            int turn,cost;
+        };
+        std::optional<Option> best;
+        const int preferred=chosen.empty() ? CoordinateHash(0,0,seed)&1 : chosen.back().axis^1;
+        for (int axis : {preferred,preferred^1}) {
+            std::vector<Corridor> corridors;
+            for (int t=1;t<extent-1;++t) {
+                const auto [lo,hi]=map.AxisRange(t);
+                if (hi-lo<16 || 100*std::min(area[t],area.back()-area[t+1])<31*area.back()) continue;
+                if (std::ranges::any_of(chosen,[&](auto c){
+                    return c.axis==axis && std::abs(c.lane-t)<=30+profile.lanes;
+                })) continue;
+                Corridor c{axis,t,lo,hi};
+                if (!through) {
+                    // Clamp to the real interior of the diamond, even on a small map.
+                    const int length=std::clamp((hi-lo)*(12+density*17/10)/100,9,hi-lo-7);
+                    const int slack=hi-lo-length;
+                    const int pad=std::max(3,slack/4);
+                    const int desired=lo+pad+int(CoordinateHash(axis,t,seed)%(slack-2*pad+1));
+                    // Match dry terminal stations along the same axis. Keep
+                    // the target length when possible, without requiring a
+                    // terminal at a predetermined wet or sloping station.
+                    std::vector<int> stops;
+                    for (int i=lo+3;i<=hi-3;++i)
+                        if (survey.LevelGround(c.At(i),3)) stops.push_back(i);
+                    int penalty=INT_MAX;
+                    for (auto i=stops.begin();i!=stops.end();++i) {
+                        const auto end=std::upper_bound(i+1,stops.end(),*i+length);
+                        if (end==i+1 || end[-1]-*i<9) continue;
+                        const int score=4*(length-end[-1]+*i)+std::abs(*i-desired);
+                        if (score<penalty) {
+                            penalty=score;
+                            c.begin=*i;
+                            c.end=end[-1];
+                        }
+                    }
+                    if (penalty==INT_MAX) continue;
+                    c.terminalCost=penalty;
+                }
+                corridors.push_back(c);
+            }
+            // A continuous axis and two long legs joined on a flat shelf
+            // compete in one selection. No planning or paving is replayed.
+            const auto consider=[&](Corridor a,Corridor b,int turn,int risk) {
+                int cost=10*risk+a.terminalCost+int(CoordinateHash(a.lane,b.lane,seed+n)%90);
+                if (turn>=0) cost+=135+std::abs(a.lane-b.lane);
+                if (axis!=preferred) cost+=n ? 350 : 35;
+                if (!n && !fullCost.empty() && (!crossings(a).empty() || !crossings(b).empty())) {
+                    int room=0;
+                    for (int t : viable[axis^1]) {
+                        if (turn>=0 && std::abs(t-turn)<=30+profile.lanes) continue;
+                        if (junction(turn<0 || t<turn ? a : b,t) && ++room==4) break;
+                    }
+                    // On an expanse of open water there may be no
+                    // place for an orthogonal crossing. Select a trunk
+                    // with two dry shelves for the parallel road now,
+                    // before either bank is occupied by an abutment.
+                    if (!room && turn<0) for (int t : viable[axis]) {
+                        if (std::abs(t-a.lane)<=30+profile.lanes) continue;
+                        const auto [lo,hi]=map.AxisRange(t);
+                        if (commonSpan({axis,t,lo,hi},a)) { room=1; break; }
+                    }
+                    cost+=480*(4-room);
+                }
+                for (auto c : chosen) if (c.axis!=axis) {
+                    if (turn>=0 && std::abs(c.lane-turn)<12) return;
+                    const auto at=(turn<0 || c.lane<turn ? a : b).At(c.lane);
+                    if (!survey.LevelGround(at,5)) return;
+                }
+                if (n && risk>=10000) return;
+                for (const auto& [p,degree] : incidents) {
+                    const int along=axis ? p.x : p.y;
+                    const auto& leg=turn<0 || along<turn ? a : b;
+                    const int gap=std::abs((axis ? p.y : p.x)-leg.lane);
+                    if (along<leg.begin || along>leg.end) continue;
+                    // A deck aligned with the vertex can seal off its
+                    // water arm even when the centre clears the frame.
+                    if (gap<=8 && survey.At(leg.At(along)).waterOwner) cost+=(9-gap)*80;
+                    else if (gap<=6) cost+=(7-gap)*60;
+                }
+                // An orthogonal crossing never competes for this axis.
+                const auto charge=[&](auto key) { if (occupied.contains(key)) cost+=1600; };
+                if (n && !occupied.empty()) {
+                    visit(a,a.begin,turn<0 ? a.end : turn,charge);
+                    if (turn>=0) visit(b,turn,b.end,charge);
+                    // Extra through roads need a shared crossing if both
+                    // parallel reaches would be major lake crossings.
+                    // Leave the transverse axis and minor inlets available.
+                    if (turn<0) for (const auto& host : straight) {
+                        if (host.lane.axis!=axis) continue;
+                        const auto& prior=crossings(host.lane);
+                        for (auto [basin,cut] : crossings(a)) {
+                            const auto it=prior.find(basin);
+                            if (it==prior.end()) continue;
+                            const auto reach=it->second;
+                            if (std::min(cut.last-cut.first,reach.last-reach.first)+3>BridgeSpan::MaximumGroundRows &&
+                                !commonSpan(a,host.lane)) return;
+                        }
+                    }
+                }
+                if (!best || cost<best->cost) best=Option{a,b,turn,cost};
+            };
+            for (auto c : corridors) consider(c,c,-1,fullCost.empty()
+                ? survey.Conflict(c,c.begin,c.end) : fullCost.at({axis,c.lane}));
+            if (!through || (!chosen.empty() && n>1)) continue;
+            // Sweep a handful of interior cross sections and reuse each
+            // leg's contact survey for all possible matching far legs.
+            for (int k : {2,3,4}) {
+                const int turn=extent/2+(k-3)*std::min(map.Width(),map.Height())/4;
+                struct Leg { Corridor c; int first,last; };
+                std::vector<Leg> legs;
+                for (auto c : corridors) if (turn-c.begin>=16 && c.end-turn>=16 && survey.LevelGround(c.At(turn),4))
+                    legs.push_back({c,survey.Conflict(c,c.begin,turn),survey.Conflict(c,turn,c.end)});
+                for (const auto& a : legs) for (const auto& b : legs) {
+                    int delta=std::abs(a.c.lane-b.c.lane);
+                    if (delta<10 || delta>extent/6 || b.c.end-a.c.begin+delta<60) continue;
+                    if (best && 10*(a.first+b.last)+135+delta>=best->cost) continue;
+                    Corridor shelf{axis^1,turn,std::min(a.c.lane,b.c.lane),std::max(a.c.lane,b.c.lane)};
+                    if (std::ranges::any_of(chosen,[&](auto c){
+                        return c.axis==shelf.axis && std::abs(c.lane-turn)<=30+profile.lanes;
+                    })) continue;
+                    consider(a.c,b.c,turn,a.first+b.last+survey.Conflict(shelf,shelf.begin,shelf.end));
+                }
+            }
+        }
+        if (!best) {
+            if (!n && through) throw std::runtime_error("no central highway corridor");
+            break;
+        }
+        const auto [a,b,turn,cost]=*best;
+        PathCurve line(sections_.size(),profile);
+        line.allowSupport_=true;
+        for (int end : {0,1}) {
+            const int facing=(a.axis ? 3 : 0)^(end*2);
+            const auto p=end ? b.At(b.end) : a.At(a.begin);
+            if (through) {
+                line.ends_[end]={p,{p,facing,CliffPort::Center}};
+                line.exits_[end].movable=true;
+            }
+            else {
+                const auto stop=PathEnd::Stop(map,rules.PathFixtures(),profile.family,{p,facing^2,CliffPort::Center},
+                    [&](Point q){return survey.At(q)==survey.At(p);});
+                if (!stop) throw std::runtime_error("missing interior highway terminal");
+                line.ends_[end]=*stop;
+                line.reasons_[end]="low-density";
+            }
+        }
+        line.ReadTerminalLevels(map);
+        if (turn<0) line.guide_=PathCurve::OpenGuide(line.Entry(),line.Exit());
+        else {
+            const auto append=[&](Point p,int){line.guide_.push_back(p);};
+            VisitGridLegs(line.Entry().cell,a.At(turn),bool(a.axis),append);
+            VisitGridLegs(a.At(turn),b.At(turn),!a.axis,append);
+            VisitGridLegs(b.At(turn),line.Exit().cell,bool(a.axis),append);
+            line.guide_.push_back(line.Exit().cell);
+        }
+        if (line.guide_.empty()) throw std::runtime_error("empty highway corridor");
+        if (log.is_open()) log<<line.Id()<<'\t'<<a.axis<<'\t'<<a.lane<<'\t'<<b.lane<<'\t'<<a.begin
+            <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\n';
+        DistrictLink link{n,count,int(line.guide_.size()),line.guide_[line.guide_.size()/2]};
+        for (int i : {0,1}) link.ends[i]={line.ends_[i].terminal,line.ends_[i].socket.facing,CliffPort::Center};
+        districts_.emplace(line.Id(),link);
+        const auto reserve=[&](auto key){ occupied.insert(key); };
+        visit(a,a.begin,turn<0 ? a.end : turn,reserve);
+        if (turn>=0) visit(b,turn,b.end,reserve);
+        else if (through && !crossings(a).empty()) straight.push_back({a,line.Id()});
+        routes_.push_back({{line.Id()}});
+        sections_.push_back(std::move(line));
+        chosen.push_back(a);
+        if (turn>=0) {
+            chosen.push_back(b);
+            chosen.push_back({a.axis^1,turn,std::min(a.lane,b.lane),std::max(a.lane,b.lane)});
+        }
+    }
+    nextNode_=2*routes_.size();
+    // Bind both native T mouths as one edit, before surveying decks.
+    // A common deck must never create duplicate bridge reservations.
+    for (const auto& [guest,id] : straight) for (const auto& [host,other] : straight) {
+        if (other>=id || guest.axis!=host.axis || sharedHighways_.contains(id)
+            || sharedHighways_.contains(other)) continue;
+        const auto junctions=commonSpan(guest,host);
+        if (!junctions) continue;
+        const auto [left,right]=*junctions;
+        const auto [low,high]=std::minmax(guest.lane,host.lane);
+        const std::array limits{host.At(left),host.At(right)};
+        const auto& carrier=Part(other);
+        auto incoming=Part(id);
+        incoming.guide_.clear();
+        auto p=incoming.Entry().cell;
+        for (auto q : {guest.At(left),limits[0],limits[1],guest.At(right),incoming.Exit().cell}) {
+            VisitGridLegs(p,q,true,[&](Point at,int){incoming.guide_.push_back(at);});
+            p=q;
+        }
+        incoming.guide_.push_back(p);
+        // These levels belong only to the two verified dry contacts.
+        for (auto at : limits) grades_[{other,std::size_t(std::ranges::find(carrier.Guide(),at)-carrier.Guide().begin())}]=map.Level(at);
+        auto original=carrier,logical=incoming;
+        std::swap(Part(id),incoming);
+        auto edit=ShareSection(map,carrier,Part(id),limits,rules.PathFixtures());
+        grades_.clear();
+        if (!edit.applied) { std::swap(Part(id),incoming); continue; }
+        changes_.push_back(std::move(edit));
+        sharedHighways_.emplace(other,std::move(original));
+        sharedHighways_.emplace(id,std::move(logical));
+        for (auto i : {left,right}) chosen.push_back({host.axis^1,i,low,high});
+    }
+}
+}

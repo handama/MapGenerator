@@ -168,6 +168,10 @@ bool FitBanks(BridgeSpan& span,const MapDomain& map,const PathSurface& surface,i
             end=side ? end+step : end-step;
         }
     }
+    if (!span.elevated && span.paved && !span.ValidExtent()) {
+        if (conflict) *conflict="ground deck exceeds its available span at "+Location(span.first);
+        return false;
+    }
     for (int i=span.StartRow(); i<=span.EndRow(); ++i) for (int lane=-1; lane<=1; ++lane) {
         const auto p=span.At(i,lane);
         if (span.exitSide>=0 && i>=span.DeckFirst() && i<span.DeckPast() && lane && !map.Contains(p)) continue;
@@ -318,7 +322,7 @@ std::optional<PathBridge> PathBridges::Propose(const MapDomain& map,const PathSu
     if (elevated) {
         axis.SetHead(enter.from!=a,enter.toOwner!=0);
         axis.SetHead(leave.to!=a,leave.fromOwner!=0);
-        if (!axis.ValidExtent()
+        if (!axis.PlanPiers(map,surface,section,rules)
             || leave.station-enter.station+1!=static_cast<std::size_t>(axis.Length())
             || std::min(enter.to,leave.from)!=axis.At(1)) {
             if (conflict) *conflict="invalid elevated span to "+Location(b)+" length="+std::to_string(axis.Length());
@@ -358,8 +362,10 @@ bool BridgeSpan::ValidExtent() const
 {
     if (!(first<last) || (!AlongX() && first.x!=last.x)) return false;
     const int length=DeckPast()-DeckFirst();
+    if (!elevated) return piers.empty() && length>=(exitSide>=0 ? 2 : 3)
+        && (!paved || length<=MaximumGroundRows);
+    if (exitSide<0 && !piers.empty()) return false;
     if (exitSide>=0) {
-        if (!elevated) return piers.empty() && length>=2;
         if (!paved || length<=0) return false;
         int start=DeckFirst();
         for (int row : piers) {
@@ -368,8 +374,7 @@ bool BridgeSpan::ValidExtent() const
         }
         return start<DeckPast() && DeckPast()-start<=MapGenWoodBridges::MaxOverlayCells;
     }
-    if (!piers.empty()) return false;
-    return elevated ? length>0 && Length()<=BridgeSpan::MaximumHighLength : Length()>1;
+    return length>0 && Length()<=MaximumHighLength;
 }
 
 FixedTerrainPiece BridgeSpan::Pier(const CliffRules& rules,int row) const
@@ -424,29 +429,51 @@ BridgeSpan BridgeSpan::FromPath(const PathCurve& path,int at,const MapDomain& ma
 bool BridgeSpan::PlanPiers(const MapDomain& map,const PathSurface& surface,const PathCurve& section,
     const CliffRules& rules,const FixedSpace* reserved)
 {
-    if (exitSide<0 || !elevated) return ValidExtent();
+    if (!elevated || !paved || exitSide<0) return ValidExtent();
     piers.clear();
     // The reference uses nine overlay rows between intact raised rows.
     // Only whole native supports fit. The last overlay runs to the rim.
     constexpr int pitch=10;
     const auto& intent=section.Intervals();
     const auto line=section.Guide();
-    for (int distance=HeadDepth-1+pitch; distance<Length(); distance+=pitch) {
-        const int row=exitSide ? distance : Length()-distance;
+    const auto fits=[&](int row) {
+        // The low row exposed by either abutment must remain legible
+        // independently of the next pier, including its wet toe.
+        if (row<=DeckFirst()+!Open(0) || row+1+!Open(Length())>=DeckPast()) return false;
         const auto piece=Pier(rules,row);
-        if (!reserved && intent.Size()==int(line.size())) {
-            const auto it=std::ranges::find(line,At(row));
-            if (it==line.end() || !intent.Piers().contains(int(it-line.begin()))) continue;
-        }
         FixedSpace space;
         if (piece.frames.empty() || !std::ranges::all_of(piece.frames,[&](const RampFrame& frame) {
             const auto at=piece.origin+frame.offset;
             space.Occupy(at);
             return map.Contains(at) && surface(at).waterOwner && surface(at).level==Floor()
                 && std::ranges::find(section.Excluded(),at)==section.Excluded().end();
-        })) continue;
-        if (reserved && (!reserved->Fits(space) || !reserved->AllowsApproaches(space))) continue;
-        piers.push_back(row);
+        })) return false;
+        return !reserved || (reserved->Fits(space) && reserved->AllowsApproaches(space));
+    };
+    if (!reserved && section.AllowsSupport() && intent.Size()==int(line.size())) {
+        // Downstream validation consumes the exact previously seated rows.
+        for (int station : intent.Piers()) {
+            const auto p=line[station];
+            const int row=AlongX() ? p.x-first.x : p.y-first.y;
+            if (row<=0 || row>=Length() || At(row)!=p) continue;
+            if (!fits(row)) return false;
+            piers.push_back(row);
+        }
+    } else {
+        // Project the regular pitch onto full-width water. A single sweep
+        // of the physical rows leaves narrow lips and retained cuts free.
+        const bool reversed=exitSide==0;
+        int prior=HeadDepth-1;
+        for (int distance=prior+pitch; distance<Length(); distance+=pitch) {
+            int best=-1;
+            for (int d=std::max(prior+4,distance-pitch/2); d<=std::min(Length()-1,distance+pitch/2); ++d) {
+                const int row=reversed ? Length()-d : d;
+                if ((best<0 || std::abs(d-distance)<std::abs(best-distance)) && fits(row)) best=d;
+            }
+            if (best<0) continue;
+            piers.push_back(reversed ? Length()-best : best);
+            prior=best;
+        }
     }
     std::ranges::sort(piers);
     return ValidExtent();
@@ -490,7 +517,7 @@ void PathBridge::FitApproaches(const PathCurve& part,const CliffRules& rules,con
     const auto mouth=span.Open(0) ? span.last : span.first;
     const auto offset=mouth-span.first-passage.ports.front().seam.cell;
     const auto extend=[&](int side,bool needsSpace) {
-        if (span.exitSide==side) return false;
+        if (span.exitSide==side || (span.paved && span.Length()+1>=BridgeSpan::MaximumGroundRows)) return false;
         const auto row=side ? span.Length() : 0;
         const auto dir=side ? 1 : -1;
         const auto out=span.At(dir)-span.first;
@@ -1006,6 +1033,10 @@ bool WaterBelow(const MapDomain& domain,const CliffRules& rules,std::span<const 
     if (rules.IsFlatGround(cell.tile,cell.subTile)) return false;
     const auto* shape=rules.DecodeShape(cell.tile);
     if (elevated && shape && CliffRules::Material(shape->family)) return false;
+    if (elevated) if (const auto* joint=rules.DecodeFixture(cell.tile); joint && joint->ports.size()>=3) {
+        const auto frame=std::ranges::find(joint->frames,cell.subTile,&CliffFrame::subTile);
+        if (frame!=joint->frames.end() && !frame->slope && !frame->elevation) return false;
+    }
     if (shape && shape->family==BoundaryFamily::Shore) {
         const auto f=std::ranges::find(shape->frames,cell.subTile,&CliffFrame::subTile);
         if (f!=shape->frames.end() && !f->slope) return WetShoreFrame(*f);
@@ -1342,14 +1373,22 @@ struct HighwayGroup {
         TravelStage stage,std::ostream* log,std::ostream* benefit,bool survey) const
     {
         const auto [start,finish]=route.goals;
-        const auto actual=graph.Measure(start,finish);
+        const auto connected=graph.Components();
+        // The planning graph is undirected. With no distance report
+        // requested its component labels also answer the remote query.
+        const auto sameRegion=[&]() {
+            if (!graph.Domain().Contains(start) || !graph.Domain().Contains(finish)) return false;
+            const auto id=connected.label[graph.Index(start)];
+            return id && id==connected.label[graph.Index(finish)];
+        };
+        const bool measure=log || !PlanningTravel(stage);
+        const auto actual=measure ? graph.Measure(start,finish) : Trip{};
         // Remote route goals can lie on a tread or beyond a playable
         // approach. In geometry mode measure them for the report, while
         // still checking the actual transit and every gate of the group.
-        const bool remote=actual.status==Status::Reached;
+        const bool remote=measure ? actual.status==Status::Reached : sameRegion();
         const bool advisory=stage==TravelStage::PlanningAdvisory || stage==TravelStage::AsBuiltAdvisory;
         if (!remote && !advisory) return "unreachable bridge route at "+Location(start);
-        const auto connected=graph.Components();
         const auto region=connected.label[graph.Index(advisory ? gates.front() : start)];
         if (!region) return "blocked bridge landing at "+Location(gates.front());
         for (const auto at : gates)
@@ -1361,15 +1400,23 @@ struct HighwayGroup {
         if (!distant) {
             auto baseline=terrain;
             for (const auto* span : other) span->Attach(baseline);
-            const auto previous=baseline.Components();
-            std::set<std::size_t> origins;
-            for (const auto at : gates) {
-                const auto id=previous.label[baseline.Index(at)];
-                if (!id) return "blocked bridge landing at "+Location(at);
-                origins.insert(id);
-            }
-            joined=static_cast<int>(origins.size())-1;
             before=baseline.Measure(a,b);
+            if (gates.size()==2) {
+                // For a single span these are exactly the two endpoints
+                // measured above. Only a relay can have additional regions.
+                if (before->status==Status::Blocked)
+                    return "blocked bridge landing at "+Location(baseline.Level(baseline.Index(a))==MapDomain::Outside ? a : b);
+                joined=before->status==Status::Disconnected;
+            } else {
+                const auto previous=baseline.Components();
+                std::set<std::size_t> origins;
+                for (const auto at : gates) {
+                    const auto id=previous.label[baseline.Index(at)];
+                    if (!id) return "blocked bridge landing at "+Location(at);
+                    origins.insert(id);
+                }
+                joined=static_cast<int>(origins.size())-1;
+            }
             after=graph.Measure(a,b);
             if (after->status!=Status::Reached || (before->status!=Status::Disconnected && before->status!=Status::Reached))
                 return "unreachable bridge route at "+Location(a);
@@ -1412,7 +1459,7 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
     };
     if (!local(span)) {
         for (auto gate : {first,last})
-            if (domain.InsideLocalSize(gate,span.level) && terrain.Level(domain.Index(gate))!=span.level)
+            if (domain.InsideLocalSize(gate,span.level) && terrain.Level(int(domain.Index(gate)))!=span.level)
                 return "blocked exit approach at "+Location(gate);
         if (log) RecordTravel(*log,std::to_string(bridge.node),span.Open(0) ? span.first : first,
             span.Open(span.Length()) ? span.last : last,{},{},span.exitSide>=0 ? "exit" : "outside-local");

@@ -240,7 +240,7 @@ def probe_cli(args,lake=False):
     return instrumented_cli(args.out/('probe-lake' if lake else 'probe'),args.cli,'Main.cpp',source)
 
 
-def replay(args,reference,cmd,name,*,reserved=(),blocked=(),later=(),wrong=False,lines=None,error=None,count=None):
+def replay(args,reference,cmd,name,*,reserved=(),blocked=(),later=(),wrong=False,lines=None,error=None,count=None,unrepairable=False):
     d = args.out/name
     d.mkdir(parents=True)
     if (reference.parent/'lake.txt').exists():
@@ -257,8 +257,14 @@ def replay(args,reference,cmd,name,*,reserved=(),blocked=(),later=(),wrong=False
     x = run([*cmd,'--stages',d,'--out',d/'map.yrm'])
     (d/'generate.log').write_text(x.stdout,encoding='utf8')
     for f in ('confirmed-ground-bridges.tsv','confirmed-repair-ends.tsv','bridge-stamps.tsv','roads.state',
-              'path-owners.tsv','ground-travel.tsv'):
+              'path-owners.tsv'):
         require((d/f).read_bytes()==(reference/f).read_bytes(),name+' disturbed traffic '+f)
+    if unrepairable:
+        require(x.returncode and 'failed stage=place-bridge-huts reason=no accessible repair hut' in x.stdout
+                and not (d/'map.yrm').exists(), name+': '+x.stdout)
+        require(sum(r['result']=='placed' for r in table(d/'repair-huts.tsv'))==count, 'wrong served ends')
+        return d
+    require((d/'ground-travel.tsv').read_bytes()==(reference/'ground-travel.tsv').read_bytes(),name+' changed travel')
     if error:
         require(x.returncode and 'failed stage=readback-yrm reason='+error in x.stdout
                 and not (d/'map.yrm').exists(),name+': '+x.stdout)
@@ -279,7 +285,7 @@ def rejected_buildings(args):
     mid = sum(int(r['x']) for r in ends)//2
     all_sites = {b.position(r) for r in table(d/'repair-sites.tsv')}
     replay(args,d,cmd,'single',reserved={p for p in all_sites if p[0]<mid},count=1)
-    replay(args,d,cmd,'empty',reserved=all_sites,count=0)
+    replay(args,d,cmd,'empty',reserved=all_sites,count=0,unrepairable=True)
     first,second = (d/'map.yrm').read_text(encoding='ascii').split('[Structures]')[1].strip().splitlines()
     _,data = first.split('=')
     x,y = b.position(huts[0])
@@ -320,7 +326,7 @@ def nearby(args,cli):
     # shared approach. The algorithm must decide which bank can be served.
     outside = {(a,b) for a,b in all_sites if b!=mid or not x<=a<=u}
     fence = {(x-1,mid),(x,mid-1),(x,mid+1)}
-    conflict = replay(args,d,cmd,'conflict',reserved=outside,blocked=fence,count=1)
+    conflict = replay(args,d,cmd,'conflict',reserved=outside,blocked=fence,count=1,unrepairable=True)
     available = [r for r in table(conflict/'repair-sites.tsv') if r['result']=='available']
     require(len(available)==2 and len({r['end-y'] for r in available})==2,'not independently buildable')
     choices = [r for r in table(conflict/'repair-options.tsv') if r['served']=='1']
@@ -329,7 +335,7 @@ def nearby(args,cli):
     require(sorted(r['result'] for r in table(conflict/'repair-huts.tsv'))==
             ['conflict','no-site','no-site','placed'],'both blocked or both placed')
     replay(args,d,cmd,'reopened',reserved=outside,blocked=fence-{(x,mid-1)},count=2)
-    limited = replay(args,d,cmd,'one-site',reserved=outside,blocked={(x,mid)},count=1)
+    limited = replay(args,d,cmd,'one-site',reserved=outside,blocked={(x,mid)},count=1,unrepairable=True)
     require(sum(r['result']=='available' for r in table(limited/'repair-sites.tsv'))==1,'not a single legal site')
     replay(args,d,cmd,'blocked-readback',reserved=outside,later=fence,
            error='blocked repair access')

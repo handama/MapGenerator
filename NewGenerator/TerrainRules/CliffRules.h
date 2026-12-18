@@ -295,6 +295,7 @@ public:
     const CliffShape& Shape(std::size_t index) const { return shapes_.at(index); }
     const std::vector<std::size_t>& WindowAnchors(BoundaryFamily family) const { return windowAnchors_[static_cast<int>(family)]; }
     const std::vector<RampShape>& Ramps(int outward) const { return ramps_[outward]; }
+    const RampShape* TrailGrade(const RampShape& slope,int outward) const;
     const RampShape& PathRamp(BoundaryFamily family,int outward) const;
     const RampWing& Wing(CliffPort port) const { return wings_[PortIndex(port)]; }
     int TreadTile(int slope) const { return slope ? treadBase_+slope-1 : 0; }

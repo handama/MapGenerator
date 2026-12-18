@@ -13,7 +13,7 @@ namespace NewGenerator
 {
 LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const RampPlacement> ramps)
     : domain_(domain),neighbors_(static_cast<std::size_t>(domain.Extent())*domain.Extent()),
-      crossings_(neighbors_.size())
+      crossings_(neighbors_.size(),-1)
 {
     for (int y=0; y<domain_.Extent(); ++y) for (int x=0; x<domain_.Extent(); ++x) {
         const Point at{x,y};
@@ -104,7 +104,7 @@ LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const Contact> 
             if (b.level==MapDomain::Outside || b.sourceOnly) { j=-1; continue; }
             if (!a.slope && !b.slope) continue;
             if (RampEdge(a.level,a.slope,dir)==RampEdge(b.level,b.slope,dir^2))
-                crossings_[i].push_back({j,1,a.level,b.level});
+                AddLink(i,{j,1,a.level,b.level});
             j=-1;
         }
     }
@@ -133,8 +133,9 @@ void LocalWalkGraph::Connect(Point from,int fromLevel,Point to,int toLevel,int l
 {
     if (from==to) return;
     const int a=Index(from),b=Index(to);
-    crossings_[a].push_back({b,length,fromLevel,toLevel});
-    crossings_[b].push_back({a,length,toLevel,fromLevel});
+    gridMetric_&=length>=std::abs(from.x-to.x)+std::abs(from.y-to.y);
+    AddLink(a,{b,length,fromLevel,toLevel});
+    AddLink(b,{a,length,toLevel,fromLevel});
 }
 
 void LocalWalkGraph::RestrictToAxis(std::vector<Point> deck,int level,bool alongX)
@@ -179,23 +180,50 @@ int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point
         std::ranges::fill(reached_,0);
         ++traversal_;
     }
-    using Visit=std::pair<int,int>;
+    // When every crossing costs at least its L1 displacement, that
+    // distance is a consistent lower bound. Keep trace tie order intact.
+    // Trail endpoints query the entire existing network. Index its
+    // playable cells once instead of scanning every road per vertex.
+    std::vector<bool> destinations;
+    if (goals.size()>8) {
+        destinations.resize(Size());
+        for (auto p : goals) if (domain_.Contains(p)) destinations[Index(p)]=true;
+    }
+    const bool directed=gridMetric_ && goals.size()==1 && !trace;
+    const int extent=domain_.Extent();
+    const auto bound=[&](int at) {
+        return directed ? std::abs(at%extent-goals[0].x)+std::abs(at/extent-goals[0].y) : 0;
+    };
+    // A settled cell already has an open arrival. Carry that contact
+    // with the queue entry and only query the regional curves when an
+    // edge could improve the label. The graph is immutable during a trip.
+    struct Visit {
+        int estimate,remaining,at,level;
+        auto operator<=>(const Visit&) const = default;
+    };
     std::priority_queue<Visit,std::vector<Visit>,std::greater<>> queue;
-    const auto visit=[&](int at,int distance,int parent) {
-        if ((limit>=0 && distance>limit) || std::ranges::find(blocked,at)!=blocked.end()) return;
+    const auto visit=[&](Step step,int distance,int parent,int from) {
+        const int at=step.peer;
         if (reached_[at]==traversal_ && distances_[at]<=distance) return;
+        const int remaining=bound(at);
+        const int estimate=distance+remaining;
+        if ((limit>=0 && estimate>limit) || std::ranges::find(blocked,at)!=blocked.end()) return;
+        const int level=Level(at);
+        if (parent<0 ? level==MapDomain::Outside : !step.Open(from,level)) return;
         reached_[at]=traversal_;
         distances_[at]=distance;
         if (trace) parents_[at]=parent;
-        queue.emplace(distance,at);
+        queue.push({estimate,remaining,at,level});
     };
     for (const auto start : starts)
-        if (domain_.Contains(start) && Level(Index(start))!=MapDomain::Outside) visit(Index(start),0,-1);
+        if (domain_.Contains(start)) visit({Index(start)},0,-1,MapDomain::Outside);
     while (!queue.empty()) {
-        const auto [distance,at]=queue.top();
+        const auto [estimate,remaining,at,level]=queue.top();
         queue.pop();
-        if (distance!=distances_[at]) continue;
-        if (std::ranges::any_of(goals,[&](Point goal) { return domain_.Contains(goal) && Index(goal)==at; })) {
+        const int distance=distances_[at];
+        if (estimate!=distance+remaining) continue;
+        if (!destinations.empty() ? destinations[at] :
+            std::ranges::any_of(goals,[&](Point goal) { return domain_.Contains(goal) && Index(goal)==at; })) {
             if (trace) {
                 for (int p=at; p>=0; p=parents_[p]) trace->push_back(p);
                 std::ranges::reverse(*trace);
@@ -203,7 +231,7 @@ int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point
             return distance;
         }
         if (distance==limit) continue;
-        VisitOpenSteps(at,[&](Step step) { visit(step.peer,distance+step.length,at); return false; });
+        VisitSteps(at,[&](Step step) { visit(step,distance+step.length,at,level); return false; });
     }
     return -1;
 }
@@ -291,19 +319,28 @@ LocalWalkGraph::Regions LocalWalkGraph::Components() const
     Regions result;
     auto& label=result.label;
     label.resize(Size());
-    std::vector<int> queue;
+    // A labelled neighbour is already accounted for. Carry the
+    // actual contact in the frontier so a connected plain needs one
+    // curve query per new vertex, independent of its degree.
+    std::vector<std::pair<int,int>> queue;
     for (int at=0; at<static_cast<int>(Size()); ++at) {
-        if (Level(at)==MapDomain::Outside || label[at]) continue;
+        if (label[at]) continue;
+        const int first=Level(at);
+        if (first==MapDomain::Outside) continue;
         label[at]=result.flats.size()+1;
-        queue.assign(1,at);
-        for (std::size_t i=0; i<queue.size(); ++i)
-            VisitOpenSteps(queue[i],[&](LocalWalkGraph::Step step) {
-                if (!label[step.peer]) {
+        queue.assign(1,{at,first});
+        for (std::size_t i=0; i<queue.size(); ++i) {
+            const auto [cell,from]=queue[i];
+            VisitSteps(cell,[&](LocalWalkGraph::Step step) {
+                if (label[step.peer]) return false;
+                const int to=Level(step.peer);
+                if (step.Open(from,to)) {
                     label[step.peer]=label[at];
-                    queue.push_back(step.peer);
+                    queue.emplace_back(step.peer,to);
                 }
                 return false;
             });
+        }
         result.flats.emplace_back(at,queue.size());
     }
     return result;

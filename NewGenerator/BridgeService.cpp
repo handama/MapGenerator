@@ -6,6 +6,7 @@
 #include "../MapGenerator/MapGenConnectionAudit.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 
 namespace NewGenerator
@@ -40,27 +41,14 @@ int RepairEnd::DistanceSquared(Point p) const
 
 namespace
 {
-// Service belongs to the entire physical crossing, including both aprons.
-// Apply the same rule to the plan, the allocation and the decoded deck.
-bool Serviceable(const MapDomain& map,const CliffRules& rules,const BridgeSpan& span)
-{
-    if (span.exitSide>=0) return false;
-    for (int row=span.StartRow(); row<=span.EndRow(); ++row) for (int lane=-1; lane<=1; ++lane)
-        if (!map.InsideLocalSize(span.At(row,lane),span.level)) return false;
-    if (span.elevated) for (int row : {0,span.Length()}) {
-        const auto head=span.Head(rules,row);
-        for (const auto& frame : head.frames)
-            if (!map.InsideLocalSize(head.origin+frame.offset,head.datum+frame.elevation,frame.slope)) return false;
-    }
-    return true;
-}
-
-std::vector<RepairEnd> PhysicalEnds(const MapDomain& map,const CliffRules& rules,std::span<const BridgeSpan> spans)
+// A closed bridge can graze the playable margin. The actual site
+// and its wheel route must be local, not every lane at the far end.
+std::vector<RepairEnd> PhysicalEnds(std::span<const BridgeSpan> spans)
 {
     std::vector<RepairEnd> ends;
     for (int i=0; i<int(spans.size()); ++i) {
         const auto& span=spans[i];
-        if (!Serviceable(map,rules,span)) continue;
+        if (span.exitSide>=0) continue;
         for (int row : {0,span.Length()})
             ends.push_back({span.Landing(row),span.elevated,i,row!=0});
     }
@@ -140,7 +128,7 @@ struct Ground {
 
 BridgeService::BridgeService(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     std::span<const BridgeSpan> spans,const ServiceSpace& space,const std::filesystem::path& log)
-    : ends_(PhysicalEnds(domain,rules,spans)),sites_(ends_.size()),wheels_(Ground{domain,rules,cells,space}.Wheels(ends_))
+    : ends_(PhysicalEnds(spans)),sites_(ends_.size()),wheels_(Ground{domain,rules,cells,space}.Wheels(ends_))
 {
     std::ofstream out;
     if (!log.empty()) {
@@ -195,6 +183,124 @@ int Served(const Layout& layout)
     return static_cast<int>(std::ranges::count(layout,false,&ServiceWalk::required));
 }
 
+int SeparationSquared(Point a,Point b)
+{
+    const auto d=a-b;
+    return d.x*d.x+d.y*d.y;
+}
+
+// Physical ends occur in pairs. Cover every repairable span first, then
+// compare the legal placements in the order of §21. All terms are additive.
+struct ServiceCost {
+    int uncovered=0,unserved=0;
+    std::int64_t shortfall=0;
+    int close=0,crowding=0,central=0,mirror=0;
+    std::int64_t lane=0,steps=0;
+    std::uint64_t tie=0;
+    auto operator<=>(const ServiceCost&) const = default;
+};
+
+struct Assignment {
+    ServiceCost cost;
+    std::vector<int> choices;
+    std::vector<const ServiceWalk*> huts;
+
+    void Add(const ServiceWalk& w,std::span<const RepairEnd> ends,bool nearby,std::uint32_t seed)
+    {
+        const auto& end=ends[w.end];
+        const auto c=end.Center(),p=w.target;
+        --cost.unserved;
+        if (!huts[w.end^1]) --cost.uncovered;
+        cost.tie+=CoordinateHash(p.x,p.y,CoordinateHash(c.x,c.y,seed));
+        if (nearby) {
+            const double own=std::sqrt(end.DistanceSquared(p));
+            double margin=1;
+            for (const auto& other : ends) if (&other!=&end && other.bank.z==end.bank.z)
+                margin=std::min(margin,std::sqrt(other.DistanceSquared(p))-own);
+            cost.shortfall+=std::llround((1-margin)*1e6);
+            const auto lane=std::ranges::min(end.Lanes(),{},[&](Point a) { return SeparationSquared(p,a); });
+            cost.lane+=std::llround(std::sqrt(SeparationSquared(p,lane))*1e6);
+            cost.steps+=w.trace.size()-1;
+        }
+        for (auto other : huts) if (other) {
+            if (other->end==(w.end^1)) {
+                const auto a=p-c,b=other->target-ends[other->end].Center();
+                if (a+b==Point{}) --cost.central;
+                else if (end.Outward().x ? a==Point{-b.x,b.y} : a==Point{b.x,-b.y}) --cost.mirror;
+            }
+            if (nearby) {
+                const int d2=SeparationSquared(p,other->target);
+                cost.close+=d2<25;
+                if (d2<64) cost.crowding+=(64-d2)*(64-d2);
+            }
+        }
+        huts[w.end]=&w;
+    }
+};
+
+std::vector<int> ChooseServiceLayouts(const std::vector<ServiceGroup>& groups,std::span<const RepairEnd> ends,
+    const std::vector<std::vector<ServiceSite>>& sites,std::uint32_t seed)
+{
+    // A span couples its two banks even when they are far apart. Other
+    // spans interact only through nearby sites. Ownership is already fixed.
+    const int count=static_cast<int>(groups.size());
+    std::vector<int> owner(ends.size());
+    std::vector<bool> nearby(ends.size()/2);
+    std::vector<std::set<int>> edges(count);
+    for (int i=0; i<count; ++i) for (int e : groups[i].ends) owner[e]=i;
+    for (int i=0; i<int(ends.size()); ++i) for (int j=0; j<i; ++j) {
+        if (i/2!=j/2) {
+            const bool adjacent=std::ranges::any_of(sites[i],[&](const auto& a) {
+                return a.visible && std::ranges::any_of(sites[j],[&](const auto& b) {
+                    return b.visible && SeparationSquared(a.at,b.at)<64;
+                });
+            });
+            if (adjacent || SeparationSquared(ends[i].Center(),ends[j].Center())<64)
+                nearby[i/2]=nearby[j/2]=true;
+            if (!adjacent) continue;
+        }
+        if (owner[i]==owner[j]) continue;
+        edges[owner[i]].insert(owner[j]);
+        edges[owner[j]].insert(owner[i]);
+    }
+
+    // Keep only the best prefix for each set of choices still visible to
+    // future banks. A chain of spans needs only its open bank as state.
+    using Key=std::vector<int>;
+    std::map<Key,Assignment> states;
+    auto& initial=states[{}];
+    initial.choices.resize(count,-1);
+    initial.huts.resize(ends.size());
+    std::vector<bool> done(count);
+    for (int step=0; step<count; ++step) {
+        int next=-1;
+        std::pair<int,int> best;
+        for (int i=0; i<count; ++i) if (!done[i]) {
+            const int past=static_cast<int>(std::ranges::count_if(edges[i],[&](int j) { return done[j]; }));
+            const std::pair rank{-past,int(edges[i].size())-past};
+            if (next<0 || rank<best) { next=i; best=rank; }
+        }
+        done[next]=true;
+        std::vector<int> open;
+        for (int i=0; i<count; ++i)
+            if (done[i] && std::ranges::any_of(edges[i],[&](int j) { return !done[j]; })) open.push_back(i);
+        const auto& options=groups[next].alternatives;
+        if (options.empty()) throw std::logic_error("lost empty service alternative");
+        std::map<Key,Assignment> extended;
+        for (const auto& [key,state] : states) for (int i=0; i<int(options.size()); ++i) {
+            auto candidate=state;
+            candidate.choices[next]=i;
+            for (const auto& w : options[i]) if (!w.required) candidate.Add(w,ends,nearby[w.end/2],seed);
+            Key boundary;
+            for (int j : open) boundary.push_back(candidate.choices[j]);
+            auto [it,first]=extended.try_emplace(std::move(boundary),std::move(candidate));
+            if (!first && candidate.cost<it->second.cost) it->second=std::move(candidate);
+        }
+        states.swap(extended);
+    }
+    return states.begin()->second.choices;
+}
+
 void WriteWalk(std::ostream& out,const std::vector<int>& trace,int width)
 {
     for (int i : trace) out<<i%width<<','<<i/width<<' ';
@@ -202,7 +308,7 @@ void WriteWalk(std::ostream& out,const std::vector<int>& trace,int width)
 }
 
 std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& bridges,std::span<const int> walkable,
-    std::span<const RampPlacement> ramps,const std::filesystem::path& directory)
+    std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed)
 {
     const auto& map=wheels_.Domain();
     const auto reach=[&](ServiceWalk& walk,const std::vector<int>& blocked) {
@@ -221,7 +327,7 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
         ServiceGroup group{{i},{}};
         for (const auto& site : sites_[i]) if (site.visible)
             group.alternatives.push_back({{i,site.at,false,site.walk}});
-        group.alternatives.emplace_back(); // A valid bridge never needs a building.
+        group.alternatives.emplace_back(); // A single bank may lack a legal site.
         groups.push_back(std::move(group));
         if (const auto& stop=bridges.spans[ends_[i].spanIndex].nearby[ends_[i].side]) {
             ServiceWalk access{i,stop->terminal,true,{}};
@@ -284,6 +390,7 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
         if (done) break;
     }
 
+    const auto picked=ChooseServiceLayouts(groups,ends_,sites_,seed);
     std::ofstream choices,selected;
     if (!directory.empty()) {
         choices.exceptions(std::ios::failbit|std::ios::badbit);
@@ -297,7 +404,6 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
     for (std::size_t id=0; id<groups.size(); ++id) {
         const auto& group=groups[id];
         const auto& options=group.alternatives;
-        if (options.empty()) throw std::logic_error("lost empty service alternative");
         if (choices.is_open()) for (std::size_t j=0; j<options.size(); ++j) {
             choices<<id<<'\t'<<j<<'\t'<<Served(options[j])<<'\t';
             for (const auto& w : options[j]) {
@@ -306,7 +412,7 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
             }
             choices<<'\n';
         }
-        const auto& best=*std::ranges::max_element(options,{},Served);
+        const auto& best=options[picked[id]];
         for (int i : group.ends) {
             const auto& end=ends_[i];
             const auto c=end.Center();
@@ -361,14 +467,14 @@ void BridgeService::VerifyRepairHuts(std::span<const Point> buildings,std::span<
         throw std::runtime_error("missing repair hut"+location(hut.at));
 }
 
-void SaveRepairEnds(const MapDomain& map,const CliffRules& rules,const PathBridges& bridges,const std::filesystem::path& file)
+void SaveRepairEnds(const MapDomain&,const CliffRules&,const PathBridges& bridges,const std::filesystem::path& file)
 {
     std::ofstream out(file);
     out.exceptions(std::ios::failbit|std::ios::badbit);
     out<<"node\tx\ty\tlevel\tbank-x\tbank-y\televated\n";
     for (const auto& bridge : bridges.spans) {
         const auto& span=bridge.span;
-        if (!Serviceable(map,rules,span)) continue;
+        if (span.exitSide>=0) continue;
         for (int i : {0,span.Length()}) {
             const RepairEnd end{span.Landing(i),span.elevated};
             const auto c=end.Center();

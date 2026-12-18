@@ -37,7 +37,9 @@ CurveArrangement::CurveArrangement(const MapDomain& domain,std::span<const Conto
         for (auto e : curve.Edges()) {
             const auto h=Add(e);
             auto& side=sides_[h];
-            if (side.curve!=none) throw std::logic_error("duplicate directed guide edge");
+            if (side.curve!=none) throw std::logic_error("duplicate directed guide edge at ("+
+                std::to_string(e.high.x)+","+std::to_string(e.high.y)+") on curves "+
+                std::to_string(side.curve)+" and "+std::to_string(paths_.size()-1));
             side.curve=paths_.size()-1;
             side.station=path.size();
             path.push_back(h);
@@ -390,16 +392,21 @@ CurveArrangement::Id CurveArrangement::Containing(Point p) const
     return it!=sections_.end() && it->span.y==p.y && it->span.first<=p.x ? it->face : 0;
 }
 
-static RimEdge CrossStep(RimEdge e)
-{
-    return {e.Start(),(e.outward+1)%4};
-}
-
 CurveArrangement CurveArrangement::Barriers(const MapDomain& domain,const std::set<Point>& vertices)
 {
+    // Only face membership is needed for a mobile contact. Sweep the
+    // dual cuts into intervals directly, without materializing twins,
+    // incident sockets and closed cycles for every projected fixture.
     CurveArrangement dual;
+    struct Scan { std::vector<int> split,blockedAbove; };
+    std::map<int,Scan> rows;
+    const auto block=[&](RimEdge edge) {
+        const auto a=edge.Start(),b=edge.End();
+        if (a.y==b.y) rows[a.y].split.push_back(std::max(a.x,b.x));
+        else rows[std::max(a.y,b.y)].blockedAbove.push_back(a.x);
+    };
     const auto add=[&](Point p) {
-        for (int d=0; d<4; ++d) dual.Add(CrossStep({p,d}));
+        for (int d=0; d<4; ++d) block({p,d});
     };
     domain.fixtures.Obstacles().VisitBlocked(add);
     for (auto [p,level] : domain.fixtures.Strips().Cells()) add(p);
@@ -413,7 +420,7 @@ CurveArrangement CurveArrangement::Barriers(const MapDomain& domain,const std::s
         const auto span=[&](Point p) {
             for (int d=0; d<2; ++d) {
                 const RimEdge edge{p,d};
-                if (object.HoldsTier(edge.Low())) dual.Add(CrossStep(edge));
+                if (object.HoldsTier(edge.Low())) block(edge);
             }
         };
         for (auto p : object.overlays) span(p);
@@ -424,9 +431,61 @@ CurveArrangement CurveArrangement::Barriers(const MapDomain& domain,const std::s
     for (auto v : vertices) for (int d=0; d<4; ++d) {
         RimEdge step{{},d};
         step.high=v-step.Start();
-        dual.Add(CrossStep(step));
+        block(step);
     }
-    dual.Close();
+    std::vector<Id> parent{0};
+    const auto root=[&](Id i) {
+        while (parent[i]!=i) i=parent[i]=parent[parent[i]];
+        return i;
+    };
+    const auto join=[&](Id a,Id b) {
+        a=root(a);
+        b=root(b);
+        parent[std::max(a,b)]=std::min(a,b);
+    };
+    auto& sections=dual.sections_;
+    Id previous=0;
+    const auto sweep=[&](int y,Scan& row) {
+        std::ranges::sort(row.split);
+        std::ranges::sort(row.blockedAbove);
+        const auto first=sections.size();
+        int x=std::numeric_limits<int>::min();
+        for (int past : row.split) {
+            if (past==x) continue;
+            const Id id=x==std::numeric_limits<int>::min() ? 0 : parent.size();
+            if (id) parent.push_back(id);
+            sections.push_back({{y,x,past},id});
+            x=past;
+        }
+        sections.push_back({{y,x,std::numeric_limits<int>::max()},0});
+        // Consecutive intervals share a face if any step between
+        // them is unobstructed. Multiple claims may block one step.
+        std::size_t k=0;
+        for (Id a=previous,b=first; a<first && b<sections.size();) {
+            const auto& upper=sections[a];
+            const auto& lower=sections[b];
+            int at=std::max(upper.span.first,lower.span.first);
+            const auto past=std::min(upper.span.past,lower.span.past);
+            while (k<row.blockedAbove.size() && row.blockedAbove[k]<past) {
+                if (row.blockedAbove[k]==at) ++at;
+                ++k;
+            }
+            if (at<past) join(upper.face,lower.face);
+            if (upper.span.past==past) ++a;
+            if (lower.span.past==past) ++b;
+        }
+        previous=first;
+    };
+    if (!rows.empty()) {
+        Scan exterior;
+        sweep(rows.begin()->first-1,exterior);
+        for (auto& [y,row] : rows) {
+            if (sections.back().span.y<y-1) sweep(y-1,exterior);
+            sweep(y,row);
+        }
+        sweep(rows.rbegin()->first+1,exterior);
+    }
+    for (auto& section : sections) section.face=root(section.face);
     return dual;
 }
 
@@ -444,12 +503,7 @@ bool CurveArrangement::Connected(Point first,Point last,std::span<const Point> r
     };
     for (auto p : release) for (int d=0; d<4; ++d) {
         const RimEdge step{p,d};
-        const auto cross=CrossStep(step);
-        const auto it=vertices_.find(cross.Start());
-        if (it==vertices_.end()) continue;
-        const auto h=it->second.outgoing[cross.outward];
-        if (h==none) continue;
-        const auto a=root(Half(h).face),b=root(Half(Twin(h)).face);
+        const auto a=root(Containing(step.Start())),b=root(Containing(step.End()));
         if (a==b) continue;
         if (!supports(step) && !supports({step.Low(),d^2})) continue;
         parent[std::max(a,b)]=std::min(a,b);

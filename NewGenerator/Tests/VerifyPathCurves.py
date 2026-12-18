@@ -127,7 +127,7 @@ def trail_ports(ini, count=2):
     sets = {key: theater_tiles(ini, group) for key, group in
             [('curves', 'DirtRoadCurve'), ('straight', 'DirtRoadStraight'), ('junctions', 'DirtRoadJunction')]}
     result = {}
-    for family, slot, body in re.findall(r'add\((curves|straight|junctions),(\d+),\{(.*?)\}\);', source.read_text()):
+    for family, slot, body in re.findall(r'add\((curves|straight|junctions),(\d+),\{(.*?)\}\);', source.read_text(encoding='utf-8')):
         ports = [tuple(map(int, p.split(','))) for p in re.findall(r'\{([^{}]+)\}', body)]
         if len(ports) == count and all(z == 0 for x,y,d,z in ports):
             result[sets[family][int(slot)]] = None, [p[:3] for p in ports]

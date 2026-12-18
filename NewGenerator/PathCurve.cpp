@@ -199,11 +199,30 @@ void PathGraph::PlanLinks()
     // A later bank service contributes only new contacts. Retain the
     // complete guides and the cuts of all previously registered routes.
     const auto first=originals_.size();
-    for (const auto& part : sections_)
-        if (part.source_==originals_.size()) originals_.push_back(part);
+    for (const auto& part : sections_) if (part.source_==originals_.size()) {
+        auto found=sharedHighways_.find(part.source_);
+        if (found==sharedHighways_.end()) { originals_.push_back(part); continue; }
+        // Carry actual apron and exit profiles back to the logical
+        // route. Each user sees the same physical bridge interval.
+        auto& route=found->second;
+        route.intervals_=PathIntervals(int(route.Guide().size()),{PathRun::Land,part.Level()});
+        for (const auto& use : routes_.at(part.source_)) {
+            const auto& section=Part(use.section);
+            for (auto [at,run] : section.Intervals().Starts()) {
+                const auto bounds=section.Intervals().Range(at);
+                const int base=int(use.first);
+                route.intervals_.Set({base+bounds.first,base+bounds.last},run);
+            }
+        }
+        originals_.push_back(std::move(route));
+    }
+    sharedHighways_.clear();
     std::vector<Proposal> meetings;
     for (const auto& line : std::span(originals_).subspan(first)) {
         for (const auto& previous : std::span(originals_).first(line.source_)) {
+            if (routes_[line.source_].size()>1 && std::ranges::any_of(routes_[line.source_],[&](const auto& use) {
+                return std::ranges::find(routes_[previous.source_],use.section,&PathUse::section)!=routes_[previous.source_].end();
+            })) continue;
             const auto a=line.Guide(),b=previous.Guide();
             for (std::size_t i=0; i<a.size(); ++i) {
                 const auto hit=std::ranges::find(b,a[i]);
@@ -211,7 +230,11 @@ void PathGraph::PlanLinks()
                 // Treat each contiguous common reach as one contact.
                 // The same pair may meet again beyond a bend.
                 const auto length=CommonLength(b,a,hit-b.begin(),i);
-                meetings.push_back({previous.source_,line.source_,a[i],length});
+                // A bank-to-bank section can already own both tees.
+                const auto* left=Locate(previous.source_,a[i]);
+                const auto* right=Locate(line.source_,a[i]);
+                if (!left || left!=right)
+                    meetings.push_back({previous.source_,line.source_,a[i],length});
                 i+=length;
             }
         }
@@ -229,9 +252,21 @@ std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
     std::array<Point,2> goals{ends_[0].terminal,ends_[1].terminal};
     if (!closed_) for (int end=0; end<2; ++end) {
         if (ends_[end].fixed || domain.InsideLocalSize(goals[end],EndLevel(end))) continue;
-        for (std::size_t i=0; i<guide_.size(); ++i) {
-            const auto p=guide_[end ? guide_.size()-1-i : i];
-            if (domain.InsideLocalSize(p,EndLevel(end))) {
+        // A clipped approach can reach LocalSize halfway across a span
+        // or grade. Only an actual dry landing is a walking vertex.
+        for (int i=0; i<int(guide_.size()); ++i) {
+            const int at=end ? int(guide_.size())-1-i : i;
+            const auto p=guide_[at];
+            int level=EndLevel(end);
+            if (intervals_.Size()==int(guide_.size())) {
+                const auto run=intervals_.At(at);
+                if (run.form!=PathRun::Land) continue;
+                level=run.level;
+                const auto cut=intervals_.Range(at);
+                if ((cut.first && intervals_.At(cut.first-1).level!=level && at-cut.first<2)
+                    || (cut.last+1<intervals_.Size() && intervals_.At(cut.last+1).level!=level && cut.last-at<2)) continue;
+            }
+            if (domain.InsideLocalSize(p,level)) {
                 goals[end]=p;
                 break;
             }
@@ -252,7 +287,19 @@ std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size
             if (Part(use.section).nodes_[use.Begin()]!=node) continue;
             const auto& incoming=route[i-1];
             const auto& entry=Part(incoming.section).Ends()[incoming.End()];
-            goals.push_back({id,originals_[id].TravelGoals(domain),i,entry.port==1});
+            auto gates=originals_[id].TravelGoals(domain);
+            for (int end : {0,1}) {
+                const auto& terminal=end ? route.back() : route.front();
+                const auto& part=Part(terminal.section);
+                const int side=end ? terminal.End() : terminal.Begin();
+                const auto& mouth=part.Ends()[side];
+                // Receding shores can extend an exit deck beyond the
+                // surveyed wet stations. Its first actual dry socket
+                // is the remote walk goal, never a cell below the deck.
+                if (mouth.fixed && mouth.fixed->exitsMap &&
+                    domain.InsideLocalSize(mouth.socket.cell,part.EndLevel(side))) gates[end]=mouth.socket.cell;
+            }
+            goals.push_back({id,gates,i,entry.port==1});
             break;
         }
     }

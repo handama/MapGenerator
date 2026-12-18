@@ -163,6 +163,7 @@ FixtureObstacles::FixtureObstacles(const FixtureLayout& layout)
         }
     for (const auto& [id,object] : layout.Items()) {
         for (auto [p,z] : object.landings.Cells()) coverage_[p].landing=true;
+        for (auto p : object.overlays) coverage_[p].overlay=true;
         for (auto [p,z] : object.overhead.Cells()) {
             auto& ceiling=coverage_[p].ceiling;
             if (!ceiling || *ceiling>z) ceiling=z;
@@ -1413,8 +1414,7 @@ bool SupportsGuideEdge(const FixtureLayout& layout,const Contour& curve,
     const auto& profile=ProfileFor(curve);
     const auto& fixed=layout.Obstacles();
     if (profile.heightStep) {
-        const auto& space=layout.All();
-        if (space.HoldsTier(e.high) && space.HoldsTier(e.Low()))
+        if (fixed.HoldsTier(e.high) && fixed.HoldsTier(e.Low()))
             for (const auto& [id,object] : layout.Items())
                 if (object.HoldsTier(e.high) && object.HoldsTier(e.Low())) return false;
     }
@@ -1449,6 +1449,32 @@ struct GuideArm {
     std::optional<RimEdge> anchor;
     std::array<std::optional<Point>,2> pending{};
     Point Tip(int side) const { return side ? last->Start() : first->End(); }
+    // A junction can rotate its socket across the lip of a tight
+    // return. Keeping the old hook behind the frame would force its
+    // other arms to wrap around the socket too. Splice the preference
+    // on the approach side. Keep the source and winding witnesses.
+    std::vector<RimEdge> Project(Point a,Point b,const CurveArrangement* graph) const {
+        std::span<const RimEdge> part=source;
+        if (graph && !anchor) for (int side : {0,1}) {
+            if (part.empty() || !access.ends[side]) continue;
+            const auto end=side ? part.back().End() : part.front().Start();
+            if (graph->Ends(end).size()<2) continue;
+            const auto tip=Tip(side);
+            const auto axis=tip-(side ? last->End() : first->Start());
+            int behind=0;
+            for (std::size_t i=0;i<part.size();++i) {
+                const auto v=(side ? part[part.size()-1-i].Start() : part[i].End())-tip;
+                if (std::max(std::abs(v.x),std::abs(v.y))>2*CliffPortApproach+1) break;
+                const int along=v.x*axis.x+v.y*axis.y;
+                behind=std::max(behind,-along);
+                if (along<0) continue;
+                if (behind>=CliffPortApproach && std::abs(v.x*axis.y-v.y*axis.x)>=CliffPortApproach)
+                    part=side ? part.first(part.size()-1-i) : part.subspan(i+1);
+                break;
+            }
+        }
+        return ProjectGuideEnds(part,a,b);
+    }
     // Along a movable perimeter an exposed arm may end on the fixed
     // vertex itself. The perimeter edit still owns the displaced arc.
     bool Joined(Point a,Point b) const {
@@ -1743,7 +1769,7 @@ private:
                 edited_.insert(arm.line);
                 return {};
             }
-            guide=ProjectGuideEnds(original,a,b);
+            guide=arm.Project(a,b,graph_);
             if (guide.empty()) return {a,"empty connection between distinct terminals"};
         }
         const auto a=guide.front().Start(),b=guide.back().End();
@@ -1800,7 +1826,24 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
     // Use the same movable contacts in both guide queries. An
     // earlier witness may yield, but a free detour is preferred.
     std::set<Point> visits;
+    // When an incumbent already connects every arm without conflict,
+    // a candidate must match those properties before length can win.
+    // The Manhattan chord is a lower bound only for fixed endpoints.
+    const bool clean=best && !best->unreachable && !best->intersections && !best->separated;
+    const auto chord=[](const GuideArm& arm) -> std::size_t {
+        if (!arm.slides[0].empty() || !arm.slides[1].empty()) return 0;
+        const auto a=arm.pending[0].value_or(arm.Tip(0)),b=arm.pending[1].value_or(arm.Tip(1));
+        if (!arm.pending[0] && !arm.pending[1] && arm.Joined(a,b)) return 0;
+        return std::abs(a.x-b.x)+std::abs(a.y-b.y);
+    };
+    std::size_t remaining=0;
+    if (clean) for (const auto& arm : arms_) remaining+=chord(arm);
     for (const auto& arm : arms_) {
+        if (clean) {
+            if (fit.length+fit.reverse+remaining>best->length+best->reverse ||
+                fit.unreachable || fit.separated || fit.intersections) return {};
+            remaining-=chord(arm);
+        }
         const auto a=arm.slides[0].empty() ? arm.Tip(0) : arm.first->Start();
         const auto b=arm.slides[1].empty() ? arm.Tip(1) : arm.last->End();
         // A pending junction supplies a direction, not a required
@@ -1870,15 +1913,41 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         const auto distance=[&]() {
             if (auto kept=previous.routes.find(key); kept!=previous.routes.end()
                 && std::ranges::all_of(kept->second,accepts)) return kept->second;
-            if (!arm.anchor && arm.slides[0].empty() && arm.slides[1].empty())
-                return JoinGuideEnds({a},{b},accepts,visits);
-            const auto guide=ProjectGuideEnds(arm.source,a,b);
+            if (!arm.anchor && arm.slides[0].empty() && arm.slides[1].empty()) {
+                // A fixed socket with no admissible last edge cannot
+                // be reached even by traversing the whole map.
+                bool open=false;
+                for (int facing=0;facing<4;++facing) {
+                    const RimEdge edge{b-RimEdge{{},facing}.End(),facing};
+                    if (edge.Start()!=a && (fixed_.contains(edge.Start()) ||
+                        (clean && visits.contains(edge.Start())))) continue;
+                    if (accepts(edge)) { open=true; break; }
+                }
+                if (!open) return std::vector<RimEdge>{};
+                return JoinGuideEnds({a},{b},[&](RimEdge e) {
+                    if (clean && e.End()!=b && visits.contains(e.End())) return false;
+                    return accepts(e);
+                },visits,clean ? std::optional<std::size_t>(best->length+best->reverse-fit.length-remaining) : std::nullopt);
+            }
+            const auto guide=arm.Project(a,b,graph_);
             GuideIncidence incidence{visits,arm.slides,{}};
             if (arm.anchor) incidence.witnesses.push_back(arm.anchor->high);
             return TraceNativeArc(domain_,arm.source,guide,{},accepts,fixed_,&incidence);
         }();
         fit.unreachable+=distance.empty();
         fit.length+=distance.size();
+        // A displaced perimeter endpoint can run past the original
+        // terminal of a different arm. That can invert the intervening
+        // face even when their visible guide segments are disjoint.
+        if (graph_ && !distance.empty()) for (int side : {0,1}) {
+            const auto& slide=arm.slides[side];
+            if (slide.empty()) continue;
+            auto at=side ? distance.back().End() : distance.front().Start();
+            while (slide.contains(at)) {
+                if (!graph_->Ends(at).empty()) { ++fit.intersections; break; }
+                at=slide.at(at).Start();
+            }
+        }
         // As in TraceGuide, following a contacted run affects a
         // single continuous piece, regardless of its length.
         bool touching=false;
@@ -1896,7 +1965,7 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
 
     // A pending vertex moves as a unit. Its other arms remain incident
     // even before the vertex has acquired a physical frame.
-    const auto dual=CurveArrangement::Barriers(domain_,visits);
+    std::optional<CurveArrangement> dual;
     struct Tip {
         Point point;
         std::optional<SocketKey> key;
@@ -1917,12 +1986,12 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         // A retained edge may itself lie on a span. Release only
         // the footprint incident to this endpoint, not other spans.
         for (auto* tip : {&a,&b}) if (!tip->curve.heightStep) {
-            const auto contains=[&](const FixedSpace& item) {
+            const auto contains=[&](const auto& item) {
                 for (int d=0; d<4; ++d)
                     if (item.HoldsTier(tip->point-RimEdge{{},d}.Start())) return true;
                 return false;
             };
-            if (!contains(domain_.fixtures.All())) continue;
+            if (!contains(domain_.fixtures.Obstacles())) continue;
             for (const auto& [id,item] : domain_.fixtures.Items()) if (contains(item)) {
                 release.insert(release.end(),item.overlays.begin(),item.overlays.end());
                 for (auto [p,z] : item.overhead.Cells()) release.push_back(p);
@@ -1938,7 +2007,8 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
             return e.InMap(domain_) && !visits.contains(e.Start()) && !visits.contains(e.End())
                 && (pass(a,b) || pass(b,a));
         };
-        if (!dual.Connected(a.point,b.point,release,clear)) ++fit.separated;
+        if (!dual) dual=CurveArrangement::Barriers(domain_,visits);
+        if (!dual->Connected(a.point,b.point,release,clear)) ++fit.separated;
     };
     for (const auto& arm : arms_) {
         const auto tip=[&](int i) {
@@ -1958,6 +2028,7 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
 
 SpaceConflict GuideExchange::Read(std::span<const RimEdge> retained,const CurveArrangement* graph)
 {
+    graph_=graph;
     const auto& domain=domain_;
     const auto guides=guides_;
     const auto& obstacles=domain.fixtures.Obstacles();
@@ -1972,8 +2043,9 @@ SpaceConflict GuideExchange::Read(std::span<const RimEdge> retained,const CurveA
                 seams.insert(e.high);
                 seams.insert(e.Low());
             }
-    // Several mouths can slide as one edit. A pin, a fixed terminal or
-    // an end outside this exchange still ends the perimeter interval.
+    // Only a displaced mouth may yield its old position to another
+    // arm. An intact terminal still separates the two border intervals
+    // even if that guide participates in an edit farther inland.
     std::set<Point> movingEnds;
     std::set<std::size_t> freeLoops;
     if (graph) for (std::size_t id=0; id<guides.size(); ++id) {
@@ -1993,7 +2065,9 @@ SpaceConflict GuideExchange::Read(std::span<const RimEdge> retained,const CurveA
             const auto e=i ? guide.Edges().back() : guide.Edges().front();
             const auto p=i ? e.End() : e.Start();
             if (end.kind==CurveEnd::Edge && !end.binding && !pins.contains(e) &&
-                graph->OnPerimeter(p) && graph->Ends(p).size()==1) movingEnds.insert(p);
+                graph->OnPerimeter(p) && graph->Ends(p).size()==1 &&
+                (seams.contains(e.high) || seams.contains(e.Low()) ||
+                 obstacles.Blocks(e.high,{}) || obstacles.Blocks(e.Low(),{}))) movingEnds.insert(p);
         }
     }
     for (std::size_t id=0; id<guides.size(); ++id) {

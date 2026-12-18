@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "MapGen.h"
 #include "MapGenControls.h"
 #include "MapGenOre.h"
@@ -5363,7 +5363,7 @@ namespace MapGenConnections
             const bool paved = MapGenBridgeTiles::PavedHigh(type);
             const int x=entry.first.first,y=entry.first.second;
             const int frame = MapGenBridgeTiles::IntactHighFrame(ax);
-            int length=0, piers=0;
+            int length=0, piers=0, spanStart=0, longestSpan=0;
             while(true) {
                 const auto c=cells.find({x+ax*length,y+ay*length});
                 if (c==cells.end()) break;
@@ -5371,6 +5371,8 @@ namespace MapGenConnections
                     if (!paved || !PavedPierAt(scene,c->first,ax,entry.second.level+4)) break;
                     const auto beyond = cells.find({c->first.first+ax,c->first.second+ay});
                     if (beyond == cells.end() || beyond->second.overlay != type) break;
+                    longestSpan=(std::max)(longestSpan,length-spanStart);
+                    spanStart=length+1;
                     ++piers;
                 } else if (c->second.overlayData != frame) {
                     const int damage = BridgeDamageAt(scene, c->first, ax, true, paved, entry.second.level).rows;
@@ -5393,13 +5395,11 @@ namespace MapGenConnections
                 || PavedBridgeLeavesMap(scene,firstRow,ax,-1,datum) || PairedScenicBridgeBreak(scene,firstRow,ax,-1,datum));
             const bool openLast = paved && (ScenicHighwayBreak(scene,lastRow,ax,1,datum)
                 || PavedBridgeLeavesMap(scene,lastRow,ax,1,datum) || PairedScenicBridgeBreak(scene,lastRow,ax,1,datum));
-            // The opposite end of a single-bank extension is the actual
-            // map boundary. Paired bridge checks still apply everywhere else.
-            if (openFirst == openLast) {
-                if (piers > 1) issue("highway_bridge_piers",x,y,entry.second.tile,-1,1,piers,-1);
-                if (length > MapGenWoodBridges::MaxOverlayCells)
-                    issue("wood_bridge_span",x,y,entry.second.tile,-1,MapGenWoodBridges::MaxOverlayCells,length,-1);
-            }
+            // An intact native highway pier splits two overlay spans.
+            // Check the free run on both sides, including map extensions.
+            longestSpan=(std::max)(longestSpan,length-spanStart);
+            if (longestSpan > MapGenWoodBridges::MaxOverlayCells)
+                issue("wood_bridge_span",x,y,entry.second.tile,-1,MapGenWoodBridges::MaxOverlayCells,longestSpan,-1);
             for(int u=0;u<length;++u)for(int lane=-1;lane<=1;++lane) {
                 if (paved && PavedPierAt(scene,{x+ax*u,y+ay*u},ax,entry.second.level+4)) continue;
                 const int xx=x+ax*u+ay*lane,yy=y+ay*u+ax*lane;const auto cell=cells.find({xx,yy});
