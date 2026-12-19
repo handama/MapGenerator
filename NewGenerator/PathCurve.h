@@ -269,6 +269,8 @@ public:
     void PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules,int density,int wave,std::uint32_t seed,
         const std::filesystem::path& directory);
+    bool CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
+        std::span<const PathFixture> fixtures) const;
     void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
         const std::filesystem::path& directory);
     static PathMaterials Materials(std::span<const PathDemand> demands);
@@ -461,5 +463,6 @@ std::set<Point> PreparePathClearance(PathGraph& path,TerrainPlan& landscape,
 
 void SaveConnectionPorts(const std::filesystem::path& file,const RampPlan& plan,const PathBridges& spans);
 void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded,
-    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps);
+    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps,
+    std::span<const std::uint8_t> slopes={});
 }

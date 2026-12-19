@@ -62,6 +62,7 @@
     <ClCompile Include="PathSnapshots.cpp" />
     <ClCompile Include="PathReadback.cpp" />
     <ClCompile Include="HeightField.cpp" />
+    <ClCompile Include="ApproachSupports.cpp" />
     <ClCompile Include="ContourSolver.cpp" />
     <ClCompile Include="ContourEdit.cpp" />
     <ClCompile Include="CurveConnections.cpp" />
@@ -79,8 +80,11 @@
     <ClCompile Include="TerrainRules\BoundaryRules.cpp" />
     <ClCompile Include="TerrainRules\CliffRules.cpp" />
     <ClCompile Include="TerrainRules\RampGeometry.cpp" />
+    <ClCompile Include="TerrainRules\TrailGrade.cpp" />
+    <ClCompile Include="TerrainRules\OrdinarySurface.cpp" />
     <ClCompile Include="TerrainRules\ShoreBeach.cpp" />
     <ClCompile Include="TerrainRules\BoundaryWindows.cpp" />
+    <ClCompile Include="TerrainRules\InteriorConnectivity.cpp" />
     <ClCompile Include="TerrainRules\WalkConnectivity.cpp" />
     <ClInclude Include="JunctionPlan.h" />
     <ClInclude Include="HeightField.h" />
@@ -88,6 +92,7 @@
     <ClInclude Include="..\MapGenerator\MapGenHighwayGeometry.h" />
     <ClInclude Include="..\MapGenerator\MapGenRoadConnections.h" />
     <ClInclude Include="..\MapGenerator\MapLocalSize.h" />
+    <ClInclude Include="ApproachSupports.h" />
     <ClInclude Include="ContourSolver.h" />
     <ClInclude Include="ContourEdit.h" />
     <ClInclude Include="CurveConnections.h" />
@@ -106,9 +111,13 @@
     <ClInclude Include="TerrainRules\BoundaryRules.h" />
     <ClInclude Include="TerrainRules\CliffRules.h" />
     <ClInclude Include="TerrainRules\RampGeometry.h" />
+    <ClInclude Include="TerrainRules\TrailGrade.h" />
+    <ClInclude Include="TerrainRules\OrdinarySurface.h" />
     <ClInclude Include="TerrainRules\ShoreBeach.h" />
+    <ClInclude Include="TerrainRules\BendRate.h" />
     <ClInclude Include="TerrainRules\BoundaryWindows.h" />
     <ClInclude Include="TerrainRules\AccessGroups.h" />
+    <ClInclude Include="TerrainRules\InteriorConnectivity.h" />
     <ClInclude Include="TerrainRules\WalkConnectivity.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

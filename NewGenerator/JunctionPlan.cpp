@@ -3,6 +3,7 @@
 #include "FixedSpaceProjection.h"
 #include "CurveConnections.h"
 #include "TerrainRules/BoundaryRules.h"
+#include "TerrainRules/BoundaryWindows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -316,6 +317,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
             water.regions.push_back(std::move(upper));
         }
         if (water.drops.empty()) continue;
+        if (water.openContacts) water.sharedEdges=water.SharedBanks(map,terraces);
         RebuildWaterGuides(map,water);
         if (!water.openContacts) {
             auto draft=map;
@@ -584,6 +586,14 @@ static bool JoinedBankRings(std::span<const Contour> before,std::span<const Cont
     return true;
 }
 
+// Optional edits of a shared bank and later island proposals spend
+// the same allowance. Required supports own their footprint separately.
+static int WaterAllowance(const WaterPlan& water)
+{
+    const int reserve=water.target/(water.layout==WaterLayout::Inland ? 20 : 32);
+    return water.area-water.target+reserve;
+}
+
 static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     const HeightField& map,WaterPlan& water,const CliffRules& rules,
     const Spans& footprint,const Spans& core,int budget,const Spans& required,std::string* reason,const FixedSpace* fixtures,
@@ -601,6 +611,11 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
         if (RegionSpansMeet(footprint,basins[i])) touched.push_back(i);
     if (touched.empty()) return reject("no touched water");
     const bool lake=touched.size()==1 && water.regions[touched.front()].kind==WaterKind::Lake;
+    // Decide which side owns the overlap before making any junctions.
+    // A voluntary plateau beyond the allowance still meets the existing
+    // bank. Intersect once, keeping its attached dry components.
+    const bool projectBank=lake && (!required.empty() || !water.enforceDesignTargets ||
+        RegionArea(map,Intersection(footprint,basins[touched.front()]))<=WaterAllowance(water));
     Spans high;
     std::map<std::size_t,RimSet> changed;
     // The support may close an inlet of an existing high region. Its
@@ -628,7 +643,7 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     // can separate the two dry sides of a massif. A mandatory support
     // contributes its own contour and can share part of either bank.
     auto outline=OutlineRegionSpans(footprint,true);
-    if (!lake && !natural) {
+    if (!projectBank && !natural) {
         for (auto id : touched)
             outline=CombineRegionRims(outline,water.regions[id].rims,RimOperation::Subtract);
         if (!required.empty())
@@ -636,7 +651,7 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     }
     high=RegionInterior(outline,map.Extent());
     if (!required.empty() && !natural) high=AttachedHigh(map,high,required);
-    else if (!core.empty() && !lake) high=AttachedHigh(map,high,core);
+    else if (!core.empty() && !projectBank) high=AttachedHigh(map,high,core);
     if (high.empty()) return reject("no attached high region");
     if (!Difference(required,high).empty()) return reject("lost supporting footprint");
     outline=OutlineRegionSpans(high,true);
@@ -977,8 +992,23 @@ void GuideAvoidance::Wall(const FixedSeam& seam,const RimSet& envelope)
 
 void GuideAvoidance::Project(const FixedSpace& fixture)
 {
-    for (const auto& part : fixture.landings.Parts())
-        Passage(OutlineCellRegion(part.footprint,true),part.datum);
+    // Dry socket feet constrain the bank, not the terrace height.
+    // Respect them before a new shared rim acquires fixed terminals.
+    if (const auto dry=WaterPlan::ExposedApron(domain_,fixture); !dry.empty())
+        AppendRims(channels_[0],OutlineRegionSpans(FixedSpaceProjection::Rows(dry),true));
+    for (const auto& part : fixture.landings.Parts()) {
+        auto flat=part.footprint;
+        // A landing shared by two fixed structures cannot be moved by
+        // either one. An ordinary edge through any incident face would
+        // consume the landing itself (the same test as ArcDependencies).
+        for (auto p : part.footprint) if (!landings_.emplace(p,part.datum).second) {
+            for (auto step : Direction) {
+                const auto q=p+step;
+                if (domain_.Contains(q) && !domain_.fixtures.All().InUse(q) && !fixture.InUse(q)) flat.push_back(q);
+            }
+        }
+        Passage(OutlineCellRegion(flat,true),part.datum);
+    }
     for (const auto& part : fixture.overhead.Parts())
         Overhang(OutlineCellRegion(part.footprint,true),part.datum);
     // The incident contour can use either side of its own opening.
@@ -1092,6 +1122,49 @@ void GuideAvoidance::FollowTerraces(TerrainPlan& draft) const
     for (auto& island : draft.water.islands) island.relief=index.at(island.relief);
 }
 
+RimSet IsolatedBankReturns(const MapDomain& map,const WaterBody& body,const RimSet& original,
+    const RimSet& free,const Spans& contacts,const std::vector<bool>& pins)
+{
+    if (contacts.empty()) return {};
+    const auto source=MapInterior(map,original),remaining=MapInterior(map,body.rims);
+    const auto removed=Difference(source,remaining);
+    if (removed.empty()) return {};
+
+    // Reconstruct the whole reachable domain from the required channel
+    // intervals. A disconnected tip in this domain can still be rejoined.
+    const auto space=MapInterior(map,free);
+    Spans reached;
+    for (const auto& pool : RegionComponents(space)) if (!Intersection(pool,contacts).empty())
+        reached.insert(reached.end(),pool.begin(),pool.end());
+    const auto reachable=UnionRegionSpans(std::move(reached));
+    const auto kept=Intersection(remaining,reachable);
+    if (kept.empty()) return {};
+
+    // A new bank tip may be part of a basin. Preserve an actual remnant
+    // of the same source component and every basin that the cut touched.
+    auto origins=RegionComponents(source);
+    for (const auto& basins : {&body.lakeBasins,&body.seaBasins})
+        for (auto& part : RegionComponents(MapInterior(map,*basins))) origins.push_back(std::move(part));
+    const auto channel=ChannelReturns(map,body,removed,pins);
+    RimSet detached;
+    for (const auto& part : RegionComponents(remaining)) {
+        if (!Intersection(contacts,part).empty() || !Intersection(reachable,part).empty() ||
+            !Difference(part,space).empty()) continue;
+        auto fragment=OutlineRegionSpans(part,true);
+        if (!Difference(part,channel).empty()) {
+            if (fragment.size()!=1 || !IsDiscardableClosedLoop(fragment.front()) ||
+                !Difference(part,source).empty() || !RegionSpansMeet(part,removed) || body.CarriesReach(part)) continue;
+            if (std::ranges::any_of(origins,[&](const Spans& prior) {
+                return !Intersection(part,prior).empty() && Intersection(kept,prior).empty();
+            })) continue;
+            auto tip=fragment.front();
+            if (!DiscardSmallLoop(map,tip,pins,nullptr)) continue;
+        }
+        AppendRims(detached,std::move(fragment));
+    }
+    return detached;
+}
+
 void GuideAvoidance::FollowShores(TerrainPlan& draft,const std::vector<RimSet>& prior) const
 {
     auto& [map,regions,relief,water,wet,relays,source]=draft;
@@ -1144,22 +1217,9 @@ void GuideAvoidance::FollowShores(TerrainPlan& draft,const std::vector<RimSet>& 
         const auto channel=channels_.find(int(i+1));
         const auto contacts=channel==channels_.end() ? Spans{} :
             MapInterior(map,CombineRegionRims(channel->second,{},RimOperation::Join));
-        const auto groups=RegionComponents(MapInterior(map,free));
-        const auto parts=RegionComponents(MapInterior(map,body.rims));
-        // A cut can leave a side lobe on the far side of a complete
-        // barrier. Only a lobe without a through passage can retreat.
-        const auto removed=Difference(MapInterior(map,original[i]),MapInterior(map,body.rims));
-        const auto loose=ChannelReturns(map,body,removed,water.FixtureLocks(map));
-        RimSet detached;
-        for (const auto& part : parts) {
-            if (!Intersection(contacts,part).empty() || !Difference(part,loose).empty()) continue;
-            const Point p{part.front().first,part.front().y};
-            for (const auto& pool : groups) if (Covers(pool,p)) {
-                if (Intersection(pool,contacts).empty() && !contacts.empty())
-                    AppendRims(detached,OutlineRegionSpans(part,true));
-                break;
-            }
-        }
+        auto pins=water.FixtureLocks(map);
+        ProtectWaterEndpoints(map,water,pins);
+        const auto detached=IsolatedBankReturns(map,body,original[i],free,contacts,pins);
         auto candidate=CombineRegionRims(body.rims,detached,RimOperation::Subtract,false);
         if (!ReconnectRims(map,candidate,free,false)) continue;
         auto addition=CombineRegionRims(candidate,body.rims,RimOperation::Subtract);
@@ -1321,7 +1381,7 @@ void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int d
 
 static void RejoinContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
     std::span<const Contour> original,FootprintAvoidance edit,const CurveArrangement& faces,
-    std::span<const RimEdge> retained)
+    std::span<const RimEdge> retained,const TerminalFit* support=nullptr)
 {
     // A through passage has two live contacts even if this revision
     // has no terminal frames at all.
@@ -1329,7 +1389,7 @@ static void RejoinContacts(HeightField& map,WaterPlan& water,std::vector<RegionG
         return entry.first.family==CurveId::Boundary && !entry.second.links.empty();
     })) return;
     std::vector<Contour> connected(original.begin(),original.end());
-    if (const auto conflict=ReconnectTerminals(map,connected,retained,BorderEdit{faces,edit}))
+    if (const auto conflict=ReconnectTerminals(map,connected,retained,BorderEdit{faces,edit,support}))
         throw std::runtime_error(conflict.Describe());
     const CurveArrangement next(map,connected,water.BoundarySeams());
     for (auto id : next.JoinedLoops(faces,map.fixtures,connected,retained)) edit.retired.push_back(id);
@@ -1555,7 +1615,11 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
     const auto current=[&]() {
         auto guides=ReliefArcs(DescribeRegionLevels(regions,map),water);
         guides.insert(guides.end(),water.shores.begin(),water.shores.end());
-        CurveArrangement graph(map,guides,water.BoundarySeams());
+        // Rebuild this mask with each revision. Sliding may transfer an
+        // ordinary stretch of border, but never a surviving outlet.
+        auto pins=water.FixtureLocks(map);
+        ProtectWaterEndpoints(map,water,pins);
+        CurveArrangement graph(map,guides,water.BoundarySeams(),pins,water.RetainedEndpoints(map));
         return std::pair{std::move(guides),std::move(graph)};
     };
     auto [original,faces]=current();
@@ -1719,7 +1783,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                     const auto candidate=ConnectVertex(moved,frame,owner,datum);
                     auto space=candidate.Space();
                     if (required.Conflict(space)) return;
-                    entry.touches=required.BesideLanding(space);
+                    entry.touches=required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks());
                     MapDomain draft=map;
                     auto next=changes;
                     ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
@@ -1747,7 +1811,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         prior=std::move(*accepted);
         pending.erase(nextSite);
     }
-    RejoinContacts(map,water,regions,original,std::move(changes),faces,retained);
+    RejoinContacts(map,water,regions,original,std::move(changes),faces,retained,&prior);
     water.openContacts=false;
     RebuildWaterGuides(map,water);
     water.pendingBankReach.clear();
@@ -1969,12 +2033,6 @@ void IslandSpace::FitWindow(const MapDomain& map,std::span<const RegionSpan> cor
     };
     low={fit(low.x,extent.x,seat.center.x),fit(low.y,extent.y,seat.center.y)};
     high=low+extent;
-}
-
-static int WaterAllowance(const WaterPlan& water)
-{
-    const int reserve=water.target/(water.layout==WaterLayout::Inland ? 20 : 32);
-    return water.area-water.target+reserve;
 }
 
 IslandSpace IslandRoom(const HeightField& map,const WaterPlan& water,std::size_t id,IslandRange range,
@@ -2325,9 +2383,10 @@ bool KeepsInletsConnected(const HeightField& map,const WaterPlan& water,const Cu
 }
 
 void BindSeatClearance(const HeightField& map,const WaterPlan& water,const CurveRegionValues& owners,
-    const std::set<Point>& exposure,std::size_t offset,
+    const std::set<Point>& exposure,std::span<const Contour> rims,
     const std::set<Point>& flat,CurveFootprints& faces)
 {
+    const auto offset=rims.size()-water.shores.size();
     auto overlap=BankOverlap(map,water,exposure);
     const auto excluded=FixedSpaceProjection::Rows(flat);
     std::vector<Spans> patches;
@@ -2339,7 +2398,15 @@ void BindSeatClearance(const HeightField& map,const WaterPlan& water,const Curve
     std::set<Point> incident;
     for (std::size_t i=0; i<water.shores.size(); ++i) for (auto e : water.shores[i].Edges()) {
         if (flat.contains(e.high) || !Covers(roots,e.high) || !incident.insert(e.high).second) continue;
-        ContactArea(faces,{offset+i,BoundaryProfile::RightLayer,ArcAnchor::Through,e}).push_back(e.high);
+        // A shore can still be separate from a coincident tier before
+        // their common seam is bound. Retain the actual outside face.
+        const auto right=BoundaryProfile::RightLayer;
+        const auto& rim=water.shores[i];
+        ArcAnchor arm{offset+i,right,ArcAnchor::Through,e};
+        if (ProfileFor(rim).SurfaceForSide(rim,right)!=ReadBoundaryCell(map,owners,e.high)) {
+            if (const auto exposed=FindArm(rims,e,right)) arm.curve=exposed->curve;
+        }
+        ContactArea(faces,arm).push_back(e.high);
     }
     // Two separated contacts on the same basin must keep independent
     // roots, even when one is on a raised bank.

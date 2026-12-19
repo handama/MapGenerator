@@ -111,6 +111,8 @@ struct RetainedArc {
     // edge or a joint currently being connected fixes its vertices.
     std::set<Point> vertices;
     std::vector<RimEdge> edges;
+    // Set only when the rest of this closed contour is physical.
+    std::optional<int> closingArea;
 
     void Hold(const RimEdge& edge) {
         vertices.insert(edge.Start());
@@ -121,13 +123,16 @@ struct RetainedArc {
 struct ProjectedArc {
     std::vector<RimEdge> edges;
     std::map<Point,int> sweep;
+    bool PreservesRetainedTurns(std::span<const RimEdge> source,const std::array<CliffPort,2>& terminals,
+        const RetainedArc& retained) const;
 };
 
 BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,
     const NativeBoundaryChain& chain);
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
     std::span<const Contour> contours,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
-    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained);
+    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained,
+    std::string* rejection=nullptr);
 
 RetainedArc RetainArc(std::span<const RimEdge> contour,std::size_t first,std::size_t length);
 

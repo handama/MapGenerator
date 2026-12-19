@@ -4,6 +4,7 @@
 #include "TerrainRules/BoundaryRules.h"
 #include "../MapGenerator/MapGenMacroTerrain.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -97,6 +98,69 @@ std::optional<std::map<Point,int>> SweptArcSides(const MapDomain& domain,
     std::span<const RimEdge> before,std::span<const RimEdge> after,
     const std::function<bool(Point)>& occupiedEnd={});
 std::map<Point,int> SweptArcSides(std::span<const RimEdge> before,std::span<const RimEdge> after);
+// Signed intersection with a ray from the centre of one cell to the left.
+// Endpoints lie on integer vertices, so the ray never touches a vertex.
+inline int RayCrossing(RimEdge edge,Point p)
+{
+    const auto a=edge.Start(),b=edge.End();
+    return a.x==b.x && a.x<=p.x && std::min(a.y,b.y)==p.y ? a.y-b.y : 0;
+}
+inline int ArcWinding(std::span<const RimEdge> edges,Point p)
+{
+    int winding=0;
+    for (auto edge : edges) winding+=RayCrossing(edge,p);
+    return winding;
+}
+// Disjoint cuts from cell interiors to the left. Within one row,
+// place them at successively greater fractional y in increasing x.
+// Reversing a vertical step changes both order and sign.
+class FaceCuts {
+public:
+    using Word=std::vector<int>;
+    explicit FaceCuts(std::span<const Point> points);
+    template<class Visit>
+    void Cross(Point a,Point b,Visit visit) const {
+        if (a.y==b.y || points_.empty()) return;
+        // For a two-leg tip transfer the vertical leg is at a.x.
+        const auto row=[](Point p){return p.y;};
+        auto begin=std::ranges::lower_bound(points_,std::min(a.y,b.y),{},row);
+        auto end=std::lower_bound(begin,points_.end(),std::max(a.y,b.y),
+            [](Point p,int y){return p.y<y;});
+        if (a.y<b.y) {
+            for (auto i=begin;i!=end;++i) if (a.x<=i->x)
+                visit(-int(i-points_.begin()+1));
+        } else {
+            while (end!=begin) {
+                --end;
+                if (a.x<=end->x) visit(int(end-points_.begin()+1));
+            }
+        }
+    }
+    void Append(Word& word,Point a,Point b) const;
+    void Append(Word& word,std::span<const RimEdge> arc) const;
+    std::size_t Count() const { return points_.size(); }
+    Point Mark(int symbol) const { return points_.at(std::abs(symbol)-1); }
+
+private:
+    std::vector<Point> points_;
+};
+
+// Retain only points named by the reduced difference between two
+// fixed-end routes. A common approach does not add a new constraint.
+std::vector<Point> ChangedFacePoints(std::span<const RimEdge> source,std::span<const RimEdge> route,
+    std::span<const Point> marks);
+// Compare an attachment with its complete source interval, including
+// the portions trimmed when either socket moved. A joined pair has no
+// exposed route, so its new ends are supplied separately.
+bool PreservesFacePoints(std::span<const RimEdge> source,std::span<const RimEdge> route,
+    Point a,Point b,std::span<const Point> marks);
+// A seat may reshape its source curve, but cannot consume the last
+// support of a separate, enclosed face that it has no authority to edit.
+bool PreservesEnclosedFaces(std::span<const Contour> curves,std::size_t source,const FixedSpace& seat);
+bool PreservesEnclosedFaces(std::span<const Contour> curves,std::size_t source,const std::map<Point,int>& sweep);
+// Outside its declared cut an ordinary edge must be able to separate
+// two sides without splitting the continuous body of the fixture.
+bool LeavesOrdinaryArcs(const Contour& curve,CurveCut cut,const FixedSpace& seat);
 // Connectivity is tested on the geometric difference of two boundaries.
 // The membership query reads the incident region of the original guide.
 using RegionContains=std::function<bool(Point)>;
@@ -241,7 +305,8 @@ struct CurveSimplicity {
 };
 
 CurveSimplicity MeasureCurveSimplicity(const Contour& contour);
-std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide=false);
+std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide=false,
+    MapGenMacroTerrain::ReachStarts starts=MapGenMacroTerrain::ReachStarts::Disjoint);
 
 struct GuideMacroFault {
     Point at;
@@ -274,10 +339,13 @@ struct RimObstacle {
     int side;
 };
 
+enum class CurveEditStage { Planning, Paving };
+
 class ContourEditor {
 public:
     ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
-        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
+        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={},
+        CurveEditStage stage=CurveEditStage::Planning);
 
     CurveWaveSections ShapeRuns(const CurveWave& wave,std::uint32_t seed);
     int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={},bool wholeGuide=false);
@@ -303,6 +371,7 @@ private:
     const BoundaryProfile& rules_;
     WalkConnectivity* walking_;
     CurveCrossings crossings_;
+    CurveEditStage stage_;
     std::vector<RimEdge> contacts_;
     void TrackContacts(std::span<const RimEdge> edges);
 };

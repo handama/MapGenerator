@@ -46,6 +46,10 @@ struct CurveShapingRules {
     int StyleOffset(double wave) const;
 };
 
+// A flat apron checks the touching row, including diagonal contacts.
+// Planning uses the same neighbourhood for clearance preferences.
+inline constexpr int FlatApronReach=1;
+
 struct BoundaryProfile {
     // Edit layers follow the directed rim. Adjacent layers differ by one.
     static constexpr int LeftLayer=0, RightLayer=1;

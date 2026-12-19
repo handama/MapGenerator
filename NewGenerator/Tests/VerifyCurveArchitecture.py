@@ -27,6 +27,9 @@ PAVING_CALLERS = {
     'PlanHighways': ('RoadLayout.cpp', ('Main.cpp', 'Generate')),
     'PlanWoodBridges': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
     'PlanTrails': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
+    'DeclareRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
+    'CommitRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
+    'VerifyRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterBridges': ('WaterBridgePlan.cpp', ('Main.cpp', 'Generate')),
     'PlanJunctionSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterExits': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
@@ -101,6 +104,7 @@ GENERATION_PHASES = {
     'PlanWaterBridges': 'plan-water-bridges',
     'PlanWoodBridges': 'plan-wood-bridges',
     'PlanTrails': 'plan-trails',
+    'DeclareRelief': 'plan-hills',
     'Confirm': 'confirm-structure',
     'ConfirmSpans': 'confirm-structure',
     'StageGroundBridges': 'stage-key-terrain',
@@ -113,9 +117,11 @@ GENERATION_PHASES = {
     'supplement_stamps': 'stage-supplement',
     'supplement_paving': 'pave-supplement',
     'AllocateRepairHuts': 'place-bridge-huts',
+    'CommitRelief': 'grade-surface',
     'CheckGroundBridges': 'check-ground-bridges',
     'SaveYrm': 'export-yrm',
     'VerifyYrm': 'readback-yrm',
+    'VerifyRelief': 'readback-yrm',
     'VerifyPath': 'readback-yrm',
     'VerifyRepairHuts': 'readback-yrm',
     'ReportConnectivity': 'report-connectivity',
@@ -309,8 +315,34 @@ def paving_phase_violations(sources, main_text):
         yield 'ContourSolver.cpp: both paving stages must use the shared fixed seat collection'
     for first,past in seat_owners:
         body = core[first:past]
-        if not re.search(r'CollectFixedPortSeats\s*\(.*?ResolveSharedApproaches\s*\(.*?work\.fixedPortSeats\s*=',body,re.S):
-            yield 'ContourSolver.cpp: both stages must resolve shared approaches after collecting all mates'
+        if not re.search(r'CollectFixedPortSeats\s*\(work,\w+,(\w+)\);.*?work\.SetApproaches\(\1\);',body,re.S):
+            yield 'ContourSolver.cpp: both stages must index all mates of the same seat collection'
+    if not re.search(r'fixedPortSeats=seats;\s*approaches=ApproachSupports\(seats\);',core):
+        yield 'ContourSolver.cpp: shared support tables must use the current seat collection'
+    _, first, past = function_definition(core, 'SelectTiles')
+    window = core[first:past]
+    # The same physical activation builds permanent and free-ring domains.
+    # Only permanent fixtures enter the joint preference filter.
+    if (not re.search(r'if \(!free\(cells\)\) continue;\s*index\.Enable\(rows,i,a\);', window)
+        or not re.search(r'work\.approaches\.Empty\(\).*?if \(open\(seat\)\) enable\(seat,work\.approaches,i,live\);'
+                         r'.*?work\.approaches\.Filter\(live\).*?work\.approaches\.Has\(live,', window, re.S)):
+        yield 'ContourSolver.cpp: each window must filter the current live approach options'
+    if (not re.search(r'approaches\.IndexCells\(seats,', core)
+        or not re.search(r'std::vector<ApproachSupports::Occupancy> guards;'
+                         r'\s*guards\.emplace_back\(work\.approaches,live\);.*?work\.approaches\.Filter\(live\);', window, re.S)
+        or window.count('work.approaches.Filter(live)') != 1
+        or not re.search(r'for \(auto& guard : guards\).*?guard\.Push\(\).*?guard\.Pop\(\).*?'
+                         r'for \(auto& guard : guards\) guard\.Take\(i\)', window, re.S)
+        or 'std::ranges::all_of(guards,&ApproachSupports::Occupancy::Feasible)' not in window
+        or not re.search(r'visit\(&prefix\);\s*if \(!matesLeft\(\)\)', window)):
+        yield 'ContourSolver.cpp: prefix occupancy must preserve physical mates before joint preference filtering'
+    if (not re.search(r'if \(const auto\* closure=edit\.returnTo\).*?enable\(closure->seat,closure->index,0,rows\)'
+                      r'.*?guards\.emplace_back\(closure->index,rows\);', window, re.S)
+        or 'index.IndexCells(std::span<const FixedPortSeats>(&seat,1),' not in core
+        or 'ApproachAt(work,port,end==1,link.straightApproach!=0)' not in core
+        or 'ApproachAt(work,gates.front().exit,false,false,gates.back().exit)' not in core
+        or 'if (!closing && closure) edit.returnTo=&*closure;' not in core):
+        yield 'ContourSolver.cpp: free-ring return must guard every nonclosing prefix with the shared approach rules'
     # Count actual solver calls. Taking an address, calling from a
     # projection callback or invoking a private alternate traversal fails.
     declarations = [m.start() for m in re.finditer(r'\bSelectTiles\s*\(', core)
@@ -517,6 +549,13 @@ def verify_curve_architecture():
     if not list(violations(bypass, main)):
         raise AssertionError('A second native traversal escaped the architecture check')
     core = sources['ContourSolver.cpp']
+    for call in ('work.SetApproaches(fixedPortSeats);', 'work.SetApproaches(seats);', 'work.approaches.Filter(live);',
+                 'approaches.IndexCells(seats,', 'index.Enable(rows,i,a);', 'enable(seat,work.approaches,i,live);',
+                 'guards.emplace_back(work.approaches,live);', 'guard.Push();', 'guard.Pop();', 'guard.Take(i);',
+                 'visit(&prefix);', 'guards.emplace_back(closure->index,rows);', 'if (!closing && closure)',
+                 'enable(closure->seat,closure->index,0,rows)'):
+        if not list(violations(sources | {'ContourSolver.cpp': core.replace(call, '', 1)}, main)):
+            raise AssertionError(f'Missing approach support went undetected: {call}')
     first, _ = function_body(core, 'SelectTiles')
     fork = core[:first + 1] + ' if (family == BoundaryFamily::Shore) return {}; ' + core[first + 1:]
     if not list(violations(sources | {'ContourSolver.cpp': fork}, main)):
@@ -530,6 +569,10 @@ def verify_curve_architecture():
     switched = main.replace('stage="plan-waterfalls";', 'stage="plan-guides";', 1)
     if not list(paving_phase_violations(sources | {'Main.cpp': code_only(switched)}, switched)):
         raise AssertionError('Waterfall planning was allowed to bypass its stage')
+    early_surface = main.replace('stage="plan-hills";', 'stage="plan-hills"; relief.CommitRelief();', 1)
+    if not any('CommitRelief outside' in message for message in paving_phase_violations(
+            sources | {'Main.cpp': code_only(early_surface)}, early_surface)):
+        raise AssertionError('Road planning committed ordinary terrain before paving')
     guarded = sources | {'ContourSolver.cpp': core + ' void SelectRoute() { auto goals=plan.accessTargets; }'}
     if not any('regional access' in error for error in paving_phase_violations(guarded, main)):
         raise AssertionError('Regional access targets leaked back into paving')

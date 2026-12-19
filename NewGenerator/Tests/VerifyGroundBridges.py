@@ -4,7 +4,7 @@ from itertools import groupby
 from collections import deque
 from pathlib import Path
 
-from VerifyBoundaryFill import state
+from VerifyBoundaryFill import native_pier, state
 from VerifyDryCliffs import inside_local_size, local_bounds, require, run
 from VerifyJunctions import native_catalog
 from VerifyPathCurves import audit_chain, check_published, instrumented_cli, paved_ports, run_demands, trail_ports
@@ -74,20 +74,6 @@ def read_map(d, *, artifact=None):
         require({r[:2]:r[8:] for r in rows if r[8]!=-1}==overlays,'overlay changed at '+stage)
         require({r[:2]:r[2:6] for r in rows}==state(d/(stage+'.state')),'layer mismatch')
     return roads,overlays
-
-
-def native_pier(cells, center, vertical, tile, level):
-    """Read all ten original TMP frames. Three raised frames carry the deck."""
-    x, y = center
-    footprint = set()
-    for i in range(2):
-        for lane in range(-2, 3):
-            at = (x + lane, y + i) if vertical else (x + i, y + lane)
-            sub = 5*i + lane + 2 if vertical else 2*(lane + 2) + i
-            z = level if not i and abs(lane) <= 1 else level - 4
-            require(cells.get(at) == (tile, sub, z, 0), f'damaged native pier at {at}')
-            footprint.add(at)
-    return footprint
 
 
 def decode_spans(overlays,trail=False):

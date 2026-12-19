@@ -41,7 +41,9 @@ std::vector<Point> RouteLine(const PathIncidence& index,const PathRoute& path,co
         else for (auto p : trace) append(p);
         if (b.fixed) {
             append(b.terminal+b.terminal);
-            if (!b.IsStop()) {
+            // A road between two slopes has one public mouth at either
+            // end. Do not invent a straight chord to a bent grade's anchor.
+            if (!b.IsStop() && (fromNode || b.fixed->componentTiles.empty())) {
                 const auto at=b.Origin()+b.fixed->Anchor();
                 append(at+at);
             }
@@ -216,7 +218,7 @@ void PathGraph::SavePathSections(const MapDomain& domain,const std::filesystem::
         for (const auto& frame : image->frames) {
             const auto cell=origin+frame.offset;
             if (!domain.Contains(cell)) continue;
-            frames<<node<<'\t'<<image->tile<<'\t'<<origin.x<<'\t'<<origin.y<<'\t'<<(image->IsStop() ? end.Mouth().facing : -1)
+            frames<<node<<'\t'<<image->TileAt(frame.offset)<<'\t'<<origin.x<<'\t'<<origin.y<<'\t'<<(image->IsStop() ? end.Mouth().facing : -1)
                 <<'\t'<<cell.x<<'\t'<<cell.y<<'\t'<<int(frame.subTile)<<'\t'<<datum+frame.elevation<<'\n';
         }
     }

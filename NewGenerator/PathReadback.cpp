@@ -1,5 +1,7 @@
 #include "GroundBridge.h"
 #include "ContourSolver.h"
+#include "TerrainRules/TrailGrade.h"
+#include "TerrainRules/RampGeometry.h"
 
 #include <algorithm>
 #include <fstream>
@@ -12,7 +14,8 @@ namespace NewGenerator
 // Recover native instances from the published tile and sub-tile numbers.
 // Only the bound terminals are supplied. Recover every intermediate joint independently.
 void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded,
-    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps)
+    const PathGraph& paths,const std::filesystem::path& directory,std::span<const RampPlacement> ramps,
+    std::span<const std::uint8_t> slopes)
 {
     // Decode the structure before the incident strips. A bad landing cell
     // should be located at the damaged seam, not an adjacent frame of its TMP.
@@ -21,6 +24,14 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
         const CliffShape* shape;
         Point origin;
         int tile, datum;
+        int Level(CliffPort socket) const {
+            const auto slope=shape->frames.front().slope;
+            if (!slope) return datum;
+            if (socket.facing>=4) throw std::runtime_error("diagonal rising row");
+            const auto [a,b]=RampEdge(datum,slope,socket.facing);
+            if (a!=b) throw std::runtime_error("tilted transverse road seam");
+            return a;
+        }
     };
     std::map<std::pair<int,Point>,Instance> instances;
     struct Mouth {
@@ -29,12 +40,46 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
     };
     std::map<CliffPort,Mouth> mouths;
     std::set<Point> fixed;
+    // A platform between rises is part of the same grade. Decode each
+    // physical component independently before ordinary strips are read,
+    // or a flat bend on the shelf would appear as an orphan road.
+    for (const auto& ramp : ramps) {
+        const auto& image=ramp.shape->passage;
+        if (!image || image->componentTiles.empty()) continue;
+        std::vector<RampFrame> physical;
+        for (const auto& frame : ramp.shape->frames) {
+            const auto p=ramp.origin+frame.offset;
+            if (!domain.Contains(p)) throw std::runtime_error("missing ramp frame");
+            const auto& cell=decoded[domain.Index(p)];
+            const auto surface=rules.Surface(cell.tile,cell.subTile);
+            if (cell.tile!=frame.tile || cell.subTile!=frame.subTile || cell.elevation!=ramp.datum+frame.elevation
+                || surface.slope!=frame.slope || cell.slope!=surface.slope)
+                throw std::runtime_error("incomplete ramp frame at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
+            physical.push_back({p,cell.tile,cell.subTile,static_cast<std::uint8_t>(cell.elevation-ramp.datum),
+                cell.slope,frame.wing,static_cast<std::uint8_t>(surface.terrain)});
+            if (rules.DecodeTrailComponent(cell.tile) && !fixed.insert(p).second)
+                throw std::runtime_error("overlapping published ramp");
+        }
+        const auto ends=ReadTrailGrade(rules,physical,0,4);
+        for (std::size_t i=0;i<ends.size();++i) {
+            const auto& port=image->ports.at(i);
+            const auto seam=ends[i];
+            if (At(port.seam,ramp.origin)!=seam || port.elevation!=(i ? 4 : 0))
+                throw std::runtime_error("shifted ramp mouth");
+            const auto socket=Across(seam);
+            if (!mouths.emplace(socket,Mouth{{seam.cell,socket,&*image,i},ramp.datum+port.elevation}).second)
+                throw std::runtime_error("overlapping path fixture mouths");
+        }
+    }
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point at{x,y};
         if (!domain.Contains(at)) continue;
         const auto& cell=decoded[domain.Index(at)];
-        if (const auto* fixture=rules.DecodeFixture(cell.tile)) {
-            if (fixed.contains(at)) continue;
+        if (fixed.contains(at)) continue;
+        // An ordinary grade and a four-step cliff fixture share the same
+        // native row art. The surface transaction owns only the former.
+        const bool graded=!slopes.empty() && slopes[domain.Index(at)];
+        if (const auto* fixture=rules.DecodeFixture(cell.tile); fixture && !graded) {
             // A single image can span several rows using the same sub-tile.
             // The first visible occurrence in map order establishes the origin.
             const auto frame=std::ranges::find(fixture->frames,cell.subTile,&CliffFrame::subTile);
@@ -86,7 +131,7 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
             }
             continue;
         }
-        const auto* shape=rules.DecodeShape(cell.tile);
+        const auto* shape=graded ? rules.DecodeGradeRow(cell.tile) : rules.DecodeShape(cell.tile);
         if (!shape || !CliffRules::Material(shape->family)) continue;
         const auto frame=std::ranges::find(shape->frames,cell.subTile,&CliffFrame::subTile);
         if (frame==shape->frames.end()) throw std::runtime_error("invalid path sub-tile");
@@ -102,7 +147,8 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
             const auto at=piece.origin+frame.offset;
             if (!domain.Contains(at)) continue;
             const auto& actual=decoded[domain.Index(at)];
-            if (actual.tile!=piece.tile || actual.subTile!=frame.subTile || actual.elevation!=piece.datum+frame.elevation)
+            if (actual.tile!=piece.tile || actual.subTile!=frame.subTile || actual.elevation!=piece.datum+frame.elevation ||
+                actual.slope!=frame.slope || (frame.slope && (slopes.empty() || slopes[domain.Index(at)]!=frame.slope)))
                 throw std::runtime_error("incomplete path footprint at ("+std::to_string(at.x)+","+std::to_string(at.y)+")");
         }
     }
@@ -126,7 +172,7 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
                 const auto [x,y]=bank.ApronCell(lane);
                 const CliffPort socket{{x,y},FacingFromOctant(bank.dir)^2,CliffPort::Center};
                 const auto road=sockets.find(socket);
-                if (road==sockets.end() || !match->Accepts(row,socket,road->second->datum)) continue;
+                if (road==sockets.end() || !match->Accepts(row,socket,road->second->Level(socket))) continue;
                 if (!mouths.emplace(socket,Mouth{{Across(socket).cell,socket,&image,i},match->level}).second)
                     throw std::runtime_error("duplicate bridge mouth");
                 ++count;
@@ -145,12 +191,13 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
     for (const auto& [socket,piece] : sockets) {
         if (const auto peer=sockets.find(Across(socket)); peer!=sockets.end()) {
             if (!VisibleCrossSection(domain,socket,piece->shape->portWidth)
-                || piece->shape->family!=peer->second->shape->family || piece->datum!=peer->second->datum)
+                || piece->shape->family!=peer->second->shape->family ||
+                piece->Level(socket)!=peer->second->Level(Across(socket)))
                 throw std::runtime_error("incompatible published path seam");
             continue;
         }
         if (const auto stop=mouths.find(socket); stop!=mouths.end()) {
-            if (stop->second.end.Material()!=piece->shape->family || stop->second.datum!=piece->datum)
+            if (stop->second.end.Material()!=piece->shape->family || stop->second.datum!=piece->Level(socket))
                 throw std::runtime_error("incompatible published terminal");
             ends.emplace(socket,stop->second.end);
             mouths.erase(stop);
@@ -165,11 +212,18 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
             +std::to_string(missing.terminal.y)+") facing "+std::to_string(missing.Mouth().facing));
     }
     std::set<const Instance*> seen;
-    std::ofstream log;
+    std::ofstream log,owners,images;
     if (!directory.empty()) {
         log.exceptions(std::ios::badbit|std::ios::failbit);
         log.open(directory/"readback-path.tsv");
         log<<"tile\torigin-x\torigin-y\tentry-x2\tentry-y2\texit-x2\texit-y2\tlevel\tsection\n";
+        if (!slopes.empty()) {
+            for (auto* stream : {&owners,&images}) stream->exceptions(std::ios::badbit|std::ios::failbit);
+            owners.open(directory/"hill-owners.tsv");
+            owners<<"section\tpiece\tx\ty\ttile\tsubtile\tterrain\tlevel\tslope\n";
+            images.open(directory/"hill-roads.tsv");
+            images<<"section\tpiece\tkind\torigin-x\torigin-y\ttile\tentry-x2\tentry-y2\tentry-level\texit-x2\texit-y2\texit-level\n";
+        }
     }
     std::vector<PathSection> recovered;
     PathTraces traces;
@@ -185,7 +239,7 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
         const bool cycle=start==ends.end();
         std::array<PathEnd,2> observed{};
         observed[0]=cycle ? PathEnd{entry.cell,entry} : start->second;
-        const auto level=first->second->datum;
+        const auto level=first->second->Level(entry);
         const auto& profile=*CliffRules::Material(first->second->shape->family);
         if (cycle!=route.Closed() || level!=route.Level() || profile.family!=route.Profile().family)
             throw std::runtime_error("published path disagrees with confirmed type, topology or level");
@@ -204,16 +258,35 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
             const int near=At(ports[0],piece.origin)==entry ? 0 : 1;
             const auto exit=At(ports[near^1],piece.origin);
             const auto a=InterfacePoint(entry), b=InterfacePoint(exit);
+            if (cycle && std::ranges::find(piece.shape->frames,
+                    Point{center.x/2,center.y/2}-piece.origin,&CliffFrame::offset)!=piece.shape->frames.end())
+                throw std::runtime_error("published circuit filled its enclosed target");
             auto previous=a;
             FollowNativeTrace(*piece.shape,near,piece.origin,[&](Point at) {
                 trace.push_back(at);
                 if (!cycle) return;
+                if (OnClosedSegment(previous,at,center))
+                    throw std::runtime_error("published circuit crosses its enclosed target");
                 winding+=WindingStep(previous,at,center);
                 previous=at;
             });
             if (log.is_open()) log<<piece.tile<<'\t'<<piece.origin.x<<'\t'<<piece.origin.y<<'\t'
                 <<a.x<<'\t'<<a.y<<'\t'<<b.x<<'\t'<<b.y<<'\t'<<piece.datum<<'\t'<<route.Id()<<'\n';
+            if (images.is_open()) {
+                const auto id=seen.size()-1;
+                images<<route.Id()<<'\t'<<id<<'\t'<<profile.name<<'\t'<<piece.origin.x<<'\t'<<piece.origin.y<<'\t'
+                    <<piece.tile<<'\t'<<a.x<<'\t'<<a.y<<'\t'<<piece.Level(entry)<<'\t'
+                    <<b.x<<'\t'<<b.y<<'\t'<<piece.Level(exit)<<'\n';
+                for (const auto& frame : piece.shape->frames) {
+                    const auto at=piece.origin+frame.offset;
+                    if (domain.Contains(at)) owners<<route.Id()<<'\t'<<id<<'\t'<<at.x<<'\t'<<at.y<<'\t'<<piece.tile
+                        <<'\t'<<int(frame.subTile)<<'\t'<<int(frame.terrain)<<'\t'<<piece.datum+frame.elevation
+                        <<'\t'<<int(frame.slope)<<'\n';
+                }
+            }
             if (const auto end=ends.find(exit); end!=ends.end()) {
+                if (piece.Level(exit)!=route.Section().EndLevel(1))
+                    throw std::runtime_error("published path missed its exit level");
                 observed[1]=end->second;
                 break;
             }
@@ -223,8 +296,14 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
                 break;
             }
         }
-        if (route.Closed() && std::abs(winding)!=1)
-            throw std::runtime_error("published circuit missed its enclosed target");
+        if (cycle) {
+            const auto u=GridStep(route.Entry().facing^2);
+            const auto delta=route.Guide()[route.Guide().size()/2]-route.Guide().front();
+            // Recover the sign independently from the prescribed tangent
+            // and the opposite station, even if the two seams coincide.
+            if (winding!=(u.x*delta.y>u.y*delta.x ? 1 : -1))
+                throw std::runtime_error("published circuit missed or reversed its enclosed target");
+        }
         // A fixed three-lane outlet names the last in-map centre cell.
         // The outermost image can contain only a side lane. Recover that
         // centre only when the next physical image on this strip owns it.

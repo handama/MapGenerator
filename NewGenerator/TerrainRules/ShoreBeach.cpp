@@ -199,11 +199,18 @@ static bool TerminatesBank(const TerrainDraft& draft,Point face,Point at)
 bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainDraft& draft,Point at,int level,
     const CliffFrame& frame,const BoundaryFrameLookup& frames)
 {
-    for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+    for (int dy=-FlatApronReach; dy<=FlatApronReach; ++dy) for (int dx=-FlatApronReach; dx<=FlatApronReach; ++dx) {
         const Point near=at+Point{dx,dy};
         if (!ground.Contains(near)) continue;
         const auto index=ground.Index(near);
         if (!draft.keyFrames[index]) continue;
+        // The fixed boundary owns the whole tread, but a road frame
+        // on that tread still needs its native eight-neighbour setback.
+        // Test the visible road on its own plane, including flat turns.
+        const auto& cell=draft.cells[index];
+        if (cell.tile && draft.boundaryFrames[index] && rules.DecodeTrailComponent(cell.tile)
+            && MapGenConnections::RoadNeedsShoreSetback(cell.elevation,level,false)
+            && !BehindNativeFace(ground,draft,near,cell.elevation,frames,level-frame.elevation)) return false;
         if (BehindNativeFace(ground,draft,near,level,frames,level-frame.elevation)) continue;
         if (draft.supportsShoreApron[index]) {
             // A flat crossing carries the bank. A junction only terminates
@@ -212,7 +219,6 @@ bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainD
             if (!TerminatesBank(draft,at,near)) return false;
             continue;
         }
-        const auto& cell=draft.cells[index];
         if (!cell.tile) continue;
         // A wet face meeting a compatible low frame has no exposed land
         // seam. The attached sand cannot occupy either of those frames.

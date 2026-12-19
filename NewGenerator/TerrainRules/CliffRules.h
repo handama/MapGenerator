@@ -3,6 +3,7 @@
 #include "../HeightField.h"
 #include "../../MapGenerator/MapGenWoodBridges.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -31,6 +32,7 @@ struct PathProfile {
     int lanes, directions;
     bool allowsRepeatedArt;
     GuideFit fit;
+    int cellsPerBend=0;
 };
 
 struct CliffPort {
@@ -43,6 +45,13 @@ struct CliffPort {
 constexpr CliffPort Across(CliffPort port)
 {
     return {port.cell+GridStep(port.facing),port.facing^2,port.side};
+}
+
+// A diagonal step can leave the physical diamond from a cell
+// whose four cardinal neighbours are all still in the map.
+inline bool ExitsMap(MapBounds bounds,CliffPort port)
+{
+    return bounds.Contains(port.cell) && !bounds.Contains(Across(port).cell);
 }
 
 inline CliffPort At(CliffPort port, Point origin)
@@ -104,12 +113,25 @@ struct PathMouth {
     int elevation=0;
 };
 
+// One physical component of a fixed trail crossing. A rising component
+// carries just one height step. A landing component may turn on a shelf.
+struct TrailComponent {
+    int tile;
+    std::array<CliffPort,2> ports; // low to high, reversible for a flat shelf
+    std::vector<CliffFrame> frames;
+    int rise;
+};
+
 struct PathFixture {
     int tile;
     std::vector<PathMouth> ports;
     std::vector<CliffFrame> frames;
     std::optional<Point> center;
     bool exitsMap=false;
+    // A composite grade has one owner and two public mouths, but the
+    // frames within the fixed footprint can belong to different TMPs.
+    std::map<Point,int> componentTiles{};
+    int TileAt(Point offset) const { return componentTiles.empty() ? tile : componentTiles.at(offset); }
     bool IsSpan() const { return frames.empty() && center.has_value(); }
     bool IsGrade() const { return ports.size()==2 && ports.front().elevation!=ports.back().elevation; }
     bool IsStop() const { return ports.size()==1 && !IsSpan(); }
@@ -154,6 +176,10 @@ struct CliffShape {
     NativeCornerStyle corner;
     NativeBeachApron beach;
     BoundaryFamily family=BoundaryFamily::Cliff;
+    bool DirectExit(MapBounds bounds,Point origin,CliffPort port) const {
+        return ExitsMap(bounds,port) &&
+            std::ranges::find(frames,port.cell-origin,&CliffFrame::offset)!=frames.end();
+    }
     // Only an actual frame of the terminal image can reach the edge.
     // Its socket may point along the map or already be outside.
     std::optional<Point> EdgeContact(MapBounds bounds,Point origin,Point socket) const {
@@ -295,7 +321,7 @@ public:
     const CliffShape& Shape(std::size_t index) const { return shapes_.at(index); }
     const std::vector<std::size_t>& WindowAnchors(BoundaryFamily family) const { return windowAnchors_[static_cast<int>(family)]; }
     const std::vector<RampShape>& Ramps(int outward) const { return ramps_[outward]; }
-    const RampShape* TrailGrade(const RampShape& slope,int outward) const;
+    const RampShape* CompactTrailSeat(const RampShape& slope,int outward) const;
     const RampShape& PathRamp(BoundaryFamily family,int outward) const;
     const RampWing& Wing(CliffPort port) const { return wings_[PortIndex(port)]; }
     int TreadTile(int slope) const { return slope ? treadBase_+slope-1 : 0; }
@@ -311,11 +337,22 @@ public:
         const auto it=turnReach_.find({family,first,second});
         return it==turnReach_.end() ? 0 : it->second;
     }
+    // Upper bound on the gap between consecutive visible frame
+    // cells of a connected path, including diamond clipping. Missing
+    // means the catalogue has no certified projection for this test.
+    std::optional<int> ContactStep(BoundaryFamily family) const {
+        return contactStep_[static_cast<int>(family)];
+    }
     static const PathProfile& Highway();
     static const PathProfile& Trail();
     static const PathProfile* Material(BoundaryFamily family);
     const CliffShape* DecodeShape(int tile) const;
+    // A single transverse row on ordinary relief. These do not enter
+    // the flat curve index or imply a four-step cliff fixture.
+    const CliffShape* DecodeGradeRow(int tile) const;
+    int GradedTile(int flat,int slope) const;
     const PathFixture* DecodeFixture(int tile) const;
+    const TrailComponent* DecodeTrailComponent(int tile) const;
     int WaterTile() const { return waterTile_; }
     int BeachTile() const { return beachTile_; }
     bool IsWaterFrame(int tile,int sub) const { return waterFrames_.contains({tile,sub}); }
@@ -334,19 +371,24 @@ public:
 private:
     // Native connections may only be enumerated by the curve that owns the arc.
     friend class TerrainCurve;
+    friend class TrailGradeSolver;
     const std::vector<CliffTurn>& Entering(CliffPort port,BoundaryFamily family) const { return entering_[static_cast<int>(family)][PortIndex(port)]; }
     const std::vector<CliffTurn>& Leaving(CliffPort port,BoundaryFamily family) const { return leaving_[static_cast<int>(family)][PortIndex(port)]; }
     static int PortIndex(CliffPort port) { return (port.side==CliffPort::Center ? 8 : 4*(port.side-1))+port.facing; }
     std::vector<CliffShape> shapes_;
+    std::map<int,CliffShape> gradeRows_;
+    std::map<std::pair<int,int>,int> gradedTiles_;
     std::vector<PathFixture> fixtures_;
     std::map<std::pair<BoundaryFamily,Point>,std::vector<Point>> crossSections_;
     std::map<std::tuple<BoundaryFamily,Point,Point>,int> turnReach_;
     static constexpr int Families=static_cast<int>(BoundaryFamily::Count);
+    std::array<std::optional<int>,Families> contactStep_;
     std::array<std::vector<std::size_t>,Families> windowAnchors_;
     std::array<std::array<std::vector<CliffTurn>,16>,Families> entering_, leaving_;
     std::array<std::vector<RampShape>,4> ramps_;
     std::array<RampWing,8> wings_;
     std::vector<RampShape> passages_;
+    std::vector<TrailComponent> trailComponents_;
     std::vector<WaterBridgeShape> waterBridges_;
     std::array<std::vector<RampFrame>,2> bridgePiers_;
     std::vector<BridgeHeadShape> bridgeHeads_;

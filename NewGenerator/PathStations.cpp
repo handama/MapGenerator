@@ -317,6 +317,13 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     while (first<last && !map.Contains(line[first])) ++first;
     while (last>first && !map.Contains(line[last])) --last;
     if (last<=first) return;
+    // The road is seated before the remaining boundary contacts. Each
+    // retained endpoint still needs its incident edges. Account for the
+    // two faces of each edge, without locking any particular exit.
+    const auto endpoints=terrain.water.RetainedEndpoints(map);
+    auto contacts=endpoints;
+    for (auto p : endpoints) for (auto step : Direction)
+        if (map.Contains(p+step)) contacts.insert(p+step);
     const auto allowed=[&](int p,int q) {
         const auto d=line[q]-line[p];
         const int open=(p==first)+(q==last);
@@ -523,7 +530,8 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 const int i=a+(side ? cut.last : cut.first);
                 if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
             }
-            return {0,displaced || occupied.MeetsOtherApproach(map,declare(steps[j],cut))};
+            const auto space=declare(change,cut);
+            return {space.CrowdsContacts(contacts),displaced || occupied.MeetsOtherApproach(map,space)};
         };
         if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},
             priority,gaps,compatible,touches))

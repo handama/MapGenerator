@@ -1,0 +1,308 @@
+#include "ApproachSupports.h"
+
+namespace NewGenerator
+{
+void ApproachOrder::Between(std::size_t arm,std::size_t a,std::size_t b)
+{
+    if (a==b || a==arm || b==arm) return;
+    for (auto wall : {a,b}) {
+        auto& arms=before_.at(wall);
+        if (std::ranges::find(arms,arm)==arms.end()) arms.push_back(arm);
+    }
+}
+
+void ApproachOrder::Apply(std::vector<std::size_t>& order) const
+{
+    // Visit prerequisites first. A later observation at the other
+    // socket must not silently cancel an earlier precedence. Inside a
+    // strongly connected component no such ordering exists; preserve
+    // the incoming order and let physical support decide at each port.
+    std::vector<std::size_t> rank(order.size());
+    for (std::size_t i=0;i<order.size();++i) rank[order[i]]=i;
+    auto earlier=before_;
+    const auto position=[&](std::size_t id){return rank[id];};
+    for (auto& list : earlier) std::ranges::sort(list,{},position);
+    struct Node {
+        std::size_t index=0,low=0;
+        bool active=false;
+    };
+    std::vector<Node> nodes(order.size());
+    std::vector<std::size_t> stack,sorted;
+    std::size_t time=0;
+    const auto visit=[&](auto& self,std::size_t id) -> void {
+        auto& here=nodes[id];
+        here.index=here.low=++time;
+        stack.push_back(id);
+        here.active=true;
+        for (auto peer : earlier[id]) {
+            const auto& next=nodes[peer];
+            if (!next.index) {
+                self(self,peer);
+                here.low=std::min(here.low,next.low);
+            } else if (next.active) here.low=std::min(here.low,next.index);
+        }
+        if (here.low!=here.index) return;
+        const auto first=sorted.size();
+        do {
+            sorted.push_back(stack.back());
+            nodes[stack.back()].active=false;
+            stack.pop_back();
+        } while (sorted.back()!=id);
+        std::ranges::sort(std::span(sorted).subspan(first),{},position);
+    };
+    for (auto id : order) if (!nodes[id].index) visit(visit,id);
+    order=std::move(sorted);
+}
+
+void ApproachSupports::Occupancy::Take(std::size_t cell)
+{
+    const auto found=table_.cells_.find(cell);
+    if (found==table_.cells_.end()) return;
+    for (const auto& hit : found->second) {
+        auto& bits=free_[hit.word];
+        if (!(bits&hit.mask)) continue;
+        trail_.push_back({hit.word,bits});
+        bits&=~hit.mask;
+        if (bits) continue;
+        const auto& port=table_.ports_[hit.port];
+        const auto options=std::span(free_).subspan(port.offset,port.Words());
+        if (std::ranges::none_of(options,[](Word w){return w!=0;})) feasible_=false;
+    }
+}
+
+void ApproachSupports::Occupancy::Pop()
+{
+    while (trail_.size()>marks_.back().size) {
+        const auto change=trail_.back();
+        trail_.pop_back();
+        free_[change.word]=change.before;
+    }
+    feasible_=marks_.back().feasible;
+    marks_.pop_back();
+}
+
+// A window owns its domains and scratch space. Tables describe the
+// immutable seats, including mates hidden in this particular window.
+struct ApproachSupports::Solver {
+    using Group=std::vector<std::size_t>;
+    struct Node {
+        bool member=false,queued=false;
+        std::size_t order=0,low=0;
+        std::vector<const Arc*> edges;
+    };
+    struct Block {
+        Group ports; // first port separates this block from its parent
+        Domain separator;
+    };
+    const ApproachSupports& table;
+    const std::vector<Port>& ports;
+    std::vector<Node> nodes;
+    Group queue;
+
+    explicit Solver(const ApproachSupports& source)
+        : table(source),ports(source.ports_),nodes(ports.size()) {}
+
+    std::span<const Word> Mask(const Domain& rows,std::size_t i) const {
+        return std::span(rows).subspan(ports[i].offset,ports[i].Words());
+    }
+
+    // An edge becomes irrelevant when all remaining pairs are compatible.
+    // This includes an already joined port and a conditioned variable
+    // after arc consistency. Such edges must not couple independent solves.
+    bool Conflicts(const Domain& rows,std::size_t a,const Arc& edge) const {
+        const auto peer=Mask(rows,edge.peer);
+        for (std::size_t w=0;w<peer.size();++w)
+            if (peer[w]&~edge.rows[a*peer.size()+w]) return true;
+        return false;
+    }
+    bool Interacts(const Domain& rows,std::size_t i,const Arc& edge) const {
+        for (std::size_t a=0;a<ports[i].count;++a)
+            if (table.Has(rows,i,a) && Conflicts(rows,a,edge)) return true;
+        return false;
+    }
+    bool HasUniversalMate(const Domain& rows,std::size_t i) const {
+        for (std::size_t a=0;a<ports[i].count;++a) if (table.Has(rows,i,a))
+            if (std::ranges::none_of(nodes[i].edges,[&](const Arc* e){return Conflicts(rows,a,*e);}))
+                return true;
+        return false;
+    }
+
+    bool Propagate(Domain& rows,const Group& group) {
+        queue=group;
+        for (auto i : group) {
+            auto& node=nodes[i];
+            node.edges.clear();
+            node.member=node.queued=true;
+            node.order=0;
+        }
+        for (auto i : group) for (const auto& edge : ports[i].arcs)
+            if (nodes[edge.peer].member) nodes[i].edges.push_back(&edge);
+        for (auto i : group) nodes[i].member=false;
+        for (std::size_t k=0;k<queue.size();++k) {
+            const auto i=queue[k];
+            auto& node=nodes[i];
+            node.queued=false;
+            bool changed=false;
+            for (const auto* edge : node.edges) {
+                const auto peer=Mask(rows,edge->peer);
+                for (std::size_t a=0;a<ports[i].count;++a) if (table.Has(rows,i,a)) {
+                    std::size_t w=0;
+                    while (w<peer.size() && !(edge->rows[a*peer.size()+w]&peer[w])) ++w;
+                    if (w==peer.size()) {
+                        rows[ports[i].offset+a/64]&=~Bit(a);
+                        changed=true;
+                    }
+                }
+            }
+            if (!changed) continue;
+            if (std::ranges::none_of(Mask(rows,i),[](Word w){return w!=0;})) return false;
+            for (const auto* edge : node.edges) if (!nodes[edge->peer].queued) {
+                nodes[edge->peer].queued=true;
+                queue.push_back(edge->peer);
+            }
+        }
+        return true;
+    }
+
+    // Low links give the block-cut forest in child-before-parent order.
+    // Blocks share exactly one variable, so the entire message across
+    // a cut is the mask of feasible values of that variable.
+    std::vector<Block> Split(const Domain& rows,const Group& group) {
+        for (auto i : group) std::erase_if(nodes[i].edges,[&](const Arc* edge) {
+            return !Interacts(rows,i,*edge);
+        });
+        std::vector<Block> blocks;
+        Group stack;
+        std::size_t order=0;
+        const auto visit=[&](const auto& self,std::size_t i,std::size_t parent) -> void {
+            auto& v=nodes[i];
+            v.low=v.order=++order;
+            stack.push_back(i);
+            for (const auto* edge : v.edges) {
+                const auto j=edge->peer;
+                if (j==parent) continue;
+                const auto& next=nodes[j];
+                if (next.order) {
+                    v.low=std::min(v.low,next.order);
+                    continue;
+                }
+                self(self,j,i);
+                v.low=std::min(v.low,next.low);
+                if (next.low<v.order) continue;
+                auto& block=blocks.emplace_back().ports;
+                block.push_back(i);
+                do {
+                    block.push_back(stack.back());
+                    stack.pop_back();
+                } while (block.back()!=j);
+            }
+        };
+        for (auto i : group) if (!nodes[i].order) {
+            visit(visit,i,ports.size());
+            stack.pop_back();
+        }
+        return blocks;
+    }
+
+    // Rows with identical effects on every live neighbour can share a
+    // single conditional solve, even when the rows span multiple words.
+    std::map<Domain,Domain> Classes(const Domain& rows,std::size_t i) const {
+        std::map<Domain,Domain> classes;
+        for (std::size_t a=0;a<ports[i].count;++a) if (table.Has(rows,i,a)) {
+            Domain signature;
+            for (const auto* edge : nodes[i].edges) {
+                const auto peer=Mask(rows,edge->peer);
+                for (std::size_t w=0;w<peer.size();++w)
+                    signature.push_back(peer[w]&edge->rows[a*peer.size()+w]);
+            }
+            auto& mask=classes.try_emplace(std::move(signature),ports[i].Words()).first->second;
+            mask[a/64]|=Bit(a);
+        }
+        return classes;
+    }
+
+    bool Project(Domain& rows,const Group& group) {
+        if (!Propagate(rows,group)) return false;
+        if (group.size()==2) return true;
+        auto blocks=Split(rows,group);
+        // Arc consistency is sufficient on a forest.
+        if (std::ranges::all_of(blocks,[](const Block& b){return b.ports.size()==2;})) return true;
+        if (blocks.size()!=1 || blocks.front().ports.size()!=group.size()) {
+            for (auto& block : blocks) {
+                if (!Project(rows,block.ports)) return false;
+                const auto sent=Mask(rows,block.ports.front());
+                block.separator.assign(sent.begin(),sent.end());
+            }
+            for (auto it=blocks.rbegin();it!=blocks.rend();++it) {
+                if (std::ranges::equal(it->separator,Mask(rows,it->ports.front()))) continue;
+                if (!Project(rows,it->ports)) return false;
+            }
+            return true;
+        }
+
+        // A universal mate extends *any* assignment of its neighbours.
+        // If at most one port lacks one, every live row has a witness:
+        // take that row, its arc support at the exceptional port, then
+        // universal mates elsewhere. No preference needs to be fixed.
+        Group constrained;
+        for (auto i : group) if (!HasUniversalMate(rows,i)) constrained.push_back(i);
+        if (constrained.size()<=1) return true;
+
+        // One irreducible cyclic block. Condition a constrained port and
+        // re-decompose after propagation. A fixed class removes every
+        // incident edge, so the remaining cyclic blocks strictly shrink.
+        auto pivot=constrained.front();
+        auto choices=Classes(rows,pivot);
+        for (auto i : constrained) if (i!=pivot) {
+            auto options=Classes(rows,i);
+            if (options.size()<choices.size() || (options.size()==choices.size()
+                && nodes[i].edges.size()>nodes[pivot].edges.size())) {
+                pivot=i;
+                choices=std::move(options);
+            }
+        }
+        auto supported=table.Empty();
+        bool any=false;
+        for (const auto& [signature,mask] : choices) {
+            auto branch=rows;
+            std::ranges::copy(mask,branch.begin()+ports[pivot].offset);
+            if (!Project(branch,group)) continue;
+            any=true;
+            for (auto i : group) for (std::size_t w=0;w<ports[i].Words();++w) {
+                const auto index=ports[i].offset+w;
+                supported[index]|=branch[index];
+            }
+        }
+        if (any) for (auto i : group)
+            std::ranges::copy(Mask(supported,i),rows.begin()+ports[i].offset);
+        return any;
+    }
+
+    void Run(Domain& rows) {
+        std::vector<bool> seen(ports.size());
+        Domain original;
+        Group group;
+        for (std::size_t root=0;root<ports.size();++root) {
+            if (seen[root] || ports[root].arcs.empty()) continue;
+            seen[root]=true;
+            group.assign(1,root);
+            for (std::size_t k=0;k<group.size();++k) {
+                const auto i=group[k];
+                for (const auto& edge : ports[i].arcs) if (!seen[edge.peer] && Interacts(rows,i,edge)) {
+                    seen[edge.peer]=true;
+                    group.push_back(edge.peer);
+                }
+            }
+            if (group.size()==1) continue;
+            if (original.empty()) original=rows;
+            if (!Project(rows,group)) for (auto i : group)
+                std::ranges::copy(Mask(original,i),rows.begin()+ports[i].offset);
+        }
+    }
+};
+
+void ApproachSupports::Filter(Domain& live) const
+{
+    Solver(*this).Run(live);
+}
+}

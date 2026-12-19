@@ -210,6 +210,35 @@ std::string CheckJoint(const MapDomain& domain,const FixedSpace& reserved,int le
 }
 }
 
+// Reject a prospective fork when its three actual sockets do not lie
+// on the reserved rays. This is the fixed T used by InsertJunction.
+bool PathGraph::CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
+    std::span<const PathFixture> fixtures) const
+{
+    const Point at=host.Guide()[station];
+    const auto d=start-at;
+    const Point dir{(d.x>0)-(d.x<0),(d.y>0)-(d.y<0)};
+    int face=0;
+    while (face<CliffRules::Trail().directions && GridStep(face)!=dir) ++face;
+    if (face==CliffRules::Trail().directions) return false;
+    const PathCurve incoming(0,CliffRules::Trail());
+    const std::array arms{LocalRay(host,station,-1),LocalRay(host,station,1),
+        JointArm{incoming,{at,face,CliffPort::Center}}};
+    for (const auto& fixture : fixtures) {
+        const auto ends=BindMouths(fixture,arms);
+        if (ends.empty()) continue;
+        const auto cut=JointCut(host,ends);
+        if (!cut || StationLevel(host,cut->first)!=domain.Level(start)) continue;
+        const auto socket=ends[2].socket;
+        const auto length=socket.cell-at;
+        if (GridStep(socket.facing)+dir!=Point{} || length.x*dir.y!=length.y*dir.x
+            || !AlongLeg(dir,length) || !AlongLeg(dir,start-socket.cell)) continue;
+        if (CheckJoint(domain,domain.fixtures.Established(),domain.Level(start),{},0,arms,ends,nullptr).empty())
+            return true;
+    }
+    return false;
+}
+
 const PathCurve* PathGraph::Locate(std::size_t target,std::optional<Point> contact) const
 {
     for (const auto& use : routes_.at(target)) {

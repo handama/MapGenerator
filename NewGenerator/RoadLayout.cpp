@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "ElevatedBridge.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "ContourEdit.h"
 #include <algorithm>
@@ -11,6 +12,7 @@ namespace
 {
 struct Corridor {
     int axis,lane,begin,end,terminalCost=0;
+    bool shortened=false;
     Point At(int s) const { return axis ? Point{s,lane} : Point{lane,s}; }
 };
 
@@ -21,11 +23,70 @@ struct Survey {
     const TerrainPlan& terrain;
     LocalWalkGraph& walking;
     bool local;
+    const CliffRules& rules;
     const HeightField& map=terrain.levels;
     int half=CliffRules::Highway().lanes/2;
     mutable std::map<std::pair<Point,Point>,int> detours;
 
+    // A corridor may fit on the original faces, need a boundary edit,
+    // or require moving an already declared fixture. These are ordered
+    // alternatives, not additional distance penalties or hard rejections.
+    enum Support { Direct, Edit, Coupled, Occupied, Bypass };
+    struct Crossings {
+        std::array<std::vector<int>,Occupied+1> stations;
+        Support Query(int a,int b) const {
+            const auto contains=[&](const auto& events) {
+                const auto first=std::ranges::lower_bound(events,a);
+                return first!=events.end() && *first<=b;
+            };
+            for (auto state : {Occupied,Coupled,Edit}) if (contains(stations[state])) return state;
+            return Direct;
+        }
+    };
+    mutable std::map<std::pair<int,int>,Crossings> strips;
+
     BoundarySurfaceCell At(Point p) const { return ReadBoundaryCell(map,terrain.wet,p); }
+    // All the bend candidates reuse the same lines. Sweep each once,
+    // then query just the stations between their actual endpoints.
+    Support Strip(Corridor c,int a,int b) const {
+        auto [found,fresh]=strips.try_emplace({c.axis,c.lane});
+        auto& events=found->second;
+        if (!fresh) return events.Query(a,b);
+        const auto [lo,hi]=map.AxisRange(c.lane);
+        const auto side=Direction[c.axis^1];
+        const auto& held=map.fixtures.Established();
+        for (int i=lo;i<=hi;++i) {
+            const auto p=c.At(i);
+            const auto face=At(p);
+            const auto prior=i==lo ? face : At(c.At(i-1));
+            const bool crossing=face!=prior;
+            Support state=Direct;
+            if (crossing && !face.waterOwner && !prior.waterOwner && face.level!=prior.level && !held.body.empty()) {
+                const bool down=prior.level>face.level;
+                const int forward=c.axis ? 1 : 2;
+                const auto grade=ReturnGradeSpace(rules,down ? c.At(i-1) : p,
+                    down ? forward : forward^2,std::min(face.level,prior.level),CliffRules::Highway());
+                if (held.PlacementConflict(map,grade)) state=Occupied;
+            }
+            // At a cut the road needs two continuing arms. At a clipped
+            // exit there is no farther station at which to change sides.
+            const bool check=crossing || i==lo || i==hi;
+            const int reach=half+int(check);
+            for (int d=-reach;d<=reach && state!=Occupied;++d) {
+                const Point offset{d*side.x,d*side.y};
+                const auto q=p+offset;
+                if (std::abs(d)<=half && (held.body.contains(q) || held.clearance.contains(q))) state=Occupied;
+                else if (check && map.Contains(q) && At(q)!=face) state=Edit;
+                else if (crossing && map.Contains(c.At(i-1)+offset) && At(c.At(i-1)+offset)!=prior) state=Edit;
+            }
+            // A clipped end cannot slide. A shared boundary has two
+            // independently owned faces that must move together.
+            if (state==Edit && (i==lo || i==hi ||
+                (prior.level!=face.level && prior.waterOwner!=face.waterOwner))) state=Coupled;
+            if (state!=Direct) events.stations[state].push_back(i);
+        }
+        return events.Query(a,b);
+    }
     bool LevelGround(Point p,int margin) const {
         if (!map.Contains(p) || At(p).waterOwner) return false;
         const auto center=At(p);
@@ -140,7 +201,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     const auto profile=CliffRules::Highway();
     LocalWalkGraph walking(map,terrain.wet,{});
     const bool through=density>=50;
-    const Survey survey{terrain,walking,!through};
+    const Survey survey{terrain,walking,!through,rules};
     const int extent=map.Extent();
     const int count=1+std::max(0,density-50)*std::max(2,(map.Width()+map.Height())/110)/50;
     std::vector<int> area(extent+1);
@@ -237,7 +298,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     std::ofstream log;
     if (!directory.empty()) {
         log.open(directory/"highway-layout.tsv");
-        log<<"route\taxis\tlane\tend-lane\tfirst\tlast\tturn\tconflict\n";
+        log<<"route\taxis\tlane\tend-lane\tfirst\tlast\tturn\tconflict\tsupport\n";
     }
     // When the lake fills the centre, a cheap first crossing can
     // leave no dry junction for a transverse road. Survey both axes
@@ -261,6 +322,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         struct Option {
             Corridor a,b;
             int turn,cost;
+            Survey::Support support;
         };
         std::optional<Option> best;
         const int preferred=chosen.empty() ? CoordinateHash(0,0,seed)&1 : chosen.back().axis^1;
@@ -298,12 +360,13 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     }
                     if (penalty==INT_MAX) continue;
                     c.terminalCost=penalty;
+                    c.shortened=c.end-c.begin<length;
                 }
                 corridors.push_back(c);
             }
             // A continuous axis and two long legs joined on a flat shelf
             // compete in one selection. No planning or paving is replayed.
-            const auto consider=[&](Corridor a,Corridor b,int turn,int risk) {
+            const auto consider=[&](Corridor a,Corridor b,int turn,int risk,Survey::Support support) {
                 int cost=10*risk+a.terminalCost+int(CoordinateHash(a.lane,b.lane,seed+n)%90);
                 if (turn>=0) cost+=135+std::abs(a.lane-b.lane);
                 if (axis!=preferred) cost+=n ? 350 : 35;
@@ -360,28 +423,39 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         }
                     }
                 }
-                if (!best || cost<best->cost) best=Option{a,b,turn,cost};
+                // A shortened local road is not a direct embedding of
+                // the requested span, even if the remainder is clear.
+                if (a.shortened) support=std::max(support,Survey::Coupled);
+                if (risk>=10000) support=Survey::Bypass;
+                if (!best || std::pair{support,cost}<std::pair{best->support,best->cost})
+                    best=Option{a,b,turn,cost,support};
             };
             for (auto c : corridors) consider(c,c,-1,fullCost.empty()
-                ? survey.Conflict(c,c.begin,c.end) : fullCost.at({axis,c.lane}));
+                ? survey.Conflict(c,c.begin,c.end) : fullCost.at({axis,c.lane}),survey.Strip(c,c.begin,c.end));
             if (!through || (!chosen.empty() && n>1)) continue;
             // Sweep a handful of interior cross sections and reuse each
             // leg's contact survey for all possible matching far legs.
             for (int k : {2,3,4}) {
                 const int turn=extent/2+(k-3)*std::min(map.Width(),map.Height())/4;
-                struct Leg { Corridor c; int first,last; };
+                struct Leg { Corridor c; int first,last; Survey::Support before,after; };
                 std::vector<Leg> legs;
                 for (auto c : corridors) if (turn-c.begin>=16 && c.end-turn>=16 && survey.LevelGround(c.At(turn),4))
-                    legs.push_back({c,survey.Conflict(c,c.begin,turn),survey.Conflict(c,turn,c.end)});
+                    legs.push_back({c,survey.Conflict(c,c.begin,turn),survey.Conflict(c,turn,c.end),
+                        survey.Strip(c,c.begin,turn),survey.Strip(c,turn,c.end)});
                 for (const auto& a : legs) for (const auto& b : legs) {
                     int delta=std::abs(a.c.lane-b.c.lane);
                     if (delta<10 || delta>extent/6 || b.c.end-a.c.begin+delta<60) continue;
-                    if (best && 10*(a.first+b.last)+135+delta>=best->cost) continue;
+                    auto support=std::max(a.before,b.after);
+                    const auto dominated=[&]() {
+                        return best && std::pair{support,10*(a.first+b.last)+135+delta}>=std::pair{best->support,best->cost};
+                    };
+                    if (dominated()) continue;
                     Corridor shelf{axis^1,turn,std::min(a.c.lane,b.c.lane),std::max(a.c.lane,b.c.lane)};
                     if (std::ranges::any_of(chosen,[&](auto c){
                         return c.axis==shelf.axis && std::abs(c.lane-turn)<=30+profile.lanes;
                     })) continue;
-                    consider(a.c,b.c,turn,a.first+b.last+survey.Conflict(shelf,shelf.begin,shelf.end));
+                    support=std::max(support,survey.Strip(shelf,shelf.begin,shelf.end));
+                    if (!dominated()) consider(a.c,b.c,turn,a.first+b.last+survey.Conflict(shelf,shelf.begin,shelf.end),support);
                 }
             }
         }
@@ -389,7 +463,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             if (!n && through) throw std::runtime_error("no central highway corridor");
             break;
         }
-        const auto [a,b,turn,cost]=*best;
+        const auto [a,b,turn,cost,support]=*best;
         PathCurve line(sections_.size(),profile);
         line.allowSupport_=true;
         for (int end : {0,1}) {
@@ -418,7 +492,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         }
         if (line.guide_.empty()) throw std::runtime_error("empty highway corridor");
         if (log.is_open()) log<<line.Id()<<'\t'<<a.axis<<'\t'<<a.lane<<'\t'<<b.lane<<'\t'<<a.begin
-            <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\n';
+            <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\n';
         DistrictLink link{n,count,int(line.guide_.size()),line.guide_[line.guide_.size()/2]};
         for (int i : {0,1}) link.ends[i]={line.ends_[i].terminal,line.ends_[i].socket.facing,CliffPort::Center};
         districts_.emplace(line.Id(),link);

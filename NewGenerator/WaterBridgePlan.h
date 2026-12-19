@@ -38,5 +38,5 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
     int connectivity,std::uint32_t seed,
     std::ostream* surveyLog=nullptr);
 void CheckWaterBridgeRoutes(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
-    std::span<const WaterBridgePlacement> bridges);
+    std::span<const WaterBridgePlacement> bridges,std::span<const std::uint8_t> slopes={});
 }

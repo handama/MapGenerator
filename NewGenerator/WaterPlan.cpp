@@ -745,6 +745,16 @@ std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace&
     return first;
 }
 
+// The same cut may pass through an outlet lip or through an interior
+// bank. Only the outlet currently being retracted may lose its sample.
+bool WaterBody::CarriesReach(std::span<const RegionSpan> part,std::optional<Point> released) const
+{
+    const auto retained=[&](Point p) {return (!released || p!=*released) && Covers(part,p);};
+    const auto follows=[&](const auto& path) {return std::ranges::any_of(path,retained);};
+    return follows(course) || std::ranges::any_of(tributaries,follows)
+        || std::ranges::any_of(joinedRivers,follows) || follows(lakeMouths);
+}
+
 namespace
 {
 // Follow one wet interval along the diamond. Two consecutive edge
@@ -775,17 +785,6 @@ std::vector<Point> MouthOpening(const MapDomain& map,const CurveRegionValues& we
     return opening;
 }
 
-// The same cut may pass through an outlet lip or through an
-// interior bank. An arm carrying an original course, another
-// basin or a held surface can never be a loose return.
-template<class Inside>
-bool CarriesReach(const WaterBody& body,Inside retained)
-{
-    const auto follows=[&](const auto& path) {return std::ranges::any_of(path,retained);};
-    return follows(body.course) || std::ranges::any_of(body.tributaries,follows)
-        || std::ranges::any_of(body.joinedRivers,follows) || follows(body.lakeMouths);
-}
-
 // An outlet can retreat only on the part cut off from the survey
 // course. All proposals use the same components of the current rims.
 static std::vector<RegionSpan> DetachedReturns(const MapDomain& map,const WaterBody& body,
@@ -798,7 +797,7 @@ static std::vector<RegionSpan> DetachedReturns(const MapDomain& map,const WaterB
     for (const auto& part : RegionComponents(MapInterior(map,remaining))) {
         const auto inside=[&](Point p) { return Covers(part,p); };
         if (!opening.empty() && std::ranges::none_of(opening,inside)) continue;
-        if (CarriesReach(body,[&](Point p){return (!end || p!=*end) && inside(p);})) {
+        if (body.CarriesReach(part,end)) {
             carried=true;
             continue;
         }
@@ -964,41 +963,61 @@ std::vector<bool> WaterPlan::GuideLocks(const MapDomain& ground) const
     return locks;
 }
 
-void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& water,std::vector<bool>& shoreLocks)
+// A lake may accept a reach anywhere in its basin and a bound
+// off-map outlet can slide. Only the remaining endpoints are landmarks.
+static void VisitWaterEndpoints(const MapDomain& domain,const WaterPlan& water,const auto& visit)
 {
-    for (std::size_t i=0; i<water.regions.size(); ++i) {
-        const auto& region=water.regions[i];
-        const auto protect=[&](Point at) {
-            if (!ground.Contains(at)) return;
-            shoreLocks[ground.Index(at)]=true;
+    for (const auto& region : water.regions) {
+        const auto endpoint=[&](Point p) {
+            if (domain.Contains(p) && region.HoldsEndpoint(domain,p)) visit(region,p);
         };
-        const auto protectEndpoints=[&](const std::vector<Point>& path) {
+        const auto ends=[&](const std::vector<Point>& path) {
             if (path.empty()) return;
-            for (auto end : {path.front(),path.back()})
-                if (region.HoldsEndpoint(ground,end)) protect(end);
+            endpoint(path.front());
+            if (path.back()!=path.front()) endpoint(path.back());
         };
-        for (auto mouth : region.lakeMouths) if (region.HoldsEndpoint(ground,mouth)) protect(mouth);
-        // Retain mouths and junctions. The sampled centerline only
-        // describes the guide within each reach.
-        protectEndpoints(region.course);
-        for (const auto& branch : region.tributaries) protectEndpoints(branch);
-        for (const auto& course : region.joinedRivers) protectEndpoints(course);
+        for (auto mouth : region.lakeMouths) endpoint(mouth);
+        ends(region.course);
+        for (const auto& branch : region.tributaries) ends(branch);
+        for (const auto& course : region.joinedRivers) ends(course);
     }
 }
 
-void AcceptBankEdits(HeightField& ground,WaterPlan& plan,std::span<Contour> banks,
-    const std::vector<bool>& locks,CurveRegionValues& wet,std::span<const Contour> original)
+void ProtectWaterEndpoints(const MapDomain& ground,const WaterPlan& water,std::vector<bool>& shoreLocks)
 {
-    if (banks.size()!=original.size()) throw std::logic_error("lost original water arcs");
-    for (std::size_t i=0; i<banks.size(); ++i) {
+    VisitWaterEndpoints(ground,water,[&](const WaterBody&,Point p){shoreLocks[ground.Index(p)]=true;});
+}
+
+std::set<Point> WaterPlan::RetainedEndpoints(const MapDomain& domain) const
+{
+    std::set<Point> result;
+    VisitWaterEndpoints(domain,*this,[&](const WaterBody& region,Point p) {
+        // A projected through seam can still be awaiting attachment.
+        // Do not preserve a temporary absence from its receiving face.
+        if (Covers(region.rims,p)) result.insert(p);
+    });
+    return result;
+}
+
+bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& wet,
+    const std::vector<bool>& locks)
+{
+    // Survey the exposed arcs after fixed cuts, even if the road
+    // layout moved no bank. Splitting a ring changes the fitted ends.
+    std::vector<Contour> banks;
+    bool changed=false;
+    for (std::size_t i=0;i<plan.shores.size();++i) {
+        if (MeasureMacroReaches(plan.shores[i]).empty()) continue;
+        if (banks.empty()) {
+            banks=plan.shores;
+            if (wet.empty()) wet=DescribeWaterOwners(ground,plan);
+        }
         auto& bank=banks[i];
-        // Rejoining a displaced perimeter can replace the reference
-        // itself. Such a new, unshaped arc still needs the same survey.
-        if (bank.Edges()==original[i].Edges() && MeasureMacroReaches(bank).empty()) continue;
         const auto start=bank.Edges().front().high;
-        ContourEditor(ground,bank,locks,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u));
+        changed|=ContourEditor(ground,bank,locks,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u))!=0;
     }
-    RejoinBankEdits(ground,plan,banks);
+    if (changed) RejoinBankEdits(ground,plan,banks);
+    return changed;
 }
 
 // A through cut can change the number of visible arcs. Transfer each
@@ -1021,22 +1040,41 @@ static std::set<RimEdge> InternalWaterEdges(const WaterPlan& water)
     return internal;
 }
 
+// A terrace can acquire a wall just by touching an existing bank.
+// Derive it from both closed owners before splitting their visible arcs.
+std::set<RimEdge> WaterPlan::SharedBanks(const MapDomain& map,std::span<const RegionGuide> relief,
+    std::span<const std::size_t> absorbed) const
+{
+    std::set<RimEdge> edges,walls;
+    for (std::size_t i=1; i<relief.size(); ++i) if (absorbed.empty() || !absorbed[i])
+        for (const auto& rim : relief[i].rims) for (auto e : rim.Edges())
+            if (e.InMap(map)) edges.insert(e);
+    for (auto e : InternalWaterEdges(*this)) edges.erase(e);
+    for (const auto& body : regions) for (const auto& rim : body.rims)
+        for (auto e : rim.Edges()) if (edges.contains(e)) walls.insert(e);
+    return walls;
+}
+
 // Both unbound displacement and final attachment use the same
 // exposed side of each declared apron. The adjacent water face
 // is one edge past the native landing.
+std::set<Point> WaterPlan::ExposedApron(const MapDomain& domain,const FixedSpace& space)
+{
+    std::set<Point> exposed;
+    if (space.apron.empty()) return exposed;
+    // Do not dilate across a bound wall. Only sockets declaring a dry
+    // contact can extend the footprint beyond the actual apron.
+    for (auto p : space.apron) if (domain.Contains(p)) exposed.insert(p);
+    for (auto [p,z] : space.room.dryFeet.Cells())
+        if (domain.Contains(p) && !domain.fixtures.All().SurfaceUse(p,z)) exposed.insert(p);
+    return exposed;
+}
+
 std::map<FixtureId,std::set<Point>> WaterPlan::ExposedAprons(const MapDomain& domain)
 {
     std::map<FixtureId,std::set<Point>> result;
-    for (const auto& [id,space] : domain.fixtures.Items()) if (!space.apron.empty()) {
-        // The approach belongs to this fixture. A blanket dilation
-        // could cross a different, already bound wall and transfer
-        // its far side to this seat. Include only the exposed foot
-        // of a socket that actually declares a dry contact.
-        auto& exposed=result[id];
-        for (auto p : space.apron) if (domain.Contains(p)) exposed.insert(p);
-        for (auto [p,z] : space.room.dryFeet.Cells())
-            if (domain.Contains(p) && !domain.fixtures.All().SurfaceUse(p,z)) exposed.insert(p);
-    }
+    for (const auto& [id,space] : domain.fixtures.Items()) if (!space.apron.empty())
+        result.emplace(id,ExposedApron(domain,space));
     return result;
 }
 
@@ -1139,13 +1177,7 @@ void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regio
         // A moved arm can end on an unchanged rim. Recompute common
         // ownership from the two sets of closed, directed curves.
         // A new overlap need not have had a shared source arc.
-        std::set<RimEdge> relief;
-        for (std::size_t i=1; i<regions.size(); ++i) if (!absorbed[i])
-            for (const auto& rim : regions[i].rims) relief.insert(rim.Edges().begin(),rim.Edges().end());
-        for (auto e : InternalWaterEdges(water)) relief.erase(e);
-        std::set<RimEdge> walls;
-        for (const auto& body : water.regions) for (const auto& rim : body.rims)
-            for (auto e : rim.Edges()) if (relief.contains(e)) walls.insert(e);
+        auto walls=water.SharedBanks(ground,regions,absorbed);
         if (water.sharedEdges!=walls) {
             water.sharedEdges=std::move(walls);
             banks=true;

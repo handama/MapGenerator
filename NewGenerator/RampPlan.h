@@ -8,7 +8,6 @@
 
 namespace NewGenerator
 {
-inline constexpr int MinimumConnectedRegionArea=50;
 inline constexpr int VeryWideRampWidth=15;
 inline constexpr int MaximumVeryWideRamps=2;
 
@@ -56,7 +55,7 @@ RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& 
 void ReadRampMoves(const std::filesystem::path& path,int extent,const std::vector<Contour>& guides,
     std::vector<PlannedRamp>& ramps);
 void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const CliffRules& rules,
-    RampPlan& plan,const std::vector<bool>& waterReserve,int wave,std::uint32_t seed);
+    RampPlan& plan,const std::vector<bool>& waterReserve,int wave,std::uint32_t seed,const CurveRegionValues& wet);
 void ConfirmRampBindings(const HeightField& ground,const std::vector<Contour>& guides,const std::vector<PlannedRamp>& ramps,
     const std::vector<bool>& waterReserve);
 void BindRampPorts(std::span<const Contour> guides,std::span<Contour> contours,std::vector<PlannedRamp>& ramps,

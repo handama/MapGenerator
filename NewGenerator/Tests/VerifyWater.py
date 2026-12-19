@@ -151,7 +151,7 @@ def native_water_frames(ini_path, tiles):
                     mixed_landmarks.add((tile, sub))
 
     @cache
-    def bridge_walk_frames():
+    def bridge_walk_frames(*, with_paths=False):
         ordinary = ((ini.getint("General", "CliffSet"), 40), (shore, 42), (green, 1), (bridge, 2))
         ramps = ((ini.getint("General", "SlopeSetPieces"), 10), (ini.getint("General", "RampBase"), 18))
         flat = {(0, 0)}
@@ -164,6 +164,25 @@ def native_water_frames(ini_path, tiles):
             for slot in range(1, count + 1):
                 tile, _, frames = template(family, slot)
                 ramp_slopes.update(((tile, sub), slope) for sub, (terrain, slope) in frames.items() if terrain != 15)
+        if with_paths:
+            # Select via the active theater. A path may replace flat
+            # ground at either end, or the native tread itself.
+            roads = ('DirtRoadCurve', 'DirtRoadStraight', 'DirtRoadJunction', 'PavedRoads',
+                     'PavedRoadEnds', 'DirtRoadSlopes', 'PavedRoadSlopes')
+            for name in (*roads, 'WaterCliffs', 'ClearToGreenLat'):
+                if not ini.has_option('General', name):
+                    continue
+                family = ini.getint('General', name)
+                prefix = ini.get(sections[family], 'FileName').lower()
+                for slot in range(1, counts[family] + 1):
+                    if not (tiles / f'{prefix}{slot:02}.tem').is_file():
+                        continue
+                    tile, _, frames = template(family, slot)
+                    for sub, (terrain, slope) in frames.items():
+                        if not slope and (name in roads or terrain == 14):
+                            flat.add((tile, sub))
+                        elif name in roads and terrain != 15:
+                            ramp_slopes[tile, sub] = slope
         return flat, ramp_slopes
 
     return wet_subtiles, widths, fill, beach, mixed_landmarks, bridge_walk_frames
@@ -306,17 +325,105 @@ def verify_beach(path, cells, wet, painted, contours, beach_tile):
     return longest
 
 
-def published_walk_graph(directory, native_frames):
-    _, decoded = map_cells(directory / "map.yrm")
-    # The packed overlay plane adds four fields on maps with road bridges.
-    cells = {(x, y): (tile, sub, level) for x, y, tile, sub, level, _, *overlay in (
-        map(int, line.split()) for line in decoded.splitlines()[1:] if not line.startswith("#"))}
+def published_decks(directory, overlays, bounds, flat, links):
+    path = directory / 'bridge-stamps.tsv'
+    stamps = table(path) if path.exists() else []
+    deck = defaultdict(set)
+    for row in stamps:
+        p = int(row['x']), int(row['y'])
+        require(overlays.get(p) == (int(row['type']), int(row['frame'])), f'YRM deck missing at {p}')
+        deck[row['node']].add(p)
+    require(len(overlays) == len(stamps) == sum(map(len, deck.values())), 'overlapping or stray deck')
+    axes = {}
+    if not stamps:
+        return axes
+    records = directory / 'supplement' / 'planned-ground-bridges.tsv'
+    if not records.is_file():
+        records = directory / 'confirmed-ground-bridges.tsv'
+    for row in table(records):
+        if 'exit' in (row['first-service'], row['last-service']):
+            continue
+        a = int(row['first-x']), int(row['first-y'])
+        b = int(row['last-x']), int(row['last-y'])
+        level = int(row['level'])
+        along_x = a[1] == b[1]
+        length = abs(b[0] - a[0]) + abs(b[1] - a[1])
+
+        def at(station, lane):
+            return (a[0] + station, a[1] + lane) if along_x else (a[0] + lane, a[1] + station)
+
+        require(length and at(length, 0) == b, f'invalid bridge axis at {a}')
+        footprint = deck[row['node']]
+        require(footprint, f'missing deck at {a}')
+        # A low span stamps all three lanes across its complete length.
+        # For an elevated span only the landings are linked. Retain the
+        # ground plane and its own connectivity beneath the deck.
+        # Overlay type definitions in MapGenBridgeTiles.h and PreviewHarness.
+        low = {74 <= overlays[p][0] <= 101 or 205 <= overlays[p][0] <= 232 for p in footprint}
+        require(len(low) == 1, f'mixed deck types at {a}')
+        if True in low:
+            require(footprint == {at(i, k) for k in (-1, 0, 1) for i in range(length + 1)},
+                    f'incomplete low bridge at {a}')
+            for p in footprint:
+                axes[p] = along_x
+                if inside_local_size(p, level, 0, bounds):
+                    flat[p] = level
+        else:
+            for lane in (-1, 0, 1):
+                p, q = at(-1, lane), at(length + 1, lane)
+                if flat.get(p) == flat.get(q) == level:
+                    links[p].add(q)
+                    links[q].add(p)
+    return axes
+
+
+def published_walk_graph(directory, native_frames, ordinary=None):
+    _, decoded = map_cells(directory / "map.yrm", include_bridge_repair_huts=True)
+    cells, overlays, blocked = {}, {}, set()
+    for line in decoded.splitlines()[1:]:
+        if line.startswith('# bridge-repair-hut '):
+            blocked.add(tuple(map(int, line.split()[2:])))
+        if not line.startswith('#'):
+            x, y, tile, sub, level, _, *overlay = map(int, line.split())
+            cells[x, y] = tile, sub, level
+            if overlay and overlay[-2] != -1:
+                overlays[x, y] = tuple(overlay[-2:])
+    fixed = directory / 'junction-frames.tsv'
+    if fixed.exists():
+        blocked.update((int(row['x']), int(row['y'])) for row in table(fixed))
     bounds = local_bounds(directory)
     flat_frames, ramp_slopes = native_frames
-    flat = {at: level for at, (tile, sub, level) in cells.items()
-            if (tile, sub) in flat_frames and inside_local_size(at, level, 0, bounds)}
+    flat = {at: level for at, (tile, sub, level) in cells.items() if at not in blocked
+            and (tile, sub) in flat_frames and inside_local_size(at, level, 0, bounds)}
     ramp_steps = defaultdict(set)
-    courses = (directory / "ramp-courses.txt").read_text(encoding="ascii").splitlines()[1:]
+    axes = published_decks(directory, overlays, bounds, flat, ramp_steps)
+    # Compare native YRM grades with the pre-grading layer, which already
+    # contains every fixed ramp. A new grade may be entered from any edge
+    # whose two world-space corner heights agree, including a flat side.
+    if ordinary is None:
+        ordinary = {}
+    original = directory / 'before-hills.state'
+    if original.exists():
+        for x, y, _, _, _, old_slope in footprint(original):
+            at = x, y
+            if old_slope or at in blocked:
+                continue
+            tile, sub, z = cells[at]
+            slope = ramp_slopes.get((tile, sub))
+            if slope and inside_local_size(at, z, slope, bounds):
+                require(at not in axes, f'ordinary slope displaced a bridge at {at}')
+                ordinary[at] = tile, z, slope
+        for at, cell in ordinary.items():
+            for d, (dx, dy) in enumerate(DIRECTIONS):
+                q = at[0]+dx, at[1]+dy
+                if q in axes and axes[q] != bool(dx):
+                    continue
+                neighbor = ordinary.get(q) or ((0, flat[q], 0) if q in flat else None)
+                if neighbor and edge_grade(cell, d) == edge_grade(neighbor, d ^ 2):
+                    ramp_steps[at].add(q)
+                    ramp_steps[q].add(at)
+    ramps = directory / 'ramp-courses.txt'
+    courses = ramps.read_text(encoding='ascii').splitlines()[1:] if ramps.is_file() else []
     for course in courses:
         route = [tuple(map(int, point.split(","))) for point in course.split()[3:]]
         native = {}
@@ -337,7 +444,10 @@ def published_walk_graph(directory, native_frames):
     def steps(at):
         available = ramp_steps.get(at, set())
         if at in flat:
-            available = available | {peer for peer in neighbors(at) if flat.get(peer) == flat[at]}
+            for peer in neighbors(at):
+                along_x = at[1] == peer[1]
+                if flat.get(peer) == flat[at] and axes.get(at, along_x) == axes.get(peer, along_x) == along_x:
+                    available = available | {peer}
         return available
 
     return flat, steps
@@ -367,10 +477,12 @@ def verify_published_bridge_routes(directory, crossings, native_frames):
 
 
 def verify_published_access(directory, native_frames):
-    flat, steps = published_walk_graph(directory, native_frames)
+    ordinary = {}
+    flat, steps = published_walk_graph(directory, native_frames, ordinary)
+    surface = flat.keys() | ordinary.keys()
     components = {}
-    sizes = {}
-    for start in sorted(flat, key=lambda p: (p[1], p[0])):
+    sizes, grades = {}, {}
+    for start in sorted(surface, key=lambda p: (p[1], p[0])):
         if start in components:
             continue
         component = len(sizes) + 1
@@ -382,17 +494,22 @@ def verify_published_access(directory, native_frames):
                     components[peer] = component
                     queue.append(peer)
         sizes[component] = sum(at in flat for at in queue)
-    require(sizes == {int(r["component"]): int(r["flat-cells"]) for r in table(directory / "walk-regions.tsv")},
+        grades[component] = sum(at in ordinary for at in queue)
+    regions = table(directory / "walk-regions.tsv")
+    require(sizes == {int(r["component"]): int(r["flat-cells"]) for r in regions},
             "published walk components differ from the final report")
+    require(grades == {int(r["component"]): int(r.get("slope-cells", 0)) for r in regions},
+            "published ordinary slopes differ from the final report")
     for row in table(directory / "walking-connectivity.tsv"):
         upper = int(row["upper-x"]), int(row["upper-y"])
         lower = int(row["lower-x"]), int(row["lower-y"])
-        actual = tuple(components[p] if p in flat else 0 for p in (upper, lower))
+        actual = tuple(components[p] if p in surface else 0 for p in (upper, lower))
         require(actual == (int(row["upper-component"]), int(row["lower-component"])),
                 f"published walk components differ at {upper} and {lower}")
         status = "endpoint-blocked" if 0 in actual else (
             "connected" if actual[0] == actual[1] else "disconnected")
         require(row["status"] == status, f"wrong published walk status at {upper} and {lower}")
+    return flat, components
 
 
 def verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name):

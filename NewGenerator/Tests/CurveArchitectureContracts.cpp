@@ -34,7 +34,7 @@ static_assert([] {
 }());
 
 using PathAudit = void (*)(const MapDomain&,const CliffRules&,std::span<const MapCell>,
-    const PathGraph&,const std::filesystem::path&,std::span<const RampPlacement>);
+    const PathGraph&,const std::filesystem::path&,std::span<const RampPlacement>,std::span<const std::uint8_t>);
 static_assert(std::same_as<decltype(&VerifyPath),PathAudit>);
 static_assert(std::same_as<decltype(std::declval<PathGraph&>().Sections()),std::span<const PathCurve>>);
 static_assert(std::same_as<decltype(std::declval<PathCurve&>().Guide()),std::span<const Point>>);

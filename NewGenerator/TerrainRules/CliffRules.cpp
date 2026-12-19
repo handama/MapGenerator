@@ -476,9 +476,55 @@ void LoadShoreFrameFaces(std::span<CliffFrame> frames,Point size,const std::arra
 }
 }
 
+// In (x+y,x-y) coordinates the physical diamond is a rectangle.
+// For any two visible mouth cells it contains their whole bounding
+// rectangle. Find a chain of real frames inside that rectangle and
+// bound its largest step. This handles clipping without assuming that
+// the centreline itself stays in the map. No socket choices are made.
+static std::optional<int> VisibleContactStep(const CliffShape& shape)
+{
+    const auto inside=[](int x,int a,int b) { return std::min(a,b)<=x && x<=std::max(a,b); };
+    std::array<std::vector<Point>,2> ends;
+    for (int i=0;i<2;++i) {
+        const auto& port=shape.ports[i];
+        const auto step=GridStep(port.facing);
+        if (shape.portWidth>1 && step.x && step.y) return {};
+        VisitCrossSection(port.cell,step,shape.portWidth,[&](Point p){ends[i].push_back(p);});
+        for (auto p : ends[i])
+            if (std::ranges::find(shape.frames,p,&CliffFrame::offset)==shape.frames.end()) return {};
+    }
+    // Two consecutive visible axial sections have aligned or
+    // neighbouring lanes. A one-cell diagonal has a single mate.
+    int bound=1;
+    for (auto a : ends[0]) for (auto b : ends[1]) {
+        std::vector<Point> pending,seen{a};
+        for (const auto& f : shape.frames) {
+            const auto p=f.offset;
+            if (p!=a && inside(p.x+p.y,a.x+a.y,b.x+b.y) &&
+                inside(p.x-p.y,a.x-a.y,b.x-b.y)) pending.push_back(p);
+        }
+        // Grow the connected component of a. Only advance through
+        // a larger gap when the current bound cannot reach b.
+        for (std::size_t i=0;seen.back()!=b;) {
+            if (i==seen.size()) {
+                ++bound;
+                i=0;
+            }
+            const auto p=seen[i++];
+            std::erase_if(pending,[&](Point q) {
+                if (std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))>bound) return false;
+                seen.push_back(q);
+                return true;
+            });
+            if (std::ranges::find(seen,b)!=seen.end()) break;
+        }
+    }
+    return bound;
+}
+
 const PathProfile& CliffRules::Highway()
 {
-    static constexpr PathProfile profile{BoundaryFamily::Highway,"highway",MapGenHighways::HighwayWidth,4,true,GuideFit::Follow};
+    static constexpr PathProfile profile{BoundaryFamily::Highway,"highway",MapGenHighways::HighwayWidth,4,true,GuideFit::Follow,MapGenHighways::CellsPerBend};
     return profile;
 }
 
@@ -495,8 +541,9 @@ const PathProfile* CliffRules::Material(BoundaryFamily family)
     return nullptr;
 }
 
-// Fast path for the exact native template. Other shapes need a fitted strip.
-const RampShape* CliffRules::TrailGrade(const RampShape& slope,int outward) const
+// A compact native seat is a preference when natural ramps compete for
+// the same gap. PlanTrails evaluates every selected opening independently.
+const RampShape* CliffRules::CompactTrailSeat(const RampShape& slope,int outward) const
 {
     if (slope.passage || slope.turn || slope.stagger) return nullptr;
     const auto& grade=PathRamp(BoundaryFamily::Trail,outward);
@@ -523,12 +570,30 @@ const PathFixture* CliffRules::DecodeFixture(int tile) const
     return nullptr;
 }
 
+const TrailComponent* CliffRules::DecodeTrailComponent(int tile) const
+{
+    const auto found=std::ranges::find(trailComponents_,tile,&TrailComponent::tile);
+    return found==trailComponents_.end() ? nullptr : &*found;
+}
+
 const CliffShape* CliffRules::DecodeShape(int tile) const
 {
     if (!tile) return nullptr;
     for (const auto& shape : shapes_)
         if (std::ranges::find(shape.tileVariants,tile)!=shape.tileVariants.end()) return &shape;
     return nullptr;
+}
+
+const CliffShape* CliffRules::DecodeGradeRow(int tile) const
+{
+    const auto found=gradeRows_.find(tile);
+    return found==gradeRows_.end() ? nullptr : &found->second;
+}
+
+int CliffRules::GradedTile(int flat,int slope) const
+{
+    const auto found=gradedTiles_.find({flat,slope});
+    return found!=gradedTiles_.end() ? found->second : slope ? -1 : flat;
 }
 
 NativeSurface CliffRules::Surface(int tile,int sub) const
@@ -579,6 +644,15 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
                 return frame.offset==port.cell;
             })) throw std::runtime_error("native boundary port has no effective frame in "+name);
 
+            if (ramps && family==BoundaryFamily::Trail) {
+                // A shelf inside a fixed grade can carry a one-row flat
+                // cross-section or the complete footprint of a bend.
+                const auto& [a,b]=group.ports;
+                const auto u=GridStep(a.facing),v=GridStep(b.facing);
+                const bool bend=a.facing!=(b.facing^2) && u.x*v.x+u.y*v.y<=0;
+                if (a.cell==b.cell || bend)
+                    rules.trailComponents_.push_back({tile,group.ports,frames,0});
+            }
             const auto same=std::find_if(rules.shapes_.begin()+first,rules.shapes_.end(),[&](const auto& shape) {
                 return shape.ports==group.ports && shape.frames==frames;
             });
@@ -797,6 +871,26 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         const auto passage=[&](const TileSet& set,int slot,BoundaryFamily family,CliffPort a,CliffPort b,int rise) {
             if (rise) std::swap(a,b);
             const auto row=read(set,slot+1);
+            // Only exchange images with the exact same sockets and effective
+            // subcell coordinates. Keep the ordinary trace and slot order.
+            for (const auto& flat : rules.shapes_) {
+                if (flat.family!=family || flat.frames.size()!=row.size() ||
+                    !((flat.ports[0]==a && flat.ports[1]==b) || (flat.ports[1]==a && flat.ports[0]==b))) continue;
+                const int slope=row.front().slope;
+                if (!slope || !std::ranges::all_of(row,[&](const CliffFrame& f) {
+                    const auto at=std::ranges::find(flat.frames,f.offset,&CliffFrame::offset);
+                    return at!=flat.frames.end() && at->subTile==f.subTile && !at->elevation && !at->slope &&
+                        !f.elevation && f.slope==slope && (f.terrain==11 || f.terrain==12);
+                })) continue;
+                auto piece=flat;
+                piece.frames=row;
+                piece.tileVariants={set.base+slot};
+                rules.gradeRows_.try_emplace(set.base+slot,std::move(piece));
+                for (int tile : flat.tileVariants)
+                    rules.gradedTiles_.try_emplace(std::pair{tile,slope},set.base+slot);
+            }
+            if (family==BoundaryFamily::Trail)
+                rules.trailComponents_.push_back({set.base+slot,{a,b},row,1});
             const auto& shape=rules.Ramps(a.facing).at(row.size());
             rules.passages_.push_back(WithPassage(shape,set.base+slot,row,{a,family},{b,family}));
         };
@@ -814,6 +908,46 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             passage(sets.trailSlopes,art.tile-sets.trailSlopes.base,BoundaryFamily::Trail,
                 seam(art.ports[0]),seam(art.ports[1]),art.ports[0].z);
         }
+        // A longer straight may be replaced by a sequence of single
+        // images iff the sequence has the same external ports and exact
+        // footprint. Staggered straights and sparse corners stay rigid.
+        for (const auto& flat : rules.shapes_) {
+            if (!Material(flat.family)) continue;
+            auto [a,b]=flat.ports;
+            if (a.facing>=4 || a.facing!=(b.facing^2) || a.cell==b.cell) continue;
+            if (b.facing==0 || b.facing==3) std::swap(a,b);
+            const auto along=GridStep(b.facing);
+            const int length=1+(b.cell.x-a.cell.x)*along.x+(b.cell.y-a.cell.y)*along.y;
+            if (length<=1 || At(a,{along.x*(length-1),along.y*(length-1)}).cell!=b.cell) continue;
+            const int rise=along.x ? 1 : 2;
+            for (const auto& unit : rules.shapes_) {
+                if (unit.family!=flat.family || unit.frames.size()*length!=flat.frames.size()) continue;
+                const int row=unit.tileVariants.front();
+                if (rules.GradedTile(row,rise)<0 || rules.GradedTile(row,rise+2)<0) continue;
+                // A previously classified longer straight cannot be a unit.
+                if (unit.ports[0].cell!=unit.ports[1].cell || unit.ports[0].cell!=a.cell) continue;
+                bool fits=true;
+                for (int k=0; k<length; ++k) for (const auto& frame : unit.frames) {
+                    const auto p=frame.offset+Point{k*along.x,k*along.y};
+                    const auto f=std::ranges::find(flat.frames,p,&CliffFrame::offset);
+                    if (f==flat.frames.end() || f->slope || f->elevation) fits=false;
+                }
+                if (!fits) continue;
+                for (int tile : flat.tileVariants)
+                    for (int slope : {0,rise,rise+2}) rules.gradedTiles_[{tile,slope}]=rules.GradedTile(row,slope);
+                break;
+            }
+        }
+    }
+    std::array<bool,Families> measured{};
+    for (const auto& shape : rules.shapes_) if (shape.portWidth) {
+        const auto family=static_cast<int>(shape.family);
+        auto& bound=rules.contactStep_[family];
+        if (!measured[family]) bound=1;
+        measured[family]=true;
+        const auto step=VisibleContactStep(shape);
+        if (bound && step) *bound=std::max(*bound,*step);
+        else bound.reset();
     }
     return rules;
 }

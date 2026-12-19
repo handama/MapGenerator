@@ -1,7 +1,9 @@
 // Directed planning fixtures. Link against Release objects except the CLI entry.
 #include "JunctionPlan.h"
+#include "CurveArrangement.h"
 #include "FixedSpaceProjection.h"
 #include "TerrainRules/ShoreBeach.h"
+#include "TerrainRules/BoundaryWindows.h"
 #include "GroundBridge.h"
 #include "ElevatedBridge.h"
 #include <algorithm>
@@ -174,6 +176,14 @@ void CheckWaterJoins(int direction)
     ProtectWaterEndpoints(map,water,locks);
     Require(locks[map.Index(after)] && !locks[map.Index(joint)] && WaterBodyConnected(map,body),
         "new confluence not secured");
+    const auto pins=water.RetainedEndpoints(map);
+    Require(pins.contains(after) && !pins.contains(joint) && pins.contains(fixed),
+        "directed faces used stale confluence markers");
+    FixedSpace seat;
+    seat.OccupyOverlay(after);
+    Require(!seat.CrowdsContacts(pins),"a free overhead deck closed its ground face");
+    seat.approaches.Add(body.level,{after});
+    Require(seat.CrowdsContacts(pins),"ignored a socket approach over a retained landmark");
     body.tributaries.front().back()=joint;
     ProjectWaterJoins(map,water,wet,{main.begin(),main.end()});
     Require(body.tributaries.front().back()==joint,"slid past the entire parent reach");
@@ -662,6 +672,51 @@ void CheckSocketPlanes(int side)
     verify(4,arm.Low(),4,false);
     verify(4,back+inward,4,false);
     verify(0,back,4,false);
+
+    // The floor under a high deck must remain flat. Cover both orderings
+    // and the shifted offsets used for survey, including a level wing.
+    for (int kind : {0,1,2}) {
+        FixedSpace support,declared,span;
+        RampFrame part{};
+        part.offset=arm.high-port.cell;
+        part.slope=kind==1;
+        part.wing=kind==2;
+        support.OccupyFrame(port.cell,part);
+        declared.Add(support);
+        span.overhead.Add(4,{arm.high});
+        const bool uneven=kind!=0;
+        Require(declared.Fits(span)==!uneven && span.Fits(declared)==!uneven,
+            "high bridge depends on placement order or loses its flat floor");
+        const Point delta{4,-3};
+        span.overhead={};
+        span.overhead.Add(4,{arm.high+delta});
+        Require(Covers(FixedSpaceProjection(span).Offsets(declared),delta)==uneven
+            && Covers(FixedSpaceProjection(declared).Offsets(span),Point{}-delta)==uneven,
+            "translated bridge disagrees with the physical floor");
+    }
+
+    // Seen on two parallel approaches beside a stepped footprint.
+    // A solid frame at the outside corner of the last projected row
+    // affects the preferred translation, never the hard contact set.
+    FixedSpace armSpace,merged;
+    armSpace.ReservePort(port,0,0,{},true,2);
+    merged.Add(armSpace);
+    const auto lip=ApproachEdge(port,CliffPortApproach+2+1);
+    const auto corner=lip.high+inward;
+    for (const Point shift : {Point{},Point{3,-7}}) {
+        FixedSpace solid,overlay;
+        solid.Occupy(corner+shift);
+        overlay.OccupyOverlay(corner+shift);
+        const FixedSpaceProjection frames(solid),deck(overlay);
+        Require(!Covers(frames.Offsets(merged),shift) && Covers(frames.ClearOffsets(merged,false),shift)
+            && !Covers(deck.ClearOffsets(merged,false),shift),"wrong translated apron neighbourhood");
+        if (shift==Point{})
+            Require(solid.CrowdsApron(merged) && !overlay.CrowdsApron(merged) && solid.Fits(merged),
+                "apron preference changed hard occupancy");
+        FixedSpace ordinary;
+        ordinary.ReservePort(port,0,0,{},false,2);
+        Require(!Covers(frames.ClearOffsets(ordinary,false),shift),"flat room leaked into another socket profile");
+    }
 }
 
 void CheckStraightArm(int side)
@@ -895,6 +950,39 @@ void CheckBayProjection(const CliffRules& rules,bool turn,bool reverse)
     CheckBindings(map,water,regions);
 }
 
+void CheckSharedWaterAllowance(const CliffRules& rules)
+{
+    HeightField map(200,200);
+    auto [lake,high]=Lake();
+    auto input=Body(map,std::move(lake),WaterKind::Lake);
+    WaterPlan water;
+    Require(PlanBody(map,water,std::move(input.regions.front()))>0,"invalid bank for allowance");
+    water.openContacts=true;
+    const auto joint=CombineRegionRims(water.regions.front().rims,OutlineRegionSpans(high,true),RimOperation::Intersect);
+    const auto cost=RegionArea(map,RegionInterior(joint,map.Extent()));
+    // Use the public basin query to straddle the last affordable unit.
+    // Both proposals must retain the same two contacts with the lake.
+    int lo=0,hi=water.area;
+    while (hi-lo>1) {
+        water.target=(lo+hi)/2;
+        if (IslandRoom(map,water,0,IslandRange::Lakes).budget>=cost) lo=water.target;
+        else hi=water.target;
+    }
+    for (auto target : {lo,hi}) {
+        auto draft=water;
+        draft.target=target;
+        const auto room=IslandRoom(map,draft,0,IslandRange::Lakes).budget;
+        Require(room==cost-int(target==hi),"lost shared water allowance boundary");
+        const auto parts=PlanContacts(map,draft,rules)(high);
+        Require(parts.size()==1 && !draft.sharedEdges.empty() && draft.junctions.empty()
+            && draft.area==water.area-(target==lo ? cost : 0) && WaterBodyConnected(map,draft.regions.front()),
+            "optional plateau spent unavailable water or lost its contact");
+        Require(RegionArea(map,RegionInterior(parts.front().rims,map.Extent()))==
+            RegionArea(map,high)-(water.area==draft.area ? cost : 0),"shared bank counted the wrong side");
+    }
+    std::cout<<"PASS common water allowance at exact cost and one unit short"<<std::endl;
+}
+
 void CheckContact(const CliffRules& rules,bool river)
 {
     HeightField map(200,200);
@@ -1106,6 +1194,57 @@ void CheckHeldBank(const CliffRules& rules,int direction,bool above)
         }),"moved a retained river edge");
     for (const auto& river : water.regions) Require(WaterBodyConnected(map,river),"open drop split its reach");
     CheckBindings(map,water,terrain);
+}
+
+void CheckTerraceBank(const CliffRules& rules)
+{
+    // The terrace enclosing one river reaches a different lake before
+    // any dry plateau, road or terminal has been proposed.
+    HeightField map(200,200);
+    constexpr auto seed=645826899u;
+    auto water=PlanWaterGuides(map,46,100,seed);
+    water.openContacts=true;
+    const auto terraces=PlanWaterfalls(map,water,rules,100,seed);
+    Require(!water.drops.empty() && water.junctions.empty(),"lost open waterfall");
+    const auto relief=DescribeRegionLevels(terraces,map);
+    std::set<RimEdge> dry,expected;
+    for (const auto& c : relief) dry.insert(c.Edges().begin(),c.Edges().end());
+    for (const auto& body : water.regions) for (const auto& c : body.rims)
+        for (auto e : c.Edges()) if (dry.contains(e)) expected.insert(e);
+    for (auto [upper,lower] : water.drops) for (auto e : water.DropLine(upper,lower)) {
+        expected.erase(e);
+        expected.erase({e.Low(),e.outward^2});
+    }
+    Require(!expected.empty() && expected==water.sharedEdges,"missing terrace wall or included drop line");
+    auto visible=ReliefArcs(relief,water);
+    visible.insert(visible.end(),water.shores.begin(),water.shores.end());
+    const CurveArrangement faces(map,visible,water.BoundarySeams());
+    Require(!faces.CheckSides(),"terrace and lake disagree on incident surfaces");
+    for (const auto& c : visible) for (auto e : c.Edges())
+        if (c.waterRegion && c.heightStep) Require(expected.erase(e)==1,"unexpected or repeated water cliff");
+    Require(expected.empty(),"missing visible water cliff");
+}
+
+void CheckInteriorTouch(bool shore)
+{
+    HeightField map(64,64);
+    const auto box=[&](int start) {
+        Spans cells;
+        for (int y=start; y<start+10; ++y) cells.push_back({y,start,start+10});
+        return Contour(0,true,OutlineRegionSpans(cells,!shore).front().Edges(),shore ? 1 : 0);
+    };
+    const std::array pair{box(54),box(64)};
+    const CurveArrangement graph(map,pair);
+    Require(graph.Ends({64,64}).empty(),"unexpected terminal at touching corners");
+    const auto bends=graph.SeparateTouches([](const auto&){return true;});
+    Require(bends.size()==1,"point contact between intact bends remained");
+    const auto [a,b]=bends.front().before;
+    Require(graph.Half(a).curve==graph.Half(b).curve && graph.Edge(a).End()==Point{64,64},
+        "diagonal edit switched owners");
+    Require(graph.SeparateTouches([](const auto&){return false;}).empty(),"ignored pinned corner");
+    const std::array apart{box(54),box(65)};
+    Require(CurveArrangement(map,apart).SeparateTouches([](const auto&){return true;}).empty(),
+        "moved two independent rims");
 }
 
 void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
@@ -1453,6 +1592,8 @@ void CheckBankSweep(const CliffRules& rules,int side,bool narrow)
             rim.heightStep==level,"lost a dry or raised bank face");
         return *anchor.root;
     };
+    auto rims=regions[1].rims;
+    rims.insert(rims.end(),water.shores.begin(),water.shores.end());
     // The same clearance touches the high bank and an ordinary one.
     // Its wet cells must inherit the actual return side. An already
     // dry contact stays visible to a simultaneous opposite sweep.
@@ -1460,7 +1601,7 @@ void CheckBankSweep(const CliffRules& rules,int side,bool narrow)
         const auto offset=regions[1].rims.size();
         CurveFootprints faces;
         const auto flat=at(1,y);
-        BindSeatClearance(map,water,wet,ExposedClearance(map,std::array{at(0,y)},1,0),offset,{flat},faces);
+        BindSeatClearance(map,water,wet,ExposedClearance(map,std::array{at(0,y)},1,0),rims,{flat},faces);
         Require(std::ranges::none_of(faces,[&](const auto& f){return std::ranges::find(f.body,flat)!=f.body.end();}),"overrode a flat seat");
         for (auto p : {at(0,y),at(0,y==4 ? 3 : 0)}) {
             incident(faces,p,offset,level);
@@ -1471,7 +1612,7 @@ void CheckBankSweep(const CliffRules& rules,int side,bool narrow)
     std::set<Point> both;
     for (int y : {-1,0,3,4}) both.insert(at(0,y));
     CurveFootprints split;
-    BindSeatClearance(map,water,wet,both,regions[1].rims.size(),{},split);
+    BindSeatClearance(map,water,wet,both,rims,{},split);
     for (int y : {-1,0,3,4}) {
         const auto root=incident(split,at(0,y),regions[1].rims.size(),y<2 ? 0 : 4);
         Require(root.Low()==at(0,y<2 ? 0 : 3),"disconnected apron borrowed the other bank");
@@ -2090,9 +2231,78 @@ PathGraph CrossedRoads(const HeightField& map,const CliffRules& rules,Point cent
     return PathGraph::Plan(map,roads,rules.PathFixtures());
 }
 
+void CheckDirectedOutlets()
+{
+    // A physical one-cell mouth on a non-square map. Compare every
+    // neighbour of an inner cell against the actual step across its
+    // directed seam. A blank frame cannot lend a neighbouring exit.
+    const MapDomain domain(12,17);
+    const auto bounds=domain.Bounds();
+    CliffShape shape{};
+    shape.portWidth=1;
+    shape.frames.push_back({{},0,0,0,0});
+    std::array<int,8> reached{};
+    for (int y=0;y<domain.Extent();++y) {
+        const auto [first,last]=domain.AxisRange(y);
+        for (int x=first;x<=last;++x) for (int facing=0;facing<8;++facing) {
+            const Point cell{x,y};
+            const CliffPort port{cell,facing,CliffPort::Center};
+            const bool outside=!domain.Contains(cell+GridStep(facing));
+            Require(shape.DirectExit(bounds,cell,port)==outside,"directed map step");
+            Require(!shape.DirectExit(bounds,cell+Direction[0],port),"missing exit frame");
+            if (bounds.PerimeterCell(cell)) continue;
+            bool accepted=false;
+            try {
+                const auto recovered=PathEnd::AtBoundary(domain,port,shape,cell);
+                accepted=true;
+                if (outside) Require(recovered.terminal==cell && recovered.socket==port,"wrong physical terminal");
+            } catch (const std::runtime_error&) {
+                if (outside) throw;
+            }
+            Require(accepted==outside,"unconnected interior port accepted");
+            if (outside) ++reached[facing];
+        }
+    }
+    for (int d=0;d<8;++d) Require(bool(reached[d])==(d>=4),"directional exit coverage");
+    std::cout<<"PASS four diagonal exits between exposed rows and interior controls"<<std::endl;
+}
+
 void CheckCrossingIntervals(const CliffRules& rules)
 {
     const Point center{200,200};
+    // A bridge selected after the main road batch must declare the same
+    // movable contacts, even before it acquires a trail to either bank.
+    for (bool turn : {false,true}) {
+        const MapDomain map(200,200);
+        const Point step=turn ? Point{0,1} : Point{1,0};
+        PathBridge bridge{};
+        bridge.span={center,center+Point{15*step.x,15*step.y},0};
+        bridge.optional=true;
+        bridge.waters={4,7};
+        const auto plane=[](Point){return BoundarySurfaceCell{0,0};};
+        const auto space=bridge.Declaration(rules,map,plane);
+        Require(space.crossings.size()==3*bridge.waters.size(),"missing bridge lane declaration");
+        // The last deck lane casts a view limit two cells away. Check
+        // planning against the actual ceiling without reserving the cell.
+        const auto ray=bridge.span.At(bridge.span.DeckPast()-1,1)+Point{2,2};
+        SocketRoom below,touching;
+        below.upper.Add(3,{ray});
+        touching.upper.Add(4,{ray});
+        PathBridges plan;
+        plan.spans.push_back(bridge);
+        std::vector<std::uint8_t> overhead;
+        std::vector<FrameCeiling> limits;
+        StageGroundBridges(plan,map,overhead,limits,{});
+        Require(limits[map.Index(ray)].visible==4 && !bridge.span.CrowdsApproachView(map,below)
+            && bridge.span.CrowdsApproachView(map,touching),"bridge view differs between survey and lock");
+        for (int owner : bridge.waters) for (int lane=-1; lane<=1; ++lane) {
+            const auto& span=bridge.span;
+            Require(std::ranges::count_if(space.crossings,[&](const CurveCrossing& crossing) {
+                return crossing.owner==std::size_t(owner) && crossing.side==BoundaryProfile::LeftLayer
+                    && crossing.first==span.At(span.DeckFirst(),lane) && crossing.last==span.At(span.DeckPast()-1,lane);
+            })==1,"bridge contact lost its water owner or deck interval");
+        }
+    }
     // Only the initial lake and the path endpoints are supplied.
     for (int reach : {3,21}) for (bool turn : {false,true}) {
         TerrainPlan land{HeightField(200,200)};
@@ -2126,6 +2336,13 @@ void CheckCrossingIntervals(const CliffRules& rules)
 
 void CheckLongGuides()
 {
+    std::vector<MapGenMacroTerrain::Point> straight;
+    for (int i=0;i<=2*MapGenMacroTerrain::MaximumSimpleReach;++i) straight.emplace_back(i,0);
+    const auto witnesses=MapGenMacroTerrain::Scan(straight,false,0,false,false,MapGenMacroTerrain::ReachStarts::All);
+    Require(MapGenMacroTerrain::Scan(straight,false).size()==1 && witnesses.size()==MapGenMacroTerrain::MaximumSimpleReach,
+        "overlapping fit starts were hidden or a report counted the same run twice");
+    for (std::size_t i=0;i<witnesses.size();++i)
+        Require(witnesses[i].first==i,"a hidden station was skipped");
     // Frozen raw cliff and unsplit trail from 1332753218. Both have
     // local direction changes but very little lateral displacement.
     std::vector<MapGenMacroTerrain::Point> cliff{{0,0}},trail{{0,0}};
@@ -3007,6 +3224,47 @@ void CheckAnchoredFaces()
     }
 }
 
+// One visible step of a returning boundary. A low native face supplies
+// the wall, but its bare high neighbour also meets the back of a fixture.
+void CheckExposedHeights()
+{
+    const MapDomain map(64,64);
+    const auto size=map.Extent()*map.Extent();
+    const CliffFrame face{};
+    for (int side=0;side<4;++side) for (bool wet : {false,true}) {
+        const RimEdge edge{{64,64},side};
+        const std::array contours{Contour{0,false,{edge},std::size_t(wet),4}};
+        const auto& course=contours[0].Edges();
+        TerrainDraft fixed{};
+        fixed.cells.resize(size);
+        for (auto mask : {&fixed.keyFrames,&fixed.walkableFrames,&fixed.boundaryFrames}) mask->resize(size);
+        const auto i=map.Index(edge.high-Direction[side]);
+        fixed.keyFrames[i]=fixed.walkableFrames[i]=true;
+        BoundaryFrames art;
+        art.cells[edge.Low()]={&face,0,BoundaryProfile::LeftLayer};
+        art.pathOrder.push_back(edge.Low());
+        RetainedArc retained;
+        retained.Hold({edge.Low(),side});
+        const auto fits=[&] {
+            return ProjectNativeArc(map,fixed,contours,0,course,course,art,
+                [](Point){return BoundaryFrameClaim{};},retained).has_value();
+        };
+        Require(!fits(),"a walkable low flat cannot cover a height jump");
+        fixed.cells[i].elevation=4;
+        Require(fits(),"matching flat wing lost its exposed face");
+        fixed.cells[i].slope=std::uint8_t(side+1);
+        Require(!fits(),"a bare face must meet both vertices of a grade");
+        fixed.cells[i].slope=0;
+        fixed.cells[i].elevation=0;
+        fixed.walkableFrames[i]=false;
+        Require(fits(),"impassable frame treated as a walkable surface");
+        fixed.walkableFrames[i]=true;
+        art.cells[edge.high]={&face,0,BoundaryProfile::RightLayer};
+        art.pathOrder.push_back(edge.high);
+        Require(fits(),"native face cannot supply its own seam");
+    }
+}
+
 void CheckSurfaceSeat(const CliffRules& rules)
 {
     MapDomain map(64,64);
@@ -3161,10 +3419,75 @@ void CheckEdgeSupport(const CliffRules& rules,int x,int side,bool design)
         Require(line.EndLevel(k)==map.Level(line.Ends()[k].terminal),"stale road end on new ground");
 }
 
+// An immovable cut splits two equally small lobes from the same basin.
+// One still has an open route through free space. The other can retreat
+// only when it has no retained reach, native lock, hole or basin of its own.
+void CheckSeparatedBanks(bool transpose)
+{
+    const HeightField map(84,84);
+    const auto point=[&](int x,int y) { return transpose ? Point{y,x} : Point{x,y}; };
+    const auto spans=[&](const std::set<Point>& cells) {
+        Spans rows;
+        for (auto p : cells) rows.push_back({p.y,p.x,p.x+1});
+        return UnionRegionSpans(std::move(rows));
+    };
+    const auto rims=[&](const std::set<Point>& cells) {return OutlineRegionSpans(spans(cells),false);};
+    std::set<Point> main;
+    for (int x=80; x<=84; ++x) for (int y=79; y<=85; ++y) main.insert(point(x,y));
+    const auto loose=point(86,84),reachable=point(86,81);
+    auto split=main;
+    split.insert({loose,reachable});
+    auto open=split;
+    open.insert(point(85,81));
+    auto initial=open;
+    initial.insert(point(85,84));
+    auto original=rims(initial);
+    WaterBody body{WaterKind::Lake,{},rims(split)};
+    body.lakeBasins=original;
+    std::vector<bool> pins(map.Extent()*map.Extent());
+    const auto contacts=spans({point(80,81)});
+    const auto isolated=[&] {
+        return MapInterior(map,IsolatedBankReturns(map,body,original,rims(open),contacts,pins));
+    };
+    const auto fragment=isolated();
+    Require(Covers(fragment,loose) && !Covers(fragment,reachable) && fragment.size()==1
+        && fragment.front().past-fragment.front().first==1,"lost the repairable bank or kept the sealed tip");
+    Require(IsolatedBankReturns(map,body,original,rims(open),{},pins).empty(),"invented a required contact");
+    pins[map.Index(loose)]=true;
+    Require(isolated().empty(),"retired a pinned bank");
+    pins[map.Index(loose)]=false;
+    body.tributaries={{loose}};
+    Require(isolated().empty(),"retired a reach");
+    body.tributaries.clear();
+    body.lakeBasins=rims({loose});
+    Require(isolated().empty(),"retired a complete basin");
+    body.lakeBasins.clear();
+    initial.erase(point(85,84));
+    original=rims(initial);
+    Require(isolated().empty(),"retired an original component");
+    original=rims(main);
+    Require(isolated().empty(),"retired a new projection");
+    initial.insert(point(85,84));
+    for (int x=86; x<92; ++x) for (int y=84; y<90; ++y) {
+        const auto p=point(x,y);
+        initial.insert(p);
+        split.insert(p);
+        open.insert(p);
+    }
+    original=rims(initial);
+    body.rims=rims(split);
+    Require(isolated().empty(),"retired an ordinary detached lobe");
+}
+
 int wmain(int argc,wchar_t** argv)
 try {
+    for (bool transpose : {false,true}) CheckSeparatedBanks(transpose);
+    std::cout<<"PASS reachable and sealed returns, basins, reaches and fixed claims on both axes"<<std::endl;
     Require(argc==3,"expected theater and tiles");
     const auto rules=CliffRules::Load(argv[1],argv[2],false,true);
+    CheckTerraceBank(rules);
+    for (bool shore : {false,true}) CheckInteriorTouch(shore);
+    std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
     for (int i=0; i<4; ++i) CheckOpenDrop(rules,i,6+2*i,i==2);
     std::cout<<"PASS river divides before fixtures, late fall sockets in four directions and two tiers"<<std::endl;
     for (int d=0; d<4; ++d) for (bool above : {false,true}) CheckHeldBank(rules,d,above);
@@ -3234,6 +3557,7 @@ try {
     std::cout<<"PASS nested visible arcs with shared perimeter closures, four sectors"<<std::endl;
     for (int side=0;side<4;++side) CheckTurnBesideLanding(roads,side);
     std::cout<<"PASS turn beside an outer lane, straight and remote controls, four directions"<<std::endl;
+    CheckDirectedOutlets();
     CheckCrossingIntervals(roads);
     CheckLongGuides();
     CheckGuideSamples();
@@ -3243,6 +3567,8 @@ try {
     std::cout<<"PASS directed bridge intervals, partial cuts and adjacent landings"<<std::endl;
     CheckAnchoredFaces();
     std::cout<<"PASS anchor union retains only acquired faces, four directions"<<std::endl;
+    CheckExposedHeights();
+    std::cout<<"PASS exposed flat and sloping fixed seams, covered faces and rock on both cliffs, four rotations"<<std::endl;
     CheckSurfaceSeat(roads);
     std::cout<<"PASS standalone surface identity and four native contact directions"<<std::endl;
     CheckRoadStrips(roads);
@@ -3317,6 +3643,7 @@ try {
     for (int i=0; i<4; ++i) CheckDrop(rules,i,6+2*i,i==2);
     CheckContact(rules,true);
     CheckContact(rules,false);
+    CheckSharedWaterAllowance(rules);
     CheckIslands(rules);
     return 0;
 } catch (const std::exception& error) {

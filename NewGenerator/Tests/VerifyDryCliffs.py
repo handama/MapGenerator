@@ -77,14 +77,39 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         with sockets.open(encoding="utf-8") as source:
             if any(int(row["width"]) >= 4 for row in csv.DictReader(source, delimiter="\t")):
                 falls = "done"
-    key_status = "done" if has_ramps or bridge_status == "done" or sockets.exists() else "skipped"
+    # Connectivity alone can schedule the joint planning pass even
+    # when the fixture requests neither highways nor trails.
+    walking = (directory / "road-plan-unfilled.state").exists()
+    def nodes(name):
+        path = directory / f"confirmed-{name}.tsv"
+        if not path.exists():
+            return set()
+        with path.open(encoding="ascii") as source:
+            return {r["node"] for r in csv.DictReader(source, delimiter="\t")}
+
+    decks, heads = nodes("ground-bridges"), nodes("heads")
+    require(heads <= decks, "elevated bridge head without a deck")
+    key_status = "done" if has_ramps or bridge_status == "done" or sockets.exists() or decks else "skipped"
+    joint = walking and (has_water or (directory / "raw-guides.txt").stat().st_size > 0)
+    finalize = ["finalize-guides\tdone"]
+    roads = ["road-plan\tdone"] if walking else ["road-plan\tunimplemented"]
+    if joint:
+        roads.append("path-clearance\tskipped")
+    bridges = ["plan-ground-bridges\tunimplemented", "plan-elevated-bridges\tunimplemented"]
+    if walking:
+        bridges = [f"plan-wood-bridges\t{'done' if decks else 'skipped'}", "plan-trails\tskipped",
+                   f"plan-ground-bridges\t{'done' if decks - heads else 'skipped'}",
+                   f"plan-elevated-bridges\t{'done' if heads else 'skipped'}"]
     expected = [
         "stage\tstatus", "parameters\tdone", f"water-plan\t{water_status}", f"plan-waterfalls\t{falls}", "plan-guides\tdone",
-        "finalize-guides\tdone", "region-levels\tdone", "road-plan\tunimplemented", f"plan-ramps\t{ramp_status}",
-        f"plan-water-bridges\t{bridge_status}", "plan-ground-bridges\tunimplemented", "plan-elevated-bridges\tunimplemented",
+        *([] if joint else finalize), "region-levels\tdone", *roads, *(finalize if joint else []),
+        f"plan-ramps\t{ramp_status}", f"plan-water-bridges\t{bridge_status}", *bridges,
         "confirm-structure\tdone", f"stage-key-terrain\t{key_status}", "solve-contours\tdone",
-        "fill-structure-surface\tdone", "commit-structure\tdone", "decoration\tunimplemented", f"check-ramp-landings\t{ramp_status}",
-        f"check-water-bridges\t{bridge_status}", "export-yrm\tdone", "readback-yrm\tdone", "report-connectivity\tdone",
+        "fill-structure-surface\tdone", "commit-structure\tdone", *(["pave-roads\tskipped"] if walking else []),
+        *(["place-bridge-huts\tdone"] if decks else []), "decoration\tunimplemented",
+        f"check-ramp-landings\t{ramp_status}", f"check-water-bridges\t{bridge_status}",
+        *(["check-ground-bridges\tdone"] if decks else []),
+        "export-yrm\tdone", "readback-yrm\tdone", "report-connectivity\tdone",
         "publish-yrm\tdone",
     ]
     trace = (directory / "pipeline.tsv").read_text(encoding="ascii").splitlines()
@@ -164,7 +189,8 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
     for line in rows:
         x, y, contour, kind, tile, sub = line.split()
         at = (int(x), int(y))
-        require(at not in owners and int(contour) >= 0 and kind in ("cliff", "ramp", "shore", "water-bridge", "junction", "water-cliff"),
+        require(at not in owners and int(contour) >= 0 and kind in
+                ("cliff", "ramp", "shore", "water-bridge", "junction", "water-cliff", "head"),
                 f"invalid owner at {at}")
         owners[at] = int(tile), int(sub)
     owned_tiles = (owners.keys() if has_water else {(x, y) for x, y, tile, _, _, _ in paved if tile})
@@ -235,6 +261,22 @@ def gui_export(command, root, label="gui", options=()):
     return root / (label+".yrm")
 
 
+def check_nested_tiers(root):
+    # A plateau reaching the edge has open visible arcs. Establish nesting
+    # from actual parents and check the visible cuts and filled levels too.
+    tiers = {0: 0}
+    with (root / "relief-regions.tsv").open(encoding="ascii") as source:
+        for row in csv.DictReader(source, delimiter="\t"):
+            parent = int(row["parent"])
+            if parent in tiers and int(row["height-step"]) == 4 and int(row["area"]) > 0:
+                tiers[int(row["region"])] = tiers[parent] + 1
+    types = contour_types(root / "contours.txt")
+    levels = {row[4] for row in footprint(root / "region-fill.state")}
+    require(3 in tiers.values() and {0, 4, 8, 12} <= levels
+            and all(types[datum, "outer"] or types[datum, "open"] for datum in (0, 4, 8)),
+            f"expected three nested tiers, got {tiers}, levels {levels}, boundaries {types}")
+
+
 def generated_noise(args):
     root = args.out / "noise-and-tiers"
     root.mkdir(parents=True, exist_ok=True)
@@ -244,8 +286,7 @@ def generated_noise(args):
     plain = root / "plain.yrm"
     generated = run(shared + ["--seed", seed, "--out", plain, "--stages", root])
     require(generated.returncode == 0, generated.stdout)
-    types = contour_types(root / "contours.txt")
-    require(all(types[datum, "outer"] > 0 for datum in (0, 4, 8)), f"expected three nested tiers, got {types}")
+    check_nested_tiers(root)
     print("PASS noise-and-tiers")
 
     # Retain the original GUI demand. Now that densities affect the map,

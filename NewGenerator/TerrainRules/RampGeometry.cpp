@@ -249,6 +249,30 @@ std::pair<int,int> RampEdge(int level,int slope,int direction)
     return {level+Corners[slope][k[0]],level+Corners[slope][k[1]]};
 }
 
+std::array<int,4> TreadCorners(int level,int slope)
+{
+    const auto& c=Corners[slope];
+    return {level+c[0],level+c[1],level+c[2],level+c[3]};
+}
+
+int TreadPattern(const std::array<int,4>& heights,int base)
+{
+    return Pattern(heights,base);
+}
+
+bool TraceRampTread(const CliffRules& rules,RampShape& shape)
+{
+    Frames frames;
+    for (const auto& frame : shape.frames) frames.emplace(frame.offset,frame);
+    const auto& [inlet,outlet]=shape.ports;
+    const auto first=inlet.cell+rules.Wing(inlet).center;
+    const auto last=outlet.cell+rules.Wing(outlet).center;
+    if (!frames.contains(first) || !frames.contains(last)) return false;
+    shape.treadLine.clear();
+    const auto turn=MeasuredTurn(frames,first,last,inlet,outlet,&shape.treadLine);
+    return turn && *turn*90==shape.turn;
+}
+
 int RampGrade::MaximumGap() const { return static_cast<int>(std::lround(3.*strength)); }
 
 std::optional<RampShape> GuidedRamp(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
@@ -477,62 +501,4 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
     return true;
 }
 
-std::optional<RampShape> FitTrailGrade(const CliffRules& rules,const RampShape& slope,
-    const std::function<bool(CliffPort)>& approach)
-{
-    if (slope.passage) return {};
-    std::map<Point,const RampFrame*> surface;
-    for (const auto& f : slope.frames) surface.emplace(f.offset,&f);
-    const RampShape* best=nullptr;
-    Point shift{};
-    int cost=std::numeric_limits<int>::max();
-    for (int d=0;d<4;++d) {
-        const auto& grade=rules.PathRamp(BoundaryFamily::Trail,d);
-        const auto& strip=*grade.passage;
-        const auto& root=strip.frames.front();
-        for (const auto& f : slope.frames) {
-            if (f.wing || f.elevation!=root.elevation || f.slope!=root.slope) continue;
-            const auto delta=f.offset-root.offset;
-            const auto a=grade.lowerLanding+delta-slope.lowerLanding;
-            const auto b=grade.upperLanding+delta-slope.upperLanding;
-            const int distance=std::abs(a.x)+std::abs(a.y)+std::abs(b.x)+std::abs(b.y);
-            if (distance>=cost) continue;
-            if (!std::ranges::all_of(strip.frames,[&](const CliffFrame& part) {
-                const auto it=surface.find(part.offset+delta);
-                return it!=surface.end() && !it->second->wing && it->second->slope==part.slope &&
-                    it->second->elevation==part.elevation;
-            })) continue;
-            if (std::ranges::any_of(grade.treadClearance,[&](const auto& edge) {
-                return surface.contains(edge.first+delta);
-            })) continue;
-            if (!approach(At(strip.ports.front().seam,delta)) || !approach(At(strip.ports.back().seam,delta))) continue;
-            best=&grade;
-            shift=delta;
-            cost=distance;
-        }
-    }
-    if (!best) return {};
-    auto result=slope;
-    auto& strip=result.passage.emplace(*best->passage);
-    for (auto& port : strip.ports) port.seam=At(port.seam,shift);
-    if (strip.center) strip.center=*strip.center+shift;
-    for (auto& part : strip.frames) {
-        part.offset=part.offset+shift;
-        auto& frame=*std::ranges::find(result.frames,part.offset,&RampFrame::offset);
-        frame.tile=strip.tile;
-        frame.subTile=part.subTile;
-        frame.terrain=part.terrain;
-    }
-    result.lowerLanding=best->lowerLanding+shift;
-    result.upperLanding=best->upperLanding+shift;
-    // Keep the full apron in reserve. Only the strip's two ends need
-    // flat, road-compatible landings, independent of the rim direction.
-    result.treadClearance=best->treadClearance;
-    for (auto& [cell,z] : result.treadClearance) cell=cell+shift;
-    result.walk.clear();
-    const auto step=Direction[strip.ports.front().seam.facing];
-    auto cell=result.upperLanding;
-    for (int i=0;i<=best->LandingDistance();++i,cell=cell+step) result.walk.push_back(cell);
-    return result;
-}
 }

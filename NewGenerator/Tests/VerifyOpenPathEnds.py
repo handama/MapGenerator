@@ -78,10 +78,15 @@ def bindings(d):
                 f'wrong YRM terminal image {key}')
         visible = frames[s, image['piece']]
         contact = int(r['center-x']), int(r['center-y'])
-        require(p['kind'] == 'exit' and contact == (int(p['x']), int(p['y'])) and
-                contact in visible and perimeter(*contact), f'missing visible perimeter contact {key}')
         x, y, lanes = int(r['x']), int(r['y']), int(r['lanes'])
         dx, dy = x2 - 2 * x, y2 - 2 * y
+        # The half-cell seam was checked against the decoded terminal above.
+        # Reflect the socket cell through it to get the actual next cell.
+        # A diagonal can cross the diamond one row before a cardinal step.
+        direct = contact == (x, y) and inside(contact, size) and not inside((x2 - x, y2 - y), size)
+        require(p['kind'] == 'exit' and contact == (int(p['x']), int(p['y'])) and
+                contact in visible and (direct or perimeter(*contact)),
+                f'missing visible perimeter contact {key} at {contact}, seam {(x2, y2)}')
         for lane in range(-(lanes // 2), lanes // 2 + 1):
             at = x - lane * dy, y + lane * dx
             if inside(at, size):

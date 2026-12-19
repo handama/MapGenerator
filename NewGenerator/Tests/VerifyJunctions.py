@@ -47,7 +47,7 @@ def verify(directory, ini, read, expected):
     require(audit['hard_errors'] == 0, f'{directory}: independent audit failed')
     check_stage_order(directory, ini, (directory / 'ramp-stamps.state').exists(), True)
     verify_terminals(directory, read, expected)
-    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8])
+    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
 
 
 def verify_terminals(directory, read, expected):

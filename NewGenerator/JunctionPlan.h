@@ -19,8 +19,13 @@ inline std::vector<RegionGuide> PlanWaterfalls(const HeightField& domain,WaterPl
 // claimed their footprints. A waterfall has its own fixed rise.
 bool MovableContact(const BoundaryJunction& joint,const CliffRules& rules);
 void BindSeatClearance(const HeightField& map,const WaterPlan& water,const CurveRegionValues& owners,
-    const std::set<Point>& exposure,std::size_t offset,
+    const std::set<Point>& exposure,std::span<const Contour> rims,
     const std::set<Point>& flat,CurveFootprints& faces);
+
+// Whole components which can retreat after cutting a bank around fixed
+// intervals. Other components, including all reachable tips, must rejoin.
+RimSet IsolatedBankReturns(const MapDomain& map,const WaterBody& body,const RimSet& original,
+    const RimSet& free,const std::vector<RegionSpan>& contacts,const std::vector<bool>& pins);
 
 // A route interval can carry an ordinary crossing, a channel or an
 // overhang. Edits act on complete directed envelopes. The incoming
@@ -39,6 +44,7 @@ private:
     const MapDomain& domain_;
     std::map<std::pair<int,int>,RimSet> routes_;
     std::map<int,RimSet> channels_;
+    std::set<std::pair<Point,int>> landings_;
     RimSides Tier(int top) const;
     void FollowTerraces(TerrainPlan& landscape) const;
     void FollowShores(TerrainPlan& landscape,const std::vector<RimSet>& prior) const;

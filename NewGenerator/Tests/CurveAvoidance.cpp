@@ -1,6 +1,7 @@
 #include "ContourEdit.h"
 #include "CurveConnections.h"
 #include "TerrainRules/BoundaryWindows.h"
+#include "TerrainRules/InteriorConnectivity.h"
 #include "MapFile.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 using namespace NewGenerator;
 
@@ -17,6 +19,257 @@ using Cells=std::vector<Point>;
 void Check(bool ok,const char* issue)
 {
     if (!ok) throw std::runtime_error(issue);
+}
+
+// A measured 16-edge return and its former 44-edge detour. Both ends
+// match exactly but the detour went round the opening of the same ring.
+// Vary the orientation and the handedness, not the native tile IDs.
+void CheckJointRotation()
+{
+    for (int rotation=0; rotation<4; ++rotation) for (bool reversed : {false,true}) {
+        const auto arc=[&](std::string_view normals,Point start=Point{90,90}) {
+            std::vector<RimEdge> edges;
+            for (auto c : normals) {
+                const int direction=(c-'0'+rotation)%4;
+                const RimEdge edge{start-RimEdge{{},direction}.Start(),direction};
+                edges.push_back(edge);
+                start=edge.End();
+            }
+            if (reversed) {
+                std::ranges::reverse(edges);
+                for (auto& edge : edges) edge={edge.Low(),edge.outward^2};
+            }
+            return edges;
+        };
+        const auto source=arc("3333030303030333");
+        const auto ordinary=arc("3333300000333333");
+        const auto detour=arc("21100000330030003333000330333333222212211223");
+        const auto port=[](Point at,int normal,bool first) {
+            const RimEdge unit{{},normal};
+            return PortAtEdge({at-(first ? unit.Start() : unit.End()),normal},first);
+        };
+        const std::array ends{port(source.front().Start(),(rotation+(reversed ? 1 : 2))%4,true),
+            port(source.back().End(),(rotation+(reversed ? 0 : 3))%4,false)};
+        const ProjectedArc turn{detour,SweptArcSides(source,detour)};
+        const ProjectedArc back{source,SweptArcSides(detour,source)};
+        const ProjectedArc simple{ordinary,SweptArcSides(source,ordinary)};
+        RetainedArc fixed;
+        fixed.vertices.insert(source.front().Start());
+        fixed.vertices.insert(source.back().End());
+        Check(turn.PreservesRetainedTurns(source,ends,fixed),"pinned a provisional turn before the next arc");
+        Point opening{11,-10};
+        for (int i=0; i<rotation; ++i) opening={-opening.y,opening.x};
+        fixed.vertices.insert(Point{90,90}+opening);
+        Check(simple.PreservesRetainedTurns(source,ends,fixed),"lost the movable interior of a directed arc");
+        Check(!turn.PreservesRetainedTurns(source,ends,fixed) && !back.PreservesRetainedTurns(detour,ends,fixed),
+            "a full additional turn consumed the opening of a ring");
+        auto slide=ends;
+        slide.front().cell=slide.front().cell+Direction[0];
+        Check(turn.PreservesRetainedTurns(source,slide,fixed),"rotation imposed on a sliding end");
+
+        // A previous interval changed its turn by a full revolution.
+        // The complementary turn closes without touching it. The local
+        // comparison alone rejects every valid completion in this case.
+        const auto draft=arc("1111223321212111");
+        const auto joined=arc("11101112112112222223333001");
+        const auto from=reversed ? draft.front().Start() : draft.back().End();
+        const auto rest=arc("1003303333333223330033033303300001000030003000011001000000"
+            "11111112211211221122332222233222223322221221",from);
+        const std::array closing{port(draft.front().Start(),draft.front().outward,true),
+            port(draft.back().End(),draft.back().outward,false)};
+        const ProjectedArc chosen{joined,SweptArcSides(draft,joined)};
+        RetainedArc complement;
+        complement.edges=rest;
+        for (auto e : rest) complement.Hold(e);
+        Check(!chosen.PreservesRetainedTurns(draft,closing,complement),"wrapped an unresolved joint");
+        complement.closingArea=reversed ? -648 : 648;
+        Check(chosen.PreservesRetainedTurns(draft,closing,complement),"rejected the complementary closing turn");
+        const ProjectedArc crossing{draft,{}};
+        Check(!crossing.PreservesRetainedTurns(draft,closing,complement),"a repeated vertex closed a ring");
+        complement.closingArea=-*complement.closingArea;
+        Check(!chosen.PreservesRetainedTurns(draft,closing,complement),"inverted the closing ring");
+        complement.closingArea=-*complement.closingArea;
+        complement.edges.pop_back();
+        Check(!chosen.PreservesRetainedTurns(draft,closing,complement),"an open gap closed a ring");
+    }
+    std::cout<<"8 directed return rotations, opposite turns, complete rings and sliding ends passed"<<std::endl;
+}
+
+// The uncached scan must accept exactly the same reaches, in the same
+// order, even when the end of a circular extension moved across a splice.
+void CheckGuideWindows()
+{
+    namespace Macro=MapGenMacroTerrain;
+    using Samples=std::vector<Macro::Point>;
+    int checked=0;
+    const auto compare=[&](const Samples& proposal,bool closed,bool guide,Macro::ReachStarts starts,
+        Macro::RejectedWindows& history) {
+        const auto direct=Macro::Scan(proposal,closed,0,false,guide,starts);
+        const auto reused=Macro::Scan(proposal,closed,0,false,guide,starts,&history);
+        if (direct.size()!=reused.size()) throw std::runtime_error("wrong count of failing guide windows");
+        for (std::size_t i=0;i<direct.size();++i) {
+            const auto& a=direct[i];
+            const auto& b=reused[i];
+            if (a.first!=b.first || a.last!=b.last || a.length!=b.length || a.circular!=b.circular ||
+                a.measuredStart!=b.measuredStart || a.measuredEnd!=b.measuredEnd ||
+                a.residual!=b.residual || a.tolerance!=b.tolerance)
+                throw std::runtime_error("changed guide fit after local edit");
+        }
+        ++checked;
+    };
+    for (bool closed : {false,true}) for (bool guide : {false,true}) {
+        for (auto starts : {Macro::ReachStarts::Disjoint,Macro::ReachStarts::All}) {
+            for (int width : {31,47,48,49,53,54,55,97,198,199,200,201,244}) {
+                Samples path{{0.,0.}};
+                for (int i=1;i<=width;++i) {
+                    const double y=(i%59>=31 && i<width) ? 6. : 0.;
+                    while (path.back().second!=y)
+                        path.emplace_back(i-1,path.back().second+(path.back().second<y ? 1 : -1));
+                    path.emplace_back(i,y);
+                }
+                if (closed) {
+                    for (int i=1;i<=10;++i) path.emplace_back(width,i);
+                    for (int i=width-1;i>=0;--i) path.emplace_back(i,10.);
+                    for (int i=9;i>=0;--i) path.emplace_back(0.,i);
+                }
+                Macro::RejectedWindows history;
+                compare(path,closed,guide,starts,history);
+                compare(path,closed,guide,starts,history);
+                for (int at : {0,1,17,width/2,width-1,static_cast<int>(path.size())-2}) {
+                    const auto [x,y]=path[at];
+                    const auto [p,q]=path[at+1];
+                    const auto u=q-y,v=x-p;
+                    auto edit=path;
+                    edit.insert(edit.begin()+at+1,{{x+u,y+v},{p+u,q+v}});
+                    compare(edit,closed,guide,starts,history);
+                    Macro::RejectedWindows reverse;
+                    compare(edit,closed,guide,starts,reverse);
+                    compare(path,closed,guide,starts,reverse);
+                }
+                // With width 244 the station at a previous edit rounds
+                // to 208.01556443707463. Its next 48-unit search used to
+                // select the same failed end (258) forever.
+                auto fractional=path;
+                fractional[width/2].second+=.125;
+                compare(fractional,closed,guide,starts,history);
+                compare(path,closed,!guide,starts,history);
+                // Same origin and length, simultaneous changes at both
+                // ends. Only exact unchanged windows can survive.
+                auto both=path;
+                both.insert(both.begin()+2,{{1.,-1.},{2.,-1.}});
+                const auto [ax,ay]=both[both.size()-3];
+                const auto [bx,by]=both[both.size()-2];
+                both.insert(both.end()-2,{{ax+by-ay,ay+ax-bx},{bx+by-ay,by+ax-bx}});
+                compare(both,closed,guide,starts,history);
+                if (closed) {
+                    auto rotated=path;
+                    std::rotate(rotated.begin(),rotated.begin()+1,rotated.end()-1);
+                    rotated.back()=rotated.front();
+                    compare(rotated,true,guide,starts,history);
+                }
+            }
+        }
+    }
+    std::cout<<"PASS "<<checked<<" local guide scans against fresh fits\n";
+}
+
+void InteriorPartitions()
+{
+    // Independent oracle: label the complete interior on both sides
+    // before and after each edit, with no use of the changed-frontier
+    // or simultaneous-flood optimizations.
+    constexpr int length=9;
+    using Floor=std::array<int,length*length>;
+    constexpr Point origin{55,55};
+    const MapDomain map(60,60);
+    const auto cell=[](Point p) { return p.x+p.y*length; };
+    const auto inside=[](Point p) { return p.x>=0 && p.y>=0 && p.x<length && p.y<length; };
+    const auto labels=[&](const Floor& plane,int minimum) {
+        Floor groups{};
+        const auto ok=[&](Point p) {
+            if (!inside(p) || plane[cell(p)]<0) return false;
+            for (auto d : Direction)
+                if (!inside(p+d) || plane[cell(p+d)]!=plane[cell(p)]) return false;
+            return true;
+        };
+        int next=0;
+        for (int i=0; i<static_cast<int>(plane.size()); ++i) {
+            const Point p{i%length,i/length};
+            if (groups[i] || !ok(p)) continue;
+            groups[i]=++next;
+            Cells queue{p};
+            for (std::size_t j=0; j<queue.size(); ++j) for (auto d : Direction) {
+                const auto at=queue[j]+d;
+                if (ok(at) && !groups[cell(at)] && plane[cell(at)]==plane[i]) {
+                    groups[cell(at)]=next;
+                    queue.push_back(at);
+                }
+            }
+            std::set<Point> support(queue.begin(),queue.end());
+            for (auto at : queue) for (auto d : Direction) support.insert(at+d);
+            if (static_cast<int>(support.size())<minimum)
+                for (auto tile : queue) groups[cell(tile)]=-1;
+        }
+        return groups;
+    };
+    int passes=0,refusals=0;
+    const auto verify=[&](const Floor& a,const Floor& b,int minimum) {
+        const auto before=labels(a,1),after=labels(b,minimum);
+        std::map<int,int> kept;
+        std::set<Point> delta;
+        bool expected=true;
+        for (int i=0; i<static_cast<int>(a.size()); ++i) {
+            if (a[i]!=b[i]) delta.insert(origin+Point{i%length,i/length});
+            else if (before[i]>0 && after[i]>0) {
+                const auto [it,inserted]=kept.emplace(before[i],after[i]);
+                if (!inserted && it->second!=after[i]) expected=false;
+            }
+        }
+        const bool actual=RetainsMainInteriors(map,delta,[&](Point p) -> InteriorSides {
+            p=p-origin;
+            if (!inside(p)) return {};
+            return {a[cell(p)],b[cell(p)]};
+        },minimum);
+        Check(actual==expected,"frontier search disagrees with full interior flood");
+        ++(expected ? passes : refusals);
+        return actual;
+    };
+    Floor plain{};
+    auto cut=plain;
+    for (int y=0; y<length; ++y) cut[cell({4,y})]=1;
+    Check(!verify(plain,cut,1),"lost main floor");
+    auto gate=cut;
+    for (int y=0; y<3; ++y) gate[cell({4,y})]=0;
+    Check(verify(cut,gate,1),"pre-existing split");
+    auto detour=cut;
+    for (int y=6; y<9; ++y) detour[cell({4,y})]=0;
+    Check(verify(gate,detour,1),"simultaneous loss and detour");
+    // Each side has 2x7 centres. The union of their cross footprints
+    // is the 4x9 half minus its four corners.
+    Check(!verify(gate,cut,32) && verify(gate,cut,33),"inclusive main floor size");
+    auto doubleCut=plain;
+    for (int y=0; y<length; ++y) {
+        doubleCut[cell({3,y})]=-1;
+        doubleCut[cell({5,y})]=-1;
+    }
+    Check(!verify(plain,doubleCut,7),"several cuts in one edit");
+
+    // All transitions of two separated four-cell gates. Invert the
+    // sides on the second pass and include a non-playable hole.
+    for (int outside : {0,1}) {
+        const auto variant=[&](int bits) {
+            Floor plane;
+            plane.fill(outside);
+            if (outside) plane[cell({7,1})]=-1;
+            for (int i=0; i<8; ++i)
+                plane[cell({4,i+(i>=4)})]=outside^((bits>>i)&1);
+            return plane;
+        };
+        for (int i=0; i<256; ++i) for (int j=0; j<256; ++j)
+            verify(variant(i),variant(j),1+(i+j)%(length*length));
+    }
+    Check(passes && refusals,"missing interior controls");
+    std::cout<<"PASS full interior floods "<<passes<<" preserved "<<refusals<<" split"<<std::endl;
 }
 
 std::vector<Contour> Rectangle(int inset,bool right=true,int bottom=103)
@@ -584,6 +837,37 @@ void EnclosedReturns()
 
 void CoveredLoops()
 {
+    // The same enclosure test applies to either orientation and owner.
+    // A deck can pass over the entire face. A physical stamp cannot take
+    // the last interior cell, and a partial overlap can still move.
+    for (bool right : {false,true}) for (int water : {0,1}) {
+        const std::array rows{RegionSpan{77,80,82},RegionSpan{78,80,81}};
+        auto rings=OutlineRegionSpans(rows,right);
+        rings.front().waterRegion=water;
+        FixedSpace body,deck;
+        std::map<Point,int> sweep;
+        for (auto p : {Point{80,77},Point{81,77},Point{80,78}}) {
+            Check(PreservesEnclosedFaces(rings,1,body) && PreservesEnclosedFaces(rings,1,sweep),
+                "partial enclosure lost its free cells");
+            sweep.emplace(p,right ? 1 : -1);
+            body.Occupy(p);
+            deck.OccupyOverlay(p);
+        }
+        Check(!PreservesEnclosedFaces(rings,1,body) && PreservesEnclosedFaces(rings,0,body)
+            && PreservesEnclosedFaces(rings,1,deck),"unrelated seat consumed a whole incident face");
+        Check(!PreservesEnclosedFaces(rings,1,sweep) && PreservesEnclosedFaces(rings,0,sweep),
+            "a local return swept over a separate enclosed face");
+        const auto& rim=rings.front();
+        const auto edge=rim.Edges().front();
+        const int last=static_cast<int>(rim.Edges().size())-1;
+        FixedSpace wall;
+        wall.Occupy(edge.high);
+        wall.OccupyOverlay(edge.Low());
+        Check(LeavesOrdinaryArcs(rim,{1,last},wall),"deck blocked an exposed face");
+        wall.overlays.clear();
+        Check(!LeavesOrdinaryArcs(rim,{1,last},wall) && LeavesOrdinaryArcs(rim,{last,last+1},wall)
+            && LeavesOrdinaryArcs(rim,{0,1},wall),"ordinary return trapped between two frames or cut order changed");
+    }
     for (bool island : {false,true}) for (bool bound : {false,true})
         for (bool pin : {false,true}) for (int width : {2,5}) {
             HeightField field(84,84);
@@ -1620,6 +1904,9 @@ void SecondaryLock()
 int main()
 {
     try {
+        CheckJointRotation();
+        CheckGuideWindows();
+        InteriorPartitions();
         DirectedComposition();
         TwoWayPorts();
         PortReservations();

@@ -19,7 +19,7 @@ inline std::vector<RegionSpan> TransposeSpans(const std::vector<RegionSpan>& spa
 // separately. A new and a pre-existing vertex obey the same limits.
 struct FixedSpaceProjection {
     using Spans=std::vector<RegionSpan>;
-    Spans occupied,exclusive,solid;
+    Spans occupied,exclusive,solid,uneven;
     std::map<int,Spans> overhead,landings,faces,approaches,aprons;
 
     static Spans Rows(const std::set<Point>& cells) {
@@ -32,6 +32,7 @@ struct FixedSpaceProjection {
         auto local=required.body;
         for (auto p : required.overlays) local.erase(p);
         solid=Rows(local);
+        uneven=Rows(required.uneven);
         local=required.Claims();
         local.insert(required.sockets.begin(),required.sockets.end());
         exclusive=Rows(local);
@@ -113,12 +114,28 @@ struct FixedSpaceProjection {
         }
         separate(space.room.aprons,approaches);
         separate(space.approaches,aprons);
+        if (!space.overhead.empty() && !uneven.empty()) {
+            std::set<Point> deck;
+            for (auto [p,z] : space.overhead.Cells()) deck.insert(p);
+            exclude(deck,uneven);
+        }
         for (const auto& [level,rows] : overhead) {
+            exclude(space.uneven,rows);
             std::set<Point> upper;
             for (auto [p,z] : space.faces.Cells()) if (z>=level) upper.insert(p);
             for (auto [p,z] : room.upper.Cells()) if (z>=level) upper.insert(p);
             exclude(upper,rows);
         }
+        return UnionRegionSpans(std::move(shifts));
+    }
+
+    // Translation obstacles for a clear exit from each flat arm. A
+    // shoulder can sometimes share a contact, so hard Fits/Offsets
+    // continue to describe only the declared fixture requirements.
+    Spans ClearOffsets(const FixedSpace& space,bool freeMouths) const {
+        auto shifts=Offsets(space,freeMouths);
+        if (space.room.flatArms.empty() || solid.empty()) return shifts;
+        Exclude(shifts,space.room.ApronEnvelope(),solid);
         return UnionRegionSpans(std::move(shifts));
     }
 

@@ -141,7 +141,6 @@ bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,st
     if (domain.Contains(other) && OwnsBoundaryFrame(fixed,domain,contour,other)) return true;
     if (!fixed.walkableFrames[index]) return true;
     const auto& frame=fixed.cells[index];
-    if (!frame.slope && std::abs(frame.elevation-neighbor)>=4) return true;
     return RampEdge(frame.elevation,frame.slope,facing)==std::pair{neighbor,neighbor};
 }
 
@@ -175,6 +174,85 @@ static bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t co
     return profile.CoversEdge(coversRight,fixedLow || hasFace(low,left));
 }
 
+// A free guide names a path in the cut plane. The full reduced word
+// can grow without bound on a cyclic search graph. Complete the path
+// of the reference word to a finite cover instead: for each letter,
+// close every maximal run to a cycle and fix the unused vertices.
+// Inverse crossings always undo one another, including a detour that
+// leaves the reference path. Different words may still reach the same
+// vertex, so check the exact word of each prospective result.
+class GuideCover {
+public:
+    GuideCover(std::span<const Point> marks,std::span<const RimEdge> guide) : cuts_(marks) {
+        cuts_.Append(reference_,guide);
+        const auto step=[&](std::size_t a,int code,std::size_t b) {
+            steps_.emplace(std::pair{a,code},b);
+            steps_.emplace(std::pair{b,-code},a);
+        };
+        // An equally wound route can pass an extra cut before
+        // the guide and undo it only at the far end. Give even a
+        // letter absent from the guide a nontrivial transition.
+        auto path=reference_;
+        std::vector<bool> used(cuts_.Count());
+        for (int code : reference_) used[std::abs(code)-1]=true;
+        for (std::size_t i=0;i<used.size();++i) if (!used[i]) path.push_back(int(i+1));
+        // A run of m equal letters has signed prefixes -m through +m.
+        // Closing its permutation straight back to first conflates +1
+        // and -1 when m == 1. Complete the return through m distinct
+        // vertices so all those prefixes remain distinct on the cycle.
+        auto unused=path.size()+1;
+        for (std::size_t i=0;i<path.size();) {
+            const auto first=i;
+            const int code=path[i];
+            do {
+                step(i,code,i+1);
+                ++i;
+            } while (i<path.size() && path[i]==code);
+            auto at=i;
+            for (auto j=first;j<i;++j) {
+                step(at,code,unused);
+                at=unused++;
+            }
+            step(at,code,first);
+        }
+    }
+
+    std::size_t Advance(std::size_t vertex,RimEdge edge) const {
+        cuts_.Cross(edge.Start(),edge.End(),[&](int code) {
+            const auto it=steps_.find({vertex,code});
+            if (it!=steps_.end()) vertex=it->second;
+        });
+        return vertex;
+    }
+
+    bool Matches(std::span<const RimEdge> arc,const BorderSlides& slides) const {
+        if (arc.empty()) return false;
+        FaceCuts::Word actual;
+        // The border table points back to the original terminal.
+        // Follow its first transfer forwards and its last in reverse.
+        std::vector<RimEdge> prefix;
+        auto first=arc.front().Start();
+        while (slides[0].contains(first)) {
+            prefix.push_back(slides[0].at(first));
+            first=prefix.back().Start();
+        }
+        for (auto e : prefix | std::views::reverse) cuts_.Append(actual,e.Start(),e.End());
+        cuts_.Append(actual,arc);
+        auto last=arc.back().End();
+        while (slides[1].contains(last)) {
+            const auto e=slides[1].at(last);
+            cuts_.Append(actual,e.End(),e.Start());
+            last=e.Start();
+        }
+        return actual==reference_;
+    }
+
+private:
+    FaceCuts cuts_;
+    FaceCuts::Word reference_;
+    std::map<std::pair<std::size_t,int>,std::size_t> steps_;
+};
+
 // Shared directed guide traversal. A free edit can offer whole sets
 // of terminals. An actual native chain supplies its permissible edges.
 static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std::set<Point>& exits,
@@ -182,11 +260,13 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const auto& follows,const auto& crossing,const std::map<Point,std::vector<RimEdge>>* departures,
     const Point* source=nullptr,const Point* target=nullptr,std::size_t marks=0,
     const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr,
-    std::optional<std::size_t> maximumLength={})
+    std::optional<std::size_t> maximumLength={},const GuideCover* cover=nullptr)
 {
-    // One parity per independent cycle. Keep the usual few flags
-    // inline and share the same frontier for every number of contacts.
-    using Winding=std::string;
+    struct Winding {
+        std::string parity;
+        std::size_t vertex=0;
+        auto operator<=>(const Winding&) const = default;
+    };
     // Whether two actual edges can meet depends on the incoming
     // edge. A cheaper arrival from the wrong side must not close
     // the vertex to a second, legal approach.
@@ -196,9 +276,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         int incoming=-1;
         auto operator<=>(const State&) const = default;
     };
-    const Winding zero(marks,0),goalWinding(marks,source && target && *source==*target);
+    const Winding zero{std::string(marks,0)},goalWinding{std::string(marks,source && target && *source==*target)};
     const auto cross=[&](Winding value,RimEdge edge) {
-        crossing(value,edge);
+        crossing(value.parity,edge);
+        if (cover) value.vertex=cover->Advance(value.vertex,edge);
         return value;
     };
     // A materialized arc can only follow actual native frames. A free
@@ -263,7 +344,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     struct Hash {
         std::size_t operator()(const State& s) const {
             const auto xy=VertexHash{}(s.point);
-            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<Winding>{}(s.winding);
+            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<std::string>{}(s.winding.parity)
+                ^std::hash<std::size_t>{}(s.winding.vertex);
         }
     };
     struct Arrival { State parent; RimEdge edge; };
@@ -279,7 +361,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // as an intact prefix or suffix, including when both ends slide.
     std::array<std::map<Point,Winding>,2> winding;
     const auto turn=[&](Point p,int side) {
-        if (!slides || (*slides)[side].empty()) return zero;
+        const auto& base=side ? parity.back() : zero;
+        if (!slides || (*slides)[side].empty()) return base;
         auto& known=winding[side];
         const auto& border=(*slides)[side];
         std::vector<RimEdge> path;
@@ -287,9 +370,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             path.push_back(border.at(p));
             p=path.back().Start();
         }
-        auto bit=known.contains(p) ? known.at(p) : zero;
+        auto bit=known.contains(p) ? known.at(p) : base;
         for (auto e : path | std::views::reverse) {
-            crossing(bit,e);
+            bit=cross(std::move(bit),e);
             known.emplace(e.End(),bit);
         }
         return bit;
@@ -317,15 +400,31 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (it==suffix.end()) return false;
         const auto& end=parity[it->second];
         if (it->second!=editable.size() || !slides) return mark==end;
-        auto outside=turn(p,1);
-        for (std::size_t i=0; i<marks; ++i) outside[i]^=end[i];
-        return mark==outside;
+        return mark==turn(p,1);
     };
-    std::optional<std::pair<Cost,State>> best;
+    const auto recover=[&](State cursor) {
+        std::vector<RimEdge> arc;
+        std::set<Point> vertices;
+        const auto finish=cursor.point;
+        while (labels.at(cursor).arrival) {
+            const auto& current=*labels.at(cursor).arrival;
+            arc.push_back(current.edge);
+            if (!vertices.insert(cursor.point).second) return std::vector<RimEdge>{};
+            cursor=current.parent;
+        }
+        std::ranges::reverse(arc);
+        if (!editable.empty()) {
+            arc.insert(arc.begin(),editable.begin(),editable.begin()+prefix.at(cursor.point));
+            arc.insert(arc.end(),editable.begin()+suffix.at(finish),editable.end());
+        }
+        return arc;
+    };
+    std::optional<Cost> best;
+    std::vector<RimEdge> result;
     while (!pending.empty()) {
         const auto [estimate,length,state]=pending.top();
         pending.pop();
-        if (best && best->first<=estimate) break;
+        if (best && *best<=estimate) break;
         if (maximumLength && estimate.second>*maximumLength) continue;
         const auto& current=labels.at(state);
         if (current.cost!=length) continue;
@@ -337,7 +436,11 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 const auto slide=i<editable.size() ? 0 : std::abs(d.x)+std::abs(d.y);
                 score.second+=(i-past)*withdraw+slide*deviation;
             }
-            if (!best || score<best->first) best.emplace(score,state);
+            if (best && *best<=score) continue;
+            auto arc=recover(state);
+            if (arc.empty() || (cover && !cover->Matches(arc,*slides))) continue;
+            result=std::move(arc);
+            best=score;
             if (score==length) break;
             // Continuing through a possible exit would revisit that
             // point after appending the rest of the same suffix.
@@ -376,23 +479,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             for (const auto edge : next->second) advance(edge);
         }
     }
-    if (!best) return {};
-    std::vector<RimEdge> arc;
-    std::set<Point> vertices;
-    auto cursor=best->second;
-    const auto finish=cursor.point;
-    while (labels.at(cursor).arrival) {
-        const auto& current=*labels.at(cursor).arrival;
-        arc.push_back(current.edge);
-        if (!vertices.insert(cursor.point).second) return {};
-        cursor=current.parent;
-    }
-    std::ranges::reverse(arc);
-    if (!editable.empty()) {
-        arc.insert(arc.begin(),editable.begin(),editable.begin()+prefix.at(cursor.point));
-        arc.insert(arc.end(),editable.begin()+suffix.at(finish),editable.end());
-    }
-    return arc;
+    return result;
 }
 
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
@@ -526,18 +613,18 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
             if (edge.End()==finish) flags[0]^=1;
             return;
         }
-        const auto a=edge.Start(),b=edge.End();
-        if (a.x!=b.x) return;
-        for (std::size_t i=0; i<marks; ++i) {
+        if (edge.Start().x==edge.End().x) for (std::size_t i=0; i<marks; ++i) {
             const auto p=anchored ? incident->witnesses[i] : interior.begin()->first;
-            if (a.x<=p.x && std::min(a.y,b.y)==p.y) flags[i]^=1;
+            if (RayCrossing(edge,p)) flags[i]^=1;
         }
     };
     const bool freeGuide=!art && footprint.empty();
+    std::optional<GuideCover> cover;
+    if (anchored && freeGuide) cover.emplace(incident->witnesses,guide);
     auto arc=TraceGuide(entries,exits,accepts,preferred,follows,crossing,
         freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
         freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
-        anchored && freeGuide ? &incident->slides : nullptr);
+        cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr);
     if (!arc.empty() && !aligned(arc)) return {};
     return arc;
 }
@@ -575,22 +662,81 @@ BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,c
     return incoming;
 }
 
+// Extend both descriptions by the same directed port tangents. Counting
+// signed quarter-turns distinguishes a right turn from three left turns,
+// even though both options leave by exactly the same native socket.
+// A slide, or a half-turn at an ambiguous projected joint, has no common
+// directed extension. In those cases the ordinary contact checks apply.
+bool ProjectedArc::PreservesRetainedTurns(std::span<const RimEdge> source,
+    const std::array<CliffPort,2>& terminals,const RetainedArc& retained) const
+{
+    if (source.empty() || edges.empty()) return false;
+    if (retained.closingArea) {
+        // A provisional split can carry a full turn from one span to
+        // the next. At closure the actual cycle supersedes that local
+        // test. On the unit lattice simplicity also excludes crossings.
+        auto ring=edges;
+        ring.insert(ring.end(),retained.edges.begin(),retained.edges.end());
+        const int area=TwiceDirectedArea(ring);
+        return area && *retained.closingArea && (area>0)==(*retained.closingArea>0)
+            && ContinuousGuide(ring,true);
+    }
+    if (retained.vertices.empty() || sweep.empty()) return true;
+    const auto entry=ApproachEdge(terminals.front(),0),exit=ApproachEdge(terminals.back(),0);
+    const auto rotation=[&](std::span<const RimEdge> path) -> std::optional<int> {
+        if (path.front().Start()!=entry.Start() || path.back().End()!=exit.End()) return {};
+        int prior=entry.outward,sum=0;
+        const auto append=[&](int normal) {
+            const auto turn=(normal-prior+4)%4;
+            prior=normal;
+            if (turn==2) return false;
+            sum+=turn==3 ? -1 : turn;
+            return true;
+        };
+        for (const auto& edge : path) if (!append(edge.outward)) return {};
+        if (!append(exit.outward)) return {};
+        return sum;
+    };
+    const auto before=rotation(source),after=rotation(edges);
+    if (!before || !after || *before==*after) return true;
+
+    // A different turn about a still movable split can be taken back by
+    // the next span. Reject only a turn that wraps a retained joint.
+    // At a grid vertex the four incident cells must be strictly inside
+    // the same swept face. A touch or a slide along its rim is harmless.
+    return std::ranges::none_of(retained.vertices,[&](Point vertex) {
+        const auto found=sweep.find(vertex);
+        if (found==sweep.end()) return false;
+        for (auto delta : {Point{-1,0},Point{0,-1},Point{-1,-1}}) {
+            const auto other=sweep.find(vertex+delta);
+            if (other==sweep.end() || other->second!=found->second) return false;
+        }
+        return true;
+    });
+}
+
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
     std::span<const Contour> contours,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
-    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained)
+    const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained,
+    std::string* rejection)
 {
+    const auto reject=[&](const char* reason) -> std::optional<ProjectedArc> {
+        if (rejection) *rejection=reason;
+        return {};
+    };
     const auto& contour=contours[id];
     const auto& profile=ProfileFor(contour);
     const int right=profile.SurfaceForSide(contour,BoundaryProfile::RightLayer).level;
     const int left=profile.SurfaceForSide(contour,BoundaryProfile::LeftLayer).level;
-    for (const auto at : incoming.pathOrder) if (remaining(at).frame) return {};
+    for (const auto at : incoming.pathOrder) if (remaining(at).frame) return reject("native frames overlap");
     const auto frameAt=[&](Point at) {
         if (const auto proposed=incoming.cells.find(at); proposed!=incoming.cells.end()) return proposed->second;
         return remaining(at);
     };
-    // A bare surface adjoining a sloped fixed wing has to meet both
-    // corner heights. A native face covering the cell owns its own seam.
-    const auto meetsSlope=[&](Point at,int level) {
+    // A traversable frame, even a flat wing at the foot of a cliff,
+    // cannot supply a vertical face. Bare contacts must match both
+    // vertices. A native face covering the cell owns its own seam.
+    const auto meetsFixedSurface=[&](Point at,int level) {
         if (fixed.keyFrames[domain.Index(at)] || frameAt(at).frame) return true;
         for (int side=0; side<4; ++side) {
             const auto next=at+Direction[side];
@@ -598,7 +744,7 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
             const auto i=domain.Index(next);
             if (!fixed.keyFrames[i] || !fixed.walkableFrames[i]) continue;
             const auto& cell=fixed.cells[i];
-            if (cell.slope && RampEdge(cell.elevation,cell.slope,side^2)!=std::pair{level,level}) return false;
+            if (RampEdge(cell.elevation,cell.slope,side^2)!=std::pair{level,level}) return false;
         }
         return true;
     };
@@ -615,7 +761,7 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         if (fixedEntry && edge.Start()==guide.front().Start() && edge!=guide.front()) return false;
         if (fixedExit && edge.End()==guide.back().End() && edge!=guide.back()) return false;
         return domain.Contains(edge.high) && domain.Contains(edge.Low())
-            && meetsSlope(edge.high,right) && meetsSlope(edge.Low(),left)
+            && meetsFixedSurface(edge.high,right) && meetsFixedSurface(edge.Low(),left)
             && NativeBoundarySupports(profile,id,edge,frameAt,
                 FixedFrameSupportsEdge(fixed,domain,id,edge.high,edge.outward,left),
                 FixedFrameSupportsEdge(fixed,domain,id,edge.Low(),edge.outward^2,right));
@@ -641,7 +787,44 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         for (const auto& port : incoming.terminals) includeMate(Across(port).cell);
     }
     auto edges=TraceArc(domain,original,guide,contacts,supports,retained.vertices,&incoming,nullptr,profile.needsBothFaces);
-    if (edges.empty()) return {};
+    if (edges.empty()) return reject("no continuous native edge trace");
+    // At the diamond rim, two consecutive images can meet only at a
+    // corner after clipping. Sliding to that vertex must not skip the
+    // visible terminal image and leave its exposed face on the far side.
+    for (int end : {0,1}) {
+        const auto& rim=incoming.edgeFrames[end];
+        if (rim.empty() || (end ? edges.back().End()==original.back().End()
+            : edges.front().Start()==original.front().Start())) continue;
+        if (std::ranges::none_of(edges,[&](RimEdge e) {
+            return std::ranges::any_of(rim,[&](Point p){return p==e.high || p==e.Low();});
+        })) return reject("perimeter slide missed the terminal image");
+    }
+    // Two opposite bends at one vertex leave only a diagonal connection
+    // between the incident faces. Do not introduce that contact between
+    // unrelated ordinary runs. A pre-existing joint or an exposed end
+    // belongs to the connection plan and retains its own socket rules.
+    for (std::size_t i=1;i<edges.size();++i) {
+        const auto before=edges[i-1],after=edges[i];
+        if (before.outward==after.outward) continue;
+        const auto v=after.Start();
+        if (std::ranges::any_of(original,[&](RimEdge e){return e.Start()==v || e.End()==v;})) continue;
+        const auto opposite=[&](RimEdge e) {
+            const int d=e.outward^2;
+            return RimEdge{v-RimEdge{{},d}.Start(),d};
+        };
+        const auto next=opposite(after);
+        const auto prior=opposite(before);
+        const RimEdge prev{prior.high-(prior.End()-v),prior.outward};
+        for (auto p : {prev.high,prev.Low(),next.high,next.Low()}) {
+            if (!domain.Contains(p)) continue;
+            const auto peer=remaining(p);
+            if (!peer.settled || peer.contour==id) continue;
+            const auto& arc=peer.settled->Edges();
+            const auto it=std::ranges::find(arc,next);
+            if (it!=arc.end() && (it!=arc.begin() ? it[-1]==prev :
+                peer.settled->closed && arc.back()==prev)) return reject("new diagonal contact with a settled bend");
+        }
+    }
     const auto occupiedEnd=[&](Point vertex) {
         for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}}) {
             const auto p=vertex+d;
@@ -654,15 +837,23 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         return false;
     };
     auto sweep=SweptArcSides(domain,original,edges,occupiedEnd);
-    if (!sweep) return {};
+    if (!sweep) return reject("invalid swept region or occupied end");
     for (const auto& [p,side] : *sweep) {
         const auto i=domain.Index(p);
         // A replacement may go around any free ground. Sweeping over
         // a fixture would switch its other sockets to the opposite side.
-        if (fixed.keyFrames[i] || domain.fixtures.Obstacles().RequiresFrame(p)) return {};
+        if (fixed.keyFrames[i] || domain.fixtures.Obstacles().RequiresFrame(p)) return reject("arc crossed a fixed frame");
     }
-    if (!CurveCrossings{fixed.crossings,contours}.Retained(contour,*sweep,edges,retained.edges)) return {};
-    return ProjectedArc{std::move(edges),std::move(*sweep)};
+    // A window can pass around a complete island without touching
+    // any of its edges. Its inside must stay in the same enclosing face,
+    // including while neighbouring pieces are temporarily withdrawn.
+    if (!PreservesEnclosedFaces(contours,id,*sweep)) return reject("arc swept an enclosed face");
+    if (!CurveCrossings{fixed.crossings,contours}.Retained(contour,*sweep,edges,retained.edges)) return reject("arc lost a required crossing");
+    ProjectedArc projection{std::move(edges),std::move(*sweep)};
+    if (!projection.PreservesRetainedTurns(original,incoming.terminals,retained))
+        return reject(retained.closingArea ? "actual ring is open, non-simple or reversed"
+            : "arc changed rotation around a retained joint");
+    return projection;
 }
 
 std::optional<int> NearestArcSide(std::span<const RimEdge> arc,Point at)
@@ -982,7 +1173,8 @@ private:
             if (const auto part=incoming.cells.find(at); part!=incoming.cells.end()) return part->second;
             return remaining(at);
         };
-        const auto retained=RetainArc(contour.Edges(),begin,length);
+        auto retained=RetainArc(contour.Edges(),begin,length);
+        if (contour.closed) retained.closingArea=TwiceDirectedArea(contour.Edges());
         auto projected=ProjectNativeArc(ground_,fixed_,contours_,id,guide,guide,incoming,remaining,retained);
         if (!projected) return false;
         auto& [arc,sweep]=*projected;

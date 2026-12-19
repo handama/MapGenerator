@@ -76,7 +76,7 @@ def main():
         dirt,a = first
         return generate(args,name,a[:2],trail=dirt,constraints=a[2:],extra=[second],**options)
 
-    def verify(name, first, second, distance=None):
+    def verify(name, first, second, distance=None, bends=(0,0)):
         d = run_pair(name,first,second)
         demands = first,second
         groups = components(d,read,catalogs,terminals)
@@ -105,7 +105,7 @@ def main():
             require(tuple(map(int,sources[i].values()))==(i,i,0,length), 'bad source interval')
             strip, = [g for g in groups if demand[0][:2] in g]
             require(demand[1][:2] in strip and ends[2-2*i][:2] not in strip, 'cross-connected endpoints')
-            audit_path(d,demand[:2],read,catalogs[dirt],None if dirt else 0,dirt,
+            audit_path(d,demand[:2],read,catalogs[dirt],None if dirt else bends[i],dirt,
                        stops={k%2 for k in permits if k//2==i},fixed=fixed,section_id=i,partition=strip-fixed.keys())
         return d
 
@@ -117,27 +117,56 @@ def main():
     east = True, ((67,64,2,0),(127,64,6,0),('stop',0,'gate'))
     verify('two-families',upper,(True,((17,80,2,0),(112,80,6,0))))
     run_pair('outside',(False,((17,48,1,0),(112,48,3,0))),lower,rejection='expected two in-map terminals')
-    overlap = run_pair('fixed-overlap',east,east,rejection='failed stage=confirm-structure reason=invalid native terminal footprint')
-    stops = table(overlap/'planned-path-stops.tsv')
+    # FixtureLayout rejects duplicate bodies while registering the
+    # network. No confirmed path, native tile or late stamp may exist.
+    overlap = run_pair('fixed-overlap',east,east,rejection='failed stage=road-plan reason=duplicate fixed body')
+    require(not (overlap/'confirmed-path-stops.tsv').exists(), 'conflicting bodies made it to confirmation')
+    stops = table(overlap/'network-path-stops.tsv')
     frame = stops[0]
     owners = [r['node'] for r in stops if (r['x'],r['y'])==(frame['x'],frame['y'])]
-    require(len(owners)==2 and f"({frame['x']},{frame['y']}) node={owners[1]} conflicts-with={owners[0]}" in
+    require(len(set(owners)) == len(owners) == 2 and
+            f"({frame['x']},{frame['y']}) owner=node[{owners[1]},0] conflicts-with=node[{owners[0]},0]" in
             (overlap/'generate.log').read_text(), 'missing conflicting terminal owners')
-    conflict = run_pair('overlap',upper,upper,rejection='section 1 blocked by section 0 at')
+    # Two prescribed rim mouths have physical mates even without
+    # fixed stop art. Reject the duplicate on the shared outer lane,
+    # before committing the first chain or trying the second section.
+    conflict = run_pair('overlap',upper,upper,rejection='encountered unjoined socket at')
     events = table(conflict/'native-selection.tsv')
-    require([r for r in events if r['event']=='accept']==
-            [r for r in table(pair/'native-selection.tsv') if r['event']=='accept' and r['section']=='0'],
-            'the settled section changed or a second section was accepted')
-    taken = {(r['x'],r['y']) for r in table(pair/'path-owners.tsv') if r['section']=='0'}
+    contacts = {(r['blocked-x'],r['blocked-y']) for r in events if r['reason']=='unjoined socket'}
+    require(('16','49') in contacts and not any(r['event']=='accept' or r['section']=='1' for r in events),
+            'shared clipped lane was assigned to one road')
+    require(('16','49') in {(r['x'],r['y']) for r in table(pair/'path-owners.tsv') if r['section']=='0'},
+            'the reference first road no longer uses the shared lane')
+
+    crossing = False, ((64,46,2,0),(64,127,0,0),('stop',0,'access'))
+    protected = verify('pending',upper,crossing,bends=(4,0))
+    verify('pending-reordered',crossing,upper,bends=(0,4))
+    reverse = False, ((64,127,0,0),(64,46,2,0),('stop',1,'access'))
+    verify('pending-reversed',(False,upper[1][::-1]),reverse,bends=(4,0))
+    events = table(protected/'native-selection.tsv')
+    taken = {(r['x'],r['y']) for r in table(protected/'path-owners.tsv') if r['section']=='0'}
     require(any(r['reason']=='settled native frame' and r['section']=='1'
                 and (r['blocked-x'],r['blocked-y']) in taken for r in events), 'missing actual ownership rejection')
-    crossing = False, ((64,46,2,0),(64,127,0,0),('stop',0,'access'))
-    protected = run_pair('pending',upper,crossing,rejection='failed stage=pave-roads reason=native curve')
-    events = table(protected/'native-selection.tsv')
-    require(not any(r['event']=='accept' or r['section']=='1' for r in events)
-            and any(r['reason']=='required native mate footprint' and r['blocked-y']=='47'
-                    and 63<=int(r['blocked-x'])<=65 for r in events), 'pending port was sealed')
-    for failed in (conflict,protected):
+    require(any(r['reason']=='unjoined socket' and r['section']=='0' and r['blocked-y']=='47'
+                and 63<=int(r['blocked-x'])<=65 for r in events), 'no actual pending mate rejection')
+    require(len([y for x,y in taken if x=='64' and int(y)<46])==3,
+            'all three lanes must pass north of the pending stop')
+
+    # No northern detour. One input blocks only the escape around the
+    # stop, the other leaves just the strip needed by the pending mate.
+    def blocked(name,allowed,reason):
+        wall = tuple(('exclude',64,y) for y in range(1,128) if not allowed(y))
+        d = run_pair(name,(False,upper[1]+wall),crossing,rejection='failed stage=pave-roads reason=native curve')
+        records = table(d/'native-selection.tsv')
+        require(not any(r['event']=='accept' or r['section']=='1' for r in records)
+                and any(r['reason']==reason for r in records), 'missed '+reason)
+        return d
+
+    cut = blocked('separated',lambda y:y>=46,'separates pending section 1')
+    gate = blocked('sealed',lambda y:47<=y<=49,'unjoined socket')
+    require(any(r['reason']=='unjoined socket' and r['blocked-y']=='47' and 63<=int(r['blocked-x'])<=65
+                for r in table(gate/'native-selection.tsv')), 'pending port was sealed')
+    for failed in (conflict,cut,gate):
         require(not any((failed/n).exists() for n in ('path-owners.tsv','path-centerline.tsv','native-path.tsv')),
                 'partial pavement published')
         require(state(failed/'cliffs.state')==state(failed/'native-paving.state'), 'partial write upon rejection')

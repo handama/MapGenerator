@@ -145,19 +145,110 @@ def check_stages(directory, owners, paved):
         for at, cell in native.items():
             expected = paved[at] if at in owners else (0, 0, 0, 0)
             require(cell == expected, f'{directory}: early surface write or altered native frame at {at}')
-    for stage in ('plan-ramps', 'plan-water-bridges'):
+    planning = ['plan-ramps', 'plan-water-bridges']
+    if any(row['stage'] == 'plan-trails' for row in rows):
+        planning.extend(['plan-wood-bridges', 'plan-trails', 'network'])
+    if any(row['stage'] == 'pave-roads' for row in rows):
+        planning.extend(['road-plan', 'confirm-path'])
+        require((directory / 'roads.state').is_file(), f'{directory}: missing final roads snapshot')
+    for stage in planning:
         unfilled = state(directory / f'{stage}-unfilled.state')
         require(unfilled.keys() == paved.keys() and all(not any(cell) for cell in unfilled.values()),
                 f'{directory}: {stage} already contains surface writes')
-    for filename in ('ramp-stamps.state', 'water-bridge-stamps.state', 'junction-stamps.state'):
+    for filename in ('ramp-stamps.state', 'water-bridge-stamps.state', 'junction-stamps.state',
+                     'head-stamps.state', 'path-stamps.state'):
         path = directory / filename
         if path.is_file():
             fixed = state(path)
             require(fixed.keys() == paved.keys(), f'{path}: map domain changed during staging')
             for at, cell in fixed.items():
                 if any(cell):
-                    require(at in owners and owners[at]['structure'] in ('ramp', 'water-bridge', 'junction') and cell == paved[at],
+                    require(at in owners and owners[at]['structure'] in ('ramp', 'water-bridge', 'junction', 'head', 'path', 'pier')
+                            and cell == paved[at],
                             f'{path}: unexpected write or altered fixed frame at {at}')
+
+
+def check_ramp_water(directory):
+    bodies = {point(r) for r in table(directory / 'confirmed-fixtures.tsv')
+              if r['kind'] == 'ramp' and r['role'] == 'body'}
+    wet = {point(r) for r in table(directory / 'confirmed-water.tsv')}
+    overlap = bodies & wet
+    require(not overlap, f'{directory}: confirmed ramp occupies water at {sorted(overlap)[:4]}')
+    return bodies
+
+
+def path_frames(directory, owners, paved):
+    # Road stops and forks share the fixed layer but have their own owner
+    # tables. A road crossing a ramp can reference the same native frame.
+    for kind in ('junctions', 'stops', 'ramps'):
+        path = directory / f'confirmed-path-{kind}.tsv'
+        if not path.exists():
+            continue
+        for row in table(path):
+            at = point(row)
+            frame = tuple(int(row[k]) for k in ('tile', 'subtile', 'level'))
+            require(paved[at][:3] == frame, f'{path}: fixed road frame changed at {at}')
+            owners.setdefault(at, {'structure': 'path', 'contour': '-1'})
+
+
+def native_pier(cells, center, vertical, tile, level):
+    """Read all ten original TMP frames. Three raised frames carry the deck."""
+    x, y = center
+    footprint = set()
+    for i in range(2):
+        for lane in range(-2, 3):
+            at = (x + lane, y + i) if vertical else (x + i, y + lane)
+            sub = 5*i + lane + 2 if vertical else 2*(lane + 2) + i
+            z = level if not i and abs(lane) <= 1 else level - 4
+            require(cells.get(at) == (tile, sub, z, 0), f'damaged native pier at {at}')
+            footprint.add(at)
+    return footprint
+
+
+def pier_frames(directory, owners, paved, bridge_tiles):
+    # A pier is an independent fixed stamp. Its support is an actual
+    # mounting declared by the bridge, never an invented contour id.
+    declarations = directory / 'confirmed-fixtures.tsv'
+    sites = directory / 'bridge-piers.tsv'
+    fixtures = table(declarations) if declarations.exists() else []
+    claimed = [r for r in fixtures if r['kind'] == 'bridge' and r['role'] == 'mount']
+    mounts = {point(r): r for r in claimed}
+    require(len(mounts) == len(claimed), f'{directory}: repeated pier mount')
+    if not mounts and not sites.exists():
+        return set()
+    require(sites.exists() and mounts, f'{directory}: missing pier or support declaration')
+    require(bridge_tiles, f'{directory}: native pier verification requires the theater BridgeSet')
+    bodies = {(r['source'], r['part'], point(r)) for r in fixtures
+              if r['kind'] == 'bridge' and r['role'] == 'body'}
+    spans = {r['node']: r for r in table(directory / 'confirmed-ground-bridges.tsv')}
+    wet = {point(r): (int(r['region']), int(r['level'])) for r in table(directory / 'confirmed-water.tsv')}
+    supports = set()
+    for row in table(sites):
+        span = spans[row['node']]
+        x, y = point(row)
+        level, station = int(row['level']), int(row['row'])
+        vertical = span['first-x'] == span['last-x']
+        first = int(span['first-x']), int(span['first-y'])
+        last = int(span['last-x']), int(span['last-y'])
+        length = last[1] - first[1] if vertical else last[0] - first[0]
+        require((vertical or first[1] == last[1]) and 0 < station < length,
+                f'{directory}: invalid pier station at {(x, y)}')
+        center = (first[0], first[1] + station) if vertical else (first[0] + station, first[1])
+        origin = (x - 2, y) if vertical else (x, y - 2)
+        mount = mounts.pop(origin, None)
+        require((x, y) == center and level == int(span['level']) and mount and int(mount['level']) == level - 4,
+                f'{directory}: misplaced bridge support at {origin}')
+        tile = bridge_tiles[11 if vertical else 6]
+        footprint = native_pier(paved, center, vertical, tile, level)
+        region = wet.get(origin)
+        require(region and region[0] and region[1] == level - 4, f'{directory}: no water beneath pier {origin}')
+        for p in footprint:
+            require(p not in owners and (mount['source'], mount['part'], p) in bodies and wet.get(p) == region,
+                    f'{directory}: overlapping or unsupported pier frame at {p}')
+            owners[p] = {'structure': 'pier', 'contour': '-1'}
+            supports.add((p, region))
+    require(not mounts, f'{directory}: orphaned pier declarations {list(mounts)[:3]}')
+    return supports
 
 
 def water_owners(path):
@@ -170,7 +261,54 @@ def water_owners(path):
     return result
 
 
-def verify_boundary_fill(directory, water_tile):
+def wet_head_frames(directory, owners, paved):
+    """A raised abutment can project over the low, wet face of its wall."""
+    heads = {p: owner for p, owner in owners.items() if owner['structure'] == 'head'}
+    if not heads:
+        return set()
+    confirmed = {(r['contour'], r['tile'], int(r['datum'])) for r in table(directory / 'confirmed-heads.tsv')}
+    stamps = state(directory / 'head-stamps.state')
+    declarations = defaultdict(dict)
+    for row in table(directory / 'confirmed-fixtures.tsv'):
+        p = point(row)
+        if row['kind'] == 'bridge' and p in heads:
+            declarations[p, row['source'], row['part']][row['role']] = row
+    frames = set()
+    for (p, _, _), roles in declarations.items():
+        wall = roles.get('wall-left')
+        if not wall or wall['water'] != '1' or not {'body', 'top', 'face'} <= roles.keys():
+            continue
+        owner, datum = heads[p], int(wall['level'])
+        if ((owner['contour'], owner['tile'], datum) in confirmed and stamps.get(p) == paved[p]
+                and int(roles['face']['level']) == datum and int(roles['top']['level']) == paved[p][2]):
+            frames.add((p, datum))
+    return frames
+
+
+def confirmed_shore_sides(directory, first):
+    # Binding can reorder the shores after shore-owners.tsv was written.
+    # Join the half-edges of the confirmed revision, before native paving.
+    halves = {int(r['half']): r for r in table(directory / 'confirmed-boundary-sides.tsv')}
+    guides = contours(directory / 'confirmed-shore-guides.txt')
+    sides = {}
+    for index, left in halves.items():
+        owner = int(left['curve'])
+        if owner < first:
+            continue
+        right = halves[int(left['twin'])]
+        require(int(right['twin']) == index, f'{directory}: broken confirmed twin at {index}')
+        datum, water = int(left['level']), int(left['water'])
+        step = int(right['level']) - datum
+        require(left['disputed'] == right['disputed'] == '0' and water > 0 and int(right['water']) == 0
+                and step in (0, 4) and datum == guides[owner-first][1],
+                f'{directory}: invalid confirmed faces of shore {owner-first}')
+        require(sides.setdefault(owner, (water, step)) == (water, step),
+                f'{directory}: inconsistent confirmed faces of shore {owner-first}')
+    require(set(sides) == {first + i for i in guides}, f'{directory}: missing confirmed shore face')
+    return sides
+
+
+def verify_boundary_fill(directory, water_tile, bridge_tiles=None):
     planned = state(directory / 'height.state')
     filled = state(directory / 'region-fill.state')
     paved = state(directory / 'cliffs.state')
@@ -182,8 +320,14 @@ def verify_boundary_fill(directory, water_tile):
     owners = {point(row): row for row in rows}
     require(len(owners) == len(rows) and owners.keys() <= paved.keys(), f'{directory}: invalid native frame owners')
     require(all(paved[at][:2] == (int(row['tile']), int(row['subTile']))
-                and row['structure'] in ('cliff', 'shore', 'ramp', 'water-bridge', 'junction', 'water-cliff') for at, row in owners.items()),
+                and row['structure'] in ('cliff', 'shore', 'ramp', 'water-bridge', 'junction', 'water-cliff', 'head')
+                for at, row in owners.items()),
             f'{directory}: native frame owners disagree with first paving')
+    if (directory / 'confirmed-water.tsv').exists() and (directory / 'confirmed-fixtures.tsv').exists():
+        require(check_ramp_water(directory) == {at for at, r in owners.items() if r['structure'] == 'ramp'},
+                f'{directory}: ramp footprint changed after confirmation')
+    path_frames(directory, owners, paved)
+    supports = pier_frames(directory, owners, paved, bridge_tiles)
     ordinary = paved.keys() - owners.keys()
     check_stages(directory, owners, paved)
     require(all(filled[at][2] == paved[at][2] and not paved[at][3] for at in ordinary),
@@ -194,10 +338,22 @@ def verify_boundary_fill(directory, water_tile):
     width, height, _ = map(int, header.split())
     published = {(x, y): (tile, sub, level) for x, y, tile, sub, level, *_ in (
         map(int, line.split()) for line in records if not line.startswith('#'))}
+    final = paved
+    if (directory / 'roads.state').exists():
+        final = state(directory / 'roads.state')
+        require(final.keys() == paved.keys() and all(final[p] == paved[p] for p in owners),
+                f'{directory}: road paving changed a native frame')
+        if (directory / 'native-path.tsv').exists():
+            def pieces(name):
+                return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y'])
+                               for r in table(directory / name))
+
+            require(pieces('native-path.tsv') == pieces('readback-path.tsv'),
+                    f'{directory}: road pieces changed on readback')
     require(len(paved) == height * (2 * width - 1)
             and all(abs(x - y) < width and width < x + y <= width + 2 * height for x, y in paved)
-            and all(published.get(at) == cell[:3] for at, cell in paved.items()),
-            f'{directory}: published YRM differs from first paving')
+            and all(published.get(at) == cell[:3] for at, cell in final.items()),
+            f'{directory}: published YRM differs from final surface')
 
     actual = contours(directory / 'contours.txt')
     native_path = directory / 'native-paving-contours.txt'
@@ -206,7 +362,11 @@ def verify_boundary_fill(directory, water_tile):
     dry_guide_count = len(contours(directory / 'confirmed-contours.txt'))
     shore_path = directory / 'shore-owners.tsv'
     shores, steps = {}, {}
-    if shore_path.is_file():
+    if (directory / 'confirmed-boundary-sides.tsv').is_file() and (directory / 'confirmed-shore-guides.txt').is_file():
+        for owner, (region, step) in confirmed_shore_sides(directory, dry_guide_count).items():
+            shores[owner] = region
+            steps[owner] = step
+    elif shore_path.is_file():
         for row in table(shore_path):
             owner = dry_guide_count + int(row['shore'])
             shores[owner] = int(row['water-region'])
@@ -225,12 +385,17 @@ def verify_boundary_fill(directory, water_tile):
         confirmed = directory / 'confirmed-water.tsv'
         planned_water = water_owners(confirmed if confirmed.is_file() else directory / 'planned-water.tsv')
         published_water = water_owners(directory / 'paved-water.tsv')
+        require(all(published_water.get(p) == region and filled[p][2] == level
+                    for p, (region, level) in supports), f'{directory}: a pier lost its supporting water')
+        wet_heads = wet_head_frames(directory, owners, paved)
         for row in table(directory / 'paved-water.tsv'):
             at = point(row)
             require(int(row.get('frame-level', row['level'])) == paved[at][2],
                     f'{directory}: native water frame at {at} does not match the committed surface')
             if int(row['level']) != paved[at][2]:
-                require(at in owners and owners[at]['structure'] in ('junction', 'water-cliff'),
+                require((at in owners and owners[at]['structure'] in ('junction', 'water-cliff'))
+                        or (at, int(row['level'])) in wet_heads
+                        or (at, (int(row['region']), int(row['level']))) in supports,
                         f'{directory}: elevated water without a native wall at {at}')
         fill_path = directory / 'region-fill-water.tsv'
         filled_water = water_owners(fill_path) if fill_path.is_file() else published_water
@@ -300,7 +465,8 @@ def main():
     water_tile = theater_tiles(args.ini, 'WaterSet')[8]
     totals = Counter()
     for directory in args.stages:
-        totals.update(verify_boundary_fill(directory, water_tile))
+        tiles = theater_tiles(args.ini, 'BridgeSet') if (directory / 'bridge-piers.tsv').exists() else None
+        totals.update(verify_boundary_fill(directory, water_tile, tiles))
     for material in args.require_change:
         require(totals[material], f'No changed ordinary cells were verified for {material}')
 

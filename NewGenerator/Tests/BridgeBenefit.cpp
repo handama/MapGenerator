@@ -1,13 +1,157 @@
 #include "GroundBridge.h"
+#include "TerrainRules/AccessGroups.h"
+#include "ContourSolver.h"
 
+#include <bit>
 #include <stdexcept>
 #include <iostream>
 #include <sstream>
 
 using namespace NewGenerator;
 
+static void CheckSingleConnectorBound()
+{
+    // Enumerate all ordinary graphs, shared candidate sets and requests
+    // on four vertices. Compare against independent transitive closures
+    // with no shared edge or exactly one of the available shared edges.
+    using Link=SingleConnectorBound::Link;
+    constexpr Link pairs[]={{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+    constexpr unsigned limit=1u<<std::size(pairs);
+    unsigned connected[limit]{};
+    for (unsigned graph=0;graph<limit;++graph) {
+        unsigned rows[]={1,2,4,8};
+        for (std::size_t i=0;i<std::size(pairs);++i) if (graph&(1u<<i)) {
+            const auto [a,b]=pairs[i];
+            rows[a]|=1u<<b;
+            rows[b]|=1u<<a;
+        }
+        for (int via=0;via<4;++via)
+            for (auto& row : rows) if (row&(1u<<via)) row|=rows[via];
+        for (std::size_t i=0;i<std::size(pairs);++i) {
+            const auto [a,b]=pairs[i];
+            if (rows[a]&(1u<<b)) connected[graph]|=1u<<i;
+        }
+    }
+    for (unsigned graph=0;graph<limit;++graph) for (unsigned choices=0;choices<limit;++choices) {
+        AccessGroups ordinary(4);
+        std::vector<Link> pool;
+        unsigned attainable=connected[graph];
+        for (std::size_t i=0;i<std::size(pairs);++i) {
+            const auto [a,b]=pairs[i];
+            if (graph&(1u<<i)) ordinary.Join(a,b);
+            if (choices&(1u<<i)) {
+                pool.emplace_back(b,a);
+                attainable|=connected[graph|(1u<<i)];
+            }
+        }
+        for (unsigned demands=0;demands<limit;++demands) {
+            SingleConnectorBound bound(ordinary,pool);
+            for (std::size_t i=0;i<std::size(pairs);++i)
+                if (demands&(1u<<i)) bound.Require(pairs[i].first,pairs[i].second);
+            auto minimumMissing=[&](unsigned goals) {
+                int value=std::popcount(goals&~connected[graph]);
+                for (unsigned bit=1;bit<limit;bit<<=1)
+                    if (choices&bit) value=std::min(value,std::popcount(goals&~connected[graph|bit]));
+                return std::size_t(value);
+            };
+            if (bound.MinimumMissing()!=minimumMissing(demands))
+                throw std::runtime_error("shared connector bound disagrees with exact closures");
+            const bool competition=minimumMissing(demands&attainable)>0;
+            for (std::size_t i=0;i<std::size(pairs);++i) if (demands&(1u<<i)) {
+                const auto [a,b]=pairs[i];
+                const bool possible=(attainable&(1u<<i))!=0,needs=!(connected[graph]&(1u<<i));
+                if (bound.Possible(a,b)!=possible || bound.NeedsAlternative(a,b)!=(needs && (!possible || competition)))
+                    throw std::runtime_error("shared connector misclassified a link");
+            }
+        }
+    }
+    std::cout<<"PASS "<<limit*limit*limit<<" shared connector graphs against exact closures\n";
+}
+
+static void CheckWalkRegions()
+{
+    // A 3x3 patch straddles four sectors. A remote, level-sensitive
+    // crossing exercises a non-local incoming edge in both directions.
+    const MapDomain map(55,45);
+    std::vector<int> cells(map.Extent()*map.Extent(),MapDomain::Outside);
+    std::vector<bool> occupied(cells.size());
+    std::vector<Point> samples;
+    for (int y=49;y<=51;++y) for (int x=49;x<=51;++x) {
+        samples.push_back({x,y});
+        cells[map.Index(samples.back())]=0;
+    }
+    const Point remote{72,50};
+    samples.push_back(remote);
+    cells[map.Index(remote)]=4;
+    LocalWalkGraph graph(map,cells,{});
+    graph.Connect(samples.front(),0,remote,4,24);
+    WalkRegions planned(map),actual(map);
+    std::size_t comparisons=0;
+    // Gray order changes exactly one cell at a time, including the
+    // landing at the far end of the crossing. Compare with fresh floods.
+    for (unsigned step=0;step<(1u<<samples.size());++step) {
+        const unsigned mask=step^(step>>1);
+        for (unsigned i=0;i<samples.size();++i) {
+            const auto at=samples[i];
+            const auto id=map.Index(at);
+            const bool blocked=(mask&(1u<<i))!=0;
+            if (occupied[id]==blocked) continue;
+            occupied[id]=blocked;
+            graph.SetLevel(at,blocked ? MapDomain::Outside : cells[id]);
+            planned.Invalidate(at);
+            actual.Invalidate(at);
+        }
+        const auto a=planned.Refresh(map,cells,occupied),b=actual.Refresh(graph);
+        if ((step && (a!=1 || b!=1)) || actual.Refresh(graph) || planned.Refresh(map,cells,occupied))
+            throw std::runtime_error("unchanged sectors were rebuilt");
+        auto flat=cells;
+        for (auto p : samples) if (occupied[map.Index(p)]) flat[map.Index(p)]=MapDomain::Outside;
+        const auto plain=LocalWalkGraph(map,flat,{}).Components(),linked=graph.Components();
+        for (auto p : samples) for (auto q : samples) {
+            const auto matches=[&](const LocalWalkGraph::Regions& regions) {
+                const auto label=regions.label[map.Index(p)];
+                return label && label==regions.label[map.Index(q)];
+            };
+            if (planned.Connected(p,q)!=matches(plain) || actual.Connected(p,q)!=matches(linked))
+                throw std::runtime_error("incremental component disagrees with flood");
+            comparisons+=2;
+        }
+    }
+    std::cout<<"PASS "<<comparisons<<" regional reachability comparisons with fresh floods\n";
+}
+
+static void CheckWalkWithdrawal()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkLandings.push_back({{40,50},0,Point{60,50}});
+    WalkConnectivity walk(map,{},fixed,{});
+    WalkConnectivity::Changes wall,beforeWall,shift,beforeShift,close,rejected;
+    for (int y=0;y<map.Extent();++y) if (map.Contains({50,y}) && y!=50)
+        wall[{50,y}]=MapDomain::Outside;
+    shift[{50,50}]=MapDomain::Outside;
+    shift[{50,60}]=0;
+    close[{50,60}]=4;
+    if (walk.Accept(wall,beforeWall) || walk.Accept(shift,beforeShift))
+        throw std::runtime_error("a different route through the wall must be legal");
+    if (!walk.Accept(close,rejected) || !rejected.empty())
+        throw std::runtime_error("a closed local passage must roll back");
+    walk.Undo(beforeShift);
+    if (!walk.Accept({{{50,50},MapDomain::Outside}},rejected) || !rejected.empty())
+        throw std::runtime_error("withdrawal retained the shifted opening");
+    walk.Undo(beforeWall);
+    if (walk.Accept({{{50,50},MapDomain::Outside}},rejected))
+        throw std::runtime_error("withdrawal retained a wall");
+    std::cout<<"PASS simultaneous reroute, rejected contact, nested withdrawal and restored bypass\n";
+}
+
 int main()
 {
+    CheckSingleConnectorBound();
+    CheckWalkRegions();
+    CheckWalkWithdrawal();
     using Status=LocalWalkGraph::Status;
     using Trip=LocalWalkGraph::Trip;
     constexpr Trip crossing{Status::Reached,13};

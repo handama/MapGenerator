@@ -323,8 +323,14 @@ void FixtureLayout::Set(FixtureId id,FixedSpace space)
         const auto& a=space.body;
         const auto& b=other.body;
         const auto& occupied=a.size()<b.size() ? b : a;
-        for (auto p : a.size()<b.size() ? a : b) if (occupied.contains(p))
-            throw std::runtime_error(SpaceConflict{p,"duplicate fixed body"}.Describe());
+        for (auto p : a.size()<b.size() ? a : b) if (occupied.contains(p)) {
+            const auto owner=[](FixtureId key) {
+                return std::string(key.Name())+"["+std::to_string(key.source)+","+
+                    std::to_string(key.part)+"]";
+            };
+            throw std::runtime_error(SpaceConflict{p,"duplicate fixed body"}.Describe()+
+                " owner="+owner(id)+" conflicts-with="+owner(peer));
+        }
         if (auto why=other.OccludedSocket(space)) throw std::runtime_error(why.Describe());
         if (auto why=space.OccludedSocket(other)) throw std::runtime_error(why.Describe());
         const auto& landings=space.landings.size()<=other.landings.size() ? space.landings : other.landings;
@@ -512,10 +518,7 @@ bool FixturePlanes::Reaches(Point p,int datum) const
 FixedSpace BoundaryJunction::Space() const
 {
     FixedSpace space;
-    for (const auto& frame : shape->frames) {
-        const auto p=origin+frame.offset;
-        space.Occupy(p);
-    }
+    for (const auto& frame : shape->frames) space.OccupyFrame(origin,frame);
     space.faces.AddFrames(origin,datum,shape->frames);
     for (auto q : shape->channel) {
         const auto p=origin+q;
@@ -601,6 +604,7 @@ void FixedSpace::ReservePort(CliffPort port,int high,int low,std::span<const int
         });
     }
     if (flatApron) {
+        room.flatArms.insert(reach.begin(),reach.end());
         const auto lip=ApproachEdge(port,rows+1);
         for (auto p : {lip.high,lip.Low()}) {
             area.insert(p);
@@ -642,6 +646,7 @@ SpaceConflict FixedSpace::Conflict(const FixedSpace& other) const
     for (auto [p,z] : other.overhead.Cells()) if (overhead.Meets(p,z)) return {p,"intersecting decks"};
     const auto crosses=[](const FixedSpace& fixed,const FixedSpace& peer) -> SpaceConflict {
         if (!peer.overhead.empty()) {
+            for (auto p : fixed.uneven) if (peer.overhead.contains(p)) return {p,"uneven bridge floor"};
             for (auto [p,z] : fixed.faces.Cells()) if (peer.HitsOverhead(p,z)) return {p,"fixed face reaches deck"};
             for (auto [p,z] : fixed.room.upper.Cells()) if (peer.HitsOverhead(p,z)) return {p,"socket reaches deck"};
         }
@@ -658,10 +663,26 @@ SpaceConflict FixedSpace::Conflict(const FixedSpace& other) const
     return {};
 }
 
+std::set<Point> SocketRoom::ApronEnvelope() const
+{
+    std::set<Point> cells;
+    for (auto at : flatArms)
+        for (int dy=-FlatApronReach;dy<=FlatApronReach;++dy)
+            for (int dx=-FlatApronReach;dx<=FlatApronReach;++dx)
+                cells.insert(at+Point{dx,dy});
+    return cells;
+}
+
+bool FixedSpace::CrowdsApron(const FixedSpace& proposal) const
+{
+    return std::ranges::any_of(proposal.room.ApronEnvelope(),[&](Point p){return SurfaceBody(p);});
+}
+
 // A landing beside the mouth can limit its turns. This preference
 // never forbids a shared landing straight ahead of the socket.
 bool FixedSpace::BesideLanding(const FixedSpace& proposal) const
 {
+    if (CrowdsApron(proposal)) return true;
     for (const auto& [port,area] : proposal.portSpace) if (port.side) {
         // A contact with a flat apron must also turn beside the actual
         // bodies. A visible corner can touch the first frame even if
@@ -846,7 +867,7 @@ void FixedSpace::Clip(MapBounds bounds)
         std::erase_if(body,outside);
         if (body.empty()) throw std::logic_error("fixture has no visible frame");
     }
-    for (auto* part : {&overlays,&clearance,&socketFaces,&apron}) std::erase_if(*part,outside);
+    for (auto* part : {&overlays,&uneven,&clearance,&socketFaces,&apron,&room.flatArms}) std::erase_if(*part,outside);
     for (auto& [port,area] : portSpace) std::erase_if(area,outside);
     // Overhead is the full cross section of a span, like a wall or a
     // socket. It describes clearance and never writes a ground frame.
@@ -980,6 +1001,7 @@ std::vector<CurveProjection> SeparateCurvePorts(std::span<const Contour> curves,
 
 void CurveInsertion::Translate(Point d)
 {
+    if (d!=Point{}) retainLandings=false;
     for (int i : {0,1}) if (connection.Uses(i)) {
         auto& port=connection.ports[i];
         port.cell=port.cell+d;
@@ -1022,7 +1044,7 @@ Point AlignCurveApproaches(std::span<const Contour> curves,
     return shift;
 }
 
-bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const CurveSeatTest& available,
+static bool ProjectCurveIntervals(std::span<CurveCut> intervals,int stations,const CurveSeatTest& available,
     std::span<const std::size_t> priority,std::span<const CurveGap> gaps,const CurvePairFit& compatible,
     const CurveSeatPreference& touches)
 {
@@ -1064,72 +1086,104 @@ bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const 
         if (i==intervals.size()) return true;
     } else if (!priority.empty() && priority.size()!=intervals.size()) throw std::logic_error("missing interval priority");
 
-    // Feasible station sets are ordered. Propagate earliest and latest
-    // starts across unpinned neighbours before committing any priority.
+    // One layer per interval, one node per available origin. An edge
+    // joins ordered, physically compatible neighbours. Keep the layers
+    // sorted and generate edges lazily: long clear reaches are dense.
     std::vector<std::vector<int>> starts(intervals.size());
+    std::vector<int> advance,shift(intervals.size());
+    for (auto cut : intervals) advance.push_back(cut.last-cut.first);
     const auto cutAt=[&](std::size_t i,int p) {
         return CurveCut{p,p+intervals[i].last-intervals[i].first};
     };
-    const auto fits=[&](std::size_t i,CurveCut a,std::size_t j,CurveCut b) {
-        return i<j ? a.last<=b.first && compatible(i,a,j,b)
-                   : b.last<=a.first && compatible(j,b,i,a);
+    const auto fits=[&](std::size_t i,int a,std::size_t j,int b) {
+        return !compatible || (i<j ? compatible(i,cutAt(i,a),j,cutAt(j,b))
+                                   : compatible(j,cutAt(j,b),i,cutAt(i,a)));
     };
-    const auto retainPairs=[&](std::size_t i,std::size_t j) {
-        std::erase_if(starts[i],[&](int a) {
-            return std::ranges::none_of(starts[j],[&](int b){return fits(i,cutAt(i,a),j,cutAt(j,b));});
-        });
+    // Revise i against its neighbour j. Sorted bounds alone are an
+    // exact support test for the ordinary non-overlap constraint.
+    const auto revise=[&](std::size_t i,std::size_t j) {
+        auto& domain=starts[i];
+        const auto& peer=starts[j];
+        const auto before=domain.size();
+        if (i<j) {
+            domain.erase(std::ranges::upper_bound(domain,peer.back()-advance[i]),domain.end());
+            if (compatible) std::erase_if(domain,[&](int a) {
+                const auto first=std::ranges::lower_bound(peer,a+advance[i]);
+                return std::none_of(first,peer.end(),[&](int b){ return fits(i,a,j,b); });
+            });
+        } else {
+            domain.erase(domain.begin(),std::ranges::lower_bound(domain,peer.front()+advance[j]));
+            if (compatible) std::erase_if(domain,[&](int a) {
+                auto past=std::ranges::upper_bound(peer,a-advance[j]);
+                while (past!=peer.begin()) if (fits(i,a,j,*--past)) return false;
+                return true;
+            });
+        }
+        return domain.size()!=before;
     };
+
+    // First establish reachability to the end, then from the start.
+    // A requested gap may only use room witnessed by a real edge between
+    // a reachable prefix and a viable suffix, never two unrelated extrema.
     int last=stations-1;
     for (auto j=intervals.size(); j-->0;) {
-        const int length=intervals[j].last-intervals[j].first;
         auto& domain=starts[j];
-        for (int k=0; k<=last-length; ++k)
+        for (int k=0; k<=last-advance[j]; ++k)
             if (!available || available(j,cutAt(j,k))) domain.push_back(k);
-        if (compatible && j+1<intervals.size()) retainPairs(j,j+1);
+        if (compatible && j+1<intervals.size()) revise(j,j+1);
         if (domain.empty()) return false;
         last=domain.back();
     }
-    // With a caller-specified order the later end may be
-    // selected first. Propagate the opposite way as well.
-    if (compatible && !priority.empty()) for (std::size_t j=1; j<intervals.size(); ++j) {
-        retainPairs(j,j-1);
+    std::size_t strengthened=0;
+    for (std::size_t j=1; j<intervals.size(); ++j) {
+        const auto i=j-1;
+        if (!gaps.empty() && gaps[i].requested>0) {
+            int room=0;
+            for (int a : starts[i]) {
+                if (starts[j].back()-a-advance[i]<=room) break;
+                for (auto it=starts[j].rbegin(); it!=starts[j].rend() && *it-a-advance[i]>room; ++it) {
+                    if (!fits(i,a,j,*it)) continue;
+                    room=std::min(gaps[i].requested,*it-a-advance[i]);
+                    break;
+                }
+                if (room==gaps[i].requested) break;
+            }
+            if (room) {
+                advance[i]+=room;
+                strengthened=j;
+            }
+        }
+        revise(j,i);
         if (starts[j].empty()) return false;
     }
-    // Keep as much of a proposed gap as the remaining seats permit.
-    // Physical domains never include this space. Only the subsequent
-    // fixed-space check can approve the actual separation.
-    std::vector<int> advance,shift(intervals.size());
-    for (auto cut : intervals) advance.push_back(cut.last-cut.first);
-    int next=0;
-    for (std::size_t i=0; i<gaps.size(); ++i) {
-        const auto it=std::ranges::lower_bound(starts[i],next);
-        if (it==starts[i].end()) return false;
-        const int room=starts[i+1].back()-*it-advance[i];
-        if (gaps[i].requested>0) advance[i]+=std::min(gaps[i].requested,room);
-        next=*it+advance[i];
+    for (auto j=strengthened;j>0;--j) {
+        revise(j-1,j);
+        if (starts[j-1].empty()) return false;
     }
+    // A preference reads a fixed declaration for this projection. A
+    // neighbouring origin can support many candidates, so evaluate
+    // its (sometimes expensive) approach geometry at most once.
+    std::vector<std::vector<std::optional<CurveSeatCost>>> preferences(intervals.size());
+    const auto preference=[&](std::size_t i,int pos) {
+        auto& layer=preferences[i];
+        if (layer.empty()) layer.resize(stations);
+        auto& value=layer[pos];
+        if (!value) value=touches(i,cutAt(i,pos));
+        return *value;
+    };
     std::vector<bool> pinned(intervals.size());
     for (std::size_t rank=0; rank<intervals.size(); ++rank) {
         const auto j=priority.empty() ? rank : priority[rank];
         if (j>=intervals.size() || pinned[j]) throw std::logic_error("invalid interval priority");
-        int first=0,past=stations-1;
-        for (std::size_t k=0; k<j; ++k) {
-            auto it=std::ranges::lower_bound(starts[k],first);
-            if (it==starts[k].end()) return false;
-            first=*it+advance[k];
-        }
-        for (auto k=intervals.size(); k-->j+1;) {
-            auto it=std::ranges::upper_bound(starts[k],past-advance[k]);
-            if (it==starts[k].begin()) return false;
-            past=*--it;
-        }
         auto& cut=intervals[j];
         const int n=cut.last-cut.first;
         auto& domain=starts[j];
-        if (compatible) for (std::size_t k=0; k<pinned.size(); ++k) if (pinned[k])
-            retainPairs(j,k);
-        auto lo=std::ranges::lower_bound(domain,first),hi=std::ranges::upper_bound(domain,past-advance[j]);
-        if (lo>=hi) return false;
+        // Extra non-neighbour checks are not part of the chain proof.
+        if (compatible) for (std::size_t k=0; k<pinned.size(); ++k)
+            if (pinned[k] && (k+1<j || j+1<k))
+                std::erase_if(domain,[&](int p){return !fits(j,p,k,starts[k].front());});
+        if (domain.empty()) return false;
+        auto lo=domain.begin(),hi=domain.end();
         int target=cut.first;
         if (j && j-1<gaps.size() && gaps[j-1].carry && cut.first<=intervals[j-1].last)
             target+=std::max(0,shift[j-1]);
@@ -1142,8 +1196,7 @@ bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const 
         // domains before fixing this station. Do not remove any seat.
         if (touches) {
             const auto crowded=[&](int pos) {
-                const auto cut=cutAt(j,pos);
-                auto count=touches(j,cut);
+                auto count=preference(j,pos);
                 for (int dir : {-1,1}) {
                     if (dir<0 ? !j : j+1==starts.size()) continue;
                     const auto k=dir<0 ? j-1 : j+1;
@@ -1154,9 +1207,8 @@ bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const 
                     else begin=std::ranges::lower_bound(other,pos+advance[j]);
                     std::optional<CurveSeatCost> best;
                     for (auto it=begin; it!=end; ++it) {
-                        const auto adjacent=cutAt(k,*it);
-                        if (compatible && !fits(j,cut,k,adjacent)) continue;
-                        const auto cost=touches(k,adjacent);
+                        if (!fits(j,pos,k,*it)) continue;
+                        const auto cost=preference(k,*it);
                         if (!best || cost<*best) best=cost;
                         if (!cost) break;
                     }
@@ -1173,7 +1225,23 @@ bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const 
         cut={*at,*at+n};
         domain.assign(1,cut.first);
         pinned[j]=true;
+        // A pin can invalidate distant supports on either side. A layer
+        // that did not shrink terminates that propagation direction.
+        for (auto k=j;k>0 && revise(k-1,k);--k)
+            if (starts[k-1].empty()) return false;
+        for (auto k=j;k+1<starts.size() && revise(k+1,k);++k)
+            if (starts[k+1].empty()) return false;
     }
+    return true;
+}
+
+bool TrySeparateCurveIntervals(std::span<CurveCut> intervals,int stations,const CurveSeatTest& available,
+    std::span<const std::size_t> priority,std::span<const CurveGap> gaps,const CurvePairFit& compatible,
+    const CurveSeatPreference& touches)
+{
+    std::vector<CurveCut> draft(intervals.begin(),intervals.end());
+    if (!ProjectCurveIntervals(draft,stations,available,priority,gaps,compatible,touches)) return false;
+    std::ranges::copy(draft,intervals.begin());
     return true;
 }
 
@@ -1475,6 +1543,12 @@ struct GuideArm {
         }
         return ProjectGuideEnds(part,a,b);
     }
+    // A slide has a separate directed transfer along the perimeter.
+    // The free-guide search includes it in its prefix/suffix winding.
+    bool PreservesFaces(std::span<const RimEdge> path,const CurveArrangement* graph) const {
+        return !graph || !slides[0].empty() || !slides[1].empty() ||
+            PreservesFacePoints(source,path,Tip(0),Tip(1),graph->Witnesses(line));
+    }
     // Along a movable perimeter an exposed arm may end on the fixed
     // vertex itself. The perimeter edit still owns the displaced arc.
     bool Joined(Point a,Point b) const {
@@ -1525,7 +1599,7 @@ public:
 
     SpaceConflict Apply(std::span<Contour> destination,std::optional<BorderEdit> border) {
         graph_=border ? &border->graph : nullptr;
-        if (graph_) cycles_=graph_->InnerCycles(guides_);
+        support_=border ? border->support : nullptr;
         // A socket already owns its fixed first edge before its
         // ordinary arm is traced. A neighbouring curve crossing that
         // edge must yield even if the new arm goes the other way.
@@ -1617,7 +1691,7 @@ private:
     }
 
     const CurveArrangement* graph_=nullptr;
-    CurveArrangement::CycleWitnesses cycles_;
+    const TerminalFit* support_=nullptr;
 
     // A shortcut may pass over several nested cycles without touching
     // their boundaries. Preserving only one leaves the others unprotected.
@@ -1626,17 +1700,14 @@ private:
         const auto& fixed=domain_.fixtures.All();
         if (!fixed.mounted.empty()) for (auto edge : arm.source)
             for (auto p : {edge.high,edge.Low()}) if (fixed.MountAt(p)) result.push_back(p);
-        if (cycles_.empty() || !arm.slides[0].empty() || !arm.slides[1].empty()) return result;
-        std::set<std::size_t> faces;
-        for (auto h : graph_->Path(arm.line)) for (auto side : {h,CurveArrangement::Twin(h)}) {
-            const auto face=graph_->Half(side).face;
-            if (cycles_.contains(face)) faces.insert(face);
-        }
-        if (faces.empty()) return result;
+        if (!graph_ || !arm.slides[0].empty() || !arm.slides[1].empty() || guide.empty()) return result;
+        const auto witnesses=graph_->Witnesses(arm.line);
+        if (witnesses.empty()) return result;
+        // Only sample the sparse witnesses. Materializing all cells
+        // between the chord and the guide for every seat costs its area.
         const auto shortcut=ProjectGuideEnds({},guide.front().Start(),guide.back().End());
-        const auto swept=SweptArcSides(guide,shortcut);
-        for (auto face : faces) for (auto [other,p] : cycles_.at(face))
-            if (other!=arm.line && swept.contains(p)) result.push_back(p);
+        const auto changed=ChangedFacePoints(guide,shortcut,witnesses);
+        result.insert(result.end(),changed.begin(),changed.end());
         return result;
     }
 
@@ -1740,6 +1811,85 @@ private:
         return true;
     }
 
+    // Overlap alone is not a separator. Test the remaining ports in the
+    // dual layout before replacing a preferred course by a shorter one.
+    // Each query releases only the two incident sockets, never the
+    // interior vertices of the splice that is being evaluated.
+    bool Separates(const std::set<std::size_t>& peers,const std::set<Point>& held) const {
+        auto occupied=fixed_;
+        occupied.insert(held.begin(),held.end());
+        const auto dual=CurveArrangement::Barriers(domain_,occupied);
+        for (auto j : peers) {
+            const auto& arm=arms_[j];
+            if (arm.ring || !arm.slides[0].empty() || !arm.slides[1].empty()) continue;
+            const auto a=arm.Tip(0),b=arm.Tip(1);
+            std::vector<Point> release;
+            for (int i : {0,1}) {
+                for (int d=0;d<4;++d) release.push_back(arm.Tip(i)-RimEdge{{},d}.Start());
+                if (const auto& end=arm.access.ends[i]) {
+                    const auto& room=domain_.fixtures.Items().at(end->owner).portSpace.at(end->port);
+                    release.insert(release.end(),room.begin(),room.end());
+                }
+            }
+            const auto available=[&](Point v){return v==a || v==b || !occupied.contains(v);};
+            if (!dual.Connected(a,b,release,[&](RimEdge e) {
+                return e.InMap(domain_) && available(e.Start()) && available(e.End()) &&
+                    SupportsGuideEdge(domain_.fixtures,guides_[arm.line],arm.access,e);
+            })) return true;
+        }
+        return false;
+    }
+
+    // The terminal survey has already measured paths in one common
+    // layout. Where the preferred splice displaces another arm, project
+    // that connected set together instead of committing a shortcut that
+    // can seal a neighbour inside a loop. Uncontested guides are untouched.
+    bool JointRoute(std::size_t k) {
+        if (!support_ || !graph_) return false;
+        std::vector<std::size_t> group{k};
+        std::vector<const std::vector<RimEdge>*> routes;
+        std::set<Point> occupied;
+        for (std::size_t i=0;i<group.size();++i) {
+            const auto& arm=arms_[group[i]];
+            if (arm.ring || arm.anchor || !arm.slides[0].empty() || !arm.slides[1].empty()) return false;
+            const auto it=support_->routes.find({arm.line,*arm.first,*arm.last});
+            if (it==support_->routes.end()) return false;
+            const auto& path=it->second;
+            const auto a=arm.Tip(0),b=arm.Tip(1);
+            if (path.empty() || a==b || path.front().Start()!=a || path.back().End()!=b ||
+                !arm.PreservesFaces(path,graph_)) return false;
+            // A measured detour can already take the correct side of a
+            // retained seam. Check its actual winding before reusing it.
+            const auto guide=arm.Project(a,b,graph_);
+            if (!PreservesFacePoints(guide,path,a,b,ReturnWitnesses(arm,guide))) return false;
+            auto cursor=a;
+            for (auto e : path) {
+                if (e.Start()!=cursor || !e.InMap(domain_) || e.End()==arm.first->Start() ||
+                    e.Start()==arm.last->End() || !SupportsGuideEdge(domain_.fixtures,guides_[arm.line],arm.access,e))
+                    return false;
+                cursor=e.End();
+                if (cursor==b) continue;
+                if (fixed_.contains(cursor) || graph_->OnPerimeter(cursor) || !occupied.insert(cursor).second)
+                    return false;
+                // Close over other live arms only if their actual
+                // vertices are needed by the proposed assignment.
+                if (auto hit=at_.find(cursor);hit!=at_.end()) for (auto other : hit->second)
+                    if (std::ranges::find(group,other)==group.end()) group.push_back(other);
+            }
+            routes.push_back(&path);
+        }
+        // Nothing moves until every affected interval has a witness
+        // with the same ports, no repeated vertices and no conflicts.
+        for (auto id : group) if (id!=k) Release(id);
+        for (std::size_t i=0;i<group.size();++i) {
+            auto& arm=arms_[group[i]];
+            arm.route=*routes[i];
+            edited_.insert(arm.line);
+            Index(group[i],arm.route);
+        }
+        return true;
+    }
+
     SpaceConflict Connect(std::size_t k,int depth) {
         auto& arm=arms_[k];
         const auto& active=arm.access;
@@ -1784,7 +1934,10 @@ private:
             for (auto p=seam->high+inward; interior.contains(p); p=p+inward) {
                 const auto available=[&](int d) {
                     const RimEdge e{p,d};
-                    return !fixed_.contains(e.Start()) && accepts(e);
+                    // A witness on the far side of a live arm would force
+                    // this ring to drag the arm past its own interior. Stop
+                    // the witness here; the route itself remains movable.
+                    return !fixed_.contains(e.Start()) && !moving_.contains(e.Start()) && accepts(e);
                 };
                 if (!std::ranges::all_of(std::views::iota(0,4),available)) break;
                 seam->high=p;
@@ -1804,8 +1957,10 @@ private:
         for (auto edge : arm.route) for (auto v : {edge.Start(),edge.End()}) {
             if (!arm.ring && ((v==a && arm.slides[0].empty()) || (v==b && arm.slides[1].empty()))) continue;
             if (auto it=at_.find(v);it!=at_.end()) peers.insert(it->second.begin(),it->second.end());
-            if (fixed_.insert(v).second) held.insert(v);
+            if (!fixed_.contains(v)) held.insert(v);
         }
+        if (!peers.empty() && support_ && Separates(peers,held) && JointRoute(k)) return {};
+        fixed_.insert(held.begin(),held.end());
         if (!peers.empty() && depth>=5) return {b,"curve displacement depth exceeded"};
         for (auto other : peers) Release(other);
         for (auto other : peers) if (auto why=Connect(other,depth+1)) return why;
@@ -1901,7 +2056,10 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
             }
             continue;
         }
-        if (arm.Joined(a,b)) continue;
+        if (arm.Joined(a,b)) {
+            if (!arm.PreservesFaces({},graph_)) ++fit.separated;
+            continue;
+        }
         const auto& curve=guides_[arm.line];
         const auto accepts=[&](RimEdge e) {
             return e.InMap(domain_) && (e.End()==b || !fixed_.contains(e.End()))
@@ -1913,7 +2071,16 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         const auto distance=[&]() {
             if (auto kept=previous.routes.find(key); kept!=previous.routes.end()
                 && std::ranges::all_of(kept->second,accepts)) return kept->second;
-            if (!arm.anchor && arm.slides[0].empty() && arm.slides[1].empty()) {
+            // Comparing the length of a chord in another face with a
+            // real attachment biases the chosen orientation. Use the
+            // same return class here and in Connect, even when the two
+            // ports can reach one another without crossing a fixed edge.
+            const bool sliding=!arm.slides[0].empty() || !arm.slides[1].empty();
+            const bool marked=graph_ && !graph_->Witnesses(arm.line).empty();
+            std::vector<RimEdge> guide;
+            if (arm.anchor || sliding || marked) guide=arm.Project(a,b,graph_);
+            auto marks=ReturnWitnesses(arm,guide);
+            if (marks.empty() && !arm.anchor && !sliding) {
                 // A fixed socket with no admissible last edge cannot
                 // be reached even by traversing the whole map.
                 bool open=false;
@@ -1929,12 +2096,16 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                     return accepts(e);
                 },visits,clean ? std::optional<std::size_t>(best->length+best->reverse-fit.length-remaining) : std::nullopt);
             }
-            const auto guide=arm.Project(a,b,graph_);
-            GuideIncidence incidence{visits,arm.slides,{}};
+            GuideIncidence incidence{visits,arm.slides,std::move(marks)};
             if (arm.anchor) incidence.witnesses.push_back(arm.anchor->high);
+            if (guide.empty()) guide=arm.Project(a,b,graph_);
             return TraceNativeArc(domain_,arm.source,guide,{},accepts,fixed_,&incidence);
         }();
         fit.unreachable+=distance.empty();
+        // The nearest station can be on the far arm of a return.
+        // A shortcut may then look valid relative to its projection
+        // while the projection itself has swept over a whole island.
+        if (!distance.empty() && !arm.PreservesFaces(distance,graph_)) ++fit.separated;
         fit.length+=distance.size();
         // A displaced perimeter endpoint can run past the original
         // terminal of a different arm. That can invert the intervening
@@ -2504,7 +2675,7 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
         const auto& source=contours[arm.curve];
         return ProfileFor(source).SurfaceForSide(source,arm.side);
     };
-    struct Contact { ArcAnchor arm; Point inward; };
+    struct Contact { ArcAnchor arm; Point inward; const CurveConnection* source; };
     std::map<Point,Contact> contacts;
     std::set<std::pair<std::size_t,int>> anchors;
     CurveFootprints faces;
@@ -2523,13 +2694,25 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
             coupled|=!anchors.emplace(c.contour,rim.closed ? i%count : i).second;
         if (PortAtEdge(insert.replacement.front(),true)!=c.ports[0] || PortAtEdge(insert.replacement.back(),false)!=c.ports[1])
             return false;
+        // Translating one existing cut over its own two faces needs only
+        // the projected port window. A side change alone does not imply
+        // a second moving interface.
+        const auto offset=insert.replacement.front().high-source[c.cut.first].high;
+        bool translation=inserts.size()==1 && c.Through() && offset!=Point{} &&
+            int(insert.replacement.size())==c.cut.last-c.cut.first+1;
+        for (int i=c.cut.first; translation && i<=c.cut.last; ++i) {
+            auto edge=source[i%count];
+            edge.high=edge.high+offset;
+            translation=edge==insert.replacement[i-c.cut.first];
+        }
         for (const auto& edge : insert.replacement) {
             if (!edge.InMap(ground)) return report.Reject("hidden edge",edge.high);
             const auto& profile=ProfileFor(rim);
             // When the native seam reaches another face, move both
             // incident arms in one transaction, with no prior painting.
-            coupled|=profile.SurfaceLayer(rim,at(edge.high))!=BoundaryProfile::RightLayer ||
-                profile.SurfaceLayer(rim,at(edge.Low()))!=BoundaryProfile::LeftLayer;
+            const auto high=profile.SurfaceLayer(rim,at(edge.high)),low=profile.SurfaceLayer(rim,at(edge.Low()));
+            coupled|=translation ? high<0 || low<0 :
+                high!=BoundaryProfile::RightLayer || low!=BoundaryProfile::LeftLayer;
         }
         for (int side : {0,1}) for (auto p : insert.sides[side].support) {
             if (!ground.Contains(p)) return report.Reject("support outside map",p);
@@ -2548,18 +2731,26 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
     if (!coupled) return true;
     const auto add=[&](const Contour& rim,RimEdge edge,const CurveConnection* native=nullptr) {
         std::array<std::pair<Point,Contact>,2> sides;
+        // An existing shared edge keeps its two exposed incident faces.
+        // A translated edge still belongs to its moving source, even if
+        // another contour currently crosses the destination.
+        const bool seated=native && std::ranges::find(rim.Edges(),edge)!=rim.Edges().end();
         for (const int side : {BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer}) {
             const auto p=side ? edge.high : edge.Low();
-            const auto value=ProfileFor(rim).SurfaceForSide(rim,side);
             const auto normal=Direction[side ? edge.outward^2 : edge.outward];
             if (!ground.Contains(p)) return false;
+            ArcAnchor arm{std::size_t(&rim-contours.data()),side};
+            if (seated && incident(arm)!=at(p)) {
+                const auto exposed=FindArm(contours,edge,side);
+                if (exposed && incident(*exposed)==at(p)) arm=*exposed;
+            }
+            const auto value=incident(arm);
             // The tangent beyond the port is optional. Stop it at a
             // protected surface without changing either side of the edge.
             if (!native && locked[ground.Index(p)] && at(p)!=value) return false;
             if (const auto it=contacts.find(p); it!=contacts.end() && incident(it->second.arm)!=value) return false;
-            ArcAnchor arm{std::size_t(&rim-contours.data()),side};
             if (native && native->Through()) arm.sockets=native->ports;
-            sides[side]={p,Contact{arm,normal}};
+            sides[side]={p,Contact{arm,normal,native}};
         }
         // An optional tangent helps trace the sweep, but has no
         // fixed native faces of its own. The adjoining rim may turn.
@@ -2591,7 +2782,27 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
         if (support.empty()) continue;
         ArcAnchor arm{insert.connection.contour,side};
         if (insert.connection.Through()) arm.sockets=insert.connection.ports;
-        faces.push_back({support,arm});
+        // A frame can extend beyond the through row. Carry each exposed
+        // face only through connected support on that same incident side.
+        // Disconnected cells still belong to the original declaration.
+        std::set<Point> remaining(support.begin(),support.end());
+        for (auto p : support) {
+            const auto it=contacts.find(p);
+            if (it==contacts.end() || it->second.source!=&insert.connection ||
+                it->second.arm.side!=side || it->second.arm.curve==arm.curve || !remaining.erase(p)) continue;
+            const auto value=incident(it->second.arm);
+            auto& body=ContactArea(faces,it->second.arm);
+            const auto first=body.size();
+            body.push_back(p);
+            for (auto k=first;k<body.size();++k) for (auto step : Direction) {
+                const auto q=body[k]+step;
+                if (remaining.contains(q) && at(q)==value) {
+                    remaining.erase(q);
+                    body.push_back(q);
+                }
+            }
+        }
+        if (!remaining.empty()) faces.push_back({{remaining.begin(),remaining.end()},arm});
     }
     std::map<Point,std::vector<ArcAnchor>> swept;
     const auto claim=[&](Point p,const Contour& rim,int side) {
@@ -2616,7 +2827,8 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
         for (auto [p,side] : changes) claim(p,rim,side);
     }
     for (const auto& [p,contact] : contacts) {
-        const auto& [arm,step]=contact;
+        const auto& arm=contact.arm;
+        const auto step=contact.inward;
         const auto* rim=&contours[arm.curve];
         const auto side=arm.side;
         const auto& profile=ProfileFor(*rim);
@@ -2677,15 +2889,36 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
     return BindEditedInsertions(original,contours,inserts,edit,report.conflict);
 }
 
+// An unchanged landing is pinned at its incident surface. Validate it
+// again after rebinding, since a coupled edit may change the owning rim.
+bool CheckRetainedLandings(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,std::string* conflict)
+{
+    for (const auto& insert : inserts) if (insert.retainLandings) {
+        const auto& c=insert.connection;
+        if (c.contour>=contours.size() || !insert.replacement.empty())
+            return RejectInsertion(conflict,"unbound retained landing",c.ports[0].cell);
+        const auto& rim=contours[c.contour];
+        for (int side : {0,1}) for (const auto p : insert.sides[side].landings)
+            if (!ground.Contains(p) || ProfileFor(rim).SurfaceLayer(rim,
+                {ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0})!=side)
+                return RejectInsertion(conflict,"retained landing mismatch",p);
+    }
+    return true;
+}
+
 bool AttachInsertions(HeightField& ground,std::vector<Contour>& contours,std::span<CurveInsertion> inserts,
     int approach,const std::vector<bool>& protectedCells,CurveRegionValues* wet,InsertionReport report)
 {
     auto protectedFootprint=protectedCells;
     protectedFootprint.resize(static_cast<std::size_t>(ground.Extent())*ground.Extent());
+    if (!CheckRetainedLandings(ground,contours,inserts,wet,report.conflict)) return false;
     CurveFootprints landings;
     for (const auto& insert : inserts) for (int side : {0,1}) {
         const auto& row=insert.sides[side].landings;
-        if (!row.empty()) landings.push_back({row,ArcAnchor{insert.connection.contour,side,ArcAnchor::Region}});
+        if (insert.retainLandings) {
+            for (const auto p : row) protectedFootprint[ground.Index(p)]=true;
+        } else if (!row.empty()) landings.push_back({row,ArcAnchor{insert.connection.contour,side,ArcAnchor::Region}});
     }
     bool coupled=false;
     if (!SeatIntersections(ground,contours,inserts,landings,protectedFootprint,wet,coupled,report)) return false;
@@ -2779,6 +3012,7 @@ bool ConnectCurveInsertions(HeightField& ground,std::vector<Contour>& contours,s
     FootprintAvoidance edit;
     if (!AttachInsertions(draft,arcs,pending,approach,protectedCells,wet ? &water : nullptr,
         {conflict,freeMapEnds,edit,changes!=nullptr})) return false;
+    if (!CheckRetainedLandings(draft,arcs,pending,wet ? &water : nullptr,conflict)) return false;
     if (walking && walking->Active()) {
         WalkConnectivity::Changes changed,previous;
         const auto record=[&](Point p) {

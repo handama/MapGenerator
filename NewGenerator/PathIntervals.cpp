@@ -528,9 +528,10 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
                 ApproachOnRoad(*axis,axis->path.intervals_,sign,site.level,rules,domain,surface,walls);
     }
     if (!directory.empty()) SaveIntervals(directory/"contact-intervals.tsv");
-    FixedSpace occupied;
-    for (const auto& [id,fixture] : domain.fixtures.Items())
-        if (id.kind==FixtureId::PathNode) occupied.Add(fixture);
+    // A projected station becomes a fixed passage. Reserve the same
+    // existing frames and socket approaches that binding will see.
+    // Crossings below are still proposals, each with its own declaration.
+    auto occupied=domain.fixtures.Established();
     for (const auto& [site,a,b] : meetings) {
         if (site.upper) {
             const auto& lower=*site.upper==a.path.Id() ? b : a;

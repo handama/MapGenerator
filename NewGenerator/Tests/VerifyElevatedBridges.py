@@ -445,9 +445,14 @@ def damage_underpass(args,damaged,cmd):
     lower = {position(r) for r in table(source/'path-owners.tsv') if r['section']=='1'}
     crossing = overlays.keys() & lower
     require(len(crossing)==3,'no occupied lower road')
+    # Only the two center sockets adjacent to the missing row can become
+    # disconnected. Either may be visited first in the decoded map.
+    x,y = sorted(crossing)[1]
+    exposed = {(x+dx,y+dy) for dx,dy in DIRECTIONS} & (lower-crossing)
+    require(len(exposed)==2,'missing intact approaches to the crossing')
     for name,reason,changed in (
         ('lose-lane','incomplete path footprint',{min(crossing): (0,0,0,0,*overlays[min(crossing)])}),
-        ('lose-row','unconnected path lane',{p:(0,0,0,0,*overlays[p]) for p in crossing}),
+        ('lose-row','unconnected path socket at',{p:(0,0,0,0,*overlays[p]) for p in crossing}),
         ('swap-axis','invalid bridge head',{p:(*cells[p],25,9) for p in overlays})):
         test = args.out/'damage'/name
         test.mkdir(parents=True)
@@ -456,6 +461,9 @@ def damage_underpass(args,damaged,cmd):
         (test/'generate.log').write_text(result.stdout,encoding='utf8')
         require((test/'roads-layers.state').read_bytes()==(source/'roads-layers.state').read_bytes(),
                 'damaged a different crossing')
+        if name=='lose-row':
+            require(any(f'{reason} ({x},{y})' in result.stdout for x,y in exposed),
+                    'unexpected socket after removing crossing row: '+result.stdout)
         require(result.returncode and 'stage=readback-yrm' in result.stdout and reason in result.stdout
                 and not (test/'map.yrm').exists(),
                 name+' '+result.stdout)

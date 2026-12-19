@@ -17,6 +17,9 @@ public:
         // Only the orientation used by the original guide has a station.
         Id curve=none,station=none;
         bool fixed=false;
+        // A required cell on the outer rim stops slides in both directions.
+        // It is not a native seam and makes no claim on either face.
+        bool heldBorder=false;
     };
     struct Label {
         std::optional<BoundarySurfaceCell> surface;
@@ -36,7 +39,8 @@ public:
         int datum;
     };
     CurveArrangement(const MapDomain& domain,std::span<const Contour> guides,
-        std::span<const FixedSeam> seams={});
+        std::span<const FixedSeam> seams={},const std::vector<bool>& perimeterPins={},
+        std::set<Point> landmarks={});
 
     // In the dual graph an edge crosses one possible guide step.
     // Include real fixture claims and optionally the vertices of
@@ -52,9 +56,10 @@ public:
     const std::vector<Id>& Path(Id curve) const { return paths_.at(curve); }
     std::span<const Arm> Ends(Point vertex) const;
     bool OnPerimeter(Point vertex) const;
-    // Representatives of inner cycles, grouped by their enclosing face.
-    using CycleWitnesses=std::map<Id,std::map<Id,Point>>;
-    CycleWitnesses InnerCycles(std::span<const Contour> guides) const;
+    // Face landmarks and representatives of the other cycles in the
+    // incident faces. Shared by all projections of this embedding.
+    const std::set<Point>& Landmarks() const { return landmarks_; }
+    std::span<const Point> Witnesses(Id curve) const { return witnesses_.at(curve); }
     int ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const;
     // For each alternative end on the same opening record the last
     // directed perimeter step from the original end. Stop at any
@@ -63,6 +68,8 @@ public:
         const std::set<Point>& movingEnds,const std::set<Id>& freeLoops) const;
     void Save(const std::filesystem::path& file) const;
     SpaceConflict CheckSides() const;
+    // After confirmation the directed incidence graph is fixed.
+    SpaceConflict CheckPaving(const CurveArrangement& before) const;
     // Compare surviving directed curves, not per-revision face numbers.
     SpaceConflict CheckEnclosures(const CurveArrangement& before,std::span<const Id> retired) const;
     // Return the indices of unbound rings merged with their own
@@ -103,8 +110,13 @@ private:
     std::map<Point,Vertex> vertices_;
     std::vector<RimEdge> supports_;
     std::vector<Side> sides_;
+    enum class Kind : unsigned char { Open, Ring, Optional };
+    std::vector<Kind> kinds_;
     std::vector<std::vector<Id>> paths_;
     std::vector<Face> faces_;
+    std::set<Point> landmarks_;
+    std::vector<std::vector<Point>> witnesses_;
+    void IndexWitnesses(const MapDomain& domain);
     struct Section { RegionSpan span; Id face; };
     std::vector<Section> sections_;
 

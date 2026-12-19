@@ -39,6 +39,7 @@ struct WaterBody {
         enum State { Free, Placed, Bound } state=Free;
     };
     std::map<Point,Outlet> openMouths{};
+    bool CarriesReach(std::span<const RegionSpan> part,std::optional<Point> released={}) const;
     void BindOutlets(const std::set<Point>& pending={}) {
         for (auto& [end,outlet] : openMouths)
             if (!pending.contains(end)) outlet.state=Outlet::Bound;
@@ -71,6 +72,7 @@ struct LakeIsland {
 };
 
 struct WaterPlan {
+    static std::set<Point> ExposedApron(const MapDomain& domain,const FixedSpace& space);
     static std::map<FixtureId,std::set<Point>> ExposedAprons(const MapDomain& domain);
     std::vector<WaterBody> regions;
     std::vector<Contour> shores;
@@ -79,6 +81,8 @@ struct WaterPlan {
     std::set<Point> anchors;
     std::vector<RegionSpan> SurveyExtent(const MapDomain& map) const;
     std::vector<bool> FixtureLocks(const MapDomain& map) const;
+    // Sparse attachment points on the current directed faces.
+    std::set<Point> RetainedEndpoints(const MapDomain& domain) const;
     std::map<Point,std::size_t> junctionOwner;
     std::vector<bool> GuideLocks(const MapDomain& ground) const;
     WaterLayout layout=WaterLayout::Inland;
@@ -86,6 +90,8 @@ struct WaterPlan {
     std::vector<BoundaryJunction> junctions;
     void DeclareContacts(MapDomain& map,const CliffRules& rules) const;
     std::set<RimEdge> sharedEdges;
+    std::set<RimEdge> SharedBanks(const MapDomain& map,std::span<const RegionGuide> relief,
+        std::span<const std::size_t> absorbed={}) const;
     std::vector<LakeIsland> islands;
     std::vector<IslandSurvey> islandSurvey;
     bool enforceDesignTargets=true;
@@ -164,8 +170,8 @@ void RejoinRegionEdits(const HeightField& ground,std::vector<RegionGuide>& regio
     std::span<const Contour> original,std::span<const Contour> edited,const FootprintAvoidance& edit,
     std::vector<std::size_t>& absorbed);
 void RejoinBankEdits(const HeightField& ground,WaterPlan& plan,std::span<Contour> banks);
-void AcceptBankEdits(HeightField& ground,WaterPlan& plan,std::span<Contour> banks,
-    const std::vector<bool>& locks,CurveRegionValues& wet,std::span<const Contour> original);
+bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& wet,
+    const std::vector<bool>& locks);
 void RebuildWaterGuides(const HeightField& boundary,WaterPlan& water);
 void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,const std::vector<int>& wet);
 }

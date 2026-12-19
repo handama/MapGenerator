@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1368 710" width="1368" height="710" font-family="Microsoft YaHei, PingFang SC, sans-serif"><title>两条简单路径分别按 AB、BA 顺序越过两条射线，各绕数相同但回接不可互换</title><rect width="1368" height="710" fill="#f1f5f8"/>
+<text x="33" y="52" fill="#132e42" font-size="31" text-anchor="start" font-weight="700">两条线都绕过了 A 和 B，先后顺序有区别吗？</text>
+<text x="34" y="87" fill="#2d4959" font-size="18" text-anchor="start" font-weight="400">单元反例   ·   从 S (1, 1) 到 T (2, 1)，每条线都走 11 步。只看每个点的净交数，结果都是 (+1, +1)。</text>
+<rect x="26" y="112" width="433" height="518" rx="15" fill="white"/>
+<rect x="48" y="132" width="35" height="30" rx="7" fill="#e2edf7"/>
+<text x="66" y="154" fill="#2c61b2" font-size="17" text-anchor="middle" font-weight="700">01</text>
+<text x="97" y="156" fill="#132e42" font-size="23" text-anchor="start" font-weight="700">较便宜的候选</text>
+<text x="49" y="191" fill="#2d4959" font-size="17" text-anchor="start" font-weight="400">按箭头从起点读，横向虚线从标记向左。</text>
+<rect x="101" y="249" width="282" height="282" rx="0" fill="#f9fbfd"/>
+<polyline points="101,249 101,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="195,249 195,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="289,249 289,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="383,249 383,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="101,249 383,249" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="101,343 383,343" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="101,437 383,437" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="101,531 383,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="91" y="239" fill="#697c88" font-size="15" text-anchor="start" font-weight="400">0, 0</text>
+<text x="392" y="551" fill="#697c88" font-size="15" text-anchor="end" font-weight="400">3, 3</text>
+<rect x="195.6" y="249.6" width="92.8" height="92.8" rx="0" fill="#e8f0fa"/>
+<polyline points="58,296.0 242.0,296.0" stroke="#2c61b2" stroke-width="2.1" stroke-dasharray="6 6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="242.0" cy="296.0" r="16" stroke="white" stroke-width="1.5" fill="#2c61b2"/>
+<text x="242.0" y="302.0" fill="#fff" font-size="17" text-anchor="middle" font-weight="700">A</text>
+<rect x="195.6" y="437.6" width="92.8" height="92.8" rx="0" fill="#e8f0fa"/>
+<polyline points="58,484.0 242.0,484.0" stroke="#2c61b2" stroke-width="2.1" stroke-dasharray="6 6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="242.0" cy="484.0" r="16" stroke="white" stroke-width="1.5" fill="#2c61b2"/>
+<text x="242.0" y="490.0" fill="#fff" font-size="17" text-anchor="middle" font-weight="700">B</text>
+<polyline points="195,343 195,249 289,249 383,249 383,343 383,437 383,531 289,531 195,531 195,437 289,437 289,343" stroke="#bb421b" stroke-width="5.5"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="195.0,285.0 203.0,303.0 187.0,303.0" fill="#bb421b"/>
+<polygon points="383.0,307.0 375.0,289.0 391.0,289.0" fill="#bb421b"/>
+<polygon points="325.0,531.0 343.0,523.0 343.0,539.0" fill="#bb421b"/>
+<polygon points="253.0,437.0 235.0,445.0 235.0,429.0" fill="#bb421b"/>
+<circle cx="195" cy="343" r="15" stroke="white" stroke-width="1.5" fill="#132e42"/>
+<text x="195" y="349" fill="white" font-size="16" text-anchor="middle" font-weight="700">S</text>
+<circle cx="289" cy="343" r="15" stroke="white" stroke-width="1.5" fill="#132e42"/>
+<text x="289" y="349" fill="white" font-size="16" text-anchor="middle" font-weight="700">T</text>
+<text x="54" y="598" fill="#2d4959" font-size="18" text-anchor="start" font-weight="400">化简后的顺序</text>
+<text x="422" y="600" fill="#bb421b" font-size="26" text-anchor="end" font-weight="700">A B</text>
+<rect x="477" y="112" width="433" height="518" rx="15" fill="white"/>
+<rect x="499" y="132" width="35" height="30" rx="7" fill="#e2edf7"/>
+<text x="517" y="154" fill="#2c61b2" font-size="17" text-anchor="middle" font-weight="700">02</text>
+<text x="548" y="156" fill="#132e42" font-size="23" text-anchor="start" font-weight="700">需要保留的原路</text>
+<text x="500" y="191" fill="#2d4959" font-size="17" text-anchor="start" font-weight="400">按箭头从起点读，横向虚线从标记向左。</text>
+<rect x="552" y="249" width="282" height="282" rx="0" fill="#f9fbfd"/>
+<polyline points="552,249 552,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="646,249 646,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="740,249 740,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="834,249 834,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="552,249 834,249" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="552,343 834,343" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="552,437 834,437" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="552,531 834,531" stroke="#d9e3e9" stroke-width="1"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="542" y="239" fill="#697c88" font-size="15" text-anchor="start" font-weight="400">0, 0</text>
+<text x="843" y="551" fill="#697c88" font-size="15" text-anchor="end" font-weight="400">3, 3</text>
+<rect x="646.6" y="249.6" width="92.8" height="92.8" rx="0" fill="#e8f0fa"/>
+<polyline points="509,296.0 693.0,296.0" stroke="#2c61b2" stroke-width="2.1" stroke-dasharray="6 6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="693.0" cy="296.0" r="16" stroke="white" stroke-width="1.5" fill="#2c61b2"/>
+<text x="693.0" y="302.0" fill="#fff" font-size="17" text-anchor="middle" font-weight="700">A</text>
+<rect x="646.6" y="437.6" width="92.8" height="92.8" rx="0" fill="#e8f0fa"/>
+<polyline points="509,484.0 693.0,484.0" stroke="#2c61b2" stroke-width="2.1" stroke-dasharray="6 6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="693.0" cy="484.0" r="16" stroke="white" stroke-width="1.5" fill="#2c61b2"/>
+<text x="693.0" y="490.0" fill="#fff" font-size="17" text-anchor="middle" font-weight="700">B</text>
+<polyline points="646,343 646,437 740,437 740,531 646,531 552,531 552,437 552,343 552,249 646,249 740,249 740,343" stroke="#117959" stroke-width="5.5"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="646.0,401.0 638.0,383.0 654.0,383.0" fill="#117959"/>
+<polygon points="682.0,531.0 700.0,523.0 700.0,539.0" fill="#117959"/>
+<polygon points="552.0,379.0 560.0,397.0 544.0,397.0" fill="#117959"/>
+<polygon points="704.0,249.0 686.0,257.0 686.0,241.0" fill="#117959"/>
+<circle cx="646" cy="343" r="15" stroke="white" stroke-width="1.5" fill="#132e42"/>
+<text x="646" y="349" fill="white" font-size="16" text-anchor="middle" font-weight="700">S</text>
+<circle cx="740" cy="343" r="15" stroke="white" stroke-width="1.5" fill="#132e42"/>
+<text x="740" y="349" fill="white" font-size="16" text-anchor="middle" font-weight="700">T</text>
+<text x="505" y="598" fill="#2d4959" font-size="18" text-anchor="start" font-weight="400">化简后的顺序</text>
+<text x="873" y="600" fill="#117959" font-size="26" text-anchor="end" font-weight="700">B A</text>
+<rect x="928" y="112" width="414" height="518" rx="15" fill="white"/>
+<rect x="950" y="132" width="35" height="30" rx="7" fill="#e2edf7"/>
+<text x="968" y="154" fill="#2c61b2" font-size="17" text-anchor="middle" font-weight="700">03</text>
+<text x="999" y="156" fill="#132e42" font-size="23" text-anchor="start" font-weight="700">同一终点保留两种状态</text>
+<text x="951" y="191" fill="#2d4959" font-size="17" text-anchor="start" font-weight="400">原路为 B A，初始状态为 0。</text>
+<text x="958" y="243" fill="#117959" font-size="20" text-anchor="start" font-weight="700">先走 B，再走 A</text>
+<circle cx="990" cy="291" r="24" stroke="white" stroke-width="1.5" fill="#e7edf3"/>
+<text x="990" y="298" fill="#132e42" font-size="21" text-anchor="middle" font-weight="700">0</text>
+<polyline points="1023,291 1099,291" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1092,284 1099,291 1092,298" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1061" y="282" fill="#2d4959" font-size="16" text-anchor="middle" font-weight="700">B</text>
+<circle cx="1133" cy="291" r="24" stroke="white" stroke-width="1.5" fill="#e7edf3"/>
+<text x="1133" y="298" fill="#132e42" font-size="21" text-anchor="middle" font-weight="700">1</text>
+<polyline points="1166,291 1242,291" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1235,284 1242,291 1235,298" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1204" y="282" fill="#2d4959" font-size="16" text-anchor="middle" font-weight="700">A</text>
+<circle cx="1276" cy="291" r="24" stroke="white" stroke-width="1.5" fill="#117959"/>
+<text x="1276" y="298" fill="white" font-size="21" text-anchor="middle" font-weight="700">2</text>
+<text x="958" y="378" fill="#bb421b" font-size="20" text-anchor="start" font-weight="700">先走 A，再走 B</text>
+<circle cx="990" cy="426" r="24" stroke="white" stroke-width="1.5" fill="#e7edf3"/>
+<text x="990" y="433" fill="#132e42" font-size="21" text-anchor="middle" font-weight="700">0</text>
+<polyline points="1023,426 1099,426" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1092,419 1099,426 1092,433" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1061" y="417" fill="#2d4959" font-size="16" text-anchor="middle" font-weight="700">A</text>
+<circle cx="1133" cy="426" r="24" stroke="white" stroke-width="1.5" fill="#e7edf3"/>
+<text x="1133" y="433" fill="#132e42" font-size="21" text-anchor="middle" font-weight="700">0</text>
+<polyline points="1166,426 1242,426" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1235,419 1242,426 1235,433" stroke="#697c88" stroke-width="2"  fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1204" y="417" fill="#2d4959" font-size="16" text-anchor="middle" font-weight="700">B</text>
+<circle cx="1276" cy="426" r="24" stroke="white" stroke-width="1.5" fill="#bb421b"/>
+<text x="1276" y="433" fill="white" font-size="21" text-anchor="middle" font-weight="700">1</text>
+<rect x="951" y="493" width="367" height="110" rx="10" fill="#f0f5f7"/>
+<text x="970" y="525" fill="#132e42" font-size="18" text-anchor="start" font-weight="700">到 T 时状态为 2 或 1。</text>
+<text x="970" y="555" fill="#2d4959" font-size="17" text-anchor="start" font-weight="400">两条路不会在搜索时合并。</text>
+<text x="970" y="582" fill="#2d4959" font-size="17" text-anchor="start" font-weight="400">接纳前还要核对完整的穿越顺序。</text>
+<text x="35" y="679" fill="#2d4959" font-size="18" text-anchor="start" font-weight="400">相邻的反向穿越可以抵消。中间夹着另一条射线时不能直接抵消。</text>
+<text x="1335" y="679" fill="#697c88" font-size="15" text-anchor="end" font-weight="400">CurveInsertions.cpp  ·  CheckOrderedReturns</text>
+</svg>

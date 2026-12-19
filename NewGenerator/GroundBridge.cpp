@@ -652,7 +652,7 @@ void BridgeSpan::ReserveHead(FixedSpace& space,RimEdge bank,const FixedTerrainPi
     space.ReservePort(PortAtEdge(wall.back(),false),level,head.datum,{},false,0,head.onWater);
     for (const auto& f : head.frames) {
         cut.outline.insert(head.origin+f.offset);
-        space.Occupy(head.origin+f.offset);
+        space.OccupyFrame(head.origin,f);
     }
     space.tops.AddFrames(head.origin,head.datum,head.frames);
     std::vector<Point> landing;
@@ -753,6 +753,17 @@ FixedSpace BridgeSpan::Declaration(const CliffRules& rules,const MapDomain& doma
     return fixed.Space(rules,domain,surface);
 }
 
+FixedSpace PathBridge::Declaration(const CliffRules& rules,const MapDomain& map,const PathSurface& surface) const
+{
+    auto space=span.Declaration(rules,map,surface);
+    for (int owner : waters) for (int lane=-1; lane<=1; ++lane) {
+        if (ClippedLane(map,span,lane)) continue;
+        space.crossings.emplace_back(owner,BoundaryProfile::LeftLayer,
+            span.At(span.DeckFirst(),lane),span.At(span.DeckPast()-1,lane));
+    }
+    return space;
+}
+
 void PathBridges::Declare(MapDomain& map,const CliffRules& rules,const PathSurface& surface,std::size_t first)
 {
     auto updated=map.fixtures;
@@ -763,14 +774,7 @@ void PathBridges::Declare(MapDomain& map,const CliffRules& rules,const PathSurfa
         auto& link=spans[i];
         if (!link.fixture) link.fixture=FixtureId{FixtureId::Bridge,next++};
         if (updated.Items().contains(*link.fixture)) throw std::logic_error("duplicate physical span");
-        const auto& span=link.span;
-        auto space=span.Declaration(rules,map,surface);
-        for (int owner : link.waters) for (int lane=-1; lane<=1; ++lane) {
-            if (ClippedLane(map,span,lane)) continue;
-            space.crossings.emplace_back(owner,BoundaryProfile::LeftLayer,
-                span.At(span.DeckFirst(),lane),span.At(span.DeckPast()-1,lane));
-        }
-        updated.Set(*link.fixture,std::move(space));
+        updated.Set(*link.fixture,link.Declaration(rules,map,surface));
     }
     map.fixtures=std::move(updated);
 }
@@ -917,6 +921,44 @@ void PathBridges::Save(const std::filesystem::path& file) const
     }
 }
 
+// Planning and the actual lock use the same viewing rays. An exposed
+// socket can turn before reaching a ray, so only a real frame is subject
+// to the hard ceiling. Planning uses the declared upper side for ranking.
+template<class Visit>
+static void VisitBridgeView(const BridgeSpan& span,const MapDomain& domain,const Visit& visit)
+{
+    for (int end : {0,span.Length()}) if (!span.Open(end)) {
+        const auto landing=span.Landing(end);
+        for (int lane=-1; lane<=1; ++lane) {
+            const auto [x,y]=landing.ApronCell(lane);
+            MapGenHills::HasCliffBackAbove(x,y,landing.z,[&](int a,int b,int top) {
+                const Point at{a,b};
+                if (domain.Contains(at)) visit(at,top,&FrameCeiling::cliffBack);
+                return -1;
+            });
+        }
+    }
+    for (int row=span.DeckFirst(); row<span.DeckPast(); ++row) for (int lane=-1; lane<=1; ++lane) {
+        const auto p=span.At(row,lane);
+        if (!domain.Contains(p)) continue;
+        MapGenConnections::ForEachTerrainViewHeightLimit({p.x,p.y},span.level,std::numeric_limits<std::uint8_t>::max(),
+            [&](MapGenConnections::XY xy,int limit) {
+                const Point q{xy.first,xy.second};
+                if (domain.Contains(q)) visit(q,limit+1,&FrameCeiling::visible);
+            });
+    }
+}
+
+bool BridgeSpan::CrowdsApproachView(const MapDomain& domain,const SocketRoom& room) const
+{
+    if (room.upper.empty()) return false;
+    bool crowded=false;
+    VisitBridgeView(*this,domain,[&](Point at,int top,auto) {
+        if (!crowded && room.upper.Plane(at).value_or(-1)>=top) crowded=true;
+    });
+    return crowded;
+}
+
 BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
     std::vector<std::uint8_t>& overhead,std::vector<FrameCeiling>& limits,
     const std::filesystem::path& directory,std::size_t first)
@@ -952,17 +994,9 @@ BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
                 clearance<<"node\tx\ty\tlevel\n";
             }
         }
-        for (int end : {0,span.Length()}) if (!span.Open(end)) {
-            const auto landing=span.Landing(end);
-            for (int lane=-1;lane<=1;++lane) {
-                const auto [x,y]=landing.ApronCell(lane);
-                MapGenHills::HasCliffBackAbove(x,y,landing.z,[&](int a,int b,int top) {
-                    const Point at{a,b};
-                    if (domain.Contains(at)) FrameCeiling::Lower(limits[domain.Index(at)].cliffBack,top);
-                    return -1;
-                });
-            }
-        }
+        VisitBridgeView(span,domain,[&](Point at,int top,auto member) {
+            FrameCeiling::Lower(limits[domain.Index(at)].*member,top);
+        });
         // All three lanes own a vertical limit, including clipped
         // exits. A surface overlay leaves its own flat floor available
         // to a native frame, but cannot share it with a rising wall.
@@ -973,12 +1007,6 @@ BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
             auto& z=overhead[domain.Index(p)];
             if (z) throw std::runtime_error("overlapping bridge decks at "+Location(p));
             z=static_cast<std::uint8_t>(ceiling);
-            MapGenConnections::ForEachTerrainViewHeightLimit({p.x,p.y},span.level,std::numeric_limits<std::uint8_t>::max(),
-                [&](MapGenConnections::XY xy,int limit) {
-                    const Point q{xy.first,xy.second};
-                    if (!domain.Contains(q)) return;
-                    FrameCeiling::Lower(limits[domain.Index(q)].visible,limit+1);
-                });
             if (span.elevated && clearance.is_open()) clearance<<bridge.node<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<span.level<<'\n';
         }
         const int half=span.elevated ? 0 : 1;
@@ -1286,7 +1314,7 @@ void PathBridges::CheckChannels(const MapDomain& domain,const CliffRules& rules,
 
 void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     const PathGraph& paths,const PathBridges& plan,std::span<const RampPlacement> ramps,std::span<const int> walkable,
-    const std::filesystem::path& file,bool requireTravel)
+    const std::filesystem::path& file,bool requireTravel,std::span<const std::uint8_t> slopes)
 {
     const auto spans=ReadBridgeSpans(domain,rules,cells);
     plan.CheckChannels(domain,rules,cells);
@@ -1306,7 +1334,7 @@ void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::spa
             }
         }
     }
-    plan.CheckTravel(paths,LocalWalkGraph(domain,walkable,ramps),
+    plan.CheckTravel(paths,LocalWalkGraph(domain,walkable,ramps,slopes),
         requireTravel ? TravelStage::AsBuilt : TravelStage::AsBuiltAdvisory,file);
 }
 

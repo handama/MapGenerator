@@ -153,8 +153,8 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
         // possible answer. Prefer the same projection with its actual
         // socket approaches free, retaining the original when confined.
         const bool seated=roadSpace.Fits(space);
-        if (seated && roadSpace.AllowsApproaches(space)) return Point{};
-        const auto rows=claims.Offsets(space,seated);
+        if (seated && roadSpace.AllowsApproaches(space) && !roadSpace.CrowdsApron(space)) return Point{};
+        const auto rows=claims.ClearOffsets(space,seated);
         FixedOffsets offsets{rows,space};
         const auto available=[&](Point d) {
             const int datum=ground.Level(seat.origin);
@@ -183,7 +183,8 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
         seat.delta=*d;
         const auto origin=seat.origin+*d;
         const auto bridge=PlaceBridge(*seat.shape,origin,ground.Level(seat.origin),seat.width);
-        seat.crowded=!roadSpace.AllowsApproaches(bridge.Space());
+        const auto space=bridge.Space();
+        seat.crowded=!roadSpace.AllowsApproaches(space) || roadSpace.CrowdsApron(space);
         seats[accepted++]=seat;
     }
     seats.resize(accepted);
@@ -326,10 +327,10 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
 }
 
 void CheckWaterBridgeRoutes(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
-    std::span<const WaterBridgePlacement> bridges)
+    std::span<const WaterBridgePlacement> bridges,std::span<const std::uint8_t> slopes)
 {
     if (bridges.empty()) return;
-    LocalWalkGraph travel(domain,walkable,ramps);
+    LocalWalkGraph travel(domain,walkable,ramps,slopes);
     for (const auto& bridge : bridges) {
         const auto issue=WaterBridgeRoute(domain,bridge).CrossingIssue(travel);
         if (!issue.empty()) throw std::runtime_error(std::string(issue)+" at "

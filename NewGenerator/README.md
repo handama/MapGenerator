@@ -30,7 +30,7 @@ python -B NewGenerator/Tests/DrawCurveAvoidance.py Release/TransportRewrite/step
 
 ## 温和平地单路定向验证
 
-在独立 Release 构建后，从项目根目录调用生产 CLI。输入文件只有两个出图需求，每行依次为图内最后一格的 X、Y、朝向图内的方向和地表标高。公路用 `--highway-demand`，北、东、南、西依次为 0、1、2、3，支持同轴、垂直、平行错位的两端。小路用 `--trail-demand`，北、东北、东、东南、南、西南、西、西北依次为 0 到 7，支持同轴和相交于整数格的直斜引导。端点后可附 `range n` 指定原生足迹到引导线的最大格距，未指定时沿用公共窗口的 2 格。每一行 `exclude x y` 从允许范围中排除一个真实格。这个文件不提供普通片、弯点或接法。以下命令的输出目录应当尚不存在，避免覆盖冻结现场。
+在独立 Release 构建后，从项目根目录调用生产 CLI。输入文件只有两个出图需求，每行依次为图内最后一格的 X、Y、朝向图内的方向和地表标高。公路用 `--highway-demand`，北、东、南、西依次为 0、1、2、3，支持同轴、垂直、平行错位的两端。小路用 `--trail-demand`，北、东北、东、东南、南、西南、西、西北依次为 0 到 7，支持同轴和相交于整数格的直斜引导。端点后可附 `range n`，未写时记录 2，共享段继承各来源中的较小值。当前道路选片没有按这个数值截断绕行。`exclude x y` 明确禁止覆盖指定的图内格。这个文件不提供普通片、弯点或接法。以下命令的输出目录应当尚不存在，避免覆盖冻结现场。
 
 ```powershell
 $dir = "Release/PathReplay"
@@ -64,7 +64,61 @@ python -B NewGenerator/Tests/VerifyIndependentPaths.py --cli Release/NewGenerato
   --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/PathPairs
 ```
 
-`parallel` 核对独立公路，`touching-trails` 和 `touching-mixed` 核对直接相贴的终止件，`adjacent-trails` 核对尖角裁片与中间隔一格的路头。`overlap` 和 `pending` 查前段占位及后段未接端口，`lost-second`、`damaged-corner` 分别损坏整段和单格。阶段表、实占和回读均可按 `section` 区分。
+`parallel` 核对独立公路，`touching-trails` 和 `touching-mixed` 核对直接相贴的终止件，`adjacent-trails` 核对尖角裁片与中间隔一格的路头。`overlap` 和 `sealed` 查已指定端口的接片空间，`separated` 查整条路切断后继段时不提交。`pending`、交换顺序及反向需求均应找到保留纵路的北绕解。`lost-second`、`damaged-corner` 分别损坏整段和单格。阶段表、实占和回读均可按 `section` 区分。
+
+## 实铺拓扑与混合小路坡段
+
+在项目目录用已有的温和 `--stages` 输出复核。下面的 `$sample` 对应种子 1187836094、批次 20261218-174257 的 0003。替换成自己的阶段目录时也要保留同一张图的 `map.yrm`。只在该冻结需求上使用指定的焦点坐标。
+
+```powershell
+$sample = 'Release/CoupledQA/integrated8/check-174257/0003/stages'
+$ini = '相关INI/temperatmd.ini'
+$tiles = '../Release/MapGenerator-master/Tile资源/温和'
+python -B -X utf8 NewGenerator/Tests/VerifyPavedTopology.py $sample
+python -B -X utf8 NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini $sample
+python -B -X utf8 NewGenerator/Tests/VerifyTrailGrades.py --ini $ini --tiles $tiles --out Release/TrailGradeCheck
+python -B -X utf8 NewGenerator/Tests/VerifyTrailCrossings.py --ini $ini --tiles $tiles --focus 170 99 $sample
+python -B -X utf8 NewGenerator/Tests/VerifyApproachWindows.py
+python -B -X utf8 NewGenerator/Tests/VerifyCurveArchitecture.py
+```
+
+- `VerifyPavedTopology.py` 可传多个目录。从确认和实铺两版半边表独立重建端口旋转、沿边顺序、两侧区域关系和标签，再逐站对照实际曲线。输出的面数变化、格角接触和获准退役的小环是观察量。[判定方法及冻结反例](../docs/路网与岸崖联合求解研究/15-确认图与实际闭合.md)。
+- `VerifyTrailGrades.py` 使用独立 Release 对象。包含无崖翼普通坡面、混排转弯、相向落脚、示例、冻结 0003 和 0009 净空。`VerifyTrailCrossings.py` 核对生成的实际坡体与 YRM，整批运行时去掉 `--focus 170 99`，可以传多个目录。用 `CompareTrailNetworks.py --baseline 原批目录 --out 对照.tsv` 加相同的 `--ini`、`--tiles` 和阶段目录比较已发布的原图。原来没有 YRM 的种子单列生成结果。[顶点约束和输入范围](../docs/小路混合坡段求解.md)。
+- 另跑 `Tools/CheckTerrain.py`、既有的阶段与地表、必要通行和道路回读检查。只验拓扑不能检出斜坡子片缺失或道路贴岸。区域步行目标的 `endpoint-blocked`、`disconnected` 独立计数。
+
+### 指定目标的闭合道路
+
+带 `loop` 的单路要求围住两站中点，并保持原引导方向。[闭环对照](../docs/路网与岸崖联合求解研究/21-闭合道路与绕数.md)保存实铺中心线与隔断反例。以下脚本包含正反向、小路与公路、断口、缺片和写图前损坏注入。传入 Release 构建目录中的 CLI，保留其同级 `obj`，从能使用相应 MSVC 工具链的终端运行。每次指定未使用的输出目录。
+
+```powershell
+python -B -X utf8 NewGenerator/Tests/VerifyPathEnds.py --ini '相关INI/temperatmd.ini' `
+  --tiles '../Release/MapGenerator-master/Tile资源/温和' `
+  --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --out Release/PathEndRegression
+```
+
+## 普通坡面与通行
+
+`--hills` 取 0 至 100，默认 0。它控制连续地表的起伏，和原来的悬崖坡口参数 `--slopes` 分开。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
+
+以下温和样本关闭水和悬崖，只留下普通坡面、小路与公路。输出和阶段放在同一新目录，便于核对最终 YRM。
+
+```powershell
+$d = 'Release/HillsPlain'
+$ini = '相关INI/temperatmd.ini'
+$tiles = '../Release/MapGenerator-master/Tile资源/温和'
+New-Item -ItemType Directory -Path $d
+& ./Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini $ini --tiles $tiles `
+  --width 112 --height 112 --water 0 --cliffs 0 --slopes 0 --hills 85 --seed 4817 `
+  --roads 100 --highways 100 --stages $d --out "$d/map.yrm"
+python -B -X utf8 NewGenerator/Tests/VerifyOrdinarySurface.py --ini $ini --tiles $tiles `
+  --plain --crossing --negative --require trail --require highway $d
+python -B -X utf8 NewGenerator/Tests/VerifyRegionAccess.py --ini $ini --tiles $tiles --out "$d/access.tsv" $d
+python -B -X utf8 Tools/CheckTerrain.py "$d/map.yrm" --ini-dir 相关INI --tile-dir $tiles --report "$d/audit.json"
+```
+
+- `plan-hills` 在结构确认前申报可编辑范围。此时 `plan-hills-unfilled.state` 不得已有写入。`grade-surface` 在铺路、补桥和维修屋落位后一次提交。对照 `before-hills.state` 与 `hills.state`。此前的 `roads.state` 不包含本次起伏。
+- `hill-goals.tsv` 记录必要桥路远端的高度范围。`hill-surface.tsv` 列出改变的子格。`hill-images.tsv` 对照拆分前后直道。`hill-owners.tsv` 与 `hill-roads.tsv` 由 YRM 回读恢复，后者的 `entry-level` 与 `exit-level` 可以直接确认一排是否升降。
+- 加入悬崖和水岸时，去掉 `--plain`，只在确定有升降的样本上使用对应的 `--require`。普通坡面和已锁定的悬崖坡口可同图出现。固定件、桥台、实际岸滩净空、交点和转弯的占地不允许被新坡面拆散。详见[普通坡面与道路](../docs/普通坡面与道路.md)和[原批次记录](../docs/路网与岸崖联合求解研究/19-原批次与通行诊断.md)。
 
 ## 温和平地丁字口
 
@@ -160,6 +214,20 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 原生相邻端口索引仅向 `TerrainCurve` 开放。已搜索的端口链通过 `NativeBoundaryChain` 交给公共窗口投影。日志中的 `project-native-arc`、`project-native-window` 记录普通弧段和大岸片采用的实际边界。`python -B NewGenerator/Tests/VerifyCurveArchitecture.py` 运行调用顺序检查和 MSVC 正反例。`VerifyBoundaryFill.py` 对现有阶段目录做独立判侧，并将填充快照、原生帧和 YRM 逐格对账。
 
 可同时传入多个包含 `map.yrm` 的阶段目录。完整跨侧验证同时选择一张干崖图和一张水岸图，并带 `--require-change height --require-change water --require-change native-face`。 [填充检查入口](Tests/VerifyBoundaryFill.py) · [架构审查证据](../docs/独立生成器架构审查.md)
+
+混合图可直接复查坡口与水域共用空间的情况。下例从 MapGenerator 目录运行。其余种子、参数和原始报错见[流程手册的重放记录](../docs/独立地图生成器流程手册.md#生成失败重放--2026-12-19)。
+
+```powershell
+$out = "Release/ContactQA/645826899"
+$ini = "相关INI/temperatmd.ini"
+$tiles = "../Release/MapGenerator-master/Tile资源/温和"
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+& Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini $ini --tiles $tiles --out "$out/map.yrm" --stages $out --width 200 --height 200 --seed 645826899 --water 46 --cliffs 100 --connectivity 100 --slopes 73 --roads 100 --highways 0 --terrain-wave 100
+if ($LASTEXITCODE -ne 0) { throw "生成失败，保留阶段目录" }
+python -X utf8 -B NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini $out
+```
+
+核对 `confirmed-fixtures.tsv` 中的实际坡体与 `confirmed-water.tsv` 是否重叠，分别检查固定层、区域填充和铺路后的地表。包含道路时用 `roads.state` 逐格核对 YRM，并对照 `native-path.tsv` 和 `readback-path.tsv`。未铺路的地形仍按 `cliffs.state` 核对。
 
 `Tests/VerifyDryCliffs.py` 通过 CLI 运行回归。多层矩形用同一引导线验证波动 0、25、50、75、100，量测连续十格的平均法向偏离，并核对外环在高波动下近直线和近圆弧窗口的比例是否下降。另一个矩形仅布置一个坡口，分别检查原位和偏移 2、4、6、8、10 格的首铺接线。斜向开放引导线验证 12 格宽的错位坡口及其双轴位移 `(-1,+3)`、固定在同一轴线上的 9 格宽原生直坡，以及窄错位坡移 `(+2,-2)` 后在原窗口内回接。传入 `--checker Tools/CheckTerrain.py` 可核实整张 YRM、实际坡口接口和通行。检查器在测试端与生成程序分开构建和调用。 [检查器构建说明](../Tools/BuildConnectionCheck.ps1)
 
@@ -363,4 +431,4 @@ python -X utf8 -B NewGenerator/Tests/VerifyNaturalNetwork.py --cli Release/NewGe
 
 温和生成开启 `--stages` 后，`relief-coverage.tsv` 记录公路规划前的陆地格数、三层累计投影面积、加权面积的十分之一格计数及百分比。密度 100 时目标下限为 50%。高处水面计入下方各层，分母扣掉所有水面。用 `VerifyNaturalNetwork.py` 的 `--dense <阶段目录>` 独立复算，允许重复指定。
 
-`trail-grades.tsv` 记录实际接上两侧小路的坡口。fitted 为 1 表示从原坡面中找到与原生小路踏面相符的路幅，remaining-tread 是保留的普通踏面格数。小路选线和完整崖线共用长段直线及圆弧拟合，另保留实铺片的局部换向检查。
+`trail-grades.tsv` 记录实际接上两侧小路的坡口。fitted 为 1 表示用既有坡口的内部解接入小路。remaining-tread 是保留的普通踏面格数。flat-parts、bends、changed-vertices 和 changed-cells 分别记录坡内平片、转弯和实际改动的顶点与单元。小路选线和完整崖线共用长段直线及圆弧拟合，另保留实铺片的局部换向检查。

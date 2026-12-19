@@ -1,0 +1,68 @@
+branch 1 block=3 pivot=3 choices=23 edges=2
+branch 2 block=3 pivot=48 choices=17 edges=2
+branch 3 block=3 pivot=26 choices=17 edges=2
+branch 4 block=7 pivot=44 choices=16 edges=2
+branch 5 block=6 pivot=13 choices=15 edges=2
+branch 6 block=5 pivot=40 choices=18 edges=2
+branch 7 block=4 pivot=43 choices=17 edges=3
+branch 8 block=3 pivot=23 choices=18 edges=2
+branch 9 block=3 pivot=45 choices=20 edges=2
+branch 10 block=3 pivot=23 choices=14 edges=2
+branch 11 block=3 pivot=23 choices=17 edges=2
+branch 12 block=3 pivot=45 choices=20 edges=2
+branch 13 block=3 pivot=45 choices=20 edges=2
+branch 14 block=3 pivot=45 choices=20 edges=2
+branch 15 block=3 pivot=45 choices=20 edges=2
+branch 16 block=3 pivot=45 choices=20 edges=2
+branch 17 block=3 pivot=45 choices=20 edges=2
+branch 18 block=3 pivot=45 choices=20 edges=2
+branch 19 block=3 pivot=45 choices=20 edges=2
+branch 20 block=3 pivot=45 choices=20 edges=2
+branch 21 block=3 pivot=45 choices=20 edges=2
+branch 22 block=3 pivot=45 choices=20 edges=2
+branch 23 block=3 pivot=45 choices=20 edges=2
+branch 24 block=3 pivot=45 choices=20 edges=2
+branch 32 block=3 pivot=45 choices=20 edges=2
+branch 64 block=3 pivot=23 choices=14 edges=2
+branch 128 block=4 pivot=43 choices=16 edges=3
+branch 256 block=3 pivot=23 choices=14 edges=2
+branch 512 block=3 pivot=45 choices=20 edges=2
+branch 1024 block=3 pivot=45 choices=20 edges=2
+branch 2048 block=3 pivot=45 choices=19 edges=2
+branch 4096 block=3 pivot=45 choices=20 edges=2
+branch 8192 block=3 pivot=45 choices=20 edges=2
+branch 16384 block=3 pivot=45 choices=20 edges=2
+branch 32768 block=3 pivot=24 choices=11 edges=2
+branch 65536 block=3 pivot=23 choices=18 edges=2
+CASE 1 ms=10542.9
+branch 131072 block=4 pivot=43 choices=13 edges=3
+CASE 2 ms=10656.7
+CASE 3 ms=11004.1
+branch 262144 block=3 pivot=45 choices=20 edges=2
+CASE 4 ms=10595.4
+CASE 5 ms=10582
+CASE 6 ms=10536
+CASE 7 ms=41.5057
+CASE 8 ms=42.7354
+CASE 9 ms=41.1208
+CASE 10 ms=41.4203
+CASE 11 ms=42.5461
+CASE 12 ms=41.4827
+CASE 13 ms=0.4538
+CASE 14 ms=0.3207
+CASE 15 ms=0.3254
+CASE 16 ms=0.3176
+CASE 17 ms=0.2163
+CASE 18 ms=0.0277
+CASE 19 ms=0.0307
+CASE 20 ms=0.0294
+CASE 21 ms=0.0293
+CASE 22 ms=0.0251
+CASE 23 ms=0.0281
+CASE 24 ms=0.0268
+CASE 25 ms=0.0262
+CASE 26 ms=0.0242
+CASE 27 ms=0.026
+CASE 28 ms=0.0217
+CASE 29 ms=0.0187
+CASE 30 ms=0.0225

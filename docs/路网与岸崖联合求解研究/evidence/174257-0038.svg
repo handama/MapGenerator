@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="635" viewBox="0 0 1100 635" lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">旧版 0038 的 33 号内环丢失原水面</title>
+<desc id="desc">左右使用同一坐标窗。31 号岸线原与 33 号环在格角相切，铺后绕到环外，导致环的水侧落进陆地。</desc>
+<rect width="1100" height="635" fill="#f7f9fa"/>
+<style>text{font-family:'Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#19364a} .axis{font:12px Consolas,monospace;fill:#627583}.title{font-size:23px;font-weight:bold}.sub{font-size:17px;font-weight:bold}.note{font-size:15px}.label{font-size:16px;font-weight:bold;paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round}</style>
+<text x="44" y="39" class="title">0038　实际换边发生在 33 号环，与报错点 (218,259) 相距约 82 格</text>
+<text x="45" y="68" class="note">20261218-174257　·　种子 2897006300　·　solve-contours　·　图中每格为一地块，向下为 y 正向</text>
+<text x="70" y="108" class="sub">确认后　31 与 33 的正向侧同属水域 3</text>
+<rect x="74" y="144" width="385" height="385" fill="#f2e4c7"/>
+<polygon points="74,319 109,319 144,319 179,319 214,319 249,319 249,354 249,389 249,424 249,459 249,494 249,529 459,529 459,144 74,144" fill="#b2dfed"/>
+<polygon points="249,284 284,284 284,319 249,319" fill="#f2e4c7"/>
+<path d="M 74,144 v385 M 74,144 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="74" y="136" text-anchor="middle" class="axis">264</text><text x="64" y="148" text-anchor="end" class="axis">190</text>
+<path d="M 109,144 v385 M 74,179 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="109" y="136" text-anchor="middle" class="axis">265</text><text x="64" y="183" text-anchor="end" class="axis">191</text>
+<path d="M 144,144 v385 M 74,214 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="144" y="136" text-anchor="middle" class="axis">266</text><text x="64" y="218" text-anchor="end" class="axis">192</text>
+<path d="M 179,144 v385 M 74,249 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="179" y="136" text-anchor="middle" class="axis">267</text><text x="64" y="253" text-anchor="end" class="axis">193</text>
+<path d="M 214,144 v385 M 74,284 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="214" y="136" text-anchor="middle" class="axis">268</text><text x="64" y="288" text-anchor="end" class="axis">194</text>
+<path d="M 249,144 v385 M 74,319 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="249" y="136" text-anchor="middle" class="axis">269</text><text x="64" y="323" text-anchor="end" class="axis">195</text>
+<path d="M 284,144 v385 M 74,354 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="284" y="136" text-anchor="middle" class="axis">270</text><text x="64" y="358" text-anchor="end" class="axis">196</text>
+<path d="M 319,144 v385 M 74,389 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="319" y="136" text-anchor="middle" class="axis">271</text><text x="64" y="393" text-anchor="end" class="axis">197</text>
+<path d="M 354,144 v385 M 74,424 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="354" y="136" text-anchor="middle" class="axis">272</text><text x="64" y="428" text-anchor="end" class="axis">198</text>
+<path d="M 389,144 v385 M 74,459 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="389" y="136" text-anchor="middle" class="axis">273</text><text x="64" y="463" text-anchor="end" class="axis">199</text>
+<path d="M 424,144 v385 M 74,494 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="424" y="136" text-anchor="middle" class="axis">274</text><text x="64" y="498" text-anchor="end" class="axis">200</text>
+<path d="M 459,144 v385 M 74,529 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="459" y="136" text-anchor="middle" class="axis">275</text><text x="64" y="533" text-anchor="end" class="axis">201</text>
+<polyline fill="none" stroke="#075c86" stroke-linejoin="round" stroke-width="5" points="74,319 109,319 144,319 179,319 214,319 249,319 249,354 249,389 249,424 249,459 249,494 249,529"/>
+<polygon fill="none" stroke="#bb4327" stroke-linejoin="round" stroke-width="5" points="249,284 284,284 284,319 249,319"/>
+<circle cx="249" cy="319" r="6" fill="#f8f9fc" stroke="#27384e" stroke-width="3"/>
+<text x="93" y="184" class="label">水域 3</text><text x="97" y="455" class="label">陆地</text>
+<text x="259" y="452" class="label">31</text><text x="293" y="276" class="label">33</text>
+<text x="69" y="561" class="note">面 36 同时接两条曲线，格角 (269,195) 相切。</text>
+<text x="605" y="108" class="sub">铺装后　两段水侧落在不同的面</text>
+<rect x="609" y="144" width="385" height="385" fill="#f2e4c7"/>
+<polygon points="609,319 644,319 644,284 679,284 714,284 714,249 714,214 749,214 784,214 819,214 854,214 889,214 924,214 924,249 924,284 924,319 924,354 924,389 924,424 889,424 854,424 819,424 784,424 784,459 749,459 714,459 679,459 679,494 679,529 994,529 994,144 609,144" fill="#b2dfed"/>
+<polygon points="819,284 854,284 854,319 854,354 819,354 784,354 784,319 784,284" fill="#f2e4c7"/>
+<path d="M 609,144 v385 M 609,144 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="609" y="136" text-anchor="middle" class="axis">264</text><text x="599" y="148" text-anchor="end" class="axis">190</text>
+<path d="M 644,144 v385 M 609,179 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="644" y="136" text-anchor="middle" class="axis">265</text><text x="599" y="183" text-anchor="end" class="axis">191</text>
+<path d="M 679,144 v385 M 609,214 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="679" y="136" text-anchor="middle" class="axis">266</text><text x="599" y="218" text-anchor="end" class="axis">192</text>
+<path d="M 714,144 v385 M 609,249 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="714" y="136" text-anchor="middle" class="axis">267</text><text x="599" y="253" text-anchor="end" class="axis">193</text>
+<path d="M 749,144 v385 M 609,284 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="749" y="136" text-anchor="middle" class="axis">268</text><text x="599" y="288" text-anchor="end" class="axis">194</text>
+<path d="M 784,144 v385 M 609,319 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="784" y="136" text-anchor="middle" class="axis">269</text><text x="599" y="323" text-anchor="end" class="axis">195</text>
+<path d="M 819,144 v385 M 609,354 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="819" y="136" text-anchor="middle" class="axis">270</text><text x="599" y="358" text-anchor="end" class="axis">196</text>
+<path d="M 854,144 v385 M 609,389 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="854" y="136" text-anchor="middle" class="axis">271</text><text x="599" y="393" text-anchor="end" class="axis">197</text>
+<path d="M 889,144 v385 M 609,424 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="889" y="136" text-anchor="middle" class="axis">272</text><text x="599" y="428" text-anchor="end" class="axis">198</text>
+<path d="M 924,144 v385 M 609,459 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="924" y="136" text-anchor="middle" class="axis">273</text><text x="599" y="463" text-anchor="end" class="axis">199</text>
+<path d="M 959,144 v385 M 609,494 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="959" y="136" text-anchor="middle" class="axis">274</text><text x="599" y="498" text-anchor="end" class="axis">200</text>
+<path d="M 994,144 v385 M 609,529 h385" stroke="#809ba8" stroke-opacity=".43" fill="none" stroke-width=".85"/>
+<text x="994" y="136" text-anchor="middle" class="axis">275</text><text x="599" y="533" text-anchor="end" class="axis">201</text>
+<polyline fill="none" stroke="#075c86" stroke-linejoin="round" stroke-width="5" points="609,319 644,319 644,284 679,284 714,284 714,249 714,214 749,214 784,214 819,214 854,214 889,214 924,214 924,249 924,284 924,319 924,354 924,389 924,424 889,424 854,424 819,424 784,424 784,459 749,459 714,459 679,459 679,494 679,529"/>
+<polygon fill="none" stroke="#bb4327" stroke-linejoin="round" stroke-width="5" points="819,284 854,284 854,319 854,354 819,354 784,354 784,319 784,284"/>
+<text x="628" y="184" class="label">水域 3</text><text x="632" y="455" class="label">陆地</text>
+<text x="934" y="382" class="label">31</text><text x="863" y="276" class="label">33</text>
+<text x="604" y="561" class="note">岸线仍接水面 35，环却接入有冲突的陆面 7。</text>
+<path d="M45 584 H1050" stroke="#bfccd4"/>
+<text x="47" y="612" class="note">取自旧版重放的 confirmed-boundary-sides.tsv 与 paved-boundary-sides.tsv。面号只在各自阶段内有效。</text>
+</svg>

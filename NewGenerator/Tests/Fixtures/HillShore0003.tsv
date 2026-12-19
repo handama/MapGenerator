@@ -1,0 +1,6 @@
+x	y	shore-x	shore-y	shore-tile	shore-subtile	level	changed-tile	changed-slope
+109	168	110	169	129	1	0	35	7
+128	229	129	230	129	6	0	35	7
+129	228	130	229	129	1	0	35	7
+267	158	268	159	129	6	0	35	7
+268	157	269	158	129	1	0	35	7

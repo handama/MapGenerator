@@ -1,9 +1,13 @@
 #include "CurveArrangement.h"
+#include "ApproachSupports.h"
 // Exercise the public edit with geometric fixtures only. No road, slope,
 // bridge, native tile catalogue, selection context or map cells.
 #include "CurveConnections.h"
 #include "WaterPlan.h"
 #include "TerrainRules/BoundaryRules.h"
+#include "TerrainRules/BoundaryWindows.h"
+#include "TerrainRules/InteriorConnectivity.h"
+#include "TerrainRules/BendRate.h"
 
 #include <algorithm>
 #include <iostream>
@@ -85,6 +89,65 @@ void CornerProjection(int turn,bool inside,bool lock,bool stairs)
     else for (int k=0; k<int(seam.size()); ++k)
         Check(edges[(insert.connection.cut.first+k)%edges.size()]==seam[k],"moved step port");
     Check(!field.HasFilledLevels(),"painted corner during insert");
+}
+
+// The upper face of an already seated wall is inside the clearance
+// radius of its *own* lower landing. Moving a distant cut must not
+// expand that landing a second time or free its actual side.
+void RetainedSeat(int turn,bool inside,bool wrongSide,bool reverse)
+{
+    const Section s{turn};
+    std::vector<RegionSpan> rows;
+    for (int y=-16; y<=16; ++y) rows.push_back({y,0,13});
+    const auto outline=OutlineRegionSpans(rows,inside);
+    std::vector<RimEdge> source;
+    for (auto edge : outline.front().Edges())
+        source.push_back({s.At(edge.high.x,edge.high.y),(edge.outward+turn)%4});
+    HeightField field(104,104);
+    CurveRegionValues wet;
+    std::vector<Contour> rims{{0,true,std::move(source)}};
+    if (inside) rims=DescribeRegionLevels({{},RegionGuide{0,4,rims}},field);
+    else {
+        rims.front().waterRegion=1;
+        rims.front().heightStep=0;
+        wet=CurveRegionValues(field.Extent(),std::array{CurveRegionSource{1,rims}});
+    }
+    const auto before=rims.front().Edges();
+    const auto seat=[&](int y,int x) {
+        std::vector<RimEdge> seam;
+        for (int k=-1; k<=1; ++k) seam.push_back(s.Edge(x,inside ? y-k : y+k,inside));
+        const auto cut=AnchorCurveInsertion(std::span(before),s.Edge(0,inside ? y+1 : y-1,inside),
+            s.Edge(0,inside ? y-1 : y+1,inside),true);
+        Check(cut.has_value(),"lost seated cut");
+        CurveInsertion item{{0,0,*cut,{PortAtEdge(seam.front(),true),PortAtEdge(seam.back(),false)}},seam,{}};
+        for (auto e : seam) for (auto p : {e.high,e.Low()}) item.reservation.push_back(p);
+        return item;
+    };
+    auto old=seat(8,0);
+    old.replacement.clear();
+    old.retainLandings=true;
+    const auto foot=s.At(-2,8);
+    old.sides[int(!inside)^int(wrongSide)].landings.push_back(foot);
+    std::vector<bool> locks(field.Extent()*field.Extent());
+    for (const auto p : old.reservation) locks[field.Index(p)]=true;
+    std::array inserts{old,seat(-8,-2)};
+    if (reverse) std::ranges::reverse(inserts);
+    std::string why;
+    const bool ok=ConnectCurveInsertions(field,rims,inserts,CliffPortApproach,locks,&wet,nullptr,&why);
+    Check(ok!=wrongSide,"incorrect retained landing outcome");
+    if (!ok) {
+        Check(why.find("retained landing mismatch")!=std::string::npos,"wrong rejection of retained landing");
+        Check(rims.front().Edges()==before,"partially committed rejected seat");
+    } else {
+        const auto& held=inserts[std::size_t(reverse)];
+        const auto& edges=rims.front().Edges();
+        Check(edges!=before && edges[held.connection.cut.first]==s.Edge(0,inside ? 9 : 7,inside),
+            "distant edit lost old port");
+        Check(held.sides[int(!inside)].landings==std::vector{foot},"lost retained declaration");
+        auto moved=held;
+        moved.Translate(Direction[turn]);
+        Check(!moved.retainLandings,"translated a stale landing certificate");
+    }
 }
 
 enum class Surface { Dry, WaterCliff, Bank };
@@ -777,6 +840,31 @@ void SlideToEdge(bool shore,bool first)
     const auto& edges=line.Edges();
     const auto tip=first ? edges.front() : edges.back();
     const auto fixed=first ? edges.back() : edges.front();
+    // A protected endpoint can be held by a water requirement alone.
+    // It must stop the slide across that perimeter edge, in either
+    // direction, while leaving the opposite unoccupied exit available.
+    const auto origin=first ? tip.Start() : tip.End();
+    const auto slides=[&](const std::vector<bool>& pins) {
+        const CurveArrangement graph(field,original,{},pins);
+        return graph.BorderMoves(origin,0,0,edges.size(),{},{});
+    };
+    const auto options=slides({});
+    std::set<Point> rays;
+    for (const auto& [end,step] : options) if (step.Start()==origin) rays.insert(end);
+    Check(rays.size()==2,"expected a free slide in each direction");
+    for (auto end : rays) {
+        const auto edge=options.at(end);
+        const auto at=field.Contains(edge.high) ? edge.high : edge.Low();
+        std::vector<bool> pins(field.Extent()*field.Extent());
+        pins[field.Index(at)]=true;
+        const auto kept=slides(pins);
+        Check(!kept.contains(end),"perimeter slide crossed a protected outlet");
+        for (auto other : rays) if (other!=end) {
+            const auto mate=options.at(other);
+            if (mate.high!=at && mate.Low()!=at)
+                Check(kept.contains(other),"a held border also froze the opposite slide");
+        }
+    }
     const auto port=Across(PortAtEdge(fixed,!first));
     const FixtureId owner{FixtureId::Junction,0};
     FixedSpace contact,obstacle;
@@ -841,6 +929,49 @@ void EnclosedLoop(bool shore)
     std::vector pairs{rectangle(38,51,false),rectangle(42,46,true),
         rectangle(58,69,false),rectangle(62,65,true)};
     const CurveArrangement nested(map,pairs);
+    // Both components carry identical labels. Share a retained contact
+    // only with curves bounding its actual face, never its namesake.
+    const Point rimSeat{40,43},insideHole{43,43},secondSeat{60,60};
+    const CurveArrangement marked(map,pairs,{},{},{rimSeat,insideHole,secondSeat});
+    const auto sees=[&](std::size_t i,Point p) {
+        const auto points=marked.Witnesses(i);
+        return std::ranges::find(points,p)!=points.end();
+    };
+    Check(sees(0,rimSeat) && sees(1,rimSeat) && !sees(2,rimSeat) && !sees(3,rimSeat) &&
+        sees(1,insideHole) && sees(2,secondSeat) && !sees(0,secondSeat),
+        "contact propagated outside its incident face");
+    Check(marked.Landmarks().size()==3 && nested.Landmarks().empty(),
+        "shared a station marker between revisions");
+    // Compare the sparse ray test with the independent scanline fill.
+    // Include the corners and both cells adjacent to each line.
+    const auto& edges=pairs[0].Edges();
+    for (std::size_t start=0; start<edges.size(); ++start) {
+        const auto piece=std::span(edges).subspan(start);
+        const auto chord=ProjectGuideEnds({},piece.front().Start(),piece.back().End());
+        const auto swept=SweptArcSides(piece,chord);
+        for (int y=37; y<=51; ++y) for (int x=37; x<=51; ++x) {
+            const Point p{x,y};
+            Check((ArcWinding(piece,p)!=ArcWinding(chord,p))==swept.contains(p),
+                "sparse ray disagrees with the closed swept face");
+        }
+    }
+    // A socket can land closer to the opposite end of a return.
+    // Exercise all station origins and both directions of the boundary.
+    const std::array mark{insideHole};
+    for (std::size_t start=0; start<edges.size(); ++start) {
+        std::vector<RimEdge> full;
+        for (std::size_t i=0; i+1<edges.size(); ++i)
+            full.push_back(edges[(start+i)%edges.size()]);
+        const auto a=full.front().Start(),b=full.back().End();
+        const auto chord=ProjectGuideEnds({},a,b);
+        Check(PreservesFacePoints(full,full,a,b,mark) && !PreservesFacePoints(full,chord,a,b,mark) &&
+            !PreservesFacePoints(full,{},a,a,mark),"a near station consumed the return");
+        // Moving the two tips by an edge changes the absolute ray
+        // count when a tip straddles the ray. Their transfer cancels it.
+        const auto moved=std::span(full).subspan(1,full.size()-2);
+        Check(PreservesFacePoints(full,moved,moved.front().Start(),moved.back().End(),mark),
+            "a transferred terminal was mistaken for an inverted face");
+    }
     const std::array vertex{pairs[1].Edges().front().Start()};
     const auto free=nested.Outside(vertex,[](auto,auto){return true;});
     const auto held=nested.Outside(vertex,[](auto id,auto){return id!=2;});
@@ -864,6 +995,90 @@ void EnclosedLoop(bool shore)
     const CurveArrangement exchanged(map,moved);
     Check(!exchanged.CheckSides() && exchanged.CheckEnclosures(nested,{}),
         "same labels hid an exchange between enclosing cycles");
+    Check(!translated.CheckPaving(nested) && exchanged.CheckPaving(nested),
+        "paving forgot a containing face or pinned a movable ring");
+
+    // Same physical polygon and sides, but a different split across
+    // the two confirmed sockets. Looking only at face labels misses it.
+    const auto split=[&](std::size_t cut) {
+        std::vector<Contour> pieces;
+        pieces.emplace_back(0,false,std::vector<RimEdge>(edges.begin(),edges.begin()+cut),shore ? 1 : 0);
+        pieces.emplace_back(0,false,std::vector<RimEdge>(edges.begin()+cut,edges.end()),shore ? 1 : 0);
+        return CurveArrangement(map,pieces);
+    };
+    const auto seated=split(9),slipped=split(10);
+    Check(!slipped.CheckSides() && !slipped.CheckEnclosures(seated,{}) &&
+        !seated.CheckPaving(seated) && slipped.CheckPaving(seated),"unregistered port movement");
+
+    // Touching a re-entrant corner folds an inner ring into the
+    // outer boundary walk. Sliding it free must not lose the hole.
+    std::vector<RegionSpan> notch;
+    for (int y=40;y<70;++y) notch.push_back({y,40,y<50 ? 70 : 50});
+    const Contour shell(0,true,OutlineRegionSpans(notch,!shore).front().Edges(),shore ? 1 : 0);
+    const std::array tangent{shell,rectangle(43,50,true)};
+    const std::array inset{shell,rectangle(42,49,true)};
+    const CurveArrangement pinch(map,tangent),clearance(map,inset);
+    Check(!pinch.CheckSides() && !clearance.CheckSides(),"invalid test notch");
+    Check(!pinch.CheckPaving(clearance) && !clearance.CheckPaving(pinch),
+        "failed to smooth the incidental contact with a hole");
+    Check(pinch.Witnesses(0).size()==1 && pinch.Witnesses(0).front()==Point{46,46} &&
+        pinch.Witnesses(1).empty(),"contact hid a ring in a single boundary walk");
+    // The same hole split across two open arcs is still visible
+    // from its containing face. Neither contributor is its own obstacle.
+    const auto hole=rectangle(48,55,true).Edges();
+    std::vector<Contour> splitHole{rectangle(40,61,false)};
+    for (auto i : {0u,1u}) {
+        const auto count=hole.size()/2;
+        splitHole.emplace_back(0,false,std::vector<RimEdge>(hole.begin()+i*count,
+            hole.begin()+(i+1)*count),shore ? 1 : 0);
+    }
+    const CurveArrangement compound(map,splitHole);
+    Check(!compound.CheckSides() && compound.Witnesses(0).size()==1 &&
+        compound.Witnesses(0).front()==Point{51,51} && compound.Witnesses(1).empty() &&
+        compound.Witnesses(2).empty(),"compound hole lost or constrained its own arms");
+    // A tangent contact is not a junction. Both branches can be
+    // separated without reversing the cyclic order of any ports.
+    const std::array touching{rectangle(40,54,false),rectangle(54,68,false)};
+    const std::array separate{rectangle(40,54,false),rectangle(55,69,false)};
+    Check(!CurveArrangement(map,separate).CheckPaving(CurveArrangement(map,touching)),
+        "kept an incidental corner contact as a permanent joint");
+    auto removed=separate;
+    removed[0]=Contour(0,true,{},shore ? 1 : 0);
+    Check(bool(CurveArrangement(map,removed).CheckPaving(CurveArrangement(map,separate))),
+        "removed a non-optional ring");
+    auto raised=separate;
+    for (auto& c : raised) c.low+=4;
+    Check(bool(CurveArrangement(map,raised).CheckPaving(CurveArrangement(map,separate))),
+        "silently relabelled a whole component");
+
+    const auto strips=[&](int displacement) {
+        std::vector<Contour> arms;
+        for (int row : {39,74}) {
+            std::vector<RegionSpan> cells;
+            for (int y=row; y<row+9; ++y) cells.push_back({y+displacement,1,128});
+            const auto arcs=ClipContourToMap(map,OutlineRegionSpans(cells,!shore).front(),shore ? 1 : 0);
+            Check(arcs.size()==2,"expected a full band across the map");
+            arms.insert(arms.end(),arcs.begin(),arcs.end());
+        }
+        return arms;
+    };
+    const CurveArrangement across(map,strips(0));
+    auto shifted=strips(1);
+    Check(!CurveArrangement(map,shifted).CheckPaving(across),"pinned a free terminal on the map rim");
+    std::swap(shifted[0],shifted[2]);
+    const CurveArrangement switched(map,shifted);
+    Check(!switched.CheckSides() && !switched.CheckEnclosures(across,{}) &&
+        switched.CheckPaving(across),"perimeter order lost with unchanged faces");
+
+    // A sibling with the lower index stays put. Diagnostics must
+    // identify the displaced ring, not the first hole in the old face.
+    std::vector group{rectangle(38,54,false),rectangle(40,43,true),rectangle(47,51,true),
+        rectangle(59,73,false)};
+    const CurveArrangement siblings(map,group);
+    const auto changedAt=group[2].Edges().front().Start();
+    group[2]=rectangle(61,65,true);
+    const auto why=CurveArrangement(map,group).CheckEnclosures(siblings,{});
+    Check(why && why.cell==changedAt,"wrong sibling identified after enclosure split");
 }
 
 void RejoinedEnds(bool shore,bool advance)
@@ -890,8 +1105,392 @@ void RejoinedEnds(bool shore,bool advance)
 }
 }
 
+static void CheckApproachSupports()
+{
+    struct Port { std::vector<std::vector<int>> footprints; };
+    // Overlap at the far end removes one row in B, then one row in A.
+    // D/E cannot be disjoint: their preference must stay local to D/E.
+    const std::array seats{Port{{{1},{2}}},Port{{{1,3},{2,4}}},Port{{{3}}},
+        Port{{{9}}},Port{{{9}}}};
+    const ApproachSupports table{std::span<const Port>(seats)};
+    for (bool joined : {false,true,false}) {
+        auto live=table.Empty();
+        for (std::size_t i=0;i<seats.size();++i) if (i!=2 || !joined)
+            for (std::size_t a=0;a<seats[i].footprints.size();++a) table.Enable(live,i,a);
+        table.Filter(live);
+        Check(table.Has(live,0,0) && table.Has(live,0,1)==joined &&
+            table.Has(live,1,0)==joined && table.Has(live,1,1),
+            "stale approach support after assignment or withdrawal");
+        Check(table.Has(live,3,0) && table.Has(live,4,0),"one shared piece vetoed both mouths");
+    }
+    std::array wide{Port{{{1},{2}}},Port{}};
+    for (int i=0;i<64;++i) wide[1].footprints.push_back({1});
+    wide[1].footprints.push_back({2});
+    const ApproachSupports blocks{std::span<const Port>(wide)};
+    auto live=blocks.Empty();
+    blocks.Enable(live,0,0);
+    for (int i=0;i<65;++i) blocks.Enable(live,1,i);
+    blocks.Filter(live);
+    for (int i=0;i<65;++i) Check(blocks.Has(live,1,i)==(i==64),"lost cross-word support");
+}
+
+static void CheckPrefixOccupancy()
+{
+    struct Port { std::vector<std::vector<int>> footprints; };
+    // No common frame on port 0. Two different pieces can still close
+    // its last alternative. Duplicate cells and options on a word
+    // boundary must have identical withdrawal semantics.
+    std::array<Port,3> seats{Port{{{0,1},{2,3},{4,5}}},Port{},Port{{{4},{5}}}};
+    for (int a=0;a<130;++a) seats[1].footprints.push_back({a%5,(a+1)%5,a%5});
+    const auto view=std::span<const Port>(seats);
+    ApproachSupports table{view};
+    table.IndexCells(view,[](int cell){return cell;});
+    int prefixes=0;
+    for (bool joined : {false,true}) {
+        auto initial=table.Empty();
+        for (int i=0;i<3;++i) if (!joined || i!=2)
+            for (std::size_t a=0;a<seats[i].footprints.size();++a)
+                if (i || a!=2) table.Enable(initial,i,a);
+        ApproachSupports::Occupancy active(table,initial);
+        const auto verify=[&](int used) {
+            bool expected=true;
+            for (int i=0;i<3;++i) if (!joined || i!=2) {
+                bool possible=false;
+                for (std::size_t a=0;a<seats[i].footprints.size();++a)
+                    possible|=table.Has(initial,i,a) && std::ranges::none_of(seats[i].footprints[a],
+                        [&](int p){return used&(1<<p);});
+                expected&=possible;
+            }
+            Check(active.Feasible()==expected,"temporary frames changed independent port support");
+            ++prefixes;
+        };
+        const auto visit=[&](const auto& self,int used) -> void {
+            verify(used);
+            for (int i=0;i<6;++i) if (!(used&(1<<i))) {
+                active.Push();
+                active.Take(i);
+                self(self,used|(1<<i));
+                active.Pop();
+                verify(used);
+            }
+        };
+        visit(visit,0);
+        active.Push();
+        active.Take(0);
+        active.Take(3);
+        verify(9);
+        active.Pop();
+        verify(0);
+    }
+    std::cout<<prefixes<<" temporary footprint updates matched direct enumeration"<<std::endl;
+
+    // The return side of an artificial cut is the only port in its
+    // table. A distant second arc can consume the last class without
+    // occupying the nominal mouth. Backing it out must restore all words.
+    const auto ring=view.subspan(1,1);
+    ApproachSupports incoming{ring};
+    incoming.IndexCells(ring,[](int cell){return cell;});
+    auto available=incoming.Empty();
+    for (std::size_t i=0;i<ring[0].footprints.size();++i) incoming.Enable(available,0,i);
+    ApproachSupports::Occupancy closure(incoming,available);
+    closure.Push();
+    closure.Take(0);
+    closure.Take(2);
+    Check(closure.Feasible(),"an unoccupied return was lost");
+    for (int p : {3,4}) {
+        closure.Push();
+        closure.Take(p);
+        Check(!closure.Feasible(),"a later arc closed the remaining return");
+        closure.Pop();
+        Check(closure.Feasible(),"undo did not restore the return");
+    }
+    closure.Pop();
+    closure.Push();
+    closure.Take(3);
+    closure.Take(4);
+    Check(closure.Feasible(),"an earlier cut leaked into the next arc");
+    closure.Pop();
+    std::cout<<"single return, nested withdrawals and cross-word restoration passed"<<std::endl;
+}
+
+static void CheckCyclicSupports()
+{
+    struct Port { std::vector<std::vector<int>> footprints{{},{}}; };
+    // All binary relations on the three edges of a triangle, omitting
+    // universal edges (those break the cycle). A shared synthetic cell
+    // forbids exactly one pair. A fourth, pendant port tests propagation
+    // from the cyclic core back into an ordinary tree.
+    int cases=0;
+    for (int ab=1;ab<16;++ab) for (int bc=1;bc<16;++bc) for (int ca=1;ca<16;++ca) {
+        std::array<Port,4> seats;
+        const std::array masks{ab,bc,ca};
+        const auto conflict=[&](int i,int a,int j,int b,int cell) {
+            seats[i].footprints[a].push_back(cell);
+            seats[j].footprints[b].push_back(cell);
+        };
+        for (int i=0;i<3;++i) for (int bit=0;bit<4;++bit) if (masks[i]&(1<<bit))
+            conflict(i,bit/2,(i+1)%3,bit%2,4*i+bit);
+        conflict(0,0,3,1,12);
+        conflict(0,1,3,0,13);
+        const ApproachSupports table{std::span<const Port>(seats)};
+        auto live=table.Empty();
+        for (int i=0;i<4;++i) for (int a : {0,1}) table.Enable(live,i,a);
+        auto expected=table.Empty();
+        for (int a : {0,1}) for (int b : {0,1}) for (int c : {0,1}) {
+            if ((ab>>(2*a+b)&1) || (bc>>(2*b+c)&1) || (ca>>(2*c+a)&1)) continue;
+            table.Enable(expected,0,a);
+            table.Enable(expected,1,b);
+            table.Enable(expected,2,c);
+            table.Enable(expected,3,a);
+        }
+        // Absence of disjoint assignments does not rule out a shared tile.
+        if (expected==table.Empty()) expected=live;
+        table.Filter(live);
+        Check(live==expected,"cycle filtering disagrees with exhaustive assignments");
+        ++cases;
+    }
+    std::cout<<cases<<" cyclic port networks matched exhaustive support"<<std::endl;
+}
+
+static void CheckCoupledSupports()
+{
+    struct Port { std::vector<std::vector<int>> footprints; };
+    // Four mutually adjacent ports share three cells. Only the last
+    // port can leave the triangle. Fixing a single other port leaves
+    // a two-colour triangle which arc consistency alone cannot resolve.
+    std::array<Port,4> seats;
+    for (auto& port : seats) port.footprints={{0},{1},{2}};
+    seats.back().footprints.push_back({3});
+    const ApproachSupports table{std::span<const Port>(seats)};
+    int cases=0;
+    const auto compare=[&](const std::array<int,4>& masks) {
+        auto live=table.Empty(),expected=table.Empty();
+        std::array<int,4> assignment{};
+        for (int i=0;i<4;++i) for (int a=0;a<4;++a) if (masks[i]&(1<<a)) table.Enable(live,i,a);
+        const auto enumerate=[&](const auto& self,int at,int used) -> void {
+            if (at==4) {
+                for (int i=0;i<4;++i) if (masks[i]) table.Enable(expected,i,assignment[i]);
+                return;
+            }
+            if (!masks[at]) return self(self,at+1,used);
+            for (int a=0;a<4;++a) if ((masks[at]&~used)&(1<<a)) {
+                assignment[at]=a;
+                self(self,at+1,used|(1<<a));
+            }
+        };
+        enumerate(enumerate,0,0);
+        // A component with no disjoint solution may share a piece.
+        // Its local fallback is exercised separately in CheckApproachSupports.
+        if (expected==table.Empty()) return;
+        table.Filter(live);
+        Check(live==expected,"coupled cycles retained a row without a complete assignment");
+        ++cases;
+    };
+    for (int a=0;a<8;++a) for (int b=0;b<8;++b) for (int c=0;c<8;++c) for (int d=0;d<16;++d)
+        compare({a,b,c,d});
+
+    // An articulation, a pendant port, and many equivalent sockets
+    // spanning several words. Neither a branch nor a withdrawal may
+    // leak information into the next window.
+    std::vector<Port> chain;
+    constexpr int links=12;
+    for (int i=0;i<links;++i) {
+        const int start=4*i;
+        for (int j=0;j<3;++j) chain.push_back({{{start},{start+1},{start+2}}});
+        auto& mouth=chain.emplace_back();
+        mouth.footprints.resize(130,{start});
+        mouth.footprints[64]={start+2};
+        mouth.footprints[65]={start+3};
+        mouth.footprints[129]={start+3};
+        if (i) {
+            chain[start].footprints[0].push_back(-i);
+            chain[start-1].footprints[64].push_back(-i);
+        }
+    }
+    chain.push_back({{{4*links-1},{4*links}}});
+    const ApproachSupports coupled{std::span<const Port>(chain)};
+    for (bool joined : {false,true,false}) {
+        auto live=coupled.Empty();
+        for (std::size_t i=0;i<chain.size();++i) if (!joined || i%4!=1)
+            for (std::size_t a=0;a<chain[i].footprints.size();++a) coupled.Enable(live,i,a);
+        coupled.Filter(live);
+        for (int i=3;i<4*links;i+=4) for (int a=0;a<130;++a)
+            Check(coupled.Has(live,i,a)==(joined || a==65 || a==129),"lost equivalent port support across cycles");
+        Check(coupled.Has(live,4*links,0)==joined && coupled.Has(live,4*links,1),"pendant port lost cycle update");
+    }
+    std::cout<<cases<<" coupled port domains matched exhaustive support"<<std::endl;
+}
+
+// Reference flood on a 4 by 4 board. Each candidate can cover any
+// combination of cells, including either endpoint and the cached proof.
+void CheckPassages()
+{
+    MapDomain domain(12,12);
+    const auto cell=[](int k) { return Point{10+k%4,10+k/4}; };
+    PendingPassages base(domain);
+    for (int y=9;y<=14;++y) for (int x=9;x<=14;++x)
+        if (x==9 || y==9 || x==14 || y==14) base.Block({x,y});
+    const std::array hint{cell(0),cell(5),cell(10),cell(15)};
+    base.Add(7,1,{{{cell(0)},{cell(15)}}},hint);
+    Check(base.Active(),"no initial passage");
+    for (unsigned mask=0;mask<(1u<<16);++mask) {
+        unsigned reached=0,front=1&~mask;
+        while (front!=reached) {
+            reached=front;
+            const auto row=front | ((front&0x7777)<<1) | ((front&0xeeee)>>1);
+            front=(row | (row<<4) | (row>>4)) & ~mask & 0xffff;
+        }
+        std::vector<Point> cells;
+        for (int i=0;i<16;++i) if (mask & (1u<<i)) cells.push_back(cell(i));
+        auto board=base;
+        const auto blocked=board.Take(cells);
+        Check(blocked.has_value()==!(front&0x8000),"pending passage disagrees with flood");
+        if (blocked) Check(*blocked==7 && !board.Take(std::span(hint).subspan(1,2)),"rejected footprint leaked");
+    }
+    // Reroute the first proof and then invalidate the other link.
+    // The rejected cells must remain available for both links.
+    auto board=base;
+    board.Add(8,1,{{{cell(3)},{cell(12)}}},{});
+    Check(board.Take(std::array{cell(5),cell(3),cell(3)})==8,"wrong separated pair");
+    Check(!board.Take(std::array{cell(1),cell(4)}),"prior proof pinned a particular route");
+    Check(board.Take(std::array{cell(5)})==7,"forgot earlier accepted footprint");
+    board.Remove(7);
+    Check(!board.Take(std::array{cell(5)}),"retired pair still constrained a connection");
+    board.Remove(8);
+    Check(!board.Active(),"stale passage");
+}
+
+void CheckBendRate()
+{
+    const BendRate rule{7};
+    Check(rule.Fits(14,2) && !rule.Fits(13,2),"through length threshold");
+    for (int d=0;d<4;++d) {
+        Section s{d};
+        const auto socket=[&](int x,int y) { return CliffPort{s.At(x,y),(d+3)%4}; };
+        // At the same two turns, a short aligned suffix still needs
+        // to leave and return to its axis to make up the deficit.
+        Check(rule.Required(4,2,socket(0,0),socket(10,0))==std::pair{2,0},"direct run lost");
+        Check(rule.Required(3,2,socket(0,0),socket(10,0))==std::pair{6,29},"unpaid deficit");
+        Check(rule.Required(0,0,socket(0,0),socket(10,4))==std::pair{2,0},"offset run lost");
+        Check(rule.Required(0,0,socket(0,0),socket(-5,0)).first==4,"backwards run");
+    }
+}
+
+static_assert(OnClosedSegment({3,5},{7,9},{5,7}) && OnClosedSegment({7,9},{3,5},{5,7}));
+static_assert(OnClosedSegment({2,3},{2,3},{2,3}) && !OnClosedSegment({2,3},{2,3},{3,3}));
+static_assert(!OnClosedSegment({3,5},{7,9},{1,3}) && !OnClosedSegment({3,5},{7,9},{4,7}));
+static_assert(WindingStep({5,1},{5,4},{3,3})==1 && WindingStep({5,4},{5,1},{3,3})==-1);
+static_assert(WindingStep({5,1},{5,3},{3,3})+WindingStep({5,3},{5,4},{3,3})==1);
+
+void CheckOrderedReturns()
+{
+    const MapDomain map(100,100);
+    for (int turn=0;turn<4;++turn) for (bool reverse : {false,true}) {
+        const Section chart{turn};
+        const auto make=[&](std::string_view word) {
+            Point v{1,1};
+            std::vector<RimEdge> path;
+            for (auto c : word) {
+                const int direction=c-'0';
+                RimEdge e{v-RimEdge{{},direction}.Start(),direction};
+                v=e.End();
+                path.push_back({chart.At(e.high.x,e.high.y),(direction+turn)%4});
+            }
+            if (reverse) {
+                std::ranges::reverse(path);
+                for (auto& e : path) e=RimEdge{e.Low(),e.outward^2};
+            }
+            return path;
+        };
+        const auto ab=make("30011122303"),ba=make("10122333001");
+        const auto a=ba.front().Start(),b=ba.back().End();
+        Check(a==ab.front().Start() && b==ab.back().End() &&
+            ContinuousGuide(ab,false) && ContinuousGuide(ba,false),"bad two-hole witness");
+        const auto left=chart.At(1,0),right=chart.At(1,2);
+        const std::array marks{right,left,right};
+        for (auto p : marks) Check(ArcWinding(ab,p)==ArcWinding(ba,p),
+            "two-hole example differs in signed winding");
+        Check(!PreservesFacePoints(ba,ab,a,b,marks) &&
+            ChangedFacePoints(ba,ab,marks).size()==2,"commuted two obstacle crossings");
+        // Visiting a cut twice in opposite directions is harmless if
+        // nothing separates the visits. Rotate through coincident rows.
+        FaceCuts cuts(marks);
+        FaceCuts::Word before,after;
+        cuts.Append(before,ba);
+        after=before;
+        for (auto i=ba.size();i;--i) cuts.Append(after,ba[i-1].End(),ba[i-1].Start());
+        Check(after.empty(),"reverse traversal did not cancel crossings");
+        const auto middle=std::span(ba).subspan(1,ba.size()-2);
+        Check(PreservesFacePoints(ba,middle,middle.front().Start(),middle.back().End(),marks),
+            "tip transfer changed the ordered word");
+
+        // Both paths are open. Contact cost alone prefers AB because
+        // only BA touches this third movable point. Its arrival at b
+        // must not eliminate BA from the frontier.
+        const auto available=[&](RimEdge e) {
+            return std::ranges::find(ab,e)!=ab.end() || std::ranges::find(ba,e)!=ba.end();
+        };
+        const auto middleOnly=ba[6].Start();
+        const std::set<Point> moving{a,b,middleOnly};
+        const BorderSlides slides;
+        const GuideIncidence incidence{moving,slides,{right,left}};
+        const auto result=TraceNativeArc(map,ba,ba,{},available,{},&incidence);
+        Check(result==ba,"wrong order won at the common endpoint");
+        const auto wrong=[&](RimEdge e){return std::ranges::find(ab,e)!=ab.end();};
+        Check(TraceNativeArc(map,ba,ba,{},wrong,{},&incidence).empty(),
+            "accepted the only route despite its wrong crossing order");
+
+        // At the common socket the cheaper walk winds once in the
+        // opposite direction. A two-cycle identifies it with the
+        // original walk even when the final acceptance compares words.
+        const auto source=make("10032"),opposite=make("3001123");
+        const auto u=source.front().Start(),v=source.back().End();
+        const auto interior=chart.At(2,1);
+        const auto x=ArcWinding(source,interior),y=ArcWinding(opposite,interior);
+        Check(u==opposite.front().Start() && v==opposite.back().End() &&
+            std::abs(x-y)==2 && ContinuousGuide(source,false) && ContinuousGuide(opposite,false),
+            "invalid opposite-winding pair");
+        const std::set<Point> contacts{u,v,source[reverse ? 3 : 2].Start()};
+        const GuideIncidence single{contacts,slides,{interior}};
+        const auto other=[&](RimEdge e) { return std::ranges::find(opposite,e)!=opposite.end(); };
+        const auto either=[&](RimEdge e) { return other(e) || std::ranges::find(source,e)!=source.end(); };
+        Check(TraceNativeArc(map,source,source,{},either,{},&single)==source,
+            "opposite windings shared a search state");
+        Check(TraceNativeArc(map,source,source,{},other,{},&single).empty(),
+            "accepted an opposite winding");
+    }
+    std::cout<<"PASS ordered returns in both directions and all rotations"<<std::endl;
+}
+
 int main()
 try {
+    CheckPassages();
+    CheckBendRate();
+    CheckOrderedReturns();
+    for (int turn=0; turn<4; ++turn) for (bool inside : {false,true})
+        for (bool wrong : {false,true}) for (bool reverse : {false,true})
+            RetainedSeat(turn,inside,wrong,reverse);
+    std::cout<<"32 seated landings, moved cuts, wrong sides and rollback passed"<<std::endl;
+    CheckApproachSupports();
+    CheckPrefixOccupancy();
+    CheckCyclicSupports();
+    CheckCoupledSupports();
+    std::cout<<"live approach tables, withdrawal and cross-word support passed"<<std::endl;
+    for (int d=0;d<4;++d) for (bool reverse : {false,true}) {
+        const RimEdge edge{{25,25},d};
+        // A vertical difference and a region change can share a unit
+        // edge while keeping separate identities and a hidden middle face.
+        std::array rims{Contour{0,false,{edge}},Contour{0,false,{edge},7}};
+        if (reverse) std::ranges::reverse(rims);
+        const auto high=FindArm(rims,edge,BoundaryProfile::RightLayer);
+        const auto low=FindArm(rims,edge,BoundaryProfile::LeftLayer);
+        Check(high && low && high->curve==std::size_t(reverse) && low->curve==std::size_t(!reverse)
+            && high->root==edge && low->root==edge,"internal coincident face escaped a fixed wall");
+        const std::array dry{Contour{4,false,{edge}},Contour{0,false,{edge}}};
+        Check(FindArm(dry,edge,BoundaryProfile::RightLayer)->curve==0 &&
+            FindArm(dry,edge,BoundaryProfile::LeftLayer)->curve==1,"lost a stacked dry face");
+    }
+    std::cout<<"coincident region transitions, both orders and four orientations passed"<<std::endl;
     for (auto family : {Surface::Dry,Surface::WaterCliff,Surface::Bank})
         for (int turn=0; turn<4; ++turn) for (bool blocked : {false,true})
             for (bool through : {false,true}) TerminalGuide(turn,family,blocked,through);
@@ -926,7 +1525,7 @@ try {
     for (bool shore : {false,true}) for (bool first : {false,true}) SlideToEdge(shore,first);
     std::cout<<"both open ends slid on a shore and a cliff with the opposite socket retained"<<std::endl;
     for (bool shore : {false,true}) EnclosedLoop(shore);
-    std::cout<<"enclosed loops, retained contacts and merged faces passed"<<std::endl;
+    std::cout<<"enclosed loops, port order, labelled faces and corner separations passed"<<std::endl;
     for (bool shore : {false,true}) for (bool advance : {false,true}) RejoinedEnds(shore,advance);
     for (bool shore : {false,true}) for (bool locked : {false,true}) PerimeterTip(shore,locked);
     const HeightField map(84,84);
@@ -1030,6 +1629,40 @@ try {
             if (mobile) Check(separate(0,cuts[0],1,cuts[1]) && cuts[0].first==0,
                 "priority consumed the only compatible pair");
         }
+    }
+    // Exhaust every pair of binary transition tables on a three-layer
+    // chain. The two ends can each have support in the middle without
+    // having the SAME support after one of them has been pinned.
+    for (int mask=0;mask<256;++mask) {
+        const auto free=[](std::size_t i,CurveCut c) { return c.first/3==int(i) && c.first%3<2; };
+        const auto pair=[&](std::size_t i,CurveCut a,std::size_t j,CurveCut b) {
+            return j!=i+1 || (mask & (1<<(4*i+2*(a.first%3)+b.first%3)));
+        };
+        bool exists=false;
+        for (int x : {0,1}) for (int y : {3,4}) for (int z : {6,7})
+            exists|=pair(0,{x,x},1,{y,y}) && pair(1,{y,y},2,{z,z});
+        std::array<std::size_t,3> order{0,1,2};
+        do {
+            std::array<CurveCut,3> seats{{{0,0},{3,3},{7,7}}};
+            Check(TrySeparateCurveIntervals(seats,8,free,order,{},pair)==exists,
+                "priority lost a supported chain");
+            if (exists) Check(pair(0,seats[0],1,seats[1]) && pair(1,seats[1],2,seats[2]),
+                "unsupported transition on selected chain");
+        } while (std::ranges::next_permutation(order).found);
+    }
+    std::cout<<"1536 ordered projections matched exhaustive chain feasibility"<<std::endl;
+    {
+        const std::array gaps{CurveGap{4}};
+        std::array<CurveCut,2> seats{{{0,1},{5,6}}};
+        const auto free=[](std::size_t i,CurveCut c) {
+            return i ? c.first==3 || c.first==5 : c.first==0 || c.first==2;
+        };
+        const auto pair=[](std::size_t,CurveCut a,std::size_t,CurveCut b) {return b.first==a.first+3;};
+        Check(TrySeparateCurveIntervals(seats,7,free,{},gaps,pair) && seats[1].first-seats[0].last==2,
+            "incompatible extrema turned soft spacing into a hard failure");
+        seats={{{3,5},{2,4}}};
+        Check(!TrySeparateCurveIntervals(seats,7,[](auto,auto){return false;}) &&
+            seats[0].first==3 && seats[1].first==2,"failed projection changed its source");
     }
     // Explicit spacing requests remain independent of the surface.
     constexpr int requestedGap=6;

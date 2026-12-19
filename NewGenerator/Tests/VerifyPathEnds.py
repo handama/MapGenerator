@@ -98,13 +98,18 @@ def audit_damage(args):
                               rejection='failed stage=readback-yrm reason='+error,damage=change)
             require((sample/'roads.state').read_bytes() == (d/'roads.state').read_bytes(),
                     'tampering changed the original paving')
-        damaged('-bare',missing,'unconnected path lane at')
-        damaged('-lost-frame',missing[:1],'incomplete terminal at')
+        # The remaining road exposes the socket across from the removed
+        # fixture. Require its precise location, even for a reversed stop.
+        x,y,direction,_ = ends[1]
+        dx,dy = (OCTANTS if trail else DIRECTIONS)[direction]
+        exposed = f'unconnected path socket at ({x+dx},{y+dy})'
+        damaged('-bare',missing,exposed)
+        damaged('-lost-frame',missing[:1],f'incomplete terminal at ({missing[0][0]},{missing[0][1]})')
         if not trail:
             native = terminal_ports(args.ini,trail)
             x,y,direction = native[int(frames[0]['tile'])]
             other = next(tile for tile,p in native.items() if p == (x,y,(direction+2)%4))
-            damaged('-reversed',[(r['x'],r['y'],other,r['subtile']) for r in frames], 'unconnected path lane at')
+            damaged('-reversed',[(r['x'],r['y'],other,r['subtile']) for r in frames], exposed)
 
 
 def main():
@@ -144,6 +149,13 @@ def main():
                             ('reverse-loop',((78,63,0,0),(48,63,4 if trail else 2,0)))]:
             directory = generate(args,profile+'-'+title,pair,trail=trail,constraints=[('loop',)])
             audit_path(directory,pair,read,catalog,None if trail else 4,trail,closed=True)
+        # A row of exclusions separates the initial seam from the
+        # requested interior. There is still room for a small loop on
+        # the near side. Reject it before writing any ordinary road.
+        circuit = ((64,44,2 if trail else 1,0),(64,84,6 if trail else 3,0))
+        barrier = [('exclude', x, 54) for x in range(1, 128) if abs(x-54) < 64 and 64 < x+54 <= 192]
+        generate(args,profile+'-loop-cut',circuit,trail=trail,constraints=[('loop',),*barrier],
+                 rejection='failed stage=pave-roads reason=native curve at (64,44): no non-overlapping native connection')
         generate(args,profile+'-loop-stop',pair,trail=trail,constraints=[('loop',),('stop',0,'invalid')],
                  rejection='a closed path has no endpoint to stop')
         generate(args,profile+'-loop-blocked',pair,trail=trail,constraints=[('loop',),('exclude',*pair[0][:2])],

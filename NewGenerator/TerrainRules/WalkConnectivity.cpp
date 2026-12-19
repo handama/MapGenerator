@@ -1,9 +1,11 @@
 #include "WalkConnectivity.h"
+#include "AccessGroups.h"
 #include "BoundaryRules.h"
 #include "RampGeometry.h"
 #include "../ContourSolver.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <functional>
 #include <ostream>
@@ -11,6 +13,14 @@
 
 namespace NewGenerator
 {
+namespace
+{
+bool WalkableTreadFlat(const RampFrame& frame)
+{
+    return !frame.wing && !frame.slope && (!frame.tile || frame.terrain==11 || frame.terrain==12);
+}
+}
+
 LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const RampPlacement> ramps)
     : domain_(domain),neighbors_(static_cast<std::size_t>(domain.Extent())*domain.Extent()),
       crossings_(neighbors_.size(),-1)
@@ -38,7 +48,7 @@ LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const RampPlace
         const auto& shape=*ramp.shape;
         for (int i=1; i<*length && !shape.walk.empty(); ++i) {
             const auto frame=std::ranges::find(shape.frames,shape.walk[i],&RampFrame::offset);
-            if (frame!=shape.frames.end() && !frame->tile && !frame->slope)
+            if (frame!=shape.frames.end() && WalkableTreadFlat(*frame))
                 connect(ramp.origin+frame->offset,ramp.datum+frame->elevation,i);
         }
         connect(ramp.origin+shape.lowerLanding,ramp.datum,*length);
@@ -51,7 +61,7 @@ LocalWalkGraph::LocalWalkGraph(const HeightField& ground,const CurveRegionValues
     guides_.emplace(Guides{ground,wet,{}});
     for (const auto& ramp : ramps)
         guides_->frames.AddSections(ramp.origin,ramp.shape->frames,[&](const RampFrame& f) {
-            return !f.tile && !f.slope ? ramp.datum+f.elevation : MapDomain::Outside;
+            return WalkableTreadFlat(f) ? ramp.datum+f.elevation : MapDomain::Outside;
         });
 }
 
@@ -76,13 +86,30 @@ void LocalWalkGraph::Attach(const WaterBridgePlacement& bridge)
         [&](const CliffFrame& f) { return FrameLevel(f,bridge.datum); });
 }
 
-LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps)
+LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
+    std::span<const std::uint8_t> slopes)
     : LocalWalkGraph(domain,ramps)
 {
     actual_.resize(Size(),MapDomain::Outside);
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point at{x,y};
-        if (domain.Contains(at)) SetLevel(at,walkable[Index(at)]);
+        if (!domain.Contains(at)) continue;
+        const int i=Index(at);
+        if (slopes.empty() || !slopes[i]) SetLevel(at,walkable[i]);
+        else if (domain.InsideLocalSize(at,walkable[i],slopes[i])) actual_[i]=walkable[i];
+    }
+    if (slopes.empty()) return;
+    for (int i=0; i<static_cast<int>(Size()); ++i) if (slopes[i]) {
+        for (int d=0; d<4; ++d) {
+            const int j=neighbors_[i][d];
+            if (j<0) continue;
+            neighbors_[i][d]=neighbors_[j][d^2]=-1;
+            if (actual_[i]!=MapDomain::Outside && actual_[j]!=MapDomain::Outside &&
+                RampEdge(actual_[i],slopes[i],d)==RampEdge(actual_[j],slopes[j],d^2)) {
+                AddLink(i,{j,1,actual_[i],actual_[j]});
+                AddLink(j,{i,1,actual_[j],actual_[i]});
+            }
+        }
     }
 }
 
@@ -95,6 +122,7 @@ LocalWalkGraph::LocalWalkGraph(const MapDomain& domain,std::span<const Contact> 
         if (!domain.Contains(p)) continue;
         const int i=Index(p);
         const auto a=surface[i];
+        if (a.sourceOnly) reciprocal_=false;
         if (!domain.InsideLocalSize(p,a.level,a.slope)) continue;
         actual_[i]=a.level;
         for (int dir=0; dir<4; ++dir) {
@@ -236,6 +264,113 @@ int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point
     return -1;
 }
 
+WalkRegions::WalkRegions(const MapDomain& map)
+    : extent_(map.Extent()),side_(static_cast<int>(std::ceil(std::sqrt(extent_)))),
+      stride_((extent_+side_-1)/side_),local_(extent_*extent_,-1),parent_(local_.size()),sectors_(stride_*stride_)
+{
+    // Balance the area rebuilt per change against the number of sectors.
+    std::iota(parent_.begin(),parent_.end(),0);
+}
+
+void WalkRegions::Invalidate(Point at)
+{
+    if (at.x<0 || at.y<0 || at.x>=extent_ || at.y>=extent_) return;
+    sectors_[SectorOf(at)].dirty=pending_=true;
+}
+
+std::size_t WalkRegions::Refresh(const MapDomain& map,std::span<const int> regions,const std::vector<bool>& occupied)
+{
+    if (regions.size()!=local_.size() || occupied.size()!=local_.size())
+        throw std::logic_error("inconsistent planning region extent");
+    return Update(map,[&](int i){return occupied[i] ? MapDomain::Outside : regions[i];},
+        [&](Point at,int,const auto& emit) {
+            for (auto direction : Direction) {
+                const auto p=at+direction;
+                if (map.Contains(p)) emit(LocalWalkGraph::Step{static_cast<int>(map.Index(p))});
+            }
+        });
+}
+
+std::size_t WalkRegions::Refresh(const LocalWalkGraph& walk)
+{
+    if (!walk.reciprocal_) throw std::logic_error("directed walk cannot use undirected regions");
+    return Update(walk.Domain(),[&](int i){return walk.Level(i);},[&](Point,int i,const auto& emit) {
+        walk.VisitSteps(i,[&](auto step){emit(step); return false;});
+    });
+}
+
+template<class Read,class Visit>
+std::size_t WalkRegions::Update(const MapDomain& map,Read read,Visit visit)
+{
+    if (map.Extent()!=extent_) throw std::logic_error("inconsistent walk extent");
+    if (!pending_) return 0;
+    // A deletion can split the old forest. Only representatives that
+    // participated in a cross-sector union have parents to reset.
+    for (const auto& sector : sectors_) for (const auto& [a,b] : sector.joins) {
+        parent_[a]=a;
+        parent_[b]=b;
+    }
+    std::size_t rebuilt=0;
+    for (int id=0;id<static_cast<int>(sectors_.size());++id) {
+        auto& sector=sectors_[id];
+        if (!sector.dirty) continue;
+        ++rebuilt;
+        sector.relink=true;
+        sector.exits.clear();
+        const int x0=(id%stride_)*side_,y0=(id/stride_)*side_;
+        for (int y=y0;y<std::min(y0+side_,extent_);++y)
+            for (int x=x0;x<std::min(x0+side_,extent_);++x) {
+                const Point at{x,y};
+                if (!map.Contains(at)) continue;
+                const int i=static_cast<int>(map.Index(at));
+                const int value=read(i);
+                local_[i]=value==MapDomain::Outside ? -1 : i;
+                visit(at,i,[&](LocalWalkGraph::Step step) {
+                    const int j=step.peer;
+                    const int other=SectorOf({j%extent_,j/extent_});
+                    if (other!=id) {
+                        // The lower numbered sector owns the seam. Mark it
+                        // even when this endpoint just became unwalkable.
+                        // Ramp links can skip several intervening sectors.
+                        if (other<id) sectors_[other].relink=true;
+                        else sector.exits.emplace_back(i,step);
+                    } else if (j<i && local_[i]>=0 && local_[j]>=0 && step.Open(value,read(j))) {
+                        local_[ComponentRoot(local_,i)]=ComponentRoot(local_,j);
+                    }
+                });
+            }
+        sector.dirty=false;
+    }
+    for (auto& sector : sectors_) {
+        if (sector.relink) {
+            sector.joins.clear();
+            for (const auto& [i,step] : sector.exits) {
+                const int j=step.peer;
+                if (local_[i]<0 || local_[j]<0 || !step.Open(read(i),read(j))) continue;
+                const auto pair=std::pair{ComponentRoot(local_,i),ComponentRoot(local_,j)};
+                if (sector.joins.empty() || sector.joins.back()!=pair) sector.joins.push_back(pair);
+            }
+            sector.relink=false;
+        }
+        for (const auto& [a,b] : sector.joins)
+            parent_[ComponentRoot(parent_,a)]=ComponentRoot(parent_,b);
+    }
+    pending_=false;
+    return rebuilt;
+}
+
+bool WalkRegions::Connected(Point first,Point last)
+{
+    if (pending_) throw std::logic_error("unrefreshed walk regions");
+    const auto label=[&](Point at) {
+        if (at.x<0 || at.y<0 || at.x>=extent_ || at.y>=extent_) return -1;
+        const int i=at.y*extent_+at.x;
+        return local_[i]<0 ? -1 : ComponentRoot(parent_,ComponentRoot(local_,i));
+    };
+    const int a=label(first);
+    return a>=0 && a==label(last);
+}
+
 WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionValues& wet,const TerrainDraft& fixed,
     std::span<const RampPlacement> ramps,
     std::span<const WaterBridgePlacement> bridges)
@@ -243,13 +378,20 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
 {
     if (bridges.empty() && fixed.walkLandings.empty()) return;
     auto& graph=graph_.emplace(ground,wet,ramps);
+    std::set<Point> trailShelves;
+    for (const auto& ramp : ramps) if (ramp.shape->passage)
+        for (const auto& f : ramp.shape->frames) if (f.tile && WalkableTreadFlat(f))
+            trailShelves.insert(ramp.origin+f.offset);
+    if (std::ranges::any_of(fixed.walkLandings,[](const auto& end){return end.destination.has_value();}))
+        regions_.emplace(ground);
     for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
         const Point at{x,y};
         if (!ground.Contains(at)) continue;
         const auto index=graph.Index(at);
         if (!fixed.keyFrames[index]) continue;
         const auto& cell=fixed.cells[index];
-        const int level=(!cell.tile && !cell.slope) || ((fixed.supportsShoreApron[index] || !fixed.boundaryFrames[index]) && fixed.walkableFrames[index])
+        const int level=(!cell.slope && (!cell.tile || trailShelves.contains(at))) ||
+            ((fixed.supportsShoreApron[index] || !fixed.boundaryFrames[index]) && fixed.walkableFrames[index])
             ? cell.elevation : MapDomain::Outside;
         graph.ApplyPavingContact(at,level);
     }
@@ -280,10 +422,12 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
         if (next==graph.Level(index)) continue;
         previous.emplace(at,graph.Level(index));
         graph.ApplyPavingContact(at,next);
+        if (regions_) regions_->Invalidate(at);
     }
+    if (regions_ && !previous.empty()) regions_->Refresh(graph);
     if (!previous.empty()) for (const auto& [at,level,destination] : fixed_.walkLandings) {
         if (graph.Level(graph.Index(at))==level && (!destination
-            || graph.Measure(at,*destination).status==LocalWalkGraph::Status::Reached)) continue;
+            || regions_->Connected(at,*destination))) continue;
         Undo(previous);
         previous.clear();
         return WalkRejection{at,destination.value_or(at),"blocked landing"};
@@ -303,7 +447,10 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
 
 void WalkConnectivity::Undo(const Changes& previous)
 {
-    for (const auto& [at,level] : previous) graph_->ApplyPavingContact(at,level);
+    for (const auto& [at,level] : previous) {
+        graph_->ApplyPavingContact(at,level);
+        if (regions_) regions_->Invalidate(at);
+    }
 }
 
 void WalkConnectivity::Report(std::ostream& output) const
@@ -347,7 +494,8 @@ LocalWalkGraph::Regions LocalWalkGraph::Components() const
 }
 
 ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
-    std::span<const MainCliffAccess> targets,const std::filesystem::path& stages)
+    std::span<const MainCliffAccess> targets,const std::filesystem::path& stages,
+    std::span<const std::uint8_t> slopes)
 {
     // Count walkable flats only. Sloping treads contribute connections.
     const auto& domain=graph.Domain();
@@ -358,15 +506,22 @@ ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
         links.exceptions(std::ios::failbit|std::ios::badbit);
         regions.open(stages/"walk-regions.tsv");
         links.open(stages/"walking-connectivity.tsv");
-        regions << "component\tflat-cells\tx\ty\tlevel\n";
+        regions << "component\tflat-cells\tx\ty\tlevel" << (slopes.empty() ? "\n" : "\tslope-cells\n");
         links << "contour\tupper-x\tupper-y\tlower-x\tlower-y\tupper-component\tlower-component\tstatus\n";
     }
     const auto [label,flats]=graph.Components();
-    for (const auto& [at,count] : flats) {
+    std::vector<std::size_t> graded(flats.size()+1);
+    for (std::size_t i=0; i<slopes.size(); ++i) if (slopes[i]) ++graded[label[i]];
+    for (const auto& [at,total] : flats) {
+        const auto count=total-graded[label[at]];
         ++result.components;
         if (count>=MinimumConnectedRegionArea) ++result.majorComponents;
-        if (regions.is_open()) regions << label[at] << '\t' << count << '\t'
-            << at%domain.Extent() << '\t' << at/domain.Extent() << '\t' << graph.Level(at) << '\n';
+        if (regions.is_open()) {
+            regions << label[at] << '\t' << count << '\t'
+                << at%domain.Extent() << '\t' << at/domain.Extent() << '\t' << graph.Level(at);
+            if (!slopes.empty()) regions << '\t' << graded[label[at]];
+            regions << '\n';
+        }
     }
     for (const auto& link : targets) {
         const auto a=label[graph.Index(link.upper)],b=label[graph.Index(link.lower)];

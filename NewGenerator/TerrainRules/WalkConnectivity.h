@@ -29,7 +29,8 @@ public:
     };
 
     LocalWalkGraph(const HeightField& ground,const CurveRegionValues& wet,std::span<const RampPlacement> ramps);
-    LocalWalkGraph(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps);
+    LocalWalkGraph(const MapDomain& domain,std::span<const int> walkable,std::span<const RampPlacement> ramps,
+        std::span<const std::uint8_t> slopes={});
 
     // Actual surface contacts are checked on their shared edge. A source
     // may leave a structure without opening it to traffic from the ground.
@@ -79,6 +80,7 @@ public:
 
 private:
     friend class WalkConnectivity;
+    friend class WalkRegions;
     struct Guides {
         HeightField land;
         CurveRegionValues water;
@@ -100,7 +102,7 @@ private:
     struct Link { Step step; int next; };
     std::vector<int> crossings_;
     std::vector<Link> links_;
-    bool gridMetric_=true;
+    bool gridMetric_=true,reciprocal_=true;
     void AddLink(int at,Step step) {
         links_.push_back({step,crossings_[at]});
         crossings_[at]=int(links_.size())-1;
@@ -110,12 +112,39 @@ private:
     std::uint32_t traversal_=0;
 };
 
+// Exact connectivity for an undirected walk with fixed step topology.
+// Only component labels and links survive a refresh. Planning supplies
+// dry-region ids, paving supplies the post-lock walk contacts.
+class WalkRegions {
+public:
+    explicit WalkRegions(const MapDomain& map);
+    void Invalidate(Point at);
+    std::size_t Refresh(const MapDomain& map,std::span<const int> regions,const std::vector<bool>& occupied);
+    std::size_t Refresh(const LocalWalkGraph& walk);
+    bool Connected(Point first,Point last);
+
+private:
+    struct Sector {
+        bool dirty=true,relink=true;
+        std::vector<std::pair<int,LocalWalkGraph::Step>> exits;
+        std::vector<std::pair<int,int>> joins;
+    };
+    int extent_,side_,stride_;
+    std::vector<int> local_,parent_;
+    std::vector<Sector> sectors_;
+    bool pending_=true;
+    int SectorOf(Point at) const { return (at.y/side_)*stride_+at.x/side_; }
+    template<class Read,class Visit>
+    std::size_t Update(const MapDomain& map,Read read,Visit visit);
+};
+
 struct ConnectivityReport {
     std::size_t components=0, majorComponents=0, disconnected=0, unavailable=0;
 };
 
 ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
-    std::span<const MainCliffAccess> targets,const std::filesystem::path& stages);
+    std::span<const MainCliffAccess> targets,const std::filesystem::path& stages,
+    std::span<const std::uint8_t> slopes={});
 
 // Fixed structures may require a landing or a route, never a chosen walk trace.
 class WalkConnectivity {
@@ -134,6 +163,7 @@ public:
 
 private:
     std::optional<LocalWalkGraph> graph_;
+    std::optional<WalkRegions> regions_;
     const TerrainDraft& fixed_;
     std::vector<WaterBridgeRoute> bridgeRoutes_;
     std::vector<WalkRejection> bridgeIssuesAtStart_;

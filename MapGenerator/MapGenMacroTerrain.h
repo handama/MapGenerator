@@ -204,10 +204,39 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
     return {};
 }
 
+enum class ReachStarts { Disjoint, All };
+
+// The descending scan probes every standard span between two failures.
+// Only failures can be skipped: accepted spans still need ordered extension,
+// their actual residual and exact endpoints. Record one row per start in
+// the original guide, and compare each splice directly with that guide.
+struct RejectedWindows {
+    struct Row { std::size_t shortest=0,longest=0; };
+    std::vector<Point> points;
+    std::vector<Row> rows;
+    bool closed=false,guide=false;
+
+    // Prefix subtraction must give the same moments even if a splice
+    // shifted this window in the suffix. In quarter-cell coordinates and
+    // half-unit masses, every term is dyadic. 4*n*d^3 bounds even the
+    // absolute sum of the two cubic terms in scaled integer units.
+    static bool Exact(const std::vector<Point>& smooth)
+    {
+        double d=1;
+        for (auto [x,y] : smooth) {
+            const auto u=4*(x-smooth[0].first),v=4*(y-smooth[0].second);
+            if (std::trunc(u)!=u || std::trunc(v)!=v) return false;
+            d=(std::max)({d,std::abs(u),std::abs(v)});
+        }
+        return 4.*smooth.size()*d*d*d < std::ldexp(1.,std::numeric_limits<double>::digits-1);
+    }
+};
+
 // Closed chains repeat their first point at the end. Returned indices are
 // in input order and may cross that seam.
 inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::size_t verifiedThrough=0,
-    bool stopAtFirst=false,bool guide=false)
+    bool stopAtFirst=false,bool guide=false,ReachStarts starts=ReachStarts::Disjoint,
+    RejectedWindows* history=nullptr)
 {
     constexpr std::size_t detailedWindow=48, longWindow=200, longStride=6;
     std::vector<Reach> reaches;
@@ -267,6 +296,31 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         moments[i+1]=moments[i];
         moments[i+1].Append(smooth[i],smooth.front(),masses[i]);
     }
+    bool unit=history && !verifiedThrough && !stopAtFirst;
+    if (unit) for (std::size_t i=0; i<=sampleCount; ++i) {
+        if (stations[i]!=static_cast<double>(i)) { unit=false; break; }
+    }
+    bool record=false;
+    std::size_t prefix=0,suffix=0;
+    if (unit && (!closed || path.front()==path.back())
+        && RejectedWindows::Exact(smooth)) {
+        const auto n=sampleCount+(closed ? 0 : 1);
+        if (history->rows.empty()) {
+            record=true;
+            history->closed=closed;
+            history->guide=guide;
+            history->points.assign(smooth.begin(),smooth.begin()+n);
+            history->rows.resize(sampleCount);
+        } else if (closed==history->closed && guide==history->guide && smooth.front()==history->points.front()) {
+            const auto& old=history->points;
+            const auto common=(std::min)(n,old.size());
+            // For open guides the first and last samples carry half
+            // mass. Match them only to the corresponding endpoint.
+            const auto limit=common-(closed ? 0 : 1);
+            while (prefix<limit && smooth[prefix]==old[prefix]) ++prefix;
+            while (suffix<limit && smooth[n-1-suffix]==old[old.size()-1-suffix]) ++suffix;
+        }
+    }
     const auto simple=[&](std::size_t first,std::size_t end) -> std::optional<SimpleFit> {
         const double chord=Distance(smooth[first],smooth[end]);
         if (chord<20) return {};
@@ -285,20 +339,56 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         const auto station=stations[i];
         if (stations[endLimit]-station<MaximumSimpleReach) break;
         std::optional<SimpleFit> fit;
-        const auto endAt=[&](double length) {
-            return static_cast<std::size_t>(std::upper_bound(stations.begin()+i,stations.begin()+endLimit+1,
+        const auto endAt=[&](double length,std::size_t through) {
+            return static_cast<std::size_t>(std::upper_bound(stations.begin()+i,stations.begin()+through+1,
                 station+length)-stations.begin()-1);
         };
-        std::size_t end=endAt(longWindow);
+        RejectedWindows::Row prior;
+        if (i<prefix) {
+            prior=history->rows[i];
+            prior.longest=(std::min)(prior.longest,prefix-1-i);
+        }
+        if (suffix && i+suffix>=sampleCount+(closed ? 0 : 1)) {
+            const auto row=history->rows[history->rows.size()-(sampleCount-i)];
+            // Closed windows may continue through the matching prefix.
+            const auto through=sampleCount-i+(closed ? prefix : 1)-1;
+            if ((std::min)(row.longest,through)>prior.longest) {
+                prior=row;
+                prior.longest=(std::min)(prior.longest,through);
+            }
+        }
+        std::size_t end=unit ? (std::min)(i+longWindow,endLimit) : endAt(longWindow,endLimit);
         // Start at long spans. A 100-cell bank can pass the longer limit
         // even when every shorter window through its bends fails the fit.
         while (true) {
             if (stations[end]<changedSince) break;
-            fit=simple(i,end);
-            if (fit || stations[end-1]-station<MaximumSimpleReach) break;
+            auto span=end-i;
+            // The first window on a short tail can have an arbitrary
+            // length. Reuse the descending run only at a standard span.
+            if (span>=prior.shortest && span<=prior.longest &&
+                (span<=detailedWindow || span==longWindow || (span-detailedWindow)%longStride==0)) {
+                end=i+prior.shortest;
+            } else {
+                fit=simple(i,end);
+                if (fit) break;
+                if (record) {
+                    auto& row=history->rows[i];
+                    row.shortest=span;
+                    if (!row.longest) row.longest=span;
+                }
+            }
+            if (stations[end-1]-station<MaximumSimpleReach) break;
+            if (unit) {
+                span=end-i;
+                end=span>detailedWindow ? i+detailedWindow+(span-detailedWindow-1)/longStride*longStride : end-1;
+                continue;
+            }
             const double length=stations[end]-station;
             const auto stride=(std::max)(0.,std::floor((length-detailedWindow-1e-8)/longStride));
-            end=length>detailedWindow ? endAt(detailedWindow+stride*longStride) : end-1;
+            // At a stride boundary, subtraction may round above the
+            // threshold while addition rounds back to this same station.
+            // The current endpoint has already failed. Exclude it.
+            end=length>detailedWindow ? endAt(detailedWindow+stride*longStride,end-1) : end-1;
         }
         if (!fit) { ++i; continue; }
         if (stopAtFirst) {
@@ -313,7 +403,9 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         }
         reaches.push_back({source[i],(std::min)(source[end]+1,path.size()-1+(closed ? path.size()-1 : 0)),
             fit->length,fit->circular,smooth[i],smooth[end],fit->residual,fit->tolerance});
-        i=end;
+        // A report needs distinct examples. A local edit needs every
+        // violating start, including ones hidden behind an earlier fit.
+        i=starts==ReachStarts::All ? i+1 : end;
     }
     return reaches;
 }

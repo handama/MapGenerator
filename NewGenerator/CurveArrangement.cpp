@@ -29,9 +29,11 @@ CurveArrangement::Id CurveArrangement::Add(RimEdge edge)
 }
 
 CurveArrangement::CurveArrangement(const MapDomain& domain,std::span<const Contour> curves,
-    std::span<const FixedSeam> seams)
+    std::span<const FixedSeam> seams,const std::vector<bool>& perimeterPins,
+    std::set<Point> landmarks) : landmarks_(std::move(landmarks))
 {
     for (const auto& curve : curves) {
+        kinds_.push_back(!curve.closed ? Kind::Open : IsDiscardableClosedLoop(curve) ? Kind::Optional : Kind::Ring);
         auto& path=paths_.emplace_back();
         path.reserve(curve.Edges().size());
         for (auto e : curve.Edges()) {
@@ -56,8 +58,13 @@ CurveArrangement::CurveArrangement(const MapDomain& domain,std::span<const Conto
         sides_[h].fixed=sides_[Twin(h)].fixed=true;
         fixed.push_back(h);
     }
-    for (const auto& border : MapRims(domain)) for (auto e : border.Edges()) Add(e);
+    for (const auto& border : MapRims(domain)) for (auto e : border.Edges()) {
+        const auto h=Add(e);
+        if (!perimeterPins.empty() && perimeterPins.at(domain.Index(e.high)))
+            sides_[h].heldBorder=sides_[Twin(h)].heldBorder=true;
+    }
     Close();
+    IndexWitnesses(domain);
     for (Id i=0; i<curves.size(); ++i) {
         const auto& curve=curves[i];
         const auto& rule=ProfileFor(curve);
@@ -184,14 +191,166 @@ SpaceConflict CurveArrangement::CheckEnclosures(const CurveArrangement& before,s
     };
     const auto actual=relations(*this),original=relations(before);
     for (const auto& [holes,surrounding] : original) {
+        const auto sharesParent=[&](const auto& owners) {
+            return (surrounding.empty() && owners.empty()) ||
+                std::ranges::any_of(surrounding,[&](Owner side){return owners.contains(side);});
+        };
         const auto it=actual.find(holes);
-        if (it!=actual.end() && ((surrounding.empty() && it->second.empty()) ||
-            std::ranges::any_of(surrounding,[&](Owner side){return it->second.contains(side);}))) continue;
-        const auto& path=before.Path(holes.begin()->first);
+        if (it!=actual.end() && sharesParent(it->second)) continue;
+        // The set of sibling holes can split in two. Point at a hole
+        // that left the old parent, even if a surviving sibling has a
+        // smaller index. Keep the stricter group test above.
+        const auto moved=std::ranges::find_if(holes,[&](Owner hole) {
+            return std::ranges::none_of(actual,[&](const auto& region) {
+                return region.first.contains(hole) && sharesParent(region.second);
+            });
+        });
+        const auto& path=before.Path((moved==holes.end() ? holes.begin() : moved)->first);
         return {before.Edge(path.front()).Start(),"inner cycle changed enclosing face"};
     }
     for (const auto& [holes,surrounding] : actual) if (!original.contains(holes))
         return {Edge(Path(holes.begin()->first).front()).Start(),"new inner cycle on enclosing face"};
+    return {};
+}
+
+// A native projection may change every sample and slide an exposed end.
+// The graph after confirmation has a stronger contract than a planning
+// edit. Its fixed seams, port rotations and named sides have to survive.
+SpaceConflict CurveArrangement::CheckPaving(const CurveArrangement& before) const
+{
+    if (paths_.size()!=before.paths_.size()) return {{},"paving changed curve count"};
+    if (auto why=CheckSides()) return why;
+    if (auto why=CheckEnclosures(before,{})) return why;
+
+    std::vector<bool> removed(paths_.size());
+    for (Id i=0; i<paths_.size(); ++i) {
+        if (Path(i).empty() && before.Path(i).empty()) continue;
+        if (before.Path(i).empty()) return {Edge(Path(i).front()).Start(),"paving introduced a curve"};
+        const auto point=before.Edge(before.Path(i).front()).Start();
+        if (Path(i).empty()) {
+            if (before.kinds_[i]!=Kind::Optional) return {point,"paving lost a required curve"};
+            removed[i]=true;
+        } else if ((kinds_[i]==Kind::Open)!=(before.kinds_[i]==Kind::Open))
+            return {point,"paving changed open ends"};
+    }
+
+    // Ordinary sides are named by guide and direction. A fixed seam
+    // already has a permanent directed edge, even at a degree-two join.
+    using Dart=std::tuple<Id,bool,RimEdge>;
+    using Rotation=std::vector<Dart>;
+    struct Drawing {
+        std::map<Point,Rotation> joints;
+        Rotation rim;
+        std::map<Dart,Point> tips;
+        std::map<Dart,Id> faces;
+        std::vector<Id> region;
+    };
+    const auto rotate=[](Rotation& turns) {
+        // Every port occurs exactly once, so its minimum fixes a cut.
+        std::rotate(turns.begin(),std::ranges::min_element(turns),turns.end());
+    };
+    const auto describe=[&](const CurveArrangement& graph,Drawing& out) -> SpaceConflict {
+        std::vector<Id> parent(graph.faces_.size());
+        std::iota(parent.begin(),parent.end(),Id{});
+        const auto root=[&](Id i) {
+            while (parent[i]!=i) i=parent[i]=parent[parent[i]];
+            return i;
+        };
+        const auto join=[&](Id a,Id b) {
+            a=root(graph.Half(a).face);
+            b=root(graph.Half(b).face);
+            parent[std::max(a,b)]=std::min(a,b);
+        };
+        std::map<Point,std::map<int,Dart>> stars;
+        const auto bind=[&](Dart tag,Id h,bool endpoint) {
+            const auto e=graph.Edge(h);
+            if (endpoint) stars[e.Start()].emplace(e.outward,tag);
+            out.tips.emplace(tag,e.Start());
+            out.faces.emplace(tag,graph.Half(h).face);
+        };
+        for (Id i=0; i<paths_.size(); ++i) {
+            const auto& path=graph.Path(i);
+            if (path.empty()) continue;
+            if (removed[i]) {
+                for (auto h : path) join(h,Twin(h));
+                continue;
+            }
+            const bool open=graph.kinds_[i]==Kind::Open;
+            bind({i,false,{}},path.front(),open);
+            bind({i,true,{}},Twin(path.back()),open);
+            // A corner kiss between two through bends is not a declared
+            // junction. Separate their two strands in a small disk at
+            // the vertex. Never smooth alternating arms or a fixed port.
+            for (Id j=open ? 1 : 0; j<path.size(); ++j) {
+                const auto a=j ? path[j-1] : path.back(),b=path[j];
+                const bool left=graph.Half(a).next==b,right=graph.Half(Twin(b)).next==Twin(a);
+                if (left && right) continue;
+                const auto at=graph.Edge(a).End();
+                const auto& v=graph.vertices_.at(at);
+                if ((!left && !right) || !v.ends.empty() ||
+                    std::ranges::any_of(v.outgoing,[&](Id h){return h==none || graph.Half(h).fixed;}))
+                    return {at,"ordinary arc crosses or contains an undeclared joint"};
+                join(a,b);
+                join(Twin(a),Twin(b));
+            }
+        }
+        for (Id h=0; h<graph.sides_.size(); ++h)
+            if (graph.Half(h).fixed) bind({none,false,graph.Edge(h)},h,true);
+        for (Id i=0; i<parent.size(); ++i) out.region.push_back(root(i));
+        // Follow the true exterior. Two ends may occupy one border
+        // corner before a slide. The inward fan fixes their order.
+        for (auto first : graph.Region(0).cycles) {
+            auto h=first;
+            do {
+                const auto& side=graph.Half(h);
+                const auto it=stars.find(graph.Edge(h).Start());
+                if (it!=stars.end()) {
+                    const auto d=graph.Edge(Twin(side.previous)).outward;
+                    for (int i=0; i<4; ++i)
+                        if (const auto tip=it->second.find((d+4-i)%4); tip!=it->second.end())
+                            out.rim.push_back(tip->second);
+                    stars.erase(it);
+                }
+                h=side.next;
+            } while (h!=first);
+        }
+        rotate(out.rim);
+        for (const auto& [p,fan] : stars) {
+            auto& turns=out.joints[p];
+            for (const auto& [d,tag] : fan) turns.push_back(tag);
+            rotate(turns);
+        }
+        return {};
+    };
+    Drawing old,next;
+    if (auto why=describe(before,old)) return why;
+    if (auto why=describe(*this,next)) return why;
+    for (const auto& [p,ports] : old.joints) {
+        const auto it=next.joints.find(p);
+        if (it==next.joints.end() || ports!=it->second) return {p,"paving changed fixed port rotation"};
+    }
+    for (const auto& [p,ports] : next.joints)
+        if (!old.joints.contains(p)) return {p,"paving introduced a junction"};
+    if (old.rim!=next.rim) {
+        const auto [a,b]=std::ranges::mismatch(old.rim,next.rim);
+        return {a==old.rim.end() ? next.tips.at(*b) : old.tips.at(*a),"paving changed perimeter port order"};
+    }
+
+    // Face numbers have no meaning across revisions. Enforce a bijection
+    // on the sides of surviving arcs, including all boundary components.
+    std::map<Id,Id> forward,reverse;
+    for (const auto& [tag,f] : old.faces) {
+        const auto it=next.faces.find(tag);
+        if (it==next.faces.end()) return {old.tips.at(tag),"paving lost a directed seam"};
+        const auto g=it->second;
+        const auto a=old.region[f],b=next.region[g];
+        if (forward.emplace(a,b).first->second!=b || reverse.emplace(b,a).first->second!=a)
+            return {old.tips.at(tag),"paving split or merged incident regions"};
+        if (before.Region(f).surface!=Region(g).surface)
+            return {old.tips.at(tag),"paving changed a region label"};
+    }
+    for (const auto& [tag,f] : next.faces)
+        if (!old.faces.contains(tag)) return {next.tips.at(tag),"paving introduced a directed seam"};
     return {};
 }
 
@@ -294,31 +453,78 @@ int CurveArrangement::ContactDistance(Point vertex,const FixtureLayout& layout,c
     return distance;
 }
 
-CurveArrangement::CycleWitnesses CurveArrangement::InnerCycles(
-    std::span<const Contour> guides) const
+void CurveArrangement::IndexWitnesses(const MapDomain& domain)
 {
-    CycleWitnesses result;
-    for (Id i=0; i<guides.size(); ++i) {
-        const auto& loop=guides[i];
-        if (!loop.closed || Path(i).empty() || IsDiscardableClosedLoop(loop)) continue;
-        const bool clockwise=TwiceDirectedArea(loop.Edges())>0;
-        const auto exterior=[&](Id h) {return Half(clockwise ? h : Twin(h)).face;};
-        const auto face=exterior(Path(i).front());
-        if (!face || Region(face).cycles.size()<2 ||
-            !std::ranges::all_of(Path(i),[&](Id h) {return exterior(h)==face;})) continue;
-        // Use a point inside the cycle even when its centroid is outside
-        // a concave return. No classification of terrain is involved.
-        const auto inside=SweptArcSides({},loop.Edges());
-        if (inside.empty()) continue;
-        long long x=0,y=0;
-        for (const auto& [p,side] : inside) { x+=p.x; y+=p.y; }
-        const long long count=inside.size();
-        const auto middle=std::ranges::min_element(inside,{},[&](const auto& entry) {
-            return std::abs(entry.first.x*count-x)+std::abs(entry.first.y*count-y);
-        });
-        result[face].emplace(i,middle->first);
+    witnesses_.resize(paths_.size());
+    struct Witness {
+        Point point;
+        std::set<Id> owners;
+    };
+    std::map<Id,std::vector<Witness>> byFace;
+    for (auto p : landmarks_) if (auto face=Containing(p)) byFace[face].push_back({p,{}});
+
+    // A hole can be a single ring or a chain of ordinary arms joined
+    // by fixed seams. Use the same directed boundary walks as the
+    // enclosure check, and never constrain a contributor by its own hole.
+    // A hole touching its shell at a corner is part of the same
+    // boundary walk. Look for two sectors of one face at a vertex
+    // before skipping a face with only one walk.
+    std::vector<bool> repeated(faces_.size());
+    for (const auto& [point,vertex] : vertices_) {
+        const auto& star=vertex.outgoing;
+        for (std::size_t i=0;i<star.size();++i) if (star[i]!=none)
+            for (std::size_t j=0;j<i;++j) if (star[j]!=none && Half(star[i]).face==Half(star[j]).face)
+                repeated[Half(star[i]).face]=true;
     }
-    return result;
+    for (Id face=1;face<faces_.size();++face) {
+        const auto& region=Region(face);
+        if (region.cycles.size()<2 && !repeated[face]) continue;
+        VisitRings(region,[&](std::span<const Id> ring,int area) {
+            if (area<=0) return;
+            std::vector<RimEdge> edges;
+            std::set<Id> owners;
+            bool required=false;
+            for (auto h : ring) {
+                edges.push_back(Edge(h));
+                for (auto side : {h,Twin(h)}) {
+                    const auto& use=Half(side);
+                    if (use.curve!=none) owners.insert(use.curve);
+                    required|=use.fixed || (use.curve!=none && kinds_[use.curve]!=Kind::Optional);
+                }
+            }
+            if (!required) return;
+            // Find the cell nearest the centroid without materializing
+            // the interior. The centroid itself can be outside a bend.
+            std::vector<Contour> boundary;
+            boundary.emplace_back(0,true,std::move(edges));
+            const auto spans=MapInterior(domain,boundary);
+            if (spans.empty()) return;
+            long long count=0,x=0,y=0;
+            for (auto span : spans) {
+                const long long n=span.past-span.first;
+                count+=n;
+                x+=n*(span.first+span.past-1)/2;
+                y+=n*span.y;
+            }
+            const int nearest=int((x+(count-1)/2)/count);
+            std::pair<long long,Point> best{std::numeric_limits<long long>::max(),{}};
+            for (auto span : spans) {
+                const Point p{std::clamp(nearest,span.first,span.past-1),span.y};
+                best=std::min(best,std::pair{std::abs(p.x*count-x)+std::abs(p.y*count-y),p});
+            }
+            byFace[face].push_back({best.second,std::move(owners)});
+        });
+    }
+    if (byFace.empty()) return;
+    for (Id i=0;i<paths_.size();++i) {
+        std::set<Id> incident;
+        for (auto h : Path(i)) for (auto side : {h,Twin(h)}) {
+            const auto face=Half(side).face;
+            if (byFace.contains(face)) incident.insert(face);
+        }
+        for (auto face : incident) for (const auto& w : byFace.at(face))
+            if (!w.owners.contains(i)) witnesses_[i].push_back(w.point);
+    }
 }
 
 bool CurveArrangement::OnPerimeter(Point vertex) const
@@ -344,7 +550,7 @@ std::map<Point,RimEdge> CurveArrangement::BorderMoves(Point origin,Id curve,Id f
     while (!pending.empty()) {
         const auto h=pending.front();
         pending.pop_front();
-        if (Half(h).fixed) continue;
+        if (Half(h).fixed || Half(h).heldBorder) continue;
         const auto e=Edge(h);
         const auto p=e.End();
         const auto& rays=vertices_.at(p).outgoing;
@@ -592,8 +798,26 @@ std::vector<CurveArrangement::Bend> CurveArrangement::SeparateTouches(
     std::vector<Bend> edits;
     std::set<Point> changed;
     for (const auto& [point,vertex] : vertices_) {
-        if (vertex.ends.empty() || std::ranges::find(vertex.outgoing,none)!=vertex.outgoing.end()) continue;
-        for (auto ray : vertex.outgoing) {
+        if (std::ranges::find(vertex.outgoing,none)!=vertex.outgoing.end()) continue;
+        // Two through bends can meet at a single vertex without an
+        // endpoint. Resolve the touch before taking the face baseline.
+        // Never splice different owners or split a self-touch here.
+        const bool interior=vertex.ends.empty();
+        const auto owner=[&](Id h) { return Half(h).curve!=none ? Half(h).curve : Half(Twin(h)).curve; };
+        auto rays=vertex.outgoing;
+        if (interior) {
+            if (std::ranges::any_of(rays,[&](Id h) {
+                const bool forward=Half(h).curve!=none,backward=Half(Twin(h)).curve!=none;
+                return Half(h).fixed || forward==backward;
+            })) continue;
+            // Keep an independent inner ring intact when the surrounding
+            // open arc can yield the same corner.
+            std::ranges::stable_partition(rays,[&](Id h) {
+                const auto& path=Path(owner(h));
+                return Edge(path.front()).Start()!=Edge(path.back()).End();
+            });
+        }
+        for (auto ray : rays) {
             auto a=Twin(ray),b=Half(a).next;
             const auto& middle=Region(Half(a).face);
             if (!middle.surface || middle.disputed) continue;
@@ -606,6 +830,10 @@ std::vector<CurveArrangement::Bend> CurveArrangement::SeparateTouches(
                 b=Twin(b);
             }
             if (Half(a).curve==none || Half(b).curve==none || Half(a).fixed || Half(b).fixed) continue;
+            if (interior) {
+                const auto other=vertex.outgoing[Edge(ray).outward^2];
+                if (Half(a).curve!=Half(b).curve || Half(a).curve==owner(other)) continue;
+            }
             const auto u=Edge(a),v=Edge(b);
             const auto d=u.End()-u.Start(),e=v.End()-v.Start();
             const Point corner=u.Start()+e;

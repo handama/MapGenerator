@@ -95,6 +95,7 @@ struct BridgeSpan {
         return first+(AlongX() ? Point{station,lane} : Point{lane,station});
     }
     std::optional<Point> Overlap(const BridgeSpan& other) const;
+    bool CrowdsApproachView(const MapDomain& domain,const SocketRoom& room) const;
     void Attach(LocalWalkGraph& graph) const;
     std::pair<LocalWalkGraph::Trip,LocalWalkGraph::Trip> Measure(LocalWalkGraph& graph) const;
     auto operator<=>(const BridgeSpan&) const = default;
@@ -125,6 +126,9 @@ struct PathBridge {
     void FitApproaches(const PathCurve& part,const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
         std::span<const Contour> rims,
         const std::vector<bool>& locked,const std::function<bool(const FixedSpace&)>& fits);
+    // The declaration of a selected span includes its movable channel
+    // crossings. A bare BridgeSpan only describes the physical structure.
+    FixedSpace Declaration(const CliffRules& rules,const MapDomain& map,const PathSurface& surface) const;
     bool Direct(int row) const;
     bool FitsSurface(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells) const;
 };
@@ -191,5 +195,5 @@ void CheckLanding(const MapGenRoads::BridgeLanding& landing,const MapDomain& dom
 std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells);
 void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     const PathGraph& paths,const PathBridges& plan,std::span<const RampPlacement> ramps,std::span<const int> walkable,
-    const std::filesystem::path& file,bool requireTravel=true);
+    const std::filesystem::path& file,bool requireTravel=true,std::span<const std::uint8_t> slopes={});
 }

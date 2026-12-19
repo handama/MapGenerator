@@ -107,7 +107,7 @@ def main():
             verify_islands(directory, ini, tiles, ['mixed'], require_ramp=True)
         elif name == 'island':
             island(directory)
-            verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8])
+            verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
         else:
             verify(directory, ini, read, {'fall': 2} if name == 'tiers' else {'transition': 4})
 

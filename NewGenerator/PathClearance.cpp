@@ -769,9 +769,11 @@ static void RetainFaces(CurveFootprints& seams,const MapDomain& map,std::span<co
     const auto root=FindArm(rims,edge,BoundaryProfile::RightLayer);
     if (!root) return; // An internal fixed seam is already covered by its own frame.
     if (map.Contains(edge.high)) ContactArea(seams,*root).push_back(edge.high);
-    auto opposite=*root;
-    opposite.side=BoundaryProfile::LeftLayer;
-    if (map.Contains(edge.Low())) ContactArea(seams,opposite).push_back(edge.Low());
+    if (map.Contains(edge.Low())) {
+        const auto opposite=FindArm(rims,edge,BoundaryProfile::LeftLayer);
+        if (!opposite) throw std::logic_error("fixed seam lost its opposite face");
+        ContactArea(seams,*opposite).push_back(edge.Low());
+    }
 }
 
 static void PublishCurveEdits(HeightField& ground,std::vector<RegionGuide>& regions,std::vector<Contour>& relief,
@@ -1080,12 +1082,11 @@ void PathGraph::ClearJunctions(TerrainPlan& landscape,const RampPlan& plan,const
     const auto original=rims;
     for (auto head : bridgeHeads_) {
         const auto high=FindArm(rims,head,BoundaryProfile::RightLayer);
-        if (!high) throw std::logic_error("declared bridge head has no source arm");
-        auto low=*high;
-        low.side=BoundaryProfile::LeftLayer;
+        const auto low=FindArm(rims,head,BoundaryProfile::LeftLayer);
+        if (!high || !low) throw std::logic_error("declared bridge head has no source arm");
         for (auto face : BridgeSpan::HeadWall(head)) {
             ContactArea(seams,*high).push_back(face.high);
-            ContactArea(seams,low).push_back(face.Low());
+            ContactArea(seams,*low).push_back(face.Low());
         }
     }
     CurveFootprints displacements;
@@ -1302,7 +1303,7 @@ PathBridges PathGraph::PlanElevated(TerrainPlan& landscape,BridgeIslands& island
             throw std::runtime_error("overlapping elevated spans at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
         }
         bridge.fixture=FixtureId{FixtureId::Bridge,result.spans.size()};
-        auto space=span.Declaration(rules,ground,surface);
+        auto space=bridge.Declaration(rules,ground,surface);
         for (const auto& h : bridge.banks) {
             const auto bank=face(h);
             if (unbound.erase(bank) && bank.high!=span.first && bank.high!=span.last)
@@ -1509,7 +1510,7 @@ std::vector<PathPassage> PathGraph::PlanAccess(TerrainPlan& landscape,const Ramp
         auto& part=Part(item.hit.section);
         if (auto* bridge=std::get_if<PathBridge>(&item.piece)) {
             const auto& span=bridge->span;
-            const auto space=span.Declaration(rules,ground,surface);
+            const auto space=bridge->Declaration(rules,ground,surface);
             if (auto p=TransitionConflict(water,space))
                 throw std::runtime_error("bridge conflicts with existing transition at ("+
                     std::to_string(p->x)+","+std::to_string(p->y)+") section "+std::to_string(part.Id()));
@@ -1824,7 +1825,7 @@ void PathGraph::SurveyAccess(MapDomain& ground,const LocalWalkGraph& terrain,con
             report(enter.station,before.length,after.length,compatible ? "accepted" : "neighbor");
             if (!compatible) continue;
             bridge->fixture=FixtureId{FixtureId::Bridge,nextBridge++};
-            ground.fixtures.Set(*bridge->fixture,span.Declaration(rules,ground,surface));
+            ground.fixtures.Set(*bridge->fixture,bridge->Declaration(rules,ground,surface));
             auto& link=spans.spans.emplace_back(std::move(*bridge));
             network.emplace_back(&link);
             baseline=std::move(graph);
@@ -1933,7 +1934,6 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
     ProtectWaterEndpoints(ground,water,locks);
     auto crossings=path.Intersections(path.Sections(),ground,surface,rims);
     auto reliefCount=rims.size()-water.shores.size();
-    std::span<const Contour> originalBanks=landscape.water.shores;
     auto freeMapEnds=MapEnds(rims);
     if (!directory.empty()) SavePathIntersections(directory,crossings);
     std::ofstream rejected;
@@ -1985,10 +1985,9 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         if (NeedsRejoin(changes)) {
             reliefCount=RejoinInsertionEdits(ground,landscape.relief,water,rims,changes,plan.ramps,spans.heads);
             freeMapEnds=MapEnds(rims);
-            originalBanks=water.shores;
         } else if (!water.shores.empty()) {
             // A moved edge changes ownership even when the list of
-            // arcs is unchanged. Only styling needs the old snapshot.
+            // arcs is unchanged. Keep the new region references.
             RejoinBankEdits(ground,water,std::span(rims).subspan(reliefCount));
         }
         if (!directory.empty()) {
@@ -2078,7 +2077,7 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         // around a frame must not also freeze the old bank elevation.
         for (const auto& [id,apron] : WaterPlan::ExposedAprons(ground)) {
             const auto begin=seams.size();
-            BindSeatClearance(ground,water,wet,apron,reliefCount,flat,seams);
+            BindSeatClearance(ground,water,wet,apron,rims,flat,seams);
             for (auto& face : std::span(seams).subspan(begin)) face.fixture=id;
         }
     }
@@ -2116,11 +2115,9 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         if (NeedsRejoin(edit)) {
             RebindRampCuts(priorCuts,rims,edit,plan.ramps,spans.heads);
             reliefCount=RejoinInsertionEdits(ground,std::span(priorCuts).first(reliefCount),water,rims,edit,plan.ramps,spans.heads);
-            originalBanks=water.shores;
         } else if (attached && !edit.moved.empty()) BindRampPorts(priorCuts,rims,plan.ramps,spans.heads);
         if (!water.shores.empty() || !water.junctions.empty()) {
-            for (auto p : flat) locks[ground.Index(p)]=true;
-            AcceptBankEdits(ground,water,std::span(rims).subspan(reliefCount),locks,wet,originalBanks);
+            RejoinBankEdits(ground,water,std::span(rims).subspan(reliefCount));
             BindJunctions(ground,water.junctions,std::span(rims).first(reliefCount),water.shores);
         }
         landscape.relief.assign(std::make_move_iterator(rims.begin()),std::make_move_iterator(rims.begin()+reliefCount));

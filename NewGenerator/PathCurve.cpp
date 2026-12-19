@@ -327,6 +327,7 @@ void PathGraph::RecordPaving(std::span<const PathSection> sections)
 
 PathEnd PathEnd::AtBoundary(const MapDomain& domain,CliffPort socket,const CliffShape& shape,Point origin)
 {
+    if (shape.DirectExit(domain.Bounds(),origin,socket)) return {socket.cell,socket};
     const auto hit=shape.EdgeContact(domain.Bounds(),origin,socket.cell);
     if (!hit) throw std::runtime_error("unconnected path socket at ("+
         std::to_string(socket.cell.x)+","+std::to_string(socket.cell.y)+")");
@@ -471,7 +472,7 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
             continue;
         }
         if (demand.access) continue;
-        if (domain.Contains(Across(end).cell))
+        if (!ExitsMap(domain.Bounds(),end))
             throw std::runtime_error("terminal does not point out of the map at ("+
                 std::to_string(end.cell.x)+","+std::to_string(end.cell.y)+")");
         node=PathEnd::ToBoundary(domain,node.terminal,end.facing,profile.lanes);

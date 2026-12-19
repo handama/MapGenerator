@@ -1,13 +1,16 @@
 #include "GroundBridge.h"
 #include "../MapGenerator/MapGenMacroTerrain.h"
 #include "TerrainRules/BoundaryWindows.h"
-#include "TerrainRules/RampGeometry.h"
+#include "TerrainRules/TrailGrade.h"
 #include <algorithm>
+#include <cmath>
+#include <deque>
 #include <fstream>
 #include <execution>
 #include <exception>
 #include <queue>
 #include <limits>
+#include <numbers>
 
 namespace NewGenerator
 {
@@ -24,6 +27,17 @@ LocalWalkGraph Walking(const TerrainPlan& terrain,const RampPlan& plan,std::span
 int Radius(Point a,Point b) { return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)); }
 Point Times(Point u,int n) { return {u.x*n,u.y*n}; }
 
+constexpr int MinimumDeadLength=13;
+
+// A published trace includes both terminals and both exact half-cell
+// interfaces. Even a native bend cutting across its guide cannot beat
+// the sum of the three distances between these compulsory points.
+double FixedLength(CliffPort a,CliffPort b)
+{
+    const auto norm=[](Point p) { return std::hypot(p.x,p.y); };
+    return .5*(norm(GridStep(a.facing))+norm(InterfacePoint(a)-InterfacePoint(b))+norm(GridStep(b.facing)));
+}
+
 struct Fork {
     Point at,step;
     std::size_t target;
@@ -34,6 +48,36 @@ struct Arm {
     std::vector<Point> points;
     std::optional<Fork> fork;
     std::optional<PathEnd> terminal;
+    bool shelf=false;
+    std::size_t traced=0;
+    double GuideLength() const {
+        double distance=0;
+        for (std::size_t i=1;i<points.size();++i) {
+            const auto d=points[i]-points[i-1];
+            distance+=std::hypot(d.x,d.y);
+        }
+        return distance;
+    }
+};
+
+struct Mate {
+    std::size_t index;
+    int side;
+    CliffPort port;
+};
+struct LandingTurn {
+    Point first,second;
+    bool straight;
+};
+struct Link {
+    Mate mate{};
+    std::pair<int,int> rank{INT_MAX,INT_MAX};
+    Arm arm;
+};
+
+struct Reach {
+    int explored=0,goals=0,terminals=0;
+    double distance=0;
 };
 
 // Distances here describe spacing from other guides and room at a
@@ -53,11 +97,17 @@ class TrailSpace {
     CurveWave wave;
     int extent;
     std::vector<int> edge,road,tip;
+    // Pending fixture mouths should not acquire a competing dead end
+    // while another branch is being planned. These counts never become
+    // terrain reservations or a constraint on walking routes.
+    std::vector<int> pendingTips,pendingRays;
+    std::map<CliffPort,std::vector<LandingTurn>> pendingLeads;
     std::size_t Index(Point p) const { return map.Index(p); }
-    void Mark(std::vector<int>& field,Point p,int radius) {
+    void Mark(std::vector<int>& field,Point p,int radius,bool shelf=false) {
         for (int y=-radius;y<=radius;++y) for (int x=-radius;x<=radius;++x) {
             const auto q=p+Point{x,y};
-            if (map.Contains(q)) field[Index(q)]=std::min(field[Index(q)],Radius(p,q));
+            if (map.Contains(q) && (!shelf || map.Level(q)==map.Level(p)))
+                field[Index(q)]=std::min(field[Index(q)],Radius(p,q));
         }
     }
     bool Free(Point p) const {
@@ -68,6 +118,33 @@ class TrailSpace {
         return Free(p) && edge[Index(p)]>=3 && tip[Index(p)]>tipGap;
     }
     bool Open(Point p) const { return Room(p) && road[Index(p)]>=6; }
+    bool Forward(Point p,Point u,Point v) const {
+        const auto q=p+v;
+        if (u.x*v.x+u.y*v.y<=0 || !Open(q) || map.Level(q)!=map.Level(p)) return false;
+        return !v.x || !v.y || (Room({q.x,p.y}) && Room({p.x,q.y}));
+    }
+    // Only the fixed mouth's actual approach has a prescribed tangent.
+    // Both following steps are transitions in the same graph as the rest
+    // of the arm. They must lead into open, level room on a real heading.
+    std::vector<LandingTurn> Leads(CliffPort port) const {
+        const auto u=GridStep(port.facing);
+        for (int i=1;i<=CliffPortApproach;++i) {
+            const auto p=port.cell+Times(u,i);
+            if (!Free(p) || road[Index(p)]<5 || tip[Index(p)]<=tipGap ||
+                map.Level(p)!=map.Level(port.cell+u)) return {};
+        }
+        const auto at=port.cell+Times(u,CliffPortApproach);
+        std::vector<LandingTurn> options;
+        for (int i=0;i<CliffRules::Trail().directions;++i) {
+            const auto v=GridStep(i);
+            if (!Forward(at,u,v)) continue;
+            for (int j=0;j<CliffRules::Trail().directions;++j) {
+                const auto w=GridStep(j);
+                if (Forward(at+v,v,w)) options.push_back({at+v,at+v+w,v==u && w==u});
+            }
+        }
+        return options;
+    }
     // The playable rectangle is an interior constraint. A final ray
     // may cross its margin to a visible, dry socket on the actual rim.
     std::optional<PathEnd> Outlet(Point p,Point out,int run) const {
@@ -87,25 +164,50 @@ class TrailSpace {
         while (face<8 && GridStep(face)!=out) ++face;
         return PathEnd::ToBoundary(map,q,face,CliffRules::Trail().lanes);
     }
-    std::optional<PathEnd> Stop(Point p,Point out) const {
-        const auto s=p+out;
-        if (!Open(s)) return {};
+    bool StopRoom(Point s) const {
+        if (!Open(s) || pendingTips[Index(s)]) return false;
         if (road[Index(s)]<=stopWalk) {
-            if (walk.Distance(std::array{s},network,stopWalk)>=0) return {};
+            if (walk.Distance(std::array{s},network,stopWalk)>=0) return false;
             // An outlet crosses the playable margin where walking
             // distances are undefined but its pavement is visible.
             for (auto q : network)
                 if (std::abs(q.x-s.x)+std::abs(q.y-s.y)<=tipGap && map.Level(q)==map.Level(s)
-                    && !map.InsideLocalSize(q,map.Level(q))) return {};
+                    && !map.InsideLocalSize(q,map.Level(q))) return false;
         }
+        return true;
+    }
+    std::optional<PathEnd> Stop(Point p,Point out,std::span<const Point> stem={}) const {
+        const auto s=p+out;
+        if (!StopRoom(s)) return {};
         int face=0;
         while (face<8 && GridStep(face)!=out) ++face;
+        // A returning guide has not yet been added to the network. The
+        // stop's footprint must clear every prior station, including lane
+        // cross-sections and both cells touched at a diagonal vertex.
+        std::set<Point> occupied;
+        for (std::size_t i=1;i<stem.size();++i) {
+            const auto a=stem[i-1],b=stem[i];
+            for (const auto offset : rules.CrossSection(BoundaryFamily::Trail,b-a)) {
+                occupied.insert(a+offset);
+                occupied.insert(b+offset);
+            }
+            VisitVertexContacts(a,b,[&](Point at){ occupied.insert(at); });
+        }
         return PathEnd::Stop(map,rules.PathFixtures(),BoundaryFamily::Trail,{s,face^2,CliffPort::Center},
-            [&](Point q){ return Open(q) && !map.fixtures.All().HoldsTier(q) && !map.fixtures.All().landings.contains(q); });
+            [&](Point q){ return !occupied.contains(q) && Open(q) && !map.fixtures.All().HoldsTier(q)
+                && !map.fixtures.All().landings.contains(q); });
     }
-    std::vector<Fork> Forks(std::span<const PathCurve> paths) const {
+    bool ForkRoom(const Fork& f) const {
+        if (!Room(f.at) || !Open(f.Start())) return false;
+        for (int j=1;j<=7;++j) {
+            const auto p=f.at+Times(f.step,j);
+            if (!Room(p) || road[Index(p)]<std::min(j,6)) return false;
+        }
+        return true;
+    }
+    std::vector<Fork> Forks(const PathGraph& paths) const {
         std::vector<Fork> forks;
-        for (const auto& line : paths) {
+        for (const auto& line : paths.Sections()) {
             const auto g=line.Guide();
             const bool highway=line.Profile().family==BoundaryFamily::Highway;
             for (int i=8;i+8<int(g.size());++i) {
@@ -117,18 +219,11 @@ class TrailSpace {
                 bool straight=true;
                 for (int j=-reach;j<=reach;++j) if (g[i+j]!=g[i]+Times(step,j)) straight=false;
                 if (!straight) continue;
-                if (!Room(g[i])) continue;
                 const auto rays=branches.find({line.Profile().family,step});
                 if (rays==branches.end()) continue;
                 for (auto dir : rays->second) {
                     Fork f{g[i],dir,line.Id(),highway};
-                    if (!Open(f.Start())) continue;
-                    bool clear=true;
-                    for (int j=1;j<=7;++j) {
-                        const auto p=f.at+Times(f.step,j);
-                        if (!Room(p) || road[Index(p)]<std::min(j,6)) { clear=false; break; }
-                    }
-                    if (clear) forks.push_back(f);
+                    if (ForkRoom(f) && paths.CanJoinTrail(map,line,i,f.Start(),rules.PathFixtures())) forks.push_back(f);
                 }
             }
         }
@@ -137,7 +232,8 @@ class TrailSpace {
 public:
     TrailSpace(const TerrainPlan& land,const CliffRules& catalog,LocalWalkGraph& walking,std::uint32_t salt,int strength=0)
         : terrain(land),map(land.levels),rules(catalog),walk(walking),seed(salt),wave{strength},extent(map.Extent()),
-          edge(extent*extent,8),road(edge.size(),64),tip(edge.size(),64) {
+          edge(extent*extent,8),road(edge.size(),64),tip(edge.size(),64),
+          pendingTips(edge.size()),pendingRays(edge.size()) {
         for (const auto& fixture : rules.PathFixtures()) if (fixture.ports.size()==3)
             for (const auto& inlet : fixture.ports) {
                 const auto step=GridStep(inlet.seam.facing);
@@ -146,7 +242,10 @@ public:
                 })) continue;
                 for (const auto& port : fixture.ports) if (port.family==BoundaryFamily::Trail) {
                     const auto v=GridStep(port.seam.facing);
-                    if (step.x*v.y!=step.y*v.x) branches[{inlet.family,step}].push_back(v);
+                    if (step.x*v.y!=step.y*v.x) {
+                        auto& options=branches[{inlet.family,step}];
+                        if (std::ranges::find(options,v)==options.end()) options.push_back(v);
+                    }
                 }
             }
         for (const auto& rim : land.Boundaries()) for (auto e : rim.Edges()) {
@@ -156,46 +255,131 @@ public:
         for (auto p : map.fixtures.All().body) Mark(edge,p,3);
     }
     void Restore(const TrailSpace& other) { road=other.road; tip=other.tip; network=other.network; }
-    bool CanBranch(std::span<const PathCurve> paths) const { return !Forks(paths).empty(); }
-    void Remember(const PathCurve& path) {
-        for (auto p : path.Guide()) if (map.Contains(p)) {
+    bool CanBranch(const PathGraph& paths) const { return !Forks(paths).empty(); }
+    void Remember(std::span<const Point> guide,std::span<const PathEnd> ends) {
+        for (auto p : guide) if (map.Contains(p)) {
             Mark(road,p,stopWalk+2);
             network.push_back(p);
         }
-        for (const auto& e : path.Ends()) if (e.IsStop()) Mark(tip,e.terminal,tipGap);
+        for (const auto& e : ends) if (e.IsStop()) Mark(tip,e.terminal,tipGap,true);
     }
-    bool Approach(CliffPort port) const {
-        const auto u=GridStep(port.facing);
-        for (int i=1;i<=5;++i) {
-            const auto p=port.cell+Times(u,i);
-            if (!Free(p) || road[Index(p)]<5 || tip[Index(p)]<=tipGap ||
-                (i>3 && !Open(p)) || map.Level(p)!=map.Level(port.cell+u)) return false;
+    void Remember(const PathCurve& path) { Remember(path.Guide(),path.Ends()); }
+    void Remember(const Arm& arm) {
+        Remember(arm.points,arm.terminal ? std::span{&*arm.terminal,1} : std::span<const PathEnd>{});
+    }
+    bool Approach(CliffPort port) const { return !Leads(port).empty(); }
+    // Check a complete, already chosen arm against the other side's
+    // projected footprint. Do not grow a new guide or move the endpoint.
+    bool Compatible(CliffPort start,const Arm& arm) const {
+        if (arm.traced<CliffPortApproach || !Approach(start)) return false;
+        const auto stem=std::span{arm.points}.first(arm.traced);
+        auto u=GridStep(start.facing);
+        int run=CliffPortApproach-1;
+        for (std::size_t i=CliffPortApproach;i<stem.size();++i) {
+            const auto v=stem[i]-stem[i-1];
+            if (!Forward(stem[i-1],u,v)) return false;
+            run=u==v ? run+1 : 1;
+            u=v;
         }
-        return true;
+        if (arm.fork) return ForkRoom(*arm.fork);
+        if (!arm.terminal) return false;
+        if (arm.terminal->IsStop()) {
+            const auto& stop=*arm.terminal;
+            return StopRoom(stop.terminal) && std::ranges::all_of(stop.fixed->frames,[&](const auto& f) {
+                const auto p=stop.Origin()+f.offset;
+                return !map.Contains(p) || Open(p);
+            });
+        }
+        return Outlet(stem.back(),u,run)==arm.terminal;
+    }
+    bool Straight(CliffPort port) const {
+        return std::ranges::any_of(Leads(port),&LandingTurn::straight);
+    }
+    bool Uncontested(CliffPort port) const {
+        if (!Straight(port)) return false;
+        const auto u=GridStep(port.facing);
+        for (int i=1;i<=CliffPortApproach+2;++i)
+            if (pendingRays[Index(port.cell+Times(u,i))]) return false;
+        const auto end=port.cell+Times(u,CliffPortApproach+2);
+        for (int i=0;i<CliffRules::Trail().directions;++i) {
+            const auto d=GridStep(i);
+            if (Forward(end,u,d) && !pendingRays[Index(end+d)]) return true;
+        }
+        return false;
+    }
+    bool Landing(Point at,int level) const { return Free(at) && map.Level(at)==level; }
+    void Hold(CliffPort port,int change) {
+        const auto u=GridStep(port.facing);
+        if (change>0) {
+            auto options=Leads(port);
+            if (const auto it=std::ranges::find(options,true,&LandingTurn::straight);it!=options.end())
+                options={*it};
+            pendingLeads.emplace(port,std::move(options));
+        }
+        const auto& leads=pendingLeads.at(port);
+        const auto mark=[&](std::vector<int>& field,Point center,int radius) {
+            for (int y=-radius;y<=radius;++y) for (int x=-radius;x<=radius;++x) {
+                const auto p=center+Point{x,y};
+                if (map.Contains(p) && map.Level(p)==map.Level(center)) field[Index(p)]+=change;
+            }
+        };
+        for (int i=1;i<=CliffPortApproach;++i) mark(pendingRays,port.cell+Times(u,i),5);
+        mark(pendingTips,port.cell+u,tipGap);
+        for (auto [first,second,straight] : leads) {
+            mark(pendingRays,first,5);
+            mark(pendingRays,second,5);
+            mark(pendingTips,second,tipGap);
+        }
+        if (change<0) pendingLeads.erase(port);
     }
     // One directional field per growth decision. Sources are the legal
     // outward rays of the existing network or a single preplanned port.
-    Arm Grow(std::span<const PathCurve> paths,int length,int minimum,std::optional<CliffPort> port={},
-        std::optional<Point> avoid={},bool trunk=false) const {
+    Arm Grow(const PathGraph& paths,int length,int minimum,std::optional<CliffPort> port={},
+        std::span<const Point> avoid={},bool trunk=false,Reach* reach=nullptr,
+        std::span<const Mate> mates={},Link* link=nullptr,bool sharedLength=false) const {
         auto forks=Forks(paths);
-        struct Label { int cost=INT_MAX,steps=0,source=-1; Point back{},dir{}; int run=0; };
-        std::vector<Label> labels(edge.size());
-        using Entry=std::pair<int,Point>;
+        // At a fixed mouth a short shelf can only be left in one
+        // direction. Arrivals at the same cell with different headings
+        // have different legal turns and are distinct graph states.
+        struct Label {
+            int cost=INT_MAX,steps=0,source=-1,back=-1;
+            Point at{},dir{},prior{};
+            int run=0;
+            double distance=0;
+            bool early=false;
+        };
+        const int stride=port ? CliffRules::Trail().directions : 1;
+        std::vector<int> slots(edge.size()*stride,-1);
+        std::deque<Label> labels;
+        const auto slot=[&](Point at,int facing) {
+            auto& id=slots[Index(at)*stride+(port ? facing : 0)];
+            if (id<0) { id=int(labels.size()); labels.emplace_back(); }
+            return id;
+        };
+        using Entry=std::tuple<bool,int,Point,int>;
         std::priority_queue<Entry,std::vector<Entry>,std::greater<>> queue;
         const auto start=[&](Point at,Point dir,int index,int cost) {
-            auto& l=labels[Index(at)];
+            const int id=slot(at,port ? port->facing : 0);
+            auto& l=labels[id];
             if (cost>=l.cost) return;
-            l={cost,0,index,at,dir,index>=0 ? 6 : 4};
-            queue.push({cost,at});
+            l={cost,0,index,-1,at,dir,{},index>=0 ? MaximumBoundaryDirectionLength :
+                port ? CliffPortApproach-1 : 4};
+            queue.push({false,cost,at,id});
         };
         std::map<Point,int> joins;
+        std::multimap<Point,std::pair<Mate,LandingTurn>> targets;
         std::vector<Point> prefix;
         if (port) {
             const auto u=GridStep(port->facing);
             if (!Approach(*port)) return {};
-            for (int i=1;i<=5;++i) prefix.push_back(port->cell+Times(u,i));
+            for (int i=1;i<=CliffPortApproach;++i) prefix.push_back(port->cell+Times(u,i));
             start(prefix.back(),u,-1,0);
             for (int i=0;i<int(forks.size());++i) joins.emplace(forks[i].Start(),i);
+            if (link) for (const auto& mate : mates) {
+                const auto target=mate.port;
+                if (map.Level(Across(target).cell)!=map.Level(prefix.back())) continue;
+                for (auto lead : Leads(target)) targets.emplace(lead.second,std::pair{mate,lead});
+            }
         } else if (!trunk) {
             for (int i=0;i<int(forks.size());++i) {
                 const auto& f=forks[i];
@@ -220,83 +404,118 @@ public:
             start(prefix.back(),u,-1,0);
         }
         int best=INT_MIN;
+        bool earlyBest=true;
         Arm arm;
         // Price the complete approach, including the rays of the future
         // junction. A sequence of short alternating diagonals can still
         // be a single long straight line or a circular arc.
-        const auto consider=[&](Point end,int score,Arm candidate) {
-            const int source=labels[Index(end)].source;
+        const auto consider=[&](int end,int score,Arm candidate,const Mate* mate=nullptr,const LandingTurn* lead=nullptr) {
+            const int source=labels[end].source;
+            const bool early=labels[end].early;
             if (candidate.terminal && !candidate.terminal->fixed)
-                for (auto p=candidate.terminal->socket.cell;p!=end;p=p-labels[Index(end)].dir)
+                for (auto p=candidate.terminal->socket.cell;p!=labels[end].at;p=p-labels[end].dir)
                     candidate.points.push_back(p);
-            for (;;) {
-                candidate.points.push_back(end);
-                const auto back=labels[Index(end)].back;
-                if (back==end) break;
-                end=back;
-            }
+            const auto extension=candidate.points.size();
+            for (;end>=0;end=labels[end].back) candidate.points.push_back(labels[end].at);
             if (source>=0) candidate.fork=forks[source];
             else {
                 std::reverse(candidate.points.begin(),candidate.points.end());
                 candidate.points.insert(candidate.points.begin(),prefix.begin(),prefix.end()-1);
             }
+            candidate.traced=candidate.points.size()-extension;
             if (candidate.fork) for (int i=6;i>=0;--i)
                 candidate.points.push_back(candidate.fork->at+Times(candidate.fork->step,i));
+            if (mate) {
+                candidate.points.push_back(lead->first);
+                for (int i=CliffPortApproach;i>=1;--i)
+                    candidate.points.push_back(mate->port.cell+Times(GridStep(mate->port.facing),i));
+            }
+            if (port) for (std::size_t i=0;i<candidate.points.size();++i)
+                for (std::size_t j=0;j+2<i;++j)
+                    if (Radius(candidate.points[i],candidate.points[j])<=CliffRules::Trail().lanes) return;
             if (candidate.points.size()>20) {
                 std::vector<MapGenMacroTerrain::Point> course;
                 course.reserve(candidate.points.size());
                 for (auto p : candidate.points) course.emplace_back(p.x,p.y);
                 if (!MapGenMacroTerrain::Scan(course,false,0,true,true).empty()) return;
             }
-            best=score;
-            arm=std::move(candidate);
+            if (mate) *link=Link{*mate,{int(early)+!lead->straight,score},std::move(candidate)};
+            else {
+                earlyBest=early;
+                best=score;
+                arm=std::move(candidate);
+            }
         };
         // Directional costs are final when a label leaves the queue.
         // Defer the more expensive whole-arm fit until endpoints are
         // ranked. Lower scoring ends cannot change an accepted choice.
-        struct Goal { int score,order; Point point; bool exit; };
+        struct Goal { int score,order,state; bool exit,early,shelf; };
         std::vector<Goal> goals;
         while (!queue.empty()) {
-            const auto [cost,p]=queue.top();
+            const auto [early,cost,p,id]=queue.top();
             queue.pop();
-            const auto& label=labels[Index(p)];
-            if (label.cost!=cost) continue;
-            const int steps=label.steps;
+            const auto& label=labels[id];
+            if (label.cost!=cost || label.early!=early) continue;
+            const int steps=label.steps-(port ? 2 : 0);
             const auto u=label.dir;
+            // A direct link spends the two shares of the arms it
+            // replaces. Count the complete guide at both landings.
+            if (!targets.empty() && steps>=0 && label.steps+2*CliffPortApproach+1<=2*length) {
+                const auto [begin,end]=targets.equal_range(p);
+                for (auto it=begin;it!=end;++it) {
+                    const auto& [mate,lead]=it->second;
+                    if (std::pair{int(early)+!lead.straight,cost}>=link->rank) continue;
+                    const auto v=lead.second-lead.first;
+                    const auto w=lead.first-(mate.port.cell+Times(GridStep(mate.port.facing),CliffPortApproach));
+                    const int tangent=lead.straight ? CliffPortApproach+1 : (v==w ? 2 : 1);
+                    if (u.x*v.x+u.y*v.y>=0 || (u+v==Point{} &&
+                        label.run+tangent>MaximumBoundaryDirectionLength)) continue;
+                    consider(id,cost,{},&mate,&lead);
+                }
+            }
             if (port && steps>=3) if (const auto j=joins.find(p);j!=joins.end()) {
                 const auto& f=forks[j->second];
                 // The seven reserved cells leading into a T are
                 // already a full run. Approach them on a bend.
                 const int score=100000-cost-(f.highway ? 100 : 0)
                     -(u+f.step==Point{} ? 1000*label.run : 0);
-                if (score>best && u.x*f.step.x+u.y*f.step.y<0) {
-                    consider(p,score,Arm{{},f,{}});
+                if ((!early || earlyBest) && score>best && u.x*f.step.x+u.y*f.step.y<0) {
+                    consider(id,score,Arm{{},f,{}});
                 }
             }
-            // The straight landing already contributes four edges.
-            // Count it once toward the length of a served approach.
-            const int approach=port ? int(prefix.size())-1 : 0;
-            if (steps+approach>=minimum && steps<=length && (!avoid || Radius(*avoid,p)>stopWalk)) {
-                const int score=12*steps-cost/2+std::min(36,road[Index(p)])*3
+            // Measure the visible arm in the same units as the final native trace.
+            const double visible=port ? label.distance+prefix.size()-1 : steps;
+            if (reach) {
+                ++reach->explored;
+                reach->distance=std::max(reach->distance,visible);
+            }
+            // A constrained landing can have less than its share of
+            // the approach length. Keep such stops after all full arms
+            // in this same search. They still need the fixed-port bound
+            // and enough length on the independently selected other arm.
+            const bool shelf=visible<minimum;
+            if ((!shelf || (sharedLength && visible+2*std::numbers::sqrt2>MinimumDeadLength-1))
+                && steps<=length && (!early || earlyBest)) {
+                const auto advance=port ? std::hypot(p.x-port->cell.x,p.y-port->cell.y) : steps;
+                const int score=int(12*advance)-cost/2+std::min(36,road[Index(p)])*3
                     +int(CoordinateHash(p.x,p.y,seed)%60);
                 const bool far=!trunk || Radius(p,prefix.front())>=minimum;
                 if (far && score+90>best && road[Index(p)]>tipGap) {
                     // An exit must still reach the rim in the remaining run.
                     const int n=MaximumBoundaryDirectionLength-label.run+1;
                     if (n>0 && !map.Contains(p+Times(u,n)))
-                        goals.push_back({score+90,int(goals.size()),p,true});
+                        goals.push_back({score+90,int(goals.size()),id,true,early,shelf});
                 }
-                if (far && score>best) goals.push_back({score,int(goals.size()),p,false});
+                if (far && score>best) goals.push_back({score,int(goals.size()),id,false,early,shelf});
             }
             if (steps>=(port ? std::max(length,extent/2) : length) || (best>50000 && cost>100000-best)) continue;
             const auto origin=p-Times(u,label.run);
             const int width=wave.RunWidth(origin,CoordinateHash(origin.x,origin.y,seed));
             for (int face=0;face<8;++face) {
                 const auto v=GridStep(face),q=p+v;
-                const int dot=u.x*v.x+u.y*v.y;
-                if (dot<=0 || !Open(q) || map.Level(q)!=map.Level(p)) continue;
-                if (v.x && v.y && (!Room({q.x,p.y}) || !Room({p.x,q.y}))) continue;
-                auto& next=labels[Index(q)];
+                if (!Forward(p,u,v)) continue;
+                const int nextId=slot(q,face);
+                auto& next=labels[nextId];
                 const int run=v==u ? label.run+1 : 1;
                 const int bend=v==u ? 32*std::max(0,run-width) : 3*std::max(0,width-label.run);
                 const int noise=int(CoordinateHash(q.x/width,q.y/width,seed)%9);
@@ -304,30 +523,57 @@ public:
                 // apparently straight staircase. Price that return
                 // until the new tangent has had time to develop.
                 const int backtrack=v!=u && label.run>0 && label.steps>=label.run
-                    && labels[Index(origin)].dir==v ? 8+5*std::max(0,width+1-label.run) : 0;
-                const int rank=cost+8+noise+bend+backtrack+std::max(0,12-road[Index(q)])*2;
-                if (rank>=next.cost) continue;
-                next={rank,steps+1,label.source,p,v,run};
-                queue.push({rank,q});
+                    && label.prior==v ? 8+5*std::max(0,width+1-label.run) : 0;
+                const bool turn=early || (steps<0 && u!=v);
+                const int rank=steps<0 && !turn ? cost : cost+8+noise+bend+backtrack+
+                    std::max(0,12-road[Index(q)])*2+(pendingRays[Index(q)] ? stopWalk : 0);
+                if (next.cost!=INT_MAX && std::pair{turn,rank}>=std::pair{next.early,next.cost}) continue;
+                next={rank,label.steps+1,label.source,id,q,v,v==u ? label.prior : u,run,
+                    label.distance+(v.x && v.y ? std::numbers::sqrt2 : 1.),turn};
+                queue.push({turn,rank,q,nextId});
             }
         }
         const auto lower=[](const Goal& a,const Goal& b) {
+            if (a.shelf!=b.shelf) return a.shelf;
+            if (a.early!=b.early) return a.early;
             return a.score==b.score ? a.order>b.order : a.score<b.score;
         };
+        if (reach) reach->goals=int(goals.size());
         std::make_heap(goals.begin(),goals.end(),lower);
-        while (!goals.empty() && goals.front().score>best) {
+        while (!goals.empty() && (best==INT_MIN ||
+            std::tuple{!goals.front().shelf,!goals.front().early,goals.front().score}>
+                std::tuple{!arm.shelf,!earlyBest,best})) {
             std::pop_heap(goals.begin(),goals.end(),lower);
             const auto goal=goals.back();
             goals.pop_back();
-            const auto& label=labels[Index(goal.point)];
-            auto terminal=goal.exit ? Outlet(goal.point,label.dir,label.run) : Stop(goal.point,label.dir);
-            if (terminal) consider(goal.point,goal.score,Arm{{},{},*terminal});
+            const auto& label=labels[goal.state];
+            const auto finish=[&]() {
+                if (goal.exit) return Outlet(label.at,label.dir,label.run);
+                std::vector<Point> stem;
+                for (int i=goal.state;i>=0;i=labels[i].back) stem.push_back(labels[i].at);
+                if (label.source<0) {
+                    stem.insert(stem.end(),prefix.rbegin()+1,prefix.rend());
+                    std::reverse(stem.begin(),stem.end());
+                } else {
+                    const auto& f=forks[label.source];
+                    for (int i=6;i>=0;--i) stem.push_back(f.at+Times(f.step,i));
+                }
+                return Stop(label.at,label.dir,stem);
+            };
+            auto terminal=finish();
+            if (!terminal) continue;
+            if (port && terminal->IsStop() &&
+                FixedLength(*port,terminal->Mouth())<=MinimumDeadLength-1) continue;
+            if (terminal->IsStop() && !avoid.empty() &&
+                walk.Distance(std::array{terminal->terminal},avoid,stopWalk)>=0) continue;
+            if (reach) ++reach->terminals;
+            consider(goal.state,goal.score,Arm{{},{},*terminal,goal.shelf});
         }
         if (best==INT_MIN) return {};
         return arm;
     }
     std::optional<PathEnd> Head(const Arm& arm) const {
-        return Stop(arm.points.front(),arm.points.front()-arm.points[1]);
+        return Stop(arm.points.front(),arm.points.front()-arm.points[1],arm.points);
     }
 };
 }
@@ -390,7 +636,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     auto terrainWalk=Walking(terrain,ramps,waterBridges);
     TrailSpace room(terrain,rules,terrainWalk,seed);
     for (const auto& line : sections_) room.Remember(line);
-    struct Site { PathBridge bridge; int blocked; };
+    struct Site { PathBridge bridge; int blocked; bool crowded; };
     std::vector<Site> candidates;
     std::set<std::pair<Point,Point>> surveyed;
     for (std::size_t i=0;i<hits.size();++i) {
@@ -457,13 +703,14 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         bridge->passage=span.Passage(offset);
         int blocked=0;
         for (const auto& port : span.Passage().ports)
-            blocked+=!room.Approach(At(port.seam,span.first));
-        candidates.push_back({std::move(*bridge),blocked});
+            blocked+=!room.Straight(At(port.seam,span.first));
+        const bool crowded=span.CrowdsApproachView(map,map.fixtures.All().room);
+        candidates.push_back({std::move(*bridge),blocked,crowded});
     }
     std::ranges::sort(candidates,{},[&](const Site& site){
         const auto& span=site.bridge.span;
         const auto a=span.first;
-        return std::tuple{span.Length()+4*site.blocked,site.blocked,CoordinateHash(a.x,a.y,seed),a};
+        return std::tuple{site.crowded,span.Length()+4*site.blocked,site.blocked,CoordinateHash(a.x,a.y,seed),a};
     });
     std::ofstream log;
     if (!directory.empty()) {
@@ -484,7 +731,9 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     // short. Adding any optional link can only shorten it further. Test
     // that necessary condition once per network, before pricing sites.
     bool checkedBypasses=false;
-    for (auto& [b,blocked] : candidates) {
+    for (auto& site : candidates) {
+        auto& b=site.bridge;
+        const int blocked=site.blocked;
         if (!remaining[0] && !remaining[1]) break;
         const auto& s=b.span;
         if (!remaining[s.elevated]) continue;
@@ -502,7 +751,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             return (s.AlongX() ? dy : dx)<=20 && (s.AlongX() ? dx : dy)<=(common ? 20 : 0);
         };
         if (std::ranges::any_of(bridges.spans,sameReach)) continue;
-        auto space=s.Declaration(rules,map,surface);
+        auto space=b.Declaration(rules,map,surface);
         if (map.fixtures.All().PlacementConflict(map,space)
             || std::ranges::any_of(bridges.spans,[&](const PathBridge& other){return s.Overlap(other.span).has_value();})) continue;
         auto with=baseline;
@@ -567,23 +816,33 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
 {
     auto& map=terrain.levels;
     const int scale=map.Width()+map.Height();
-    const int minimum=std::max(13,scale/20+1);
+    const int minimum=std::max(MinimumDeadLength,scale/20+1);
     const int reach=std::max(minimum+8,scale/5);
     const auto profile=CliffRules::Trail();
     auto walk=Walking(terrain,ramps,waterBridges);
     for (const auto& b : bridges.spans) b.span.Attach(walk);
     TrailSpace space(terrain,rules,walk,seed,strength);
     for (const auto& section : sections_) space.Remember(section);
-    std::ofstream log,grades;
+    std::ofstream log,grades,survey,reachLog,linkLog;
     if (!directory.empty()) {
         grades.open(directory/"trail-grades.tsv");
-        grades<<"node\tcontour\tlanes\tturn\tstagger\twave\tfitted\tx\ty\tremaining-tread\n";
+        grades<<"node\tcontour\tlanes\tturn\tstagger\twave\tfitted\tx\ty\tremaining-tread"
+            "\tramp\tflat-parts\tbends\tchanged-vertices\tchanged-cells\n";
+        survey.open(directory/"trail-ramps.tsv");
+        survey<<"index\tcontour\tlanes\tx\ty\tresult\tlow-mouths\thigh-mouths\topen-low\topen-high"
+            "\tlow-x\tlow-y\thigh-x\thigh-y\tflat-parts\tbends\tchanged-vertices\tchanged-cells\tconstrained-mouths\n";
         log.open(directory/"trail-growth.tsv");
         log<<"source\tx\ty\tlength\tend-x\tend-y\tresult\n";
+        reachLog.open(directory/"trail-reach.tsv");
+        linkLog.open(directory/"trail-links.tsv");
+        linkLog<<"ramp\tend\tpeer\tpeer-end\tstandalone-blocks-peer\tselected\tfirst\n";
+        reachLog<<"ramp\tend\tx\ty\tlevel\tminimum\treached\tlongest\tgoals\tterminals\tarm-points\tlink-points\tpeer"
+            "\tarm-length\tlink-length\tshort-shelf\tlink-turns\tstandalone-end-x\tstandalone-end-y\n";
     }
     int length=0;
     const int target=std::max(minimum+10,(map.Width()*map.Height()*density)/2700);
-    const auto connect=[&](Arm arm,const char* source,std::optional<PathEnd> from={},std::size_t owner=0) {
+    const auto connect=[&](Arm arm,const char* source,std::optional<PathEnd> from={},std::size_t owner=0,
+        std::optional<std::size_t> finish={}) {
         if (arm.points.empty()) return false;
         PathCurve line(sections_.empty() ? 0 : sections_.back().Id()+1,profile);
         line.source_=routes_.size();
@@ -615,7 +874,7 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
             line.ends_[1]=*arm.terminal;
             if (arm.terminal->IsStop()) line.reasons_[1]="coverage";
             line.exits_[1].movable=!arm.terminal->fixed;
-            line.nodes_={from ? owner : nextNode_++,nextNode_++};
+            line.nodes_={from ? owner : nextNode_++,finish ? *finish : nextNode_++};
             routes_.push_back({{line.Id()}});
             originals_.push_back(line);
             sections_.push_back(std::move(line));
@@ -626,68 +885,310 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         space.Remember(added);
         return true;
     };
+    struct Opening {
+        std::size_t index;
+        RampShape grade;
+        TrailGradeReport report;
+        std::array<CliffPort,2> ports;
+        bool closed=false;
+    };
+    std::vector<Opening> openings;
+    const auto record=[&](std::size_t index,const TrailGradeReport& report,const char* reason,
+        const std::array<CliffPort,2>* ports=nullptr) {
+        if (!survey.is_open()) return;
+        const auto& ramp=ramps.ramps[index];
+        const auto at=ramp.origin+ramp.shape->ports[0].cell;
+        survey<<index<<'\t'<<ramp.contour<<'\t'<<ramp.shape->lanes<<'\t'<<at.x<<'\t'<<at.y<<'\t'<<reason;
+        for (auto count : report.landings) survey<<'\t'<<count;
+        for (auto count : report.available) survey<<'\t'<<count;
+        if (ports) for (const auto port : *ports)
+            survey<<'\t'<<Across(port).cell.x<<'\t'<<Across(port).cell.y;
+        else survey<<"\t\t\t\t";
+        survey<<'\t'<<report.flatParts<<'\t'<<report.bends<<'\t'<<report.changedVertices<<'\t'<<report.changedCells
+            <<'\t'<<report.landingTurns<<'\n';
+    };
+    // Survey every selected opening before spending the density budget
+    // or choosing a wood-bridge terminal beside an unserved ramp.
+    for (std::size_t index=0;index<ramps.ramps.size();++index) {
+        const auto& ramp=ramps.ramps[index];
+        if (ramp.pathNode) { record(index,{},"bound"); continue; }
+        TrailGradeSpace room;
+        room.approach=[&](CliffPort p,int) { return space.Approach(At(p,ramp.origin)); };
+        room.turnsAtLanding=[&](CliffPort p,int) { return !space.Straight(At(p,ramp.origin)); };
+        room.landing=[&](Point p,int z) { return space.Landing(p+ramp.origin,z+ramp.datum); };
+        room.playable=[&](Point p,int z,int slope) { return map.InsideLocalSize(p+ramp.origin,z+ramp.datum,slope); };
+        TrailGradeReport report;
+        auto grade=SolveTrailGrade(rules,*ramp.shape,room,report);
+        if (!grade) {
+            record(index,report,!report.landings[0] || !report.landings[1] ? "no-full-row"
+                : !report.available[0] || !report.available[1] ? "approach" : "surface");
+            continue;
+        }
+        const auto& ends=grade->passage->ports;
+        const std::array ports{At(ends[0].seam,ramp.origin),At(ends[1].seam,ramp.origin)};
+        if (!report.landingTurns) for (auto port : ports) space.Hold(port,1);
+        openings.push_back({index,std::move(*grade),report,ports});
+    }
+    std::ranges::stable_sort(openings,[&](const auto& a,const auto& b) {
+        if (a.report.landingTurns!=b.report.landingTurns)
+            return a.report.landingTurns<b.report.landingTurns;
+        return RampWidth(ramps.ramps[a.index])>RampWidth(ramps.ramps[b.index]);
+    });
+
     // Give each bank its own real socket. An independent bridge is still
     // a walking connection when neither approach has room for a trail.
-    for (auto& b : bridges.spans) if (b.optional && b.passage.ports.empty()) {
+    // As with the surveyed grades, keep the more constrained bank
+    // approaches out of an open mouth's way. Each port is grown once.
+    const auto bank=[&](auto& b,std::size_t i) {
+        const auto image=b.span.Passage();
+        const auto& port=image.ports[i];
+        const auto mouth=At(port.seam,b.span.first);
+        auto arm=space.Grow(*this,reach,minimum,mouth);
+        if (arm.points.empty()) return;
+        const auto index=b.passage.ports.size();
+        b.passage.ports.push_back(port);
+        const PathEnd end{mouth.cell,Across(mouth),&b.passage,index};
+        if (!connect(std::move(arm),"wood",end,b.node)) b.passage.ports.pop_back();
+        else b.unserved[i].clear();
+    };
+    std::vector<std::pair<std::size_t,std::size_t>> constrained;
+    for (std::size_t j=0;j<bridges.spans.size();++j) {
+        auto& b=bridges.spans[j];
+        if (!b.optional || !b.passage.ports.empty()) continue;
         const auto image=b.span.Passage();
         for (std::size_t i=0;i<2;++i) {
-            const auto& port=image.ports[i];
-            const auto mouth=At(port.seam,b.span.first);
-            auto arm=space.Grow(Sections(),reach,minimum,mouth);
-            if (arm.points.empty()) continue;
-            const auto index=b.passage.ports.size();
-            b.passage.ports.push_back(port);
-            const PathEnd bank{mouth.cell,Across(mouth),&b.passage,index};
-            if (!connect(std::move(arm),"wood",bank,b.node)) b.passage.ports.pop_back();
-            else b.unserved[i].clear();
+            if (space.Uncontested(At(image.ports[i].seam,b.span.first))) bank(b,i);
+            else constrained.emplace_back(j,i);
         }
     }
     // Select both approaches before exchanging a tread. A failed pair
     // leaves the ordinary ramp and its original boundary interval intact.
-    for (auto& ramp : ramps.ramps) {
-        if (ramp.pathNode || length>=target) continue;
-        const auto* grade=rules.TrailGrade(*ramp.shape,ramp.outward);
-        std::optional<RampShape> fitted;
-        if (!grade) {
-            fitted=FitTrailGrade(rules,*ramp.shape,[&](CliffPort port) { return space.Approach(At(port,ramp.origin)); });
-            if (!fitted) continue;
-            grade=&*fitted;
+    // Preserve room for the least constrained through connections first.
+    // A mouth which needs an immediate turn can then use free side space,
+    // without a speculative straight reservation across the next bank.
+    int remaining=int(std::ranges::count_if(openings,[](const auto& o){return !o.report.landingTurns;}));
+    const auto close=[&](Opening& selected) {
+        selected.closed=true;
+        for (const auto port : selected.ports) space.Hold(port,-1);
+        --remaining;
+    };
+    const auto publish=[&](const Opening& opening,const RampShape* grade,std::size_t node) {
+        auto& ramp=ramps.ramps[opening.index];
+        ramp.shape=grade;
+        ramp.pathNode=node;
+        const auto& report=opening.report;
+        const auto& a=opening.ports[0];
+        record(opening.index,report,"served",&opening.ports);
+        if (grades.is_open()) grades<<node<<'\t'<<ramp.contour<<'\t'<<grade->lanes<<'\t'<<grade->turn
+            <<'\t'<<grade->stagger<<'\t'<<grade->wave<<"\t1\t"<<a.cell.x<<'\t'<<a.cell.y
+            <<'\t'<<std::ranges::count(grade->frames,false,&RampFrame::wing)-grade->passage->frames.size()
+            <<'\t'<<opening.index<<'\t'<<report.flatParts<<'\t'<<report.bends
+            <<'\t'<<report.changedVertices<<'\t'<<report.changedCells<<'\n';
+    };
+    const auto failed=[&](const Opening& opening,const char* reason) {
+        record(opening.index,opening.report,reason,&opening.ports);
+    };
+    for (auto& opening : openings) {
+        if (opening.closed) continue;
+        if (!remaining) for (const auto& pending : openings) if (!pending.closed) {
+            for (auto port : pending.ports) space.Hold(port,1);
+            ++remaining;
         }
-        const auto& ports=grade->passage->ports;
-        const auto a=At(ports[0].seam,ramp.origin),b=At(ports[1].seam,ramp.origin);
-        if (!space.Approach(a) || !space.Approach(b)) continue;
-        auto lower=space.Grow(Sections(),reach,minimum,a);
-        if (lower.points.empty()) continue;
-        auto upper=space.Grow(Sections(),reach,minimum,b,lower.points.back());
-        if (upper.points.empty()) continue;
-        // A pass between two unserved regions can start a trail spine.
-        // Once it exists, prefer connecting the next pass to the network.
-        if (!lower.fork && !upper.fork && length>target/2) continue;
-        if (fitted) grade=&ramps.gradedShapes.emplace_back(std::move(*fitted));
-        const auto& image=*grade->passage;
+        const auto [a,b]=opening.ports;
+        // Reserve a fair share for the remaining approaches at full
+        // density. A successful through connection spans both arms.
+        const int share=density==100 ? std::clamp((target-length)/(2*remaining),minimum+4,reach) : reach;
+        close(opening);
+        if (length>=target && density<100) { failed(opening,"budget"); continue; }
+        if (!space.Approach(a) || !space.Approach(b)) { failed(opening,"network-conflict"); continue; }
+        const auto grow=[&](const TrailSpace& terrainSpace,const Opening& start,int end,
+            std::span<const Point> avoid,Link* link) {
+            std::vector<Mate> mates;
+            if (density==100) for (std::size_t i=0;i<openings.size();++i) {
+                const auto& other=openings[i];
+                if (other.closed || bool(other.report.landingTurns)!=bool(opening.report.landingTurns)) continue;
+                if (!terrainSpace.Approach(other.ports[0]) || !terrainSpace.Approach(other.ports[1])) continue;
+                for (int side=0;side<2;++side) mates.push_back({i,side,other.ports[side]});
+            }
+            const auto port=start.ports[end];
+            const auto at=Across(port).cell;
+            Reach stats;
+            auto arm=terrainSpace.Grow(*this,share,minimum,port,avoid,false,&stats,mates,link,true);
+            if (reachLog.is_open()) reachLog<<start.index<<'\t'<<end<<'\t'<<at.x<<'\t'<<at.y
+                <<'\t'<<map.Level(at)<<'\t'<<minimum<<'\t'<<stats.explored<<'\t'<<stats.distance
+                <<'\t'<<stats.goals<<'\t'<<stats.terminals<<'\t'<<arm.points.size()
+                <<'\t'<<(link ? link->arm.points.size() : 0)<<'\t'
+                <<(link && !link->arm.points.empty() ? int(openings[link->mate.index].index) : -1)
+                <<'\t'<<arm.GuideLength()<<'\t'<<(link ? link->arm.GuideLength() : 0.)<<'\t'<<arm.shelf
+                <<'\t'<<(link && !link->arm.points.empty() ? link->rank.first : -1)
+                <<'\t'<<(arm.points.empty() ? -1 : arm.points.back().x)
+                <<'\t'<<(arm.points.empty() ? -1 : arm.points.back().y)<<'\n';
+            return arm;
+        };
+        // An outward search can end on another open ramp's actual socket.
+        // Compare that link and a standalone arm in the same search. The
+        // other ramp's remaining arm is planned only once, on its real side.
+        std::array<Link,2> links;
+        std::array<Arm,2> arms;
+        // Never extend or re-route a partner to make up for a short
+        // shelf. Its normal choice has to meet the joint target already.
+        const auto covered=[&](const Arm& a,const Arm& b) {
+            return (!a.shelf && !b.shelf) || a.GuideLength()+b.GuideLength()>=2*minimum;
+        };
+        arms[0]=grow(space,opening,0,{},&links[0]);
+        if (arms[0].points.empty() && links[0].arm.points.empty()) { failed(opening,"lower-unserved"); continue; }
+        arms[1]=grow(space,opening,1,arms[0].points,&links[1]);
+        const auto prefer=[&](const Link& path,const Arm& free,const Arm& opposite,bool unique=false) {
+            if (path.arm.points.empty() || opposite.points.empty() || !covered(path.arm,opposite)) return false;
+            if (unique || free.points.empty() || !covered(free,opposite)) return true;
+            if (path.rank.first && !opening.report.landingTurns) return false;
+            return !free.fork || path.arm.points.size()<free.points.size();
+        };
+        // An ordinary arm can cross the last usable lead of the grade
+        // to which it could connect instead. Keep that link first.
+        std::array<bool,2> follow{},required{};
+        int first=-1;
+        for (int side=0;side<2;++side) {
+            const auto& opposite=arms[side^1].points.empty() ? links[side^1].arm : arms[side^1];
+            if (links[side].arm.points.empty()) continue;
+            auto projected=space;
+            projected.Remember(arms[side]);
+            const auto& peer=openings[links[side].mate.index];
+            required[side]=arms[side].points.empty() ||
+                !projected.Approach(peer.ports[0]) || !projected.Approach(peer.ports[1]);
+            if (!prefer(links[side],arms[side],opposite,required[side])) continue;
+            follow[side]=true;
+            if (first<0 || std::pair{!required[side],links[side].rank}<
+                std::pair{!required[first],links[first].rank}) first=side;
+        }
+        // Each side may continue across several more slopes. Keep the
+        // longest prefix with an open far bank, and project that choice
+        // while resolving the other side. A grade is visited only once.
+        if (linkLog.is_open()) for (int side=0;side<2;++side) if (!links[side].arm.points.empty()) {
+            const auto& peer=links[side].mate;
+            linkLog<<opening.index<<'\t'<<side<<'\t'<<openings[peer.index].index<<'\t'<<peer.side
+                <<'\t'<<required[side]<<'\t'<<follow[side]<<'\t'<<(side==first)<<'\n';
+        }
+        std::array<std::vector<Link>,2> branches;
+        const bool shared=follow[0] && follow[1] && links[0].mate.index!=links[1].mate.index;
+        const auto extendBranch=[&](int side) {
+            auto link=std::move(links[side]);
+            if (openings[link.mate.index].closed) return;
+            auto available=space;
+            if (shared && side==first) available.Remember(links[side^1].arm);
+            else if (!arms[side^1].points.empty()) available.Remember(arms[side^1]);
+            for (const auto& edge : branches[side^1]) available.Remember(edge.arm);
+            auto& chain=branches[side];
+            std::size_t complete=0;
+            for (;;) {
+                auto& pending=openings[link.mate.index];
+                if (!available.Approach(pending.ports[link.mate.side^1])) break;
+                close(pending);
+                for (auto port : pending.ports) available.Hold(port,-1);
+                const int end=link.mate.side^1;
+                Link next;
+                auto out=grow(available,pending,end,{},&next);
+                const bool extend=prefer(next,out,link.arm);
+                if (!out.points.empty() && covered(link.arm,out)) {
+                    complete=chain.size()+1;
+                    arms[side]=std::move(out);
+                } else if (!extend) {
+                    failed(pending,!out.points.empty() ? "short-shelf" : end ? "upper-unserved" : "lower-unserved");
+                    break;
+                }
+                chain.push_back(std::move(link));
+                if (!extend) break;
+                available.Remember(chain.back().arm);
+                link=std::move(next);
+            }
+            for (std::size_t i=complete;i<chain.size();++i)
+                failed(openings[chain[i].mate.index],"chain-unserved");
+            chain.resize(complete);
+        };
+        if (first>=0) {
+            // The first branch was fitted against the other connector.
+            // An alternative independent arm must therefore be checked
+            // against the entire chosen branch before publishing the pair.
+            Arm independent;
+            if (shared) independent=arms[first];
+            extendBranch(first);
+            // Without either a completed branch or an independent end
+            // on this side, this opening cannot use the opposite partner.
+            if (follow[first^1] && (!branches[first].empty() || !arms[first].points.empty()))
+                extendBranch(first^1);
+            if (shared && !branches[first].empty() && branches[first^1].empty()) {
+                auto projected=space;
+                for (const auto& edge : branches[first]) projected.Remember(edge.arm);
+                projected.Remember(arms[first]);
+                if (!covered(branches[first].front().arm,arms[first^1]) ||
+                    !projected.Compatible(opening.ports[first^1],arms[first^1])) {
+                    for (const auto& edge : branches[first])
+                        failed(openings[edge.mate.index],"chain-unserved");
+                    branches[first].clear();
+                    arms[first]=std::move(independent);
+                }
+            }
+        }
+        const auto& low=branches[0].empty() ? arms[0] : branches[0].front().arm;
+        const auto& high=branches[1].empty() ? arms[1] : branches[1].front().arm;
+        if (low.points.empty() || high.points.empty() || !covered(low,high)) {
+            for (const auto& chain : branches) for (const auto& edge : chain)
+                failed(openings[edge.mate.index],"chain-unserved");
+            failed(opening,low.points.empty() ? "lower-unserved" : high.points.empty() ? "upper-unserved" : "short-shelf");
+            continue;
+        }
         auto saved=*this;
         auto prior=space;
         const int before=length;
-        const auto node=nextNode_++;
-        if (connect(std::move(lower),"ramp",PathEnd{a.cell,Across(a),&image,0},node)
-            && connect(std::move(upper),"ramp",PathEnd{b.cell,Across(b),&image,1},node)) {
-            ramp.shape=grade;
-            ramp.pathNode=node;
-            if (grades.is_open()) grades<<node<<'\t'<<ramp.contour<<'\t'<<grade->lanes<<'\t'<<grade->turn
-                <<'\t'<<grade->stagger<<'\t'<<grade->wave<<'\t'<<bool(fitted)<<'\t'<<a.cell.x<<'\t'<<a.cell.y
-                <<'\t'<<std::ranges::count(grade->frames,false,&RampFrame::wing)-image.frames.size()<<'\n';
-        } else {
-            if (fitted) ramps.gradedShapes.pop_back();
-            if (log.is_open()) log<<"ramp\t"<<a.cell.x<<'\t'<<a.cell.y<<"\t0\t"<<b.cell.x<<'\t'<<b.cell.y<<"\trolled-back\n";
-            *this=std::move(saved);
-            space.Restore(prior);
-            length=before;
+        struct Crossing {
+            Opening* site;
+            const RampShape* shape;
+            std::size_t node;
+            PathEnd End(int side) const {
+                auto port=site->ports[side];
+                return {port.cell,Across(port),&*shape->passage,std::size_t(side)};
+            }
+        };
+        std::vector<Crossing> route;
+        const auto add=[&](Opening& site) {
+            route.push_back({&site,&ramps.gradedShapes.emplace_back(std::move(site.grade)),nextNode_++});
+        };
+        add(opening);
+        bool connected=true;
+        std::array<std::size_t,2> tip{};
+        std::array<int,2> exit{0,1};
+        for (int side=0;side<2;++side) for (auto& link : branches[side]) {
+            add(openings[link.mate.index]);
+            const auto& from=route[tip[side]];
+            const auto& to=route.back();
+            link.arm.terminal=to.End(link.mate.side);
+            connected=connected && connect(std::move(link.arm),"between-ramps",from.End(exit[side]),from.node,to.node);
+            tip[side]=route.size()-1;
+            exit[side]=link.mate.side^1;
         }
+        const int start=branches[0].empty() ? 0 : 1;
+        for (int side : {start,start^1}) if (connected) {
+            const auto& from=route[tip[side]];
+            connected=connect(std::move(arms[side]),"ramp",from.End(exit[side]),from.node);
+        }
+        if (connected) {
+            for (auto& crossing : route) publish(*crossing.site,crossing.shape,crossing.node);
+            continue;
+        }
+        for (const auto& crossing : route) {
+            failed(*crossing.site,"junction-conflict");
+            ramps.gradedShapes.pop_back();
+        }
+        if (log.is_open()) log<<"ramp\t"<<a.cell.x<<'\t'<<a.cell.y<<"\t0\t"<<b.cell.x<<'\t'<<b.cell.y<<"\trolled-back\n";
+        *this=std::move(saved);
+        space.Restore(prior);
+        length=before;
     }
-    if (length==0 && !space.CanBranch(Sections()))
-        connect(space.Grow(Sections(),std::min(target,reach*2),minimum,{}, {},true),"spine");
+    for (auto [bridge,side] : constrained) bank(bridges.spans[bridge],side);
+    if (length==0 && !space.CanBranch(*this))
+        connect(space.Grow(*this,std::min(target,reach*2),minimum,{}, {},true),"spine");
     while (length<target) {
-        auto arm=space.Grow(Sections(),std::clamp(target-length,minimum+4,reach),minimum);
+        auto arm=space.Grow(*this,std::clamp(target-length,minimum+4,reach),minimum);
         if (!connect(std::move(arm),"branch")) break;
     }
     ramps.DeclareRamps(map);

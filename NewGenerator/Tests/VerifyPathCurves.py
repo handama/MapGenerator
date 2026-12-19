@@ -378,6 +378,8 @@ def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fix
             u,v,w,h = ax-cx,ay-cy,bx-cx,by-cy
             winding += atan2(u*h-v*w,u*w+v*h)
         require(abs(abs(winding)-tau)<1e-6, 'did not circle the service area exactly once')
+        area = sum(ax*by-bx*ay for (ax,ay),(bx,by) in zip(plan,plan[1:]+plan[:1]))
+        require(winding*area > 0, 'circuit reversed the planned interior')
         require((cx//2,cy//2) not in strip, 'the road filled its interior')
     if trail:
         # RunState counts complete cells with half-cell precision. Recompute

@@ -102,6 +102,10 @@ private:
 // a deck. A flat apron also needs room at the end of its approach.
 struct SocketRoom {
     FixturePlanes upper,aprons;
+    // Geometric room for turns along a flat approach. This is a
+    // placement preference, never a reservation of native cells.
+    std::set<Point> flatArms;
+    std::set<Point> ApronEnvelope() const;
     // The exposed low side is dry only when the port requires it.
     FixturePlanes dryFeet;
     static bool Conflicts(int landing,int apron);
@@ -126,6 +130,14 @@ struct FixedSpace {
     // A deck on the overlay plane occupies structural space. Its
     // supporting boundary still has to be built on the tile plane.
     std::set<Point> overlays;
+    // A deck can pass above a flat contact, but cannot use a sloped
+    // or boundary frame as its floor, even on a different plane.
+    std::set<Point> uneven;
+    void OccupyFrame(Point origin,const RampFrame& frame) {
+        const auto at=origin+frame.offset;
+        Occupy(at);
+        if (frame.slope || frame.wing) uneven.insert(at);
+    }
     // A structural footprint can extend beyond its tile frames. Only
     // the socket whose opening uses that face can supply a native mate.
     std::set<Point> socketFaces;
@@ -193,6 +205,14 @@ struct FixedSpace {
             ReservePort(arc.ports[i],high,arc.datum,arc.seatWidths);
     }
     using Mates=std::array<std::pair<CliffPort,CliffPort>,2>;
+    // A seat may cover the last available face of a nearby contact
+    // without overlapping its body. Use only as a placement preference.
+    bool CrowdsContacts(const std::set<Point>& points) const {
+        for (auto p : points) if (SurfaceBody(p) || clearance.contains(p) || landings.contains(p)
+            || approaches.contains(p) || room.aprons.contains(p)) return true;
+        return false;
+    }
+    bool CrowdsApron(const FixedSpace& proposal) const;
     bool BesideLanding(const FixedSpace& proposal) const;
     bool MeetsOtherApproach(const MapDomain& domain,const FixedSpace& proposal,const Mates* mates=nullptr) const;
     SpaceConflict ApproachConflict(const FixedSpace& other,const Mates* mates=nullptr) const;
@@ -217,11 +237,13 @@ struct FixedSpace {
     void Add(const FixedSpace& space) {
         room.upper.Include(space.room.upper);
         room.aprons.Include(space.room.aprons);
+        room.flatArms.insert(space.room.flatArms.begin(),space.room.flatArms.end());
         room.dryFeet.Include(space.room.dryFeet);
         walls.insert(walls.end(),space.walls.begin(),space.walls.end());
         body.insert(space.body.begin(),space.body.end());
         clearance.insert(space.clearance.begin(),space.clearance.end());
         overlays.insert(space.overlays.begin(),space.overlays.end());
+        uneven.insert(space.uneven.begin(),space.uneven.end());
         socketFaces.insert(space.socketFaces.begin(),space.socketFaces.end());
         for (const auto& [port,area] : space.portSpace)
             portSpace[port].insert(area.begin(),area.end());
@@ -267,9 +289,11 @@ struct ArcAccess {
 
 CurveConnection TerminalConnection(std::size_t id,const Contour& line,CliffPort port,bool first);
 class CurveArrangement;
+struct TerminalFit;
 struct BorderEdit {
     const CurveArrangement& graph;
     FootprintAvoidance& changes;
+    const TerminalFit* support=nullptr;
 };
 // Placement and attachment both use the same interval between
 // consecutive actual contacts. Pending ends meet at their common
@@ -469,6 +493,9 @@ struct CurveInsertion {
         std::vector<Point> support;
     };
     std::array<Side,2> sides;
+    // A seated fixture contributes an invariant, not a fresh request
+    // to clear the neighbourhood of every landing on each edit.
+    bool retainLandings=false;
     // The cut still refers to the source arc. Translate only the
     // physical proposal, including any attachments already declared.
     void Translate(Point d);

@@ -35,6 +35,14 @@ constexpr Point GridStep(int facing)
     return facing<4 ? Direction[facing] : Direction[facing-4]+Direction[(facing-3)%4];
 }
 
+// A winding number is undefined if a segment passes through the
+// witness, including the case where the witness is a half-cell seam.
+constexpr bool OnClosedSegment(Point a,Point b,Point witness)
+{
+    const auto u=a-witness,v=b-witness;
+    return u.x*v.y==u.y*v.x && u.x*v.x+u.y*v.y<=0;
+}
+
 // Signed crossing of the positive horizontal ray. Coordinates may be
 // grid points or doubled seam positions, provided all three use the same units.
 constexpr int WindingStep(Point a,Point b,Point center)
@@ -57,6 +65,7 @@ inline std::optional<std::pair<int,int>> GridLegLengths(Point a,Point u,Point b,
 }
 
 inline constexpr int MinimumMainPlateauArea=96;
+inline constexpr int MinimumConnectedRegionArea=50;
 std::uint32_t CoordinateHash(int x,int y,std::uint32_t salt);
 
 struct Contour;
