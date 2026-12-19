@@ -1,0 +1,46 @@
+﻿批次	编号	种子	水量	坡口	停止阶段	日志原文	日志文件名
+20261218-174257	0001	461963334	80	66	finalize-guides	water guide 6 has a near-straight reach of 43.353921 cells at (234,199)	0001-seed-461963334.log
+20261218-174257	0005	2574657944	62	71	finalize-guides	relief guide 0 has a near-straight reach of 63.702433 cells at (226,36)	0005-seed-2574657944.log
+20261218-174257	0012	1253455218	57	9	solve-contours	contour 38 datum 0 has a connected chain from (211,363) to (212,373) (the actual edges do not form a continuous boundary, 15 guide edges)	0012-seed-1253455218.log
+20261218-174257	0016	1279821450	33	44	solve-contours	contour 43 datum 0 has no native connection from (219,256) to (227,263) (no non-overlapping native connection, 14 guide edges)	0016-seed-1279821450.log
+20261218-174257	0017	384770635	99	63	solve-contours	contour 11 datum 0 has no native connection from (227,108) to (239,108) (no non-overlapping native connection, 16 guide edges)	0017-seed-384770635.log
+20261218-174257	0020	3951767059	9	92	plan-guides	inner cycle changed enclosing face at (122,126)	0020-seed-3951767059.log
+20261218-174257	0022	3057684212	69	90	plan-guides	duplicate directed guide edge at (320,228) on curves 21 and 31	0022-seed-3057684212.log
+20261218-174257	0023	1745407842	95	95	check-ground-bridges	blocked under elevated deck at (238,137)	0023-seed-1745407842.log
+20261218-174257	0026	310996485	30	52	confirm-structure	duplicate directed guide edge at (31,217) on curves 6 and 32	0026-seed-310996485.log
+20261218-174257	0029	1280636802	12	90	solve-contours	contour 10 datum 4 has a connected chain from (315,238) to (313,250) (the actual edges do not form a continuous boundary, 15 guide edges)	0029-seed-1280636802.log
+20261218-174257	0030	29873137	56	38	plan-guides	duplicate directed guide edge at (251,281) on curves 16 and 34	0030-seed-29873137.log
+20261218-174257	0032	2042239273	15	9	finalize-guides	relief guide 10 has a near-straight reach of 47.729708 cells at (297,233)	0032-seed-2042239273.log
+20261218-174257	0033	2319546093	39	36	pave-roads	native curve at (231,189): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (230,190)	0033-seed-2319546093.log
+20261218-174257	0034	900216089	9	18	plan-guides	duplicate directed guide edge at (372,206) on curves 16 and 26	0034-seed-900216089.log
+20261218-174257	0038	2897006300	65	71	solve-contours	inner cycle changed enclosing face at (218,259)	0038-seed-2897006300.log
+20261218-174257	0039	1710486561	56	96	plan-guides	duplicate directed guide edge at (181,126) on curves 0 and 24	0039-seed-1710486561.log
+20261218-230324	0003	4131858054	100	12	fill-structure-surface	exposed upper face at (391,209) requires level 8 at (390,209), found 4	0003-seed-4131858054.log
+20261218-230324	0006	2069863152	60	48	pave-roads	native curve at (350,203): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (351,204)	0006-seed-2069863152.log
+20261218-230324	0007	933825544	75	0	confirm-structure	duplicate directed guide edge at (348,162) on curves 10 and 27	0007-seed-933825544.log
+20261218-230324	0011	819414558	10	66	fill-structure-surface	uncovered edge of contour 20 at (320,243)	0011-seed-819414558.log
+20261218-230324	0018	1113343450	34	82	fill-structure-surface	uncovered edge of contour 15 at (283,227)	0018-seed-1113343450.log
+20261218-230324	0019	285892926	39	95	solve-contours	contour 2 datum 0 has a connected chain from (176,305) to (172,303) (the actual edges do not form a continuous boundary, 16 guide edges)	0019-seed-285892926.log
+20261218-230324	0021	1068231801	12	13	plan-guides	duplicate directed guide edge at (234,292) on curves 13 and 23	0021-seed-1068231801.log
+20261218-230324	0024	1923569570	51	89	solve-contours	contour 7 datum 0 has no native connection from (125,156) to (125,156) (no non-overlapping native connection, 4 guide edges)	0024-seed-1923569570.log
+20261218-230324	0028	3498173672	98	48	solve-contours	contour 8 datum 0 has a connected chain from (281,96) to (273,88) (the actual edges do not form a continuous boundary, 21 guide edges)	0028-seed-3498173672.log
+20261218-230324	0029	1070914988	79	15	confirm-structure	duplicate directed guide edge at (176,361) on curves 18 and 32	0029-seed-1070914988.log
+20261218-230324	0033	719375370	30	41	fill-structure-surface	uncovered edge of contour 4 at (61,210)	0033-seed-719375370.log
+20261218-230324	0034	1939628974	40	0	solve-contours	contour 7 datum 0 has a connected chain from (146,135) to (131,129) (the actual edges do not form a continuous boundary, 41 guide edges)	0034-seed-1939628974.log
+20261218-230324	0038	1937293862	64	67	plan-guides	bank contact lost its opposite owner	0038-seed-1937293862.log
+20261219-001110	0002	3221027715	40	5	solve-contours	contour 48 datum 0 has a connected chain from (135,133) to (129,160) (the actual edges do not form a continuous boundary, 39 guide edges)	0002-seed-3221027715.log
+20261219-001110	0005	285329461	99	82	solve-contours	contour 5 datum 0 has a connected chain from (267,126) to (261,118) (the actual edges do not form a continuous boundary, 17 guide edges)	0005-seed-285329461.log
+20261219-001110	0006	645826899	46	73	plan-guides	duplicate directed guide edge at (283,137) on curves 2 and 20	0006-seed-645826899.log
+20261219-001110	0007	1573227586	69	25	solve-contours	contour 35 datum 0 has a connected chain from (182,322) to (160,324) (the actual edges do not form a continuous boundary, 41 guide edges)	0007-seed-1573227586.log
+20261219-001110	0009	2645133098	58	45	finalize-guides	relief guide 6 has a near-arc reach of 30.539305 cells at (62,178)	0009-seed-2645133098.log
+20261219-001110	0012	1954816283	85	21	solve-contours	contour 7 datum 0 has a connected chain from (289,185) to (296,188) (the actual edges do not form a continuous boundary, 12 guide edges)	0012-seed-1954816283.log
+20261219-001110	0015	2039598681	52	23	solve-contours	contour 3 datum 0 has no native connection from (196,68) to (195,72) (no non-overlapping native connection, 4 guide edges)	0015-seed-2039598681.log
+20261219-001110	0019	4290661145	98	69	solve-contours	contour 16 datum 0 has a connected chain from (253,212) to (264,224) (the actual edges do not form a continuous boundary, 25 guide edges)	0019-seed-4290661145.log
+20261219-001110	0020	4055175675	60	76	solve-contours	contour 37 datum 0 has no native connection from (267,261) to (268,272) (no non-overlapping native connection, 15 guide edges)	0020-seed-4055175675.log
+20261219-001110	0025	2999195134	33	30	finalize-guides	relief guide 11 has a near-straight reach of 33.273488 cells at (233,324)	0025-seed-2999195134.log
+20261219-001110	0026	4096683372	31	69	finalize-guides	relief guide 1 has a near-arc reach of 30.396320 cells at (192,41)	0026-seed-4096683372.log
+20261219-001110	0028	433894671	72	36	solve-contours	contour 1 datum 0 has no native connection from (232,116) to (236,116) (no non-overlapping native connection, 4 guide edges)	0028-seed-433894671.log
+20261219-001110	0032	3406231185	74	91	solve-contours	contour 18 datum 0 has no native connection from (145,291) to (145,291) (no non-overlapping native connection, 4 guide edges)	0032-seed-3406231185.log
+20261219-001110	0033	3403584746	20	38	solve-contours	contour 16 datum 0 has no native connection from (166,233) to (161,234) (no non-overlapping native connection, 7 guide edges)	0033-seed-3403584746.log
+20261219-001110	0035	3611540374	66	49	plan-guides	duplicate directed guide edge at (216,374) on curves 20 and 23	0035-seed-3611540374.log
+20261219-001110	0036	3193355401	56	17	solve-contours	contour 21 datum 0 has no native connection from (137,270) to (141,268) (no non-overlapping native connection, 6 guide edges)	0036-seed-3193355401.log
