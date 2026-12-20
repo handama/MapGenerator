@@ -1,0 +1,13 @@
+operation	width	height	rings	faces	original-edges	edited-edges	duplicate-rejected	wrong-parent-rejected	wrong-side-rejected
+M	112	112	7	8	404	406	OK	OK	OK
+V	112	112	7	8	404	406	OK	OK	OK
+R	112	112	7	8	404	406	OK	OK	OK
+M	113	112	7	8	400	402	OK	OK	OK
+V	113	112	7	8	400	402	OK	OK	OK
+R	113	112	7	8	400	402	OK	OK	OK
+M	164	150	7	8	404	406	OK	OK	OK
+V	164	150	7	8	404	406	OK	OK	OK
+R	164	150	7	8	404	406	OK	OK	OK
+M	200	200	7	8	404	406	OK	OK	OK
+V	200	200	7	8	404	406	OK	OK	OK
+R	200	200	7	8	404	406	OK	OK	OK

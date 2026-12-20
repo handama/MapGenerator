@@ -1,0 +1,6 @@
+batch	log	sha256-of-original-log	original-result	later-temperate-cases-line
+20261219-151749	0029-seed-2346523325.log	f7efcacaf602b156f2ad8b759e165d50b48e3174c56c6a0f3e4824f2ffcfad39	RESULT failed stage=road-plan reason=curve clearance blocked at (137,160) by junction or flat passage	67
+20261219-165415	0008-seed-2262605684.log	fd1d32fb24f8d230d707eeff2145bca1ebfde5d9ebf580334f74d4116d520930	RESULT failed stage=fill-structure-surface reason=disconnected water region 1	102
+20261219-165415	0012-seed-2567105314.log	5a6efafb51d92f22d0323f182fb3ab4819081afc591e15d09330509f4a90ea42	RESULT failed stage=solve-contours reason=contour 41 datum 0 has no native connection from (142,175) to (144,168) (no non-overlapping native connection, 9 guide edges)	106
+20261219-165415	0034-seed-1925706452.log	8c9adadb92ee7143efa9fab14d06489569c42cd8d2e3dc5b82fe3ca23367cd4b	RESULT failed stage=road-plan reason=no clear passage between fixed contacts at (184,306)	128
+20261219-165415	0038-seed-840095986.log	49de098ca1b8154efc440b21f5672b841ae1d86e9f4d0ccd001208f31533b7b5	RESULT failed stage=pave-roads reason=native curve at (251,151): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (252,151)	132

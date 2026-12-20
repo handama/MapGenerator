@@ -1,0 +1,4 @@
+batch	case	hard	width	height	primary	highland	shore	cliff	highway	trail	ramps	ramp_overlap	candidate_pairs	samples	connected	disconnected	blocked	changed	sha256	checks
+departures	M-164-90-corridors	0	150	150	100.0	100.0	91.162	78.551	90.123	5.626	4	100.0	33	2	2	0	0	0	9580acce8f6f929ea60b7abc5a378560272aab8742a45f308a7b5817475f489e	PASS
+departures	R-164-90-corridors	0	150	150	100.0	100.0	91.464	69.594	97.333	1.628	4	100.0	50	2	2	0	0	0	dca25a03c8a0c3c14c9ceaa33c527b3eaf5dbe8f3424cfce34161cf08efb8a3b	PASS
+departures	V-164-90-corridors	0	150	150	100.0	100.0	90.011	77.539	100.0	0.0	4	100.0	35	2	2	0	0	0	b0e1369d9cc1b9f41d86f48a15d191b30359e38c72a3880dbfaace23ea75de41	PASS
