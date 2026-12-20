@@ -1,0 +1,29 @@
+case	closed	node	peer	from_xy	to_xy	player_walk	bank_walk	reflected_cut	peer_walk	gap	published
+archipelago-M-164-150	-	4	5	138,144	138,160	176	16	-	16	0	1
+archipelago-M-164-150	-	5	4	144,138	160,138	176	16	-	16	0	1
+archipelago-M-164-150	4	4	5	138,144	138,160	split	split	5	split		0
+archipelago-M-164-150	4	5	4	144,138	160,138	split	16	5	16	0	0
+archipelago-M-164-150	5	4	5	138,144	138,160	split	16	4	16	0	0
+archipelago-M-164-150	5	5	4	144,138	160,138	split	split	4	split		0
+archipelago-M-164-150	4+5	4	5	138,144	138,160	split	split	4+5	split		0
+archipelago-M-164-150	4+5	5	4	144,138	160,138	split	split	4+5	split		0
+archipelago-R-259-150	-	4	4	150,126	150,174	242	48	-	48	0	1
+archipelago-R-259-150	4	4	4	150,126	150,174	split	split	4	split		0
+archipelago-X-259-150	-	5	5	137,94	163,94	283	26	-	26	0	1
+archipelago-X-259-150	5	5	5	137,94	163,94	split	split	5	split		0
+inland-Y-164-184	-	4	5	160,231	160,245	93	14	-	14	0	0
+inland-Y-164-184	-	5	4	160,123	160,137	93	14	-	14	0	0
+inland-Y-164-184	4	4	5	160,231	160,245	93	64	5	54	10	0
+inland-Y-164-184	4	5	4	160,123	160,137	93	14	5	14	0	0
+inland-Y-164-184	5	4	5	160,231	160,245	93	14	4	14	0	0
+inland-Y-164-184	5	5	4	160,123	160,137	93	54	4	64	10	0
+inland-Y-164-184	4+5	4	5	160,231	160,245	93	64	4+5	54	10	1
+inland-Y-164-184	4+5	5	4	160,123	160,137	93	54	4+5	64	10	1
+mixed-M-164-150	-	4	5	208,182	208,197	304	15	-	15	0	1
+mixed-M-164-150	-	5	4	182,208	197,208	304	15	-	15	0	1
+mixed-M-164-150	4	4	5	208,182	208,197	split	split	5	split		0
+mixed-M-164-150	4	5	4	182,208	197,208	split	15	5	15	0	0
+mixed-M-164-150	5	4	5	208,182	208,197	split	15	4	15	0	0
+mixed-M-164-150	5	5	4	182,208	197,208	split	split	4	split		0
+mixed-M-164-150	4+5	4	5	208,182	208,197	split	split	4+5	split		0
+mixed-M-164-150	4+5	5	4	182,208	197,208	split	split	4+5	split		0

@@ -1,0 +1,6 @@
+case	sha256	hard_errors	terrain	layout	fill	grade	finishing	path_frames	path	samples	edits	access	relations	result
+archipelago-M-164-150	cb0ba4f4b63912d88e5d7fb91cb237659edb913977dfed48bf028f482078a95a	0	PASS	PASS	PASS	PASS	PASS	479	PASS	connected->connected=2		PASS	PASS	PASS
+archipelago-R-259-150	7e4de34eebbdb9f4d14c85878139ba7ce72de88a8ff218bd12a11230e06e9967	0	PASS	PASS	PASS	PASS	PASS	280	PASS	connected->connected=2		PASS	PASS	PASS
+archipelago-X-259-150	841d984862ca4b96eb80335cb3bf7b292d4356f89ef4ff5aca46229eb08bec82	0	PASS	PASS	PASS	PASS	PASS	295	PASS	connected->connected=2		PASS	PASS	PASS
+inland-Y-164-184	f162b276641e01bdc949c010a4fd0cf4a91f00eb1a478ae1f2e1477ff2f83988	0	PASS	PASS	PASS	PASS	PASS	573	PASS	connected->endpoint-blocked=2	tree=2	PASS	PASS	PASS
+mixed-M-164-150	d09333e3f48d5a0f57d9588b77bf602d821324896a1234d56725fc63c588e7f6	0	PASS	PASS	PASS	PASS	PASS	351	PASS	connected->connected=2		PASS	PASS	PASS
