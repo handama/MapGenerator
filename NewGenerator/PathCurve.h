@@ -270,7 +270,7 @@ public:
         PathBridges& bridges,const std::set<Point>& clearance,const CliffRules& rules,int density,std::uint32_t seed,
         const std::filesystem::path& directory);
     void ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::set<Point>& clearance,
-        const CliffRules& rules,int density,std::uint32_t seed);
+        const CliffRules& rules);
     void PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules,int density,int wave,std::uint32_t seed,
         const std::filesystem::path& directory);
@@ -333,6 +333,36 @@ public:
 
 private:
     friend std::set<Point> PreparePathClearance(PathGraph&,TerrainPlan&,RampPlan&,PathBridges&,std::span<PathPassage>,const PathBridges&,const CliffRules&,const std::filesystem::path&,bool);
+    // The same bank may have many straight crossings. Pick one per
+    // island pair, with the two landings on each island priced together.
+    struct IslandRoads {
+        struct Leg { Point from,to; std::vector<Point> guide; };
+        int density=0;
+        std::uint32_t seed=0;
+        std::vector<int> order;
+        std::vector<Leg> legs;
+        std::vector<PathCurve> local;
+        std::vector<Point> spokes;
+        Point hub{};
+        bool Wants(Point at) const;
+        void RequestCircuit(const WaterPlan& water);
+        bool FitHub(const TerrainPlan& terrain,const CliffRules& rules,const std::set<Point>& clearance,
+            std::span<const BankApproach> sites,std::span<const PathBridge* const> bridges,
+            std::map<std::pair<int,int>,std::size_t>& selected);
+        void Fit(const TerrainPlan& terrain,const CliffRules& rules,const std::set<Point>& clearance,
+            std::span<const BankApproach> sites,std::span<const PathBridge* const> bridges,
+            std::vector<std::vector<std::size_t>>& groups,
+            const std::function<bool(std::size_t,std::size_t)>& conflict,
+            const std::function<bool(std::span<const std::size_t>)>& connects);
+    } islandRoads_;
+    static std::optional<PathCurve> BankArm(const TerrainPlan& terrain,const PathBridge& link,
+        std::size_t side,const FixedSpace& other,const std::set<Point>& clearance,const CliffRules& rules);
+    bool BindJunction(const MapDomain& map,std::span<PathCurve> arms,std::span<const PathFixture> fixtures) const;
+    void AddBankArm(TerrainPlan& terrain,PathCurve& arm,PathBridge& link,
+        std::set<Point>& clearance,const CliffRules& rules);
+    bool JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_t node,
+        std::set<Point>& clearance,const CliffRules& rules);
+    bool BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules);
     struct WoodSurvey;
     WoodSurvey SurveyWood(const TerrainPlan& terrain,const std::set<Point>& clearance,
         const CliffRules& rules,const std::filesystem::path& directory) const;

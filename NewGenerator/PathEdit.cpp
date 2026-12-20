@@ -210,6 +210,40 @@ std::string CheckJoint(const MapDomain& domain,const FixedSpace& reserved,int le
 }
 }
 
+// Several independent bridge approaches can reach the same proposed
+// junction before any host road exists. Use exactly the same mouth,
+// anchoring and joint-space checks as a cut into an existing host.
+bool PathGraph::BindJunction(const MapDomain& map,std::span<PathCurve> lines,
+    std::span<const PathFixture> fixtures) const
+{
+    std::vector<JointArm> arms;
+    for (const auto& line : lines) {
+        if (line.Guide().size()<2 || line.Level()!=lines.front().Level()) return false;
+        arms.push_back(LocalRay(line,int(line.Guide().size())-1,-1));
+    }
+    const auto fixed=FixedNodes();
+    for (const auto& shape : fixtures) {
+        const auto ends=BindMouths(shape,arms);
+        if (ends.empty() || !CheckJoint(map,map.fixtures.Established(),lines.front().Level(),fixed,
+            nextNode_,arms,ends,nullptr).empty()) continue;
+        std::vector<std::size_t> counts;
+        for (std::size_t i=0;i<lines.size();++i) {
+            const auto line=lines[i].Guide();
+            const auto last=std::ranges::find(line,ends[i].socket.cell);
+            if (last==line.end() || last==line.begin() || *last-last[-1]!=GridStep(ends[i].socket.facing)) break;
+            counts.push_back(last-line.begin()+1);
+        }
+        if (counts.size()!=lines.size()) continue;
+        for (std::size_t i=0;i<lines.size();++i) {
+            lines[i].KeepGuide(0,counts[i]);
+            lines[i].ends_[1]=ends[i];
+            lines[i].nodes_[1]=nextNode_;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Reject a prospective fork when its three actual sockets do not lie
 // on the reserved rays. This is the fixed T used by InsertJunction.
 bool PathGraph::CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,

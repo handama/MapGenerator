@@ -406,7 +406,7 @@ def paving_phase_violations(sources, main_text):
     calls = re.findall(r'\b(SelectTiles|PlaceSolvedBoundaries)\s*\(', body)
     if calls != ['SelectTiles', 'PlaceSolvedBoundaries'] or not re.search(r'\bchain\.Pieces\(\)', body):
         yield 'ContourSolver.cpp: path must write a native chain from SelectTiles'
-    for path in ('DistrictLinks.cpp', 'RoadLayout.cpp', 'TrailLayout.cpp', 'PathCurve.cpp', 'PathIntervals.cpp', 'PathStations.cpp', 'PathEdit.cpp', 'PathClearance.cpp', 'PathSupport.cpp', 'ElevatedBridge.cpp', 'GroundBridge.cpp', 'BridgeAccess.cpp', 'BridgeService.cpp', 'PathSnapshots.cpp', 'PathReadback.cpp'):
+    for path in ('DistrictLinks.cpp', 'RoadLayout.cpp', 'TrailLayout.cpp', 'PathCurve.cpp', 'PathIntervals.cpp', 'PathStations.cpp', 'PathEdit.cpp', 'PathClearance.cpp', 'PathSupport.cpp', 'ElevatedBridge.cpp', 'GroundBridge.cpp', 'BridgeAccess.cpp', 'IslandHighways.cpp', 'BridgeService.cpp', 'PathSnapshots.cpp', 'PathReadback.cpp'):
         if re.search(r'\b(?:TerrainDraft|BoundaryPlacement|NativeBoundaryChain|TerrainCurve|AssignNativeArt)\b'
                      r'|(?:\.|->)\s*Shape\s*\(|\.\s*tile\s*=(?!=)', sources[path]):
             yield f'{path}: planner or diagnostic has native write or search access'
@@ -575,6 +575,7 @@ def verify_curve_architecture():
                          ('BridgeAccess.cpp', 'void Bind() { SurveyAccess(); }'),
                          ('BridgeAccess.cpp', 'void Bind() { PlanSupplement(); }'),
                          ('BridgeAccess.cpp', 'void Bind() { PlaceFixedTerrain(); }'),
+                         ('IslandHighways.cpp', 'void Bind() { curve.SelectTiles(); }'),
                          ('PathClearance.cpp', 'void Late() { PavePaths(); }'),
                          ('PathClearance.cpp', 'void Probe() { RecordNativeMates(); }'),
                          ('PathEdit.cpp', 'void Plan() { layout.CommitJoins({}); }'),

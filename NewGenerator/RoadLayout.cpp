@@ -361,7 +361,13 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     const bool onIslands=!terrain.water.primary.empty();
     const unsigned mode=CoordinateHash(map.Width(),map.Height(),seed^0x498cc3u)%100;
     const bool coordinated=map.symmetry.Enabled();
-    const bool through=!coordinated && density>=50 && (!onIslands || mode<50);
+    const bool arterial=density>=50;
+    if (coordinated && onIslands) {
+        islandRoads_.density=density;
+        islandRoads_.seed=seed;
+        if (arterial) islandRoads_.RequestCircuit(terrain.water);
+    }
+    const bool through=!coordinated && arterial && (!onIslands || mode<50);
     const bool localIslands=(onIslands || coordinated) && !through;
     const Survey survey{terrain,walking,!through,rules};
     IslandCorridors islands(survey,through || localIslands);
@@ -729,6 +735,14 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             line.guide_.push_back(line.Exit().cell);
         }
         if (line.guide_.empty()) throw std::runtime_error("empty highway corridor");
+        // A circuit serves all its islands. Keep a flat local alternative
+        // unbound until the physical survey decides the bridge positions.
+        // A coordinated grade must still enter the early structure plan.
+        if (!islandRoads_.order.empty() && !a.grade && a.interior && turn<0) {
+            islandRoads_.local.push_back(std::move(line));
+            chosen.push_back(a);
+            continue;
+        }
         if (log.is_open()) log<<line.Id()<<'\t'<<a.axis<<'\t'<<a.lane<<'\t'<<b.lane<<'\t'<<a.begin
             <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\t'<<served<<'\n';
         DistrictLink link{n,count,int(line.guide_.size()),line.guide_[line.guide_.size()/2]};

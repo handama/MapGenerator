@@ -679,7 +679,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (density.walking && (!wet.empty() || !contours.empty()))
             path->PlanWoodBridges(landscape,plan,bridges,pathBridges,pathClearance,rules,density.walking,settings.seed,settings.stages);
         if (ground.symmetry.Enabled() && density.Highways() && !water.primary.empty() && pathBridges.spans.size()>prior)
-            path->ServeIslandLinks(landscape,pathBridges,pathClearance,rules,density.Highways(),settings.seed);
+            path->ServeIslandLinks(landscape,pathBridges,pathClearance,rules);
         if (snapshots && !pathBridges.heads.empty())
             pathBridges.SaveHeads(settings.stages/"planned-heads.tsv");
         recordUnfilled("plan-wood-bridges-unfilled.state");

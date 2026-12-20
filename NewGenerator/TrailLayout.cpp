@@ -585,6 +585,8 @@ public:
 // before ramps may consume an approach and when pricing actual crossings.
 // Only the latter registers a span. No native paving or travel path locks.
 struct PathGraph::WoodSurvey {
+    const std::set<Point>& clearance;
+    IslandRoads* roads=nullptr;
     struct Site {
         PathBridge bridge;
         bool crossesSea;
@@ -690,10 +692,16 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::IslandGroups(
         }
         return true;
     };
-    auto groups=SelectIslandCrossings(map,water,sites,[&](auto a,auto b) {
+    const auto conflict=[&](std::size_t a,std::size_t b) {
         return candidates[index[a]].bridge.span.Overlap(candidates[index[b]].bridge.span).has_value() ||
             space[a].PlacementConflict(map,space[b]) || space[b].PlacementConflict(map,space[a]);
-    },connects);
+    };
+    auto groups=SelectIslandCrossings(map,water,sites,conflict,connects);
+    if (roads) {
+        std::vector<const PathBridge*> spans;
+        for (auto i : index) spans.push_back(&candidates[i].bridge);
+        roads->Fit(terrain,rules,clearance,sites,spans,groups,conflict,connects);
+    }
     for (auto& group : groups) for (auto& i : group) i=index[i];
     return groups;
 }
@@ -767,7 +775,7 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
 PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std::set<Point>& clearance,
     const CliffRules& rules,const std::filesystem::path& directory) const
 {
-    WoodSurvey result;
+    WoodSurvey result{clearance};
     const auto& map=terrain.levels;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     result.rims=terrain.Boundaries();
@@ -1023,6 +1031,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     auto& map=terrain.levels;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     auto projected=SurveyWood(terrain,clearance,rules,directory);
+    if (islandRoads_.density) projected.roads=&islandRoads_;
     auto& candidates=projected.candidates;
     const auto& rims=projected.rims;
     const auto& banks=projected.banks;

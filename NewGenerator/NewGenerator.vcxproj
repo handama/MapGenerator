@@ -86,6 +86,7 @@
     <ClCompile Include="ElevatedBridge.cpp" />
     <ClCompile Include="BridgeService.cpp" />
     <ClCompile Include="BridgeAccess.cpp" />
+    <ClCompile Include="IslandHighways.cpp" />
     <ClCompile Include="MapFile.cpp" />
     <ClCompile Include="RiverCourse.cpp" />
     <ClCompile Include="WaterPlan.cpp" />

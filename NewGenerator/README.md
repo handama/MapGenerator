@@ -49,6 +49,32 @@ python -B NewGenerator/Tests/VerifyAccessContinuity.py @assets $d
 python -B Tools/CheckTerrain.py "$d\map.yrm" --ini-dir .\相关INI --tile-dir $assets[3] --contour-fit --report "$d\audit.json"
 ```
 
+### 岛屿公路回归
+
+下面的温和用例分别验证跨岛环路、桥头接入既有公路、四路共用一个路口。使用上面的 `$cli` 和 `$assets`。每例都需要保留完整的 `map.yrm` 与 `stages`。
+
+```powershell
+$d = '.\Release\PlayQA\island-highways'
+New-Item -ItemType Directory -Force -Path "$d\ring","$d\tee","$d\cross" | Out-Null
+& $cli @assets --symmetry --land team-continent --players 7 --seed 1207135 --width 80 --height 120 `
+  --start-area 400 --water 50 --cliffs 95 --roads 100 --highways 90 --hills 65 --connectivity 100 `
+  --slopes 83 --ore 70 --tech 1 --veg 45 --surface-density 50 --wetness 65 --random-size `
+  --out "$d\ring\map.yrm" --stages "$d\ring\stages"
+& $cli @assets --symmetry --land archipelago --players 2 --seed 164 --width 150 --height 150 `
+  --start-area 400 --water 65 --cliffs 65 --roads 70 --highways 75 --hills 30 --connectivity 100 `
+  --slopes 70 --ore 60 --tech 1 --veg 45 --surface-density 50 --wetness 65 `
+  --out "$d\tee\map.yrm" --stages "$d\tee\stages"
+& $cli @assets --symmetry --land team-continent --players 8 --seed 202612203 --width 140 --height 140 `
+  --start-area 400 --water 0 --cliffs 100 --roads 95 --highways 100 --hills 50 --connectivity 94 `
+  --slopes 62 --ore 60 --tech 1 --veg 45 --surface-density 50 --wetness 65 --random-size `
+  --out "$d\cross\map.yrm" --stages "$d\cross\stages"
+python -B -X utf8 NewGenerator/Tests/VerifyIslandHighways.py @assets --ring "$d\ring"
+python -B -X utf8 NewGenerator/Tests/VerifyIslandHighways.py @assets --junction 217 173 3 "$d\tee"
+python -B -X utf8 NewGenerator/Tests/VerifyIslandHighways.py @assets --junction 122 122 4 "$d\cross"
+```
+
+`--ring` 要求所有主岛经实际可通行的公路桥形成一个环，沿公路各节点都只有两个公路方向。小路岔口可保留。`--junction` 接受路口中心的地图坐标和公路臂数。无这两个选项时仍检查确认到回读之间的节点、接缝与路端近接。此项针对岛屿公路定向用例，整图地形、桥梁作用与玩家连通另按上节验收。
+
 ## 岛屿和玩法
 
 在仓库根目录的 Developer PowerShell 下使用上面的 Win32 Release 构建。示例复现七人组队岛，图幅是 164×150。旧界面用 `--user-seed` 传同一个整数。生成后把 `map.yrm` 和 `stages` 放在同一目录，保留阶段文件便于从实图独立检查。
