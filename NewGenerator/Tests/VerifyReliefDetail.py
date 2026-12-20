@@ -33,11 +33,51 @@ def corners(d):
     return vertices, length, bends
 
 
-def detail(maps):
-    # Three-cell lobes on either side share one edge.
-    reach = 2*3 - 1
-    offsets = [(dx, dy) for dx in range(-reach, reach + 1) for dy in range(-reach, reach + 1)
-               if 0 < abs(dx) + abs(dy) <= reach]
+def regional_bends(d, base, moved, wave):
+    # The trace lists the old full-strength candidates in signal order.
+    # Determine which ones were used from the actual shared corners.
+    pairs = rows(d, 'hill-bends')
+    expected = (len(pairs) * 7 * wave + 500) // 1000
+    require(pairs and len(moved) == 2 * expected, f'{d}: wrong regional bend budget for {len(pairs)} pairs')
+    targets = {}
+    weights = {}
+    weak, strong = [], []
+    applied = 0
+    for row in pairs:
+        a, b = point(row), (int(row['mate-x']), int(row['mate-y']))
+        require(a not in targets and b not in targets and abs(base[a] - base[b]) == 1,
+                f'{d}: repeated or non-unit exchange {a} {b}')
+        targets[a], targets[b] = base[b], base[a]
+        # Three-cell lobes on either side share one edge.
+        require(0 < abs(a[0] - b[0]) + abs(a[1] - b[1]) <= 2*3 - 1, f'{d}: distant exchange {a} {b}')
+        used = a in moved or b in moved
+        if used:
+            require(moved.get(a) == base[b] and moved.get(b) == base[a],
+                    f'{d}: missing reciprocal displacement {a} {b}')
+            applied += 1
+        m = float(row['multiplier'])
+        mid = a[0] + b[0], a[1] + b[1]  # twice the physical midpoint
+        require(.70 <= m <= 1.30 and weights.setdefault(mid, m) == m, f'{d}: invalid multiplier at {mid}/2')
+        if m <= .85:
+            weak.append(used)
+        if m >= 1.15:
+            strong.append(used)
+    require(applied == expected, f'{d}: changed corners outside the original candidate set')
+    # Compare neighbours within one cell and the two tails of the field
+    # on this fixed large plain. These are not quotas for production maps.
+    jumps = [abs(m - weights[q]) for (x, y), m in weights.items()
+             for dx, dy in ((0, 1), (1, -1), (1, 0), (1, 1), (0, 2), (2, 0))
+             for q in [(x + dx, y + dy)] if q in weights]
+    require(jumps and max(jumps) < .10, f'{d}: abrupt change between nearby bend multipliers')
+    require(weak and strong, f'{d}: missing weak or strong regions')
+    low, high = sum(weak) / len(weak), sum(strong) / len(strong)
+    require(high > low + wave / 1000, f'{d}: insufficient regional response {low:.2%} to {high:.2%}')
+    print(f'PASS wave {wave}, used {applied}/{len(pairs)} pairs, weak {low:.2%}, strong {high:.2%}, '
+          f'local multipliers {min(weights.values()):.3f} to {max(weights.values()):.3f}')
+    return targets
+
+
+def detail(maps, previous_full=None):
     prior = {}
     last_length = last_bends = 0
     for path, wave in zip(maps, (0, 50, 100)):
@@ -51,11 +91,17 @@ def detail(maps):
         require(Counter(z.values()) == Counter(base.values()), f'{d}: elevation areas changed')
         moved = {p: h for p, h in z.items() if h != base[p]}
         require(all(abs(h - base[p]) == 1 for p, h in moved.items()), f'{d}: multi-level displacement')
-        # Test the reconstructed geometry, without trusting the order of the solver's exchanges.
-        for (x, y), h in moved.items():
-            require(any(moved.get(q) == base[x, y] and base[q] == h
-                        for dx, dy in offsets
-                        for q in [(x + dx, y + dy)]), f'{d}: no nearby reciprocal move at {(x, y)}')
+        if wave:
+            targets = regional_bends(d, base, moved, wave)
+        if wave == 100:
+            require((maps[1] / 'stages' / 'hill-bends.tsv').read_bytes() == (d / 'hill-bends.tsv').read_bytes(),
+                    f'{d}: changing the slider changed the candidate set or regional multipliers')
+            if previous_full:
+                old = previous_full / 'stages'
+                require(rows(old, 'hill-plan') == rows(d, 'hill-plan'), f'{old}: different reference fixture')
+                previous, _, _ = corners(old)
+                require(previous == (base | targets), f'{d}: original full-strength displacements changed')
+                print(f'PASS all {len(targets)} candidate corners match previous wave 100')
         require(prior.items() <= moved.items(), f'{d}: stronger wave replaced an earlier displacement')
         require(length > last_length and bends > last_bends, f'{d}: no increase in contour detail')
         print(f'PASS wave {wave}, length {length}, bent cells {bends}, moved corners {len(moved)}')
@@ -135,12 +181,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('maps', type=Path, nargs=3, help='clear terrain at wave 0, 50, 100')
     parser.add_argument('starts', type=Path, help='four players with dense vegetation and hills')
+    parser.add_argument('--previous-full', type=Path, help='same clear fixture at wave 100 before regional scaling')
     parser.add_argument('--compact', type=Path, help='minimum 6 by 6 building core')
     parser.add_argument('--trees-only', type=Path, help='dense vegetation with ordinary hills disabled')
     parser.add_argument('--road-probe', nargs=4, type=Path, metavar=('CLI', 'INI', 'TILES', 'OUT'),
                         help='optional fixed pavement comparison using Release objects and a test-only entry')
     args = parser.parse_args()
-    detail(args.maps)
+    detail(args.maps, args.previous_full)
     transition(args.starts)
     if args.compact:
         transition(args.compact)

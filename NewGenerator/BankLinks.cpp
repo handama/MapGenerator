@@ -1,5 +1,7 @@
 #include "BankLinks.h"
 #include "GroundBridge.h"
+#include "JunctionPlan.h"
+#include "ContourEdit.h"
 
 #include <bit>
 #include <cmath>
@@ -263,31 +265,71 @@ void CenterIslandCrossing(const MapSymmetry& action,Point& first,Point& last)
     else b+=offset;
 }
 
+namespace
+{
+// The original coasts are in team-major order, optionally followed by
+// one fixed hub. Relay islets instead inherit the action on the oriented
+// crossing. When the action exchanges the ends, station order reverses.
+struct BankAction {
+    const WaterPlan& plan;
+    int original,members,residential;
+    BankAction(const WaterPlan& water,int order) : plan(water),
+        original(int(std::ranges::count(water.primary,0,&PrimaryIsland::relayPeer))),
+        members(original/order),residential(members*order) {}
+
+    int operator()(int id,int k) const {
+        if (id<=residential) return 1+(id-1+k*members)%residential;
+        if (id<=original) return id;
+        while (k-->0) id=plan.primary.at(id-1).relayPeer;
+        return id;
+    }
+    bool Leg(int u,int v) const { return u>original || v>original; }
+};
+
+// Carry the same dry setback used when the three deck lanes are bound.
+// Long water crossings are compared as engineering choices, independently
+// of the maximum overlay length supported by the game.
+constexpr int SingleWaterGap=BridgeSpan::MaximumWoodRows-1-2*BankApproach::Setback;
+int Overrun(int length,bool survey) {
+    return std::max(0,length-(survey ? SingleWaterGap : BridgeSpan::MaximumWoodRows-1));
+}
+}
+
 std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map,const WaterPlan& plan,
     std::span<const BankApproach> choices,const std::function<bool(std::size_t,std::size_t)>& conflict,
     const std::function<bool(std::span<const std::size_t>)>& connects)
 {
     const auto& action=map.symmetry;
     const auto& coasts=plan.settlement.coasts;
-    const int count=int(coasts.size()),members=count/action.order;
-    const int residential=members*action.order;
-    const bool ring=action.order>2 && count==residential &&
+    const BankAction peer(plan,action.order);
+    const int count=int(coasts.size()),members=peer.members,residential=peer.residential;
+    const bool ring=action.order>2 && peer.original==residential &&
         plan.settlement.connectivity>=WaterPlan::FullConnectivity;
-    const auto peer=[&](int id,int k) {
-        return id>residential ? id : 1+(id-1+k*members)%residential;
-    };
+    const bool survey=plan.approaches.empty();
     using Edge=std::pair<int,int>;
     const auto key=[](int a,int b)->Edge { return std::minmax(a,b); };
     std::map<Edge,std::vector<std::size_t>> catalogue;
-    std::vector<int> pressure(choices.size());
+    std::vector<int> pressure(choices.size()),axisOffset(choices.size());
     for (std::size_t i=0;i<choices.size();++i) {
         const auto& s=choices[i];
         if (s.from==s.to || coasts[s.from-1].link!=coasts[s.to-1].link) continue;
         // Without common land the outer ring follows the original
         // angular order. Never skip a bank or span a foreign group.
-        if (ring) {
+        if (peer.Leg(s.from,s.to)) {
+            // Intermediate land is part of a specific crossing. A nearby
+            // foreign bank must not turn it into a new branching junction.
+            const auto leg=std::ranges::find_if(plan.approaches,[&](const auto& a) {
+                return key(a.from,a.to)==key(s.from,s.to);
+            });
+            if (leg==plan.approaches.end()) continue;
+            // Separate the longitudinal dry setback from a sideways
+            // jump. The same line can then continue through an islet.
+            axisOffset[i]=leg->a.x==leg->b.x ?
+                std::max(std::abs(s.a.x-leg->a.x),std::abs(s.b.x-leg->a.x)) :
+                std::max(std::abs(s.a.y-leg->a.y),std::abs(s.b.y-leg->a.y));
+        } else if (ring) {
             const int gap=std::abs(s.from-s.to);
-            if (gap!=1 && gap!=count-1) continue;
+            if (gap!=1 && gap!=residential-1) continue;
             // Two mouths now share each residential island. Compare
             // clearance for the adjoining plots and the straight lead
             // of each trail. Negative slack records blocked leads at
@@ -300,7 +342,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             }
         } else if (s.from<=residential && s.to<=residential &&
             (s.from-1)/members!=(s.to-1)/members &&
-            (count!=residential || action.order!=2 || peer(s.from,1)!=s.to)) continue;
+            (peer.original!=residential || action.order!=2 || peer(s.from,1)!=s.to)) continue;
         catalogue[key(s.from,s.to)].push_back(i);
     }
     const auto distance=[](Point p,Point q) {
@@ -366,6 +408,30 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             const auto it=catalogue.find(key(peer(edge.first,k),peer(edge.second,k)));
             return it==catalogue.end() ? std::size_t{} : it->second.size();
         });
+        // At a common shore the shortest seat in isolation can steal
+        // the next spoke's only short seat. Price every candidate with
+        // the smallest worst span still available to each adjacent role.
+        // This lower bound depends on the two contact sets, not which
+        // representative or turn happened to be enumerated first.
+        std::map<std::size_t,int> bottleneck;
+        if (survey && !action.Exact()) {
+            std::set<Edge> roles;
+            for (int k : turns) roles.insert(key(peer(edge.first,k),peer(edge.second,k)));
+            for (auto e : roles) if (auto found=catalogue.find(e);found!=catalogue.end()) {
+                for (auto j : found->second) {
+                    int length=choices[j].length;
+                    for (auto f : roles) if (e!=f) {
+                        const auto others=catalogue.find(f);
+                        if (others==catalogue.end()) continue;
+                        int best=map.Extent();
+                        for (auto t : others->second)
+                            if (choices[t].length<best && !overlap(j,t)) best=choices[t].length;
+                        length=std::max(length,best);
+                    }
+                    bottleneck[j]=Overrun(length,true);
+                }
+            }
+        }
         for (auto i : sites) {
             const auto& s=choices[i];
             Group group;
@@ -386,7 +452,9 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                     // Minimize the worst discrepancy. A nearly equal total
                     // must not hide a long detour on one side of the crossing.
                     const int worst=std::max({travel.first,travel.second,error});
-                    return std::tuple{worst,travel,error,pressure[j],-t.slack,j};
+                    const int over=Overrun(t.length,survey);
+                    const int lower=bottleneck.empty() ? over : bottleneck.at(j);
+                    return std::tuple{std::pair{lower,axisOffset[j]},std::max(over,worst),error,travel,pressure[j],-t.slack,t.length,j};
                 };
                 auto j=i;
                 if (pair!=edge) {
@@ -421,7 +489,8 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                 group.pressure=std::max(group.pressure,pressure[j]);
                 group.slack=std::min(group.slack,t.slack);
                 group.length=std::max(group.length,t.length);
-                if (!plan.approaches.empty()) {
+                if (peer.Leg(t.from,t.to)) group.drift=std::max(group.drift,axisOffset[j]);
+                else if (!plan.approaches.empty()) {
                     int drift=map.Extent();
                     for (const auto& original : plan.approaches)
                         if (key(original.from,original.to)==pair)
@@ -439,7 +508,9 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         // corresponding pair of team links to close an avoidable cycle.
         const bool between=(s.from-1)/members!=(s.to-1)/members;
         const int worst=std::max({g.travel.first,g.travel.second,g.error});
-        return std::tuple{between,worst,g.travel,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
+        const bool leg=peer.Leg(s.from,s.to);
+        return std::tuple{!leg,between,Overrun(g.length,survey),leg ? g.drift : 0,
+            worst,g.travel,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
     });
     // Darts on the same island form a cyclic word in actual rim
     // order. A rotation preserves the word. A reflection reverses it.
@@ -515,6 +586,208 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
     return selected;
 }
 
+namespace
+{
+using LandingGroup=std::vector<std::size_t>;
+
+// Split an orbit as a unit before the relief survey. A relay needs two
+// opposed dry aprons; the shoreline on each side needs its own open sea.
+// These are new directed land rings. Native heads and paths are chosen
+// against the resulting banks by the normal crossing and fixture stages.
+bool DivideCrossings(const HeightField& map,WaterPlan& plan,const BankAction& peer,
+    std::span<const BankApproach> axes,std::span<const std::size_t> group,
+    const CurveRegionValues& wet,std::set<Point>& claimed)
+{
+    constexpr int radius=BankApproach::Apron+BankApproach::HalfWidth;
+    constexpr int diameter=2*radius;
+    constexpr int channel=ShoreClearance+1;
+    int shortest=map.Extent(),longest=0;
+    for (auto i : group) {
+        shortest=std::min(shortest,axes[i].length);
+        longest=std::max(longest,axes[i].length);
+    }
+    if (longest<=SingleWaterGap) return false;
+    int count=(longest+diameter-1)/(SingleWaterGap+diameter);
+    const auto fits=[&](int n){return shortest>=n*diameter+(n+1)*channel;};
+    if (!fits(count)) return false;
+    // An exchanged crossing may share a central island. Leave at
+    // least two full shore clearances between successive islands.
+    const bool exchanged=group.size()==1 && map.symmetry.Enabled();
+    if (exchanged && !(count%2) && shortest>=(count+1)*diameter+(count+2)*2*ShoreClearance) ++count;
+
+    const int first=int(plan.primary.size())+1;
+    auto ocean=plan.regions.front();
+    std::vector<std::pair<PrimaryIsland,int>> relays;
+    std::vector<BankApproach> legs;
+    std::set<Point> land;
+    for (int g=0;g<int(group.size());++g) {
+        const auto& axis=axes[group[g]];
+        const auto u=axis.a.x==axis.b.x ? Point{0,1} : Point{1,0};
+        const auto at=[&](int s){return axis.a+Point{u.x*s,u.y*s};};
+        const int from=peer(axis.from,1),to=peer(axis.to,1);
+        const auto next=std::ranges::find_if(group,[&](auto index) {
+            const auto& b=axes[index];
+            return std::minmax(b.from,b.to)==std::minmax(from,to);
+        });
+        if (next==group.end()) return false;
+        const int other=int(next-group.begin());
+        const bool reverse=axes[*next].from!=from;
+        int prior=axis.from,start=0;
+        for (int j=0;j<count;++j) {
+            const int id=first+g*count+j;
+            const int image=first+other*count+(reverse ? count-1-j : j);
+            const int s=int(std::lround(double(j+1)*(axis.length+diameter)/(count+1)))-radius;
+            const auto center=at(s);
+            // A fixed middle station can use spare water on both
+            // sides. Keep a rounded outline and the minimum channel.
+            const int spare=(shortest-count*diameter)/(count+1)-channel;
+            const int extent=radius+(id==image && exchanged ? std::min(spare,2*BankApproach::HalfWidth) : 0);
+            const int rx=extent,ry=extent;
+            std::vector<RegionSpan> rows;
+            for (int y=-ry;y<=ry;++y) {
+                const double v=y/(ry+.5);
+                const int w=int((rx+.5)*std::sqrt(1-v*v));
+                rows.push_back({center.y+y,center.x-w,center.x+w+1});
+            }
+            const auto salt=CoordinateHash(center.x,center.y,0x524c4159u);
+            std::vector<bool> fixed(map.Extent()*map.Extent());
+            for (int t=-BankApproach::Apron;t<=BankApproach::Apron;++t) for (int lane=-1;lane<=1;++lane) {
+                const auto p=at(s+t)+Point{u.y*lane,u.x*lane};
+                if (!map.Contains(p)) return false;
+                fixed[map.Index(p)]=true;
+            }
+            if (!ShapeIslandGuide(map,rows,center-Point{rx,ry},center+Point{rx+1,ry+1},salt,fixed)) return false;
+            auto rims=OutlineRegionSpans(rows,true);
+            if (rims.size()!=1 || !rims.front().closed || !MeasureMacroReaches(rims.front()).empty()) return false;
+            const auto onLand=[&](Point p) {return land.contains(p) || claimed.contains(p);};
+            // Every prospective shore has an independent water collar.
+            // No retained river or previous islet may be covered.
+            for (auto edge : rims.front().Edges()) for (int y=-ShoreClearance;y<=ShoreClearance;++y) {
+                const int w=ShoreClearance-std::abs(y);
+                for (int x=-w;x<=w;++x) {
+                    const auto p=edge.high+Point{x,y};
+                    if (!map.InsideLocalSize(p,0) || wet[map.Index(p)]!=1 || onLand(p)) return false;
+                }
+            }
+            // The maximum chord of a rounded guide need not be the
+            // maximum *three-lane* chord. Bind both mouths to their
+            // actual dry rows after shaping, retaining both aprons.
+            const auto dryEnd=[&](int dir) {
+                int t=0;
+                for (;t<=extent;++t) {
+                    const auto p=at(s+dir*t);
+                    const Point v{u.y,u.x};
+                    if (!Covers(rows,p-v) || !Covers(rows,p) || !Covers(rows,p+v)) break;
+                }
+                return t-1;
+            };
+            const int left=dryEnd(-1),right=dryEnd(1);
+            if (std::min(left,right)<BankApproach::Apron) return false;
+            for (auto row : rows) for (int x=row.first;x<row.past;++x) {
+                const Point p{x,row.y};
+                if (!map.Contains(p) || wet[map.Index(p)]!=1 || onLand(p) ||
+                    !Covers(ocean.seaBasins,p)) return false;
+                land.insert(p);
+            }
+            const int area=RegionArea(map,rows);
+            auto& shore=rims.front();
+            shore.waterRegion=1;
+            shore.heightStep=0;
+            ocean.rims.push_back(shore);
+            ocean.seaBasins.push_back(shore);
+            // Symmetry identifies counterpart seats, not their owners.
+            // Each chain inherits the walking group of its own two banks.
+            const int link=plan.settlement.coasts.at(axis.from-1).link;
+            relays.emplace_back(PrimaryIsland{center,0,area,area,std::move(rims),{},0,image},link);
+            legs.push_back({at(start),at(s-left),prior,id,s-left-start,axis.slack});
+            start=s+right;
+            prior=id;
+        }
+        legs.push_back({at(start),axis.b,prior,axis.to,axis.length-start,axis.slack});
+    }
+    // Avoid dividing a channel across another selected crossing, even
+    // if the axes themselves had enough space to pass the initial survey.
+    for (auto p : land) for (std::size_t i=0;i<axes.size();++i)
+        if (std::ranges::find(group,i)==group.end() && axes[i].Overlaps(p,p,0)) return false;
+    if (!WaterBodyConnected(map,ocean)) return false;
+    for (auto& [relay,link] : relays) {
+        plan.settlement.coasts.push_back({relay.center,0,0,link});
+        plan.primary.push_back(std::move(relay));
+    }
+    plan.regions.front()=std::move(ocean);
+    plan.approaches.insert(plan.approaches.end(),legs.begin(),legs.end());
+    claimed.merge(land);
+    return true;
+}
+
+// A shortfall smaller than a useful new island belongs to the dry
+// approaches. Derive two rounded landing noses on the original oriented
+// axis. Reserve the three dry lanes through the macro edit. In particular,
+// a coast close to a corner can move along either axis without a dog-leg.
+bool ExtendLandings(const HeightField& map,WaterPlan& plan)
+{
+    std::map<int,std::vector<RegionSpan>> additions;
+    std::vector<Point> fixed;
+    constexpr int apron=BankApproach::Apron;
+    constexpr int shoulder=BankApproach::HalfWidth;
+    for (auto& axis : plan.approaches) {
+        if (axis.length<=SingleWaterGap) continue;
+        // Allow one shoulder at each end for the difference between a
+        // nominal endpoint and the final three parallel native banks.
+        const int need=axis.length-(SingleWaterGap-2*shoulder);
+        const Point u=axis.a.x==axis.b.x ? Point{0,1} : Point{1,0};
+        const Point v{u.y,u.x};
+        const auto nose=[&](int id,Point& tip,int shift) {
+            const int sign=shift<0 ? -1 : 1;
+            for (int j=-apron;j<=std::abs(shift);++j) {
+                const auto p=tip+Point{u.x*sign*j,u.y*sign*j};
+                const int rise=std::max(0,j+apron-std::abs(shift));
+                const int width=shoulder+int(std::sqrt(apron*apron-rise*rise));
+                auto& rows=additions[id];
+                if (v.x) rows.push_back({p.y,p.x-width,p.x+width+1});
+                else for (int lane=-width;lane<=width;++lane) rows.push_back({p.y+lane,p.x,p.x+1});
+            }
+            tip=tip+Point{u.x*shift,u.y*shift};
+            for (int j=0;j<=apron;++j) for (int lane=-1;lane<=1;++lane)
+                fixed.push_back(tip+Point{v.x*lane-u.x*sign*j,v.y*lane-u.y*sign*j});
+        };
+        nose(axis.from,axis.a,need/2);
+        nose(axis.to,axis.b,-(need-need/2));
+        axis.length-=need;
+    }
+    if (fixed.empty()) return false;
+    auto& sea=plan.regions.front();
+    for (auto& [id,rows] : additions) {
+        auto& island=plan.primary.at(id-1);
+        const auto caps=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true);
+        auto land=CombineRegionRims(island.rims,caps,RimOperation::Join);
+        if (land.size()!=1 || !land.front().closed)
+            throw std::runtime_error("disconnected landing on island "+std::to_string(id));
+        island.rims=std::move(land);
+        island.area=RegionArea(map,RegionInterior(island.rims,map.Extent()));
+        sea.rims=CombineRegionRims(sea.rims,caps,RimOperation::Subtract,false);
+        sea.seaBasins=CombineRegionRims(sea.seaBasins,caps,RimOperation::Subtract,false);
+    }
+    ShapeLandings(map,plan,fixed);
+    return true;
+}
+
+void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionValues& wet,
+    std::span<const LandingGroup> groups)
+{
+    if (plan.approaches.empty() || plan.regions.empty()) return;
+    const BankAction peer(plan,map.symmetry.Enabled() ? map.symmetry.order : 1);
+    const auto axes=std::exchange(plan.approaches,{});
+    std::set<Point> claimed;
+    for (const auto& group : groups) {
+        if (DivideCrossings(map,plan,peer,axes,group,wet,claimed)) continue;
+        for (auto i : group) plan.approaches.push_back(axes[i]);
+    }
+    if (!ExtendLandings(map,plan) && !claimed.empty()) RebuildWaterGuides(map,plan);
+    plan.target=plan.area;
+}
+}
+
 // A prospective seat has three lanes and two deep, dry aprons. It is
 // measured from the directed coast before relief or highways can consume
 // the last crossing. This reserves bridge geometry only. The final span
@@ -541,7 +814,7 @@ void WaterPlan::SurveyApproaches(const HeightField& map)
         if (!map.Contains(b)) continue;
         const int to=source(b);
         if (!to || from==to) continue;
-        if (map.symmetry.Enabled()) {
+        {
             // A shoulder on one side of a three-lane span can end much
             // farther inland than the centre. Survey the full dry row.
             const auto side=Direction[(edge.outward+1)%4];
@@ -584,13 +857,20 @@ void WaterPlan::SurveyApproaches(const HeightField& map)
         if (!lanes.contains(seat(item,-i)) || !lanes.contains(seat(item,i))) break;
         item.slack=i;
     }
-    std::ranges::sort(choices,{},[](const auto& item){return std::tuple{-item.slack,item.length,item.a};});
+    std::ranges::sort(choices,{},[](const auto& item){return std::tuple{Overrun(item.length,true)+BankApproach::HalfWidth-item.slack,
+        -item.slack,item.length,item.a};});
+    std::vector<LandingGroup> groups;
     if (map.symmetry.Enabled()) {
-        for (const auto& group : SelectIslandCrossings(map,*this,choices))
-            for (const auto i : group) approaches.push_back(choices[i]);
-        return;
+        groups=SelectIslandCrossings(map,*this,choices);
+        for (auto& group : groups) for (auto& i : group) {
+            approaches.push_back(choices[i]);
+            i=approaches.size()-1;
+        }
+    } else {
+        AssignReachableTeams(*this,choices);
+        for (std::size_t i=0;i<approaches.size();++i) groups.push_back({i});
     }
-    AssignReachableTeams(*this,choices);
+    PlanRelayIslands(map,*this,wet,groups);
 }
 
 bool BankApproach::Overlaps(Point first,Point last,int margin) const

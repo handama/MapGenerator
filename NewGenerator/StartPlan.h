@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HeightField.h"
+#include <functional>
 #include "../MapGenerator/MapGenControls.h"
 
 namespace NewGenerator
@@ -22,6 +23,12 @@ struct StartPlan {
     bool JoinsIslands() const;
     int RequiredGroup(std::size_t player,bool wet) const;
 };
+
+// Largest concentric disk on one available shelf, capped at limit.
+// The planning query sees only dry room in the directed region survey.
+// The assignment query sees the actual visible buildable shelves.
+std::vector<int> StartingRoom(const MapDomain& map,std::span<const Point> candidates,
+    int limit,const std::function<int(Point)>& shelf);
 
 MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,std::uint32_t seed);
 StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,int area,

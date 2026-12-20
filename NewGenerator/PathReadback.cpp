@@ -20,6 +20,9 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
     // Decode the structure before the incident strips. A bad landing cell
     // should be located at the damaged seam, not an adjacent frame of its TMP.
     auto spans=ReadBridgeSpans(domain,rules,decoded);
+    for (const auto& span : spans) if (!span.ValidExtent())
+        throw std::runtime_error("invalid generated span at ("+std::to_string(span.first.x)+","+
+            std::to_string(span.first.y)+") rows="+std::to_string(span.Length()+1));
     struct Instance {
         const CliffShape* shape;
         Point origin;

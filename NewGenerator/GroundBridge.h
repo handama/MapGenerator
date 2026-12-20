@@ -32,7 +32,10 @@ struct BridgeSpan {
     bool PlanPiers(const MapDomain& map,const PathSurface& surface,const PathCurve& section,
         const CliffRules& rules,const FixedSpace* reserved=nullptr,std::uint32_t seed=0);
     static constexpr int PierNear=5,PierFar=6,MinimumPierLength=13;
-    bool ValidExtent() const;
+    // Historical maps may contain longer intact wood. Reading their
+    // native art does not authorize those lengths on a generated map.
+    bool NativeExtent() const;
+    bool ValidExtent() const { return (paved || Length()+1<=MaximumWoodRows) && NativeExtent(); }
     FixedTerrainPiece Pier(const CliffRules& rules,int row) const;
     // Derive the real banks, direction and open side from the intact
     // road. No boundary or map cell has been changed at this point.
@@ -46,6 +49,8 @@ struct BridgeSpan {
     int EndRow() const { return Open(Length()) ? Length() : Length()+1; }
     // Native abutments carry the first and last two high rows.
     static constexpr int MaximumGroundRows=32;
+    static constexpr int MaximumWoodRows=29; // both outer rows, including raised heads
+    static constexpr int GroundRows(bool paved) { return paved ? MaximumGroundRows : MaximumWoodRows; }
     static constexpr int HeadDepth=2;
     static constexpr int MinimumHighLength=2*HeadDepth; // two heads and one overlay
     static constexpr int MaximumHighLength=MapGenWoodBridges::MaxOverlayCells+2*HeadDepth-1;

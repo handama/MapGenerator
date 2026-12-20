@@ -133,7 +133,7 @@ struct Budget {
         return result;
     }
 
-    Grant Allocate(const Lot& contests,std::uint32_t salt) const {
+    Grant Allocate(const Lot& contests,std::uint32_t salt,const auto& permits) const {
         Grant out;
         std::tuple<int,bool,int,bool,std::uint32_t,int> best;
         const bool preferShared=salt%3!=0;
@@ -153,13 +153,51 @@ struct Budget {
                 if (auto offer=Match(site,quota,score)) {
                     const auto rank=std::tuple{competitors,quota<=largest+bonus,quota,
                         bool(site)==preferShared,variety,-offer->cost};
-                    if (out.jobs.empty() || rank>best) { out=std::move(*offer); best=rank; }
+                    if ((out.jobs.empty() || rank>best) && permits(*offer)) { out=std::move(*offer); best=rank; }
                 }
             }
         }
         return out;
     }
 };
+
+// Compare actual routes to one entrance, with all proposed obstacles
+// excluded together. A trace, when requested, is only a cache key.
+int DoorSpread(LocalWalkGraph& graph,std::span<const StartPlot> starts,unsigned players,
+    Point door,std::span<const int> blocked,std::set<int>* dependency=nullptr)
+{
+    int first=Unreachable,last=0;
+    std::vector<int> trace;
+    for (std::size_t a=0;a<starts.size();++a) if (players&(1u<<a)) {
+        const int cost=graph.Distance(std::array{starts[a].at},std::array{door},-1,blocked,
+            dependency ? &trace : nullptr);
+        if (cost<0) return Unreachable;
+        first=std::min(first,cost);
+        last=std::max(last,cost);
+        if (dependency) dependency->insert(trace.begin(),trace.end());
+    }
+    return last-first;
+}
+}
+
+bool PlayableMap::KeepsSharedDoors(LocalWalkGraph& graph,std::span<const Point> removed,
+    std::set<int>* dependency) const
+{
+    // During a removal-only phase the old optimum cannot become shorter.
+    // If it is touched, measure all alternatives on the actual graph.
+    // No path cell is reserved and a different route is equally valid.
+    if (dependency && !dependency->empty() && std::ranges::none_of(removed,[&](Point p) {
+        return dependency->contains(graph.Index(p));
+    })) return true;
+    std::vector<int> blocked;
+    std::set<int> evidence;
+    for (const auto& f : facilities) if (!f.island && std::popcount(f.players)>1) {
+        if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
+        if (DoorSpread(graph,objects.starts,f.players,f.door,blocked,dependency ? &evidence : nullptr)
+            >SharedRouteTolerance) return false;
+    }
+    if (dependency) dependency->swap(evidence);
+    return true;
 }
 
 void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
@@ -267,7 +305,7 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     // Secure one foundation per independent lot before admitting any
     // alternatives. Later types may shift around its centre but cannot
     // use another lot's apron, even when that lot belongs to a teammate.
-    const auto traffic=Walking();
+    auto traffic=Walking();
     const auto legal=[&](const Site& site,int lot=0) {
         const auto floor=TechTypes[site.type].Foundation(site.at);
         return std::ranges::none_of(floor,[&](Point q) {
@@ -433,7 +471,36 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     Grant grant;
     if (n) {
         for (int a=0;a<n;++a) budget.players.push_back(Combinations(lots[1u<<a]));
-        grant=budget.Allocate(contests,salt);
+        // The initial distance field can pass straight through the
+        // future building. Price each competitive grant with all its
+        // foundations present, including the objective's own footprint.
+        std::ofstream routes;
+        if (!stages.empty()) {
+            routes.exceptions(std::ios::failbit|std::ios::badbit);
+            routes.open(stages/"technology-access.tsv");
+            routes<<"type\tplayers\tx\ty\tbefore-spread\tblocked-spread\teligible\n";
+        }
+        grant=budget.Allocate(contests,salt,[&](const Grant& offer) {
+            for (const auto* site : offer.jobs) if (!site->island && std::popcount(site->players)>1) {
+                std::vector<int> blocked;
+                for (auto* job : offer.jobs)
+                    for (auto p : TechTypes[job->type].Foundation(job->at)) blocked.push_back(traffic.Index(p));
+                const int delta=DoorSpread(traffic,objects.starts,site->players,site->door,blocked);
+                if (routes.is_open()) {
+                    int low=Unreachable,high=0;
+                    for (int a=0;a<n;++a) if (site->players&(1u<<a)) {
+                        const int cost=distance[a][domain.Index(site->door)];
+                        low=std::min(low,cost);
+                        high=std::max(high,cost);
+                    }
+                    routes<<TechTypes[site->type].name<<'\t'<<site->players<<'\t'<<site->door.x<<'\t'
+                        <<site->door.y<<'\t'<<high-low<<'\t'<<(delta==Unreachable ? -1 : delta)<<'\t'
+                        <<(delta<=SharedRouteTolerance)<<'\n';
+                }
+                if (delta>SharedRouteTolerance) return false;
+            }
+            return true;
+        });
     } else {
         for (const auto& plot : lots[0]) grant.jobs.push_back(plot.front());
         if (!contests.empty()) grant.jobs.push_back(contests.front());

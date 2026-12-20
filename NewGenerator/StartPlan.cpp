@@ -12,6 +12,42 @@ namespace NewGenerator
 {
 using Distribution=MapGenControls::StartDistribution;
 
+std::vector<int> StartingRoom(const MapDomain& map,std::span<const Point> candidates,
+    int limit,const std::function<int(Point)>& shelf)
+{
+    // Left and right runs give the exact horizontal distance to the
+    // nearest obstruction. Minimise dx^2+dy^2 over intersecting rows.
+    std::vector<int> gaps(map.Extent()*map.Extent()),room(gaps.size(),-1);
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int step : {1,-1}) {
+            int span=0,prior=-1;
+            for (int x=step==1 ? lo : hi;x>=lo && x<=hi;x+=step) {
+                const auto i=map.Index({x,y});
+                const int id=shelf({x,y});
+                span=id<0 ? 0 : id==prior ? span+1 : 1;
+                gaps[i]=step==1 ? span : std::min(span,gaps[i]);
+                prior=id;
+            }
+        }
+    }
+    const int radius=int(std::sqrt(limit));
+    for (auto p : candidates) {
+        const auto id=shelf(p);
+        int nearest=limit+1;
+        for (int y=0;y*y<nearest && y<=radius;++y) {
+            for (int side : {-1,1}) {
+                if (!y && side>0) continue;
+                const auto q=p+Point{0,side*y};
+                const int gap=map.Contains(q) && shelf(q)==id ? gaps[map.Index(q)] : 0;
+                nearest=std::min(nearest,y*y+gap*gap);
+            }
+        }
+        room[map.Index(p)]=nearest-1;
+    }
+    return room;
+}
+
 std::string_view StartPlan::Name() const
 {
     if (byIsland) return "team-islands";

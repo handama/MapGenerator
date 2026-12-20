@@ -9,6 +9,7 @@ from pathlib import Path
 from VerifyDryCliffs import require, local_bounds, inside_local_size
 from VerifyFinishing import rows, point, verify as verify_finishing
 from VerifyJunctions import verify_dividers
+from VerifyIslandCorridors import check_relays
 from VerifyLakeIslands import interior
 from VerifyNaturalNetwork import check_wood
 from VerifyWater import connected, contours, map_cells
@@ -22,6 +23,7 @@ CASES = {
     'arch': ('archipelago', 164, 150, 90, [1]*8, 0, 0),
     'team': ('team-continent', 1, 150, 90, [2]*4, 0, 0),
     't3': ('team-continent', 3, 150, 90, [2]*4, 1, 1),
+    'separate': ('archipelago', 2402418952, 200, 100, [1]*4, 1, 0),
     'odd': ('team-continent', 1780111303, 164, 75, [2,2,2,1], 2, 0),
     'big': ('continent', 259, 150, 75, [4], 1, 0),
     't-42-75-5': ('team-continent', 42, 150, 75, [2,2,1], 1, 0),
@@ -37,6 +39,14 @@ def generate(args, name, directory):
                '--highways',35 if big else 100,'--water',70 if big else 65,'--hills',50 if big else 80,
                '--players',sum(groups),'--start-area',400,'--veg',55 if big else 45,
                '--ore',60,'--tech',1,'--surface-density',50,'--wetness',65]
+    if name=='separate':
+        # The asymmetric four-player companion to 0024. It has a real
+        # repairable gap, a 29-row wood span and a contested foundation
+        # that clips a shortest approach despite vacant-ground parity.
+        options = ['--user-seed',seed,'--land',land,'--width',width,'--height',200,'--connectivity',rate,
+                   '--cliffs',100,'--slopes',64,'--roads',100,'--highways',42,'--water',34,
+                   '--players',sum(groups),'--start-area',400,'--veg',62,'--ore',96,'--tech',1,
+                   '--surface-density',47,'--wetness',46,'--terrain-wave',93]
     artifact = directory/'map.yrm'
     (directory/'args.txt').write_text(' '.join(map(str,options))+'\n',encoding='ascii')
     with (directory/'run.log').open('w') as log:
@@ -57,9 +67,16 @@ def check(args, name):
             f'{name}: failed native terrain audit')
     require(rows(d,'water-layout')[0]['layout']==layout, f'{name}: wrong coast layout')
     islands = rows(d,'primary-islands')
-    require([int(item['players']) for item in islands]==groups, f'{name}: unexpected island capacities')
+    # Subdividing a crossing adds dry land, never a player slot or a team.
+    # Check both physical bridge connections on each added island.
+    spans={r['node']:r for r in rows(d,'confirmed-ground-bridges')}
+    relays=check_relays(d,spans)
+    require([int(item['players']) for item in islands]==groups+[0]*relays,
+            f'{name}: unexpected island capacities')
+    if name=='team':
+        require(relays==2, 'missing the two long team-island crossing subdivisions')
     rings = contours(d/'primary-rims.txt')
-    require(len(rings)==len(groups), f'{name}: lost a primary island')
+    require(len(rings)==len(islands), f'{name}: lost a primary or relay island')
     starts = rows(d,'starting-areas')
     require(len(starts)==sum(groups) and all(int(r['area'])==int(r['requested'])==400 for r in starts),
             f'{name}: incomplete starting areas')
@@ -68,7 +85,8 @@ def check(args, name):
     bounds = local_bounds(directory)
     water = {point(r): (int(r['region']),int(r['level'])) for r in rows(d,'paved-water')}
     outlets,land = set(),set()
-    for i,(item,n) in enumerate(zip(islands,groups)):
+    for i,item in enumerate(islands):
+        n=int(item['players'])
         loop,_,arc = rings[i]
         island = interior(arc)
         require(loop and len(island)==int(item['area']) and not land.intersection(island)
@@ -77,7 +95,7 @@ def check(args, name):
         residents = [b for b in starts if b['island']==item['island']]
         require(len(residents)==n and all(point(b) in island and point(b) not in water for b in residents),
                 f'{name}: wrong land allocation on island {i+1}')
-        if layout=='team-continent':
+        if layout=='team-continent' and n:
             require({b['team'] for b in residents}=={item['island']}, f'{name}: a team crossed the sea')
         if int(item['chord']):
             source = int(item['source-x']),int(item['source-y'])
@@ -114,9 +132,29 @@ def check(args, name):
         require(any(r['kind']=='ramp' and r['section']=='0' and r['level']!=r['end-level']
                     and int(r['first'])>at for r in rows(d,'network-pieces')), 'lost the grade after the turn')
     if name=='scenic':
-        require(sum(r['condition']=='scenic' for r in failures)==3, 'missing permanent gaps')
-    if name in ('t3','big'):
-        require(any(r['condition']=='broken' and r['paved']=='0' for r in failures), 'missing repairable break')
+        # The number of crossings depends on the actual relief layout.
+        # Keep the original three-crossing coverage as a lower bound.
+        gaps={r['node'] for r in failures if r['condition']=='scenic' and r['broken']=='1'}
+        huts={r['node'] for r in rows(d,'confirmed-repair-ends')}
+        require(len(gaps)>=3 and gaps.isdisjoint(huts), 'missing or repairable scenic gaps')
+    # Wear is drawn from both physical bank positions. A shorter seat
+    # can change the draw. Exercise worn but open wood and an exit gap
+    # on t3, and require a real repairable gap on two independent maps.
+    if name=='t3':
+        require(any(r['condition']=='exit-break' for r in failures), 'missing broken exit')
+        require(any(r['condition']=='worn' and r['paved']=='0' for r in failures), 'missing worn wood')
+    if name in ('separate','big'):
+        broken = {r['node'] for r in failures if r['condition']=='broken' and r['paved']=='0'}
+        require(broken and all(sum(r['node']==node for r in rows(d,'confirmed-repair-ends'))==2
+                               for node in broken), 'missing repairable break or bank access')
+    if name=='separate':
+        decisions=rows(d,'technology-access')
+        require(any(int(r['before-spread'])==0 and int(r['blocked-spread'])>8 and r['eligible']=='0'
+                    for r in decisions), 'missed a foundation-induced route imbalance')
+        require(any(int(r['players']).bit_count()>1 and not int(r['island']) for r in rows(d,'technology')),
+                'removed the contested objective')
+        require(any(r['kind']=='trail' and 1+sum(abs(int(r['first-'+axis])-int(r['last-'+axis]))
+                    for axis in 'xy')==29 for r in spans.values()), 'missing legal 29-row span')
     if name in ('arch','scenic'):
         internal = {r['node'] for r in rows(d,'confirmed-ground-bridges') if r['kind']=='highway'
                     and 'exit' not in (r['first-service'],r['last-service'])}

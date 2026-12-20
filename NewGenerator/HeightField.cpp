@@ -1091,7 +1091,7 @@ PlateauLimits DryPlateauLimits(const MapDomain& map,int density,std::uint32_t se
     // At the legacy 100 setting the inland planner targets about 31% raised
     // dry land. Count each footprint once, including underneath upper tiers.
     const int mapArea=height*(2*width-1), dryArea=mapArea-waterArea;
-    const bool largeMassif=density>=85 && scale>=82 && CoordinateHash(width,height,seed^0x6372696du)%5==0;
+    const bool largeMassif=ReliefCoverage::UsesWeightedTarget(density) && scale>=82 && CoordinateHash(width,height,seed^0x6372696du)%5==0;
     const int target=std::max(MinimumMainPlateauArea,(largeMassif ? 50 : 31)*dryArea*density/10000);
     const int tolerance=std::max(64,target/20);
     const int spacing=std::clamp(scale/4,17,49);
@@ -1445,7 +1445,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
     int measured=-1;
     bool satisfied=false;
     const auto enough=[&] {
-        if (density<85) return raised && raised>=initialTarget-tolerance;
+        if (!ReliefCoverage::UsesWeightedTarget(density)) return raised && raised>=initialTarget-tolerance;
         if (measured==raised) return satisfied;
         measured=raised;
         const int wet=contacts.waterArea ? contacts.waterArea() : waterArea;

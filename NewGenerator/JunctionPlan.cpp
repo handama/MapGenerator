@@ -3286,11 +3286,12 @@ void PlanLakeIslands(const HeightField& map,WaterPlan& water,const CliffRules& r
 }
 
 
-ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffRules& rules)
+ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffRules& rules,
+    std::span<const RegionGuide> terraces,int cliffDensity)
 {
     ContactPlanner planner;
     planner.envelope=[&] { return water.SurveyExtent(map); };
-    planner.clearings=water.GrowthRoom(map);
+    planner.clearings=water.GrowthRoom(map,terraces,cliffDensity);
     planner.waterArea=[&] {
         int wet=0;
         for (const auto& body : water.regions)

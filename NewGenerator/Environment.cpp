@@ -251,6 +251,7 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
 {
     auto traffic=Walking(slopes);
     beforeNature=traffic.Components();
+    std::set<int> doorDependency;
     const auto treeSalt=seed^0x71eeu,rockSalt=seed^0x20c75u;
     auto log=Trace(stages,"nature.tsv","x\ty\tlevel\tmaterial\tkind\tobject");
     const StartTransition transition(owner,treeSalt^0x57a27u);
@@ -305,12 +306,18 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
             const double chance=std::min(.6,budget*clump)*multiplier*transition.Weight(p,base[i]);
             if (CoordinateHash(p.x,p.y,treeSalt^0x5fe3u)*Unit>=chance) return;
         }
-        // No cached witness path. Each insertion preserves all current
-        // contacts, including changes made by earlier trees and rocks.
+        // Each insertion preserves all current contacts and the
+        // balance at shared doors, including earlier trees and rocks.
         const auto key=CoordinateHash(p.x,p.y,rock ? rockSalt^0x2ac7u : treeSalt^0x7a9eu);
         const auto stone=rock ? options.rocks[key%options.rocks.size()] : 0;
         const auto item=rock ? std::to_string(stone) : Tree(style,shoreline,coast[i],c.elevation,key);
-        if (item.empty() || !traffic.TryBlock(p)) return;
+        if (item.empty() || !KeepsSharedDoors(traffic,std::array{p},&doorDependency)) return;
+        if (!traffic.TryBlock(p)) {
+            // The tentative distance was measured without p. Leave the
+            // graph intact and invalidate that estimate for the next site.
+            doorDependency.clear();
+            return;
+        }
         if (rock) c.overlay=static_cast<std::uint8_t>(stone);
         else objects.terrain.emplace(p,item);
         Block(p);

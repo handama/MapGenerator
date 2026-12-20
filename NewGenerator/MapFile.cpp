@@ -421,7 +421,7 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
     }
     if (!plan.primary.empty()) {
         auto sites=Open(directory/"primary-islands.tsv");
-        sites<<"island\tx\ty\tplayers\ttarget\tarea\tchord\tsource-x\tsource-y\tmouth-x\tmouth-y\tteam\tlink\tgoal-x\tgoal-y\tpreferred-team\n";
+        sites<<"island\tx\ty\tplayers\ttarget\tarea\tchord\tsource-x\tsource-y\tmouth-x\tmouth-y\tteam\tlink\tgoal-x\tgoal-y\tpreferred-team\trelay-peer\n";
         std::vector<Contour> rims;
         for (const auto& a : plan.primary) {
             const auto& slot=plan.settlement.coasts.at(rims.size());
@@ -429,7 +429,7 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
             const auto to=a.spring ? a.spring->course.back() : Point{};
             sites<<rims.size()+1<<'\t'<<a.center.x<<'\t'<<a.center.y<<'\t'<<a.players<<'\t'<<a.target<<'\t'
                 <<a.area<<'\t'<<a.chord<<'\t'<<from.x<<'\t'<<from.y<<'\t'<<to.x<<'\t'<<to.y<<'\t'<<slot.team<<'\t'
-                <<slot.link<<'\t'<<slot.site.x<<'\t'<<slot.site.y<<'\t'<<slot.preferredTeam<<'\n';
+                <<slot.link<<'\t'<<slot.site.x<<'\t'<<slot.site.y<<'\t'<<slot.preferredTeam<<'\t'<<a.relayPeer<<'\n';
             rims.insert(rims.end(),a.rims.begin(),a.rims.end());
         }
         SaveContours(directory/"primary-rims.txt",rims);

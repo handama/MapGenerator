@@ -196,8 +196,10 @@ def check_wood(directory, records, trails):
     for b in bridges:
         node = b['node']
         count = 1 + sum(abs(int(b['last-'+axis])-int(b['first-'+axis])) for axis in ('x', 'y'))
+        if b['kind']=='trail':
+            require(count < 30, f'wood bridge {node} has {count} rows including both ends')
         if not heads[node]:
-            require((count <= 32 or (b['kind']=='trail' and island_link(b))) and not supports[node],
+            require(count <= 32 and not supports[node],
                     f'ground deck {node} has {count} rows')
         elif heads[node] == 2:
             require(1 <= count-4 <= 29 and (not supports[node] or

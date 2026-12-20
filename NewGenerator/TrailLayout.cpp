@@ -829,12 +829,13 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
             // course between them. Never create a support or cut a ramp.
             if (upper.level-floor.level!=4) continue;
             int length=1;
-            while (length<BridgeSpan::MaximumHighLength && map.Contains(b) && surface(b).level==floor.level) {
+            while (length+1<BridgeSpan::MaximumWoodRows && map.Contains(b) && surface(b).level==floor.level) {
                 b=b+step;
                 ++length;
             }
         }
         if (!map.Contains(b) || upper!=surface(b) || !terrain.water.AllowsLink(map,a,b)) continue;
+        if (b.x-a.x+b.y-a.y+1>BridgeSpan::MaximumWoodRows) continue;
         result.Record(a,b,upper.level,"axis");
         PathCurve line(axes.size(),CliffRules::Trail());
         line.guide_=PathCurve::OpenGuide({a,edge.outward^2,CliffPort::Center},{b,edge.outward,CliffPort::Center});
@@ -854,8 +855,9 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         const auto u=span.At(1)-span.first;
         const auto offset=Point{}-bridge->passage.ports.front().seam.cell;
         if (!span.elevated) {
-            span.first=span.first-Point{2*u.x,2*u.y};
-            span.last=span.last+Point{2*u.x,2*u.y};
+            const auto setback=Times(u,BankApproach::Setback);
+            span.first=span.first-setback;
+            span.last=span.last+setback;
             if (terrain.water.settlement.JoinsIslands())
                 CenterIslandCrossing(map.symmetry,span.first,span.last);
         }

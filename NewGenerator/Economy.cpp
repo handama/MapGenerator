@@ -1,6 +1,7 @@
 #include "Gameplay.h"
 #include "GameplaySymmetry.h"
 #include "../MapGenerator/MapGenBridgeTiles.h"
+#include "../MapGenerator/MapGenHillSurface.h"
 #include "TerrainRules/ScenarioRules.h"
 
 #include <algorithm>
@@ -482,56 +483,317 @@ struct CommonGems {
     }
 };
 
-// Measure each affordable prefix on its own native 3x3 neighbourhood.
-// A pillar removes the centre deposit AND changes all eight neighbours.
-struct Price {
-    int count=0,value=0;
-    std::vector<Point> pillars;
+// One neutral objective on the fixed set of the map action. Its
+// footprint is priced once. No player is charged for winning control.
+struct PublicGems {
+    Point twice{};
+    int inner=0,outer=0;
+    std::set<Point> cells;
 };
-Price FitPrice(std::span<const Point> offsets,bool gems,int wanted,int ceiling,bool needPillar,
-    const auto& pillarSite,int deposits=NoRoute)
+
+PublicGems CommonGround(const MapDomain& map,PlayerOrbits formation,int quantity,
+    const PlayableMap::AccessCosts& distances,std::uint32_t seed,const auto& available)
 {
-    std::map<Point,int> ore;
-    int data=0;
-    std::vector<Point> pillars;
-    Price best;
-    for (std::size_t k=0;k<offsets.size();++k) {
-        const auto p=offsets[k];
-        const auto adjacent=[&](Point at,const auto& use) {
-            for (int d=0;d<8;++d) {
-                const auto q=at+GridStep(d);
-                if (const auto it=ore.find(q);it!=ore.end()) use(q,it->second);
-            }
-        };
-        const auto change=[&](int& n,int delta) {
-            data-=MapGenOre::SmoothData(n);
-            n+=delta;
-            data+=MapGenOre::SmoothData(n);
-        };
-        int nearby=1;
-        std::vector<Point> rings;
-        adjacent(p,[&](Point q,int& n) {
-            ++nearby;
-            change(n,1);
-            if (n==9) rings.push_back(q);
-        });
-        ore[p]=nearby;
-        data+=MapGenOre::SmoothData(nearby);
-        if (nearby==9) rings.push_back(p);
-        for (const auto q : rings) {
-            if (int(pillars.size())>=wanted) break;
-            if (ore.at(q)!=9 || !pillarSite(q) || std::ranges::any_of(pillars,[&](Point h){return Dist2(q,h)<9;})) continue;
-            pillars.push_back(q);
-            data-=MapGenOre::SmoothData(9);
-            ore.erase(q);
-            adjacent(q,[&](Point,int& n){change(n,-1);});
+    PublicGems best;
+    if (formation.order<2 || quantity<4) return best;
+    const auto& action=map.symmetry;
+    const int side=action.sum;
+    const bool axis=action.Reflection();
+    std::set<Point> pivots;
+    if (!axis) pivots.insert({side,side});
+    else for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int x=lo;x<=hi;++x) {
+            const Point p{x,y},q=action.Map(p);
+            if (std::max(std::abs(x-q.x),std::abs(y-q.y))<=1) pivots.insert(p+q);
         }
-        const int value=data*MineralPrice(gems);
-        if (int(ore.size())<=deposits && value>0 && value<=ceiling && (!needPillar || !pillars.empty()) &&
-            (int(pillars.size())>int(best.pillars.size()) || (pillars.size()==best.pillars.size() && value>=best.value)))
-            best={int(k+1),value,pillars};
+    }
+
+    // Compare a compact patch with an annulus of equal area. Prefer a
+    // ring where it has room for two useful rows and an open centre.
+    // Evaluate the whole footprint on a single actual accessible shelf.
+    const double radius=std::sqrt(quantity/std::numbers::pi);
+    // For an equal-area ring of width w the largest inner radius
+    // is (radius^2-w^2)/(2w). Use a two-cell band where it fits.
+    constexpr int width=2;
+    const int hole=std::min(int(std::round(radius)),int((radius*radius-width*width)/(2*width)));
+    std::tuple<bool,int,int,int,int> rank{};
+    for (auto pivot : pivots) for (bool ring : {false,true}) {
+        if (ring && hole<width) continue;
+        const int inner=ring ? hole : 0;
+        const double outer=std::hypot(radius,double(inner));
+        const int reach=int(std::ceil(outer))+1;
+        using Lots=std::map<int,std::set<Point>>;
+        Lots lots;
+        int total=0;
+        for (int y=-reach;y<=reach;++y) for (int x=-reach;x<=reach;++x) {
+            const Point p{pivot.x/2+x,pivot.y/2+y};
+            const double r=std::hypot(p.x-pivot.x*.5,p.y-pivot.y*.5);
+            const double drift=MapGenHills::Noise(p.x/radius,p.y/radius,seed);
+            if (r>=outer+drift || (inner && r<inner+drift)) continue;
+            ++total;
+            if (!map.Contains(p)) continue;
+            const auto i=map.Index(p);
+            const int z=available(p,i);
+            if (z<0 || std::ranges::any_of(distances,[&](const auto& a){return a[i]==NoRoute;})) continue;
+            lots[z].insert(p);
+        }
+        for (auto& [level,points] : lots) {
+            // Omit isolated zero-frame cells and one-sided remains when
+            // an axis runs down a shore or across a ridge.
+            std::erase_if(points,[&](Point p) {
+                return std::ranges::none_of(Direction,[&](Point d){return points.contains(p+d);});
+            });
+            // A through road can divide an otherwise good central lot.
+            // Keep the actual usable parts on both sides. Compare the
+            // missing cells after checking support in all four sectors.
+            if (points.size()<4) continue;
+            std::array<int,MapGenControls::MaximumPlayers> trips;
+            trips.fill(NoRoute);
+            unsigned quadrants=0;
+            for (auto p : points) {
+                quadrants|=1u<<((2*p.x>=pivot.x)+2*(2*p.y>=pivot.y));
+                const auto i=map.Index(p);
+                for (std::size_t a=0;a<distances.size();++a) trips[a]=std::min(trips[a],distances[a][i]);
+            }
+            if (quadrants!=15) continue;
+            int spread=0;
+            for (int m=0;m<formation.members;++m) {
+                int low=NoRoute,high=0;
+                for (int k=0;k<formation.order;++k) {
+                    const int cost=trips[formation.Slot(m,k)];
+                    low=std::min(low,cost);
+                    high=std::max(high,cost);
+                }
+                spread=std::max(spread,high-low);
+            }
+            const int missing=total-int(points.size());
+            const auto score=std::tuple{!axis || spread<=SharedRouteTolerance,-missing,int(inner>0),
+                -Dist2(pivot,{side,side}),-spread};
+            if (best.cells.empty() || score>rank) {
+                rank=score;
+                best={pivot,inner,int(std::ceil(outer)),std::move(points)};
+            }
+        }
     }
     return best;
+}
+
+// A price is the sum of the game's smoothed 3x3 frames, not the
+// number of tiles. Keep each field's own growth order. At each prefix
+// one or two independent boundary cuts give additional exact prices.
+// Their frame changes add only when the 3x3 neighbourhoods are disjoint.
+struct MineralOffers {
+    struct Offer { int prefix=0,first=-1,second=-1; };
+    std::vector<std::vector<Offer>> offers;
+    // Keep the compact rim of each prefix. Enumerate other shapes of a
+    // given price only on a tie, without storing every pair of rim cuts.
+    struct Rim {
+        std::vector<std::pair<int,int>> cuts;
+        std::vector<int> prices;
+    };
+    std::vector<Rim> rims;
+    std::vector<Point> rods;
+    static constexpr int MaxFrame=MapGenOre::SmoothData(9);
+    // The greatest change of SmoothData on a single neighbour is two.
+    static constexpr int MaxLoss=MaxFrame+8*2;
+
+    static std::vector<Point> Outline(std::span<const Point> growth,Offer choice) {
+        // Compare even small fields independently of their position and
+        // orientation. A rotated copy is still the same configuration.
+        std::vector<Point> best,shape;
+        for (int dx : {-1,1}) for (int dy : {-1,1}) for (bool swap : {false,true}) {
+            shape.clear();
+            for (int i=0;i<choice.prefix;++i) if (i!=choice.first && i!=choice.second) {
+                const auto [x,y]=growth[i];
+                shape.push_back({dx*(swap ? y : x),dy*(swap ? x : y)});
+            }
+            std::ranges::sort(shape);
+            const auto origin=shape.front();
+            for (auto& p : shape) p=p-origin;
+            if (best.empty() || shape<best) best=shape;
+        }
+        return best;
+    }
+
+    static bool Independent(Point a,Point b) {
+        return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y))>2;
+    }
+
+    bool Visit(std::span<const Point> growth,int r,int price,int deposits,const auto& use) const {
+        const auto first=offers[r][price];
+        if (use(first)) return true;
+        for (int n=first.prefix;n<=int(rims.size()) && n-r<=deposits+2;++n) {
+            const auto& rim=rims[n-1];
+            if (r>=int(rim.prices.size())) continue;
+            const int loss=rim.prices[r]-price;
+            if (loss<0 || loss>2*MaxLoss) continue;
+            if (!loss && n-r<=deposits && use(Offer{n})) return true;
+            for (const auto [i,a] : rim.cuts) {
+                if (a>loss) continue;
+                if (a==loss && n-r-1<=deposits && use(Offer{n,i})) return true;
+                for (const auto [j,b] : rim.cuts) {
+                    if (j>=i) break;
+                    if (a+b==loss && Independent(growth[i],growth[j]) && use(Offer{n,j,i})) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    MineralOffers(std::span<const Point> growth,int deposits,int wanted,int ceiling,const auto& permit) {
+        const int n=int(growth.size()),maximum=std::min({ceiling,MaxFrame*n,MaxFrame*deposits});
+        offers.assign(wanted+1,std::vector<Offer>(maximum+1));
+        std::map<Point,int> index;
+        for (int i=0;i<n;++i) index.emplace(growth[i],i);
+        std::vector<std::array<int,8>> neighbours(n);
+        for (int i=0;i<n;++i) for (int d=0;d<8;++d) {
+            const auto it=index.find(growth[i]+GridStep(d));
+            neighbours[i][d]=it==index.end() ? -1 : it->second;
+        }
+        std::vector<int> count(n),fixed(n),pillars;
+        const auto contains=[&](int j) {return j>=0 && count[j];};
+        const auto frame=MapGenOre::SmoothData;
+        const auto loss=[&](int i) {
+            int value=frame(count[i]);
+            for (auto j : neighbours[i]) if (contains(j)) value+=frame(count[j])-frame(count[j]-1);
+            return value;
+        };
+        const auto reservePillar=[&](int i) {
+            if (count[i]!=9 || int(pillars.size())>=wanted || !permit(growth[i])) return;
+            for (auto p : rods) if (Dist2(p,growth[i])<9) return;
+            pillars.push_back(i);
+            rods.push_back(growth[i]);
+            // Protect both the full ring and its contribution to price.
+            for (auto j : neighbours[i]) {
+                fixed[j]=true;
+                for (auto k : neighbours[j]) if (k>=0) fixed[k]=true;
+            }
+        };
+        // A removable rim cell has a single connected run of supporting
+        // neighbours. A cut cannot remove the anchor or open a hole.
+        const auto simple=[&](int i) {
+            if (fixed[i] || count[i]==9) return false;
+            const auto& ring=neighbours[i];
+            int arms=0,links=0;
+            for (int d=0;d<4;++d) if (contains(ring[d])) {
+                ++arms;
+                if (contains(ring[d+4]) && contains(ring[(d+1)%4])) ++links;
+            }
+            return arms<4 && arms-links==1;
+        };
+        int total=0;
+        rims.reserve(n);
+        for (int h=0;h<n;++h) {
+            count[h]=1;
+            for (auto j : neighbours[h]) if (contains(j)) {
+                ++count[h];
+                total+=frame(count[j]+1)-frame(count[j]);
+                ++count[j];
+                reservePillar(j);
+            }
+            total+=frame(count[h]);
+            reservePillar(h);
+            if (total-(int(pillars.size())+2)*MaxLoss>maximum && int(pillars.size())==wanted) break;
+            std::array<Offer,2*MaxLoss+1> cuts{};
+            cuts[0]={h+1};
+            auto& rim=rims.emplace_back();
+            auto& boundary=rim.cuts;
+            for (int i=1;i<=h;++i) if (simple(i)) {
+                const int discount=loss(i);
+                cuts[discount]={h+1,i};
+                for (const auto [j,other] : boundary) {
+                    auto& pair=cuts[discount+other];
+                    if (pair.prefix) continue;
+                    if (Independent(growth[i],growth[j])) pair={h+1,j,i};
+                }
+                boundary.emplace_back(i,discount);
+            }
+            int value=total;
+            for (int r=0;r<=int(pillars.size());++r) {
+                if (r) value-=loss(pillars[r-1]);
+                rim.prices.push_back(value);
+                for (int discount=std::max(0,value-maximum);discount<=2*MaxLoss && discount<value;++discount) {
+                    const auto offer=cuts[discount];
+                    if (!offer.prefix || h+1-r-(offer.first>=0)-(offer.second>=0)>deposits) continue;
+                    auto& entry=offers[r][value-discount];
+                    if (!entry.prefix) entry=offer;
+                }
+            }
+        }
+    }
+};
+
+// Intersect price schedules, not silhouettes. Both the initial grant
+// and any reduction to match the available exterior use the same quote.
+int BalanceFields(auto batch,int deposits,int wanted,int ceiling,bool needPillar,const auto& permit)
+{
+    const int rate=MineralPrice(batch.front().gems);
+    std::vector<MineralOffers> books;
+    int cap=ceiling/rate;
+    for (const auto& f : batch) {
+        const auto& book=books.emplace_back(f.growth,deposits,wanted,cap,[&](Point p){return permit(f,p);});
+        cap=std::min(cap,int(book.offers.front().size())-1);
+    }
+    for (int r=wanted;r>=int(needPillar);--r) {
+        int best=0;
+        std::size_t distinct=0;
+        std::vector<MineralOffers::Offer> chosen;
+        // When compact fields tie, choose the richest joint price with
+        // different native shapes, within one full cell of the optimum.
+        // A tiny site (e.g. just a 3x3 pillar) may have only one shape.
+        int lower=1;
+        for (int price=cap;price>=lower;--price) {
+            if (!std::ranges::all_of(books,[&](const auto& book){return book.offers[r][price].prefix>0;})) continue;
+            if (!best) lower=std::max(lower,price-MineralOffers::MaxFrame);
+            // Match each field to one attainable outline. A field with
+            // only one choice can displace an earlier, more flexible
+            // one along an alternating path at the same exact price.
+            std::map<std::vector<Point>,std::size_t> owner;
+            std::vector<MineralOffers::Offer> assigned(batch.size());
+            std::vector<bool> seen(batch.size());
+            const auto assign=[&](auto& self,std::size_t a)->bool {
+                if (seen[a]) return false;
+                seen[a]=true;
+                const auto& growth=batch[a].growth;
+                return books[a].Visit(growth,r,price,deposits,[&](MineralOffers::Offer offer) {
+                    auto [it,added]=owner.try_emplace(MineralOffers::Outline(growth,offer),a);
+                    if (!added && !self(self,it->second)) return false;
+                    it->second=a;
+                    assigned[a]=offer;
+                    return true;
+                });
+            };
+            for (std::size_t a=0;a<batch.size();++a) {
+                std::fill(seen.begin(),seen.end(),false);
+                if (!assign(assign,a)) assigned[a]=books[a].offers[r][price];
+            }
+            if (owner.size()>distinct) {
+                best=price;
+                chosen=std::move(assigned);
+                distinct=owner.size();
+                if (distinct==batch.size()) break;
+            }
+        }
+        if (!best) continue;
+        const int price=best;
+        for (std::size_t a=0;a<batch.size();++a) {
+            auto& f=batch[a];
+            const auto& book=books[a];
+            const auto& offer=chosen[a];
+            f.growth.resize(offer.prefix);
+            f.pillars.assign(book.rods.begin(),book.rods.begin()+r);
+            f.ore.clear();
+            for (int i=0;i<offer.prefix;++i) {
+                const auto p=f.growth[i];
+                if (i!=offer.first && i!=offer.second && std::ranges::find(f.pillars,p)==f.pillars.end())
+                    f.ore.push_back(p);
+            }
+            f.value=rate*price;
+        }
+        return price*rate;
+    }
+    return 0;
 }
 }
 
@@ -578,7 +840,8 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (c.tile || c.overlay!=255 || c.slope || walkable[i]!=c.elevation || !domain.InsideLocalSize(p,c.elevation)) return;
         if (!Visible(p,c.elevation)) return;
         if (owner[i]>=0) {
-            if (!core(p,objects.starts[owner[i]].at,area>=70 ? 2 : 0)) district[i]=owner[i];
+            const auto& base=objects.starts[owner[i]];
+            if (!base.InDisk(p) && !core(p,base.at,area>=70 ? 2 : 0)) district[i]=owner[i];
             return;
         }
         if (occupied[i]) return;
@@ -633,9 +896,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             islandGroups[ids[0]].assign(ids.begin(),ids.begin()+formation.order);
         }
     }
-    // For each allocation all members grow the SAME offsets in independent
-    // local frames. The common frontier clips at the first obstructed copy,
-    // so the fitted values coincide even after smoothing and pillar removal.
+    // Compare sites jointly, then price the independent growth fronts.
     auto plan=[&](bool home,bool gems,int count,int pillars,int ceiling,int minimum,int island=0,bool contest=false) {
         const bool privateFields=!island && players;
         const int members=privateFields ? formation.members : 1;
@@ -649,14 +910,26 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int footprint=deposits+pillars;
         const int radius=FieldRadius(footprint);
         std::vector<int> clearance(cells.size());
+        // A home centre belongs to the player's plot. Its perimeter
+        // may expand onto free ground on the same shelf, so the edge
+        // of the clear disk does not dictate a crescent-shaped mine.
+        // The normal growth radius bounds the catchment of this grant.
+        const int homeReach=MapGenControls::StartingPlotGrowRadius(area)+radius;
+        const auto available=[&](Point p,std::size_t i) {
+            if (used[i] || district[i]<0) return false;
+            if (!home) return owner[i]<0;
+            if (owner[i]>=0) return true;
+            const int a=district[i];
+            return a<players && Dist2(p,objects.starts[a].at)<=Square(homeReach);
+        };
         const auto open=[&](Point p,int id,int z) {
             if (!domain.Contains(p)) return false;
             const auto i=domain.Index(p);
-            return district[i]==id && !used[i] && (owner[i]>=0)==home && cells[i].elevation==z;
+            return district[i]==id && available(p,i) && cells[i].elevation==z;
         };
         std::vector<Point> queue;
         Each([&](Point p,std::size_t i) {
-            if (used[i] || (owner[i]>=0)!=home || district[i]<0) return;
+            if (!available(p,i)) return;
             if (island ? std::ranges::find(islandGroups[island],district[i]-copies)==islandGroups[island].end()
                        : district[i]>=participants) return;
             for (int d=0;d<8;++d) if (!open(p+GridStep(d),district[i],cells[i].elevation)) {
@@ -684,23 +957,17 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const auto pose=[&](Point at,Point representative,int member,int turn) {
             const auto delta=privateFields ? representative-objects.starts[member].at : Direction[salt%4];
             const int d=std::abs(delta.x)>std::abs(delta.y) ? (delta.x>0 ? 1 : 3) : (delta.y>0 ? 2 : 0);
-            // Only the centre is rounded at an oblique angle. Use native
-            // orthogonal axes around it so each copy has the same eight
-            // neighbours, smoothing frames and complete pillar rings.
+            // Only the anchor is rounded. Each independent frontier
+            // follows native orthogonal axes, including on oblique turns.
             return Origin{at,Direction[domain.symmetry.Facing(d,turn)],Direction[domain.symmetry.Facing((d+1)%4,turn)]};
         };
         const bool comparePlots=privateFields && formation.order>1;
-        if (comparePlots && members>1) {
-            // Each extra member contributes to the same fit. Complete
-            // one group before measuring the next against its footprint.
-            std::ranges::stable_sort(queue,{},[&](Point p){return district[domain.Index(p)];});
-        }
         FieldRoom room;
         std::vector<std::tuple<bool,int,int,bool,int,int,std::uint32_t>> best(members);
         for (const auto p : queue) {
             const auto i=domain.Index(p);
             const int a=island ? 0 : district[i];
-            if (a>=members || district[i]!=districtOf(a)) continue;
+            if (a>=members || district[i]!=districtOf(a) || (owner[i]>=0)!=home) continue;
             std::array<Point,MapGenControls::MaximumPlayers> sites{};
             int gap=clearance[i],nearest=NoRoute,furthest=0;
             bool sameLevel=true;
@@ -709,7 +976,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 const auto q=sites[k]=k ? domain.symmetry.Map(p,k) : p;
                 if (!domain.Contains(q)) { gap=0; break; }
                 const auto j=domain.Index(q);
-                if (district[j]!=districtOf(b) || !clearance[j]) { gap=0; break; }
+                if (district[j]!=districtOf(b) || !clearance[j] || (owner[j]>=0)!=home) { gap=0; break; }
                 gap=std::min(gap,clearance[j]);
                 sameLevel&=cells[i].elevation==cells[j].elevation;
                 if (privateFields) {
@@ -737,22 +1004,19 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 routeFirst ? -score : roomScore,sameLevel,
                 routeFirst ? -spread : -score,routeFirst ? roomScore : -spread,key};
             if (centers[a] && rank<=best[a]) continue;
-            if (comparePlots && (a || gap<=radius)) {
-                std::array<Origin,MapGenControls::MaximumPlayers> frames{};
-                for (int m=0;m<=a;++m) {
-                    if (m<a && !centers[m]) return 0;
-                    for (int k=0;k<formation.order;++k) {
-                        const int b=formation.Slot(m,k);
-                        frames[b]=m==a ? pose(sites[k],p,m,k) : pose(*centers[b],*centers[m],m,k);
-                    }
+            if (privateFields && (home || comparePlots) && gap<=radius) {
+                int space=footprint;
+                for (int k=0;k<formation.order && space;++k) {
+                    const auto b=formation.Slot(a,k);
+                    const auto frame=pose(sites[k],p,a,k);
+                    const auto z=cells[domain.Index(frame.p)].elevation;
+                    // Capacity is the smallest individual catchment.
+                    // Corresponding corners need not be on every shelf.
+                    space=std::min(space,room.Measure(radius,space,[&](Point d) {
+                        return open(frame(d),b,z);
+                    }));
                 }
-                std::get<1>(rank)=room.Measure(radius,footprint,[&](Point d) {
-                    for (int m=0;m<=a;++m) for (int k=0;k<formation.order;++k) {
-                        const int b=formation.Slot(m,k);
-                        if (!open(frames[b](d),b,cells[domain.Index(frames[b].p)].elevation)) return false;
-                    }
-                    return true;
-                });
+                std::get<1>(rank)=space;
             }
             if (!centers[a] || rank>best[a]) {
                 for (int k=0;k<formation.order;++k) centers[a+k*members]=sites[k];
@@ -778,56 +1042,62 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             }
         }
         using Entry=std::tuple<int,std::uint32_t,Point>;
-        std::priority_queue<Entry,std::vector<Entry>,std::greater<>> frontier;
-        std::set<Point> marked{{0,0}};
-        frontier.emplace(0,0,Point{});
-        std::vector<Point> offsets;
-        while (!frontier.empty() && int(offsets.size())<footprint) {
-            const auto p=std::get<2>(frontier.top());
-            frontier.pop();
-            if (std::max(std::abs(p.x),std::abs(p.y))>=collar) continue;
-            bool common=true;
-            for (int a=0;a<participants;++a) {
-                const auto& frame=poses[a];
-                if (!open(frame(p),districtOf(a),cells[domain.Index(frame.p)].elevation)) { common=false; break; }
-            }
-            if (!common) continue;
-            offsets.push_back(p);
-            for (auto d : Direction) {
-                const auto q=p+d;
-                if (!marked.insert(q).second) continue;
-                const auto noise=CoordinateHash(q.x,q.y,salt);
-                const int distance2=Dist2(q,{});
-                // Complete the nearest ring before growing irregular edges.
-                const int rank=pillars && distance2<=2 ? distance2 : distance2+int(noise%(radius+1));
-                frontier.emplace(rank,noise,q);
-            }
-        }
-        const auto price=FitPrice(offsets,gems,pillars,ceiling,(privateFields || island) && !home && !gems,[&](Point d) {
-            if (!privateFields) return true;
-            for (int a=0; a<players; ++a)
-                if (core(poses[a](d),objects.starts[a].at,2)) return false;
-            return true;
-        },deposits);
-        if (price.value<minimum || price.count<(island ? 4 : 2)) return 0;
+        std::vector<Field> batch;
+        batch.reserve(participants);
         for (int a=0;a<participants;++a) {
-            Field field{privateFields ? 1u<<a : 0,home,gems,{},{},price.value};
+            const auto& frame=poses[a];
+            const int z=cells[domain.Index(frame.p)].elevation;
+            Field field{privateFields ? 1u<<a : 0,home,gems,{},{},0};
             field.island=island ? islandGroups[island][a] : 0;
             field.sharing=sharing[a];
-            field.center=poses[a].p;
+            field.center=frame.p;
             field.turn=a/members;
             field.stride=members;
-            for (int n=0;n<price.count;++n) {
-                const auto p=poses[a](offsets[n]);
-                if (home) field.growth.push_back(p);
-                if (std::ranges::find(price.pillars,offsets[n])!=price.pillars.end()) field.pillars.push_back(p);
-                else field.ore.push_back(p);
+            // Each anchor has its own relief, streets and growth front.
+            // An independent broad drift changes the rim without moving
+            // the mine into a neighbouring plot or stretching its scale.
+            const auto phase=CoordinateHash(frame.p.x,frame.p.y,salt);
+            const double scale=std::max(1.,radius*.5);
+            std::priority_queue<Entry,std::vector<Entry>,std::greater<>> frontier;
+            std::set<Point> marked{{0,0}};
+            frontier.emplace(0,0,Point{});
+            // Include the two possible rim cuts in the surveyed front.
+            // Pricing still limits every grant to the deposit budget.
+            while (!frontier.empty() && int(field.growth.size())<footprint+2) {
+                const auto p=std::get<2>(frontier.top());
+                frontier.pop();
+                if (std::max(std::abs(p.x),std::abs(p.y))>=collar || !open(frame(p),districtOf(a),z)) continue;
+                field.growth.push_back(frame(p));
+                for (auto d : Direction) {
+                    const auto q=p+d;
+                    if (!marked.insert(q).second) continue;
+                    const auto noise=CoordinateHash(q.x,q.y,phase);
+                    const int distance2=Dist2(q,{});
+                    const double drift=MapGenHills::Noise(q.x/scale,q.y/scale,phase);
+                    const int rank=pillars && distance2<=2 ? distance2 :
+                        std::max(3,distance2+int(noise%(radius+1))+int(std::lround(2*radius*drift)));
+                    frontier.emplace(rank,noise,q);
+                }
+            }
+            batch.push_back(std::move(field));
+        }
+        const int value=BalanceFields(std::span(batch),deposits,pillars,ceiling,
+            (privateFields || island) && !home && !gems,[&](const Field& f,Point p) {
+                return !privateFields || !core(p,objects.starts[std::countr_zero(f.players)].at,2);
+            });
+        if (!value || value<minimum || (island && std::ranges::any_of(batch,[](const Field& f) {
+            return f.ore.size()+f.pillars.size()<4;
+        }))) return 0;
+        for (auto& field : batch) {
+            // A shorter home quote can retain an earlier fringe cell.
+            // Keep the enclosing prefix clear until both budgets settle.
+            for (auto p : field.growth) {
                 used[domain.Index(p)]=true;
                 for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) used[domain.Index(p+GridStep(d))]=true;
             }
             fields.push_back(std::move(field));
         }
-        return price.value;
+        return value;
     };
 
     if (!players) {
@@ -875,15 +1145,12 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             // before any deposit, pillar or blocking cell reaches the map.
             int allowance=wild/minimum;
             for (std::size_t n=0;n<fields.size() && fields[n].home;n+=players) {
-                for (int a=0;a<players;++a) {
-                    auto& field=fields[n+a];
-                    if (field.value<=allowance) continue;
-                    const auto price=FitPrice(field.growth,field.gems,int(field.pillars.size()),allowance,false,
-                        [&](Point q) { return std::ranges::find(field.pillars,q)!=field.pillars.end(); });
-                    field.value=price.value;
-                    field.pillars=price.pillars;
-                    field.ore.assign(field.growth.begin(),field.growth.begin()+price.count);
-                    std::erase_if(field.ore,[&](Point q) { return std::ranges::find(field.pillars,q)!=field.pillars.end(); });
+                auto batch=std::span(fields).subspan(n,players);
+                if (batch.front().value>allowance) {
+                    const int limit=int(std::ranges::max_element(batch,{},[](const Field& f){return f.ore.size();})->ore.size());
+                    if (!BalanceFields(batch,limit,int(batch.front().pillars.size()),allowance,false,
+                        [](const Field& f,Point p){return std::ranges::find(f.pillars,p)!=f.pillars.end();}))
+                        for (auto& f : batch) f.value=0;
                 }
                 allowance-=fields[n].value;
             }
@@ -911,6 +1178,29 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (plan(false,true,perField,0,NoRoute,0,id) && lake &&
             fields.back().ore.size()*shares>=12 && (roll>>9)%4==0) plan(false,false,8,1,NoRoute,0,id);
     }
+    if (formation.order>1) {
+        // The bonus follows the ore setting. It is independent of the
+        // personal and contested grants and cannot displace their lots.
+        const auto bonus=CommonGround(domain,formation,HomeQuantity(area,density)/2,distance,seed,
+            [&](Point p,std::size_t i) {
+                const int z=cells[i].elevation;
+                return !used[i] && !offshore[i] && owner[i]<0 && FreeFlat(p,z) &&
+                    domain.InsideLocalSize(p,z) && Visible(p,z) ? z : -1;
+            });
+        if (!bonus.cells.empty()) {
+            Field field{0,false,true,{},{},0};
+            field.publicGems=true;
+            field.center={bonus.twice.x/2,bonus.twice.y/2};
+            for (auto p : bonus.cells) {
+                field.ore.push_back(p);
+                field.value+=MineralPrice(true)*MineralFrame(p,[&](Point q){return bonus.cells.contains(q);});
+            }
+            auto trace=Open(stages,"public-gems.tsv","field\tcenter2x\tcenter2y\tinner\touter\tcells\tvalue");
+            trace<<fields.size()<<'\t'<<bonus.twice.x<<'\t'<<bonus.twice.y<<'\t'<<bonus.inner<<'\t'
+                <<bonus.outer<<'\t'<<field.ore.size()<<'\t'<<field.value<<'\n';
+            fields.push_back(std::move(field));
+        }
+    }
     auto file=Open(stages,"minerals.tsv","field\tplayers\thome\tkind\tvalue\tx\ty\toverlay\tframe\tisland");
     auto groups=Open(domain.symmetry.Enabled() ? stages : std::filesystem::path{},"mineral-groups.tsv",
         "field\treference\tturn\tx\ty\tisland\tplayers");
@@ -927,9 +1217,9 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 <<p.x<<'\t'<<p.y<<'\t'<<int(c.overlay)<<'\t'<<int(c.overlayData)<<'\t'<<field.island<<'\n';
         };
         for (std::size_t n=0;n<field.ore.size();++n) {
-            const auto p=field.ore[n],variant=fields[reference].ore.at(n);
+            const auto p=field.ore[n];
             auto& c=cells[domain.Index(p)];
-            c.overlay=static_cast<std::uint8_t>(MineralTile(field.gems,CoordinateHash(variant.x,variant.y,seed)));
+            c.overlay=static_cast<std::uint8_t>(MineralTile(field.gems,CoordinateHash(p.x,p.y,seed)));
             c.overlayData=static_cast<std::uint8_t>(MineralFrame(p,[&](Point at) {
                 return domain.Contains(at) && deposits[domain.Index(at)];
             }));
@@ -1038,28 +1328,16 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
     for (std::size_t k=0;k<fields.size();++k) {
         const auto& f=fields[k];
         const unsigned members=rights[k];
-        if (!f.turn) for (int t=1;t<formation.order;++t) {
+        if (!f.turn && !f.publicGems) for (int t=1;t<formation.order;++t) {
             const auto j=k+t*f.stride;
             const auto& peer=fields.at(j);
-            const Origin image{domain.symmetry.Map(f.center,t),Direction[domain.symmetry.Facing(1,t)],
-                Direction[domain.symmetry.Facing(2,t)]};
-            if (peer.center!=image.p || peer.turn!=t || formation.Rotate(members,t)!=rights[j] ||
-                peer.value!=f.value || peer.home!=f.home || peer.gems!=f.gems ||
-                peer.ore.size()!=f.ore.size() || peer.pillars.size()!=f.pillars.size())
+            if (peer.center!=domain.symmetry.Map(f.center,t) || peer.turn!=t || formation.Rotate(members,t)!=rights[j] ||
+                peer.value!=f.value || peer.home!=f.home || peer.gems!=f.gems || peer.pillars.size()!=f.pillars.size())
                 throw std::runtime_error("asymmetric mineral claim "+Where(f.center));
-            for (std::size_t n=0;n<f.ore.size();++n) {
-                const auto p=f.ore[n],q=peer.ore[n];
-                const auto& a=decoded[domain.Index(p)];
-                const auto& b=decoded[domain.Index(q)];
-                if (image(p-f.center)!=q || a.overlay!=b.overlay || a.overlayData!=b.overlayData)
-                    throw std::runtime_error("asymmetric mineral overlay "+Where(q));
-            }
-            for (std::size_t n=0;n<f.pillars.size();++n)
-                if (image(f.pillars[n]-f.center)!=peer.pillars[n])
-                    throw std::runtime_error("asymmetric mineral pillar "+Where(peer.pillars[n]));
         }
         const bool shared=std::popcount(members)>1;
-        const auto kind=shared ? "shared" : f.home ? "home" : f.island ? "offshore" : f.players ? "wild" : "neutral";
+        const auto kind=f.publicGems ? "public" : shared ? "shared" : f.home ? "home" :
+            f.island ? "offshore" : f.players ? "wild" : "neutral";
         const int spread=shared ? spreads[k] : 0;
         awards<<k<<'\t'<<members<<'\t'<<kind<<'\t'<<f.island<<'\t'<<f.value<<'\t'<<spread<<'\n';
         int price=0;
@@ -1080,7 +1358,16 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             for (int d=0;d<8;++d) if (MapGenOre::OverlayKind(decoded[domain.Index(p+GridStep(d))].overlay)!=MapGenOre::Kind::Ore)
                 throw std::runtime_error("incomplete pillar ring "+Where(p));
         }
-        audit(members,f.gems ? "gems" : "ore",f.ore,price);
+        if (f.publicGems) {
+            if (!f.gems || members || f.home || f.island || formation.order<2 || !f.pillars.empty())
+                throw std::logic_error("invalid public deposit");
+            audit((1u<<players)-1,"public",f.ore,price);
+        } else {
+            if (std::ranges::find(f.ore,f.center)==f.ore.end() &&
+                std::ranges::find(f.pillars,f.center)==f.pillars.end())
+                throw std::runtime_error("missing mineral anchor "+Where(f.center));
+            audit(members,f.gems ? "gems" : "ore",f.ore,price);
+        }
         for (std::size_t a=0;a<players;++a) if (members&(1u<<a)) {
             if (f.home) base[a]+=price;
             else wildCredit[a]+=std::int64_t(price)*ScoreUnits/std::popcount(members);

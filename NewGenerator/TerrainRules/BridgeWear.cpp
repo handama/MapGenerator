@@ -278,8 +278,9 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
         if (clear && pending.front().gap && pending.front().link->span.Repairable()) {
             auto projected=damage;
             for (const auto& change : pending) projected.push_back(change.Part());
-            const auto network=Traffic(slopes,projected);
-            clear=std::ranges::all_of(pending,[&](const auto& edit){return ConnectedBanks(edit.link->span,network);});
+            auto network=Traffic(slopes,projected);
+            clear=std::ranges::all_of(pending,[&](const auto& edit){return ConnectedBanks(edit.link->span,network);})
+                && KeepsSharedDoors(network);
         }
         for (const auto& change : pending) {
             const auto& link=*change.link;

@@ -278,7 +278,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
             fits&=drafts[k].reason.empty();
             for (const auto& [p,c,z] : drafts[k].edits) if (z!=plots[base+k].level) removed.push_back(p);
         }
-        const bool accepted=fits && traffic.TryRemove(removed);
+        const bool accepted=fits && world.KeepsSharedDoors(traffic,removed) && traffic.TryRemove(removed);
         for (std::size_t k=0;k<n;++k) {
             const auto id=base+k;
             const auto& f=plots[id];

@@ -25,7 +25,7 @@ GUI 中选择「独立生成器」，勾选「对称」。经典生成器不接�
 
 - 两方按种子随机选中心对称或轴对称。长方形支持两条屏幕中线，正方形还可以沿地图格网的 x 或 y 轴镜像。
 - 三方及以上按队伍数等角旋转。六人分三队时每次旋转 120°，六人各自作战时每次 60°。对称组队岛的奇数玩家各占一个扇区。无玩家时只做地形对称，单人使用镜像地形并只生成一个出生点。
-- 成组约束作用于岸崖、坡口通行、桥梁、出生核心、矿区和科技目标。平地公路和小路可以各走各的，也能计入出生区。走到矿区和科技建筑的路程仍可能有差别。
+- 成组约束作用于岸崖、坡口通行、桥梁、出生核心、矿区和科技目标。平地公路和小路可以各走各的，也能计入出生区。相向的公路桥可以沿各自原岸调整桥位，正对后共用直路。矿区按份额和位置配组，各自生成轮廓。走到矿区和科技建筑的路程仍可能有差别。
 - 普通输出和 GUI 的 `RESULT ok` 行在开启时提供 `symmetry` 与 `order`。`--stages` 记录 `symmetry.tsv` 和有对应桥时的 `symmetry-bridges.tsv`。三方以上内陆选位可查 `starting-access.tsv` 的候选数和实测路差。多人地图的 `symmetry-trips.tsv` 记录回读时玩家两两路程及换位结果，`-1` 表示不通。
 - 对应岸崖要保留区域归属和开口次序。贯穿中心的桥可以和自身对应，交换两个桥端。各对位置差和行程差单独报告。详见[流程手册](../docs/独立地图生成器流程手册.md#对称地形与通行)、[手工图对照及生成实测](../docs/路网与岸崖联合求解研究/27-对称关系与水陆布局.md)。
 
@@ -75,6 +75,45 @@ python -B -X utf8 NewGenerator/Tests/VerifyIslandHighways.py @assets --junction 
 
 `--ring` 要求所有主岛经实际可通行的公路桥形成一个环，沿公路各节点都只有两个公路方向。小路岔口可保留。`--junction` 接受路口中心的地图坐标和公路臂数。无这两个选项时仍检查确认到回读之间的节点、接缝与路端近接。此项针对岛屿公路定向用例，整图地形、桥梁作用与玩家连通另按上节验收。
 
+### 岛间过桥和出生区回归
+
+使用本节开头的 `$cli`、`$assets` 和新的输出目录。以下三个温和案例均使用 GUI 的用户种子。公共参数相同，各行依次给出目录名、用户种子、水量、植被、矿量、斜坡、公路、地表密度、湿润度和波动。
+
+```powershell
+$out = 'Release/PlayQA/island-corridors'
+$common = @('--theater','temperate','--land','archipelago','--width',200,'--height',200,
+            '--players',8,'--start-area',1000,'--cliffs',100,'--connectivity',100,
+            '--roads',100,'--tech',1,'--symmetry')
+$cases = @(
+    @('ore',   '1019791372',20,59,65,42,83,63, 6,17),
+    @('isles', '2402418952',34,62,96,64,42,47,46,93),
+    @('crown', '3575618688',64,73,27,95,33,20, 6, 3)
+)
+foreach ($case in $cases) {
+    $name,$userSeed,$water,$veg,$ore,$slopes,$roads,$cover,$wet,$wave = $case
+    $d = Join-Path $out $name
+    New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null
+    & $cli @assets @common --user-seed $userSeed --water $water --veg $veg --ore $ore `
+        --slopes $slopes --highways $roads --surface-density $cover --wetness $wet `
+        --terrain-wave $wave --out "$d/map.yrm" --stages "$d/stages"
+    if ($LASTEXITCODE -ne 0) { throw "Generation failed for $name" }
+    python -B -X utf8 Tools/CheckTerrain.py "$d/map.yrm" --ini-dir 相关INI `
+        --tile-dir '../Release/MapGenerator-master/Tile资源/温和' --contour-fit --report "$d/audit.json"
+    if ($LASTEXITCODE -ne 0) { throw "Terrain check failed for $name" }
+}
+$check = 'NewGenerator/Tests/VerifyIslandCorridors.py'
+python -B -X utf8 $check "$out/ore"   --straight --distinct --public ring
+python -B -X utf8 $check "$out/isles" --relay-count 3 --distinct --public required
+python -B -X utf8 $check "$out/crown" --relay-count 4 --distinct --public ring
+python -B -X utf8 NewGenerator/Tests/VerifyFinishing.py @assets "$out/ore" "$out/isles" "$out/crown"
+python -B -X utf8 NewGenerator/Tests/VerifySymmetry.py "$out/ore" "$out/isles" "$out/crown" --report "$out/symmetry.json"
+```
+
+- `0045` 原来在 `x=183/187` 并排的两条路改为 `x=185, y=178…222` 的贯穿直路。五组矿区每组八个不同轮廓，中心另有 99 格富矿。检查器将旋转或镜像后重合的矿形也视为相同。
+- `0024` 原来两侧各 63 格的桥改换方向，各为 19 格。原 105 格的中桥在 `x=200` 经三座中继岛拆为 18、14、14、18 格。全图木桥最长 26 格。
+- `0018` 的中心科技建筑外有 44 格富矿，四条对应桥线各经过一座中继岛。无公共资源的对照可使用 `--public none`，例如将 `0045` 的矿量改为 0，或将 `0024` 的连通度改为 0。
+- `VerifyIslandCorridors.py` 检查整图的出生区交付面积、木桥长度、中继关系和贴行。坐标仅记录这一版的实例。`--straight` 需要有两座同轴桥之间实铺的连续公路。`--distinct` 适合矿区有变形空间的样本。可用空间极小时优先保证同组矿值和矿柱数。计算方法见[流程手册](../docs/独立地图生成器流程手册.md#出生净空矿区与科技门口)。
+
 ## 岛屿和玩法
 
 在仓库根目录的 Developer PowerShell 下使用上面的 Win32 Release 构建。示例复现七人组队岛，图幅是 164×150。旧界面用 `--user-seed` 传同一个整数。生成后把 `map.yrm` 和 `stages` 放在同一目录，保留阶段文件便于从实图独立检查。
@@ -99,8 +138,8 @@ python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
 | --- | --- |
 | 地貌 | `--land inland` 为默认内陆。`archipelago` 为群岛，`continent` 为大岛屿，`team-continent` 为组队岛屿。岛图的 `--water` 控制额外河道，河源可在岛内。岛位和出生偏好取决于种子。 |
 | 玩家关系 | 内陆、群岛、大岛屿均按旧版人数分布抽取分散、两队、双人组或随机模式，组队岛屿按岛组队。在多座主岛间，`--connectivity 0..50` 保留独立岛，`51..79` 只接通同队，`80..100` 要求主岛互通。永久景观断跨不设维修屋。含水内陆大于 50 时主要陆块及玩家需互通，干内陆大于 50 时要求同队互通。 |
-| 出生 | `--players 0..8`，省略时不放出生点。`--start-area` 默认 400，指定玩家时下限为 36。先留同高 6×6 核心，按共同可用面积等量扩张。`starting-shelves.tsv` 给出各片平地的面积、候选中心和人数。`starting-areas.tsv` 记录团队、目标位置、实地中心、面积、转让和通行分区。`starting-capacity.tsv` 记录基地外矿位和科技地基的可用余量。 |
-| 资源与建筑 | `--ore 0..100` 或 `low`、`medium`、`high`、`max`，`--tech` 取 0 或 1。缺省关闭。0 人可有中立资源和建筑。`resource-rights.tsv`、`technology-budget.tsv`、`economy-access.tsv` 分别核对分配、实际获益和可达距离。 |
+| 出生 | `--players 0..8`，省略时不放出生点。`--start-area` 默认 400，指定玩家时下限为 36。先留同高 6×6 核心和以整数航点为中心的半面积圆，再按共同可用面积等量扩张。`starting-shelves.tsv` 给出各片平地的面积、候选中心和人数。`starting-areas.tsv` 记录团队、目标位置、实地中心、面积、转让、通行分区和净空圆的 `disk-r2`。`starting-capacity.tsv` 记录基地外矿位和科技地基的可用余量。 |
+| 资源与建筑 | `--ore 0..100` 或 `low`、`medium`、`high`、`max`，`--tech` 取 0 或 1。缺省关闭。0 人可有中立资源和建筑。`resource-rights.tsv`、`technology-budget.tsv`、`economy-access.tsv` 分别核对分配、实际获益和可达距离。对称地图可在公共可达的轴线或中心附近增设富矿，见 `public-gems.tsv`。 |
 | 地表与光照 | `--surface-density`、`--veg`、`--wetness` 分别默认 0、0、50，范围 0～100。`--time` 可选 `morning`、`afternoon`、`dusk`、`night`。省略时用独立的种子分支抽取。 |
 | 回读 | `VerifyFinishing.py` 核对阶段、占位、装饰、矿价、科技分配与实图可达距离。`VerifyStartRelations.py` 对照桥梁破损和可维修桥修复后的两张步行图。`VerifyAccessContinuity.py` 对照收尾前与 YRM 的实际步行分区，检查原有地面中仍保留的部分是否被切断。三者均可接受多个目录。`walking-connectivity.tsv` 仍按原定坐标报告可选目标。 |
 
@@ -112,7 +151,7 @@ python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
 python -B -X utf8 NewGenerator/Tests/ReplayPlayCases.py @assets --cli $cli --out Release/PlayQA/replay --case 174257-0003 t3 scenic
 ```
 
-按需运行八个固定岛图用例，或用固定地形对照四个时段和两档湿润度。生成时使用新的输出目录。复核已有岛图时去掉该命令的 `--cli $cli`。
+按需运行九个固定岛图用例，或用固定地形对照四个时段和两档湿润度。生成时使用新的输出目录。复核已有岛图时去掉该命令的 `--cli $cli`。按需追加 `--case t3 --case separate --case big --case arch`。桥损依赖实际桥位，`t3` 在改动前的版本也没有可维修断口，现核对木桥磨损、破损出图桥和瀑布分隔岛。`separate` 与 `big` 均须有真实断桥和两处维修端，前者还检查共享科技地基引入的路差。`team` 的两座中继岛单验桥头，居民仍是四岛各两人。`scenic` 要求至少三座互不相同且没有维修设施的永久断桥。
 
 ```powershell
 python -B NewGenerator/Tests/VerifyIslandLayouts.py @assets --cli $cli --out Release/PlayQA/islands
@@ -202,9 +241,9 @@ python -B -X utf8 NewGenerator/Tests/VerifyPathEnds.py --ini '相关INI/temperat
 
 GUI 的「斜坡」对应 `--slopes`。生成地形时显式传入此值，会同时设置普通起伏与悬崖坡型偏好。`--hills 0..100` 单独指定普通起伏，优先级与参数顺序无关。例如 `--slopes 80 --hills 0` 保留崖间坡口，关闭普通起伏。直接使用 CLI 时，两项均省略或导入 `--heightfield` 且未指定 `--hills`，普通起伏保持关闭。
 
-`--terrain-wave` 调整岸崖平面走势、可变坡口内部形状和普通坡面的局部曲折。普通坡面先确定高低走势和道路角高，再按波动百分比在邻近的两层自由地面之间交换角高。相同坡面输入下，各级顶点总数不变，单点最多改变一级。参见[示例对照和算法](../docs/普通坡面与道路.md#普通坡面上的波动)。对称图按同一规则处理，实际岸崖和固定端口仍受净空、原弧顺序与通行约束。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
+`--terrain-wave` 调整岸崖平面走势、可变坡口内部形状和普通坡面的局部曲折。普通坡面先确定高低走势和道路角高，再在邻近的两层自由地面之间交换角高。满档交换数上限下调 30%，区域倍率在 0.70～1.30 间平滑变化。相同坡面输入下，各级顶点总数不变，单点最多改变一级。参见[示例对照和算法](../docs/普通坡面与道路.md#普通坡面上的波动)。对称图按同一规则处理，实际岸崖和固定端口仍受净空、原弧顺序与通行约束。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
 
-出生区保留同高可建面积及 6×6 核心。平地道路、可建造的碎石、沙地、草地和铺地都可计入。普通坡面沿同层共享顶点向基地边缘逐步减弱，树木按八邻格距离逐渐稀疏。过渡宽度随实际出生区面积和位置变化，坡面与树木各用独立噪声。只锁定必要的平面，涂层在 `surface-cover` 阶段统一处理，`finish-surface` 再生成 LAT。
+出生区同时保留同高可建面积、6×6 核心和半面积圆。按格心计算，`dx² + dy² ≤ floor(面积 / (2π))` 的格子不得有矿、建筑、树石、坡面或岸崖。平地道路、可建造的碎石、沙地、草地和铺地都可计入。普通坡面沿同层共享顶点向基地边缘逐步减弱，树木按八邻格距离逐渐稀疏。过渡宽度随实际出生区面积和位置变化，坡面与树木各用独立噪声。只锁定必要的平面，涂层在 `surface-cover` 阶段统一处理，`finish-surface` 再生成 LAT。
 
 ### 波动、坡面和出生区的对照
 
@@ -263,7 +302,7 @@ python -B -X utf8 NewGenerator/Tests/VerifyReliefDetail.py `
   "$base/pure0" "$base/pure50" "$base/pure100" "$base/near" --compact "$base/compact" --trees-only "$base/woods"
 ```
 
-需要锁定路网比较时，在上面的检查命令末尾追加 `--road-probe $cli $ini $tiles "$base/road-probe"`。它使用当前 Win32 Release 的对象文件编译测试入口，仅把 `DeclareRelief` 接收的波动从 0 改成 100。此前铺路的波动仍为 0。检查原生道路横排、归属、进出标高和 YRM 道路回读相同，地面坡形有变化。正式 CLI 沿用统一滑块。
+如有降幅调整前的同参数满档快照，可追加 `--previous-full <旧 pure100 目录>` 比对全部候选顶点。需要锁定路网比较时，在上面的检查命令末尾追加 `--road-probe $cli $ini $tiles "$base/road-probe"`。它使用当前 Win32 Release 的对象文件编译测试入口，仅把 `DeclareRelief` 接收的波动从 0 改成 100。此前铺路的波动仍为 0。检查原生道路横排、归属、进出标高和 YRM 道路回读相同，地面坡形有变化。正式 CLI 沿用统一滑块。
 
 脚本从 `hills.state` 还原共享角点，检查各级角点数不变、单点限差、邻近的反向变化和档位递增时的嵌套关系。按 YRM 的实际出生区边界独立测欧氏距离，分带统计坡格与树木比例。整图的铺装、接缝、占位与回读仍由 `VerifyOrdinarySurface.py`、`VerifyFinishing.py` 和 `CheckTerrain.py` 核对。
 
@@ -545,7 +584,7 @@ python -X utf8 -B NewGenerator/Tests/VerifyPassagePriority.py --cli Release/NewG
 
 从上一级目录运行 `python -X utf8 -B NewGenerator/Tests/VerifyGroundBridges.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/GroundBridgeCheck`。输出目录每次使用新位置。可加 `--material trail` 或 `--material highway` 单独检查。初始输入由湖面轮廓或原河流参数、两端目标和必要的占格约束组成。木桥的实物对照读取 `Tests/Fixtures/TrailRhythmBridgeCliff/bridge-connections.state` 的地面端口。验证双轴正反向、原长桥、两次过河、受阻与限长、独立回读及首次原生调用。普通整图使用 `roads-layers.state`，同视角规划图使用 `road-plan-unfilled.state --path-plan <阶段目录>`。六列地表快照保留用于检查固定件与普通路面。
 
-自动生成时，`--connectivity` 控制地面木桥和高架木桥的数量上限。省略两种道路密度或显式设为零时，仍可生成两种独立木桥。用 `--highways 0 --roads 0 --connectivity 100` 可单独观察。只回放显式端点需求时沿用该需求。
+地面及高架木桥每跨连首尾两端最多 29 排。自动生成时，`--connectivity` 控制地面木桥和高架木桥的数量上限。省略两种道路密度或显式设为零时，仍可生成两种独立木桥。用 `--highways 0 --roads 0 --connectivity 100` 可单独观察。只回放显式端点需求时沿用该需求。
 
 `--access-demand <文件>` 沿用两行 `x y inward level` 的小路八向格式。两端描述希望改善通行的地区。可选的 `stop 0 名称`、`stop 1 名称` 指出哪一岸有实际的小路服务目标。没有服务目标时允许独立木桥。该入口不给定桥位或接法。必接小路仍用 `--trail-demand`。地面木桥优先选择窄河段。地面公路桥含端排最多 32 格。
 
@@ -609,7 +648,7 @@ python -X utf8 -B -u NewGenerator/Tests/VerifyBridgeService.py `
 
 ### 自动公路、木桥和小路
 
-`--highways` 和 `--roads` 取 0 到 100。公路密度 1 到 49 优先生成图内短段，50 起走到两侧图边，再按可用空间增加条数。公路允许过湖，同向公路路幅之间留出超过 30 格。地面公路桥含端排最多 32 格。图内长水段由中继高地分成独立高架桥跨，每跨桥头之间最多 29 格，每跨至少一座可达的中立维修小屋。仅实际出图的高架桥采用水面桥墩并免配小屋。同向公路穿过同一湖盆或海面时，优先借用同一段公路桥，在两岸分别接入丁字口。先确定公路和公路桥，再规划普通坡口和水桥，随后确定木桥，最后生长小路。木桥收益计入公路桥、水桥、坡口和先选定的木桥。地面木桥优先选择窄河段，高架木桥利用既有高岸。同一水系的两座木桥在至少一个坐标轴上须留出超过 30 格。阶段表 `wood-excluded-water.tsv` 记录木桥选址排除的湖盆和海面区间。除接通原先隔绝的两岸外，两者分别要求节省至少 20、30 格。小路沿干地生长，不跨湖，可接入已有的桥坡、岔口或出图。小路和岸崖共用六格换向偏好，`--terrain-wave` 可调节转弯节奏。规划条件和验收记录见[流程手册](../docs/独立地图生成器流程手册.md)。
+`--highways` 和 `--roads` 取 0 到 100。公路密度 1 到 49 优先生成图内短段，50 起走到两侧图边，再按可用空间增加条数。公路允许过湖，内陆主干布线在同向路幅之间留出超过 30 格。岛上桥头接线按[岛间过桥规则](#岛间过桥和出生区回归)处理。地面公路桥含端排最多 32 格。图内长水段由中继高地分成独立高架桥跨，每跨桥头之间最多 29 格，每跨至少一座可达的中立维修小屋。内部高架也可设桥墩，出图和永久景观断跨免配维修屋。同向公路穿过同一湖盆或海面时，优先借用同一段公路桥，在两岸分别接入丁字口。先确定公路和公路桥，再规划普通坡口和水桥，随后确定木桥，最后生长小路。木桥收益计入公路桥、水桥、坡口和先选定的木桥。地面木桥优先选择窄河段，高架木桥利用既有高岸。自动调查同一河段的两座木桥在至少一个坐标轴上须留出超过 30 格。阶段表 `wood-excluded-water.tsv` 记录木桥选址排除的湖盆和海面区间。除接通原先隔绝的两岸外，两者分别要求节省至少 20、30 格。小路沿干地生长，不跨湖，可接入已有的桥坡、岔口或出图。小路和岸崖共用六格换向偏好，`--terrain-wave` 可调节转弯节奏。规划条件和验收记录见[流程手册](../docs/独立地图生成器流程手册.md)。
 
 ```powershell
 python -X utf8 -B NewGenerator/Tests/VerifyNaturalNetwork.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --out Release/NaturalNetwork

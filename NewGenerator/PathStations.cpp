@@ -229,6 +229,40 @@ struct Change {
     }
 };
 
+// A fixed rim socket consumes its first high cell. Rank a station
+// lower when that cell would be the only local link between two
+// strands of an existing shelf after accounting for the fixed body.
+// This is the foreground half of the 4/8 simple-point test. It is a
+// preference only: the actual curves may still provide another route.
+bool PinchesShelf(const FixedSpace& seat,const MapDomain& map,const PathSurface& surface)
+{
+    for (auto p : seat.sockets) {
+        const auto level=seat.tops.Plane(p);
+        if (!level) continue;
+        const auto same=[&](Point q) {
+            if (!map.InsideLocalSize(q,*level) || seat.SurfaceBody(q)) return false;
+            const auto cell=surface(q);
+            return !cell.waterOwner && cell.level==*level;
+        };
+        if (!same(p)) continue;
+        std::array<bool,4> arms;
+        int parts=0;
+        for (int i=0;i<4;++i) {
+            arms[i]=same(p+Direction[i]);
+            parts+=arms[i];
+        }
+        if (parts<=1) continue;
+        // Adjacent axial neighbours join only through their common
+        // diagonal. The fully occupied ring is a single component.
+        for (int i=0;i<4;++i) {
+            const int next=(i+1)%4;
+            if (arms[i] && arms[next] && same(p+Direction[i]+Direction[next])) --parts;
+        }
+        if (parts>1) return true;
+    }
+    return false;
+}
+
 // A declaration borrows only the footprint of a fixed interface.
 FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,bool wet)
 {
@@ -388,7 +422,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             if (std::abs(*stop-at)>rules.PathRamp(path.Profile().family,side).LandingDistance()) continue;
             const auto guide=line.subspan(cut.first,cut.last-cut.first+1);
             if (std::ranges::none_of(guide,[&](Point p){return surface(p).waterOwner;})) continue;
-            if (path.Profile().family==BoundaryFamily::Highway && cut.last-cut.first+3>BridgeSpan::MaximumGroundRows) continue;
+            if (cut.last-cut.first+3>BridgeSpan::GroundRows(path.Profile().family==BoundaryFamily::Highway)) continue;
             plan.Set(cut,{PathRun::LowBridge,low.level});
             break;
         }
@@ -546,12 +580,13 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             if (j!=i+1) return true;
             if (!straight(x.first,y.last) && claim(i,x).PlacementConflict(map,claim(j,y))) return false;
             if (steps[i].after.form==PathRun::LowBridge) {
-                if (path.Profile().family==BoundaryFamily::Highway && y.first-x.last+3>BridgeSpan::MaximumGroundRows) return false;
+                if (y.first-x.last+3>BridgeSpan::GroundRows(path.Profile().family==BoundaryFamily::Highway)) return false;
                 return clearDeck(x.last,y.first);
             }
             if (steps[i].after.form!=PathRun::HighBridge) return true;
             const int p=a+steps[i].Contact(x),q=a+steps[j].Contact(y);
             if (!allowed(p,q)) return false;
+            if (path.Profile().family==BoundaryFamily::Trail && q-p+1>BridgeSpan::MaximumWoodRows) return false;
             const auto step=line[p+1]-line[p];
             if (line[q]-line[p]!=Point{step.x*(q-p),step.y*(q-p)}) return true;
             if (separate[i] && q-p<=BridgeSpan::MaximumHighLength) {
@@ -595,8 +630,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 const int i=a+(side ? cut.last : cut.first);
                 if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
             }
-            const auto space=declare(change,cut);
-            return {space.CrowdsContacts(contacts),displaced || occupied.MeetsOtherApproach(map,space)};
+            const auto& space=claim(j,cut);
+            return {space.CrowdsContacts(contacts),displaced || occupied.MeetsOtherApproach(map,space)
+                || PinchesShelf(space,map,surface)};
         };
         if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},
             priority,gaps,compatible,touches))

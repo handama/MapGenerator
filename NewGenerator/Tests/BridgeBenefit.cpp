@@ -378,8 +378,66 @@ static void CheckWalkWithdrawal()
     std::cout<<"PASS simultaneous reroute, rejected contact, nested withdrawal and restored bypass\n";
 }
 
+static void CheckTeamRelayLinks()
+{
+    // The two crossings form one symmetry orbit but different walk
+    // components. Both need intermediate land before relief planning.
+    HeightField map(160,160);
+    map.symmetry={MapSymmetry::Transform::Center,2,320,{160,160}};
+    WaterPlan plan;
+    plan.layout=WaterLayout::Archipelago;
+    plan.settlement.connectivity=75;
+    std::vector<Contour> land;
+    for (int team : {1,2}) for (auto p : {Point{104,124},Point{216,124}}) {
+        const auto center=map.symmetry.Map(p,team-1);
+        std::vector<RegionSpan> rows;
+        for (int y=-20;y<=20;++y) {
+            const int reach=std::min(20,32-std::abs(y));
+            rows.push_back({center.y+y,center.x-reach,center.x+reach+1});
+        }
+        auto rim=OutlineRegionSpans(rows,true);
+        const int area=RegionArea(map,rows);
+        land.push_back(rim.front());
+        plan.primary.push_back({center,1,area,area,std::move(rim)});
+        plan.settlement.coasts.push_back({center,1,team,team});
+        plan.settlement.slots.push_back({center,team,int(plan.primary.size())});
+    }
+    WaterBody sea{};
+    sea.kind=WaterKind::Coast;
+    sea.rims=CombineRegionRims(MapRims(map),land,RimOperation::Subtract,false);
+    sea.seaBasins=sea.rims;
+    sea.system=1;
+    if (!PlanBody(map,plan,std::move(sea))) throw std::runtime_error("invalid relay fixture");
+    plan.SurveyApproaches(map);
+    if (plan.primary.size()<=4 || plan.approaches.size()!=plan.primary.size()-2)
+        throw std::runtime_error("missing teammate relays");
+    const auto& coasts=plan.settlement.coasts;
+    for (const auto& s : plan.approaches)
+        if (coasts.at(s.from-1).link!=coasts.at(s.to-1).link)
+            throw std::runtime_error("a reflected relay inherited its opponent's walking group");
+    std::cout<<"PASS symmetric relay stations retain their own team's component\n";
+}
+
+static void CheckBridgeRows()
+{
+    for (bool alongX : {true,false}) for (bool elevated : {true,false}) {
+        for (int rows : {29,30}) {
+            const Point first{20,20};
+            const auto last=first+(alongX ? Point{rows-1,0} : Point{0,rows-1});
+            BridgeSpan span{first,last,elevated ? 4 : 0,false,elevated};
+            if (!span.NativeExtent() || span.ValidExtent()!=(rows==29))
+                throw std::runtime_error("wood row limit must include both heads without rejecting historical art");
+            span.paved=true;
+            if (!span.ValidExtent()) throw std::runtime_error("a wood limit leaked into a highway");
+        }
+    }
+    std::cout<<"PASS both axes: 29/30 rows including heads, paved, wood and native decoding\n";
+}
+
 int main()
 {
+    CheckBridgeRows();
+    CheckTeamRelayLinks();
     CheckSingleConnectorBound();
     CheckWalkRegions();
     CheckBankContinuity();

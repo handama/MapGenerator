@@ -119,7 +119,8 @@ bool ShapeIslandGuide(const HeightField& map,std::vector<RegionSpan>& island,Poi
     std::uint32_t seed,const std::vector<bool>& locked={},const RegionContains& allowed={});
 void PlanLakeIslands(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     std::vector<RegionGuide>& relief,std::vector<Contour>& originalBanks,int density,std::uint32_t seed);
-ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffRules& rules);
+ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffRules& rules,
+    std::span<const RegionGuide> terraces={},int cliffDensity=0);
 std::vector<RegionGuide> IntersectPlateau(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     const std::vector<RegionSpan>& footprint,const std::vector<RegionSpan>& core,int budget,
     const std::vector<RegionSpan>& required={},std::string* reason=nullptr,

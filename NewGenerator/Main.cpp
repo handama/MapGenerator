@@ -351,7 +351,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     record(stage,water.junctions.empty() && water.drops.empty() ? "skipped" : "done");
     stage="plan-guides";
-    const auto contacts=PlanContacts(ground,water,rules);
+    const auto contacts=PlanContacts(ground,water,rules,terraces,settings.density);
+    if (snapshots && !contacts.clearings.empty()) {
+        std::ofstream file(settings.stages/"growth-room.tsv");
+        file<<"y\tfirst\tpast\n";
+        for (const auto& row : contacts.clearings)
+            file<<row.y<<'\t'<<row.first<<'\t'<<row.past<<'\n';
+    }
     regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.area,std::move(terraces),contacts)
         : std::move(importedRegions);
     if (generateGuides) PlanLakeIslands(ground,water,rules,regions,originalBanks,settings.density,settings.seed);

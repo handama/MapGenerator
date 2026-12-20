@@ -124,6 +124,30 @@ void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::
     auto& map=terrain.levels;
     const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
     bool changed=BindIslandRoads(terrain,bridges,clearance,rules);
+    // A bank arm is straight. If another same-level highway already
+    // runs alongside it for two full approaches without room between
+    // them, keep the independent crossing in its walking role.
+    const auto duplicates=[&](const PathCurve& arm) {
+        const auto line=arm.Guide();
+        const auto p=line.front(),q=line.back();
+        const bool vertical=p.x==q.x;
+        const auto along=[&](Point a){return vertical ? a.y : a.x;};
+        const auto across=[&](Point a){return vertical ? a.x : a.y;};
+        const auto first=std::min(along(p),along(q)),last=std::max(along(p),along(q));
+        for (const auto& road : sections_) {
+            if (road.Profile().family!=arm.Profile().family || road.Level()!=arm.Level()) continue;
+            int run=0;
+            Point prior{};
+            for (const auto at : road.Guide()) {
+                if (along(at)<first || along(at)>last ||
+                    std::abs(across(at)-across(p))>=arm.Profile().lanes+2*CliffPortApproach) run=0;
+                else run=run && across(prior)==across(at) ? run+1 : 1;
+                if (run>=2*CliffPortApproach) return true;
+                prior=at;
+            }
+        }
+        return false;
+    };
     for (auto& link : bridges.spans) {
         const auto& deck=link.span;
         if (!link.symmetryGroup || !link.optional || !link.fixture || !link.passage.ports.empty() ||
@@ -141,7 +165,7 @@ void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::
         FixedSpace space;
         for (std::size_t side=0;side<2;++side) {
             auto arm=BankArm(terrain,paved,side,other,clearance,rules);
-            if (!arm) break;
+            if (!arm || duplicates(*arm)) break;
             arm->VisitFootprint(rules,[&](Point p){space.Occupy(p);});
             const auto& stop=arm->Ends()[0];
             for (const auto& frame : stop.fixed->frames) space.Occupy(stop.Origin()+frame.offset);

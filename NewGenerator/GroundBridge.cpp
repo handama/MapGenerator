@@ -168,7 +168,7 @@ bool FitBanks(BridgeSpan& span,const MapDomain& map,const PathSurface& surface,i
             end=side ? end+step : end-step;
         }
     }
-    if (!span.elevated && span.paved && !span.ValidExtent()) {
+    if (!span.elevated && !span.ValidExtent()) {
         if (conflict) *conflict="ground deck exceeds its available span at "+Location(span.first);
         return false;
     }
@@ -358,7 +358,7 @@ std::optional<PathBridge> PathBridges::Propose(const MapDomain& map,const PathSu
 }
 
 // One actual contact and an original terminal, on either axis.
-bool BridgeSpan::ValidExtent() const
+bool BridgeSpan::NativeExtent() const
 {
     if (!(first<last) || (!AlongX() && first.x!=last.x)) return false;
     const int length=DeckPast()-DeckFirst();
@@ -558,7 +558,7 @@ void PathBridge::FitApproaches(const PathCurve& part,const CliffRules& rules,con
     const auto mouth=span.Open(0) ? span.last : span.first;
     const auto offset=mouth-span.first-passage.ports.front().seam.cell;
     const auto extend=[&](int side,bool needsSpace) {
-        if (span.exitSide==side || (span.paved && span.Length()+1>=BridgeSpan::MaximumGroundRows)) return false;
+        if (span.exitSide==side || span.Length()+1>=BridgeSpan::GroundRows(span.paved)) return false;
         const auto row=side ? span.Length() : 0;
         const auto dir=side ? 1 : -1;
         const auto out=span.At(dir)-span.first;
@@ -1247,7 +1247,7 @@ std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules
             if (left && right) throw std::runtime_error("bridge without a bank at "+Location(first));
             BridgeSpan span{left ? first : first-step-step,right ? past-step : past+step,head.elevation+4,paved,true,
                 {},left ? 0 : right ? 1 : -1,std::move(rows)};
-            if (!span.ValidExtent())
+            if (!span.NativeExtent())
                 throw std::runtime_error("overlong elevated bridge at "+Location(first));
             for (int row : span.piers) {
                 const auto base=PierOrigin(span,row);
@@ -1316,7 +1316,7 @@ std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules
         const bool right=!domain.Contains(last);
         if (right) last=last-step;
         const BridgeSpan span{first,last,head.elevation,paved,false,{},left ? 0 : right ? 1 : -1};
-        if ((left && right) || !span.ValidExtent()) throw std::runtime_error("incomplete deck at "+Location(first));
+        if ((left && right) || !span.NativeExtent()) throw std::runtime_error("incomplete deck at "+Location(first));
         for (int row=0; row<=span.Length(); ++row) for (int lane=-1; lane<=1; ++lane) {
             const auto p=span.At(row,lane);
             if (span.exitSide>=0 && lane && !domain.Contains(p)) continue;

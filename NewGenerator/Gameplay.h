@@ -60,6 +60,7 @@ private:
         unsigned sharing=0;
         Point center{};
         int turn=0,stride=1;
+        bool publicGems=false;
     };
     struct Facility { std::size_t type; unsigned players; Point door; int island; };
     std::vector<Field> fields;
@@ -73,6 +74,8 @@ private:
     GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
     void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
     void PlaceFacilities(const std::vector<std::vector<int>>& distance);
+    bool KeepsSharedDoors(LocalWalkGraph& graph,std::span<const Point> removed={},
+        std::set<int>* dependency=nullptr) const;
     void Block(Point at);
     LocalWalkGraph Walking(std::span<const std::uint8_t> slopes={}) const;
     bool Visible(Point at,int level) const;

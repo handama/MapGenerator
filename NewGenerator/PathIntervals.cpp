@@ -143,9 +143,15 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         const int rows=cut.last-cut.first+1+(cut.first>0)+(cut.last+1<size);
         const bool paved=path.Profile().family==BoundaryFamily::Highway;
         const bool separate=paved && terrain.water.ChangesIsland(path.Guide(),cut.first,cut.last);
-        if (!separate && (!paved || rows<=BridgeSpan::MaximumGroundRows)
+        // A supported through road on the islands needs the same dry
+        // shoulders as the width survey. A low span that would spend
+        // those shoulders is an elevated demand before seating either
+        // bank. Manual paths and side exits keep their explicit extent.
+        const int margin=paved && path.AllowsSupport() && !terrain.water.primary.empty() &&
+            cut.first>0 && cut.last+1<size ? 2*BankApproach::Setback : 0;
+        if (!separate && rows+margin<=BridgeSpan::GroundRows(paved)
             && !bank(cut.first-1,0) && !bank(cut.last+1,1)) continue;
-        if (!paved && cut.last-cut.first>BridgeSpan::MaximumHighLength) continue;
+        if (!paved && cut.last-cut.first+1>BridgeSpan::MaximumWoodRows) continue;
         result.Set(cut,{PathRun::HighBridge,run.level+4});
     }
     // A valley can include dry shoulders between the water and
@@ -162,7 +168,8 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         const auto shift=b.to-a.from;
         if (length<BridgeSpan::MinimumHighLength) continue;
         const bool straight=length==std::max(std::abs(shift.x),std::abs(shift.y));
-        const bool single=straight && length<=BridgeSpan::MaximumHighLength;
+        const bool single=straight && length<=BridgeSpan::MaximumHighLength &&
+            (path.Profile().family==BoundaryFamily::Highway || length+1<=BridgeSpan::MaximumWoodRows);
         // Without permission to create relay land a preferred bridge has
         // only the existing banks. Leave an oversize dry valley at grade.
         if (!NeedsElevatedSpan(path,interval) &&

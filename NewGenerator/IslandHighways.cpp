@@ -43,7 +43,8 @@ bool FreeLane(const TerrainPlan& terrain,const FixedSpace& other,const std::set<
     return map.InsideLocalSize(p,level) && map.Level(p)==level &&
         !ReadBoundaryCell(map,terrain.wet,p).waterOwner && !clearance.contains(p) &&
         !other.Blocks(p) && !other.apron.contains(p) && !other.landings.contains(p) &&
-        !other.overhead.contains(p);
+        !other.overhead.contains(p) && !other.sockets.contains(p) && !other.room.aprons.contains(p) &&
+        !other.approaches.contains(p);
 }
 
 // Project native turn dimensions onto the straight legs. The two
@@ -96,95 +97,138 @@ bool PathGraph::IslandRoads::FitHub(const TerrainPlan& terrain,const CliffRules&
     std::span<const PathBridge* const> bridges,std::map<IslandPair,std::size_t>& selected)
 {
     const auto& profile=CliffRules::Highway();
-    if (selected.size()<2 || selected.size()>std::size_t(profile.directions)) return false;
-    std::map<int,int> degree;
-    for (const auto& [pair,id] : selected) {
-        ++degree[pair.first];
-        ++degree[pair.second];
-    }
-    const auto center=std::ranges::find_if(degree,[&](const auto& e){return e.second==int(selected.size());});
-    if (center==degree.end()) return false;
-    const auto island=center->first;
-    const auto face=[&](std::size_t i) {
-        return bridges[i]->span.Passage().ports[sites[i].to==island].seam.facing;
-    };
-    std::map<IslandPair,int> incoming;
-    // Preserve the walking survey if the approaches already leave
-    // room for separate intersections. Only overlapping sockets or a
-    // turn inside the dry landing justify moving an approved axis.
+    if (selected.size()<2) return false;
+    // The approach graph can have more edges than a highway junction.
+    // Group only the requested paved arms, at either of their real banks.
+    // Incoming directions are fixed by the approved crossing, while its
+    // transverse coordinate can still slide on that same pair of coasts.
     const int lead=CliffPortApproach+profile.lanes/2;
-    std::map<int,Point> rays;
-    bool shared=false;
+    struct Ray { int heading; Point mouth; };
+    std::map<int,std::map<IslandPair,Ray>> rays;
     for (const auto& [pair,i] : selected) if (Wants(sites[i].a)) {
-        const int heading=face(i);
-        const auto p=sites[i].to==island ? sites[i].b : sites[i].a;
-        const auto u=GridStep(heading);
-        for (const auto& [other,q] : rays) {
-            const auto v=GridStep(other);
-            if (const auto t=GridLegLengths(p,u,q,Point{}-v)) {
-                if (t->first>=0 && t->second>=0 && std::min(t->first,t->second)<=lead) shared=true;
-            } else {
-                const auto d=q-p;
-                if (u!=v && d.x*u.x+d.y*u.y>0 &&
-                    std::abs(d.x*u.y-d.y*u.x)<profile.lanes+2*CliffPortApproach) shared=true;
-            }
-        }
-        if (!rays.emplace(heading,p).second) return false;
-        incoming.emplace(pair,heading);
+        const auto& s=sites[i];
+        const auto passage=bridges[i]->span.Passage();
+        rays[s.from][pair]={passage.ports[0].seam.facing,s.a};
+        rays[s.to][pair]={passage.ports[1].seam.facing,s.b};
     }
-    if (!shared) return false;
     const auto& map=terrain.levels;
     const auto& fixed=map.fixtures.All();
     const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
     using Option=std::pair<int,std::size_t>;
-    std::map<std::pair<Point,int>,std::map<IslandPair,Option>> meetings;
-    for (std::size_t i=0;i<sites.size();++i) {
-        const auto& s=sites[i];
-        const auto pair=PairOf(s);
-        const auto request=incoming.find(pair);
-        if (request==incoming.end() || request->second!=face(i)) continue;
-        auto paved=*bridges[i];
-        paved.span.paved=true;
-        if (!paved.span.ValidExtent()) continue;
-        paved.passage=paved.span.Passage();
-        const auto side=s.to==island;
-        if (fixed.PlacementConflict(map,paved.Declaration(rules,map,surface)) ||
-            !BankArm(terrain,paved,!side,fixed,clearance,rules)) continue;
-        const auto mouth=side ? s.b : s.a;
-        const auto u=GridStep(request->second);
-        const auto offsets=rules.CrossSection(profile.family,u);
-        const int z=paved.span.level;
-        const Option offer{SeatChange(sites[selected.at(pair)],s),i};
-        auto p=mouth;
-        for (int run=1;;++run) {
-            p=p+u;
-            if (!std::ranges::all_of(offsets,[&](Point v){return FreeLane(terrain,fixed,clearance,z,p+v);})) break;
-            if (run<=lead) continue;
-            auto& choices=meetings[{p,z}];
-            const auto [it,added]=choices.emplace(pair,offer);
-            if (!added) it->second=std::min(it->second,offer);
+    std::optional<std::tuple<int,int,int,int,int,Point>> best;
+    std::map<IslandPair,Option> group;
+    // Independent through pairs can coexist with the main junction.
+    // Only one price per pair of candidate seats is needed, regardless
+    // of how many intermediate points lie on their common line.
+    using Straight=std::tuple<int,int,int,std::size_t,std::size_t,int>;
+    std::set<Straight> straightPairs;
+    int center=0;
+    for (const auto& [island,incoming] : rays) {
+        if (incoming.size()<2) continue;
+        // A pair of opposing approaches can share a straight trunk.
+        // A perpendicular arm that reaches it can use the same junction.
+        // Prefer such a joint to two close independent tees and a stop.
+        const auto benefit=[&](const Ray& a,const Ray& b) {
+            const auto u=GridStep(a.heading),v=GridStep(b.heading),d=b.mouth-a.mouth;
+            if (u+v==Point{} && d.x*u.x+d.y*u.y>0 &&
+                std::abs(d.x*u.y-d.y*u.x)<profile.lanes+2*CliffPortApproach) return 2;
+            if (const auto t=GridLegLengths(a.mouth,u,b.mouth,Point{}-v))
+                if (t->first>=0 && t->second>=0 && std::min(t->first,t->second)<=lead) return 1;
+            return 0;
+        };
+        bool useful=false;
+        for (const auto& [e,a] : incoming) for (const auto& [f,b] : incoming)
+            if (e<f && benefit(a,b)) useful=true;
+        if (!useful) continue;
+
+        using Offers=std::map<IslandPair,Option>;
+        std::map<std::pair<Point,int>,Offers> meetings;
+        for (std::size_t i=0;i<sites.size();++i) {
+            const auto& s=sites[i];
+            const auto pair=PairOf(s);
+            const auto request=incoming.find(pair);
+            if (request==incoming.end()) continue;
+            auto paved=*bridges[i];
+            paved.span.paved=true;
+            if (!paved.span.ValidExtent()) continue;
+            paved.passage=paved.span.Passage();
+            const auto side=s.to==island;
+            if (paved.passage.ports[side].seam.facing!=request->second.heading ||
+                fixed.PlacementConflict(map,paved.Declaration(rules,map,surface)) ||
+                !BankArm(terrain,paved,!side,fixed,clearance,rules)) continue;
+            const auto u=GridStep(request->second.heading);
+            const auto offsets=rules.CrossSection(profile.family,u);
+            const int z=paved.span.level;
+            const Option offer{SeatChange(sites[selected.at(pair)],s),i};
+            auto p=side ? s.b : s.a;
+            for (int run=1;;++run) {
+                p=p+u;
+                if (!std::ranges::all_of(offsets,[&](Point v){return FreeLane(terrain,fixed,clearance,z,p+v);})) break;
+                if (run<=lead) continue;
+                auto& choices=meetings[{p,z}];
+                const auto [it,added]=choices.emplace(pair,offer);
+                if (!added) it->second=std::min(it->second,offer);
+            }
+        }
+        for (const auto& [key,choices] : meetings) {
+            if (choices.size()<2) continue;
+            // Two arms arriving on one heading cannot use the same port.
+            std::set<int> ports;
+            int straight=0,crowded=0,worst=0,total=0;
+            for (const auto& [edge,offer] : choices) {
+                const auto& ray=incoming.at(edge);
+                ports.insert(ray.heading);
+                worst=std::max(worst,offer.first);
+                total+=offer.first;
+                for (const auto& [other,alt] : choices) if (other<edge) {
+                    const int gain=benefit(ray,incoming.at(other));
+                    if (gain==2) straightPairs.emplace(std::max(offer.first,alt.first),offer.first+alt.first,
+                        sites[offer.second].length+sites[alt.second].length,offer.second,alt.second,island);
+                    straight+=gain==2;
+                    crowded+=gain==1;
+                }
+            }
+            if ((!straight && !crowded) || ports.size()!=choices.size()) continue;
+            const auto rank=std::tuple{-straight,-crowded,-int(choices.size()),worst,total,key.first};
+            if (best && *best<=rank) continue;
+            best=rank;
+            hub=key.first;
+            center=island;
+            group=choices;
         }
     }
-    std::optional<std::tuple<int,int,Point>> best;
-    for (const auto& [key,choices] : meetings) {
-        if (choices.size()!=incoming.size()) continue;
-        int worst=0,total=0;
-        for (const auto& [pair,offer] : choices) {
-            worst=std::max(worst,offer.first);
-            total+=offer.first;
-        }
-        const auto rank=std::tuple{worst,total,key.first};
-        if (best && *best<=rank) continue;
-        best=rank;
-        hub=key.first;
-        spokes.clear();
-        for (const auto& [pair,offer] : choices) {
-            const auto& s=sites[offer.second];
-            selected.at(pair)=offer.second;
-            spokes.push_back(s.to==island ? s.b : s.a);
-        }
+    for (const auto& [pair,offer] : group) {
+        const auto& s=sites[offer.second];
+        selected.at(pair)=offer.second;
+        spokes.push_back(s.to==center ? s.b : s.a);
     }
-    return best.has_value();
+    for (const auto& [worst,total,length,i,j,island] : straightPairs) {
+        const auto a=PairOf(sites[i]),b=PairOf(sites[j]);
+        if (group.contains(a) || group.contains(b)) continue;
+        const auto mouth=[&](std::size_t index) {
+            auto span=bridges[index]->span;
+            span.paved=true;
+            return At(span.Passage().ports[sites[index].to==island].seam,span.first);
+        };
+        const auto from=mouth(i),to=mouth(j);
+        auto guide=PathCurve::OpenGuide(Across(from),Across(to));
+        if (guide.empty()) continue;
+        const auto crosses=[&](Point u,Point v) {
+            const auto low=Point{std::min(u.x,v.x),std::min(u.y,v.y)};
+            const auto high=Point{std::max(u.x,v.x),std::max(u.y,v.y)};
+            return std::ranges::any_of(guide,[&](Point p) {
+                return std::max({low.x-p.x,p.x-high.x,low.y-p.y,p.y-high.y})<profile.lanes;
+            });
+        };
+        if (std::ranges::any_of(spokes,[&](Point p){return crosses(p,hub);}) ||
+            std::ranges::any_of(legs,[&](const auto& leg){return crosses(leg.from,leg.to);})) continue;
+        group.emplace(a,Option{0,i});
+        group.emplace(b,Option{0,j});
+        selected.at(a)=i;
+        selected.at(b)=j;
+        legs.push_back({from.cell,to.cell,std::move(guide)});
+    }
+    return best.has_value() || !legs.empty();
 }
 
 void PathGraph::IslandRoads::Fit(const TerrainPlan& terrain,const CliffRules& rules,
@@ -214,7 +258,10 @@ void PathGraph::IslandRoads::Fit(const TerrainPlan& terrain,const CliffRules& ru
         return true;
     };
     if (!n) {
-        if (FitHub(terrain,rules,clearance,sites,bridges,original) && !accept()) spokes.clear();
+        if (FitHub(terrain,rules,clearance,sites,bridges,original) && !accept()) {
+            spokes.clear();
+            legs.clear();
+        }
         return;
     }
     if (original.size()!=n) return;
@@ -464,7 +511,7 @@ bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_
 bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
     std::set<Point>& clearance,const CliffRules& rules)
 {
-    if (islandRoads_.order.empty() && islandRoads_.spokes.empty()) return false;
+    if (islandRoads_.order.empty() && islandRoads_.spokes.empty() && islandRoads_.legs.empty()) return false;
     auto& map=terrain.levels;
     const auto& profile=CliffRules::Highway();
     const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
@@ -475,11 +522,10 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
         originals_.push_back(line);
         sections_.push_back(std::move(line));
     };
-    const auto bind=[&] {
-        const auto& spokes=islandRoads_.spokes;
-        if (islandRoads_.legs.empty() && spokes.empty()) return false;
+    const auto bind=[&](std::span<const IslandRoads::Leg> legs,std::span<const Point> spokes) {
+        if (legs.empty() && spokes.empty()) return false;
         std::set<Point> requested(spokes.begin(),spokes.end());
-        for (const auto& leg : islandRoads_.legs) {
+        for (const auto& leg : legs) {
             requested.insert(leg.from);
             requested.insert(leg.to);
         }
@@ -518,16 +564,16 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
         };
         std::vector<PathCurve> lines;
         std::vector<std::pair<PathCurve,PathBridge*>> outer;
-        for (const auto& leg : islandRoads_.legs) {
+        for (const auto& leg : legs) {
             PathCurve line(0,profile);
             bindEnd(line,0,leg.from);
             bindEnd(line,1,leg.to);
             line.guide_=leg.guide;
             lines.push_back(std::move(line));
         }
-        for (auto p : spokes) {
-            const auto [deck,side]=ends.at(p);
-            auto arm=BankArm(terrain,deck->plan,side^1,other,clearance,rules);
+        for (const auto& [p,port] : ends) if (!requested.contains(p)) {
+            const auto [deck,side]=port;
+            auto arm=BankArm(terrain,deck->plan,side,other,clearance,rules);
             if (!arm) return false;
             outer.emplace_back(std::move(*arm),deck->target);
         }
@@ -547,10 +593,11 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
             lines.push_back(std::move(line));
         }
         const bool junction=spokes.size()>2;
-        if (junction && !BindJunction(map,lines,rules.PathFixtures())) return false;
+        const auto fan=std::span(lines).subspan(legs.size());
+        if (junction && !BindJunction(map,fan,rules.PathFixtures())) return false;
         FixedSpace space;
         if (junction) {
-            const auto& joint=lines.front().Ends()[1];
+            const auto& joint=fan.front().Ends()[1];
             for (const auto& frame : joint.fixed->frames) space.Occupy(joint.Origin()+frame.offset);
         }
         const auto clear=[&](const PathCurve& line) {
@@ -583,7 +630,18 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
         for (auto& [arm,link] : outer) AddBankArm(terrain,arm,*link,clearance,rules);
         return true;
     };
-    if (bind()) return true;
+    // Bind exactly the connected components of the selected road plan.
+    // The cycle shares a deck between successive legs. The junction and
+    // independent through lines have disjoint deck sets, so an occupied
+    // outer approach on one of them must not discard another crossing.
+    const auto& roads=islandRoads_;
+    if (roads.order.empty()) {
+        bool bound=bind({},roads.spokes);
+        for (const auto& leg : roads.legs)
+            bound|=bind(std::span(&leg,1),{});
+        return bound;
+    }
+    if (bind(roads.legs,{})) return true;
 
     // The obligatory bridges keep their walking geometry even if only
     // independent local highways fit. These provisional lines were

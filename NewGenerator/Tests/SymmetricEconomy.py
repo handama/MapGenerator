@@ -37,6 +37,15 @@ def image(p, transform, size, order, turn, local=False):
     return s/2 + x*math.cos(a)-y*math.sin(a), s/2 + x*math.sin(a)+y*math.cos(a)
 
 
+def outline(points):
+    """Compare native footprints up to translation and all square isometries."""
+    def normal(coordinates):
+        x0,y0=map(min,zip(*coordinates))
+        return tuple(sorted((x-x0,y-y0) for x,y in coordinates))
+    return min(normal([(u*a,v*b) for x,y in points for u,v in [(y,x) if swap else (x,y)]])
+               for a in (1,-1) for b in (1,-1) for swap in (False,True))
+
+
 def owners(mask):
     return [a for a in range(mask.bit_length()) if mask & (1 << a)]
 
@@ -114,6 +123,14 @@ def check_economy(case: Path) -> dict:
                 if 27 <= tile <= 38 or 102 <= tile <= 121}
     pillars = {(int(key)%1000, int(key)//1000) for key,value in
                (ini.items('Terrain') if ini.has_section('Terrain') else []) if value == 'TIBTRE01'}
+    mineral_cells=set(deposits)
+    for a,start in enumerate(starts):
+        x,y=point(start)
+        r2=int(start['area'])/(2*math.pi)
+        reach=range(-math.floor(math.sqrt(r2)),math.floor(math.sqrt(r2))+1)
+        disk={(x+i,y+j) for i in reach for j in reach if i*i+j*j<=r2}
+        require(disk <= plots[a] and not disk.intersection(mineral_cells | pillars),
+                f'{case}: obstructed starting disk at {(x,y)}')
     cells = [dict() for _ in groups]
     field_at = {}
     prices = Counter()
@@ -130,6 +147,8 @@ def check_economy(case: Path) -> dict:
         else:
             require(deposits.pop(p, None) == (tile,frame) and
                     kind == ('gems' if tile <= 38 else 'ore'), f'{case}: wrong mineral at {p}')
+            count3=sum((p[0]+i,p[1]+j) in mineral_cells for i in (-1,0,1) for j in (-1,0,1))
+            require(frame==(0,0,1,3,4,6,7,8,10,11)[count3], f'{case}: wrong mineral frame at {p}')
             prices[field] += frame*(50 if kind == 'gems' else 25)
             result['gem_cells' if kind == 'gems' else 'ore_cells'] += 1
         field_at[p] = field
@@ -142,37 +161,73 @@ def check_economy(case: Path) -> dict:
     for r in rows(d, 'economy-access'):
         p, a, steps = point(r), int(r['player']), int(r['steps'])
         require(0 <= a < count and steps >= 0, f'{case}: invalid route to {p}')
-        if r['kind'] in ('ore','gems'):
+        if r['kind'] in ('ore','gems','public'):
             f = field_at[p]
-            require(cells[f][p][0] == r['kind'] and (f,a) not in mine_steps, f'{case}: wrong mine route {p}')
+            kind='gems' if r['kind']=='public' else r['kind']
+            require(cells[f][p][0] == kind and (f,a) not in mine_steps, f'{case}: wrong mine route {p}')
             mine_steps[f,a] = steps
         else:
             tech_steps[r['kind'],p,a] = steps
 
+    public = {int(r['field']):r for r in rows(d, 'public-gems')}
+    result['public_cells']=0
+    variants=defaultdict(set)
     visited = defaultdict(set)
     mine_lengths, tech_lengths = defaultdict(list), defaultdict(list)
     for i,g in enumerate(groups):
         ref, turn = int(g['reference']), int(g['turn'])
         require(int(g['field']) == i == int(rights[i]['field']) and 0 <= ref <= i and
                 int(groups[ref]['reference']) == ref and (i == ref) == (turn == 0) and
-                0 <= turn < order and turn not in visited[ref], f'{case}: invalid field orbit {i}')
+                0 <= turn < order and turn not in visited.get(ref,()), f'{case}: invalid field orbit {i}')
+        if rights[i]['award'] == 'public':
+            require(i in public and i == ref and order > 1 and not turn and
+                    not int(g['players']) and not int(rights[i]['players']) and
+                    not int(g['island']), f'{case}: private claim on public gems')
+            info = public.pop(i)
+            center = tuple(int(info[k])/2 for k in ('center2x','center2y'))
+            require(math.dist(center, image(center,transform,size,order,1))<1e-6 and
+                    point(g)==tuple(map(math.floor,center)), f'{case}: public anchor off fixed set')
+            require(int(info['value'])==int(rights[i]['value'])==prices[i]>0 and
+                    int(info['cells'])==len(cells[i])>=4 and
+                    all(data[0]=='gems' for data in cells[i].values()) and
+                    all((i,a) in mine_steps for a in range(count)),
+                    f'{case}: unreachable or mispriced public deposit')
+            inner,outer=int(info['inner']),int(info['outer'])
+            require(all(inner-1<=math.dist(p,center)<=outer+1 for p in cells[i]) and
+                    len({(x>=center[0],y>=center[1]) for x,y in cells[i]})==4,
+                    f'{case}: one-sided public footprint at {center}')
+            result['public_cells'] += len(cells[i])
+            continue
         visited[ref].add(turn)
         src, dst = point(groups[ref]), point(g)
         compare(src, dst, turn, 'mineral_error')
-        require(dst in cells[i] and len(cells[i]) == len(cells[ref]) and
+        current,original=(Counter(t[0] for t in cells[j].values()) for j in (i,ref))
+        require(dst in cells[i] and current.keys()==original.keys() and current['pillar']==original['pillar'] and
                 int(rights[i]['value']) == prices[i] == prices[ref] > 0 and
                 rights[i]['award'] == rights[ref]['award'] and rights[i]['island'] == g['island'] and
                 int(g['players']) == rotate(int(groups[ref]['players']), turn) and
                 int(rights[i]['players']) == rotate(int(rights[ref]['players']), turn),
                 f'{case}: unequal field or claim at {dst}')
-        for (x,y), data in cells[ref].items():
-            u,v = image((x-src[0],y-src[1]), transform, size, order, turn, local=True)
-            q = dst[0]+u, dst[1]+v
-            require(cells[i].get(q) == data, f'{case}: mismatched mineral or frame at {q}')
+        # The anchors, pillar budgets, native smoothing prices and
+        # entitlement move together. The perimeter is free to respond to
+        # the actual shelf. Every claimed cell must be attached to its
+        # own anchor, even when the shape differs across an orbit.
+        left=set(cells[i])
+        frontier=[dst]
+        left.remove(dst)
+        for x,y in frontier:
+            for q in ((x+1,y),(x-1,y),(x,y+1),(x,y-1)):
+                if q in left:
+                    left.remove(q)
+                    frontier.append(q)
+        require(not left, f'{case}: split field at {dst}')
+        variants[ref].add(outline(cells[i]))
         for a in owners(int(rights[ref]['players'])):
             b = (a+turn*members) % count
             require((ref,a) in mine_steps and (i,b) in mine_steps, f'{case}: missing mine route {i}/{b}')
             mine_lengths[ref,a].append(mine_steps[i,b])
+    require(not public, f'{case}: unbound public mineral metadata')
+    result['mineral_shapes']={ref:len(shapes) for ref,shapes in variants.items()}
     require(all(len(turns) == order for turns in visited.values()), f'{case}: incomplete mineral group')
 
     tech = rows(d, 'technology')

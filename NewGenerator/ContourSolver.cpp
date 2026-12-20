@@ -4498,6 +4498,10 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     // geometry. The reservation follows every adopted working curve.
     constexpr int nativeApproach=2;
     std::vector<int> approaches(static_cast<std::size_t>(ground.Extent())*ground.Extent());
+    // Preserve just the scarce starting room during guide variation.
+    // This mask never enters native selection, filling or road clearance.
+    for (const auto& row : water.compactStarts) for (int x=row.first;x<row.past;++x)
+        ++approaches[surface.Index({x,row.y})];
     const auto reserveApproach=[&](const Contour& contour,int delta) {
         for (const auto& edge : contour.Edges()) for (const auto face : {edge.high,edge.Low()}) {
             for (int dy=-nativeApproach; dy<=nativeApproach; ++dy) for (int dx=-nativeApproach; dx<=nativeApproach; ++dx) {

@@ -21,6 +21,32 @@ int Radius2(Point p,Point start)
     return Squared({d.x*2-1,d.y*2-1});
 }
 
+constexpr bool InPad(Point d)
+{
+    return d.x>=-2 && d.x<=3 && d.y>=-2 && d.y<=3;
+}
+
+// Two equal circles can grow until they meet each other or the closest
+// corner of the other player's 6x6 pad. The pads need not be concentric.
+int PairedCapacity(Point d)
+{
+    const auto toPad=[](Point p) {
+        return Squared(p-Point{std::clamp(p.x,-2,3),std::clamp(p.y,-2,3)});
+    };
+    const int distance4=std::min({Squared(d),4*toPad(d),4*toPad(Point{}-d)});
+    return int(.5*std::numbers::pi*distance4);
+}
+
+std::vector<Point> DiskFringe(int area)
+{
+    std::vector<Point> result;
+    const int limit=StartPlot::DiskSquared(area),radius=int(std::sqrt(limit));
+    for (int y=-radius;y<=radius;++y) for (int x=-radius;x<=radius;++x)
+        if (const Point d{x,y};Squared(d)<=limit && !InPad(d)) result.push_back(d);
+    std::ranges::sort(result,{},[](Point d){return std::pair{Squared(d),d};});
+    return result;
+}
+
 struct Prefer {
     bool hidden;
     int distance;
@@ -33,6 +59,7 @@ struct Base {
     std::vector<Point> area;
     std::priority_queue<Prefer,std::vector<Prefer>,std::greater<>> next;
     int transfers=0;
+    int protectedSize=MapGenControls::MinimumStartingArea,diskSquared=0;
 };
 
 // Plot growth is an allocation on the buildable shelf. Each increment
@@ -69,7 +96,7 @@ struct PlotGrowth {
     {
         const auto& plot=bases[a];
         const Point offset=leave-plot.center;
-        if (offset.x>=-2 && offset.x<=3 && offset.y>=-2 && offset.y<=3) return false;
+        if (InPad(offset) || Squared(offset)<=plot.diskSquared) return false;
         if (visits.empty()) visits.resize(owner.size());
         ++stamp;
         visits[domain.Index(leave)]=visits[domain.Index(plot.center)]=stamp;
@@ -148,7 +175,7 @@ struct PlotGrowth {
     {
         auto& plot=bases[a];
         if (!plot.transfers && !trim) return;
-        constexpr int core=MapGenControls::MinimumStartingArea;
+        const auto core=std::size_t(plot.protectedSize);
         auto prior=std::move(plot.area);
         plot.area.assign(prior.begin(),prior.begin()+core);
         for (auto p : std::span(prior).subspan(core)) if (Owner(p)==a) owner[domain.Index(p)]=-2;
@@ -181,6 +208,9 @@ struct PlotGrowth {
             const auto i=domain.Index(p);
             level[i]=-1;
             if (owner[i]<0) continue;
+            const auto& base=bases[owner[i]];
+            if (InPad(p-base.center) || Squared(p-base.center)<=base.diskSquared)
+                throw std::logic_error("exterior lot overlaps starting core");
             changed[owner[i]]=true;
             owner[i]=-1;
         }
@@ -697,6 +727,28 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             if (const auto q=p+Point{x,y};level(q)!=floor[i] || hidden[domain.Index(q)]) { clear=false; break; }
         if (clear) possible.push_back(p);
     }
+    auto disks=StartingRoom(domain,possible,StartPlot::DiskSquared(demand),[&](Point p) {
+        const auto i=domain.Index(p);
+        return hidden[i] ? -1 : floor[i];
+    });
+    for (auto p : possible) {
+        auto& limit=disks[domain.Index(p)];
+        // The first obstructed squared distance is limit+1. The area
+        // whose closed disk just reaches it is never an integer.
+        limit=std::min(demand,int(2*std::numbers::pi*(limit+1)));
+    }
+    if (!stages.empty()) {
+        std::ofstream spaceLog(stages/"starting-space.tsv");
+        spaceLog<<"x\ty\tlevel\tshelf\tregion\tvisible\tcapacity\n";
+        Each([&](Point p,std::size_t i) {
+            if (floor[i]<0) return;
+            spaceLog<<p.x<<'\t'<<p.y<<'\t'<<floor[i]<<'\t'<<piece[i]<<'\t'<<regions.label[i]
+                <<'\t'<<!hidden[i]<<'\t'<<std::max(0,disks[i])<<'\n';
+        });
+    }
+    const auto seatRoom=[&](std::size_t i) {
+        return disks[i]<demand ? std::min(room[piece[i]],disks[i]) : room[piece[i]];
+    };
     const PlayerOrbits formation(domain,count);
     std::vector<Base> bases(count);
     std::vector<int> used(room.size());
@@ -724,7 +776,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             for (int a=0;a<count;++a) {
                 const auto& slot=layout.slots[a];
                 if (!groups[a] || (slot.island && origin[i]!=slot.island)) continue;
-                landings[id].Consider(a,room[piece[i]],Squared(p-slot.target));
+                landings[id].Consider(a,seatRoom(i),Squared(p-slot.target));
             }
         }
         assignment=AssignLandings(layout,groups,landings,capacity,principal,envelope);
@@ -761,7 +813,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                     const auto& slot=layout.slots[formation.Slot(m,k)];
                     const auto i=domain.Index(seats[k]);
                     if (slot.island && origin[i]!=slot.island) { roomPerPlayer=0; break; }
-                    roomPerPlayer=std::min(roomPerPlayer,room[piece[i]]);
+                    roomPerPlayer=std::min(roomPerPlayer,seatRoom(i));
                     cost+=Squared(seats[k]-slot.target);
                 }
                 if (roomPerPlayer) sites.Consider(m,roomPerPlayer,cost);
@@ -834,6 +886,37 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         if (team && !separate) remaining[a]=int(std::ranges::count_if(std::span(layout.slots).subspan(a),
             [&](const auto& slot){return slot.team==team;}));
     }
+    // On an island shared by several players the deepest first seat can
+    // push the last player against the shore. Estimate each later member's
+    // nearest complete set of buildable disks on the assigned components.
+    // These are preferences, never claims: later seats still see every
+    // candidate and can move when a better joint distribution exists.
+    std::vector<std::optional<Point>> future(count);
+    if (separate) for (int m=1;m<formation.members;++m) {
+        const int island=layout.slots[m].island;
+        if (!island || std::ranges::none_of(std::span(layout.slots).first(m),
+            [&](const auto& slot){return slot.island==island;})) continue;
+        std::optional<std::pair<int,int>> best;
+        const auto estimate=[&](const Seats& seats) {
+            int worst=0,total=0;
+            for (int k=0;k<formation.order;++k) {
+                const int a=formation.Slot(m,k);
+                const auto& slot=layout.slots[a];
+                const auto i=domain.Index(seats[k]);
+                if (origin[i]!=slot.island || (assignment[a] && assignment[a]!=int(regions.label[i])) ||
+                    seatRoom(i)<demand) return;
+                const int loss=Squared(seats[k]-slot.target);
+                worst=std::max(worst,loss);
+                total+=loss;
+            }
+            const auto rank=std::pair{worst,total};
+            if (best && *best<=rank) return;
+            best=rank;
+            for (int k=0;k<formation.order;++k) future[formation.Slot(m,k)]=seats[k];
+        };
+        if (formation.order==1) for (auto p : possible) estimate(Seats{p});
+        else for (const auto& seats : together) estimate(seats);
+    }
     StartingAccess access(walk,bridges,possible,formation,separate);
     std::ofstream audit;
     if (!stages.empty() && !separate && formation.order>2) {
@@ -857,13 +940,19 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const int id=static_cast<int>(regions.label[i]);
                 if ((slot.island && origin[i]!=slot.island) || (assignment[a] && id!=assignment[a])) return;
                 int onShelf=used[piece[i]];
+                const auto separateFrom=[&](Point other) {
+                    const auto d=p-other;
+                    separation=std::min(separation,Squared(d));
+                    const int limit=PairedCapacity(d);
+                    if (limit<demand) roomPerPlayer=std::min(roomPerPlayer,limit);
+                };
                 for (int j=0;j<formation.order;++j) {
                     onShelf+=piece[domain.Index(seats[j])]==piece[i];
-                    if (j<k) separation=std::min(separation,Squared(p-seats[j]));
+                    if (j<k) separateFrom(seats[j]);
                 }
                 const int available=room[piece[i]]/onShelf;
                 if (available<minimum) return;
-                const int headroom=std::min({envelope,available,capacity[id]/reach[a]});
+                const int headroom=std::min({envelope,available,capacity[id]/reach[a],seatRoom(i)});
                 const int clear=std::min(targetClearance,clearance[i]);
                 roomPerPlayer=std::min(roomPerPlayer,headroom);
                 radius=std::min(radius,clear);
@@ -872,12 +961,15 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 // A narrow neck can connect a core to a large but distant
                 // shelf. Corresponding plots need room beside every core.
                 if (formation.order>1) support=std::min(support,nearby[i]);
+                for (int b=0;b<count;++b) if (future[b] && b%formation.members>m &&
+                    layout.slots[b].island==slot.island)
+                    support=std::min(support,PairedCapacity(p-*future[b]));
                 const int loss=std::max(0,headroom-nearby[i]),shortfall=targetClearance-clear;
                 int displacement=Squared(p-slot.target)+loss+shortfall*shortfall;
                 for (int b=0;b<count;++b) if (!bases[b].area.empty()) {
                     const auto delta=p-bases[b].center;
                     if (std::max(std::abs(delta.x),std::abs(delta.y))<6) return;
-                    separation=std::min(separation,Squared(delta));
+                    separateFrom(bases[b].center);
                     if (!separate && slot.team && bases[b].group==slot.team)
                         displacement+=Squared(delta-(slot.target-layout.slots[b].target));
                 }
@@ -960,6 +1052,28 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     int allotment=demand;
     for (int i=0;i<int(room.size());++i)
         if (used[i]) allotment=std::min(allotment,room[i]/used[i]);
+    for (int a=0;a<count;++a) {
+        allotment=std::min(allotment,disks[domain.Index(bases[a].center)]);
+        for (int b=0;b<a;++b)
+            allotment=std::min(allotment,PairedCapacity(bases[a].center-bases[b].center));
+    }
+    // Reserve a radial prefix before the general shelf allocation. If an
+    // exterior lot later limits all plots, its smaller disk is a subset
+    // of this prefix. No transferred or vacated cell can split a disk.
+    const auto inner=DiskFringe(allotment);
+    for (int a=0;a<count;++a) {
+        auto& base=bases[a];
+        for (auto d : inner) {
+            const auto p=base.center+d;
+            if (level(p)!=level(base.center) || hidden[domain.Index(p)] || plots.Owner(p)!=-1)
+                throw std::logic_error("invalid starting disk allocation");
+            plots.Take(a,p);
+        }
+        base.protectedSize=int(base.area.size());
+        base.diskSquared=StartPlot::DiskSquared(allotment);
+        shared=base.protectedSize;
+    }
+    if (shared>allotment) throw std::logic_error("starting disk exceeds plot area");
     while (shared<allotment) {
         bool full=true;
         for (int a=0;a<count;++a) {
@@ -985,7 +1099,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         vacant=PlayerDistances();
         std::vector<int> until(cells.size(),shared);
         for (const auto& base : bases) for (int i=0;i<shared;++i)
-            until[domain.Index(base.area[i])]=i;
+            until[domain.Index(base.area[i])]=i<base.protectedSize ? 0 : i;
         const auto plan=GrowthLimit(vacant,until,shared,options);
         shared=plan.exterior.empty() ? plan.limit : plots.MakeRoom(plan.exterior,plan.limit);
     }
@@ -993,7 +1107,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     if (!stages.empty()) {
         log.exceptions(std::ios::failbit|std::ios::badbit);
         log.open(stages/"starting-areas.tsv");
-        log<<"player\tx\ty\tlevel\tteam\tlayout\trequested\tarea\tregion\tisland\tshelf\ton-shelf\tlargest-shelf\tgrown\tmode\troll\tgoal-x\tgoal-y\tgroup\tconnectivity\tnearby\tclearance\ttransfers\n";
+        log<<"player\tx\ty\tlevel\tteam\tlayout\trequested\tarea\tregion\tisland\tshelf\ton-shelf\tlargest-shelf\tgrown\tmode\troll\tgoal-x\tgoal-y\tgroup\tconnectivity\tnearby\tclearance\ttransfers\tdisk-limit\tdisk-r2\n";
     }
     for (int a=0;a<count;++a) {
         auto& b=bases[a];
@@ -1002,7 +1116,10 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             b.area.pop_back();
         }
         const auto p=b.center;
-        for (auto q : b.area) Reserve(q);
+        for (auto q : b.area) {
+            Reserve(q);
+            if (Squared(q-p)<=StartPlot::DiskSquared(shared)) ProtectView(q,level(p));
+        }
         if (formation.order==1) protectCore(p);
         std::ranges::sort(b.area);
         objects.starts[a].ground=std::move(b.area);
@@ -1012,7 +1129,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             <<largest[layout.slots[a].island]<<'\t'<<grown<<'\t'
             <<layout.Name()<<'\t'<<layout.roll<<'\t'<<layout.slots[a].target.x<<'\t'<<layout.slots[a].target.y<<'\t'
             <<layout.RequiredGroup(a,!hydrology.regions.empty())<<'\t'<<connectivity<<'\t'
-            <<nearby[domain.Index(p)]<<'\t'<<clearance[domain.Index(p)]<<'\t'<<b.transfers<<'\n';
+            <<nearby[domain.Index(p)]<<'\t'<<clearance[domain.Index(p)]<<'\t'<<b.transfers<<'\t'
+            <<disks[domain.Index(p)]<<'\t'<<StartPlot::DiskSquared(shared)<<'\n';
     }
     return vacant;
 }
@@ -1083,6 +1201,16 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
             if (!remaining.contains(q) || !Visible(q,z) || regions.label[j]!=region ||
                 ((base.ground.size()>=70 || (x>=0 && x<=1 && y>=0 && y<=1)) && decoded[j].overlay!=255))
                 error("blocked starting core",q);
+        }
+        // Reconstruct the circle from the decoded waypoint and final
+        // area, independently of the growth order and ownership cache.
+        const int radius=int(std::sqrt(StartPlot::DiskSquared(int(base.ground.size()))));
+        for (int y=-radius;y<=radius;++y) for (int x=-radius;x<=radius;++x) {
+            const auto q=p+Point{x,y};
+            if (!base.InDisk(q)) continue;
+            if (!remaining.contains(q) || decoded[domain.Index(q)].overlay!=255 ||
+                actual.terrain.contains(q) || !Visible(q,z) || regions.label[domain.Index(q)]!=region)
+                error("blocked starting disk",q);
         }
         std::vector<Point> queue{p};
         remaining.erase(p);

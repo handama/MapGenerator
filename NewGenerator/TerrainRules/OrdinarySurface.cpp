@@ -78,7 +78,7 @@ struct ElevationField {
     // Scales, amplitude, angle and noise salts follow the main relief
     // field in MapGenerator/MapGenOrganicHills.cpp::GenerateOrganicHills.
     std::uint32_t seed;
-    double amount,cs,sn,detailScale;
+    double amount,cs,sn,broadScale,detailScale;
     int budget;
     StartTransition transition;
 
@@ -88,6 +88,7 @@ struct ElevationField {
         const double angle=(seed%6283)*.001;
         cs=std::cos(angle);
         sn=std::sin(angle);
+        broadScale=64-34*amount;
         detailScale=24/(1+5*amount+.65*std::pow(std::sin(3.141592653589793*amount),4));
         budget=2+int(std::round(amount*2));
     }
@@ -98,7 +99,7 @@ struct ElevationField {
         using MapGenHills::Noise;
         const auto x=p.x*cs-p.y*sn+5*Noise(p.x/31.,p.y/31.,seed^0x71A3u);
         const auto y=p.x*sn+p.y*cs+5*Noise(p.x/31.,p.y/31.,seed^0x52B1u);
-        const auto broad=Noise(x/(64-34*amount),y/(64-34*amount),seed^0xBB31u);
+        const auto broad=Noise(x/broadScale,y/broadScale,seed^0xBB31u);
         const auto middle=Noise(x/(38-28*amount),y/(38-28*amount),seed^0xA57u);
         double rise;
         if (highway) rise=std::clamp((3.2*broad+1.8*middle)*amount,-1.,1.);
@@ -111,6 +112,16 @@ struct ElevationField {
         if (datum==0) rise=std::abs(rise);
         if (datum==Highest) rise=-std::abs(rise);
         return datum+rise*transition.Weight(p,distance);
+    }
+
+    // Sample the pair midpoint at the scale of the broad relief, with an
+    // independent phase. Ease into the two limits without a sharp join.
+    double BendMultiplier(Point a,Point b) const {
+        const double x=(a.x+b.x)*.5,y=(a.y+b.y)*.5;
+        const double region=MapGenHills::Noise((x*cs-y*sn)/broadScale,
+            (x*sn+y*cs)/broadScale,seed^0x76E1u);
+        const double t=std::clamp(2*region,-1.,1.);
+        return 1+.30*t*(1.5-.5*t*t);
     }
 };
 
@@ -200,17 +211,17 @@ public:
     }
     // Move short pieces of a level boundary without adding another height
     // field. Each corner may trade its height once with a nearby corner one
-    // level away. Sorting by signal makes weaker settings a prefix of the
-    // same exchanges. Every prefix preserves the area at every elevation.
+    // level away. Every prefix preserves the area at every elevation.
     void BendContours(std::vector<int>& z,const ElevationField& field,int wave,
-        std::span<const int> distance) const {
+        std::span<const int> distance,std::ostream* trace=nullptr) const {
         if (!wave) return;
         // The reference has small lobes of a few cells; a pair can
         // span one lobe on each side, sharing the crossing edge.
         constexpr int lobe=3,reach=2*lobe-1;
         const auto seed=field.seed^0xB37Du;
         auto profile=z;
-        std::vector<std::pair<int,int>> exchanges;
+        struct Exchange { int i,j; double priority; };
+        std::vector<Exchange> exchanges;
         std::vector<double> signal(z.size());
         std::vector<int> order;
         const auto movable=[&](int i) {
@@ -230,28 +241,29 @@ public:
 
         // All variable corners here are single ground vertices. Rigid
         // images, transverse rows and their directed joints stay at base.
-        const auto accepts=[&](int i,int height) {
+        const auto accepts=[&](const std::vector<int>& heights,int i,int height) {
             if (height<nodes_[i].low || height>nodes_[i].high) return false;
             // Keep tips and narrow peaks. Count the change in unit
             // contour edges. Trading adjacent endpoints leaves their
             // common edge intact, so this is a conservative lower bound.
             int contact=0;
             for (auto [j,gap] : nodes_[i].out) {
-                if (std::abs(profile[j]-height)>gap) return false;
-                if (profile[j]==height) ++contact;
+                if (std::abs(heights[j]-height)>gap) return false;
+                if (heights[j]==height) ++contact;
             }
             if (contact) return 2*contact<=int(nodes_[i].out.size());
             // One intervening corner permits notches and small pockets,
             // but a remote patch of drift cannot seed a new hill.
             for (const auto edge : nodes_[i].out) if (movable(edge.peer))
                 for (const auto step : nodes_[edge.peer].out)
-                    if (profile[step.peer]==height) return true;
+                    if (heights[step.peer]==height) return true;
             return false;
         };
+        if (trace) *trace<<"x\ty\tmate-x\tmate-y\tmultiplier\n";
         std::vector<int> seen(z.size(),-1),requested(z.size(),-1),queue;
         for (const int i : order) {
             const int next=z[i]+(signal[i]>0 ? 1 : -1);
-            if (!accepts(i,next)) continue;
+            if (!accepts(profile,i,next)) continue;
             // Stay on the two original terraces of this transition. No
             // shortcuts through a wall, a protected corner or a road.
             queue.assign(1,i);
@@ -268,21 +280,37 @@ public:
                         seen[j]=i;
                         queue.push_back(j);
                         if (z[j]==next && requested[j]==z[i] &&
-                            (mate<0 || std::abs(signal[j])>std::abs(signal[mate])) && accepts(j,z[i])) mate=j;
+                            (mate<0 || std::abs(signal[j])>std::abs(signal[mate])) && accepts(profile,j,z[i])) mate=j;
                     }
                 }
             }
             if (mate<0) requested[i]=next;
             else {
                 requested[mate]=-1;
-                exchanges.emplace_back(i,mate);
+                const auto a=nodes_[i].at,b=nodes_[mate].at;
+                const double multiplier=field.BendMultiplier(a,b);
+                // Rank is the original signal quantile times a common
+                // factor. A stronger region reaches the same rank sooner.
+                exchanges.push_back({i,mate,(double(exchanges.size())+.5)/multiplier});
+                if (trace) *trace<<a.x<<'\t'<<a.y<<'\t'<<b.x<<'\t'<<b.y<<'\t'<<multiplier<<'\n';
                 std::swap(profile[i],profile[mate]);
             }
         }
-        // A percentage of legal changes keeps the low end of the slider
-        // useful even on a short contour. No corner occurs in two pairs.
-        const auto count=(exchanges.size()*wave+50)/100;
-        for (const auto& [i,j] : std::span(exchanges).first(count)) std::swap(z[i],z[j]);
+        // The slider takes a prefix of one regional ordering, up to 70%
+        // of the original legal pairs. Round once even on short contours.
+        std::ranges::sort(exchanges,[](const Exchange& a,const Exchange& b) {
+            return a.priority!=b.priority ? a.priority<b.priority : a.i<b.i;
+        });
+        auto remaining=(exchanges.size()*7*wave+500)/1000;
+        for (const auto& pair : exchanges) {
+            if (!remaining) break;
+            // Endpoints are disjoint, but a neighbour that supported a
+            // move in the original ordering may no longer have moved.
+            const int i=pair.i,j=pair.j;
+            if (!accepts(z,i,z[j]) || !accepts(z,j,z[i])) continue;
+            std::swap(z[i],z[j]);
+            --remaining;
+        }
     }
 
     std::vector<int> Solve() const {
@@ -393,7 +421,7 @@ struct Sheet {
     }
 
     std::vector<int> Solve(const ElevationField& field,int wave,std::span<const int> owner,
-        std::span<const MapCell> surface) {
+        std::span<const MapCell> surface,std::ostream* bends) {
         SharedCorners sets(cells.size());
         std::vector<bool> pinned(4*cells.size());
         constexpr int edge[][2]{{0,1},{1,2},{3,2},{0,3}};
@@ -464,7 +492,7 @@ struct Sheet {
             if (a[forward]==b[0]) graph.Joint(a[0],b[0],b[forward]);
         }
         auto heights=graph.Solve();
-        graph.BendContours(heights,field,wave,distance);
+        graph.BendContours(heights,field,wave,distance,bends);
         return heights;
     }
 };
@@ -524,7 +552,9 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         for (const auto& [p,range] : sheet.goals)
             goals<<p.x<<'\t'<<p.y<<'\t'<<range.first<<'\t'<<range.second<<'\n';
     }
-    const auto z=sheet.Solve(field,wave_,owner,cells);
+    std::ofstream bends;
+    if (!directory.empty() && wave_) bends=Log(directory/"hill-bends.tsv");
+    const auto z=sheet.Solve(field,wave_,owner,cells,bends.is_open() ? &bends : nullptr);
     slopes_.resize(cells.size());
     std::ofstream log,images;
     if (!directory.empty()) {

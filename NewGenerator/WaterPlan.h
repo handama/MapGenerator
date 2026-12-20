@@ -66,6 +66,7 @@ struct PrimaryIsland {
     std::vector<Contour> rims;
     std::optional<WaterBody> spring;
     int chord=0;
+    int relayPeer=0;  // one-based image of a bridge relay, zero for an original coast
 };
 
 struct IslandSurvey {
@@ -92,7 +93,7 @@ struct BankApproach {
     std::array<std::vector<int>,2> access{};
     // Two dry rows for the beach, two for the native mouth, two for
     // the flat bank. The three-lane axis needs one spare row either side.
-    static constexpr int Apron=ShoreClearance,HalfWidth=2;
+    static constexpr int Apron=ShoreClearance,HalfWidth=2,Setback=2;
     bool Overlaps(Point first,Point last,int margin) const;
 };
 
@@ -131,7 +132,10 @@ struct WaterPlan {
     CurveRegionValues islandGroups;
     bool independentCoasts=false;
     int startArea=0;
-    std::vector<RegionSpan> GrowthRoom(const MapDomain& map) const;
+    // Locations where a full growth envelope did not fit. Constrain
+    // discretionary guide variation only, never native piece selection.
+    std::vector<RegionSpan> compactStarts;
+    std::vector<RegionSpan> GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,int cliffDensity);
     // Which original mainland lies at either end of a proposed crossing?
     bool ChangesIsland(std::span<const Point> line,int first,int last) const;
     static constexpr int FullConnectivity=80;
@@ -196,7 +200,7 @@ int StartingEnvelope(int area);
 std::pair<int,int> SizeForStarts(bool islands,int count,int area,int water,std::uint32_t seed);
 WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
     std::span<const StartPlan::Slot> homes={});
-CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan& plan);
+CurveRegionValues DescribeWaterOwners(const MapDomain& ground,const WaterPlan& plan);
 bool WaterBodyConnected(const HeightField& map,const WaterBody& body);
 std::vector<RegionSpan> ChannelReturns(const MapDomain& map,const WaterBody& body,
     const std::vector<RegionSpan>& removed,const std::vector<bool>& locks);
@@ -230,6 +234,7 @@ void RejoinBankEdits(const HeightField& ground,WaterPlan& plan,std::span<Contour
 bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& wet,
     const std::vector<bool>& locks);
 void RebuildWaterGuides(const HeightField& boundary,WaterPlan& water);
+void ShapeLandings(const HeightField& map,WaterPlan& water,std::span<const Point> anchors);
 void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,const std::vector<int>& wet);
 
 // One forest of complete crossing groups. Use the same coast identities

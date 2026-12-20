@@ -276,6 +276,9 @@ public:
             const auto original=RegionInterior(land.rims,extent);
             if (!join) for (int axis : {0,1}) for (auto r : axis ? original : TransposeSpans(original))
                 lanes[axis][r.y].coasts.push_back({r.first,r.past,unsigned(water.settlement.coasts[id].link)});
+            // Through islands already belong to a reserved crossing.
+            // They are not additional destinations for another road.
+            if (land.relayPeer) continue;
             for (auto row : original) for (int x=row.first;x<row.past;++x) {
                 Point p{x,row.y};
                 // Leave the same native shore and beach margin used at

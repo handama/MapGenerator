@@ -131,15 +131,16 @@ bool HasConnectedCourse(const MapDomain& map,const WaterBody& river,const std::v
         && RegionComponents(spans).size()==1;
 }
 
-bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBody& body)
+bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBody& body,
+    std::size_t owner,std::span<const Point> anchors={})
 {
-    const auto owner=plan.regions.size()+1;
     const auto needsShape=[](const Contour& bank) { return !MeasureMacroReaches(bank).empty(); };
 
     const std::array sources{CurveRegionSource{static_cast<int>(owner),body.rims}};
     CurveRegionValues wet(boundary.Extent(),sources);
     auto view=boundary;
     auto protectedCells=plan.GuideLocks(boundary);
+    for (auto p : anchors) protectedCells[boundary.Index(p)]=true;
     // Exact turns preserve every unit edge. Shape a residential shore
     // once and carry its edit to the other members of that family. Ring
     // order may change when the sea is combined with river outlets.
@@ -154,7 +155,7 @@ bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBod
                 if (auto p=reference.find(e);p!=reference.end()) return p->second;
             return body.rims.size();
         };
-        const auto members=plan.primary.size()/action.order;
+        const auto members=std::size_t(std::ranges::count(plan.primary,0,&PrimaryIsland::relayPeer))/action.order;
         for (std::size_t i=0;i<members;++i) {
             const auto id=ownerOf(plan.primary[i]);
             if (id>=body.rims.size()) continue;
@@ -211,6 +212,19 @@ void InsertWaterBody(WaterPlan& plan,WaterBody region,std::vector<Contour> shore
 
 }
 
+// Shape edited landing rims with the same macro rules as the initial
+// sea. This is still a directed guide. No native piece is selected here.
+void ShapeLandings(const HeightField& map,WaterPlan& water,std::span<const Point> anchors)
+{
+    auto& sea=water.regions.front();
+    if (!ShapeWaterGuides(map,water,sea,1,anchors) || !WaterBodyConnected(map,sea))
+        throw std::runtime_error("unresolved island landing or disconnected sea");
+    RebuildWaterGuides(map,water);
+    if (water.shores.size()!=water.primary.size())
+        throw std::runtime_error("island landing changed the coast graph from "+
+            std::to_string(water.primary.size())+" to "+std::to_string(water.shores.size())+" banks");
+}
+
 // Geometry for the initial placement survey only. Later edits and
 // paving follow the current curves and actual fixed attachments.
 std::vector<RegionSpan> WaterPlan::SurveyExtent(const MapDomain& map) const
@@ -263,7 +277,7 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
     int area=survey();
     if (!area) return 0;
     if (std::ranges::any_of(shores,[](const Contour& bank) { return !MeasureMacroReaches(bank).empty(); })) {
-        if (!ShapeWaterGuides(boundary,plan,region)) return 0;
+        if (!ShapeWaterGuides(boundary,plan,region,plan.regions.size()+1)) return 0;
         shores=ClipBanks(boundary,region,plan.regions.size()+1);
         inside=RegionInterior(region.rims,boundary.Extent());
         area=survey();
@@ -963,7 +977,7 @@ WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensi
     return plan;
 }
 
-CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan& plan)
+CurveRegionValues DescribeWaterOwners(const MapDomain& ground,const WaterPlan& plan)
 {
     if (plan.regions.empty()) return {};
     std::vector<CurveRegionSource> sources;

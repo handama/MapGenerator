@@ -177,6 +177,12 @@ def damage_contract(d):
     expected = {}
     cuts = set()
     spans = {r["node"]:r for r in rows(d, "confirmed-ground-bridges")}
+    for b in [*spans.values(), *rows(d/"supplement", "planned-ground-bridges")]:
+        if b["kind"] != "trail":
+            continue
+        a,c = [tuple(int(b[side+"-"+axis]) for axis in "xy") for side in ("first","last")]
+        require((a[0]==c[0]) != (a[1]==c[1]) and math.dist(a,c)+1 < 30,
+                f"invalid wooden bridge from {a} to {c}, including its heads")
     piers = defaultdict(set)
     for r in rows(d, "bridge-piers"):
         piers[r["node"]].add(point(r))
@@ -409,6 +415,20 @@ def check_technology_budget(d, bases, scores):
                 "missing technology award log")
         return
     require(len(budget)==len(bases), "missing technology budget per player")
+    if (d/"technology-access.tsv").exists():
+        candidates=set()
+        for r in rows(d,"technology-access"):
+            delta=int(r["blocked-spread"])
+            require(0<=int(r["before-spread"])<=8 and (r["eligible"]=="1")==(0<=delta<=8),
+                    f"invalid projected shared route at {point(r)}")
+            if r["eligible"]=="1":
+                candidates.add((r["type"],r["players"],point(r)))
+        for r in tech:
+            if int(r["island"]) or int(r["players"]).bit_count()<2:
+                continue
+            door=int(r["entry-x"]),int(r["entry-y"])
+            require((r["type"],r["players"],door) in candidates,
+                    f"unvalidated joint technology foundation at {door}")
     for a,r in enumerate(budget):
         sites,lots,alternatives = (int(r[k]) for k in ("private-sites","reserved-lots","alternatives"))
         require(0 <= lots <= alternatives <= sites and bool(lots)==bool(alternatives),
@@ -463,6 +483,11 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
         count, category, value = mask.bit_count(), r["award"], int(r["value"])
         require(0<=mask<1<<n and value==prices[f] and int(r["island"])==int(records[f]["island"]),
                 f"wrong award for field {f}")
+        if category=="public":
+            require(n>1 and not mask and not int(r["island"]) and not int(records[f]["home"])
+                    and records[f]["kind"]=="gems" and len(locations[f])>=4, "invalid public deposit")
+            planned.append(((1<<n)-1, "public", locations[f], value))
+            continue
         if category=="offshore":
             require(not count and int(r["island"])>0 and len(locations[f])>=4,"invalid unowned offshore deposit")
             continue
@@ -590,6 +615,14 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         require(len(area) == int(r["area"]) and not claimed & area and
                 all(actual[q][2] == int(r["level"]) for q in area), f"incorrect player area {a}")
         require(connected(area), f"disconnected starting area {a}")
+        radius = math.sqrt(len(area)/(2*math.pi))
+        reach = range(-math.floor(radius), math.floor(radius)+1)
+        disk = {(x+i,y+j) for i in reach for j in reach if math.hypot(i,j)<=radius}
+        blocked = (disk-area) | disk.intersection(objects) | disk.intersection(overlays)
+        require(not blocked, f"obstructed starting disk for {a} at {min(blocked, default=None)}")
+        if "disk-r2" in r:
+            require(int(r["disk-r2"])==int(len(area)/(2*math.pi)) and int(r["disk-limit"])>=len(area),
+                    f"incorrect starting disk budget for {a}")
         for q in area:
             tile,sub,z = structural[q][:3]
             if not tile:

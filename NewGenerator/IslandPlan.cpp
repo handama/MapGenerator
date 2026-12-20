@@ -1,4 +1,5 @@
 #include "WaterPlan.h"
+#include "GameplaySymmetry.h"
 #include "GroundBridge.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include <fstream>
@@ -180,6 +181,118 @@ int StartingEnvelope(int area)
 
 namespace
 {
+int IslandAllowance(int area);
+
+// Locate prospective cores on dry faces before drawing the plateaus.
+// A clearing constrains cliff contours only. It owns no ground and the
+// final waypoints can move to better shelves, including upper slopes.
+Spans PlayerClearings(const MapDomain& map,const WaterPlan& plan,std::span<const RegionGuide> terraces,
+    int cliffDensity,Spans& compactStarts)
+{
+    const auto& slots=plan.settlement.slots;
+    if (slots.empty()) return {};
+    // The radius already includes the margin for the native shore. A
+    // second erosion by that margin would leave only a small clearing
+    // on a peninsula even when the full plot fits. Use the available
+    // dry side of the planned shore, including inland river outlets.
+    const auto wet=DescribeWaterOwners(map,plan);
+    const auto origin=IslandBankValues(map,plan);
+    const int area=std::min(plan.startArea,map.Extent()*map.Extent()/int(slots.size()));
+    // Measure the whole growth catchment. The inner disk fits inside
+    // that radius, leaving room for visible native faces, slope landings
+    // and the distance between the drawn and the actual cliff edge.
+    const int radius=MapGenControls::StartingPlotGrowRadius(area);
+    // Waterfall terraces already exist at this point. A plot may be
+    // placed on either shelf, but it cannot straddle their shared rim.
+    std::vector<CurveRegionSource> faces;
+    for (std::size_t i=1;i<terraces.size();++i)
+        faces.push_back({int(i),terraces[i].rims});
+    const CurveRegionValues shelf(map.Extent(),faces);
+    const PlayerOrbits formation(map,int(slots.size()));
+    std::vector<Point> candidates;
+    const auto open=[&](Point p) {
+        if (!map.InsideLocalSize(p,0) || (!wet.empty() && wet[map.Index(p)])) return -1;
+        return shelf[map.Index(p)];
+    };
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int x=lo;x<=hi;++x) if (open({x,y})>=0) candidates.push_back({x,y});
+    }
+    const auto room=StartingRoom(map,candidates,radius*radius,open);
+    // An opposed partner or an existing crossing fixes a district's
+    // main approaches. Allow free placement in the remaining districts
+    // only if their useful interior can absorb the planned relief.
+    // On a free island use the same usable-area rule as island sizing.
+    // Coast setback counts only at the water and the playable boundary.
+    // The actual disk above must also lie on one waterfall shelf.
+    std::vector<int> interior(plan.primary.size());
+    if (formation.order==1 && !interior.empty()) {
+        const int setback=ShoreClearance*ShoreClearance;
+        std::vector<int> coast;
+        if (!faces.empty() || radius<ShoreClearance)
+            coast=StartingRoom(map,candidates,setback,[&](Point p){return open(p)<0 ? -1 : 0;});
+        const auto& depth=coast.empty() ? room : coast;
+        for (auto p : candidates) {
+            const auto i=map.Index(p);
+            if (const auto id=origin[i];id && depth[i]>=setback) ++interior[id-1];
+        }
+        // At high density the planner keeps adding tiers until the
+        // weighted coverage target is met. Budget that demand in the
+        // same units as the survey, without assuming a specific ridge.
+        if (ReliefCoverage::UsesWeightedTarget(cliffDensity))
+            for (auto& usable : interior) usable-=ReliefCoverage{usable}.Deficit(cliffDensity);
+        for (const auto& edge : plan.approaches) interior[edge.from-1]=interior[edge.to-1]=0;
+    }
+    const auto distance=[](Point a,Point b) {
+        const auto d=a-b;
+        return d.x*d.x+d.y*d.y;
+    };
+    using Group=std::array<Point,MapGenControls::MaximumPlayers>;
+    std::vector<Point> chosen;
+    Spans clearings;
+    for (int m=0;m<formation.members;++m) {
+        Group best{};
+        std::pair<int,int> rank{-1,0};
+        for (auto p : candidates) {
+            Group group{};
+            int available=radius*radius,loss=0;
+            for (int k=0;k<formation.order;++k) {
+                const auto q=group[k]=map.symmetry.Plot(p,k);
+                const auto& slot=slots[formation.Slot(m,k)];
+                if (!map.Contains(q) || (slot.island && origin[map.Index(q)]!=slot.island)) {
+                    available=-1;
+                    break;
+                }
+                available=std::min(available,room[map.Index(q)]);
+                for (int j=0;j<k;++j) available=std::min(available,distance(q,group[j])/4);
+                for (auto c : chosen) available=std::min(available,distance(q,c)/4);
+                if (available<rank.first) break;
+                const auto goal=slot.island && plan.primary[slot.island-1].players==1 ?
+                    plan.primary[slot.island-1].center : slot.target;
+                loss+=distance(q,goal);
+            }
+            const auto score=std::pair{available,-loss};
+            if (score>rank) { rank=score; best=group; }
+        }
+        if (rank.first<=0) continue;
+        const int r=int(std::sqrt(rank.first));
+        const auto home=slots[formation.Slot(m,0)].island;
+        const bool free=home && r==radius && interior[home-1]>=plan.primary[home-1].players*IslandAllowance(area);
+        for (const auto p : std::span(best).first(formation.order)) {
+            chosen.push_back(p);
+            if (free) continue;
+            for (int y=-r;y<=r;++y) {
+                const int extent=int(std::sqrt(r*r-y*y));
+                clearings.push_back({p.y+y,p.x-extent,p.x+extent+1});
+                // A thin shelf has already spent its margin. Do not let
+                // discretionary bends consume the remaining dry room.
+                if (r<radius) compactStarts.push_back(clearings.back());
+            }
+        }
+    }
+    return UnionRegionSpans(std::move(clearings));
+}
+
 int IslandAllowance(int area)
 {
     const int radius=MapGenControls::StartingPlotGrowRadius(area);
@@ -187,60 +300,19 @@ int IslandAllowance(int area)
 }
 }
 
-// When the allocation cannot buy the normal surrounding land, keep a
-// compact piece of that island available during relief selection. The disk
+// Even on a large island, a fragmented interior can lack a single
+// visible disk. Keep a catchment per player during relief selection. It
 // describes a possible plateau-free area, not a base, route or tile mask.
 // Its final location can move freely after roads, bridges and ramps.
-std::vector<RegionSpan> WaterPlan::GrowthRoom(const MapDomain& map) const
+std::vector<RegionSpan> WaterPlan::GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,int cliffDensity)
 {
-    Spans clearings;
-    if (primary.empty()) return clearings;
+    compactStarts.clear();
+    Spans clearings=PlayerClearings(map,*this,terraces,cliffDensity,compactStarts);
     for (const auto& site : approaches) {
         const int dx=site.a.x==site.b.x ? BankApproach::HalfWidth : BankApproach::Apron;
         const int dy=site.a.y==site.b.y ? BankApproach::HalfWidth : BankApproach::Apron;
         for (int y=site.a.y-dy;y<=site.b.y+dy;++y)
             clearings.push_back({y,site.a.x-dx,site.b.x+dx+1});
-    }
-    const auto radius=MapGenControls::StartingPlotGrowRadius(startArea);
-    const int allowance=IslandAllowance(startArea);
-    for (const auto& land : primary) {
-        if (!land.players) continue;
-        const auto interior=RegionInterior(land.rims,map.Extent());
-        const auto channel=land.spring ? RegionInterior(land.spring->rims,map.Extent()) : Spans{};
-        std::set<Point> floor;
-        for (auto r : interior) for (int x=r.first;x<r.past;++x) {
-            const Point p{x,r.y};
-            if (map.InsideLocalSize(p,0) && !Covers(channel,p)) floor.insert(p);
-        }
-        // Distance to the exterior and to earlier clearings, computed
-        // from these contours only. Never store levels on the draft.
-        for (int a=0;a<land.players && !floor.empty();++a) {
-            std::vector<Point> wave;
-            std::map<Point,int> depth;
-            for (auto p : floor) if (std::ranges::any_of(Direction,[&](Point d){return !floor.contains(p+d);})) {
-                depth[p]=1;
-                wave.push_back(p);
-            }
-            Point center=wave.front();
-            for (std::size_t n=0;n<wave.size();++n) {
-                const auto p=wave[n];
-                if (depth[p]>depth[center]) center=p;
-                for (auto d : Direction) if (floor.contains(p+d) && depth.try_emplace(p+d,depth[p]+1).second)
-                    wave.push_back(p+d);
-            }
-            // An irregular island's gross area includes beach, overhangs
-            // and narrow capes. Count only the room behind a full native
-            // bank before deciding that no relief preference is needed.
-            if (!a && std::ranges::count_if(wave,[&](Point p){return depth[p]>ShoreClearance;})
-                >=land.players*allowance) break;
-            const int r=std::min(radius,int(std::sqrt(double(floor.size())/(land.players-a)/std::numbers::pi)));
-            for (int y=-r;y<=r;++y) {
-                const int width=int(std::sqrt(r*r-y*y));
-                const RegionSpan row{center.y+y,center.x-width,center.x+width+1};
-                for (int x=row.first;x<row.past;++x) if (floor.erase({x,row.y}))
-                    clearings.push_back({row.y,x,x+1});
-            }
-        }
     }
     return UnionRegionSpans(std::move(clearings));
 }

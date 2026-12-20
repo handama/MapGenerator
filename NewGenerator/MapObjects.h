@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HeightField.h"
+#include <numbers>
 #include "../MapGenerator/MapGenControls.h"
 
 namespace NewGenerator
@@ -19,6 +20,13 @@ struct StartPlot {
     Point at;
     int team;
     std::vector<Point> ground;
+    // The free disk is centred on the integer waypoint. The older
+    // even-sized construction pad is centred half a cell farther out.
+    static int DiskSquared(int area) { return int(area/(2*std::numbers::pi)); }
+    bool InDisk(Point cell) const {
+        const auto d=cell-at;
+        return d.x*d.x+d.y*d.y<=DiskSquared(int(ground.size()));
+    }
     bool operator==(const StartPlot&) const = default;
 };
 
