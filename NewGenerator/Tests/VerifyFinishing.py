@@ -51,7 +51,7 @@ def verify_pipeline(d, published=None):
     joint = available("path-clearance-unfilled.state")
     automatic = available("plan-trails-unfilled.state")
     road = available("road-plan-unfilled.state")
-    decks = bool(rows(d,"confirmed-ground-bridges") or rows(d/"supplement","confirmed-ground-bridges"))
+    decks = bool(rows(d,"confirmed-ground-bridges") or rows(d/"supplement","planned-ground-bridges"))
     finishing = [s.split("\t") for s in stage_list(d)]
     expected = ["parameters","water-plan","plan-waterfalls","plan-guides"]
     if not joint:
@@ -547,6 +547,8 @@ def verify(d, ini, tiles, artifact, *, joined=False):
     verify_pipeline(d,actual)
     overlays = {r[:2]:r[8:] for r in data if len(r)>8 and r[8]!=-1}
     source = "roads" if (d/"roads.state").exists() else "cliffs"
+    if (d/"supplement/roads.state").is_file():
+        source = "supplement/roads"
     require(actual == {p:c[:3] for p,c in final_surface(d,state(d,source)).items()}, f"{d}: wrong YRM cells")
     end = "bridge-condition" if (d/"bridge-condition.state").exists() else "nature"
     require(overlays == read_layers(d,end), "wrong final YRM overlay data")

@@ -2,9 +2,10 @@
 import argparse
 from pathlib import Path
 
-from VerifyBoundaryFill import state
+from VerifyBoundaryFill import state, theater_tiles, verify_boundary_fill
 from VerifyDryCliffs import ramp_intervals, ramp_ports, require, run, write_fixture
 from VerifyWater import table
+from VerifyFinishing import final_surface, structural_overlays
 from VerifyPathCurves import check_published, instrumented_cli, run_demands
 from VerifyPathGroups import PhysicalGraph, trace_routes
 import VerifyGroundBridges as b
@@ -807,7 +808,7 @@ def verify_districts(args,cli):
         print('PASS automatic districts',name,flush=True)
 
 
-def late_input(args,cli,name,axis=False,back=False,stops=(),access=False,block=(),cross=76,near=76,older=()):
+def late_input(args,cli,name,axis=False,back=False,stops=(),access=False,block=(),cross=76,near=76,older=(),hills=0):
     root=args.out/name
     root.mkdir(parents=True)
     lake_input(root,axis)
@@ -820,6 +821,8 @@ def late_input(args,cli,name,axis=False,back=False,stops=(),access=False,block=(
     d.mkdir()
     cmd=[cli,'--ini',args.ini,'--tiles',args.tiles,'--width','84','--height','84','--cliffs','0',
            '--water','0','--seed','4817','--connectivity','0','--roads','0']
+    if hills:
+        cmd += ['--hills',str(hills)]
     for i,(kind,rows) in enumerate([('trail',trail),*older]+([('access',walking)] if access else [])):
         f=d/f'goal-{i}.txt'
         f.write_text(''.join(' '.join(map(str,row))+'\n' for row in rows),encoding='ascii')
@@ -831,6 +834,8 @@ def late_input(args,cli,name,axis=False,back=False,stops=(),access=False,block=(
 
 def verify_late(args,d,cmd,result,control):
     check_published(args,d,cmd,result)
+    verify_boundary_fill(d, theater_tiles(args.ini,'WaterSet')[8], theater_tiles(args.ini,'BridgeSet'),
+                         terrain=(args.ini,args.tiles))
     for key in ('cliffs.state','roads.state','contours.txt','beach-widths.tsv','paved-water.tsv','native-path.tsv',
                 'native-selection.tsv','confirmed-path-nodes.tsv','confirmed-path-ports.tsv','confirmed-path-sections.tsv'):
         require((d/key).read_bytes()==(control/key).read_bytes(),'changed prior terrain or trail '+key)
@@ -846,9 +851,9 @@ def verify_late(args,d,cmd,result,control):
     rows=[tuple(map(int,row.split())) for row in raw.splitlines()[1:] if not row.startswith('#')]
     tiles={r[:2]:r[2:5] for r in rows}
     require({len(r) for r in rows} in ({6},{10}),'malformed YRM cells')
-    overlays={r[:2]:r[8:] for r in rows if len(r)==10 and r[8]!=-1}
+    overlays=structural_overlays(d,{r[:2]:r[8:] for r in rows if len(r)==10 and r[8]!=-1})
     old,actual=state(d/'roads.state'),state(extra/'roads.state')
-    require(tiles=={p:v[:3] for p,v in actual.items()},'YRM ground changed')
+    require(tiles=={p:v[:3] for p,v in final_surface(d,actual).items()},'YRM ground changed')
     require(all(old[p]==actual[p] for p in old if any(old[p])),'overwrote a prior frame')
     if status['result']!='accepted':
         require(not overlays and old==actual and not (extra/'bridge-stamps.tsv').exists(),'rejected span left a stamp')
@@ -965,11 +970,15 @@ def late_services(args,cli):
 
 
 def late_neighbors(args,cli):
-    for kind in ('access','highway'):
-        first=[(kind,85)]
-        control,c,r=neighboring(args,cli,'supplement/'+kind+'-alone',first,unequal=True)
+    # At y=85 the settled banks give 20 steps of relief to the original
+    # crossing. Moving one row towards the new span removes two approach
+    # steps. The resulting 18 is sufficient only for the paved bridge.
+    for kind,y in (('access',85),('highway',85),('access',84),('highway',84)):
+        label='supplement/'+kind+'-'+str(y)
+        first=[(kind,y)]
+        control,c,r=neighboring(args,cli,label+'-alone',first,unequal=True)
         check_published(args,control,c,r)
-        d,c,r=neighboring(args,cli,'supplement/'+kind+'-second',first+[('access',75)],unequal=True,starts={1:77})
+        d,c,r=neighboring(args,cli,label+'-second',first+[('access',75)],unequal=True,starts={1:77})
         check_published(args,d,c,r)
         for key in ('cliffs-layers.state','roads-layers.state','bridge-stamps.tsv','confirmed-ground-bridges.tsv',
                     'planned-ground-travel.tsv','path-ports.tsv','path-sections.tsv','routes.tsv'):
@@ -977,10 +986,13 @@ def late_neighbors(args,cli):
         extra=d/'supplement'
         goal,=table(extra/'access-survey.tsv')
         prior,=table(extra/'access-neighbors.tsv')
-        accepted=kind=='highway'
+        saving=2*(y-75)
+        via=25 if kind=='highway' else 23
+        accepted=saving>=(15 if kind=='highway' else 20)
         require(int(goal['without'])-int(goal['with'])>=20 and goal['result']==('accepted' if accepted else 'neighbor'),
                 'wrong decision for an otherwise profitable crossing')
-        require((prior['without'],prior['with'],prior['result'])==(('43','25','shortened') if accepted else ('41','23','insufficient')),
+        require((int(prior['without']),int(prior['with']),prior['result'])==
+                (via+saving,via,'shortened' if accepted else 'insufficient'),
                 'inconsistent neighbor graph or threshold')
         require((extra/'bridge-stamps.tsv').exists()==accepted and
                 len(table(d/'ground-travel.tsv'))==1+accepted,'wrong supplemental overlay count')
@@ -990,15 +1002,42 @@ def late_neighbors(args,cli):
             _,raw=b.map_cells(d/'map.yrm')
             actual={v[:2]:v[8:] for row in raw.splitlines()[1:] if not row.startswith('#')
                     for v in [tuple(map(int,row.split()))] if v[8]!=-1}
+            actual=structural_overlays(d,actual)
             stamps=table(d/'bridge-stamps.tsv')+table(extra/'bridge-stamps.tsv')
             require(len(stamps)==len(actual) and
                     {b.position(t):(int(t['type']),int(t['frame'])) for t in stamps}==actual,'lost prior deck')
-        print('PASS supplement neighbor',kind,prior['result'],flush=True)
+        print('PASS supplement neighbor',kind,y,prior['result'],flush=True)
+
+
+def graded_service(args,cli):
+    """A one-ended arm must keep its physical socket after filtering and grading."""
+    from VerifyFinishing import verify as finishing
+    from VerifyOrdinarySurface import verify as relief
+    from VerifyWater import native_water_frames, published_walk_graph
+    d,c,r=late_input(args,cli,'serviced/graded',stops=(1,),access=True,hills=40)
+    check_published(args,d,c,r)
+    link,=table(d/'supplement/planned-ground-bridges.tsv')
+    mouth,=table(d/'path-mouths.tsv')
+    require(link['first-service']=='independent' and link['last-service']=='direct' and
+            mouth['port']=='0' and mouth['node']==link['node'] and
+            b.position(mouth)==(int(link['last-x']),int(link['last-y'])), 'wrong surviving bridge mouth')
+    verify_boundary_fill(d, theater_tiles(args.ini,'WaterSet')[8], theater_tiles(args.ini,'BridgeSet'),
+                         terrain=(args.ini,args.tiles))
+    relief(d,args.ini,args.tiles,required=('trail',))
+    finishing(d,args.ini,args.tiles,d/'map.yrm')
+    frames=native_water_frames(args.ini,args.tiles)[-1](with_paths=True)
+    _,steps=published_walk_graph(d,frames,repaired=True)
+    trip,=table(d/'ground-travel.tsv')
+    x,y,u,v=(int(trip[k]) for k in ('from-x','from-y','to-x','to-y'))
+    require(y==v and u>x and all((i+1,y) in steps((i,y)) for i in range(x,u)),
+            'missing graded approach or bridge lane')
+    print('PASS graded supplemental arm',b.position(mouth),flush=True)
 
 
 def late_network(args,cli):
     late_independent(args,cli)
     late_services(args,cli)
+    graded_service(args,cli)
     late_neighbors(args,cli)
 
 
@@ -1058,8 +1097,12 @@ def main():
     p = argparse.ArgumentParser()
     for key in ('cli','ini','tiles','out','checker'):
         p.add_argument('--'+key,type=Path,required=True)
+    p.add_argument('--supplement-only',action='store_true',help='run only the post-paving bridge fixtures')
     args = p.parse_args()
     cli = b.lake_cli(args)
+    if args.supplement_only:
+        late_network(args,cli)
+        return
     priority(args,cli)
     changed_detour(args,cli)
     neighboring_spans(args,cli)

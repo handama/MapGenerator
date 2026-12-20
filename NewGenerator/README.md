@@ -121,7 +121,7 @@ $sample = 'Release/CoupledQA/integrated8/check-174257/0003/stages'
 $ini = '相关INI/temperatmd.ini'
 $tiles = '../Release/MapGenerator-master/Tile资源/温和'
 python -B -X utf8 NewGenerator/Tests/VerifyPavedTopology.py $sample
-python -B -X utf8 NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini $sample
+python -B -X utf8 NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini --tiles $tiles $sample
 python -B -X utf8 NewGenerator/Tests/VerifyTrailGrades.py --ini $ini --tiles $tiles --out Release/TrailGradeCheck
 python -B -X utf8 NewGenerator/Tests/VerifyTrailCrossings.py --ini $ini --tiles $tiles --focus 170 99 $sample
 python -B -X utf8 NewGenerator/Tests/VerifyApproachWindows.py
@@ -259,7 +259,7 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 原生相邻端口索引仅向 `TerrainCurve` 开放。已搜索的端口链通过 `NativeBoundaryChain` 交给公共窗口投影。日志中的 `project-native-arc`、`project-native-window` 记录普通弧段和大岸片采用的实际边界。`python -B NewGenerator/Tests/VerifyCurveArchitecture.py` 运行调用顺序检查和 MSVC 正反例。`VerifyBoundaryFill.py` 对现有阶段目录做独立判侧，并将填充快照、原生帧和 YRM 逐格对账。
 
-可同时传入多个包含 `map.yrm` 的阶段目录。完整跨侧验证同时选择一张干崖图和一张水岸图，并带 `--require-change height --require-change water --require-change native-face`。 [填充检查入口](Tests/VerifyBoundaryFill.py) · [架构审查证据](../docs/独立生成器架构审查.md)
+可同时传入多个阶段目录，`map.yrm` 可放在目录内或上一级。有普通坡道路时用 `--tiles` 指向对应剧场的 TMP，检查原占地、拆分后的每一排和真实端口。补充路臂与原路分别核对，再对照合并后的地表。完整跨侧验证同时选择一张干崖图和一张水岸图，并带 `--require-change height --require-change water --require-change native-face`。 [填充检查入口](Tests/VerifyBoundaryFill.py) · [架构审查证据](../docs/独立生成器架构审查.md)
 
 混合图可直接复查坡口与水域共用空间的情况。下例从 MapGenerator 目录运行。其余种子、参数和原始报错见[流程手册的重放记录](../docs/独立地图生成器流程手册.md#生成失败重放--2026-12-19)。
 
@@ -270,7 +270,7 @@ $tiles = "../Release/MapGenerator-master/Tile资源/温和"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 & Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini $ini --tiles $tiles --out "$out/map.yrm" --stages $out --width 200 --height 200 --seed 645826899 --water 46 --cliffs 100 --connectivity 100 --slopes 73 --roads 100 --highways 0 --terrain-wave 100
 if ($LASTEXITCODE -ne 0) { throw "生成失败，保留阶段目录" }
-python -X utf8 -B NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini $out
+python -X utf8 -B NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini --tiles $tiles $out
 ```
 
 核对 `confirmed-fixtures.tsv` 中的实际坡体与 `confirmed-water.tsv` 是否重叠，分别检查固定层、区域填充和铺路后的地表。包含道路时用 `roads.state` 逐格核对 YRM，并对照 `native-path.tsv` 和 `readback-path.tsv`。未铺路的地形仍按 `cliffs.state` 核对。
@@ -431,6 +431,13 @@ python -B NewGenerator/Tests/VerifyJunctionSharing.py --cli Release/NewGenerator
 - `--check-clearance-samples --pure <CurveAvoidance 的输出目录>` 重用 `VerifyPathClearance.py` 全部 11 组。先独立运行纯占格构造，再比对实际道路提交的占位和让路结果。
 
 `NewGenerator/Tests/VerifyNetworkBridges.py` 使用相同的五个路径参数和新输出目录。温和组以原始湖岸、高地和目标为输入。检查木桥两岸接网、拒绝受阻的可选支路、同向和反向共享、混合借道与两条路线分别撤回。另测同湖公路与木桥的规划顺序、邻桥对绕行的影响，以及规划与实测距离分处收益门槛两侧。高架公路组用 `planned-ground-benefit.tsv` 核对规划期绕行收益及新接入区域，其余桥跨用 `planned-ground-travel.tsv` 核对接纳依据，`ground-travel.tsv` 保存实铺后的同端点通行。对照 `before-release-*`、`attached-*`、`confirmed-*`、实际回读和 `ground-travel.tsv` 核对存续路径及唯一桥面。
+
+用 `VerifyNetworkBridges.py --supplement-only` 单独回归补桥。选择一个新建的输出路径，覆盖直接接入、就近设站、原路占位、坡面拆排和邻桥收益边界。
+
+```powershell
+python -B -X utf8 NewGenerator/Tests/VerifyNetworkBridges.py --supplement-only `
+  --cli $cli --ini $ini --tiles $tiles --checker Tools/CheckTerrain.py --out "$out/supplement-check"
+```
 
 首次无法配对的过水目标在实铺后按已提交的岸线规划可选补充。先查 `access-survey.tsv`，再查 `supplement/access-survey.tsv` 和 `supplement/access-neighbors.tsv`。桥表按坐标正向列出两端服务方式，未接原因记入 `first-unserved`、`last-unserved`。补前的 `roads.state`、`native-path.tsv` 保留不变。增补目录中的路径规划、确认和 `roads.state` 包含全网，固定占位、覆盖物登记和选片跟踪只含增量。绘制增补规划时仍用原 `road-plan-unfilled.state`，传 `--path-plan <阶段目录>/supplement`，新增桥和路为紫色。正常图及框架图从 `supplement/roads-layers.state` 读取。
 

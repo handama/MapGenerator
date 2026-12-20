@@ -29,8 +29,9 @@ void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& 
     const bool reverse=b<a;
     link.node=nextNode_++;
     accessLinks_.push_back(&link);
-    const auto candidates=std::move(link.passage.ports);
-    link.passage.ports.clear();
+    // Footprint checks resolve the proposed mouth through PathEnd::fixed.
+    // Retain both surveyed sockets until the accepted arms have been numbered.
+    std::vector<PathMouth> served;
     for (int side=0; side<2; ++side) {
         const int target=side^int(reverse);
         const auto& source=goal.Ends()[target];
@@ -49,9 +50,9 @@ void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& 
             const auto [x,y]=landing.ApronCell(lane);
             if (!allowed({x,y})) direct=false;
         }
-        const auto& candidate=candidates[side];
+        const auto& candidate=link.passage.ports[side];
         const auto mouth=At(candidate.seam,span.first);
-        PathEnd end{mouth.cell,Across(mouth),&link.passage,link.passage.ports.size()};
+        PathEnd end{mouth.cell,Across(mouth),&link.passage,static_cast<std::size_t>(side)};
         if (!direct) {
             std::optional<PathEnd> stop;
             for (int gap=1; gap<=4 && !stop; ++gap) {
@@ -96,8 +97,10 @@ void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& 
             for (const auto p : claim) (*occupied)[ground.Index(p)]=true;
         }
         arm.nodes_={nextNode_++,direct ? link.node : nextNode_++};
-        if (direct) link.passage.ports.push_back(candidate);
-        else {
+        if (direct) {
+            arm.ends_[1].port=served.size();
+            served.push_back(candidate);
+        } else {
             arm.reasons_[1]="bank-service";
             link.nearby[side]=end;
         }
@@ -108,6 +111,7 @@ void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& 
         routes_.push_back({{arm.Id()}});
         sections_.push_back(std::move(arm));
     }
+    link.passage.ports=std::move(served);
 }
 
 // An optional arm has exactly one bank. Release only that socket and

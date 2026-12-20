@@ -335,8 +335,8 @@ def published_decks(directory, overlays, bounds, flat, links, *, structural=Fals
     # damage on an otherwise complete span only exists in the final state.
     breaks = {"scenic"} if structural else {"broken", "scenic"}
     gaps = {r['node']:r for r in rows(directory, "bridge-damage") if r["condition"] in breaks}
-    path = directory / 'bridge-stamps.tsv'
-    stamps = table(path) if path.exists() else []
+    # The final route table is cumulative. Each paving pass records only its new lanes.
+    stamps = rows(directory, 'bridge-stamps') + rows(directory / 'supplement', 'bridge-stamps')
     deck = defaultdict(set)
     for row in stamps:
         p = int(row['x']), int(row['y'])
@@ -1139,7 +1139,8 @@ def verify_current_survey(directory, args, command, case, native):
     require(generated.returncode == 0, f"{directory}: {generated.stdout}")
     has_ramps = len((directory / "confirmed-ramps.txt").read_text(encoding="ascii").splitlines()) > 1
     check_stage_order(directory, args.ini, has_ramps=has_ramps, has_water=True)
-    verify_boundary_fill(directory, theater_tiles(args.ini, "WaterSet")[8], theater_tiles(args.ini, "BridgeSet"))
+    verify_boundary_fill(directory, theater_tiles(args.ini, "WaterSet")[8], theater_tiles(args.ini, "BridgeSet"),
+                         terrain=(args.ini, args.tiles))
     verify_finishing(directory, args.ini, args.tiles, yrm)
     from VerifyJunctions import native_catalog
     wet, *_ = verify_water_plan(directory, *native, "current-survey", case.width, case.height,

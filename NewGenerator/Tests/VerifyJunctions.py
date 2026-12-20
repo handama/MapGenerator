@@ -42,12 +42,13 @@ def numeric(directory, name):
     return [{k: int(v) for k, v in row.items()} for row in table(directory / f'junction-{name}.tsv')]
 
 
-def verify(directory, ini, read, expected):
+def verify(directory, ini, read, expected, *, tiles=None):
     audit = json.loads((directory / 'audit.json').read_text(encoding='utf8'))
     require(audit['hard_errors'] == 0, f'{directory}: independent audit failed')
     check_stage_order(directory, ini, (directory / 'ramp-stamps.state').exists(), True)
     verify_terminals(directory, read, expected)
-    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
+    verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'),
+                         terrain=(ini, tiles) if tiles else None)
 
 
 def verify_dividers(directory, expected=None):
@@ -461,6 +462,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     read = native_catalog(args.ini, args.tiles)
     for directory in args.directories:
-        verify(directory, args.ini, read, {'fall': args.falls, 'transition': args.transitions})
+        verify(directory, args.ini, read, {'fall': args.falls, 'transition': args.transitions}, tiles=args.tiles)
     if args.compare_wave:
         compare(*args.directories)

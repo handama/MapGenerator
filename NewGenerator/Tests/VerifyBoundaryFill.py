@@ -330,7 +330,58 @@ def confirmed_shore_sides(directory, first):
     return sides
 
 
-def verify_boundary_fill(directory, water_tile, bridge_tiles=None):
+def after_roads(directory, paved, owners, terrain):
+    """Follow both paving passes, then compare the published road images at the correct revision."""
+    extra = directory / 'supplement'
+    primary = directory / 'roads.state'
+    stages = {r['stage']: r['status'] for r in table(directory / 'pipeline.tsv')}
+    for d, stage in ((directory, 'pave-roads'), (extra, 'pave-supplement')):
+        if stages.get(stage) == 'done':
+            require(all((d / name).is_file() for name in ('roads.state', 'native-path.tsv', 'path-owners.tsv')),
+                    f'{directory}: incomplete paving evidence for {stage}')
+    result = state(primary) if primary.is_file() else paved
+    require(result.keys() == paved.keys() and all(result[p] == paved[p] for p in owners),
+            f'{directory}: road paving changed a native frame')
+    if (extra / 'roads.state').is_file():
+        added = state(extra / 'roads.state')
+        fixed = {}
+        path_frames(extra, fixed, added)
+        paths = table(extra / 'path-owners.tsv') if (extra / 'path-owners.tsv').is_file() else []
+        for r in paths:
+            require(added[point(r)][:2] == (int(r['tile']), int(r['subtile'])),
+                    f'{directory}: invalid supplemental road at {point(r)}')
+        allowed = fixed.keys() | {point(r) for r in paths}
+        require(added.keys() == result.keys() and all(
+            added[p] == result[p] or (p in allowed and p not in owners and result[p] == (0, 0, added[p][2], 0))
+            for p in result), f'{directory}: unaccounted supplemental paving')
+        result = added
+
+    graded = stages.get('grade-surface') == 'done'
+    require(graded == (directory / 'hills.state').is_file() == (directory / 'before-hills.state').is_file(),
+            f'{directory}: incomplete grade snapshots')
+    readback = directory / 'readback-path.tsv'
+    if any((d / 'native-path.tsv').is_file() for d in (directory, extra)) or readback.is_file():
+        require(readback.is_file(), f'{directory}: missing road readback')
+        # Grading can split a single straight image into several transverse rows.
+        # The TMP-based audit checks the unchanged original footprint and outer
+        # sockets, every replacement and the exact post-grade readback.
+        if graded:
+            from VerifyOrdinarySurface import Catalog, verify_roads
+            require(terrain is not None, f'{directory}: --tiles required for graded road images')
+            verify_roads(directory, Catalog(*terrain), state(directory / 'before-hills.state'),
+                         state(directory / 'hills.state'))
+        else:
+            def pieces(path):
+                return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y'])
+                               for r in table(path)) if path.is_file() else Counter()
+
+            planned = pieces(directory / 'native-path.tsv') + pieces(extra / 'native-path.tsv')
+            require(planned == pieces(readback),
+                    f'{directory}: road pieces changed on readback')
+    return result
+
+
+def verify_boundary_fill(directory, water_tile, bridge_tiles=None, *, terrain=None):
     planned = state(directory / 'height.state')
     filled = state(directory / 'region-fill.state')
     paved = state(directory / 'cliffs.state')
@@ -355,23 +406,13 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None):
     require(all(filled[at][2] == paved[at][2] and not paved[at][3] for at in ordinary),
             f'{directory}: native stamping changed ordinary elevation')
 
-    _, decoded = map_cells(directory / 'map.yrm')
+    artifact = directory / 'map.yrm' if (directory / 'map.yrm').is_file() else directory.parent / 'map.yrm'
+    _, decoded = map_cells(artifact)
     header, *records = decoded.splitlines()
     width, height, _ = map(int, header.split())
     published = {(x, y): (tile, sub, level) for x, y, tile, sub, level, *_ in (
         map(int, line.split()) for line in records if not line.startswith('#'))}
-    final = paved
-    if (directory / 'roads.state').exists():
-        final = state(directory / 'roads.state')
-        require(final.keys() == paved.keys() and all(final[p] == paved[p] for p in owners),
-                f'{directory}: road paving changed a native frame')
-        if (directory / 'native-path.tsv').exists():
-            def pieces(name):
-                return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y'])
-                               for r in table(directory / name))
-
-            require(pieces('native-path.tsv') == pieces('readback-path.tsv'),
-                    f'{directory}: road pieces changed on readback')
+    final = after_roads(directory, paved, owners, terrain)
     from VerifyFinishing import final_surface
     final = final_surface(directory,final)
     require(len(paved) == height * (2 * width - 1)
@@ -481,8 +522,9 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stages', nargs='+', type=Path, help='stage directories containing map.yrm')
+    parser.add_argument('stages', nargs='+', type=Path, help='stage directories with map.yrm inside or one level above')
     parser.add_argument('--ini', required=True, type=Path)
+    parser.add_argument('--tiles', type=Path, help='native tile directory for graded roads')
     parser.add_argument('--require-change', action='append', default=[], choices=('height', 'water', 'native-face'),
                         help='require changed ordinary cells with this evidence across the chosen maps')
     args = parser.parse_args()
@@ -490,7 +532,8 @@ def main():
     totals = Counter()
     for directory in args.stages:
         tiles = theater_tiles(args.ini, 'BridgeSet') if (directory / 'bridge-piers.tsv').exists() else None
-        totals.update(verify_boundary_fill(directory, water_tile, tiles))
+        terrain = (args.ini, args.tiles) if args.tiles else None
+        totals.update(verify_boundary_fill(directory, water_tile, tiles, terrain=terrain))
     for material in args.require_change:
         require(totals[material], f'No changed ordinary cells were verified for {material}')
 

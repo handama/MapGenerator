@@ -61,10 +61,10 @@ def verify_islands(d, ini, tiles, expected=None, *, require_ramp=False, min_port
     ramps = [list(map(int, s.split())) for s in (d / 'ramps.txt').read_text().splitlines()[1:]]
     catalog = native_catalog(ini, tiles)
     if (d / 'junction-ports.tsv').exists():
-        verify_junctions(d, ini, catalog, {'transition': sum(int(r['junctions']) for r in staged)})
+        verify_junctions(d, ini, catalog, {'transition': sum(int(r['junctions']) for r in staged)}, tiles=tiles)
     else:
         check_stage_order(d, ini, bool(ramps), True)
-        verify_boundary_fill(d, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
+        verify_boundary_fill(d, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'), terrain=(ini, tiles))
     verify_published_access(d, native_water_frames(ini, tiles)[-1](with_paths=True))
     shores = contours(d / 'original-shores.txt')
     actual = contours(d / 'contours.txt')
