@@ -1,6 +1,7 @@
 #include "OrdinarySurface.h"
 #include "RampGeometry.h"
 #include "ShoreBeach.h"
+#include "StartTransition.h"
 #include "../BridgeService.h"
 #include "../../MapGenerator/MapGenConnectionAudit.h"
 #include "../../MapGenerator/MapGenHighwayGeometry.h"
@@ -33,19 +34,20 @@ std::ofstream Log(const std::filesystem::path& path)
 }
 }
 
-OrdinarySurface OrdinarySurface::DeclareRelief(const MapDomain& domain,int density,std::uint32_t seed,
+OrdinarySurface OrdinarySurface::DeclareRelief(const MapDomain& domain,int density,int wave,std::uint32_t seed,
     const std::filesystem::path& directory)
 {
     OrdinarySurface plan;
     plan.density_=density;
+    plan.wave_=wave;
     plan.seed_=seed;
     for (const auto kind : {FixtureId::Ramp,FixtureId::Bridge,FixtureId::WaterBridge,FixtureId::IslandHead,
         FixtureId::PathNode,FixtureId::Junction,FixtureId::ReturnGrade})
         domain.ProtectFootprints(kind,plan.excluded_);
     if (!directory.empty()) {
         auto out=Log(directory/"hill-plan.tsv");
-        out<<"density\tseed\tprotected\tsurface\troad\n"<<density<<'\t'<<seed<<'\t'
-            <<std::ranges::count(plan.excluded_,true)<<"\tinterior-dry\trigid-or-transverse-row\n";
+        out<<"density\tseed\tprotected\tsurface\troad\twave\n"<<density<<'\t'<<seed<<'\t'
+            <<std::ranges::count(plan.excluded_,true)<<"\tinterior-dry\trigid-or-transverse-row\t"<<wave<<"\n";
     }
     return plan;
 }
@@ -78,9 +80,11 @@ struct ElevationField {
     std::uint32_t seed;
     double amount,cs,sn,detailScale;
     int budget;
+    StartTransition transition;
 
-    ElevationField(int density,std::uint32_t mapSeed) :
-        seed(MapGenHills::Hash(int(mapSeed),0,0x01A7E5u)), amount(density/100.) {
+    ElevationField(int density,std::uint32_t mapSeed,std::span<const int> owner) :
+        seed(MapGenHills::Hash(int(mapSeed),0,0x01A7E5u)), amount(density/100.),
+        transition(owner,seed^0x5A72Fu) {
         const double angle=(seed%6283)*.001;
         cs=std::cos(angle);
         sn=std::sin(angle);
@@ -90,17 +94,6 @@ struct ElevationField {
 
     // Use the legacy broad, middle and detail fields at physical corners.
     // A highway takes the broad component across its entire carriageway.
-    double BaseBlend(Point p,int distance) const {
-        // Match GenerateOrganicHills' falloff on connected corners. Pinned
-        // edges of a different storey must not flatten this one.
-        constexpr double width=3.5,variation=1.3;
-        const double span=width*(1+amount);
-        if (distance>=span+variation) return 1;
-        const double local=span+variation*MapGenHills::Noise(p.x/12.,p.y/12.,seed^0x5A72Fu);
-        const double t=std::min(1.,distance/local);
-        return t*t*(3-2*t);
-    }
-
     double Sample(Point p,int datum,bool highway,int distance) const {
         using MapGenHills::Noise;
         const auto x=p.x*cs-p.y*sn+5*Noise(p.x/31.,p.y/31.,seed^0x71A3u);
@@ -117,7 +110,7 @@ struct ElevationField {
         }
         if (datum==0) rise=std::abs(rise);
         if (datum==Highest) rise=-std::abs(rise);
-        return datum+rise*BaseBlend(p,distance);
+        return datum+rise*transition.Weight(p,distance);
     }
 };
 
@@ -127,7 +120,8 @@ struct Vertex {
     int low=0,high=Highest;
     double sum=0.;
     int samples=0;
-    bool paved=false;
+    Point at{};
+    bool highwayProfile=false,road=false;
     double Mean() const { return sum/samples; }
 };
 
@@ -166,30 +160,31 @@ class Elevations {
         return z;
     }
 public:
-    int Add() {
-        nodes_.emplace_back();
+    int Add(Point p) {
+        nodes_.emplace_back().at=p;
         return int(nodes_.size())-1;
     }
-    void Sample(int i,int low,int high,double target,bool highway) {
+    void Sample(int i,int low,int high,double target,bool highway,bool road) {
         auto& v=nodes_[i];
+        v.road|=road;
         v.low=std::max(v.low,low);
         v.high=std::min(v.high,high);
         // A crossing between a road and open ground uses the same
         // vertex. Give all carriageway corners the broad profile.
-        if (highway && !v.paved) { v.sum=0; v.samples=0; v.paved=true; }
-        if (highway==v.paved) { v.sum+=target; ++v.samples; }
+        if (highway && !v.highwayProfile) { v.sum=0; v.samples=0; v.highwayProfile=true; }
+        if (highway==v.highwayProfile) { v.sum+=target; ++v.samples; }
     }
     void Adjacent(int a,int b) {
         Order(a,b,1);
         Order(b,a,1);
     }
     // Use physical edges only, before adding the one-way highway constraints.
-    std::vector<int> FromStarts(std::vector<int> queue) const {
-        const int far=int(nodes_.size());
+    std::vector<int> FromStarts(std::vector<int> queue,int far) const {
         std::vector<int> distance(nodes_.size(),far);
         for (int i : queue) distance[i]=0;
         for (std::size_t h=0; h<queue.size(); ++h) {
             const int i=queue[h];
+            if (distance[i]+1>=far) continue;
             for (auto edge : nodes_[i].out) if (distance[edge.peer]==far) {
                 distance[edge.peer]=distance[i]+1;
                 queue.push_back(edge.peer);
@@ -203,6 +198,93 @@ public:
         Order(seam,before,0);
         Order(after,seam,0);
     }
+    // Move short pieces of a level boundary without adding another height
+    // field. Each corner may trade its height once with a nearby corner one
+    // level away. Sorting by signal makes weaker settings a prefix of the
+    // same exchanges. Every prefix preserves the area at every elevation.
+    void BendContours(std::vector<int>& z,const ElevationField& field,int wave,
+        std::span<const int> distance) const {
+        if (!wave) return;
+        // The reference has small lobes of a few cells; a pair can
+        // span one lobe on each side, sharing the crossing edge.
+        constexpr int lobe=3,reach=2*lobe-1;
+        const auto seed=field.seed^0xB37Du;
+        auto profile=z;
+        std::vector<std::pair<int,int>> exchanges;
+        std::vector<double> signal(z.size());
+        std::vector<int> order;
+        const auto movable=[&](int i) {
+            return !nodes_[i].road && nodes_[i].low<nodes_[i].high;
+        };
+        for (int i=0; i<int(z.size()); ++i) if (movable(i)) {
+            const auto p=nodes_[i].at;
+            const double drift=MapGenHills::Noise((p.x*field.cs-p.y*field.sn)/lobe,
+                (p.x*field.sn+p.y*field.cs)/lobe,seed);
+            signal[i]=reach*drift*field.transition.Weight(p,distance[i]);
+            if (std::abs(signal[i])>=.5) order.push_back(i);
+        }
+        std::ranges::sort(order,[&](int i,int j) {
+            const auto a=std::abs(signal[i]),b=std::abs(signal[j]);
+            return a!=b ? a>b : i<j;
+        });
+
+        // All variable corners here are single ground vertices. Rigid
+        // images, transverse rows and their directed joints stay at base.
+        const auto accepts=[&](int i,int height) {
+            if (height<nodes_[i].low || height>nodes_[i].high) return false;
+            // Keep tips and narrow peaks. Count the change in unit
+            // contour edges. Trading adjacent endpoints leaves their
+            // common edge intact, so this is a conservative lower bound.
+            int contact=0;
+            for (auto [j,gap] : nodes_[i].out) {
+                if (std::abs(profile[j]-height)>gap) return false;
+                if (profile[j]==height) ++contact;
+            }
+            if (contact) return 2*contact<=int(nodes_[i].out.size());
+            // One intervening corner permits notches and small pockets,
+            // but a remote patch of drift cannot seed a new hill.
+            for (const auto edge : nodes_[i].out) if (movable(edge.peer))
+                for (const auto step : nodes_[edge.peer].out)
+                    if (profile[step.peer]==height) return true;
+            return false;
+        };
+        std::vector<int> seen(z.size(),-1),requested(z.size(),-1),queue;
+        for (const int i : order) {
+            const int next=z[i]+(signal[i]>0 ? 1 : -1);
+            if (!accepts(i,next)) continue;
+            // Stay on the two original terraces of this transition. No
+            // shortcuts through a wall, a protected corner or a road.
+            queue.assign(1,i);
+            seen[i]=i;
+            int mate=-1;
+            std::size_t head=0;
+            for (int d=1; d<=reach && mate<0 && head<queue.size(); ++d) {
+                const auto end=queue.size();
+                for (;head<end;++head) {
+                    const int from=queue[head];
+                    for (auto [j,gap] : nodes_[from].out) {
+                        if (!gap || seen[j]==i || !movable(j)) continue;
+                        if (z[j]!=z[from] && z[j]!=next) continue;
+                        seen[j]=i;
+                        queue.push_back(j);
+                        if (z[j]==next && requested[j]==z[i] &&
+                            (mate<0 || std::abs(signal[j])>std::abs(signal[mate])) && accepts(j,z[i])) mate=j;
+                    }
+                }
+            }
+            if (mate<0) requested[i]=next;
+            else {
+                requested[mate]=-1;
+                exchanges.emplace_back(i,mate);
+                std::swap(profile[i],profile[mate]);
+            }
+        }
+        // A percentage of legal changes keeps the low end of the slider
+        // useful even on a short contour. No corner occurs in two pairs.
+        const auto count=(exchanges.size()*wave+50)/100;
+        for (const auto& [i,j] : std::span(exchanges).first(count)) std::swap(z[i],z[j]);
+    }
+
     std::vector<int> Solve() const {
         std::vector<int> low,high;
         for (const auto& v : nodes_) {
@@ -310,7 +392,7 @@ struct Sheet {
         }
     }
 
-    std::vector<int> Solve(const ElevationField& field,std::span<const int> owner,
+    std::vector<int> Solve(const ElevationField& field,int wave,std::span<const int> owner,
         std::span<const MapCell> surface) {
         SharedCorners sets(cells.size());
         std::vector<bool> pinned(4*cells.size());
@@ -345,7 +427,7 @@ struct Sheet {
             auto& c=cells[i];
             for (int k=0; k<4; ++k) {
                 int& node=variable[sets.Root(4*i+k)];
-                if (node<0) node=graph.Add();
+                if (node<0) node=graph.Add(c.at+Corner[k]);
                 c.nodes[k]=node;
             }
             for (int d=0; d<4; ++d) {
@@ -357,7 +439,7 @@ struct Sheet {
                     for (int k : edge[d]) perimeter.push_back(c.nodes[k]);
             }
         }
-        const auto distance=graph.FromStarts(std::move(perimeter));
+        const auto distance=graph.FromStarts(std::move(perimeter),field.transition.Reach());
         for (int i=0; i<int(cells.size()); ++i) {
             const auto& c=cells[i];
             const bool highway=c.road>=0 && roads[c.road].shape->family==BoundaryFamily::Highway;
@@ -366,7 +448,7 @@ struct Sheet {
                 const int node=c.nodes[k];
                 const int amount=pinned[4*i+k] ? 0 : highway ? 1 : field.budget;
                 graph.Sample(node,std::max(low,c.datum-amount),std::min(high,c.datum+amount),
-                    field.Sample(c.at+Corner[k],c.datum,highway,distance[node]),highway);
+                    field.Sample(c.at+Corner[k],c.datum,highway,distance[node]),highway,c.road>=0);
             }
         }
         for (const auto& road : roads) {
@@ -381,7 +463,9 @@ struct Sheet {
             const auto& b=cells[next].nodes;
             if (a[forward]==b[0]) graph.Joint(a[0],b[0],b[forward]);
         }
-        return graph.Solve();
+        auto heights=graph.Solve();
+        graph.BendContours(heights,field,wave,distance);
+        return heights;
     }
 };
 }
@@ -393,7 +477,7 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
 {
     if (!density_ || !slopes_.empty() || excluded_.size()!=cells.size() || owner.size()!=cells.size())
         throw std::logic_error("ordinary surface requires one declared transaction");
-    const ElevationField field(density_,seed_);
+    const ElevationField field(density_,seed_,owner);
     const auto hold=[&](Point p) {
         if (domain.Contains(p)) excluded_[domain.Index(p)]=true;
     };
@@ -440,7 +524,7 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         for (const auto& [p,range] : sheet.goals)
             goals<<p.x<<'\t'<<p.y<<'\t'<<range.first<<'\t'<<range.second<<'\n';
     }
-    const auto z=sheet.Solve(field,owner,cells);
+    const auto z=sheet.Solve(field,wave_,owner,cells);
     slopes_.resize(cells.size());
     std::ofstream log,images;
     if (!directory.empty()) {

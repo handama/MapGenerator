@@ -725,7 +725,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (settings.hills) {
         stage="plan-hills";
         requireUnfilled();
-        relief=OrdinarySurface::DeclareRelief(ground,settings.hills,settings.seed,settings.stages);
+        relief=OrdinarySurface::DeclareRelief(ground,settings.hills,settings.wave,settings.seed,settings.stages);
         recordUnfilled("plan-hills-unfilled.state");
         record(stage);
     }

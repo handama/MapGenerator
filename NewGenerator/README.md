@@ -202,9 +202,9 @@ python -B -X utf8 NewGenerator/Tests/VerifyPathEnds.py --ini '相关INI/temperat
 
 GUI 的「斜坡」对应 `--slopes`。生成地形时显式传入此值，会同时设置普通起伏与悬崖坡型偏好。`--hills 0..100` 单独指定普通起伏，优先级与参数顺序无关。例如 `--slopes 80 --hills 0` 保留崖间坡口，关闭普通起伏。直接使用 CLI 时，两项均省略或导入 `--heightfield` 且未指定 `--hills`，普通起伏保持关闭。
 
-`--terrain-wave` 调整岸崖平面走势和可变坡口的内部形状。对称图按同一规则处理，实际岸崖和固定端口仍受净空、原弧顺序与通行约束。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
+`--terrain-wave` 调整岸崖平面走势、可变坡口内部形状和普通坡面的局部曲折。普通坡面先确定高低走势和道路角高，再按波动百分比在邻近的两层自由地面之间交换角高。相同坡面输入下，各级顶点总数不变，单点最多改变一级。参见[示例对照和算法](../docs/普通坡面与道路.md#普通坡面上的波动)。对称图按同一规则处理，实际岸崖和固定端口仍受净空、原弧顺序与通行约束。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
 
-出生区保留同高可建面积及 6×6 核心。平地道路、可建造的碎石、沙地、草地和铺地都可计入。普通坡面沿地面共享顶点向基地边缘逐步减弱。只锁定必要的平面，涂层在 `surface-cover` 阶段统一处理，`finish-surface` 再生成 LAT。
+出生区保留同高可建面积及 6×6 核心。平地道路、可建造的碎石、沙地、草地和铺地都可计入。普通坡面沿同层共享顶点向基地边缘逐步减弱，树木按八邻格距离逐渐稀疏。过渡宽度随实际出生区面积和位置变化，坡面与树木各用独立噪声。只锁定必要的平面，涂层在 `surface-cover` 阶段统一处理，`finish-surface` 再生成 LAT。
 
 ### 波动、坡面和出生区的对照
 
@@ -238,6 +238,34 @@ if ($LASTEXITCODE -ne 0) { throw "Road grade generation failed" }
 python -B -X utf8 NewGenerator/Tests/VerifyOrdinarySurface.py --ini $ini --tiles $tiles `
   --negative --require trail --require highway "$rise/stages"
 ```
+
+### 普通坡面的局部曲折和出生区过渡
+
+用没有岸崖、道路的温和图隔离普通坡面。沿用上节的 `$cli`、`$ini`、`$tiles` 和 `$base`。前三张固定起伏密度，只改波动。另三张在高植被下比较大出生区、最小建造核心和关闭普通坡面。每次使用新的输出目录。
+
+```powershell
+$plain = @('--ini', $ini, '--tiles', $tiles, '--seed', '4817', '--width', '120', '--height', '120',
+  '--water', '0', '--cliffs', '0', '--roads', '0', '--highways', '0', '--ore', '0',
+  '--tech', '0', '--surface-density', '0')
+foreach ($case in 'pure0', 'pure50', 'pure100', 'near', 'compact', 'woods') {
+  $dest = New-Item -ItemType Directory -Path "$base/$case" -ErrorAction Stop
+  if ($case.StartsWith('pure')) {
+    $options = @('--hills', '42', '--terrain-wave', $case.Substring(4), '--veg', '0')
+  } else {
+    $area = @{near='800'; compact='36'; woods='400'}[$case]
+    $hills = if ($case -eq 'woods') { '0' } else { '80' }
+    $options = @('--hills', $hills, '--terrain-wave', '100', '--veg', '100', '--players', '4', '--start-area', $area)
+  }
+  & $cli @plain @options --out "$dest/map.yrm" --stages "$dest/stages"
+  if ($LASTEXITCODE -ne 0) { throw "Relief fixture failed $case" }
+}
+python -B -X utf8 NewGenerator/Tests/VerifyReliefDetail.py `
+  "$base/pure0" "$base/pure50" "$base/pure100" "$base/near" --compact "$base/compact" --trees-only "$base/woods"
+```
+
+需要锁定路网比较时，在上面的检查命令末尾追加 `--road-probe $cli $ini $tiles "$base/road-probe"`。它使用当前 Win32 Release 的对象文件编译测试入口，仅把 `DeclareRelief` 接收的波动从 0 改成 100。此前铺路的波动仍为 0。检查原生道路横排、归属、进出标高和 YRM 道路回读相同，地面坡形有变化。正式 CLI 沿用统一滑块。
+
+脚本从 `hills.state` 还原共享角点，检查各级角点数不变、单点限差、邻近的反向变化和档位递增时的嵌套关系。按 YRM 的实际出生区边界独立测欧氏距离，分带统计坡格与树木比例。整图的铺装、接缝、占位与回读仍由 `VerifyOrdinarySurface.py`、`VerifyFinishing.py` 和 `CheckTerrain.py` 核对。
 
 ### 坡口接回的原参数复现
 

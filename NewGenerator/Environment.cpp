@@ -1,6 +1,7 @@
 #include "Gameplay.h"
 #include "../MapGenerator/MapGenLighting.h"
 #include "TerrainRules/ScenarioRules.h"
+#include "TerrainRules/StartTransition.h"
 
 #include <algorithm>
 #include <cmath>
@@ -252,7 +253,8 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
     beforeNature=traffic.Components();
     const auto treeSalt=seed^0x71eeu,rockSalt=seed^0x20c75u;
     auto log=Trace(stages,"nature.tsv","x\ty\tlevel\tmaterial\tkind\tobject");
-    const int feather=11;
+    const StartTransition transition(owner,treeSalt^0x57a27u);
+    const int feather=transition.Reach();
     std::vector<int> base(cells.size(),feather),coast(cells.size(),3);
     std::vector<Point> fringe;
     double grove=0.;
@@ -300,8 +302,7 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
             const double multiplier=shoreline || style==Cover::Gravel ? .3 :
                 style==Cover::Beach ? (coast[i]<=1 ? .3 : .1) : style==Cover::Dark ? 1.6 : 1.;
             const double clump=(1.+Noise(p,10,treeSalt)/256.)*area/grove;
-            const double t=std::min(1.,base[i]/(7.+Noise(p,9,treeSalt^0x57a27u)/48.));
-            const double chance=std::min(.6,budget*clump)*multiplier*t*t*(3-2*t);
+            const double chance=std::min(.6,budget*clump)*multiplier*transition.Weight(p,base[i]);
             if (CoordinateHash(p.x,p.y,treeSalt^0x5fe3u)*Unit>=chance) return;
         }
         // No cached witness path. Each insertion preserves all current

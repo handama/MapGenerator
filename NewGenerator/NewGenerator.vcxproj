@@ -135,6 +135,7 @@
     <ClInclude Include="TerrainRules\RampGeometry.h" />
     <ClInclude Include="TerrainRules\TrailGrade.h" />
     <ClInclude Include="TerrainRules\OrdinarySurface.h" />
+    <ClInclude Include="TerrainRules\StartTransition.h" />
     <ClInclude Include="TerrainRules\ShoreBeach.h" />
     <ClInclude Include="TerrainRules\BendRate.h" />
     <ClInclude Include="TerrainRules\BoundaryWindows.h" />

@@ -12,7 +12,7 @@ struct PathBridges;
 // exclusions and material rules, never a painted grid of target elevations.
 class OrdinarySurface {
 public:
-    static OrdinarySurface DeclareRelief(const MapDomain& domain,int density,std::uint32_t seed,
+    static OrdinarySurface DeclareRelief(const MapDomain& domain,int density,int wave,std::uint32_t seed,
         const std::filesystem::path& directory);
     void CommitRelief(const MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
         const PavingPlan& paving,const PathGraph* paths,const PathBridges& bridges,
@@ -24,7 +24,7 @@ public:
     }
     void VerifyRelief(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded) const;
 private:
-    int density_=0;
+    int density_=0,wave_=0;
     std::uint32_t seed_=0;
     std::vector<bool> excluded_;
     std::vector<std::uint8_t> slopes_;

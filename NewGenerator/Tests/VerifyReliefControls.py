@@ -42,7 +42,7 @@ def spread(d, frames):
     return max(spans)
 
 
-def cover(d, ini):
+def start_cells(d):
     source = configparser.ConfigParser(interpolation=None)
     yrm = d.parent / 'map.yrm'
     source.read(yrm, encoding='utf-8-sig')
@@ -51,6 +51,12 @@ def cover(d, ini):
         if not key.startswith('start'):
             _, x, y, length = map(int, value.split(','))
             plots.update((x, y + j) for j in range(length))
+    return plots
+
+
+def cover(d, ini):
+    plots = start_cells(d)
+    yrm = d.parent / 'map.yrm'
     materials = {tile for kind in ('Rough', 'Sand', 'Green')
                  for name in (kind+'Tile', 'ClearTo'+kind+'Lat') for tile in theater_tiles(ini, name)}
     _, data = map_cells(yrm)
@@ -82,6 +88,7 @@ def verify(args):
     for d, wave in ((calm, 0), (middle, 50), (strong, 100)):
         plan, = rows(d, 'hill-plan')
         require(int(plan['density']) == args.density, f'{d}: CLI slope value did not reach plan-hills')
+        require(int(plan['wave']) == wave, f'{d}: CLI wave value did not reach plan-hills')
         grades = Counter(r['kind'] for r in rows(d, 'hill-surface') if int(r['slope']))
         require(grades['ground'] > 0, f'{d}: missing ordinary relief')
         # A low-density run may leave one class of road on a level surface.
