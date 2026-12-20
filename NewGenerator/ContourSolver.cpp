@@ -146,6 +146,16 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         // together so the split does not freeze the start of a return.
         const bool straight=edge.outward==before.outward && edge.outward==after.outward &&
             (before.outward!=rim[(i+count-2)%count].outward || after.outward==rim[(i+2)%count].outward);
+        if (straight && count>2*CliffPortApproach) {
+            // A three-edge straight may itself be a step in a hairpin.
+            // Keep that step inside one window if either adjoining arm
+            // returns to the seam before leaving the socket approach.
+            const auto tangent=edge.End()-edge.Start();
+            const auto forward=[&](Point delta) { return tangent.x*delta.x+tangent.y*delta.y>0; };
+            const auto from=rim[(i+count+1-CliffPortApproach)%count].Start();
+            const auto to=rim[(i+CliffPortApproach)%count].End();
+            if (!forward(edge.End()-from) || !forward(to-edge.End())) continue;
+        }
         // A transverse contact can lie on a short return with no
         // three-edge straight. Use the same provisional seam there
         // when both adjoining mates fit. It can be withdrawn as usual.
@@ -158,7 +168,11 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         if (i-last<jointSpacing) continue;
         if (std::ranges::any_of(gates,[&](const Gate& gate) {
             const int gap=std::abs(i-gate.station);
-            return (contour.closed ? std::min(gap,count-gap) : gap)<CliffPortApproach;
+            // Provisional joints on either side of a ring's indexing seam
+            // need the same ordinary span as two consecutive joints. A real
+            // fixture already defines its allowed approach in covered[].
+            const int minimum=connections.empty() && contour.closed ? jointSpacing : CliffPortApproach;
+            return (contour.closed ? std::min(gap,count-gap) : gap)<minimum;
         })) continue;
         const auto port=ExitAt(edge);
         // Winding fixed spans can bring separate approaches side by side.
@@ -196,6 +210,52 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         gates.push_back({count-1,finish,false,terminal && terminal->straightApproach>0,nullptr,!terminal});
     }
     std::ranges::sort(gates,{},&Gate::station);
+    // An oblique or winding guide can turn all the way around a face
+    // without a single three-edge straight. The shortest chain between
+    // the two remaining sockets would then cut off that face. Subdivide
+    // by the greatest deviation from the finite chord, choosing an actual
+    // two-sided seam outside the approaches. These are ordinary movable
+    // joints, with the same local exchange rules as those above.
+    // A new bend can itself separate two approaches. It needs both
+    // sockets' clear lengths, but no intervening straight run.
+    constexpr int bendSpace=2*CliffPortApproach;
+    if (!gates.empty() && count>=2*bendSpace) {
+        const auto vertex=[&](int i){return rim[(i+count)%count].End();};
+        const auto refine=[&](auto&& self,int first,int last) -> void {
+            if (last-first<2*bendSpace) return;
+            const auto a=vertex(first),chord=vertex(last)-a;
+            const auto dot=[](Point p,Point q){return p.x*q.x+p.y*q.y;};
+            const auto length2=dot(chord,chord);
+            int split=-1;
+            double far=CliffPortApproach*CliffPortApproach;
+            for (int i=first+bendSpace;i<=last-bendSpace;++i) {
+                const int index=i%count;
+                if (covered[index]) continue;
+                const auto v=vertex(i)-a;
+                const double t=length2 ? std::clamp(double(dot(v,chord))/length2,0.,1.) : 0.;
+                const auto x=v.x-t*chord.x,y=v.y-t*chord.y;
+                if (x*x+y*y<=far) continue;
+                const auto tangent=rim[index].End()-rim[index].Start();
+                if (dot(tangent,vertex(i)-vertex(i-CliffPortApproach))<=0 ||
+                    dot(tangent,vertex(i+CliffPortApproach)-vertex(i))<=0) continue;
+                const auto port=ExitAt(rim[index]);
+                if (!seatsMeet(port)) continue;
+                split=i;
+                far=x*x+y*y;
+            }
+            if (split<0) return;
+            gates.push_back({split%count,ExitAt(rim[split%count])});
+            self(self,first,split);
+            self(self,split,last);
+        };
+        const int roots=int(gates.size());
+        for (int i=0;i<roots;++i) {
+            if (gates[i].fixedSpanAfter || (!contour.closed && i+1==roots)) continue;
+            const int end=i+1==roots ? gates.front().station+count : gates[i+1].station;
+            refine(refine,gates[i].station,end);
+        }
+        if (int(gates.size())!=roots) std::ranges::sort(gates,{},&Gate::station);
+    }
     return gates;
 }
 
@@ -1800,11 +1860,13 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // chain is in the frontier, compare the number of avoidable breaks
     // on the entire prefix, including the closing seam. All branches
     // share the original budget and retain their actual occupied cells.
-    // A shortcut can close the two sockets while going around
-    // the wrong side of a fixture. If that happens compare the
-    // contacts in traversal order. Each label continues its parent's
-    // discrete Frechet row. This only ranks the same open frontier.
-    bool track=false;
+    // On a return the two ends can be closer to each other than to the
+    // intervening bend. Even a valid first closure can then omit an entire
+    // arm. Compare contacts in traversal order from the opening, using the
+    // same discrete Frechet rows as for a rejected fixture shortcut.
+    const bool returnsOnItself=!guide.empty() && guide.front().normal && guide.back().normal &&
+        (*guide.front().normal^2)==*guide.back().normal;
+    bool track=!guide.empty() && (wholeRing || returnsOnItself);
     const auto align=[&](Prefix& p) {
         if (guide.empty() || !p.match.empty()) return;
         const auto v=InterfacePoint(p.step.next);
@@ -1929,6 +1991,11 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     if (!edit.open.exit && !ground.Contains(Across(goal).cell)) target=At(goal,GridStep(goal.facing));
                     child.bendDemand=terminal ? std::pair{child.bends,0} :
                         edit.rate.Required(child.cells+edit.rate.ends[1],child.bends,step.next,target);
+                    if (!edit.rate.AllowsTurns(child.bendDemand.first)) {
+                        trace("reject",entry,step.origin,step.shape,"bend rate on planned run");
+                        labels.pop_back();
+                        return;
+                    }
                 }
                 push({lengthSoFar+tail,faults,tail,score+8*repeat+12*excess,labels.size()-1});
             };
@@ -3841,11 +3908,76 @@ void TerrainGeneration::RecordNativeMates(MapDomain& domain,CurveId::Family fami
     domain.fixtures.CommitJoins(contacts);
 }
 
+// Preserve the through-road measurement across structural cuts. A stop
+// contributes one cell, an opposite pair of native mouths contributes the
+// strip between them. The other arms of a junction have their own runs.
+namespace
+{
+int RunCells(Point a,Point b) { return 1+std::abs(a.x-b.x)+std::abs(a.y-b.y); }
+
+BendRate ThroughRate(const PathCurve& path,const PathIncidence& graph,
+    const std::map<std::size_t,int>& paved,const MapDomain& domain)
+{
+    BendRate rate{path.Profile().cellsPerBend};
+    if (!rate.minimum) return {};
+    // A detour between aligned fixed mouths must not buy its own
+    // bends by lengthening the approved straight run.
+    if (path.Ends()[0].fixed && path.Ends()[1].fixed &&
+        path.Entry().facing==(path.Exit().facing^2)) {
+        const auto d=path.Exit().cell-path.Entry().cell,u=GridStep(path.Exit().facing);
+        if (u.x*d.y==u.y*d.x && u.x*d.x+u.y*d.y>=0 &&
+            RunCells(path.Entry().cell,path.Exit().cell)==int(path.Guide().size()))
+            rate.straightCells=int(path.Guide().size());
+    }
+    std::set<std::size_t> used{path.Id()};
+    for (int side : {0,1}) {
+        auto& balance=rate.ends[side];
+        const auto* end=&path.Ends()[side];
+        while (end->fixed) {
+            if (end->IsStop()) {
+                ++balance;
+                break;
+            }
+            const auto& mouths=end->fixed->ports;
+            const auto through=std::ranges::find_if(mouths,[&](const PathMouth& m) {
+                return m.family==end->Material() && m.seam.facing==(end->Mouth().facing^2);
+            });
+            // A side arm or an open bridge has its own end conditions.
+            if (through==mouths.end()) return {};
+            const auto peer=graph.moves.find({end->socket,std::size_t(through-mouths.begin())});
+            if (peer==graph.moves.end()) return {};
+            const auto [id,at]=peer->second;
+            if (!used.insert(id).second) return {};
+            const auto& other=graph.Section(id).ends;
+            balance+=RunCells(end->terminal,other[at].terminal);
+            end=&other[at^1];
+            if (const auto done=paved.find(id); done!=paved.end()) {
+                balance+=done->second;
+                continue;
+            }
+            // A pending straight, fixed reach earns only its direct length.
+            // Defer a run with an unknown turn or exit until that reach is
+            // paved. Its actual bends and length then replace the estimate.
+            const auto a=other[at].socket,b=end->socket;
+            const auto d=b.cell-a.cell,u=GridStep(b.facing);
+            if (!end->fixed || a.facing!=(b.facing^2) || u.x*d.y!=u.y*d.x ||
+                u.x*d.x+u.y*d.y<0 || !domain.Contains(a.cell) || !domain.Contains(b.cell)) return {};
+            balance+=RunCells(a.cell,b.cell);
+        }
+    }
+    return rate;
+}
+}
+
 std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
     const PathGraph& paths,std::vector<MapCell>& cells,std::uint32_t seed,const std::filesystem::path& stages,
     std::size_t firstSection,std::string_view stage,int strength)
 {
     const auto sections=paths.Sections().subspan(firstSection);
+    std::vector<PathSection> planned;
+    for (const auto& path : sections) if (path.Profile().cellsPerBend) planned.push_back(path.Section());
+    const PathIncidence incidence(planned);
+    std::map<std::size_t,int> balances;
     std::vector<PathSection> paved;
     paved.reserve(sections.size());
     const CurveWave wave{strength};
@@ -3972,14 +4104,7 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
             edit.excluded=exclusions;
         }
         edit.open={path.Movable(0),path.Movable(1),path.Profile().lanes,path.Profile().directions};
-        // A bridge, grade or through-junction can continue the run.
-        // Apply the component test only when both ends are known.
-        if (path.Profile().cellsPerBend && std::ranges::all_of(path.Ends(),[](const auto& end) {
-                return !end.fixed || end.IsStop();
-            })) {
-            edit.rate.minimum=path.Profile().cellsPerBend;
-            for (int i : {0,1}) edit.rate.ends[i]=path.Ends()[i].IsStop();
-        }
+        edit.rate=ThroughRate(path,incidence,balances,domain);
         // Continue the measured line through a fixed mouth, including the
         // half-cell between the terminal image and the ordinary section.
         // A long deck or a grade has its own prescribed axis.
@@ -4065,7 +4190,13 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
             const auto& tip=i ? placed.back() : placed[first];
             section.ends[i]=PathEnd::AtBoundary(domain,physical[i],rules.Shape(tip.shape),tip.origin);
         }
-        for (auto i=first; i<placed.size(); ++i) work.IndexFootprint(placed[i],i);
+        for (auto i=first; i<placed.size(); ++i) {
+            work.IndexFootprint(placed[i],i);
+            if (const int minimum=path.Profile().cellsPerBend) {
+                const auto& [a,b]=rules.Shape(placed[i].shape).ports;
+                balances[path.Id()]+=RunCells(a.cell,b.cell)-minimum*(a.facing!=(b.facing^2));
+            }
+        }
     }
     PlaceSolvedBoundaries(domain,rules,placed,fixed,cells);
     RecordNativeMates(domain,CurveId::Path,rules,placed);
@@ -4402,7 +4533,25 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
     if (paths) ReserveNativeContacts(input,rules,staged,*paths);
     const HeightField& ground=input;
     const MapDomain domain=ground;
-    const auto styles=MakePavingWaves(guides.size(),water,wave);
+    auto styles=MakePavingWaves(guides.size(),water,wave);
+    // The large turns already belong to the shared plan. Independent
+    // variation is at the scale of one native corner. Invert the profile's
+    // own linear StyleOffset law instead of sampling another random course.
+    if (ground.symmetry.Enabled()) for (std::size_t id=0;id<styles.size();++id) {
+        auto& style=styles[id];
+        const auto& source=id<guides.size() ? guides[id] : water.shores[id-guides.size()];
+        const auto& rule=ProfileFor(source).curve;
+        if (!style.strength || rule.maximumOffset<=rule.minimumOffset) continue;
+        // On a small ring a single independent offset over its whole
+        // perimeter can consume the entire face. Price that displacement
+        // against the directed area, with a native corner as upper bound.
+        const int breadth=source.closed && !source.Edges().empty()
+            ? std::abs(TwiceDirectedArea(source.Edges()))/(2*int(source.Edges().size())) : rule.cornerRoom;
+        const auto room=std::clamp(std::min(rule.cornerRoom,breadth),rule.minimumOffset,rule.maximumOffset);
+        const double limit=100.*(room-rule.minimumOffset)/(rule.maximumOffset-rule.minimumOffset);
+        style.multiplier=std::min(style.multiplier,limit/style.strength);
+        for (auto& s : style.samples) s.multiplier=std::min(s.multiplier,limit/style.strength);
+    }
     std::string failure;
     std::ofstream retryLog,timings,curveTimings;
     if (!stages.empty()) {

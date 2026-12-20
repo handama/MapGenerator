@@ -67,7 +67,8 @@ public:
         std::vector<std::size_t> label; // zero is unwalkable
         std::vector<std::pair<int,std::size_t>> flats; // representative and size
     };
-    Regions Components() const;
+    // Omitted vertices cannot serve as a bypass in the underlying land graph.
+    Regions Components(std::span<const Point> omitted={}) const;
     bool AllowsRemoval(std::span<const Point> sites) const;
     bool TryRemove(std::span<const Point> sites);
     bool TryBlock(Point at);
@@ -78,6 +79,7 @@ public:
         int length;
     };
     Trip Measure(Point first,Point last,int limit=-1);
+    std::vector<int> Distances(Point start,int unreachable) const;
     int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={},
         std::vector<int>* trace=nullptr);
 

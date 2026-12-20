@@ -25,6 +25,7 @@ namespace fs = std::filesystem;
 struct NewGenerator::GenerationOptions {
     int width=200, height=200, density=100, water=0, wave=50, connectivity=0, slopes=50, hills=0;
     std::uint32_t seed=1;
+    bool symmetry=false;
     bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false;
     fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game;
     std::vector<PathDemand> demands;
@@ -81,6 +82,10 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
         }
         if (option==L"--progress") {
             settings.progress=true;
+            continue;
+        }
+        if (option==L"--symmetry") {
+            settings.symmetry=true;
             continue;
         }
         if (option==L"--random-size") {
@@ -216,6 +221,7 @@ void Help()
               << "  [--time morning|afternoon|dusk|night]  otherwise roll independently of terrain\n"
               << "  [--veg 0..100 --surface-density 0..100 --wetness 0..100]\n"
               << "  [--ore 0..100|low|medium|high|max --tech 0|1]\n"
+              << "  [--symmetry]  seeded mirror or half-turn for two sides, rotation for three or more\n"
               << "  [--players 0..8 --start-area 400]  equal connected flat starts (minimum 36 cells)\n"
               << "  [--hills 0..100]  ordinary relief with graded roads, disabled by default\n"
               << "  [--stages <directory>] [--heightfield <width height, then x y level records>]\n"
@@ -274,6 +280,17 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         : ReadHeightField(settings.heights,importedRegions)}};
     auto& landscape=curves.terrain;
     auto& [ground,regions,contours,water,wet,relayBanks,originalBanks]=landscape;
+    if (settings.symmetry) {
+        if (!generateGuides) throw std::runtime_error("--symmetry requires generated guides, not --heightfield");
+        ground.symmetry=SelectSymmetry(ground,settings.land,settings.play.players,settings.seed);
+        const auto& group=ground.symmetry;
+        if (snapshots) {
+            std::ofstream out(settings.stages/"symmetry.tsv");
+            out<<"transform\torder\tcenter2x\tcenter2y\tplayers\tseed\n"
+               <<group.Name()<<'\t'<<group.order<<'\t'<<group.sum<<'\t'<<group.sum<<'\t'
+               <<settings.play.players<<'\t'<<settings.seed<<'\n';
+        }
+    }
     std::vector<MapCell> mapCells;
     const auto requireUnfilled=[&] {
         if (ground.HasFilledLevels() || !mapCells.empty())
@@ -287,9 +304,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (!generateGuides && settings.land!=WaterLayout::Inland)
         throw std::runtime_error("island layouts require generated region guides");
     if (settings.land==WaterLayout::Inland) {
-        water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);
-        water.settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
+        auto settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
             settings.connectivity,settings.seed);
+        water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);
+        water.startArea=settings.play.area;
+        water.settlement=std::move(settlement);
     } else water=PlanIslandSea(ground,settings.land,settings.water,settings.play.players,settings.play.area,
         settings.connectivity,settings.seed);
     water.independentCoasts=water.primary.size()>1 && settings.connectivity<WaterPlan::FullConnectivity;
@@ -468,7 +487,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     auto& path=curves.paths;
     if (!demands.empty() || automatic || settings.networkOnly) {
         path=PathGraph::Plan(ground,demands,rules.PathFixtures());
-        if (density.Highways()) path->PlanHighways(landscape,rules,density.Highways(),settings.seed,settings.stages);
+        if (density.Highways()) path->PlanHighways(landscape,rules,density.Highways(),settings.seed,settings.stages,&plan);
     }
     std::optional<TerrainPlan> support;
     PathBridges elevated;
@@ -561,6 +580,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         }
         if (snapshots && path->HasFixtures()) path->Save(levels,settings.stages,"seated-");
         phase("road-junctions");
+        if (levels.symmetry.Enabled()) plan.RebindStraightSeats(active.relief);
         pendingPassages=path->PlanAccess(active,plan,pathBridges,elevated,rules,settings.stages);
         if (!pendingPassages.empty()) phase("path-passages");
         if (path->HasNewRoutes()) {
@@ -658,6 +678,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         const auto prior=pathBridges.spans.size();
         if (density.walking && (!wet.empty() || !contours.empty()))
             path->PlanWoodBridges(landscape,plan,bridges,pathBridges,pathClearance,rules,density.walking,settings.seed,settings.stages);
+        if (ground.symmetry.Enabled() && density.Highways() && !water.primary.empty() && pathBridges.spans.size()>prior)
+            path->ServeIslandLinks(landscape,pathBridges,pathClearance,rules,density.Highways(),settings.seed);
         if (snapshots && !pathBridges.heads.empty())
             pathBridges.SaveHeads(settings.stages/"planned-heads.tsv");
         recordUnfilled("plan-wood-bridges-unfilled.state");
@@ -726,7 +748,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         SaveContours(settings.stages/"confirmed-contours.txt",contours);
         SaveRamps(settings.stages/"confirmed-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
         if (!water.junctions.empty()) SaveJunctions(settings.stages,ground,water.junctions);
-        if (!bridges.empty() || !water.junctions.empty() || ((hasDecks || !pathClearance.empty()) && !wet.empty())) {
+        if (!bridges.empty() || !water.junctions.empty() ||
+            ((hasDecks || !pathClearance.empty() || ground.symmetry.Enabled()) && !wet.empty())) {
             SaveContours(settings.stages/"confirmed-shore-guides.txt",water.shores);
             SaveWaterSurface(settings.stages/"confirmed-water.tsv",ground,wet);
             if (!bridges.empty()) SaveWaterBridges(settings.stages/"confirmed-water-bridges.tsv",bridges);
@@ -1095,6 +1118,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     progress(100);
     if (guiProtocol) std::cout<<"RESULT ok terrain="<<LayoutName(settings.land)<<' ';
     else std::cout<<"ok ";
+    if (ground.symmetry.Enabled())
+        std::cout<<"symmetry="<<ground.symmetry.Name()<<" order="<<ground.symmetry.order<<' ';
     std::cout
               << "seed=" << settings.seed << " width=" << ground.Width() << " height=" << ground.Height()
               << " contours=" << paving.contours.size() << " cliff-pieces=" << paving.placements.size()

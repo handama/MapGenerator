@@ -1365,6 +1365,9 @@ void CheckBendRate()
 {
     const BendRate rule{7};
     Check(rule.Fits(14,2) && !rule.Fits(13,2),"through length threshold");
+    const BendRate through{7,{4,2},8};
+    Check(through.AllowsTurns(2) && !through.AllowsTurns(3) && rule.AllowsTurns(3),
+        "fixed mouths must not earn bends by extending the run");
     for (int d=0;d<4;++d) {
         Section s{d};
         const auto socket=[&](int x,int y) { return CliffPort{s.At(x,y),(d+3)%4}; };

@@ -3,6 +3,17 @@
 `MapGeneratorCli.exe` writes one generated map per run. It can also render an
 existing map. The WinForms application invokes it once per map to run a batch.
 
+When the user selects the independent generator, the GUI calls
+`NewGeneratorCli.exe`. Only this executable accepts the flag `--symmetry`.
+Omitting it keeps the normal layout. The GUI remembers `[Map] Symmetry=1`
+even while the classic generator is selected and omits the flag on classic
+runs. With symmetry enabled, the independent CLI appends two fields to its
+success line. `symmetry` is `center`, `mirror-xy`, `mirror-sum`, `mirror-x`,
+`mirror-y` or `rotate`. `order` is the number of sides (2 to 8). Two sides
+use a seeded half turn or reflection. Additional sides use equally spaced
+rotations. The count follows the team assignment and can differ from the
+number of players. See [examples and validation](../NewGenerator/README.md#对称地图).
+
 ## Contents
 
 - [Command line](#command-line)

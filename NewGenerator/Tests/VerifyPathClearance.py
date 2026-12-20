@@ -129,7 +129,7 @@ def fixture_cli(args):
     # Provide only the initial water polygon. The standard CLI owns all
     # reference arcs, region queries, path decisions, edits and paving.
     main = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);'
+    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);'
     require(main.count(anchor)==1,'water source changed')
     initial = '''
     WaterBody body{};

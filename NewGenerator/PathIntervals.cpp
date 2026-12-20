@@ -161,12 +161,14 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         const int length=int(b.station-a.station)+1;
         const auto shift=b.to-a.from;
         if (length<BridgeSpan::MinimumHighLength) continue;
+        const bool straight=length==std::max(std::abs(shift.x),std::abs(shift.y));
+        const bool single=straight && length<=BridgeSpan::MaximumHighLength;
+        // Without permission to create relay land a preferred bridge has
+        // only the existing banks. Leave an oversize dry valley at grade.
         if (!NeedsElevatedSpan(path,interval) &&
-            (length!=std::max(std::abs(shift.x),std::abs(shift.y)) || !PreferBridge(interval,seed))) continue;
+            (!straight || (!single && !path.AllowsSupport()) || !PreferBridge(interval,seed))) continue;
         const CurveCut cut{int(a.station)-1,int(b.station)};
-        if (BridgeSpan::OverWater(terrain,path.Guide(),cut) &&
-            (length>BridgeSpan::MaximumHighLength || length!=std::max(std::abs(shift.x),std::abs(shift.y))
-                || hasJunction(cut))) continue;
+        if (BridgeSpan::OverWater(terrain,path.Guide(),cut) && (!single || hasJunction(cut))) continue;
         result.Set(cut,{PathRun::HighBridge,a.fromLevel});
         pending=pending.subspan(interval.size()-1);
     }

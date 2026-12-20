@@ -549,7 +549,8 @@ def verify(d, ini, tiles, artifact, *, joined=False):
     source = "roads" if (d/"roads.state").exists() else "cliffs"
     if (d/"supplement/roads.state").is_file():
         source = "supplement/roads"
-    require(actual == {p:c[:3] for p,c in final_surface(d,state(d,source)).items()}, f"{d}: wrong YRM cells")
+    structural = state(d,source)
+    require(actual == {p:c[:3] for p,c in final_surface(d,structural).items()}, f"{d}: wrong YRM cells")
     end = "bridge-condition" if (d/"bridge-condition.state").exists() else "nature"
     require(overlays == read_layers(d,end), "wrong final YRM overlay data")
     require(structural_overlays(d, overlays) == read_layers(d,source), "unaccounted bridge overlay change")
@@ -571,6 +572,11 @@ def verify(d, ini, tiles, artifact, *, joined=False):
                 continue
             a,x,y,length = map(int,v.split(","))
             plots[a].update((x,j) for j in range(y,y+length))
+    streets = ("PavedRoads","PavedRoadEnds","DirtRoadJunction","DirtRoadStraight","DirtRoadCurve")
+    roads = {i:name for name in streets for i in theater_tiles(ini,name)}
+    pavement = {0,*theater_tiles(ini,"PaveTile"),*theater_tiles(ini,"ClearToPaveLat")}
+    read = native_catalog(ini,tiles,("WaterSet",*streets))
+    road_plots = Counter()
     claimed = set()
     for r in bases:
         a,x,y = int(r["player"]),*point(r)
@@ -582,12 +588,21 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         require(len(area) == int(r["area"]) and not claimed & area and
                 all(actual[q][2] == int(r["level"]) for q in area), f"incorrect player area {a}")
         require(connected(area), f"disconnected starting area {a}")
+        for q in area:
+            tile,sub,z = structural[q][:3]
+            if not tile:
+                require(actual[q][0] in pavement, f"unbuildable starting surface {a} at {q}")
+                continue
+            require(tile in roads and actual[q] == (tile,sub,z) and q not in overlays and q not in objects,
+                    f"changed or obstructed street in starting area {a} at {q}")
+            _,land,slope = read(tile)[1][sub]
+            require(not slope and land in (0,11,12,13,14), f"non-buildable street at {q}")
+            road_plots["trail" if roads[tile].startswith("Dirt") else "highway"] += 1
         claimed.update(area)
         require(all((x+i,y+j) in area and (x+i,y+j) not in objects for i in range(-2,4) for j in range(-2,4)),
                 f"occupied start for {a}")
     verify_light_cover(d,src,ini,actual)
     facilities = verify_tech(d,src,actual,objects,overlays,claimed)
-    read = native_catalog(ini,tiles,("WaterSet","DirtRoadStraight"))
     verify_smooth_water(d,ini,actual,read)
     prior = state(d,"hills" if (d/"hills.state").is_file() else
                   "landforms" if (d/"landforms.state").is_file() else "economy")
@@ -627,7 +642,8 @@ def verify(d, ini, tiles, artifact, *, joined=False):
     require(all(int(r["value"]) == prices[r["field"]] for r in rows(d,"minerals")), "field values do not match YRM")
     require(all(int(r["steps"])>=0 for r in rows(d,"economy-access")), "inaccessible resource or tech")
     verify_access(d,ini,tiles,artifact,bases,facilities,prices,joined)
-    print(f"PASS {d} {len(bases)} players, {len(prices)} fields, {len(pillars)} pillars, {len(trees)} trees, {len(touched)} decorative frames")
+    print(f"PASS {d} {len(bases)} players, {len(prices)} fields, {len(pillars)} pillars, {len(trees)} trees, {len(touched)} decorative frames, "
+          f"{road_plots['trail']} trail and {road_plots['highway']} highway cells in starting plots")
 
 
 if __name__=="__main__":

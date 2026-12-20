@@ -3677,7 +3677,7 @@ try {
 // The production planning operations, port confirmation and all later stages
 // run unchanged. No testing switch is compiled into the distributed CLI.
 namespace NewGenerator {
-WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t)
+WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<const StartPlan::Slot>)
 {
 #if defined(FROZEN_UPPER_LAKE)
     return UpperLake(map);

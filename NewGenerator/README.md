@@ -19,6 +19,36 @@ msbuild NewGenerator/NewGenerator.vcxproj /m /p:Configuration=Release /p:Platfor
 python Tools/CheckTerrain.py Release/DryCliffsQA/dry.yrm --report Release/DryCliffsQA/audit.json
 ```
 
+## 对称地图
+
+GUI 中选择「独立生成器」，勾选「对称」。经典生成器不接收此参数。独立 CLI 使用无参数开关 `--symmetry`，默认关闭。每张图在确定尺寸、种子和玩家关系后独立选择一种变换。相同参数与种子给出相同变换，批量时可保留勾选并随机种子。已有的 `--heightfield` 输入不参与自动规划，不能与此开关同时使用。
+
+- 两方按种子随机选中心对称或轴对称。长方形支持两条屏幕中线，正方形还可以沿地图格网的 x 或 y 轴镜像。
+- 三方及以上按队伍数等角旋转。六人分三队时每次旋转 120°，六人各自作战时每次 60°。对称组队岛的奇数玩家各占一个扇区。无玩家时只做地形对称，单人使用镜像地形并只生成一个出生点。
+- 成组约束作用于岸崖、坡口通行、桥梁、出生核心、矿区和科技目标。平地公路和小路可以各走各的，也能计入出生区。走到矿区和科技建筑的路程仍可能有差别。
+- 普通输出和 GUI 的 `RESULT ok` 行在开启时提供 `symmetry` 与 `order`。`--stages` 记录 `symmetry.tsv` 和有对应桥时的 `symmetry-bridges.tsv`。三方以上内陆选位可查 `starting-access.tsv` 的候选数和实测路差。多人地图的 `symmetry-trips.tsv` 记录回读时玩家两两路程及换位结果，`-1` 表示不通。
+- 对应岸崖要保留区域归属和开口次序。贯穿中心的桥可以和自身对应，交换两个桥端。各对位置差和行程差单独报告。详见[流程手册](../docs/独立地图生成器流程手册.md#对称地形与通行)、[手工图对照及生成实测](../docs/路网与岸崖联合求解研究/27-对称关系与水陆布局.md)。
+
+以下命令复现温和内陆六人三队。另可改为 `--land archipelago --width 194 --height 184 --water 60 --cliffs 60 --connectivity 75`，检验仅同队岛屿互联。每个案例使用独立目录。
+
+```powershell
+$cli = '.\Release\NewGenerator\Win32\Release\NewGeneratorCli.exe'
+$assets = @('--ini','.\相关INI\temperatmd.ini','--tiles','..\Release\MapGenerator-master\Tile资源\温和')
+$d = '.\Release\PlayQA\three-pairs'
+New-Item -ItemType Directory -Path $d -Force | Out-Null
+& $cli @assets --symmetry --seed 42 --land inland --players 6 --start-area 400 `
+  --width 184 --height 184 --water 48 --cliffs 70 --connectivity 100 --slopes 70 `
+  --roads 70 --highways 75 --hills 30 --ore 60 --tech 1 --veg 45 --surface-density 50 `
+  --wetness 65 --out "$d\map.yrm" --stages "$d\stages"
+python -B NewGenerator/Tests/VerifyStrategicSymmetry.py
+python -B NewGenerator/Tests/VerifySymmetry.py $d --report "$d\symmetry.json"
+python -B NewGenerator/Tests/VerifyPassageRoles.py @assets $d --report "$d\passages.json"
+python -B NewGenerator/Tests/VerifyFinishing.py @assets $d
+python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
+python -B NewGenerator/Tests/VerifyAccessContinuity.py @assets $d
+python -B Tools/CheckTerrain.py "$d\map.yrm" --ini-dir .\相关INI --tile-dir $assets[3] --contour-fit --report "$d\audit.json"
+```
+
 ## 岛屿和玩法
 
 在仓库根目录的 Developer PowerShell 下使用上面的 Win32 Release 构建。示例复现七人组队岛，图幅是 164×150。旧界面用 `--user-seed` 传同一个整数。生成后把 `map.yrm` 和 `stages` 放在同一目录，保留阶段文件便于从实图独立检查。
@@ -205,7 +235,7 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 ## 从现有界面生成
 
-分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立干崖」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 控制公路和小路密度。`--players` 和 `--start-area` 参与岛屿配额、随机图幅、实际出生区和经济分配。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。
+分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立生成器」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 控制公路和小路密度。`--players` 和 `--start-area` 参与岛屿配额、随机图幅、实际出生区和经济分配。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。
 
 步骤 19 的[本机测试版](../Release/TransportStep19/MapGeneratorGUI.exe)与原 GUI 目录分开。打开后默认选中「独立干崖」，沿用原配置的随机项、批量、游戏、地编与输出路径。仅验证温和内陆。需要复现已通过的 200×200 整图时关闭随机尺寸、随机种子和密度随机，设种子 2829013388、8 玩家、悬崖 100、公路 80、小路 70、斜坡 60、水量 0、连通性 0、地形波动 50。[实际调用记录](../Release/TransportRewrite/step19/gui-smoke/gui.log)含完整参数。另有 3 组原输入规划未通过，详见[执行记录](../docs/交通系统重写执行进度.md)。
 

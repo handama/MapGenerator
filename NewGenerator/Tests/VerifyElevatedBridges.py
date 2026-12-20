@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from VerifyBoundaryFill import state
+from VerifyBoundaryFill import edge_cells, edge_vertices, state
 from VerifyDryCliffs import write_fixture, run, require, theater_tiles
 from VerifyGroundBridges import position, read_map
 from VerifyJunctions import native_catalog
@@ -85,6 +85,58 @@ def inspect_heads(args,d,roads,overlays,trail,*,count=1,spaced=False):
     return footprint
 
 
+def verify_bank_handoff(d, arc, shore, original, attached, hit, wall):
+    """A support may reshape its neighbours while keeping the signed crossing."""
+    if attached == original:
+        return []
+    old = contours(d/'before-bank-contacts.txt')[arc]
+    new = contours(d/'shore-guides.txt')[shore]
+    require(old == original and new == attached and old[:2] == new[:2] and not old[0],
+            'lost open bank during contact binding')
+    before, after = old[2], new[2]
+    edge = after[int(hit['edge'])]
+    require(edge in wall and before.count(edge) == after.count(edge) == 1 and
+            {(int(hit[s+'-x']),int(hit[s+'-y'])) for s in ('from','to')} == set(edge_cells(edge)),
+            'moved original signed water crossing')
+    # Retained edges must keep their order. Every continuous replacement
+    # must meet the occupied native face or a declared connection socket.
+    retained = set(before) & set(after)
+    require([e for e in before if e in retained] == [e for e in after if e in retained] and
+            before[0] == after[0] and before[-1] == after[-1], 'changed open bank order or ends')
+    sockets = {position(r) for r in table(d/'road-contact-space.tsv') if r['role']=='socket'}
+    busy = {p for e in wall for p in edge_cells(e)} | sockets
+    offsets = {e:i for i,e in enumerate(before) if e in retained}
+    changes = []
+    a,b = 0,0
+    for j,e in enumerate(after):
+        if e in retained:
+            i = offsets[e]
+            if i>a or j>b:
+                require(i>a and j>b and any(p in busy for u in after[b:j] for p in edge_cells(u)),
+                        'unrelated bank edit away from bridge head')
+                changes.append((before[a:i],after[b:j]))
+                for interval in (before[a-1:i+1],after[b-1:j+1]):
+                    require(all(edge_vertices(u)[1]==edge_vertices(v)[0]
+                                for u,v in zip(interval,interval[1:])), 'detached bank return')
+            a,b = i+1,j+1
+    return changes
+
+
+def bank_change(changes, point):
+    # Each pair of paths has identical endpoints. Their signed difference
+    # is closed, including on a bank that runs off the map. Cast a ray to
+    # the left and count the exact dry-to-wet crossings.
+    x,y = point
+    total = 0
+    for old,new in changes:
+        for sign,edges in ((-1,old),(1,new)):
+            for e in edges:
+                (u,v),(s,t) = edge_cells(e)
+                if v==t==y and max(u,s)<=x:
+                    total += sign*(s-u)
+    return total
+
+
 def inspect_span(args,d,roads,trail,crossing,count,*,joined_rim=None,spaced=False):
     families = ('WoodBridgeSet',) if trail else ('BridgeSet',)
     family = theater_tiles(args.ini,families[0])
@@ -104,7 +156,7 @@ def inspect_span(args,d,roads,trail,crossing,count,*,joined_rim=None,spaced=Fals
     confirmed = members('confirmed-heads.tsv')
     require(len(binding)==len(confirmed)==2,'unpaired bridge heads')
     footprint,channel = set(),set()
-    wet_heads = []
+    wet_heads,changes = [],[]
     all_owners = {position(r):r for r in table(d/'paving-owners.tsv')}
     original_shores = d/'original-shores.txt'
     before = contours(original_shores) if original_shores.exists() else {}
@@ -188,7 +240,7 @@ def inspect_span(args,d,roads,trail,crossing,count,*,joined_rim=None,spaced=Fals
                 require(sum(rim == joined_rim for rim in contours(d/'supported/original-relief.txt').values()) == 1,
                         'joined shore does not belong to one plateau')
             else:
-                require(source[arc]==before[arc-relief_count],'water cliff has no original rim')
+                changes.extend(verify_bank_handoff(d,arc,arc-relief_count,before[arc-relief_count],source[arc],hit,wall))
             dx,dy = ((b-a)//4 for a,b in zip(entry,exit))
             for x,y in ((entry[0]-dx,entry[1]-dy),(exit[0]+dx,exit[1]+dy)):
                 mate = all_owners[x,y]
@@ -249,8 +301,9 @@ def inspect_span(args,d,roads,trail,crossing,count,*,joined_rim=None,spaced=Fals
             original = {position(r):r['region'] for r in table(d/bank_stage)}
             confirmed_water = {position(r):r['region'] for r in table(d/'confirmed-water.tsv')}
             require(len(channel)==sum(2 if k in (3,6) else 7 for k in wet_heads) and
-                    all(v.get(p)==row['water'] for p in channel
-                    for v in (original,confirmed_water,filled)),'lost original native water channel')
+                    all(confirmed_water.get(p)==filled.get(p)==row['water'] and
+                        (original.get(p),bank_change(changes,p)) in ((row['water'],0),(None,1))
+                        for p in channel),'lost original or rejoined native water channel')
         verify_shore_apron(roads,filled.keys(),all_owners,shore,sand,terminals,evidence=verified_dry_contacts(d,roads))
         crossing = {r['to-owner'] for r in hits if int(r['to-owner'])}
         if not crossing and count>1:
@@ -361,7 +414,7 @@ def bad_geometry(args):
         if (name=="axis") ++test.last.y;
         if (name=="level") ++test.level;
         if (name=="direction") std::swap(test.first,test.last);
-        if (name=="channel") test.channel[0]=true;
+        if (name=="channel") test.SetHead(0,true);
 """
     at=argparse.Namespace(**(vars(args)|{'cli':instrumented_cli(args.out/'geometry-cli',args.cli,
         'Main.cpp',original[:i]+mutation+original[i:])}))
@@ -388,6 +441,17 @@ def damage_cli(args):
     return instrumented_cli(args.out/'damaged-cli',args.cli,'Main.cpp',original[:index]+edit+original[index:])
 
 
+def published_crossing(source):
+    # read_map verifies then undoes decorative wear for structural tests.
+    # A publication mutation must keep the actual, possibly worn overlay
+    # when it changes only a lane of the road underneath.
+    from VerifyFinishing import read_layers
+    cells,structural = read_map(source)
+    worn = read_layers(source,'bridge-condition')
+    require(structural.keys() <= worn.keys(),'missing overlay at bridge publication')
+    return cells,{p:worn[p] for p in structural}
+
+
 def guard_and_damage(args):
     """Mutate only the final publication. The real readback must reject it."""
     source = args.out/'road/x/19'
@@ -408,14 +472,14 @@ def guard_and_damage(args):
         require((directory/name).read_bytes()==(source/name).read_bytes(),'different guarded '+name)
     print('PASS first selection after all head stamps')
     damaged = damage_cli(args)
-    cells,overlays = read_map(source)
+    cells,overlays = published_crossing(source)
     x,y = min(overlays)
     damage_underpass(args,damaged,cmd)
     for name,at,key,value,reason in [
         ('missing-head',(x-2,y),0,0,'invalid bridge head'),
         ('head-level',(x-2,y+1),2,3,'invalid bridge head'),
-        ('damaged-deck',(x+1,y),5,2,'blocked under elevated deck'),
-        ('missing-deck',(x+1,y),4,255,'invalid bridge head'),
+        ('damaged-deck',(x+1,y),5,2,f'incomplete damaged bridge row at ({x+1},{y})'),
+        ('missing-deck',(x+1,y),4,255,f'candidate overlay mismatch at ({x+1},{y})'),
         ('third-lane',(x+3,y+1),2,1,'blocked under elevated deck'),
         ('blocked-base',(x+4,y-1),0,998,'blocked under elevated deck'),
         ('grade',(x+5,y-1),3,1,'blocked under elevated deck'),
@@ -441,7 +505,7 @@ def guard_and_damage(args):
 
 def damage_underpass(args,damaged,cmd):
     source = args.out/'under'
-    cells,overlays = read_map(source)
+    cells,overlays = published_crossing(source)
     lower = {position(r) for r in table(source/'path-owners.tsv') if r['section']=='1'}
     crossing = overlays.keys() & lower
     require(len(crossing)==3,'no occupied lower road')
@@ -544,7 +608,8 @@ def dry_insertion(args):
         require(adjacent,'no bend touches the head')
     # Rotate the input rings only. Nothing in the route or cut is specified.
     original = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf8')
-    marker = '    auto contours=sourceGuides;'
+    marker = '    contours=sourceGuides;'
+    require(original.count(marker)==1, 'missing contour assignment for closed-ring rotation')
     edit = """
     for (auto& c : contours) if (c.closed) {
         auto edges=c.Edges();
@@ -574,6 +639,11 @@ def dry_insertion(args):
                 and not (d/'planned-heads.tsv').exists() and not (d/'bridge-stamps.tsv').exists(),
                 'ignored obstruction at '+str(point))
         require(r.returncode and not (d/'map.yrm').exists(),'obstructed crossing published')
+        if key=='base':
+            require('stage=pave-roads' in r.stdout and 'excluded cell at (56,104)' in r.stdout and
+                    any(row['event']=='reject' and row['section']=='1' and
+                        row['reason']=='bend rate on planned run' for row in table(d/'native-selection.tsv')),
+                    'the rejected deck must not pay for new turns by circling the valley')
     print('PASS direct bends, wrapped arc and three independent obstruction sites')
 
 
@@ -868,23 +938,26 @@ def gorge_cli(args):
     # Only the starting relief and a single river are supplied. The public
     # junction fixture's winding river crosses a plateau from edge to edge.
     code='#define INTEGRATION_FIXTURE\n#include "Tests/JunctionContracts.cpp"\n'+code
-    code=code.replace('    auto water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);',r'''
+    anchor='water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);'
+    require(code.count(anchor)==1,'water planning stage moved')
+    code=code.replace(anchor,r'''
     std::ifstream input(settings.out.parent_path()/"river.txt");
     int direction,width;
     if (!(input>>direction>>width)) throw std::runtime_error("missing initial valley");
     auto source=CrossMapRiver(ground,direction,width);
-    WaterPlan water;
     water.target=source.area;
     if (!PlanBody(ground,water,std::move(source.regions.front()))) throw std::runtime_error("invalid source river");
+    // Only the two clipped banks have an opposite high face. The end
+    // caps of the source river close outside the playable diamond.
     for (const auto& rim : water.regions.front().rims)
-        water.sharedEdges.insert(rim.Edges().begin(),rim.Edges().end());
+        for (auto edge : rim.Edges()) if (edge.InMap(ground)) water.sharedEdges.insert(edge);
     RebuildWaterGuides(ground,water);''')
     start=code.index('    auto terraces=generateGuides ?')
     end=code.index('    record(stage,water.junctions.empty()',start)
     code=code[:start]+code[end:]
-    start=code.index('    auto regions=generateGuides ?')
+    start=code.index('    regions=generateGuides ? PlanDryGuides(')
     end=code.index('    if (snapshots && !water.islandSurvey.empty())',start)
-    source=r'''    std::vector<RegionGuide> regions{{0,0,{}}};
+    source=r'''    regions={{0,0,{}}};
     const int extent=ground.Extent();
     const auto valley=RegionInterior(water.regions.front().rims,extent);
     std::vector<RegionSpan> dry;
@@ -898,6 +971,8 @@ def gorge_cli(args):
         if (first<extent) dry.push_back({y,first,extent});
     }
     for (auto bank : OutlineRegionSpans(dry,true)) regions.push_back({0,4,{std::move(bank)}});
+    if (water.sharedEdges!=water.SharedBanks(ground,regions))
+        throw std::runtime_error("gorge source banks disagree with their opposite high faces");
 '''
     return instrumented_cli(args.out/'gorge-input',args.cli,'Main.cpp',code[:start]+source+code[end:])
 
@@ -972,6 +1047,14 @@ def main():
         if name=='beyond':
             require(not (d/'bridge-stamps.tsv').exists(),'overlong bridge registered')
             audit_passages(args,d,ends,False,2)
+            # Same two banks and seed. Allow new support, without prescribing
+            # a relay, the number of decks, the height or the intermediate cuts.
+            from VerifyHighwayRelays import audit as audit_relays
+            relay,c,r,goals=valley(args,'beyond-supported',19,**options,extra=[('allow-support',)])
+            require((relay/'initial.txt').read_bytes()==(d/'initial.txt').read_bytes() and goals==ends,
+                    'relay comparison changed the valley or endpoints')
+            check_published(args,relay,c,r)
+            audit_relays(args,relay,goals,2)
         else:
             audit(args,d,ends)
     dry_insertion(args)

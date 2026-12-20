@@ -1,0 +1,141 @@
+﻿id	title	players	kind	axis	x1	y1	x2	y2	steps	deck	piers	damage	missing	near_huts	pier_at	cut_at	status
+2	缆桩脊	2	paved-high	x	54	41	62	41	8	1	0	2	4	0		56,61	cut
+2	缆桩脊	2	paved-high	x	71	41	83	41	12	2	0	2	7	0		74,82	cut
+2	缆桩脊	2	paved-high	x	54	90	62	90	8	1	0	2	4	0		56,61	cut
+2	缆桩脊	2	paved-high	x	71	90	79	90	8	0	0	2	5	0		72,78	cut
+4	生死斗	2	paved-high	y	78	66	78	84	18	17	0	0	0	0			continuous
+4	生死斗	2	paved-high	y	78	110	78	128	18	17	0	0	0	0			continuous
+4	生死斗	2	paved-high	y	118	66	118	84	18	17	0	0	0	0			continuous
+4	生死斗	2	paved-high	y	118	110	118	128	18	17	0	0	0	0			continuous
+5	岛屿之战	2	paved-high	x	101	94	110	94	9	2	0	2	4	0		103,108	cut
+6	城市突击战	2	paved-high	y	54	34	54	41	7	6	0	0	0	0			continuous
+6	城市突击战	2	paved-high	y	54	69	54	76	7	6	0	0	0	0			continuous
+6	城市突击战	2	paved-high	x	33	55	40	55	7	6	0	0	0	0			continuous
+6	城市突击战	2	paved-high	x	68	55	75	55	7	6	0	0	0	0			continuous
+8	双峰	2	paved-high	y	81	71	81	84	13	4	0	2	6	0		74,81	cut
+8	双峰	2	paved-high	y	100	100	100	113	13	3	0	2	7	0		103,111	cut
+10	正式锦标赛地图 B	2	wood-low	x	41	89	50	89	9	3	0	5	0	2		43,44,45,46,47	cut
+10	正式锦标赛地图 B	2	wood-low	x	131	94	139	94	8	2	0	5	0	2		133,134,135,136,137	cut
+14	合则离	2	paved-high	x	86	102	105	102	19	18	0	0	0	0			continuous
+18	双子岛	2	wood-high	y	56	63	56	78	15	14	0	0	0	1			continuous
+18	双子岛	2	wood-high	y	103	82	103	96	14	13	0	0	0	0			continuous
+18	双子岛	2	wood-high	x	60	56	76	56	16	15	0	0	0	0			continuous
+18	双子岛	2	wood-high	x	82	103	94	103	12	11	0	0	0	0			continuous
+24	工业废墟	2	wood-low	y	72	146	72	153	7	6	0	0	0	1			continuous
+24	工业废墟	2	wood-low	y	112	34	112	43	9	8	0	0	0	0			continuous
+27	山谷	2	paved-high	x	77	52	85	52	8	7	0	0	0	0			continuous
+27	山谷	2	paved-high	x	81	103	93	103	12	11	0	0	0	0			continuous
+28	断流	2	paved-high	y	70	61	70	89	28	25	2	0	0	0	70,79		continuous
+28	断流	2	paved-high	x	52	46	61	46	9	8	0	0	0	0			continuous
+28	断流	2	paved-high	x	52	54	64	54	12	11	0	0	0	0			continuous
+28	断流	2	paved-high	x	75	97	81	97	6	5	0	0	0	0			continuous
+28	断流	2	paved-high	x	75	102	81	102	6	5	0	0	0	0			continuous
+29	杀手本能	3	wood-low	y	94	130	94	151	21	20	0	0	0	2			continuous
+29	杀手本能	3	wood-low	x	57	67	76	67	19	18	0	0	0	2			continuous
+29	杀手本能	3	wood-low	x	130	93	146	93	16	15	0	0	0	2			continuous
+30	峡谷战争	3	paved-high	y	78	62	78	72	10	0	0	2	7	0		63,71	cut
+30	峡谷战争	3	paved-high	y	88	93	88	103	10	0	0	2	7	0		94,102	cut
+30	峡谷战争	3	paved-high	x	102	83	112	83	10	2	0	2	5	0		105,111	cut
+31	尤里的阴谋	3	paved-high	y	111	77	111	84	7	0	0	2	4	0		78,83	cut
+31	尤里的阴谋	3	paved-high	y	135	130	135	138	8	0	0	2	5	0		131,137	cut
+31	尤里的阴谋	3	paved-high	x	78	110	85	110	7	0	0	2	4	0		79,84	cut
+32	甜甜圈	3	wood-low	y	82	41	82	50	9	8	0	0	0	1			continuous
+32	甜甜圈	3	wood-low	y	146	63	146	69	6	5	0	0	0	2			continuous
+32	甜甜圈	3	wood-low	y	169	106	169	114	8	7	0	0	0	1			continuous
+32	甜甜圈	3	wood-low	x	39	76	46	76	7	6	0	0	0	2			continuous
+32	甜甜圈	3	wood-low	x	67	154	76	154	9	8	0	0	0	1			continuous
+32	甜甜圈	3	wood-low	x	111	170	117	170	6	5	0	0	0	2			continuous
+35	暴风天	4	wood-high	x	65	71	73	71	8	7	0	0	0	0			continuous
+35	暴风天	4	wood-high	x	88	71	97	71	9	8	0	0	0	0			continuous
+35	暴风天	4	wood-high	x	65	89	73	89	8	7	0	0	0	0			continuous
+35	暴风天	4	wood-high	x	88	89	97	89	9	8	0	0	0	0			continuous
+37	失落之湖	4	wood-low	y	89	158	89	170	12	11	0	0	0	0			continuous
+37	失落之湖	4	wood-low	y	117	47	117	59	12	11	0	0	0	0			continuous
+37	失落之湖	4	wood-low	x	159	83	169	83	10	9	0	0	0	0			continuous
+37	失落之湖	4	wood-low	x	39	118	51	118	12	11	0	0	0	0			continuous
+44	悬河	4	wood-low	x	103	101	109	101	6	5	0	0	0	0			continuous
+45	收费站	4	wood-high	x	93	103	108	103	15	14	0	0	0	0			continuous
+47	猛男零号之魂	4	wood-high	y	66	103	66	110	7	6	0	0	0	0			continuous
+47	猛男零号之魂	4	wood-high	y	145	104	145	111	7	6	0	0	0	0			continuous
+47	猛男零号之魂	4	wood-high	x	105	71	111	71	6	5	0	0	0	0			continuous
+47	猛男零号之魂	4	wood-high	x	105	145	111	145	6	5	0	0	0	0			continuous
+48	钓鱼台	4	wood-high	y	120	87	120	95	8	7	0	0	0	0			continuous
+48	钓鱼台	4	wood-high	x	82	92	88	92	6	5	0	0	0	0			continuous
+48	钓鱼台	4	paved-high	y	47	66	47	77	11	10	0	0	0	0			continuous
+48	钓鱼台	4	paved-high	y	47	102	47	113	11	10	0	0	0	0			continuous
+49	高潮	4	paved-high	y	125	120	125	135	15	0	0	0	14	0			absent
+54	兄弟阋墙	8	wood-high	y	79	175	79	184	9	0	0	0	8	0			absent
+54	兄弟阋墙	8	wood-high	y	89	71	89	78	7	0	0	0	6	0			absent
+54	兄弟阋墙	8	wood-high	y	98	115	98	118	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	y	101	129	101	133	4	0	0	0	3	0			absent
+54	兄弟阋墙	8	wood-high	y	124	135	124	140	5	4	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	y	125	34	125	43	9	8	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	y	126	111	126	116	5	4	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	y	127	210	127	219	9	8	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	y	149	132	149	135	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	y	150	117	150	120	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	y	167	175	167	183	8	0	0	0	7	0			absent
+54	兄弟阋墙	8	wood-high	y	171	73	171	80	7	0	0	0	6	0			absent
+54	兄弟阋墙	8	wood-high	x	75	86	82	86	7	0	0	0	6	0			absent
+54	兄弟阋墙	8	wood-high	x	176	86	182	86	6	0	0	0	5	0			absent
+54	兄弟阋墙	8	wood-high	x	116	100	120	100	4	0	0	0	3	0			absent
+54	兄弟阋墙	8	wood-high	x	132	102	135	102	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	x	110	125	114	125	4	3	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	x	136	126	140	126	4	3	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	x	208	128	217	128	9	8	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	x	33	129	42	129	9	8	0	0	0	0			continuous
+54	兄弟阋墙	8	wood-high	x	114	150	117	150	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	x	130	150	133	150	3	0	0	0	2	0			absent
+54	兄弟阋墙	8	wood-high	x	175	168	182	168	7	0	0	0	6	0			absent
+54	兄弟阋墙	8	wood-high	x	64	169	70	169	6	0	0	0	5	0			absent
+56	上上下下	8	paved-high	y	79	63	79	71	8	7	0	0	0	0			continuous
+56	上上下下	8	paved-high	y	88	95	88	110	15	14	0	0	0	0			continuous
+56	上上下下	8	paved-high	y	97	45	97	54	9	8	0	0	0	0			continuous
+56	上上下下	8	paved-high	y	156	196	156	206	10	9	0	0	0	0			continuous
+56	上上下下	8	paved-high	y	165	142	165	155	13	12	0	0	0	0			continuous
+56	上上下下	8	paved-high	y	174	180	174	190	10	9	0	0	0	0			continuous
+56	上上下下	8	paved-high	x	102	117	114	117	12	11	0	0	0	0			continuous
+56	上上下下	8	paved-high	x	152	117	164	117	12	11	0	0	0	0			continuous
+56	上上下下	8	paved-high	x	86	135	100	135	14	13	0	0	0	0			continuous
+56	上上下下	8	paved-high	x	139	135	151	135	12	11	0	0	0	0			continuous
+57	一夫当关	8	wood-high	y	113	211	113	218	7	0	0	0	6	0			absent
+57	一夫当关	8	wood-high	y	150	38	150	44	6	0	0	0	5	0			absent
+57	一夫当关	8	wood-high	x	182	73	190	73	8	0	0	0	7	0			absent
+57	一夫当关	8	wood-high	x	71	107	76	107	5	0	0	0	4	0			absent
+57	一夫当关	8	wood-high	x	192	147	197	147	5	0	0	0	4	0			absent
+57	一夫当关	8	wood-high	x	67	178	74	178	7	0	0	0	6	0			absent
+57	一夫当关	8	paved-high	y	114	120	114	128	8	0	0	0	7	0			absent
+57	一夫当关	8	paved-high	y	114	136	114	144	8	0	0	0	7	0			absent
+57	一夫当关	8	paved-high	y	142	119	142	126	7	0	0	0	6	0			absent
+57	一夫当关	8	paved-high	y	142	134	142	141	7	0	0	0	6	0			absent
+59	激流勇进	8	wood-low	y	73	82	73	88	6	5	0	0	0	2			continuous
+59	激流勇进	8	wood-low	y	144	155	144	163	8	7	0	0	0	2			continuous
+59	激流勇进	8	wood-low	x	84	70	90	70	6	5	0	0	0	2			continuous
+59	激流勇进	8	wood-low	x	154	150	162	150	8	7	0	0	0	2			continuous
+59	激流勇进	8	wood-high	y	33	121	33	134	13	12	0	0	0	0			continuous
+59	激流勇进	8	wood-high	y	109	98	109	103	5	4	0	0	0	0			continuous
+59	激流勇进	8	wood-high	x	125	35	137	35	12	11	0	0	0	0			continuous
+59	激流勇进	8	wood-high	x	98	108	103	108	5	4	0	0	0	0			continuous
+61	狭路相逢	8	wood-high	y	106	44	106	58	14	0	0	0	13	0			absent
+61	狭路相逢	8	wood-high	y	117	201	117	215	14	0	0	0	13	0			absent
+61	狭路相逢	8	wood-high	y	150	45	150	57	12	0	0	0	11	0			absent
+61	狭路相逢	8	wood-high	y	159	200	159	212	12	0	0	0	11	0			absent
+61	狭路相逢	8	wood-high	x	48	103	60	103	12	0	0	0	11	0			absent
+61	狭路相逢	8	wood-high	x	209	116	218	116	9	0	0	0	8	0			absent
+61	狭路相逢	8	wood-high	x	50	147	63	147	13	0	0	0	12	0			absent
+61	狭路相逢	8	wood-high	x	205	154	217	154	12	0	0	0	11	0			absent
+63	硅谷落日	8	paved-high	x	62	88	75	88	13	12	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	83	88	97	88	14	13	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	138	88	153	88	15	14	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	166	88	175	88	9	8	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	74	164	84	164	10	9	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	98	164	108	164	10	9	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	147	164	154	164	7	6	0	0	0	0			continuous
+63	硅谷落日	8	paved-high	x	164	164	177	164	13	12	0	0	0	0			continuous
+64	绿岛蓝洞	8	wood-high	y	180	120	180	128	8	7	0	0	0	0			continuous
+64	绿岛蓝洞	8	wood-high	x	56	104	69	104	13	12	0	0	0	0			continuous
+64	绿岛蓝洞	8	wood-high	x	51	138	64	138	13	12	0	0	0	0			continuous
+65	跨海大桥	8	paved-high	x	97	101	157	101	60	49	10	0	0	0	98,99,100,112,124,140,153,154,155,156		continuous
+65	跨海大桥	8	paved-high	x	80	169	122	169	42	36	5	0	0	0	81,82,83,95,110		continuous
+65	跨海大桥	8	paved-high	x	134	169	186	169	52	48	3	0	0	0	145,158,173		continuous
+66	对战图1	8	wood-high	x	131	124	135	124	4	3	0	0	0	0			continuous

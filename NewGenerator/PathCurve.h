@@ -269,13 +269,15 @@ public:
     void PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,const std::set<Point>& clearance,const CliffRules& rules,int density,std::uint32_t seed,
         const std::filesystem::path& directory);
+    void ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::set<Point>& clearance,
+        const CliffRules& rules,int density,std::uint32_t seed);
     void PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules,int density,int wave,std::uint32_t seed,
         const std::filesystem::path& directory);
     bool CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
         std::span<const PathFixture> fixtures) const;
     void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
-        const std::filesystem::path& directory);
+        const std::filesystem::path& directory,RampPlan* plan=nullptr);
     static PathMaterials Materials(std::span<const PathDemand> demands);
     static PathGraph Plan(const HeightField& domain,std::span<const PathDemand> demands,
         std::span<const PathFixture> terminals);
@@ -422,6 +424,8 @@ private:
     void SeparateAtWater(std::size_t route,Point at,const HeightField& domain,
         const CurveRegionValues& wet,const CliffRules& rules,std::ofstream& log);
     // Elevation changes are keyed by the original route and station.
+    // (grade origin, outward) -> first companion on the working ramp plan.
+    std::map<std::pair<Point,int>,std::size_t> gradePeers_;
     std::map<std::pair<std::size_t,std::size_t>,int> grades_;
     void ReadPlanes(const PathCurve& line,const HeightField& domain,const CurveRegionValues& wet,
         std::span<const Contour> rims,const std::set<Point>& axis);

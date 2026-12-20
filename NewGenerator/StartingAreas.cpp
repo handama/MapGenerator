@@ -1,4 +1,5 @@
 #include "Gameplay.h"
+#include "GameplaySymmetry.h"
 #include "BankLinks.h"
 #include "../MapGenerator/MapGenConnectionAudit.h"
 
@@ -40,7 +41,7 @@ struct Base {
 // in need. No core is transferable and every donor must stay connected.
 struct PlotGrowth {
     const MapDomain& domain;
-    std::span<const int> level;
+    std::span<int> level;
     std::span<const std::uint8_t> hidden;
     std::span<int> owner;
     std::vector<Base>& bases;
@@ -89,7 +90,8 @@ struct PlotGrowth {
         while (!queue.empty()) {
             const auto p=queue.top().cell;
             queue.pop();
-            if (Owner(p)==-1 && std::ranges::any_of(Direction,[&](Point d){return Owner(p+d)==start;})) {
+            if (Owner(p)==-1 && level[domain.Index(p)]>=0 &&
+                std::ranges::any_of(Direction,[&](Point d){return Owner(p+d)==start;})) {
                 Take(start,p);
                 return true;
             }
@@ -142,14 +144,14 @@ struct PlotGrowth {
 
     // Exterior capacity can truncate every plot at a common area. Rebuild
     // the connected prefix order for donors on their final membership.
-    void OrderDonor(int a)
+    void OrderDonor(int a,bool trim=false)
     {
         auto& plot=bases[a];
-        if (!plot.transfers) return;
+        if (!plot.transfers && !trim) return;
         constexpr int core=MapGenControls::MinimumStartingArea;
-        const auto count=plot.area.size();
-        for (auto p : std::span(plot.area).subspan(core)) owner[domain.Index(p)]=-2;
-        plot.area.resize(core);
+        auto prior=std::move(plot.area);
+        plot.area.assign(prior.begin(),prior.begin()+core);
+        for (auto p : std::span(prior).subspan(core)) if (Owner(p)==a) owner[domain.Index(p)]=-2;
         decltype(plot.next) next;
         for (std::size_t i=0;i<plot.area.size();++i) {
             for (auto d : Direction) {
@@ -164,7 +166,33 @@ struct PlotGrowth {
             owner[domain.Index(p)]=a;
             plot.area.push_back(p);
         }
-        if (plot.area.size()!=count) throw std::logic_error("disconnected starting plot after boundary transfer");
+        if (plot.area.size()==prior.size()) return;
+        if (!trim) throw std::logic_error("disconnected starting plot after boundary transfer");
+        for (auto p : prior) if (Owner(p)==-2) owner[domain.Index(p)]=-1;
+    }
+
+    // An exterior orbit may intersect just a few fringes of large plots.
+    // Keep their connected portions, then fill the vacated seats from the
+    // same frontiers. Only exhaustion of a shelf reduces the common area.
+    int MakeRoom(std::span<const Point> exterior,int limit)
+    {
+        std::vector<bool> changed(bases.size());
+        for (auto p : exterior) {
+            const auto i=domain.Index(p);
+            level[i]=-1;
+            if (owner[i]<0) continue;
+            changed[owner[i]]=true;
+            owner[i]=-1;
+        }
+        if (std::ranges::none_of(changed,[](bool b){return b;})) return limit;
+        for (int a=0;a<int(bases.size());++a) if (changed[a]) OrderDonor(a,true);
+        for (;;) {
+            const auto least=std::ranges::min_element(bases,{},[](const Base& b){return b.area.size();});
+            if (int(least->area.size())>=limit) break;
+            if (!Extend(int(least-bases.begin()))) { limit=int(least->area.size()); break; }
+        }
+        for (int a=0;a<int(bases.size());++a) OrderDonor(a);
+        return limit;
     }
 };
 
@@ -265,38 +293,218 @@ std::vector<int> AssignLandings(const StartPlan& layout,std::span<const int> req
     return {result.begin(),result.begin()+required.size()};
 }
 
+
+// Compare the choices that an orbit of proposed homes would give its
+// occupants. Bridge lanes form a separator between primary islands.
+// For homes on different islands any walk uses one of these edges, so
+// min(d(a,u) + span + d(v,b)) is the network distance, even if the
+// shortest route uses a second bridge. Keep the actual walk graph free.
+class StartingAccess {
+    using Cost=std::vector<int>;
+    static constexpr int NoRoute=std::numeric_limits<int>::max()/4;
+    struct Lane { Cost first,last; int length; };
+    std::vector<Lane> lanes;
+    std::map<std::size_t,std::vector<Cost>> groups;
+    LocalWalkGraph& graph;
+    std::vector<int> index;
+
+    Cost Distances(Point origin) const
+    {
+        const auto d=graph.Distances(origin,NoRoute);
+        Cost compressed;
+        for (std::size_t i=0;i<index.size();++i) if (index[i]>=0) compressed.push_back(d[i]);
+        return compressed;
+    }
+    int Route(int a,int b) const
+    {
+        int best=NoRoute;
+        for (const auto& lane : lanes) {
+            const auto& u=lane.first;
+            const auto& v=lane.last;
+            best=std::min({best,u[a]+lane.length+v[b],v[a]+lane.length+u[b]});
+        }
+        return best;
+    }
+
+    using Markers=std::vector<Cost>;
+    std::vector<Markers> earlier;
+    Markers pivots;
+    Markers Label(std::span<const Point> seats) const
+    {
+        Markers markers;
+        for (const auto p : seats) markers.push_back(Distances(p));
+        return markers;
+    }
+
+public:
+    void Remember(std::span<const Point> seats)
+    {
+        earlier.push_back(Label(seats));
+    }
+
+    void Begin(std::span<const Point> initial)
+    {
+        // Use an actual orbit of feasible homes for distance bounds.
+        // On separate land masses the bridge labels already suffice.
+        if (initial.size()>2 && lanes.empty()) pivots=Label(initial);
+    }
+
+    // All new trips to the same member of another team are one orbit.
+    // Separate friendly visits from encounters with successive rivals.
+    int EarlierTrips(std::span<const Point> seats) const
+    {
+        const int n=int(seats.size());
+        int worst=0;
+        for (const auto& group : earlier) for (int step=0;step<n;++step) {
+            int lo=NoRoute,hi=0;
+            for (int i=0;i<n;++i) {
+                const int d=group[(i+step)%n][index[graph.Index(seats[i])]];
+                lo=std::min(lo,d);
+                hi=std::max(hi,d);
+            }
+            worst=std::max(worst,hi-lo);
+        }
+        return worst;
+    }
+
+    // For every pivot z, |d(a,z)-d(b,z)| <= d(a,b) <= d(a,z)+d(b,z).
+    // The farthest lower bound minus the nearest upper bound is a
+    // lower bound for the spread of the entire orbit. Only discard
+    // a candidate if even this optimistic rank cannot win.
+    int InlandTrips(std::span<const Point> seats,bool exact) const
+    {
+        if (pivots.empty()) return 0;
+        const int n=int(seats.size());
+        int worst=0;
+        for (int step=1;step<=n/2;++step) {
+            int minUpper=NoRoute,maxLower=0;
+            for (int i=0;i<(step*2==n ? step : n);++i) {
+                const auto p=seats[i],q=seats[(i+step)%n];
+                int lo=0,hi=NoRoute;
+                if (exact) {
+                    const auto d=graph.Measure(p,q);
+                    lo=hi=d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+                } else {
+                    const auto a=index[graph.Index(p)],b=index[graph.Index(q)];
+                    for (const auto& row : pivots) {
+                        if ((row[a]==NoRoute)!=(row[b]==NoRoute)) { lo=NoRoute; break; }
+                        if (row[a]==NoRoute) continue;
+                        lo=std::max(lo,std::abs(row[a]-row[b]));
+                        hi=std::min(hi,row[a]+row[b]);
+                    }
+                }
+                minUpper=std::min(minUpper,hi);
+                maxLower=std::max(maxLower,lo);
+            }
+            worst=std::max(worst,maxLower-minUpper);
+        }
+        return worst;
+    }
+
+    StartingAccess(LocalWalkGraph& travel,const PathBridges& links,std::span<const Point> possible,
+        const PlayerOrbits& players,bool islands) : graph(travel)
+    {
+        if (players.order==1) return;
+        index.assign(travel.Size(),-1);
+        for (auto p : possible) index[graph.Index(p)]=0;
+        int n=0;
+        for (auto& i : index) if (i==0) i=n++;
+        for (const auto& link : links.spans) {
+            const auto& s=link.span;
+            if (!link.symmetryGroup || s.exitSide>=0 || s.scenic) continue;
+            auto& distance=groups[link.symmetryGroup].emplace_back(n,NoRoute);
+            for (int lane=-1;lane<=1;++lane) {
+                auto a=Distances(s.At(-1,lane)),b=Distances(s.At(s.Length()+1,lane));
+                for (int i=0;i<n;++i) distance[i]=std::min({distance[i],a[i],b[i]});
+                if (islands) lanes.push_back({std::move(a),std::move(b),s.Length()+2});
+            }
+        }
+    }
+
+    // Compare access to the nearest, second and subsequent alternative
+    // in each group. A two-player swap has only one mutual trip, but its
+    // two approaches to a shared crossing need not be equally long.
+    int Disparity(std::span<const Point> seats) const
+    {
+        if (groups.empty()) return 0;
+        const int n=int(seats.size());
+        std::array<int,Landing::MaxPlayers> id{};
+        for (int i=0;i<n;++i) id[i]=index[graph.Index(seats[i])];
+        int worst=0;
+        for (const auto& [group,portals] : groups) {
+            std::vector<int> lo(portals.size(),NoRoute),hi(portals.size()),rank(portals.size());
+            for (int i=0;i<n;++i) {
+                for (std::size_t j=0;j<portals.size();++j) rank[j]=portals[j][id[i]];
+                std::ranges::sort(rank);
+                for (std::size_t j=0;j<rank.size();++j) {
+                    lo[j]=std::min(lo[j],rank[j]);
+                    hi[j]=std::max(hi[j],rank[j]);
+                }
+            }
+            for (std::size_t j=0;j<lo.size();++j) worst=std::max(worst,hi[j]-lo[j]);
+        }
+        for (int step=1;step<=n/2 && !lanes.empty();++step) {
+            int lo=NoRoute,hi=0;
+            for (int i=0;i<n;++i) {
+                const int length=Route(id[i],id[(i+step)%n]);
+                lo=std::min(lo,length);
+                hi=std::max(hi,length);
+            }
+            worst=std::max(worst,hi-lo);
+        }
+        return worst;
+    }
+};
+
 // Terrain can force a planned centre onto the other side of a region.
 // Solve the complete assignment on the actual centres, forbidding each
 // incompatible island or walk component. With eight players there are at
 // most 256 subsets. Nothing changes a contour, a core, or a required link.
-void MatchTargets(const StartPlan& layout,std::vector<Base>& bases,std::span<const int> required)
+void MatchTargets(const StartPlan& layout,std::vector<Base>& bases,std::span<const int> required,
+    PlayerOrbits players,const MapSymmetry& action)
 {
-    const int count=int(bases.size());
+    // Permute corresponding slots together. A cyclic shift is legal only
+    // if projecting directly from its new representative gives every seat
+    // back exactly. Oblique rotations can lose a cell on a second rounding.
+    const int count=players.members;
     const unsigned full=(1u<<count)-1;
     const auto infinity=std::numeric_limits<int>::max();
-    std::vector<int> cost(full+1,infinity),last(full+1,-1);
+    std::vector<int> cost(full+1,infinity),last(full+1,-1),shift(full+1);
     cost[0]=0;
     for (unsigned used=0;used<full;++used) {
         if (cost[used]==infinity) continue;
         const int player=std::popcount(used);
-        const auto& request=layout.slots[player];
         for (unsigned bits=full^used;bits;bits&=bits-1) {
             const int b=std::countr_zero(bits);
-            if (request.island!=layout.slots[b].island || (required[player] && required[player]!=bases[b].region))
-                continue;
             const auto next=used|(1u<<b);
-            const int value=cost[used]+Squared(bases[b].center-request.target);
-            if (value<cost[next]) { cost[next]=value; last[next]=b; }
+            for (int turn=0;turn<players.order;++turn) {
+                const auto first=bases[players.Slot(b,turn)].center;
+                int value=cost[used];
+                for (int k=0;k<players.order;++k) {
+                    const int a=players.Slot(player,k),seat=players.Slot(b,(k+turn)%players.order);
+                    const auto& request=layout.slots[a];
+                    if (request.island!=layout.slots[seat].island || (required[a] && required[a]!=bases[seat].region) ||
+                        (turn && action.Plot(first,k)!=bases[seat].center)) {
+                        value=infinity;
+                        break;
+                    }
+                    value+=Squared(bases[seat].center-request.target);
+                }
+                if (value<cost[next]) { cost[next]=value; last[next]=b; shift[next]=turn; }
+            }
         }
     }
     if (last[full]<0) throw std::logic_error("lost initial player assignment");
     auto original=std::move(bases);
-    bases.resize(count);
+    bases.resize(original.size());
     unsigned mask=full;
     for (int player=count-1;player>=0;--player) {
         const auto b=last[mask];
-        bases[player]=std::move(original[b]);
-        bases[player].group=layout.slots[player].team;
+        for (int k=0;k<players.order;++k) {
+            const int a=players.Slot(player,k);
+            bases[a]=std::move(original[players.Slot(b,(k+shift[mask])%players.order)]);
+            bases[a].group=layout.slots[a].team;
+        }
         mask^=1u<<b;
     }
 }
@@ -344,7 +552,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     for (const auto& island : hydrology.primary)
         sources.push_back({int(sources.size()+1),island.rims});
     const CurveRegionValues origin(domain.Extent(),sources);
-    const auto regions=Walking().Components();
+    auto walk=Walking();
+    const auto regions=walk.Components();
     const auto lowest=Lowest(regions,walkable);
     const auto banks=BankNetwork::Survey(domain,hydrology,[&](Point p) {
         const auto i=domain.Index(p);
@@ -371,7 +580,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         bottom=std::min(bottom,z);
         // Require a visible 6x6 core, while capacity counts the entire
         // connected buildable shelf. A cliff may hide its outer fringe.
-        if (FreeFlat(p,z) && domain.InsideLocalSize(p,z)) {
+        if ((FreeFlat(p,z) || (startingRoad[i] && cells[i].elevation==z)) && domain.InsideLocalSize(p,z)) {
             floor[i]=z;
             hidden[i]=!Visible(p,z);
         }
@@ -423,7 +632,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             if (const auto q=p+Point{x,y};level(q)!=floor[i] || hidden[domain.Index(q)]) { clear=false; break; }
         if (clear) possible.push_back(p);
     }
-    std::vector<Base> bases;
+    const PlayerOrbits formation(domain,count);
+    std::vector<Base> bases(count);
     std::vector<int> used(room.size());
     // Compare a player's final plot with the capacity of its connected
     // buildable shelf, and with all the other eligible shelves on the island.
@@ -436,18 +646,113 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     PlotGrowth plots{domain,floor,hidden,owner,bases,{}};
     std::vector<int> groups;
     for (int a=0;a<count;++a) groups.push_back(layout.RequiredGroup(a,!hydrology.regions.empty()));
-    std::map<int,Landing> landings;
-    for (auto p : possible) {
-        const auto i=domain.Index(p);
-        const auto id=static_cast<int>(regions.label[i]);
-        if (main && std::size_t(id)!=main) continue;
-        for (int a=0;a<count;++a) {
-            const auto& slot=layout.slots[a];
-            if (!groups[a] || (slot.island && origin[i]!=slot.island)) continue;
-            landings[id].Consider(a,room[piece[i]],Squared(p-slot.target));
+    using Seats=std::array<Point,Landing::MaxPlayers>;
+    std::vector<Seats> together;
+    std::vector<int> common;
+    std::vector<int> assignment(count);
+    if (formation.order==1) {
+        std::map<int,Landing> landings;
+        for (auto p : possible) {
+            const auto i=domain.Index(p);
+            const auto id=static_cast<int>(regions.label[i]);
+            if (main && std::size_t(id)!=main) continue;
+            for (int a=0;a<count;++a) {
+                const auto& slot=layout.slots[a];
+                if (!groups[a] || (slot.island && origin[i]!=slot.island)) continue;
+                landings[id].Consider(a,room[piece[i]],Squared(p-slot.target));
+            }
+        }
+        assignment=AssignLandings(layout,groups,landings,capacity,principal,envelope);
+    } else {
+        // A candidate is a complete set of visible 6x6 cores. Component
+        // choices on different teams are correlated: price the entire tuple
+        // before assigning any team to a particular walk component.
+        std::vector<bool> eligible(floor.size());
+        for (auto p : possible) eligible[domain.Index(p)]=true;
+        using Components=std::array<int,Landing::MaxPlayers>;
+        std::map<Components,Landing> combinations;
+        for (auto p : possible) {
+            Seats seats{};
+            Components ids{};
+            bool valid=true;
+            for (int k=0;k<formation.order && valid;++k) {
+                const auto q=seats[k]=domain.symmetry.Plot(p,k);
+                if (!domain.Contains(q)) { valid=false; break; }
+                const auto j=domain.Index(q);
+                if (!eligible[j] || floor[j]!=level(p) || (main && main!=regions.label[j])) { valid=false; break; }
+                const int group=groups[formation.Slot(0,k)];
+                ids[k]=group ? int(regions.label[j]) : 0;
+                for (int b=0;b<k;++b) {
+                    const auto d=q-seats[b];
+                    if (std::max(std::abs(d.x),std::abs(d.y))<6 ||
+                        (group==groups[formation.Slot(0,b)] && ids[k]!=ids[b])) valid=false;
+                }
+            }
+            if (!valid) continue;
+            auto& sites=combinations[ids];
+            for (int m=0;m<formation.members;++m) {
+                int roomPerPlayer=envelope,cost=0;
+                for (int k=0;k<formation.order;++k) {
+                    const auto& slot=layout.slots[formation.Slot(m,k)];
+                    const auto i=domain.Index(seats[k]);
+                    if (slot.island && origin[i]!=slot.island) { roomPerPlayer=0; break; }
+                    roomPerPlayer=std::min(roomPerPlayer,room[piece[i]]);
+                    cost+=Squared(seats[k]-slot.target);
+                }
+                if (roomPerPlayer) sites.Consider(m,roomPerPlayer,cost);
+            }
+            together.push_back(seats);
+        }
+        std::optional<std::tuple<int,int,int>> best;
+        for (const auto& [ids,sites] : combinations) {
+            int roomPerPlayer=envelope,other=0,cost=0;
+            for (int m=0;m<formation.members;++m) {
+                roomPerPlayer=std::min(roomPerPlayer,sites.room[m]);
+                cost+=sites.loss[m];
+            }
+            for (int k=0;k<formation.order;++k) if (const int id=ids[k]) {
+                const int people=int(std::ranges::count(ids,id))*formation.members;
+                roomPerPlayer=std::min(roomPerPlayer,capacity[id]/people);
+                for (int m=0;m<formation.members;++m) {
+                    const int island=layout.slots[formation.Slot(m,k)].island;
+                    other+=island && principal[island-1]!=std::size_t(id);
+                }
+            }
+            const auto rank=std::tuple{roomPerPlayer,-other,-cost};
+            if (roomPerPlayer<minimum || (best && *best>=rank)) continue;
+            best=rank;
+            for (int a=0;a<count;++a) assignment[a]=ids[a/formation.members];
+        }
+        if (!best) throw std::runtime_error("no common walk components for symmetric 6x6 cores, eligible centers="+
+            std::to_string(possible.size())+" complete groups="+std::to_string(together.size()));
+
+        // Individual growth disks can be large on opposite sides of their
+        // respective cores. A common mineral centre needs a visible cell on
+        // every one of those same shelves after turning about the map centre.
+        if (options.ore) {
+            std::map<Components,std::vector<Point>> shelves;
+            for (const auto& seats : together) {
+                Components ids{};
+                for (int k=0;k<formation.order;++k) ids[k]=piece[domain.Index(seats[k])];
+                shelves.try_emplace(ids);
+            }
+            Each([&](Point p,std::size_t i) {
+                if (floor[i]<0 || hidden[i] || startingRoad[i]) return;
+                Components ids{piece[i]};
+                for (int k=1;k<formation.order;++k) {
+                    const auto q=domain.symmetry.Map(p,k);
+                    if (!domain.Contains(q)) return;
+                    const auto j=domain.Index(q);
+                    if (floor[j]!=floor[i] || hidden[j] || startingRoad[j]) return;
+                    ids[k]=piece[j];
+                }
+                if (auto it=shelves.find(ids);it!=shelves.end()) it->second.push_back(p);
+            });
+            common.resize(cells.size());
+            for (const auto& [ids,group] : shelves) if (!group.empty())
+                MeasureShelf(domain,group,targetClearance,common);
         }
     }
-    const auto assignment=AssignLandings(layout,groups,landings,capacity,principal,envelope);
     // A two-sided formation has a preferred half-plane even if a
     // plateau displaces the first player. Compare group centroids in
     // integer coordinates, leaving component and space constraints first.
@@ -455,62 +760,116 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     std::array<Point,2> goals{};
     if (halves) for (const auto& slot : layout.slots)
         goals.at(slot.team-1)=goals.at(slot.team-1)+slot.target;
+    std::vector<int> reach(count,1),remaining(count,1);
     for (int a=0;a<count;++a) {
         const auto& place=layout.slots[a];
         const int source=place.island,team=place.team,required=assignment[a];
-        int reach=1;
         if (required) for (int b=0;b<count;++b)
-            if (a!=b && assignment[b]==required && layout.slots[b].island==source) ++reach;
-        const auto target=place.target;
-        const auto remaining=team && !separate ? int(std::ranges::count_if(std::span(layout.slots).subspan(a),
-            [&](const auto& slot){return slot.team==team;})) : 1;
-        std::tuple<bool,int,int,int,bool,int,int,std::uint32_t> best;
-        std::optional<Point> choice;
-        for (const auto p : possible) {
-            const auto i=domain.Index(p);
-            const int id=static_cast<int>(regions.label[i]);
-            if ((source && origin[i]!=source) || (required && id!=required)) continue;
-            const int available=room[piece[i]]/(used[piece[i]]+1);
-            if (available<minimum) continue;
-            int separation=side*side;
-            for (const auto& b : bases) {
-                const auto delta=b.center-p;
-                if (std::max(std::abs(delta.x),std::abs(delta.y))<6) { separation=0; break; }
-                separation=std::min(separation,Squared(delta));
-            }
-            if (!separation) continue;
-            const int headroom=std::min({envelope,available,capacity[id]/reach});
-            const int radius=std::min(targetClearance,clearance[i]);
-            const int spacing=std::min(separation,4*targetClearance*targetClearance);
-            const bool served=separate && connectivity>=WaterPlan::FullConnectivity &&
-                principal[source-1]==regions.label[i];
-            // A named coast already carries the spatial relationship:
-            // use its best clear landing. On unrestricted land account
-            // for the rest of a team before choosing the first centre.
-            const int support=std::min(demand,room[piece[i]]/(used[piece[i]]+remaining));
-            const int loss=std::max(0,headroom-nearby[i]);
-            const int shortfall=targetClearance-radius;
-            int cost=Squared(p-target)+loss+shortfall*shortfall;
-            if (!separate && team) for (int k=0;k<a;++k) if (bases[k].group==team) {
-                // A team's formation can translate to a nearby plateau,
-                // while the relative displacement of its members matters.
-                cost+=Squared((p-bases[k].center)-(target-layout.slots[k].target));
-            }
-            const Point scaled{p.x*(count/2),p.y*(count/2)};
-            const bool own=!halves || Squared(scaled-goals[team-1])<=Squared(scaled-goals[2-team]);
-            const auto rank=std::tuple{served,headroom,spacing,support,own,separate ? radius : -cost,
-                separate ? -cost : radius,CoordinateHash(p.x,p.y,seed)};
-            if (!choice || rank>best) { choice=p; best=rank; }
-        }
-        if (!choice) throw std::runtime_error("no connected buildable 6x6 core for player "+std::to_string(a+1)+
-            ", eligible centers="+std::to_string(possible.size())+" required component="+std::to_string(required));
-        const auto p=*choice;
-        const auto i=domain.Index(p);
-        ++used[piece[i]];
-        bases.push_back({p,team,static_cast<int>(regions.label[i]),{},{}});
-        for (int y=-2;y<=3;++y) for (int x=-2;x<=3;++x) plots.Take(a,p+Point{x,y});
+            if (a!=b && assignment[b]==required && layout.slots[b].island==source) ++reach[a];
+        if (team && !separate) remaining[a]=int(std::ranges::count_if(std::span(layout.slots).subspan(a),
+            [&](const auto& slot){return slot.team==team;}));
     }
-    MatchTargets(layout,bases,assignment);
+    StartingAccess access(walk,bridges,possible,formation,separate);
+    std::ofstream audit;
+    if (!stages.empty() && !separate && formation.order>2) {
+        audit.open(stages/"starting-access.tsv");
+        audit<<"member\tcandidates\tbounded\tmeasured\tinitial-spread\tchosen-spread\n";
+    }
+    for (int m=0;m<formation.members;++m) {
+        using Rank=std::tuple<bool,int,int,int,bool,std::int64_t,std::int64_t,std::uint32_t>;
+        struct Offer { Rank rank; Seats positions; std::int64_t spread; };
+        std::vector<Offer> offers;
+        Rank best;
+        std::optional<Seats> choice;
+        const auto consider=[&](const Seats& seats) {
+            bool served=separate && connectivity>=WaterPlan::FullConnectivity,own=true;
+            int roomPerPlayer=envelope,separation=side*side,support=demand,radius=targetClearance,cost=0;
+            for (int k=0;k<formation.order;++k) {
+                const int a=formation.Slot(m,k);
+                const auto& slot=layout.slots[a];
+                const auto p=seats[k];
+                const auto i=domain.Index(p);
+                const int id=static_cast<int>(regions.label[i]);
+                if ((slot.island && origin[i]!=slot.island) || (assignment[a] && id!=assignment[a])) return;
+                int onShelf=used[piece[i]];
+                for (int j=0;j<formation.order;++j) {
+                    onShelf+=piece[domain.Index(seats[j])]==piece[i];
+                    if (j<k) separation=std::min(separation,Squared(p-seats[j]));
+                }
+                const int available=room[piece[i]]/onShelf;
+                if (available<minimum) return;
+                const int headroom=std::min({envelope,available,capacity[id]/reach[a]});
+                const int clear=std::min(targetClearance,clearance[i]);
+                roomPerPlayer=std::min(roomPerPlayer,headroom);
+                radius=std::min(radius,clear);
+                served=served && slot.island && principal[slot.island-1]==regions.label[i];
+                support=std::min(support,room[piece[i]]/(onShelf+remaining[a]-1));
+                // A narrow neck can connect a core to a large but distant
+                // shelf. Corresponding plots need room beside every core.
+                if (formation.order>1) support=std::min(support,nearby[i]);
+                const int loss=std::max(0,headroom-nearby[i]),shortfall=targetClearance-clear;
+                int displacement=Squared(p-slot.target)+loss+shortfall*shortfall;
+                for (int b=0;b<count;++b) if (!bases[b].area.empty()) {
+                    const auto delta=p-bases[b].center;
+                    if (std::max(std::abs(delta.x),std::abs(delta.y))<6) return;
+                    separation=std::min(separation,Squared(delta));
+                    if (!separate && slot.team && bases[b].group==slot.team)
+                        displacement+=Squared(delta-(slot.target-layout.slots[b].target));
+                }
+                cost=std::max(cost,displacement);
+                const Point scaled{p.x*(count/2),p.y*(count/2)};
+                if (halves && Squared(scaled-goals[slot.team-1])>Squared(scaled-goals[2-slot.team])) own=false;
+            }
+            const int spacing=std::min(separation,4*targetClearance*targetClearance);
+            if (!common.empty()) support=std::min(support,common[domain.Index(seats.front())]);
+            const auto group=std::span(seats).first(formation.order);
+            const std::int64_t spread=std::max(access.Disparity(group),access.EarlierTrips(group));
+            const auto loss=cost+spread*spread;
+            const Rank rank{served,roomPerPlayer,spacing,support,own,separate ? radius : -loss,
+                separate ? -loss : radius,CoordinateHash(seats[0].x,seats[0].y,seed)};
+            if (!separate && formation.order>2) offers.push_back({rank,seats,spread});
+            else if (!choice || rank>best) { choice=seats; best=rank; }
+        };
+        if (formation.order==1) for (auto p : possible) consider(Seats{p});
+        else for (const auto& seats : together) consider(seats);
+
+        if (!offers.empty()) {
+            std::ranges::stable_sort(offers,std::greater{},&Offer::rank);
+            const auto tuple=[&](const Offer& item){return std::span(item.positions).first(formation.order);};
+            access.Begin(tuple(offers.front()));
+            int labelled=0,measured=0,initial=0,winning=0;
+            for (const auto& item : offers) {
+                if (choice && item.rank<=best) break;
+                const auto group=tuple(item);
+                const auto price=[&](std::int64_t spread) {
+                    auto result=item.rank;
+                    if (spread>item.spread) std::get<5>(result)-=spread*spread-item.spread*item.spread;
+                    return result;
+                };
+                ++labelled;
+                if (choice && price(access.InlandTrips(group,false))<=best) continue;
+                const int actual=access.InlandTrips(group,true);
+                if (!measured++) initial=actual;
+                const auto rank=price(actual);
+                if (!choice || rank>best) { choice=item.positions; best=rank; winning=actual; }
+            }
+            if (audit.is_open()) audit<<m<<'\t'<<offers.size()<<'\t'<<labelled<<'\t'<<measured<<'\t'
+                <<initial<<'\t'<<winning<<'\n';
+        }
+        if (!choice) throw std::runtime_error("no connected buildable 6x6 core for player "+std::to_string(m+1)+
+            ", eligible centers="+std::to_string(possible.size())+" required component="+std::to_string(assignment[m]));
+        if (formation.order>1 && m+1<formation.members)
+            access.Remember(std::span(*choice).first(formation.order));
+        for (int k=0;k<formation.order;++k) {
+            const int a=formation.Slot(m,k);
+            const auto p=(*choice)[k];
+            const auto i=domain.Index(p);
+            ++used[piece[i]];
+            bases[a]={p,layout.slots[a].team,static_cast<int>(regions.label[i]),{},{}};
+            for (int y=-2;y<=3;++y) for (int x=-2;x<=3;++x) plots.Take(a,p+Point{x,y});
+        }
+    }
+    MatchTargets(layout,bases,assignment,formation,domain.symmetry);
     for (int a=0;a<count;++a) for (auto q : bases[a].area) owner[domain.Index(q)]=a;
     // Grow all plots at the same rate. The first exhausted connected
     // catchment sets the common area. No smaller-area reroll is needed.
@@ -545,7 +904,13 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     // Only the order of provisional claims is needed to measure how
     // much useful exterior will survive a common prefix of this growth.
     // No object, changed tile or path exclusion has been written here.
-    for (const auto& base : bases) objects.starts.push_back({base.center,base.group,{}});
+    const auto protectCore=[&](Point p) {
+        MapGenConnections::ForEachStartingViewCell({p.x,p.y},[&](auto xy){ProtectView({xy.first,xy.second},level(p));});
+    };
+    for (const auto& base : bases) {
+        objects.starts.push_back({base.center,base.group,{}});
+        if (formation.order>1) protectCore(base.center);
+    }
     AccessCosts vacant;
     const int grown=shared;
     if (options.ore || options.technology) {
@@ -553,7 +918,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         std::vector<int> until(cells.size(),shared);
         for (const auto& base : bases) for (int i=0;i<shared;++i)
             until[domain.Index(base.area[i])]=i;
-        shared=GrowthLimit(vacant,until,shared,options);
+        const auto plan=GrowthLimit(vacant,until,shared,options);
+        shared=plan.exterior.empty() ? plan.limit : plots.MakeRoom(plan.exterior,plan.limit);
     }
     std::ofstream log;
     if (!stages.empty()) {
@@ -569,7 +935,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         }
         const auto p=b.center;
         for (auto q : b.area) Reserve(q);
-        MapGenConnections::ForEachStartingViewCell({p.x,p.y},[&](auto xy){ProtectView({xy.first,xy.second},level(p));});
+        if (formation.order==1) protectCore(p);
         std::ranges::sort(b.area);
         objects.starts[a].ground=std::move(b.area);
         log<<a<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<level(p)<<'\t'<<b.group<<'\t'<<int(layout.mode)<<'\t'
@@ -601,6 +967,7 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
     std::map<std::size_t,int> distinct;
     std::set<Point> assigned;
     const auto& plan=hydrology.settlement;
+    const PlayerOrbits formation(domain,int(actual.starts.size()));
     std::size_t player=0;
     for (const auto& base : actual.starts) {
         const auto p=base.at;
@@ -611,6 +978,11 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
             " at ("+std::to_string(q.x)+","+std::to_string(q.y)+")"); };
         const auto& slot=plan.slots.at(player);
         const int group=plan.RequiredGroup(player,!hydrology.regions.empty());
+        if (formation.order>1) {
+            const auto first=actual.starts[player%formation.members].at;
+            if (domain.symmetry.Plot(first,int(player)/formation.members)!=p ||
+                z!=decoded[domain.Index(first)].elevation) error("asymmetric starting core",p);
+        }
         if (slot.team!=base.team) error("incorrect player team",p);
         if (slot.island && !Covers(hydrology.primary.at(slot.island-1).rims,p)) error("start on wrong island",p);
         ++player;
@@ -629,8 +1001,10 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
         for (auto q : base.ground) {
             const auto j=domain.Index(q);
             const auto& c=decoded[j];
-            if (!assigned.insert(q).second || (c.tile && rules.MaterialOf(c.tile)!=Cover::Pavement) ||
-                c.slope || c.elevation!=z || !domain.InsideLocalSize(q,z))
+            const bool buildable=startingRoad[j]
+                ? rules.BuildableRoad(c.tile,c.subTile) && c.overlay==255
+                : !c.tile || rules.MaterialOf(c.tile)==Cover::Pavement;
+            if (!assigned.insert(q).second || !buildable || c.slope || c.elevation!=z || !domain.InsideLocalSize(q,z))
                 error("invalid buildable starting area",q);
             remaining.insert(q);
         }

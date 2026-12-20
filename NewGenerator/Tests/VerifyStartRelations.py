@@ -35,7 +35,7 @@ def requested(d, option):
     return None
 
 
-def check_assignment(bases):
+def check_assignment(bases, symmetry=None):
     """A better assignment would include a negative-cost cycle of legal seat exchanges."""
     if not bases or 'goal-x' not in bases[0]:
         return
@@ -47,6 +47,41 @@ def check_assignment(bases):
             return sum((int(b[t]) - int(slot['goal-'+t]))**2 for t in ('x','y'))
         return cost(seat) - cost(slot)
     cost = [[delta(a,b) for b in bases] for a in bases]
+    if symmetry and n > 1:
+        # A single cheaper swap can break a team's formation. Discover all
+        # complete orbits from the actual seats, including legal changes of
+        # representative. Never project an already rounded peer again.
+        from SymmetricEconomy import image
+        order, size = int(symmetry['order']), int(symmetry['center2x'])
+        require(1 < order <= n and n % order == 0, 'invalid symmetry order for starting seats')
+        members = n // order
+        orbits = set()
+        for first in bases:
+            x, y = point(first)
+            seats = []
+            for k in range(order):
+                u, v = image((x+.5, y+.5), symmetry['transform'], size, order, k)
+                matches = [i for i, b in enumerate(bases) if b['level'] == first['level']
+                           and max(abs(int(b['x'])+.5-u), abs(int(b['y'])+.5-v)) <= .500001]
+                if len(matches) != 1 or matches[0] in seats:
+                    break
+                seats.append(matches[0])
+            else:
+                orbits.add(tuple(seats))
+        best = {0: 0}
+        for member in range(members):
+            slots = tuple(range(member,n,members))
+            require(slots in orbits, f'asymmetric starting assignment for member {member}')
+            choices = {}
+            for seats in orbits:
+                mask = sum(1<<i for i in seats)
+                change = sum(cost[a][b] for a,b in zip(slots,seats))
+                for used, prior in best.items():
+                    if not used & mask:
+                        choices[used|mask] = min(choices.get(used|mask, float('inf')), prior+change)
+            best = choices
+        require(best.get((1<<n)-1) == 0, 'a legal symmetric seat exchange would improve the formation')
+        return
     for k in range(n):
         for i in range(n):
             for j in range(n):
@@ -94,7 +129,8 @@ def check_shelves(d, bases):
 def check_starts(d, bases, connected, joined=False):
     if not bases:
         return
-    check_assignment(bases)
+    symmetry = rows(d, 'symmetry')
+    check_assignment(bases, symmetry[0] if symmetry else None)
     check_shelves(d, bases)
     coasts = rows(d, 'primary-islands')
     split = len(coasts) > 1

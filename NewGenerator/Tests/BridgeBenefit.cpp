@@ -260,6 +260,35 @@ int main()
         require(!plain.TryBlock(at(1,-2)) && plain.Measure(a,b).length==6);
     }
     std::cout<<"PASS two axes, live object detours exclude lateral bridge entry and prior blockers\n";
+    // Symmetric archipelago seed 164. The actual NE and NW grades at
+    // (199,221) and (179,132) meet the outer lanes at equal height. The
+    // grade edge is explicit in both graph constructors, not a flat step.
+    for (const bool alongX : {false,true}) {
+        const MapDomain scene(200,200);
+        const auto side=alongX ? Point{199,221} : Point{179,132};
+        const auto lane=side+(alongX ? Point{0,1} : Point{1,0});
+        const auto next=lane+(alongX ? Point{1,0} : Point{0,1});
+        const int grade=alongX ? 8 : 7;
+        std::vector<int> levels(scene.Extent()*scene.Extent(),MapDomain::Outside);
+        std::vector<std::uint8_t> slopes(levels.size());
+        std::vector<LocalWalkGraph::Contact> contacts(levels.size());
+        slopes[scene.Index(side)]=std::uint8_t(grade);
+        for (auto p : {side,lane,next}) {
+            levels[scene.Index(p)]=0;
+            contacts[scene.Index(p)]={0,slopes[scene.Index(p)]};
+        }
+        const auto check=[&](LocalWalkGraph graph) {
+            require(graph.Measure(side,lane).length==1 && graph.Measure(lane,side).length==1);
+            graph.RestrictToAxis({lane,next},0,alongX);
+            if (graph.Measure(side,lane).status!=Status::Disconnected ||
+                graph.Measure(lane,side).status!=Status::Disconnected)
+                throw std::runtime_error("grade opens a lateral entry onto a low deck");
+            require(graph.Measure(lane,next).length==1 && graph.Measure(next,lane).length==1);
+        };
+        check(LocalWalkGraph(scene,levels,{},slopes));
+        check(LocalWalkGraph(scene,contacts));
+    }
+    std::cout<<"PASS both low deck axes exclude lateral slopes in terrain and contact graphs\n";
     for (const int away : {7,8,9,10,11,14,15,16,0}) {
         std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
         for (int row=0; row<=away; ++row)

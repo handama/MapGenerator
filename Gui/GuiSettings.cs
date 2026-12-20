@@ -24,6 +24,7 @@ namespace MapGeneratorGui
         public string Language = "zh";
         public bool ShowDetailedWarnings;
         public bool UseNewGenerator;
+        public bool Symmetry;
         public int Terrain;
         public string Theater = "temperate";
         public string TimeOfDay = MapSettings.RandomChoice;
@@ -100,6 +101,7 @@ namespace MapGeneratorGui
 
             text.Append("[Map]\r\n");
             text.Append("UseNewGenerator=").Append(UseNewGenerator ? 1 : 0).Append("\r\n");
+            text.Append("Symmetry=").Append(Symmetry ? 1 : 0).Append("\r\n");
             text.Append("Terrain=").Append(Terrain).Append("\r\n");
             text.Append("Theater=").Append(Theater).Append("\r\n");
             text.Append("Lighting=").Append(TimeOfDay).Append("\r\n");
@@ -177,6 +179,8 @@ namespace MapGeneratorGui
             {
                 if (key.Equals("UseNewGenerator", StringComparison.OrdinalIgnoreCase))
                     UseNewGenerator = Flag(value);
+                else if (key.Equals("Symmetry", StringComparison.OrdinalIgnoreCase))
+                    Symmetry = Flag(value);
                 else if (key.Equals("Terrain", StringComparison.OrdinalIgnoreCase))
                     Terrain = Int(value, Terrain);
                 else if (key.Equals("Theater", StringComparison.OrdinalIgnoreCase))

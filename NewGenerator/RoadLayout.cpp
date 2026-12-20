@@ -16,6 +16,7 @@ namespace
 struct Corridor {
     int axis,lane,begin,end,terminalCost=0;
     bool shortened=false,interior=false;
+    const HighwayGrade* grade=nullptr;
     Point At(int s) const { return axis ? Point{s,lane} : Point{lane,s}; }
 };
 
@@ -196,12 +197,63 @@ struct Survey {
     }
 };
 
-// Estimate how much connected building space a whole corridor would cut
-// off, using only the existing region faces. These projections neither
-// choose starting cells nor establish any native terrain or path locks.
+bool TouchesGrade(Corridor road,const FixedSpace& space,int half)
+{
+    const auto near=[&](Point p) {
+        const int t=road.axis ? p.x : p.y;
+        return t>=road.begin-half && t<=road.end+half && std::abs((road.axis ? p.y : p.x)-road.lane)<=half;
+    };
+    return std::ranges::any_of(space.body,near) || std::ranges::any_of(space.apron,near);
+}
+
+// Join the two runs of usable terminal stations immediately incident
+// on the two landings. Skip the grade's own non-level mouth, never a
+// second cliff, shore or gap in the LocalSize projection.
+std::optional<Corridor> GradeCorridor(const Survey& survey,Corridor road,std::span<const int> stops,
+    const HighwayGrade& grade,int length)
+{
+    const auto& r=grade.ramps.front();
+    const auto station=[&](Point p) { return road.axis ? p.x : p.y; };
+    const auto [a,b]=std::minmax({station(r.origin+r.shape->upperLanding),station(r.origin+r.shape->lowerLanding)});
+    const int clearance=CliffPortApproach+survey.half;
+    const auto left=a-clearance,right=b+clearance;
+    if (right-left>length) return {};
+    auto first=std::ranges::lower_bound(stops,left),last=std::ranges::lower_bound(stops,right);
+    if (first==stops.end() || last==stops.end() || *first!=left || *last!=right) return {};
+    for (int sign : {-1,1}) {
+        const int start=sign<0 ? a : b;
+        const auto face=survey.At(road.At(start));
+        for (int i=1;i<clearance;++i)
+            if (survey.At(road.At(start+sign*i))!=face) return {};
+    }
+    while (first!=stops.begin() && first[-1]==*first-1) --first;
+    while (last+1!=stops.end() && last[1]==*last+1) ++last;
+    // The same corridor may point straight at a partner ramp. Bound
+    // its two terminal runs by those physical approaches as well.
+    int lo=*first,hi=*last;
+    for (const auto& peer : std::span(grade.ramps).subspan(1)) {
+        const auto space=peer.Space();
+        for (auto p : space.apron) {
+            const int lane=road.axis ? p.y : p.x;
+            if (std::abs(lane-road.lane)>CliffPortApproach) continue;
+            if (station(p)<a) lo=std::max(lo,station(p)+clearance);
+            else hi=std::min(hi,station(p)-clearance);
+        }
+    }
+    if (lo>left || hi<right) return {};
+    const int reach=std::min(length,hi-lo);
+    road.begin=std::clamp((left+right-reach)/2,lo,hi-reach);
+    road.end=road.begin+reach;
+    road.terminalCost=4*(survey.map.Extent()-reach);
+    road.interior=true;
+    road.grade=&grade;
+    return road;
+}
+
+// Track the coasts served by each road. A flat road is buildable ground.
+// Only native crossing space and the actual inter-island links constrain it.
 class IslandCorridors {
     struct Line {
-        int loss=0;
         struct Frontage { int first,past; unsigned island; };
         std::vector<Frontage> reaches,coasts;
         std::vector<CurveCut> tooNarrow;
@@ -209,45 +261,7 @@ class IslandCorridors {
     std::array<std::vector<Line>,2> lanes;
     bool join=false;
     std::span<const BankApproach> passages;
-    using Shelf=std::vector<RegionSpan>;
-    struct Capacity {
-        int players;
-        std::vector<Shelf> shelves;
-    };
-    std::vector<Capacity> buildable;
-    int wanted=0,margin=0;
-
-    // Recompute the marginal loss against the remaining connected
-    // shelves. Two crossings priced independently can spare a different
-    // half of the same plot and leave no full plot between them.
-    void PriceCuts() {
-        const int extent=int(lanes.front().size());
-        for (auto& axis : lanes) for (auto& line : axis) line.loss=0;
-        for (const auto& land : buildable) for (int axis : {0,1}) {
-            std::vector<std::vector<int>> slots(extent+1);
-            for (const auto& rows : land.shelves) {
-                std::vector<int> counts(extent+1);
-                for (auto row : rows) for (int x=row.first;x<row.past;++x) ++counts[(axis ? row.y : x)+1];
-                std::partial_sum(counts.begin(),counts.end(),counts.begin());
-                const auto add=[&](int i,int n) {
-                    for (int j=0;j<land.players && n>0;++j,n-=wanted)
-                        slots[i].push_back(std::min(n,wanted));
-                };
-                add(extent,counts.back());
-                for (int t=1;t<extent-1;++t) {
-                    add(t,counts[std::max(0,t-margin)]);
-                    add(t,counts.back()-counts[std::min(extent,t+margin+1)]);
-                }
-            }
-            const auto available=[&](int lane) {
-                auto& c=slots[lane];
-                std::ranges::sort(c,std::greater<>());
-                return std::accumulate(c.begin(),c.begin()+std::min(int(c.size()),land.players),0);
-            };
-            const int possible=available(extent);
-            for (int t=1;t<extent-1;++t) lanes[axis][t].loss+=possible-available(t);
-        }
-    }
+    int margin=0;
 public:
     IslandCorridors(const Survey& survey,bool through) {
         const auto& water=survey.terrain.water;
@@ -280,11 +294,8 @@ public:
                     lanes[axis][run.y].reaches.push_back({run.first,run.past,1u<<id});
                 }
             }
-            if (land.players) buildable.push_back({land.players,std::move(shelves)});
         }
-        wanted=StartingEnvelope(water.startArea);
         margin=survey.half+BridgeSpan::HeadDepth+CliffPortApproach;
-        PriceCuts();
         if (join) return;
         // A scenic crossing needs two actual abutments, two independent
         // highway arms and a navigable gap. Eliminate a chord that cannot
@@ -306,38 +317,6 @@ public:
             }
         }
     }
-    void Account(Corridor a,Corridor b,int turn) {
-        if (buildable.empty()) return;
-        // Clip only the actual legs. In particular the projection of a
-        // local road beyond its ends must not divide another island.
-        std::vector<Corridor> legs{a};
-        if (turn>=0) {
-            legs.front().end=turn;
-            b.begin=turn;
-            legs.push_back(b);
-            legs.push_back({a.axis^1,turn,std::min(a.lane,b.lane),std::max(a.lane,b.lane)});
-        }
-        for (auto& land : buildable) for (auto leg : legs) {
-            const int x0=(leg.axis ? leg.begin : leg.lane)-margin;
-            const int x1=(leg.axis ? leg.end : leg.lane)+margin+1;
-            const int y0=(leg.axis ? leg.lane : leg.begin)-margin;
-            const int y1=(leg.axis ? leg.lane : leg.end)+margin+1;
-            std::vector<Shelf> remain;
-            for (const auto& shelf : land.shelves) {
-                Shelf clipped;
-                for (auto r : shelf) {
-                    if (r.y<y0 || r.y>=y1 || r.past<=x0 || r.first>=x1) clipped.push_back(r);
-                    else {
-                        if (r.first<x0) clipped.push_back({r.y,r.first,x0});
-                        if (r.past>x1) clipped.push_back({r.y,x1,r.past});
-                    }
-                }
-                for (auto& region : RegionComponents(clipped)) remain.push_back(std::move(region));
-            }
-            land.shelves=std::move(remain);
-        }
-        PriceCuts();
-    }
     bool Admits(Corridor c,int first,int last) const {
         if (!Active()) return true;
         if (std::ranges::any_of(passages,[&](const BankApproach& pass) {
@@ -355,13 +334,11 @@ public:
         for (auto r : lanes[axis][t].reaches) mask|=r.island;
         return std::popcount(mask)>=2;
     }
-    std::pair<int,int> Impact(Corridor a,Corridor b,int turn) const {
+    int Served(Corridor a,Corridor b,int turn) const {
         if (!Active()) return {};
-        int loss=0;
         unsigned mask=0;
         const auto leg=[&](Corridor c,int first,int last) {
             const auto& projection=lanes[c.axis][c.lane];
-            loss=std::max(loss,projection.loss);
             for (auto r : projection.reaches) if (std::max(first,r.first)<std::min(last+1,r.past)) mask|=r.island;
         };
         if (turn<0) leg(a,a.begin,a.end);
@@ -370,23 +347,35 @@ public:
             leg(b,turn,b.end);
             leg({a.axis^1,turn,0,0},std::min(a.lane,b.lane),std::max(a.lane,b.lane));
         }
-        return {loss,join ? -std::popcount(mask) : 0};
+        return join ? std::popcount(mask) : 0;
     }
 };
 }
 
 void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,
-    std::uint32_t seed,const std::filesystem::path& directory)
+    std::uint32_t seed,const std::filesystem::path& directory,RampPlan* plan)
 {
     const auto& map=terrain.levels;
     const auto profile=CliffRules::Highway();
     LocalWalkGraph walking(map,terrain.wet,{});
     const bool onIslands=!terrain.water.primary.empty();
     const unsigned mode=CoordinateHash(map.Width(),map.Height(),seed^0x498cc3u)%100;
-    const bool through=density>=50 && (!onIslands || mode<50);
-    const bool localIslands=onIslands && !through;
+    const bool coordinated=map.symmetry.Enabled();
+    const bool through=!coordinated && density>=50 && (!onIslands || mode<50);
+    const bool localIslands=(onIslands || coordinated) && !through;
     const Survey survey{terrain,walking,!through,rules};
     IslandCorridors islands(survey,through || localIslands);
+    // A highway may cross a cliff only if its ordinary counterparts also
+    // fit. The group belongs to the proposal, never to a later repair.
+    const auto groups=coordinated && plan && plan->ramps.empty() && terrain.water.settlement.connectivity>50
+        ? HighwayGrades(map,terrain.relief,terrain.wet,rules) : std::vector<HighwayGrade>{};
+    std::map<std::pair<int,int>,std::vector<const HighwayGrade*>> grades;
+    for (const auto& group : groups) {
+        const auto& r=group.ramps.front();
+        const auto p=r.origin+r.shape->upperLanding;
+        const int axis=r.outward%2;
+        grades[{axis,axis ? p.y : p.x}].push_back(&group);
+    }
     const int extent=map.Extent();
     const int count=1+std::max(0,density-50)*std::max(2,(map.Width()+map.Height())/110)/50;
     std::vector<int> area(extent+1);
@@ -483,7 +472,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     std::ofstream log;
     if (!directory.empty()) {
         log.open(directory/"highway-layout.tsv");
-        log<<"route\taxis\tlane\tend-lane\tfirst\tlast\tturn\tconflict\tsupport\tplot-loss\tserved-islands\n";
+        log<<"route\taxis\tlane\tend-lane\tfirst\tlast\tturn\tconflict\tsupport\tserved-islands\n";
     }
     // When the lake fills the centre, a cheap first crossing can
     // leave no dry junction for a transverse road. Survey both axes
@@ -508,9 +497,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             Corridor a,b;
             int turn,cost;
             Survey::Support support;
-            std::pair<int,int> impact;
+            int served;
             auto Rank() const {
-                return std::tuple{support>=Survey::Occupied,impact.first,a.interior,impact.second,support,cost};
+                return std::tuple{support>=Survey::Occupied,a.interior,-served,!a.grade,support,cost};
             }
         };
         std::optional<Option> best;
@@ -542,7 +531,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         if (const auto p=c.At(i); map.InsideLocalSize(p,map.Level(p)) &&
                             survey.LevelGround(p,3)) stops.push_back(i);
                     }
-                    if (onIslands) {
+                    if (onIslands || coordinated) {
                         // A local leg needs two interior mouths on one
                         // shelf. Project the terminal interval onto each
                         // connected run, so the opposite island can never
@@ -561,6 +550,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                             }
                             i=j;
                         }
+                        if (auto it=grades.find({axis,t});it!=grades.end())
+                            for (const auto* grade : it->second)
+                                if (auto road=GradeCorridor(survey,c,stops,*grade,length)) corridors.push_back(*road);
                         // Consider a useful interior highway in the same
                         // survey when a through route consumes a player's
                         // last shelf or the reserved bridge approaches.
@@ -611,6 +603,11 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     }
                     cost+=480*(4-room);
                 }
+                if (!groups.empty()) for (const auto& c : chosen) {
+                    if (a.grade && (TouchesGrade(c,a.grade->space,survey.half) ||
+                        (c.grade && c.grade->space.PlacementConflict(map,a.grade->space)))) return;
+                    if (c.grade && TouchesGrade(a,c.grade->space,survey.half)) return;
+                }
                 for (auto c : chosen) if (c.axis!=axis) {
                     if (a.interior || c.interior) {
                         // A stop has a real width. A transverse road can
@@ -626,6 +623,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     const auto at=(turn<0 || c.lane<turn ? a : b).At(c.lane);
                     if (!survey.LevelGround(at,5)) return;
                 }
+                if (a.grade && (support!=Survey::Direct || risk>=10000)) return;
                 if (n && risk>=10000) return;
                 for (const auto& [p,degree] : incidents) {
                     const int along=axis ? p.x : p.y;
@@ -661,7 +659,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                 // the requested span, even if the remainder is clear.
                 if (a.shortened) support=std::max(support,Survey::Coupled);
                 if (risk>=10000) support=Survey::Bypass;
-                const Option offer{a,b,turn,cost,support,islands.Impact(a,b,turn)};
+                const Option offer{a,b,turn,cost,support,islands.Served(a,b,turn)};
                 if (!best || offer.Rank()<best->Rank()) best=offer;
             };
             for (auto c : corridors) consider(c,c,-1,fullCost.empty() || c.interior
@@ -697,7 +695,13 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             if (!n && through && terrain.water.primary.empty()) throw std::runtime_error("no central highway corridor");
             break;
         }
-        const auto [a,b,turn,cost,support,impact]=*best;
+        const auto [a,b,turn,cost,support,served]=*best;
+        if (a.grade) {
+            const auto& group=a.grade->ramps;
+            const auto& lead=group.front();
+            gradePeers_[{lead.origin,lead.outward}]=plan->ramps.size();
+            plan->ramps.insert(plan->ramps.end(),group.begin()+1,group.end());
+        }
         PathCurve line(sections_.size(),profile);
         line.allowSupport_=true;
         for (int end : {0,1}) {
@@ -726,7 +730,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         }
         if (line.guide_.empty()) throw std::runtime_error("empty highway corridor");
         if (log.is_open()) log<<line.Id()<<'\t'<<a.axis<<'\t'<<a.lane<<'\t'<<b.lane<<'\t'<<a.begin
-            <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\t'<<impact.first<<'\t'<<-impact.second<<'\n';
+            <<'\t'<<b.end<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\t'<<served<<'\n';
         DistrictLink link{n,count,int(line.guide_.size()),line.guide_[line.guide_.size()/2]};
         for (int i : {0,1}) link.ends[i]={line.ends_[i].terminal,line.ends_[i].socket.facing,CliffPort::Center};
         districts_.emplace(line.Id(),link);
@@ -736,7 +740,6 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         else if (through && !a.interior && !crossings(a).empty()) straight.push_back({a,line.Id()});
         routes_.push_back({{line.Id()}});
         sections_.push_back(std::move(line));
-        if (n+1<count) islands.Account(a,b,turn);
         chosen.push_back(a);
         if (turn>=0) {
             chosen.push_back(b);

@@ -51,6 +51,7 @@
     <ClCompile Include="Technology.cpp" />
     <ClCompile Include="IslandPlan.cpp" />
     <ClCompile Include="StartPlan.cpp" />
+    <ClCompile Include="Symmetry.cpp" />
     <ClCompile Include="IslandSpace.cpp" />
     <ClCompile Include="BankLinks.cpp" />
     <ClCompile Include="TerrainRules\BridgeWear.cpp" />
@@ -104,6 +105,7 @@
     <ClInclude Include="TerrainRules\Footprint.h" />
     <ClInclude Include="Gameplay.h" />
     <ClInclude Include="StartPlan.h" />
+    <ClInclude Include="GameplaySymmetry.h" />
     <ClInclude Include="BankLinks.h" />
     <ClInclude Include="JunctionPlan.h" />
     <ClInclude Include="HeightField.h" />

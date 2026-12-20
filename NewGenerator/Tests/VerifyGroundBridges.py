@@ -16,7 +16,7 @@ from VerifyWater import verified_dry_contacts, DIRECTIONS, map_cells, native_wat
 
 def lake_cli(args,damage=False):
     source = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);'
+    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);'
     require(source.count(anchor)==1,'missing water source')
     body = """
     WaterBody body{};

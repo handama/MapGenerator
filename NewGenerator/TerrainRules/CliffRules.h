@@ -328,8 +328,13 @@ struct DetailImage {
 // Attributes of a single native subcell, independent of the chosen placement.
 struct NativeSurface {
     int terrain=-1, slope=0;
+    // TMP terrain codes are not the LandType indices. The temperate
+    // [Clear] (0,13), [Road] (11,12) and [Rough] (14) allow building.
+    bool BuildableGround() const {
+        return !slope && (terrain==0 || (terrain>=11 && terrain<=14));
+    }
     bool Wheel() const {
-        // Temperate Clear, Road and Rough (including the dry shoulder).
+        // Other traversable materials need not be buildable.
         return (terrain>=0 && terrain<=6) || (terrain>=11 && terrain<=14);
     }
 };
@@ -373,6 +378,7 @@ public:
     const CliffShape* DecodeGradeRow(int tile) const;
     int GradedTile(int flat,int slope) const;
     const PathFixture* DecodeFixture(int tile) const;
+    bool BuildableRoad(int tile,int sub) const;
     const TrailComponent* DecodeTrailComponent(int tile) const;
     std::span<const DetailImage> Details() const { return details_; }
     const DetailImage* Detail(int tile) const {

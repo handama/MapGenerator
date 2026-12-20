@@ -70,6 +70,7 @@ namespace MapGeneratorGui
         private CheckBox _tech, _allRandom;
         private ComboBox _renderSize;
         private ComboBox _generator;
+        private CheckBox _symmetry;
         private CheckBox _emphasizeOre, _markPlayers, _frameMode;
         private TextBox _editorDirectory, _gameDirectory, _output;
         private readonly System.Windows.Forms.Timer _settingsSaveTimer = new System.Windows.Forms.Timer { Interval = 250 };
@@ -139,6 +140,7 @@ namespace MapGeneratorGui
             if (_settings == null)
                 return;
             _generator.SelectedIndex = _settings.UseNewGenerator ? 1 : 0;
+            _symmetry.Checked = _settings.Symmetry;
             _land.SelectedIndex = Math.Max(0, Array.IndexOf(LandSettingIds, _settings.Terrain));
             _theater.SelectedIndex = Math.Max(0, Array.IndexOf(TheaterValues, _settings.Theater));
             _lighting.SelectedIndex = Math.Max(0, Array.IndexOf(LightingValues, _settings.TimeOfDay));
@@ -193,6 +195,7 @@ namespace MapGeneratorGui
                 Language = _english ? "en" : "zh",
                 ShowDetailedWarnings = _settings.ShowDetailedWarnings,
                 UseNewGenerator = _generator.SelectedIndex == 1,
+                Symmetry = _symmetry.Checked,
                 Terrain = LandSettingIds[Math.Max(0, _land.SelectedIndex)],
                 Theater = TheaterValues[Math.Max(0, _theater.SelectedIndex)],
                 TimeOfDay = LightingValues[Math.Max(0, _lighting.SelectedIndex)],
@@ -236,7 +239,7 @@ namespace MapGeneratorGui
                 number.ValueChanged += QueueSettingsSave;
             foreach (var number in _numbers)
                 number.ValueChanged += QueueSettingsSave;
-            foreach (var check in new[] { _tech, _allRandom, _randomSize, _randomSeed, _emphasizeOre, _markPlayers, _frameMode })
+            foreach (var check in new[] { _symmetry, _tech, _allRandom, _randomSize, _randomSeed, _emphasizeOre, _markPlayers, _frameMode })
                 check.CheckedChanged += QueueSettingsSave;
             foreach (var check in _randoms)
                 check.CheckedChanged += QueueSettingsSave;
@@ -291,7 +294,7 @@ namespace MapGeneratorGui
                     _list.ClientSize.Width - S(84 + 72 + 70));
             }
 
-            SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立干崖", "Dry cliffs") });
+            SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立生成器", "New generator") });
             SetComboItems(_land, _english ? LandNamesEn : LandNames);
             SetComboItems(_theater, _english ? TheaterNamesEn : TheaterNames);
             SetComboItems(_lighting, _english ? LightingNamesEn : LightingNames);
@@ -425,7 +428,6 @@ namespace MapGeneratorGui
             }
         }
 
-        /// <summary>Checks the master checkbox really drives its eight children.</summary>
         /// <summary>Runs one map through the window itself and reports the row.</summary>
         internal string SelfTestBatch(string folder, MapSettings settings, out bool passed)
         {
@@ -437,6 +439,7 @@ namespace MapGeneratorGui
             _renderSize.SelectedIndex = 1;
             _workers.Value = 1;
             _generator.SelectedIndex = settings.UseNewGenerator ? 1 : 0;
+            _symmetry.Checked = settings.Symmetry;
             if (settings.UseNewGenerator)
             {
                 _count.Value = 1;
@@ -499,6 +502,7 @@ namespace MapGeneratorGui
             return text.ToString();
         }
 
+        /// <summary>Checks the master checkbox drives the density sliders.</summary>
         internal bool RandomToggleWorks()
         {
             _allRandom.Checked = true;
@@ -507,7 +511,7 @@ namespace MapGeneratorGui
                 ok &= _randoms[i].Checked && !_tracks[i].Enabled && !_numbers[i].Enabled;
 
             // Unchecking one child must clear that child only, and the master
-            // follows without touching the other seven.
+            // follows without touching the others.
             _randoms[0].Checked = false;
             ok &= !_randoms[0].Checked && _tracks[0].Enabled && _numbers[0].Enabled;
             for (var i = 1; i < _randoms.Length; ++i)
@@ -520,6 +524,43 @@ namespace MapGeneratorGui
             for (var i = 0; i < _randoms.Length; ++i)
                 ok &= !_randoms[i].Checked && _tracks[i].Enabled && _numbers[i].Enabled;
             return ok;
+        }
+
+        /// <summary>Exercise the window's request path without launching a generator.</summary>
+        internal bool SymmetryToggleWorks()
+        {
+            var preferred = _symmetry.GetPreferredSize(Size.Empty);
+            var ok = _symmetry.Text == L("对称", "Symmetry")
+                && _symmetry.Width >= preferred.Width && _symmetry.Height >= preferred.Height
+                && _symmetry.Parent.ClientRectangle.Contains(_symmetry.Bounds)
+                && _generator.Parent.ClientRectangle.Contains(_generator.Bounds)
+                && !_symmetry.Bounds.IntersectsWith(_generator.Bounds)
+                && !_symmetry.Enabled && !_symmetry.Checked;
+            _generator.SelectedIndex = 1;
+            ok &= _symmetry.Enabled && SymmetryArgumentsMatch(false);
+            _symmetry.Checked = true;
+            ok &= SymmetryArgumentsMatch(true);
+            _allRandom.Checked = true;
+            ok &= SymmetryArgumentsMatch(true);
+            _generator.SelectedIndex = 0;
+            ok &= !_symmetry.Enabled && CollectSettings().Symmetry && SymmetryArgumentsMatch(false);
+            _generator.SelectedIndex = 1;
+            _allRandom.Checked = false;
+            ok &= _symmetry.Enabled && SymmetryArgumentsMatch(true);
+            _symmetry.Checked = false;
+            return ok && SymmetryArgumentsMatch(false);
+        }
+
+        private bool SymmetryArgumentsMatch(bool expected)
+        {
+            const uint seed = 42;
+            var settings = CollectMapSettings().ForSeed(seed);
+            var args = CliRunner.BuildArguments("qa", "map", seed, settings).Split(' ');
+            var at = Array.IndexOf(args, "--symmetry");
+            return settings.Symmetry == expected && (expected
+                ? at >= 0 && at == Array.LastIndexOf(args, "--symmetry")
+                    && (at + 1 == args.Length || args[at + 1].StartsWith("--", StringComparison.Ordinal))
+                : at < 0);
         }
 
         internal bool SettingsFit
@@ -580,6 +621,7 @@ namespace MapGeneratorGui
 
             RefreshGeneratorStatus();
             _generator.SelectedIndexChanged += (sender, e) => RefreshGeneratorStatus();
+            _symmetry.CheckedChanged += (sender, e) => RefreshGeneratorStatus();
             UpdateDensityModes();
             UpdateSeedMode();
             WatchSettingsChanges();
@@ -590,12 +632,15 @@ namespace MapGeneratorGui
             if (_busy || _generator.SelectedIndex < 0)
                 return;
             var useNewGenerator = _generator.SelectedIndex == 1;
+            _symmetry.Enabled = useNewGenerator;
             var cli = Paths.GeneratorExecutable(useNewGenerator);
             _generate.Enabled = File.Exists(cli);
             if (!_generate.Enabled)
                 SetStatus("找不到 " + Path.GetFileName(cli), Path.GetFileName(cli) + " not found");
+            else if (useNewGenerator && _symmetry.Checked)
+                SetStatus("双方随机镜像或中心对称，多方旋转对称", "Two sides use a random mirror or half-turn. More sides rotate.");
             else if (useNewGenerator)
-                SetStatus("独立干崖 · 温和内陆", "Dry cliffs · Temperate inland");
+                SetStatus("独立生成器 · 温和", "New generator · Temperate");
             else
                 SetStatus("就绪", "Ready");
         }
@@ -652,9 +697,11 @@ namespace MapGeneratorGui
             ((TableLayoutPanel)host).Controls.Add(scroll, 0, 0);
             _settingsTable = table;
 
-            _generator = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
-            SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立干崖", "Dry cliffs") });
-            AddRow(table, "生成器", "Generator", _generator);
+            _generator = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Font, Width = S(133) };
+            SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立生成器", "New generator") });
+            _symmetry = OptionCheckBox("对称", "Symmetry");
+            var generatorRow = OptionRow(_generator, _symmetry, _generator.Width + S(8), _symmetry.Width);
+            AddRow(table, "生成器", "Generator", generatorRow);
 
             _land = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
             SetComboItems(_land, _english ? LandNamesEn : LandNames);
@@ -788,8 +835,9 @@ namespace MapGeneratorGui
             var leftOptionWidth = Math.Max(_renderSize.Width, Math.Max(_tech.Width, _emphasizeOre.Width)) + S(8);
             var rightOptionWidth = Math.Max(_allRandom.Width, Math.Max(_frameMode.Width, _markPlayers.Width));
             var settingsColumn = ((TableLayoutPanel)host).ColumnStyles[0];
-            settingsColumn.Width = Math.Max(settingsColumn.Width, S(CaptionWidth + 8) + leftOptionWidth +
-                                                                  rightOptionWidth + SystemInformation.VerticalScrollBarWidth);
+            var optionWidth = Math.Max(generatorRow.Width, leftOptionWidth + rightOptionWidth);
+            settingsColumn.Width = Math.Max(settingsColumn.Width, S(CaptionWidth + 8) + optionWidth +
+                                                                  SystemInformation.VerticalScrollBarWidth);
             AddRow(table, "", "", OptionRow(_tech, _allRandom, leftOptionWidth, rightOptionWidth));
             AddRow(table, "渲染范围", "Render size", OptionRow(_renderSize, _frameMode, leftOptionWidth, rightOptionWidth));
             AddRow(table, "", "", OptionRow(_emphasizeOre, _markPlayers, leftOptionWidth, rightOptionWidth));
@@ -1027,9 +1075,9 @@ namespace MapGeneratorGui
         private void AddRow(TableLayoutPanel table, string caption, string captionEn, Control content)
         {
             var row = table.RowCount++;
-            // One height for every row: the column reads as a grid instead of a
-            // ragged stack where combo rows and slider rows differ by a few px.
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(30)));
+            // Use one grid height unless the system font needs a taller control.
+            var height = content.AutoSize ? content.PreferredSize.Height : content.Height;
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, Math.Max(S(30), height + S(2))));
 
             table.Controls.Add(Loc(new Label
             {
@@ -1179,48 +1227,15 @@ namespace MapGeneratorGui
         // ---------------------------------------------------------------
         // generation
         // ---------------------------------------------------------------
-        private void OnGenerate(object sender, EventArgs e)
+        private MapSettings CollectMapSettings()
         {
-            if (_busy)
-                return;
-
-            var width = (int)_width.Value;
-            var height = (int)_height.Value;
-            var players = Math.Max(0, _players.SelectedIndex);
-            var randomSize = _randomSize.Checked;
-            if (!randomSize && width + height >= MapDimensionSumLimit)
-            {
-                MessageBox.Show(this,
-                                L("宽度和高度之和必须小于 512 格，请调小地图尺寸。",
-                                  "Width and height must add up to less than 512 cells. Reduce the map size."),
-                                L("参数无效", "Invalid settings"),
-                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
             var useNewGenerator = _generator.SelectedIndex == 1;
-            var executable = Paths.GeneratorExecutable(useNewGenerator);
-            if (!File.Exists(executable))
-            {
-                MessageBox.Show(this, L("找不到 ", "Cannot find ") + executable,
-                                L("参数无效", "Invalid settings"),
-                                MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-
-            var editor = _editorDirectory.Text.Trim();
-            var game = _gameDirectory.Text.Trim();
-            if (!Directory.Exists(editor) || !Directory.Exists(game))
-            {
-                MessageBox.Show(this, L("请选择有效的地编目录和游戏目录。", "Choose valid editor and game folders."),
-                                L("参数无效", "Invalid settings"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
             var settings = new MapSettings
             {
                 UseNewGenerator = useNewGenerator,
-                EditorDirectory = Path.GetFullPath(editor),
-                GameDirectory = Path.GetFullPath(game),
+                Symmetry = useNewGenerator && _symmetry.Checked,
+                EditorDirectory = _editorDirectory.Text.Trim(),
+                GameDirectory = _gameDirectory.Text.Trim(),
                 FullMap = _renderSize.SelectedIndex == 1,
                 EmphasizeOre = _emphasizeOre.Checked,
                 MarkPlayers = _markPlayers.Checked,
@@ -1229,10 +1244,10 @@ namespace MapGeneratorGui
                 Land = LandValues[Math.Max(0, _land.SelectedIndex)],
                 Theater = TheaterValues[Math.Max(0, _theater.SelectedIndex)],
                 TimeOfDay = LightingValues[Math.Max(0, _lighting.SelectedIndex)],
-                Width = width,
-                Height = height,
-                RandomSize = randomSize,
-                Players = players,
+                Width = (int)_width.Value,
+                Height = (int)_height.Value,
+                RandomSize = _randomSize.Checked,
+                Players = Math.Max(0, _players.SelectedIndex),
                 StartingArea = (int)_area.Value,
                 Tech = _tech.Checked,
                 Ore = (int)_numbers[0].Value,
@@ -1249,6 +1264,41 @@ namespace MapGeneratorGui
             };
             for (var i = 0; i < _randoms.Length; ++i)
                 settings.DensityRandom[i] = _randoms[i].Checked;
+            return settings;
+        }
+
+        private void OnGenerate(object sender, EventArgs e)
+        {
+            if (_busy)
+                return;
+
+            var settings = CollectMapSettings();
+            if (!settings.RandomSize && settings.Width + settings.Height >= MapDimensionSumLimit)
+            {
+                MessageBox.Show(this,
+                                L("宽度和高度之和必须小于 512 格，请调小地图尺寸。",
+                                  "Width and height must add up to less than 512 cells. Reduce the map size."),
+                                L("参数无效", "Invalid settings"),
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var executable = Paths.GeneratorExecutable(settings.UseNewGenerator);
+            if (!File.Exists(executable))
+            {
+                MessageBox.Show(this, L("找不到 ", "Cannot find ") + executable,
+                                L("参数无效", "Invalid settings"),
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            if (!Directory.Exists(settings.EditorDirectory) || !Directory.Exists(settings.GameDirectory))
+            {
+                MessageBox.Show(this, L("请选择有效的地编目录和游戏目录。", "Choose valid editor and game folders."),
+                                L("参数无效", "Invalid settings"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            settings.EditorDirectory = Path.GetFullPath(settings.EditorDirectory);
+            settings.GameDirectory = Path.GetFullPath(settings.GameDirectory);
 
             var seeds = new List<uint>();
             if (_randomSeed.Checked)
@@ -1332,7 +1382,7 @@ namespace MapGeneratorGui
             _busy = true;
             _cancel = new CancellationTokenSource();
             _generate.Enabled = false;
-            _generator.Enabled = false;
+            _generator.Enabled = _symmetry.Enabled = false;
             _stop.Enabled = true;
 
             var workers = Math.Max(1, Math.Min((int)_workers.Value, _total));
@@ -1571,6 +1621,7 @@ namespace MapGeneratorGui
             _busy = false;
             _generate.Enabled = true;
             _generator.Enabled = true;
+            _symmetry.Enabled = _generator.SelectedIndex == 1;
             _stop.Enabled = false;
             _progress.Value = _progress.Maximum;
             if (_cancel != null && _cancel.IsCancellationRequested)
@@ -1647,22 +1698,38 @@ namespace MapGeneratorGui
             var dimensions = settings.RandomSize ? L("随机尺寸", "Random size") : settings.Width + "×" + settings.Height;
             if (outcome.MapWidth > 0 && outcome.MapHeight > 0)
                 dimensions = outcome.MapWidth + "×" + outcome.MapHeight;
+            var land = L("内陆", "Inland");
+            var at = Array.IndexOf(LandValues, settings.Land);
+            if (settings.UseNewGenerator && !string.IsNullOrEmpty(outcome.Terrain))
+            {
+                var actual = Array.IndexOf(LandValues, outcome.Terrain);
+                if (actual >= 0)
+                    at = actual;
+            }
+            if (at >= 0 && at < LandNames.Length)
+                land = (_english ? LandNamesEn : LandNames)[at];
             if (settings.UseNewGenerator)
             {
                 _mapInfoLines[0].Text = L("种子 ", "Seed ") + outcome.Seed
-                    + L(" · 独立干崖 · 温和内陆 ", " · Dry cliffs · Temperate inland ") + dimensions;
+                    + L(" · 温和", " · Temperate ") + land + " " + dimensions
+                    + " · " + settings.Players + L(" 人", " players");
                 _mapInfoLines[1].Text = L("悬崖 ", "Cliffs ") + settings.Cliffs
                     + L(" · 地形波动 ", " · Terrain wave ") + settings.TerrainWave;
+                if (settings.Symmetry)
+                {
+                    var mode = outcome.SymmetryTransform;
+                    var label = mode == "rotate" ? outcome.SymmetryOrder + L(" 方旋转对称", "-fold rotation")
+                        : mode == "center" ? L("中心对称", "Half-turn")
+                        : mode.StartsWith("mirror-", StringComparison.Ordinal) ? L("轴对称", "Mirror")
+                        : L("对称", "Symmetry");
+                    _mapInfoLines[1].Text += " · " + label;
+                }
                 _mapInfoLines[2].Text = L("连通性 ", "Connectivity ") + settings.Connectivity
                     + L(" · 斜坡 ", " · Slopes ") + settings.Slopes;
                 if (outcome.RampCount >= 0)
                     _mapInfoLines[2].Text += L(" · 已放坡口 ", " · Ramp openings ") + outcome.RampCount;
                 return;
             }
-            var land = L("内陆", "Inland");
-            var at = Array.IndexOf(LandValues, settings.Land);
-            if (at >= 0 && at < LandNames.Length)
-                land = (_english ? LandNamesEn : LandNames)[at];
             var theater = (_english ? TheaterNamesEn : TheaterNames)[Math.Max(0, Array.IndexOf(TheaterValues, settings.Theater))];
             var timeOfDay = string.IsNullOrEmpty(outcome.TimeOfDay) ? settings.TimeOfDay : outcome.TimeOfDay;
             var lighting = (_english ? LightingNamesEn : LightingNames)[Math.Max(0, Array.IndexOf(LightingValues, timeOfDay))];

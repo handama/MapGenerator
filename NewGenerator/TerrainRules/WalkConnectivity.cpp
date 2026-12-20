@@ -169,12 +169,25 @@ void LocalWalkGraph::Connect(Point from,int fromLevel,Point to,int toLevel,int l
 
 void LocalWalkGraph::RestrictToAxis(std::vector<Point> deck,int level,bool alongX)
 {
+    // A grade stores its shared edge as a typed link instead of a grid
+    // neighbour. Remove the same physical contact in either representation,
+    // on both sides. Non-local crossings and other lanes stay intact.
+    const auto cut=[&](int from,int dir,int to) {
+        neighbors_[from][dir]=-1;
+        auto* slot=&crossings_[from];
+        while (*slot>=0) {
+            auto& link=links_[*slot];
+            if (link.step.peer==to && link.step.length==1) *slot=link.next;
+            else slot=&link.next;
+        }
+    };
     for (auto at : deck) {
         if (!guides_) SetLevel(at,level);
         for (int d=alongX ? 0 : 1; d<4; d+=2) {
-            auto& peer=neighbors_[Index(at)][d];
-            if (peer>=0) neighbors_[peer][d^2]=-1;
-            peer=-1;
+            const auto peer=at+Direction[d];
+            if (!domain_.Contains(peer)) continue;
+            cut(Index(at),d,Index(peer));
+            cut(Index(peer),d^2,Index(at));
         }
     }
     if (guides_) guides_->frames.Add(level,std::move(deck));
@@ -573,11 +586,36 @@ bool LocalWalkGraph::TryBlock(Point at)
     return Level(Index(at))==MapDomain::Outside || TryRemove(std::array{at});
 }
 
-LocalWalkGraph::Regions LocalWalkGraph::Components() const
+std::vector<int> LocalWalkGraph::Distances(Point origin,int unreachable) const
+{
+    std::vector<int> dist(Size(),unreachable);
+    using Visit=std::pair<int,int>;
+    std::priority_queue<Visit,std::vector<Visit>,std::greater<>> frontier;
+    const int start=Index(origin);
+    dist[start]=0;
+    frontier.emplace(0,start);
+    while (!frontier.empty()) {
+        const auto [steps,at]=frontier.top();
+        frontier.pop();
+        if (dist[at]!=steps) continue;
+        VisitOpenSteps(at,[&](auto step) {
+            const int length=steps+step.length;
+            if (dist[step.peer]>length) {
+                dist[step.peer]=length;
+                frontier.emplace(length,step.peer);
+            }
+            return false;
+        });
+    }
+    return dist;
+}
+
+LocalWalkGraph::Regions LocalWalkGraph::Components(std::span<const Point> omitted) const
 {
     Regions result;
     auto& label=result.label;
     label.resize(Size());
+    for (auto p : omitted) label[Index(p)]=Size()+1;
     // A labelled neighbour is already accounted for. Carry the
     // actual contact in the frontier so a connected plain needs one
     // curve query per new vertex, independent of its degree.
@@ -602,6 +640,7 @@ LocalWalkGraph::Regions LocalWalkGraph::Components() const
         }
         result.flats.emplace_back(at,queue.size());
     }
+    for (auto p : omitted) label[Index(p)]=0;
     return result;
 }
 

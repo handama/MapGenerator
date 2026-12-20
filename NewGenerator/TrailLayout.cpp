@@ -12,6 +12,7 @@
 #include <queue>
 #include <limits>
 #include <numbers>
+#include <numeric>
 
 namespace NewGenerator
 {
@@ -595,10 +596,173 @@ struct PathGraph::WoodSurvey {
     bool joinIslands=false;
     std::vector<Site> candidates;
     std::ofstream log;
+    using Group=std::vector<std::size_t>;
+    std::vector<Group> IslandGroups(const TerrainPlan& terrain,const PathBridges& existing,
+        const CliffRules& rules,const LocalWalkGraph::Regions* walk=nullptr,
+        const LocalWalkGraph* ground=nullptr);
+    std::vector<Group> Groups(const TerrainPlan& terrain,const PathBridges& existing,
+        const CliffRules& rules,const LocalWalkGraph::Regions& walk,
+        const LocalWalkGraph& ground);
     void Record(Point a,Point b,int level,const char* event) {
         if (log.is_open()) log<<a.x<<'\t'<<a.y<<'\t'<<b.x<<'\t'<<b.y<<'\t'<<level<<'\t'<<event<<'\n';
     }
 };
+
+// The same bank identities and the same complete group decision apply
+// before ramp placement and on the final walk graph. The latter must
+// actually touch each mainland's largest walkable component at both ends.
+std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::IslandGroups(
+    const TerrainPlan& terrain,const PathBridges& existing,const CliffRules& rules,
+    const LocalWalkGraph::Regions* walk,const LocalWalkGraph* ground)
+{
+    const auto& map=terrain.levels;
+    const auto& water=terrain.water;
+    if (!water.settlement.JoinsIslands()) return {};
+    const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
+    const auto coast=IslandBankValues(map,water);
+    const auto ids=walk ? banks.Representatives(map,walk->label) : std::vector<std::size_t>{};
+    std::vector<BankApproach> sites;
+    std::vector<FixedSpace> space;
+    Group index;
+    for (std::size_t i=0;i<candidates.size();++i) {
+        const auto& site=candidates[i];
+        const auto& s=site.bridge.span;
+        if (!site.crossesSea || !s.Repairable() || s.elevated) continue;
+        const auto a=map.Index(s.At(-1)),b=map.Index(s.At(s.Length()+1));
+        const int u=coast[a],v=coast[b];
+        if (!u || !v || u==v || banks.group[u-1]!=banks.group[v-1]) continue;
+        if (walk && (!ids[u-1] || !ids[v-1] || walk->label[a]!=ids[u-1] || walk->label[b]!=ids[v-1])) continue;
+        auto footprint=site.bridge.Declaration(rules,map,surface);
+        if (map.fixtures.All().PlacementConflict(map,footprint) || std::ranges::any_of(existing.spans,
+            [&](const PathBridge& prior) { return s.Overlap(prior.span).has_value(); })) continue;
+        sites.push_back({s.first,s.last,u,v,s.Length(),-site.blocked-2*int(site.crowded)});
+        space.push_back(std::move(footprint));
+        index.push_back(i);
+    }
+    // Score the complete journey, including both approaches. At this
+    // stage starts are still targets, so project each onto its own main
+    // land component. Do not claim any point on a shortest path.
+    if (ground && walk) for (int id=1;id<=int(banks.land.size());++id) {
+        if (!ids[id-1] || std::ranges::none_of(sites,[&](const auto& s){
+            return s.from==id || s.to==id;
+        })) continue;
+        std::vector<Point> targets;
+        for (const auto& slot : water.settlement.slots) if (slot.island==id) targets.push_back(slot.target);
+        if (targets.empty()) targets.push_back(water.primary[id-1].center);
+        for (const auto target : targets) {
+            Point origin{};
+            int best=std::numeric_limits<int>::max();
+            for (auto row : banks.land[id-1]) for (int x=row.first;x<row.past;++x) {
+                const Point p{x,row.y};
+                if (walk->label[map.Index(p)]!=ids[id-1]) continue;
+                const auto delta=p-target;
+                const int gap=delta.x*delta.x+delta.y*delta.y;
+                if (gap<best) { best=gap; origin=p; }
+            }
+            const auto cost=ground->Distances(origin,std::numeric_limits<int>::max()/2);
+            for (std::size_t i=0;i<sites.size();++i) {
+                auto& site=sites[i];
+                if (site.from!=id && site.to!=id) continue;
+                const auto& s=candidates[index[i]].bridge.span;
+                const auto landing=s.At(site.from==id ? -1 : s.Length()+1);
+                site.access[site.to==id].push_back(cost[map.Index(landing)]);
+            }
+        }
+    }
+    // Ground decks allow only longitudinal travel. Test the land graph
+    // with the whole set of decks taken out. An arm cannot borrow its
+    // neighbour's deck, or cross the water and come back, to reach home.
+    const auto connects=[&](std::span<const std::size_t> chosen) {
+        if (!ground) return true;
+        std::vector<Point> deck;
+        for (auto i : chosen) {
+            const auto& s=candidates[index[i]].bridge.span;
+            for (int row=0;row<=s.Length();++row)
+                for (int lane=-1;lane<=1;++lane) deck.push_back(s.At(row,lane));
+        }
+        const auto land=ground->Components(deck);
+        const auto main=banks.Representatives(map,land.label);
+        for (auto i : chosen) {
+            const auto& s=candidates[index[i]].bridge.span;
+            const auto a=main[sites[i].from-1],b=main[sites[i].to-1];
+            if (!a || !b || land.label[map.Index(s.At(-1))]!=a ||
+                land.label[map.Index(s.At(s.Length()+1))]!=b) return false;
+        }
+        return true;
+    };
+    auto groups=SelectIslandCrossings(map,water,sites,[&](auto a,auto b) {
+        return candidates[index[a]].bridge.span.Overlap(candidates[index[b]].bridge.span).has_value() ||
+            space[a].PlacementConflict(map,space[b]) || space[b].PlacementConflict(map,space[a]);
+    },connects);
+    for (auto& group : groups) for (auto& i : group) i=index[i];
+    return groups;
+}
+
+std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const TerrainPlan& terrain,
+    const PathBridges& existing,const CliffRules& rules,
+    const LocalWalkGraph::Regions& walk,const LocalWalkGraph& ground)
+{
+    const auto& action=terrain.levels.symmetry;
+    std::vector<Group> groups;
+    if (!action.Enabled()) {
+        for (std::size_t i=0;i<candidates.size();++i) groups.push_back({i});
+        return groups;
+    }
+    groups=IslandGroups(terrain,existing,rules,&walk,&ground);
+    // Optional shortcuts are matched by the actual banks they join.
+    // A long meander can place the counterpart on another native axis.
+    // Physical clearance, benefit and both walking ends are still tested
+    // with the complete group present in the common placement pass.
+    const auto optional=[&](std::size_t i) {
+        return terrain.water.primary.empty() || !candidates[i].crossesSea;
+    };
+    const auto peers=action.RimPeers(rims);
+    using Role=std::tuple<std::size_t,std::size_t,int,bool,bool>;
+    std::map<Role,Group> catalogue;
+    const auto role=[&](const PathBridge& bridge,std::size_t u,std::size_t v) {
+        const auto& s=bridge.span;
+        return Role{std::min(u,v),std::max(u,v),s.level,s.elevated,!bridge.waters.empty()};
+    };
+    for (std::size_t i=0;i<candidates.size();++i) if (optional(i)) {
+        const auto& b=candidates[i].bridge;
+        catalogue[role(b,b.banks.front().contour,b.banks.back().contour)].push_back(i);
+    }
+    std::set<Group> seen;
+    for (std::size_t i=0;i<candidates.size();++i) if (optional(i)) {
+        const auto& source=candidates[i].bridge;
+        const auto& s=source.span;
+        auto from=source.banks.front().contour,to=source.banks.back().contour;
+        Group group{i};
+        int k=1;
+        for (;k<action.order;++k) {
+            from=peers.at(from);
+            to=peers.at(to);
+            const auto bucket=catalogue.find(role(source,from,to));
+            if (bucket==catalogue.end()) break;
+            const auto a=action.Map(s.At(-1),k),b=action.Map(s.At(s.Length()+1),k);
+            const auto distance=[&](std::size_t j) {
+                const auto& target=candidates[j].bridge;
+                const auto& t=target.span;
+                const auto p=t.At(-1),q=t.At(t.Length()+1);
+                const int direct=std::max(Radius(a,p),Radius(b,q)),reverse=std::max(Radius(a,q),Radius(b,p));
+                const int offset=from==to ? std::min(direct,reverse)
+                    : target.banks.front().contour==from ? direct : reverse;
+                const int span=std::abs(s.Length()-t.Length());
+                return std::tuple{std::max(offset,span),offset,span,j};
+            };
+            const auto peer=*std::ranges::min_element(bucket->second,{},distance);
+            if (std::ranges::find(group,peer)!=group.end()) {
+                // One physical deck may represent both directions only
+                // when the transformation really carries it onto itself.
+                if (std::get<1>(distance(peer))) break;
+            } else group.push_back(peer);
+        }
+        if (k!=action.order || action.order%group.size()) continue;
+        std::ranges::sort(group);
+        if (seen.insert(group).second) groups.push_back(std::move(group));
+    }
+    return groups;
+}
 
 PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std::set<Point>& clearance,
     const CliffRules& rules,const std::filesystem::path& directory) const
@@ -684,6 +848,8 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         if (!span.elevated) {
             span.first=span.first-Point{2*u.x,2*u.y};
             span.last=span.last+Point{2*u.x,2*u.y};
+            if (terrain.water.settlement.JoinsIslands())
+                CenterIslandCrossing(map.symmetry,span.first,span.last);
         }
         if (!span.ValidExtent() || !surveyed.emplace(span.first,span.last).second) continue;
         // The trial axis can be much shorter than the final bridge. Both
@@ -751,6 +917,31 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         result.Record(span.first,span.last,span.level,crossesSea ? "sea" : "other");
         result.candidates.push_back({std::move(*bridge),crossesSea});
     }
+    // The three-lane dry clearance may extend a proposed crossing
+    // past several wet fingers. Its original short interval no longer
+    // identifies the banks reached by the built axis. Intersect all
+    // full axes together, using the same oriented faces as the paths.
+    std::vector<PathCurve> decks;
+    for (std::size_t i=0;i<result.candidates.size();++i) {
+        const auto& s=result.candidates[i].bridge.span;
+        if (s.elevated) continue;
+        PathCurve axis(i,CliffRules::Trail());
+        for (int row=0;row<=s.Length();++row) axis.guide_.push_back(s.At(row));
+        decks.push_back(std::move(axis));
+    }
+    if (!decks.empty()) {
+        const auto contacts=Intersections(decks,map,surface,rims);
+        auto pending=std::span(contacts);
+        for (const auto& axis : decks) {
+            auto& link=result.candidates[axis.Id()].bridge;
+            std::size_t count=0;
+            while (count<pending.size() && pending[count].section==axis.Id()) ++count;
+            if (!link.BindGroundBanks(pending.first(count),surface))
+                result.Record(link.span.first,link.span.last,link.span.level,"missing-bank");
+            pending=pending.subspan(count);
+        }
+        std::erase_if(result.candidates,[](const auto& site){return site.bridge.banks.empty();});
+    }
     return result;
 }
 
@@ -762,16 +953,16 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     if (!water.settlement.JoinsIslands()) return;
     const auto& map=terrain.levels;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
-    const auto projected=SurveyWood(terrain,clearance,rules,{});
+    auto projected=SurveyWood(terrain,clearance,rules,{});
+    const auto groups=map.symmetry.Enabled() ? projected.IslandGroups(terrain,bridges,rules) :
+        std::vector<WoodSurvey::Group>{};
+    std::set<std::size_t> selected;
+    for (const auto& group : groups) selected.insert(group.begin(),group.end());
     // Coast labels are geographical. Corridor motion need not stay
     // within the initial lateral slack or use the original pair of banks.
-    std::vector<CurveRegionSource> sources;
-    std::vector<int> parent{0};
-    for (const auto& coast : water.primary) {
-        sources.push_back({int(parent.size()),coast.rims});
-        parent.push_back(int(parent.size()));
-    }
-    const CurveRegionValues origins(map.Extent(),sources);
+    std::vector<int> parent(water.primary.size()+1);
+    std::iota(parent.begin(),parent.end(),0);
+    const auto origins=IslandBankValues(map,water);
     const auto root=[&](int i){ while (i!=parent[i]) i=parent[i]; return i; };
     const auto pair=[&](const BridgeSpan& span) -> std::pair<int,int> {
         const auto a=span.At(-1),b=span.At(span.Length()+1);
@@ -789,17 +980,19 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     std::map<Edge,int> count;
     std::vector<Option> options;
     for (const auto& site : projected.candidates) {
+        if (map.symmetry.Enabled() && !selected.contains(&site-projected.candidates.data())) continue;
         const auto& bridge=site.bridge;
         const auto edge=pair(bridge.span);
-        if (!edge.first || root(edge.first)==root(edge.second)) continue;
+        if (!edge.first || (!map.symmetry.Enabled() && root(edge.first)==root(edge.second))) continue;
         if (map.fixtures.All().PlacementConflict(map,bridge.Declaration(rules,map,surface)) ||
             std::ranges::any_of(bridges.spans,[&](const auto& b){return bridge.span.Overlap(b.span).has_value();})) continue;
         ++count[edge];
         options.push_back({edge,&bridge.span});
     }
     // Secure the most constrained contacts before common alternatives.
-    // Mark only a spanning forest of real three-lane structures and their
-    // two dry approach rows. Walking to them remains unconstrained.
+    // Symmetric groups have already been checked together. Preserve their
+    // closing crossing on a ring. Ordinary surveys use a spanning forest.
+    // Only the three lanes and two dry approach rows are reserved.
     std::ranges::sort(options,{},[&](const Option& o) {
         return std::tuple{count.at(o.edge),o.span->Length(),o.span->first,o.span->last};
     });
@@ -812,7 +1005,8 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     std::vector<const BridgeSpan*> kept;
     for (const auto& [edge,s] : options) {
         const auto [u,v]=edge;
-        if (root(u)==root(v) || std::ranges::any_of(kept,[&](const auto* t){return s->Overlap(*t).has_value();})) continue;
+        if ((!map.symmetry.Enabled() && root(u)==root(v)) ||
+            std::ranges::any_of(kept,[&](const auto* t){return s->Overlap(*t).has_value();})) continue;
         kept.push_back(s);
         parent[root(u)]=root(v);
         for (int i=-2;i<=s->Length()+2;++i) for (int lane=-1;lane<=1;++lane)
@@ -890,38 +1084,73 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         });
     }
     bool checkedBypasses=false;
-    for (auto& site : candidates) {
-        auto& b=site.bridge;
-        const int blocked=site.blocked;
-        const auto& s=b.span;
-        const bool required=needed(s);
-        if (required) projected.Record(s.first,s.last,s.level,"connects");
-        else if (site.crossesSea || !remaining[s.elevated]) continue;
-        // A four-neighbour detour can look long on staggered banks.
-        // Compare both complete axes, including a bend in the river.
-        const auto sameReach=[&](const PathBridge& other) {
-            const auto& t=other.span;
-            const bool common=std::ranges::any_of(b.waters,[&](int id){
-                return id && std::ranges::find(other.waters,id)!=other.waters.end();
-            });
-            const int dx=std::max({0,s.first.x-t.last.x,t.first.x-s.last.x});
-            const int dy=std::max({0,s.first.y-t.last.y,t.first.y-s.last.y});
-            if (common && !t.paved) return std::max(dx,dy)<=30;
-            if (s.AlongX()!=t.AlongX()) return false;
-            return (s.AlongX() ? dy : dx)<=20 && (s.AlongX() ? dx : dy)<=(common ? 20 : 0);
-        };
-        if (!required && std::ranges::any_of(bridges.spans,sameReach)) continue;
-        auto space=b.Declaration(rules,map,surface);
-        if (map.fixtures.All().PlacementConflict(map,space)
-            || std::ranges::any_of(bridges.spans,[&](const PathBridge& other){return s.Overlap(other.span).has_value();})) continue;
+    struct Proposal {
+        Site* site;
+        FixedSpace space;
+        std::pair<LocalWalkGraph::Trip,LocalWalkGraph::Trip> travel;
+    };
+    std::vector<bool> placed(candidates.size());
+    for (const auto& group : projected.Groups(terrain,bridges,rules,regions,baseline)) {
+        if (std::ranges::any_of(group,[&](auto i){return placed[i];})) continue;
+        const auto& first=candidates[group.front()].bridge.span;
+        const bool required=needed(first);
+        if (!required && int(group.size())>remaining[first.elevated]) continue;
+        std::vector<Proposal> proposals;
+        for (auto i : group) {
+            auto& site=candidates[i];
+            const auto& b=site.bridge;
+            const auto& s=b.span;
+            if (required!=needed(s) || (!required && site.crossesSea)) break;
+            if (required) projected.Record(s.first,s.last,s.level,"connects");
+            // A four-neighbour detour can look long on staggered banks.
+            // Compare both complete axes, including a bend in the river.
+            const auto conflicts=[&](const PathBridge& other) {
+                const auto& t=other.span;
+                if (s.Overlap(t)) return true;
+                if (required) return false;
+                const bool common=std::ranges::any_of(b.waters,[&](int id){
+                    return id && std::ranges::find(other.waters,id)!=other.waters.end();
+                });
+                const int dx=std::max({0,s.first.x-t.last.x,t.first.x-s.last.x});
+                const int dy=std::max({0,s.first.y-t.last.y,t.first.y-s.last.y});
+                if (common && !t.paved) return std::max(dx,dy)<=30;
+                if (s.AlongX()!=t.AlongX()) return false;
+                return (s.AlongX() ? dy : dx)<=20 && (s.AlongX() ? dx : dy)<=(common ? 20 : 0);
+            };
+            if (std::ranges::any_of(bridges.spans,conflicts)) break;
+            auto space=b.Declaration(rules,map,surface);
+            if (map.fixtures.All().PlacementConflict(map,space) ||
+                std::ranges::any_of(proposals,[&](const Proposal& other) {
+                    return conflicts(other.site->bridge) || other.space.PlacementConflict(map,space)
+                        || space.PlacementConflict(map,other.space);
+                })) break;
+            proposals.push_back({&site,std::move(space),{}});
+        }
+        if (proposals.size()!=group.size()) continue;
+        // Evaluate each bridge with its partners present, before exposing
+        // any fixture. An optional group can never leave a lone shortcut.
         auto with=baseline;
-        const auto [before,after]=s.Measure(with);
+        bool useful=true;
+        for (auto& proposal : proposals) {
+            if (&proposal!=&proposals.front()) with=baseline;
+            for (const auto& other : proposals)
+                if (&other!=&proposal) other.site->bridge.span.Attach(with);
+            const auto& s=proposal.site->bridge.span;
+            proposal.travel=s.Measure(with);
+            useful&=BridgeBenefit(proposal.travel.first,proposal.travel.second,false,s.elevated);
+        }
         const auto report=[&](const char* why){
-            if (log.is_open()) log<<s.first.x<<'\t'<<s.first.y<<'\t'<<s.last.x<<'\t'<<s.last.y<<'\t'
-                <<before.length<<'\t'<<after.length<<'\t'<<why<<'\t'<<blocked<<'\t'
-                <<(s.elevated ? "elevated" : "ground")<<'\t'<<highways<<'\t'<<site.crossesSea<<'\t'<<required<<'\n';
+            if (!log.is_open()) return;
+            for (const auto& proposal : proposals) {
+                const auto& site=*proposal.site;
+                const auto& s=site.bridge.span;
+                const auto& [before,after]=proposal.travel;
+                log<<s.first.x<<'\t'<<s.first.y<<'\t'<<s.last.x<<'\t'<<s.last.y<<'\t'
+                    <<before.length<<'\t'<<after.length<<'\t'<<why<<'\t'<<site.blocked<<'\t'
+                    <<(s.elevated ? "elevated" : "ground")<<'\t'<<highways<<'\t'<<site.crossesSea<<'\t'<<required<<'\n';
+            }
         };
-        if (!BridgeBenefit(before,after,false,s.elevated)) { report("insufficient"); continue; }
+        if (!useful) { report("insufficient"); continue; }
         // A previously marginal highway cannot veto the only link
         // between required components. Its actual approaches and every
         // transit must still pass the independent physical checks.
@@ -939,7 +1168,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             })) { report("prior-bypass"); break; }
         }
         auto addition=terrainWalk;
-        s.Attach(addition);
+        for (const auto& proposal : proposals) proposal.site->bridge.span.Attach(addition);
         // The candidate is read-only during this batch. Each travel
         // query owns its walk graph, and all must agree before insertion.
         struct Verdict { bool rejected=false; std::exception_ptr failure; };
@@ -959,19 +1188,28 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return !WaterBridgeRoute(map,water).Issue(with).empty();
             })) { report("neighbor"); continue; }
         report("accepted");
-        b.fixture=FixtureId{FixtureId::Bridge,next++};
-        map.fixtures.Set(*b.fixture,std::move(space));
-        b.node=nextNode_++;
-        b.passage.ports.clear();
-        b.unserved={"no-trail","no-trail"};
-        auto& bridge=bridges.spans.emplace_back(std::move(b));
-        if (bridge.span.elevated) bridges.InsertHeads(bridge,rules,bridge.ProjectHeads(rules,rims));
-        accessLinks_.push_back(&bridge);
-        network.emplace_back(&bridge);
+        for (auto i : group) placed[i]=true;
+        const auto symmetryGroup=map.symmetry.Enabled() ? bridges.spans.size()+1 : 0;
+        for (auto& proposal : proposals) {
+            auto& site=*proposal.site;
+            auto& b=site.bridge;
+            b.symmetryGroup=symmetryGroup;
+            b.fixture=FixtureId{FixtureId::Bridge,next++};
+            map.fixtures.Set(*b.fixture,std::move(proposal.space));
+            b.node=nextNode_++;
+            b.passage.ports.clear();
+            b.unserved={"no-trail","no-trail"};
+            auto& bridge=bridges.spans.emplace_back(std::move(b));
+            if (bridge.span.elevated) bridges.InsertHeads(bridge,rules,bridge.ProjectHeads(rules,rims));
+            accessLinks_.push_back(&bridge);
+            network.emplace_back(&bridge);
+            if (!site.crossesSea && remaining[bridge.span.elevated]) --remaining[bridge.span.elevated];
+        }
         baseline=std::move(with);
         if (required) surveyIslands();
-        if (!site.crossesSea && remaining[bridge.span.elevated]) --remaining[bridge.span.elevated];
     }
+    if (map.symmetry.Enabled() && joinIslands && !terrain.water.primary.empty())
+        banks.Check(map,regions.label,directory.empty() ? directory : directory/"symmetric-bank-links.tsv");
     if (!bridges.spans.empty())
         bridges.CheckTravel(*this,terrainWalk,TravelStage::AsBuilt,directory.empty() ? directory : directory/"wood-travel.tsv");
 }
@@ -1084,6 +1322,13 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         room.landing=[&](Point p,int z) { return space.Landing(p+ramp.origin,z+ramp.datum); };
         room.playable=[&](Point p,int z,int slope) { return map.InsideLocalSize(p+ramp.origin,z+ramp.datum,slope); };
         TrailGradeReport report;
+        // A local trail is free to choose its surface and turns. It may
+        // not relocate or lengthen an already coordinated walk.
+        if (map.symmetry.Enabled()) room.accepts=[&,steps=RampWalk(ramp).size()](const TrailCrossing& grade) {
+            const auto& shape=*ramp.shape;
+            return !grade.walk.empty() && grade.walk.front()==shape.upperLanding &&
+                grade.walk.back()==shape.lowerLanding && grade.walk.size()==steps;
+        };
         auto grade=SolveTrailGrade(rules,*ramp.shape,room,report);
         if (!grade) {
             record(index,report,!report.landings[0] || !report.landings[1] ? "no-full-row"

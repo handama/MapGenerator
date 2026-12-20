@@ -72,6 +72,28 @@ struct Contour;
 struct RegionGuide;
 class ContourEditor;
 
+// Action on planning geometry. k is always relative to the representative,
+// never to its rounded neighbour. Cells, seam vertices and foundation corners
+// have different origins even when the group preserves the integer lattice.
+struct MapSymmetry {
+    enum class Transform { None, MirrorXY, MirrorSum, MirrorX, MirrorY, Center, Rotate };
+    Transform transform=Transform::None;
+    int order=1,sum=0;
+    Point center{};
+    bool Enabled() const { return order>1; }
+    bool Exact() const { return 4%order==0; }
+    bool Reflection() const { return Enabled() && transform!=Transform::Center && transform!=Transform::Rotate; }
+    std::string_view Name() const;
+    std::pair<double,double> Project(double x,double y,int k=1) const;
+    Point Map(Point p,int k=1) const;
+    Point Plot(Point p,int k=1) const;
+    Point Foundation(Point p,int width,int height,int k=1) const;
+    int Facing(int direction,int k=1) const;
+    std::vector<std::size_t> RimPeers(std::span<const Contour> rims) const;
+    Contour Image(const Contour& ring,int k=1) const;
+    std::vector<Contour> Images(std::span<const Contour> rings,int k=1) const;
+};
+
 struct CurveRegionSource {
     int value;
     std::span<const Contour> rims;
@@ -179,6 +201,7 @@ public:
     static constexpr int Outside = -1;
     MapDomain(int width, int height);
     FixtureLayout fixtures;
+    MapSymmetry symmetry;
     void ProtectFootprints(FixtureId::Kind kind,std::vector<bool>& occupied) const;
     const FixtureLayout::Curves& Curves() const { return fixtures.Lines(); }
     MapBounds Bounds() const { return bounds_; }
@@ -328,6 +351,8 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
     Point low,Point high,std::uint32_t seed,std::span<const Contour> parent={},int inset=6,int target=0,
     const std::function<bool(Point)>& allowed={});
 std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uint32_t seed,bool depression);
+std::vector<Contour> PlanCentralRims(const MapDomain& map,int area,int margin,std::uint32_t seed,bool depression,
+    std::span<const Point> arms={});
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed);
 std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed);
 std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int extent);

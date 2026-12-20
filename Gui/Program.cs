@@ -59,7 +59,8 @@ namespace MapGeneratorGui
                     report.Append("  \"language\": \"").Append(form.Language).Append("\",\n");
                     report.Append("  \"languageCombo\": \"").Append(form.LanguageCombo).Append("\",\n");
                     report.Append("  \"languageLayout\": \"").Append(form.LanguageLayout).Append("\",\n");
-                    report.Append("  \"randomToggle\": ").Append(form.RandomToggleWorks() ? "true" : "false").Append("\n");
+                    report.Append("  \"randomToggle\": ").Append(form.RandomToggleWorks() ? "true" : "false").Append(",\n");
+                    report.Append("  \"symmetryToggle\": ").Append(form.SymmetryToggleWorks() ? "true" : "false").Append("\n");
                     report.Append("}\n");
                     form.Hide();
                     File.WriteAllText(args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "rmg_ui_report.json"),

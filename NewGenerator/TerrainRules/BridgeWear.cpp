@@ -258,19 +258,43 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
         changes.open(stages/"damage-frames.tsv");
         changes<<"node\tx\ty\told-type\told-frame\ttype\tframe\n";
     }
-    for (const auto& link : bridges.spans) {
-        const auto& span=link.span;
-        const Deck deck{span.elevated,span.paved,span.AlongX()};
-        const auto apply=[&](int first,int last,bool gap,int roll) {
-            const BridgeDamage part{span.At(first),span.At(last),span.elevated,span.paved,gap,span.exitSide};
+    struct Weather {
+        const PathBridge* link;
+        int first,last;
+        bool gap;
+        int roll;
+        BridgeDamage Part() const {
+            const auto& s=link->span;
+            return {s.At(first),s.At(last),s.elevated,s.paved,gap,s.exitSide};
+        }
+    };
+    // Surface wear may be local. A real cut changes traffic. Reserve all
+    // cuts in the same proposal before testing either bank of any member.
+    std::map<std::size_t,std::vector<Weather>> gaps;
+    std::map<std::size_t,std::size_t> cohort;
+    std::map<std::size_t,std::uint32_t> draws;
+    const auto publish=[&](std::span<const Weather> pending,bool complete) {
+        bool clear=complete;
+        if (clear && pending.front().gap && pending.front().link->span.Repairable()) {
+            auto projected=damage;
+            for (const auto& change : pending) projected.push_back(change.Part());
+            const auto network=Traffic(slopes,projected);
+            clear=std::ranges::all_of(pending,[&](const auto& edit){return ConnectedBanks(edit.link->span,network);});
+        }
+        for (const auto& change : pending) {
+            const auto& link=*change.link;
+            const auto& span=link.span;
+            const auto first=change.first,last=change.last;
+            const auto gap=change.gap;
+            const Deck deck{span.elevated,span.paved,span.AlongX()};
+            const auto part=change.Part();
             log<<link.node<<'\t'<<part.begin.x<<'\t'<<part.begin.y<<'\t'<<part.end.x<<'\t'<<part.end.y<<'\t'
-                <<span.elevated<<'\t'<<span.paved<<'\t'<<gap<<'\t'<<roll;
-            damage.push_back(part);
-            if (gap && span.Repairable() && !ConnectedBanks(span,Traffic(slopes,damage))) {
-                damage.pop_back();
+                <<span.elevated<<'\t'<<span.paved<<'\t'<<gap<<'\t'<<change.roll;
+            if (!clear) {
                 log<<"\tkept-connection\n";
-                return;
+                continue;
             }
+            damage.push_back(part);
             const auto art=deck.Pattern(gap);
             for (int row=first;row<=last;++row) {
                 const int piece=row==first && span.exitSide!=0 ? art.nearEnd :
@@ -286,6 +310,15 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
                 }
             }
             log<<(span.exitSide>=0 ? "\texit-break\n" : span.scenic ? "\tscenic\n" : gap ? "\tbroken\n" : "\tworn\n");
+        }
+    };
+    for (const auto& link : bridges.spans) {
+        const auto& span=link.span;
+        if (link.symmetryGroup) ++cohort[link.symmetryGroup];
+        const auto apply=[&](int first,int last,bool gap,int roll) {
+            const Weather proposal{&link,first,last,gap,roll};
+            if (gap && span.Repairable() && link.symmetryGroup) gaps[link.symmetryGroup].push_back(proposal);
+            else publish({&proposal,1},true);
         };
         if (span.scenic) {
             if (Paired(domain,span,huts)) throw std::runtime_error("permanent gap acquired a repair hut at "+At(span.first));
@@ -312,7 +345,8 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
         if (!Paired(domain,span,huts)) continue;
         const auto center=[&](int row) { return RepairEnd{span.Landing(row),span.elevated}.Center(); };
         const auto a=center(0),b=center(span.Length());
-        std::mt19937 rng(CoordinateHash(a.x,a.y,CoordinateHash(b.x,b.y,seed^0xb41d6eu)));
+        const auto draw=CoordinateHash(a.x,a.y,CoordinateHash(b.x,b.y,seed^0xb41d6eu));
+        std::mt19937 rng(link.symmetryGroup ? draws.try_emplace(link.symmetryGroup,draw).first->second : draw);
         struct Run { int first,length; };
         std::vector<Run> runs;
         const auto add=[&](int from,int past) { if (past-from>=2) runs.push_back({from,past-from}); };
@@ -340,11 +374,29 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
             add(last+2,run.first+run.length);
         }
     }
+    for (const auto& [group,edits] : gaps) publish(edits,edits.size()==cohort.at(group));
 }
 
 void PlayableMap::VerifyWear(std::span<const BridgeDamage> decoded,std::span<const std::uint8_t> slopes) const
 {
     if (!std::ranges::is_permutation(decoded,damage)) throw std::runtime_error("bridge condition changed on export");
+    if (domain.symmetry.Enabled()) {
+        std::map<std::size_t,bool> condition;
+        std::ofstream groups;
+        if (!stages.empty()) {
+            groups.open(stages/"symmetry-bridges.tsv");
+            groups<<"group\tnode\tfirst-x\tfirst-y\tlast-x\tlast-y\tlevel\tlength\tbroken\tscenic\n";
+        }
+        for (const auto& link : bridges.spans) {
+            const auto& s=link.span;
+            if (!link.symmetryGroup) continue;
+            const bool cut=std::ranges::any_of(decoded,[&](const auto& part){ return part.broken && On(s,part); });
+            const auto [other,first]=condition.try_emplace(link.symmetryGroup,cut);
+            if (!first && other->second!=cut) throw std::runtime_error("asymmetric bridge gap at "+At(s.first));
+            groups<<link.symmetryGroup<<'\t'<<link.node<<'\t'<<s.first.x<<'\t'<<s.first.y<<'\t'<<s.last.x
+                  <<'\t'<<s.last.y<<'\t'<<s.level<<'\t'<<s.Length()<<'\t'<<cut<<'\t'<<bool(s.scenic)<<'\n';
+        }
+    }
     if (decoded.empty()) return;
     const auto actual=Traffic(slopes,decoded);
     const auto repaired=Traffic(slopes,{});

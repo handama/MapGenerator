@@ -591,6 +591,16 @@ const CliffShape* CliffRules::DecodeShape(int tile) const
     return nullptr;
 }
 
+// A street can carry a building even though its tile is already owned
+// by the road. A tread, deck or incident cliff is a separate structure.
+bool CliffRules::BuildableRoad(int tile,int sub) const
+{
+    if (!tile || !Surface(tile,sub).BuildableGround()) return false;
+    if (const auto* shape=DecodeShape(tile)) return Material(shape->family)!=nullptr;
+    const auto* node=DecodeFixture(tile);
+    return node && !node->IsGrade() && !node->IsSpan();
+}
+
 const CliffShape* CliffRules::DecodeGradeRow(int tile) const
 {
     const auto found=gradeRows_.find(tile);

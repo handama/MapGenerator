@@ -1,0 +1,207 @@
+#include "HeightField.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <limits>
+#include <stdexcept>
+
+namespace NewGenerator
+{
+std::string_view MapSymmetry::Name() const
+{
+    switch (transform) {
+    case Transform::MirrorXY: return "mirror-xy";
+    case Transform::MirrorSum: return "mirror-sum";
+    case Transform::MirrorX: return "mirror-x";
+    case Transform::MirrorY: return "mirror-y";
+    case Transform::Center: return "center";
+    case Transform::Rotate: return "rotate";
+    default: return "none";
+    }
+}
+
+std::pair<double,double> MapSymmetry::Project(double x,double y,int k) const
+{
+    k=(k%order+order)%order;
+    if (!k) return {x,y};
+    switch (transform) {
+    case Transform::MirrorXY: return {y,x};
+    case Transform::MirrorSum: return {sum-y,sum-x};
+    case Transform::MirrorX: return {sum-x,y};
+    case Transform::MirrorY: return {x,sum-y};
+    default: break;
+    }
+    // Keep all right angles exact, including the opposite half of six teams.
+    if (4*k==order) return {sum-y,x};
+    if (2*k==order) return {sum-x,sum-y};
+    if (4*k==3*order) return {y,sum-x};
+    const double theta=2*std::numbers::pi*k/order,c=std::cos(theta),s=std::sin(theta);
+    const double mid=sum*.5,dx=x-mid,dy=y-mid;
+    return {mid+c*dx-s*dy,mid+s*dx+c*dy};
+}
+
+Point MapSymmetry::Foundation(Point p,int width,int height,int k) const
+{
+    const double dx=(width-1)*.5,dy=(height-1)*.5;
+    const auto [x,y]=Project(p.x+dx,p.y+dy,k);
+    return {int(std::lround(x-dx)),int(std::lround(y-dy))};
+}
+
+Point MapSymmetry::Plot(Point p,int k) const
+{
+    // Spawn markers refer to the near central cell of a 6 x 6 core.
+    return Foundation(p-Point{2,2},6,6,k)+Point{2,2};
+}
+
+Point MapSymmetry::Map(Point p,int k) const { return Foundation(p,1,1,k); }
+
+int MapSymmetry::Facing(int facing,int k) const
+{
+    if (!Reflection()) return (facing+(8*((k%order+order)%order)+order)/(2*order))%4;
+    const auto d=Map(center+Direction[facing],k)-Map(center,k);
+    return int(std::ranges::find(Direction,d)-Direction.begin());
+}
+
+namespace
+{
+// Walk the image of the original directed seam, in order of crossing
+// half-grid lines. At oblique angles a corner can double back to a vertex.
+// Split there, keeping the main circuit. No surface has been filled.
+std::vector<RimEdge> TurnSeam(const MapSymmetry& action,const Contour& source,int k)
+{
+    std::vector<Point> trace,loop;
+    std::map<Point,std::size_t> active;
+    long long largest=0;
+    const auto visit=[&](Point p) {
+        const auto [it,first]=active.emplace(p,trace.size());
+        if (first) {
+            trace.push_back(p);
+            return;
+        }
+        const auto split=it->second;
+        long long area=0;
+        for (auto i=split;i<trace.size();++i) {
+            const auto a=trace[i],b=i+1<trace.size() ? trace[i+1] : p;
+            area+=a.x*b.y-a.y*b.x;
+        }
+        if (std::abs(area)>largest) {
+            largest=std::abs(area);
+            loop.assign(trace.begin()+split,trace.end());
+            loop.push_back(p);
+        }
+        while (trace.size()>split+1) {
+            active.erase(trace.back());
+            trace.pop_back();
+        }
+    };
+    const auto vertex=[&](Point p) {
+        const auto [x,y]=action.Project(p.x-.5,p.y-.5,k);
+        return std::pair{x+.5,y+.5};
+    };
+    const auto node=[](std::pair<double,double> v) {
+        return Point{int(std::lround(v.first)),int(std::lround(v.second))};
+    };
+    auto a=vertex(source.Edges().front().Start());
+    auto p=node(a);
+    visit(p);
+    for (const auto& e : source.Edges()) {
+        const auto b=vertex(e.End());
+        const auto q=node(b);
+        // A unit step can cross at most one line in each direction.
+        if (p.x!=q.x && p.y!=q.y) {
+            const auto tx=((p.x+q.x)*.5-a.first)/(b.first-a.first);
+            const auto ty=((p.y+q.y)*.5-a.second)/(b.second-a.second);
+            visit(tx<ty ? Point{q.x,p.y} : Point{p.x,q.y});
+        }
+        if (p!=q) visit(q);
+        a=b;
+        p=q;
+    }
+    const auto& path=source.closed ? loop : trace;
+    std::vector<RimEdge> edges;
+    constexpr std::array<Point,4> origin{{{0,0},{1,0},{1,1},{0,1}}};
+    for (std::size_t i=1;i<path.size();++i) {
+        const auto d=path[i]-path[i-1];
+        const int outward=(int(std::ranges::find(Direction,d)-Direction.begin())+3)%4;
+        edges.push_back({path[i-1]-origin[outward],outward});
+    }
+    return edges;
+}
+}
+
+// Map directed faces once, before associating any ramp or bridge with
+// them. Geometry selects an identity among like roles. There is no
+// landing radius: a wide indentation may move a legal seat quite far.
+// Never turn an ambiguous nearest match into a partial orbit.
+std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) const
+{
+    struct Feature {
+        double x=0,y=0;
+        int orientation=0;
+    };
+    std::vector<Feature> centres;
+    for (const auto& rim : rims) {
+        double x=0,y=0,area=0;
+        for (const auto& e : rim.Edges()) {
+            const auto a=e.Start(),b=e.End();
+            const double wedge=a.x*b.y-b.x*a.y;
+            x+=(a.x+b.x)*wedge;
+            y+=(a.y+b.y)*wedge;
+            area+=wedge;
+        }
+        if (rim.closed && area) {
+            centres.push_back({x/(3*area)-.5,y/(3*area)-.5,area>0 ? 1 : -1});
+        } else {
+            x=y=0;
+            for (const auto& e : rim.Edges()) { x+=e.high.x; y+=e.high.y; }
+            const double size=double(std::max<std::size_t>(1,rim.Edges().size()));
+            centres.push_back({x/size,y/size,0});
+        }
+    }
+    const auto role=[&](std::size_t i) {
+        const auto& r=rims[i];
+        return std::tuple{r.low,r.heightStep,bool(r.waterRegion),r.closed,centres[i].orientation};
+    };
+    const auto none=rims.size();
+    std::vector<std::size_t> nearest(none,none),result(none,none);
+    for (std::size_t i=0;i<none;++i) {
+        if (rims[i].Edges().empty()) continue;
+        const auto [x,y]=Project(centres[i].x,centres[i].y);
+        double best=std::numeric_limits<double>::max();
+        for (std::size_t j=0;j<none;++j) {
+            if (role(i)!=role(j) || rims[j].Edges().empty()) continue;
+            const double error=std::hypot(x-centres[j].x,y-centres[j].y);
+            if (error<best) { best=error; nearest[i]=j; }
+        }
+    }
+    for (std::size_t i=0;i<none;++i) {
+        auto j=i;
+        for (int k=0;k<order && j<none;++k) j=nearest[j];
+        if (j==i) result[i]=nearest[i];
+    }
+    return result;
+}
+
+std::vector<Contour> MapSymmetry::Images(std::span<const Contour> rings,int k) const
+{
+    std::vector<Contour> images;
+    images.reserve(rings.size());
+    for (const auto& ring : rings) images.push_back(Image(ring,k));
+    return images;
+}
+
+Contour MapSymmetry::Image(const Contour& ring,int k) const
+{
+    if (k%order==0 || ring.Edges().empty()) return ring;
+    std::vector<RimEdge> edges;
+    if ((4*k)%order==0) {
+        edges.reserve(ring.Edges().size());
+        for (const auto& e : ring.Edges()) edges.push_back({Map(e.high,k),Facing(e.outward,k)});
+        if (Reflection()) std::ranges::reverse(edges);
+    } else {
+        edges=TurnSeam(*this,ring,k);
+    }
+    return {ring.low,ring.closed,std::move(edges),ring.waterRegion,ring.heightStep};
+}
+}

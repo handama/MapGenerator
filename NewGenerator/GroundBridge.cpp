@@ -533,6 +533,21 @@ std::optional<PathBridge> PathBridges::ProposeExit(const MapDomain& map,const Pa
 
 // Adjust a low span only along its existing guide. A blocked end can
 // leave the other end free to cover the remaining native bank faces.
+bool PathBridge::BindGroundBanks(std::span<const PathIntersection> reach,const PathSurface& surface)
+{
+    const auto section=banks.front().section;
+    banks.clear();
+    waters.clear();
+    if (reach.size()<2 || reach.front().fromOwner || !reach.front().toOwner ||
+        !reach.back().fromOwner || reach.back().toOwner) return false;
+    RecordWaters(*this,reach);
+    for (int owner : waters) for (int lane=-1;lane<=1;++lane)
+        if (!span.LaneIntersects(lane,[&](Point p){return surface(p).waterOwner==owner;})) return false;
+    banks={reach.front(),reach.back()};
+    for (auto& bank : banks) bank.section=section;
+    return true;
+}
+
 void PathBridge::FitApproaches(const PathCurve& part,const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
     std::span<const Contour> rims,
     const std::vector<bool>& locked,const std::function<bool(const FixedSpace&)>& fits)

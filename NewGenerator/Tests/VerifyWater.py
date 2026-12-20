@@ -328,7 +328,7 @@ def verify_beach(path, cells, wet, painted, contours, beach_tile):
     return longest
 
 
-def published_decks(directory, overlays, bounds, flat, links, *, structural=False):
+def published_decks(directory, overlays, bounds, flat, links, *, structural=False, passages=None):
     from VerifyFinishing import rows, structural_overlays
     overlays = structural_overlays(directory, overlays)
     # The structural plan already separates scenic half-spans. Random
@@ -375,6 +375,11 @@ def published_decks(directory, overlays, bounds, flat, links, *, structural=Fals
                     f'incomplete low bridge at {a}')
             gap = gaps.get(row['node'])
             coord = 'x' if along_x else 'y'
+            if passages is not None and not gap:
+                # Sever axial travel across one transverse seam. The rest
+                # of the deck remains usable from its own shore.
+                middle = length//2
+                passages[row['node']] = [(at(middle,k),at(middle+1,k)) for k in (-1,0,1)]
             for p in footprint:
                 if gap and int(gap['first-'+coord]) < p[0 if along_x else 1] < int(gap['last-'+coord]):
                     flat.pop(p,None)
@@ -388,10 +393,13 @@ def published_decks(directory, overlays, bounds, flat, links, *, structural=Fals
                 if flat.get(p) == flat.get(q) == level:
                     links[p].add(q)
                     links[q].add(p)
+                    if passages is not None:
+                        passages.setdefault(row['node'],[]).append((p,q))
     return axes
 
 
-def published_walk_graph(directory, native_frames, ordinary=None, artifact=None, *, structural=False, repaired=False):
+def published_walk_graph(directory, native_frames, ordinary=None, artifact=None, *, structural=False, repaired=False,
+                         passages=None):
     artifact = artifact or directory / "map.yrm"
     _, decoded = map_cells(artifact, include_bridge_repair_huts=True)
     cells, overlays, blocked = {}, {}, set()
@@ -422,7 +430,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
     ramp_steps = defaultdict(set)
     # A repaired game keeps its final terrain and objects. Only repairable
     # decks are restored. Scenic breaks and one-bank exits stay separated.
-    axes = published_decks(directory, overlays, bounds, flat, ramp_steps, structural=structural or repaired)
+    axes = published_decks(directory, overlays, bounds, flat, ramp_steps, structural=structural or repaired,
+                           passages=passages)
     # Compare native YRM grades with the pre-grading layer, which already
     # contains every fixed ramp. A new grade may be entered from any edge
     # whose two world-space corner heights agree, including a flat side.
@@ -820,6 +829,7 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             ports.append({k: int(v) for k, v in p.items()})
             i = int(p["contour"])
             endpoints[i].add(int(p["start"]))
+    painted = {(int(row["x"]), int(row["y"])): row for row in table(directory / "paving-owners.tsv")}
     terminals = shore_terminals(ports)
     for row in table(directory / "shore-owners.tsv"):
         minimum, maximum = wave[offset + int(row["shore"])]
@@ -830,7 +840,26 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             walls.add(coast)
             closed = source[coast][0]
             expected = set() if closed else {0, 1}
-            require((minimum, maximum) == (1., 1.) and endpoints[offset + coast] == expected
+            fixed = endpoints[offset + coast].copy()
+            if live_survey and not closed:
+                # A true exit at the diamond edge needs no incident third arm.
+                # Require the identical directed end on both surveys and its
+                # own native water-cliff stamp. An interior open end still needs
+                # a junction. Historical inputs retain the strict port count.
+                for end in expected - fixed:
+                    index = 0 if end else -1
+                    edges = actual[offset + coast][2]
+                    require(edges and source[coast][2][index] == edges[index],
+                            f"water cliff {coast} changed its free terminal")
+                    x, y, direction = edges[index]
+                    dx, dy = DIRECTIONS[direction]
+                    dry, wet_side = (x, y), (x + dx, y + dy)
+                    owner = painted.get(dry, {})
+                    require((map_edges(dry, width, height) or map_edges(wet_side, width, height))
+                            and owner.get("contour") == str(offset + coast) and owner.get("structure") == "water-cliff",
+                            f"water cliff {coast} lacks a map exit or junction at {dry}")
+                    fixed.add(end)
+            require((minimum, maximum) == (1., 1.) and fixed == expected
                     and actual[offset + coast][0] == closed,
                     f"water cliff {coast} lost its profile, loop or terminal")
             continue
@@ -869,7 +898,6 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
     if name == "wet-edge-access":
         require(walls, "the map-edge access fixture lost its water cliffs")
     cells = {(x, y): (tile, sub, level, slope) for x, y, tile, sub, level, slope in footprint(directory / "cliffs.state")}
-    painted = {(int(row["x"]), int(row["y"])): row for row in table(directory / "paving-owners.tsv")}
     check_sockets(directory, ports, actual, painted)
     if name == "ramp-clearance":
         original = {(x, y): level for x, y, _, _, level, _ in footprint(directory / "ramp-layout.state")}
@@ -1174,7 +1202,7 @@ def main():
         import MassifFixtures
         if name in MassifFixtures.CASES:
             verify_current_survey(directory / "current", args, command, case, native)
-            print(f"REPLAY {name} guide geometry from 9966070", flush=True)
+            print(f"REPLAY {name} guide geometry from {MassifFixtures.CASES[name]}", flush=True)
             generated = MassifFixtures.replay(name, args.out, command, directory)
         else:
             generated = run(command + ["--out", yrm, "--stages", directory])
@@ -1199,6 +1227,11 @@ def main():
                 columns = ("upper-x", "upper-y", "lower-x", "lower-y")
                 require(any(tuple(row[key] for key in columns) == anchors for row in table(directory / "main-cliff-access.tsv")),
                         "lost the original 0010 approach between the upper and lower plateaus")
+                flat, components = verify_published_access(directory, native[-1](with_paths=True))
+                upper, lower = (219, 94), (193, 116)
+                require(upper in flat and lower in flat and flat[upper] == 8 and flat[lower] == 4
+                        and components[upper] == components[lower],
+                        "original 0010 YRM access no longer crosses from height 8 to 4")
         report = directory / "audit.json"
         checked = check_output(args, yrm, report)
         require(checked.returncode == 0, f"{name}: independent YRM check failed: {checked.stdout}")

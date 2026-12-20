@@ -61,12 +61,88 @@ Chord RiverValley(const HeightField& map,const PrimaryIsland& island,std::uint32
     return best;
 }
 
+// A residential spring drains toward open sea. This keeps the inner
+// bays available for the paired bridge approaches. On a single mainland
+// use the outer half of one sector so all the sources remain distinct.
+Chord OutwardValley(const HeightField& map,const PrimaryIsland& island,bool shared,std::uint32_t seed)
+{
+    const auto& action=map.symmetry;
+    const auto at=island.center;
+    auto direction=at-action.center;
+    if (shared) {
+        if (action.Reflection()) {
+            const auto p=action.center+Point{10,20};
+            direction=p-action.Map(p);
+        } else direction=Point{int(seed%101)-50,50};
+    }
+    const auto length=std::hypot(direction.x,direction.y);
+    if (!length) return {};
+    const auto rows=RegionInterior(island.rims,map.Extent());
+    const auto sample=[&](int t) {
+        return at+Point{int(std::lround(t*direction.x/length)),int(std::lround(t*direction.y/length))};
+    };
+    int end=0;
+    while (Covers(rows,sample(end))) ++end;
+    const int first=shared ? end/2 : end/5;
+    if (end-first<16 || !map.Contains(sample(end+4))) return {};
+    return {sample(first),sample(end+4),2*end};
+}
+
+void DrawSpringGroup(const HeightField& map,WaterPlan& plan,WaterBody& sea,int water,
+    int area,std::uint32_t seed)
+{
+    const auto& action=map.symmetry;
+    const bool shared=plan.primary.size()==1;
+    const auto stride=plan.primary.size()/action.order;
+    const auto& home=plan.primary.front();
+    if (home.area<std::max(1900,(home.players+2)*area*3)) return;
+    const auto key=CoordinateHash(0,0,seed^0x4d41494eu);
+    const auto valley=OutwardValley(map,home,shared,key);
+    if (!valley.length) return;
+    const int width=std::clamp(5+water/13,5,std::max(5,valley.length/8));
+    auto source=PlanSpringRiver(map,width,key,valley.a,valley.b);
+    if (source.rims.size()!=1 || source.course.size()<16) return;
+    // Publish a complete set only. No river may split off a peninsula,
+    // reach a neighbouring island or lose its outlet during union.
+    std::vector<WaterBody> tributaries;
+    auto joined=sea.rims;
+    for (int k=0;k<action.order;++k) {
+        auto river=source;
+        river.system=sea.system;
+        for (auto& p : river.course) p=action.Map(p,k);
+        for (auto& w : river.bankWidths) w.at=action.Map(w.at,k);
+        river.rims.front()=action.Image(source.rims.front(),k);
+        const auto& island=plan.primary[stride*k];
+        if (!Covers(island.rims,river.course.front()) || !Covers(sea.seaBasins,river.course.back()) ||
+            !Covers(river.rims,river.course.front()) || river.rims.front().Edges().empty()) return;
+        joined=CombineRegionRims(joined,river.rims,RimOperation::Join,false);
+        if (joined.size()!=sea.rims.size()) return;
+        tributaries.push_back(std::move(river));
+    }
+    sea.rims=std::move(joined);
+    for (std::size_t k=0;k<tributaries.size();++k) {
+        auto& river=tributaries[k];
+        if (!k) sea.course=river.course;
+        else sea.joinedRivers.push_back(river.course);
+        sea.bankWidths.insert(sea.bankWidths.end(),river.bankWidths.begin(),river.bankWidths.end());
+        auto& island=plan.primary[stride*k];
+        if (!island.spring) {
+            island.spring=std::move(river);
+            island.chord=valley.length;
+        }
+    }
+}
+
 // Keep the pre-union reaches for terrace construction. Dividing the union
 // itself would also cut the open sea and possibly another island's outlet.
 void DrawRivers(const HeightField& map,WaterPlan& plan,WaterBody& sea,int water,
     int area,std::uint32_t seed)
 {
     if (water<12) return;
+    if (map.symmetry.Enabled()) {
+        DrawSpringGroup(map,plan,sea,water,area,seed);
+        return;
+    }
     std::vector<std::size_t> order(plan.primary.size());
     std::iota(order.begin(),order.end(),0);
     std::ranges::stable_sort(order,[&](auto a,auto b) { return plan.primary[a].area>plan.primary[b].area; });
@@ -188,6 +264,32 @@ WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int 
     const int target=std::clamp(minLand+int(draw%(maxLand-minLand+1)),
         std::min(maxLand,players*reserve),maxLand);
     plan.primary=AllocateIslandSpace(map,plan.settlement,target,reserve,seed);
+    if (map.symmetry.Enabled()) {
+        auto& coasts=plan.settlement.coasts;
+        auto& slots=plan.settlement.slots;
+        if (layout==WaterLayout::TeamContinent && !slots.empty()) {
+            // Preserve the team's relative preferences when its district
+            // turns toward a usable common bridge axis. Transform the
+            // representative 6x6 cores directly, including half-cell ties.
+            const auto members=std::size_t(coasts.front().population);
+            const auto shift=plan.primary.front().center-coasts.front().site;
+            for (std::size_t j=0;j<members;++j) {
+                const auto preference=slots[j].target+shift;
+                for (auto i=j;i<slots.size();i+=members)
+                    slots[i].target=map.symmetry.Plot(preference,int(i/members));
+            }
+        }
+        for (std::size_t i=0;i<coasts.size();++i) coasts[i].site=plan.primary[i].center;
+        if (layout==WaterLayout::Archipelago && plan.primary.size()>1) {
+            const auto stride=coasts.size()/map.symmetry.order;
+            for (auto& slot : slots) {
+                const auto id=std::size_t(slot.island-1);
+                slot.target=map.symmetry.Plot(coasts[id%stride].site,int(id/stride));
+            }
+        }
+        if (plan.primary.size()>coasts.size())
+            coasts.push_back({plan.primary.back().center,0,0,coasts.front().link});
+    }
     std::vector<Contour> land;
     for (const auto& island : plan.primary)
         land.insert(land.end(),island.rims.begin(),island.rims.end());

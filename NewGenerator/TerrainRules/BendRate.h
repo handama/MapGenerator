@@ -8,7 +8,13 @@ namespace NewGenerator
 // between two turns. Length is counted in full centreline cells.
 struct BendRate {
     int minimum=0;
+    // Centreline cells left after charging bends on the two continuations.
     std::array<int,2> ends{};
+    std::optional<int> straightCells;
+
+    bool AllowsTurns(int bends) const {
+        return !straightCells || Fits(*straightCells+ends[0]+ends[1],bends);
+    }
 
     bool Fits(int cells,int bends) const {
         return cells>=minimum*bends;

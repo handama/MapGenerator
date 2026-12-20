@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "TerrainRules/BoundaryWindows.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -112,6 +113,86 @@ void PathGraph::BindAccess(std::size_t request,PathBridge& link,LocalWalkGraph& 
         sections_.push_back(std::move(arm));
     }
     link.passage.ports=std::move(served);
+}
+
+// The bank group is already fixed. A level three-lane crossing can
+// carry a highway only when BOTH banks admit complete, independent arms.
+// The two materials share the axis and the same physical landing rows.
+// Don't move a mouth, edit a coast, or open another passage for service.
+void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::set<Point>& clearance,
+    const CliffRules& rules,int density,std::uint32_t seed)
+{
+    auto& map=terrain.levels;
+    const auto& profile=CliffRules::Highway();
+    const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
+    bool changed=false;
+    for (auto& link : bridges.spans) {
+        const auto& deck=link.span;
+        if (!link.symmetryGroup || !link.optional || !link.fixture || !link.passage.ports.empty() ||
+            deck.paved || deck.elevated || !deck.Repairable() ||
+            int(CoordinateHash(deck.first.x,deck.first.y,seed)%100)>=density) continue;
+        auto paved=link;
+        paved.span.paved=true;
+        if (!paved.span.ValidExtent()) continue;
+        paved.passage=paved.span.Passage();
+        auto adjacent=map.fixtures;
+        adjacent.Erase(*link.fixture);
+        const auto& other=adjacent.All();
+        auto declaration=paved.Declaration(rules,map,surface);
+        if (other.PlacementConflict(map,declaration)) continue;
+        const auto free=[&](Point p) {
+            return map.InsideLocalSize(p,deck.level) && !clearance.contains(p) &&
+                !other.Blocks(p) && !other.apron.contains(p) && !other.landings.contains(p) &&
+                !other.overhead.contains(p) && !surface(p).waterOwner && map.Level(p)==deck.level;
+        };
+        std::vector<PathCurve> arms;
+        FixedSpace space;
+        for (std::size_t side=0;side<2;++side) {
+            const auto mouth=At(paved.passage.ports[side].seam,deck.first);
+            const auto step=GridStep(mouth.facing);
+            const auto section=rules.CrossSection(profile.family,step);
+            const auto full=[&](Point p) {
+                return std::ranges::all_of(section,[&](Point offset){return free(p+offset);});
+            };
+            // The two terminal approaches must fit in the same dry run.
+            // Project the real end cap, including its outermost subcells.
+            std::optional<PathEnd> stop;
+            auto station=mouth.cell+step;
+            for (int run=0;full(station);station=station+step,++run) {
+                if (run<2*CliffPortApproach) continue;
+                const auto terminal=PathEnd::Stop(map,rules.PathFixtures(),profile.family,
+                    {station,mouth.facing^2,CliffPort::Center},free);
+                if (terminal && full(terminal->socket.cell)) stop=terminal;
+            }
+            if (!stop) break;
+            const PathEnd end{mouth.cell,Across(mouth),&paved.passage,side};
+            PathCurve arm((sections_.empty() ? 0 : sections_.back().Id()+1)+side,profile);
+            arm.source_=routes_.size()+side;
+            arm.ends_={*stop,end};
+            arm.level_=deck.level;
+            arm.reasons_[0]="bank-service";
+            arm.guide_=PathCurve::OpenGuide(arm.Entry(),arm.Exit());
+            if (arm.guide_.empty()) break;
+            arm.VisitFootprint(rules,[&](Point p){ space.Occupy(p); });
+            for (const auto& frame : stop->fixed->frames) space.Occupy(stop->Origin()+frame.offset);
+            arms.push_back(std::move(arm));
+        }
+        if (arms.size()!=2 || !std::ranges::all_of(space.body,free) || other.PlacementConflict(map,space)) continue;
+        link=std::move(paved);
+        link.unserved={};
+        map.fixtures.Set(*link.fixture,std::move(declaration));
+        clearance.insert(space.body.begin(),space.body.end());
+        for (auto& arm : arms) {
+            arm.ends_[1].fixed=&link.passage;
+            arm.nodes_={nextNode_++,link.node};
+            services_.emplace(arm.source_,Service{&link,int(arm.ends_[1].port)});
+            routes_.push_back({{arm.Id()}});
+            originals_.push_back(arm);
+            sections_.push_back(std::move(arm));
+        }
+        changed=true;
+    }
+    if (changed) DeclareNodes(map);
 }
 
 // An optional arm has exactly one bank. Release only that socket and

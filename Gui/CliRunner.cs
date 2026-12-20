@@ -47,6 +47,7 @@ namespace MapGeneratorGui
             var copy = new MapSettings
             {
                 UseNewGenerator = UseNewGenerator,
+                Symmetry = Symmetry,
                 Land = Land,
                 Theater = Theater,
                 TimeOfDay = TimeOfDay,
@@ -115,6 +116,7 @@ namespace MapGeneratorGui
         }
 
         public bool UseNewGenerator;
+        public bool Symmetry;
         public string Land = "inland";
         public string Theater = "temperate";
         public string TimeOfDay = RandomChoice;
@@ -171,6 +173,8 @@ namespace MapGeneratorGui
         public long Milliseconds;
         public int HardErrors;
         public int RampCount = -1;
+        public string SymmetryTransform = "";
+        public int SymmetryOrder;
         public string Terrain = "";
         public string TimeOfDay = "";
         public int MapWidth, MapHeight;
@@ -238,6 +242,8 @@ namespace MapGeneratorGui
             args.Append(" --tech ").Append(settings.Tech ? 1 : 0);
             args.Append(" --players ").Append(settings.Players);
             args.Append(" --start-area ").Append(settings.StartingArea);
+            if (settings.UseNewGenerator && settings.Symmetry)
+                args.Append(" --symmetry");
             args.Append(" --progress");
             args.Append(" --render-preview ").Append(QuotePath(settings.PreviewPath(Path.Combine(folder, stem))));
             AppendRenderOptions(args, settings);
@@ -484,6 +490,8 @@ namespace MapGeneratorGui
                 outcome.Succeeded = true;
                 outcome.Status = "完成";
                 outcome.Terrain = Value(line, "terrain=");
+                outcome.SymmetryTransform = Value(line, "symmetry=");
+                int.TryParse(Value(line, "order="), out outcome.SymmetryOrder);
                 int.TryParse(Value(line, "width="), out outcome.MapWidth);
                 int.TryParse(Value(line, "height="), out outcome.MapHeight);
                 int ramps;

@@ -23,6 +23,7 @@ struct StartPlan {
     int RequiredGroup(std::size_t player,bool wet) const;
 };
 
+MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,std::uint32_t seed);
 StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,int area,
     int connectivity,std::uint32_t seed);
 }

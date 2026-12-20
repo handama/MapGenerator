@@ -20,7 +20,7 @@ struct Joint {
 std::vector<Joint> contacts;
 }
 
-WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed)
+WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed,std::span<const StartPlan::Slot>)
 {
     std::ifstream in("source.curves");
     in.exceptions(std::ios::failbit|std::ios::badbit);
@@ -28,7 +28,9 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed)
     std::uint32_t sourceSeed;
     int width,height;
     in>>version>>revision>>sourceSeed>>width>>height;
-    if (version!="GUIDES-1" || revision!="9966070" || sourceSeed!=seed ||
+    const bool knownSurvey=(revision=="9966070" && (version=="GUIDES-1" || version=="GUIDES-2"))
+        || (revision=="2fa6716" && version=="FINAL-RIMS-1");
+    if (!knownSurvey || sourceSeed!=seed ||
         width!=map.Width() || height!=map.Height()) throw std::runtime_error("mismatched frozen survey");
     const auto number=[&]() {
         int n;
@@ -56,6 +58,15 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed)
         return Contour(low,closed!=0,std::move(edges),owner,step);
     };
     WaterPlan water;
+    if (version!="GUIDES-1") {
+        // The coastline generator's local choices are provenance. Its actual
+        // output (the directed rims below) is the input to the current solver.
+        int layout,coastSide,coastLobes;
+        in>>layout>>water.area>>coastSide>>coastLobes;
+        if (layout<0 || layout>int(WaterLayout::TeamContinent) || water.area<0)
+            throw std::runtime_error("bad frozen water plan");
+        water.layout=WaterLayout(layout);
+    }
     in>>water.target;
     for (int i=number();i>0;--i) {
         WaterBody b{};

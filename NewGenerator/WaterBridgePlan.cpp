@@ -106,6 +106,9 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
 {
     std::vector<WaterBridgePlacement> result;
     if (!connectivity || wet.empty() || rules.WaterBridges().empty()) return result;
+    // A ford on one of several copies of a shore is not a local detail.
+    // Island and valley crossings are allocated by the grouped bank survey.
+    if (ground.symmetry.Enabled() && !water.primary.empty()) return result;
     if (surveyLog) *surveyLog << "x\ty\topen-water-width\troute-before\tstatus\treason\n";
     const auto wetAt=[&](Point at) { return ground.Contains(at) ? wet[ground.Index(at)] : -1; };
     auto protectedCells=water.FixtureLocks(ground);

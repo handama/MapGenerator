@@ -102,6 +102,40 @@ struct Survey {
         return centers;
     }
 
+    // Select one preference per member and evaluate its entire orbit against
+    // the same LocalSize. Rectangular maps cannot use their long dimension
+    // freely when a turn would put a teammate off the short side.
+    std::vector<Point> Orbit(const MapDomain& map,int members,double spacing,double separation) const {
+        const auto& symmetry=map.symmetry;
+        std::vector<Point> result;
+        const auto n=symmetry.order;
+        const auto deficit=[](double gap) { return gap>0 ? gap*gap : 0.; };
+        for (int m=0;m<members;++m) {
+            const auto rank=[&](Point p) {
+                double border=0,loss=0,home=0;
+                for (int i=0;i<n;++i) {
+                    const auto at=symmetry.Plot(p,i);
+                    const auto u=(at.x-at.y+width-1)*.5-bounds.left;
+                    const auto v=(at.x+at.y-width)*.5-bounds.top;
+                    const auto margin=std::min({u,v,bounds.width-u,bounds.height-v});
+                    border+=deficit(footprint-margin);
+                    for (int j=0;j<i;++j)
+                        loss+=deficit(separation-Distance(at,symmetry.Plot(p,j)));
+                    for (int j=0;j<int(result.size());++j) {
+                        const double d=Distance(at,result[j]);
+                        const bool ally=j%n==i;
+                        loss+=deficit((ally ? spacing : separation)-d);
+                        if (ally) home+=d*d;
+                    }
+                }
+                return std::tuple{border,loss+home/(n*members),CoordinateHash(p.x,p.y,salt)};
+            };
+            const auto p=*std::ranges::min_element(sites,{},rank);
+            for (int k=0;k<n;++k) result.push_back(symmetry.Plot(p,k));
+        }
+        return result;
+    }
+
     Point Member(Point home,std::span<const Point> centers,std::span<const StartPlan::Slot> assigned,double spacing) {
         const auto score=[&](Point p) {
             const double r=Distance(p,home);
@@ -139,6 +173,28 @@ std::vector<int> IslandTeams(int players,std::uint32_t seed)
 }
 }
 
+MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,std::uint32_t seed)
+{
+    const auto mode=MapGenControls::StartingDistribution(players,CoordinateHash(players,0,seed^0x5ea171u)%100);
+    // Team continents normally also allow an unpaired last member. With
+    // symmetry that would leave a smaller faction. Odd populations therefore
+    // use one equal sector per player (as in a free-for-all).
+    const int teams=layout==WaterLayout::TeamContinent && players>=2
+        ? (players%2 ? players : int(IslandTeams(players,seed).size()))
+        : MapGenControls::StartingTeamCount(mode,players);
+    const int n=std::max(2,teams ? teams : players);
+    using T=MapSymmetry::Transform;
+    T transform=T::Rotate;
+    if (n==2) {
+        const auto draw=CoordinateHash(players,n,seed^0x73796d6du);
+        constexpr std::array mirrors{T::MirrorXY,T::MirrorSum,T::MirrorX,T::MirrorY};
+        transform=players!=1 && (draw&1) ? T::Center
+            : mirrors[(draw>>1)%(map.Width()==map.Height() ? 4u : 2u)];
+    }
+    const int sum=map.Width()+map.Height();
+    return {transform,n,sum,{sum/2,sum/2}};
+}
+
 StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,int area,
     int connectivity,std::uint32_t seed)
 {
@@ -166,6 +222,29 @@ StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,in
     };
     if (mainland) coast(survey.Terrain(local.width*.5,local.height*.5),players,0);
     const int teams=MapGenControls::StartingTeamCount(plan.mode,players);
+    if (map.symmetry.Enabled()) {
+        const int n=map.symmetry.order;
+        const int members=players ? std::max(1,players/n) : arch ? 2 : 1;
+        const bool grouped=plan.byIsland || teams;
+        const double gap=arch ? std::max(personal,allowance*std::sqrt(.55)) : personal;
+        const auto spread=survey.diagonal*MapGenControls::SpreadDistance(n);
+        const auto targets=survey.Orbit(map,members,gap,grouped || plan.mode==Distribution::Spread
+            ? std::max(gap,spread) : gap);
+        for (int i=0;i<n;++i) {
+            const int team=grouped ? i+1 : 0;
+            Point center{};
+            for (int j=0;j<members;++j) center=center+targets[i+j*n];
+            center={center.x/members,center.y/members};
+            const int population=players<=1 ? int(i<players) : members;
+            const int home=plan.byIsland ? coast(center,population,team) : int(mainland);
+            for (int j=0;j<members;++j) {
+                const auto at=targets[i+j*n];
+                const int island=arch ? coast(at,population ? 1 : 0,team) : home;
+                if (population) plan.slots.push_back({at,team,island});
+            }
+        }
+        return plan;
+    }
     if (plan.byIsland || teams) {
         const auto sizes=plan.byIsland ? IslandTeams(players,seed) : std::vector<int>(teams,players/teams);
         const auto centers=survey.Scatter(int(sizes.size()),survey.diagonal*(sizes.size()==2 ? .59 : .40));

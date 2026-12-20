@@ -8,6 +8,7 @@
 #include <iterator>
 #include <iostream>
 #include <optional>
+#include <numbers>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -139,12 +140,60 @@ bool ShapeWaterGuides(const HeightField& boundary,const WaterPlan& plan,WaterBod
     CurveRegionValues wet(boundary.Extent(),sources);
     auto view=boundary;
     auto protectedCells=plan.GuideLocks(boundary);
+    // Exact turns preserve every unit edge. Shape a residential shore
+    // once and carry its edit to the other members of that family. Ring
+    // order may change when the sea is combined with river outlets.
+    const auto& action=boundary.symmetry;
+    std::set<std::size_t> shaped;
+    if (action.Enabled() && action.Exact() && plan.primary.size()>=std::size_t(action.order)) {
+        std::map<RimEdge,std::size_t> reference;
+        for (std::size_t i=0;i<body.rims.size();++i)
+            for (auto e : body.rims[i].Edges()) reference.emplace(e,i);
+        const auto ownerOf=[&](const PrimaryIsland& island) {
+            for (const auto& rim : island.rims) for (auto e : rim.Edges())
+                if (auto p=reference.find(e);p!=reference.end()) return p->second;
+            return body.rims.size();
+        };
+        const auto members=plan.primary.size()/action.order;
+        for (std::size_t i=0;i<members;++i) {
+            const auto id=ownerOf(plan.primary[i]);
+            if (id>=body.rims.size()) continue;
+            auto banks=ClipContourToMap(boundary,body.rims[id],owner);
+            if (banks.size()!=1 || !banks.front().closed) continue;
+            auto& source=banks.front();
+            std::map<std::size_t,int> turns{{id,0}};
+            for (int k=1;k<action.order;++k) {
+                const auto peer=ownerOf(plan.primary[i+k*members]);
+                if (peer>=body.rims.size()) break;
+                const auto image=action.Image(source,k);
+                if (image.Edges().size()!=body.rims[peer].Edges().size() ||
+                    !std::ranges::all_of(image.Edges(),[&](RimEdge e) {
+                        const auto found=reference.find(e);
+                        return found!=reference.end() && found->second==peer;
+                    })) break;
+                turns[peer]=k;
+            }
+            if (int(turns.size())!=action.order || !needsShape(source)) continue;
+            const auto start=source.Edges().front().high;
+            ContourEditor(view,source,protectedCells,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u),{},true);
+            if (needsShape(source)) return false;
+            for (auto [peer,k] : turns) {
+                const auto edit=action.Image(source,k);
+                if (needsShape(edit) || !std::ranges::all_of(edit.Edges(),[&](RimEdge e){ return e.InMap(boundary); }))
+                    return false;
+                RejoinVisibleArcs(boundary,body.rims[peer],{&edit,1});
+                shaped.insert(peer);
+            }
+        }
+    }
     for (auto& rim : body.rims) {
+        if (shaped.contains(std::size_t(&rim-body.rims.data()))) continue;
         auto banks=ClipContourToMap(boundary,rim,owner);
         if (std::ranges::none_of(banks,needsShape)) continue;
         for (auto& bank : banks) {
             const auto start=bank.Edges().front().high;
-            ContourEditor(view,bank,protectedCells,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u));
+            ContourEditor(view,bank,protectedCells,&wet).ShapeMacroGuide(CoordinateHash(start.x,start.y,0x67756964u),{},
+                action.Enabled() && bank.closed);
             if (needsShape(bank)) return false;
         }
         RejoinVisibleArcs(boundary,rim,banks);
@@ -584,7 +633,224 @@ int CountDryRegions(const HeightField& map,const WaterPlan& plan,const WaterBody
 }
 }
 
-static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed)
+// Select complete families of lake guides. The sampling budget is per
+// family. A candidate consumes space only if all corresponding banks fit.
+// Area fraction of the free lake sampler's control box. This estimates
+// a survey size only. The actual area is measured on the directed rings.
+static constexpr double LakeBoxFraction=.65;
+static constexpr int LakeBoxMinimum=12;
+
+// Move one directed basin to the border. Its cut is an area quantile
+// along the edge normal. This gives the water budget in one projection,
+// including a bay fixed by reflection, without probing native bank pieces.
+static std::vector<Rings> InletFamily(const HeightField& map,int area,std::uint32_t seed)
+{
+    const auto& action=map.symmetry;
+    // Only use sides that are carried onto sides of the same rectangle.
+    if (!action.Exact() || (action.order==4 && map.Width()!=map.Height())) return {};
+    constexpr Point normals[]={{-1,1},{1,-1},{-1,-1},{1,1}};
+    const int side=int(seed%std::size(normals));
+    const auto normal=normals[side];
+    const bool fixed=action.Map(action.center+normal)-action.Map(action.center)==normal;
+    const int copies=fixed ? 1 : action.order;
+    const int share=area/copies;
+    // Start with room for both halves of the lobe. The ordinary closed
+    // lake sampler uses the same estimate for the size of its control box.
+    const int span=int(std::sqrt(2.*share/LakeBoxFraction));
+    if (span<LakeBoxMinimum || span+2*ShoreClearance>std::min(map.Width(),map.Height())) return {};
+    auto source=fixed ? PlanCentralRims(map,2*share,0,seed,true)
+                      : PlanLakeRims(action.center,span,span,seed);
+    std::vector<int> projections;
+    for (const auto run : RegionInterior(source,map.Extent()))
+        for (int x=run.first;x<run.past;++x) projections.push_back(x*normal.x+run.y*normal.y);
+    if (share<=0 || projections.size()<=std::size_t(share)) return {};
+    auto cut=projections.begin()+share-1;
+    std::nth_element(projections.begin(),cut,projections.end());
+    const int edge=side<2 ? map.Width()-1 : side==2 ? -map.Width()-1 : map.Width()+2*map.Height();
+    const int steps=(edge-*cut+1)/2;
+    if (steps<=0) return {};
+    const Point shift{normal.x*steps,normal.y*steps};
+    for (auto& ring : source) {
+        auto edges=ring.Edges();
+        for (auto& e : edges) e.high=e.high+shift;
+        ring=Contour(ring.low,ring.closed,std::move(edges),ring.waterRegion,ring.heightStep);
+    }
+
+    const auto bounds=MapRims(map);
+    std::vector<Rings> bodies;
+    for (int k=0;k<copies;++k) {
+        // Project the unclipped source. Clipping first would transfer the
+        // one-cell north/south extent difference to the opposite shore.
+        auto image=action.Images(source,k);
+        auto rims=CombineRegionRims(bounds,image,RimOperation::Intersect,false);
+        const auto hits=TouchedEdges(map,MapInterior(map,rims));
+        if (!hits || (hits&(hits-1)) || rims.size()!=1) return {};
+        const auto arms=ClipContourToMap(map,rims.front());
+        if (arms.size()!=1 || arms.front().closed) return {};
+        bodies.push_back(std::move(rims));
+    }
+    return bodies;
+}
+
+// A home and the next home delimit a front. A shared lake can use
+// these fronts as its medial axes, leaving one dry route around the
+// tips. The arms control which territories face the same water, not
+// the detailed location of each bend of the shore.
+static std::vector<Point> BasinFronts(const MapDomain& map,std::span<const StartPlan::Slot> homes,
+    int area,int margin)
+{
+    const auto& action=map.symmetry;
+    const int n=action.order;
+    if (homes.size()<std::size_t(n) || homes.size()%n) return {};
+    const int players=int(homes.size())/n;
+    const double mid=action.sum*.5;
+    const auto team=[&](int k) {
+        double x=0,y=0;
+        for (const auto& h : homes.subspan(k*players,players)) {
+            x+=h.target.x-mid;
+            y+=h.target.y-mid;
+        }
+        return std::pair{x/players,y/players};
+    };
+    const auto [x,y]=team(0);
+    const auto [u,v]=team(1);
+    // For two sides the perpendicular bisector extends in both
+    // directions, even if the action fixes it pointwise.
+    const double a=n==2 ? y-v : x+u,b=n==2 ? u-x : y+v;
+    const double norm=std::hypot(a,b);
+    if (norm<1) return {};
+    const double half=std::max(ShoreClearance,ProfileFor(BoundaryFamily::Shore).curve.cornerRoom);
+    // Allocate pi*w*w for the caps and 2*n*w*length for the arms.
+    // Use the actual water quota to bound the reach at minimum width.
+    double length=std::min(std::hypot(x,y),(area-std::numbers::pi*half*half)/(2*n*half));
+    std::vector<std::pair<double,double>> rays;
+    for (int k=0;k<n;++k) {
+        auto [dx,dy]=action.Project(mid+a/norm,mid+b/norm,k);
+        dx-=mid;
+        dy-=mid;
+        if (n==2 && k) { dx=-a/norm; dy=-b/norm; }
+        rays.emplace_back(dx,dy);
+        const auto room=[&](int size,double direction) {
+            if (std::abs(direction)>0)
+                length=std::min(length,(size-margin-1-half*std::numbers::sqrt2)/std::abs(direction));
+        };
+        room(map.Width(),dx-dy);
+        room(map.Height(),dx+dy);
+    }
+    // Distinct arms need room for two banks and their intervening land.
+    if (length*std::sin(std::numbers::pi/n)<=half) return {};
+    std::vector<Point> tips;
+    for (auto [dx,dy] : rays) tips.push_back({int(std::lround(dx*length)),int(std::lround(dy*length))});
+    return tips;
+}
+
+static WaterPlan SymmetricBasins(const HeightField& map,int target,std::uint32_t seed,
+    std::span<const StartPlan::Slot> homes)
+{
+    const auto& symmetry=map.symmetry;
+    const int n=symmetry.order;
+    auto plan=EmptyWaterPlan(map,target);
+    const auto central=[&](int area,bool fronts) {
+        // A self-mapped inland lake has to leave a playable outer bank
+        // even after its corners move. Measure the inset in the projected
+        // x+y / x-y coordinates used by the diamond and LocalSize.
+        const auto local=map.LocalSize();
+        const auto inset=std::max({local.left,local.top,map.Width()-local.left-local.width,
+            map.Height()-local.top-local.height});
+        const int margin=2*(inset+ShoreClearance+ProfileFor(BoundaryFamily::Shore).curve.cornerRoom);
+        const auto arms=fronts ? BasinFronts(map,homes,area,margin) : std::vector<Point>{};
+        auto basin=PlanCentralRims(map,area,margin,seed,true,arms);
+        if (basin.empty()) return;
+        const auto id=plan.regions.size();
+        if (PlanBody(map,plan,{WaterKind::Lake,{},std::move(basin),{},{},{}}))
+            plan.basinGroups.push_back({id});
+    };
+    // If a complete family and its shore aprons cannot fit on a ring,
+    // a self-corresponding body uses the same water budget at the centre.
+    constexpr int lakeMinimum=76;
+    const double sector=std::sin(std::numbers::pi/n);
+    const double reach=std::min(map.Width(),map.Height())/std::numbers::sqrt2;
+    const double radius=std::max(0.,reach*sector/(1+sector)-ShoreClearance);
+    const auto capacity=int(std::numbers::pi*radius*radius*n);
+    const bool shared=seed%3==0;
+    const bool common=shared || target>capacity || target<n*lakeMinimum;
+    if (common) central(target,shared);
+    // A second family shares the middle with a ring of satellite lakes.
+    else if (seed%3==2 && (seed/3)%2==0 && target>=2*n*lakeMinimum) central(target/2,false);
+
+    const int pitch=std::max(4,std::min(map.Width(),map.Height())/10);
+    const int first=symmetry.center.x%pitch;
+    std::vector<Point> sites;
+    for (int y=first;y<map.Extent();y+=pitch) for (int x=first;x<map.Extent();x+=pitch)
+        if (map.Contains({x,y})) sites.push_back({x,y});
+    std::mt19937 random(seed);
+    std::shuffle(sites.begin(),sites.end(),random);
+    // Prefer sites that can spend the intended share. Otherwise the first
+    // tiny end of a sector could claim the buffer of a whole lake.
+    const auto capacityAt=[&](Point site) {
+        double room=reach;
+        for (int k=0;k<n;++k) {
+            const auto p=symmetry.Map(site,k);
+            const double side=std::min(map.Width()-std::abs(p.x-p.y),
+                map.Height()-std::abs(p.x+p.y-symmetry.sum))/std::numbers::sqrt2;
+            room=std::min(room,side-ShoreClearance);
+            if (k) room=std::min(room,.5*std::hypot(site.x-p.x,site.y-p.y)-ShoreClearance);
+        }
+        return room;
+    };
+    const auto share=std::sqrt(std::max(0,target-plan.area)/(LakeBoxFraction*n))*.5;
+    std::ranges::stable_sort(sites,std::greater{},[&](Point p){return std::min(share,capacityAt(p));});
+    for (const auto site : sites) {
+        const int budget=(target-plan.area)/n;
+        if (budget<lakeMinimum) break;
+        // The first basin slot can open onto the map edge. The other
+        // arrangements are a shared central lake and separated lakes.
+        if (!common && seed%3==1 && site==sites.front()) {
+            auto bays=InletFamily(map,target-plan.area,seed/3);
+            if (!bays.empty()) {
+                auto draft=plan;
+                draft.layout=bays.size()==1 ? WaterLayout::Inlet : WaterLayout::Coastal;
+                const bool complete=std::ranges::all_of(bays,[&](Rings& rims) {
+                    return PlanBody(map,draft,{WaterKind::Coast,{},std::move(rims),{},{},{}})!=0;
+                });
+                if (complete) plan=std::move(draft);
+                continue;
+            }
+        }
+        // Size from all map edges, adjacent basins and the bisectors of
+        // the orbit. No axis may consume the next member's bank clearance.
+        double room=capacityAt(site);
+        for (int k=0;k<n && room>=6;++k) {
+            const auto p=symmetry.Map(site,k);
+            for (const auto& body : plan.regions) {
+                if (Covers(body.rims,p)) { room=0; break; }
+                for (const auto& rim : body.rims) for (const auto e : rim.Edges())
+                    room=std::min(room,std::hypot(p.x-e.high.x,p.y-e.high.y)-2*ShoreClearance);
+            }
+        }
+        const int span=std::min(int(std::sqrt(budget/LakeBoxFraction)),int(2*room));
+        if (span<LakeBoxMinimum) continue;
+        const auto salt=CoordinateHash(site.x,site.y,seed);
+        const int skew=(salt&1) ? span/10 : -span/10;
+        auto lake=PlanLakeRims(site,std::max(LakeBoxMinimum,span+skew),std::max(LakeBoxMinimum,span-skew),salt);
+        if (lake.empty()) continue;
+        WaterPlan draft=plan;
+        std::vector<std::size_t> group;
+        for (int k=0;k<n;++k) {
+            const auto id=draft.regions.size();
+            auto image=k ? symmetry.Images(draft.regions[group.front()].rims,k) : std::move(lake);
+            if (!PlanBody(map,draft,{WaterKind::Lake,{},std::move(image),{},{},{}})) break;
+            group.push_back(id);
+        }
+        if (int(group.size())!=n) continue;
+        draft.basinGroups.push_back(std::move(group));
+        plan=std::move(draft);
+    }
+    return plan;
+}
+
+static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
+    std::span<const StartPlan::Slot> homes)
 {
     if (!density) return {};
     const int span=std::min(boundary.Width(),boundary.Height());
@@ -595,6 +861,7 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
     const int target=static_cast<int>(std::lround(size*fraction));
     const bool high=density>=70;
     const auto basinSeed=CoordinateHash(boundary.Width(),boundary.Height(),seed^0x4c414b45u);
+    if (boundary.symmetry.Enabled()) return SymmetricBasins(boundary,target,basinSeed,homes);
     const auto basin=basinSeed%5;
     if (density>=75 && boundary.Width()>=52 && boundary.Height()>=58 && basin<2) {
         auto lake=PlanBroadLake(boundary,target,basin==0 ? -1 : static_cast<int>((basinSeed>>9)%4),basinSeed);
@@ -686,9 +953,10 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
     return plan;
 }
 
-WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed)
+WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
+    std::span<const StartPlan::Slot> homes)
 {
-    auto plan=SelectWaterSystems(boundary,density,cliffDensity,seed);
+    auto plan=SelectWaterSystems(boundary,density,cliffDensity,seed,homes);
     // River/lake unions can remove or reorder drafts. Assign identity only
     // after those unions, before splitting a system into level reaches.
     for (std::size_t i=0; i<plan.regions.size(); ++i) plan.regions[i].system=i+1;

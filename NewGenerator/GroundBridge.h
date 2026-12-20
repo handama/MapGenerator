@@ -130,6 +130,9 @@ struct PathBridge {
     // Retained across graph cuts and the service / route ordering.
     std::optional<FixtureId> fixture{};
     std::optional<std::size_t> firstHead{};
+    // The bank planner publishes a complete family as one traffic edge
+    // per sector. Repairs and functional gaps must keep that equivalence.
+    std::size_t symmetryGroup=0;
     std::vector<FixedBoundaryPiece> ProjectHeads(const CliffRules& rules,std::span<const Contour> rims) const;
     void FitApproaches(const PathCurve& part,const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
         std::span<const Contour> rims,
@@ -137,6 +140,7 @@ struct PathBridge {
     // The declaration of a selected span includes its movable channel
     // crossings. A bare BridgeSpan only describes the physical structure.
     FixedSpace Declaration(const CliffRules& rules,const MapDomain& map,const PathSurface& surface) const;
+    bool BindGroundBanks(std::span<const PathIntersection> reach,const PathSurface& surface);
     bool Direct(int row) const;
     bool FitsSurface(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells) const;
 };

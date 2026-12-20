@@ -36,6 +36,7 @@ struct MainCliffAccess {
 
 struct RampPlan {
     void DeclareRamps(MapDomain& map) const;
+    void RebindStraightSeats(std::span<const Contour> relief);
     std::deque<RampShape> gradedShapes;
     std::vector<PlannedRamp> ramps;
     // Planning goals for the final report. Never reserve their endpoints.
@@ -45,6 +46,15 @@ struct RampPlan {
     bool preserveLongRampAllocation=false;
 };
 
+// One highway crossing and the corresponding ordinary openings. All
+// members derive from existing straight seats on the directed rims.
+struct HighwayGrade {
+    std::vector<PlannedRamp> ramps;
+    FixedSpace space;
+};
+
+std::vector<HighwayGrade> HighwayGrades(const HeightField& map,std::span<const Contour> rims,
+    const CurveRegionValues& wet,const CliffRules& rules);
 RampPlan PlanRamps(HeightField& ground, std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> pinned={},bool preferTrail=false);

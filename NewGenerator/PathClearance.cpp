@@ -1362,11 +1362,13 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
         while (!hits.empty() && hits.front().section==part.Id()) {
             const auto& hit=hits.front();
             auto interval=BankInterval(hits);
-            // With existing banks and no support edits the interval plan
-            // can still declare a dry elevated crossing. Its two contacts
-            // are abutments, not independent road grades.
+            // A survey over two existing dry banks can prefer a deck without
+            // requiring one. Only a legal footprint consumes both contacts.
+            // A fixed head, water or an underpass still requires the deck.
             const bool existingSpan=!part.AllowsSupport() && part.Intervals().Size() && PlannedDeck(part,interval);
-            const bool grade=!existingSpan && !part.LevelOnly() && Grade(hit,interval,rims[hit.contour]);
+            const bool grade=!part.LevelOnly() && Grade(hit,interval,rims[hit.contour]) &&
+                (!existingSpan || (interval.size()==2 && !NeedsElevatedSpan(part,interval) &&
+                    Grade(interval.back(),{},rims[interval.back().contour])));
             // Seen from an open end, both contacts of a narrow shore
             // can come before the fixed abutment. Match the physical
             // deck before treating that pair as a low crossing.
@@ -1395,7 +1397,7 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
                 (hit.fromLevel!=hit.toLevel || reach.back().fromLevel!=reach.back().toLevel)) {
                 link=PathBridges::ProposeExit(domain,surface,reach,part,rules,&item.conflict);
                 if (link) interval=reach;
-            } else if (!part.AllowsSupport() && !grade && !interval.empty() && hit.fromLevel>hit.toLevel) {
+            } else if (!part.AllowsSupport() && (existingSpan || !grade) && !interval.empty() && hit.fromLevel>hit.toLevel) {
                 // A demand without terrain edits may still use two existing
                 // high banks. It has no projected support or channel table.
                 link=PathBridges::Propose(domain,surface,interval,part,rules,false,&item.conflict);
@@ -1980,6 +1982,21 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
             if (bridge.passage.exitsMap) bridge.banks.front().section=next;
             if (bridge.span.elevated) spans.InsertHeads(bridge,rules,std::move(item.heads));
         }
+    }
+    if (!path.gradePeers_.empty()) {
+        // FinishContacts has already rebound the companions. Preserve those
+        // bindings and put each actual passage first in its turn order.
+        std::vector<PlannedRamp> joined;
+        const auto first=ramps.ramps.size();
+        for (std::size_t i=first;i<plan.ramps.size();++i) {
+            const auto& r=plan.ramps[i];
+            auto it=path.gradePeers_.find({r.origin,r.outward});
+            if (it==path.gradePeers_.end()) throw std::runtime_error("highway left its selected grade");
+            joined.push_back(r);
+            for (int k=1;k<ground.symmetry.order;++k) joined.push_back(plan.ramps.at(it->second+k-1));
+        }
+        if (joined.size()!=plan.ramps.size()) throw std::runtime_error("incomplete highway grade group");
+        plan.ramps=std::move(joined);
     }
     if (!directory.empty() && !dryHits.empty()) SavePassageBindings(directory,dryHits,plan);
     const bool attached=!dryHits.empty() || !spans.heads.empty();

@@ -87,6 +87,9 @@ inline constexpr int ShoreClearance=6;
 struct BankApproach {
     Point a,b;
     int from,to,length,slack=0;
+    // Travel from each home on a bank to its dry landing. A neutral
+    // island uses its common inland anchor. Empty at geometric survey.
+    std::array<std::vector<int>,2> access{};
     // Two dry rows for the beach, two for the native mouth, two for
     // the flat bank. The three-lane axis needs one spare row either side.
     static constexpr int Apron=ShoreClearance,HalfWidth=2;
@@ -97,6 +100,8 @@ struct WaterPlan {
     static std::set<Point> ExposedApron(const MapDomain& domain,const FixedSpace& space);
     static std::map<FixtureId,std::set<Point>> ExposedAprons(const MapDomain& domain);
     std::vector<WaterBody> regions;
+    // Indices into regions. A single central body maps to itself.
+    std::vector<std::vector<std::size_t>> basinGroups;
     std::vector<Contour> shores;
     // Explicit external claims only. Surveyed basins and samples
     // never become a second set of reservations on the tile grid.
@@ -189,7 +194,8 @@ WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int 
     int connectivity,std::uint32_t seed);
 int StartingEnvelope(int area);
 std::pair<int,int> SizeForStarts(bool islands,int count,int area,int water,std::uint32_t seed);
-WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed);
+WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
+    std::span<const StartPlan::Slot> homes={});
 CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan& plan);
 bool WaterBodyConnected(const HeightField& map,const WaterBody& body);
 std::vector<RegionSpan> ChannelReturns(const MapDomain& map,const WaterBody& body,
@@ -225,4 +231,12 @@ bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& w
     const std::vector<bool>& locks);
 void RebuildWaterGuides(const HeightField& boundary,WaterPlan& water);
 void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,const std::vector<int>& wet);
+
+// One forest of complete crossing groups. Use the same coast identities
+// for initial geometric approaches and for the later physical deck survey.
+CurveRegionValues IslandBankValues(const MapDomain& map,const WaterPlan& plan);
+void CenterIslandCrossing(const MapSymmetry& action,Point& first,Point& last);
+std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map,const WaterPlan& plan,
+    std::span<const BankApproach> choices,const std::function<bool(std::size_t,std::size_t)>& conflict={},
+    const std::function<bool(std::span<const std::size_t>)>& connects={});
 }

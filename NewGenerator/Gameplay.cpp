@@ -36,7 +36,8 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
     std::span<const RepairHut> huts,std::vector<MapCell>& surface,std::vector<int>& access,
     std::uint32_t random,const std::filesystem::path& directory)
     : domain(map),rules(art),fixed(locks),paving(terrain),bridges(links),hydrology(coast),space(service),
-      cells(surface),walkable(access),seed(random),stages(directory),occupied(surface.size()),gradedFrames(surface.size())
+      cells(surface),walkable(access),seed(random),stages(directory),occupied(surface.size()),gradedFrames(surface.size()),
+      startingRoad(surface.size())
 {
     objects.naval=coast.layout==WaterLayout::Archipelago || coast.layout==WaterLayout::TeamContinent;
     space.reserved.resize(cells.size());
@@ -44,11 +45,17 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
         return domain.Contains({x,y}) ? cells[domain.Index({x,y})].overlay : -1;
     };
     Each([&](Point p,std::size_t i) {
-        occupied[i]=MapGenBridgeTiles::HighDeckObjectClearance(p.x,p.y,overlay) || space.reserved[i] || fixed.keyFrames[i] || fixed.clearLandings[i] ||
+        const bool structure=MapGenBridgeTiles::HighDeckObjectClearance(p.x,p.y,overlay) || fixed.clearLandings[i] ||
             fixed.boundaryFrames[i] || cells[i].overlay!=255 ||
             (!fixed.overhead.empty() && fixed.overhead[i]) ||
             (!fixed.viewCeiling.empty() && (fixed.viewCeiling[i].visible || fixed.viewCeiling[i].cliffBack)) ||
             (!fixed.excludesApron.empty() && fixed.excludesApron[i]==TerrainDraft::ApronConflict::Attached);
+        occupied[i]=structure || space.reserved[i] || fixed.keyFrames[i];
+        // Bridge service inherits the road node stamps as reservations.
+        // Keep them for scenery, but a level street junction is usable
+        // ground in a starting plot. Physical approaches still take priority.
+        if (!structure && (!space.reserved[i] || fixed.keyFrames[i]) && !cells[i].slope)
+            startingRoad[i]=rules.BuildableRoad(cells[i].tile,cells[i].subTile);
     });
     // Unpainted corners of the native bank still need the same
     // clearance as a painted beach. Leave the visible shore art
@@ -56,7 +63,12 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
     std::vector<bool> apron(cells.size());
     ReserveNativeAprons(domain,rules,paving,cells,apron);
     for (std::size_t i=0;i<cells.size();++i) if (apron[i] && !cells[i].tile) occupied[i]=true;
-    const auto hold=[&](Point p) { if (domain.Contains(p)) occupied[domain.Index(p)]=true; };
+    const auto hold=[&](Point p) {
+        if (domain.Contains(p)) {
+            occupied[domain.Index(p)]=true;
+            startingRoad[domain.Index(p)]=false;
+        }
+    };
     for (const auto& ramp : paving.ramps) {
         hold(ramp.origin+ramp.shape->upperLanding);
         hold(ramp.origin+ramp.shape->lowerLanding);
@@ -132,8 +144,16 @@ std::vector<PlayableMap::Plot> PlayableMap::LandformSites() const
     struct Site { Point at; int radius; std::uint32_t rank; };
     std::vector<Site> candidates;
     Each([&](Point p,std::size_t i) {
-        if (clearance[i]>=minRadius)
-            candidates.push_back({p,clearance[i],CoordinateHash(p.x,p.y,seed^0x4c414e44u)});
+        int radius=clearance[i];
+        if (radius<minRadius) return;
+        const auto& action=domain.symmetry;
+        for (int k=1;k<action.order;++k) {
+            const auto other=action.Map(p,k);
+            if (other<=p || !domain.Contains(other) || cells[domain.Index(other)].elevation!=cells[i].elevation) return;
+            radius=std::min(radius,clearance[domain.Index(other)]);
+        }
+        if (radius>=minRadius)
+            candidates.push_back({p,radius,CoordinateHash(p.x,p.y,seed^0x4c414e44u)});
     });
     std::ranges::sort(candidates,[](const auto& a,const auto& b) {
         return std::tie(a.radius,a.rank,a.at)>std::tie(b.radius,b.rank,b.at);
@@ -144,14 +164,20 @@ std::vector<PlayableMap::Plot> PlayableMap::LandformSites() const
     int pits=0;
     for (const auto& site : candidates) {
         if (int(plots.size())>=target) break;
-        if (std::ranges::any_of(plots,[&](const Plot& other) {
-            const auto delta=site.at-other.center;
-            return std::max(std::abs(delta.x),std::abs(delta.y))<=site.radius+other.radius;
-        })) continue;
         const int level=cells[domain.Index(site.at)].elevation;
-        const bool pit=level>=4 && (level>8 || ((site.rank&1) && 3*(pits+1)<=int(plots.size())-pits));
-        if (pit) ++pits;
-        plots.push_back({site.at,site.radius,level,pit ? -4 : 4,site.rank});
+        const int n=domain.symmetry.order;
+        const bool pit=level>=4 && (level>8 || ((site.rank&1) && 3*(pits+n)<=int(plots.size())-pits));
+        const auto before=plots.size();
+        for (int k=0;k<n;++k) {
+            const auto p=domain.symmetry.Map(site.at,k);
+            if (std::ranges::any_of(plots,[&](const Plot& other) {
+                const auto delta=p-other.center;
+                return std::max(std::abs(delta.x),std::abs(delta.y))<=site.radius+other.radius;
+            })) break;
+            plots.push_back({p,site.radius,level,pit ? -4 : 4,site.rank});
+        }
+        if (plots.size()!=before+n) plots.resize(before);
+        else if (pit) pits+=n;
     }
     return plots;
 }
@@ -163,7 +189,14 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
     const auto plots=world.LandformSites();
     if (plots.empty()) return;
     auto traffic=world.Walking();
-    for (std::size_t k=0;k<plots.size();++k) {
+    const auto n=std::size_t(world.domain.symmetry.order);
+    struct Draft {
+        std::vector<std::tuple<Point,MapCell,int>> edits;
+        std::size_t pieces=0;
+        int interior=0;
+        std::string reason;
+    };
+    const auto prepare=[&](std::size_t k,Draft& draft) {
         const auto& plot=plots[k];
         const auto [center,radius,level,rise,random]=plot;
         const int side=2*(radius+4);
@@ -174,11 +207,16 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         const int inset=random%std::max(1,span/3);
         regions={{0,0,{}},{0,rise,PlanLandformRims(middle,span-((random&1) ? inset : 0),
             span-((random&1) ? 0 : inset),random,rise<0)}};
+        if (n>1) {
+            map.symmetry=world.domain.symmetry;
+            map.symmetry.center=middle;
+            map.symmetry.sum=2*side;
+            regions[1].rims=map.symmetry.Images(regions[1].rims,int(k%n));
+        }
         contours=DescribeRegionLevels(regions,map);
         const RampPlan ramps;
         local.Connect(ramps,{},{});
         const auto before=local.Arrangement();
-        log<<k<<'\t'<<center.x<<'\t'<<center.y<<'\t'<<radius<<'\t'<<level<<'\t'<<rise<<'\t'<<random;
         std::optional<PavingPlan> result;
         // One closed draft per independent plot. A missing optional feature
         // never changes a structural contour or starts a second solve.
@@ -192,11 +230,11 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
                 throw std::runtime_error(why.Describe());
             result=CloseAndFillTerrain(map,level,{},world.rules,locks,std::move(chain),random,{});
         } catch (const std::runtime_error& e) {
-            log<<"\t0\t0\t"<<e.what()<<'\n';
-            continue;
+            draft.reason=e.what();
+            return;
         }
-        std::vector<std::tuple<Point,MapCell,int>> edits;
-        int interior=0;
+        auto& edits=draft.edits;
+        auto& interior=draft.interior;
         bool fits=!result->placements.empty();
         Point first{side*2,side*2},last{};
         for (int y=1;y<map.Extent();++y) {
@@ -210,7 +248,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         }
         // Centre the actual occupied image, including native overhangs,
         // rather than the sampling rectangle of its guiding curve.
-        const Point pivot{(first.x+last.x)/2,(first.y+last.y)/2};
+        const auto pivot=n>1 ? middle : Point{(first.x+last.x)/2,(first.y+last.y)/2};
         for (int y=1;y<map.Extent();++y) {
             const auto [lo,hi]=map.AxisRange(y);
             for (int x=lo;x<=hi;++x) {
@@ -226,29 +264,41 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
                 edits.emplace_back(p,c,z);
             }
         }
-        log<<'\t'<<result->placements.size()<<'\t'<<interior;
-        if (!fits || interior<4) {
-            log<<(fits ? "\tinsufficient interior\n" : "\toutside plot\n");
-            continue;
-        }
-        // A simple closed contour may have a narrow inlet. Native cliff
-        // overhangs can close its mouth even if the guide and the outer
-        // ring are both clear. Test the loss of the old floor as one set.
+        draft.pieces=result->placements.size();
+        if (!fits || interior<4) draft.reason=fits ? "insufficient interior" : "outside plot";
+    };
+    // An overhang on each of two remote rims can jointly close a passage.
+    // Validate the whole change to the walk graph before writing any cell.
+    for (std::size_t base=0;base<plots.size();base+=n) {
+        std::vector<Draft> drafts(n);
         std::vector<Point> removed;
-        for (const auto& [p,c,z] : edits) if (z!=level) removed.push_back(p);
-        if (!traffic.TryRemove(removed)) {
-            log<<"\tcut off existing ground\n";
-            continue;
+        bool fits=true;
+        for (std::size_t k=0;k<n;++k) {
+            prepare(base+k,drafts[k]);
+            fits&=drafts[k].reason.empty();
+            for (const auto& [p,c,z] : drafts[k].edits) if (z!=plots[base+k].level) removed.push_back(p);
         }
-        for (const auto& [p,c,z] : edits) {
-            const auto i=world.domain.Index(p);
-            world.cells[i]=c;
-            world.walkable[i]=z;
-            world.Reserve(p);
-            frames<<k<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
-                <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<z<<'\n';
+        const bool accepted=fits && traffic.TryRemove(removed);
+        for (std::size_t k=0;k<n;++k) {
+            const auto id=base+k;
+            const auto& f=plots[id];
+            const auto& part=drafts[k];
+            log<<id<<'\t'<<f.center.x<<'\t'<<f.center.y<<'\t'<<f.radius<<'\t'<<f.level<<'\t'
+               <<f.rise<<'\t'<<f.seed<<'\t'<<part.pieces<<'\t'<<part.interior<<'\t';
+            if (!accepted) {
+                log<<(part.reason.empty() ? (fits ? "cut off existing ground" : "peer rejected") : part.reason)<<'\n';
+                continue;
+            }
+            for (const auto& [p,c,z] : part.edits) {
+                const auto i=world.domain.Index(p);
+                world.cells[i]=c;
+                world.walkable[i]=z;
+                world.Reserve(p);
+                frames<<id<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
+                    <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<z<<'\n';
+            }
+            log<<"committed\n";
         }
-        log<<"\tcommitted\n";
     }
 }
 

@@ -58,6 +58,8 @@ private:
         std::vector<Point> growth;
         int island=0;
         unsigned sharing=0;
+        Point center{};
+        int turn=0,stride=1;
     };
     struct Facility { std::size_t type; unsigned players; Point door; int island; };
     std::vector<Field> fields;
@@ -67,14 +69,15 @@ private:
     std::vector<std::vector<int>> PlayerDistances(std::span<const std::uint8_t> slopes={}) const;
     std::vector<int> UnownedIslands() const;
     std::vector<Point> potentialLots;
-    int GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
+    struct GrowthPlan { int limit; std::vector<Point> exterior; };
+    GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
     void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
     void PlaceFacilities(const std::vector<std::vector<int>>& distance);
     void Block(Point at);
     LocalWalkGraph Walking(std::span<const std::uint8_t> slopes={}) const;
     bool Visible(Point at,int level) const;
     void ProtectView(Point at,int level);
-    std::vector<bool> occupied,gradedFrames;
+    std::vector<bool> occupied,gradedFrames,startingRoad;
     LocalWalkGraph::Regions beforeNature;
     void CheckRegionalAccess(std::span<const std::uint8_t> slopes) const;
     struct Detail { const DetailImage* image; Point origin; int gap; };

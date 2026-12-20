@@ -310,18 +310,37 @@ bool DivideReach(const HeightField& map,const Mouth& mouth,WaterBody& lower,Wate
 // Only reserve geometric room here. Both mouths will acquire their own
 // native frames and port pairs in BindDrops, at the same time as a single lip.
 void PlanDropIsland(const HeightField& map,const Mouth& mouth,const Spans& footprint,
-    WaterBody& lower,WaterBody& upper,std::uint32_t seed,std::vector<Contour>& sources)
+    WaterBody& lower,WaterBody& upper,std::uint32_t seed,std::vector<Contour>& sources,
+    const Mouth* representative=nullptr,int turn=0)
 {
     constexpr int shortest=12; // total width including the outer end caps
     constexpr int margin=3;    // space for a bank frame and two wet cells
     if (mouth.width+2<shortest) return;
-    const auto shape=CoordinateHash(mouth.origin.x,mouth.origin.y,seed^0xd174d5u);
+    const auto& source=representative ? *representative : mouth;
+    const auto shape=CoordinateHash(source.origin.x,source.origin.y,seed^0xd174d5u);
+    // The divider determines both openings. Share its width and its
+    // lateral offset, measured from the corresponding bank of the lip.
+    const bool reverse=representative && mouth.U(map.symmetry.Map(source.Edge(0).high,turn))>
+        mouth.U(map.symmetry.Map(source.Edge(source.width-1).high,turn));
     // The two inner caps form the ends of the dry ridge. Intersect the
     // middle-third rule with both actual flanks over the whole approach.
     const int before=mouth.Front() ? 2 : 0,after=2;
     const int begin=-before-3-int((shape>>10)&1), end=after+3+int((shape>>11)&1);
+    int firstRow=begin-1,lastRow=end;
+    if (representative && map.symmetry.Exact()) {
+        // Front and back frames extend different distances into the upper
+        // reach. A reversed lip samples row -1-v across its common edge.
+        // Intersect the available shoulder widths over all those rows.
+        for (int k=1;k<map.symmetry.order;++k) {
+            const int direction=map.symmetry.Facing(mouth.direction,k);
+            const bool front=direction==1 || direction==2;
+            if (front==mouth.Front()) continue;
+            firstRow=std::min(firstRow,-1-end);
+            lastRow=std::max(lastRow,(front ? 2 : 0)+3+int((shape>>10)&1));
+        }
+    }
     int left=margin,right=mouth.width-margin;
-    for (int v=begin-1; v<=end; ++v) {
+    for (int v=firstRow; v<=lastRow; ++v) {
         if (!map.Contains(mouth.XY(0,v)) || !map.Contains(mouth.XY(mouth.width-1,v))) return;
         int l=0,r=mouth.width;
         while (l<r && !Covers(footprint,mouth.XY(l,v))) ++l;
@@ -336,11 +355,12 @@ void PlanDropIsland(const HeightField& map,const Mouth& mouth,const Spans& footp
     left=std::max(left,minimum);
     right=std::min(right,mouth.width-minimum);
     if (right-left<dry) return;
-    const int start=left+int((shape>>12)%(right-left-dry+1)),past=start+dry;
+    const int offset=int((shape>>12)%(right-left-dry+1));
+    const int start=reverse ? right-dry-offset : left+offset,past=start+dry;
     Spans cut;
     for (int v=begin;v<end;++v) {
         const bool taper=v==begin || v==end-1;
-        const bool near=(shape>>(v<0 ? 8 : 9))&1;
+        const bool near=bool((shape>>((v<0)==(mouth.Front()==source.Front()) ? 8 : 9))&1)!=reverse;
         for (int u=start+(taper && near); u<past-(taper && !near); ++u) {
             const auto p=mouth.XY(u,v);
             cut.push_back({p.y,p.x,p.x+1});
@@ -456,13 +476,15 @@ void PlanSpringTerraces(const HeightField& map,WaterPlan& water,std::vector<Regi
     int need,int limit,int density,int budget,std::uint32_t seed)
 {
     if (density<20) return;
+    std::optional<Mouth> representative;
     for (const auto& land : water.primary) {
         if (!land.spring || land.chord<90) continue;
         auto lower=*land.spring;
         lower.rims=SpringBanks(map,water.regions.front(),land);
         if (lower.rims.empty()) continue;
         auto upper=lower;
-        const auto key=CoordinateHash(land.center.x,land.center.y,seed^0x77617472u);
+        const auto anchor=map.symmetry.Enabled() ? water.primary.front().center : land.center;
+        const auto key=CoordinateHash(anchor.x,anchor.y,seed^0x77617472u);
         const auto footprint=RegionInterior(lower.rims,map.Extent());
         auto lip=SelectSection(map,lower,footprint,need,limit,key,true);
         if (!lip || !DivideReach(map,*lip,lower,upper)) continue;
@@ -478,7 +500,9 @@ void PlanSpringTerraces(const HeightField& map,WaterPlan& water,std::vector<Regi
         }
         sea.rims=CombineRegionRims(sea.rims,upper.rims,RimOperation::Subtract,false);
         std::vector<Contour> islands;
-        PlanDropIsland(map,*lip,footprint,lower,upper,key,islands);
+        if (map.symmetry.Enabled() && !representative) representative=lip;
+        PlanDropIsland(map,*lip,footprint,lower,upper,key,islands,
+            representative ? &*representative : nullptr,int(water.drops.size()));
         if (!islands.empty()) sea.rims=CombineRegionRims(sea.rims,islands,RimOperation::Subtract,false);
         *course=lower.course;
         if (sea.rims.size()!=water.regions.front().rims.size() || !WaterBodyConnected(map,sea)) continue;
@@ -508,7 +532,34 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
     const int budget=31*dry*density/10000;
     const auto [narrow,wide]=std::ranges::minmax_element(rules.Waterfalls(),{},&JunctionShape::width);
     const auto original=water.regions.size();
-    if (!water.primary.empty())
+    if (!water.primary.empty() && map.symmetry.Enabled()) {
+        // A waterfall changes both a river reach and the adjacent cliff.
+        // The indivisible proposal is a complete family of catchments.
+        auto draft=water;
+        auto shelves=terraces;
+        PlanSpringTerraces(map,draft,shelves,narrow->width-2,wide->width-2,density,budget,seed);
+        const auto n=std::size_t(map.symmetry.order);
+        if (draft.drops.size()==n && shelves.size()==1+n && draft.dropIslands.size()%n==0) {
+            const auto center=[&](const RegionGuide& g) {
+                Point total{};
+                int count=0;
+                for (const auto& rim : g.rims) for (auto e : rim.Edges()) {
+                    total=total+e.high;
+                    ++count;
+                }
+                return Point{total.x/count,total.y/count};
+            };
+            bool matched=true;
+            for (int k=1;k<map.symmetry.order;++k) {
+                const auto d=center(shelves[k+1])-map.symmetry.Map(center(shelves[1]),k);
+                if (std::max(std::abs(d.x),std::abs(d.y))>ShoreClearance) matched=false;
+            }
+            if (matched) {
+                water=std::move(draft);
+                terraces=std::move(shelves);
+            }
+        }
+    } else if (!water.primary.empty())
         PlanSpringTerraces(map,water,terraces,narrow->width-2,wide->width-2,density,budget,seed);
     for (std::size_t i=0; i<original; ++i) {
         const auto& river=water.regions[i];
@@ -3136,8 +3187,21 @@ void PlanLakeIslands(const HeightField& map,WaterPlan& water,const CliffRules& r
     for (std::size_t id=0; id<water.regions.size(); ++id) {
         auto [room,budget]=IslandRoom(map,water,id,IslandRange::Lakes);
         if (budget<MinimumIslandArea) continue;
+        std::vector<std::size_t> hosts;
+        if (map.symmetry.Enabled()) {
+            const auto family=std::ranges::find_if(water.basinGroups,[&](const auto& group) {
+                return !group.empty() && group.front()==id;
+            });
+            if (family==water.basinGroups.end()) continue;
+            hosts=*family;
+            for (auto other : hosts) if (other!=id)
+                budget=std::min(budget,IslandRoom(map,water,other,IslandRange::Lakes).budget);
+            budget=std::min(budget,WaterAllowance(water)/int(hosts.size()));
+            if (budget<MinimumIslandArea) continue;
+        }
         const auto salt=CoordinateHash(static_cast<int>(id),map.Width(),seed^0x69736c65u);
-        const int count=1+static_cast<int>(salt%std::min(3,1+budget/(4*MinimumMainPlateauArea)));
+        const bool central=hosts.size()==1;
+        const int count=central ? 1 : 1+static_cast<int>(salt%std::min(3,1+budget/(4*MinimumMainPlateauArea)));
         for (int index=0; index<count && budget>=MinimumIslandArea; ++index) {
             const auto rank=CoordinateHash(index,static_cast<int>(id),salt);
             const auto seat=SurveyBasin(map,room,rank);
@@ -3155,24 +3219,61 @@ void PlanLakeIslands(const HeightField& map,WaterPlan& water,const CliffRules& r
             const int span=std::clamp(IslandSpan(draw),12,available);
             const int skew=static_cast<int>(rank%5)*span/20;
             const int width=std::max(12,span-(rank&8 ? skew : 0)),height=std::max(12,span-(rank&8 ? 0 : skew));
-            const auto at=seat.center;
+            const auto at=central ? map.symmetry.center : seat.center;
             const Point start{at.x-width/2,at.y-height/2},end=start+Point{width,height};
             // A compact envelope spans three noise samples on each axis.
             // Allow for the final whole sample crossing the area target.
             const int target=small ? CompactIslandTarget(width,height,share,draw) : 0;
-            auto island=SelectAnchoredPlateau(map,{},start,end,rank,{},0,target);
+            auto island=central ? MapInterior(map,PlanCentralRims(map,draw,ShoreClearance,rank,false))
+                : SelectAnchoredPlateau(map,{},start,end,rank,{},0,target);
             if (island.empty()) continue;
             if (!ShapeIslandGuide(map,island,start,end,rank)) continue;
             Spans high;
             if (raisedBudget>=MinimumIslandArea && (rank>>8)%100<static_cast<unsigned>(density)) {
                 const auto type=(rank>>16)%5;
-                if (std::min(width,height)<2*ContactSpacing || !type) high=island;
+                if (central || std::min(width,height)<2*ContactSpacing || !type) high=island;
                 else if (type==1) {
                     const auto parent=OutlineRegionSpans(island,true);
                     high=SelectAnchoredPlateau(map,{},start,end,rank^0x7065616bu,parent,CliffPortApproach+1);
                 } else high=ClipIslandCoves(island,at,width,height,rank);
             }
             IslandSurvey survey{id+1,at,width,height,budget,target,RegionArea(map,island),RegionArea(map,high),"accepted"};
+            if (hosts.size()>1) {
+                auto draft=water;
+                auto layers=relief;
+                auto banks=originalBanks;
+                const auto outer=OutlineRegionSpans(island,true),inner=OutlineRegionSpans(high,true);
+                int spent=0,cost=0;
+                for (int k=0;k<int(hosts.size());++k) {
+                    const auto base=MapInterior(map,map.symmetry.Images(outer,k));
+                    const auto raised=MapInterior(map,map.symmetry.Images(inner,k));
+                    const auto reason=AddIsland(map,draft,rules,layers,banks,hosts[k],base,raised,
+                        budget,raisedBudget/int(hosts.size()));
+                    if (reason) {
+                        survey.result=reason;
+                        break;
+                    }
+                    auto other=survey;
+                    other.host=hosts[k]+1;
+                    other.center=map.symmetry.Map(at,k);
+                    other.area=draft.islands.back().area;
+                    other.raised=draft.islands.back().raised;
+                    draft.islandSurvey.push_back(other);
+                    spent=std::max(spent,other.area);
+                    cost+=other.raised;
+                }
+                if (draft.islands.size()!=water.islands.size()+hosts.size()) {
+                    water.islandSurvey.push_back(survey);
+                    continue;
+                }
+                water=std::move(draft);
+                relief=std::move(layers);
+                originalBanks=std::move(banks);
+                budget-=spent;
+                raisedBudget-=cost;
+                room=Difference(room,island);
+                continue;
+            }
             const auto reason=AddIsland(map,water,rules,relief,originalBanks,id,std::move(island),std::move(high),budget,raisedBudget);
             if (reason) survey.result=reason;
             water.islandSurvey.push_back(survey);

@@ -1,4 +1,5 @@
 #include "Gameplay.h"
+#include "GameplaySymmetry.h"
 #include "TerrainRules/ScenarioRules.h"
 
 #include <algorithm>
@@ -164,6 +165,7 @@ struct Budget {
 void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
 {
     const int n=int(distance.size());
+    const PlayerOrbits formation(domain,n);
     const int sought=n ? int(std::sqrt(objects.starts.front().ground.size()))+8 : 0;
     const auto salt=seed^0x5ae7u;
     Budget budget;
@@ -288,50 +290,127 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     for (const auto& team : budget.teams) for (int a : team)
         required[1u<<a]=(slots+int(team.size())-1)/int(team.size());
     if (!n) required[0]=1+budget.bonus;
-    for (const auto& entry : required) {
-        priority.push_back(entry.first);
-        offers.try_emplace(entry.first);
+    for (const auto& [mask,count] : required) {
+        if (!n || std::countr_zero(mask)<formation.members) priority.push_back(mask);
+        offers.try_emplace(mask);
     }
-    std::ranges::sort(priority,{},[&](unsigned mask){return std::pair{offers.at(mask).size(),mask};});
     for (auto& [mask,pool] : offers) std::ranges::sort(pool);
+    // A private type has at most one nearest owner at each foundation.
+    // Look up its teammates' counterparts by centre, preserving the native
+    // orientation and checking each entrance against its own walk graph.
+    std::vector<std::array<Site*,TechTypes.size()>> index;
+    if (formation.order>1) {
+        index.resize(cells.size());
+        for (auto& [mask,pool] : offers) if (std::has_single_bit(mask))
+            for (auto& site : pool) index[domain.Index(site.at)][site.type]=&site;
+    }
+    const auto image=[&](const Site& site,int k) -> std::optional<Point> {
+        const auto& type=TechTypes[site.type];
+        const auto q=domain.symmetry.Foundation(site.at,type.width,type.height,k);
+        if (!domain.Contains(q)) return {};
+        if (domain.symmetry.Exact()) {
+            // An axis exchange cannot map a mixed-parity foundation to
+            // an integral anchor while keeping the art facing unchanged.
+            const Point span{type.width-1,type.height-1};
+            if (domain.symmetry.Map(site.at,k)+domain.symmetry.Map(site.at+span,k)!=q+q+span) return {};
+        }
+        return q;
+    };
+    using Sites=std::array<Site*,MapGenControls::MaximumPlayers>;
+    const auto counterparts=[&](Site& first) -> std::optional<Sites> {
+        Sites sites{&first};
+        const auto& type=TechTypes[first.type];
+        for (int k=1;k<formation.order;++k) {
+            const auto q=image(first,k);
+            if (!q) return {};
+            auto* other=index[domain.Index(*q)][first.type];
+            if (!other || other->players!=formation.Rotate(first.players,k)) return {};
+            for (int b=0;b<k;++b)
+                if (!IndependentFoundations(*q,sites[b]->at,type.width,type.height)) return {};
+            sites[k]=other;
+        }
+        return sites;
+    };
+    std::map<unsigned,std::vector<Site*>> choices;
+    for (auto mask : priority) {
+        auto& candidates=choices[mask];
+        for (auto& site : offers.at(mask)) {
+            if (formation.order>1) {
+                const auto group=counterparts(site);
+                if (!group) continue;
+                int cost=0,near=Unreachable,far=0;
+                for (int k=0;k<formation.order;++k) {
+                    const auto& peer=*(*group)[k];
+                    const int steps=distance[std::countr_zero(peer.players)][domain.Index(peer.door)];
+                    near=std::min(near,steps);
+                    far=std::max(far,steps);
+                    cost+=peer.cost;
+                }
+                site.cost=cost+3*(far-near);
+            }
+            candidates.push_back(&site);
+        }
+        if (formation.order>1) std::ranges::sort(candidates,{},[](const Site* p)->const Site& {return *p;});
+    }
+    std::ranges::sort(priority,{},[&](unsigned mask){return std::pair{choices.at(mask).size(),mask};});
     std::map<unsigned,std::vector<Lot>> lots;
-    struct Anchor { unsigned player; int index; };
+    struct Anchor { unsigned player; int number,label; };
     std::vector<Anchor> anchors;
+    // Identical alternative order and joint costs let the existing score,
+    // exclusivity and team-quota allocation choose corresponding lots.
+    const auto addGroup=[&](Site& first,int number,int label,bool alternative) {
+        const auto group=counterparts(first);
+        if (!group) return false;
+        for (int k=0;k<formation.order;++k) {
+            const auto& peer=*(*group)[k];
+            if (alternative) {
+                const auto& initial=*lots.at(peer.players)[number].front();
+                const auto& art=TechTypes[initial.type];
+                const auto center=initial.at+Point{(art.width-1)/2,(art.height-1)/2};
+                const auto d=center-peer.at;
+                const auto& type=TechTypes[peer.type];
+                if (d.x<0 || d.x>=type.width || d.y<0 || d.y>=type.height) return false;
+            }
+            if (!legal(peer,alternative ? label+k : 0)) return false;
+        }
+        for (int k=0;k<formation.order;++k) {
+            auto* peer=(*group)[k];
+            peer->cost=first.cost;
+            auto& teamLots=lots[peer->players];
+            if (!alternative) teamLots.emplace_back();
+            teamLots[number].push_back(peer);
+            hold(*peer,label+k);
+        }
+        return true;
+    };
     for (int round=0;round<slots;++round) for (auto mask : priority) {
         if (round>=required[mask] || int(lots[mask].size())!=round) continue;
-        const auto& pool=offers.at(mask);
-        const auto first=std::ranges::find_if(pool,[&](const Site& site){ return legal(site); });
-        if (first==pool.end()) continue;
-        anchors.push_back({mask,round});
-        hold(*first,int(anchors.size()));
-        lots[mask].push_back({&*first});
+        const int label=int(anchors.size())*formation.order+1;
+        for (auto site : choices.at(mask)) if (addGroup(*site,round,label,false)) {
+            anchors.push_back({mask,round,label});
+            break;
+        }
     }
     for (int k=0;n && k<int(anchors.size());++k) {
-        const auto [mask,index]=anchors[k];
-        auto& plot=lots[mask][index];
-        const auto& first=*plot.front();
-        const auto& type=TechTypes[first.type];
-        const auto center=first.at+Point{(type.width-1)/2,(type.height-1)/2};
+        const auto [mask,number,label]=anchors[k];
         std::array<bool,TechTypes.size()> seen{};
-        seen[first.type]=true;
-        for (const auto& site : offers.at(mask)) {
-            if (seen[site.type]) continue;
-            const auto& other=TechTypes[site.type];
-            const auto d=center-site.at;
-            if (d.x<0 || d.x>=other.width || d.y<0 || d.y>=other.height || !legal(site,k+1)) continue;
-            plot.push_back(&site);
-            hold(site,k+1);
-            seen[site.type]=true;
-        }
+        seen[lots[mask][number].front()->type]=true;
+        for (auto site : choices.at(mask))
+            if (!seen[site->type] && addGroup(*site,number,label,true)) seen[site->type]=true;
     }
     // Only one cross-team contest is considered in the budget. Its
     // alternatives can therefore share a footprint with each other.
     Lot contests;
+    const auto sharedSite=[&](const Site& site) {
+        for (int k=1;k<formation.order;++k)
+            if (formation.Rotate(site.players,k)!=site.players || image(site,k)!=site.at) return false;
+        return legal(site);
+    };
     for (const auto& [mask,pool] : offers) {
         std::array<int,TechTypes.size()> candidates{},placed{};
         for (auto& site : pool) {
             ++candidates[site.type];
-            if (std::popcount(mask)>1 && !placed[site.type] && legal(site)) {
+            if (std::popcount(mask)>1 && !placed[site.type] && sharedSite(site)) {
                 contests.push_back(&site);
                 ++placed[site.type];
             }
@@ -347,7 +426,7 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     std::set<std::pair<unsigned,std::size_t>> offered;
     for (const auto& site : offshore) {
         const auto key=std::pair{site.players,site.type};
-        if (offered.contains(key) || !legal(site)) continue;
+        if (offered.contains(key) || !sharedSite(site)) continue;
         contests.push_back(&site);
         offered.insert(key);
     }
@@ -380,6 +459,8 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
                 <<'\t'<<alternatives<<'\t'<<awards<<'\t'<<score<<'\t'<<status<<'\n';
         }
     }
+    if (formation.order>1 && grant.jobs.empty())
+        throw std::runtime_error("no symmetric technology grant for the required team quota");
     for (const auto site : grant.jobs) {
         const auto& type=TechTypes[site->type];
         const auto p=site->at;

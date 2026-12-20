@@ -6,6 +6,36 @@
 
 using namespace NewGenerator;
 
+// Frozen island survey, seed 164, 200x200, order 8. At y=180 the
+// discovery pair (last two edges) is a notch on island 18. Widening
+// to three lanes extends the real axis back to the common island 20.
+static void TestBankIncidence()
+{
+    constexpr std::array<std::string_view,3> rows{
+        "...~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.....~~~~~~..~........",
+        "....~~~...~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.~....",
+        "....~.......~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~..."};
+    const auto surface=[&](Point p) {
+        return BoundarySurfaceCell{0,int(rows.at(p.y-179).at(p.x-202)=='~')};
+    };
+    std::vector<PathIntersection> contacts;
+    constexpr std::array<std::size_t,6> edges{11,17,21,208,206,204};
+    for (int x=203;x<=268;++x) {
+        const Point a{x-1,180},b{x,180};
+        const auto u=surface(a),v=surface(b);
+        if (u==v) continue;
+        const auto index=contacts.size();
+        contacts.push_back({0,std::size_t(x-202),index<3 ? 20u : 18u,edges.at(index),
+            a,b,0,0,u.waterOwner,v.waterOwner});
+    }
+    PathBridge link{{{202,180},{268,180},0,false,false},{},{contacts.at(4),contacts.at(5)},0,true};
+    if (!link.BindGroundBanks(contacts,surface) || link.banks.size()!=2 ||
+        link.banks.front().contour!=20 || link.banks.front().edge!=11 ||
+        link.banks.back().contour!=18 || link.banks.back().edge!=204 ||
+        link.waters!=std::vector<int>{1})
+        throw std::runtime_error("lost outer bridge bank while clearing a short coastal notch");
+}
+
 static void TestSurface()
 {
     const MapDomain map(48,48);
@@ -160,6 +190,7 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
 int wmain(int argc,wchar_t** argv)
 {
     TestSurface();
+    TestBankIncidence();
     if (argc==4) {
         std::ifstream input(argv[3]);
         try {
