@@ -184,6 +184,10 @@ inline Rgb EvaluateCell(float ambient, float ground, float level, int height, Rg
         tintRgb ? tint : Rgb{}, extraLight, gameLighting);
 }
 
-inline constexpr std::array TunnelTileSetKeys{"Tunnels", "DirtTunnels", "TrackTunnels", "DirtTrackTunnels"};
+// The lip is a TMP cliff. Its visible water sheet is a theater animation
+// attached to one subtile, with an origin supplied by the same INI as tunnels.
+inline constexpr std::array AnimatedTileSetKeys{
+    "Tunnels", "DirtTunnels", "TrackTunnels", "DirtTrackTunnels",
+    "WaterfallEast", "WaterfallWest", "WaterfallNorth", "WaterfallSouth"};
 inline constexpr int TunnelTileAnimHeightOffset = 4;
 } // namespace MapLighting

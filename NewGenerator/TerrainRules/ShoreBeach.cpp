@@ -62,7 +62,7 @@ void PlanWidths(std::span<BeachStation> stations,bool closed,std::uint32_t seed)
     for (std::size_t i=0; i<stations.size(); ++i) stations[i].width=widths[i];
 }
 
-void PlanBeachCourse(std::vector<BeachStation>& course,bool closed,std::uint32_t seed)
+void PlanBeachCourse(std::span<BeachStation> course,bool closed,std::uint32_t seed)
 {
     const auto gap=std::ranges::find(course,0,&BeachStation::width);
     if (closed && gap!=course.end()) std::rotate(course.begin(),gap,course.end());
@@ -123,18 +123,59 @@ void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> n
 }
 }
 
-// After fill the real shore owns its corners, including where an
-// open terminal had several choices. Keep direct bridge contacts.
-void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,
-    std::span<BeachStation> stations,std::span<MapCell> cells)
+void ReserveNativeAprons(const MapDomain& domain,const CliffRules& rules,
+    const PavingPlan& paving,std::span<const MapCell> cells,std::vector<bool>& reserved)
 {
-    for (auto& station : stations) if (station.outer && station.width==2) {
-        auto& cell=cells[domain.Index(*station.outer)];
-        if (!cell.tile && !cell.slope) cell.tile=rules.BeachTile();
-        else if (cell.tile!=rules.BeachTile()) {
-            station.outer.reset();
-            station.width=1;
+    const auto hold=[&](Point p) {
+        if (domain.Contains(p)) reserved[domain.Index(p)]=true;
+    };
+    // The beach paint may omit the corner between two dry shore faces.
+    // The native apron still owns that same-level ground, even on maps
+    // without roads where no paving reservations were requested.
+    for (const auto& piece : paving.placements) {
+        const auto& shape=rules.Shape(piece.shape);
+        if (!ProfileFor(shape.family).needsFlatApron) continue;
+        for (const auto offset : shape.beach.minimum) hold(piece.origin+offset);
+        for (const auto& frame : shape.frames) {
+            const auto face=piece.origin+frame.offset;
+            if (!domain.Contains(face)) continue;
+            for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
+                const auto p=face+Point{dx,dy};
+                if (!domain.Contains(p)) continue;
+                const auto& c=cells[domain.Index(p)];
+                if (!c.tile && c.elevation==piece.datum+frame.elevation) hold(p);
+            }
         }
+    }
+    for (const auto& bank : paving.beach) {
+        hold(bank.inner);
+        if (bank.outer && bank.width==2) hold(*bank.outer);
+    }
+}
+
+// The first row belongs to the actual shore. Choose the optional width
+// once, when the road surface and the bridge substrate are both known.
+// Removing a second row after the DP could join two otherwise short runs.
+void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,
+    PavingPlan& paving,std::span<MapCell> cells,std::uint32_t seed)
+{
+    std::span<BeachStation> remaining=paving.beach;
+    while (!remaining.empty()) {
+        const auto id=remaining.front().contour;
+        const auto next=std::ranges::find_if(remaining,[&](const auto& s){return s.contour!=id;});
+        auto course=remaining.first(next-remaining.begin());
+        for (auto& station : course) if (station.outer) {
+            const auto& cell=cells[domain.Index(*station.outer)];
+            if (cell.tile==rules.BeachTile()) station.width=2;
+            else if (cell.tile || cell.slope || cell.overlay!=255) {
+                station.outer.reset();
+                station.width=1;
+            }
+        }
+        PlanBeachCourse(course,paving.contours.at(id).closed,seed);
+        for (const auto& station : course) if (station.width==2)
+            cells[domain.Index(station.outer.value())].tile=rules.BeachTile();
+        remaining=remaining.subspan(course.size());
     }
 }
 
@@ -576,7 +617,6 @@ std::vector<BeachStation> PaintShoreBeach(const HeightField& ground,const CliffR
         const auto& contour=contours[id];
         auto& course=courses[id].stations;
         ShareBendApron(course,courses[id].normals,contour.closed);
-        PlanBeachCourse(course,contour.closed,seed);
         result.insert(result.end(),course.begin(),course.end());
     }
     // Match the optional second row now, but keep those cells out of

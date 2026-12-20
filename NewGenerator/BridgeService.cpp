@@ -1,4 +1,5 @@
 #include "BridgeService.h"
+#include "../MapGenerator/MapGenOre.h"
 
 #include "ContourSolver.h"
 #include "TerrainRules/AccessGroups.h"
@@ -48,7 +49,7 @@ std::vector<RepairEnd> PhysicalEnds(std::span<const BridgeSpan> spans)
     std::vector<RepairEnd> ends;
     for (int i=0; i<int(spans.size()); ++i) {
         const auto& span=spans[i];
-        if (span.exitSide>=0) continue;
+        if (!span.Repairable()) continue;
         for (int row : {0,span.Length()})
             ends.push_back({span.Landing(row),span.elevated,i,row!=0});
     }
@@ -81,7 +82,8 @@ struct Ground {
             if (!map.Contains(p) || space.obstacles.contains(p)) continue;
             const auto i=map.Index(p);
             const auto& c=cells[i];
-            if (c.overlay!=255 && !MapGenBridgeTiles::High(c.overlay)) continue;
+            if (c.overlay!=255 && !MapGenBridgeTiles::High(c.overlay) &&
+                MapGenOre::OverlayKind(c.overlay)==MapGenOre::Kind::None) continue;
             const auto f=rules.Surface(c.tile,c.subTile);
             if (!f.Wheel() || Covered(p,f)) continue;
             if (std::ranges::find(rules.BridgeHeads(),c.tile,&BridgeHeadShape::Tile)!=rules.BridgeHeads().end()
@@ -474,7 +476,7 @@ void SaveRepairEnds(const MapDomain&,const CliffRules&,const PathBridges& bridge
     out<<"node\tx\ty\tlevel\tbank-x\tbank-y\televated\n";
     for (const auto& bridge : bridges.spans) {
         const auto& span=bridge.span;
-        if (span.exitSide>=0) continue;
+        if (!span.Repairable()) continue;
         for (int i : {0,span.Length()}) {
             const RepairEnd end{span.Landing(i),span.elevated};
             const auto c=end.Center();

@@ -65,7 +65,7 @@ def verify_islands(d, ini, tiles, expected=None, *, require_ramp=False, min_port
     else:
         check_stage_order(d, ini, bool(ramps), True)
         verify_boundary_fill(d, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
-    verify_published_access(d, native_water_frames(ini, tiles)[-1]())
+    verify_published_access(d, native_water_frames(ini, tiles)[-1](with_paths=True))
     shores = contours(d / 'original-shores.txt')
     actual = contours(d / 'contours.txt')
     rims = contours(d / 'island-rims.txt')

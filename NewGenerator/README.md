@@ -1,6 +1,6 @@
 # MapGenerator 独立生成器 CLI
 
-`NewGenerator.vcxproj` 是独立的 VS C++20 项目，输出 YRM。当前支持温和内陆的平地、闭合及开放陆崖、内部凹坑、多层高地、普通悬崖斜坡、河湖、普通水岸、浅水桥、同一水系内的分层水面、一至二阶瀑布、涉水悬崖和湖中岛。规划器先生成有向引导线，再按区域关系派生标高和水位。一个基座可承载多个上层高地，平行崖面可形成窄台阶。`--terrain-wave` 控制同一引导线上的实际走线。波动为 0 时优先以一格折肩调整同向走势，超过六格只记美观提示，仍可选用。共用选片读取 `滑块值 × 当地倍率`，样式侧移预算由 1 格线性增长至有效强度 100 的 8 格，再取整。陆崖倍率为 1。水岸倍率在原尺度上乘 1.30，湖岸与沿边盆地为 1.30 × 2/3。河岸按沿程断面全宽从 1 格的 0.13 到 10 格及以上的 0.65 线性插值。首铺按 10、15 和 20 格窗口评估近直线及近圆弧的程度。原生接片修复按局部净空、固定端口和原生足迹改线，可超过样式预算。
+`NewGenerator.vcxproj` 是独立的 VS C++20 项目，输出 YRM。当前支持温和内陆、群岛、大岛屿和组队岛屿。基础地貌包括平地、闭合及开放陆崖、内部凹坑、多层高地、普通悬崖斜坡、河湖、普通水岸、浅水桥、同一水系内的分层水面、一至二阶瀑布、涉水悬崖和湖中岛。规划器先生成有向引导线，再按区域关系派生标高和水位。一个基座可承载多个上层高地，平行崖面可形成窄台阶。`--terrain-wave` 控制同一引导线上的实际走线。波动为 0 时优先以一格折肩调整同向走势，超过六格只记美观提示，仍可选用。共用选片读取 `滑块值 × 当地倍率`，样式侧移预算由 1 格线性增长至有效强度 100 的 8 格，再取整。陆崖倍率为 1。水岸倍率在原尺度上乘 1.30，湖岸与沿边盆地为 1.30 × 2/3。河岸按沿程断面全宽从 1 格的 0.13 到 10 格及以上的 0.65 线性插值。首铺按 10、15 和 20 格窗口评估近直线及近圆弧的程度。原生接片修复按局部净空、固定端口和原生足迹改线，可超过样式预算。
 
 当前架构、实际阶段表、参数行为、美观规则和新旧河湖对照见 [独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)。
 
@@ -18,6 +18,52 @@ msbuild NewGenerator/NewGenerator.vcxproj /m /p:Configuration=Release /p:Platfor
 
 python Tools/CheckTerrain.py Release/DryCliffsQA/dry.yrm --report Release/DryCliffsQA/audit.json
 ```
+
+## 岛屿和玩法
+
+在仓库根目录的 Developer PowerShell 下使用上面的 Win32 Release 构建。示例复现七人组队岛，图幅是 164×150。旧界面用 `--user-seed` 传同一个整数。生成后把 `map.yrm` 和 `stages` 放在同一目录，保留阶段文件便于从实图独立检查。
+
+```powershell
+$cli = '.\Release\NewGenerator\Win32\Release\NewGeneratorCli.exe'
+$assets = @('--ini','.\相关INI\temperatmd.ini','--tiles','..\Release\MapGenerator-master\Tile资源\温和')
+$d = '.\Release\PlayQA\seven'
+New-Item -ItemType Directory -Path $d -Force | Out-Null
+& $cli @assets --seed 1780111303 --land team-continent --width 164 --height 150 `
+  --players 7 --start-area 400 --water 65 --cliffs 70 --slopes 60 --hills 80 `
+  --roads 100 --highways 100 --connectivity 75 --veg 45 --surface-density 50 `
+  --wetness 65 --ore 60 --tech 1 --out "$d\map.yrm" --stages "$d\stages"
+python -B Tools/CheckTerrain.py "$d\map.yrm" --report "$d\audit.json" `
+  --ini-dir '.\相关INI' --tile-dir '..\Release\MapGenerator-master\Tile资源\温和' --contour-fit
+python -B NewGenerator/Tests/VerifyFinishing.py @assets $d
+python -B NewGenerator/Tests/VerifyAccessContinuity.py @assets $d
+python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
+```
+
+| 目的 | 参数和检查入口 |
+| --- | --- |
+| 地貌 | `--land inland` 为默认内陆。`archipelago` 为群岛，`continent` 为大岛屿，`team-continent` 为组队岛屿。岛图的 `--water` 控制额外河道，河源可在岛内。岛位和出生偏好取决于种子。 |
+| 玩家关系 | 内陆、群岛、大岛屿均按旧版人数分布抽取分散、两队、双人组或随机模式，组队岛屿按岛组队。在多座主岛间，`--connectivity 0..50` 保留独立岛，`51..79` 只接通同队，`80..100` 要求主岛互通。永久景观断跨不设维修屋。含水内陆大于 50 时主要陆块及玩家需互通，干内陆大于 50 时要求同队互通。 |
+| 出生 | `--players 0..8`，省略时不放出生点。`--start-area` 默认 400，指定玩家时下限为 36。先留同高 6×6 核心，按共同可用面积等量扩张。`starting-shelves.tsv` 给出各片平地的面积、候选中心和人数。`starting-areas.tsv` 记录团队、目标位置、实地中心、面积、转让和通行分区。`starting-capacity.tsv` 记录基地外矿位和科技地基的可用余量。 |
+| 资源与建筑 | `--ore 0..100` 或 `low`、`medium`、`high`、`max`，`--tech` 取 0 或 1。缺省关闭。0 人可有中立资源和建筑。`resource-rights.tsv`、`technology-budget.tsv`、`economy-access.tsv` 分别核对分配、实际获益和可达距离。 |
+| 地表与光照 | `--surface-density`、`--veg`、`--wetness` 分别默认 0、0、50，范围 0～100。`--time` 可选 `morning`、`afternoon`、`dusk`、`night`。省略时用独立的种子分支抽取。 |
+| 回读 | `VerifyFinishing.py` 核对阶段、占位、装饰、矿价、科技分配与实图可达距离。`VerifyStartRelations.py` 对照桥梁破损和可维修桥修复后的两张步行图。`VerifyAccessContinuity.py` 对照收尾前与 YRM 的实际步行分区，检查原有地面中仍保留的部分是否被切断。三者均可接受多个目录。`walking-connectivity.tsv` 仍按原定坐标报告可选目标。 |
+
+地表覆盖先确定素材类别。`lighting` 后的 `finish-surface` 只执行一次 LAT 和 SmoothWater，再进入 `export-yrm`。对应证据为 `lat.tsv`、`smooth-water.tsv`、`finished.state`。
+
+单图重放可用 [ReplayPlayCases.py](Tests/ReplayPlayCases.py) 选择[温和案例表](../docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv)中的名称。每个名称只生成一次，连同硬检、实际阶段、收尾和修桥前后的通行核对一起运行。传入未使用的输出目录。增加 `--strict-hash` 可对照该轮 Win32 Release 的 YRM 字节。
+
+```powershell
+python -B -X utf8 NewGenerator/Tests/ReplayPlayCases.py @assets --cli $cli --out Release/PlayQA/replay --case 174257-0003 t3 scenic
+```
+
+按需运行八个固定岛图用例，或用固定地形对照四个时段和两档湿润度。生成时使用新的输出目录。复核已有岛图时去掉该命令的 `--cli $cli`。
+
+```powershell
+python -B NewGenerator/Tests/VerifyIslandLayouts.py @assets --cli $cli --out Release/PlayQA/islands
+python -B NewGenerator/Tests/VerifyEnvironment.py @assets --cli $cli --out Release/PlayQA/light
+```
+
+流程和边界见[独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)、[岛屿与装饰回读](../docs/路网与岸崖联合求解研究/23-岛屿玩法和装饰回读.md)及[玩家关系和陆块连通](../docs/路网与岸崖联合求解研究/24-玩家关系与陆块连通.md)。
 
 ## 通用曲线避让回归
 
@@ -159,11 +205,11 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 ## 从现有界面生成
 
-分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立干崖」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 控制公路和小路密度。`--players` 仍接收界面输入，不再决定道路分区。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。
+分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立干崖」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 控制公路和小路密度。`--players` 和 `--start-area` 参与岛屿配额、随机图幅、实际出生区和经济分配。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。
 
 步骤 19 的[本机测试版](../Release/TransportStep19/MapGeneratorGUI.exe)与原 GUI 目录分开。打开后默认选中「独立干崖」，沿用原配置的随机项、批量、游戏、地编与输出路径。仅验证温和内陆。需要复现已通过的 200×200 整图时关闭随机尺寸、随机种子和密度随机，设种子 2829013388、8 玩家、悬崖 100、公路 80、小路 70、斜坡 60、水量 0、连通性 0、地形波动 50。[实际调用记录](../Release/TransportRewrite/step19/gui-smoke/gui.log)含完整参数。另有 3 组原输入规划未通过，详见[执行记录](../docs/交通系统重写执行进度.md)。
 
-`--connectivity 0` 是 CLI 默认值。1 至 50 按比例从最大的干地标高区扩展通路。超过 50 时，规划器优先为主要陆崖的两侧安排坡口，51 档以上逐步加密。两侧各有至少 50 格 `LocalSize` 内连续同高干地时，登记一组连通目标。坡口自身的接边、踏面、落脚点与水桥自身的通行仍须合格。区域之间是否连通只在 YRM 回读后报告，不限制岸崖铺装或发布。斜坡参数控制坡口宽度，最窄型计 0，优先安排 10 格以内的坡口，每图最多补一个 11 或 12 格的连接坡口。
+`--connectivity 0` 是 CLI 默认值。1 至 50 在可连接的陆地区域内按比例选择通路。已确定连通的区域先合并，每个独立岛都有机会分到坡口。超过 50 时，规划器优先为主要陆崖的两侧安排坡口，51 档以上逐步加密。两侧各有至少 50 格 `LocalSize` 内连续同高干地时，登记一组连通目标。坡口自身的接边、踏面、落脚点与水桥自身的通行仍须合格。区域之间是否连通只在 YRM 回读后报告，不限制岸崖铺装或发布。斜坡参数控制坡口宽度，最窄型计 0，优先安排 10 格以内的坡口，每图最多补一个 11 或 12 格的连接坡口。
 
 `--stages` 下的 `main-cliff-access.tsv` 保存规划目标，`ramp-seat-diagnostics.txt` 记录放不下的坡位。`walk-regions.tsv` 为每个终图步行分区给出编号、平格数、示例坐标与标高。`walking-connectivity.tsv` 逐对记录端点和所属分区。`connected` 表示同区，`disconnected` 表示异区，`endpoint-blocked` 表示原采样点不再可走，分区编号为 0。CLI 汇总中的 `major-components` 只统计至少 50 个平格的分区，`disconnected` 和 `blocked-endpoints` 都按目标对计数。
 
@@ -243,6 +289,8 @@ python -X utf8 -B NewGenerator/Tests/VerifyBoundaryFill.py --ini $ini $out
 
 `--case unclosable-island` 重放 `871115102`，核对河流连通、实际岸线和独立 YRM 回读。旧版 3×3 小岛由 `RunJunctionFixtures.py` 回放原始岸线，按实铺闭环逐边检查两侧归属，允许岛心是普通沙地。
 
+`tiered-river`、`wet-massif` 都先用指定的 CLI 和原参数正常出图，保存到用例下的 `current/`。两例的天然水系已随版本演进。随后的形态验证在用例根目录执行，用同一 Win32 Release 的目标文件和 `Tests/Fixtures/` 中 `9966070` 的有向线及原交点重放，仍由当前入口规划坡口、选片、闭合、填充并回读。请保留对应的 `obj/` 目录。
+
 `--case tiered-river` 重放 `0005-seed-4223251917`。在规划和闭合填充两阶段，分别沿两段长度至少 100 格边的对岸水崖穿过同一连续河面，检查至少 10 条横断面两岸都依次升到标高 4、8、12。水域回归按实际 YRM、原生子格与完整坡面路线重建步行分区，对照分区面积和每组连通结果。
 
 `--case wet-massif` 重放 `0026-seed-1668541573`，检查共享同一来源的两块三层高地、多条河流、四个方向的过渡和长涉水段。`--case wet-edge-access` 重放 `0007-seed-2485947920`，检查临图边的涉水高地、坡口通行和实铺干湿侧。
@@ -302,7 +350,7 @@ python -B NewGenerator/Tests/RunJunctionFixtures.py @assets --out Release/Island
 
 ### 温和平地分区路网
 
-在上级目录执行。密度为 0 至 100，未给出时为 0。`--players` 为 0 至 8，默认 4。给定两条平行路线时，在其中一份需求末尾加 `via 0` 可要求它和第 0 条路线共用一段。编号从 0 起，目标可以排在后面。查看 `planned-path-districts.tsv`、`planned-path-via.tsv`，以解包后的 `routes.tsv` 和 `path-transits.tsv` 核实两端的路线与借道方向。
+在上级目录执行。密度为 0 至 100，未给出时为 0。`--players` 显式取 0 至 8。省略时玩法层为 0 人，原道路需求实验仍保留内部参数 4。给定两条平行路线时，在其中一份需求末尾加 `via 0` 可要求它和第 0 条路线共用一段。编号从 0 起，目标可以排在后面。查看 `planned-path-districts.tsv`、`planned-path-via.tsv`，以解包后的 `routes.tsv` 和 `path-transits.tsv` 核实两端的路线与借道方向。
 
 ```powershell
 python -X utf8 -B NewGenerator/Tests/VerifyFlatNetwork.py --cli Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 --checker Tools/CheckTerrain.py --out Release/FlatNetworkReplay --case toggles --case full --case parallel --case circuits --case endpoints --case reorder --case combined --case levels

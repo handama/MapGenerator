@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 using namespace NewGenerator;
 namespace
@@ -1382,9 +1383,56 @@ static_assert(!OnClosedSegment({3,5},{7,9},{1,3}) && !OnClosedSegment({3,5},{7,9
 static_assert(WindingStep({5,1},{5,4},{3,3})==1 && WindingStep({5,4},{5,1},{3,3})==-1);
 static_assert(WindingStep({5,1},{5,3},{3,3})+WindingStep({5,3},{5,4},{3,3})==1);
 
+// Two independent arms surveyed between the same pair of fixtures.
+// The 20-edge shared run is from 20261218-161810/0002, before the
+// exchange separates the arms. Swap the departures to force a crossing.
+void CheckContactOrder()
+{
+    for (int turn=0;turn<4;++turn) for (bool reverseA : {false,true}) for (bool reverseB : {false,true}) {
+        const auto arm=[&](int enter,int leave,bool reversed) {
+            const auto make=[](Point p,int d) { return RimEdge{p-RimEdge{{},d}.Start(),d}; };
+            const auto rotate=[&](int d) { return (d+turn)%4; };
+            Point p{273,165};
+            RimEdge entry{{},rotate(enter)};
+            entry.high=p-entry.End();
+            std::vector<RimEdge> result{entry};
+            for (char c : std::string_view("11111122221122222222")) {
+                result.push_back(make(p,rotate(c-'0')));
+                p=result.back().End();
+            }
+            result.push_back(make(p,rotate(leave)));
+            if (reversed) {
+                std::ranges::reverse(result);
+                for (auto& e : result) e={e.Low(),e.outward^2};
+            }
+            return result;
+        };
+        const auto a=arm(0,3,reverseA),b=arm(1,2,reverseB);
+        Check(OrderedGuideContact(a,b) && OrderedGuideContact(b,a),"parallel guides counted as crossing");
+        Check(!OrderedGuideContact(arm(0,2,reverseA),arm(1,3,reverseB)),"interleaved guides declared parallel");
+        Check(!OrderedGuideContact(a,arm(0,2,reverseB)) && !OrderedGuideContact(a,arm(1,3,reverseB)),
+            "missing a distinct entrance or departure");
+        Check(!OrderedGuideContact(a,std::span(b).subspan(1)) && !OrderedGuideContact(std::span(a).first(2),b),
+            "a partial trace or a single vertex was allowed to determine lane order");
+    }
+    TerminalFit parallel,detour;
+    parallel.intersections=parallel.ordered=1;
+    detour.length=1;
+    Check(parallel.Rank()<detour.Rank(),"a shared strip forced a longer projection");
+    parallel.ordered=0;
+    Check(detour.Rank()<parallel.Rank(),"a shorter path overrode a crossing");
+    TerminalFit mixed=parallel;
+    ++mixed.intersections;
+    ++mixed.ordered;
+    parallel.length=100;
+    Check(parallel.Rank()<mixed.Rank(),"a partial ordering certified a projection with an unresolved crossing");
+    std::cout<<"16 shared contact rotations and directions, opposite exits and incomplete traces passed"<<std::endl;
+}
+
 void CheckOrderedReturns()
 {
     const MapDomain map(100,100);
+    int slideCases=0,contactCases=0;
     for (int turn=0;turn<4;++turn) for (bool reverse : {false,true}) {
         const Section chart{turn};
         const auto make=[&](std::string_view word) {
@@ -1402,6 +1450,20 @@ void CheckOrderedReturns()
             }
             return path;
         };
+        if (!reverse) {
+            // Three routes between the same two junctions. Land at +4
+            // above the centre line, water below, level land outside.
+            auto middle=make("0000");
+            std::ranges::reverse(middle);
+            for (auto& e : middle) e={e.Low(),e.outward^2};
+            const std::array arms{Contour(0,false,make("33000011")),
+                Contour(0,false,std::move(middle),1,4),Contour(0,false,make("11000033"),1)};
+            const CurveArrangement theta(map,arms);
+            Check(!theta.CheckSides() && theta.Witnesses(0).size()==1 &&
+                theta.Witnesses(1).size()==2 && theta.Witnesses(2).size()==1 &&
+                theta.Witnesses(0).front()!=theta.Witnesses(2).front(),
+                "lost the bounded faces between three parallel arms");
+        }
         const auto ab=make("30011122303"),ba=make("10122333001");
         const auto a=ba.front().Start(),b=ba.back().End();
         Check(a==ab.front().Start() && b==ab.back().End() &&
@@ -1458,14 +1520,71 @@ void CheckOrderedReturns()
             "opposite windings shared a search state");
         Check(TraceNativeArc(map,source,source,{},other,{},&single).empty(),
             "accepted an opposite winding");
+
+        // The search itself can visit each vertex exactly once, but its
+        // retained suffix visits (2,3) a second time after the loop. The
+        // two paths have identical winding; only the full splice exposes it.
+        const auto shore=make("00011221"),wrapped=make("11030121");
+        const auto mark=chart.At(2,2);
+        const std::set<Point> stationary;
+        const GuideIncidence cut{stationary,slides,{mark}};
+        Check(ArcWinding(shore,mark)==ArcWinding(wrapped,mark) &&
+            !ContinuousGuide(wrapped,false),"invalid shared-tail fixture");
+        const auto exposed=[&](RimEdge e) {return std::ranges::find(wrapped,e)!=wrapped.end();};
+        Check(TraceNativeArc(map,shore,shore,{},exposed,{},&cut).empty(),
+            "accepted a self-intersection in the retained suffix");
+
+        // The gap isolates the final two edges. Only a slide can reach
+        // the other arm. Reversal exchanges the multiple prefix and
+        // suffix vertices. The longer detour outgrows the reverse survey.
+        const std::string lead(9,'0');
+        const auto line=make(lead+"000");
+        const auto gap=line[reverse ? 2 : lead.size()];
+        const auto end=reverse ? line.front().Start() : line.back().End();
+        const int facing=(turn+3)%4;
+        const RimEdge transfer{end-RimEdge{{},facing}.Start(),facing};
+        BorderSlides exits;
+        exits[reverse ? 0 : 1].emplace(transfer.End(),transfer);
+        const GuideIncidence sliding{stationary,exits,{chart.At(8,4)}};
+        for (int depth : {0,1,10}) {
+            std::vector<RimEdge> expected;
+            if (depth) expected=make(lead+std::string(depth,'3')+"000"+std::string(depth-1,'1'));
+            const auto supported=[&](RimEdge e) {
+                return (e!=gap && std::ranges::find(line,e)!=line.end()) ||
+                    std::ranges::find(expected,e)!=expected.end();
+            };
+            Check(TraceNativeArc(map,line,line,{},supported,{},&sliding)==expected,
+                !depth ? "crossed a sealed gap" : depth==1 ? "lost the only slide" : "lost a long slide detour");
+            ++slideCases;
+        }
+
+        // Competing paths must pay once per continuous contact, not
+        // per vertex. A longer detour wins exactly when it moves fewer
+        // runs. Even the cheaper path can require more than one run.
+        const auto via=make("3"+lead+"0001");
+        const auto eitherArm=[&](RimEdge e) {
+            return std::ranges::find(line,e)!=line.end() || std::ranges::find(via,e)!=via.end();
+        };
+        for (int direct : {1,2,3}) for (int around : {1,2}) {
+            std::set<Point> active;
+            for (int i=0;i<direct;++i) active.insert(line[2+3*i].Start());
+            for (int i=0;i<around;++i) for (int j=0;j<3;++j) active.insert(via[2+5*i+j].Start());
+            const GuideIncidence alternatives{active,slides,{chart.At(8,4)}};
+            const auto route=TraceNativeArc(map,line,line,{},eitherArm,{},&alternatives);
+            Check(route==(direct<=around ? line : via),"mispriced a continuous or separated movable contact");
+            ++contactCases;
+        }
     }
     std::cout<<"PASS ordered returns in both directions and all rotations"<<std::endl;
+    std::cout<<"PASS "<<contactCases<<" simultaneous and separated movable contacts"<<std::endl;
+    std::cout<<"PASS "<<slideCases<<" directed splices with sealed ends, slides and long detours"<<std::endl;
 }
 
 int main()
 try {
     CheckPassages();
     CheckBendRate();
+    CheckContactOrder();
     CheckOrderedReturns();
     for (int turn=0; turn<4; ++turn) for (bool inside : {false,true})
         for (bool wrong : {false,true}) for (bool reverse : {false,true})

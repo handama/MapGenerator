@@ -1839,16 +1839,12 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             for (std::size_t slot=0;slot<stations.size() && !changed;++slot) {
                 int station=stations[slot];
                 int windowFirst=first,windowLast=last;
-                // A broad fit consumes the whole span, hiding shorter
-                // violations from the final unpadded scan. Spend the last
-                // station on an uncovered violation instead of sampling
-                // the same neighbourhood again. Keep the same budget,
-                // edit limits and acceptance test.
-                if (wholeGuide && broad && slot+1==stations.size()) {
-                    for (const auto& inner : MeasureMacroReaches(contour_,false)) {
-                        const int lo=int(inner.first),hi=int(inner.last);
-                        // A true violation may straddle the end of a
-                        // padded reach. Use its own margins for the edit.
+                // Disjoint fits can hide a second reach sharing just a
+                // corner. Use the last slot for an uncovered actual failure.
+                // The witnesses were measured before rotating this window.
+                if (wholeGuide && slot+1==stations.size()) {
+                    for (const auto& inner : witnesses) {
+                        const int lo=Station(int(inner.first)-seam,count),hi=lo+int(inner.last-inner.first);
                         if (lo>=last || hi<=first || hi>count) continue;
                         if (std::any_of(stations.begin(),stations.begin()+slot,
                             [&](int at){return at>=lo && at<hi;})) continue;

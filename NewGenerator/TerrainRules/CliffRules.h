@@ -304,6 +304,27 @@ struct JunctionShape {
     std::set<Point> channel{};
 };
 
+enum class Cover { Clear,Dark,Gravel,Beach,Pavement };
+struct FloorStyle {
+    int plain=-1,transition=-1;
+    bool Active() const { return plain>=0 && transition>=0; }
+    int Tile(int mask) const { return mask ? transition+mask : plain; }
+    bool Owns(int tile) const { return Active() && (tile==plain || (tile>=transition && tile<transition+16)); }
+};
+
+struct WaterImage {
+    int tile;
+    std::vector<CliffFrame> frames;
+};
+
+struct DetailImage {
+    enum Kind { TrailMark, Reef };
+    Kind kind;
+    int slot,tile;
+    Point size;
+    std::vector<CliffFrame> frames;
+};
+
 // Attributes of a single native subcell, independent of the chosen placement.
 struct NativeSurface {
     int terrain=-1, slope=0;
@@ -353,14 +374,27 @@ public:
     int GradedTile(int flat,int slope) const;
     const PathFixture* DecodeFixture(int tile) const;
     const TrailComponent* DecodeTrailComponent(int tile) const;
+    std::span<const DetailImage> Details() const { return details_; }
+    const DetailImage* Detail(int tile) const {
+        const auto found=std::ranges::find(details_,tile,&DetailImage::tile);
+        return found==details_.end() ? nullptr : &*found;
+    }
+    const FloorStyle& Style(Cover material) const { return styles_[static_cast<int>(material)]; }
+    Cover MaterialOf(int tile) const {
+        for (int id=1;id<int(styles_.size());++id) if (styles_[id].Owns(tile)) return Cover(id);
+        return Cover::Clear;
+    }
     int WaterTile() const { return waterTile_; }
+    std::span<const WaterImage> WaterImages(int width) const { return waterImages_.at(width-1); }
     int BeachTile() const { return beachTile_; }
     bool IsWaterFrame(int tile,int sub) const { return waterFrames_.contains({tile,sub}); }
     bool MatchesLowFace(int tile,int sub,bool wet) const {
         return IsWaterFrame(tile,sub)==wet || neutralFrames_.contains({tile,sub});
     }
     bool IsFlatGround(int tile,int sub) const {
-        return !sub && (!tile || tile==beachTile_ || flatTransitions_.contains(tile));
+        if (!sub && (!tile || tile==beachTile_ || flatTransitions_.contains(tile))) return true;
+        const auto* image=Detail(tile);
+        return image && image->kind==DetailImage::TrailMark && Surface(tile,sub).Wheel();
     }
     const std::vector<JunctionShape>& Transitions() const { return transitions_; }
     const std::vector<JunctionShape>& Waterfalls() const { return waterfalls_; }
@@ -375,6 +409,8 @@ private:
     const std::vector<CliffTurn>& Entering(CliffPort port,BoundaryFamily family) const { return entering_[static_cast<int>(family)][PortIndex(port)]; }
     const std::vector<CliffTurn>& Leaving(CliffPort port,BoundaryFamily family) const { return leaving_[static_cast<int>(family)][PortIndex(port)]; }
     static int PortIndex(CliffPort port) { return (port.side==CliffPort::Center ? 8 : 4*(port.side-1))+port.facing; }
+    std::array<FloorStyle,5> styles_{};
+    std::vector<DetailImage> details_;
     std::vector<CliffShape> shapes_;
     std::map<int,CliffShape> gradeRows_;
     std::map<std::pair<int,int>,int> gradedTiles_;
@@ -395,6 +431,7 @@ private:
     std::vector<JunctionShape> waterfalls_,transitions_;
     std::map<std::pair<int,int>,NativeSurface> surfaces_;
     std::set<int> flatTransitions_;
+    std::array<std::vector<WaterImage>,2> waterImages_;
     std::set<std::pair<int,int>> waterFrames_,neutralFrames_;
     int treadBase_=0, waterTile_=0, beachTile_=0;
 };

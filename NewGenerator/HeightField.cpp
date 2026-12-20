@@ -926,9 +926,14 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
 
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed)
 {
+    return PlanLandformRims(center,width,height,seed,true);
+}
+
+std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uint32_t seed,bool depression)
+{
     const int left=center.x-width/2, top=center.y-height/2;
     const NoiseRegion basin({left,top,left+width,top+height});
-    return basin.SelectLandform(seed,InteriorSide::Left);
+    return basin.SelectLandform(seed,depression ? InteriorSide::Left : InteriorSide::Right);
 }
 
 std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed)
@@ -1147,6 +1152,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
     const int center = (width+height)/2;
     std::mt19937 random(seed);
     PlateauRoom room;
+    const PlateauRoom clearings(contacts.clearings);
     const auto survey=[&] { return PlateauRoom(contacts.envelope ? contacts.envelope() : ContactPlanner::Spans{}); };
     auto banks=survey();
     struct Base { std::size_t region; std::vector<RegionSpan> footprint; };
@@ -1183,8 +1189,9 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         // Choose the entire base before consulting the banks, including
         // large massifs, pits, merging candidates and multi-tier plateaus.
         const auto shapeSeed=random();
-        auto plateau=region.SelectPlateau(shapeSeed,[&](Bounds cell) { return mayMerge || room.Fits(cell,shapeSeed^0x67902c4du); },
-            boundary,regionTarget);
+        auto plateau=region.SelectPlateau(shapeSeed,[&](Bounds cell) {
+            return clearings.IsClear(cell) && (mayMerge || room.Fits(cell,shapeSeed^0x67902c4du));
+        },boundary,regionTarget);
         if (plateau.empty()) return;
         auto footprint=RegionInterior(plateau,boundary.Extent());
         if (!banks.Empty() && !banks.IsClear(bounds)) {

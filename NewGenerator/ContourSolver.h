@@ -39,6 +39,7 @@ struct TerrainDraft {
     // Only the walkable elevation is required. Dry native frames are allowed.
     struct Landing { Point at; int level; std::optional<Point> destination; };
     std::vector<Landing> walkLandings{};
+    std::vector<std::vector<Point>> walkInteriors{};
     std::span<const FixedBoundaryPiece> through{};
     // Bottom elevation of an occupied upper layer. A lower native
     // footprint may share the cell only if its entire height fits.
@@ -126,6 +127,7 @@ public:
     static void Generate(GenerationOptions& settings,const std::filesystem::path& executable,const char*& stage);
 
 private:
+    static void DecorateLandforms(class PlayableMap& world,int wave);
     struct NativePaving {
         std::vector<Contour> contours;
         std::vector<BoundaryPlacement> placements;
@@ -142,9 +144,10 @@ private:
     static void PlaceFixedTerrain(const TerrainDraft& reserved,std::span<MapCell> cells);
     static void ReserveNativeContacts(MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
         const PathGraph& paths);
-    static NativePaving SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
+    static NativePaving SolveContours(HeightField& input,const std::vector<Contour>& guides,const CliffRules& rules,
         const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& fixed,
-        const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,const std::filesystem::path& stages);
+        const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,const std::filesystem::path& stages,
+        const PathGraph* paths=nullptr);
     static PavingPlan CloseAndFillTerrain(const MapDomain& domain,int baseLevel,std::span<const int> waterLevels,
         const CliffRules& rules,const TerrainDraft& fixed,
         NativePaving paved,std::uint32_t seed,const std::filesystem::path& stages);

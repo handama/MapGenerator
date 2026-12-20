@@ -463,6 +463,50 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
     std::map<Id,std::vector<Witness>> byFace;
     for (auto p : landmarks_) if (auto face=Containing(p)) byFace[face].push_back({p,{}});
 
+    // Parallel arms with the same two moving vertices also encode which
+    // face is outside. Cyclic order at the vertices alone cannot distinguish
+    // the outer arc from a shortcut through the bounded face. Use one
+    // geometric representative of each such face for this edit only.
+    std::map<std::pair<Point,Point>,std::vector<Id>> bundles;
+    for (Id i=0;i<paths_.size();++i) if (kinds_[i]==Kind::Open && !Path(i).empty()) {
+        const auto a=Edge(Path(i).front()).Start(),b=Edge(Path(i).back()).End();
+        // Two degree-two cuts only subdivide one ring. Treating the
+        // interior as a junction witness would pin the ring to itself.
+        if (a==b || Ends(a).size()<2 || Ends(b).size()<2 ||
+            (Ends(a).size()==2 && Ends(b).size()==2)) continue;
+        bundles[std::minmax(a,b)].push_back(i);
+    }
+    std::set<Id> lenses;
+    for (const auto& [ends,arms] : bundles) if (arms.size()>1) {
+        std::map<Id,std::size_t> common;
+        for (auto i : arms) {
+            const auto h=Path(i).front();
+            const auto left=Half(h).face,right=Half(Twin(h)).face;
+            if (left!=right) { ++common[left]; ++common[right]; }
+        }
+        for (const auto& [face,count] : common) if (face && count>=2) lenses.insert(face);
+    }
+    if (!lenses.empty()) {
+        std::map<Id,std::vector<RegionSpan>> rows;
+        for (const auto& [s,face] : sections_) if (lenses.contains(face)) {
+            if (domain.Bounds().PerimeterCell({s.first,s.y}) || domain.Bounds().PerimeterCell({s.past-1,s.y}))
+                lenses.erase(face);
+            else rows[face].push_back(s);
+        }
+        for (auto id : lenses) {
+            const auto& spans=rows[id];
+            if (spans.empty()) continue;
+            // Use a point in the face, even when the centroid falls in a
+            // hole. This is an orientation test, not a reserved waypoint.
+            const auto center=std::midpoint(spans.front().y,spans.back().y);
+            const auto best=std::ranges::max_element(spans,{},[&](RegionSpan s) {
+                const int y=std::min(s.y-spans.front().y,spans.back().y-s.y);
+                return std::pair{std::min(s.past-s.first,2*y+1),-std::abs(s.y-center)};
+            });
+            byFace[id].push_back({{std::midpoint(best->first,best->past-1),best->y},{}});
+        }
+    }
+
     // A hole can be a single ring or a chain of ordinary arms joined
     // by fixed seams. Use the same directed boundary walks as the
     // enclosure check, and never constrain a contributor by its own hole.

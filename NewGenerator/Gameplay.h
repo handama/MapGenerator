@@ -1,0 +1,92 @@
+#pragma once
+
+#include "ContourSolver.h"
+#include "BridgeService.h"
+#include "WaterPlan.h"
+#include "MapObjects.h"
+
+namespace NewGenerator
+{
+// Ownership after the structural commit. Only prospective footprints and
+// objects are reserved. Reachability is a predicate, never a painted route.
+class PlayableMap {
+public:
+    PlayableMap(const MapDomain& map,const CliffRules& art,const TerrainDraft& locks,
+        const PavingPlan& terrain,const PathBridges& links,const WaterPlan& coast,ServiceSpace& service,
+        std::span<const RepairHut> huts,std::vector<MapCell>& surface,std::vector<int>& access,
+        std::uint32_t random,const std::filesystem::path& directory);
+
+    void FinishSurface();
+    void SetLighting(const PlayOptions& options);
+    void ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes);
+    void VerifyWear(std::span<const BridgeDamage> decoded,std::span<const std::uint8_t> slopes) const;
+    using AccessCosts=std::vector<std::vector<int>>;
+    void AllocateEconomy(const PlayOptions& options,AccessCosts vacant);
+    void AuditEconomy(const MapObjects& actual,std::span<const MapCell> decoded,std::span<const std::uint8_t> slopes) const;
+    AccessCosts ChooseStarts(const PlayOptions& options,int connectivity);
+    void CheckStarts(const MapObjects& actual,std::span<const MapCell> decoded,std::span<const std::uint8_t> slopes) const;
+    const MapObjects& Objects() const { return objects; }
+    struct Plot { Point center; int radius,level,rise; std::uint32_t seed; };
+    std::vector<Plot> LandformSites() const;
+    std::size_t PlaceDetails();
+    void DressSurface(const PlayOptions& options);
+    void ScatterNature(const PlayOptions& options,std::span<const std::uint8_t> slopes);
+    void VerifyDetails(std::span<const MapCell> decoded) const;
+
+
+private:
+    friend class TerrainGeneration;
+    const MapDomain& domain;
+    const CliffRules& rules;
+    const TerrainDraft& fixed;
+    const PavingPlan& paving;
+    const PathBridges& bridges;
+    const WaterPlan& hydrology;
+    ServiceSpace& space;
+    std::vector<MapCell>& cells;
+    std::vector<int>& walkable;
+    const std::uint32_t seed;
+    const std::filesystem::path stages;
+    MapObjects objects;
+    int baseFloor=0;
+    std::vector<int> owner;
+    struct Field {
+        unsigned players;
+        bool home,gems;
+        std::vector<Point> ore,pillars;
+        int value;
+        std::vector<Point> growth;
+        int island=0;
+        unsigned sharing=0;
+    };
+    struct Facility { std::size_t type; unsigned players; Point door; int island; };
+    std::vector<Field> fields;
+    std::vector<Facility> facilities;
+    std::vector<BridgeDamage> damage;
+    LocalWalkGraph Traffic(std::span<const std::uint8_t> slopes,std::span<const BridgeDamage> changes) const;
+    std::vector<std::vector<int>> PlayerDistances(std::span<const std::uint8_t> slopes={}) const;
+    std::vector<int> UnownedIslands() const;
+    std::vector<Point> potentialLots;
+    int GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
+    void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
+    void PlaceFacilities(const std::vector<std::vector<int>>& distance);
+    void Block(Point at);
+    LocalWalkGraph Walking(std::span<const std::uint8_t> slopes={}) const;
+    bool Visible(Point at,int level) const;
+    void ProtectView(Point at,int level);
+    std::vector<bool> occupied,gradedFrames;
+    LocalWalkGraph::Regions beforeNature;
+    void CheckRegionalAccess(std::span<const std::uint8_t> slopes) const;
+    struct Detail { const DetailImage* image; Point origin; int gap; };
+    std::vector<Detail> details;
+
+    template<class Visit> void Each(const Visit& visit) const {
+        for (int y=1; y<domain.Extent(); ++y) {
+            const auto [lo,hi]=domain.AxisRange(y);
+            for (int x=lo; x<=hi; ++x) visit(Point{x,y},domain.Index({x,y}));
+        }
+    }
+    bool FreeFlat(Point at,int level) const;
+    void Reserve(Point at);
+};
+}

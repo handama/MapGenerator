@@ -2,7 +2,10 @@
 #include "TerrainRules/AccessGroups.h"
 #include "ContourSolver.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <set>
 #include <stdexcept>
 #include <iostream>
 #include <sstream>
@@ -86,6 +89,8 @@ static void CheckWalkRegions()
     LocalWalkGraph graph(map,cells,{});
     graph.Connect(samples.front(),0,remote,4,24);
     WalkRegions planned(map),actual(map);
+    actual.Observe(samples);
+    actual.Observe(std::span<const Point>(samples).last(4));
     std::size_t comparisons=0;
     // Gray order changes exactly one cell at a time, including the
     // landing at the far end of the crossing. Compare with fresh floods.
@@ -107,6 +112,20 @@ static void CheckWalkRegions()
         auto flat=cells;
         for (auto p : samples) if (occupied[map.Index(p)]) flat[map.Index(p)]=MapDomain::Outside;
         const auto plain=LocalWalkGraph(map,flat,{}).Components(),linked=graph.Components();
+        const auto live=actual.DominantComponents();
+        if (live.size()!=2) throw std::runtime_error("lost walk regions");
+        for (std::size_t id=0;id<live.size();++id) {
+            const auto area=std::span<const Point>(samples).last(id ? 4 : samples.size());
+            std::map<std::size_t,int> sizes;
+            int largest=0;
+            for (auto p : area) if (const auto component=linked.label[map.Index(p)])
+                largest=std::max(largest,++sizes[component]);
+            const auto [label,count,witness]=live[id];
+            if (count!=largest || (label>=0)!=(largest>0) ||
+                (count && (std::ranges::find(area,witness)==area.end() ||
+                    sizes[linked.label[map.Index(witness)]]!=largest)))
+                throw std::runtime_error("incremental bank size disagrees with flood");
+        }
         for (auto p : samples) for (auto q : samples) {
             const auto matches=[&](const LocalWalkGraph::Regions& regions) {
                 const auto label=regions.label[map.Index(p)];
@@ -118,6 +137,33 @@ static void CheckWalkRegions()
         }
     }
     std::cout<<"PASS "<<comparisons<<" regional reachability comparisons with fresh floods\n";
+}
+
+static void CheckBankContinuity()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    // A point on the right bank may become impassable. Keeping that one
+    // point on the left while cutting off the *rest* is a genuine cut.
+    fixed.walkInteriors={{{40,50},{41,50}},{{49,50},{50,50},{51,50},{52,50},{53,50}}};
+    WalkConnectivity walk(map,{},fixed,{});
+    WalkConnectivity::Changes covered,rejected,wall,erased;
+    if (!walk.Active() || walk.Accept({{{49,50},MapDomain::Outside}},covered))
+        throw std::runtime_error("a bank was pinned to an individual cell");
+    walk.Undo(covered);
+    for (int y=0;y<map.Extent();++y) if (map.Contains({50,y}))
+        wall[{50,y}]=MapDomain::Outside;
+    if (!walk.Accept(wall,rejected) || !rejected.empty())
+        throw std::runtime_error("an isolated minority was mistaken for the bank");
+    for (auto p : fixed.walkInteriors[0]) erased[p]=MapDomain::Outside;
+    if (!walk.Accept(erased,rejected) || !rejected.empty())
+        throw std::runtime_error("erased bank must roll back");
+    wall.erase({50,60});
+    if (walk.Accept(wall,rejected))
+        throw std::runtime_error("a bank retained the withdrawn cut");
+    std::cout<<"PASS covered witness, detached majority, erased bank and reopened seam\n";
 }
 
 static void CheckWalkWithdrawal()
@@ -151,6 +197,7 @@ int main()
 {
     CheckSingleConnectorBound();
     CheckWalkRegions();
+    CheckBankContinuity();
     CheckWalkWithdrawal();
     using Status=LocalWalkGraph::Status;
     using Trip=LocalWalkGraph::Trip;
@@ -177,6 +224,42 @@ int main()
     const BridgeSpan deck{{77,78},{88,78},0};
     const auto first=deck.At(-1),last=deck.At(deck.Length()+1);
     const auto require=[](bool ok) { if (!ok) throw std::runtime_error("travel classification"); };
+    // The north-west pocket of 2754504383, with the actual six surviving
+    // ground cells. Each removed frame alone is harmless. The whole set
+    // must be rejected atomically, yet a single outlet is sufficient.
+    {
+        const std::array pocket{Point{47,204},Point{47,205},Point{47,206},
+            Point{48,205},Point{48,206},Point{48,207}};
+        std::set<Point> edge;
+        for (auto p : pocket) for (auto step : Direction)
+            if (std::ranges::find(pocket,p+step)==pocket.end()) edge.insert(p+step);
+        std::vector<Point> frames(edge.begin(),edge.end());
+        const MapDomain scene(200,200);
+        std::vector<int> levels(scene.Extent()*scene.Extent(),4);
+        LocalWalkGraph ground(scene,levels,{});
+        for (auto p : frames) require(ground.AllowsRemoval(std::array{p}));
+        require(!ground.TryRemove(frames));
+        for (auto p : frames) require(ground.Level(ground.Index(p))==4);
+        frames.pop_back();
+        require(ground.TryRemove(frames));
+        for (auto p : frames) require(ground.Level(ground.Index(p))==MapDomain::Outside);
+    }
+    std::cout<<"PASS a six-cell inlet requires a simultaneous footprint check\n";
+    // A repair hut closes the inside corner. The only apparent detour
+    // round the tree uses a side entry into a ground deck (188145607).
+    for (bool transpose : {false,true}) {
+        const auto at=[&](int x,int y) {return Point{82,82}+(transpose ? Point{y,x} : Point{x,y});};
+        std::vector<int> flat(map.Extent()*map.Extent(),MapDomain::Outside);
+        for (int x=0;x<=2;++x) for (int y=-2;y<=0;++y)
+            if (x!=1 || y!=-1) flat[map.Index(at(x,y))]=0;
+        const auto p=at(0,0),a=at(0,-1),b=at(1,0);
+        LocalWalkGraph bank(map,flat,{}),plain=bank;
+        bank.RestrictToAxis({at(2,-2),at(2,-1)},0,transpose);
+        require(!bank.TryBlock(p) && bank.Measure(a,b).length==2);
+        require(plain.TryBlock(p) && plain.Measure(a,b).length==6);
+        require(!plain.TryBlock(at(1,-2)) && plain.Measure(a,b).length==6);
+    }
+    std::cout<<"PASS two axes, live object detours exclude lateral bridge entry and prior blockers\n";
     for (const int away : {7,8,9,10,11,14,15,16,0}) {
         std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
         for (int row=0; row<=away; ++row)

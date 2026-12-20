@@ -788,8 +788,6 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     const int requiredAllowance=longAllowance;
     RampClaims claims(land.labels.size(),contours.size());
     std::optional<WalkRegions> joint;
-    std::vector<bool> reached(land.area.size());
-    reached[land.trunk]=true;
     // RampFrames contains the shape and its two socket approaches.
     // Compare their translated envelopes before materializing a space
     // for a candidate. Only overlapping envelopes can share a cell.
@@ -1076,16 +1074,46 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     });
     for (const auto& ramp : pinned) if (!take(ramp,true))
         throw std::runtime_error("fixed ramp footprint no longer available");
-    // Connect land to the main region first. A second-tier access cannot
-    // satisfy the quota until a route from the ground reaches its base.
-    const int target=(connectivity*(static_cast<int>(land.area.size())-1)+99)/100;
-    for (int connected=0; connected<target; ++connected) {
-        const auto match=std::ranges::find_if(candidates,[&](const Candidate& candidate) {
-            return candidate.upperRegion>=0 && candidate.lowerRegion>=0
-                && reached[candidate.upperRegion]!=reached[candidate.lowerRegion] && take(candidate.ramp);
-        });
-        if (match==candidates.end()) break;
-        reached[match->upperRegion]=reached[match->lowerRegion]=true;
+    // Grow one tree per component of the feasible landing graph. Water
+    // between islands has no ramp seat, so no edge can reach an island
+    // from another tree. Contract fixed crossings before pricing new ones.
+    const int count=int(land.area.size());
+    AccessGroups connected(count);
+    for (const auto& ramp : pinned) {
+        const int hi=land.At(ground,ramp.origin+ramp.shape->upperLanding);
+        const int lo=land.At(ground,ramp.origin+ramp.shape->lowerLanding);
+        if (hi>=0 && lo>=0) connected.Join(hi,lo);
+    }
+    auto potential=connected;
+    int links=0;
+    for (const auto& seat : candidates) {
+        const int a=seat.upperRegion,b=seat.lowerRegion;
+        if (a<0 || b<0 || potential.Connected(a,b) || !fits(seat.ramp)) continue;
+        potential.Join(a,b);
+        ++links;
+    }
+    std::vector<int> area(count),root(count,-1);
+    for (int i=0;i<count;++i) area[connected.Root(i)]+=land.area[i];
+    for (int i=0;i<count;++i) {
+        auto& trunk=root[potential.Root(i)];
+        if (trunk<0 || area[i]>area[trunk]) trunk=i;
+    }
+    const int target=(connectivity*links+99)/100;
+    for (int chosen=0;chosen<target;++chosen) {
+        const Candidate* best=nullptr;
+        int gain=0;
+        for (const auto& seat : candidates) {
+            const int a=seat.upperRegion,b=seat.lowerRegion;
+            if (a<0 || b<0 || connected.Connected(a,b)) continue;
+            const int t=root[potential.Root(a)];
+            if (potential.Root(a)!=potential.Root(b) || (!connected.Connected(a,t) && !connected.Connected(b,t))) continue;
+            const int more=area[connected.Root(connected.Connected(a,t) ? b : a)];
+            // Preserve the normal seat ranking for equivalent connections.
+            if (more>gain && fits(seat.ramp)) { gain=more; best=&seat; }
+        }
+        if (!best) break;
+        if (!take(best->ramp)) throw std::logic_error("selected ramp seat is no longer available");
+        connected.Join(best->upperRegion,best->lowerRegion);
     }
     return plan;
 }
@@ -1099,6 +1127,19 @@ static CurveInsertion InsertRamp(const PlannedRamp& ramp)
     const auto held=space.Claims();
     insert.reservation.assign(held.begin(),held.end());
     for (auto [p,z] : space.landings.Cells()) insert.sides[z>ramp.datum].landings.push_back(p);
+    if (ramp.shape->passage && !ramp.replacement.empty()) {
+        // The two incident rows already belong to the straight seam. Carry
+        // the rest of the native grade with its own sockets when it moves.
+        // Its apron and landing clearance are not part of the solid frame.
+        const auto& edge=ramp.replacement.front();
+        const auto outward=Direction[edge.outward];
+        for (const auto& frame : ramp.shape->frames) {
+            const auto p=ramp.origin+frame.offset,delta=p-edge.high;
+            const int depth=delta.x*outward.x+delta.y*outward.y;
+            if (depth<0) insert.sides[BoundaryProfile::RightLayer].support.push_back(p);
+            if (depth>1) insert.sides[BoundaryProfile::LeftLayer].support.push_back(p);
+        }
+    }
     if (!ramp.shape->passage) {
         insert.sides[BoundaryProfile::RightLayer].landings.push_back(ramp.origin+ramp.shape->upperLanding);
         insert.sides[BoundaryProfile::LeftLayer].landings.push_back(ramp.origin+ramp.shape->lowerLanding);

@@ -307,8 +307,12 @@ SpaceConflict FixedSpace::OccludedSocket(const FixedSpace& other) const
 
 void FixtureLayout::RequireContact(const SocketKey& socket,Point at)
 {
-    if (!Items().at(socket.owner).portSpace.at(socket.port).contains(at))
-        Write().entries.at(socket.owner).portSpace.at(socket.port).insert(at);
+    const auto& space=Items().at(socket.owner).portSpace;
+    const auto room=space.find(socket.port);
+    if (room==space.end())
+        throw std::logic_error(SpaceConflict{socket.port.cell,"missing fixed socket reservation"}.Describe()+
+            " owner="+std::string(socket.owner.Name())+"["+std::to_string(socket.owner.source)+"]");
+    if (!room->second.contains(at)) Write().entries.at(socket.owner).portSpace.at(socket.port).insert(at);
 }
 
 void FixtureLayout::Set(FixtureId id,FixedSpace space)
@@ -1474,6 +1478,34 @@ std::optional<Point> FixedSpace::InwardLanding(RimEdge edge) const
     return {};
 }
 
+// The first and last edges are the two unshared arms. Orient the
+// other trace along the common run. Around the two ends of its strip
+// the same lane order is read in opposite cyclic directions.
+bool OrderedGuideContact(std::span<const RimEdge> run,std::span<const RimEdge> other)
+{
+    if (run.size()<3 || other.size()<run.size()) return false;
+    const auto start=run[1].Start();
+    const auto at=std::ranges::find(other,start,&RimEdge::Start);
+    if (at==other.end() || at==other.begin()) return false;
+    const auto n=std::ptrdiff_t(run.size());
+    const auto k=at-other.begin();
+    const bool forward=*at==run[1];
+    if (forward ? k+n-1>std::ptrdiff_t(other.size()) : k<n-1) return false;
+    const auto edge=[&](std::ptrdiff_t i) {
+        if (forward) return other[k+i-1];
+        const auto e=other[k-i];
+        return RimEdge{e.Low(),e.outward^2};
+    };
+    for (std::ptrdiff_t i=1;i<n-1;++i) if (edge(i)!=run[i]) return false;
+    const auto order=[](int base,int left,int right) {
+        const int a=(left-base+4)%4,b=(right-base+4)%4;
+        return a && b ? a-b : 0;
+    };
+    const int in=order(run[1].outward,run.front().outward^2,edge(0).outward^2);
+    const int out=order(run[n-2].outward^2,run.back().outward,edge(n-1).outward);
+    return in*out<0;
+}
+
 namespace
 {
 bool SupportsGuideEdge(const FixtureLayout& layout,const Contour& curve,
@@ -1981,6 +2013,13 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
     // Use the same movable contacts in both guide queries. An
     // earlier witness may yield, but a free detour is preferred.
     std::set<Point> visits;
+    // Two independently measured arms between the same contacts may
+    // coincide without swapping sides. This only affects how we rank
+    // projections. Keep all hits for the disjoint-guide checks below.
+    using Pair=std::pair<FixtureId,FixtureId>;
+    std::map<Pair,std::span<const RimEdge>> previousArm;
+    std::map<Point,int> repeated;
+    std::vector<std::span<const RimEdge>> ordered;
     // When an incumbent already connects every arm without conflict,
     // a candidate must match those properties before length can win.
     // The Manhattan chord is a lower bound only for fixed endpoints.
@@ -1996,7 +2035,7 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
     for (const auto& arm : arms_) {
         if (clean) {
             if (fit.length+fit.reverse+remaining>best->length+best->reverse ||
-                fit.unreachable || fit.separated || fit.intersections) return {};
+                fit.unreachable || fit.separated || fit.intersections>ordered.size()) return {};
             remaining-=chord(arm);
         }
         const auto a=arm.slides[0].empty() ? arm.Tip(0) : arm.first->Start();
@@ -2068,7 +2107,7 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         // Only the ordinary guide is measured. Its two fixed endpoints
         // and the side of any retained seam are the same as at commit.
         const TerminalFit::Ends key{arm.line,*arm.first,*arm.last};
-        const auto distance=[&]() {
+        auto distance=[&]() {
             if (auto kept=previous.routes.find(key); kept!=previous.routes.end()
                 && std::ranges::all_of(kept->second,accepts)) return kept->second;
             // Comparing the length of a chord in another face with a
@@ -2121,14 +2160,34 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         }
         // As in TraceGuide, following a contacted run affects a
         // single continuous piece, regardless of its length.
-        bool touching=false;
-        for (auto e : distance) {
-            const bool shared=e.End()!=b && !visits.insert(e.End()).second;
-            if (shared && !touching) ++fit.intersections;
-            touching=shared;
+        const auto& path=fit.routes.emplace(key,std::move(distance)).first->second;
+        std::span<const RimEdge> peer;
+        if (arm.access.ends[0] && arm.access.ends[1]) {
+            const auto& x=arm.access.ends[0]->owner;
+            const auto& y=arm.access.ends[1]->owner;
+            if (x!=y) {
+                const auto [it,first]=previousArm.emplace(std::minmax(x,y),path);
+                if (!first) peer=it->second;
+            }
         }
-        fit.routes.emplace(key,distance);
+        std::optional<std::size_t> first;
+        for (std::size_t i=0;i<path.size();++i) {
+            const auto p=path[i].End();
+            if (p!=b && !visits.insert(p).second) {
+                if (!first) { first=i; ++fit.intersections; }
+                ++repeated[p];
+            } else if (first) {
+                const auto run=std::span(path).subspan(*first,i-*first+1);
+                if (!peer.empty() && OrderedGuideContact(run,peer)) ordered.push_back(run);
+                first.reset();
+            }
+        }
     }
+    // A third strand at any point needs a full order, so it cannot
+    // be certified by this two-strand test.
+    for (auto run : ordered) if (std::ranges::all_of(run.first(run.size()-1),[&](auto e) {
+        return repeated.at(e.End())==1;
+    })) ++fit.ordered;
     if (best && best->Rank()<=fit.Rank()) return {};
     if (std::ranges::none_of(arms_,[](const GuideArm& arm) {
         return arm.pending[0] || arm.pending[1];

@@ -263,6 +263,9 @@ using BridgeIslands=std::map<Point,BridgeIsland>;
 
 class PathGraph {
 public:
+    void ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& bridges,
+        const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,
+        const std::filesystem::path& directory) const;
     void PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,const std::set<Point>& clearance,const CliffRules& rules,int density,std::uint32_t seed,
         const std::filesystem::path& directory);
@@ -328,6 +331,9 @@ public:
 
 private:
     friend std::set<Point> PreparePathClearance(PathGraph&,TerrainPlan&,RampPlan&,PathBridges&,std::span<PathPassage>,const PathBridges&,const CliffRules&,const std::filesystem::path&,bool);
+    struct WoodSurvey;
+    WoodSurvey SurveyWood(const TerrainPlan& terrain,const std::set<Point>& clearance,
+        const CliffRules& rules,const std::filesystem::path& directory) const;
     void SurveyAccess(MapDomain& ground,const LocalWalkGraph& terrain,const PathSurface& surface,std::span<const Contour> rims,
         std::vector<BridgeTravel> network,PathBridges& spans,const CliffRules& rules,
         const std::filesystem::path& directory,std::span<const MapCell> cells={},std::vector<bool> occupied={});
@@ -443,7 +449,7 @@ struct PathIntersection {
 };
 std::span<const PathIntersection> BankInterval(std::span<const PathIntersection> hits);
 void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const TerrainPlan& terrain,
-    const CliffRules& rules,FixedSpace& occupied);
+    const CliffRules& rules,FixedSpace& occupied,std::uint32_t seed);
 bool PlannedDeck(const PathCurve& path,std::span<const PathIntersection> reach);
 bool NeedsElevatedSpan(const PathCurve& path,std::span<const PathIntersection> interval);
 bool ShortBankGap(const PathCurve& path,std::span<const PathIntersection> interval);

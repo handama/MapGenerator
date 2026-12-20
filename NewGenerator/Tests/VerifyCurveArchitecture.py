@@ -18,6 +18,7 @@ EARLY_SURFACE = re.compile(r'\b(?:ApplyRegionLevels|ApplyWaterRegions|TraceEdite
 SURFACE_INPUT = re.compile(r'\b(?:ReadBoundaryCell|WriteBoundaryCell|SurfaceLayer|AdjacentSide|CurveRegionValues|ProjectBoundaryLayers)\b'
                            r'|(?:\.|->)\s*(?:Level\s*\(|EditRegionLevel\s*\(|wet\b)')
 PAVING_CALLERS = {
+    'PlanIslandSea': ('IslandPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterfalls': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanContacts': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanLakeIslands': ('JunctionPlan.cpp', ('Main.cpp', 'Generate')),
@@ -25,11 +26,19 @@ PAVING_CALLERS = {
     'SurveyAccess': ('PathClearance.cpp', ('PathClearance.cpp', 'PlanAccess')),
     'PlanSupplement': ('PathClearance.cpp', ('Main.cpp', 'Generate')),
     'PlanHighways': ('RoadLayout.cpp', ('Main.cpp', 'Generate')),
+    'ReserveBankSeats': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
     'PlanWoodBridges': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
     'PlanTrails': ('TrailLayout.cpp', ('Main.cpp', 'Generate')),
     'DeclareRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
     'CommitRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
+    'CheckStarts': ('StartingAreas.cpp', ('Main.cpp', 'Generate')),
+    'AuditEconomy': ('Economy.cpp', ('Main.cpp', 'Generate')),
+    'VerifyDetails': ('Gameplay.cpp', ('Main.cpp', 'Generate')),
+    'VerifyWear': ('TerrainRules/BridgeWear.cpp', ('Main.cpp', 'Generate')),
     'VerifyRelief': ('TerrainRules/OrdinarySurface.cpp', ('Main.cpp', 'Generate')),
+    'BindSeaGaps': ('IslandPlan.cpp', ('Main.cpp', 'Generate')),
+    'FinishSurface': ('Environment.cpp', ('Main.cpp', 'Generate')),
+    'PlanIslandLinks': ('IslandPlan.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterBridges': ('WaterBridgePlan.cpp', ('Main.cpp', 'Generate')),
     'PlanJunctionSites': ('PathEdit.cpp', ('Main.cpp', 'Generate')),
     'PlanWaterExits': ('PathSupport.cpp', ('Main.cpp', 'Generate')),
@@ -51,9 +60,17 @@ PAVING_CALLERS = {
     'ConfirmSpans': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
     'StageGroundBridges': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
     'AllocateRepairHuts': ('BridgeService.cpp', ('Main.cpp', 'Generate')),
+    'ChooseStarts': ('StartingAreas.cpp', ('Main.cpp', 'Generate')),
+    'AllocateEconomy': ('Economy.cpp', ('Main.cpp', 'Generate')),
+    'DecorateLandforms': ('Gameplay.cpp', ('Main.cpp', 'Generate')),
+    'PlaceDetails': ('Gameplay.cpp', ('Main.cpp', 'Generate')),
+    'ApplyBridgeWear': ('TerrainRules/BridgeWear.cpp', ('Main.cpp', 'Generate')),
+    'SetLighting': ('Environment.cpp', ('Main.cpp', 'Generate')),
     'SaveYrm': ('MapFile.cpp', ('Main.cpp', 'Generate')),
     'VerifyYrm': ('MapFile.cpp', ('Main.cpp', 'Generate')),
     'VerifyRepairHuts': ('BridgeService.cpp', ('Main.cpp', 'Generate')),
+    'DressSurface': ('Environment.cpp', ('Main.cpp', 'Generate')),
+    'ScatterNature': ('Environment.cpp', ('Main.cpp', 'Generate')),
     'CheckGroundBridges': ('GroundBridge.cpp', ('Main.cpp', 'Generate')),
     'PavePaths': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
     'VerifyPath': ('PathReadback.cpp', ('Main.cpp', 'Generate')),
@@ -63,6 +80,7 @@ PAVING_CALLERS = {
     'SolveContours': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
     'CloseAndFillTerrain': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
     'ReportConnectivity': ('TerrainRules/WalkConnectivity.cpp', ('Main.cpp', 'Generate')),
+    'ReserveNativeContacts': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
     'DraftPavingBoundaries': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
     'SolveNativeBoundaries': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
     'RecordNativeMates': ('ContourSolver.cpp', ('Main.cpp', 'Generate')),
@@ -79,6 +97,7 @@ PAVING_CALLERS = {
     'SaveBlockedMacroReach': ('ContourSolver.cpp', ('ContourSolver.cpp', 'SolveContours')),
 }
 GENERATION_PHASES = {
+    'PlanIslandSea': 'water-plan',
     'PlanWaterfalls': 'plan-waterfalls',
     'PlanContacts': 'plan-guides',
     'PlanLakeIslands': 'plan-guides',
@@ -99,8 +118,10 @@ GENERATION_PHASES = {
     'ClearJunctions': 'road-plan',
     'PlanAccess': 'road-plan',
     'PreparePathClearance': 'path-clearance',
+    'ReserveBankSeats': 'plan-ramps',
     'PlanRamps': 'plan-ramps',
     'FinalizeRampPlan': 'plan-ramps',
+    'PlanIslandLinks': 'plan-island-links',
     'PlanWaterBridges': 'plan-water-bridges',
     'PlanWoodBridges': 'plan-wood-bridges',
     'PlanTrails': 'plan-trails',
@@ -111,22 +132,36 @@ GENERATION_PHASES = {
     'StageKeyTerrain': 'stage-key-terrain',
     'SolveContours': 'solve-contours',
     'CloseAndFillTerrain': 'fill-structure-surface',
+    'BindSeaGaps': 'fill-structure-surface',
     'RecordNativeMates': 'fill-structure-surface',
     'PavePaths': 'pave-roads',
     'PlanSupplement': 'supplement-bridges',
     'supplement_stamps': 'stage-supplement',
     'supplement_paving': 'pave-supplement',
     'AllocateRepairHuts': 'place-bridge-huts',
+    'ChooseStarts': 'plan-starts',
+    'AllocateEconomy': 'plan-economy',
+    'DecorateLandforms': 'decorate-landforms',
     'CommitRelief': 'grade-surface',
+    'PlaceDetails': 'decoration',
+    'DressSurface': 'surface-cover',
+    'ScatterNature': 'vegetation-rocks',
     'CheckGroundBridges': 'check-ground-bridges',
+    'ApplyBridgeWear': 'bridge-condition',
+    'SetLighting': 'lighting',
+    'FinishSurface': 'finish-surface',
     'SaveYrm': 'export-yrm',
     'VerifyYrm': 'readback-yrm',
+    'CheckStarts': 'readback-yrm',
+    'AuditEconomy': 'readback-yrm',
+    'VerifyDetails': 'readback-yrm',
+    'VerifyWear': 'readback-yrm',
     'VerifyRelief': 'readback-yrm',
     'VerifyPath': 'readback-yrm',
     'VerifyRepairHuts': 'readback-yrm',
     'ReportConnectivity': 'report-connectivity',
 }
-PAVING_ORDER = ('SolveNativeBoundaries', 'FitBoundaryWindows', 'FindNativeMacroReach')
+PAVING_ORDER = ('ReserveNativeContacts', 'SolveNativeBoundaries', 'FitBoundaryWindows', 'FindNativeMacroReach')
 FILL_ORDER = ('TraceNativeRegionBoundaries', 'FillBoundarySurface', 'PaintFilledRegions', 'PlaceFixedTerrain',
               'PlaceSolvedBoundaries', 'PaintShoreBeach')
 
@@ -182,7 +217,7 @@ FORBIDDEN_EXPRESSIONS = (
     ('invoke_fill_before_paving', 'const MapDomain& domain',
      'FilledBoundarySurface::FillBoundarySurface(domain, 0, {}, {}, {}, false)', 'C2248',
      'FilledBoundarySurface::FillBoundarySurface'),
-    ('invoke_paving_from_planning', 'const HeightField& ground, const CliffRules& rules, const RampPlan& plan, '
+    ('invoke_paving_from_planning', 'HeightField& ground, const CliffRules& rules, const RampPlan& plan, '
                                     'const TerrainDraft& fixed, const WaterPlan& water, const CurveRegionValues& wet',
      'TerrainGeneration::SolveContours(ground, {}, rules, plan, {}, fixed, water, wet, 0, 1, {})', 'C2248',
      'TerrainGeneration::SolveContours'),
@@ -280,6 +315,8 @@ def paving_phase_violations(sources, main_text):
                      'PavePaths': 'supplement_paving'}
         if name in secondary:
             sites.append(('Main.cpp',*phases[secondary[name]]))
+        if name in ('StageKeyTerrain', 'SolveContours', 'CloseAndFillTerrain'):
+            sites.append(('Gameplay.cpp',*function_definition(sources['Gameplay.cpp'],'DecorateLandforms')[1:]))
         allowed = [0]*len(sites)
         for path, code in sources.items():
             for use in re.finditer(rf'\b{name}\b', code):
@@ -295,6 +332,12 @@ def paving_phase_violations(sources, main_text):
                 yield f'{caller}: {name} must be called in {function}'
         elif any(count != 1 for count in allowed):
             yield f'{caller}: {name} must have one call in its owning stage'
+    local = sources['Gameplay.cpp']
+    _, start, stop = function_definition(local, 'DecorateLandforms')
+    order = ('LandformSites', 'PlanLandformRims', 'DescribeRegionLevels', 'StageKeyTerrain',
+             'SolveContours', 'CheckPaving', 'CloseAndFillTerrain', 'Reserve')
+    if tuple(re.findall(r'\b(' + '|'.join(order) + r')\s*\(',local[start:stop])) != order:
+        yield 'Gameplay.cpp: only solve and commit a closed isolated plot in the decoration stage'
     core = sources['ContourSolver.cpp']
     for name, owner in (('Pave', 'SolveNativeBoundaries'),
                         ('PrepareCourse', 'DraftPavingBoundaries'),
@@ -573,6 +616,13 @@ def verify_curve_architecture():
     if not any('CommitRelief outside' in message for message in paving_phase_violations(
             sources | {'Main.cpp': code_only(early_surface)}, early_surface)):
         raise AssertionError('Road planning committed ordinary terrain before paving')
+    outside = sources | {'Gameplay.cpp': sources['Gameplay.cpp']+' void PlanDecoration() { ApplyBridgeWear(); }'}
+    if not any('ApplyBridgeWear outside' in message for message in paving_phase_violations(outside,main)):
+        raise AssertionError('Gameplay changed span condition before bridge verification')
+    swapped = main.replace('stage="plan-starts";', 'stage="swap";').replace(
+        'stage="plan-economy";', 'stage="plan-starts";').replace('stage="swap";', 'stage="plan-economy";')
+    if not list(paving_phase_violations(sources | {'Main.cpp': code_only(swapped)},swapped)):
+        raise AssertionError('Economy bypassed start-area planning')
     guarded = sources | {'ContourSolver.cpp': core + ' void SelectRoute() { auto goals=plan.accessTargets; }'}
     if not any('regional access' in error for error in paving_phase_violations(guarded, main)):
         raise AssertionError('Regional access targets leaked back into paving')

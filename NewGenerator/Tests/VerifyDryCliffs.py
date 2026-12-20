@@ -68,6 +68,7 @@ def theater_tiles(ini_path, name):
 
 
 def check_stage_order(directory, ini_path, has_ramps, has_water=False):
+    from VerifyFinishing import stage_list
     ramp_status = "done" if has_ramps else "skipped"
     water_status = "done" if has_water else "skipped"
     bridge_status = "done" if (directory / "confirmed-water-bridges.tsv").exists() else "skipped"
@@ -103,12 +104,15 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
     expected = [
         "stage\tstatus", "parameters\tdone", f"water-plan\t{water_status}", f"plan-waterfalls\t{falls}", "plan-guides\tdone",
         *([] if joint else finalize), "region-levels\tdone", *roads, *(finalize if joint else []),
-        f"plan-ramps\t{ramp_status}", f"plan-water-bridges\t{bridge_status}", *bridges,
+        f"plan-ramps\t{ramp_status}",
+        *(["plan-island-links\tdone"] if (directory / "plan-island-links-unfilled.state").exists() else []),
+        f"plan-water-bridges\t{bridge_status}", *bridges,
         "confirm-structure\tdone", f"stage-key-terrain\t{key_status}", "solve-contours\tdone",
         "fill-structure-surface\tdone", "commit-structure\tdone", *(["pave-roads\tskipped"] if walking else []),
-        *(["place-bridge-huts\tdone"] if decks else []), "decoration\tunimplemented",
+        *(["place-bridge-huts\tdone"] if decks else []), *stage_list(directory),
         f"check-ramp-landings\t{ramp_status}", f"check-water-bridges\t{bridge_status}",
         *(["check-ground-bridges\tdone"] if decks else []),
+        f"bridge-condition\t{'done' if decks else 'skipped'}", "lighting\tdone", "finish-surface\tdone",
         "export-yrm\tdone", "readback-yrm\tdone", "report-connectivity\tdone",
         "publish-yrm\tdone",
     ]
@@ -292,12 +296,12 @@ def generated_noise(args):
     # Retain the original GUI demand. Now that densities affect the map,
     # check byte identity within each setting and verify the switch itself.
     protocol = shared + ["--user-seed", seed]
-    common = ["--land", "archipelago", "--theater", "snow", "--players", "8", "--water", "0"]
+    common = ["--land", "inland", "--theater", "temperate", "--water", "0"]
     off = gui_export(protocol, root, "gui-off", common+["--highways", "0", "--roads", "0", "--slopes", "60"])
-    require(plain.read_bytes() == off.read_bytes(), "unsupported GUI options changed the exported map")
+    require(plain.read_bytes() == off.read_bytes(), "equal inland parameters produced different exports")
     print("PASS gui-parameter-compatibility (traffic off)")
     density = ["--highways", "80", "--roads", "70", "--slopes", "60"]
-    gui = gui_export(protocol, root, options=common+density)
+    gui = gui_export(protocol, root, options=common+["--players", "8"]+density)
     traffic = root / "traffic.yrm"
     generated = run(shared + ["--seed", seed, "--players", "8", "--water", "0", *density, "--out", traffic])
     require(generated.returncode == 0, generated.stdout)

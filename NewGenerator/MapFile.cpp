@@ -1,4 +1,6 @@
 #include "MapFile.h"
+#include "MapObjects.h"
+#include "ScenarioFile.h"
 #include "BridgeService.h"
 #include <charconv>
 #include "../MapGenerator/MapOverlayCodec.h"
@@ -177,7 +179,7 @@ std::string LocalSizeLine(const MapDomain& ground)
 }
 
 void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
-    std::uint32_t seed,std::span<const RepairHut> huts)
+    std::uint32_t seed,std::span<const RepairHut> huts,const MapObjects& objects)
 {
     Bytes types(512*512,255),frames(512*512);
     Bytes raw;
@@ -198,19 +200,27 @@ void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std
         raw.insert(raw.end(),{cell.subTile,cell.elevation,0});
     }
     auto out=Open(path);
-    out << "[Basic]\nName=Dry cliffs " << seed << "\nNewINIFormat=4\nMultiplayerOnly=no\n\n"
+    WritePlayers(out,ground,cells,objects);
+    out << "[Basic]\nName=NewGenerator " << seed << "\nNewINIFormat=4\nMultiplayerOnly=1\n"
+        << "GameMode=standard" << (objects.naval ? ", navalwar" : "") << "\nHomeCell=98\nAltHomeCell=99\n"
+        << "MaxPlayer=" << objects.starts.size() << "\nMinPlayer=2\n\n"
         << "[Map]\nTheater=TEMPERATE\nSize=0,0," << ground.Width() << ',' << ground.Height()
-        << '\n' << LocalSizeLine(ground) << "\n\n"
-        << "[Lighting]\nAmbient=1.000000\nLevel=0.000000\nGround=0.000000\n"
-        << "Red=1.000000\nGreen=1.000000\nBlue=1.000000\n\n";
+        << '\n' << LocalSizeLine(ground) << "\n\n[Lighting]\n";
+    for (const auto& [key,value] : objects.lighting) out<<key<<'='<<value<<'\n';
+    out<<'\n';
     Section(out,"IsoMapPack5",PackIso(raw));
     Section(out,"OverlayPack",PackPlane(types));
     Section(out,"OverlayDataPack",PackPlane(frames));
-    if (!huts.empty()) {
+    if (!huts.empty() || !objects.structures.empty()) {
         out<<"\n[Structures]\n";
         for (std::size_t i=0; i<huts.size(); ++i) {
             const auto p=huts[i].at;
             out<<i<<"=Neutral,CABHUT,256,"<<p.x<<','<<p.y<<",0,None,0,0,1,0,0,None,None,None,1,0\n";
+        }
+        for (std::size_t i=0; i<objects.structures.size(); ++i) {
+            const auto& item=objects.structures[i];
+            out<<(i+huts.size())<<"=Neutral,"<<item.name<<",256,"<<item.at.x<<','<<item.at.y
+                <<",0,None,0,0,1,0,0,None,None,None,1,0\n";
         }
     }
     out.close();
@@ -229,10 +239,12 @@ std::filesystem::path YrmCandidate(const std::filesystem::path& destination)
 }
 
 std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
-    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules)
+    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules,MapObjects& objects)
 {
     std::set<std::string> ids;
     huts.clear();
+    objects={};
+    ScenarioReader reader;
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot reopen candidate YRM");
     std::string section,line,iso,overlays,overlayData;
@@ -247,6 +259,7 @@ std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain
             theaterMatches |= line=="Theater=TEMPERATE";
         }
         if (line.empty()) continue;
+        if (reader.Read(section,line)) continue;
         if (section=="[Structures]") {
             auto split=line.find('=');
             if (!split || split==std::string::npos || !ids.insert(line.substr(0,split)).second)
@@ -260,7 +273,9 @@ std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain
                 data.remove_prefix(comma+1);
                 return result;
             };
-            if (field()!="Neutral" || field()!="CABHUT" || field()!="256")
+            if (field()!="Neutral") throw std::runtime_error("invalid structure owner "+line);
+            const auto type=field();
+            if (type.empty() || field()!="256")
                 throw std::runtime_error("invalid repair structure owner, type or health "+line);
             const auto coord=[&]() {
                 const auto text=field();
@@ -275,7 +290,8 @@ std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain
             if (!ground.Contains(p) || data!="0,None,0,0,1,0,0,None,None,None,1,0")
                 throw std::runtime_error("invalid repair structure "+line);
             if (std::ranges::find(huts,p)!=huts.end()) throw std::runtime_error("duplicate repair hut "+line);
-            huts.push_back(p);
+            if (type=="CABHUT") huts.push_back(p);
+            else objects.structures.push_back({p,std::string(type)});
         }
         std::string* pack=nullptr;
         if (section=="[IsoMapPack5]") pack=&iso;
@@ -321,6 +337,7 @@ std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain
     if (std::ranges::any_of(types,[](auto t) { return t!=255; }) || std::ranges::any_of(frames,[](auto f) { return f!=0; }))
         throw std::runtime_error("overlay outside playable map diamond");
     if (at!=raw.size()) throw std::runtime_error("unexpected extra cells in candidate YRM");
+    reader.Finish(ground,decoded,objects);
     return decoded;
 }
 
@@ -402,10 +419,29 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
         }
         SaveContours(directory/"island-rims.txt",rims);
     }
-    const char* layouts[]{"inland","broad-lake","inlet","coastal","four-corners"};
+    if (!plan.primary.empty()) {
+        auto sites=Open(directory/"primary-islands.tsv");
+        sites<<"island\tx\ty\tplayers\ttarget\tarea\tchord\tsource-x\tsource-y\tmouth-x\tmouth-y\tteam\tlink\tgoal-x\tgoal-y\tpreferred-team\n";
+        std::vector<Contour> rims;
+        for (const auto& a : plan.primary) {
+            const auto& slot=plan.settlement.coasts.at(rims.size());
+            const auto from=a.spring ? a.spring->course.front() : Point{};
+            const auto to=a.spring ? a.spring->course.back() : Point{};
+            sites<<rims.size()+1<<'\t'<<a.center.x<<'\t'<<a.center.y<<'\t'<<a.players<<'\t'<<a.target<<'\t'
+                <<a.area<<'\t'<<a.chord<<'\t'<<from.x<<'\t'<<from.y<<'\t'<<to.x<<'\t'<<to.y<<'\t'<<slot.team<<'\t'
+                <<slot.link<<'\t'<<slot.site.x<<'\t'<<slot.site.y<<'\t'<<slot.preferredTeam<<'\n';
+            rims.insert(rims.end(),a.rims.begin(),a.rims.end());
+        }
+        SaveContours(directory/"primary-rims.txt",rims);
+        auto proposed=Open(directory/"island-approaches.tsv");
+        proposed<<"source\treceiver\tx\ty\tx2\ty2\tspan\tslack\n";
+        for (const auto& site : plan.approaches)
+            proposed<<site.from<<'\t'<<site.to<<'\t'<<site.a.x<<'\t'<<site.a.y<<'\t'
+                <<site.b.x<<'\t'<<site.b.y<<'\t'<<site.length<<'\t'<<site.slack<<'\n';
+    }
     const char* kinds[]{"river","lake","coast"};
     auto layout=Open(directory/"water-layout.tsv");
-    layout << "layout\ttarget\n" << layouts[static_cast<int>(plan.layout)] << '\t' << plan.target << '\n';
+    layout << "layout\ttarget\n" << LayoutName(plan.layout) << '\t' << plan.target << '\n';
     auto regions=Open(directory/"water-regions.tsv");
     regions << "region\tkind\tcentreline\tcontains-lake\tlake-mouths\tlevel\tsystem\n";
     auto branches=Open(directory/"river-branches.tsv");

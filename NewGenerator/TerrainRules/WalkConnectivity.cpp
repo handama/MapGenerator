@@ -1,5 +1,6 @@
 #include "WalkConnectivity.h"
 #include "AccessGroups.h"
+#include "Footprint.h"
 #include "BoundaryRules.h"
 #include "RampGeometry.h"
 #include "../ContourSolver.h"
@@ -339,6 +340,18 @@ std::size_t WalkRegions::Update(const MapDomain& map,Read read,Visit visit)
                     }
                 });
             }
+        // The interior of a large bank rarely changes. Only recompute
+        // population on edited sectors, but reconnect *all* contributions
+        // below: cutting one seam may split a remote part of the same bank.
+        sector.shares.clear();
+        for (const auto& [area,i] : sector.observed) {
+            if (local_[i]<0) continue;
+            const int root=ComponentRoot(local_,i);
+            if (sector.shares.empty() || sector.shares.back().area!=area
+                || sector.shares.back().local.component!=root)
+                sector.shares.push_back({area,{root,0,Point{i%extent_,i/extent_}}});
+            ++sector.shares.back().local.size;
+        }
         sector.dirty=false;
     }
     for (auto& sector : sectors_) {
@@ -359,6 +372,36 @@ std::size_t WalkRegions::Update(const MapDomain& map,Read read,Visit visit)
     return rebuilt;
 }
 
+std::size_t WalkRegions::Observe(std::span<const Point> sites)
+{
+    const auto id=areaCount_++;
+    for (const auto p : sites) {
+        auto& sector=sectors_[SectorOf(p)];
+        sector.observed.emplace_back(id,p.y*extent_+p.x);
+        sector.dirty=pending_=true;
+    }
+    return id;
+}
+
+std::vector<WalkRegions::Population> WalkRegions::DominantComponents()
+{
+    if (pending_) throw std::logic_error("unrefreshed walk regions");
+    std::map<std::pair<std::size_t,int>,Population> counts;
+    for (const auto& sector : sectors_) for (const auto& [area,part] : sector.shares) {
+        const int root=ComponentRoot(parent_,part.component);
+        auto& total=counts[{area,root}];
+        if (!total.size || part.witness<total.witness) total.witness=part.witness;
+        total.component=root;
+        total.size+=part.size;
+    }
+    std::vector<Population> result(areaCount_);
+    for (const auto& [key,total] : counts) {
+        auto& best=result[key.first];
+        if (total.size>best.size || (total.size==best.size && total.witness<best.witness)) best=total;
+    }
+    return result;
+}
+
 bool WalkRegions::Connected(Point first,Point last)
 {
     if (pending_) throw std::logic_error("unrefreshed walk regions");
@@ -376,7 +419,7 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     std::span<const WaterBridgePlacement> bridges)
     : fixed_(fixed)
 {
-    if (bridges.empty() && fixed.walkLandings.empty()) return;
+    if (bridges.empty() && fixed.walkLandings.empty() && fixed.walkInteriors.empty()) return;
     auto& graph=graph_.emplace(ground,wet,ramps);
     std::set<Point> trailShelves;
     for (const auto& ramp : ramps) if (ramp.shape->passage)
@@ -395,6 +438,31 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
             ? cell.elevation : MapDomain::Outside;
         graph.ApplyPavingContact(at,level);
     }
+    if (!fixed.walkInteriors.empty()) {
+        const auto parts=graph.Components();
+        std::map<std::size_t,std::vector<std::vector<Point>>> groups;
+        for (const auto& core : fixed.walkInteriors) {
+            std::map<std::size_t,int> sizes;
+            const auto label=[&](Point p){ return parts.label[graph.Index(p)]; };
+            for (auto p : core) if (auto id=label(p)) ++sizes[id];
+            if (sizes.empty()) continue;
+            // Use only sites on the original principal floor. An unrelated
+            // shelf in the same geographic interior cannot satisfy a link.
+            const auto id=std::ranges::max_element(sizes,{},[](auto entry){ return entry.second; })->first;
+            auto& sites=groups[id].emplace_back();
+            for (auto p : core) if (label(p)==id) sites.push_back(p);
+        }
+        for (const auto& [id,cores] : groups) {
+            if (cores.size()<2) continue;
+            if (!regions_) regions_.emplace(ground);
+            const auto first=bankOrigins_.size();
+            for (const auto& sites : cores) {
+                const auto index=regions_->Observe(sites);
+                bankOrigins_.push_back(sites.front());
+                if (index!=first) passages_.emplace_back(first,index);
+            }
+        }
+    }
     for (const auto& bridge : bridges) {
         WaterBridgeRoute route(ground,bridge);
         const auto issue=route.CrossingIssue(graph);
@@ -405,7 +473,7 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
 
 bool WalkConnectivity::Active() const
 {
-    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty();
+    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty();
 }
 
 void WalkConnectivity::AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const
@@ -432,6 +500,19 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
         previous.clear();
         return WalkRejection{at,destination.value_or(at),"blocked landing"};
     }
+    if (!previous.empty() && !passages_.empty()) {
+        const auto live=regions_->DominantComponents();
+        for (const auto& [first,last] : passages_) {
+            const auto& a=live[first];
+            const auto& b=live[last];
+            if (a.size && a.component==b.component) continue;
+            ++passageRejections_;
+            Undo(previous);
+            previous.clear();
+            return WalkRejection{a.size ? a.witness : bankOrigins_[first],
+                b.size ? b.witness : bankOrigins_[last],"separated playable banks"};
+        }
+    }
     for (const auto& bridge : bridgeRoutes_) {
         if (std::ranges::none_of(previous,[&](const auto& entry) { return bridge.CouldChangeAt(entry.first); })) continue;
         ++bridgeChecks_;
@@ -456,9 +537,40 @@ void WalkConnectivity::Undo(const Changes& previous)
 void WalkConnectivity::Report(std::ostream& output) const
 {
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';
+    output << "rejected-bank-cuts\t" << passageRejections_ << '\n';
+    for (const auto& [a,b] : passages_) {
+        const auto first=bankOrigins_[a],last=bankOrigins_[b];
+        output << "bank-passage\t" << first.x << '\t' << first.y << '\t' << last.x << '\t' << last.y << '\n';
+    }
     for (const auto& bridge : bridgeIssuesAtStart_)
         output << "confirmed-water-bridge-issue\t" << bridge.first.x << '\t' << bridge.first.y
             << '\t' << bridge.last.x << '\t' << bridge.last.y << '\t' << bridge.reason << '\n';
+}
+
+bool LocalWalkGraph::AllowsRemoval(std::span<const Point> sites) const
+{
+    if (!reciprocal_) throw std::logic_error("bypass requires bidirectional contacts");
+    const int pitch=domain_.Extent();
+    return HasBypass(sites,[&](Point p,const auto& offer) {
+        VisitOpenSteps(Index(p),[&](Step step) {
+            offer(Point{step.peer%pitch,step.peer/pitch});
+            return false;
+        });
+    });
+}
+
+// Update the live graph only after all surviving incident edges have
+// a replacement route. Outside LocalSize no playable vertex is removed.
+bool LocalWalkGraph::TryRemove(std::span<const Point> sites)
+{
+    if (!AllowsRemoval(sites)) return false;
+    for (const auto p : sites) SetLevel(p,MapDomain::Outside);
+    return true;
+}
+
+bool LocalWalkGraph::TryBlock(Point at)
+{
+    return Level(Index(at))==MapDomain::Outside || TryRemove(std::array{at});
 }
 
 LocalWalkGraph::Regions LocalWalkGraph::Components() const

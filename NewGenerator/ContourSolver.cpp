@@ -4392,11 +4392,15 @@ struct PavingCuts {
 };
 }
 
-TerrainGeneration::NativePaving TerrainGeneration::SolveContours(const HeightField& ground,const std::vector<Contour>& guides,const CliffRules& rules,
+TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& input,const std::vector<Contour>& guides,const CliffRules& rules,
     const RampPlan& plan,std::span<const WaterBridgePlacement> bridges,const TerrainDraft& staged,
     const WaterPlan& water,const CurveRegionValues& wet,int wave,std::uint32_t seed,
-    const std::filesystem::path& stages)
+    const std::filesystem::path& stages,const PathGraph* paths)
 {
+    // Native mate footprints only exist inside the paving transaction,
+    // after the structural locks and before opening any ordinary arc.
+    if (paths) ReserveNativeContacts(input,rules,staged,*paths);
+    const HeightField& ground=input;
     const MapDomain domain=ground;
     const auto styles=MakePavingWaves(guides.size(),water,wave);
     std::string failure;
@@ -4535,7 +4539,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(const HeightFie
             SaveContours(stages/"native-paving-contours.txt",actual);
         }
         nextPhase("done");
-        if (!stages.empty() && !bridges.empty()) {
+        if (!stages.empty() && (!bridges.empty() || !fixed.walkInteriors.empty())) {
             std::ofstream evidence(stages/"bridge-walk-checks.tsv");
             walking.Report(evidence);
         }

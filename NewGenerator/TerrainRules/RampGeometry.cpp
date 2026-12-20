@@ -491,10 +491,22 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
     if (!banks[0] || !banks[1]) return false;
     shape.lowerLanding=*banks[0];
     shape.upperLanding=*banks[1];
-    for (auto at=*banks[1]; at!=root->offset; at=from.at(at)) shape.walk.push_back(at);
-    std::vector<Point> low;
-    for (auto at=*banks[0]; at!=root->offset; at=from.at(at)) low.push_back(at);
-    shape.walk.push_back(root->offset);
+    // Trace only the path between the two banks. Both searches can
+    // reach the same branch before the seed tread. Following that
+    // branch to the seed and back would inflate every travel cost.
+    const auto branch=[&](Point at) {
+        std::vector<Point> path{at};
+        while (path.back()!=root->offset) path.push_back(from.at(path.back()));
+        return path;
+    };
+    shape.walk=branch(*banks[1]);
+    auto low=branch(*banks[0]);
+    while (shape.walk.size()>1 && low.size()>1 &&
+        shape.walk[shape.walk.size()-2]==low[low.size()-2]) {
+        shape.walk.pop_back();
+        low.pop_back();
+    }
+    low.pop_back(); // the common vertex belongs to the upper branch
     shape.walk.insert(shape.walk.end(),low.rbegin(),low.rend());
     shape.reserve.assign(reserve.begin(),reserve.end());
     shape.treadClearance.assign(treadClearance.begin(),treadClearance.end());

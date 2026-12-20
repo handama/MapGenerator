@@ -492,7 +492,8 @@ def check_pieces(directory, size, lines, kind, runs, expected, lower):
                     (not high or kind[i] == 'highway'), f'invalid open end on bridge {n}')
         start, past = (2 if high and end != 0 else 0), length+1-(2 if high and end != 1 else 0)
         piers = list(map(int, item['piers'].split()))
-        require(not piers or high and end >= 0, f'illegal supports on span {n}')
+        require(not piers or high and kind[i]=='highway' and (end>=0 or
+                (len(piers)==1 and length>=13 and 5<=piers[0]<=length-6)), f'illegal supports on span {n}')
         if high:
             footprint = {cell(j, lane) for j in range(length+1) for lane in (-1, 0, 1)}
             require(not lower.intersection(footprint) or not water.keys() & footprint,

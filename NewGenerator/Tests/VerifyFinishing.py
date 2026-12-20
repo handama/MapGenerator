@@ -1,0 +1,638 @@
+"""Reconstruct every post-structure edit without treating the final snapshot as its own proof."""
+from collections import Counter, defaultdict
+import argparse
+import configparser
+import csv
+import math
+from pathlib import Path
+from fractions import Fraction
+import sys
+
+from VerifyDryCliffs import require, footprint, theater_tiles
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools"))
+from CheckTerrain import map_cells
+
+
+def rows(folder, name):
+    path = folder / (name + ".tsv")
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8") as src:
+        return list(csv.DictReader(src, delimiter="\t"))
+
+
+def point(r):
+    return int(r["x"]), int(r["y"])
+
+
+def state(folder, name):
+    return {r[:2]:r[2:6] for r in footprint(folder / (name + ".state"))}
+
+
+def stage_list(d):
+    def optional(name, present):
+        return name + ("\tdone" if present else "\tskipped")
+    return [optional("plan-starts", (d / "starting-areas.tsv").exists()),
+            optional("plan-economy", (d / "minerals.tsv").exists() or (d / "technology.tsv").exists()),
+            optional("decorate-landforms", (d / "decorative-landforms.tsv").exists()),
+            *(["grade-surface\tdone"] if (d / "hills.state").exists() else []),
+            optional("decoration", rows(d, "details")),
+            optional("surface-cover", (d / "surface-cover.tsv").exists()),
+            "vegetation-rocks\tdone"]
+
+
+def verify_pipeline(d, published=None):
+    """Match the single structural/finishing sequence to independent snapshots."""
+    phases = rows(d, "pipeline")
+    order = [r["stage"] for r in phases]
+    trace = {r["stage"]:r["status"] for r in phases}
+    available = lambda name:(d/name).exists()
+    joint = available("path-clearance-unfilled.state")
+    automatic = available("plan-trails-unfilled.state")
+    road = available("road-plan-unfilled.state")
+    decks = bool(rows(d,"confirmed-ground-bridges") or rows(d/"supplement","confirmed-ground-bridges"))
+    finishing = [s.split("\t") for s in stage_list(d)]
+    expected = ["parameters","water-plan","plan-waterfalls","plan-guides"]
+    if not joint:
+        expected.append("finalize-guides")
+    expected += ["region-levels","road-plan"]
+    if joint:
+        expected += ["path-clearance","finalize-guides"]
+    expected.append("plan-ramps")
+    if available("plan-island-links-unfilled.state"):
+        expected.append("plan-island-links")
+    expected.append("plan-water-bridges")
+    if automatic:
+        expected += ["plan-wood-bridges","plan-trails"]
+    expected += ["plan-ground-bridges","plan-elevated-bridges"]
+    if available("hills.state"):
+        expected.append("plan-hills")
+    expected += ["confirm-structure","stage-key-terrain","solve-contours",
+                 "fill-structure-surface","commit-structure"]
+    if road:
+        expected.append("pave-roads")
+    if available("supplement"):
+        expected += ["supplement-bridges","stage-supplement","pave-supplement"]
+    if decks:
+        expected.append("place-bridge-huts")
+    expected += [stage for stage,_ in finishing]+["check-ramp-landings","check-water-bridges"]
+    if decks:
+        expected.append("check-ground-bridges")
+    expected += ["bridge-condition","lighting","finish-surface","export-yrm",
+                 "readback-yrm","report-connectivity","publish-yrm"]
+    require(order==expected, f"{d}: unexpected pipeline {order}, expected {expected}")
+    require(all(trace[k]==v for k,v in finishing), f"{d}: finishing stages disagree with snapshots")
+    require(trace["bridge-condition"]==("done" if decks else "skipped"), f"{d}: missing deck checks")
+    for k in ("parameters","plan-guides","region-levels","finalize-guides","confirm-structure",
+              "solve-contours","fill-structure-surface","commit-structure","lighting","finish-surface",
+              "export-yrm","readback-yrm","report-connectivity","publish-yrm",
+              "plan-hills","plan-island-links","place-bridge-huts","check-ground-bridges"):
+        require(k not in trace or trace[k]=="done", f"{d}: skipped {k}")
+    if trace.get("pave-roads")=="done":
+        require(available("readback-path.tsv"), f"{d}: paved road without independent readback")
+    blank = (d/"plan-ramps-unfilled.state").read_bytes()
+    lines = blank.splitlines()[1:]
+    require(lines and all(s.endswith(b" 0 0 0 0") and s.count(b" ")==5 for s in lines),
+            f"{d}: terrain was committed during planning")
+    if published is not None:
+        keys = {tuple(map(int,s.split()[:2])) for s in lines}
+        require(len(keys)==len(lines) and keys==published.keys(), f"{d}: planning domain differs from YRM")
+    for k in ("plan-water-bridges","plan-island-links","plan-trails","plan-wood-bridges","plan-hills"):
+        if k in trace:
+            require(available(k+"-unfilled.state"), f"{d}: missing pre-commit evidence for {k}")
+    for p in d.glob("*-unfilled.state"):
+        require(p.read_bytes()==blank, f"{p}: inconsistent empty structural layer")
+
+
+def final_surface(d, structural=None):
+    if not (d / "economy.state").is_file():
+        require(structural is not None, "missing economy snapshot")
+        return structural
+    base = state(d, "economy")
+    if structural is not None:
+        require(structural == base, "starting areas or resource planning modified the structural layer")
+    published = state(d, "landforms") if (d / "landforms.state").is_file() else base
+    plots = {r["id"]:r for r in rows(d, "decorative-landforms") if r["result"] == "committed"}
+    frames = {}
+    for r in rows(d, "decorative-frames"):
+        p = point(r)
+        section = plots[r["id"]]
+        x, y = point(section)
+        require(p not in frames and base[p] == (0,0,int(section["level"]),0)
+                and max(abs(p[0]-x),abs(p[1]-y)) < int(section["radius"]), f"landform overwrite at {p}")
+        frames[p] = tuple(int(r[k]) for k in ("tile","subtile","level","slope"))
+    require(base | frames == published, "unaccounted landform edits")
+    if (d / "hills.state").is_file():
+        require(state(d, "before-hills") == published, "discontinuous ordinary terrain input")
+        for r in rows(d, "hill-surface"):
+            p = point(r)
+            require(published[p] == tuple(int(r[k]) for k in ("old-tile","old-subtile","old-level"))+(0,),
+                    f"overlap at {p}")
+            published[p] = tuple(int(r[k]) for k in ("tile","subtile","level","slope"))
+        require(published == state(d, "hills"), "unaccounted ordinary terrain edits")
+    art = state(d, "decoration")
+    changes = {p for p in art if published[p] != art[p]}
+    expected = Counter()
+    for row in rows(d, "details"):
+        expected[int(row["tile"])] += int(row["frames"])
+    require(Counter(art[p][0] for p in changes) == expected and all(
+        published[p][2:] == art[p][2:] and published[p][1] == published[p][3] == 0 for p in changes),
+        "decorative TMP or elevation changed without a complete entry")
+    for r in rows(d, "surface-cover"):
+        p = point(r)
+        require(art[p][1:] == (0,int(r["level"]),0) and p not in changes, f"cover crossed art at {p}")
+        art[p] = int(r["tile"]),0,int(r["level"]),0
+    require(art == state(d, "cover") == state(d, "nature"), "unaccounted final cover edits")
+    if not (d/"finished.state").exists():
+        return art  # frozen pre-finish snapshots
+    require(art == state(d,"bridge-condition"), "wear changed the tile plane")
+    occupied = set()
+    for r in rows(d,"lat"):
+        p = point(r)
+        require(p not in occupied and art[p][1:]==(0,int(r["level"]),0), f"LAT on fixed art at {p}")
+        occupied.add(p)
+        art[p] = int(r["tile"]),0,int(r["level"]),0
+    for r in rows(d,"smooth-water"):
+        x,y = point(r)
+        side,tile,base,z = (int(r[k]) for k in ("side","tile","base","level"))
+        require(side in (1,2), "unsupported SmoothWater size")
+        for sub in range(side*side):
+            p = x+sub%side,y+sub//side
+            require(p not in occupied and art[p]==(base,0,z,0), f"overlapping/partial SmoothWater at {p}")
+            occupied.add(p)
+            art[p] = tile,sub,z,0
+    require(art == state(d,"finished"), "unaccounted pre-export ground change")
+    require(read_layers(d,"finished")==read_layers(d,"bridge-condition"), "finishing changed overlay")
+    return art
+
+
+def read_layers(d, name):
+    path = d / (name+"-layers.state")
+    return {r[:2]:r[8:] for r in footprint(path) if r[8] != -1} if path.exists() else {}
+
+
+def damage_contract(d):
+    """Derive the complete three-lane pattern from its axis and tear limits."""
+    expected = {}
+    cuts = set()
+    spans = {r["node"]:r for r in rows(d, "confirmed-ground-bridges")}
+    piers = defaultdict(set)
+    for r in rows(d, "bridge-piers"):
+        piers[r["node"]].add(point(r))
+    for r in rows(d, "bridge-damage"):
+        node, mode = r["node"], r["condition"]
+        x,y,u,v = (int(r[k]) for k in ("first-x","first-y","last-x","last-y"))
+        high, paved, broken = (int(r[k]) for k in ("elevated","paved","broken"))
+        along_x = x != u
+        require(along_x != (y!=v) and u>=x and v>=y, f"invalid wear axis {node}")
+        steps = u-x+v-y
+        require(mode in ("worn","kept-connection","broken","scenic","exit-break") and broken == (mode!="worn"),
+                f"unclassified bridge wear {node}")
+        if mode == "kept-connection":
+            continue
+        exit_side = None
+        if mode == "exit-break":
+            span = spans[node]
+            edge, = [end for end in ("first","last") if span[end+"-service"]=="exit"]
+            exit_side = int(edge=="last")
+            a,b = ((int(span[s+"-x"]),int(span[s+"-y"])) for s in ("first","last"))
+            tip,limit = ((x,y),(u,v)) if exit_side else ((u,v),(x,y))
+            distance = lambda p,q: abs(p[0]-q[0])+abs(p[1]-q[1])
+            bank = a if exit_side else b
+            require(high and paved and span["kind"]=="highway" and steps>=1 and
+                    (b if exit_side else a)==limit and distance(bank,tip)>=5 and
+                    distance(bank,tip)+steps==distance(a,b) and
+                    all(distance(bank,p)+2<=distance(bank,tip) for p in piers[node]),
+                    f"invalid exit tail or detached pier at {tip}")
+        if broken:
+            require(node not in cuts, f"multiple gaps on {node}")
+            cuts.add(node)
+            require(exit_side is not None or (not paved and steps>1) or (mode=="scenic" and paved and high and 3<=steps-1<=48),
+                    f"unsupported permanent gap on {node}")
+        else:
+            require(1<=steps<=5, f"invalid worn length on {node}")
+        if high:
+            art = ((8,-1,7) if broken else (5,6,4)) if along_x else ((16,-1,17) if broken else (13,15,14))
+        else:
+            art = ((82,100,81) if broken else (79,80,78)) if along_x else ((90,101,91) if broken else (87,89,88))
+        for i in range(steps+1):
+            part = art[0 if not i and exit_side!=0 else 2 if i==steps and exit_side!=1 else 1]
+            for lane in (0,) if high else (-1,0,1):
+                p = (x+i,y+lane) if along_x else (x+lane,y+i)
+                require(p not in expected, f"repeated wear frame at {p}")
+                if high:
+                    tile = (24 if paved else 237) + int(not along_x)
+                    old = tile, (0 if along_x else 9)
+                    new = (255,0) if part<0 else (tile,part)
+                else:
+                    shift = 131*paved
+                    old = (74+p[0]%4 if along_x else 83+p[1]%4) + shift, lane+1
+                    new = part+shift, (0 if lane==1 and part not in (100,101) else lane+1)
+                expected[p] = node,*old,*new
+    actual = {point(r):(r["node"],*(int(r[k]) for k in ("old-type","old-frame","type","frame")))
+              for r in rows(d,"damage-frames")}
+    require(actual == expected, f"incorrect native damage sequences in {d}")
+
+
+def structural_overlays(d, decoded):
+    damage_contract(d)
+    remaining = dict(decoded)
+    changes = rows(d,"damage-frames")
+    touched = set()
+    for r in changes:
+        p = point(r)
+        require(p not in touched and remaining.get(p,(255,0)) == (int(r["type"]),int(r["frame"])),
+                f"damage readback mismatch at {p}")
+        touched.add(p)
+        remaining[p] = int(r["old-type"]),int(r["old-frame"])
+    if (d/"bridge-condition.state").exists():
+        require(remaining == read_layers(d,"nature"), "damage changed intact overlays")
+    for row in rows(d,"minerals"):
+        if row["kind"] == "pillar":
+            continue
+        p = point(row)
+        require(remaining.pop(p,None) == (int(row["overlay"]),int(row["frame"])), f"mineral mismatch at {p}")
+    for row in rows(d,"nature"):
+        if row["kind"] == "rock":
+            p = point(row)
+            require(remaining.pop(p,None) == (int(row["object"]),0), f"rock mismatch at {p}")
+    return remaining
+
+
+def verify_light_cover(d, src, ini, actual):
+    lamp, = rows(d, "lighting")
+    require(lamp["time"] in ("morning","afternoon","dusk","night"), "unknown time")
+    light = src["Lighting"]
+    for key in ("ambient","level","red","green","blue"):
+        require(abs(float(light[key])-float(lamp[key]))<.000001, f"wrong lighting {key}")
+    expected = {"dominatorambientchangerate","nukeambientchangerate"} | {
+        prefix+k for prefix in ("","ion","dominator") for k in ("red","green","blue","level","ambient","ground")}
+    require(set(light)==expected, f"incomplete lighting section {set(light)^expected}")
+    finished = (d/"finished.state").exists()
+    paints = rows(d,"lat" if finished else "surface-cover")
+    if not paints and not finished:
+        return
+    catalog = {i+1:(theater_tiles(ini,t+"Tile")[0],theater_tiles(ini,"ClearTo"+t+"Lat"))
+               for i,t in enumerate(("Rough","Sand","Green","Pave"))}
+    source = {tile:m for m,(plain,edges) in catalog.items() for tile in (plain,*edges)}
+    materials = {p:source[c[0]] for p,c in actual.items() if c[0] in source}
+    require(len({point(r) for r in paints})==len(paints) and
+            all(materials.get(point(r))==int(r["material"]) for r in paints), "invalid cover set or repeated transition")
+    if finished:
+        before = state(d,"bridge-condition")
+        require(set(materials)=={point(r) for r in paints} and
+                all(before[p][0]==catalog[m][0] for p,m in materials.items()),
+                "missing LAT or transition calculated before export")
+        pipeline=(d/"pipeline.tsv").read_text().splitlines()
+        require(pipeline.count("finish-surface\tdone")==1 and
+                pipeline.index("finish-surface\tdone")+1==pipeline.index("export-yrm\tdone"),
+                "surface finishing must run exactly once, immediately before export")
+    # The General entries drive the flat fills and native shore aprons.
+    joins = {3:set(theater_tiles(ini,"ShorePieces"))|set(theater_tiles(ini,"WaterBridge")),
+             4:set(theater_tiles(ini,"PavedRoads"))|set(theater_tiles(ini,"PavedRoadEnds"))}
+    for r in paints:
+        x,y = p = point(r)
+        m = materials[p]
+        edge = 0
+        for i,(dx,dy) in enumerate(((0,-1),(1,0),(0,1),(-1,0))):
+            q = x+dx,y+dy
+            if materials.get(q)==m or actual.get(q,(-1,))[0] in joins.get(m,()):
+                continue
+            edge |= 1<<i
+        plain, transitions = catalog[m]
+        require(edge==int(r["mask"]) and actual[p][0]==(transitions[edge] if edge else plain),
+                f"LAT mismatch at {p}, material {m}, mask {edge} expected, got {r['mask']}")
+
+
+def verify_smooth_water(d, ini, actual, read):
+    if not (d/"finished.state").exists():
+        return
+    water = theater_tiles(ini, "WaterSet")
+    before = state(d,"bridge-condition")
+    wet = {point(r):int(r["region"]) for r in rows(d,"paved-water")}
+    targets = {p for p,c in before.items() if c[0]==water[8]}
+    changes = {point(r):r for r in rows(d,"smooth-water")}
+    require(len(changes)==len(rows(d,"smooth-water")) and targets<=wet.keys(),
+            "lost or duplicate water origin")
+    # Independently repack from the original water and the final face labels.
+    for x,y in sorted(targets,key=lambda p:(p[1],p[0])):
+        p = x,y
+        if p not in targets:
+            continue
+        square = {(x+i,y+j) for i in (0,1) for j in (0,1)}
+        big = square<=targets and all((wet[q],before[q][2])==(wet[p],before[p][2]) for q in square)
+        r = changes.pop(p)
+        t = int(r["tile"])
+        w,frames = read(t)
+        require(t in (water[:6] if big else water[8:13]) and int(r["base"])==water[8] and
+                int(r["water"])==wet[p] and int(r["side"])==w==(2 if big else 1) and
+                set(frames)==set(range(w*w)), f"wrong water image at {p}")
+        for sub,c in frames.items():
+            q = x+sub%w,y+sub//w
+            require(c==(0,9,0) and actual[q]==(t,sub,before[p][2]), f"broken water subcell at {q}")
+            targets.remove(q)
+    require(not changes and not targets,"incomplete water finish")
+
+
+def verify_tech(d, src, actual, objects, overlays, claimed):
+    types = {"CAMACH":(3,3,10),"CAOUTP":(4,3,3),"CATHOSP":(6,4,8),"CAAIRP":(3,3,6),
+             "CAOILD":(2,2,6),"CASLAB":(3,3,8),"CAPOWR":(2,2,4)}
+    structures = {}
+    taken = set(objects)
+    for _,r in (src.items("Structures") if src.has_section("Structures") else ()):
+        name = r.split(",")
+        p = int(name[3]),int(name[4])
+        require(name[0]=="Neutral" and p not in taken, f"invalid building at {p}")
+        if name[1]=="CABHUT":
+            taken.add(p)
+        else:
+            require(p not in structures, f"duplicate structure at {p}")
+            structures[p] = name[1]
+    access,unique = [],defaultdict(int)
+    offshore = 0
+    for r in rows(d,"technology"):
+        x,y = p = point(r)
+        t,mask = r["type"],int(r["players"])
+        w,h,score = types[t]
+        require(structures.pop(p,None)==t and tuple(int(r[k]) for k in ("width","height","score"))==(w,h,score),
+                f"incorrect YRM foundation {t} at {p}")
+        if t in ("CAMACH","CATHOSP","CAAIRP","CASLAB"):
+            require(not unique[t]&mask, f"repeated exclusive type {t}")
+            unique[t] |= mask
+        for i in range(w):
+            for j in range(h):
+                q=x+i,y+j
+                require(actual[q]==(0,0,actual[p][2]) and q not in claimed and q not in taken and q not in overlays,
+                        f"obstructed building {t} at {q}")
+                taken.add(q)
+        door=int(r["entry-x"]),int(r["entry-y"])
+        require(door in {(x-1,y+(h-1)//2),(x+w,y+(h-1)//2),(x+(w-1)//2,y-1),(x+(w-1)//2,y+h)},
+                f"invalid entrance {t} {door}")
+        island = int(r.get("island", 0))
+        if island:
+            from VerifyLakeIslands import interior
+            from VerifyWater import contours
+            closed, _, rim = contours(d/"island-rims.txt")[island-1]
+            land = interior(rim)
+            footprint = {(x+i,y+j) for i in range(w) for j in range(h)}
+            offshore += 1
+            bases = rows(d,"starting-areas")
+            require(offshore==1 and closed and (footprint|{door}) <= land and
+                    not any(point(b) in land for b in bases), f"invalid offshore technology at {p}")
+            if (d/"offshore-technology.tsv").exists():
+                obj, = rows(d,"offshore-technology")
+                a,b = x+(w-1)*.5,y+(h-1)*.5
+                dist = [math.hypot(a-u,b-v) for u,v in map(point,bases)]
+                closest = min(dist,default=0)
+                owners = [k for k,z in enumerate(dist) if z-closest<=min(8,.30*closest)]
+                spread = max((dist[k]-closest for k in owners),default=0)
+                require(point(obj)==p and int(obj["island"])==island and
+                        int(obj["players"])==mask==sum(1<<i for i in owners) and
+                        math.isclose(float(obj["nearest"]),closest,rel_tol=1e-5) and
+                        math.isclose(float(obj["spread"]),spread,rel_tol=1e-5,abs_tol=1e-7),
+                        f"incorrect offshore proximity claim {p}")
+            else:
+                require(not mask, f"unexpected offshore owners {p}")
+        else:
+            access.append((mask,t,{door},score))
+    require(not structures, "unexpected buildings in YRM")
+    return access
+
+
+def check_technology_budget(d, bases, scores):
+    """Cross-check the planner's award log against verified YRM foundations."""
+    budget = rows(d, "technology-budget")
+    tech = rows(d, "technology")
+    if not budget:
+        require(not (bases and tech and (d/"starting-shelves.tsv").exists()),
+                "missing technology award log")
+        return
+    require(len(budget)==len(bases), "missing technology budget per player")
+    for a,r in enumerate(budget):
+        sites,lots,alternatives = (int(r[k]) for k in ("private-sites","reserved-lots","alternatives"))
+        require(0 <= lots <= alternatives <= sites and bool(lots)==bool(alternatives),
+                f"invalid private technology options for player {a}")
+        awards = [int(t["players"]) for t in tech if int(t["players"]) & (1<<a)]
+        status = ("allocated" if awards else "no-foundation" if not sites
+                  else "no-independent-lot" if not lots else "no-common-score")
+        require(int(r["player"])==a and r["team"]==bases[a]["team"] and
+                int(r["awards"])==len(awards) and int(r["score-840"])==scores[a] and
+                r["status"]==status and awards.count(1<<a)<=lots,
+                f"published technology disagrees with budget for player {a}")
+
+
+def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=False):
+    """Use exported frames and actual damage. No generator route is an input."""
+    from VerifyWater import native_water_frames, published_walk_graph
+    import heapq
+    from functools import lru_cache
+    if not bases:
+        return
+    flat, edges = published_walk_graph(d, native_water_frames(ini,tiles)[-1](with_paths=True), artifact=artifact)
+    adjacent = lru_cache(None)(edges)
+    def travel(start):
+        require(start in flat, f"unwalkable start at {start}")
+        dist, queue = {start:0}, [(0,start)]
+        while queue:
+            steps,p = heapq.heappop(queue)
+            if dist[p]!=steps:
+                continue
+            for q in adjacent(p):
+                cost = steps+abs(p[0]-q[0])+abs(p[1]-q[1])
+                if cost < dist.get(q,sys.maxsize):
+                    dist[q] = cost
+                    heapq.heappush(queue, (cost,q))
+        return dist
+    distances = [travel(point(b)) for b in bases]
+    from VerifyStartRelations import check_starts
+    check_starts(d,bases,lambda i,j: point(bases[j]) in distances[i],joined)
+    n = len(bases)
+    homes, wild, plots, scores = ([0]*n for _ in range(4))
+    locations, records = defaultdict(set), {}
+    for row in rows(d,"minerals"):
+        if row["kind"]!="pillar":
+            locations[row["field"]].add(point(row))
+            records[row["field"]]=row
+    claims = rows(d,"resource-rights")
+    require(len(claims)==len(prices)==len(locations), "incomplete resource ledger")
+    planned = []
+    sharing = defaultdict(list)
+    for r in claims:
+        f,mask = r["field"], int(r["players"])
+        count, category, value = mask.bit_count(), r["award"], int(r["value"])
+        require(0<=mask<1<<n and value==prices[f] and int(r["island"])==int(records[f]["island"]),
+                f"wrong award for field {f}")
+        if category=="offshore":
+            require(not count and int(r["island"])>0 and len(locations[f])>=4,"invalid unowned offshore deposit")
+            continue
+        require(count and (category=="shared")==bool(count>1)
+                and (category=="home")==bool(int(records[f]["home"])), f"invalid owners of field {f}")
+        if count>1:
+            require(records[f]["kind"]=="gems" and not int(records[f]["home"]), "shared home plot or ore")
+            sharing[mask].append((int(records[f]["players"]),value))
+        costs = []
+        for a in range(n):
+            if not (1<<a)&mask:
+                continue
+            costs.append(min((distances[a].get(q,sys.maxsize) for q in locations[f]), default=sys.maxsize))
+            if category=="home":
+                homes[a]+=value//count
+            else:
+                wild[a]+=Fraction(value,count)
+                plots[a]+=1
+        require(max(costs)<sys.maxsize and max(costs)-min(costs)==int(r["difference"])<=8,
+                f"YRM path difference for field {f} {costs}")
+        if count>1:
+            require(all(min(distances[b].get(p,sys.maxsize) for p in locations[f])>=min(costs)
+                        for b in range(n) if not (1<<b)&mask), f"closer nonowner of shared field {f}")
+        planned.append((mask,records[f]["kind"],locations[f],value))
+    assigned = 0
+    for mask, entries in sharing.items():
+        require(not assigned & mask and len(entries)==mask.bit_count() and
+                {b for b,v in entries}=={1<<a for a in range(n) if mask & (1<<a)} and
+                len({v for b,v in entries})==1, f"incomplete or unequal gem group {mask}")
+        assigned |= mask
+    teams = [int(b["team"]) or -i-1 for i,b in enumerate(bases)]
+    counts = dict.fromkeys(teams,0)
+    for r in rows(d,"technology"):
+        if not int(r["island"]):
+            continue
+        mask = int(r["players"])
+        interested = [a for a in range(n) if mask&(1<<a)]
+        for team in {teams[a] for a in interested}:
+            counts[team]+=1
+        for a in interested:
+            scores[a]+=int(r["score"])*840//len(interested)
+    for mask,t,points,value in facilities:
+        require(0<mask<1<<n, f"unknown tech owners at {points}")
+        costs = [min(distances[a].get(p,sys.maxsize) for p in points) for a in range(n) if mask&(1<<a)]
+        require(max(costs)<sys.maxsize and max(costs)-min(costs)<=8,
+                f"unequal shared land technology routes at {points} {costs}")
+        credited = set()
+        for a in range(n):
+            if (1<<a)&mask:
+                require(teams[a] not in credited, f"same team charged twice for {t} at {points}")
+                credited.add(teams[a])
+                counts[teams[a]] += 1
+                scores[a] += value*840//mask.bit_count()
+    require(len(set(counts.values()))<=1, f"unequal team quotas {counts}")
+    measurements = iter(rows(d,"economy-access"))
+    for mask,t,points,value in planned+facilities:
+        for a in range(n):
+            if (1<<a)&mask:
+                r=next(measurements)
+                cost=min(distances[a].get(p,sys.maxsize) for p in points)
+                require(int(r['player'])==a and r["kind"]==t and int(r["value"])==value and
+                        point(r) in points and distances[a].get(point(r))==cost==int(r["steps"]),
+                        f"YRM access player {a} to {t} via {point(r)}, log {r['steps']}, measured {cost}")
+    require(next(measurements,None) is None,"unexpected reachability record")
+    check_technology_budget(d, bases, scores)
+    totals = rows(d,"resource-totals")
+    require(len(totals)==n, "missing player totals")
+    minimum = 2 if n<=4 else 1
+    for a,r in enumerate(totals):
+        require((homes[a],wild[a],plots[a],scores[a])==tuple(int(r[k]) for k in ("base","wild","fields","tech-score-840"))
+                and homes[a]==homes[0] and wild[a]==wild[0] and scores[a]==scores[0]
+                and plots[a]<=4 and minimum*homes[a]<=wild[a]<=(minimum+2)*homes[a],
+                f"imbalanced player {a} in YRM")
+
+
+def verify(d, ini, tiles, artifact, *, joined=False):
+    from VerifyJunctions import native_catalog
+    from VerifyWater import connected
+    _, decoded = map_cells(artifact)
+    data = [tuple(map(int,line.split())) for line in decoded.splitlines()[1:] if not line.startswith("#")]
+    actual = {r[:2]:r[2:5] for r in data}
+    verify_pipeline(d,actual)
+    overlays = {r[:2]:r[8:] for r in data if len(r)>8 and r[8]!=-1}
+    source = "roads" if (d/"roads.state").exists() else "cliffs"
+    require(actual == {p:c[:3] for p,c in final_surface(d,state(d,source)).items()}, f"{d}: wrong YRM cells")
+    end = "bridge-condition" if (d/"bridge-condition.state").exists() else "nature"
+    require(overlays == read_layers(d,end), "wrong final YRM overlay data")
+    require(structural_overlays(d, overlays) == read_layers(d,source), "unaccounted bridge overlay change")
+    src = configparser.ConfigParser(interpolation=None)
+    src.read(artifact,encoding="utf-8-sig")
+    objects = {(int(k)%1000,int(k)//1000):v for k,v in src.items("Terrain")} if "Terrain" in src else {}
+    trees = {point(row):row["object"] for row in rows(d,"nature") if row["kind"]=="tree"}
+    pillars = {point(row):"TIBTRE01" for row in rows(d,"minerals") if row["kind"]=="pillar"}
+    require(objects == trees | pillars and not objects.keys() & overlays.keys(), "YRM object ownership mismatch")
+    from VerifyStartRelations import check_breaks, check_exits
+    check_breaks(d)
+    check_exits(d,ini,artifact)
+    bases = rows(d,"starting-areas")
+    require(int(src["Header"]["NumberStartingPoints"]) == len(bases) == int(src["Basic"]["MaxPlayer"]), "player count")
+    plots = defaultdict(set)
+    if bases:
+        for k,v in src.items("MapGeneratorPlayerRegions"):
+            if k.startswith("start"):
+                continue
+            a,x,y,length = map(int,v.split(","))
+            plots[a].update((x,j) for j in range(y,y+length))
+    claimed = set()
+    for r in bases:
+        a,x,y = int(r["player"]),*point(r)
+        require(int(src["Waypoints"][str(a)]) == x+1000*y and
+                src["Header"]["Waypoint"+str(a+1)] == f"{(y-x+512)//2},{(x+y+1)//2}", f"transposed lobby point {a}")
+        require(src["MapGeneratorPlayerRegions"][f"Start{a}"] == f"{x},{y},{r['team']}",
+                f"wrong lobby team or start {a}")
+        area = plots[a]
+        require(len(area) == int(r["area"]) and not claimed & area and
+                all(actual[q][2] == int(r["level"]) for q in area), f"incorrect player area {a}")
+        require(connected(area), f"disconnected starting area {a}")
+        claimed.update(area)
+        require(all((x+i,y+j) in area and (x+i,y+j) not in objects for i in range(-2,4) for j in range(-2,4)),
+                f"occupied start for {a}")
+    verify_light_cover(d,src,ini,actual)
+    facilities = verify_tech(d,src,actual,objects,overlays,claimed)
+    read = native_catalog(ini,tiles,("WaterSet","DirtRoadStraight"))
+    verify_smooth_water(d,ini,actual,read)
+    prior = state(d,"hills" if (d/"hills.state").is_file() else
+                  "landforms" if (d/"landforms.state").is_file() else "economy")
+    touched = set()
+    paths = set(theater_tiles(ini,"DirtRoadStraight")) | set(theater_tiles(ini,"DirtRoadCurve"))
+    water = theater_tiles(ini,"WaterSet")
+    for r in rows(d,"details"):
+        x,y = point(r)
+        slot,tile,z = (int(r[k]) for k in ("slot","tile","level"))
+        reef = r["kind"] == "reef"
+        require(slot in ((7,8,14) if reef else (16,33,49,66)), f"unexpected detail {r}")
+        require(tile == (water if reef else theater_tiles(ini,"DirtRoadStraight"))[slot-1],"wrong native detail")
+        width,frames = read(tile)
+        require(len(frames)==int(r["frames"]), f"incomplete image at {(x,y)}")
+        near = False
+        for sub, (_,terrain,slope) in frames.items():
+            p = x+sub%width,y+sub//width
+            require(p not in touched and actual[p]==(tile,sub,z) and not slope and
+                    prior[p]==(water[8] if reef else 0,0,z,0) and (terrain==15)==reef, f"changed or partial detail at {p}")
+            touched.add(p)
+            near |= any(prior.get((p[0]+dx,p[1]+dy),(-1,))[0] in paths
+                        for dy in range(-3,4) for dx in range(-3+abs(dy),4-abs(dy)))
+        require(reef or near, f"mark is detached from the original trail {(x,y)}")
+    for p in pillars:
+        require(all(102 <= overlays.get((p[0]+dx,p[1]+dy),(-1,))[0] <= 121
+                    for dx in (-1,0,1) for dy in (-1,0,1) if dx or dy), f"invalid pillar at {p}")
+    prices = Counter()
+    for r in rows(d,"minerals"):
+        if r["kind"]=="pillar":
+            continue
+        p=point(r)
+        n=sum(27<=k<=38 or 102<=k<=121 for dx in (-1,0,1) for dy in (-1,0,1)
+              for k in [overlays.get((p[0]+dx,p[1]+dy),(-1,))[0]])
+        frame = (0,0,1,3,4,6,7,8,10,11)[n]
+        require(overlays[p][1]==frame,f"wrong smoothing at {p}")
+        prices[r["field"]] += frame*(50 if r["kind"]=="gems" else 25)
+    require(all(int(r["value"]) == prices[r["field"]] for r in rows(d,"minerals")), "field values do not match YRM")
+    require(all(int(r["steps"])>=0 for r in rows(d,"economy-access")), "inaccessible resource or tech")
+    verify_access(d,ini,tiles,artifact,bases,facilities,prices,joined)
+    print(f"PASS {d} {len(bases)} players, {len(prices)} fields, {len(pillars)} pillars, {len(trees)} trees, {len(touched)} decorative frames")
+
+
+if __name__=="__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases",nargs="+",type=Path)
+    parser.add_argument("--ini",type=Path,required=True)
+    parser.add_argument("--tiles",type=Path,required=True)
+    args=parser.parse_args()
+    for case in args.cases:
+        verify(case/"stages" if (case/"stages").exists() else case,args.ini,args.tiles,case/"map.yrm")

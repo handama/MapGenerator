@@ -159,6 +159,7 @@ struct TileFamilies {
     TileSet cliffs, flanks, treads, shores, water, beach, transitions, waterBridges, waterCliffs;
     std::array<TileSet,4> falls;
     TileSet highways,highwayEnds,trailBends,trailStraights,trailJoints,highwaySlopes,trailSlopes,bridgeHeads,woodHeads;
+    std::array<TileSet,8> covers;
 };
 
 TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool water,PathMaterials materials)
@@ -168,6 +169,7 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
     std::map<int,TileSet> sets;
     std::string section, line;
     std::array<int,4> fallSets{-1,-1,-1,-1};
+    std::array<int,8> coverIds{-1,-1,-1,-1,-1,-1,-1,-1};
     int waterCliffs=-1, paved=-1, ends=-1, bends=-1, straights=-1, joints=-1;
     int highwaySlopes=-1,trailSlopes=-1,bridgeHeads=-1,woodHeads=-1;
     int cliffSet=-1, flankSet=-1, treadSet=-1;
@@ -186,6 +188,9 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         if (section=="general") {
             constexpr std::string_view directions[]{"waterfalleast","waterfallwest","waterfallsouth","waterfallnorth"};
             for (int i=0; i<4; ++i) if (key==directions[i]) fallSets[i]=Number(data);
+            constexpr std::string_view covers[]{"roughtile","cleartoroughlat","sandtile","cleartosandlat",
+                "greentile","cleartogreenlat","pavetile","cleartopavelat"};
+            for (int i=0;i<8;++i) if (key==covers[i]) coverIds[i]=Number(data);
             if (key=="pavedroadslopes") highwaySlopes=Number(data);
             if (key=="dirtroadslopes") trailSlopes=Number(data);
             if (key=="woodbridgeset") woodHeads=Number(data);
@@ -223,6 +228,8 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
     std::array<TileSet,4> falls{};
     for (int i=0; i<4; ++i) if (water && fallSets[i]>=0)
         falls[i]=find(fallSets[i],4,"missing waterfall templates");
+    std::array<TileSet,8> covers{};
+    for (int i=0;i<8;++i) if (sets.contains(coverIds[i])) covers[i]=sets.at(coverIds[i]);
     return {find(cliffSet,40,"theater must define 40 native CliffSet templates"),
         ramps ? find(flankSet,10,"theater must define ten native slope flank templates") : TileSet{},
         ramps ? find(treadSet,18,"theater must define the native ramp tread templates") : TileSet{},
@@ -240,7 +247,7 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         ramps && materials.highway ? find(highwaySlopes,4,"missing PavedRoadSlopes") : TileSet{},
         ramps && materials.trail ? find(trailSlopes,8,"missing DirtRoadSlopes") : TileSet{},
         materials.highway && bridgeHeads>=0 ? find(bridgeHeads,6,"missing BridgeSet") : TileSet{},
-        materials.trail && woodHeads>=0 ? find(woodHeads,6,"missing WoodBridgeSet") : TileSet{}};
+        materials.trail && woodHeads>=0 ? find(woodHeads,6,"missing WoodBridgeSet") : TileSet{},covers};
 }
 
 std::string TemplateName(const TileSet& set,int slot)
@@ -614,6 +621,35 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             rules.surfaces_[{set.base+slot-1,f.subTile}]={f.terrain,f.slope};
         return frames;
     };
+    for (int i=0;i<4;++i) {
+        const auto& plain=sets.covers[i*2];
+        const auto& lat=sets.covers[i*2+1];
+        if (plain.count<1 || lat.count<16) continue;
+        const auto valid=[&](const TileSet& group,int slot) {
+            if (!std::filesystem::is_regular_file(tiles/TemplateName(group,slot))) return false;
+            const auto frames=read(group,slot);
+            if (frames.size()!=1) return false;
+            const auto& frame=frames.front();
+            return !frame.subTile && !frame.elevation && !frame.slope && NativeSurface{frame.terrain,0}.Wheel();
+        };
+        bool enabled=valid(plain,1);
+        for (int mask=1;enabled && mask<16;++mask) enabled=valid(lat,mask+1);
+        if (!enabled) continue;
+        auto& style=rules.styles_[i+1];
+        style={plain.base,lat.base};
+        for (int mask=0;mask<16;++mask) rules.flatTransitions_.insert(style.Tile(mask));
+    }
+    const auto detail=[&](DetailImage::Kind kind,const TileSet& set,int slot) {
+        if (slot>set.count || !std::filesystem::is_regular_file(tiles/TemplateName(set,slot))) return;
+        DetailImage image{kind,slot,set.base+slot-1,{},{}};
+        image.frames=read(set,slot,&image.size);
+        // Decorative dry tracks may mix Clear and Road within one image.
+        // Neither has a socket. A reef is solid for ships on every frame.
+        for (const auto& f : image.frames) if (f.elevation || f.slope ||
+            (kind==DetailImage::Reef ? f.terrain!=15 : !NativeSurface{f.terrain,0}.Wheel()))
+            throw std::runtime_error("incompatible decorative TMP "+TemplateName(set,slot));
+        rules.details_.push_back(std::move(image));
+    };
     const auto loadPieces=[&](const auto& groups,const TileSet& set,BoundaryFamily family,
         std::optional<NativeAnchorPreference> anchorPreference={}) {
         const bool shore=family==BoundaryFamily::Shore;
@@ -730,13 +766,24 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         if (fill.size()!=1 || fill.front()!=CliffFrame{{0,0},0,0,0,9})
             throw std::runtime_error("invalid native water fill template");
         rules.waterTile_=sets.water.base+8;
+        for (int slot : {7,8,14}) detail(DetailImage::Reef,sets.water,slot);
         // Existing maps can use single-cell or multi-cell WaterSet variants.
         for (int slot=1; slot<=sets.water.count; ++slot) {
             const auto path=tiles/TemplateName(sets.water,slot);
             if (!std::filesystem::exists(path)) continue;
-            for (const auto& f : read(sets.water,slot))
+            Point size;
+            auto frames=read(sets.water,slot,&size);
+            for (const auto& f : frames)
                 if (WetShoreFrame(f) && !f.elevation && !f.slope)
                     rules.waterFrames_.emplace(sets.water.base+slot-1,f.subTile);
+            // Same WaterSet families as FA2's SmoothWater. A solid reef
+            // or a partial TMP can never serve as navigable water.
+            const int side=slot<=6 ? 2 : slot>=9 && slot<=13 ? 1 : 0;
+            if (!side || size!=Point{side,side} || int(frames.size())!=side*side ||
+                !std::ranges::all_of(frames,[](const auto& f){
+                    return f.terrain==9 && !f.elevation && !f.slope;
+                })) continue;
+            rules.waterImages_[side-1].push_back({sets.water.base+slot-1,std::move(frames)});
         }
         const auto beach=read(sets.beach,1);
         if (beach.size()!=1 || beach.front()!=CliffFrame{{0,0},0,0,0,14})
@@ -827,6 +874,7 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         loadPieces(groups,sets.highways,BoundaryFamily::Highway);
     }
     if (materials.trail) {
+        for (int slot : {16,33,49,66}) detail(DetailImage::TrailMark,sets.trailStraights,slot);
         const auto catalog=MapGenRoads::Catalogue(sets.trailBends.base,sets.trailStraights.base,-1,sets.trailJoints.base);
         for (const auto* set : {&sets.trailBends,&sets.trailStraights,&sets.trailJoints}) {
             std::vector<PortGroup> groups;
@@ -836,6 +884,7 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
                     return CliffPort{{p.x,p.y},FacingFromOctant(p.dir),CliffPort::Center};
                 };
                 const int slot=art.tile-set->base+1;
+                if (rules.Detail(art.tile)) throw std::runtime_error("decorative track has native path ports");
                 if (art.ports.size()==1 || art.ports.size()>=3) {
                     std::vector<PathMouth> mouths;
                     for (auto p : art.ports) mouths.push_back({port(p),BoundaryFamily::Trail});

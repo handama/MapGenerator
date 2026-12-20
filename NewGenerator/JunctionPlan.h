@@ -60,7 +60,7 @@ bool ClearsRetainedBanks(const HeightField& map,const WaterPlan& water,const Cur
 // after the earlier fixtures have claimed their real footprints.
 std::vector<Contour> BindBankContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
     const CliffRules& rules,const FixedSpace& required,std::span<const RimEdge> retained,
-    std::span<const Contour> sourceBanks);
+    std::span<const Contour> sourceBanks,const std::filesystem::path& directory={});
 std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions,
     const CliffRules& rules,const FixedSpace& required,std::span<const RimEdge> retained,
     std::span<const Contour> sourceBanks);

@@ -16,8 +16,6 @@ namespace NewGenerator
 {
 namespace
 {
-constexpr int ShoreClearance=6;
-
 Point MapRelative(const HeightField& map,double u,double v)
 {
     const double across=u*(map.Width()-1);
@@ -52,7 +50,7 @@ unsigned TouchedEdges(const MapDomain& map,std::span<const RegionSpan> spans)
     return edges;
 }
 
-bool OpenThinCoastalStrips(const MapDomain& map,Rings& rims)
+bool OpenThinCoastalStrips(const MapDomain& map,Rings& rims,int openSide=-1)
 {
     // Work in the projected coordinates of the map. Find the first
     // incident shore along each normal directly from the clipped rim.
@@ -64,6 +62,9 @@ bool OpenThinCoastalStrips(const MapDomain& map,Rings& rims)
     const auto clipped=CombineRegionRims(MapRims(map),rims,RimOperation::Intersect,false);
     Rings extra;
     for (const auto side : sides) {
+        // An inlet has a declared opening. Its other three banks
+        // deliberately leave room inside the playable surface.
+        if (openSide>=0 && (side.alongU ? 2 : 0)+(side.inward<0)!=openSide) continue;
         const int first=side.alongU ? minU : minV, last=side.alongU ? maxU : maxV;
         const int minimumRun=std::max(16,(last-first+1)*3/10);
         std::vector<int> depths(last-first+1,maxReach+1);
@@ -192,7 +193,8 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region)
                 || std::ranges::any_of(shores,[](const Contour& c) { return !c.closed && c.Edges().size()<12; }))
                 return 0;
         } else if (region.kind==WaterKind::Coast) {
-            if (std::ranges::none_of(shores,[](const Contour& c) { return !c.closed; })) return 0;
+            const bool open=std::ranges::any_of(shores,[](const Contour& c) { return !c.closed; });
+            if (plan.primary.empty() ? !open : (open || shores.size()!=plan.primary.size())) return 0;
         } else if (shores.empty() || std::ranges::any_of(shores,[](const Contour& c) { return !c.closed; })) return 0;
 
         int area=0;
@@ -332,6 +334,52 @@ int ResizeBasin(int span,int target,int area,int limit)
     return std::clamp(next==span ? span+(target>area ? 1 : -1) : next,12,limit);
 }
 
+// A basin can leave a long, apparently dry strip entirely outside
+// LocalSize. Work on the projected rim before the basin is accepted.
+// An isolated approach can turn away locally. A tangent longer than
+// the two available end adjustments needs room for a bank of its own.
+void KeepPlayableBanks(const MapDomain& map,Rings& rims,int opening)
+{
+    if (rims.empty()) return;
+    const auto local=map.LocalSize();
+    const int u0=2*local.left-map.Width()+1,u1=u0+2*local.width-2;
+    const int v0=map.Width()+2*local.top+1,v1=v0+2*local.height+1;
+    const int wave=ProfileFor(BoundaryFamily::Shore).curve.maximumOffset;
+    const int room=ShoreClearance+wave;
+    std::array<std::set<int>,4> near;
+    bool atRisk=false;
+    for (const auto& rim : rims) for (const auto e : rim.Edges()) {
+        const auto p=e.Low();
+        if (!map.Contains(p)) continue;
+        const int u=p.x-p.y,v=p.x+p.y;
+        const int depth[]={u-u0,u1-u,v-v0,v1-v};
+        for (int i=0;i<4;++i) if (i!=opening && depth[i]<=ShoreClearance) {
+            atRisk|=depth[i]<=0;
+            near[i].insert(i<2 ? v : u);
+        }
+    }
+    for (const auto& side : near) {
+        int previous=0,length=0;
+        for (const auto at : side) {
+            length=previous+1==at ? length+1 : 1;
+            previous=at;
+            if (length>=2*room) atRisk=true;
+        }
+    }
+    if (!atRisk) return;
+    std::vector<RegionSpan> allowed;
+    for (int y=1;y<map.Extent();++y) {
+        auto [a,b]=map.AxisRange(y);
+        if (opening!=0) a=std::max(a,y+u0+room);
+        if (opening!=1) b=std::min(b,y+u1-room);
+        if (opening!=2) a=std::max(a,v0-y+room);
+        if (opening!=3) b=std::min(b,v1-y-room);
+        if (a<=b) allowed.push_back({y,a,b+1});
+    }
+    auto fit=CombineRegionRims(rims,OutlineRegionSpans(allowed,true),RimOperation::Intersect,false);
+    if (!fit.empty() && RegionComponents(MapInterior(map,fit)).size()==1) rims=std::move(fit);
+}
+
 WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint32_t seed)
 {
     const bool enclosed=openSide<0;
@@ -345,12 +393,13 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
         const double u=openSide==0 ? -reach : openSide==1 ? reach : drift;
         const double v=openSide==2 ? -reach : openSide==3 ? reach : -drift;
         auto rims=PlanBroadLakeRims(map,MapRelative(map,u,v),span,target,openSide,seed);
+        KeepPlayableBanks(map,rims,openSide);
         const auto rows=MapInterior(map,rims);
         const unsigned edges=TouchedEdges(map,rows);
         const int area=RegionArea(map,rows);
         if (edges==touch && std::abs(area-target)<=tolerance) {
             auto layout=enclosed ? WaterLayout::BroadLake : WaterLayout::Inlet;
-            if (!enclosed && OpenThinCoastalStrips(map,rims) && TouchedEdges(map,MapInterior(map,rims))!=touch)
+            if (!enclosed && OpenThinCoastalStrips(map,rims,openSide) && TouchedEdges(map,MapInterior(map,rims))!=touch)
                 layout=WaterLayout::Coastal;
             auto plan=EmptyWaterPlan(map,target,layout);
             if (PlanBody(map,plan,{enclosed ? WaterKind::Lake : WaterKind::Coast,{},std::move(rims),{},{},{}})) return plan;
@@ -1228,6 +1277,61 @@ std::vector<RimEdge> WaterPlan::DropLine(std::size_t upper,std::size_t lower) co
     for (const auto& c : regions.at(lower).rims) for (auto e : c.Edges())
         if (reversed.contains(e)) line.push_back(e);
     return line;
+}
+
+// A split fall is a pair of wet openings with the same two owners.
+// Follow the actual inner caps across the closed, filled dry component.
+// The two outer banks must remain outside it even on an inland island.
+void WaterPlan::CheckDropIslands(const MapDomain& map,std::span<const int> wet) const
+{
+    if (dropIslands.empty()) return;
+    if (wet.size()!=std::size_t(map.Extent())*map.Extent()) throw std::logic_error("missing waterfall surface");
+    struct Lip { Point left,right; int outward; };
+    std::map<std::pair<int,int>,std::vector<Lip>> mouths;
+    for (const auto& joint : junctions) {
+        const auto through=[](const auto& edge){return edge.leftWater && edge.rightWater;};
+        const auto first=std::ranges::find_if(joint.seams,through);
+        if (first==joint.seams.end()) continue;
+        const auto last=std::ranges::find_if(joint.seams.rbegin(),joint.seams.rend(),through);
+        const Point axis=first->edge.outward%2 ? Point{0,1} : Point{1,0};
+        mouths[{first->leftWater,first->rightWater}].push_back({first->edge.high-axis,last->edge.high+axis,first->edge.outward});
+    }
+    std::vector<bool> visited(wet.size());
+    std::size_t count=0;
+    for (auto& [pair,parts] : mouths) {
+        if (parts.size()==1) continue;
+        // The two seats may move independently along the flow. Order their
+        // caps across the river, so a recessed lip cannot swap banks.
+        const auto direction=parts.front().outward;
+        if (std::ranges::any_of(parts,[&](const Lip& p){return p.outward!=direction;}))
+            throw std::runtime_error("inconsistent flow across a split waterfall");
+        std::ranges::sort(parts,{},[&](const Lip& p){return direction%2 ? p.left.y : p.left.x;});
+        for (std::size_t i=1;i<parts.size();++i) {
+            const Point start=parts[i-1].right,finish=parts[i].left;
+            const auto reject=[&] {
+                throw std::runtime_error("lost dry waterfall divide at ("+
+                    std::to_string(start.x)+","+std::to_string(start.y)+")");
+            };
+            std::vector<Point> pending;
+            const auto add=[&](Point p) {
+                if (!map.Contains(p)) reject();
+                const auto k=map.Index(p);
+                if (wet[k]) {
+                    if (wet[k]!=pair.first && wet[k]!=pair.second) reject();
+                } else if (!visited[k]) {
+                    if (p==parts[i-1].left || p==parts[i].right) reject();
+                    visited[k]=true;
+                    pending.push_back(p);
+                }
+            };
+            add(start);
+            for (std::size_t j=0;j<pending.size();++j)
+                for (auto d : Direction) add(pending[j]+d);
+            if (pending.empty() || std::ranges::find(pending,finish)==pending.end()) reject();
+            ++count;
+        }
+    }
+    if (count!=dropIslands.size()) throw std::runtime_error("waterfall opening count changed before fill");
 }
 
 std::vector<FixedSeam> WaterPlan::BoundarySeams() const

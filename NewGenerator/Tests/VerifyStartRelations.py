@@ -1,0 +1,292 @@
+"""Check start relationships against published routes, including repairable spans."""
+from collections import Counter
+from pathlib import Path
+from itertools import combinations
+import argparse
+import re
+
+from VerifyDryCliffs import inside_local_size, local_bounds, require
+from VerifyFinishing import point, rows
+
+
+def player_roll(count, seed, team_islands):
+    if team_islands or count < 2:
+        return -1, 'team-islands' if team_islands else 'random'
+    mask = 0xffffffff
+    raw = (count * 0x9e3779b1 ^ ((seed ^ 0x5ea171) + 0x165667b1) * 0xc2b2ae3d) & mask
+    raw = ((raw ^ (raw >> 15)) * 0x2c1b3c6d) & mask
+    raw = ((raw ^ (raw >> 12)) * 0x297a2d39) & mask
+    roll = (raw ^ (raw >> 15)) % 100
+    if count in (6, 8):
+        mode = ('spread', 'teams', 'pairs', 'random')[roll // 25]
+    elif count == 4:
+        mode = 'spread' if roll < 35 else 'teams' if roll < 70 else 'random'
+    else:
+        mode = 'spread' if roll < (70 if count in (2, 3) else 60) else 'random'
+    return roll, mode
+
+
+def requested(d, option):
+    for path in (d.parent/'args.txt', d.parent/'command.txt'):
+        if path.is_file():
+            item = re.search(r'--(?:user-)?' + option + r'\s+(\d+)', path.read_text(encoding='utf-8-sig'))
+            if item:
+                return int(item[1])
+    return None
+
+
+def check_assignment(bases):
+    """A better assignment would include a negative-cost cycle of legal seat exchanges."""
+    if not bases or 'goal-x' not in bases[0]:
+        return
+    n = len(bases)
+    def delta(slot, seat):
+        if slot['island'] != seat['island'] or (int(slot['group']) and slot['region'] != seat['region']):
+            return float('inf')
+        def cost(b):
+            return sum((int(b[t]) - int(slot['goal-'+t]))**2 for t in ('x','y'))
+        return cost(seat) - cost(slot)
+    cost = [[delta(a,b) for b in bases] for a in bases]
+    for k in range(n):
+        for i in range(n):
+            for j in range(n):
+                cost[i][j] = min(cost[i][j], cost[i][k]+cost[k][j])
+    require(all(cost[i][i] >= 0 for i in range(n)), 'a legal seat exchange would improve the formation')
+
+
+def check_shelves(d, bases):
+    """Count possible equal plots on the declared connected buildable shelves.
+
+    Ignoring spacing and obstacles inside a shelf only raises this bound.
+    Hitting the bound proves a shortfall is necessary on these shelves.
+    """
+    shelves = rows(d, 'starting-shelves')
+    if not shelves:
+        return None
+    n = len(bases)
+    require(len({r['shelf'] for r in shelves}) == len(shelves), 'duplicate buildable shelf')
+    expected = Counter()
+    for r in shelves:
+        area, centers, assigned = (int(r[k]) for k in ('area','centers','assigned'))
+        require(0 <= assigned <= centers <= area and centers, f'invalid shelf capacity {r}')
+        if assigned:
+            expected[r['region'], r['level'], area, assigned] += assigned
+    actual = Counter((b['region'], b['level'], int(b['shelf']), int(b['on-shelf'])) for b in bases)
+    require(expected == actual, f'start seats do not match connected shelves {expected} vs {actual}')
+    sizes = {(int(b['requested']), int(b['grown']), int(b['area'])) for b in bases}
+    require(len(sizes) == 1, f'different starting budgets {sizes}')
+    demand, grown, area = sizes.pop()
+    require(0 < area <= grown <= demand, f'bad area limits {demand}, {grown}, {area}')
+    for _,_,size,used in actual:
+        require(grown*used <= size, 'shared shelf allocated more buildable area than exists')
+    low, high = 0, demand
+    while low < high:
+        mid = (low+high+1)//2
+        seats = sum(min(int(r['centers']),int(r['area'])//mid) for r in shelves)
+        if seats >= n:
+            low = mid
+        else:
+            high = mid-1
+    require(grown <= low, f'growth {grown} exceeds shelf capacity {low}')
+    return low
+
+
+def check_starts(d, bases, connected, joined=False):
+    if not bases:
+        return
+    check_assignment(bases)
+    check_shelves(d, bases)
+    coasts = rows(d, 'primary-islands')
+    split = len(coasts) > 1
+    grouped = split and any(int(r['players']) > 1 for r in coasts)
+    wet = (d/'paved-water.tsv').exists()
+    old = 'connectivity' not in bases[0]
+    rate = int(bases[0].get('connectivity', '0' if (d/'island-links.tsv').exists() else '80'))
+    seed = requested(d, 'seed')
+    count = len(bases)
+    if not old:
+        require(requested(d, 'connectivity') in (None, rate) and requested(d, 'players') in (None, count),
+                'starting parameters changed')
+        require(all(int(r['connectivity']) == rate for r in bases), 'mixed connectivity settings')
+        mode = bases[0]['mode']
+        if seed is not None:
+            roll, expected = player_roll(count, seed, grouped or mode == 'team-islands')
+            require(all((int(r['roll']), r['mode']) == (roll, expected) for r in bases), 'wrong distribution roll')
+        teams = Counter(int(b['team']) for b in bases)
+        if mode in ('spread', 'random'):
+            require(teams == {0: count}, 'free players acquired a team')
+        elif mode == 'team-islands':
+            require(all(b['team'] == b['island'] for b in bases), 'wrong team per island')
+        else:
+            n = count // 2 if mode == 'pairs' else 2
+            require(mode in ('pairs','teams') and teams == {i+1:count//n for i in range(n)},
+                    f'unbalanced teams {teams}')
+        if split:
+            for b in bases:
+                source, team = int(b['island']), int(b['team'])
+                island = coasts[source-1]
+                link = 1 if rate >= 80 else team if rate > 50 and team else source
+                require(int(island['link']) == link and int(island['team']) == team,
+                        f'island {source} conflicts with player {b["player"]}')
+    for i, j in combinations(range(count), 2):
+        a, b = bases[i], bases[j]
+        same_team = int(a['team']) and a['team'] == b['team']
+        reach = connected(i, j)
+        if split:
+            permitted = a['island'] == b['island'] or rate >= 80 or (rate > 50 and bool(same_team))
+            require(reach == permitted, f'island route {i}-{j} at {rate}, expected {permitted}, got {reach}')
+        if joined or (not old and rate > 50 and (same_team or (not coasts and wet))):
+            require(reach, f'missing required player route {i}-{j} at {rate}')
+
+
+def check_breaks(d):
+    scenic = {r['node']:r for r in rows(d,'bridge-damage') if r['condition']=='scenic'}
+    spans = {r['node']:r for r in rows(d,'confirmed-ground-bridges')}
+    huts = {(int(r['end-x']), int(r['end-y']), int(r['level'])) for r in rows(d,'readback-repair')}
+    targets = {r['node'] for r in rows(d,'confirmed-repair-ends')}
+    heads = Counter(r['node'] for r in rows(d,'confirmed-heads'))
+    plan = rows(d,'island-links')
+    require(set(scenic)=={r['node'] for r in plan if r['result']=='scenic'}, 'permanent gaps changed')
+    for r in plan:
+        different = r['source'] != '0' and r['receiver'] != '0' and r['source'] != r['receiver']
+        require((r['result']=='scenic') == different, f'wrong coast decision {r}')
+    bound = {r['node']:r for r in rows(d,'sea-gaps')}
+    if (d/'finished.state').exists():
+        require(bound.keys()==scenic.keys(), 'missing permanent gap binding')
+    wet = {point(r):int(r['level']) for r in rows(d,'paved-water')} if scenic else {}
+    for node, gap in scenic.items():
+        b = spans[node]
+        require(b['kind']=='highway' and heads[node]==2 and node not in targets
+                and gap['elevated']==gap['paved']==gap['broken']=='1', f'repairable scenic bridge {node}')
+        for end in ('first','last'):
+            at = tuple(int(b[end+'-'+a]) for a in ('x','y'))
+            require((*at, int(b['level'])) not in huts, f'permanent bridge {node} has a repair hut')
+            tip = tuple(int(gap[end+'-'+a]) for a in ('x','y'))
+            require(sum(abs(u-v) for u,v in zip(at,tip)) >= 5, f'undersized highway stub on {node}')
+        x,y = int(b['first-x']),int(b['first-y'])
+        dx,dy = int(b['last-x'])>x,int(b['last-y'])>y
+        if node in bound:
+            left,right = (int(bound[node][k]) for k in ('first','last'))
+            for i,end in ((left,'first'), (right,'last')):
+                require((int(gap[end+'-x']),int(gap[end+'-y']))==(x+dx*i,y+dy*i), 'permanent break moved')
+            for i in range(left+1,right):
+                for lane in (-1,0,1):
+                    q = x+i*dx+lane*dy,y+i*dy+lane*dx
+                    require(wet.get(q)==int(b['level'])-4, f'broken sea lane at {q}')
+    return len(scenic)
+
+
+
+def check_exits(d, ini, artifact):
+    # A torn exit has one transition marker. The missing tail must run
+    # to the physical edge in the outgoing direction, with no second bank.
+    from VerifyFinishing import read_layers, state
+    from VerifyDryCliffs import theater_tiles
+    spans = {r['node']:r for r in rows(d,'confirmed-ground-bridges')}
+    targets = {r['node'] for r in rows(d,'confirmed-repair-ends')}
+    gap_records = {r['node']:r for r in rows(d,'bridge-damage') if r['condition']=='exit-break'}
+    if not gap_records:
+        return
+    deck = read_layers(d,'bridge-condition')
+    bounds = local_bounds(artifact.parent)
+    surface = state(d,'finished')
+    ordinary = {tile for slot,tile in enumerate(theater_tiles(ini,'WaterSet'),1) if slot<=6 or 9<=slot<=13}
+    wet = {point(r):int(r['level']) for r in rows(d,'paved-water')}
+    for node,r in gap_records.items():
+        span = spans[node]
+        side, = [s for s in ('first','last') if span[s+'-service']=='exit']
+        at = lambda k: (int(r[k+'-x']),int(r[k+'-y']))
+        tip = at('last' if side=='first' else 'first')
+        limit = at(side)
+        delta = tuple((b>a)-(b<a) for a,b in zip(tip,limit))
+        art = {(1,0):(24,8),(-1,0):(24,7),(0,1):(25,16),(0,-1):(25,17)}
+        require(delta in art and deck.get(tip)==art[delta] and node not in targets and not span['leave'],
+                f'wrong direction or service for one-sided exit at {tip}')
+        x,y = tip
+        a,b = delta
+        for i in (0,1):
+            for k in (-1,0,1):
+                q = x+i*a+k*b, y+i*b+k*a
+                require(wet.get(q)==int(span['level'])-4, f'no water under exit at {q}')
+        gap = abs(limit[0]-x)+abs(limit[1]-y)
+        z = int(span['level'])-4
+        cross = lambda i: [(x+i*a+k*b, y+i*b+k*a) for k in (-1,0,1)]
+        require(gap>=2 and cross(gap+1)[1] not in surface, f'premature exit at {limit}')
+        visible = 0
+        for i in range(1,gap+1):
+            require(cross(i)[1] not in deck, f'detached deck beyond tip {tip}')
+            for q in cross(i):
+                if q in surface and inside_local_size(q,z,0,bounds):
+                    require(wet.get(q)==z, f'dry lane in exposed tail at {q}')
+                    visible = i
+        if visible<2:
+            require(all(surface[q][0] in ordinary and surface[q][2:]==(z,0)
+                        for q in cross(gap) if q in surface), f'no open sea at physical edge {limit}')
+
+
+def verify_banks(d, artifact, labels, bases):
+    """A geographic bank may have multiple pockets. Compare its main accessible area."""
+    from VerifyDryCliffs import footprint
+    bounds = local_bounds(artifact.parent)
+    _,(_,_,w,h) = bounds
+    wet = {point(r) for r in rows(d,'paved-water')}
+    land = set()
+    layer = 'finished' if (d/'finished.state').is_file() else 'nature'
+    for x,y,_,_,z,r,*_ in footprint(d/(layer+'.state')):
+        if (x,y) not in wet and inside_local_size((x,y),z,r,bounds):
+            land.add((x,y))
+    minimum = max(400,(2*w-1)*h//28)
+    banks = []
+    while land:
+        comp = [land.pop()]
+        for x,y in comp:
+            for q in ((x-1,y),(x+1,y),(x,y-1),(x,y+1)):
+                if q in land:
+                    land.remove(q)
+                    comp.append(q)
+        if len(comp)>=minimum:
+            sizes = Counter(labels[q] for q in comp if q in labels)
+            require(sizes, f'no route on bank of {len(comp)} cells near {comp[0]}')
+            banks.append((sizes.most_common(1)[0][0],len(comp),min(comp)))
+    require(len({i for i,_,_ in banks}|{labels[point(b)] for b in bases})<=1,
+            f'disconnected main banks {banks}')
+    return len(banks)
+
+
+def verify(d, artifact, ini, tiles):
+    from VerifyWater import native_water_frames, published_walk_graph, walk_components
+    from VerifyFinishing import structural_overlays, read_layers
+    from VerifyWater import map_cells
+    bases = rows(d,'starting-areas')
+    check_breaks(d)
+    check_exits(d,ini,artifact)
+    if bases and requested(d,'tech') == 1:
+        require(rows(d,'technology') and all(int(r['tech-score-840'])>0 for r in rows(d,'resource-totals')),
+                f'{d}: no scored technology for an enabled player economy')
+    _,content = map_cells(artifact)
+    cells = (tuple(map(int,r.split())) for r in content.splitlines()[1:] if not r.startswith('#'))
+    overlays = {c[:2]:c[8:] for c in cells if len(c)>8 and c[8]!=-1}
+    require(structural_overlays(d,overlays)==read_layers(d,'roads'), 'wrong structural deck')
+    native = native_water_frames(ini,tiles)[-1](with_paths=True)
+    rate = int(bases[0]['connectivity']) if bases else requested(d,'connectivity')
+    result = []
+    for repaired in (False, True):
+        slopes = {}
+        flat, edges = published_walk_graph(d, native, slopes, artifact, repaired=repaired)
+        labels = walk_components(flat,edges,slopes)[0]
+        ids = [labels[point(b)] for b in bases]
+        check_starts(d,bases,lambda i,j: ids[i]==ids[j])
+        if not rows(d,'primary-islands') and (d/'paved-water.tsv').exists() and rate and rate>50:
+            verify_banks(d,artifact,labels,bases)
+        result.append(ids)
+    print(f'PASS {d.parent.name} connectivity={rate}, start components before/after repairs {result}',flush=True)
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cases',nargs='+',type=Path)
+    parser.add_argument('--ini',type=Path,required=True)
+    parser.add_argument('--tiles',type=Path,required=True)
+    args=parser.parse_args()
+    for case in args.cases:
+        verify(case/'stages' if (case/'stages').exists() else case,case/'map.yrm',args.ini,args.tiles)

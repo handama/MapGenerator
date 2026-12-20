@@ -200,6 +200,7 @@ private:
 class HeightField : public MapDomain {
 public:
     using MapDomain::MapDomain;
+    HeightField(int width,int height,int base) : MapDomain(width,height),baseLevel_(base) {}
     int BaseLevel() const { return baseLevel_; }
     int Level(Point at) const;
     bool HasFilledLevels() const { return !filledLevels_.empty(); }
@@ -313,6 +314,7 @@ ReliefCoverage MeasureRelief(const MapDomain& domain,std::span<const RegionGuide
 struct ContactPlanner {
     using Spans=std::vector<RegionSpan>;
     std::function<Spans()> envelope;
+    Spans clearings;
     std::function<int()> waterArea;
     std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int)> intersect;
     explicit operator bool() const { return bool(intersect); }
@@ -325,6 +327,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
 std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
     Point low,Point high,std::uint32_t seed,std::span<const Contour> parent={},int inset=6,int target=0,
     const std::function<bool(Point)>& allowed={});
+std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uint32_t seed,bool depression);
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed);
 std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed);
 std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int extent);

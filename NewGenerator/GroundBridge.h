@@ -24,8 +24,14 @@ struct BridgeSpan {
     bool WetHead(int row) const { return headFamily[row!=0]==BoundaryFamily::WaterCliff; }
     int exitSide=-1; // physical side, never the route's traversal direction
     std::vector<int> piers;
+    // The first and last damaged overlay rows of a permanent sea gap.
+    // Its two approaches are physical stubs, never a travel edge.
+    std::optional<std::pair<int,int>> scenic;
+    std::optional<std::pair<int,int>> SeaGap(const MapDomain& map,const PathSurface& surface) const;
+    bool Repairable() const { return exitSide<0 && !scenic; }
     bool PlanPiers(const MapDomain& map,const PathSurface& surface,const PathCurve& section,
-        const CliffRules& rules,const FixedSpace* reserved=nullptr);
+        const CliffRules& rules,const FixedSpace* reserved=nullptr,std::uint32_t seed=0);
+    static constexpr int PierNear=5,PierFar=6,MinimumPierLength=13;
     bool ValidExtent() const;
     FixedTerrainPiece Pier(const CliffRules& rules,int row) const;
     // Derive the real banks, direction and open side from the intact
@@ -54,8 +60,10 @@ struct BridgeSpan {
         return false;
     }
     MapGenRoads::BridgeLanding Landing(int station) const;
-    FixedSpace Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const;
-    FixedSpace Declaration(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const;
+    FixedSpace Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
+        const PathFixture* passage=nullptr) const;
+    FixedSpace Declaration(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
+        const PathFixture* passage=nullptr) const;
     static bool LowBankFits(const MapDomain& map,Point landing,Point step) {
         bool fits=true;
         const auto& shore=ProfileFor(BoundaryFamily::Shore);
@@ -158,6 +166,9 @@ struct BridgeTravel {
 struct PathBridges {
     // Stamps in the path graph borrow stable mouths for the lifetime of the plan.
     std::deque<PathBridge> spans;
+    void BindSeaGaps(const MapDomain& map,const PathSurface& actual,const std::filesystem::path& directory);
+    void PlanIslandLinks(const HeightField& map,WaterPlan& water,const CurveRegionValues& wet,
+        int connectivity,const std::filesystem::path& directory);
     void Declare(MapDomain& map,const CliffRules& rules,const PathSurface& surface,std::size_t first=0);
     std::vector<BridgeTravel> TravelNetwork(const MapDomain& domain,const PathGraph& paths) const;
     std::vector<FixedBoundaryPiece> heads;
@@ -192,7 +203,15 @@ BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
     const std::filesystem::path& directory,std::size_t first=0);
 void CheckLanding(const MapGenRoads::BridgeLanding& landing,const MapDomain& domain,
     const CliffRules& rules,std::span<const MapCell> cells);
-std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells);
+struct BridgeDamage {
+    Point begin,end;
+    bool elevated,paved,broken;
+    int exitSide=-1; // missing tail to the physical boundary, in increasing coordinates
+    auto operator<=>(const BridgeDamage&) const = default;
+};
+std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,
+    std::span<const MapCell> cells,std::vector<BridgeDamage>* damage=nullptr);
+std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells);
 void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     const PathGraph& paths,const PathBridges& plan,std::span<const RampPlacement> ramps,std::span<const int> walkable,
     const std::filesystem::path& file,bool requireTravel=true,std::span<const std::uint8_t> slopes={});

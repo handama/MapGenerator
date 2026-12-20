@@ -142,7 +142,8 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         // abutments even when both approaches start at water level.
         const int rows=cut.last-cut.first+1+(cut.first>0)+(cut.last+1<size);
         const bool paved=path.Profile().family==BoundaryFamily::Highway;
-        if ((!paved || rows<=BridgeSpan::MaximumGroundRows)
+        const bool separate=paved && terrain.water.ChangesIsland(path.Guide(),cut.first,cut.last);
+        if (!separate && (!paved || rows<=BridgeSpan::MaximumGroundRows)
             && !bank(cut.first-1,0) && !bank(cut.last+1,1)) continue;
         if (!paved && cut.last-cut.first>BridgeSpan::MaximumHighLength) continue;
         result.Set(cut,{PathRun::HighBridge,run.level+4});
@@ -557,7 +558,7 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     std::ranges::stable_sort(order,{},[](const auto& item){return item.first;});
     for (auto [distance,line] : order) {
         auto& plan=line->intervals_;
-        ProjectPathStations(*line,plan,terrain,rules,occupied);
+        ProjectPathStations(*line,plan,terrain,rules,occupied,seed);
         line->level_=plan.At(0).level;
         line->finishLevel_=plan.At(plan.Size()-1).level;
     }

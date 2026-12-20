@@ -281,7 +281,7 @@ std::optional<Point> BridgeSpan::Overlap(const BridgeSpan& other) const
 
 void BridgeSpan::Attach(LocalWalkGraph& graph) const
 {
-    if (exitSide>=0) return; // no second land vertex in LocalSize
+    if (exitSide>=0 || scenic) return; // no through connection between two playable banks
     if (elevated) {
         for (int lane=-1; lane<=1; ++lane) graph.Connect(At(-1,lane),level,At(Length()+1,lane),level,Length()+2);
         return;
@@ -348,8 +348,8 @@ std::optional<PathBridge> PathBridges::Propose(const MapDomain& map,const PathSu
         if (!FitBanks(span,map,surface,enter.toOwner,section,optional,rules,conflict,committed,served)) continue;
         // A supplemental demand has no prior seat in the road plan.
         // Check its complete declaration before choosing an attachment.
-        if (optional && map.fixtures.All().PlacementConflict(map,span.Declaration(rules,map,surface))) continue;
         PathBridge link{span,span.Passage(offset),{enter,leave},0,optional};
+        if (optional && map.fixtures.All().PlacementConflict(map,link.Declaration(rules,map,surface))) continue;
         if (span.exitSide>=0) link.banks={span.exitSide==int(enter.from==a) ? enter : leave};
         RecordWaters(link,interval);
         return link;
@@ -364,7 +364,8 @@ bool BridgeSpan::ValidExtent() const
     const int length=DeckPast()-DeckFirst();
     if (!elevated) return piers.empty() && length>=(exitSide>=0 ? 2 : 3)
         && (!paved || length<=MaximumGroundRows);
-    if (exitSide<0 && !piers.empty()) return false;
+    if (exitSide<0 && !piers.empty() && (!paved || Length()<MinimumPierLength || piers.size()!=1 ||
+        piers.front()<PierNear || piers.front()>Length()-PierFar)) return false;
     if (exitSide>=0) {
         if (!paved || length<=0) return false;
         int start=DeckFirst();
@@ -427,9 +428,9 @@ BridgeSpan BridgeSpan::FromPath(const PathCurve& path,int at,const MapDomain& ma
 
 
 bool BridgeSpan::PlanPiers(const MapDomain& map,const PathSurface& surface,const PathCurve& section,
-    const CliffRules& rules,const FixedSpace* reserved)
+    const CliffRules& rules,const FixedSpace* reserved,std::uint32_t seed)
 {
-    if (!elevated || !paved || exitSide<0) return ValidExtent();
+    if (!elevated || !paved) return ValidExtent();
     piers.clear();
     // The reference uses nine overlay rows between intact raised rows.
     // Only whole native supports fit. The last overlay runs to the rim.
@@ -441,6 +442,21 @@ bool BridgeSpan::PlanPiers(const MapDomain& map,const PathSurface& surface,const
         // independently of the next pier, including its wet toe.
         if (row<=DeckFirst()+!Open(0) || row+1+!Open(Length())>=DeckPast()) return false;
         const auto piece=Pier(rules,row);
+        if (exitSide<0) {
+            if (Length()<MinimumPierLength || row<PierNear || row>Length()-PierFar) return false;
+            const auto owner=surface(At(row)).waterOwner;
+            const auto open=[&](Point at) {
+                if (!map.Contains(at)) return false;
+                const auto face=surface(at);
+                return owner && face.waterOwner==owner && face.level==Floor();
+            };
+            if (!std::ranges::all_of(piece.frames,[&](const auto& f){return open(piece.origin+f.offset);})) return false;
+            const auto channel=[&](int station) {
+                for (int lane=-3;lane<=3;++lane) if (!open(At(station,lane))) return false;
+                return true;
+            };
+            if (!channel(row-1) && !channel(row+2)) return false;
+        }
         FixedSpace space;
         if (piece.frames.empty() || !std::ranges::all_of(piece.frames,[&](const RampFrame& frame) {
             const auto at=piece.origin+frame.offset;
@@ -458,6 +474,16 @@ bool BridgeSpan::PlanPiers(const MapDomain& map,const PathSurface& surface,const
             if (row<=0 || row>=Length() || At(row)!=p) continue;
             if (!fits(row)) return false;
             piers.push_back(row);
+        }
+    } else if (exitSide<0) {
+        // Only the interval owner can declare a new internal support.
+        // A pier does not split the crossing or remove its repair sites.
+        if (reserved && Length()>=MinimumPierLength &&
+            CoordinateHash(AlongX() ? first.x : first.y,AlongX() ? first.y : first.x,seed)%4) {
+            for (int shift : {0,1,-1,2,-2}) if (const int row=Length()/2+shift;fits(row)) {
+                piers.push_back(row);
+                break;
+            }
         }
     } else {
         // Project the regular pitch onto full-width water. A single sweep
@@ -660,7 +686,8 @@ void BridgeSpan::ReserveHead(FixedSpace& space,RimEdge bank,const FixedTerrainPi
     space.landings.Add(level,std::move(landing));
 }
 
-FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const
+FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
+    const PathFixture* passage) const
 {
     FixedSpace space;
     for (int row : {0,Length()}) {
@@ -694,7 +721,11 @@ FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,con
         }
     }
     space.overhead.Add(level,std::move(deck));
-    space.ReserveMouths(Passage(),first);
+    // A trail can use either outer lane of a three-wide landing.
+    // Once attached, its actual mouth owns the common socket room.
+    // Only a bare span has the nominal centre-line passage.
+    if (passage) space.ReserveMouths(*passage,first);
+    else space.ReserveMouths(Passage(),first);
     return space;
 }
 
@@ -743,19 +774,20 @@ void PathBridges::InsertHeads(PathBridge& bridge,const CliffRules& rules,std::ve
     for (int row : span.piers) piers.push_back(span.Pier(rules,row));
 }
 
-FixedSpace BridgeSpan::Declaration(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface) const
+FixedSpace BridgeSpan::Declaration(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
+    const PathFixture* passage) const
 {
     auto fixed=*this;
     if (elevated) for (int row : {0,Length()}) {
         if (!Open(row) && !fixed.headFamily[row!=0])
             fixed.SetHead(row,surface(HeadBank(*this,row).Low()).waterOwner!=0);
     }
-    return fixed.Space(rules,domain,surface);
+    return fixed.Space(rules,domain,surface,passage);
 }
 
 FixedSpace PathBridge::Declaration(const CliffRules& rules,const MapDomain& map,const PathSurface& surface) const
 {
-    auto space=span.Declaration(rules,map,surface);
+    auto space=span.Declaration(rules,map,surface,&passage);
     for (int owner : waters) for (int lane=-1; lane<=1; ++lane) {
         if (ClippedLane(map,span,lane)) continue;
         space.crossings.emplace_back(owner,BoundaryProfile::LeftLayer,
@@ -1146,7 +1178,7 @@ bool PathBridge::FitsSurface(const MapDomain& domain,const CliffRules& rules,std
     return true;
 }
 
-std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells)
+std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells)
 {
     std::vector<BridgeSpan> found;
     std::set<Point> claimed;
@@ -1321,7 +1353,9 @@ void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::spa
     if (spans.size()!=plan.spans.size()) throw std::runtime_error("ground bridge count changed");
     for (const auto& bridge : plan.spans) {
         const auto& span=bridge.span;
-        if (std::ranges::find(spans,span)==spans.end()) throw std::runtime_error("bridge moved from "+Location(span.first));
+        auto structure=span;
+        structure.scenic.reset(); // the condition stage follows structural inspection
+        if (std::ranges::find(spans,structure)==spans.end()) throw std::runtime_error("bridge moved from "+Location(span.first));
         for (int i : {0,span.Length()}) {
             if (span.Open(i)) continue;
             const auto landing=span.Landing(i);
@@ -1476,7 +1510,14 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
 {
     const auto& bridge=*crossing;
     const auto& span=bridge.span;
-    const bool wholeRoute=span.elevated && span.paved;
+    // A route with a permanent break consists of several live approaches.
+    // Test their gates locally. They cannot claim end-to-end time savings.
+    const bool interrupted=std::ranges::any_of(network,[&](const BridgeTravel& other) {
+        return other.crossing->span.scenic && std::ranges::any_of(routes,[&](const RouteTrip& r) {
+            return std::ranges::find(other.routes,r.route,&RouteTrip::route)!=other.routes.end();
+        });
+    });
+    const bool wholeRoute=span.elevated && span.paved && !interrupted;
     // The physical deck and its mouths are verified over the whole map.
     // A walking distance exists only between two playable gates.
     const auto& domain=terrain.Domain();
@@ -1485,6 +1526,10 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
         return deck.exitSide<0 && domain.InsideLocalSize(deck.At(-1),deck.level)
             && domain.InsideLocalSize(deck.At(deck.Length()+1),deck.level);
     };
+    if (span.scenic) {
+        if (log) RecordTravel(*log,std::to_string(bridge.node),first,last,{},{},"scenic");
+        return {};
+    }
     if (!local(span)) {
         for (auto gate : {first,last})
             if (domain.InsideLocalSize(gate,span.level) && terrain.Level(int(domain.Index(gate)))!=span.level)

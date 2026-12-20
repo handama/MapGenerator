@@ -1485,7 +1485,7 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
             std::string baseText;
             if (assets.ReadIni(iniName, baseText, false))
                 baseTheater.Parse(baseText);
-            for (const char* key : MapLighting::TunnelTileSetKeys)
+            for (const char* key : MapLighting::AnimatedTileSetKeys)
             {
                 const int tileSet = theater.Int("General", key, -1);
                 if (tileSet < 0 || tileSet >= static_cast<int>(sets.size()))
@@ -1500,10 +1500,11 @@ bool LoadMapScene(const RenderOptions& options, MapScene& scene, std::string* er
                     const std::string prefix = Format("Tile%02d", tile - start + 1);
                     auto name = theater.String(animationSection, prefix + "Anim");
                     if (!name.empty())
-                        scene.tunnelTileAnimations.emplace(tile, TunnelTileAnimation{std::move(name),
+                        scene.tileAnimations.emplace(tile, AttachedTileAnimation{std::move(name),
                             theater.Int(animationSection, prefix + "AttachesTo"),
                             theater.Int(animationSection, prefix + "XOffset"),
-                            theater.Int(animationSection, prefix + "YOffset")});
+                            theater.Int(animationSection, prefix + "YOffset"),
+                            std::string_view(key).substr(0,9) == "Waterfall"});
                 }
             }
         }

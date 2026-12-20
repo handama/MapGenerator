@@ -129,6 +129,7 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
             // Two native wet bank frames account for two cells of the
             // planned water cross-section before the open channel starts.
             if (width<2 || width>3 || wetAt(at(1,width+1)) || wetAt(at(0,width+1))) continue;
+            if (!water.AllowsLink(ground,at(0,0),at(0,width+1))) continue;
             bool fits=true;
             for (int lane=0; lane<2; ++lane) {
                 for (int depth=1; depth<=width; ++depth) fits&=wetAt(at(lane,depth))==region;
@@ -227,6 +228,13 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
         };
         auto bridge=PlaceBridge(shape,seat.origin,datum,seat.width);
         if (!bridgeFits(bridge)) continue;
+        // Offsetting a bridge can change its receiving bank. Check every
+        // final landing against the originating access group as well.
+        if (!water.islandGroups.empty() && !std::ranges::all_of(bridge.landings,[&](const auto& bank) {
+                return std::ranges::all_of(bank,[&](Point q) {
+                    return water.AllowsLink(ground,seat.origin+sourceOffset,q);
+                });
+            })) continue;
         auto first=BankInsertion(shape,seat.origin,0,sourceOffset,datum,edges,water.shores);
         auto second=BankInsertion(shape,seat.origin,1,sourceOffset+shape.Offset(0,seat.width-2),datum,edges,water.shores);
         if (!first || !second || water.shores[first->connection.contour].waterRegion!=static_cast<std::size_t>(seat.region)

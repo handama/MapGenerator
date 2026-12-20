@@ -48,6 +48,18 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Technology.cpp" />
+    <ClCompile Include="IslandPlan.cpp" />
+    <ClCompile Include="StartPlan.cpp" />
+    <ClCompile Include="IslandSpace.cpp" />
+    <ClCompile Include="BankLinks.cpp" />
+    <ClCompile Include="TerrainRules\BridgeWear.cpp" />
+    <ClCompile Include="Environment.cpp" />
+    <ClCompile Include="TerrainRules\ScenarioRules.cpp" />
+    <ClCompile Include="Economy.cpp" />
+    <ClCompile Include="ScenarioFile.cpp" />
+    <ClCompile Include="StartingAreas.cpp" />
+    <ClCompile Include="Gameplay.cpp" />
     <ClCompile Include="JunctionPlan.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="DistrictLinks.cpp" />
@@ -86,6 +98,13 @@
     <ClCompile Include="TerrainRules\BoundaryWindows.cpp" />
     <ClCompile Include="TerrainRules\InteriorConnectivity.cpp" />
     <ClCompile Include="TerrainRules\WalkConnectivity.cpp" />
+    <ClInclude Include="TerrainRules\ScenarioRules.h" />
+    <ClInclude Include="ScenarioFile.h" />
+    <ClInclude Include="MapObjects.h" />
+    <ClInclude Include="TerrainRules\Footprint.h" />
+    <ClInclude Include="Gameplay.h" />
+    <ClInclude Include="StartPlan.h" />
+    <ClInclude Include="BankLinks.h" />
     <ClInclude Include="JunctionPlan.h" />
     <ClInclude Include="HeightField.h" />
     <ClInclude Include="PathCurve.h" />

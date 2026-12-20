@@ -667,7 +667,14 @@ def ordinary_lake(args):
 
 def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,district=False,district_file=False,river=False,upper=False):
     original=(Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf8')
-    s=original.replace('    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed);',r'''
+    # The fixture supplies the entire initial water layout. Keep the same
+    # settlement inputs as an inland run and expose its original contours
+    # to the subsequent relief stage.
+    i=original.index('    if (settings.land==WaterLayout::Inland) {')
+    j=original.index('    water.independentCoasts=',i)
+    s=original[:i]+r'''
+    water.settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
+        settings.connectivity,settings.seed);
     const auto area=[&](const char* file) {
         std::ifstream input(settings.out.parent_path()/file);
         std::vector<RegionSpan> spans;
@@ -690,7 +697,8 @@ def original_island_cli(args,damage=False,*,missing_rear=False,coast=False,distr
         water.sharedEdges.insert(rim.Edges().begin(),rim.Edges().end());
         water.regions.front().rims.push_back(std::move(rim));
     }
-    RebuildWaterGuides(ground,water);''')
+    RebuildWaterGuides(ground,water);
+'''+original[j:]
     i=s.index('    regions=generateGuides ?')
     j=s.index('    if (snapshots && !water.islandSurvey.empty())',i)
     s=s[:i]+'''    regions=generateGuides ? std::vector<RegionGuide>{{0,0,{}},{0,4,island},{0,4,plateau}}

@@ -153,9 +153,12 @@ def audit_path_stages(directory, fixtures, *, committed_only=False, clearance=Fa
               *(['plan-elevated-bridges'] if elevated else []),'confirm-structure',
               *(['stage-key-terrain'] if fixtures else []),'solve-contours','fill-structure-surface','commit-structure']
     if not committed_only:
+        from VerifyFinishing import stage_list
         stages += ['pave-roads', *(['supplement-bridges','stage-supplement','pave-supplement'] if supplement else []),
                    *(['place-bridge-huts'] if decks or supplement else []),
+                   *(r.split()[0] for r in stage_list(directory) if r.endswith('done')),
                    *(['check-ramp-landings'] if ramps else []),*(['check-ground-bridges'] if decks or supplement else []),
+                   *(['bridge-condition'] if decks or supplement else []),'lighting','finish-surface',
                    'export-yrm','readback-yrm','report-connectivity','publish-yrm']
     require(done==stages, f'{directory}: unexpected phases {done}')
 
@@ -165,7 +168,9 @@ def audit_path(directory, terminals, read, catalog, turns, trail=False, *, stops
     fixed = fixed or {}
     road = state(directory / 'roads.state')
     bounds = local_bounds(directory)
-    expected = sum(inside_local_size(p,z,slope,bounds) for p,(_,_,z,slope) in road.items())
+    from VerifyFinishing import rows, point
+    blocked = {point(r) for r in rows(directory,'nature')}
+    expected = sum(p not in blocked and inside_local_size(p,z,slope,bounds) for p,(_,_,z,slope) in road.items())
     require([int(r['flat-cells']) for r in table(directory/'walk-regions.tsv')] == [expected],
             'flat path or stop cells missing from the playable region')
     for name in ('road-plan-unfilled', 'confirm-path-unfilled', 'native-paving', 'region-fill', 'cliffs'):
@@ -187,6 +192,7 @@ def required_turns(ends):
 def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fixed, section_id, partition,
                 road, closed=False, junctions=(), clearance=False, water=False, ramps=(), decks=(), ground_spans=False, elevated=False, supplement=False, route_ramps=False):
     """Validate a decoded native chain after the caller has checked its underlying surface."""
+    from VerifyFinishing import final_surface
     has_decks = bool(decks) or ground_spans
     prefix = 'attached-' if (ramps or has_decks) and not supplement else 'planned-'
     plan_dir = directory/'supplement' if supplement else directory
@@ -229,9 +235,10 @@ def audit_chain(directory, terminals, read, catalog, turns, trail, *, stops, fix
         require(not ({'tile', 'shape', 'subTile', 'origin-x', 'origin-y'} & table(plan)[0].keys()), 'preselected tile')
     _, decoded = map_cells(directory / 'map.yrm')
     decoded_rows = [tuple(map(int,row.split())) for row in decoded.splitlines()[1:] if not row.startswith('#')]
-    require(all(len(row)==(10 if has_decks else 6) for row in decoded_rows),'unexpected YRM layer count')
+    layers = has_decks or (directory / 'nature-layers.state').exists()
+    require(all(len(row)==(10 if layers else 6) for row in decoded_rows),'unexpected YRM layer count')
     cells = {(x,y):(tile,sub,level) for x,y,tile,sub,level,*_ in decoded_rows}
-    require(cells == {p: v[:3] for p, v in road.items()}, 'published cells differ from the paving snapshot')
+    require(cells == {p: v[:3] for p, v in final_surface(directory,road).items()}, 'published cells differ from paving and decoration')
     require(records('path-sections')[0]['kind'] == ('trail' if trail else 'highway'),
             'wrong surface family')
     x, y, heading, level = terminals[0]

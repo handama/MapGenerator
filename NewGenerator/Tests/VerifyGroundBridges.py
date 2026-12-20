@@ -68,7 +68,9 @@ def read_map(d, *, artifact=None):
     cells = {(x,y):(tile,sub,z) for x,y,tile,sub,z,*_ in records}
     overlays = {(x,y):(t,f) for x,y,_,_,_,_,_,_,t,f in records if t!=-1}
     roads = state(d/'roads.state')
-    require(cells=={p:c[:3] for p,c in roads.items()},'YRM ground plane differs')
+    from VerifyFinishing import final_surface, structural_overlays
+    require(cells=={p:c[:3] for p,c in final_surface(d,roads).items()},'YRM ground plane differs')
+    overlays = structural_overlays(d,overlays)
     for stage in ('roads','cliffs'):
         rows = [tuple(map(int,s.split())) for s in (d/(stage+'-layers.state')).read_text().splitlines()[1:]]
         require({r[:2]:r[8:] for r in rows if r[8]!=-1}==overlays,'overlay changed at '+stage)
@@ -123,6 +125,25 @@ def distance(flat,decks,start,goal):
                 queue.append((q,n+1))
                 seen.add(q)
     return -1
+
+
+def road_writes(args, d, roads, ground):
+    changes = {p for p in roads if roads[p] != ground[p]}
+    # Only the optional second beach row is settled after path paving.
+    # Reconstruct its actual native tile and height independently.
+    if (d/'beach-widths.tsv').exists():
+        beach = native_water_frames(args.ini,args.tiles)[3]
+        for r in table(d/'beach-widths.tsv'):
+            if r['width'] != '2' or not r['outer-x']:
+                continue
+            p = int(r['outer-x']), int(r['outer-y'])
+            if p not in changes:
+                continue
+            z = ground[p][2]
+            require(ground[p]==(0,0,z,0) and roads[p]==(beach,0,z,0),
+                    f'non-native second row at {p}')
+            changes.remove(p)
+    return changes
 
 
 def audit(args,d,ends,count=1,trail=False,independent=False,service=None):
@@ -224,7 +245,7 @@ def audit(args,d,ends,count=1,trail=False,independent=False,service=None):
         catalog = (trail_ports if trail else paved_ports)(args.ini)
         audit_chain(d,row,read,catalog,None if trail else 0,trail,stops={0,1},fixed=fixed,
                     section_id=int(part['section']),partition=strip,road=roads,clearance=True,water=True,decks=bridges)
-    require(used=={p for p in roads if roads[p]!=ground[p]},'unexpected road surface write')
+    require(used==road_writes(args,d,roads,ground),'unexpected road surface write')
     length = distance(flat,decks,ends[0][:2],ends[1][:2])
     require(length>=0 if trail else length==len(guide)+1,'incomplete ground route')
 
@@ -278,7 +299,7 @@ def verify_services(args,d,banks,a,b,modes,tips,owners,flat,fixed,roads,ground,r
         audit_chain(d,[goal,end],read,trail_ports(args.ini),None,True,stops={0,1},fixed=fixed,
                     section_id=int(part['section']),partition=strip,road=roads,clearance=True,water=not elevated,
                     decks={1} if direct else set(),ground_spans=True,elevated=elevated)
-    require(used=={p for p in roads if roads[p]!=ground[p]},'unexpected service write')
+    require(used==road_writes(args,d,roads,ground),'unexpected service write')
 
 
 def damage_cases(args):
@@ -354,7 +375,13 @@ def remote_river(args,trail=False):
     result = run(command+['--out',d/'map.yrm','--stages',d])
     (d/'generate.log').write_text(result.stdout,encoding='utf-8')
     check_published(args,d,command,result)
-    audit(args,d,ends,2,trail)
+    # The surveyed river crosses y=144 in three separate reaches.
+    # Freeze the ordered cuts as well as their number. The audit below
+    # re-derives them from both the region plane and directed guide arcs.
+    cuts = table(d/'path-intersections.tsv')
+    require([int(r['to-x']) for r in cuts] == [122,137,153,161,173,195],
+            'remote river intersections changed')
+    audit(args,d,ends,3,trail)
     guard = args.out/'selection-guard'
     blocked = selection_guard(args)
     result = run([blocked,*command[1:],'--out',guard/'map.yrm','--stages',guard])
@@ -434,8 +461,8 @@ def direct_trails(args,cli):
             offset = p[1-axis]-end[1-axis]
             require(p[axis]==end[axis] and offset==((1-2*axis) if obs else 0),'wrong trail contact')
     d,c,r,_ = lake(args,cli,'blocked',trail=True,excluded=[(81,79),(81,76)])
-    require(r.returncode and 'failed stage=path-clearance reason=obstructed bridge footprint' in r.stdout
-            and not (d/'bridge-stamps.tsv').exists() and not (d/'map.yrm').exists(),r.stdout)
+    require(r.returncode and 'failed stage=road-plan reason=obstructed bridge footprint at (77,78) deck at (81,76)' in r.stdout
+            and not any((d/f).exists() for f in ('native-selection.tsv','bridge-stamps.tsv','map.yrm')),r.stdout)
     remote_river(args,trail=True)
 
 

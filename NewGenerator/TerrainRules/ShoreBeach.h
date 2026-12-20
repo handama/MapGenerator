@@ -4,8 +4,10 @@
 
 namespace NewGenerator
 {
+void ReserveNativeAprons(const MapDomain& domain,const CliffRules& rules,
+    const PavingPlan& paving,std::span<const MapCell> cells,std::vector<bool>& reserved);
 void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,
-    std::span<BeachStation> stations,std::span<MapCell> cells);
+    PavingPlan& paving,std::span<MapCell> cells,std::uint32_t seed);
 void ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed);
 // A native frame can require a shared adjoining cell, for instance

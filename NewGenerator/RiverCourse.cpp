@@ -309,6 +309,27 @@ WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk
 }
 }
 
+WaterBody PlanSpringRiver(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth)
+{
+    const auto start=Center(source);
+    const auto delta=Center(mouth)-start;
+    const int length=int(std::lround(Distance(start,Center(mouth))));
+    if (length<2) return {};
+    const auto normal=Position{-delta.y,delta.x}*(1./length);
+    const auto phase=std::numbers::pi*(seed%512)/256.;
+    std::vector<Position> walk;
+    for (int i=-1; i<=length+1; ++i) {
+        const double t=double(i)/length;
+        const double meander=std::sin(t*std::numbers::pi)*std::sin(3*std::numbers::pi*t+phase);
+        walk.push_back(start+delta*t+normal*(meander*std::min(length*.06,width*.6)));
+    }
+    auto river=GuideFromWalk(map,walk,width,seed);
+    river.course.clear();
+    river.openMouths.clear();
+    for (int i=1;i<=length+1;++i) river.course.push_back(walk[i].Cell());
+    return river;
+}
+
 WaterBody PlanWindingRiver(const HeightField& map,int width,int water,bool surveyLongBend,
     std::uint32_t seed,int edge,int terminalLength)
 {

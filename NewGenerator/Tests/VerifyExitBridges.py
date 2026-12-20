@@ -9,7 +9,8 @@ from VerifyPathCurves import check_published
 from VerifyWater import map_cells, table
 
 
-def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=False, inside=False, dry=False, low_island=False):
+def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=False, inside=False, dry=False, low_island=False,
+             seed=19, expected=None):
     d = args.out / name
     d.mkdir(parents=True)
 
@@ -49,7 +50,7 @@ def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=Fa
     rows.append(('level-only',))
     (d / 'demand.txt').write_text(''.join(' '.join(map(str,r))+'\n' for r in rows), encoding='ascii')
     cmd = [cli, '--ini', args.ini, '--tiles', args.tiles, '--width', '104', '--height', '104',
-           '--seed', '19', '--cliffs', '100', '--water', '0', '--slopes', '0', '--connectivity', '0',
+           '--seed', str(seed), '--cliffs', '100', '--water', '0', '--slopes', '0', '--connectivity', '0',
            '--terrain-wave', '50', '--trail-demand' if wood else '--highway-demand', d/'demand.txt']
     if dry:
         write_fixture(d/'surface.txt', 104, 104, lambda x,y: 4 if 93<=x<110 and 95<=y<113 else 0)
@@ -102,7 +103,20 @@ def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=Fa
         require(any(p not in water and p in overlays for p in deck
                     if min(x for x,y in piers)<p[0]<max(x for x,y in piers)),
                 'no low dry ground between the supported water reaches')
-    print('PASS', name, len(piers), 'wet piers, no service, complete deck to edge', flush=True)
+    # read_map proves the intact structural plan reaches the physical
+    # edge. Inspect the actual terminal after wear separately.
+    from VerifyStartRelations import check_exits
+    from VerifyFinishing import rows, read_layers
+    check_exits(d,args.ini,d/'map.yrm')
+    worn = [position(r) for r in rows(d,'damage-frames') if int(r['type'])!=255]
+    raw = read_layers(d,'bridge-condition')
+    if expected is not None:
+        if expected:
+            require(len(worn)==1 and raw[worn[0]]==((25 if axis else 24),expected),
+                    f'missing directed exit tip on {name}')
+        else:
+            require(not worn and all(raw.get(p)==v for p,v in overlays.items()), f'changed intact exit on {name}')
+    print('PASS',name,len(piers),'wet piers, no service, tip',[(p,raw[p]) for p in worn] or 'intact',flush=True)
 
 
 def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=False, inside=False, lip=False):
@@ -199,13 +213,15 @@ def automatic_exit(args,cli,name,length,wood,reverse=False,lip=0):
     edge=2 if reverse else 206
     step=1 if reverse else -1
     if wood and length>16:
-        # A file with no overlay pack has only the six ground columns.
+        # Rock and resource overlays have their own exact ownership checks.
+        # Remove them from the decoded YRM before testing the structural deck.
+        from VerifyFinishing import structural_overlays
         _,raw=map_cells(d/'map.yrm')
         rows=[tuple(map(int,line.split())) for line in raw.splitlines()[1:] if not line.startswith('#')]
-        require(rows and all(len(row)==6 for row in rows) and not (d/'bridge-stamps.tsv').exists(),
-                'shore stop published an overlay layer')
+        overlays=structural_overlays(d,{r[:2]:r[8:] for r in rows if len(r)>8 and r[8]!=-1})
+        require(rows and not overlays and not (d/'bridge-stamps.tsv').exists(),
+                'shore stop published a deck or stray overlay')
         cells={r[:2]:r[2:5] for r in rows}
-        overlays={}
     else:
         cells,overlays=read_map(d)
     run_length=0
@@ -269,10 +285,12 @@ def main():
     for axis in (False, True):
         for minus in (False, True):
             crossing(args, cli, ('y' if axis else 'x')+('-' if minus else '+'),
-                     axis=axis, minus=minus, reverse=axis!=minus)
+                     axis=axis, minus=minus, reverse=axis!=minus,
+                     expected=((8,7),(16,0))[axis][minus])
             for wood in (False, True):
                 name=('wood' if wood else 'paved')+('-y' if axis else '-x')+('-' if minus else '+')
                 low_crossing(args,cli,name,axis=axis,minus=minus,wood=wood,reverse=axis!=wood)
+    crossing(args,cli,'y-cut',axis=True,minus=True,seed=21,expected=17)
     for reverse in (False,True):
         crossing(args,cli,'low-island-reverse' if reverse else 'low-island',reverse=reverse,low_island=True)
     low_crossing(args,cli,'dry-lip',lip=True)

@@ -14,7 +14,7 @@
 //   loop2  smudges (bottom pass)
 //   loop3  objects + shadow mask collection (see the report for what is not
 //          covered), then compose + DrawShadowMask
-//   loop4  redrawn tiles + tunnel animations + smudges + overlays (bridge lift) + terrain objects +
+//   loop4  redrawn tiles + attached tile animations + smudges + overlays (bridge lift) + terrain objects +
 //          building diamond strips + units + aircraft + infantry (2..0)
 //   tail   alpha images
 //
@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <random>
 #include <set>
@@ -1095,7 +1096,7 @@ private:
     void Loop2Smudges();
     void Loop3Shadows();
     void Loop4Objects();
-    void DrawTunnelTileAnimation(const VisibleCell& info);
+    void DrawAttachedTileAnimation(const VisibleCell& info);
     void DrawAlphaImages();
     void QueueInsignia(const std::string& id, int x, int y, int rank, bool translucent = false);
     void DrawInsignias();
@@ -2377,6 +2378,25 @@ void SceneRenderer::Loop3Shadows()
 
 void SceneRenderer::Loop4Objects()
 {
+    // Paint a water sheet after the complete cliff face, keeping the
+    // attached cell as its origin even when the lower rows need redrawing.
+    struct Layer { const VisibleCell* anchor = nullptr; const VisibleCell* last = nullptr; };
+    std::map<std::tuple<int,int,int>,Layer> falls;
+    for (const auto& info : visibleCells_) {
+        const int tile = info.cell->IsoTileTypeIndex();
+        const auto it = scene_.tileAnimations.find(tile);
+        if (it == scene_.tileAnimations.end() || !it->second.waterfall) continue;
+        const auto* image = TileAt(tile);
+        if (!image || !image->width) continue;
+        const int sub = info.cell->tileSubIndex;
+        // Editor coordinates transpose the file's TMP row and column.
+        auto& layer = falls[{tile,info.x - sub / image->width,info.y - sub % image->width}];
+        if (sub == it->second.attachedSubTile) layer.anchor = &info;
+        layer.last = &info;
+    }
+    std::unordered_map<const VisibleCell*,const VisibleCell*> drops;
+    for (const auto& [_,layer] : falls) if (layer.anchor) drops.emplace(layer.last,layer.anchor);
+
     for (const VisibleCell& info : visibleCells_)
     {
         const Cell& cell = *info.cell;
@@ -2418,7 +2438,11 @@ void SceneRenderer::Loop4Objects()
             }
         }
 
-        DrawTunnelTileAnimation(info);
+        if (const auto drop = drops.find(&info); drop != drops.end())
+            DrawAttachedTileAnimation(*drop->second);
+        else if (const auto it = scene_.tileAnimations.find(cell.IsoTileTypeIndex());
+            it != scene_.tileAnimations.end() && !it->second.waterfall)
+            DrawAttachedTileAnimation(info);
 
         // --- smudges under a redrawn tile ---
         if (cell.flag.redrawTerrain && cell.smudge >= 0 &&
@@ -2489,11 +2513,11 @@ void SceneRenderer::Loop4Objects()
     }
 }
 
-void SceneRenderer::DrawTunnelTileAnimation(const VisibleCell& info)
+void SceneRenderer::DrawAttachedTileAnimation(const VisibleCell& info)
 {
     const int tileIndex = info.cell->IsoTileTypeIndex();
-    const auto it = scene_.tunnelTileAnimations.find(tileIndex);
-    if (it == scene_.tunnelTileAnimations.end() || it->second.attachedSubTile != info.cell->tileSubIndex)
+    const auto it = scene_.tileAnimations.find(tileIndex);
+    if (it == scene_.tileAnimations.end() || it->second.attachedSubTile != info.cell->tileSubIndex)
         return;
 
     const auto& animation = it->second;
@@ -2509,11 +2533,16 @@ void SceneRenderer::DrawTunnelTileAnimation(const VisibleCell& info)
         art_.Int(animation.name, "XDrawOffset");
     const int y = info.screenY - image->fullHeight / 2 + animation.yOffset +
         art_.Int(animation.name, "YDrawOffset") + 15;
+    if (!indexDumpId_.empty() && indexDumpId_ == animation.name)
+        DumpIndexImage(animation.name, x, y, *image, palette, -10);
     SetBlitTag("tileanim", animation.name);
-    const short cellHeight = ctx_->currentCell.height;
-    ctx_->currentCell.height = static_cast<short>(cellHeight + MapLighting::TunnelTileAnimHeightOffset);
+    const auto cell = ctx_->currentCell;
+    ctx_->currentCell.x = static_cast<short>(info.x);
+    ctx_->currentCell.y = static_cast<short>(info.y);
+    ctx_->currentCell.height = static_cast<short>(info.cell->height +
+        (animation.waterfall ? 0 : MapLighting::TunnelTileAnimHeightOffset));
     DrawImage(x, y, image, palette, {}, -10, false, IsCellHidden(*info.cell) ? 128 : 255, nullptr);
-    ctx_->currentCell.height = cellHeight;
+    ctx_->currentCell = cell;
 }
 
 std::string SceneRenderer::FinalLoopAnimation(std::string animation) const

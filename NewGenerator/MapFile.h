@@ -7,6 +7,7 @@ namespace NewGenerator
 class CliffRules;
 struct MapCell;
 struct RepairHut;
+struct MapObjects;
 struct WaterPlan;
 struct BeachStation;
 struct RampPlacement;
@@ -16,10 +17,10 @@ struct BoundaryJunction;
 struct FixedBoundaryPiece;
 
 void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
-    std::uint32_t seed,std::span<const RepairHut> huts);
+    std::uint32_t seed,std::span<const RepairHut> huts,const MapObjects& objects);
 std::filesystem::path YrmCandidate(const std::filesystem::path& destination);
 std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
-    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules);
+    const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules,MapObjects& objects);
 void SaveMapState(const std::filesystem::path& path,const MapDomain& ground,std::span<const MapCell> cells);
 void SaveLevelView(const std::filesystem::path& path,const HeightField& ground);
 void SaveContours(const std::filesystem::path& path,const std::vector<Contour>& contours);

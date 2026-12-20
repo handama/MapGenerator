@@ -34,12 +34,13 @@ struct BuildingLightingRules
     bool invisibleInGame = false;
 };
 
-struct TunnelTileAnimation
+struct AttachedTileAnimation
 {
     std::string name;
     int attachedSubTile = 0;
     int xOffset = 0;
     int yOffset = 0;
+    bool waterfall = false;
 };
 
 struct MapScene
@@ -50,7 +51,7 @@ struct MapScene
     std::unordered_map<std::string, BuildingLightingRules> buildingLighting;
     int bridgeSet = -10;
     int woodBridgeSet = -10;
-    std::unordered_map<int, TunnelTileAnimation> tunnelTileAnimations;
+    std::unordered_map<int, AttachedTileAnimation> tileAnimations;
     int heightFrameSet = -1;
     int rampFrameSet = -1;
     const Palette* heightFramePalette = nullptr;

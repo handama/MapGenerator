@@ -1,5 +1,6 @@
 #include "OrdinarySurface.h"
 #include "RampGeometry.h"
+#include "ShoreBeach.h"
 #include "../BridgeService.h"
 #include "../../MapGenerator/MapGenConnectionAudit.h"
 #include "../../MapGenerator/MapGenHighwayGeometry.h"
@@ -223,15 +224,24 @@ struct Sheet {
 
     int At(Point p) const { return map.Contains(p) ? index[map.Index(p)] : -1; }
 
-    // Hold the original remote bridge goals inside LocalSize without
-    // pinning a path to them. A ramp whose minimum is the last legal
-    // flat level cannot fit this interval unless it remains flat.
-    void RequireGoal(Point p) {
-        const int i=At(p);
-        if (i<0 || !map.InsideLocalSize(p,cells[i].datum)) return;
-        int low=cells[i].datum,high=low;
+    // Clip the height interval, not the surface. A formerly playable
+    // flat must remain playable even on the top or bottom edge. If all
+    // corners are <= high, a sloping cell starts at most at high-1,
+    // leaving the extra row required by LocalSize for a raised corner.
+    // Outside cells still share vertices and can take any native grade.
+    std::pair<int,int> LocalRange(const Cell& cell) const {
+        const auto p=cell.at;
+        if (!map.InsideLocalSize(p,cell.datum)) return {0,Highest};
+        int low=cell.datum,high=low;
         while (low>0 && map.InsideLocalSize(p,low-1)) --low;
         while (high<Highest && map.InsideLocalSize(p,high+1)) ++high;
+        return {low,high};
+    }
+
+    void RecordGoal(Point p) {
+        const int i=At(p);
+        if (i<0) return;
+        const auto [low,high]=LocalRange(cells[i]);
         if (low || high<Highest) goals.emplace(p,std::pair{low,high});
     }
 
@@ -308,8 +318,7 @@ struct Sheet {
         for (int i=0; i<int(cells.size()); ++i) {
             auto& c=cells[i];
             const bool highway=c.road>=0 && roads[c.road].shape->family==BoundaryFamily::Highway;
-            const auto goal=goals.find(c.at);
-            const auto [low,high]=goal==goals.end() ? std::pair{0,Highest} : goal->second;
+            const auto [low,high]=LocalRange(c);
             for (int k=0; k<4; ++k) {
                 int& node=variable[sets.Root(4*i+k)];
                 if (node<0) node=graph.Add();
@@ -353,28 +362,7 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         hold(ramp.origin+ramp.shape->upperLanding);
         for (const auto& row : ramp.shape->treadClearance) hold(ramp.origin+row.first);
     }
-    // The beach paint may omit the corner between two dry shore faces.
-    // The native apron still owns that same-level ground, even on maps
-    // without roads where no paving reservations were requested.
-    for (const auto& piece : paving.placements) {
-        const auto& shape=rules.Shape(piece.shape);
-        if (!ProfileFor(shape.family).needsFlatApron) continue;
-        for (const auto offset : shape.beach.minimum) hold(piece.origin+offset);
-        for (const auto& frame : shape.frames) {
-            const auto face=piece.origin+frame.offset;
-            if (!domain.Contains(face)) continue;
-            for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
-                const auto p=face+Point{dx,dy};
-                if (!domain.Contains(p)) continue;
-                const auto& c=cells[domain.Index(p)];
-                if (!c.tile && c.elevation==piece.datum+frame.elevation) hold(p);
-            }
-        }
-    }
-    for (const auto& bank : paving.beach) {
-        hold(bank.inner);
-        if (bank.outer && bank.width==2) hold(*bank.outer);
-    }
+    ReserveNativeAprons(domain,rules,paving,cells,excluded_);
     if (paths) for (const auto& section : paths->PavedSections()) for (const auto& end : section.ends) {
         hold(end.terminal);
         hold(end.socket.cell);
@@ -404,9 +392,9 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
     }
     Sheet sheet(domain);
     sheet.Collect(rules,cells,excluded_);
-    if (paths) for (const auto& travel : bridges.TravelNetwork(domain,*paths))
-        for (const auto& route : travel.routes) for (const auto p : route.goals) sheet.RequireGoal(p);
     if (!directory.empty()) {
+        if (paths) for (const auto& travel : bridges.TravelNetwork(domain,*paths))
+            for (const auto& route : travel.routes) for (const auto p : route.goals) sheet.RecordGoal(p);
         auto goals=Log(directory/"hill-goals.tsv");
         goals<<"x\ty\tlow\thigh\n";
         for (const auto& [p,range] : sheet.goals)
@@ -434,6 +422,8 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         const int pattern=TreadPattern(corners,base);
         if (pattern<0 || !domain.Contains(c.at))
             throw std::runtime_error("invalid ordinary surface corners at "+Location(c.at));
+        if (domain.InsideLocalSize(c.at,c.datum) && !domain.InsideLocalSize(c.at,base,pattern))
+            throw std::runtime_error("ordinary slope clipped playable ground at "+Location(c.at));
         const Road* road=c.road<0 ? nullptr : &sheet.roads[c.road];
         if (!pattern && base==c.datum && !(road && road->split)) continue;
         const auto& old=cells[i];

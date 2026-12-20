@@ -19,6 +19,9 @@ public:
         const ServiceSpace& space,std::span<const RepairHut> huts,
         std::vector<MapCell>& cells,std::vector<int>& walkable,const std::filesystem::path& directory);
     std::span<const std::uint8_t> Slopes() const { return slopes_; }
+    void ProtectEdits(const MapDomain& domain,std::vector<bool>& excluded) const {
+        for (const auto& edit : edits_) excluded[domain.Index(edit.at)]=true;
+    }
     void VerifyRelief(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> decoded) const;
 private:
     int density_=0;

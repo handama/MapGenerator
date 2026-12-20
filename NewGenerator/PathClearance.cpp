@@ -276,6 +276,14 @@ std::span<const PathIntersection> ExitReach(std::span<const PathIntersection> hi
 
 // Between two physical passages, only the ordinary guide is available
 // for the next set of ramps. Bound the projection by the actual sockets.
+// Survey intervals describe what an explicit path crossed. Only
+// ProjectPathStations assigns immutable physical seats. A survey on
+// its own must still project its ordered contacts through ProjectGrades.
+bool HasGradeSeats(const PathCurve& path)
+{
+    return path.AllowsSupport() && path.Intervals().Size()!=0 && !path.Closed();
+}
+
 struct GradeGroup {
     const PathCurve& part;
     std::size_t begin,count,first,past;
@@ -446,7 +454,7 @@ static CurveFootprints GradeBankFaces(const HeightField& domain,const CurveRegio
     if (!returns.empty()) for (const auto& bridge : lowSurveys) {
         const auto& a=bridge.banks.front();
         const auto& b=bridge.banks.back();
-        const auto low=bridge.span.Space(rules,domain,surface);
+        const auto low=bridge.span.Space(rules,domain,surface,&bridge.passage);
         // A displaced bank can take today's dry end row with it.
         // Carry each claimed row of this overlay with the cut.
         for (auto p : low.body) if (returns.contains(p)) {
@@ -472,9 +480,9 @@ CurveFootprints FlatPassages(const HeightField& domain,std::span<const PathCurve
         const auto count=std::ranges::find_if(hits,[&](const auto& h){ return h.section!=path.Id(); })-hits.begin();
         const auto section=hits.first(count);
         hits=hits.subspan(count);
-        // A classified reach already has its own exact grade changes
-        // and bank rows. A short low deck is not a removable land tip.
-        if (path.Intervals().Size()) continue;
+        // Only a projected support plan owns physical banks and grades.
+        // An unprojected survey can still cut the tip of a returning arm.
+        if (HasGradeSeats(path)) continue;
         const auto line=path.Guide();
         const auto reaches=GroundReaches(path,section,elevated,flexible);
         for (const auto& reach : reaches) {
@@ -552,7 +560,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
     // Project against the actual fixed frames of the other passages.
     // A flat landing may be shared only at the required elevation.
     for (auto& item : requests) if (const auto* bridge=std::get_if<PathBridge>(&item.piece)) {
-        fixed.Add(bridge->span.Space(rules,domain,surface));
+        fixed.Add(bridge->span.Space(rules,domain,surface,&bridge->passage));
     }
     for (auto group : groups) for (auto& item : requests.subspan(group.begin,group.count)) {
         const auto& hit=item.hit;
@@ -560,7 +568,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         const auto& shape=rules.PathRamp(group.part.Profile().family,rim.Edges()[hit.edge].outward);
         auto& ramp=std::get<PlannedRamp>(item.piece);
         static_cast<RampPlacement&>(ramp)=ProjectCrossing(rim,hit.contour,hit.edge,shape);
-        if (group.part.Intervals().Size()) {
+        if (HasGradeSeats(group.part)) {
             const auto seat=RoadGrade(group.part,int(hit.station),rules);
             if (seat.origin!=ramp.origin || seat.shape!=ramp.shape || seat.datum!=ramp.datum)
                 throw std::runtime_error("grade displaced from road at ("+std::to_string(hit.to.x)+","+std::to_string(hit.to.y)+")");
@@ -581,7 +589,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         std::size_t used=1;
         for (auto& item : requests.subspan(group.begin,group.count))
             used+=std::get<PlannedRamp>(item.piece).shape->LandingDistance();
-        seats.push_back({&group,offset,group.part.Intervals().Size() || group.first+used==group.past});
+        seats.push_back({&group,offset,HasGradeSeats(group.part) || group.first+used==group.past});
         offset+=group.count;
     }
     std::ranges::stable_partition(seats,&Seat::fixed);
@@ -592,7 +600,7 @@ void ProjectGrades(std::span<PathPassage> requests,std::span<const GradeGroup> g
         const auto line=part.Guide();
         // Once the road has a profile it owns the physical grade. The
         // contour projection can trim its source arc, never move the seat.
-        const bool seated=part.Intervals().Size()!=0;
+        const bool seated=HasGradeSeats(part);
         std::vector<CurveCut> occupied;
         for (const auto& item : grades) {
             const auto& hit=item.hit;
@@ -1458,7 +1466,10 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
     std::vector<FixedSpace> occupants;
     for (const auto& item : result) {
         if (auto* ramp=std::get_if<PlannedRamp>(&item.piece)) occupants.push_back(ramp->Space());
-        else occupants.push_back(std::get<PathBridge>(item.piece).span.Space(rules,domain,surface));
+        else {
+            const auto& bridge=std::get<PathBridge>(item.piece);
+            occupants.push_back(bridge.span.Space(rules,domain,surface,&bridge.passage));
+        }
     }
     for (std::size_t i=0; i<result.size(); ++i) {
         auto* link=std::get_if<PathBridge>(&result[i].piece);
@@ -1481,7 +1492,7 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
                 if (i!=j && !clear(occupants[j])) return false;
             return true;
         });
-        occupants[i]=link->span.Space(rules,domain,surface);
+        occupants[i]=link->span.Space(rules,domain,surface,&link->passage);
     }
     return result;
 }
@@ -1604,7 +1615,7 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
         FixedSpaceLog(directory,"road-contact-space.tsv").Write(required,"road");
     }
     const auto input=water.shores;
-    relief=BindBankContacts(ground,water,regions,rules,required,retained,input);
+    relief=BindBankContacts(ground,water,regions,rules,required,retained,input,directory);
     wet=DescribeWaterOwners(ground,water);
     auto after=landscape.Boundaries();
     std::map<RimEdge,std::pair<std::size_t,std::size_t>> stations;

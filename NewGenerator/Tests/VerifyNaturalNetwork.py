@@ -104,7 +104,9 @@ def check(directory, highways, trails, *, network_only=False):
     _, decoded = map_cells(directory / 'map.yrm')
     records = [tuple(map(int, line.split())) for line in decoded.splitlines()[1:] if not line.startswith('#')]
     cells = {r[:2]: r[2:5] for r in records}
-    require(cells == {p: c[:3] for p, c in state(directory / 'roads.state').items()}, 'changed YRM surface')
+    from VerifyFinishing import final_surface
+    surface = final_surface(directory, state(directory / 'roads.state'))
+    require(cells == {p: c[:3] for p, c in surface.items()}, 'changed YRM surface')
     require(Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('native-path')) ==
             Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('readback-path')),
             'physical path missing after export')
@@ -175,6 +177,14 @@ def check_wood(directory, records, trails):
         return table(file) if file.exists() else []
 
     bridges = rows('confirmed-ground-bridges')
+    scenic = {r['node'] for r in rows('island-links') if r['result']=='scenic'}
+    gaps = {r['node'] for r in rows('bridge-damage') if r['condition']=='scenic' and r['broken']=='1'}
+    require(scenic == gaps, f'{directory}: unplanned or missing broken highway')
+    accepted = {(r['x'], r['y'], r['x2'], r['y2']): r for r in rows('wood-sites') if r['result'] == 'accepted'}
+    def crossing(b):
+        return accepted.get(tuple(b[k] for k in ('first-x','first-y','last-x','last-y')), {})
+    def island_link(b):
+        return crossing(b).get('island-link')=='1'
     heads = Counter(r['node'] for r in rows('confirmed-heads'))
     supports = defaultdict(list)
     for pier in rows('bridge-piers'):
@@ -187,10 +197,16 @@ def check_wood(directory, records, trails):
         node = b['node']
         count = 1 + sum(abs(int(b['last-'+axis])-int(b['first-'+axis])) for axis in ('x', 'y'))
         if not heads[node]:
-            require(count <= 32 and not supports[node], f'ground deck {node} has {count} rows')
+            require((count <= 32 or (b['kind']=='trail' and island_link(b))) and not supports[node],
+                    f'ground deck {node} has {count} rows')
         elif heads[node] == 2:
-            require(not supports[node] and 1 <= count-4 <= 29, f'invalid internal span {node} of {count} rows')
-        if 'exit' in (b['first-service'], b['last-service']):
+            require(1 <= count-4 <= 29 and (not supports[node] or
+                    (len(supports[node])==1 and b['kind']=='highway' and count>=14
+                     and 5<=supports[node][0]<=count-7)), f'invalid internal span {node} of {count} rows')
+        if node in scenic:
+            require(heads[node]==2 and not ends[node] and b['kind']=='highway',
+                    f'invalid repair target on permanent break {node}')
+        elif 'exit' in (b['first-service'], b['last-service']):
             require(not ends[node] and not b['leave'], f'exit span {node} registered for repair')
         else:
             require(len(ends[node]) == 2 and huts & ends[node], f'no repair hut for internal span {node}')
@@ -200,8 +216,12 @@ def check_wood(directory, records, trails):
             require(any(r['node'] == grade['node'] for r in rows('confirmed-path-ramps')),
                     f"missing fitted trail on slope {grade['contour']}")
     wood = [b for b in bridges if b['purpose'] == 'optional']
-    accepted = {(r['x'], r['y'], r['x2'], r['y2']): r for r in rows('wood-sites') if r['result'] == 'accepted'}
     require(len(accepted) == len(wood), 'wood selection changed before confirmation')
+    if bridges:
+        from VerifyFinishing import structural_overlays, read_layers
+        layers = {r[:2]: r[8:] for r in records if len(r) == 10 and r[8] != -1}
+        rebuilt = structural_overlays(directory,layers)
+        require(rebuilt and rebuilt == read_layers(directory,'roads'), 'lost YRM bridge overlay')
     if not wood:
         return wood
     highways = sum(b['kind'] == 'highway' for b in bridges)
@@ -213,7 +233,15 @@ def check_wood(directory, records, trails):
         site = accepted[tuple(b[k] for k in ('first-x', 'first-y', 'last-x', 'last-y'))]
         elevated = site['form'] == 'elevated'
         require(heads[b['node']] == (2 if elevated else 0), 'wrong number of locked wood heads')
-        if not elevated or b['water'] != '0':
+        if island_link(b):
+            islands = rows('primary-islands')
+            sources = Counter(r['link'] for r in islands if 'link' in r)
+            allowed = (len(islands)>1 and water[b['water']]['kind']=='coast' and
+                       (max(sources.values(),default=0)>1 if sources else not (directory/'island-links.tsv').exists()))
+            inland = not islands and water[b['water']]['kind'] in ('lake','coast','river')
+            require((allowed or inland) and site.get('required-bank','1')=='1' and site['without']=='-1',
+                    f"nonessential or forbidden bank crossing {b['node']}")
+        elif not elevated or b['water'] != '0':
             region = water[b['water']]
             require(region['kind'] == 'river' or (region['centreline'] and excluded),
                     'non-river crossing')
@@ -228,17 +256,13 @@ def check_wood(directory, records, trails):
         direct = (b['first-service'], b['last-service']).count('direct')
         require(mouths[b['node']] == direct and (trails or not direct), 'incorrect direct bank service')
     for a, b in combinations(wood, 2):
-        if a['water'] != b['water'] or a['water'] == '0':
+        if island_link(a) or island_link(b) or a['water'] != b['water'] or a['water'] == '0':
             continue
         x, y, u, v = (int(a[k]) for k in ('first-x', 'first-y', 'last-x', 'last-y'))
         X, Y, U, V = (int(b[k]) for k in ('first-x', 'first-y', 'last-x', 'last-y'))
         require(max(X-u, x-U, Y-v, y-V) > 30, 'neighbouring wood bridges on one reach')
     if trails:
         require(any(mouths[b['node']] for b in wood), 'no available wood bank served')
-    layers = {r[:2]: r[8:] for r in records if len(r) == 10 and r[8] != -1}
-    raw = (directory / 'roads-layers.state').read_text().splitlines()[1:]
-    overlay = [tuple(map(int, line.split())) for line in raw]
-    require(layers and layers == {r[:2]: r[8:] for r in overlay if r[8] != -1}, 'lost YRM bridge overlay')
     for audit in ('wood-travel', 'ground-travel'):
         travel = {r['node']: r for r in rows(audit)}
         for bridge in wood:

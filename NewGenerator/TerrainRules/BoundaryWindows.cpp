@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <limits>
 #include <queue>
@@ -14,6 +15,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace NewGenerator
 {
@@ -325,6 +327,43 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             return unsigned(p.x)*73856093u ^ unsigned(p.y)*19349663u;
         }
     };
+    // Estimate how many other contacts must move. Walk supported edges
+    // backwards from every exit, charging one on entry into a movable
+    // run in the forward direction. Turns and windings are relaxed.
+    std::unordered_map<Point,std::size_t,VertexHash> remaining;
+    std::size_t contactFloor=0;
+    if (cover && !editable.empty()) {
+        std::deque<std::pair<Point,std::size_t>> open;
+        for (const auto& terminal : suffix) open.emplace_back(terminal.first,0);
+        // The deque holds the current cost and the next one (0-1 BFS).
+        // Survey at most the size of the guide. This limits preprocessing
+        // only, never the length or extent of a splice.
+        while (!open.empty()) {
+            const auto [p,cost]=open.front();
+            if (prefix.contains(p) || remaining.size()==editable.size()) {
+                contactFloor=cost;
+                break;
+            }
+            open.pop_front();
+            if (!remaining.emplace(p,cost).second) continue;
+            const bool inside=movable.contains(p);
+            for (int facing=0;facing<4;++facing) {
+                const RimEdge edge{p-RimEdge{{},facing}.End(),facing};
+                const auto before=edge.Start();
+                if (remaining.contains(before) || !accepts(edge)) continue;
+                if (inside && !movable.contains(before)) open.emplace_back(before,cost+1);
+                else open.emplace_front(before,cost);
+            }
+        }
+        if (open.empty()) return {}; // Even the relaxed graph has no splice.
+    }
+    // All unprocessed points are at least as costly. Clamping to the
+    // front of the deque preserves consistency on every directed edge.
+    const auto contactBound=[&](Point p) -> std::size_t {
+        if (!contactFloor) return 0;
+        const auto it=remaining.find(p);
+        return it==remaining.end() ? contactFloor : it->second;
+    };
     std::vector<Point> guideVertices;
     if (!editable.empty()) {
         guideVertices.reserve(editable.size()+1);
@@ -384,7 +423,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // on it displaces that arm just as entering it on a later edge.
         const Cost cost{movable.contains(p),loss};
         labels.emplace(initial,Label{cost,{}});
-        pending.emplace(Cost{cost.first,loss+lowerBound(p)},cost,initial);
+        pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial);
     };
     if (editable.empty()) for (const auto entry : entries) seed(entry,source && entry!=*source);
     else for (auto [point,i] : prefix) {
@@ -414,10 +453,34 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         }
         std::ranges::reverse(arc);
         if (!editable.empty()) {
-            arc.insert(arc.begin(),editable.begin(),editable.begin()+prefix.at(cursor.point));
-            arc.insert(arc.end(),editable.begin()+suffix.at(finish),editable.end());
+            // A label may reach the same vertex in another winding class.
+            // Simplicity belongs to the full projection, including the two
+            // unchanged tails. An early visit to the retained suffix
+            // invalidates this splice, not the other exits in the queue.
+            if (!vertices.insert(cursor.point).second) return std::vector<RimEdge>{};
+            const auto head=editable.first(prefix.at(cursor.point)),tail=editable.subspan(suffix.at(finish));
+            for (auto e : head) if (!vertices.insert(e.Start()).second) return std::vector<RimEdge>{};
+            for (auto e : tail) if (!vertices.insert(e.End()).second) return std::vector<RimEdge>{};
+            arc.insert(arc.begin(),head.begin(),head.end());
+            arc.insert(arc.end(),tail.begin(),tail.end());
         }
         return arc;
+    };
+    // Labels on different sheets can project to the same physical
+    // vertex. A winding detour that folds back onto its own prefix
+    // must not dominate a simple arrival on the target sheet. Only
+    // inspect ancestry at an already settled projection. Equal-sheet
+    // returns have already been dominated by their cheaper prefix.
+    const bool simple=cover && !editable.empty();
+    std::unordered_set<Point,VertexHash> settled;
+    const auto repeats=[&](const State& state,Point next) {
+        if (!simple || !settled.contains(next)) return false;
+        auto at=&state;
+        while (const auto& parent=labels.at(*at).arrival) {
+            at=&parent->parent;
+            if (at->point==next) return true;
+        }
+        return false;
     };
     std::optional<Cost> best;
     std::vector<RimEdge> result;
@@ -428,6 +491,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (maximumLength && estimate.second>*maximumLength) continue;
         const auto& current=labels.at(state);
         if (current.cost!=length) continue;
+        if (simple) settled.insert(state.point);
         if (current.arrival && finished(state)) {
             auto score=length;
             if (!editable.empty()) {
@@ -467,8 +531,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 if (previous!=labels.end() && previous->second.cost<=cost) return;
             }
             if (freeGuide && !accepts(edge)) return;
+            if (repeats(state,to.point)) return;
             labels.insert_or_assign(to,Label{cost,Arrival{state,edge}});
-            pending.emplace(Cost{cost.first,cost.second+lowerBound(to.point)},cost,to);
+            pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to);
         };
         if (freeGuide) {
             for (int facing=0; facing<4; ++facing) {

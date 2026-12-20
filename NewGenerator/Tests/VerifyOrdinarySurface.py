@@ -340,7 +340,9 @@ def verify(directory, ini, tiles, required=(), no_cliffs=False, crossing=False):
     _, decoded = map_cells(root / 'map.yrm')
     cells = {r[:2]: r[2:5] for line in decoded.splitlines()[1:] if not line.startswith('#')
              for r in [tuple(map(int, line.split()))]}
-    require(cells == {p: c[:3] for p, c in after.items()}, 'YRM differs from submitted relief')
+    from VerifyFinishing import final_surface
+    published = final_surface(directory)
+    require(cells == {p: c[:3] for p, c in published.items()}, 'YRM differs from relief plus recorded decoration')
     if (directory / 'before-hills-layers.state').exists():
         def layers(name):
             return {r[:2]: r[6:] for r in footprint(directory / (name + '-layers.state'))}
@@ -366,6 +368,8 @@ def verify(directory, ini, tiles, required=(), no_cliffs=False, crossing=False):
         t, s, z, slope = after[p]
         require(before[p] == (*numbers(row, 'old-tile', 'old-subtile', 'old-level'), 0)
                 and after[p] == numbers(row, 'tile', 'subtile', 'level', 'slope'), f'wrong edit at {p}')
+        require(not inside_local_size(p, *before[p][2:], bounds) or inside_local_size(p,z,slope,bounds),
+                f'previously playable terrain left LocalSize at {p}')
         if slope and not inside_local_size(p, z, slope, bounds):
             outside.append(p)
             for d, (dx, dy) in enumerate(DIRECTIONS):

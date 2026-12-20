@@ -1,9 +1,11 @@
-"""Compare the same remote goals before support assignment, on four different landscapes."""
+"""Compare remote goals across four landscapes and audit their published crossings."""
 import argparse
+import json
 from pathlib import Path
 
 from VerifyBoundaryFill import edge_cells, state
-from VerifyDryCliffs import require, run, write_fixture
+from VerifyDryCliffs import check_output, require, run, write_fixture
+from VerifyPathCurves import audit_path_stages
 from VerifyWater import contours, table
 
 
@@ -83,7 +85,21 @@ def audit_added_region(d, original, new_hits, *, datum=0, exits=False, island=Fa
     return entry,added,cells
 
 
+def audit_grade_frames(d):
+    crossings = (d/'path-intersections.tsv').read_bytes()
+    for phase in ('before-elevated','before-junctions','required'):
+        require((d/(phase+'-intersections.tsv')).read_bytes()==crossings,
+                f'{d}: original grade faces changed after {phase}')
+    # A translated ramp can carry its own wings, including the rows
+    # outside the seam. Its neighbour still owns every one of its frames.
+    held = [(r['x'],r['y']) for r in table(d/'fixed-before-links.tsv')
+            if r['kind']=='ramp' and r['role']=='body']
+    paved = {(r['x'],r['y']) for r in table(d/'paving-owners.tsv') if r['structure']=='ramp'}
+    require(len(held)==len(paved) and set(held)==paved,f'{d}: overlapping or displaced grade frames')
+
+
 def compare(args, trail):
+    from VerifyPathRamps import audit_passages
     root = args.out/('trail' if trail else 'highway')
     root.mkdir(parents=True,exist_ok=False)
     demand = root/'remote.txt'
@@ -92,7 +108,7 @@ def compare(args, trail):
     command = [args.cli,'--ini',args.ini,'--tiles',args.tiles,'--width','144','--height','156','--seed','1002',
                '--cliffs','0','--trail-demand' if trail else '--highway-demand',demand]
     reference = {}
-    for name,layers,water,crossings in [('flat',0,0,0),('river',0,45,4),('single',1,0,2),('triple',3,0,6)]:
+    for name,layers,water,crossings in [('flat',0,0,0),('river',0,45,6),('single',1,0,2),('triple',3,0,6)]:
         d = root/name
         d.mkdir()
         cmd = command+['--water',str(water)]
@@ -102,28 +118,49 @@ def compare(args, trail):
             cmd += ['--heightfield',field]
         result = run(cmd+['--stages',d,'--out',d/'map.yrm'])
         (d/'generate.log').write_text(result.stdout,encoding='utf8')
-        require((d/'planned-path-guide.tsv').exists(),result.stdout)
+        require(not result.returncode and (d/'map.yrm').is_file(),f'{d}: {result.stdout}')
+        report = d/'audit.json'
+        checked = check_output(args,d/'map.yrm',report)
+        require(not checked.returncode and json.loads(report.read_text())['hard_errors']==0,
+                f'{d}: independent YRM audit failed: {checked.stdout}')
+        audit_path_stages(d,True,clearance=name!='flat',ramps=bool(layers),water=bool(water),decks=bool(water))
         snapshots = {p.name:p.read_bytes() for p in d.glob('planned-*.tsv') if p.name.startswith(
             ('planned-path-','planned-route','planned-stop-'))}
-        snapshots['road-plan-unfilled.state'] = (d/'road-plan-unfilled.state').read_bytes()
+        blank = d/'road-plan-unfilled.state'
+        snapshots[blank.name] = blank.read_bytes()
+        unfilled = ['network','plan-road-links','plan-ramps','plan-water-bridges','confirm-path']
+        if name!='flat':
+            unfilled += ['elevated-before-links','path-clearance']
+        for stage in unfilled:
+            require((d/(stage+'-unfilled.state')).read_bytes()==snapshots[blank.name],f'{d}: premature write at {stage}')
         guide = [(int(row['x']),int(row['y'])) for row in table(d/'planned-path-guide.tsv')]
         require(guide==[(i,144) for i in range(31,260)],'original straight demand truncated or diverted')
         if name=='flat':
-            require(not result.returncode,result.stdout)
+            require(not any(any(v) for v in state(blank).values()),f'{blank}: premature substrate')
             reference = snapshots
             stations = []
         else:
             require(snapshots==reference,'landscape changed a reference, candidate, ordering, or guide')
             stations = verify_crossings(d,crossings,guide)
-            require(not any(any(v) for v in state(d/'path-clearance-unfilled.state').values()),'premature substrate')
+            if name=='river':
+                # The present guide crosses three reaches of the same
+                # connected water body along y=144. Check all six banks.
+                require(stations==[91,106,122,130,142,164],f'wrong river crossings {stations}')
+            if layers:
+                expected = [61,95] if layers==1 else [61,63,65,91,93,95]
+                require(stations==expected,f'{d}: displaced original grade crossings {stations}')
+                audit_grade_frames(d)
+                ends = [tuple(map(int,line.split())) for line in demand.read_text().splitlines()[:2]]
+                audit_passages(args,d,ends,trail,crossings)
         print(root.name,name,len(snapshots),'identical planning files, original crossings',stations,
-              'full generation:',result.stdout.strip()[:145])
+              'YRM hard=0',result.stdout.strip()[:145],flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('cli','ini','tiles','out'):
         parser.add_argument('--'+key,type=Path,required=True)
+    parser.add_argument('--checker',type=Path,default=Path(__file__).resolve().parents[2]/'Tools/CheckTerrain.py')
     args = parser.parse_args()
     for trail in (False,True):
         compare(args,trail)

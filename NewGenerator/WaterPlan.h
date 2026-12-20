@@ -1,13 +1,15 @@
 #pragma once
 
 #include "CurveConnections.h"
+#include "StartPlan.h"
 #include <algorithm>
 #include <set>
 
 namespace NewGenerator
 {
 enum class WaterKind { River, Lake, Coast };
-enum class WaterLayout { Inland, BroadLake, Inlet, Coastal, FourCorners };
+enum class WaterLayout { Inland, BroadLake, Inlet, Coastal, FourCorners, Archipelago, Continent, TeamContinent };
+std::string_view LayoutName(WaterLayout layout);
 
 struct RiverBankWidth {
     Point at;
@@ -58,6 +60,14 @@ struct WaterBody {
     }
 };
 
+struct PrimaryIsland {
+    Point center;
+    int players,target,area;
+    std::vector<Contour> rims;
+    std::optional<WaterBody> spring;
+    int chord=0;
+};
+
 struct IslandSurvey {
     std::size_t host;
     Point center;
@@ -69,6 +79,18 @@ struct LakeIsland {
     std::size_t host, relief, bank, firstJunction, junctions;
     int level, area, raised;
     Contour rim;
+};
+
+// Survey clearance of a native shore, dry beach and usable bank.
+inline constexpr int ShoreClearance=6;
+
+struct BankApproach {
+    Point a,b;
+    int from,to,length,slack=0;
+    // Two dry rows for the beach, two for the native mouth, two for
+    // the flat bank. The three-lane axis needs one spare row either side.
+    static constexpr int Apron=ShoreClearance,HalfWidth=2;
+    bool Overlaps(Point first,Point last,int margin) const;
 };
 
 struct WaterPlan {
@@ -92,6 +114,28 @@ struct WaterPlan {
     std::set<RimEdge> sharedEdges;
     std::set<RimEdge> SharedBanks(const MapDomain& map,std::span<const RegionGuide> relief,
         std::span<const std::size_t> absorbed={}) const;
+    // Original dry rims of divided waterfall islands. The ports cut
+    // each rim into a high bank and a low bank on the next revision.
+    std::vector<Contour> dropIslands;
+    std::vector<PrimaryIsland> primary;
+    StartPlan settlement;
+    std::vector<BankApproach> approaches;
+    void SurveyApproaches(const HeightField& map);
+    // Components are labelled from the directed dry faces at bridge
+    // planning. No ground is stamped, locked or painted by a reach test.
+    CurveRegionValues islandGroups;
+    bool independentCoasts=false;
+    int startArea=0;
+    std::vector<RegionSpan> GrowthRoom(const MapDomain& map) const;
+    // Which original mainland lies at either end of a proposed crossing?
+    bool ChangesIsland(std::span<const Point> line,int first,int last) const;
+    static constexpr int FullConnectivity=80;
+    bool AllowsLink(const MapDomain& map,Point a,Point b) const {
+        if (islandGroups.empty()) return true;
+        if (!map.Contains(a) || !map.Contains(b)) return false;
+        const auto x=islandGroups[map.Index(a)],y=islandGroups[map.Index(b)];
+        return x && x==y;
+    }
     std::vector<LakeIsland> islands;
     std::vector<IslandSurvey> islandSurvey;
     bool enforceDesignTargets=true;
@@ -109,6 +153,7 @@ struct WaterPlan {
     // their current common rim; neither bank has a native seat yet.
     std::vector<std::pair<std::size_t,std::size_t>> drops;
     std::vector<RimEdge> DropLine(std::size_t upper,std::size_t lower) const;
+    void CheckDropIslands(const MapDomain& map,std::span<const int> wet) const;
     std::vector<Contour> GuideArcs(std::vector<Contour> guides) const;
     std::vector<FixedSeam> BoundarySeams() const;
 };
@@ -138,6 +183,12 @@ struct TerrainPlan {
 std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace& space,
     std::set<std::size_t>* affected=nullptr);
 int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region);
+std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
+    int target,int allowance,std::uint32_t seed);
+WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int players,int area,
+    int connectivity,std::uint32_t seed);
+int StartingEnvelope(int area);
+std::pair<int,int> SizeForStarts(bool islands,int count,int area,int water,std::uint32_t seed);
 WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed);
 CurveRegionValues DescribeWaterOwners(const HeightField& ground,const WaterPlan& plan);
 bool WaterBodyConnected(const HeightField& map,const WaterBody& body);

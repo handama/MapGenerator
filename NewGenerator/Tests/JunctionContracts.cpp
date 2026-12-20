@@ -1040,7 +1040,12 @@ void CheckContact(const CliffRules& rules,bool river)
 void CheckRepairableIntervals(const PathIntervals& plan)
 {
     int spans=0,last=-1;
-    Require(plan.Piers().empty(),"an interior pier has no repair apron");
+    for (auto p : plan.Piers()) {
+        const auto cut=plan.Range(p);
+        Require(plan.At(p).form==PathRun::HighBridge && p-cut.first>=BridgeSpan::PierNear &&
+            cut.last-p>=BridgeSpan::PierNear && cut.last-cut.first>=BridgeSpan::MinimumPierLength,
+            "an interior pier cannot replace a repair apron");
+    }
     for (const auto& [station,run] : plan.Starts()) if (run.form==PathRun::HighBridge) {
         const auto cut=plan.Range(station);
         Require(cut.last-cut.first<=BridgeSpan::MaximumHighLength,"oversized internal free span");
@@ -1251,9 +1256,10 @@ void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
 {
     HeightField map(200,200);
     auto water=CrossMapRiver(map,direction,width);
-    const auto original=water.shores;
+    auto original=water.shores;
     water.openContacts=true;
     auto terrain=PlanWaterfalls(map,water,rules,100,nested ? 4 : 2);
+    original.insert(original.end(),water.dropIslands.begin(),water.dropIslands.end());
     const auto tiers=nested ? 2U : 1U;
     Require(water.drops.size()==tiers && terrain.size()==tiers+1 && water.regions.size()==tiers+1,
         "unbound waterfall lost a reach");
@@ -1261,9 +1267,12 @@ void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
     const auto cliffs=BindRegionGuides(map,water,raw,original);
     Require(water.junctions.empty() && water.junctionOwner.empty() && std::ranges::none_of(water.FixtureLocks(map),std::identity{}),
         "waterfall reserved before road fixtures");
+    std::size_t mouths=0;
     for (auto [upper,lower] : water.drops) {
         const auto edges=water.DropLine(upper,lower);
-        Require(edges.size()==std::size_t(width),"lost river divide");
+        const int gap=width-static_cast<int>(edges.size());
+        Require((!gap && width<14) || (width>=10 && gap>=3 && gap<=7),"lost or unsupported river divide");
+        mouths+=gap ? 2 : 1;
         for (auto edge : edges) {
             Require(edge.outward==direction && map.Level(edge.high)==map.Level(edge.Low())+4,
                 "river drop has no level change");
@@ -1273,9 +1282,9 @@ void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
         }
     }
     const auto final=BindBankContacts(map,water,terrain,rules,{}, {},original);
-    Require(water.drops.empty() && !water.openContacts && water.junctions.size()==tiers
+    Require(water.drops.empty() && !water.openContacts && water.junctions.size()==mouths
         && !std::ranges::none_of(water.FixtureLocks(map),std::identity{}) && !final.empty(),"missing late waterfall");
-    for (const auto& j : water.junctions) Require(j.shape->direction==direction && j.shape->width==width+2
+    for (const auto& j : water.junctions) Require(j.shape->direction==direction && j.shape->width>=4 && j.shape->width<=width+2
         && j.bindings.size()==6 && j.sources.size()==6,"unbound late waterfall socket");
     CheckBindings(map,water,terrain);
 }
@@ -1298,10 +1307,16 @@ void CheckDrop(const CliffRules& rules,int direction,int width,bool nested)
     Require(PlanWaterfalls(map,crossing,rules,100,seed).size()==1,"tributary across the cut");
     auto terraces=PlanWaterfalls(map,water,rules,100,seed);
     std::cout<<"direction "<<direction<<" width "<<width<<" tiers "<<water.junctions.size()<<std::endl;
-    Require(water.junctions.size()==(nested ? 2u : 1u),"wrong tier count");
-    for (std::size_t i=0; i<water.junctions.size(); ++i) {
-        const auto& structure=water.junctions[i];
-        Require(structure.shape->direction==direction && structure.shape->width==width+2,"wrong native shape");
+    Require(terraces.size()==(nested ? 3u : 2u),"wrong tier count");
+    for (std::size_t i=0; i+1<terraces.size(); ++i) {
+        int openings=0,wet=0;
+        for (const auto& joint : water.junctions) if (joint.datum==4*int(i)) {
+            Require(joint.shape->direction==direction && joint.shape->width>=4,"wrong native shape");
+            ++openings;
+            wet+=joint.shape->width-2;
+        }
+        Require((openings==1 && width<14 && wet==width) ||
+            (openings==2 && width>=10 && wet<=width-3 && wet>=width-7),"wrong upper/lower lip or median width");
         Require(terraces[i+1].parent==i && terraces[i+1].heightDifference==4,"incorrect nesting");
         Require(water.regions[i+1].level==4*int(i+1) && water.regions[i+1].system==1,"lost system");
     }
@@ -3488,7 +3503,10 @@ try {
     CheckTerraceBank(rules);
     for (bool shore : {false,true}) CheckInteriorTouch(shore);
     std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
-    for (int i=0; i<4; ++i) CheckOpenDrop(rules,i,6+2*i,i==2);
+    for (int i=0; i<4; ++i) {
+        CheckOpenDrop(rules,i,6+2*i,i==2);
+        CheckOpenDrop(rules,i,14,false);
+    }
     std::cout<<"PASS river divides before fixtures, late fall sockets in four directions and two tiers"<<std::endl;
     for (int d=0; d<4; ++d) for (bool above : {false,true}) CheckHeldBank(rules,d,above);
     std::cout<<"PASS late drop on a held bank, both reaches and four directions"<<std::endl;
@@ -3640,7 +3658,10 @@ try {
     std::cout<<"PASS connected river islands, both levels and axes, protected mouths and rejected cut"<<std::endl;
     CheckWaterSupport(rules);
     std::cout<<"PASS sea support, area accounting, isolated river, river cut and mouth"<<std::endl;
-    for (int i=0; i<4; ++i) CheckDrop(rules,i,6+2*i,i==2);
+    for (int i=0; i<4; ++i) {
+        CheckDrop(rules,i,6+2*i,i==2);
+        CheckDrop(rules,i,14,false);
+    }
     CheckContact(rules,true);
     CheckContact(rules,false);
     CheckSharedWaterAllowance(rules);

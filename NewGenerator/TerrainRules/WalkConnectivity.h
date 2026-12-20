@@ -68,6 +68,9 @@ public:
         std::vector<std::pair<int,std::size_t>> flats; // representative and size
     };
     Regions Components() const;
+    bool AllowsRemoval(std::span<const Point> sites) const;
+    bool TryRemove(std::span<const Point> sites);
+    bool TryBlock(Point at);
 
     enum class Status { Reached, Disconnected, Blocked, Limited };
     struct Trip {
@@ -123,15 +126,28 @@ public:
     std::size_t Refresh(const LocalWalkGraph& walk);
     bool Connected(Point first,Point last);
 
+    // Keep the reachable extent of a place, independently of a route or
+    // of the survival of any particular sample. Register before Refresh.
+    struct Population {
+        int component=-1, size=0;
+        Point witness{};
+    };
+    std::size_t Observe(std::span<const Point> sites);
+    std::vector<Population> DominantComponents();
+
 private:
     struct Sector {
         bool dirty=true,relink=true;
         std::vector<std::pair<int,LocalWalkGraph::Step>> exits;
         std::vector<std::pair<int,int>> joins;
+        struct Share { std::size_t area; Population local; };
+        std::vector<std::pair<std::size_t,int>> observed;
+        std::vector<Share> shares;
     };
     int extent_,side_,stride_;
     std::vector<int> local_,parent_;
     std::vector<Sector> sectors_;
+    std::size_t areaCount_=0;
     bool pending_=true;
     int SectorOf(Point at) const { return (at.y/side_)*stride_+at.x/side_; }
     template<class Read,class Visit>
@@ -167,6 +183,9 @@ private:
     const TerrainDraft& fixed_;
     std::vector<WaterBridgeRoute> bridgeRoutes_;
     std::vector<WalkRejection> bridgeIssuesAtStart_;
+    std::vector<Point> bankOrigins_;
+    std::vector<std::pair<std::size_t,std::size_t>> passages_;
+    std::size_t passageRejections_=0;
     std::size_t bridgeChecks_=0, bridgeRejections_=0;
 };
 }

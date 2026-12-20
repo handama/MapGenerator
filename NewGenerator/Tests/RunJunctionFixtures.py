@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 from VerifyCurveArchitecture import compiler_environment
 from VerifyDryCliffs import require, theater_tiles
-from VerifyJunctions import native_catalog, verify
+from VerifyJunctions import native_catalog, verify, verify_dividers
 from VerifyLakeIslands import verify_islands
 from VerifyBoundaryFill import edge_cells, edge_vertices, follows_path, verify_boundary_fill
 from VerifyWater import contours, table, connected
@@ -94,10 +94,13 @@ def main():
              '--connectivity', connectivity, '--terrain-wave', wave, '--slopes', slopes])
         run([sys.executable, '-B', root.parent / 'Tools/CheckTerrain.py', yrm, '--report', report])
         require(json.loads(report.read_text(encoding='utf-8'))['hard_errors'] == 0, 'YRM audit failed')
+        if name in ('tiers','tiers-lake'):
+            verify_dividers(directory, 2)
         if name == 'tiers-lake':
             ports = table(directory / 'junction-ports.tsv')
-            require(len([r for r in ports if int(r['width']) >= 4]) == 12 and len(ports) >= 18,
-                    'expected two falls and a pair of bank transitions beside the island')
+            require(len([r for r in ports if int(r['width']) >= 4]) == 24 and
+                    len([r for r in ports if int(r['width']) < 4]) >= 6,
+                    'expected four lips across two split falls and bank transitions beside the lake island')
             require(any(int(r['parent']) > 2 for r in table(directory / 'relief-regions.tsv')),
                     'lost the independent nested plateau')
             verify_islands(directory, ini, tiles, ['rim'])
@@ -109,7 +112,7 @@ def main():
             island(directory)
             verify_boundary_fill(directory, theater_tiles(ini, 'WaterSet')[8], theater_tiles(ini, 'BridgeSet'))
         else:
-            verify(directory, ini, read, {'fall': 2} if name == 'tiers' else {'transition': 4})
+            verify(directory, ini, read, {'fall': 4} if name == 'tiers' else {'transition': 4})
 
 
 if __name__ == '__main__':

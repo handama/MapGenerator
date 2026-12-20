@@ -289,6 +289,8 @@ struct ArcAccess {
 
 CurveConnection TerminalConnection(std::size_t id,const Contour& line,CliffPort port,bool first);
 class CurveArrangement;
+// The first trace includes both incident edges of one shared interval.
+bool OrderedGuideContact(std::span<const RimEdge> run,std::span<const RimEdge> other);
 struct TerminalFit;
 struct BorderEdit {
     const CurveArrangement& graph;
@@ -307,11 +309,15 @@ struct TerminalFit {
     // Each witness is a guide, not a reserved path or a selected tile.
     using Ends=std::tuple<std::size_t,RimEdge,RimEdge>;
     std::map<Ends,std::vector<RimEdge>> routes;
-    std::size_t intersections=0;
+    std::size_t intersections=0,ordered=0;
     // A measured connection between declared contacts takes
     // precedence over the envelope of a still mobile junction.
     auto Rank(bool crowded=false) const {
-        return std::tuple{unreachable,intersections,separated,crowded,length+reverse,reverse,offset};
+        // A lane order certifies a complete projection only when every
+        // contact has one. A remaining crossing forces an exchange and
+        // can invalidate any local two-strand ordering in that projection.
+        const auto uncertified=intersections==ordered ? 0 : intersections;
+        return std::tuple{unreachable,uncertified,separated,crowded,length+reverse,reverse,ordered,offset};
     }
 };
 std::optional<TerminalFit> MeasureTerminals(const MapDomain& domain,std::span<const Contour> guides,

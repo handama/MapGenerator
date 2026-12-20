@@ -274,13 +274,35 @@ def wet_head_frames(directory, owners, paved):
         if row['kind'] == 'bridge' and p in heads:
             declarations[p, row['source'], row['part']][row['role']] = row
     frames = set()
-    for (p, _, _), roles in declarations.items():
-        wall = roles.get('wall-left')
-        if not wall or wall['water'] != '1' or not {'body', 'top', 'face'} <= roles.keys():
+    water = {point(r): int(r['level']) for r in table(directory / 'paved-water.tsv')}
+    for (p, source, part), roles in declarations.items():
+        if not {'body', 'top'} <= roles.keys() or stamps.get(p) != paved[p] or int(roles['top']['level']) != paved[p][2]:
             continue
-        owner, datum = heads[p], int(wall['level'])
-        if ((owner['contour'], owner['tile'], datum) in confirmed and stamps.get(p) == paved[p]
-                and int(roles['face']['level']) == datum and int(roles['top']['level']) == paved[p][2]):
+        owner = heads[p]
+        if (int(owner['tile']), int(owner['subTile'])) != paved[p][:2]:
+            continue
+        wall = roles.get('wall-left')
+        if wall and wall['water'] == '1' and 'face' in roles:
+            datum = int(wall['level'])
+            if int(roles['face']['level']) != datum:
+                continue
+        elif p in water:
+            # The outer row of an abutment can extend under the flat
+            # deck beyond the actual cliff face. No elevation override
+            # is allowed here. Its TMP must stand on the solved water.
+            datum = paved[p][2]
+            # One wing cell on each side belongs to the abutment,
+            # immediately adjacent to a lane of that same bridge part.
+            near = [declarations.get(((p[0]+dx,p[1]+dy),source,part),{})
+                    for dx,dy in ((0,0),(0,1),(0,-1),(1,0),(-1,0))]
+            if (water[p] != datum
+                    or not any('deck' in r and int(r['deck']['level']) == datum + 4 for r in near)
+                    or not any('wall-left' in r and r['wall-left']['water'] == '1' and
+                               int(r['wall-left']['level']) == datum for r in near)):
+                continue
+        else:
+            continue
+        if (owner['contour'], owner['tile'], datum) in confirmed:
             frames.add((p, datum))
     return frames
 
@@ -350,6 +372,8 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None):
 
             require(pieces('native-path.tsv') == pieces('readback-path.tsv'),
                     f'{directory}: road pieces changed on readback')
+    from VerifyFinishing import final_surface
+    final = final_surface(directory,final)
     require(len(paved) == height * (2 * width - 1)
             and all(abs(x - y) < width and width < x + y <= width + 2 * height for x, y in paved)
             and all(published.get(at) == cell[:3] for at, cell in final.items()),
