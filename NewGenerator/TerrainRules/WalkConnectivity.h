@@ -127,14 +127,20 @@ public:
     std::size_t Refresh(const MapDomain& map,std::span<const int> regions,const std::vector<bool>& occupied);
     std::size_t Refresh(const LocalWalkGraph& walk);
     bool Connected(Point first,Point last);
+    // Explain a rejected walk before undoing it. Only the changed contacts
+    // and the component labels incident to them are needed.
+    std::vector<Point> LostContacts(const LocalWalkGraph& graph,const std::map<Point,int>& previous,
+        Point first,Point last);
 
     // Keep the reachable extent of a place, independently of a route or
     // of the survival of any particular sample. Register before Refresh.
     struct Population {
         int component=-1, size=0;
         Point witness{};
+        int runnerUp=0;
+        Point other{};
     };
-    std::size_t Observe(std::span<const Point> sites);
+    std::size_t Observe(std::span<const Point> sites,int floor=MapDomain::Outside);
     std::vector<Population> DominantComponents();
 
 private:
@@ -143,7 +149,8 @@ private:
         std::vector<std::pair<int,LocalWalkGraph::Step>> exits;
         std::vector<std::pair<int,int>> joins;
         struct Share { std::size_t area; Population local; };
-        std::vector<std::pair<std::size_t,int>> observed;
+        struct Site { std::size_t area; int index,floor; };
+        std::vector<Site> observed;
         std::vector<Share> shares;
     };
     int extent_,side_,stride_;
@@ -151,6 +158,7 @@ private:
     std::vector<Sector> sectors_;
     std::size_t areaCount_=0;
     bool pending_=true;
+    int Component(int index);
     int SectorOf(Point at) const { return (at.y/side_)*stride_+at.x/side_; }
     template<class Read,class Visit>
     std::size_t Update(const MapDomain& map,Read read,Visit visit);
@@ -173,9 +181,13 @@ public:
         std::span<const RampPlacement> ramps,
         std::span<const WaterBridgePlacement> bridges={});
     bool Active() const;
+    // A proposal for the free guide only. No cell is claimed or reserved.
+    std::span<const Point> ApproachRoom(Point landing) const;
+    std::span<const Point> Entrances() const;
     static int FrameLevel(const CliffFrame& frame,int datum) { return LocalWalkGraph::FrameLevel(frame,datum); }
     void AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const;
-    std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous);
+    std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous,
+        std::vector<Point>* cut=nullptr);
     void Undo(const Changes& previous);
     void Report(std::ostream& output) const;
 
@@ -185,7 +197,9 @@ private:
     const TerrainDraft& fixed_;
     std::vector<WaterBridgeRoute> bridgeRoutes_;
     std::vector<WalkRejection> bridgeIssuesAtStart_;
-    std::vector<Point> bankOrigins_;
+    struct Origin { Point center; int floor; std::vector<Point> deepest; };
+    std::vector<Origin> origins_;
+    std::map<Point,std::vector<Point>> approachRoom_;
     std::vector<std::pair<std::size_t,std::size_t>> passages_;
     std::size_t passageRejections_=0;
     std::size_t bridgeChecks_=0, bridgeRejections_=0;

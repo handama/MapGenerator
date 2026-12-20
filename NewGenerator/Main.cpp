@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -57,6 +58,10 @@ int Bounded(const std::wstring& value, unsigned maximum, const char* error)
 
 void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
 {
+    // An explicit density drives both cliff openings and ordinary slopes.
+    // A separate --hills value remains an order-independent override.
+    std::optional<int> relief;
+    bool slopesSpecified=false;
     // The GUI forwards all settings. Preview options are applied by its
     // renderer after export, and other terrain stages are still independent.
     constexpr std::array<std::wstring_view,3> ignoredFlags{
@@ -145,8 +150,11 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
         else if (option==L"--water") settings.water=Bounded(value,100,"water must be in the range 0 to 100");
         else if (option==L"--terrain-wave") settings.wave=Bounded(value,100,"terrain wave must be in the range 0 to 100");
         else if (option==L"--connectivity") settings.connectivity=Bounded(value,100,"connectivity must be in the range 0 to 100");
-        else if (option==L"--slopes") settings.slopes=Bounded(value,100,"slopes must be in the range 0 to 100");
-        else if (option==L"--hills") settings.hills=Bounded(value,100,"hills must be in the range 0 to 100");
+        else if (option==L"--slopes") {
+            settings.slopes=Bounded(value,100,"slopes must be in the range 0 to 100");
+            slopesSpecified=true;
+        }
+        else if (option==L"--hills") relief=Bounded(value,100,"hills must be in the range 0 to 100");
         else if (option==L"--seed" || option==L"--user-seed") settings.seed=Number(value);
         else if (std::ranges::find(ignoredValues,option)==ignoredValues.end()) {
             std::string message="unknown option ";
@@ -154,6 +162,8 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
             throw std::runtime_error(message);
         }
     }
+    // Do not reshape a supplied terrain fixture implicitly.
+    settings.hills=relief.value_or(slopesSpecified && settings.heights.empty() ? settings.slopes : 0);
 }
 
 bool IsFile(const fs::path& path)
@@ -223,7 +233,7 @@ void Help()
               << "  [--ore 0..100|low|medium|high|max --tech 0|1]\n"
               << "  [--symmetry]  seeded mirror or half-turn for two sides, rotation for three or more\n"
               << "  [--players 0..8 --start-area 400]  equal connected flat starts (minimum 36 cells)\n"
-              << "  [--hills 0..100]  ordinary relief with graded roads, disabled by default\n"
+              << "  [--hills 0..100]  override ordinary relief (uses explicit --slopes on generated terrain, otherwise 0)\n"
               << "  [--stages <directory>] [--heightfield <width height, then x y level records>]\n"
               << "  [--highway-demand <file> | --trail-demand <file> | --access-demand <file>] (x y inward level per terminal)\n"
               << "  [--ramp-moves <file with original inlet-x inlet-y dx dy records>]\n"
@@ -781,6 +791,10 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     auto terrain=StageKeyTerrain(ground,plan.ramps,bridges,water.junctions,hasPathFixtures ? &*path : nullptr,pathBridges.heads,0,pathBridges.piers);
     const auto decks=StageGroundBridges(pathBridges,ground,terrain.overhead,terrain.viewCeiling,settings.stages);
     terrain.crossings=ground.fixtures.All().crossings;
+    if (settings.connectivity>50) for (const auto& ramp : plan.ramps) if (RampWalkLength(ground,ramp)) {
+        terrain.walkEntrances.push_back(ramp.origin+ramp.shape->upperLanding);
+        terrain.walkEntrances.push_back(ramp.origin+ramp.shape->lowerLanding);
+    }
     if (water.primary.empty() && settings.connectivity>50 && !water.regions.empty())
         terrain.walkInteriors=BankNetwork::Survey(ground,water,[&](Point p){
             return ReadBoundaryCell(ground,wet,p);
@@ -1038,7 +1052,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         stage="grade-surface";
         if (snapshots) SaveMapState(settings.stages/"before-hills.state",ground,mapCells);
         relief.CommitRelief(ground,rules,terrain,paving,path ? &*path : nullptr,pathBridges,
-            space,huts,mapCells,walkable,settings.stages);
+            space,huts,world.owner,mapCells,walkable,settings.stages);
         if (snapshots) SaveMapState(settings.stages/"hills.state",ground,mapCells);
         record(stage);
     }
@@ -1073,7 +1087,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (snapshots) SaveMapState(settings.stages/"bridge-condition.state",ground,mapCells);
     record(stage,pathBridges.spans.empty() ? "skipped" : "done");
     stage="lighting";
-    world.SetLighting(settings.play);
+    const auto timeOfDay=world.SetLighting(settings.play);
     record(stage);
     stage="finish-surface";
     world.FinishSurface();
@@ -1116,7 +1130,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     const bool guiProtocol=settings.progress || !settings.label.empty();
     if (guiProtocol) std::cout << "OUT " << Utf8(fs::absolute(settings.out)) << '\n';
     progress(100);
-    if (guiProtocol) std::cout<<"RESULT ok terrain="<<LayoutName(settings.land)<<' ';
+    if (guiProtocol) std::cout<<"RESULT ok terrain="<<LayoutName(settings.land)<<" time="<<timeOfDay<<' ';
     else std::cout<<"ok ";
     if (ground.symmetry.Enabled())
         std::cout<<"symmetry="<<ground.symmetry.Name()<<" order="<<ground.symmetry.order<<' ';

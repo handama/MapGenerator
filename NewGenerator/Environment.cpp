@@ -61,16 +61,25 @@ void PlayableMap::DressSurface(const PlayOptions& options)
             if (d<mineral[j]) { mineral[j]=d; kind[j]=field.gems ? 2 : 1; }
         }
     }
+    // A start reserves a buildable surface, not its paint. Use the same
+    // patches on both sides of a plot edge. Check the entire transition
+    // family now, before the single final LAT pass chooses the actual mask.
+    const auto canPaint=[&](std::size_t i,Cover type) {
+        const auto& style=rules.Style(type);
+        return style.Active() && (owner[i]<0 || style.buildable);
+    };
     Each([&](Point p,std::size_t i) {
         const auto& c=cells[i];
         material[i]=rules.MaterialOf(c.tile);
-        if (gradedFrames[i] || c.tile || c.slope || owner[i]>=0 || walkable[i]!=c.elevation || (occupied[i] && mineral[i])) return;
+        if (c.tile || c.slope || walkable[i]!=c.elevation ||
+            (occupied[i] && owner[i]<0 && mineral[i])) return;
         const auto key=seed^0xa78e5u;
         if (mineral[i]<=4 && Noise(p,5,key)+Noise(p,4,key^0x59e13u)/3+Noise(p,15,key^0xa5077u)/2+
             2*(density-50)>=14*mineral[i]) {
             const int cutoff=kind[i]==1 ? 128-2*std::max(0,wet-50) : -129+2*std::max(0,50-wet);
-            material[i]=Noise(p,9,key^0x37d2u)>cutoff ? Cover::Dark :
+            const auto type=Noise(p,9,key^0x37d2u)>cutoff ? Cover::Dark :
                 Noise(p,11,key^0x9b13u)<0 ? Cover::Beach : Cover::Gravel;
+            if (canPaint(i,type)) material[i]=type;
             return;
         }
         if (c.overlay!=255) return;
@@ -88,7 +97,7 @@ void PlayableMap::DressSurface(const PlayOptions& options)
         if (material[i]!=Cover::Clear) continue;
         const auto roll=int(CoordinateHash(p.x,p.y,salt^0xa7109u)%100);
         const auto type=roll<dark ? Cover::Dark : roll<dark+gravel ? Cover::Gravel : Cover::Beach;
-        if (!rules.Style(type).Active()) continue;
+        if (!canPaint(i,type)) continue;
         const double extent=std::pow(10.,CoordinateHash(p.x,p.y,salt^0xb106u)*Unit);
         int count=std::max(1,int(std::lround(scale*(.55+.012*shares[int(type)])*9*extent)));
         using Entry=std::pair<double,Point>;
@@ -104,7 +113,8 @@ void PlayableMap::DressSurface(const PlayOptions& options)
                 const auto q=at+d;
                 if (!domain.Contains(q)) continue;
                 const auto j=domain.Index(q);
-                if (seen[j]==stamp || !open[j] || material[j]!=Cover::Clear || cells[j].elevation!=cells[i].elevation) continue;
+                if (seen[j]==stamp || !open[j] || material[j]!=Cover::Clear ||
+                    cells[j].elevation!=cells[i].elevation || !canPaint(j,type)) continue;
                 seen[j]=stamp;
                 const auto delta=q-p;
                 pending.emplace(std::hypot(delta.x,delta.y)+Noise(q,4,salt^order)/36.,q);
@@ -125,7 +135,7 @@ void PlayableMap::DressSurface(const PlayOptions& options)
             if (!domain.Contains(q)) continue;
             const auto j=domain.Index(q);
             const auto& c=cells[j];
-            if ((!open[j] && !(base && owner[j]>=0)) || c.tile || c.overlay!=255 || c.slope ||
+            if ((!open[j] && !(base && owner[j]>=0)) || !canPaint(j,Cover::Pavement) || c.tile || c.overlay!=255 || c.slope ||
                 c.elevation!=cells[domain.Index(p)].elevation || walkable[j]<0) continue;
             const int dx=x-std::clamp(x,0,width-1),dy=y-std::clamp(y,0,height-1);
             const double a=(u*dx+v*dy)/reach,b=(u*dy-v*dx)/spread;
@@ -332,7 +342,7 @@ void PlayableMap::CheckRegionalAccess(std::span<const std::uint8_t> slopes) cons
 
 namespace NewGenerator
 {
-void PlayableMap::SetLighting(const PlayOptions& options)
+std::string_view PlayableMap::SetLighting(const PlayOptions& options)
 {
     objects.houses=options.houses;
     // The standalone interface has one seed. Derive an independent 16-bit
@@ -358,5 +368,6 @@ void PlayableMap::SetLighting(const PlayOptions& options)
     auto log=Trace(stages,"lighting.tsv","time\tseed\tstream\tred\tgreen\tblue\tambient\tlevel");
     log<<times[day]<<'\t'<<seed<<'\t'<<roll<<'\t'<<values.at("Red")<<'\t'<<values.at("Green")
         <<'\t'<<values.at("Blue")<<'\t'<<values.at("Ambient")<<'\t'<<values.at("Level")<<'\n';
+    return times[day];
 }
 }

@@ -574,8 +574,10 @@ def verify(d, ini, tiles, artifact, *, joined=False):
             plots[a].update((x,j) for j in range(y,y+length))
     streets = ("PavedRoads","PavedRoadEnds","DirtRoadJunction","DirtRoadStraight","DirtRoadCurve")
     roads = {i:name for name in streets for i in theater_tiles(ini,name)}
-    pavement = {0,*theater_tiles(ini,"PaveTile"),*theater_tiles(ini,"ClearToPaveLat")}
-    read = native_catalog(ini,tiles,("WaterSet",*streets))
+    paints = tuple(name for t in ("Rough","Sand","Green","Pave")
+                   for name in (t+"Tile","ClearTo"+t+"Lat"))
+    cover = {i for name in paints for i in theater_tiles(ini,name)}
+    read = native_catalog(ini,tiles,("WaterSet",*streets,*paints))
     road_plots = Counter()
     claimed = set()
     for r in bases:
@@ -591,7 +593,13 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         for q in area:
             tile,sub,z = structural[q][:3]
             if not tile:
-                require(actual[q][0] in pavement, f"unbuildable starting surface {a} at {q}")
+                image,frame,after_z = actual[q]
+                require(after_z==z and not frame and (not image or image in cover),
+                        f"foreign ground in starting surface {a} at {q}")
+                if image:
+                    dz,land,slope = read(image)[1][frame]
+                    require(not dz and not slope and land in (0,11,12,13,14),
+                            f"unbuildable starting surface {a} at {q}")
                 continue
             require(tile in roads and actual[q] == (tile,sub,z) and q not in overlays and q not in objects,
                     f"changed or obstructed street in starting area {a} at {q}")

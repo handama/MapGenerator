@@ -200,7 +200,68 @@ python -B -X utf8 NewGenerator/Tests/VerifyPathEnds.py --ini '相关INI/temperat
 
 ## 普通坡面与通行
 
-`--hills` 取 0 至 100，默认 0。它控制连续地表的起伏，和原来的悬崖坡口参数 `--slopes` 分开。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
+GUI 的「斜坡」对应 `--slopes`。生成地形时显式传入此值，会同时设置普通起伏与悬崖坡型偏好。`--hills 0..100` 单独指定普通起伏，优先级与参数顺序无关。例如 `--slopes 80 --hills 0` 保留崖间坡口，关闭普通起伏。直接使用 CLI 时，两项均省略或导入 `--heightfield` 且未指定 `--hills`，普通起伏保持关闭。
+
+`--terrain-wave` 调整岸崖平面走势和可变坡口的内部形状。对称图按同一规则处理，实际岸崖和固定端口仍受净空、原弧顺序与通行约束。地形覆盖有效菱形地图，允许延伸到 `LocalSize` 外。步行和桥路可达只使用按实际角高投影后仍在 `LocalSize` 内的单元。起伏参数不等于地图上坡格的面积百分比。
+
+出生区保留同高可建面积及 6×6 核心。平地道路、可建造的碎石、沙地、草地和铺地都可计入。普通坡面沿地面共享顶点向基地边缘逐步减弱。只锁定必要的平面，涂层在 `surface-cover` 阶段统一处理，`finish-surface` 再生成 LAT。
+
+### 波动、坡面和出生区的对照
+
+在新的输出目录运行下列温和样本。前三图只改 `--terrain-wave`，第四图用 `--hills 0` 关闭普通坡面。核对同一份引导线、入口和高地计划，比较实铺的弯段、坡格、可建涂层与实际步行距离。这里的单调性检查只用于回放这组输入。低密度下个别路类可能全程保持平坦。第五张用另一组原始参数（斜坡 98）同时检查小路与公路的真实变高和负例。
+
+```powershell
+$cli = './Release/NewGenerator/Win32/Release/NewGeneratorCli.exe'
+$ini = '相关INI/temperatmd.ini'
+$tiles = '../Release/MapGenerator-master/Tile资源/温和'
+$base = 'Release/ReliefControls'
+$common = @('--ini', $ini, '--tiles', $tiles, '--user-seed', '4083826654',
+  '--width', '200', '--height', '200', '--land', 'inland', '--theater', 'temperate',
+  '--water', '15', '--cliffs', '100', '--connectivity', '100', '--veg', '83', '--ore', '97',
+  '--slopes', '11', '--roads', '100', '--highways', '50', '--surface-density', '53',
+  '--wetness', '77', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry')
+foreach ($case in '0', '50', '100', 'flat') {
+  $dir = New-Item -ItemType Directory -Path "$base/$case" -ErrorAction Stop
+  $variation = @('--terrain-wave', $case)
+  if ($case -eq 'flat') { $variation = @('--terrain-wave', '100', '--hills', '0') }
+  & $cli @common @variation --out "$dir/map.yrm" --stages "$dir/stages"
+  if ($LASTEXITCODE -ne 0) { throw "Generation failed for $case" }
+}
+python -B -X utf8 NewGenerator/Tests/VerifyReliefControls.py --ini $ini --tiles $tiles --density 11 `
+  "$base/0" "$base/50" "$base/100" "$base/flat"
+$rise = New-Item -ItemType Directory -Path "$base/road-grades" -ErrorAction Stop
+& $cli --ini $ini --tiles $tiles --user-seed 3548077443 --width 200 --height 200 --land inland `
+  --theater temperate --water 1 --cliffs 100 --connectivity 100 --veg 22 --ore 85 --slopes 98 `
+  --roads 100 --highways 93 --surface-density 16 --wetness 38 --terrain-wave 100 --tech 1 `
+  --players 8 --start-area 800 --symmetry --out "$rise/map.yrm" --stages "$rise/stages"
+if ($LASTEXITCODE -ne 0) { throw "Road grade generation failed" }
+python -B -X utf8 NewGenerator/Tests/VerifyOrdinarySurface.py --ini $ini --tiles $tiles `
+  --negative --require trail --require highway "$rise/stages"
+```
+
+### 坡口接回的原参数复现
+
+下面的温和样本曾在 24 号线遇到一条可接片但会截断进路的链。用原参数核对 `solve-contours` 的局部记录及整张图的实走关系。不要把命中特定坐标、出现过一次回撤或耗尽特定数量的节点当成成功条件。若更新算法直接找到了合法链，分隔点记录也可以为空。
+
+```powershell
+$d = New-Item -ItemType Directory -Path 'Release/PassageControl' -ErrorAction Stop
+$ini = '相关INI/temperatmd.ini'
+$tiles = '../Release/MapGenerator-master/Tile资源/温和'
+& ./Release/NewGenerator/Win32/Release/NewGeneratorCli.exe --ini $ini --tiles $tiles `
+  --user-seed 1742571352 --width 200 --height 200 --land inland --theater temperate `
+  --water 15 --cliffs 100 --connectivity 100 --veg 36 --ore 79 --slopes 98 `
+  --roads 100 --highways 6 --surface-density 89 --wetness 4 --terrain-wave 100 --tech 1 `
+  --players 8 --start-area 800 --symmetry --out "$d/map.yrm" --stages "$d/stages"
+if ($LASTEXITCODE -ne 0) { throw "Passage control failed" }
+Import-Csv -LiteralPath "$d/stages/native-passage-cuts.tsv" -Delimiter "`t"
+python -B -X utf8 NewGenerator/Tests/VerifyAccessContinuity.py --ini $ini --tiles $tiles --main-floors "$d"
+```
+
+`--main-floors` 用在预期各主要崖间关系全部连通的样本。独立重建规划时的同高区域与装饰前的实铺步行图，对每对目标核对原区域内保留下来的主体能否互达。保留面积最大的两部分并列时报告歧义。再逐区核对主体在最终 YRM 中确有保留下来的地面，且每对目标的两侧仍然互达。无主要崖间关系的布局可不产生调查文件，已有通行记录时缺文件仍报错。默认检查继续独立核对从结构地形到发布 YRM 的连通变化，另报被占用或变动的采样点。
+
+`VerifyStrategicSymmetry.py` 包含相邻垂直桥头和反向岸线对照。`VerifySymmetry.py` 按实铺坡口弧和沿桥轴的首个有向交岸点排序，检查各通路的配对关系。`VerifyPassageRoles.py` 在同一组接口上继续核对断桥后的玩家分区。
+
+### 无悬崖的普通坡面
 
 以下温和样本关闭水和悬崖，只留下普通坡面、小路与公路。输出和阶段放在同一新目录，便于核对最终 YRM。
 
@@ -299,7 +360,7 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 `planned-ramps.txt` 保存偏移和踏面塑形前选中的坡位与原弧区间。规划阶段把偏移后的实际端口接回所属弧段，并在接受新踏面时同步更新分区曲线和派生标高。`confirmed-ramps.txt` 的区间索引指向 `confirmed-contours.txt` 中已回接的固定段，两端与登记原生坡翼的端口一致。
 
-`relief-regions.tsv` 保存曲线定型前各台地的实际图内面积、父区域及合并来源数。`water-regions.tsv` 的 `contains-lake` 表示水域包含湖盆，带中线的水域可同时含湖盆和支流。`water-regions.tsv` 的 `lake-mouths` 记录主河在湖内的终点。`river-branches.tsv` 继续记录支流汇入点和沿程。偏移回归在确认曲线上核对接线范围，在 `paving-draft-contours.txt` 和 `paving-draft-ramps.txt` 对账受保护的固定段，再用 YRM 回读验证实际端口和通行。`native-curve-timings.tsv` 分条记录各曲线的实际耗时和结果。
+`relief-regions.tsv` 保存曲线定型前各台地的实际图内面积、父区域及合并来源数。`water-regions.tsv` 的 `contains-lake` 表示水域包含湖盆，带中线的水域可同时含湖盆和支流。`water-regions.tsv` 的 `lake-mouths` 记录主河在湖内的终点。`river-branches.tsv` 继续记录支流汇入点和沿程。偏移回归在确认曲线上核对接线范围，在 `paving-draft-contours.txt` 和 `paving-draft-ramps.txt` 对账受保护的固定段，再用 YRM 回读验证实际端口和通行。`native-curve-timings.tsv` 分条记录各曲线的实际耗时和结果。`native-passage-cuts.tsv` 列出接片阶段实际截断步行联系的成组接触格、窗口端口、扩展次数及窗口结果。`entry-cut` 和 `unresolved` 均为局部窗口结果，可继续通过相邻弧的已有回撤处理。[冲突解释与回撤方向](../docs/独立地图生成器流程手册.md#已经接上但会断路的窗口)
 
 `WaterBridge` 在 `plan-water-bridges` 中规划。候选取河道原本的窄处，露水宽度扣除两侧岸片的湿侧后最多一格。连通性决定候选采样比例。过桥走五格，同一对落脚点在 `LocalSize` 内须节省超过 15 格，或原本无法互达。桥体用两个绑定的岸线区间和四个真实端口接入，原生选片与波动统一在 `solve-contours` 执行。陆侧两个窄端按普通砂滩的宽度规则铺一层或两层 `GreenTile`。`water-bridge-sites.tsv` 记录通过几何接线和通行检查的桥位，`confirmed-water-bridges.tsv` 与 `water-bridges.tsv` 分别记录确认和实铺的两岸区间。
 

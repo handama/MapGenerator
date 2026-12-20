@@ -490,6 +490,9 @@ namespace MapGeneratorGui
                 outcome.Succeeded = true;
                 outcome.Status = "完成";
                 outcome.Terrain = Value(line, "terrain=");
+                var time = Value(line, " time=");
+                if (time.Length > 0)
+                    outcome.TimeOfDay = time;
                 outcome.SymmetryTransform = Value(line, "symmetry=");
                 int.TryParse(Value(line, "order="), out outcome.SymmetryOrder);
                 int.TryParse(Value(line, "width="), out outcome.MapWidth);

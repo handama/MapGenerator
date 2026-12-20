@@ -1,5 +1,6 @@
 #include "GroundBridge.h"
 #include "TerrainRules/AccessGroups.h"
+#include "TerrainRules/InteriorConnectivity.h"
 #include "ContourSolver.h"
 
 #include <algorithm>
@@ -120,10 +121,16 @@ static void CheckWalkRegions()
             int largest=0;
             for (auto p : area) if (const auto component=linked.label[map.Index(p)])
                 largest=std::max(largest,++sizes[component]);
-            const auto [label,count,witness]=live[id];
-            if (count!=largest || (label>=0)!=(largest>0) ||
+            std::vector<int> ranked;
+            for (auto [component,count] : sizes) ranked.push_back(count);
+            std::ranges::sort(ranked,std::greater<>{});
+            const auto [label,count,witness,second,other]=live[id];
+            if (count!=largest || second!=(ranked.size()>1 ? ranked[1] : 0) || (label>=0)!=(largest>0) ||
                 (count && (std::ranges::find(area,witness)==area.end() ||
-                    sizes[linked.label[map.Index(witness)]]!=largest)))
+                    sizes[linked.label[map.Index(witness)]]!=largest)) ||
+                (second && (std::ranges::find(area,other)==area.end() ||
+                    linked.label[map.Index(witness)]==linked.label[map.Index(other)] ||
+                    sizes[linked.label[map.Index(other)]]!=second)))
                 throw std::runtime_error("incremental bank size disagrees with flood");
         }
         for (auto p : samples) for (auto q : samples) {
@@ -166,6 +173,183 @@ static void CheckBankContinuity()
     std::cout<<"PASS covered witness, detached majority, erased bank and reopened seam\n";
 }
 
+static void CheckAccessInteriors()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    const CurveRegionValues dry;
+    const Point center{40,50},peer{60,50};
+    // Both fixed landings are on the same side of the proposed wall.
+    // The other half of the floor still needs a way back to either.
+    fixed.walkEntrances={{41,50},{43,50}};
+    WalkConnectivity walk(map,dry,fixed,{});
+    WalkConnectivity::Changes previous,rejected,ring,wall;
+    if (!walk.Active() || walk.Accept({{center,MapDomain::Outside}},previous))
+        throw std::runtime_error("a moving edge must be allowed to cover an access sample");
+    walk.Undo(previous);
+    previous.clear();
+    for (auto step : Direction) ring[peer+step]=MapDomain::Outside;
+    if (walk.Accept(ring,previous))
+        throw std::runtime_error("an isolated fringe cell was treated as a floor");
+    walk.Undo(previous);
+    previous.clear();
+    for (int y=0; y<map.Extent(); ++y) if (map.Contains({50,y}) && y!=54)
+        wall[{50,y}]=MapDomain::Outside;
+    if (walk.Accept(wall,previous) || !walk.Accept({{{50,54},4}},rejected) || !rejected.empty())
+        throw std::runtime_error("access must use an open alternative and reject its final cut");
+    walk.Undo(previous);
+    // Applying a different floor over the original sites cannot inherit
+    // their identity, even when the replacement itself is connected.
+    WalkRegions regions(map);
+    std::vector<int> level(map.Extent()*map.Extent(),4);
+    std::vector<bool> occupied(level.size());
+    std::array sites{center,peer};
+    regions.Observe(sites,0);
+    regions.Refresh(map,level,occupied);
+    if (regions.DominantComponents()[0].size)
+        throw std::runtime_error("a displaced shelf was counted as the original floor");
+    std::cout<<"PASS movable floor, isolated fringe, split interior, open bypass, withdrawal and level identity\n";
+}
+
+static void CheckMainFloorCuts()
+{
+    // All connected shapes in a 4 x 3 window. Compare each reported
+    // separator with independent floods after deleting just that cell.
+    MapDomain map(12,12);
+    const auto index=[&](int i){ return map.Index({10+i%4,10+i/4}); };
+    const auto pieces=[](unsigned sites,int minimum) {
+        int count=0;
+        while (sites) {
+            unsigned part=sites & (0u-sites),previous=0;
+            while (previous!=part) {
+                previous=part;
+                part|=sites & ((part>>4) | (part<<4) | ((part&0x777)<<1) | ((part&0xeee)>>1));
+            }
+            sites&=~part;
+            count+=std::popcount(part)>=minimum;
+        }
+        return count;
+    };
+    int checks=0;
+    std::vector<int> labels(map.Extent()*map.Extent(),-1);
+    for (unsigned sites=1;sites<4096;++sites) {
+        if (pieces(sites,1)!=1) continue;
+        const std::array sizes{std::popcount(sites)};
+        for (int i=0;i<12;++i) labels[index(i)]=sites&(1u<<i) ? 0 : -1;
+        for (int minimum : {1,2,3}) {
+            auto cuts=MainFloorCuts(map,labels,sizes,minimum);
+            for (int i=0;i<12;++i) {
+                if (cuts[index(i)]!=(pieces(sites&~(1u<<i),minimum)>=2))
+                    throw std::runtime_error("playable cut disagrees with cell removal");
+                ++checks;
+            }
+        }
+    }
+    std::cout<<"PASS "<<checks<<" playable cuts against independent cell removals\n";
+}
+
+static void CheckPeripheralFloor()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkEntrances={{41,50},{43,50}};
+    WalkConnectivity walk(map,{},fixed,{});
+    // A substantial side of the platform can lie outside its deepest
+    // band, with both access points and all deep witnesses on the other side.
+    WalkConnectivity::Changes walls,previous,rejected;
+    const Point door{59,50};
+    for (int y=45;y<=55;++y) for (int x=59;x<=69;++x)
+        if ((x==59 || x==69 || y==45 || y==55) && Point{x,y}!=door)
+            walls[{x,y}]=MapDomain::Outside;
+    if (walk.Accept(walls,previous)) throw std::runtime_error("connected side of a floor refused");
+    std::vector<Point> cut;
+    if (!walk.Accept({{door,MapDomain::Outside}},rejected,&cut) || !rejected.empty() ||
+        cut!=std::vector<Point>{door})
+        throw std::runtime_error("lost the side of a floor outside its deepest band");
+    walk.Undo(previous);
+    if (walk.Accept({{door,MapDomain::Outside}},rejected))
+        throw std::runtime_error("a former contact was pinned after the walls were withdrawn");
+    std::cout<<"PASS peripheral floor, last contact and withdrawal\n";
+}
+
+static void CheckNarrowApproach()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.cells.resize(fixed.keyFrames.size());
+    // Isolate a floor that has room for a cardinal approach. Its
+    // missing diagonal corner should be offered, without pinning it.
+    constexpr int width=2*CliffPortApproach-1;
+    constexpr int length=MinimumConnectedRegionArea/width+width;
+    const Point corner{41,48},landing=corner+Point{0,width/2};
+    for (int y=-1;y<=width;++y) for (int x=-1;x<=length;++x) {
+        if (x>=0 && x<length && y>=0 && y<width && (x || y)) continue;
+        const auto i=map.Index(corner+Point{x,y});
+        fixed.keyFrames[i]=true;
+        fixed.cells[i].elevation=4;
+    }
+    fixed.walkEntrances.push_back(landing);
+    WalkConnectivity walk(map,{},fixed,{});
+    const auto envelope=walk.ApproachRoom(landing);
+    if (!walk.Active() || std::ranges::find(envelope,corner)==envelope.end())
+        throw std::runtime_error("missing diagonal clearance at a narrow landing");
+    WalkConnectivity::Changes previous,cut;
+    for (int y=0;y<width;++y) if (y!=width/2)
+        cut[corner+Point{length/2,y}]=MapDomain::Outside;
+    if (walk.Accept(cut,previous))
+        throw std::runtime_error("an open passage through the envelope must suffice");
+    WalkConnectivity::Changes rejected;
+    if (!walk.Accept({{corner+Point{length/2,width/2},MapDomain::Outside}},rejected) || !rejected.empty())
+        throw std::runtime_error("a severed terrace was accepted");
+    walk.Undo(previous);
+    std::cout<<"PASS diagonal clearance proposal, reduced approach and final cut\n";
+}
+
+static void CheckPassageCuts()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkEntrances={{40,50},{60,50}};
+    WalkConnectivity walk(map,{},fixed,{});
+    WalkConnectivity::Changes wall,previous,rejected;
+    const Point a{50,48},b{50,52},bypass{50,57};
+    for (int y=0;y<map.Extent();++y) {
+        const Point p{50,y};
+        if (map.Contains(p) && p!=a && p!=b) wall[p]=MapDomain::Outside;
+    }
+    if (walk.Accept(wall,previous)) throw std::runtime_error("open passage was blocked");
+    // A rejected chain closes two doors and also covers unrelated cells
+    // on both banks. The latter cannot explain the cut.
+    WalkConnectivity::Changes trial{{a,MapDomain::Outside},{b,4},
+        {{43,50},MapDomain::Outside},{{57,50},MapDomain::Outside}};
+    std::vector<Point> cut;
+    if (!walk.Accept(trial,rejected,&cut) || !rejected.empty() || cut!=std::vector<Point>{a,b})
+        throw std::runtime_error("passage conflict included unrelated contacts or missed a door");
+    for (const auto free : cut) {
+        auto open=trial;
+        open.erase(free);
+        WalkConnectivity::Changes undo;
+        if (walk.Accept(open,undo)) throw std::runtime_error("cut did not admit either open door");
+        walk.Undo(undo);
+    }
+    // Both prior doors may still close if the new arc offers another.
+    trial[bypass]=0;
+    WalkConnectivity::Changes restore;
+    if (walk.Accept(trial,restore,&cut) || !cut.empty())
+        throw std::runtime_error("a previous conflict pinned the route or leaked to a later chain");
+    walk.Undo(restore);
+    walk.Undo(previous);
+    std::cout<<"PASS two-door cut, unrelated contacts, either door and a new bypass\n";
+}
+
 static void CheckWalkWithdrawal()
 {
     HeightField map(55,45);
@@ -182,8 +366,9 @@ static void CheckWalkWithdrawal()
     close[{50,60}]=4;
     if (walk.Accept(wall,beforeWall) || walk.Accept(shift,beforeShift))
         throw std::runtime_error("a different route through the wall must be legal");
-    if (!walk.Accept(close,rejected) || !rejected.empty())
-        throw std::runtime_error("a closed local passage must roll back");
+    std::vector<Point> cut;
+    if (!walk.Accept(close,rejected,&cut) || !rejected.empty() || cut!=std::vector<Point>{{50,60}})
+        throw std::runtime_error("a closed local passage must explain its lost contact and roll back");
     walk.Undo(beforeShift);
     if (!walk.Accept({{{50,50},MapDomain::Outside}},rejected) || !rejected.empty())
         throw std::runtime_error("withdrawal retained the shifted opening");
@@ -198,7 +383,12 @@ int main()
     CheckSingleConnectorBound();
     CheckWalkRegions();
     CheckBankContinuity();
+    CheckAccessInteriors();
+    CheckMainFloorCuts();
+    CheckPeripheralFloor();
+    CheckNarrowApproach();
     CheckWalkWithdrawal();
+    CheckPassageCuts();
     using Status=LocalWalkGraph::Status;
     using Trip=LocalWalkGraph::Trip;
     constexpr Trip crossing{Status::Reached,13};

@@ -493,7 +493,9 @@ namespace MapGeneratorGui
                 passed &= outcome != null && outcome.Succeeded
                     && File.Exists(outcome.MapFile) && File.Exists(outcome.RenderFile);
                 if (settings.UseNewGenerator)
-                    passed &= outcome != null && outcome.RampCount > 0;
+                    passed &= outcome != null && outcome.RampCount > 0 && !string.IsNullOrEmpty(outcome.TimeOfDay)
+                        && mapInfo.Contains(L("出生区 ", "start area ")) && mapInfo.Contains(L("矿物 ", "Ore "))
+                        && mapInfo.Contains(L("装饰地表 ", "surface cover ")) && !mapInfo.Contains(L("已放坡口", "Ramp openings"));
                 text.Append(", \"map\": ").Append(SelfTest.Quote(outcome != null ? outcome.MapFile : ""));
                 text.Append(", \"render\": ").Append(SelfTest.Quote(outcome != null ? outcome.RenderFile : ""));
                 text.Append("}");
@@ -918,7 +920,7 @@ namespace MapGeneratorGui
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // status
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(92))); // batch list, fixed
             for (var i = 0; i < _mapInfoLines.Length; ++i)
-                table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(18)));
+                table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));    // preview, grows
             panel.Controls.Add(table);
 
@@ -1008,7 +1010,10 @@ namespace MapGeneratorGui
             {
                 var line = new Label
                 {
-                    AutoEllipsis = true,
+                    // Allow a long translated line to wrap on narrow windows.
+                    // The percent-width column supplies the wrapping width.
+                    AutoSize = true,
+                    MinimumSize = new Size(0, S(18)),
                     Dock = DockStyle.Fill,
                     Margin = Padding.Empty,
                     TextAlign = ContentAlignment.MiddleLeft
@@ -1568,6 +1573,17 @@ namespace MapGeneratorGui
                 if (otherWarnings > 0)
                     result.Text += L(" · 其他地形警告 ", " · other terrain warnings ") + otherWarnings;
             }
+            if (outcome.Succeeded && outcome.Settings != null && outcome.Settings.UseNewGenerator
+                && outcome.Settings.Symmetry && outcome.SymmetryTransform.Length > 0)
+            {
+                var mode = outcome.SymmetryTransform;
+                var symmetry = mode == "rotate" ? outcome.SymmetryOrder + L(" 方旋转对称", "-fold rotation")
+                    : mode == "center" ? L("中心对称", "Half-turn")
+                    : mode.StartsWith("mirror-", StringComparison.Ordinal) ? L("轴对称", "Mirror")
+                    : L("对称", "Symmetry");
+                result.Text += " · " + symmetry;
+                item.ToolTipText = item.ToolTipText.Length == 0 ? symmetry : symmetry + "\n" + item.ToolTipText;
+            }
             item.ForeColor = outcome.Succeeded
                 ? (fallback.Length > 0 || terrainWarnings > 0 ? Color.SaddleBrown : Color.ForestGreen)
                 : stopped ? SystemColors.GrayText : Color.Firebrick;
@@ -1708,29 +1724,10 @@ namespace MapGeneratorGui
             }
             if (at >= 0 && at < LandNames.Length)
                 land = (_english ? LandNamesEn : LandNames)[at];
-            if (settings.UseNewGenerator)
-            {
-                _mapInfoLines[0].Text = L("种子 ", "Seed ") + outcome.Seed
-                    + L(" · 温和", " · Temperate ") + land + " " + dimensions
-                    + " · " + settings.Players + L(" 人", " players");
-                _mapInfoLines[1].Text = L("悬崖 ", "Cliffs ") + settings.Cliffs
-                    + L(" · 地形波动 ", " · Terrain wave ") + settings.TerrainWave;
-                if (settings.Symmetry)
-                {
-                    var mode = outcome.SymmetryTransform;
-                    var label = mode == "rotate" ? outcome.SymmetryOrder + L(" 方旋转对称", "-fold rotation")
-                        : mode == "center" ? L("中心对称", "Half-turn")
-                        : mode.StartsWith("mirror-", StringComparison.Ordinal) ? L("轴对称", "Mirror")
-                        : L("对称", "Symmetry");
-                    _mapInfoLines[1].Text += " · " + label;
-                }
-                _mapInfoLines[2].Text = L("连通性 ", "Connectivity ") + settings.Connectivity
-                    + L(" · 斜坡 ", " · Slopes ") + settings.Slopes;
-                if (outcome.RampCount >= 0)
-                    _mapInfoLines[2].Text += L(" · 已放坡口 ", " · Ramp openings ") + outcome.RampCount;
-                return;
-            }
-            var theater = (_english ? TheaterNamesEn : TheaterNames)[Math.Max(0, Array.IndexOf(TheaterValues, settings.Theater))];
+            // The standalone renderer uses temperate assets even when an
+            // older saved configuration still names another theater.
+            var theaterId = settings.UseNewGenerator ? "temperate" : settings.Theater;
+            var theater = (_english ? TheaterNamesEn : TheaterNames)[Math.Max(0, Array.IndexOf(TheaterValues, theaterId))];
             var timeOfDay = string.IsNullOrEmpty(outcome.TimeOfDay) ? settings.TimeOfDay : outcome.TimeOfDay;
             var lighting = (_english ? LightingNamesEn : LightingNames)[Math.Max(0, Array.IndexOf(LightingValues, timeOfDay))];
             _mapInfoLines[0].Text = L("种子 ", "Seed ") + outcome.Seed + " · "

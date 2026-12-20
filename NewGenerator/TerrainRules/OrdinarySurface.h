@@ -16,7 +16,7 @@ public:
         const std::filesystem::path& directory);
     void CommitRelief(const MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
         const PavingPlan& paving,const PathGraph* paths,const PathBridges& bridges,
-        const ServiceSpace& space,std::span<const RepairHut> huts,
+        const ServiceSpace& space,std::span<const RepairHut> huts,std::span<const int> owner,
         std::vector<MapCell>& cells,std::vector<int>& walkable,const std::filesystem::path& directory);
     std::span<const std::uint8_t> Slopes() const { return slopes_; }
     void ProtectEdits(const MapDomain& domain,std::vector<bool>& excluded) const {

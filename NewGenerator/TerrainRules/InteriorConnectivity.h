@@ -39,9 +39,15 @@ private:
     bool Connected(Link& link);
 };
 
+// A soft placement signal on the current playable floors. Mark a cell
+// only if its removal separates at least two substantial parts of that
+// floor. Neither the cell nor a route through it is reserved.
+std::vector<bool> MainFloorCuts(const MapDomain& domain,std::span<const int> labels,
+    std::span<const int> sizes,int minimumArea);
+
 // Compare the partitions of the surviving inner floor. A floor cell
 // has a full row of cardinal neighbours between it and the boundary.
 // There is no required witness point, path or prescribed final surface.
 bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
-    const std::function<InteriorSides(Point)>& sides,std::size_t minimumArea);
+    const std::function<InteriorSides(Point)>& sides,std::size_t minimumArea,std::span<const Point> landings={});
 }

@@ -647,7 +647,12 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         if (!enabled) continue;
         auto& style=rules.styles_[i+1];
         style={plain.base,lat.base};
-        for (int mask=0;mask<16;++mask) rules.flatTransitions_.insert(style.Tile(mask));
+        style.buildable=true;
+        for (int mask=0;mask<16;++mask) {
+            const int tile=style.Tile(mask);
+            rules.flatTransitions_.insert(tile);
+            style.buildable&=rules.Surface(tile,0).BuildableGround();
+        }
     }
     const auto detail=[&](DetailImage::Kind kind,const TileSet& set,int slot) {
         if (slot>set.count || !std::filesystem::is_regular_file(tiles/TemplateName(set,slot))) return;

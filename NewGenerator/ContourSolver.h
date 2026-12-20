@@ -40,6 +40,7 @@ struct TerrainDraft {
     struct Landing { Point at; int level; std::optional<Point> destination; };
     std::vector<Landing> walkLandings{};
     std::vector<std::vector<Point>> walkInteriors{};
+    std::vector<Point> walkEntrances{}; // Actual fixed landings, with no prescribed approach.
     std::span<const FixedBoundaryPiece> through{};
     // Bottom elevation of an occupied upper layer. A lower native
     // footprint may share the cell only if its entire height fits.

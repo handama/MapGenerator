@@ -3,6 +3,7 @@ import unittest
 
 from StrategicSymmetry import Port, access_responses, exchange_pairs, port_action
 from VerifyPassageRoles import compare_groups, cut_compatible, travel_times
+from VerifySymmetry import bridge_station
 
 
 class RoleTests(unittest.TestCase):
@@ -30,6 +31,15 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(access_responses([0,1],[(0,1)]*2)[0],access_responses([0,1],[(0,1)])[0])
         with self.assertRaises(ValueError):
             port_action(self.opposing('ac'),{0:1,1:0},2,False)
+
+    def test_nearby_perpendicular_heads(self):
+        # Nearest-cell projection collapses these two contacts. Follow
+        # the deck, counting the landing and only the first outward cut.
+        bank = [(2,9,3), (4,17,2), (4,12,2)]
+        self.assertEqual(bridge_station(bank, (4,9), (4,21)), 2)
+        self.assertEqual(bridge_station(bank, (1,9), (-8,9)), 0)
+        with self.assertRaisesRegex(RuntimeError, 'no outward bank crossing'):
+            bridge_station(bank, (4,9), (4,0))
 
     def test_shared_span(self):
         deck = [Port(i, 1, ('bridge',1), ('link',0)) for i in (1,2)]

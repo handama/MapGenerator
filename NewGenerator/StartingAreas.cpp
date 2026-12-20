@@ -329,6 +329,63 @@ class StartingAccess {
     using Markers=std::vector<Cost>;
     std::vector<Markers> earlier;
     Markers pivots;
+    // At start selection the walk graph is fixed and reciprocal. A trip
+    // between different connected flats has to pass through a departure
+    // on either flat. Index these cuts once, including all lanes and any
+    // intermediate terraces on a ramp. No route is reserved.
+    std::vector<int> flat;
+    std::vector<std::vector<int>> departures;
+    std::map<int,Cost> labels;
+    std::size_t throughCuts=0,localTrips=0;
+    void IndexFlats()
+    {
+        flat.assign(graph.Size(),-1);
+        std::vector<int> queue;
+        for (int start=0;start<int(index.size());++start) {
+            if (index[start]<0 || flat[start]>=0) continue;
+            const int level=graph.Level(start),id=int(departures.size());
+            auto& exits=departures.emplace_back();
+            flat[start]=id;
+            queue.assign(1,start);
+            for (std::size_t k=0;k<queue.size();++k) {
+                const int at=queue[k];
+                bool crossing=false;
+                graph.VisitOpenSteps(at,[&](auto step) {
+                    if (graph.Level(step.peer)!=level) crossing=true;
+                    else if (flat[step.peer]<0) {
+                        flat[step.peer]=id;
+                        queue.push_back(step.peer);
+                    }
+                    return false;
+                });
+                if (crossing) exits.push_back(at);
+            }
+        }
+    }
+    int Trip(Point first,Point last)
+    {
+        const int a=graph.Index(first),b=graph.Index(last);
+        if (flat[a]==flat[b]) {
+            ++localTrips;
+            const auto d=graph.Measure(first,last);
+            return d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+        }
+        ++throughCuts;
+        const auto& left=departures[flat[a]];
+        const auto& right=departures[flat[b]];
+        int best=NoRoute;
+        const int side=graph.Domain().Extent();
+        // Each sum describes a real walk, and at least one departure is
+        // on a shortest walk. Use the smaller cut, with full-graph costs
+        // on both sides so that a path may leave and re-enter a flat.
+        for (const int v : left.size()<=right.size() ? left : right) {
+            auto [it,added]=labels.try_emplace(v);
+            if (added) it->second=Distances({v%side,v/side});
+            const auto& d=it->second;
+            best=std::min(best,d[index[a]]+d[index[b]]);
+        }
+        return best;
+    }
     Markers Label(std::span<const Point> seats) const
     {
         Markers markers;
@@ -346,7 +403,16 @@ public:
     {
         // Use an actual orbit of feasible homes for distance bounds.
         // On separate land masses the bridge labels already suffice.
-        if (initial.size()>2 && lanes.empty()) pivots=Label(initial);
+        if (initial.size()>2 && lanes.empty()) {
+            pivots=Label(initial);
+            if (flat.empty()) IndexFlats();
+        }
+        throughCuts=localTrips=0;
+    }
+
+    void Report(std::ostream& out) const
+    {
+        out<<'\t'<<throughCuts<<'\t'<<localTrips<<'\t'<<labels.size();
     }
 
     // All new trips to the same member of another team are one orbit.
@@ -371,7 +437,7 @@ public:
     // The farthest lower bound minus the nearest upper bound is a
     // lower bound for the spread of the entire orbit. Only discard
     // a candidate if even this optimistic rank cannot win.
-    int InlandTrips(std::span<const Point> seats,bool exact) const
+    int InlandTrips(std::span<const Point> seats,bool exact)
     {
         if (pivots.empty()) return 0;
         const int n=int(seats.size());
@@ -382,8 +448,7 @@ public:
                 const auto p=seats[i],q=seats[(i+step)%n];
                 int lo=0,hi=NoRoute;
                 if (exact) {
-                    const auto d=graph.Measure(p,q);
-                    lo=hi=d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+                    lo=hi=Trip(p,q);
                 } else {
                     const auto a=index[graph.Index(p)],b=index[graph.Index(q)];
                     for (const auto& row : pivots) {
@@ -773,7 +838,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     std::ofstream audit;
     if (!stages.empty() && !separate && formation.order>2) {
         audit.open(stages/"starting-access.tsv");
-        audit<<"member\tcandidates\tbounded\tmeasured\tinitial-spread\tchosen-spread\n";
+        audit<<"member\tcandidates\tbounded\tmeasured\tinitial-spread\tchosen-spread\tcut-trips\tlocal-trips\tcut-labels\n";
     }
     for (int m=0;m<formation.members;++m) {
         using Rank=std::tuple<bool,int,int,int,bool,std::int64_t,std::int64_t,std::uint32_t>;
@@ -853,8 +918,11 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto rank=price(actual);
                 if (!choice || rank>best) { choice=item.positions; best=rank; winning=actual; }
             }
-            if (audit.is_open()) audit<<m<<'\t'<<offers.size()<<'\t'<<labelled<<'\t'<<measured<<'\t'
-                <<initial<<'\t'<<winning<<'\n';
+            if (audit.is_open()) {
+                audit<<m<<'\t'<<offers.size()<<'\t'<<labelled<<'\t'<<measured<<'\t'<<initial<<'\t'<<winning;
+                access.Report(audit);
+                audit<<'\n';
+            }
         }
         if (!choice) throw std::runtime_error("no connected buildable 6x6 core for player "+std::to_string(m+1)+
             ", eligible centers="+std::to_string(possible.size())+" required component="+std::to_string(assignment[m]));
@@ -1003,7 +1071,8 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
             const auto& c=decoded[j];
             const bool buildable=startingRoad[j]
                 ? rules.BuildableRoad(c.tile,c.subTile) && c.overlay==255
-                : !c.tile || rules.MaterialOf(c.tile)==Cover::Pavement;
+                : (!c.tile || rules.MaterialOf(c.tile)!=Cover::Clear) &&
+                    rules.Surface(c.tile,c.subTile).BuildableGround();
             if (!assigned.insert(q).second || !buildable || c.slope || c.elevation!=z || !domain.InsideLocalSize(q,z))
                 error("invalid buildable starting area",q);
             remaining.insert(q);

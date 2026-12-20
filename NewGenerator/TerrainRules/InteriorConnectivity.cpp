@@ -99,7 +99,7 @@ namespace
 // detour may reconnect several fronts and is always allowed.
 template<class Inside>
 std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> queue,
-    Inside inside,std::size_t minimumArea)
+    Inside inside,std::size_t minimumArea,std::span<const Point> landings={})
 {
     const auto count=queue.size();
     std::vector<std::size_t> parent(count),pending(count,1),area(count,1);
@@ -154,6 +154,13 @@ std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> qu
             for (auto d : Direction) cells.insert(domain.Index(p+d));
             area[group]=cells.size();
         }
+        // A narrow landing can have far fewer cells than an ordinary
+        // plateau, yet cutting it off still destroys an actual connection.
+        for (const auto& [group,cells] : extent) {
+            if (std::ranges::any_of(landings,[&](Point p) {
+                return domain.Contains(p) && cells.contains(domain.Index(p));
+            })) area[group]=minimumArea;
+        }
     }
     for (std::size_t i=0; i<count; ++i) {
         const auto group=root(i);
@@ -163,8 +170,60 @@ std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> qu
 }
 }
 
+std::vector<bool> MainFloorCuts(const MapDomain& domain,std::span<const int> labels,
+    std::span<const int> sizes,int minimumArea)
+{
+    // Iterative low-link DFS. Subtrees have consecutive visit numbers,
+    // so we know their full area when returning to a parent. A grid walk
+    // can be as deep as the board is large.
+    struct Visit { int order=0,low=0,detached=0,large=0; };
+    struct Frame { Point at; int next=0; };
+    std::vector<Visit> visits(labels.size());
+    std::vector<bool> cuts(labels.size());
+    std::vector<Frame> stack;
+    int clock=0;
+    for (int y=0;y<domain.Extent();++y) for (int x=0;x<domain.Extent();++x) {
+        const Point root{x,y};
+        const auto start=domain.Index(root);
+        const auto id=labels[start];
+        if (id<0 || sizes[id]<=2*minimumArea || visits[start].order) continue;
+        visits[start].order=visits[start].low=++clock;
+        stack.push_back({root});
+        while (!stack.empty()) {
+            auto& frame=stack.back();
+            const auto index=domain.Index(frame.at);
+            auto& v=visits[index];
+            if (frame.next<4) {
+                const auto p=frame.at+Direction[frame.next++];
+                if (!domain.Contains(p) || (stack.size()>1 && p==stack[stack.size()-2].at)) continue;
+                const auto j=domain.Index(p);
+                if (labels[j]!=id) continue;
+                auto& w=visits[j];
+                if (w.order) v.low=std::min(v.low,w.order);
+                else {
+                    w.order=w.low=++clock;
+                    stack.push_back({p});
+                }
+                continue;
+            }
+            const int remainder=sizes[id]-1-v.detached;
+            cuts[index]=v.large+(remainder>=minimumArea)>=2;
+            stack.pop_back();
+            if (stack.empty()) continue;
+            auto& parent=visits[domain.Index(stack.back().at)];
+            parent.low=std::min(parent.low,v.low);
+            if (v.low>=parent.order) {
+                const int area=clock-v.order+1;
+                parent.detached+=area;
+                parent.large+=area>=minimumArea;
+            }
+        }
+    }
+    return cuts;
+}
+
 bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
-    const std::function<InteriorSides(Point)>& sides,std::size_t minimumArea)
+    const std::function<InteriorSides(Point)>& sides,std::size_t minimumArea,std::span<const Point> landings)
 {
     // Memoize only the local incidence queries needed by this edit.
     std::unordered_map<std::size_t,InteriorSides> cache;
@@ -199,7 +258,7 @@ bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
             if (!lost[side].contains(p+d) && before(p+d)) contacts.insert(p+d);
         if (contacts.size()<2) continue;
         const std::vector<Point> points(contacts.begin(),contacts.end());
-        const auto now=Partition(domain,points,after,minimumArea);
+        const auto now=Partition(domain,points,after,minimumArea,landings);
         const auto none=points.size();
         const auto first=std::ranges::find_if(now,[&](auto id) { return id!=none; });
         if (first==now.end() || std::ranges::all_of(now,[&](auto id) { return id==none || id==*first; })) continue;

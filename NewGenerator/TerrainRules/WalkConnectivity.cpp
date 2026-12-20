@@ -11,6 +11,7 @@
 #include <functional>
 #include <ostream>
 #include <queue>
+#include <set>
 
 namespace NewGenerator
 {
@@ -357,8 +358,8 @@ std::size_t WalkRegions::Update(const MapDomain& map,Read read,Visit visit)
         // population on edited sectors, but reconnect *all* contributions
         // below: cutting one seam may split a remote part of the same bank.
         sector.shares.clear();
-        for (const auto& [area,i] : sector.observed) {
-            if (local_[i]<0) continue;
+        for (const auto& [area,i,floor] : sector.observed) {
+            if (local_[i]<0 || (floor!=MapDomain::Outside && read(i)!=floor)) continue;
             const int root=ComponentRoot(local_,i);
             if (sector.shares.empty() || sector.shares.back().area!=area
                 || sector.shares.back().local.component!=root)
@@ -385,12 +386,12 @@ std::size_t WalkRegions::Update(const MapDomain& map,Read read,Visit visit)
     return rebuilt;
 }
 
-std::size_t WalkRegions::Observe(std::span<const Point> sites)
+std::size_t WalkRegions::Observe(std::span<const Point> sites,int floor)
 {
     const auto id=areaCount_++;
     for (const auto p : sites) {
         auto& sector=sectors_[SectorOf(p)];
-        sector.observed.emplace_back(id,p.y*extent_+p.x);
+        sector.observed.push_back({id,p.y*extent_+p.x,floor});
         sector.dirty=pending_=true;
     }
     return id;
@@ -399,20 +400,36 @@ std::size_t WalkRegions::Observe(std::span<const Point> sites)
 std::vector<WalkRegions::Population> WalkRegions::DominantComponents()
 {
     if (pending_) throw std::logic_error("unrefreshed walk regions");
-    std::map<std::pair<std::size_t,int>,Population> counts;
+    // Most sites of a stable floor share one root. Only the smaller
+    // set of additional roots requires associative storage.
+    std::vector<Population> result(areaCount_);
+    std::map<std::pair<std::size_t,int>,Population> extra;
     for (const auto& sector : sectors_) for (const auto& [area,part] : sector.shares) {
         const int root=ComponentRoot(parent_,part.component);
-        auto& total=counts[{area,root}];
+        auto& first=result[area];
+        auto& total=!first.size || first.component==root ? first : extra[{area,root}];
         if (!total.size || part.witness<total.witness) total.witness=part.witness;
         total.component=root;
         total.size+=part.size;
     }
-    std::vector<Population> result(areaCount_);
-    for (const auto& [key,total] : counts) {
+    for (const auto& [key,total] : extra) {
         auto& best=result[key.first];
-        if (total.size>best.size || (total.size==best.size && total.witness<best.witness)) best=total;
+        if (total.size>best.size || (total.size==best.size && total.witness<best.witness)) {
+            const auto previous=best;
+            best=total;
+            best.runnerUp=previous.size;
+            best.other=previous.witness;
+        } else if (total.size>best.runnerUp) {
+            best.runnerUp=total.size;
+            best.other=total.witness;
+        }
     }
     return result;
+}
+
+int WalkRegions::Component(int i)
+{
+    return local_[i]<0 ? -1 : ComponentRoot(parent_,ComponentRoot(local_,i));
 }
 
 bool WalkRegions::Connected(Point first,Point last)
@@ -420,11 +437,139 @@ bool WalkRegions::Connected(Point first,Point last)
     if (pending_) throw std::logic_error("unrefreshed walk regions");
     const auto label=[&](Point at) {
         if (at.x<0 || at.y<0 || at.x>=extent_ || at.y>=extent_) return -1;
-        const int i=at.y*extent_+at.x;
-        return local_[i]<0 ? -1 : ComponentRoot(parent_,ComponentRoot(local_,i));
+        return Component(at.y*extent_+at.x);
     };
     const int a=label(first);
     return a>=0 && a==label(last);
+}
+
+// Contract every surviving component. Each lost contact is an optional
+// vertex carrying its former incident steps. This contains every old
+// walk, and may also contain bypasses opened by the rejected arc.
+// From either bank, stop on the fringe of the other bank (Bessiere
+// et al., Reasoning about Connectivity Constraints, section 3.2).
+// A dead end on a bank is not an explanation for separating the banks.
+std::vector<Point> WalkRegions::LostContacts(const LocalWalkGraph& graph,
+    const std::map<Point,int>& previous,Point first,Point last)
+{
+    if (pending_) throw std::logic_error("unrefreshed walk regions");
+    if (!graph.Domain().Contains(first) || !graph.Domain().Contains(last)) return {};
+    const int a=Component(graph.Index(first)),b=Component(graph.Index(last));
+    if (a<0 || b<0 || a==b) return {};
+    std::map<int,std::vector<int>> edges;
+    const auto point=[&](int i) { return Point{i%extent_,i/extent_}; };
+    // Negative ids are the lost contacts. Non-negative ids are live roots.
+    for (const auto& [at,level] : previous) {
+        if (level==MapDomain::Outside) continue;
+        const auto i=graph.Index(at);
+        graph.VisitSteps(i,[&](LocalWalkGraph::Step step) {
+            const auto j=step.peer;
+            if (step.Open(level,graph.Level(j))) {
+                const auto root=Component(j);
+                edges[root].push_back(~i);
+                edges[~i].push_back(root);
+            }
+            const auto it=previous.find(point(j));
+            if (it!=previous.end() && step.Open(level,it->second)) edges[~i].push_back(~j);
+            return false;
+        });
+    }
+    const auto fringe=[&](int from,int to) {
+        std::vector<Point> cut;
+        const std::set<int> border(edges[to].begin(),edges[to].end());
+        std::vector<int> queue{from};
+        std::set<int> seen{from};
+        for (std::size_t i=0;i<queue.size();++i) {
+            for (int peer : edges[queue[i]]) if (seen.insert(peer).second) {
+                if (border.contains(peer)) cut.push_back(point(~peer));
+                else queue.push_back(peer);
+            }
+        }
+        std::ranges::sort(cut);
+        return cut;
+    };
+    auto left=fringe(a,b),right=fringe(b,a);
+    return left.size()<=right.size() ? std::move(left) : std::move(right);
+}
+
+namespace
+{
+// Start on the real ramp landings after locking all fixed contacts. A
+// one-cell neck does not make every side pocket of a terrace a required
+// destination. Follow equal-height steps, then peel from all open edges
+// to identify the floor's broadest interior. A whole depth band is kept
+// together so the result does not depend on which landing is visited first.
+template<class Record>
+void ObserveApproaches(const LocalWalkGraph& graph,std::span<const Point> landings,
+    std::map<Point,std::vector<Point>>& room,Record record)
+{
+    const auto& domain=graph.Domain();
+    std::vector<int> depth(graph.Size());
+    std::vector<Point> surface,front;
+    for (const auto landing : landings) {
+        const int start=graph.Index(landing),level=graph.Level(start);
+        if (level==MapDomain::Outside) continue;
+        record(std::vector<Point>{landing},level,0);
+        if (depth[start]) continue;
+        surface.assign(1,landing);
+        depth[start]=-1;
+        front.clear();
+        for (std::size_t k=0;k<surface.size();++k) {
+            const auto at=surface[k];
+            bool rim=false;
+            for (auto d : Direction) {
+                const auto p=at+d;
+                if (!domain.Contains(p) || graph.Level(graph.Index(p))!=level) { rim=true; continue; }
+                auto& value=depth[graph.Index(p)];
+                if (!value) { value=-1; surface.push_back(p); }
+            }
+            if (rim) front.push_back(at);
+        }
+        for (auto p : front) depth[graph.Index(p)]=1;
+        for (std::size_t k=0;k<front.size();++k) {
+            const auto at=front[k];
+            const int next=depth[graph.Index(at)]+1;
+            for (auto d : Direction) {
+                const auto p=at+d;
+                if (domain.Contains(p) && depth[graph.Index(p)]==-1) {
+                    depth[graph.Index(p)]=next;
+                    front.push_back(p);
+                }
+            }
+        }
+        if (front.size()<MinimumConnectedRegionArea) continue;
+        // Use the same scale as the definition of a main walk region,
+        // excluding the band that can be consumed by native shoulders.
+        const int cutoff=std::max(CliffPortApproach,depth[graph.Index(front[front.size()-MinimumConnectedRegionArea])]);
+        const auto atDepth=[&](int value) {
+            return std::ranges::lower_bound(front,value,{},[&](Point p){return depth[graph.Index(p)];});
+        };
+        const auto inner=atDepth(cutoff);
+        if (front.end()-inner>1) {
+            const int radius=depth[graph.Index(front.back())];
+            const auto center=atDepth(radius);
+            // At the minimum viable thickness the floor can accommodate
+            // a cardinal approach but lose it to diagonal corner frames.
+            // Offer the square envelope to the free arc of the incident
+            // fixture. The walk test below still uses only real contacts.
+            if (radius==CliffPortApproach) {
+                std::set<Point> envelope;
+                for (auto it=center;it!=front.end();++it)
+                    for (int y=1-radius; y<radius; ++y)
+                        for (int x=1-radius; x<radius; ++x) {
+                            const auto p=*it+Point{x,y};
+                            if (domain.Contains(p)) envelope.insert(p);
+                        }
+                room[landing].assign(envelope.begin(),envelope.end());
+            }
+            record(std::vector<Point>(inner,front.end()),level,std::size_t(front.end()-center));
+        }
+        // The deep band can stay on one side while most of the usable
+        // floor is cut off on the other. Observe the entire original
+        // floor as well. A thin rim peeling away is not a new main area.
+        record(front,level,0);
+    }
+}
 }
 
 WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionValues& wet,const TerrainDraft& fixed,
@@ -432,7 +577,7 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     std::span<const WaterBridgePlacement> bridges)
     : fixed_(fixed)
 {
-    if (bridges.empty() && fixed.walkLandings.empty() && fixed.walkInteriors.empty()) return;
+    if (bridges.empty() && fixed.walkLandings.empty() && fixed.walkInteriors.empty() && fixed.walkEntrances.empty()) return;
     auto& graph=graph_.emplace(ground,wet,ramps);
     std::set<Point> trailShelves;
     for (const auto& ramp : ramps) if (ramp.shape->passage)
@@ -451,9 +596,10 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
             ? cell.elevation : MapDomain::Outside;
         graph.ApplyPavingContact(at,level);
     }
-    if (!fixed.walkInteriors.empty()) {
+    if (!fixed.walkInteriors.empty() || !fixed.walkEntrances.empty()) {
         const auto parts=graph.Components();
-        std::map<std::size_t,std::vector<std::vector<Point>>> groups;
+        struct Interior { std::vector<Point> sites; int floor=MapDomain::Outside; std::size_t deepest=0; };
+        std::map<std::size_t,std::vector<Interior>> groups;
         for (const auto& core : fixed.walkInteriors) {
             std::map<std::size_t,int> sizes;
             const auto label=[&](Point p){ return parts.label[graph.Index(p)]; };
@@ -462,16 +608,21 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
             // Use only sites on the original principal floor. An unrelated
             // shelf in the same geographic interior cannot satisfy a link.
             const auto id=std::ranges::max_element(sizes,{},[](auto entry){ return entry.second; })->first;
-            auto& sites=groups[id].emplace_back();
+            auto& sites=groups[id].emplace_back().sites;
             for (auto p : core) if (label(p)==id) sites.push_back(p);
         }
+        if (!fixed.walkEntrances.empty())
+            ObserveApproaches(graph,fixed.walkEntrances,approachRoom_,[&](std::vector<Point> sites,int floor,std::size_t deepest) {
+                const auto id=parts.label[graph.Index(sites.front())];
+                groups[id].push_back({std::move(sites),floor,deepest});
+            });
         for (const auto& [id,cores] : groups) {
             if (cores.size()<2) continue;
             if (!regions_) regions_.emplace(ground);
-            const auto first=bankOrigins_.size();
-            for (const auto& sites : cores) {
-                const auto index=regions_->Observe(sites);
-                bankOrigins_.push_back(sites.front());
+            const auto first=origins_.size();
+            for (const auto& [sites,floor,deepest] : cores) {
+                const auto index=regions_->Observe(sites,floor);
+                origins_.push_back({sites.front(),floor,{sites.end()-deepest,sites.end()}});
                 if (index!=first) passages_.emplace_back(first,index);
             }
         }
@@ -484,6 +635,17 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     }
 }
 
+std::span<const Point> WalkConnectivity::Entrances() const
+{
+    return fixed_.walkEntrances;
+}
+
+std::span<const Point> WalkConnectivity::ApproachRoom(Point landing) const
+{
+    if (const auto it=approachRoom_.find(landing);it!=approachRoom_.end()) return it->second;
+    return {};
+}
+
 bool WalkConnectivity::Active() const
 {
     return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty();
@@ -494,8 +656,10 @@ void WalkConnectivity::AddGroundChange(Changes& proposed,Point at,BoundarySurfac
     if (!fixed_.keyFrames[graph_->Index(at)]) proposed[at]=LocalWalkGraph::GroundLevel(cell);
 }
 
-std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Changes& previous)
+std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Changes& previous,
+    std::vector<Point>* cut)
 {
+    if (cut) cut->clear();
     auto& graph=*graph_;
     for (const auto& [at,level] : proposed) {
         const auto index=graph.Index(at);
@@ -509,21 +673,45 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
     if (!previous.empty()) for (const auto& [at,level,destination] : fixed_.walkLandings) {
         if (graph.Level(graph.Index(at))==level && (!destination
             || regions_->Connected(at,*destination))) continue;
+        if (cut) {
+            if (graph.Level(graph.Index(at))!=level) cut->push_back(at);
+            else if (destination) *cut=regions_->LostContacts(graph,previous,at,*destination);
+        }
         Undo(previous);
         previous.clear();
         return WalkRejection{at,destination.value_or(at),"blocked landing"};
     }
     if (!previous.empty() && !passages_.empty()) {
         const auto live=regions_->DominantComponents();
+        // A few fringe sites may peel away. Retain each main part of
+        // a landing's floor and every surviving deepest site. Report two
+        // genuinely separated witnesses even for a split within one bank.
+        const auto detached=[&](std::size_t i) -> std::optional<Point> {
+            if (!live[i].runnerUp) return {};
+            const auto& origin=origins_[i];
+            if (origin.floor!=MapDomain::Outside && live[i].runnerUp>=MinimumConnectedRegionArea)
+                return live[i].other;
+            for (auto p : origin.deepest)
+                if (graph.Level(graph.Index(p))==origin.floor && !regions_->Connected(p,live[i].witness))
+                    return p;
+            return {};
+        };
         for (const auto& [first,last] : passages_) {
             const auto& a=live[first];
             const auto& b=live[last];
-            if (a.size && a.component==b.component) continue;
+            auto from=a.size ? a.witness : origins_[first].center;
+            auto to=b.size ? b.witness : origins_[last].center;
+            if (a.size && a.component==b.component) {
+                if (auto p=detached(first)) from=*p;
+                else if (auto q=detached(last)) to=*q;
+                else continue;
+            }
             ++passageRejections_;
+            if (cut && a.size && b.size)
+                *cut=regions_->LostContacts(graph,previous,from,to);
             Undo(previous);
             previous.clear();
-            return WalkRejection{a.size ? a.witness : bankOrigins_[first],
-                b.size ? b.witness : bankOrigins_[last],"separated playable banks"};
+            return WalkRejection{from,to,"separated playable banks"};
         }
     }
     for (const auto& bridge : bridgeRoutes_) {
@@ -552,8 +740,8 @@ void WalkConnectivity::Report(std::ostream& output) const
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';
     output << "rejected-bank-cuts\t" << passageRejections_ << '\n';
     for (const auto& [a,b] : passages_) {
-        const auto first=bankOrigins_[a],last=bankOrigins_[b];
-        output << "bank-passage\t" << first.x << '\t' << first.y << '\t' << last.x << '\t' << last.y << '\n';
+        const auto first=origins_[a].center,last=origins_[b].center;
+        output << (origins_[b].floor==MapDomain::Outside ? "bank-passage\t" : "access-passage\t") << first.x << '\t' << first.y << '\t' << last.x << '\t' << last.y << '\n';
     }
     for (const auto& bridge : bridgeIssuesAtStart_)
         output << "confirmed-water-bridge-issue\t" << bridge.first.x << '\t' << bridge.first.y

@@ -16,7 +16,7 @@ from VerifyBoundaryFill import edge_vertices
 from VerifyDryCliffs import require
 from VerifyFinishing import rows, verify_pipeline
 from VerifyLakeIslands import interior
-from VerifyWater import contours
+from VerifyWater import DIRECTIONS, contours
 from StrategicSymmetry import Port, port_action
 from SymmetricEconomy import check_economy, image
 
@@ -254,21 +254,23 @@ def ramps(d, action, owners, add):
         path = d/(name+'.txt')
         result = []
         for s in path.read_text().splitlines()[1:] if path.exists() else []:
-            i,z,_,_,lanes,x,y,u,v = map(int, s.split())
-            result.append((i,z,lanes,(x,y),(u,v)))
+            i,z,first,_,lanes,x,y,u,v = map(int, s.split())
+            result.append((i,z,lanes,(x,y),(u,v),first))
         return result
 
     final = seats('ramps')
-    require(Counter(seats('confirmed-ramps')) == Counter(final), 'ramp landings moved after confirmation')
+    # Paving reindexes the fixed arc, but must leave its landings in place.
+    require(Counter(r[:-1] for r in seats('confirmed-ramps')) == Counter(r[:-1] for r in final),
+            'ramp landings moved after confirmation')
     path = d/'ramp-courses.txt'
     walks = [[tuple(map(int, p.split(','))) for p in s.split()[3:]]
              for s in path.read_text().splitlines()[1:]] if path.exists() else []
     require(len(final) == len(walks) and len(final) % action.n == 0, 'partial ramp group or missing walks')
     worst = 0
-    for index, (i,z,lanes,top,foot) in enumerate(final):
+    for index, (i,z,lanes,top,foot,first) in enumerate(final):
         k = index % action.n
         start = index-k
-        ref, base, width, upper, lower = final[start]
+        ref, base, width, upper, lower, _ = final[start]
         for _ in range(k):
             ref = owners[ref]
         walk = walks[index]
@@ -276,12 +278,29 @@ def ramps(d, action, owners, add):
                 (walk[0],walk[-1]) == (top,foot), f'wrong ramp incidence or walk at {top} {foot}, turn {k}')
         a,b = rounded(action(upper,k)), rounded(action(lower,k))
         error = max(gap(a, top), gap(b, foot))
-        add(i, top, ('ramp', start, z, lanes), ('ramp', index))
+        add(i, first, top, ('ramp', start, z, lanes), ('ramp', index))
         worst = max(worst,error)
     return dict(count=len(final), max_landing_gap=worst)
 
 
-def crossings(d, action, owners, add):
+def bridge_station(edges, head, other):
+    """First outward crossing of the assigned bank along the deck axis."""
+    x,y = head
+    u,v = other
+    require((x == u) != (y == v), f'invalid bridge axis {head} to {other}')
+    length = abs(u-x) + abs(v-y)
+    dx,dy = (u-x)//length, (v-y)//length
+    # The flat approach immediately before the first deck cell can
+    # itself border water. A concave shore can cross the axis again.
+    facing = DIRECTIONS.index((dx,dy))
+    hits = [((a-x)*dx + (b-y)*dy, i) for i,(a,b,n) in enumerate(edges)
+            if n == facing and (a-x)*dy == (b-y)*dx]
+    hit = min((p for p in hits if -1 <= p[0] < length), default=None)
+    require(hit is not None, f'no outward bank crossing from {head} toward {other}')
+    return hit[1]
+
+
+def crossings(d, action, owners, paved, add):
     spans = {r['node']: r for r in rows(d,'confirmed-ground-bridges')}
     groups = defaultdict(list)
     for r in rows(d, 'symmetry-bridges'):
@@ -312,8 +331,11 @@ def crossings(d, action, owners, add):
         for r in members:
             span = spans[r['node']]
             role = ('bridge', g, int(r['level']), bool(int(span['water'])), r['broken'], r['scenic'])
-            for side, point in zip(('from','to'),pair(r)):
-                add(int(span[side+'-contour']), point, role, ('bridge', r['node']))
+            a,b = pair(r)
+            for side, head, other in [('from',a,b), ('to',b,a)]:
+                i = int(span[side+'-contour'])
+                station = bridge_station(paved[i][2], head, other)
+                add(i, station, head, role, ('bridge', r['node']))
             a,b = map(action,pair(r))
             err = min(min(max(gap(a,p),gap(b,q)), max(gap(a,q),gap(b,p))) for p,q in map(pair,members))
             worst = max(worst,err)
@@ -354,16 +376,12 @@ def verify(case, *, compatible=None):
     result['home_regions'] = territories(d,action,owners,paved)
     ports = []
 
-    def add(owner, point, role, link):
-        # Edits can change the origin and edge count of a contour. Locate
-        # the actual landing on the final directed boundary.
-        edges = paved[owner][2]
-        x,y = point
-        station = min(range(len(edges)), key=lambda i: (edges[i][0]-x)**2 + (edges[i][1]-y)**2)
+    def add(owner, station, point, role, link):
+        require(0 <= station < len(paved[owner][2]), f'bad port {station} on {owner} at {point}')
         ports.append(Port(owner, station, role, link, point))
 
     result['ramps'] = ramps(d,action,owners,add)
-    result['bridges'] = crossings(d,action,owners,add)
+    result['bridges'] = crossings(d,action,owners,paved,add)
     opened = {i for i, (closed, _, _) in paved.items() if not closed}
     match = port_action(ports, owners, action.n, action.mirror, opened, compatible=compatible)
     result['bridges']['peers'] = {ports[i].link[1]:ports[j].link[1] for i,j in match.items()

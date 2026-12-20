@@ -90,7 +90,18 @@ struct ElevationField {
 
     // Use the legacy broad, middle and detail fields at physical corners.
     // A highway takes the broad component across its entire carriageway.
-    double Sample(Point p,int datum,bool highway) const {
+    double BaseBlend(Point p,int distance) const {
+        // Match GenerateOrganicHills' falloff on connected corners. Pinned
+        // edges of a different storey must not flatten this one.
+        constexpr double width=3.5,variation=1.3;
+        const double span=width*(1+amount);
+        if (distance>=span+variation) return 1;
+        const double local=span+variation*MapGenHills::Noise(p.x/12.,p.y/12.,seed^0x5A72Fu);
+        const double t=std::min(1.,distance/local);
+        return t*t*(3-2*t);
+    }
+
+    double Sample(Point p,int datum,bool highway,int distance) const {
         using MapGenHills::Noise;
         const auto x=p.x*cs-p.y*sn+5*Noise(p.x/31.,p.y/31.,seed^0x71A3u);
         const auto y=p.x*sn+p.y*cs+5*Noise(p.x/31.,p.y/31.,seed^0x52B1u);
@@ -106,7 +117,7 @@ struct ElevationField {
         }
         if (datum==0) rise=std::abs(rise);
         if (datum==Highest) rise=-std::abs(rise);
-        return datum+rise;
+        return datum+rise*BaseBlend(p,distance);
     }
 };
 
@@ -171,6 +182,20 @@ public:
     void Adjacent(int a,int b) {
         Order(a,b,1);
         Order(b,a,1);
+    }
+    // Use physical edges only, before adding the one-way highway constraints.
+    std::vector<int> FromStarts(std::vector<int> queue) const {
+        const int far=int(nodes_.size());
+        std::vector<int> distance(nodes_.size(),far);
+        for (int i : queue) distance[i]=0;
+        for (std::size_t h=0; h<queue.size(); ++h) {
+            const int i=queue[h];
+            for (auto edge : nodes_[i].out) if (distance[edge.peer]==far) {
+                distance[edge.peer]=distance[i]+1;
+                queue.push_back(edge.peer);
+            }
+        }
+        return distance;
     }
     void Joint(int before,int seam,int after) {
         if (nodes_[before].Mean()>nodes_[after].Mean()) std::swap(before,after);
@@ -285,7 +310,8 @@ struct Sheet {
         }
     }
 
-    std::vector<int> Solve(const ElevationField& field) {
+    std::vector<int> Solve(const ElevationField& field,std::span<const int> owner,
+        std::span<const MapCell> surface) {
         SharedCorners sets(cells.size());
         std::vector<bool> pinned(4*cells.size());
         constexpr int edge[][2]{{0,1},{1,2},{3,2},{0,3}};
@@ -314,20 +340,34 @@ struct Sheet {
             }
         }
         Elevations graph;
-        std::vector<int> variable(4*cells.size(),-1);
+        std::vector<int> variable(4*cells.size(),-1),perimeter;
         for (int i=0; i<int(cells.size()); ++i) {
             auto& c=cells[i];
-            const bool highway=c.road>=0 && roads[c.road].shape->family==BoundaryFamily::Highway;
-            const auto [low,high]=LocalRange(c);
             for (int k=0; k<4; ++k) {
                 int& node=variable[sets.Root(4*i+k)];
                 if (node<0) node=graph.Add();
                 c.nodes[k]=node;
+            }
+            for (int d=0; d<4; ++d) {
+                graph.Adjacent(c.nodes[d],c.nodes[(d+1)%4]);
+                const auto p=c.at+Direction[d];
+                if (!map.Contains(p)) continue;
+                const auto j=map.Index(p);
+                if (owner[j]>=0 && surface[j].elevation==c.datum)
+                    for (int k : edge[d]) perimeter.push_back(c.nodes[k]);
+            }
+        }
+        const auto distance=graph.FromStarts(std::move(perimeter));
+        for (int i=0; i<int(cells.size()); ++i) {
+            const auto& c=cells[i];
+            const bool highway=c.road>=0 && roads[c.road].shape->family==BoundaryFamily::Highway;
+            const auto [low,high]=LocalRange(c);
+            for (int k=0; k<4; ++k) {
+                const int node=c.nodes[k];
                 const int amount=pinned[4*i+k] ? 0 : highway ? 1 : field.budget;
                 graph.Sample(node,std::max(low,c.datum-amount),std::min(high,c.datum+amount),
-                    field.Sample(c.at+Corner[k],c.datum,highway),highway);
+                    field.Sample(c.at+Corner[k],c.datum,highway,distance[node]),highway);
             }
-            for (int k=0; k<4; ++k) graph.Adjacent(c.nodes[k],c.nodes[(k+1)%4]);
         }
         for (const auto& road : roads) {
             if (!road.movable || road.axis<0 || road.shape->family!=BoundaryFamily::Highway) continue;
@@ -348,10 +388,10 @@ struct Sheet {
 
 void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
     const PavingPlan& paving,const PathGraph* paths,const PathBridges& bridges,
-    const ServiceSpace& space,std::span<const RepairHut> huts,
+    const ServiceSpace& space,std::span<const RepairHut> huts,std::span<const int> owner,
     std::vector<MapCell>& cells,std::vector<int>& walkable,const std::filesystem::path& directory)
 {
-    if (!density_ || !slopes_.empty() || excluded_.size()!=cells.size())
+    if (!density_ || !slopes_.empty() || excluded_.size()!=cells.size() || owner.size()!=cells.size())
         throw std::logic_error("ordinary surface requires one declared transaction");
     const ElevationField field(density_,seed_);
     const auto hold=[&](Point p) {
@@ -400,7 +440,7 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         for (const auto& [p,range] : sheet.goals)
             goals<<p.x<<'\t'<<p.y<<'\t'<<range.first<<'\t'<<range.second<<'\n';
     }
-    const auto z=sheet.Solve(field);
+    const auto z=sheet.Solve(field,owner,cells);
     slopes_.resize(cells.size());
     std::ofstream log,images;
     if (!directory.empty()) {
@@ -476,7 +516,11 @@ void OrdinarySurface::VerifyRelief(const MapDomain& domain,const CliffRules& rul
     for (const auto& edit : edits_) {
         const auto i=domain.Index(edit.at);
         const auto& c=decoded[i];
-        if (changed[i] || excluded_[i] || c.tile!=edit.after.tile || c.subTile!=edit.after.subTile ||
+        // A raised or lowered plain is still paintable. Only its recorded
+        // flat material may change in the final LAT pass, never a road or slope.
+        const bool covered=!edit.after.tile && !edit.after.slope && rules.MaterialOf(c.tile)!=Cover::Clear &&
+            rules.Surface(c.tile,c.subTile).BuildableGround();
+        if (changed[i] || excluded_[i] || (c.tile!=edit.after.tile && !covered) || c.subTile!=edit.after.subTile ||
             c.elevation!=edit.after.elevation || c.slope!=edit.after.slope || c.overlay!=255 ||
             rules.Surface(c.tile,c.subTile).slope!=c.slope || !domain.Contains(edit.at))
             throw std::runtime_error("unplanned ordinary terrain at "+Location(edit.at));

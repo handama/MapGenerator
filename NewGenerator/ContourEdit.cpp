@@ -967,7 +967,8 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
             };
             return {playable(old),playable(old^int(sweep.contains(p)))};
         };
-        if (!RetainsMainInteriors(ground_,sweep,drySides,MinimumConnectedRegionArea)) return false;
+        const auto landings=walking_ ? walking_->Entrances() : std::span<const Point>{};
+        if (!RetainsMainInteriors(ground_,sweep,drySides,MinimumConnectedRegionArea,landings)) return false;
     }
     if (walking_ && !sweep.empty()) {
         WalkConnectivity::Changes proposed,previous;
@@ -1335,7 +1336,7 @@ int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWa
         const int left=std::max(0,at-context), right=std::min(static_cast<int>(actual.size()),at+window+context);
         const double before=SimplicityPenalty(current.subspan(left,right-left));
         struct Choice {
-            int first, last, depth;
+            int first, last, depth, split;
             std::vector<RimEdge> edges;
             double score;
             int areaChange;
@@ -1365,9 +1366,30 @@ int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWa
             const bool alongX=std::abs(delta.x)>=std::abs(delta.y);
             if (std::max(std::abs(delta.x),std::abs(delta.y))<4) continue;
             const auto normal=Direction[alongX ? 2 : 1];
+            // Fit a change of side only between two usable shoulders.
+            // A crease needs two transverse joins on the existing tangent;
+            // putting it at a corner can make the translated edge turn back.
+            int split=width;
+            for (int i=CliffPortApproach; i+CliffPortApproach<=width; ++i) {
+                const auto face=source[i].outward;
+                if (face!=source[i-1].outward || (face%2==0)!=alongX) continue;
+                if (std::abs(2*i-width)<std::abs(2*split-width)) split=i;
+            }
             for (int depth=maximumDepth; depth>=MinimumRefinementDepth; --depth) for (const int side : {1,-1}) {
                 const int offset=side*depth;
-                auto replacement=ShiftSection(source,{normal.x*offset,normal.y*offset},true);
+                // A long source can carry two opposing bends instead of
+                // translating the whole shelf. Both lobes keep their own
+                // stations; the connector between them has no source edge.
+                const Point displacement{normal.x*offset,normal.y*offset};
+                auto replacement=ShiftSection(source.first(split),displacement,true);
+                if (split<width) {
+                    // Leave different amplitudes on the two shoulders when
+                    // their shared cross-run would otherwise be too long.
+                    const int farDepth=std::min(depth,MaximumBoundaryDirectionLength-depth);
+                    const auto tail=ShiftSection(source.subspan(split),
+                        {-side*normal.x*farDepth,-side*normal.y*farDepth},true);
+                    replacement.insert(replacement.end(),tail.begin(),tail.end());
+                }
                 const bool room=std::ranges::all_of(replacement,[&](const RimEdge& edge) {
                     const auto facing=Direction[edge.outward];
                     return CanChange(edge.high-facing,LayerAt(edge.high-facing))
@@ -1379,7 +1401,7 @@ int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWa
                 neighborhood.insert(neighborhood.end(),current.begin()+end,current.begin()+right);
                 const double after=SimplicityPenalty(neighborhood);
                 const int change=areaBalance ? TwiceDirectedArea(replacement)-TwiceDirectedArea(source) : 0;
-                if (after+.12<before) choices.push_back({start,end,depth,std::move(replacement),
+                if (after+.12<before) choices.push_back({start,end,depth,split,std::move(replacement),
                     after+.012*depth+AreaChangeCost(areaChange,change,areaBalance),change});
             }
         }
@@ -1405,7 +1427,10 @@ int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWa
             if (!std::ranges::all_of(steps,[&](int step) {
                 // A cardinal shift adds depth edges at each shoulder. Every
                 // body edge retains its station and must keep full reach if already there.
-                const int index=step-choice.depth;
+                const int station=step-choice.depth;
+                const int cross=std::min(2*choice.depth,MaximumBoundaryDirectionLength);
+                const int index=station<choice.split ? station :
+                    station<choice.split+cross ? -1 : station-cross;
                 const auto* original=index>=0 && index<static_cast<int>(source.size()) ? &source[index] : nullptr;
                 return insideBudget(choice.edges[step].Start(),original);
             })) continue;

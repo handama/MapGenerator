@@ -184,7 +184,7 @@ void InteriorPartitions()
     const MapDomain map(60,60);
     const auto cell=[](Point p) { return p.x+p.y*length; };
     const auto inside=[](Point p) { return p.x>=0 && p.y>=0 && p.x<length && p.y<length; };
-    const auto labels=[&](const Floor& plane,int minimum) {
+    const auto labels=[&](const Floor& plane,int minimum,std::span<const Point> landings={}) {
         Floor groups{};
         const auto ok=[&](Point p) {
             if (!inside(p) || plane[cell(p)]<0) return false;
@@ -207,14 +207,15 @@ void InteriorPartitions()
             }
             std::set<Point> support(queue.begin(),queue.end());
             for (auto at : queue) for (auto d : Direction) support.insert(at+d);
-            if (static_cast<int>(support.size())<minimum)
-                for (auto tile : queue) groups[cell(tile)]=-1;
+            if (static_cast<int>(support.size())<minimum && std::ranges::none_of(landings,[&](Point p) {
+                return support.contains(p-origin);
+            })) for (auto tile : queue) groups[cell(tile)]=-1;
         }
         return groups;
     };
     int passes=0,refusals=0;
-    const auto verify=[&](const Floor& a,const Floor& b,int minimum) {
-        const auto before=labels(a,1),after=labels(b,minimum);
+    const auto verify=[&](const Floor& a,const Floor& b,int minimum,std::span<const Point> landings={}) {
+        const auto before=labels(a,1),after=labels(b,minimum,landings);
         std::map<int,int> kept;
         std::set<Point> delta;
         bool expected=true;
@@ -229,7 +230,7 @@ void InteriorPartitions()
             p=p-origin;
             if (!inside(p)) return {};
             return {a[cell(p)],b[cell(p)]};
-        },minimum);
+        },minimum,landings);
         Check(actual==expected,"frontier search disagrees with full interior flood");
         ++(expected ? passes : refusals);
         return actual;
@@ -247,6 +248,11 @@ void InteriorPartitions()
     // Each side has 2x7 centres. The union of their cross footprints
     // is the 4x9 half minus its four corners.
     Check(!verify(gate,cut,32) && verify(gate,cut,33),"inclusive main floor size");
+    const std::array ends{origin+Point{0,4},origin+Point{7,4}};
+    Check(!verify(gate,cut,33,ends),"small platforms lost access between their landings");
+    Check(verify(gate,detour,33,ends),"landings locked a specific route");
+    Check(verify(cut,detour,33,ends),"previously separate landings prevented a new opening");
+    Check(verify(gate,cut,33,std::span(ends).first(1)),"an unrelated small shelf became mandatory");
     auto doubleCut=plain;
     for (int y=0; y<length; ++y) {
         doubleCut[cell({3,y})]=-1;

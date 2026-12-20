@@ -307,6 +307,7 @@ struct JunctionShape {
 enum class Cover { Clear,Dark,Gravel,Beach,Pavement };
 struct FloorStyle {
     int plain=-1,transition=-1;
+    bool buildable=false; // plain and all reachable LAT masks
     bool Active() const { return plain>=0 && transition>=0; }
     int Tile(int mask) const { return mask ? transition+mask : plain; }
     bool Owns(int tile) const { return Active() && (tile==plain || (tile>=transition && tile<transition+16)); }

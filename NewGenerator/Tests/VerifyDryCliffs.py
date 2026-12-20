@@ -107,6 +107,7 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         f"plan-ramps\t{ramp_status}",
         *(["plan-island-links\tdone"] if (directory / "plan-island-links-unfilled.state").exists() else []),
         f"plan-water-bridges\t{bridge_status}", *bridges,
+        *(["plan-hills\tdone"] if (directory/"hill-plan.tsv").exists() else []),
         "confirm-structure\tdone", f"stage-key-terrain\t{key_status}", "solve-contours\tdone",
         "fill-structure-surface\tdone", "commit-structure\tdone", *(["pave-roads\tskipped"] if walking else []),
         *(["place-bridge-huts\tdone"] if decks else []), *stage_list(directory),
@@ -119,7 +120,9 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
     trace = (directory / "pipeline.tsv").read_text(encoding="ascii").splitlines()
     require(trace == expected, f"{directory.name}: unexpected stage order {trace}")
     with (directory / "walk-regions.tsv").open(encoding="ascii") as source:
-        components = {int(row["component"]): int(row["flat-cells"]) for row in csv.DictReader(source, delimiter="\t")}
+        # A walkable island may consist entirely of ordinary slope frames.
+        components = {int(row["component"]): int(row["flat-cells"]) + int(row.get("slope-cells", 0))
+                      for row in csv.DictReader(source, delimiter="\t")}
     require(all(i > 0 and n > 0 for i, n in components.items()), "invalid final walk component")
     requests = directory / "main-cliff-access.tsv"
     goals = requests.read_text(encoding="ascii").splitlines()[1:] if requests.exists() else []
@@ -297,7 +300,7 @@ def generated_noise(args):
     # check byte identity within each setting and verify the switch itself.
     protocol = shared + ["--user-seed", seed]
     common = ["--land", "inland", "--theater", "temperate", "--water", "0"]
-    off = gui_export(protocol, root, "gui-off", common+["--highways", "0", "--roads", "0", "--slopes", "60"])
+    off = gui_export(protocol, root, "gui-off", common+["--highways", "0", "--roads", "0", "--slopes", "60", "--hills", "0"])
     require(plain.read_bytes() == off.read_bytes(), "equal inland parameters produced different exports")
     print("PASS gui-parameter-compatibility (traffic off)")
     density = ["--highways", "80", "--roads", "70", "--slopes", "60"]
@@ -408,7 +411,87 @@ def check_wave_style(water, wave, simple, windows):
             f"water {water}, wave {wave}: {simple}/{windows} simple cliff windows")
 
 
+def check_ramp_assignment(directory, frames):
+    # The W11 cuts could block one another on the same floor despite having
+    # disjoint frames. Rebuild all slope contacts before objects and scenery
+    # can replace the original sampled cells. A rim can move over a sample,
+    # so compare the principal surviving part of each original floor.
+    from VerifyWater import published_walk_graph, walk_components
+    ground, steps = published_walk_graph(directory, frames, artifact=directory / "map.yrm", structural=True)
+    components, _, _ = walk_components(ground, steps, {})
+    check_main_floors(directory, ground, components, local_bounds(directory))
+
+
+def check_main_floors(directory, ground, components, bounds, *, published=None):
+    with (directory / "confirmed-water.tsv").open(encoding="ascii") as source:
+        wet = {(int(row["x"]), int(row["y"])) for row in csv.DictReader(source, delimiter="\t")}
+    heights = {(x, y): z for x, y, _, _, z, _ in footprint(directory / "height.state")
+               if (x, y) not in wet and inside_local_size((x, y), z, 0, bounds)}
+    floor, sizes = labelled(heights, True)
+    survivors = [Counter() for _ in sizes]
+    kept = {}
+    for p, area in floor.items():
+        if ground.get(p) == heights[p]:
+            component = components[p]
+            survivors[area][component] += 1
+            if published is not None and p in published:
+                kept.setdefault((area, component), set()).add(published[p])
+
+    def principal(p):
+        counts = survivors[floor[p]]
+        require(counts, f"{directory}: no surviving floor at {p}")
+        largest = max(counts.values())
+        winners = [i for i, count in counts.items() if count == largest]
+        require(len(winners) == 1, f"{directory}: split floor at {p} into {counts}")
+        return winners[0]
+
+    rows = (directory / "main-cliff-access.tsv").read_text(encoding="ascii").splitlines()[1:]
+    require(rows, f"{directory}: missing main cliff approaches")
+    for line in rows:
+        owner, hx, hy, lx, ly = map(int, line.split())
+        p, q = (hx, hy), (lx, ly)
+        a, b = principal(p), principal(q)
+        require(a == b, f"{directory}: lost structural access on cliff {owner} from {p} to {q}")
+        if published is not None:
+            # Each original floor must still have its own surviving ground.
+            # An unrelated survivor of the same large walk component cannot
+            # stand in for a shelf entirely replaced by decorative terrain.
+            u = kept.get((floor[p], a), set())
+            v = kept.get((floor[q], b), set())
+            require(len(u) == 1 and u == v,
+                    f"{directory}: lost published access on cliff {owner} from {p} to {q}: {u}, {v}")
+    return len(rows)
+
+
+def lake_side_wave(baseline, raised):
+    # Identify the longest stretch exposed to the small lake on the initial
+    # layout. Neither changed contour numbers nor the paved shore can pick
+    # a different sample for the second wave.
+    with (baseline / "water-regions.tsv").open(encoding="ascii") as source:
+        lakes = [row["region"] for row in csv.DictReader(source, delimiter="\t") if row["kind"] == "lake"]
+    require(len(lakes) == 1, f"{baseline.name}: expected one standalone lake, got {lakes}")
+    with (baseline / "planned-water.tsv").open(encoding="ascii") as source:
+        zone = {(int(row["x"]), int(row["y"])) for row in csv.DictReader(source, delimiter="\t")
+                if row["region"] == lakes[0]}
+    require(zone, "missing planned lake")
+    for _ in range(24):
+        zone |= {(x+dx, y+dy) for x, y in zone for dx, dy in SIDES}
+    planned = contour_edges(baseline / "ramp-layout-contours.txt")
+    counts = {i: sum(edge[:2] in zone for edge in edges) for i, edges in planned.items()}
+    owner = max(counts, key=counts.get)
+    require(counts[owner] and list(counts.values()).count(counts[owner]) == 1, "ambiguous lake-side cliff")
+
+    def reach(folder):
+        rim = contour_edges(folder / "contours.txt")[owner]
+        return {edge for edge in rim if edge[:2] in zone}
+
+    before, after = reach(baseline), reach(raised)
+    require(before and after and before != after, f"lake-side cliff {owner} lost its high wave")
+
+
 def wave_matrix(args):
+    from VerifyWater import native_water_frames
+    frames = native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
     cases = (
         (11, 884559960, 73, 46),
         (40, 1417254823, 96, 76),
@@ -448,6 +531,7 @@ def wave_matrix(args):
             shore = [row for row in shapes if int(row["contour"]) not in dry]
             windows = sum(int(row["windows"]) for row in rows)
             simple = sum(int(row["straight"]) + int(row["circular"]) for row in rows)
+            check_ramp_assignment(directory, frames)
             check_wave_style(water, wave, simple, windows)
             with (directory / "paved-water.tsv").open(encoding="utf-8") as source:
                 wet = {(int(row["x"]), int(row["y"])): int(row["region"])
@@ -459,20 +543,7 @@ def wave_matrix(args):
                 require(delta > 0, f"water {water}: the wave changed no water-boundary cells")
                 print(f"PASS water {water}: {delta} cells changed wet status or owner", flush=True)
                 if water == 11:
-                    # Bind the frozen lake-side arc by its directed edges. Other
-                    # contours can be reordered as the surrounding relief changes.
-                    anchors = {(258, 274, 2), (265, 255, 1), (274, 239, 0)}
-                    planned = contour_edges(baseline / "ramp-layout-contours.txt")
-                    lake_cliffs = [index for index, edges in planned.items() if anchors <= set(edges)]
-                    require(len(lake_cliffs) == 1, "the frozen lake-side cliff is missing or ambiguous")
-                    lake = {at for at, owner in wet_at_zero.items() if owner == 2}
-                    near_lake = []
-                    for sample in (baseline, directory):
-                        rim = contour_edges(sample / "contours.txt")[lake_cliffs[0]]
-                        near_lake.append({(x, y, d) for x, y, d in rim
-                                          if any(abs(x-u)+abs(y-v)<=24 for u, v in lake)})
-                    require(lake and near_lake[0] and near_lake[0] != near_lake[1],
-                            "the original lake-side section lost its high wave")
+                    lake_side_wave(baseline, directory)
             print(f"PASS water {water}, wave {wave}: {simple}/{windows} ({simple / windows:.1%}) simple cliff windows",
                   flush=True)
             shore_windows = sum(int(row["windows"]) for row in shore)
@@ -532,14 +603,15 @@ def inside_local_size(at, level, slope, bounds):
             and top_edge + slope_edge < x + y <= top_edge + slope_edge + 2 * height + 2)
 
 
-def ramp_graph(directory, other_dry_ground=(), beach_tile=None):
+def ramp_graph(directory, other_dry_ground=(), beach_tile=None, *, blocked=frozenset()):
     rows = footprint(directory / "cliffs.state")
     cells = {(x, y): (tile, height, slope) for x, y, tile, _, height, slope in rows}
     landings = {(x, y): height for x, y, tile, sub, height, slope in rows
-                if not sub and not slope and (tile == 0 or tile == beach_tile and (x, y) in other_dry_ground)}
+                if (x, y) not in blocked and not sub and not slope
+                and (tile == 0 or tile == beach_tile and (x, y) in other_dry_ground)}
     bounds = local_bounds(directory)
     labels, areas = labelled({p: z for p, (tile, z, slope) in cells.items()
-                              if not slope and (tile == 0 or p in other_dry_ground)
+                              if p not in blocked and not slope and (tile == 0 or p in other_dry_ground)
                               and inside_local_size(p, z, slope, bounds)}, True)
     links = [set() for _ in areas]
     count = 0
@@ -578,8 +650,19 @@ def reached_from(links, start):
     return connected
 
 
-def verify_dry_regions(directory):
-    _, _, areas, links = ramp_graph(directory)
+def verify_dry_regions(directory, ini, tiles):
+    from VerifyFinishing import point, rows
+    from VerifyWater import native_water_frames, verify_published_access
+
+    # These imported dry fixtures have no ordinary grades. Rebuild the
+    # native ramp graph with final ground blockers, not a bridge's missing
+    # upper deck. Check both the exact surviving cells and their components.
+    blocked = {point(r) for r in rows(directory, "nature")}
+    blocked.update(point(r) for r in rows(directory, "repair-huts") if r["result"] == "placed")
+    _, labels, areas, links = ramp_graph(directory, blocked=blocked)
+    frames = native_water_frames(ini, tiles)[-1](with_paths=True)
+    flat, _ = verify_published_access(directory, frames)
+    require(labels.keys() == flat.keys(), f"{directory}: unexpected final dry ground")
     remaining = set(range(len(areas)))
     expected = []
     while remaining:
@@ -1144,20 +1227,23 @@ def moved_ramp(args, original, command):
     generated = run(command + ["--ramp-moves", moves, "--out", artifact, "--stages", folder])
     require(generated.returncode == 0, generated.stdout)
     check_stage_order(folder, args.ini, has_ramps=True)
-    verify_dry_regions(folder)
+    verify_dry_regions(folder, args.ini, args.tiles)
     require((folder / "guides.txt").read_bytes() == (original / "guides.txt").read_bytes(),
             "a displaced ramp rewrote the original guides")
     reference = ramp_ports(original)
-    source = (5, 0, (146, 222, 1), (146, 207, 1))
-    shifted = (5, 0, (149, 222, 1), (149, 207, 1))
-    require(source in reference, "frozen ramp is missing from the baseline")
+    # The move file identifies the original inlet, not a particular ramp
+    # shape. Both sockets of the actual baseline must translate together.
+    originals = [r for r in reference if r[:3] == (5, 0, (146, 222, 1))]
+    require(len(originals) == 1, f"missing or ambiguous frozen ramp inlet: {originals}")
+    source = originals[0]
+    shifted = (*source[:2], *((x+3, y, side) for x, y, side in source[2:]))
     require(ramp_ports(folder) == ((reference - {source}) | {shifted}), "a relocated ramp lost or moved another port")
     if args.checker:
         report = folder / "audit.json"
         audited = check_output(args, artifact, report, "--contour-fit")
         require(audited.returncode == 0, audited.stdout)
         native = json.loads(report.read_text(encoding="utf-8"))["contour_fit"]["ramps"]
-        expected = {(149.5, 222), (149.5, 207)}
+        expected = {(x+SIDES[side][0]/2, y+SIDES[side][1]/2) for x, y, side in shifted[2:]}
         require(any({tuple(ramp["trace"][0]), tuple(ramp["trace"][-1])} == expected for ramp in native),
                 "YRM did not preserve both shifted ramp interfaces")
     print("PASS offset-ramp-cut")
@@ -1203,7 +1289,7 @@ def rotated_ramps(args):
                 f"too many wide ramps: {ramp_widths}")
         if seed == 9:
             check_stage_order(folder, args.ini, has_ramps=True)
-            verify_dry_regions(folder)
+            verify_dry_regions(folder, args.ini, args.tiles)
             without_stages = folder / "without-stages.yrm"
             generated = run(command + ["--out", without_stages])
             require(generated.returncode == 0, generated.stdout)

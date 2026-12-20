@@ -17,7 +17,7 @@ public:
         std::uint32_t random,const std::filesystem::path& directory);
 
     void FinishSurface();
-    void SetLighting(const PlayOptions& options);
+    std::string_view SetLighting(const PlayOptions& options);
     void ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes);
     void VerifyWear(std::span<const BridgeDamage> decoded,std::span<const std::uint8_t> slopes) const;
     using AccessCosts=std::vector<std::vector<int>>;
