@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>山脊与河谷 · 温和内陆图册</title>
+<style>
+:root{color-scheme:light;--paper:#f5f2e8;--ink:#13283a;--blue:#1d6883;--line:#c7cfc6;--mute:#526570;--sun:#f7ca65}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 "Microsoft YaHei UI","PingFang SC",sans-serif}
+main,header>div,footer{max-width:1540px;margin:auto;padding:22px clamp(16px,4vw,64px)}
+header{background:var(--ink);color:#e6efe8;border-top:5px solid var(--sun)}
+header>div{display:flex;align-items:center;justify-content:space-between;gap:32px}
+header small{letter-spacing:.18em;color:#b6cfcf}
+h1,h2,h3,p,figure{margin:0}
+h1{font:700 clamp(32px,4vw,56px)/1.3 "Microsoft YaHei","PingFang SC",sans-serif;letter-spacing:.08em}
+header p{color:#c7d9df;font-size:15px;margin-top:8px}
+nav,section,aside,.controls,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav{gap:18px}a{color:var(--blue);text-underline-offset:4px}header a{color:var(--sun)}
+input,button,select{font:inherit;font-size:15px;cursor:pointer;color:var(--ink);background:#fffef8;border:1px solid var(--line);border-radius:4px;padding:6px 12px;line-height:1.65}
+input{cursor:text;width:155px}
+input:focus,button:focus-visible,a:focus-visible,select:focus-visible{outline:3px solid #b57b24;outline-offset:3px}
+button.active,button:hover{background:var(--blue);color:white;border-color:var(--blue)}
+.group{display:flex;gap:2px;padding:2px;background:#e5e5da;border-radius:5px}
+.group button{border:0;background:transparent}
+.group .active,.group button:hover{background:var(--ink)}
+.row{justify-content:space-between;margin:0 0 14px}
+#note{font-size:14px;margin:0 0 22px;color:var(--mute)}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(385px,100%),1fr));gap:30px 20px;align-items:start}
+article{min-width:0;border-top:2px solid var(--ink)}
+article h2{font-size:20px;display:flex;gap:8px;align-items:center;padding:10px 0 9px}
+article h2 small{font-size:13px;font-weight:400;margin-left:auto;color:var(--mute)}
+.num{font-variant-numeric:tabular-nums;font-size:14px;color:var(--blue);font-weight:700}
+button.tile{width:100%;padding:0;border:none;background:#142739;border-radius:0;display:block}
+.tile:hover{box-shadow:0 0 0 3px #2582a7}
+img{width:100%;height:auto;display:block}
+.tile img{object-fit:contain;aspect-ratio:2/1}
+.plans .tile img{aspect-ratio:8/9}
+.routes{grid-template-columns:repeat(auto-fill,minmax(min(580px,100%),1fr))!important}
+.routes .tile img{aspect-ratio:1.43}
+article p{font-size:14.5px;margin:8px 0}
+article .meta, .detailmeta{color:var(--mute);font-size:14px}
+.more{background:none;border:0;padding:0 6px;color:var(--blue)}
+article .more{padding-left:0}
+article .more:hover{background:none;color:#083c51;text-decoration:underline}
+footer{border-top:1px solid var(--line);font-size:14px}
+dialog{padding:0;width:min(1440px,96vw);max-height:96vh;border:0;color:var(--ink);background:var(--paper);overscroll-behavior:contain}
+body:has(dialog[open]){overflow:hidden}
+dialog::backdrop{background:#0a1b28db}
+dialog .bar{position:sticky;top:0;background:var(--paper);padding:12px 18px;margin:0;border-bottom:1px solid var(--line)}
+dialog .info{padding:14px 18px}
+dialog .info nav{margin:0 0 10px}
+dialog h2{font-size:20px}
+dialog img{max-height:72vh;object-fit:contain;background:#142739}
+#params{width:100%;font:13px/1.55 Consolas,monospace;background:#e7e7dc;color:#233949;padding:10px;border:none;resize:vertical}
+#result{font-size:14px;color:var(--mute)}
+#copy{font-size:14px}
+#count{font-size:14px;font-weight:700;color:var(--blue)}
+@media(max-width:910px){header>div{display:block}header nav{padding-top:8px}header p{font-size:14px}dialog .bar{position:static}dialog button{padding:5px 7px}}
+@media(max-width:520px){.controls,.group{gap:3px}button,input,select{font-size:13px;padding:7px}aside{gap:5px}.group{flex-wrap:wrap}article h2{font-size:18px}}
+</style></head>
+<body>
+<header><div><div>
+<small>NEWGENERATOR　/　温和内陆</small>
+<h1>山脊与河谷</h1>
+<p>从一条引导线到一张可玩的地图。选图可切换规划、实景和实测对照，查看参数。</p>
+</div>
+<nav><a href="latest.tsv">本轮数据</a><a href="../31-从区域关系到共享山脊与河谷.md">设计与实测</a><a href="../../对称地图设计草案/图册.html">20 张构图草案 ↗</a></nav>
+</div></header>
+<main>
+<div class="row">
+<section class="group" id="modes" aria-label="图册内容"></section>
+<div class="controls">
+<select id="sym" aria-label="对称方式"><option value="">所有关系</option><option>轴对称</option><option>中心对称</option><option>旋转对称</option><option>普通图</option></select>
+<select id="people" aria-label="玩家人数"><option value="">所有人数</option></select>
+<input type="search" id="query" placeholder="种子、地形或图名" aria-label="搜索种子、地形或图名">
+<button id="clear">重置</button><span id="count" aria-live="polite"></span>
+</div></div>
+<p id="note"></p>
+<div id="grid"></div>
+<noscript>离线查看请启用 JavaScript，或直接打开 <a href="published/">整图目录</a> 与 <a href="actual-plans/">规划图目录</a>。</noscript>
+</main>
+<footer>
+<p>本轮 18 张为定向选取的整图。图中矿色与出生点已加强显示。步数使用导出后回读的步行图，不能直接换算为单位行驶时间。</p>
+<nav><a href="measurements/cuts.tsv">临时封路前后</a><a href="measurements/transfers.tsv">同层通路</a><a href="measurements/landmarks.tsv">主平台坐标</a><a href="measurements/banks.tsv">湖岸矿组</a><a href="measurements/crests.tsv">公路坡口坐标</a><a href="measurements/fit-sites.jpg">转角复核</a><a href="results.tsv">首轮记录</a><a href="planning-only.tsv">早期规划抽样</a></nav>
+</footer>
+<dialog id="detail" aria-labelledby="name">
+<div class="row bar"><h2 id="name"></h2><section id="views" class="group" aria-label="图片类型"></section>
+<aside><button id="prev">← 上一张</button><button id="next">下一张 →</button><button id="close">关闭</button></aside></div>
+<a id="open" target="_blank" title="新窗口看原图"><img id="hero" alt=""></a>
+<div class="info"><p id="caption"></p><p class="detailmeta" id="metrics"></p>
+<nav><a id="file" target="_blank">查看原图 ↗</a><button id="copy">复制生成参数</button><span id="result" role="status"></span></nav>
+<textarea id="params" aria-label="CLI 生成参数" rows="3" readonly></textarea>
+</div></dialog>
+<script src="catalog.js"></script>
+<script src="viewer.js"></script>
+</body></html>

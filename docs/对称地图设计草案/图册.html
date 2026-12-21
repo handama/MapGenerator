@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>对称地图 · 20 幅构图草案</title>
+<style>
+:root{color-scheme:dark;--ink:#f1f6f9;--paper:#0c1b29;--card:#132639;--rule:#2e4659;--soft:#b6cad7;--accent:#91dceb}
+*{box-sizing:border-box}
+body{background:var(--paper);font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;color:var(--ink);margin:0}
+main{max-width:1920px;margin:auto;padding:26px clamp(16px,3.2vw,72px) 24px}
+h1{font-size:clamp(22px,2.3vw,36px);margin:0;letter-spacing:.02em}
+h1 b{font:600 .72em "Segoe UI",sans-serif;letter-spacing:.04em;color:var(--accent);margin-right:.6em;border-right:1px solid var(--rule);padding-right:.7em}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:5px}
+button,select{font:inherit;font-size:14px;background:var(--card);color:var(--ink);border:1px solid var(--rule);border-radius:5px;padding:.56em .9em;cursor:pointer}
+button:hover,select:hover{border-color:var(--accent);color:var(--accent)}
+button:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid #ffd23b;outline-offset:2px}
+button:disabled{opacity:.35;cursor:default}
+.flex{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.between{justify-content:space-between}
+.note{font-size:14px;color:var(--soft);line-height:1.75}
+.section{margin:24px 0 18px;gap:12px}
+.filter{display:flex;gap:4px;flex-wrap:wrap}
+.filter button{background:none;border:0;color:var(--soft);padding:.55em .7em}
+.filter button[aria-pressed=true]{background:var(--accent);color:var(--paper);font-weight:bold}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px 16px}
+.card{background:var(--card);border:1px solid #22384a;overflow:hidden;border-radius:6px;display:flex;flex-direction:column}
+.card:hover{border-color:#648da1}
+.art{padding:0;background:none;border:none;width:100%;cursor:zoom-in;display:flex;flex-direction:column;justify-content:center;align-items:center;flex:1}
+.art:focus-visible{outline-offset:-3px}
+.art img{max-width:100%;height:auto;width:100%;display:block}
+.actions{padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:6px;border-top:1px solid var(--rule)}
+.actions button{padding:4px 5px;border:none;background:transparent;font-size:13px;color:var(--accent)}
+.actions span{font-size:13px;color:var(--soft)}
+#chooser{background:#1b4051;color:var(--ink);position:sticky;top:0;z-index:2;padding:12px 16px;border-radius:5px;margin:0 0 14px}
+#chooser b{color:#bbeef4}
+#chooser[hidden]{display:none}
+button[aria-pressed=true]{color:var(--accent)}
+.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between;margin-bottom:14px}
+.tools button{font-size:15px}
+.frames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.panel{min-width:0;display:flex;flex-direction:column}
+.choose{margin-bottom:10px;font-size:14px}
+.choose select{flex:1;max-width:72%;min-width:0;font-size:16px;font-weight:600}
+.view{height:clamp(350px,calc(100vh - 285px),1100px);background:var(--card);display:flex;justify-content:center;align-items:center;border:1px solid #243e51;border-radius:5px;overflow:hidden;cursor:zoom-in}
+.view img{width:100%;height:100%;object-fit:contain;display:block}
+.zoom .view{height:auto}
+.zoom .view img{height:auto}
+.single{display:block}
+.single .panel{display:grid;grid-template-columns:minmax(0,3.2fr) minmax(265px,1fr);gap:26px;align-items:start}
+.single .choose{grid-area:1/2;z-index:1}
+.single .view{grid-area:1/1;height:calc(100vh - 130px);min-height:520px}
+.single.zoom .view{height:auto}
+.single .desc{grid-area:1/2;padding-top:50px}
+.desc{font-size:15px;line-height:1.85;max-width:58em}
+.desc p{margin:.55em 0 0}
+.desc p+p{color:var(--soft)}
+footer{font-size:13px;color:var(--soft);padding:18px 0 0;border-top:1px solid var(--rule);margin-top:22px;line-height:1.8}
+@media(max-width:1300px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:925px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.single .panel{display:flex;gap:8px;align-items:stretch}.single .view{min-height:0;height:auto}.single .desc{padding:0}.view{height:auto}.view img{height:auto}.tools .note{display:none}}
+@media(max-width:670px){main{padding:14px 12px}.section{margin:15px 0}.grid{grid-template-columns:1fr}.frames{display:flex;flex-direction:column;gap:30px}.tools button,.choose select,button{font-size:13px}.tools{gap:5px}h1 b{font-size:.67em}.desc{font-size:14px}.tools .flex{gap:6px}.filter{gap:2px}}
+</style>
+</head><body><main>
+<div id="index">
+<header class="flex between"><h1><b>01–20</b>对称地图构图草案</h1><a href="20图总览.png" target="_blank" rel="noopener">查看整张总览 ↗</a></header>
+<div class="section flex between"><div class="filter" id="filter"></div>
+<div class="flex"><span class="note">快速对照</span><button data-pair="3,4">03 / 04　能否绕行</button><button data-pair="5,6">05 / 06　同一对出生点</button><button data-pair="15,19">15 / 19　断桥影响</button></div>
+</div>
+<div id="chooser" class="flex between" hidden><span>已选 <b id="picked"></b>，再选一张图并排查看。</span><button id="cancel">取消</button></div>
+<div class="grid" id="grid"></div>
+</div>
+<div id="viewer" hidden>
+<nav class="tools"><div class="flex"><button id="back">←　全部构图</button><button id="zoom">按页面宽度</button><button id="pair">并排对照</button></div>
+<div class="flex"><span class="note" id="hint"></span><button id="prev" aria-label="上一张">←</button><button id="next" aria-label="下一张">→</button></div></nav>
+<div id="frames" class="frames"></div>
+</div>
+<footer>圆点数字是出生编号。颜色表示相对高度，浅绿最低，浅黄、棕黄与赭色逐级升高。橙线表示直桥，浅色缺口表示坡面。<br>这里展示空间构想与简化地面通路。矿区标注只表达争夺位置，尚未结算矿值或做游戏内铺装验证。</footer>
+</main>
+<script>
+const maps=[{"name":"潮门双岬","no":1,"path":"单图/01-潮门双岬.png","aspect":[1584,1566],"n":8,"reason":"两岸从西向东读，依次是长线桥头、背靠山脊的腹地、向内海突出的前哨和短跨端头。","foil":"西口靠两座桥争夺碎岩岛，东口一跨就能碰面。西边要经营中继岛，东边更考验增援速度。","tag":"沿岸次序与两端分工"},{"name":"百川口","no":2,"path":"单图/02-百川口.png","aspect":[1584,1710],"n":8,"reason":"一条主河分开两队，两条斜向支流又把各自的上游哨位从本岸切出来。每队三人守主岸，一人驻在支流对面。","foil":"上游可以经窄桥增援，河口两侧可借沙洲换岸。攻下汇流处能缩短出击路线，守住支流也能保护后方。","tag":"主河与支流分区"},{"name":"八岭归谷","no":3,"path":"单图/03-八岭归谷.png","aspect":[1752,1938],"n":8,"reason":"八块高地各有两处下坡，先落在自己的中层台地上。相邻山头之间由两条低谷夹住一道向内渐细的隔脊。","foil":"顺山势看，几对谷口会同向偏转。所有人最后都下到低地，中央矿区连着八条谷底。","tag":"八条独立下山路线"},{"name":"悬湖古道","no":4,"path":"单图/04-悬湖古道.png","aspect":[1608,1734],"n":8,"reason":"外圈先连成一整座宽台地。每两家共用一条伸向湖岸的高脊，另一侧留下较平缓的低谷。","foil":"可以从外圈包抄，不必下湖。四条山脊各有矿点，湖岸随各处山脚的空间自然收放。","tag":"四脊共湖，外围可绕"},{"name":"横断山","no":5,"path":"单图/05-横断山.png","aspect":[1440,1410],"n":2,"reason":"一条斜走的长脊横在两家之间。西边要向北找坡，东边先向南，双方从不同方向登上同一片台地。","foil":"山脊的端头开阔，中段被两翼的海面收紧。抢中间的富矿会暴露在长脊另一头的来路上。","tag":"异侧错位登坡"},{"name":"望潮弯","no":6,"path":"单图/06-望潮弯.png","aspect":[1440,1410],"n":2,"reason":"把海面一直推到两家之间。两边的唯一上坡都改朝南，沿着高岸绕过湾底才会碰面。","foil":"近处看得见对岸，陆路却要南下。湾底的富矿靠近水面，沿着山脊背面走可以暂避正面交锋。","tag":"同向绕海湾"},{"name":"地陷双城","no":7,"path":"单图/07-地陷双城.png","aspect":[1440,1410],"n":2,"reason":"让台地围成两座深盆地。双方各有一处朝内的出口，离开盆地就进入同一座起伏的高原。","foil":"中脊将高原分成前后两道。上坡可以直奔中脊，也可以沿盆地外壁走，在背后换线。","tag":"两地内陷，共用高原"},{"name":"双环盐湖","no":8,"path":"单图/08-双环盐湖.png","aspect":[1440,1410],"n":2,"reason":"把公共台地挖出一座不规则内湖。两家上坡后立刻分成南北两路，两端的矿台分别面向不同的湖湾。","foil":"侧翼各有矿点，一方占据北岸时，另一方仍能从南岸绕到它的背后。湖面将两翼的选择分开。","tag":"隔湖分两翼"},{"name":"长滩分水","no":9,"path":"单图/09-长滩分水.png","aspect":[1704,1398],"n":4,"reason":"大河在峡口分流，两道河槽夹出一道弧形长滩。每队一人守后方高原，另一人从河边台地起步。","foil":"西端和东端都可靠一跨直达。长滩从中央错开接入两岸，岛上矿带逼着双方沿滩布防。","tag":"河心长滩与双侧直达"},{"name":"四门天堑","no":10,"path":"单图/10-四门天堑.png","aspect":[1572,1698],"n":4,"reason":"四家各占一座台地，四条水道从不同方向切进来。沟口的桥串起外环，每家另有两处坡口下到公共低地。","foil":"一座桥断了，外环就会被切开。即使四座桥都断掉，谷底仍保留一条向其他三家进攻的路线。","tag":"外环桥路与谷底陆路"},{"name":"三江口","no":11,"path":"单图/11-三江口.png","aspect":[1476,1686],"n":3,"reason":"三条河从不同方向汇入内湾，把陆地分成三块。每家一块台地、一处背山矿区和一段向河心伸出的桥头。","foil":"三座外桥可以直接找邻家交手。另有三座内桥通向一座三面临水的富矿岛，河心岛只画一次。","tag":"河心换岸与外围直桥"},{"name":"旋湾半岛","no":12,"path":"单图/12-旋湾半岛.png","aspect":[1560,1698],"n":6,"reason":"三支相互咬合的岬角围着同一片内陆。每队外侧住在背海高地，内侧驻守半岛根部的低地。","foil":"三条深湾向同一方向拐弯，进场前都要绕过相邻山脚。外侧矿点藏在岬角尽头，内侧的矿脊共用。","tag":"三队各守一道弯岬"},{"name":"赤石长峡","no":13,"path":"单图/13-赤石长峡.png","aspect":[1488,1890],"n":6,"reason":"两支三人队沿峡谷的两壁展开。北段被山门收窄，中段下切到谷底，南段抬高成一条共用鞍部。","foil":"队内能沿崖顶转移。过峡时，北口最窄，中路能穿过矿带，南鞍可以避开谷底的争夺。","tag":"峡谷沿线的三个正面"},{"name":"五泉山","no":14,"path":"单图/14-五泉山.png","aspect":[1560,1734],"n":5,"reason":"五处泉谷从火山边缘切入外坡。各家向内经过一段缓台，再从同一片环形高地上选择进山方向。","foil":"上山有五个来向，火口内却只有两处富矿。绕外坡可以抢邻居的泉眼，穿火口则要翻过两次高差。","tag":"五条泉谷与火口"},{"name":"潮汐列屿","no":15,"path":"单图/15-潮汐列屿.png","aspect":[1644,1818],"n":6,"reason":"六块居住岛沿内海排成一圈。每块岛的两个桥头一前一后，背海一侧隆起，面海一侧留开阔的台地。","foil":"桥只接相邻岛，中央的海面不设捷径。拆掉一座桥，相邻的两家就得沿反方向绕完整个岛链。","tag":"环形岛链"},{"name":"一山四席","no":16,"path":"单图/16-一山四席.png","aspect":[1608,1914],"n":8,"reason":"从北到南，两队都依次住在台地、高地、台地、低地。四位台地玩家实际共用一块曲折的平面。","foil":"北面共守峡口，中部从高地支援，南面争夺低地矿场。换边保留相同的队内分工，每个位置的地势都不同。","tag":"高低地分工"},{"name":"两海之间","no":17,"path":"单图/17-两海之间.png","aspect":[1560,1614],"n":4,"reason":"每队从同一片海边低地起步，向岛内爬升两层。左岛两条路先分开、后汇合，右岛先共用一段山脚，再分两路。","foil":"两岛之间留着一整条海峡。近处是隔水相望的矿滩，外侧的无人岛给后续渡海扩张留出空间。","tag":"两队隔海，岛内分路"},{"name":"七城风蚀原","no":18,"path":"单图/18-七城风蚀原.png","aspect":[1716,1866],"n":7,"reason":"七座城各占一块低地，向近邻和腹地各开一道坡。城外共用一片高原，腹地的山脊只按地势延伸。","foil":"两座大矿山和一条鞍部斜穿高原。七家都能从外圈转移，但要走哪条岔道，得看自己面对的是山尾、侧壁还是山口。","tag":"七个盆地与两大矿山"},{"name":"双港接力","no":19,"path":"单图/19-双港接力.png","aspect":[1716,1614],"n":6,"reason":"两片大陆各自拿出南北两个登陆口。南北两座桥汇入同一座前进岛，再经一座中继屿横穿主海峡。","foil":"切断任一侧的一座短桥，还有另一座能接应。中间的两跨却是必经之地，岛上富矿放在桥头之外。","tag":"双路汇入同一座前进岛"},{"name":"海心堡垒","no":20,"path":"单图/20-海心堡垒.png","aspect":[1704,1914],"n":8,"reason":"四队各守一座弯曲的大岛，内侧前哨看守桥头，外侧高地供应腹地。四条海峡把地面进攻集中到一整座中央岛。","foil":"中央岛上有一片横贯的高地和两处低岸。绕山可通向邻队，越过山脊则能直扑对面的桥头。","tag":"四队共用一座中岛"}], $=id=>document.getElementById(id), fmt=i=>('0'+i).slice(-2);
+let pin=0, selected=0, view=[], zoom=false, topY=0;
+function drawIndex(){
+ $('filter').innerHTML=[0,2,3,4,5,6,7,8].map(n=>'<button aria-pressed="'+(n===selected)+'" data-count="'+n+'">'+(n?n+' 人':'全部 20')+'</button>').join('');
+ $('grid').innerHTML=maps.filter(item=>!selected||item.n===selected).map(m=>'<article class="card"><button class="art" data-open="'+m.no+'" aria-label="查看'+m.name+'"><img src="'+m.path+'" width="'+m.aspect[0]+'" height="'+m.aspect[1]+'" alt="'+m.name+'地形示意"></button><div class="actions"><span>'+m.tag+'</span><button data-add="'+m.no+'" aria-pressed="'+(pin===m.no)+'">'+(pin===m.no?'取消选定':(pin?'与 '+fmt(pin)+' 对照':'+ 加入对照'))+'</button></div></article>').join('');
+ $('chooser').hidden=!pin;if(pin)$('picked').textContent=fmt(pin)+' '+maps[pin-1].name;
+}
+function go(nums){
+ if(!view.length)topY=window.scrollY;
+ pin=0;location.hash=nums.join(',');
+}
+function show(){
+ let ids=Array.from(new Set(location.hash.slice(1).split(',').map(Number).filter(n=>Number.isInteger(n)&&n>=1&&n<=20))).slice(0,2);
+ view=ids;
+ $('index').hidden=!!ids.length;$('viewer').hidden=!ids.length;
+ if(!ids.length){zoom=false;drawIndex();window.scrollTo(0,topY);return}
+ let single=ids.length===1;
+ $('frames').className='frames'+(single?' single':'')+(zoom?' zoom':'');
+ $('pair').textContent=single?'并排对照':'只看左图';
+ $('hint').textContent=single?'方向键切换，Esc 返回':'方向键切换右图，Esc 返回';
+ $('zoom').textContent=zoom?'适应窗口':'按页面宽度';
+ $('frames').innerHTML=ids.map((i,k)=>{
+ const m=maps[i-1];
+ const opts=maps.map(x=>'<option value="'+x.no+'"'+(x.no===i?' selected':ids.includes(x.no)?' disabled':'')+'>'+fmt(x.no)+'　'+x.name+'</option>').join('');
+ return '<article class="panel"><div class="flex between choose"><select aria-label="切换第'+(k+1)+'张图" data-slot="'+k+'">'+opts+'</select><a href="'+m.path+'" target="_blank" rel="noopener">原图 ↗</a></div><a href="'+m.path+'" target="_blank" class="view" rel="noopener"><img src="'+m.path+'" alt="'+m.name+'平面图"></a><div class="desc"><p>'+m.reason+'</p><p>'+m.foil+'</p></div></article>';
+ }).join('');
+ window.scrollTo(0,0);
+}
+function turn(direction){
+ if(!view.length)return;
+ let vals=view.slice(),last=vals.pop(),j=(last-1+direction+20)%20+1;
+ if(vals.includes(j))j=(j-1+direction+20)%20+1;
+ go(vals.concat(j));
+}
+document.addEventListener('click',e=>{
+ let t=e.target.closest('button');if(!t)return;
+ let d=t.dataset,i=Number(d.open||d.add||0);
+ if(d.pair)go(d.pair.split(','));
+ else if('count' in d){selected=Number(d.count);drawIndex()}
+ else if(t.id==='cancel'){pin=0;drawIndex()}
+ else if(i&&pin&&i!==pin)go([pin,i]);
+ else if(d.add){pin=i===pin?0:i;drawIndex()}
+ else if(d.open)go([i]);
+ else if(t.id==='prev')turn(-1);
+ else if(t.id==='next')turn(1);
+ else if(t.id==='back')go([]);
+ else if(t.id==='pair')go(view.length===1?[view[0],view[0]%20+1]:[view[0]]);
+ else if(t.id==='zoom'){zoom=!zoom;show()}
+});
+document.addEventListener('change',e=>{if('slot' in e.target.dataset){let vals=view.slice();vals[Number(e.target.dataset.slot)]=Number(e.target.value);go(vals)}});
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.shiftKey||e.ctrlKey||e.metaKey||e.target.tagName==='SELECT')return;
+ if(e.key==='Escape'){if(view.length)go([]);else if(pin){pin=0;drawIndex()}}
+ if(e.key==='ArrowLeft')turn(-1);
+ if(e.key==='ArrowRight')turn(1);
+});
+window.onhashchange=show;show();
+</script></body></html>
