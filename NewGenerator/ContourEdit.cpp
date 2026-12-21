@@ -828,9 +828,9 @@ std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contou
 }
 
 ContourEditor::ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
-    CurveRegionValues* wet,WalkConnectivity* walking,CurveCrossings crossings,CurveEditStage stage)
+    CurveRegionValues* wet,WalkConnectivity* walking,CurveCrossings crossings)
     : ground_(ground),contour_(contour),protectedCells_(protectedCells),wet_(wet),rules_(ProfileFor(contour)),walking_(walking),
-      crossings_(crossings),stage_(stage)
+      crossings_(crossings)
 {
     if (contour.waterRegion && (!wet || wet->empty())) throw std::invalid_argument("shore contour edit requires water region owners");
     if (std::ranges::none_of(crossings_.lines,[&](const CurveCrossing& line) {
@@ -953,7 +953,43 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
             return LayerAt(at)==line.side && line.Includes(at);
         },newEdges,retained)) return false;
     }
-    if (keepsNativeRoom && stage_==CurveEditStage::Paving && !sweep.empty()) {
+    // The same neck can be lost at macro shaping or at local variation.
+    // Preserve the two playable interiors during both operations.
+    if (keepsNativeRoom && !sweep.empty()) {
+        // A closed course away from the physical perimeter cannot
+        // acquire a new pair of map terminals during a style edit.
+        // Existing map contacts keep their own attachment rules.
+        if (contour_.closed) {
+            const auto inset=[&](const RimEdge& e) {
+                for (auto p : {e.high,e.Low()}) for (auto d : Direction) {
+                    const int r=rules_.ContactWidth();
+                    if (!ground_.Contains(p+Point{d.x*r,d.y*r})) return false;
+                }
+                return true;
+            };
+            if (!std::ranges::all_of(newEdges,inset) && std::ranges::all_of(oldEdges,inset)) return false;
+        }
+        // When an inset stretch faces the playable edge, an outward
+        // wave must leave space for its exposed bank. On an uphill
+        // transition the back of a rock reaches beyond the frame.
+        // Existing exits are exempt. No particular walk is reserved.
+        for (const int side : {left,right}) {
+            if (rules_.fillWater[side]) continue;
+            const int level=rules_.SurfaceForSide(contour_,side).level;
+            const int across=rules_.SurfaceForSide(contour_,side^1).level;
+            const auto fits=[&](const RimEdge& edge) {
+                const auto p=side==right ? edge.high : edge.Low();
+                const auto q=across-level>=CliffOcclusionRise ? p-BackProbe : p;
+                const int apron=rules_.ContactWidth()+FlatApronReach;
+                for (auto d : Direction) {
+                    const Point offset{apron*d.x,apron*d.y};
+                    if (!ground_.InsideLocalSize(p+offset,level) ||
+                        (p!=q && !ground_.InsideLocalSize(q+offset,level))) return false;
+                }
+                return true;
+            };
+            if (!std::ranges::all_of(newEdges,fits) && std::ranges::all_of(oldEdges,fits)) return false;
+        }
         // A level-preserving neck can still disappear under the two
         // touching rows of native frames. Compare guide interiors here,
         // before selection. Actual walkability is checked separately.
@@ -969,6 +1005,28 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         };
         const auto landings=walking_ ? walking_->Entrances() : std::span<const Point>{};
         if (!RetainsMainInteriors(ground_,sweep,drySides,MinimumConnectedRegionArea,landings)) return false;
+
+        // A shoulder may survive the cardinal width test but be hidden
+        // behind the higher rim. Compare the exposed interiors before
+        // and after the same guide edit. A moved high cell also affects
+        // its rear diagonal, even when that cell's own side did not move.
+        // No path is pinned. Actual occlusion uses native materials later.
+        if (!landings.empty() && rules_.heightStep) {
+            auto affected=sweep;
+            for (auto p : sweep) if (ground_.Contains(p-BackProbe)) affected.insert(p-BackProbe);
+            const auto exposed=[&](Point p) {
+                const auto sides=drySides(p);
+                const auto q=p+BackProbe;
+                if (!ground_.Contains(q)) return sides;
+                const int old=ground_.Level(q);
+                const int next=sweep.contains(q) ? rules_.SurfaceForSide(contour_,layer(q)).level : old;
+                const auto visible=[&](int side,int higher) {
+                    return side>=0 && rules_.SurfaceForSide(contour_,side).level+CliffOcclusionRise>higher ? side : -1;
+                };
+                return InteriorSides{visible(sides.before,old),visible(sides.after,next)};
+            };
+            if (!RetainsMainInteriors(ground_,affected,exposed,MinimumConnectedRegionArea,landings)) return false;
+        }
     }
     if (walking_ && !sweep.empty()) {
         WalkConnectivity::Changes proposed,previous;
@@ -1778,6 +1836,38 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 edges.insert(edges.begin()+edit.begin,edit.replacement.begin(),edit.replacement.end());
                 return true;
             };
+            // Fit the crest to the actual clearance along a stair. The
+            // centre alone may be clear while one shoulder is pinched.
+            // The two passes give the greatest offset profile bounded by
+            // that clearance and a change of at most one cell per step.
+            const auto displaced=[&](std::span<const RimEdge> source,Point delta) {
+                const int depth=std::abs(delta.x)+std::abs(delta.y);
+                if (!wholeGuide || !depth) return ShiftSection(source,delta,true);
+                const auto move=[&](int k) { return Point{delta.x*k/depth,delta.y*k/depth}; };
+                std::vector<int> roomAt;
+                bool clipped=false;
+                for (const auto& edge : source) {
+                    int d=0;
+                    while (d<depth && room(edge.high+move(d+1)) && room(edge.Low()+move(d+1))) ++d;
+                    clipped|=d<depth;
+                    roomAt.push_back(d);
+                }
+                if (!clipped) return ShiftSection(source,delta,true);
+                int previous=0;
+                for (int& d : roomAt) previous=d=std::min(d,previous+1);
+                previous=0;
+                for (auto it=roomAt.rbegin();it!=roomAt.rend();++it) previous=*it=std::min(*it,previous+1);
+                std::vector<RimEdge> path;
+                Point cursor=source.front().Start();
+                for (std::size_t i=0;i<source.size();++i) {
+                    const auto offset=move(roomAt[i]);
+                    JoinCorners(path,cursor,source[i].Start()+offset,true);
+                    path.push_back({source[i].high+offset,source[i].outward});
+                    cursor=path.back().End();
+                }
+                JoinCorners(path,cursor,source.back().End(),true);
+                return path;
+            };
             const auto tryEdit=[&](int begin,int finish,Point delta,int wave) {
                 const int originalBegin=begin,originalFinish=finish;
                 if (wholeGuide && !wave) {
@@ -1798,7 +1888,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 const auto source=std::span<const RimEdge>(edges).subspan(begin,finish-begin);
                 auto replacement=wave
                     ? WaveSection(source,wave,CoordinateHash(anchor.x,anchor.y,seed))
-                    : TrimOverlappingJoins(ShiftSection(source,delta,true));
+                    : TrimOverlappingJoins(displaced(source,delta));
                 if (!std::ranges::all_of(replacement,[&](const RimEdge& edge) {
                     const auto normal=Direction[edge.outward];
                     return (!styleWindow || styleWindow(edge)) && room(edge.high) && room(edge.Low())
@@ -1921,13 +2011,35 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
 }
 
 std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& contour,
-    const std::vector<bool>& protectedCells,std::span<const CurveCut> fixedCuts,std::uint32_t seed)
+    const std::vector<bool>& protectedCells,std::span<const CurveCut> fixedCuts,std::uint32_t seed,
+    std::span<const Contour> relief,std::span<const Contour> banks)
 {
     // Judge the silhouette across the original cuts before measuring
     // separate exposed runs. Keep every fixed edge and its two faces.
     std::set<RimEdge> fixed;
     auto locked=protectedCells;
-    if (!fixedCuts.empty()) locked.resize(std::size_t(ground.Extent())*ground.Extent());
+    locked.resize(std::size_t(ground.Extent())*ground.Extent());
+    // A style edit may spend surplus width, but must leave approach
+    // room on the other side for the next contour. Measure from both
+    // sides of the *current* edges. Existing close joins remain editable
+    // towards free space. No particular walking route is reserved.
+    if (!MeasureMacroReaches(contour,true).empty()) {
+        const auto protect=[&](const Contour& other) {
+            if (&other==&contour) return;
+            constexpr int reach=CliffPortApproach-1;
+            for (const auto e : other.Edges()) for (auto p : {e.high,e.Low()})
+                for (int dy=-reach;dy<=reach;++dy) for (int dx=-reach;dx<=reach;++dx) {
+                    const auto at=p+Point{dx,dy};
+                    if (ground.Contains(at)) locked[ground.Index(at)]=true;
+                }
+        };
+        for (const auto& c : relief) protect(c);
+        for (const auto& c : banks) protect(c);
+        for (const auto e : contour.Edges()) for (auto p : {e.high,e.Low()}) if (ground.Contains(p)) {
+            const auto index=ground.Index(p);
+            locked[index]=!protectedCells.empty() && protectedCells[index];
+        }
+    }
     for (const auto cut : fixedCuts) for (int i=cut.first;i<=cut.last;++i) {
         const auto edge=contour.Edges()[i%contour.Edges().size()];
         fixed.insert(edge);

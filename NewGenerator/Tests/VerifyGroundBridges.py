@@ -16,7 +16,7 @@ from VerifyWater import verified_dry_contacts, DIRECTIONS, map_cells, native_wat
 
 def lake_cli(args,damage=False):
     source = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);'
+    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,\n            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);'
     require(source.count(anchor)==1,'missing water source')
     body = """
     WaterBody body{};
@@ -186,7 +186,7 @@ def audit(args,d,ends,count=1,trail=False,independent=False,service=None):
     fixed = {} if independent else locked_stops(d,ends,permits,read,terminal_ports(args.ini,trail),trail)
     require(not fixed.keys() & overlays.keys(),'conflict with stop')
     owners = [] if independent else table(d/'path-owners.tsv')
-    flat_frames,_ = walk()
+    flat_frames, _, _ = walk()
     flat = {p for p,v in roads.items() if inside_local_size(p,v[2],v[3],bounds)
             and v[2:]==(0,0) and (v[:2] in flat_frames or p in fixed)}
     flat.update(position(r) for r in owners if inside_local_size(position(r),0,0,bounds))

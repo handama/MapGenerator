@@ -214,7 +214,7 @@ LocalWalkGraph::Trip LocalWalkGraph::Measure(Point first,Point last,int limit)
 }
 
 int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point> goals,int limit,std::span<const int> blocked,
-    std::vector<int>* trace)
+    std::vector<int>* trace,int floor,std::span<const int> originalFloor)
 {
     if (trace) { trace->clear(); parents_.resize(Size()); }
     reached_.resize(Size());
@@ -232,7 +232,7 @@ int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point
         destinations.resize(Size());
         for (auto p : goals) if (domain_.Contains(p)) destinations[Index(p)]=true;
     }
-    const bool directed=gridMetric_ && goals.size()==1 && !trace;
+    const bool directed=gridMetric_ && goals.size()==1 && (!trace || floor!=MapDomain::Outside);
     const int extent=domain_.Extent();
     const auto bound=[&](int at) {
         return directed ? std::abs(at%extent-goals[0].x)+std::abs(at/extent-goals[0].y) : 0;
@@ -252,6 +252,7 @@ int LocalWalkGraph::Distance(std::span<const Point> starts,std::span<const Point
         const int estimate=distance+remaining;
         if ((limit>=0 && estimate>limit) || std::ranges::find(blocked,at)!=blocked.end()) return;
         const int level=Level(at);
+        if (floor!=MapDomain::Outside && (originalFloor.empty() ? level : originalFloor[at])!=floor) return;
         if (parent<0 ? level==MapDomain::Outside : !step.Open(from,level)) return;
         reached_[at]=traversal_;
         distances_[at]=distance;
@@ -572,13 +573,88 @@ void ObserveApproaches(const LocalWalkGraph& graph,std::span<const Point> landin
 }
 }
 
+int MinimumClearLevel(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p)
+{
+    const Point q=p+BackProbe;
+    if (!domain.Contains(q)) return 0;
+    const auto& high=cells[domain.Index(q)];
+    if (high.elevation<CliffOcclusionRise || !MapGenHills::IsCliffBack(rules.Surface(high.tile,high.subTile).terrain))
+        return 0;
+    return high.elevation-CliffOcclusionRise+1;
+}
+
+bool CoveredClear(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p)
+{
+    if (!domain.Contains(p)) return false;
+    const auto& low=cells[domain.Index(p)];
+    return low.elevation<MinimumClearLevel(domain,rules,cells,p) &&
+        MapGenHills::CanBeCoveredByCliff(rules.Surface(low.tile,low.subTile).terrain);
+}
+
+void ExcludeCliffBacks(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
+    std::span<int> walkable)
+{
+    for (int y=1;y<domain.Extent();++y) {
+        const auto [lo,hi]=domain.AxisRange(y);
+        for (int x=lo;x<=hi;++x) {
+            const Point p{x,y};
+            auto& z=walkable[domain.Index(p)];
+            if (z!=MapDomain::Outside && CoveredClear(domain,rules,cells,p)) z=MapDomain::Outside;
+        }
+    }
+}
+
+WalkConnectivity::Contact::Contact(int access,int terrain,int elevation)
+    : walk(access),rock(MapGenHills::IsCliffBack(terrain) ? elevation : MapDomain::Outside),
+      clear(access!=MapDomain::Outside && MapGenHills::CanBeCoveredByCliff(terrain))
+{}
+
+WalkConnectivity::Contact WalkConnectivity::Raw(Point at) const
+{
+    if (const auto it=contacts_.find(at);it!=contacts_.end()) return it->second;
+    return graph_->guides_->At(at,graph_->Index(at));
+}
+
+// Apply an entire change in native material space before projecting its
+// walking effects. A change on a remote cliff can close or reopen a cell
+// whose own surface has not changed at all. Undo uses the same operation.
+void WalkConnectivity::Apply(const Changes& changes,Changes* previous,std::map<Point,int>* displaced)
+{
+    auto& graph=*graph_;
+    const auto& domain=graph.Domain();
+    std::vector<Point> affected;
+    for (const auto& [at,next] : changes) {
+        const auto old=Raw(at);
+        if (old==next) continue;
+        if (previous) previous->emplace(at,old);
+        if (next==Contact{graph.guides_->At(at,graph.Index(at))}) contacts_.erase(at);
+        else contacts_.insert_or_assign(at,next);
+        affected.push_back(at);
+        if (old.rock!=next.rock && domain.Contains(at-BackProbe)) affected.push_back(at-BackProbe);
+    }
+    for (const auto at : affected) {
+        const auto raw=Raw(at);
+        const int prior=graph.Level(graph.Index(at));
+        const auto q=at+BackProbe;
+        const bool hidden=raw.clear && domain.Contains(q) && Raw(q).rock>=raw.walk+CliffOcclusionRise;
+        const int level=hidden ? MapDomain::Outside : graph.PlayableLevel(at,raw.walk);
+        if (level==prior) continue;
+        if (displaced) displaced->emplace(at,prior);
+        graph.ApplyPavingContact(at,level);
+        if (regions_) regions_->Invalidate(at);
+        for (auto& t : transfers_) if (!t.dirty && std::ranges::binary_search(t.certificate,graph.Index(at)))
+            t.dirty=true;
+    }
+}
+
 WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionValues& wet,const TerrainDraft& fixed,
     std::span<const RampPlacement> ramps,
-    std::span<const WaterBridgePlacement> bridges)
+    std::span<const WaterBridgePlacement> bridges,const CliffRules* rules)
     : fixed_(fixed)
 {
     if (bridges.empty() && fixed.walkLandings.empty() && fixed.walkInteriors.empty() && fixed.walkEntrances.empty()) return;
     auto& graph=graph_.emplace(ground,wet,ramps);
+    Changes locked;
     std::set<Point> trailShelves;
     for (const auto& ramp : ramps) if (ramp.shape->passage)
         for (const auto& f : ramp.shape->frames) if (f.tile && WalkableTreadFlat(f))
@@ -594,8 +670,10 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
         const int level=(!cell.slope && (!cell.tile || trailShelves.contains(at))) ||
             ((fixed.supportsShoreApron[index] || !fixed.boundaryFrames[index]) && fixed.walkableFrames[index])
             ? cell.elevation : MapDomain::Outside;
-        graph.ApplyPavingContact(at,level);
+        locked.emplace(at,Contact{level,rules ? rules->Surface(cell.tile,cell.subTile).terrain : 0,cell.elevation});
     }
+    Apply(locked,nullptr,nullptr);
+    if (!ground.trips.empty() && !fixed.walkEntrances.empty()) BindTransfers(ground,ramps);
     if (!fixed.walkInteriors.empty() || !fixed.walkEntrances.empty()) {
         const auto parts=graph.Components();
         struct Interior { std::vector<Point> sites; int floor=MapDomain::Outside; std::size_t deepest=0; };
@@ -635,6 +713,60 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     }
 }
 
+// Consecutive legs with a shared waypoint describe a transfer on one
+// floor. Bind the demand to the actual two mouths, after their footprints
+// are fixed. A trip via another floor is not a continuation on this one.
+void WalkConnectivity::BindTransfers(const HeightField& ground,std::span<const RampPlacement> ramps)
+{
+    auto& graph=*graph_;
+    std::set<int> through;
+    for (auto [from,at,extra] : ground.trips) {
+        if (extra) continue;
+        for (auto next : ground.trips) if (next.from==at && !next.shortcut) {
+            const int z=ground.Level(at);
+            if ((ground.Level(from)-z)*(ground.Level(next.to)-z)<0) through.insert(z);
+        }
+    }
+    for (int level : through) {
+        std::vector<Point> arrivals,departures;
+        for (const auto& ramp : ramps) {
+            if (ramp.datum+4!=level && ramp.datum!=level) continue;
+            if (!RampWalkLength(ground,ramp)) continue;
+            const auto hi=ramp.origin+ramp.shape->upperLanding,lo=ramp.origin+ramp.shape->lowerLanding;
+            const bool rising=ramp.datum+4==level;
+            const Point p=rising ? hi : lo;
+            if (graph.Level(graph.Index(p))==level) (rising ? arrivals : departures).push_back(p);
+        }
+        // Compare with the next usable exit on this same shelf. Without
+        // competition or a strict advantage normal reachability suffices.
+        if (arrivals.empty() || departures.empty()) continue;
+        struct Near {
+            int first=INT_MAX,second=INT_MAX,site=-1;
+            void Add(int index,int distance) {
+                if (distance<0) return;
+                if (distance<first) {
+                    second=first;
+                    first=distance;
+                    site=index;
+                } else second=std::min(second,distance);
+            }
+        };
+        std::vector<Near> onward(arrivals.size()),back(departures.size());
+        for (int i=0;i<int(arrivals.size());++i) for (int j=0;j<int(departures.size());++j) {
+            const int length=graph.Distance({&arrivals[i],1},{&departures[j],1},-1,{},nullptr,level);
+            onward[i].Add(j,length);
+            back[j].Add(i,length);
+        }
+        for (int i=0;i<int(arrivals.size());++i) {
+            const auto [distance,other,j]=onward[i];
+            if (j<0 || back[j].site!=i) continue;
+            const int limit=std::min(other,back[j].second);
+            if (limit==INT_MAX || limit<=distance) continue;
+            transfers_.push_back({{arrivals[i],departures[j],level,distance,limit}});
+        }
+    }
+}
+
 std::span<const Point> WalkConnectivity::Entrances() const
 {
     return fixed_.walkEntrances;
@@ -648,7 +780,7 @@ std::span<const Point> WalkConnectivity::ApproachRoom(Point landing) const
 
 bool WalkConnectivity::Active() const
 {
-    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty();
+    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty() || !transfers_.empty();
 }
 
 void WalkConnectivity::AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const
@@ -661,27 +793,32 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
 {
     if (cut) cut->clear();
     auto& graph=*graph_;
-    for (const auto& [at,level] : proposed) {
-        const auto index=graph.Index(at);
-        const int next=graph.PlayableLevel(at,level);
-        if (next==graph.Level(index)) continue;
-        previous.emplace(at,graph.Level(index));
-        graph.ApplyPavingContact(at,next);
-        if (regions_) regions_->Invalidate(at);
-    }
-    if (regions_ && !previous.empty()) regions_->Refresh(graph);
-    if (!previous.empty()) for (const auto& [at,level,destination] : fixed_.walkLandings) {
+    std::map<Point,int> displaced;
+    Apply(proposed,&previous,&displaced);
+    if (displaced.empty()) return {};
+    // A cut should point to the responsible rock in the proposed chain,
+    // so that the shared native search can prune that contact.
+    const auto restore=[&] {
+        if (cut) for (auto& p : *cut) {
+            const auto q=p+BackProbe;
+            if (const auto it=previous.find(q);it!=previous.end() && Raw(p).clear &&
+                Raw(q).rock>=Raw(p).walk+CliffOcclusionRise && it->second.rock<Raw(p).walk+CliffOcclusionRise) p=q;
+        }
+        Undo(previous);
+        previous.clear();
+    };
+    if (regions_) regions_->Refresh(graph);
+    for (const auto& [at,level,destination] : fixed_.walkLandings) {
         if (graph.Level(graph.Index(at))==level && (!destination
             || regions_->Connected(at,*destination))) continue;
         if (cut) {
             if (graph.Level(graph.Index(at))!=level) cut->push_back(at);
-            else if (destination) *cut=regions_->LostContacts(graph,previous,at,*destination);
+            else if (destination) *cut=regions_->LostContacts(graph,displaced,at,*destination);
         }
-        Undo(previous);
-        previous.clear();
+        restore();
         return WalkRejection{at,destination.value_or(at),"blocked landing"};
     }
-    if (!previous.empty() && !passages_.empty()) {
+    if (!passages_.empty()) {
         const auto live=regions_->DominantComponents();
         // A few fringe sites may peel away. Retain each main part of
         // a landing's floor and every surviving deepest site. Report two
@@ -708,20 +845,41 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
             }
             ++passageRejections_;
             if (cut && a.size && b.size)
-                *cut=regions_->LostContacts(graph,previous,from,to);
-            Undo(previous);
-            previous.clear();
+                *cut=regions_->LostContacts(graph,displaced,from,to);
+            restore();
             return WalkRejection{from,to,"separated playable banks"};
         }
     }
+    for (auto& t : transfers_) if (t.dirty) {
+        if (t.Length(graph,{},&t.certificate)<0) {
+            ++transferRejections_;
+            // On a failed bounded search every possible old route has
+            // a first lost contact next to the reached side. Limit the
+            // feedback to this frontier. Subsequent arcs can open an
+            // entirely different way through the same shelf.
+            if (cut) for (const auto& [at,z] : displaced) {
+                if (z!=t.floor) continue;
+                const auto d=t.last-at;
+                const auto least=graph.gridMetric_ ? std::abs(d.x)+std::abs(d.y) : 0;
+                const auto touches=[&](LocalWalkGraph::Step step) {
+                    return graph.reached_[step.peer]==graph.traversal_ && step.Open(z,z) &&
+                        graph.distances_[step.peer]+step.length+least<=t.limit;
+                };
+                if (at==t.first || graph.VisitSteps(graph.Index(at),touches)) cut->push_back(at);
+            }
+            restore();
+            return WalkRejection{t.first,t.last,"lost direct transfer"};
+        }
+        std::ranges::sort(t.certificate);
+        t.dirty=false;
+    }
     for (const auto& bridge : bridgeRoutes_) {
-        if (std::ranges::none_of(previous,[&](const auto& entry) { return bridge.CouldChangeAt(entry.first); })) continue;
+        if (std::ranges::none_of(displaced,[&](const auto& entry) { return bridge.CouldChangeAt(entry.first); })) continue;
         ++bridgeChecks_;
         const auto issue=bridge.CrossingIssue(graph);
         if (issue.empty()) continue;
         ++bridgeRejections_;
-        Undo(previous);
-        previous.clear();
+        restore();
         return WalkRejection{bridge.FirstLanding(),bridge.LastLanding(),issue};
     }
     return {};
@@ -729,16 +887,16 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
 
 void WalkConnectivity::Undo(const Changes& previous)
 {
-    for (const auto& [at,level] : previous) {
-        graph_->ApplyPavingContact(at,level);
-        if (regions_) regions_->Invalidate(at);
-    }
+    Apply(previous,nullptr,nullptr);
 }
 
 void WalkConnectivity::Report(std::ostream& output) const
 {
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';
     output << "rejected-bank-cuts\t" << passageRejections_ << '\n';
+    if (!transfers_.empty()) output<<"rejected-transfer-cuts\t"<<transferRejections_<<'\n';
+    for (const auto& t : transfers_) output<<"shelf-transfer\t"<<t.first.x<<'\t'<<t.first.y<<'\t'
+        <<t.last.x<<'\t'<<t.last.y<<'\t'<<t.floor<<'\t'<<t.initial<<'\t'<<t.limit<<'\n';
     for (const auto& [a,b] : passages_) {
         const auto first=origins_[a].center,last=origins_[b].center;
         output << (origins_[b].floor==MapDomain::Outside ? "bank-passage\t" : "access-passage\t") << first.x << '\t' << first.y << '\t' << last.x << '\t' << last.y << '\n';

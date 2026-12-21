@@ -113,8 +113,42 @@ std::vector<Position> WalkRiver(const HeightField& map,Point inlet,double headin
     return {};
 }
 
+// The broad course is a sequence of optional stations between an
+// inlet and a receiving reach. Work in chord coordinates so the
+// ordinary angular walk keeps its local bends and its two free banks.
+// The stations constrain the aim, not the cells of a fixed centreline.
+struct BendProfile {
+    struct Knot { double s,y,slope=0; };
+    std::vector<Knot> knots;
+    BendProfile(Position source,Position axis,Position normal,double length,std::span<const Point> via) {
+        if (via.empty()) return;
+        knots.push_back({0.,0.});
+        for (auto p : via) {
+            const auto d=Center(p)-source;
+            const double u=d.x*axis.x+d.y*axis.y;
+            if (u>knots.back().s && u<length)
+                knots.push_back({u,d.x*normal.x+d.y*normal.y});
+        }
+        knots.push_back({length,0.});
+        for (std::size_t i=1;i+1<knots.size();++i) {
+            const auto a=knots[i-1],b=knots[i],c=knots[i+1];
+            const double left=(b.y-a.y)/(b.s-a.s),right=(c.y-b.y)/(c.s-b.s);
+            // Keep the two extrema at the surveyed stations. A
+            // passage through the middle may have a nonzero tangent.
+            if (left*right>0.) knots[i].slope=2*left*right/(left+right);
+        }
+    }
+    double At(double along) const {
+        if (knots.empty() || along<=0. || along>=knots.back().s) return 0.;
+        const auto it=std::ranges::upper_bound(knots,along,{},&Knot::s);
+        const auto a=*(it-1),b=*it;
+        const double h=b.s-a.s,t=(along-a.s)/h;
+        return std::lerp(a.y,b.y,t*t*(3.-2.*t))+h*t*(1.-t)*((1.-t)*a.slope-t*b.slope);
+    }
+};
+
 std::vector<Position> WalkToJunction(const HeightField& map,Point inlet,Point target,
-    int width,std::uint32_t seed,std::span<const Point> trunk)
+    int width,std::uint32_t seed,std::span<const Point> trunk,std::span<const Point> via)
 {
     std::mt19937 random(seed);
     auto at=Center(inlet);
@@ -125,6 +159,22 @@ std::vector<Position> WalkToJunction(const HeightField& map,Point inlet,Point ta
     const int chord=std::max(45,std::min(map.Width(),map.Height())/3);
     const int maximum=static_cast<int>(std::ceil(Distance(at,destination)*2.25));
     const int window=std::max(15,width*2);
+    // An external receiving bank has no trunk segment. Follow the
+    // same angular walk, aiming successively down the catchment. An
+    // edge exit closes this walk where a tributary would meet its trunk.
+    const bool through=trunk.empty();
+    // Heading is measured over four stations either side. Let both
+    // banks clear the inlet before starting the first random turn.
+    constexpr int halfTangent=4;
+    const int lip=through ? std::max(5,width/2+ShoreClearance+halfTangent) : 5;
+    const auto along=DirectionAt(initial);
+    const auto across=AcrossAt(initial);
+    const double length=Distance(at,destination);
+    // Use the same low-frequency bends as a free promontory. They
+    // displace the next aim only, never the two boundary terminals.
+    std::optional<MapGenLandformOutline::LandformWarp> valley;
+    const BendProfile guide(at,along,across,length,via);
+    if (through || !via.empty()) valley.emplace(2*window,length,seed);
     double heading=initial;
     std::vector<Position> walk{at-DirectionAt(initial)*(width/2+8)};
     for (int step=0; step<maximum && map.Contains(at.Cell()); ++step) {
@@ -139,13 +189,25 @@ std::vector<Position> WalkToJunction(const HeightField& map,Point inlet,Point ta
             }
         }
         at=at+DirectionAt(heading);
-        if (step>5) {
+        if (step>lip) {
             heading=SampleHeading(random,heading,QuarterTurn/5,low,high);
-            const auto delta=destination-at;
+            auto delta=destination-at;
+            if (valley) {
+                const double ahead=delta.x*along.x+delta.y*along.y;
+                const double remaining=std::max(0.,ahead-window);
+                const double room=std::clamp(std::min(remaining,length-remaining)/window,0.,1.);
+                const auto shift=valley->At(0.,length*.5-remaining).first;
+                delta=delta-along*remaining+across*(guide.At(length-remaining)+shift*room);
+            }
             const double aimed=initial+std::remainder(std::atan2(-delta.y,delta.x)-initial,4*QuarterTurn);
-            const double weight=Distance(at,destination)<2*window ? .32 : .10;
+            const double weight=valley || Distance(at,destination)<2*window ? .32 : .10;
             heading=std::lerp(heading,std::clamp(aimed,low,high),weight);
+            if (through) heading=std::lerp(initial,heading,std::min(1.,Distance(at,destination)/lip));
         }
+    }
+    if (through && !map.Contains(at.Cell()) && int(walk.size())>=chord) {
+        walk.push_back(at+along*(width/2+8));
+        return walk;
     }
     return {};
 }
@@ -185,11 +247,20 @@ bool BendLongReaches(const HeightField& map,std::vector<Position>& course,int wi
         const int inland=edgeDistances(midpoint+normal)[edge]>edgeDistances(midpoint)[edge] ? 1 : -1;
         const int prefer=followsEdge ? inland : (rank&1u) ? 1 : -1;
         const double amplitude=5.+static_cast<int>((rank>>1)%4);
+        const auto bank=normal*(width*.5+3);
         const auto displace=[&](int i,int side) {
             const double t=std::sin(std::numbers::pi*i/reach);
-            return window[i]+normal*(side*amplitude*t*t);
+            // At an oblique inlet the centre is already on the board
+            // while one or both banks still lie outside. Taper the bend
+            // to those actual bank margins instead of moving a lip.
+            double spare=amplitude*t*t;
+            for (int face : {-1,1}) {
+                const auto margins=edgeDistances(window[i]+bank*face);
+                const auto clearance=*std::ranges::min_element(margins);
+                spare=std::min(spare,std::max(0.,(clearance-2)/std::numbers::sqrt2));
+            }
+            return window[i]+normal*(side*spare);
         };
-        const auto bank=normal*(width*.5+3);
         const auto fits=[&](int side) {
             for (int i=1; i<reach; ++i) {
                 const auto before=window[i], after=displace(i,side);
@@ -226,7 +297,7 @@ double SectionWidth(int station,int width,std::uint32_t seed)
 
 struct RiverSection { Position left,right; int width; };
 
-std::vector<RiverSection> SurveyBanks(const std::vector<Position>& course,int width,std::uint32_t seed)
+std::vector<RiverSection> SurveyBanks(const HeightField& map,const std::vector<Position>& course,int width,std::uint32_t seed)
 {
     const MapGenLandformOutline::RiverBanks banks(seed);
     const int last=static_cast<int>(course.size())-1;
@@ -237,7 +308,19 @@ std::vector<RiverSection> SurveyBanks(const std::vector<Position>& course,int wi
         const auto across=Position{-heading.y,heading.x}*(1./length);
         const int along=std::clamp(i-1,0,last-2);
         const auto section=banks.At(static_cast<int>(std::lround(SectionWidth(along,width,seed))),along);
-        sections.push_back({course[i]-across*(section.left+.5),course[i]+across*(section.cells-section.left-.5),section.cells});
+        // A single mouth can meet two sides of the diamond. Independent
+        // bank ripples can otherwise exit, re-enter for a few edges and
+        // exit again. Fade their displacement in the depth occupied by
+        // the nominal cross-section, maintaining its full opening.
+        const auto at=course[i];
+        const double margin=std::min(map.Width()-std::abs(at.x-at.y),
+            map.Height()-std::abs(at.x+at.y-map.Width()-map.Height()));
+        const double half=width*.5;
+        const double breadth=half*(std::abs(across.x)+std::abs(across.y));
+        const auto amount=std::clamp((margin-breadth)/ShoreClearance,0.,1.);
+        const double left=std::lerp(half,section.left+.5,amount);
+        const double right=std::lerp(half,section.cells-section.left-.5,amount);
+        sections.push_back({at-across*left,at+across*right,int(std::lround(left+right))});
     }
     return sections;
 }
@@ -285,11 +368,26 @@ std::vector<Contour> QuantizeBanks(const HeightField& map,const std::vector<Rive
     });
     return rims;
 }
-WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk,int width,std::uint32_t seed)
+WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk,int width,std::uint32_t seed,int area=0)
 {
     WaterBody river{WaterKind::River,{},{},{},{},{}};
     if (walk.empty()) return river;
-    const auto sections=SurveyBanks(walk,width,seed);
+    auto sections=SurveyBanks(map,walk,width,seed);
+    if (area && walk.size()>3) {
+        // The widths belong to one water budget. An S bend or a
+        // tributary has more stations than its chord. Account for
+        // their realised lengths before discretising either bank.
+        double measured=0.;
+        for (std::size_t i=2;i+1<walk.size();++i)
+            measured+=Distance(walk[i],walk[i-1])*.5*(sections[i-1].width+sections[i].width);
+        if (measured>0.) for (std::size_t i=0;i<walk.size();++i) {
+            auto& section=sections[i];
+            const double scale=std::max(4./section.width,area/measured);
+            section.left=walk[i]+(section.left-walk[i])*scale;
+            section.right=walk[i]+(section.right-walk[i])*scale;
+            section.width=int(std::lround(section.width*scale));
+        }
+    }
     river.rims=QuantizeBanks(map,sections,seed);
     for (const auto& section : sections) {
         river.bankWidths.push_back({section.left.Cell(),section.width});
@@ -309,6 +407,11 @@ WaterBody GuideFromWalk(const HeightField& map,const std::vector<Position>& walk
 }
 }
 
+double SpringBend(double length,int width)
+{
+    return std::min(length*.06,width*.6);
+}
+
 WaterBody PlanSpringRiver(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth)
 {
     const auto start=Center(source);
@@ -321,13 +424,21 @@ WaterBody PlanSpringRiver(const HeightField& map,int width,std::uint32_t seed,Po
     for (int i=-1; i<=length+1; ++i) {
         const double t=double(i)/length;
         const double meander=std::sin(t*std::numbers::pi)*std::sin(3*std::numbers::pi*t+phase);
-        walk.push_back(start+delta*t+normal*(meander*std::min(length*.06,width*.6)));
+        walk.push_back(start+delta*t+normal*(meander*SpringBend(length,width)));
     }
     auto river=GuideFromWalk(map,walk,width,seed);
     river.course.clear();
     river.openMouths.clear();
     for (int i=1;i<=length+1;++i) river.course.push_back(walk[i].Cell());
     return river;
+}
+
+WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth,
+    std::span<const Point> via,int area)
+{
+    auto walk=WalkToJunction(map,source,mouth,width,seed,{},via);
+    if (walk.empty() || !BendLongReaches(map,walk,width,seed)) return {};
+    return GuideFromWalk(map,walk,width,seed,area);
 }
 
 WaterBody PlanWindingRiver(const HeightField& map,int width,int water,bool surveyLongBend,
@@ -346,11 +457,11 @@ WaterBody PlanWindingRiver(const HeightField& map,int width,int water,bool surve
 }
 
 WaterBody PlanWindingTributary(const HeightField& map,int width,std::uint32_t seed,
-    Point inlet,Point target,std::span<const Point> trunk)
+    Point inlet,Point target,std::span<const Point> trunk,std::span<const Point> via,int area)
 {
-    auto walk=WalkToJunction(map,inlet,target,width,seed,trunk);
+    auto walk=WalkToJunction(map,inlet,target,width,seed,trunk,via);
     if (!BendLongReaches(map,walk,width,seed)) return {};
-    auto branch=GuideFromWalk(map,walk,width,seed);
+    auto branch=GuideFromWalk(map,walk,width,seed,area);
     if (!branch.course.empty() && branch.course.back()!=walk.back().Cell()) branch.course.push_back(walk.back().Cell());
     return branch;
 }

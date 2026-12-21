@@ -185,6 +185,37 @@ def verify_sources(directory, ports, frames, seams, arcs):
     verify_capture(directory, ports, arcs, sources, relief, shores, incident)
 
 
+def incoming_sockets(directory):
+    """Cross-check the two indexes on the input revision, before rebinding."""
+    path = directory/'incoming-contacts.txt'
+    if not path.exists():
+        return {}
+    lines = contours(path)
+    def bindings(table_name):
+        result = {}
+        for row in table(directory/f'incoming-{table_name}.tsv'):
+            if row['family'] != 'boundary' or row['kind'] != 'junction':
+                continue
+            key = int(row['source']), int(row['port'])
+            owner, end = int(row['curve']), int(row['end'])
+            require(key not in result and owner in lines and end in (0, 1),
+                    f'{directory}: duplicate or invalid incoming socket {key}')
+            closed, _, edges = lines[owner]
+            require(not closed and edges, f'{directory}: invalid incoming arm {owner}')
+            if table_name == 'curve-ends':
+                require(row['status'] == 'connected' and int(row['stations']) == len(edges),
+                        f'{directory}: detached incoming socket {key}')
+            else:
+                limit = len(edges) if end else -1
+                require(int(row['first']) == int(row['last']) == limit,
+                        f'{directory}: socket {key} is not at the end of incoming arm {owner}')
+            result[key] = (owner, end, int(row['x']), int(row['y']), int(row['facing']), int(row['side']))
+        return result
+    bindings_by_tip = bindings('fixture-ports')
+    require(bindings_by_tip == bindings('curve-ends'), f'{directory}: incoming socket indexes disagree')
+    return {key: (lines[r[0]], r[1:]) for key, r in bindings_by_tip.items()}
+
+
 def verify_capture(directory, ports, arcs, sources, relief, shores, incident=None):
     supported = incident is not None
     lines = [*relief.values(), *shores.values()]
@@ -205,6 +236,7 @@ def verify_capture(directory, ports, arcs, sources, relief, shores, incident=Non
     sockets = Counter()
     origins = defaultdict(dict)
     displaced_joints = Counter()
+    incoming = incoming_sockets(directory) if supported else {}
     for p, a in zip(ports, arcs, strict=True):
         joint, start, wet = p['junction'], p['start'], bool(p['family'])
         bank, guide, k = a['bank'], a['guide'], a['station']
@@ -233,16 +265,30 @@ def verify_capture(directory, ports, arcs, sources, relief, shores, incident=Non
         else:
             anchor = next((hit for e in ordered
                            if (hit := (wet and stations[1].get(e)) or stations[0].get(e))), None)
+        # A rebound water arm has a known owner. An unrelated shore
+        # revisiting its coordinates cannot shorten the replaced span.
+        surviving = set(path) if supported and wet and incoming else retained
         displaced = anchor is None
         if displaced:
-            require(supported and wet and p['width'] < 4 and k == (0 if start else len(line)-1)
-                    and line[k] not in retained and tip in incident[i][2],
+            require(supported and wet and k == (0 if start else len(line)-1)
+                    and line[k] not in surviving and tip in incident[i][2],
                     f'{directory}: unproven terminal translation {a}')
+            if incoming:
+                key = joint, a['socket']
+                require(key in incoming, f'{directory}: missing input socket {key}')
+                (_, old_z, old_path), binding = incoming[key]
+                walk = old_path if start else reversed(old_path)
+                source = next((stations[1][e] for e in walk if e in stations[1]), None)
+                require(old_z == level and source == (bank, guide, k)
+                        and binding == (1-start, x, y, p['facing'], p['side']),
+                        f'{directory}: displaced arm has wrong parent or incoming socket {a}')
+            else:
+                require(p['width'] < 4, f'{directory}: missing incoming revision for {a}')
             displaced_joints[joint] += 1
         else:
             require(anchor == (bank, guide, k) and (not supported or line[k] in incident[i][2]),
                     f'{directory}: wrong original directed terminal edge {a}, found {anchor}')
-        interval = replaced_interval(parent, k, start, retained, displaced)
+        interval = replaced_interval(parent, k, start, surviving, displaced)
         require(interval == (a['first'], a['past']), f'{directory}: wrong replacement interval {a}, expected {interval}')
     for joint, tips in origins.items():
         # At least one surviving arm independently locates the incoming contact.

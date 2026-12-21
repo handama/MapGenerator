@@ -9,7 +9,12 @@ namespace NewGenerator
 {
 struct TerrainDraft;
 struct BoundarySurfaceCell;
+struct MapCell;
 
+int MinimumClearLevel(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p);
+bool CoveredClear(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p);
+void ExcludeCliffBacks(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
+    std::span<int> walkable);
 
 struct WalkRejection {
     Point first, last;
@@ -81,7 +86,7 @@ public:
     Trip Measure(Point first,Point last,int limit=-1);
     std::vector<int> Distances(Point start,int unreachable) const;
     int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={},
-        std::vector<int>* trace=nullptr);
+        std::vector<int>* trace=nullptr,int floor=MapDomain::Outside,std::span<const int> originalFloor={});
 
 private:
     friend class WalkConnectivity;
@@ -164,6 +169,19 @@ private:
     std::size_t Update(const MapDomain& map,Read read,Visit visit);
 };
 
+// A route is competitive if it stays on its original shelf and reaches
+// the next landing before or at the best competing exit. After grading,
+// the original floor identifies the shelf, while actual slope corners
+// still decide whether consecutive steps meet.
+struct ShelfTransfer {
+    Point first,last;
+    int floor,initial,limit;
+    int Length(LocalWalkGraph& graph,std::span<const int> blocked={},std::vector<int>* trace=nullptr,
+        std::span<const int> originalFloor={}) const {
+        return graph.Distance({&first,1},{&last,1},limit,blocked,trace,floor,originalFloor);
+    }
+};
+
 struct ConnectivityReport {
     std::size_t components=0, majorComponents=0, disconnected=0, unavailable=0;
 };
@@ -175,23 +193,39 @@ ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
 // Fixed structures may require a landing or a route, never a chosen walk trace.
 class WalkConnectivity {
 public:
-    using Changes=std::map<Point,int>;
+    // A rejected arc has to restore material as well as walk height:
+    // exposed clear and rough cells at the same height respond differently
+    // when a later arc adds a rock two cells away.
+    struct Contact {
+        int walk,rock=MapDomain::Outside;
+        bool clear;
+        Contact(int level=MapDomain::Outside) : walk(level),clear(level!=MapDomain::Outside) {}
+        Contact(int walk,int terrain,int elevation);
+        bool operator==(const Contact&) const=default;
+    };
+    using Changes=std::map<Point,Contact>;
 
     WalkConnectivity(const HeightField& ground,const CurveRegionValues& wet,const TerrainDraft& fixed,
         std::span<const RampPlacement> ramps,
-        std::span<const WaterBridgePlacement> bridges={});
+        std::span<const WaterBridgePlacement> bridges={},const CliffRules* rules=nullptr);
     bool Active() const;
     // A proposal for the free guide only. No cell is claimed or reserved.
     std::span<const Point> ApproachRoom(Point landing) const;
     std::span<const Point> Entrances() const;
-    static int FrameLevel(const CliffFrame& frame,int datum) { return LocalWalkGraph::FrameLevel(frame,datum); }
+    static Contact FrameContact(const CliffFrame& frame,int datum) {
+        return {LocalWalkGraph::FrameLevel(frame,datum),frame.terrain,datum+frame.elevation};
+    }
     void AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const;
     std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous,
         std::vector<Point>* cut=nullptr);
     void Undo(const Changes& previous);
     void Report(std::ostream& output) const;
+    std::vector<ShelfTransfer> Transfers() const { return {transfers_.begin(),transfers_.end()}; }
 
 private:
+    Changes contacts_; // sparse differences from the guide, after fixture lock
+    Contact Raw(Point at) const;
+    void Apply(const Changes& changes,Changes* previous,std::map<Point,int>* displaced);
     std::optional<LocalWalkGraph> graph_;
     std::optional<WalkRegions> regions_;
     const TerrainDraft& fixed_;
@@ -201,6 +235,15 @@ private:
     std::vector<Origin> origins_;
     std::map<Point,std::vector<Point>> approachRoom_;
     std::vector<std::pair<std::size_t,std::size_t>> passages_;
+    // A reachability certificate only avoids redundant distance queries.
+    // It has no footprint. Editing any of its cells invalidates the cache.
+    struct Transfer : ShelfTransfer {
+        std::vector<int> certificate;
+        bool dirty=true;
+    };
+    std::vector<Transfer> transfers_;
+    void BindTransfers(const HeightField& ground,std::span<const RampPlacement> ramps);
+    std::size_t transferRejections_=0;
     std::size_t passageRejections_=0;
     std::size_t bridgeChecks_=0, bridgeRejections_=0;
 };

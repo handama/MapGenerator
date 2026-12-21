@@ -20,6 +20,22 @@ void Require(bool test,const char* reason)
     if (!test) throw std::runtime_error(reason);
 }
 
+Contour ReadFixtureRing(std::istream& input)
+{
+    Point at;
+    std::string directions;
+    input>>at.x>>at.y>>directions;
+    std::vector<RimEdge> edges;
+    for (char ch : directions) {
+        const int side=ch-'0';
+        Require(side>=0 && side<4,"bad fixture direction");
+        edges.push_back({at-RimEdge{{},side}.Start(),side});
+        at=edges.back().End();
+    }
+    Require(!edges.empty() && at==edges.front().Start(),"open frozen ring");
+    return Contour(0,true,std::move(edges));
+}
+
 WaterPlan Body(const HeightField& map,Spans spans,WaterKind kind)
 {
     WaterPlan result;
@@ -1201,16 +1217,61 @@ void CheckHeldBank(const CliffRules& rules,int direction,bool above)
     CheckBindings(map,water,terrain);
 }
 
-void CheckTerraceBank(const CliffRules& rules)
+void CheckRiverBasinDrop(const CliffRules& rules)
 {
-    // The terrace enclosing one river reaches a different lake before
-    // any dry plateau, road or terminal has been proposed.
+    // An inland river can take in a lake along a bank without ending
+    // in it. Such a lake is legal downstream of a complete cross cut.
     HeightField map(200,200);
     constexpr auto seed=645826899u;
     auto water=PlanWaterGuides(map,46,100,seed);
     water.openContacts=true;
     const auto terraces=PlanWaterfalls(map,water,rules,100,seed);
     Require(!water.drops.empty() && water.junctions.empty(),"lost open waterfall");
+    bool sideBasin=false;
+    for (auto [upper,lower] : water.drops) {
+        const auto& tail=water.regions.at(lower);
+        const auto& head=water.regions.at(upper);
+        Require(!head.containsLake && head.lakeBasins.empty() && head.level==tail.level+4,
+            "lake or elevation on the wrong reach");
+        if (!tail.containsLake || !tail.lakeMouths.empty()) continue;
+        sideBasin=true;
+        Require(!tail.lakeBasins.empty() && WaterBodyConnected(map,head) && WaterBodyConnected(map,tail),
+            "missing lateral basin or broken river");
+        Require(CombineRegionRims(head.rims,tail.lakeBasins,RimOperation::Intersect).empty(),
+            "fall cut through the lateral basin");
+    }
+    Require(sideBasin,"missing river with a lateral lake");
+    auto visible=ReliefArcs(DescribeRegionLevels(terraces,map),water);
+    visible.insert(visible.end(),water.shores.begin(),water.shores.end());
+    const CurveArrangement faces(map,visible,water.BoundarySeams());
+    if (const auto why=faces.CheckSides())
+        throw std::runtime_error("open reaches disagree on incident surfaces: "+why.Describe());
+}
+
+void CheckTerraceBank()
+{
+    // Pre-contact directed curves from 645826899, when the high reach
+    // touched a separate lake. Keep this incidence independent of later
+    // changes to the course and the noise sampler. No paved tiles or
+    // water grid participate in the reconstruction.
+    HeightField map(200,200);
+    std::ifstream input(std::filesystem::path(__FILEW__).parent_path()/"Fixtures"/"terrace-bank-645826899.txt");
+    input.exceptions(std::ios::failbit|std::ios::badbit);
+    WaterPlan water;
+    water.openContacts=true;
+    for (auto kind : {WaterKind::River,WaterKind::River,WaterKind::Lake,WaterKind::River}) {
+        WaterBody body{};
+        body.kind=kind;
+        input>>body.level>>body.system;
+        body.rims.push_back(ReadFixtureRing(input));
+        water.regions.push_back(std::move(body));
+    }
+    water.drops.emplace_back(3,0);
+    const std::vector<RegionGuide> terraces{{0,0,{}},{0,4,{ReadFixtureRing(input)}}};
+    water.sharedEdges=water.SharedBanks(map,terraces);
+    RebuildWaterGuides(map,water);
+    Require(water.DropLine(3,0).size()==9 && water.sharedEdges.size()==7 &&
+        water.sharedEdges.contains({{287,141},1}),"lost the frozen lip or the adjoining lake wall");
     const auto relief=DescribeRegionLevels(terraces,map);
     std::set<RimEdge> dry,expected;
     for (const auto& c : relief) dry.insert(c.Edges().begin(),c.Edges().end());
@@ -1224,7 +1285,8 @@ void CheckTerraceBank(const CliffRules& rules)
     auto visible=ReliefArcs(relief,water);
     visible.insert(visible.end(),water.shores.begin(),water.shores.end());
     const CurveArrangement faces(map,visible,water.BoundarySeams());
-    Require(!faces.CheckSides(),"terrace and lake disagree on incident surfaces");
+    if (const auto why=faces.CheckSides())
+        throw std::runtime_error("terrace and lake disagree on incident surfaces: "+why.Describe());
     for (const auto& c : visible) for (auto e : c.Edges())
         if (c.waterRegion && c.heightStep) Require(expected.erase(e)==1,"unexpected or repeated water cliff");
     Require(expected.empty(),"missing visible water cliff");
@@ -1801,6 +1863,57 @@ void CheckIndependentWalls(const CliffRules& rules,bool turn,bool reverse)
     catch (const std::logic_error& e) { rejected=std::string(e.what()).find("duplicate directed relief edge")!=std::string::npos; }
     Require(rejected,"a directed relief edge cannot belong to two regions");
 
+}
+
+// A road can descend from an inner hill onto a hollow, just as it
+// can cross the opposite wall from the exterior plateau. The two
+// transitions share a level but must never own the same directed edge.
+void CheckNestedWalls(bool turn)
+{
+    const auto at=[&](int x,int y){return turn ? Point{y,x} : Point{x,y};};
+    const auto box=[&](int x,int y,int width,int height,bool raised=true) {
+        auto rows=UnionBox(false,x,y,width,height);
+        return OutlineRegionSpans(turn ? TransposeSpans(rows) : rows,raised);
+    };
+    enum { Within, Extend, Trim, JoinHigh, JoinLow };
+    for (auto mode : {Within,Extend,Trim,JoinHigh,JoinLow}) {
+        TerrainPlan terrain{HeightField(200,200)};
+        auto& map=terrain.levels;
+        auto& regions=terrain.regions;
+        regions={{},{0,4,box(145,145,110,110)},
+            {1,-4,box(165,165,70,70,false)},{2,4,box(188,188,24,24)}};
+        terrain.relief=DescribeRegionLevels(regions,map);
+        // A point in every ring is a valid witness for all three.
+        // Swapping their storage order must not swap their entrances.
+        MapSymmetry action;
+        const auto centre=at(200,200);
+        for (int i=0;i<3;++i)
+            action.fronts.push_back({centre,centre,i,0,2,i!=1,0,2,-1,i-1,i});
+        std::vector<Contour> shuffled{regions[3].rims[0],regions[1].rims[0],regions[2].rims[0]};
+        Require(action.Fronts(shuffled)==std::vector<int>({2,0,1}),"same-level front lost its enclosing wall");
+        shuffled.pop_back();
+        Require(action.Fronts(shuffled)==std::vector<int>({-1,0}),"missing enclosing face silently rebound");
+        GuideAvoidance edit(map);
+        const int edge=mode==Extend ? 216 : mode==Trim ? 207 : 212;
+        edit.Passage(box(195,204,9,edge-204),4);
+        edit.Passage(box(195,edge,9,228-edge),0);
+        if (mode==JoinHigh) edit.Passage(box(195,160,9,40),4);
+        if (mode==JoinLow) edit.Passage(box(195,225,9,38),0);
+        edit.Apply(terrain);
+        for (int x=195; x<204; ++x) for (int y=204; y<228; ++y)
+            Require(map.Level(at(x,y))==(y<edge ? 4 : 0),"wrong wall moved for nested landing");
+        Require(map.Level(at(192,202))==4 && map.Level(at(181,202))==0 &&
+            map.Level(at(155,202))==4 && !map.HasFilledLevels(),"lost independent plateau or hollow");
+        if (mode==JoinHigh) {
+            Require(regions.size()==3 && map.Level(at(199,170))==4,"high passage did not join the lip");
+        } else if (mode==JoinLow) {
+            Require(regions.size()==3 && !regions[2].parent && map.Level(at(199,245))==0,
+                "low passage changed the elevation of an inner hill");
+        } else {
+            Require(regions.size()==4 && regions[3].parent==2 &&
+                RegionArea(map,MapInterior(map,regions[2].rims))==70*70,"independent hollow cut a second time");
+        }
+    }
 }
 
 // One basin with four unattached banks. A required support rests
@@ -2426,6 +2539,14 @@ void CheckPlanningAreas()
     const auto wet=MeasureRelief(map,regions,80);
     Require(wet.land==dry.land-80 && wet.Score()==dry.Score(),
         "upper water changed the footprint or remained in the denominator");
+    WaterCoverage reaches;
+    reaches.Add(0,10);
+    reaches.Add(4,35);
+    reaches.Add(8,25);
+    reaches.Add(12,10);
+    const auto exposed=wet.Dry(reaches);
+    Require(reaches.area==80 && exposed.land==wet.land && exposed.base==930 &&
+        exposed.second==757 && exposed.third==490,"water on raised tiers counted as dry ground");
     Require(ReliefCoverage{1000,500}.Deficit(100)==0 && ReliefCoverage{1000,499}.Deficit(100)==1 &&
         ReliefCoverage{3820,1000,800,500}.Score()==19100,
         "incorrect dense relief threshold");
@@ -3500,7 +3621,8 @@ try {
     std::cout<<"PASS reachable and sealed returns, basins, reaches and fixed claims on both axes"<<std::endl;
     Require(argc==3,"expected theater and tiles");
     const auto rules=CliffRules::Load(argv[1],argv[2],false,true);
-    CheckTerraceBank(rules);
+    CheckRiverBasinDrop(rules);
+    CheckTerraceBank();
     for (bool shore : {false,true}) CheckInteriorTouch(shore);
     std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
     for (int i=0; i<4; ++i) {
@@ -3632,6 +3754,7 @@ try {
     for (bool turn : {false,true}) for (bool far : {false,true}) for (bool pinned : {false,true})
         CheckWallPocket(roads,turn,far,pinned);
     std::cout<<"PASS newly exposed corners and existing dry pockets, four directions, pinned and free"<<std::endl;
+    for (bool turn : {false,true}) CheckNestedWalls(turn);
     for (bool turn : {false,true}) for (bool reverse : {false,true}) CheckIndependentWalls(roads,turn,reverse);
     std::cout<<"PASS separate depression and terrace, both deck axes and owner orders"<<std::endl;
     CheckPhysicalClaims();
@@ -3677,7 +3800,7 @@ try {
 // The production planning operations, port confirmation and all later stages
 // run unchanged. No testing switch is compiled into the distributed CLI.
 namespace NewGenerator {
-WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<const StartPlan::Slot>)
+WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,StartPlan&,int,RegionalPlan&,int)
 {
 #if defined(FROZEN_UPPER_LAKE)
     return UpperLake(map);
@@ -3704,20 +3827,7 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<con
         input>>branches;
         while (branches--) body.tributaries.push_back(path());
         input>>rims;
-        while (rims--) {
-            Point at;
-            std::string directions;
-            input>>at.x>>at.y>>directions;
-            std::vector<RimEdge> edges;
-            for (char ch : directions) {
-                const int side=ch-'0';
-                Require(side>=0 && side<4,"bad fixture direction");
-                edges.push_back({at-RimEdge{{},side}.Start(),side});
-                at=edges.back().End();
-            }
-            Require(at==edges.front().Start(),"open frozen ring");
-            body.rims.emplace_back(0,true,std::move(edges));
-        }
+        while (rims--) body.rims.push_back(ReadFixtureRing(input));
         Require(PlanBody(map,plan,std::move(body))>0,"invalid frozen water region");
     }
     return plan;
@@ -3745,7 +3855,7 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<con
 }
 
 #if defined(FROZEN_VALLEY) || defined(FROZEN_LAKE) || defined(FROZEN_UPPER_LAKE)
-std::vector<RegionGuide> FrozenRelief(const HeightField&,int,std::uint32_t,int,
+std::vector<RegionGuide> FrozenRelief(HeightField&,int,std::uint32_t,int,
     std::vector<RegionGuide> initial,const ContactPlanner& contacts)
 {
 #if defined(FROZEN_UPPER_LAKE)

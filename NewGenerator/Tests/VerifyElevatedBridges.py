@@ -550,7 +550,7 @@ def audit_service(args,d,goals,modes,*,crossings=2):
     a,b = [(int(trip[k+'-x']),int(trip[k+'-y'])) for k in ('from','to')]
     bounds = local_bounds(d)
     _,_,_,_,_,walk = native_water_frames(args.ini,args.tiles)
-    land,_ = walk()
+    land, _, _ = walk()
     fixed = {position(r) for r in table(d/'path-stops.tsv')} if (d/'path-stops.tsv').exists() else set()
     owners = table(d/'path-owners.tsv') if (d/'path-owners.tsv').exists() else []
     allowed = fixed | set(map(position,owners))
@@ -938,7 +938,7 @@ def gorge_cli(args):
     # Only the starting relief and a single river are supplied. The public
     # junction fixture's winding river crosses a plateau from edge to edge.
     code='#define INTEGRATION_FIXTURE\n#include "Tests/JunctionContracts.cpp"\n'+code
-    anchor='water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots);'
+    anchor='water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,\n            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);'
     require(code.count(anchor)==1,'water planning stage moved')
     code=code.replace(anchor,r'''
     std::ifstream input(settings.out.parent_path()/"river.txt");
@@ -954,7 +954,7 @@ def gorge_cli(args):
     RebuildWaterGuides(ground,water);''')
     start=code.index('    auto terraces=generateGuides ?')
     end=code.index('    record(stage,water.junctions.empty()',start)
-    code=code[:start]+code[end:]
+    code=code[:start]+'    std::vector<RegionGuide> terraces;\n'+code[end:]
     start=code.index('    regions=generateGuides ? PlanDryGuides(')
     end=code.index('    if (snapshots && !water.islandSurvey.empty())',start)
     source=r'''    regions={{0,0,{}}};

@@ -277,7 +277,7 @@ public:
     bool CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
         std::span<const PathFixture> fixtures) const;
     void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
-        const std::filesystem::path& directory,RampPlan* plan=nullptr);
+        const std::filesystem::path& directory,RampPlan* plan=nullptr,std::span<const Point> upperRoute={});
     static PathMaterials Materials(std::span<const PathDemand> demands);
     static PathGraph Plan(const HeightField& domain,std::span<const PathDemand> demands,
         std::span<const PathFixture> terminals);
@@ -454,8 +454,18 @@ private:
     void SeparateAtWater(std::size_t route,Point at,const HeightField& domain,
         const CurveRegionValues& wet,const CliffRules& rules,std::ofstream& log);
     // Elevation changes are keyed by the original route and station.
-    // (grade origin, outward) -> first companion on the working ramp plan.
-    std::map<std::pair<Point,int>,std::size_t> gradePeers_;
+    // Actual range on the working ramp plan, including an empty
+    // range when the crossing is shared by the whole group.
+    struct GradePeers { std::size_t first,count; };
+    std::map<std::pair<Point,int>,GradePeers> gradePeers_;
+    // A coordinated through route traverses the same ordered sequence
+    // of district boundaries as its partner, in the opposite direction.
+    // Deck choices refer to the original down-going stations only.
+    struct ReturnRoute { std::size_t partner; std::set<Point> decks; };
+    std::map<std::size_t,ReturnRoute> returns_;
+    using GradeKey=std::pair<Point,int>;
+    std::map<GradeKey,GradeKey> partners_;
+    void RelatePassages(std::span<PathPassage> crossings,const TerrainPlan& terrain);
     std::map<std::pair<std::size_t,std::size_t>,int> grades_;
     void ReadPlanes(const PathCurve& line,const HeightField& domain,const CurveRegionValues& wet,
         std::span<const Contour> rims,const std::set<Point>& axis);

@@ -45,9 +45,9 @@ private:
 std::vector<bool> MainFloorCuts(const MapDomain& domain,std::span<const int> labels,
     std::span<const int> sizes,int minimumArea);
 
-// Compare the partitions of the surviving inner floor. A floor cell
-// has a full row of cardinal neighbours between it and the boundary.
-// There is no required witness point, path or prescribed final surface.
+// Compare surviving interior components at both cell and vertex
+// centres. A cross fits a broad floor, a 2x2 square also sees an
+// even-width opening. Neither test prescribes a point or a path.
 bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
     const std::function<InteriorSides(Point)>& sides,std::size_t minimumArea,std::span<const Point> landings={});
 }

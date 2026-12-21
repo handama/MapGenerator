@@ -126,6 +126,11 @@ def verify(case, *, straight=False, relay_count=0, distinct=False, public=None):
     links=list(through_links(spans,sections,sites))
     require(not straight or links, f'no shared straight highway on {case.name}')
     gems=rows(d,'public-gems')
+    if gems:
+        home = [sum(int(r['value']) for r in rows(d,'resource-rights')
+                    if r['award']=='home' and int(r['players']) & (1<<a)) for a in range(len(starts))]
+        require(len(gems)==1 and int(gems[0]['value'])>=max(home)>0,
+                f'public deposit is not worth one home grant: {gems}, homes {home}')
     if public=='none':
         require(not gems, 'unexpected common objective')
     if public in ('required','ring'):

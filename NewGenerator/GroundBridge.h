@@ -190,6 +190,7 @@ struct PathBridges {
     void Protect(const MapDomain& map,std::vector<bool>& cells) const;
     void CheckChannels(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells) const;
     void SaveHeads(const std::filesystem::path& file) const;
+    void BindHeadStations(std::span<const Contour> relief,std::span<const Contour> shores={});
     static std::optional<PathBridge> ProposeExit(const MapDomain& map,const PathSurface& surface,
         std::span<const PathIntersection> reach,const PathCurve& section,const CliffRules& rules,std::string* conflict);
     static std::optional<PathBridge> Propose(const MapDomain& map,const PathSurface& surface,

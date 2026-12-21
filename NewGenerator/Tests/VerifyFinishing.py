@@ -442,6 +442,35 @@ def check_technology_budget(d, bases, scores):
                 f"published technology disagrees with budget for player {a}")
 
 
+def public_shores(d, field, cells, order, price):
+    """Partition one public award by its actual shore lots, not geometric quadrants."""
+    banks = rows(d, 'public-gem-banks')
+    if not banks:
+        return []
+    require(len(banks) == order and all(b['field'] == str(field) and int(b['turn']) == k
+            for k, b in enumerate(banks)), 'incomplete shared-shore group')
+    require(order > 1 and len({b['level'] for b in banks}) == len({b['value'] for b in banks}) == 1
+            and int(banks[0]['value'])*order == price, 'unbalanced shore prizes')
+    wet = {point(r): (r['region'], r['level']) for r in rows(d, 'paved-water')}
+    info, = rows(d, 'public-gems')
+    centre = tuple(int(info[k])//2 for k in ('center2x', 'center2y'))
+    require(centre in wet and wet[centre][1] == banks[0]['level'], 'shore award without its lake')
+    frames = {point(r): int(r['frame']) for r in rows(d, 'minerals') if r['field'] == str(field)}
+    assigned, lots = set(), []
+    for b in banks:
+        at, radius = point(b), float(b['radius'])
+        group = {p for p in cells if math.dist(p, at) <= radius + 1e-4}
+        require(at in group and len(group) == int(b['cells']) and group.isdisjoint(assigned)
+                and not group.intersection(wet), f'overlapping or misplaced public shore {at}')
+        require(50*sum(frames[p] for p in group) == int(b['value']), f'wrong public value at {at}')
+        require(any(host == wet[centre] and math.dist(at, p) <= math.ceil(radius)+1
+                    for p, host in wet.items()), f'lot at {at} is not on the common lake')
+        assigned.update(group)
+        lots.append(group)
+    require(assigned == set(cells), 'incomplete shore coverage')
+    return lots
+
+
 def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=False):
     """Use exported frames and actual damage. No generator route is an input."""
     from VerifyWater import native_water_frames, published_walk_graph
@@ -512,6 +541,22 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
             require(all(min(distances[b].get(p,sys.maxsize) for p in locations[f])>=min(costs)
                         for b in range(n) if not (1<<b)&mask), f"closer nonowner of shared field {f}")
         planned.append((mask,records[f]["kind"],locations[f],value))
+    bonus = [r for r in claims if r['award']=='public']
+    if bonus:
+        check = rows(d,'public-gems')
+        require(len(bonus)==len(check)==1 and int(check[0]['value'])==prices[bonus[0]['field']]
+                and int(check[0]['home-value'])==max(homes)>0 and int(check[0]['value'])>=max(homes),
+                f"public gems below home endowment {check}, homes {homes}")
+    if rows(d, 'public-gem-banks'):
+        meta, = rows(d, 'symmetry')
+        order = int(meta['order'])
+        f = bonus[0]['field']
+        lots = public_shores(d, f, locations[f], order, prices[f])
+        for k, group in enumerate(lots):
+            eta = [min(distances[i].get(p, sys.maxsize) for p in group
+                       for i in range(t*n//order, (t+1)*n//order)) for t in range(order)]
+            require(max(eta) < sys.maxsize and abs(eta[k] - eta[(k+1) % order]) <= 8,
+                    f"YRM shore approaches {k} at {min(group)}, team costs {eta}")
     assigned = 0
     for mask, entries in sharing.items():
         require(not assigned & mask and len(entries)==mask.bit_count() and
@@ -642,6 +687,9 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         claimed.update(area)
         require(all((x+i,y+j) in area and (x+i,y+j) not in objects for i in range(-2,4) for j in range(-2,4)),
                 f"occupied start for {a}")
+    from VerifyWater import covered_clear, native_water_frames
+    hidden = covered_clear(actual, native_water_frames(ini,tiles)[-1](with_paths=True)[2])
+    require(hidden.isdisjoint(claimed), f"cliff covers player land at {sorted(hidden & claimed)[:3]}")
     verify_light_cover(d,src,ini,actual)
     facilities = verify_tech(d,src,actual,objects,overlays,claimed)
     verify_smooth_water(d,ini,actual,read)

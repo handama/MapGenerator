@@ -1,4 +1,6 @@
 #include "RampPlan.h"
+#include "PassageOrder.h"
+#include "PassageBenefit.h"
 #include "TerrainRules/AccessGroups.h"
 #include "TerrainRules/BoundaryRules.h"
 #include "ContourEdit.h"
@@ -246,6 +248,7 @@ struct Candidate {
     int upperRegion, lowerRegion;
     int score;
     bool sharesMainFloor=true,closeToLowerCliff=false,changesNeighbour=false,crowdsCut=false;
+    PassageCost access;
 };
 
 int RampSteps(const RampShape& shape)
@@ -259,7 +262,54 @@ int RampSteps(const RampShape& shape)
 struct SeatFamily {
     std::vector<const Candidate*> members;
     int error=0,combined=0;
-    bool changes=false,secondary=false,crowdsCut=false;
+    PassageCost access;
+    // A full entrance can slide by its own footprint and remain on
+    // the same approach. Keep the precise error as a tie breaker.
+    int Miss() const {
+        const auto& r=members.front()->ramp;
+        return std::max(0,error-(r.last-r.first+1));
+    }
+    bool changes=false;
+    int secondary=0,crowdsCut=0;
+};
+
+// A shared circuit can serve several different valleys. Project each
+// approach once onto its actual directed rim. The intervals halfway
+// between consecutive stations follow the shoreline around bends.
+// Two landings in one interval cannot substitute for an empty valley.
+struct ApproachIntervals {
+    int length=0;
+    std::vector<int> stations;
+    std::vector<Point> targets;
+
+    ApproachIntervals(const MapSymmetry& action,int index,const Contour& rim)
+    {
+        if (index<0 || !rim.closed) return;
+        const auto& front=action.fronts[index];
+        if (front.next!=index || front.accessOrder<=1) return;
+        length=int(rim.Edges().size());
+        for (int i=0;i<front.accessOrder;++i) {
+            const auto at=action.Map(front.goal,i*action.order/front.accessOrder);
+            const auto distance=[&](const RimEdge& e) {
+                const auto d=e.high-at;
+                return d.x*d.x+d.y*d.y;
+            };
+            const auto it=std::ranges::min_element(rim.Edges(),{},distance);
+            stations.push_back(int(it-rim.Edges().begin()));
+            targets.push_back(at);
+        }
+    }
+
+    int Sector(int first,int last) const
+    {
+        if (stations.empty()) return 0;
+        const int mid=(first+(last-first)/2)%length;
+        const auto distance=[&](int station) {
+            const int d=std::abs(mid-station);
+            return std::min(d,length-d);
+        };
+        return int(std::ranges::min_element(stations,{},distance)-stations.begin());
+    }
 };
 
 std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Contour> rims,
@@ -273,11 +323,15 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
     const auto foot=[](const Candidate* s) { return s->ramp.origin+s->ramp.shape->lowerLanding; };
     const auto distance=[](Point a,Point b) { return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)); };
     const auto peers=action.RimPeers(rims);
-    using Role=std::tuple<std::size_t,int,int,int>;
+    const auto fronts=action.Fronts(rims);
+    std::vector<ApproachIntervals> intervals;
+    for (std::size_t i=0;i<rims.size();++i) intervals.emplace_back(action,fronts[i],rims[i]);
+    using Role=std::tuple<std::size_t,int,int,int,int>;
     std::map<Role,std::vector<const Candidate*>> groups;
     for (auto s : seats) {
         const auto& r=s->ramp;
-        groups[{r.contour,r.datum,r.shape->lanes,RampSteps(*r.shape)}].push_back(s);
+        const int sector=intervals[r.contour].Sector(r.first,r.last);
+        groups[{r.contour,r.datum,r.shape->lanes,RampSteps(*r.shape),sector}].push_back(s);
     }
     // A sorted spatial index speeds up the exact nearest-seat query.
     // It cannot hide a remote candidate that is the only valid entrance.
@@ -286,6 +340,8 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
     std::set<std::vector<const Candidate*>> seen;
     for (const auto* s : seats) {
         const auto& source=s->ramp;
+        const auto front=fronts[source.contour];
+        if (highway && front>=0 && action.fronts[front].terminalOf>=0) continue;
         SeatFamily group;
         group.members.push_back(s);
         // A native highway can have a different centre lane. Measure
@@ -293,12 +349,20 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
         const auto& shape=highway ? highway->PathRamp(BoundaryFamily::Highway,source.outward) : *source.shape;
         const auto steps=RampSteps(shape);
         auto owner=source.contour;
-        for (int k=1;k<action.order;++k) {
+        const int period=action.AccessOrder(fronts.at(owner));
+        if (period<1 || action.order%period) throw std::logic_error("invalid entrance order");
+        const int firstSector=intervals[owner].Sector(source.first,source.last);
+        for (int k=1;k<period;++k) {
             owner=peers.at(owner);
-            if (owner>=rims.size()) break;
-            const auto list=groups.find({owner,source.datum,source.shape->lanes,steps});
+            if (owner>=rims.size() || action.AccessOrder(fronts.at(owner))!=period) break;
+            const int sector=intervals[owner].targets.empty() ? 0 : (firstSector+k)%period;
+            const auto list=groups.find({owner,source.datum,source.shape->lanes,steps,sector});
             if (list==groups.end()) break;
-            const auto a=action.Map(source.origin+shape.upperLanding,k),b=action.Map(source.origin+shape.lowerLanding,k);
+            const int turn=k*action.order/period;
+            // Project both actual landings. A group may face out
+            // or in. Never steer separate members toward the centre.
+            const auto a=action.Map(source.origin+shape.upperLanding,turn);
+            const auto b=action.Map(source.origin+shape.lowerLanding,turn);
             const Candidate* best=nullptr;
             int error=INT_MAX;
             const auto assess=[&](const Candidate* t) {
@@ -314,20 +378,23 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
             group.members.push_back(best);
             group.error=std::max(group.error,error);
         }
-        if (int(group.members.size())!=action.order) continue;
+        if (int(group.members.size())!=period || peers.at(owner)!=source.contour) continue;
         auto key=group.members;
         std::ranges::sort(key);
         if (!highway && !seen.insert(std::move(key)).second) continue;
         for (const auto* member : group.members) {
-            group.crowdsCut|=member->crowdsCut;
+            group.crowdsCut+=member->crowdsCut;
             group.changes|=member->changesNeighbour;
-            group.secondary|=!member->sharesMainFloor;
+            group.secondary+=!member->sharesMainFloor;
             group.combined+=member->score;
+            group.access.Include(member->access);
         }
         result.push_back(std::move(group));
     }
     std::ranges::stable_sort(result,{},[](const SeatFamily& g) {
-        return std::tuple{g.crowdsCut,g.error,g.secondary,g.changes,g.combined};
+        // A local depth estimate must not demote a proven short walk
+        // into the destination itself. Still avoid an obstructed exit.
+        return std::tuple{g.crowdsCut,g.access.rank,g.secondary,g.Miss(),g.error,g.changes,g.combined};
     });
     return result;
 }
@@ -553,6 +620,21 @@ bool StraddlesDrop(const HeightField& ground,const RampPlacement& r)
     return false;
 }
 
+// A playable edge clips the turning space just as a cut in the
+// floor does. The projected playable domain at a fixed level is
+// convex, so its four corners suffice. This is only a preference.
+bool ClippedApproach(const MapDomain& map,const RampPlacement& ramp)
+{
+    const auto clipped=[&](Point landing,int level) {
+        for (int dy : {-CliffPortApproach,CliffPortApproach})
+            for (int dx : {-CliffPortApproach,CliffPortApproach})
+                if (!map.InsideLocalSize(ramp.origin+landing+Point{dx,dy},level)) return true;
+        return false;
+    };
+    return clipped(ramp.shape->lowerLanding,ramp.datum)
+        || clipped(ramp.shape->upperLanding,ramp.datum+4);
+}
+
 // A nearby fixed socket still needs room for its return. The flat
 // landing cannot double as a cliff frame, even on a moved ramp.
 int LandingPenalty(const RampPlacement& ramp,const FixedSpace& held)
@@ -752,6 +834,7 @@ std::vector<HighwayGrade> HighwayGrades(const HeightField& map,std::span<const C
     for (auto& c : candidates) seats.push_back(&c);
     std::vector<HighwayGrade> result;
     for (const auto& family : RampFamilies(map,rims,seats,&rules)) {
+        if (family.Miss()) continue;
         HighwayGrade group;
         for (auto* member : family.members) {
             auto ramp=member->ramp;
@@ -906,6 +989,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     plan.gradedShapes.swap(survey->shapes);
     auto& candidates=survey->candidates;
     RankSeats(ground,contours,held,candidates);
+    const auto fronts=ground.symmetry.Fronts(contours);
     // Reserve no additional ground. Among compatible natural cuts,
     // favour a convertible tread with level room on both approaches.
     if (preferTrail) for (auto& candidate : candidates) {
@@ -1032,10 +1116,24 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         };
         for (auto& candidate : candidates) {
             const auto& ramp=candidate.ramp;
-            candidate.crowdsCut=crowdsCut(ramp);
+            candidate.crowdsCut=ClippedApproach(ground,ramp) || crowdsCut(ramp);
             candidate.sharesMainFloor=sharesMainFloor(ramp.origin+ramp.shape->upperLanding)
                 && sharesMainFloor(ramp.origin+ramp.shape->lowerLanding);
         }
+        // A crossing is valued by the journeys it serves, not only by
+        // the length of its local approach. Include already bound grades.
+        const auto rate=[&](std::span<const PlannedRamp> open,bool secondary) {
+            if (ground.trips.empty()) return;
+            const std::vector<RampPlacement> active(open.begin(),open.end());
+            LocalWalkGraph walk(ground,wet,active);
+            const PassageBenefit travel(walk,ground.trips,secondary);
+            for (auto& seat : candidates) {
+                const auto& r=seat.ramp;
+                seat.access=travel.Via(r.origin+r.shape->upperLanding,
+                    r.origin+r.shape->lowerLanding,RampSteps(*r.shape));
+            }
+        };
+        rate(pinned,false);
         const int shelfPenalty=std::max(0,80-connectivity)*4;
         std::stable_sort(candidates.begin(),candidates.end(),[=](const Candidate& a,const Candidate& b) {
             return std::tuple{a.ramp.shape->lanes>PreferredRampWidth,a.crowdsCut,a.changesNeighbour,a.score+(a.sharesMainFloor ? 0 : shelfPenalty)}
@@ -1068,7 +1166,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
                 entry->second=std::min(entry->second,width);
             }
         }
-        const auto families=RampFamilies(ground,contours,seats);
+        auto families=RampFamilies(ground,contours,seats);
         std::map<const Candidate*,std::vector<const SeatFamily*>> links;
         for (const auto& group : families) for (auto member : group.members)
             links[member].push_back(&group);
@@ -1077,7 +1175,8 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         const auto reserve=[&](const SeatFamily& group,bool necessary) {
             const auto base=plan.ramps.size();
             for (const auto* p : group.members) if (!take(p->ramp,necessary)) break;
-            if (plan.ramps.size()==base+group.members.size() && keepsJointWalks()) return true;
+            if (plan.ramps.size()==base+group.members.size() &&
+                PassageOrder::Ramps(ground.symmetry,contours,fronts,plan.ramps) && keepsJointWalks()) return true;
             while (plan.ramps.size()>base) release();
             return false;
         };
@@ -1167,7 +1266,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
                         auto [entry,fresh]=trailGrades.try_emplace({ramp.shape,ramp.outward});
                         if (fresh) entry->second=preferTrail && rules.CompactTrailSeat(*ramp.shape,ramp.outward);
                         const bool servesTrail=entry->second;
-                        return std::tuple{!direct,candidate->crowdsCut,candidate->changesNeighbour,candidate->closeToLowerCliff,!winding,LongRamp(ramp),!candidate->sharesMainFloor,!servesTrail,widerThanNeeded,ramp.shape->lanes>PreferredRampWidth,
+                        return std::tuple{!direct,candidate->crowdsCut,candidate->changesNeighbour,candidate->closeToLowerCliff,candidate->access.rank,!winding,LongRamp(ramp),!candidate->sharesMainFloor,!servesTrail,widerThanNeeded,ramp.shape->lanes>PreferredRampWidth,
                             candidate->score,ramp.last-ramp.first};
                     };
                     return priority(a)<priority(b);
@@ -1176,7 +1275,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
                 if (symmetric) {
                     std::ranges::stable_sort(fewest,{},[&](const Candidate* seat) {
                         const auto* family=links.at(seat).front();
-                        return std::pair{family->crowdsCut,family->error};
+                        return std::tuple{family->crowdsCut,family->access.rank,family->secondary,family->Miss(),family->error};
                     });
                     for (auto seat : fewest) {
                         for (auto group : links.at(seat)) {
@@ -1247,21 +1346,56 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             plan.accessTargets.push_back({interior.landmarks[upper],interior.landmarks[lower],id});
         }
 
-        const auto requiredCount=plan.ramps.size();
+        auto requiredCount=plan.ramps.size();
         longLimit=std::max(longAllowance,longUsed);
+        // Compute marginal savings again after indispensable entrances
+        // have been assigned. A second way around does not get credit for
+        // the first connection once it exists.
+        if (connectivity>51) rate(plan.ramps,true);
         if (symmetric) {
             const auto optional=[&](const Candidate* s) {
                 const auto id=s->ramp.contour;
-                const auto quota=(contours[id].Edges().size()+49)/50;
+                const auto declared=fronts[id]<0 ? 0 : ground.symmetry.fronts[fronts[id]].entrances;
+                const auto quota=declared ? std::size_t(declared) : (contours[id].Edges().size()+49)/50;
                 return s->ramp.shape->lanes<=PreferredRampWidth && !claims.byContour[id].empty()
                     && claims.byContour[id].size()<quota;
             };
-            if (connectivity>51) for (const auto& group : families)
-                if (std::ranges::all_of(group.members,optional)) reserve(group,false);
+            // A second opening on a home shelf is an assigned role.
+            // Inspect each family once. Density may thin discretionary
+            // openings, but must not thin successful assigned groups.
+            if (connectivity>51) {
+                std::vector<const SeatFamily*> spare;
+                if (!ground.trips.empty()) {
+                    for (auto& group : families) {
+                        group.access={};
+                        for (auto p : group.members) group.access.Include(p->access);
+                    }
+                    std::ranges::stable_sort(families,{},[](const SeatFamily& g) {
+                        return std::tuple{g.crowdsCut,g.access.rank,g.secondary,g.Miss(),g.error};
+                    });
+                }
+                for (const auto& group : families) {
+                    if (!std::ranges::all_of(group.members,optional)) continue;
+                    const int index=fronts[group.members.front()->ramp.contour];
+                    if (index<0 || !ground.symmetry.fronts[index].entrances) spare.push_back(&group);
+                    else reserve(group,false);
+                }
+                requiredCount=plan.ramps.size();
+                for (auto family : spare)
+                    if (std::ranges::all_of(family->members,optional)) reserve(*family,false);
+            }
             const auto limit=2*plan.ramps.size()/3;
             const auto room=limit>requiredCount ? limit-requiredCount : 0;
             const auto count=(room*(connectivity-51)+48)/49;
-            plan.ramps.resize(requiredCount+count-count%ground.symmetry.order);
+            // Density can discard only complete families. Inner and
+            // outer rims need not have the same number of approaches.
+            auto keep=requiredCount;
+            while (keep<requiredCount+count) {
+                const auto next=keep+ground.symmetry.AccessOrder(fronts[plan.ramps[keep].contour]);
+                if (next>requiredCount+count) break;
+                keep=next;
+            }
+            plan.ramps.resize(keep);
             return plan;
         }
         // With only one wide seat left, include the amount of ordinary
@@ -1273,11 +1407,29 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             };
             std::ranges::stable_sort(candidates,{},cost);
         }
-        if (connectivity>51) for (const auto& candidate : candidates) {
-            if (candidate.ramp.shape->lanes>PreferredRampWidth) break;
-            const auto id=candidate.ramp.contour;
-            const auto quota=(contours[id].Edges().size()+49)/50;
-            if (!claims.byContour[id].empty() && claims.byContour[id].size()<quota && take(candidate.ramp) && !keepsJointWalks()) release();
+        if (connectivity>51) {
+            // A named shelf has the same incidence budget even if it
+            // has no symmetric counterpart. Unassigned outcrops keep
+            // their customary perimeter-based density.
+            std::vector<const Candidate*> spare;
+            if (!ground.trips.empty()) std::ranges::stable_sort(candidates,{},[](const Candidate& c) {
+                return std::tuple{c.ramp.shape->lanes>PreferredRampWidth,c.crowdsCut,c.access.rank};
+            });
+            for (const auto& candidate : candidates) {
+                if (candidate.ramp.shape->lanes>PreferredRampWidth) break;
+                const auto id=candidate.ramp.contour;
+                const auto assigned=fronts[id]<0 ? 0 : ground.symmetry.fronts[fronts[id]].entrances;
+                if (!assigned) spare.push_back(&candidate);
+                else if (!claims.byContour[id].empty() && claims.byContour[id].size()<std::size_t(assigned)
+                    && take(candidate.ramp) && !keepsJointWalks()) release();
+            }
+            requiredCount=plan.ramps.size();
+            for (auto candidate : spare) {
+                const auto id=candidate->ramp.contour;
+                const auto quota=(contours[id].Edges().size()+49)/50;
+                if (!claims.byContour[id].empty() && claims.byContour[id].size()<quota
+                    && take(candidate->ramp) && !keepsJointWalks()) release();
+            }
         }
         const auto extraCount=plan.ramps.size()-requiredCount;
         const auto densityLimit=2*(requiredCount+extraCount)/3;
@@ -1327,7 +1479,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             if (connected.Connected(first->upperRegion,first->lowerRegion)) continue;
             const auto before=plan.ramps.size();
             for (const auto* member : group.members) if (!take(member->ramp)) break;
-            if (plan.ramps.size()!=before+group.members.size()) {
+            if (plan.ramps.size()!=before+group.members.size() || !PassageOrder::Ramps(ground.symmetry,contours,fronts,plan.ramps)) {
                 while (plan.ramps.size()>before) release();
                 continue;
             }
@@ -1389,7 +1541,7 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     const FixedSpace& held,const RampClaims& claims,std::vector<PlannedRamp>& fixed,
     std::vector<Point>& clearance,std::string& diagnosis,const PlannedRamp* anchor=nullptr,int turn=0)
 {
-    struct Seat { PlannedRamp ramp; Point wall; int score; };
+    struct Seat { PlannedRamp ramp; Point wall; int score; bool clipped=false; };
     constexpr int reach=4;
     const auto& contour=contours[id];
     const int count=static_cast<int>(contour.Edges().size());
@@ -1411,18 +1563,34 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     std::string nearestConflict;
     std::set<std::tuple<Point,int,int,int,int>> footprints;
     Point high{},low{};
+    const auto fronts=ground.symmetry.Fronts(contours);
+    const int home=fronts.at(id);
+    const ApproachIntervals intervals(ground.symmetry,home,contour);
+    const int sector=turn*ground.symmetry.AccessOrder(home)/ground.symmetry.order;
+    const bool guided=!intervals.targets.empty();
     if (anchor) {
         high=ground.symmetry.Map(anchor->origin+anchor->shape->upperLanding,turn);
         low=ground.symmetry.Map(anchor->origin+anchor->shape->lowerLanding,turn);
-    }
+    } else if (guided) high=low=intervals.targets.at(sector);
     const auto drift=[&](const PlannedRamp& r) {
-        if (!anchor) return 0;
+        if (!anchor && !guided) return 0;
         const auto a=r.origin+r.shape->upperLanding,b=r.origin+r.shape->lowerLanding;
         // Both landing regions and the directed rim are known. Rank
         // the two real ends; a bend can change the native facing.
         return std::max({std::abs(high.x-a.x),std::abs(high.y-a.y),std::abs(low.x-b.x),std::abs(low.y-b.y)});
     };
+    // Insertion may move or rotate the interval, but cannot pass an
+    // existing fixed port. Exclude whole intervals of the wrong order
+    // before enumerating orientations, profiles or translations.
+    const bool closes=ground.symmetry.Enabled() && sector+1==ground.symmetry.AccessOrder(home);
+    auto ordered=closes ? fixed : std::vector<PlannedRamp>{};
+    if (closes) ordered.emplace_back().contour=id;
     for (int first=1; first<count; ++first) {
+        if (intervals.Sector(first,first)!=sector && !intervals.targets.empty()) continue;
+        if (closes) {
+            ordered.back().first=first;
+            if (!PassageOrder::Ramps(ground.symmetry,contours,fronts,ordered)) continue;
+        }
         const auto& edge=contour.Edges()[first];
         if (std::pair{land.labels[ground.Index(edge.high)],land.labels[ground.Index(edge.Low())]}!=sides) continue;
         // The native grade can enter from a different axis than the
@@ -1471,13 +1639,14 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     // regions needs less guide displacement than a reversed one.
     for (auto& seat : seats) {
         const auto& r=seat.ramp;
+        seat.clipped=ClippedApproach(ground,r);
         if (StraddlesDrop(ground,r)) seat.score+=8*reach;
-        if (anchor) seat.score+=drift(r)*4*reach;
+        if (anchor || guided) seat.score+=drift(r)*4*reach;
         seat.score+=LandingPenalty(r,held);
         if (land.At(ground,r.origin+r.shape->upperLanding)!=sides.first) seat.score+=2*reach;
         if (land.At(ground,r.origin+r.shape->lowerLanding)!=sides.second) seat.score+=2*reach;
     }
-    std::ranges::stable_sort(seats,{},&Seat::score);
+    std::ranges::stable_sort(seats,{},[](const Seat& s) { return std::pair{s.clipped,s.score}; });
     std::vector<CurveInsertion> prior;
     for (const auto& earlier : fixed) {
         auto& kept=prior.emplace_back(InsertRamp(earlier));
@@ -1549,12 +1718,21 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
         if (!walks.KeepsWalks(ramp,upper,lower)) continue;
         ++landings;
         auto adjusted=fixed;
-        try { BindRampPorts(contours,edited,adjusted); }
-        catch (const std::runtime_error&) { continue; }
-        ramp.contour=placed.connection.contour;
-        ramp.first=placed.connection.cut.first;
-        ramp.last=placed.connection.cut.last;
+        try {
+            BindRampPorts(contours,edited,adjusted);
+            // Rebinding an older through-cut can rotate the closed
+            // circuit. Locate the newly inserted seam on that same
+            // final circuit, never copy its pre-rotation indices.
+            ramp.contour=arc.contour;
+            const auto cut=LocateFixedCurveCut(edited[ramp.contour],arc.ports);
+            if (cut.last-cut.first!=arc.cut.last-arc.cut.first) continue;
+            ramp.first=cut.first;
+            ramp.last=cut.last;
+        } catch (const std::runtime_error&) { continue; }
         adjusted.push_back(ramp);
+        // A fitted family is binding when its final member is chosen.
+        // It must preserve cyclic incidence just like a natural family.
+        if (closes && !PassageOrder::Ramps(ground.symmetry,edited,fronts,adjusted)) continue;
         clearance.insert(clearance.end(),placed.reservation.begin(),placed.reservation.end());
         fixed=std::move(adjusted);
         ground=std::move(surface);
@@ -1598,10 +1776,11 @@ static std::vector<AccessSeat> RelatedAccess(const HeightField& map,const LandRe
     };
     const auto [x,y]=anchor(first);
     auto owner=first.second;
-    for (int k=1;k<action.order;++k) {
+    const int period=action.AccessOrder(action.Fronts(contours).at(owner));
+    for (int k=1;k<period;++k) {
         owner=peers.at(owner);
         if (owner>=contours.size()) break;
-        const auto [a,b]=action.Project(x,y,k);
+        const auto [a,b]=action.Project(x,y,k*action.order/period);
         auto best=required.end();
         double distance=std::numeric_limits<double>::max();
         for (auto it=required.begin();it!=required.end();++it) {
@@ -1622,7 +1801,8 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     std::vector<PlannedRamp>& fixed,std::vector<Point>& clearance,std::string& diagnosis)
 {
     const auto& action=ground.symmetry;
-    if (int(group.size())!=action.order) {
+    const int period=action.AccessOrder(action.Fronts(contours).at(group.front().second));
+    if (int(group.size())!=period || action.order%period) {
         diagnosis="; no matching local regions on every turn";
         return false;
     }
@@ -1639,13 +1819,13 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     auto space=held;
     auto occupied=claims;
     std::vector<Point> used;
-    for (int k=0;k<action.order;++k) {
+    for (int k=0;k<period;++k) {
         const auto& [sides,id]=group[k];
         const auto current=k ? PlayableLand(surface,wet) : land;
         const auto a=current.At(surface,interior.landmarks[sides.first]);
         const auto b=current.At(surface,interior.landmarks[sides.second]);
         if (a<0 || b<0 || !FitRequiredSeat(surface,rims,rules,current,wet,waterReserve,{a,b},id,space,
-            occupied,placed,used,diagnosis,k ? &placed[fixed.size()] : nullptr,k)) {
+            occupied,placed,used,diagnosis,k ? &placed[fixed.size()] : nullptr,k*action.order/period)) {
             diagnosis="; turn "+std::to_string(k)+diagnosis;
             return false;
         }

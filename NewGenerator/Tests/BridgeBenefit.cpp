@@ -1,4 +1,7 @@
 #include "GroundBridge.h"
+#include "PassageOrder.h"
+#include "PassageBenefit.h"
+#include "RampPlan.h"
 #include "TerrainRules/AccessGroups.h"
 #include "TerrainRules/InteriorConnectivity.h"
 #include "ContourSolver.h"
@@ -311,6 +314,40 @@ static void CheckNarrowApproach()
     std::cout<<"PASS diagonal clearance proposal, reduced approach and final cut\n";
 }
 
+static void CheckCliffBackContacts()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    const Point p{44,50},q=p+Point{2,2};
+    fixed.walkLandings.push_back({p,0,{}});
+    WalkConnectivity walk(map,{},fixed,{});
+    using Contact=WalkConnectivity::Contact;
+    using Changes=WalkConnectivity::Changes;
+    const auto rock=[](int terrain,int z){return Contact{MapDomain::Outside,terrain,z};};
+    for (int terrain : {7,8,15}) {
+        Changes previous,prior,wrong;
+        std::vector<Point> cut;
+        if (walk.Accept({{p+Point{1,1},rock(terrain,4)},{q,rock(terrain,3)}},previous))
+            throw std::runtime_error("near diagonal or low rock blocked a clear cell");
+        if (!walk.Accept({{q,rock(terrain,4)}},wrong,&cut) || !wrong.empty() || cut!=std::vector<Point>{q})
+            throw std::runtime_error("missed blocking rock or reported the untouched floor");
+        // A dry rough native frame can replace the clear cell at the
+        // same time as a high rock appears. Neither insertion order nor
+        // rollback may transiently invalidate the landing.
+        if (walk.Accept({{q,rock(terrain,5)},{p,Contact{0,14,0}}},prior))
+            throw std::runtime_error("rough landing considered clear");
+        if (!walk.Accept({{p,Contact{0,13,0}}},wrong) || !wrong.empty())
+            throw std::runtime_error("material-only edit failed to close a clear landing");
+        walk.Undo(prior);
+        if (!walk.Accept({{q,rock(terrain,4)}},wrong))
+            throw std::runtime_error("stale material after undo");
+        walk.Undo(previous);
+    }
+    std::cout<<"PASS cliff backs: far diagonal, rock 7/8/15, height, material-only change, simultaneous edit and undo\n";
+}
+
 static void CheckPassageCuts()
 {
     HeightField map(55,45);
@@ -378,6 +415,128 @@ static void CheckWalkWithdrawal()
     std::cout<<"PASS simultaneous reroute, rejected contact, nested withdrawal and restored bypass\n";
 }
 
+static void CheckSharedShelves()
+{
+    // A landing at (37,48) can reach the next pair of ramps in 20
+    // or 28 steps on the middle floor. The high floor is also a
+    // bypass, so global reachability alone cannot detect a lost turn.
+    HeightField map(55,45);
+    const auto floor=[](int a,int b,int c,int d) {
+        std::vector<RegionSpan> rows;
+        for (int y=b;y<=d;++y) rows.push_back({y,a,c+1});
+        return OutlineRegionSpans(rows,true);
+    };
+    DescribeRegionLevels({{},{0,4,floor(35,35,70,66)},{1,4,floor(61,40,67,60)}},map);
+    map.trips={{{32,48},{46,48}},{{46,48},{63,48}}};
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkEntrances={{37,48},{57,48},{57,56}};
+    RampShape shape{};
+    shape.lowerLanding={-5,0};
+    for (int x=1;x<5;++x) shape.frames.push_back({{-x,0},0,0,std::uint8_t(4-x),1});
+    const std::array ramps{RampPlacement{&shape,{37,48},0,3},
+        RampPlacement{&shape,{62,48},4,3},RampPlacement{&shape,{62,56},4,3}};
+    const CurveRegionValues dry;
+    WalkConnectivity walk(map,dry,fixed,ramps);
+    WalkConnectivity::Changes wall,undo,previous;
+    for (int y=44;y<=52;++y) wall[{47,y}]=MapDomain::Outside;
+    const Point unrelated{48,62};
+    wall[unrelated]=MapDomain::Outside;
+    std::vector<Point> cut;
+    const auto blocked=walk.Accept(wall,previous,&cut);
+    if (!blocked || blocked->reason!="lost direct transfer" || !previous.empty() || cut.empty() ||
+        std::ranges::find(cut,unrelated)!=cut.end())
+        throw std::runtime_error("lost or misattributed a middle-floor transfer");
+    for (const int gap : {44,52}) {
+        auto alternate=wall;
+        alternate.erase({47,gap});
+        undo.clear();
+        if (walk.Accept(alternate,undo,&cut) || !cut.empty())
+            throw std::runtime_error("a replacement transfer at the competing distance was refused");
+        if (!walk.Accept({{{47,gap},MapDomain::Outside}},previous,&cut) || !previous.empty() ||
+            cut!=std::vector<Point>{{47,gap}})
+            throw std::runtime_error("missed the loss of the shifted transfer");
+        walk.Undo(undo);
+    }
+    // A trip confined to a single level cannot impose a shortcut on
+    // this unrelated pair of slopes.
+    map.trips.pop_back();
+    WalkConnectivity plain(map,dry,fixed,ramps);
+    if (plain.Accept(wall,previous))
+        throw std::runtime_error("an unrelated route acquired a transfer");
+    std::cout<<"PASS shared shelf, two replacement routes, withdrawal and a different journey\n";
+}
+
+static void CheckPassageSavings()
+{
+    const MapDomain map(55,45);
+    std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
+    for (int x=40;x<=60;++x) for (int y=45;y<=55;++y)
+        if (x!=50 || y==55) levels[map.Index({x,y})]=0;
+    LocalWalkGraph ground(map,levels,{});
+    const std::array trips{TravelGoal{{40,50},{60,50},true}};
+    PassageBenefit value(ground,trips);
+    auto cost=value.Via({49,52},{51,52},2);
+    const auto direct=value.Via({49,50},{51,50},2);
+    if (cost.rank!=PassageCost::Saving{0,-6,0} || direct.rank!=PassageCost::Saving{0,-10,0})
+        throw std::runtime_error("a shortcut should be priced against its existing detour");
+    cost.Include(direct);
+    cost.Include(direct);
+    if (cost.rank!=direct.rank || PassageBenefit(ground,trips,false).Via({49,50},{51,50},2).rank!=PassageCost::Saving{})
+        throw std::runtime_error("a trip was counted more than once or in the wrong pass");
+    ground.SetLevel({50,55},MapDomain::Outside);
+    if (PassageBenefit(ground,trips).Via({49,50},{51,50},2).rank!=PassageCost::Saving{-1,0,20})
+        throw std::runtime_error("a new connection and a shortcut had the same price");
+    std::cout<<"PASS new connection, detour saving and overlapping offers for the same trip\n";
+}
+
+static void CheckJointPassageOrder()
+{
+    const MapSymmetry halfTurn{MapSymmetry::Transform::Center,2,600,{300,300}};
+    const auto square=[](int x,int y,int width) {
+        std::vector<RegionSpan> rows;
+        for (int j=0;j<width;++j) rows.push_back({y+j,x,x+width});
+        return OutlineRegionSpans(rows,true).front();
+    };
+    const std::array rims{square(150,150,300),square(50,274,52),square(498,274,52)};
+    // Frozen ordering from a common ridge. Either bridge is legal in
+    // isolation. Stations 640 and 156 straddle opposite sides of the
+    // second ramp family; pairing them changes the order of approaches.
+    const std::array stations{407,1097,139,670};
+    for (const int seam : {0,201,846}) {
+        const auto shift=[&](int at) {return (at+seam)%1200;};
+        std::array<PlannedRamp,4> ramps{};
+        for (int k=0;k<4;++k) ramps[k].first=shift(stations[k]);
+        PassageOrder order(halfTurn,rims,ramps);
+        using Deck=PassageOrder::Deck;
+        std::array pair{Deck{{{1,126,0},{0,shift(640),0}}},Deck{{{0,shift(156),0},{2,7,0}}}};
+        if (order.Matches(pair[0][1],pair[1][0],1) || order.Insert(pair))
+            throw std::runtime_error("a paired bridge crossed a ramp group");
+        pair[0][1].first=shift(702);
+        if (!order.Matches(pair[0][1],pair[1][0],1) || !order.Insert(pair) || order.Insert(pair))
+            throw std::runtime_error("invalid placement or duplicate station in joint order");
+    }
+    // One crossing of an open river exchanges its mouths. Another
+    // crossing can follow it only in the opposite bank direction.
+    const MapSymmetry mirror{MapSymmetry::Transform::MirrorX,2,100,{50,50}};
+    std::vector<RimEdge> a,b;
+    // One bank is closer to its own projected centroid than to
+    // the opposite bank. Their terminal order identifies the pair.
+    for (int i=0;i<80;++i) {
+        a.push_back({{48,i},1});
+        b.push_back({{64,79-i},3});
+    }
+    const std::array banks{Contour(0,false,a,1),Contour(0,false,b,1)};
+    PassageOrder order(mirror,banks,{});
+    const auto add=[&](int u,int v) {
+        const PassageOrder::Deck span{{{0,u,0},{1,v,0}}};
+        return order.Insert({&span,1});
+    };
+    if (!add(15,50) || add(25,55) || !add(25,22))
+        throw std::runtime_error("reversed order on open river");
+    std::cout<<"PASS shared ridge, paired ramp intervals and reflected river crossings\n";
+}
+
 static void CheckTeamRelayLinks()
 {
     // The two crossings form one symmetry orbit but different walk
@@ -438,6 +597,9 @@ int main()
 {
     CheckBridgeRows();
     CheckTeamRelayLinks();
+    CheckJointPassageOrder();
+    CheckSharedShelves();
+    CheckPassageSavings();
     CheckSingleConnectorBound();
     CheckWalkRegions();
     CheckBankContinuity();
@@ -446,6 +608,7 @@ int main()
     CheckPeripheralFloor();
     CheckNarrowApproach();
     CheckWalkWithdrawal();
+    CheckCliffBackContacts();
     CheckPassageCuts();
     using Status=LocalWalkGraph::Status;
     using Trip=LocalWalkGraph::Trip;
@@ -694,4 +857,5 @@ int main()
     }
     std::cout<<"PASS two axes, all three lanes, independent surface below the deck\n";
     std::cout<<"PASS savings 14/15/16 and optional 19/20/21, blocked, limited, disconnected, axis-only\n";
+    return 0;
 }

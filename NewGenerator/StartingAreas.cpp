@@ -924,13 +924,16 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         audit<<"member\tcandidates\tbounded\tmeasured\tinitial-spread\tchosen-spread\tcut-trips\tlocal-trips\tcut-labels\n";
     }
     for (int m=0;m<formation.members;++m) {
-        using Rank=std::tuple<bool,int,int,int,bool,std::int64_t,std::int64_t,std::uint32_t>;
+        // Keep the requested buildable disk and total area ahead of any
+        // landform preference. Among fully usable sites, a declared
+        // home shelf outranks extra room on an unrelated plain.
+        using Rank=std::tuple<bool,std::tuple<int,bool,int>,int,int,bool,std::int64_t,std::int64_t,std::uint32_t>;
         struct Offer { Rank rank; Seats positions; std::int64_t spread; };
         std::vector<Offer> offers;
         Rank best;
         std::optional<Seats> choice;
         const auto consider=[&](const Seats& seats) {
-            bool served=separate && connectivity>=WaterPlan::FullConnectivity,own=true;
+            bool served=separate && connectivity>=WaterPlan::FullConnectivity,own=true,onLevel=true;
             int roomPerPlayer=envelope,separation=side*side,support=demand,radius=targetClearance,cost=0;
             for (int k=0;k<formation.order;++k) {
                 const int a=formation.Slot(m,k);
@@ -939,6 +942,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto i=domain.Index(p);
                 const int id=static_cast<int>(regions.label[i]);
                 if ((slot.island && origin[i]!=slot.island) || (assignment[a] && id!=assignment[a])) return;
+                onLevel&=slot.preferredLevel<0 || floor[i]==slot.preferredLevel;
                 int onShelf=used[piece[i]];
                 const auto separateFrom=[&](Point other) {
                     const auto d=p-other;
@@ -982,7 +986,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             const auto group=std::span(seats).first(formation.order);
             const std::int64_t spread=std::max(access.Disparity(group),access.EarlierTrips(group));
             const auto loss=cost+spread*spread;
-            const Rank rank{served,roomPerPlayer,spacing,support,own,separate ? radius : -loss,
+            const auto fit=std::tuple{std::min(roomPerPlayer,demand),onLevel,roomPerPlayer};
+            const Rank rank{served,fit,spacing,support,own,separate ? radius : -loss,
                 separate ? -loss : radius,CoordinateHash(seats[0].x,seats[0].y,seed)};
             if (!separate && formation.order>2) offers.push_back({rank,seats,spread});
             else if (!choice || rank>best) { choice=seats; best=rank; }

@@ -64,6 +64,8 @@ inline std::optional<std::pair<int,int>> GridLegLengths(Point a,Point u,Point b,
     return std::pair{first/det,second/det};
 }
 
+// Width of a supported terrace or a clear lane beside its exposed edge.
+inline constexpr int MinimumPlateauSection=6;
 inline constexpr int MinimumMainPlateauArea=96;
 inline constexpr int MinimumConnectedRegionArea=50;
 std::uint32_t CoordinateHash(int x,int y,std::uint32_t salt);
@@ -80,6 +82,26 @@ struct MapSymmetry {
     Transform transform=Transform::None;
     int order=1,sum=0;
     Point center{};
+    struct Front {
+        Point inside,goal;
+        int next,low,entrances;
+        bool hill;
+        std::size_t basin=0;
+        // Number of distinct approaches in a circuit of this face.
+        // Zero keeps one incidence for every outside front.
+        int accessOrder=0;
+        // A terminal hollow stays on its own shelf, outside the circuit.
+        int terminalOf=-1;
+        // The nearest planned parent of this boundary family.
+        int enclosing=-1;
+        int place=-1;
+    };
+    std::vector<Front> fronts;
+    int AccessOrder(int front) const {
+        const int count=front<0 ? 0 : fronts.at(front).accessOrder;
+        return count ? count : order;
+    }
+    std::vector<int> Fronts(std::span<const Contour> rims) const;
     bool Enabled() const { return order>1; }
     bool Exact() const { return 4%order==0; }
     bool Reflection() const { return Enabled() && transform!=Transform::Center && transform!=Transform::Rotate; }
@@ -213,6 +235,7 @@ public:
     bool Contains(Point at) const;
     MapGenConnections::LocalSizeRect LocalSize() const { return {3,5,Width()-6,Height()-11}; }
     bool InsideLocalSize(Point at,int level,int slope=0) const;
+    bool FitsInteriorShelf(Point at,int base,int top,int margin=MinimumPlateauSection) const;
     std::size_t Index(Point at) const;
 
 private:
@@ -220,9 +243,14 @@ private:
     int extent_;
 };
 
+// Destinations for choosing entrances. They neither constrain the
+// actual route nor supply a terrain value to the paving stages.
+struct TravelGoal { Point from,to; bool shortcut=false; };
+
 class HeightField : public MapDomain {
 public:
     using MapDomain::MapDomain;
+    std::vector<TravelGoal> trips;
     HeightField(int width,int height,int base) : MapDomain(width,height),baseLevel_(base) {}
     int BaseLevel() const { return baseLevel_; }
     int Level(Point at) const;
@@ -288,6 +316,7 @@ struct RegionSpan {
 bool SeparatedExits(const MapDomain& map,const Contour& rim,int minimum);
 void VaryDiagonalRuns(std::span<RegionSpan> rows,std::uint32_t seed,const std::function<bool(Point)>& allowed={});
 int RegionArea(const MapDomain& map,std::span<const RegionSpan> spans);
+std::optional<Point> RoomCentre(std::span<const RegionSpan> rows,Point aim,int minimum);
 struct PlateauLimits {
     int target,tolerance,spacing;
     bool largeMassif;
@@ -320,11 +349,26 @@ void AbsorbRegionSource(std::vector<RegionGuide>& regions,std::vector<std::size_
     std::size_t base,std::size_t other);
 std::vector<std::size_t> CompactRegions(std::vector<RegionGuide>& regions,std::span<const std::size_t> absorbed);
 
+// The water on a shelf belongs to the underlying structural footprint
+// but cannot supply dry land. A reach above two drops covers both tiers.
+struct WaterCoverage {
+    int area=0,base=0,second=0,third=0;
+    void Add(int height,int cells) {
+        area+=cells;
+        if (height>=4) base+=cells;
+        if (height>=8) second+=cells;
+        if (height>=12) third+=cells;
+    }
+};
+
 // Areas are cumulative. Each raised tier contributes its footprint
 // even below the next tier. Keep the score in tenths of a cell.
 struct ReliefCoverage {
     static constexpr bool UsesWeightedTarget(int density) { return density>=85; }
     int land=0,base=0,second=0,third=0;
+    ReliefCoverage Dry(WaterCoverage wet) const {
+        return {land,base-wet.base,second-wet.second,third-wet.third};
+    }
     int Score() const { return 10*base+7*(second+third); }
     // At density 100 the weighted footprint must cover half the land.
     // Round the remaining first-tier budget up to a whole cell.
@@ -339,23 +383,27 @@ struct ContactPlanner {
     using Spans=std::vector<RegionSpan>;
     std::function<Spans()> envelope;
     Spans clearings;
-    std::function<int()> waterArea;
+    std::function<WaterCoverage()> waterCoverage;
     std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int)> intersect;
     explicit operator bool() const { return bool(intersect); }
     std::vector<RegionGuide> operator()(const Spans& region,const Spans& core={},int budget=0) const {
         return intersect(region,core,budget);
     }
 };
-std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,std::uint32_t seed,
+std::vector<RegionGuide> PlanDryGuides(HeightField& boundary,int density,std::uint32_t seed,
     int waterArea=0,std::vector<RegionGuide> initial={},const ContactPlanner& contacts={});
+// Continuous preferences supplement ordinary relief noise. They never
+// define a rim, a terrain value or a mandatory walk.
+using LandformPreference=std::function<double(Point)>;
 std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
     Point low,Point high,std::uint32_t seed,std::span<const Contour> parent={},int inset=6,int target=0,
-    const std::function<bool(Point)>& allowed={});
+    const std::function<bool(Point)>& allowed={},const LandformPreference& preference={},int maximum=0);
 std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uint32_t seed,bool depression);
 std::vector<Contour> PlanCentralRims(const MapDomain& map,int area,int margin,std::uint32_t seed,bool depression,
     std::span<const Point> arms={});
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed);
-std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed);
+std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,
+    std::uint32_t seed,const std::function<bool(Point)>& allowed={},const LandformPreference& preference={});
 std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int extent);
 // Intersect complete intervals with the map outline. The connected
 // components keep diagonal contacts separate, in original sweep order.

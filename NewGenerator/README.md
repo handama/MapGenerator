@@ -28,6 +28,7 @@ GUI 中选择「独立生成器」，勾选「对称」。经典生成器不接�
 - 成组约束作用于岸崖、坡口通行、桥梁、出生核心、矿区和科技目标。平地公路和小路可以各走各的，也能计入出生区。相向的公路桥可以沿各自原岸调整桥位，正对后共用直路。矿区按份额和位置配组，各自生成轮廓。走到矿区和科技建筑的路程仍可能有差别。
 - 普通输出和 GUI 的 `RESULT ok` 行在开启时提供 `symmetry` 与 `order`。`--stages` 记录 `symmetry.tsv` 和有对应桥时的 `symmetry-bridges.tsv`。三方以上内陆选位可查 `starting-access.tsv` 的候选数和实测路差。多人地图的 `symmetry-trips.tsv` 记录回读时玩家两两路程及换位结果，`-1` 表示不通。
 - 对应岸崖要保留区域归属和开口次序。贯穿中心的桥可以和自身对应，交换两个桥端。各对位置差和行程差单独报告。详见[流程手册](../docs/独立地图生成器流程手册.md#对称地形与通行)、[手工图对照及生成实测](../docs/路网与岸崖联合求解研究/27-对称关系与水陆布局.md)。
+- 普通和对称内陆图都会结合人数、组队、出生区面积、水量和陆崖配额分配同一片地形的使用者。轮换份数可以和内圈地形数量不同，镜像两岸也可以共用一段从高向低的河道。只在构图可用时写 `regional-places.tsv`、`regional-seats.tsv` 和 `regional-spines.tsv`。开启 `--stages` 后可直接用 [RenderRegionalPlan.py](Tests/RenderRegionalPlan.py) 查看有向引导线和确认的入口。详见[18 张温和整图与 30 张早期规划](../docs/路网与岸崖联合求解研究/shared-terrain/index.html)和[规划及验证说明](../docs/路网与岸崖联合求解研究/31-从区域关系到共享山脊与河谷.md)。
 
 以下命令复现温和内陆六人三队。另可改为 `--land archipelago --width 194 --height 184 --water 60 --cliffs 60 --connectivity 75`，检验仅同队岛屿互联。每个案例使用独立目录。
 
@@ -47,6 +48,44 @@ python -B NewGenerator/Tests/VerifyFinishing.py @assets $d
 python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
 python -B NewGenerator/Tests/VerifyAccessContinuity.py @assets $d
 python -B Tools/CheckTerrain.py "$d\map.yrm" --ini-dir .\相关INI --tile-dir $assets[3] --contour-fit --report "$d\audit.json"
+```
+
+### 复现一张有区域规划的图
+
+以下命令从项目目录复现四人种子 419，支流在二层山脊上汇入湖盆。可把 `table4` 改成 `summit6`（岭间低谷）、`triple3`（三层七湖）、`edge10`（镜像河谷）、`cape3`（三队谷口）或 `freepeak`（普通图）。参数表只记录构图选项。复现相同地图还需相同的程序和素材，检查表中同时记录了可执行文件与 YRM 的 SHA-256。
+
+```powershell
+$cli = '.\Release\NewGenerator\Win32\Release\NewGeneratorCli.exe'
+$assets = @('--ini','.\相关INI\temperatmd.ini','--tiles','..\Release\MapGenerator-master\Tile资源\温和')
+$name = 'table4'
+$table = '.\docs\路网与岸崖联合求解研究\shared-terrain\latest.tsv'
+$row = Import-Csv -LiteralPath $table -Delimiter "`t" -Encoding UTF8 | Where-Object { $_.case -eq $name }
+$options = $row.parameters.Split(' ')
+$d = New-Item -ItemType Directory -Path ".\Release\PlayQA\regions-$name-$(Get-Date -Format yyyyMMdd-HHmmss)"
+& $cli @assets @options --out "$d\map.yrm" --stages "$d\stages"
+if ($LASTEXITCODE) { throw "地图生成失败，请检查 $d" }
+Get-FileHash -LiteralPath $cli,"$d\map.yrm"
+python -B NewGenerator/Tests/RenderRegionalPlan.py $d "$d\plan.png"
+python -B NewGenerator/Tests/VerifyRegionalPlan.py @assets $d --report "$d\regions.json"
+if ($options -contains '--symmetry') {
+    python -B NewGenerator/Tests/VerifySymmetry.py $d --report "$d\symmetry.json"
+    python -B NewGenerator/Tests/VerifyPassageRoles.py @assets $d --report "$d\passages.json"
+}
+python -B NewGenerator/Tests/VerifyStartRelations.py @assets $d
+python -B NewGenerator/Tests/VerifyAccessContinuity.py @assets --main-floors --exact-goals $d
+python -B NewGenerator/Tests/MeasurePassages.py @assets --check-transfers --report "$d\effects.json" $d
+python -B NewGenerator/Tests/VerifyBoundaryFill.py @assets "$d\stages"
+python -B NewGenerator/Tests/VerifyOrdinarySurface.py @assets "$d\stages"
+python -B NewGenerator/Tests/VerifyFinishing.py @assets $d
+python -B Tools/CheckTerrain.py "$d\map.yrm" --ini-dir .\相关INI --tile-dir $assets[3] --contour-fit --report "$d\audit.json"
+```
+
+图上号码是规划意向点加一，颜色来自有向引导线。`--no-portals` 可隐藏确认的入口。`VerifyRegionalPlan.py` 核对换位、父区域、各层升降、开口、出生净空和 YRM 航点。传入 `--ini` 和 `--tiles` 时，含水图还会比对规划、接岸、确认和实铺各阶段的有向岸线及水域，检查支流、汇合点和最终原生水岸。`VerifyStartRelations.py` 的 `CUTS` 报告逐层去掉低地后哪些玩家还能互达。`--main-floors --exact-goals` 同时核对主平台与原始端点。
+
+`MeasurePassages.py` 单独关闭每处坡口或地面桥，比较真实地图中的行程变化。`effects.json` 的 `base` 是初始最短距离，`cuts` 仅列受影响的行程。`--check-transfers` 逐一检查转过两道坡口时同层可达且未超过替代出口步数。若要检查指定坐标，复现 `summit6` 后另运行以下一行。
+
+```powershell
+python -B NewGenerator/Tests/MeasurePassages.py @assets --route 174 149 129 193 --route 129 193 128 213 --report "$d\valley.json" $d
 ```
 
 ### 岛屿公路回归
@@ -631,7 +670,7 @@ python -B -X utf8 NewGenerator/Tests/VerifyNetworkBridges.py --supplement-only `
 
 ### 自然地形规划
 
-`before-support.txt` 用于检查交通支撑之前的有向引导线。`relief-regions.tsv` 按规划区域列出面积、父区域和合并来源数，查看底层台地的大小分布可筛选 `parent=0`。`relief-coverage.tsv` 记录包含高处水面的加权面积，密度 100 以 50% 为目标下限。相同种子可复现随机尺度、轮廓和分峰结果。取样和净空规则见[流程手册](../docs/独立地图生成器流程手册.md#自然轮廓尺寸与间隔)。
+`before-support.txt` 用于检查交通支撑之前的有向引导线。`relief-regions.tsv` 按规划区域列出面积、父区域和合并来源数，查看底层台地可筛选 `parent=0`。`relief-coverage.tsv` 的 `percent` 保留包括高处水面的原始投影统计，`dry-percent` 单列露出陆地的加权面积比。取样和净空规则见[流程手册](../docs/独立地图生成器流程手册.md#自然轮廓尺寸与间隔)。
 
 ### 温和桥梁维修小屋
 
@@ -668,6 +707,6 @@ python -X utf8 -B NewGenerator/Tests/VerifyNaturalNetwork.py --cli Release/NewGe
 
 ### 高密度悬崖与已有坡口
 
-温和生成开启 `--stages` 后，`relief-coverage.tsv` 记录公路规划前的陆地格数、三层累计投影面积、加权面积的十分之一格计数及百分比。密度 100 时目标下限为 50%。高处水面计入下方各层，分母扣掉所有水面。用 `VerifyNaturalNetwork.py` 的 `--dense <阶段目录>` 独立复算，允许重复指定。
+温和生成开启 `--stages` 后，`relief-coverage.tsv` 记录交通支撑前的陆地格数和三层累计投影。`dry-base`、`dry-second`、`dry-third` 分别扣除本层及更高的水面，`dry-weighted-tenths` 以十分之一格记录加权面积，`dry-percent` 以全部陆地为分母。密度 85 起按这个值计算剩余配额，100 时目标为 50%，可选空间耗尽时允许未达目标。`VerifyRegionalPlan.py` 复算两种面积。`VerifyNaturalNetwork.py --dense <阶段目录>` 还会断言历史投影比例至少为 50%，只适合原先指定的密集陆崖回归，可重复指定目录。
 
 `trail-grades.tsv` 记录实际接上两侧小路的坡口。fitted 为 1 表示用既有坡口的内部解接入小路。remaining-tread 是保留的普通踏面格数。flat-parts、bends、changed-vertices 和 changed-cells 分别记录坡内平片、转弯和实际改动的顶点与单元。小路选线和完整崖线共用长段直线及圆弧拟合，另保留实铺片的局部换向检查。

@@ -315,7 +315,8 @@ struct GuideMacroFault {
 };
 
 std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& contour,
-    const std::vector<bool>& protectedCells,std::span<const CurveCut> fixedCuts,std::uint32_t seed);
+    const std::vector<bool>& protectedCells,std::span<const CurveCut> fixedCuts,std::uint32_t seed,
+    std::span<const Contour> relief,std::span<const Contour> banks);
 
 inline constexpr int MaximumDiscardedLoopArea=16;
 bool IsDiscardableClosedLoop(const Contour& contour);
@@ -339,13 +340,10 @@ struct RimObstacle {
     int side;
 };
 
-enum class CurveEditStage { Planning, Paving };
-
 class ContourEditor {
 public:
     ContourEditor(HeightField& ground,Contour& contour,const std::vector<bool>& protectedCells,
-        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={},
-        CurveEditStage stage=CurveEditStage::Planning);
+        CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
 
     CurveWaveSections ShapeRuns(const CurveWave& wave,std::uint32_t seed);
     int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={},bool wholeGuide=false);
@@ -371,7 +369,6 @@ private:
     const BoundaryProfile& rules_;
     WalkConnectivity* walking_;
     CurveCrossings crossings_;
-    CurveEditStage stage_;
     std::vector<RimEdge> contacts_;
     void TrackContacts(std::span<const RimEdge> edges);
 };

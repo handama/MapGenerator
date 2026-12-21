@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from VerifyDryCliffs import require
-from VerifyFinishing import point, rows
+from VerifyFinishing import point, public_shores, rows
 from CheckTerrain import overlays
 
 
@@ -193,8 +193,9 @@ def check_economy(case: Path) -> dict:
                     all((i,a) in mine_steps for a in range(count)),
                     f'{case}: unreachable or mispriced public deposit')
             inner,outer=int(info['inner']),int(info['outer'])
+            banks = public_shores(d, i, cells[i], order, prices[i])
             require(all(inner-1<=math.dist(p,center)<=outer+1 for p in cells[i]) and
-                    len({(x>=center[0],y>=center[1]) for x,y in cells[i]})==4,
+                    (banks or len({(x>=center[0],y>=center[1]) for x,y in cells[i]})==4),
                     f'{case}: one-sided public footprint at {center}')
             result['public_cells'] += len(cells[i])
             continue

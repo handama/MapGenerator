@@ -490,7 +490,16 @@ RETIRED = re.compile(
     r'ChooseTrailArt|PavePathLayout|ApproachRows|FitAnchoredRegion|StagePathFootprints)\b')
 
 
+def check_paving_input(path, source):
+    match = re.search(r'\b(?:MapSymmetry|RegionalPlan|ComposeInland|PassageOrder|symmetry)\b', source)
+    if match:
+        raise AssertionError(f'{path}: native paving depends on a planning choice {match.group()}')
+
+
 def check_retired(path, source):
+    if Path(path).stem in ('ContourSolver', 'ContourEdit', 'BoundaryRules', 'BoundaryWindows',
+                           'CliffRules', 'OrdinarySurface', 'ShoreBeach', 'RampGeometry', 'TrailGrade'):
+        check_paving_input(path, source)
     # A path strip can reference its own plane. A map sample must
     # never be the datum of a new fixture or a new interval.
     match = (RETIRED.search(str(path)) or RETIRED.search(source)
@@ -529,6 +538,8 @@ def verify_curve_architecture():
                        ('Bank.cpp', 'wet[map.Index(at)] = 1;'),
                        ('Water.cpp', 'water.reserve[i] = true;'),
                        ('Unused.cpp', 'SolveNativeCurve();'), ('Private.h', 'FitArm();'),
+                       ('ContourSolver.cpp', 'if (map.symmetry.Enabled()) return true;'),
+                       ('BoundaryWindows.h', 'Plan(const RegionalPlan& layout);'),
                        ('Project.vcxproj', 'Include="RoadSearch.cpp"'), ('CurveSelection.cpp', '')]:
         try:
             check_retired(path, code)
@@ -541,6 +552,9 @@ def verify_curve_architecture():
     raw = {name: (root / name).read_text(encoding='utf-8-sig') for name in modules}
     sources = {name: code_only(code) for name, code in raw.items()}
     main = raw['Main.cpp']
+    start = main.index('stage="stage-key-terrain";')
+    end = main.index('stage="plan-starts";', start)
+    check_paving_input('Main.cpp', code_only(main[start:end]))
     for header in root.rglob('*.h'):
         if 'Tests' not in header.parts:
             check_header(header, code_only(header.read_text(encoding='utf-8-sig')))

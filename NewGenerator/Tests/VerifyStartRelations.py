@@ -126,6 +126,64 @@ def check_shelves(d, bases):
     return low
 
 
+def check_shared_ground(d, bases, flat, steps):
+    """Can the homes that share a raised floor still meet without leaving it?
+
+    Use the final YRM edges (including legal ramp and bridge steps).
+    Cut by structural floor so a grade within a floor is not a valley.
+    The uncut access and possible extra connections are checked separately.
+    """
+    from VerifyWater import footprint
+    if not bases or not (d/'regional-seats.tsv').is_file():
+        return {}
+    seats = rows(d, 'regional-seats')
+    places = rows(d, 'regional-places')
+    homes = {int(b['player']): point(b) for b in bases}
+    groups = {}
+    for seat in seats:
+        i, z = int(seat['place']), int(seat['level'])
+        # A summit also belongs to the shelf on which it sits. A pit
+        # on a plateau departs at the lower level.
+        while i >= 0 and z > 0:
+            parent, rise = int(places[i]['parent']), int(places[i]['step'])
+            if rise <= 0:
+                break
+            groups.setdefault((i, z), []).append(int(seat['player']))
+            i, z = parent, z-rise
+    if not groups:
+        return {}
+    floors = {(x, y): z for x, y, _, _, z, _ in footprint(d/'before-hills.state')}
+    cuts = {}
+    for level in sorted({z for _, z in groups}):
+        # A native deck can stand above the floor below it.
+        def raised(p):
+            return max(floors.get(p, -1), flat.get(p, -1)) >= level
+        residents = {u for (_, z), group in groups.items() if z == level for u in group}
+        components = {}
+        for u in sorted(residents):
+            start = homes[u]
+            if start in components:
+                continue
+            require(start in flat and raised(start), f'{d}: lost raised home {u} at {start}')
+            queue = [start]
+            components[start] = u
+            for p in queue:
+                for q in steps(p):
+                    if q not in components and raised(q):
+                        components[q] = u
+                        queue.append(q)
+        parts = {}
+        for u in sorted(residents):
+            parts.setdefault(components[homes[u]], []).append(u+1)
+        cuts[level] = list(parts.values())
+        for (i, z), group in groups.items():
+            if z == level:
+                require(len({components[homes[u]] for u in group}) == 1,
+                        f'{d}: common place {i} at +{level} needs a lower detour, '
+                        f'homes {[(u+1, homes[u]) for u in group]}, actual {cuts[level]}')
+    return cuts
+
+
 def check_starts(d, bases, connected, joined=False):
     if not bases:
         return
@@ -312,6 +370,10 @@ def verify(d, artifact, ini, tiles):
         labels = walk_components(flat,edges,slopes)[0]
         ids = [labels[point(b)] for b in bases]
         check_starts(d,bases,lambda i,j: ids[i]==ids[j])
+        if not repaired and rate and rate > 50:
+            cuts = check_shared_ground(d, bases, flat, edges)
+            if cuts:
+                print(f'CUTS {d.parent.name} players by lowest retained structural floor {cuts}')
         if not rows(d,'primary-islands') and (d/'paved-water.tsv').exists() and rate and rate>50:
             verify_banks(d,artifact,labels,bases)
         result.append(ids)

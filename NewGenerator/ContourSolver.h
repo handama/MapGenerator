@@ -40,7 +40,7 @@ struct TerrainDraft {
     struct Landing { Point at; int level; std::optional<Point> destination; };
     std::vector<Landing> walkLandings{};
     std::vector<std::vector<Point>> walkInteriors{};
-    std::vector<Point> walkEntrances{}; // Actual fixed landings, with no prescribed approach.
+    std::vector<Point> walkEntrances{}; // Landings and surveyed destinations, with no prescribed approach.
     std::span<const FixedBoundaryPiece> through{};
     // Bottom elevation of an occupied upper layer. A lower native
     // footprint may share the cell only if its entire height fits.
@@ -49,10 +49,20 @@ struct TerrainDraft {
     // Exclusive upper limit for the actual native subcell facing
     // a visible fixture. Zero denotes an unobstructed projection.
     std::vector<FrameCeiling> viewCeiling{};
+    // An open ground claim can carry a road. It is not a locked
+    // surface or a reservation against ordinary ground operations.
+    std::vector<bool> boundaryClearance{};
+    // Sparse landmarks of the confirmed arrangement. They carry no
+    // material, elevation or occupied footprint.
+    std::vector<Point> faceWitnesses{};
+    bool OpenGround(std::size_t index) const {
+        return !boundaryClearance.empty() && boundaryClearance[index];
+    }
 
     // An unfilled landing is a preference, not a physical frame. Use
     // this predicate at both selection and placement of ordinary pieces.
     bool OverlapsNative(std::size_t index,int datum,const CliffShape& shape,const CliffFrame& frame) const {
+        if (OpenGround(index) && !CliffRules::Material(shape.family)) return true;
         if (keyFrames[index] || (!excludesApron.empty() && excludesApron[index]==ApronConflict::Attached)) return true;
         // Project the actual subcell against registered fixture faces.
         // No planned surface, neighbour level or guide width is involved.
@@ -71,7 +81,7 @@ struct TerrainDraft {
     }
 
     bool Occupied(std::size_t index,int top) const {
-        return clearLandings[index] || keyFrames[index]
+        return clearLandings[index] || keyFrames[index] || OpenGround(index)
             || (!overhead.empty() && overhead[index] && top>=overhead[index]);
     }
 
@@ -117,6 +127,7 @@ struct PavingPlan {
     std::vector<int> wet;
     std::vector<BeachStation> beach;
     std::vector<CurveWaveReport> wave;
+    std::vector<ShelfTransfer> transfers;
 };
 
 class PathGraph;
@@ -136,6 +147,7 @@ private:
         std::vector<RampPlacement> ramps;
         std::vector<WaterBridgePlacement> bridges;
         std::vector<CurveWaveReport> wave;
+        std::vector<ShelfTransfer> transfers;
     };
 
     static TerrainDraft StageKeyTerrain(const MapDomain& ground,const std::vector<PlannedRamp>& ramps,

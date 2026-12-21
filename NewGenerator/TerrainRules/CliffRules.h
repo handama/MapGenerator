@@ -2,6 +2,7 @@
 
 #include "../HeightField.h"
 #include "../../MapGenerator/MapGenWoodBridges.h"
+#include "../../MapGenerator/MapGenHillSurface.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -233,6 +234,16 @@ struct RampFrame {
     std::uint8_t terrain=13;
     bool operator==(const RampFrame&) const = default;
 };
+
+// The engine tests the far diagonal only. The upper tile can be outside
+// LocalSize. Terrain type comes from the actual TMP subcell, even on a slope.
+inline constexpr Point BackProbe{2,2};
+inline constexpr int CliffOcclusionRise=4;
+inline constexpr bool CliffBackCovers(int terrain,int level,int otherTerrain,int otherLevel)
+{
+    return otherLevel>=level+CliffOcclusionRise && MapGenHills::CanBeCoveredByCliff(terrain)
+        && MapGenHills::IsCliffBack(otherTerrain);
+}
 
 struct RampShape {
     std::array<CliffPort,2> ports;

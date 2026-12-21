@@ -24,6 +24,7 @@ public:
     void AllocateEconomy(const PlayOptions& options,AccessCosts vacant);
     void AuditEconomy(const MapObjects& actual,std::span<const MapCell> decoded,std::span<const std::uint8_t> slopes) const;
     AccessCosts ChooseStarts(const PlayOptions& options,int connectivity);
+    void CheckBacks(std::span<const MapCell> decoded) const;
     void CheckStarts(const MapObjects& actual,std::span<const MapCell> decoded,std::span<const std::uint8_t> slopes) const;
     const MapObjects& Objects() const { return objects; }
     struct Plot { Point center; int radius,level,rise; std::uint32_t seed; };
@@ -64,6 +65,12 @@ private:
     };
     struct Facility { std::size_t type; unsigned players; Point door; int island; };
     std::vector<Field> fields;
+    struct BankContest {
+        std::array<std::vector<Point>,2> sides;
+        std::vector<Point> cells;
+    };
+    std::vector<BankContest> publicBanks;
+    std::vector<int> preGradeFloor;
     std::vector<Facility> facilities;
     std::vector<BridgeDamage> damage;
     LocalWalkGraph Traffic(std::span<const std::uint8_t> slopes,std::span<const BridgeDamage> changes) const;
@@ -74,7 +81,7 @@ private:
     GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
     void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
     void PlaceFacilities(const std::vector<std::vector<int>>& distance);
-    bool KeepsSharedDoors(LocalWalkGraph& graph,std::span<const Point> removed={},
+    bool KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> removed={},
         std::set<int>* dependency=nullptr) const;
     void Block(Point at);
     LocalWalkGraph Walking(std::span<const std::uint8_t> slopes={}) const;

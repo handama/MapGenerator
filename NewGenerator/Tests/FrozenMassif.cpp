@@ -20,7 +20,7 @@ struct Joint {
 std::vector<Joint> contacts;
 }
 
-WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed,std::span<const StartPlan::Slot>)
+WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed,StartPlan&,int,RegionalPlan&,int)
 {
     std::ifstream in("source.curves");
     in.exceptions(std::ios::failbit|std::ios::badbit);
@@ -113,7 +113,7 @@ std::vector<RegionGuide> FrozenFalls(const HeightField&,WaterPlan&,const CliffRu
 {
     return {};
 }
-std::vector<RegionGuide> FrozenRelief(const HeightField&,int,std::uint32_t,int,
+std::vector<RegionGuide> FrozenRelief(HeightField&,int,std::uint32_t,int,
     std::vector<RegionGuide>,const ContactPlanner&)
 {
     return std::move(relief);

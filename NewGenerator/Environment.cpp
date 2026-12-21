@@ -251,7 +251,7 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
 {
     auto traffic=Walking(slopes);
     beforeNature=traffic.Components();
-    std::set<int> doorDependency;
+    std::set<int> approachDependency;
     const auto treeSalt=seed^0x71eeu,rockSalt=seed^0x20c75u;
     auto log=Trace(stages,"nature.tsv","x\ty\tlevel\tmaterial\tkind\tobject");
     const StartTransition transition(owner,treeSalt^0x57a27u);
@@ -311,11 +311,11 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
         const auto key=CoordinateHash(p.x,p.y,rock ? rockSalt^0x2ac7u : treeSalt^0x7a9eu);
         const auto stone=rock ? options.rocks[key%options.rocks.size()] : 0;
         const auto item=rock ? std::to_string(stone) : Tree(style,shoreline,coast[i],c.elevation,key);
-        if (item.empty() || !KeepsSharedDoors(traffic,std::array{p},&doorDependency)) return;
+        if (item.empty() || !KeepsApproaches(traffic,std::array{p},&approachDependency)) return;
         if (!traffic.TryBlock(p)) {
             // The tentative distance was measured without p. Leave the
             // graph intact and invalidate that estimate for the next site.
-            doorDependency.clear();
+            approachDependency.clear();
             return;
         }
         if (rock) c.overlay=static_cast<std::uint8_t>(stone);
@@ -331,7 +331,18 @@ namespace NewGenerator
 {
 void PlayableMap::CheckRegionalAccess(std::span<const std::uint8_t> slopes) const
 {
-    const auto after=Walking(slopes).Components();
+    auto traffic=Walking(slopes);
+    if (!paving.transfers.empty()) {
+        auto out=Trace(stages,"shelf-transfers.tsv","first-x\tfirst-y\tlast-x\tlast-y\tlevel\tinitial\tlimit\tlive");
+        for (const auto& t : paving.transfers) {
+            const auto live=t.Length(traffic,{},nullptr,preGradeFloor);
+            out<<t.first.x<<'\t'<<t.first.y<<'\t'<<t.last.x<<'\t'<<t.last.y<<'\t'<<t.floor<<'\t'
+                <<t.initial<<'\t'<<t.limit<<'\t'<<live<<'\n';
+            if (live<0) throw std::runtime_error("lost competitive transfer at ("+
+                std::to_string(t.first.x)+","+std::to_string(t.first.y)+")");
+        }
+    }
+    const auto after=traffic.Components();
     std::vector<std::size_t> target(beforeNature.flats.size()+1),count(target.size());
     Each([&](Point p,std::size_t i) {
         const auto first=beforeNature.label[i],last=after.label[i];

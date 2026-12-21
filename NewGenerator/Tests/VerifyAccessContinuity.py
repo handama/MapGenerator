@@ -34,7 +34,7 @@ def edits(d):
     return result
 
 
-def verify(d, artifact, frames, *, main_floors=False):
+def verify(d, artifact, frames, *, main_floors=False, exact_goals=False):
     surface, steps = published_walk_graph(d, frames, artifact=artifact, structural=True)
     before, sizes, _ = walk_components(surface, steps, {})
     flat, after = verify_published_access(d, frames, artifact)
@@ -59,6 +59,10 @@ def verify(d, artifact, frames, *, main_floors=False):
         points = [(int(r[side+'-x']), int(r[side+'-y'])) for side in ('upper','lower')]
         a,b = (before.get(p) if p in surface else None for p in points)
         previous = 'endpoint-blocked' if not a or not b else 'connected' if a == b else 'disconnected'
+        if exact_goals:
+            u,v = (after.get(p) for p in points)
+            require(u and u == v and r['status'] == 'connected',
+                    f'{d}: inaccessible planned endpoints {points} in published map')
         status[previous,r['status']] += 1
         if previous == 'connected' and r['status'] != previous:
             cause = [changed[p] for p in points if p in changed]
@@ -75,13 +79,16 @@ if __name__ == '__main__':
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--main-floors', action='store_true',
                         help='check both original floors of each surveyed cliff pair before decoration and in the YRM')
+    parser.add_argument('--exact-goals', action='store_true',
+                        help='require the exact surveyed endpoints to remain connected on the published map')
     parser.add_argument('maps', nargs='+', type=Path)
     args = parser.parse_args()
     frames = native_water_frames(args.ini,args.tiles)[-1](with_paths=True)
     total, causes = Counter(), Counter()
     for folder in args.maps:
         d = folder/'stages' if (folder/'stages').is_dir() else folder
-        result, changes = verify(d, folder/'map.yrm', frames, main_floors=args.main_floors)
+        result, changes = verify(d, folder/'map.yrm', frames, main_floors=args.main_floors,
+                                 exact_goals=args.exact_goals)
         total.update(result)
         causes.update(changes)
     print(f'structural -> published {dict(total)}')

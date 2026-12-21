@@ -351,6 +351,14 @@ SpaceConflict CurveArrangement::CheckPaving(const CurveArrangement& before) cons
     }
     for (const auto& [tag,f] : next.faces)
         if (!old.faces.contains(tag)) return {next.tips.at(tag),"paving introduced a directed seam"};
+    // Recompute the incident face of each confirmed landmark on the
+    // complete drawing. Identical surface labels on separate bodies do
+    // not make their sources interchangeable.
+    for (const auto p : before.Landmarks()) {
+        const auto a=old.region[before.Containing(p)], b=next.region[Containing(p)];
+        if (forward.emplace(a,b).first->second!=b || reverse.emplace(b,a).first->second!=a)
+            return {p,"paving changed the region of a named landmark"};
+    }
     return {};
 }
 

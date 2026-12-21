@@ -15,7 +15,7 @@ CurveArrangement MapCurves::Arrangement() const
 {
     const auto& water=terrain.water;
     if (paved) return {terrain.levels,paved->contours,water.BoundarySeams()};
-    return {terrain.levels,terrain.Boundaries(),water.BoundarySeams()};
+    return {terrain.levels,terrain.Boundaries(),water.BoundarySeams(),{},water.RetainedEndpoints(terrain.levels)};
 }
 
 static void RefreshCut(CurveConnection& link,const Contour& line)

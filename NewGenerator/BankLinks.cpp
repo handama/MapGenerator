@@ -642,7 +642,24 @@ bool DivideCrossings(const HeightField& map,WaterPlan& plan,const BankAction& pe
             // sides. Keep a rounded outline and the minimum channel.
             const int spare=(shortest-count*diameter)/(count+1)-channel;
             const int extent=radius+(id==image && exchanged ? std::min(spare,2*BankApproach::HalfWidth) : 0);
-            const int rx=extent,ry=extent;
+            // A shared relay can host a contested field as well as
+            // the road. Size it across the crossing so the two landing
+            // stations and the navigable gap retain their full depth.
+            int across=extent;
+            if (id==image && exchanged && plan.startArea>0) {
+                const int desired=MapGenControls::StartingPlotGrowRadius(plan.startArea);
+                const auto available=[&](int width) {
+                    const auto v=Point{u.y,u.x};
+                    for (int sign : {-1,1}) for (int t=-extent;t<=extent;++t) {
+                        const auto q=at(s+t)+Point{v.x*sign*width,v.y*sign*width};
+                        if (!map.InsideLocalSize(q,0) || wet[map.Index(q)]!=1 ||
+                            land.contains(q) || claimed.contains(q)) return false;
+                    }
+                    return true;
+                };
+                while (across<desired && available(across+ShoreClearance+1)) ++across;
+            }
+            const int rx=u.x ? extent : across,ry=u.y ? extent : across;
             std::vector<RegionSpan> rows;
             for (int y=-ry;y<=ry;++y) {
                 const double v=y/(ry+.5);

@@ -439,6 +439,16 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
             changed|=old.elevation!=frame->elevation || old.slope!=frame->slope;
             fitted.frames[i]=*frame++;
         }
+        // The wing is outside the editable vertex patch. Check it
+        // against the material and elevation of the proposed tread.
+        for (auto at : crossing.walk) {
+            if (!wings.contains(at+BackProbe)) continue;
+            const auto high=std::ranges::find(fitted.frames,at+BackProbe,&RampFrame::offset);
+            const auto low=std::ranges::find(fitted.frames,at,&RampFrame::offset);
+            const bool landing=low==fitted.frames.end();
+            const int z=landing ? (at==crossing.walk.front() ? patch.high : patch.low) : low->elevation;
+            if (CliffBackCovers(landing ? 0 : low->terrain,z,high->terrain,high->elevation)) return false;
+        }
         if (changed) return TraceRampTread(rules,fitted);
         fitted.treadLine=ramp.treadLine;
         return true;

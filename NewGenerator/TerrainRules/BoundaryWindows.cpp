@@ -853,6 +853,11 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
     }
     auto edges=TraceArc(domain,original,guide,contacts,supports,retained.vertices,&incoming,nullptr,profile.needsBothFaces);
     if (edges.empty()) return reject("no continuous native edge trace");
+    // Compare the reduced crossing word of the two directed arcs.
+    // An arm may bend freely or double back across a cut. Sweeping a
+    // source or separating the branches of a junction changes the word.
+    if (!PreservesFacePoints(original,edges,edges.front().Start(),edges.back().End(),fixed.faceWitnesses))
+        return reject("arc changed face incidence");
     // At the diamond rim, two consecutive images can meet only at a
     // corner after clipping. Sliding to that vertex must not skip the
     // visible terminal image and leave its exposed face on the far side.
@@ -908,6 +913,7 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         // A replacement may go around any free ground. Sweeping over
         // a fixture would switch its other sockets to the opposite side.
         if (fixed.keyFrames[i] || domain.fixtures.Obstacles().RequiresFrame(p)) return reject("arc crossed a fixed frame");
+        if (fixed.OpenGround(i)) return reject("arc crossed reserved open ground");
     }
     // A window can pass around a complete island without touching
     // any of its edges. Its inside must stay in the same enclosing face,
@@ -1281,7 +1287,7 @@ private:
             for (const auto at : removed) if (!incoming.cells.contains(at) && !sweep.contains(at))
                 walking_->AddGroundChange(changed,at,profile.SurfaceForSide(contour,frames_[ground_.Index(at)].side));
             for (const auto& [at,claim] : incoming.cells)
-                changed[at]=WalkConnectivity::FrameLevel(*claim.frame,contour.low);
+                changed[at]=WalkConnectivity::FrameContact(*claim.frame,contour.low);
             if (walking_->Accept(changed,previous)) return false;
         }
         for (std::size_t i=first; i<past; ++i) Mark(course[i],false);

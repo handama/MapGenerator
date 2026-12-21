@@ -88,17 +88,33 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         with path.open(encoding="ascii") as source:
             return {r["node"] for r in csv.DictReader(source, delimiter="\t")}
 
+    def rows(filename):
+        path = directory / filename
+        if not path.exists():
+            return []
+        with path.open(encoding="ascii") as source:
+            return list(csv.DictReader(source, delimiter="\t"))
+
     decks, heads = nodes("ground-bridges"), nodes("heads")
     require(heads <= decks, "elevated bridge head without a deck")
-    key_status = "done" if has_ramps or bridge_status == "done" or sockets.exists() or decks else "skipped"
+    sections = rows("confirmed-path-sections.tsv")
+    wood = any(r["result"] == "accepted" for r in rows("wood-sites.tsv"))
+    trails = (directory / "trail-growth.tsv").exists()
+    key_status = "done" if (has_ramps or bridge_status == "done" or sockets.exists() or decks
+                            or (directory / "path-stamps.state").exists()) else "skipped"
     joint = walking and (has_water or (directory / "raw-guides.txt").stat().st_size > 0)
     finalize = ["finalize-guides\tdone"]
     roads = ["road-plan\tdone"] if walking else ["road-plan\tunimplemented"]
     if joint:
-        roads.append("path-clearance\tskipped")
+        # Only the arterial plan exists at this stage. Trail growth and
+        # timber spans subsequently contribute their own footprints.
+        prepared = rows("path-clearance.tsv") or rows("ramp-layout-heads.tsv")
+        status = "done" if prepared else "pending" if rows("arterial-path-sections.tsv") else "skipped"
+        roads.append(f"path-clearance\t{status}")
     bridges = ["plan-ground-bridges\tunimplemented", "plan-elevated-bridges\tunimplemented"]
     if walking:
-        bridges = [f"plan-wood-bridges\t{'done' if decks else 'skipped'}", "plan-trails\tskipped",
+        bridges = [f"plan-wood-bridges\t{'done' if wood else 'skipped'}",
+                   f"plan-trails\t{'done' if trails else 'skipped'}",
                    f"plan-ground-bridges\t{'done' if decks - heads else 'skipped'}",
                    f"plan-elevated-bridges\t{'done' if heads else 'skipped'}"]
     expected = [
@@ -109,7 +125,8 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         f"plan-water-bridges\t{bridge_status}", *bridges,
         *(["plan-hills\tdone"] if (directory/"hill-plan.tsv").exists() else []),
         "confirm-structure\tdone", f"stage-key-terrain\t{key_status}", "solve-contours\tdone",
-        "fill-structure-surface\tdone", "commit-structure\tdone", *(["pave-roads\tskipped"] if walking else []),
+        "fill-structure-surface\tdone", "commit-structure\tdone",
+        *([f"pave-roads\t{'done' if sections else 'skipped'}"] if walking else []),
         *(["place-bridge-huts\tdone"] if decks else []), *stage_list(directory),
         f"check-ramp-landings\t{ramp_status}", f"check-water-bridges\t{bridge_status}",
         *(["check-ground-bridges\tdone"] if decks else []),
@@ -144,11 +161,21 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         native_owners = list(csv.DictReader(source, delimiter="\t"))
     expected_projections = {row["contour"] for row in native_owners if row["structure"] in ("cliff", "shore", "water-cliff")}
     owned = {(int(row["x"]), int(row["y"])) for row in native_owners}
+    # A path node is stamped with the other key pieces. Its owner is
+    # the confirmed path graph, not a cliff or shore contour.
+    nodes_at = {(int(r["x"]), int(r["y"])) for r in rows("confirmed-fixtures.tsv")
+                if r["kind"] == "node" and r["role"] == "body"}
+    if nodes_at:
+        key = {tuple(r[:2]): r for r in footprint(directory / "path-stamps.state") if any(r[2:])}
+        require(nodes_at <= key.keys(), "a confirmed road node was not stamped before paving")
     native = footprint(directory / "native-paving.state")
     require(len(native) == len(paved), "native paving snapshot changed the map domain")
     for stamp, final in zip(native, paved):
         require(stamp[:2] == final[:2], "native paving changed a cell coordinate")
-        if tuple(stamp[:2]) in owned:
+        at = tuple(stamp[:2])
+        if at in nodes_at:
+            require(key[at] == stamp == final, f"fixed road node changed during paving at {at}")
+        elif at in owned:
             require(stamp == final, f"fill or overlay changed native frame at {stamp[:2]}")
         else:
             require(not any(stamp[2:]), f"ordinary surface appeared before fill at {stamp[:2]}")
@@ -200,9 +227,15 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
                 ("cliff", "ramp", "shore", "water-bridge", "junction", "water-cliff", "head"),
                 f"invalid owner at {at}")
         owners[at] = int(tile), int(sub)
-    owned_tiles = (owners.keys() if has_water else {(x, y) for x, y, tile, _, _, _ in paved if tile})
-    require(all(owners.get((x, y)) == (tile, sub) for x, y, tile, sub, _, _ in paved if (x, y) in owned_tiles),
-            "a paved cell has no matching contour ownership record")
+    # Dry fill introduces no image, but a fixed path node has its own
+    # graph owner. Its exact stamp was compared with both snapshots above.
+    require(owners.keys().isdisjoint(nodes_at), "a road node also claims a native contour")
+    for x, y, tile, sub, _, _ in paved:
+        at = (x, y)
+        if at in owners:
+            require(owners[at] == (tile, sub), f"changed contour image at {at}")
+        elif tile and not has_water:
+            require(at in nodes_at, f"unowned dry image {(tile, sub)} at {at}")
 
 
 def contour_types(path):
@@ -423,8 +456,15 @@ def check_ramp_assignment(directory, frames):
 
 
 def check_main_floors(directory, ground, components, bounds, *, published=None):
-    with (directory / "confirmed-water.tsv").open(encoding="ascii") as source:
-        wet = {(int(row["x"]), int(row["y"])) for row in csv.DictReader(source, delimiter="\t")}
+    water = directory / "confirmed-water.tsv"
+    if water.exists():
+        with water.open(encoding="ascii") as source:
+            wet = {(int(row["x"]), int(row["y"])) for row in csv.DictReader(source, delimiter="\t")}
+    else:
+        with (directory / "pipeline.tsv").open(encoding="ascii") as source:
+            stages = {r["stage"]: r["status"] for r in csv.DictReader(source, delimiter="\t")}
+        require(stages.get("water-plan") == "skipped", f"{directory}: missing confirmed water")
+        wet = set()
     heights = {(x, y): z for x, y, _, _, z, _ in footprint(directory / "height.state")
                if (x, y) not in wet and inside_local_size((x, y), z, 0, bounds)}
     floor, sizes = labelled(heights, True)

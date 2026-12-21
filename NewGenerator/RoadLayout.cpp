@@ -1,7 +1,9 @@
 #include "GroundBridge.h"
+#include "MapObjects.h"
 #include "ElevatedBridge.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "ContourEdit.h"
+#include "PassageOrder.h"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -197,6 +199,283 @@ struct Survey {
     }
 };
 
+// A central route can stand on its own, or share its turns with adjacent
+// routes if their vertical profiles reach different parts of the terrain.
+struct FoldedHighway {
+    Corridor first,last;
+    int turn;
+    struct Contact {
+        Point before,after;
+        int station,from,to;
+        std::size_t rim;
+        int edge;
+    };
+    std::vector<Contact> cuts;
+    std::set<Point> decks;
+};
+using RoadCourse=std::vector<FoldedHighway>;
+
+RoadCourse SurveyThroughRoads(const Survey& survey,int capacity,std::uint32_t seed,std::span<const Point> upperRoute)
+{
+    const auto& map=survey.map;
+    const auto& action=map.symmetry;
+    const auto& terrain=survey.terrain;
+    // A half turn reverses station order, including on an unpaired line.
+    if (!capacity || action.transform!=MapSymmetry::Transform::Center ||
+        terrain.relief.empty() || terrain.water.independentCoasts || !terrain.water.primary.empty() ||
+        terrain.water.settlement.connectivity<WaterPlan::FullConnectivity) return {};
+    const auto& highway=CliffRules::Highway();
+    // A named series of landings can be connected without giving up
+    // height. The same guide survey is used for free and named visits.
+    const bool raised=!upperRoute.empty();
+    std::vector<int> stops;
+    for (auto at : upperRoute) {
+        const auto& faces=action.fronts;
+        const auto pos=std::ranges::find(faces,at,&MapSymmetry::Front::inside);
+        if (pos==faces.end()) return {};
+        stops.push_back(int(pos-faces.begin()));
+    }
+    const int grade=survey.rules.PathRamp(highway.family,0).LandingDistance();
+    const int pitch=highway.lanes+2*CliffPortApproach;
+    const int approach=grade+CliffPortApproach;
+    const int interval=approach+CliffPortApproach;
+    const auto peers=action.RimPeers(terrain.relief);
+    const auto fronts=action.Fronts(terrain.relief);
+    using Wall=std::pair<std::size_t,int>;
+    std::map<std::pair<Point,Point>,Wall> edges;
+    for (std::size_t j=0;j<terrain.relief.size();++j) {
+        int index=0;
+        for (const auto& e : terrain.relief[j].Edges()) {
+            edges.emplace(std::minmax(e.high,e.Low()),Wall{j,index++});
+        }
+    }
+    const auto nearHome=[&](Point at) {
+        const auto radius=StartPlot::DiskSquared(terrain.water.startArea);
+        for (auto& slot : terrain.water.settlement.slots) {
+            const auto d=slot.target-at;
+            const int x=std::max(0,std::abs(d.x)-CliffPortApproach);
+            const int y=std::max(0,std::abs(d.y)-CliffPortApproach);
+            if (x*x+y*y<=radius) return true;
+        }
+        return false;
+    };
+    // Segment length, turn clearance and the ordered word of crossed
+    // faces all follow from the actual guides. Nothing is paved here.
+    const auto trace=[&](FoldedHighway& road) {
+        const auto& a=road.first;
+        const auto& b=road.last;
+        const int u=road.turn;
+        if (u-a.begin<interval || b.end-u<interval ||
+            !survey.LevelGround(a.At(u),CliffPortApproach) ||
+            !survey.LevelGround(b.At(u),CliffPortApproach)) return false;
+        Point p=a.At(a.begin);
+        const auto initial=survey.At(p);
+        if (initial.waterOwner) return false;
+        int z=initial.level;
+        int station=0;
+        for (auto dest : {a.At(u),b.At(u),b.At(b.end)}) {
+            const int start=station;
+            const Point step{(dest.x>p.x)-(dest.x<p.x),(dest.y>p.y)-(dest.y<p.y)};
+            for (;p!=dest;++station) {
+                const auto q=p+step;
+                const auto next=survey.At(q);
+                if (next.waterOwner && (!raised || next.level>=initial.level)) return false;
+                if (next.level!=z) {
+                    if (std::abs(z-next.level)!=4 ||
+                        station-start<approach || (!road.cuts.empty() &&
+                        station-road.cuts.back().station+1<BridgeSpan::MinimumHighLength) ||
+                        nearHome(p) || nearHome(q)) return false;
+                    const auto it=edges.find(std::minmax(p,q));
+                    if (it==edges.end() || action.AccessOrder(fronts[it->second.first])!=2) return false;
+                    road.cuts.push_back({p,q,station,z,next.level,it->second.first,it->second.second});
+                    z=next.level;
+                }
+                p=q;
+            }
+            if (!road.cuts.empty() && station-road.cuts.back().station<=approach) return false;
+        }
+        return road.cuts.size()>=2;
+    };
+    struct SpanPair {
+        // Each station is the entrance to one of the two spans.
+        std::size_t first,last,a,b;
+        bool required;
+    };
+    // Score the driving surfaces. A high deck erases BOTH vertical
+    // transitions at its banks. Two roads with the same grade sequence
+    // and no different stops on the way only count as one itinerary.
+    using Rank=std::tuple<int,int,int,int,int,int,int,int,std::uint32_t>;
+    std::optional<Rank> best;
+    RoadCourse found;
+    const auto consider=[&](RoadCourse& roads,int worst,int drift,std::uint32_t draw) {
+        std::set<std::vector<int>> profiles;
+        std::set<std::size_t> visits,served;
+        int quiet=0,spans=0,climbs=0,least=std::numeric_limits<int>::max();
+        for (const auto& r : roads) {
+            const auto& contacts=r.cuts;
+            const int total=r.turn-r.first.begin+std::abs(r.last.lane-r.first.lane)+r.last.end-r.turn;
+            std::vector<int> levels{contacts.front().from};
+            int start=0;
+            for (std::size_t i=0;i<contacts.size();++i) {
+                const auto& a=contacts[i];
+                visits.insert(a.rim);
+                if (r.decks.contains(a.before)) {
+                    ++spans;
+                    visits.insert(contacts[++i].rim);
+                    continue;
+                }
+                served.insert(a.rim);
+                levels.push_back(a.to);
+                ++climbs;
+                quiet=std::max(quiet,a.station-start);
+                start=a.station;
+            }
+            quiet=std::max(quiet,total-start);
+            least=std::min(least,int(levels.size())-1);
+            profiles.insert(std::move(levels));
+        }
+        if (visits.size()<2 || profiles.size()!=roads.size()) return;
+        if (raised) {
+            // One descent and one ascent bracket every intervening bottom.
+            // Skip both when scoring the actual level of the roadway.
+            const auto& cuts=roads.front().cuts;
+            if (climbs || cuts.size()!=2*(stops.size()-1)) return;
+            for (std::size_t i=0;i<cuts.size();++i)
+                if (fronts[cuts[i].rim]!=stops[(i+1)/2]) return;
+        } else if (least<2) return;
+        const Rank score{-int(served.size()),-int(profiles.size()),-int(visits.size()),-int(spans>0),
+            -least,quiet,-climbs,worst+drift,draw};
+        if (!best || score<*best) {
+            best=score;
+            found=roads;
+        }
+    };
+    const auto gap=[&](Point p,Point q) {
+        const auto d=action.Map(p)-q;
+        return std::max(std::abs(d.x),std::abs(d.y));
+    };
+    const auto over=[&](const auto& a,const auto& b) {
+        if (a.from<=a.to || b.to!=a.from) return false;
+        const int length=b.station-a.station+1;
+        const auto step=a.after-a.before;
+        if (length<BridgeSpan::MinimumHighLength || length>BridgeSpan::MaximumHighLength ||
+            b.after-a.before!=Point{step.x*length,step.y*length}) return false;
+        for (auto p=a.after;p!=b.after;p=p+step) if (nearHome(p)) return false;
+        return true;
+    };
+    const auto compare=[&](RoadCourse& roads,std::uint32_t draw) {
+        // Read both itineraries from opposite ends. The corresponding
+        // contacts must also have the same cyclic order on every rim.
+        std::vector<PassagePort> ports;
+        std::vector<SpanPair> options;
+        int worst=0,drift=0;
+        for (std::size_t i=0;i<roads.size();++i) {
+            const auto j=roads.size()-1-i;
+            auto& here=roads[i];
+            auto& there=roads[j];
+            const auto m=here.cuts.size();
+            if (there.cuts.size()!=m) return;
+            for (std::size_t t=0;t<m;++t) {
+                const auto k=m-1-t;
+                const auto& a=here.cuts[t];
+                const auto& b=there.cuts[k];
+                if (a.from!=b.to || a.to!=b.from || peers[a.rim]!=b.rim ||
+                    a.after-a.before!=b.after-b.before) return;
+                // Transform whole visits, not isolated entrance points.
+                // A short leg may be nested within a broad one. If the
+                // two station intervals do not overlap they belong to
+                // different stretches of the road.
+                if (k) {
+                    const auto length=there.last.end-there.first.begin+
+                        std::abs(there.first.lane-there.last.lane);
+                    const int begin=std::max(a.station+1,length-b.station);
+                    const int end=std::min(here.cuts[t+1].station,length-there.cuts[k-1].station-1);
+                    if (begin>end) return;
+                }
+                if (i>j || (i==j && t>k)) continue;
+                const int err=std::max(gap(a.before,b.after),gap(a.after,b.before));
+                worst=std::max(worst,err);
+                drift+=err;
+                const auto at=ports.size();
+                ports.push_back({a.rim,a.edge,at+1});
+                ports.push_back({b.rim,b.edge,at});
+                if (!k) continue;
+                const auto& next=here.cuts[t+1];
+                const auto& past=there.cuts[k-1];
+                const bool shortGap=std::min(next.station-a.station,b.station-past.station)<approach;
+                if (over(a,next) && over(past,b)) options.push_back({i,j,t,k-1,raised || shortGap});
+                else if (shortGap) return;
+            }
+        }
+        if (!PassageOrder::Contacts(action,terrain.relief,ports)) return;
+        const auto deck=[&](SpanPair p,bool use) {
+            for (const auto& [i,t] : {std::pair{p.first,p.a},std::pair{p.last,p.b}}) {
+                auto& r=roads[i];
+                if (use) r.decks.insert(r.cuts[t].before);
+                else r.decks.erase(r.cuts[t].before);
+            }
+        };
+        // A short gap forces both related bridges. Compare the resulting
+        // profile and each distinct optional crossing. Giving a valley an
+        // upper route must leave the other descents available.
+        for (auto p : options) if (p.required) deck(p,true);
+        consider(roads,worst,drift,draw);
+        for (auto p : options) if (!p.required) {
+            deck(p,true);
+            consider(roads,worst,drift,draw);
+            deck(p,false);
+        }
+    };
+    const int mid=action.sum/2;
+    if (raised) {
+        // Endpoints can slide inside the first and last faces. Only
+        // the incidence sequence and the driving level are fixed.
+        for (int axis : {0,1}) {
+            const auto station=[&](Point p){return axis ? p.x : p.y;};
+            const auto transverse=[&](Point p){return axis ? p.y : p.x;};
+            const int start=station(upperRoute.front()),end=station(upperRoute.back());
+            if (start>=mid || end<=mid || end-start<2*interval) continue;
+            const int centre=transverse(upperRoute.front());
+            for (int lane=centre-interval;lane<=centre+interval;++lane) {
+                const int other=action.sum-lane;
+                if (std::abs(lane-other)<2*interval) continue;
+                Corridor a{axis,lane,start,mid,0,false,true},b{axis,other,mid,end,0,false,true};
+                if (!survey.LevelGround(a.At(start),CliffPortApproach) ||
+                    !survey.LevelGround(b.At(end),CliffPortApproach)) continue;
+                RoadCourse roads{{a,b,mid,{},{}}};
+                if (trace(roads.front())) compare(roads,CoordinateHash(axis,lane,seed));
+            }
+        }
+        return found;
+    }
+    // Each extra road uses one side of the central route. For two
+    // roads the centre is between their axes, never on one of them.
+    for (int axis : {0,1}) for (int count=1;count<=std::min(3,capacity);++count)
+        for (int stride=pitch;stride<=pitch+(count==1 ? 0 : grade);++stride) {
+        const int width=(count-1)*stride;
+        if (width%2) continue;
+        for (int lane=1+width/2;lane<action.sum-1-width/2;++lane) {
+            if (std::abs(mid-lane)>std::min(map.Width(),map.Height())/2) continue;
+            const int other=action.sum-lane;
+            if (std::abs(lane-other)<width+2*highway.cellsPerBend) continue;
+            RoadCourse roads;
+            const int sign=lane<other ? 1 : -1;
+            for (int offset=-width/2;offset<=width/2;offset+=stride) {
+                const int a=lane+offset,b=other+offset;
+                const auto [left,right]=map.AxisRange(a);
+                const auto [begin,end]=map.AxisRange(b);
+                FoldedHighway pair{{axis,a,left,right},{axis,b,begin,end},mid-sign*offset,{},{}};
+                if (!trace(pair)) break;
+                roads.push_back(std::move(pair));
+            }
+            if (int(roads.size())!=count) continue;
+
+            compare(roads,CoordinateHash(axis ? lane : stride,axis ? stride : lane,seed));
+        }
+    }
+    return found;
+}
+
 bool TouchesGrade(Corridor road,const FixedSpace& space,int half)
 {
     const auto near=[&](Point p) {
@@ -356,7 +635,7 @@ public:
 }
 
 void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,
-    std::uint32_t seed,const std::filesystem::path& directory,RampPlan* plan)
+    std::uint32_t seed,const std::filesystem::path& directory,RampPlan* plan,std::span<const Point> upperRoute)
 {
     const auto& map=terrain.levels;
     const auto profile=CliffRules::Highway();
@@ -376,8 +655,20 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     IslandCorridors islands(survey,through || localIslands);
     // A highway may cross a cliff only if its ordinary counterparts also
     // fit. The group belongs to the proposal, never to a later repair.
-    const auto groups=coordinated && plan && plan->ramps.empty() && terrain.water.settlement.connectivity>50
+    const int capacity=1+std::max(0,density-50)*std::max(2,(map.Width()+map.Height())/110)/50;
+    const auto course=coordinated && !onIslands && plan && plan->ramps.empty() && sections_.empty()
+        ? SurveyThroughRoads(survey,arterial ? capacity : 0,seed,upperRoute) : RoadCourse{};
+    if (!course.empty() && !directory.empty()) {
+        std::ofstream stations(directory/"highway-course.tsv");
+        stations<<"route\tpartner\tstation\tx\ty\tfrom\tto\traw-rim\tedge\tbridge\n";
+        for (std::size_t i=0;i<course.size();++i) for (const auto& c : course[i].cuts)
+            stations<<i<<'\t'<<course.size()-1-i<<'\t'<<c.station<<'\t'<<c.before.x<<'\t'<<c.before.y
+                <<'\t'<<c.from<<'\t'<<c.to<<'\t'<<c.rim<<'\t'<<c.edge<<'\t'<<course[i].decks.contains(c.before)<<'\n';
+    }
+    const int count=course.empty() ? capacity : int(course.size());
+    const auto groups=course.empty() && coordinated && plan && plan->ramps.empty() && terrain.water.settlement.connectivity>50
         ? HighwayGrades(map,terrain.relief,terrain.wet,rules) : std::vector<HighwayGrade>{};
+    const auto fronts=groups.empty() ? std::vector<int>{} : map.symmetry.Fronts(terrain.relief);
     std::map<std::pair<int,int>,std::vector<const HighwayGrade*>> grades;
     for (const auto& group : groups) {
         const auto& r=group.ramps.front();
@@ -386,7 +677,6 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         grades[{axis,axis ? p.y : p.x}].push_back(&group);
     }
     const int extent=map.Extent();
-    const int count=1+std::max(0,density-50)*std::max(2,(map.Width()+map.Height())/110)/50;
     std::vector<int> area(extent+1);
     for (int t=0;t<extent;++t) {
         const auto [a,b]=map.AxisRange(t);
@@ -513,7 +803,12 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         };
         std::optional<Option> best;
         const int preferred=chosen.empty() ? CoordinateHash(0,0,seed)&1 : chosen.back().axis^1;
-        for (int axis : {preferred,preferred^1}) {
+        if (!course.empty()) {
+            const auto& road=course[n];
+            best=Option{road.first,road.last,road.turn,0,Survey::Direct,0};
+            returns_.emplace(sections_.size(),ReturnRoute{course.size()-1-n,road.decks});
+        }
+        else for (int axis : {preferred,preferred^1}) {
             std::vector<Corridor> corridors;
             for (int t=1;t<extent-1;++t) {
                 const auto [lo,hi]=map.AxisRange(t);
@@ -617,6 +912,16 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         (c.grade && c.grade->space.PlacementConflict(map,a.grade->space)))) return;
                     if (c.grade && TouchesGrade(a,c.grade->space,survey.half)) return;
                 }
+                if (a.grade) {
+                    // The lead is still a road proposal. Its peers and
+                    // those of every accepted lead must already have a
+                    // common cyclic order along the original walls.
+                    std::vector<PlannedRamp> ports;
+                    for (const auto& c : chosen) if (c.grade)
+                        ports.insert(ports.end(),c.grade->ramps.begin(),c.grade->ramps.end());
+                    ports.insert(ports.end(),a.grade->ramps.begin(),a.grade->ramps.end());
+                    if (!PassageOrder::Ramps(map.symmetry,terrain.relief,fronts,ports)) return;
+                }
                 for (auto c : chosen) if (c.axis!=axis) {
                     if (a.interior || c.interior) {
                         // A stop has a real width. A transverse road can
@@ -708,7 +1013,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         if (a.grade) {
             const auto& group=a.grade->ramps;
             const auto& lead=group.front();
-            gradePeers_[{lead.origin,lead.outward}]=plan->ramps.size();
+            gradePeers_[{lead.origin,lead.outward}]={plan->ramps.size(),group.size()-1};
             plan->ramps.insert(plan->ramps.end(),group.begin()+1,group.end());
         }
         PathCurve line(sections_.size(),profile);
@@ -716,7 +1021,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         for (int end : {0,1}) {
             const int facing=(a.axis ? 3 : 0)^(end*2);
             const auto p=end ? b.At(b.end) : a.At(a.begin);
-            if (through && !a.interior) {
+            if ((through || !course.empty()) && !a.interior) {
                 line.ends_[end]={p,{p,facing,CliffPort::Center}};
                 line.exits_[end].movable=true;
             }
@@ -725,7 +1030,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     [&](Point q){return survey.At(q)==survey.At(p);});
                 if (!stop) throw std::runtime_error("missing interior highway terminal");
                 line.ends_[end]=*stop;
-                line.reasons_[end]=a.interior ? "island" : "low-density";
+                line.reasons_[end]=!course.empty() ? "upland" : a.interior ? "island" : "low-density";
             }
         }
         line.ReadTerminalLevels(map);

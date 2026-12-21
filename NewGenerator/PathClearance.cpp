@@ -1499,6 +1499,48 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
     return result;
 }
 
+// The identity of a through crossing is its position along a route,
+// independent of section splits, later arc replacements and the seating
+// of the two ramps. Publish that relation while the routes are intact.
+void PathGraph::RelatePassages(std::span<PathPassage> crossings,const TerrainPlan& terrain)
+{
+    if (returns_.empty()) return;
+    const auto peers=terrain.levels.symmetry.RimPeers(terrain.relief);
+    std::map<std::size_t,std::vector<PathPassage*>> along;
+    for (auto& item : crossings) along[Part(item.hit.section).source_].push_back(&item);
+    std::size_t group=0;
+    for (const auto& [source,route] : returns_) {
+        if (source>route.partner) continue;
+        const auto& a=along[source];
+        const auto& b=along[route.partner];
+        if (a.empty() || a.size()!=b.size()) throw std::runtime_error("through routes lost corresponding contacts");
+        for (std::size_t i=0;i<a.size();++i) {
+            const auto j=b.size()-1-i;
+            if (source==route.partner && j<i) break;
+            auto& p=*a[i];
+            auto& q=*b[j];
+            if (p.piece.index()!=q.piece.index())
+                throw std::runtime_error("through route crosses peer bank at a different level");
+            if (const auto* r=std::get_if<PlannedRamp>(&p.piece)) {
+                const auto& s=std::get<PlannedRamp>(q.piece);
+                if (r==&s || r->datum!=s.datum || peers.at(r->contour)!=s.contour)
+                    throw std::runtime_error("through grade changed paired cliff");
+                GradeKey left{r->origin,r->outward},right{s.origin,s.outward};
+                partners_.emplace(left,right);
+                partners_.emplace(right,left);
+            } else {
+                auto& u=std::get<PathBridge>(p.piece);
+                auto& v=std::get<PathBridge>(q.piece);
+                if (u.span.level!=v.span.level || u.banks.size()!=2 || v.banks.size()!=2 ||
+                    peers.at(u.banks.front().contour)!=v.banks.back().contour ||
+                    peers.at(u.banks.back().contour)!=v.banks.front().contour)
+                    throw std::runtime_error("through span changed paired banks");
+                u.symmetryGroup=v.symmetryGroup=++group;
+            }
+        }
+    }
+}
+
 std::vector<PathPassage> PathGraph::PlanAccess(TerrainPlan& landscape,const RampPlan& plan,PathBridges& spans,
     const PathBridges& elevated,const CliffRules& rules,const std::filesystem::path& directory)
 {
@@ -1519,6 +1561,7 @@ std::vector<PathPassage> PathGraph::PlanAccess(TerrainPlan& landscape,const Ramp
     // Only physical mounts and explicit anchors can exclude a fixture.
     // River survey points remain part of the movable water guide.
     auto requests=ProposePassages(required,ground,surface,rims,rules,water.FixtureLocks(ground),elevated);
+    RelatePassages(requests,landscape);
     for (auto& item : requests) {
         auto& part=Part(item.hit.section);
         if (auto* bridge=std::get_if<PathBridge>(&item.piece)) {
@@ -1691,6 +1734,7 @@ void PathGraph::FinishContacts(TerrainPlan& landscape,RampPlan& plan,PathBridges
             SaveJunctions(directory,ground,water.junctions);
         }
         SaveWaterPlan(directory,water);
+        if (!wet.empty()) SaveWaterSurface(directory/"contact-water.tsv",ground,wet);
         SaveContours(directory/"after-bank-relief.txt",relief);
     }
 }
@@ -1983,7 +2027,30 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
             if (bridge.span.elevated) spans.InsertHeads(bridge,rules,std::move(item.heads));
         }
     }
-    if (!path.gradePeers_.empty()) {
+    if (!path.partners_.empty()) {
+        // Physical order on a route runs in the opposite direction on
+        // its partner. Export approach groups in the declared turn order.
+        std::map<PathGraph::GradeKey,std::size_t> index;
+        for (std::size_t i=0;i<plan.ramps.size();++i) {
+            const auto& r=plan.ramps[i];
+            index.emplace(PathGraph::GradeKey{r.origin,r.outward},i);
+        }
+        std::vector<PlannedRamp> joined;
+        std::vector<PathIntersection> hits;
+        for (std::size_t i=0;i<plan.ramps.size();++i) {
+            const auto& r=plan.ramps[i];
+            const auto j=index.at(path.partners_.at({r.origin,r.outward}));
+            if (i>j) continue;
+            for (auto k : {i,j}) {
+                joined.push_back(plan.ramps[k]);
+                hits.push_back(dryHits.at(k));
+            }
+        }
+        if (joined.size()!=dryHits.size()) throw std::runtime_error("incomplete through grade group");
+        plan.ramps=std::move(joined);
+        dryHits=std::move(hits);
+    }
+    else if (!path.gradePeers_.empty()) {
         // FinishContacts has already rebound the companions. Preserve those
         // bindings and put each actual passage first in its turn order.
         std::vector<PlannedRamp> joined;
@@ -1993,7 +2060,8 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
             auto it=path.gradePeers_.find({r.origin,r.outward});
             if (it==path.gradePeers_.end()) throw std::runtime_error("highway left its selected grade");
             joined.push_back(r);
-            for (int k=1;k<ground.symmetry.order;++k) joined.push_back(plan.ramps.at(it->second+k-1));
+            const auto& peers=it->second;
+            for (std::size_t k=0;k<peers.count;++k) joined.push_back(plan.ramps.at(peers.first+k));
         }
         if (joined.size()!=plan.ramps.size()) throw std::runtime_error("incomplete highway grade group");
         plan.ramps=std::move(joined);
@@ -2150,6 +2218,7 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         }
         landscape.relief.assign(std::make_move_iterator(rims.begin()),std::make_move_iterator(rims.begin()+reliefCount));
     }
+    spans.BindHeadStations(landscape.relief,water.shores);
     landscape.water=std::move(water);
     paths=std::move(path);
     landscape.levels=std::move(ground);

@@ -998,6 +998,13 @@ void EnclosedLoop(bool shore)
         "same labels hid an exchange between enclosing cycles");
     Check(!translated.CheckPaving(nested) && exchanged.CheckPaving(nested),
         "paving forgot a containing face or pinned a movable ring");
+    // The second station still belongs to a shelf with the right label,
+    // but translation put it in the first shelf instead of the second.
+    const CurveArrangement oneMark(map,pairs,{},{},{secondSeat});
+    auto wider=pairs;
+    wider[2]=rectangle(57,70,false);
+    Check(!CurveArrangement(map,wider).CheckPaving(oneMark) && translated.CheckPaving(oneMark),
+        "paving pinned an entire curve or switched a named station between equally labelled faces");
 
     // Same physical polygon and sides, but a different split across
     // the two confirmed sockets. Looking only at face labels misses it.

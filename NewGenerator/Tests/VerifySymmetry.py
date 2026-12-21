@@ -38,6 +38,56 @@ class Action:
         meta, = rows(d, 'symmetry')
         self.kind, self.n, self.size = meta['transform'], int(meta['order']), int(meta['center2x'])
         self.mirror = self.kind.startswith('mirror-')
+        self.terminals, self.enclosing, self.place = {}, {}, {}
+        self.faces, self.basins, self.previous = {}, {}, {}
+        self.face_order, self.ramp_order, self.paved_rims = {}, {}, {}
+        if (d/'regional-faces.tsv').is_file():
+            for row in rows(d, 'regional-faces'):
+                i = int(row['face'])
+                require(i not in self.faces, f'repeated planned face {i}')
+                self.face_order[i] = int(row.get('access-order', 0)) or self.n
+                parent = int(row.get('terminal-of', -1))
+                if parent >= 0:
+                    require(parent in self.faces and int(row['entrances']) == 1, f'unknown terminal parent on {i}')
+                    self.terminals[i] = parent
+                outer = int(row.get('enclosing', -1))
+                if outer >= 0:
+                    require(outer in self.faces, f'unknown enclosing face {outer} on {i}')
+                    self.enclosing[i] = outer
+                place = int(row.get('place', -1))
+                if place >= 0:
+                    require(place not in self.place, f'two faces for place {place}')
+                    self.place[place] = i
+                self.faces[i] = (int(row['next']), (int(row['x']), int(row['y'])),
+                                 int(row['low']), bool(int(row['hill'])), int(row.get('basin', 0)))
+            self.permutation({i:r[0] for i,r in self.faces.items()}, 'planned faces')
+            for i, (peer, _, z, side, basin) in self.faces.items():
+                if i in self.terminals:
+                    base = self.faces[self.terminals[i]]
+                    require((peer, side, basin, self.face_order[i]) == (i, False, 0, 1)
+                            and base[2:] == (z, True, 0), f'invalid terminal hollow {i}')
+                if i in self.enclosing:
+                    outer = self.faces[self.enclosing[i]]
+                    require(outer[4] == basin and outer[0] == self.enclosing.get(peer),
+                            f'parent of planned face {i} changed under symmetry')
+                other = self.faces[peer]
+                q = self.face_order[i]
+                require(q > 0 and self.n % q == 0 and self.face_order[peer] == q,
+                        f'inconsistent number of entrances for planned face {i}')
+                close = i
+                for _ in range(q):
+                    close = self.faces[close][0]
+                require(close == i, f'entrances cannot span the orbit of face {i}')
+                require((z, side, bool(basin)) == (other[2], other[3], bool(other[4])),
+                        f'changed side or level for planned face {i}')
+                if basin and not side:
+                    require(basin not in self.basins, f'repeated planned basin {basin}')
+                    self.basins[basin] = other[4]
+            self.permutation(self.basins, 'planned basins')
+            for i, (peer, _, _, side, basin) in self.faces.items():
+                if basin and side:
+                    require(self.basins.get(basin) == self.faces[peer][4],
+                            f'island {i} changed its parent water')
         ini = configparser.ConfigParser(interpolation=None)
         ini.read(d.parent/'map.yrm', encoding='utf-8-sig')
         _, _, self.width, self.height = map(int, ini['Map']['Size'].split(','))
@@ -79,7 +129,45 @@ def regions(action, data, label):
         kinds[level, side].append(i)
 
     mapping, cover, errors = {}, [], []
-    for (_, side), indices in kinds.items():
+    # Locate the declared interior landmarks afresh at each stage.
+    # A surrounding shelf cannot appropriate an outcrop just because
+    # more of its projected area overlaps the shelf than the outcrop.
+    # A witness can be consumed by a native edge. Require continuity
+    # with the actual previous face, never a different nearby feature.
+    if action.faces:
+        assigned = {}
+        for face, (_, p, level, side, basin) in action.faces.items():
+            if bool(basin) != label.endswith('_shore'):
+                continue
+            candidates = kinds.get((level, side), ())
+            if face in action.enclosing:
+                parent = assigned[action.enclosing[face]]
+                candidates = [i for i in candidates if areas[i] < areas[parent]]
+            matches = [i for i in candidates if p in areas[i]]
+            # Resolve repeated signed levels from outside in. Test full
+            # containment independently of the planner's point probes.
+            if len(matches) > 1:
+                matches = [i for i in matches if all(i == j or areas[j] < areas[i] for j in matches)]
+            if face in action.previous:
+                old = action.previous[face]
+                crossing = [i for i in candidates if not old.isdisjoint(areas[i])]
+                if not matches and len(crossing) == 1:
+                    matches = crossing
+                require(set(matches).issubset(crossing), f'{label}: lost continuity of face {face} at {p}')
+            require(len(matches) == 1, f'{label}: face {face} at {p} level {level} hill={side} has owners {matches}')
+            assigned[face] = matches[0]
+            action.previous[face] = areas[matches[0]]
+        require(len(set(assigned.values())) == len(assigned), f'{label}: merged planned faces {assigned}')
+        for face, i in assigned.items():
+            j = assigned[action.faces[face][0]]
+            mapping[i] = j
+            if label == 'paved_cliff':
+                action.ramp_order[i] = action.face_order[face]
+            if label.startswith('paved_'):
+                action.paved_rims[face] = i
+            cover.append(sum(rounded(action(p)) in areas[j] for p in areas[i])/len(areas[i]))
+    for (_, side), candidates in kinds.items():
+        indices = [i for i in candidates if i not in mapping]
         for i in indices:
             if side is None:
                 ends = tuple(map(action, ports[i]))
@@ -103,7 +191,18 @@ def regions(action, data, label):
                 cover.append(fraction)
             mapping[i] = j
     action.permutation(mapping, label)
+    # An incidental dry hollow ends in its own parent shelf. Check
+    # that exact parent at all three stages. A child, island or a new
+    # outer boundary would make it part of the main exchange again.
+    leaves = {} if label.endswith('_shore') else {
+        assigned[i]:assigned[owner] for i, owner in action.terminals.items()}
     for i in areas:
+        if i in leaves:
+            parent = leaves[i]
+            require(areas[i] < areas[parent] and not any(
+                areas[j] < areas[i] or areas[i] < areas[j] < areas[parent] for j in areas),
+                f'{label}: terminal {i} escaped shelf {parent} or encloses another region')
+            continue
         parents = {j for j in areas if areas[i] < areas[j]}
         peers = {j for j in areas if areas[mapping[i]] < areas[j]}
         require({mapping[j] for j in parents} == peers, f'{label}: changed nesting at {i}')
@@ -139,8 +238,24 @@ def boundary_stages(d, action, report):
 
 def interfaces(d, action, owners, paved):
     """A cut next to a waterfall must still meet the same other curves."""
+    # Inserting a bridge can reorder open shores before confirmation.
+    # Match the early junction by its real socket, then require its
+    # confirmed owner and incident end to survive the native solve.
+    def sockets(table, with_owner):
+        keys = ('source', 'part', 'port', 'x', 'y', 'facing', 'side', 'end')
+        if with_owner:
+            keys += ('curve',)
+        return Counter(tuple(r[k] for k in keys) for r in table
+                       if r['family'] == 'boundary' and r['kind'] == 'junction')
+
+    confirmed = list(rows(d, 'confirmed-curve-ends'))
+    actual = list(rows(d, 'paved-curve-ends'))
+    require(sockets(rows(d, 'contacts-curve-ends'), False) == sockets(confirmed, False),
+            'junction sockets changed during confirmation')
+    require(sockets(confirmed, True) == sockets(actual, True),
+            'junction sockets changed owner or end during paving')
     joins, border = defaultdict(set), {}
-    for r in rows(d, 'contacts-curve-ends'):
+    for r in actual:
         if r['family'] != 'boundary' or r['closed'] != '0':
             continue
         i,end = int(r['curve']),int(r['end'])
@@ -187,6 +302,8 @@ def territories(d, action, owners, paved):
         if closed:
             face = interior(edges)
             seats[i] = {k for k,p in enumerate(cores) if p in face}
+    for index in action.terminals:
+        require(not seats[action.paved_rims[index]], f'spawn inside terminal hollow {index}')
     for i, home in seats.items():
         peer = owners[i]
         image = {(k+n//action.n)%n for k in home}
@@ -229,7 +346,11 @@ def water_faces(d, action):
         mapping, coverage = {}, []
         for i in sizes:
             total = comparable[i]
-            if votes[i]:
+            if i in action.basins:
+                peer = action.basins[i]
+                require(peer in samples and meta[i] == meta[peer], f'{stage}: lost basin peer {i} -> {peer}')
+                matched = votes[i][peer]
+            elif votes[i]:
                 peer, matched = votes[i].most_common(1)[0]
             else:
                 def centre(j):
@@ -265,22 +386,29 @@ def ramps(d, action, owners, add):
     path = d/'ramp-courses.txt'
     walks = [[tuple(map(int, p.split(','))) for p in s.split()[3:]]
              for s in path.read_text().splitlines()[1:]] if path.exists() else []
-    require(len(final) == len(walks) and len(final) % action.n == 0, 'partial ramp group or missing walks')
-    worst = 0
+    require(len(final) == len(walks), 'missing ramp walks')
+    worst = end = 0
+    periods = Counter()
     for index, (i,z,lanes,top,foot,first) in enumerate(final):
-        k = index % action.n
-        start = index-k
+        if index == end:
+            period = action.ramp_order.get(i, action.n)
+            periods[period] += 1
+            start, end = index, index+period
+            require(end <= len(final), f'partial ramp group of {period} at {top}')
+        require(action.ramp_order.get(i, action.n) == period, f'changed ramp period at {top}')
+        k = index-start
         ref, base, width, upper, lower, _ = final[start]
         for _ in range(k):
             ref = owners[ref]
         walk = walks[index]
         require((ref,base,width) == (i,z,lanes) and len(walk) == len(walks[start]) and
                 (walk[0],walk[-1]) == (top,foot), f'wrong ramp incidence or walk at {top} {foot}, turn {k}')
-        a,b = rounded(action(upper,k)), rounded(action(lower,k))
+        turn = k * action.n // period
+        a,b = rounded(action(upper,turn)), rounded(action(lower,turn))
         error = max(gap(a, top), gap(b, foot))
         add(i, first, top, ('ramp', start, z, lanes), ('ramp', index))
         worst = max(worst,error)
-    return dict(count=len(final), max_landing_gap=worst)
+    return dict(count=len(final), groups_by_order=dict(periods), max_landing_gap=worst)
 
 
 def bridge_station(edges, head, other):
@@ -313,6 +441,10 @@ def crossings(d, action, owners, paved, add):
     require(Counter(r['node'] for group in groups.values() for r in group) ==
             Counter(i for i,t in spans.items() if t['purpose'] != 'exit'), 'ungrouped or repeated bridge')
 
+    # The two physical ends are sorted by coordinate. The two bank
+    # contacts follow travel order, which can reverse after a bend.
+    incoming = {(r['section'], r['station'], r['contour']): r for r in rows(d, 'path-intersections')}
+
     def incidence(r):
         span = spans[r['node']]
         return tuple(sorted(int(span[side+'-contour']) for side in ('from','to')))
@@ -332,6 +464,14 @@ def crossings(d, action, owners, paved, add):
             span = spans[r['node']]
             role = ('bridge', g, int(r['level']), bool(int(span['water'])), r['broken'], r['scenic'])
             a,b = pair(r)
+            hit = incoming.get((span['section'], span['enter'], span['from-contour']))
+            if hit and 'enter-end' not in span:
+                axis = 'x' if a[1] == b[1] else 'y'
+                reverse = int(hit['from-'+axis]) > int(hit['to-'+axis])
+            else:
+                reverse = span.get('enter-end') == 'last'
+            if reverse:
+                a,b = b,a
             for side, head, other in [('from',a,b), ('to',b,a)]:
                 i = int(span[side+'-contour'])
                 station = bridge_station(paved[i][2], head, other)
@@ -383,6 +523,13 @@ def verify(case, *, compatible=None):
     result['ramps'] = ramps(d,action,owners,add)
     result['bridges'] = crossings(d,action,owners,paved,add)
     opened = {i for i, (closed, _, _) in paved.items() if not closed}
+    result['terminals'] = []
+    for index, parent in action.terminals.items():
+        rim = action.paved_rims[index]
+        links = [p.link for p in ports if p.owner == rim]
+        require(len(links) <= 1 and all(link[0] == 'ramp' for link in links),
+                f'terminal hollow {rim} became a through route {links}')
+        result['terminals'].append((rim, action.paved_rims[parent], len(links)))
     match = port_action(ports, owners, action.n, action.mirror, opened, compatible=compatible)
     result['bridges']['peers'] = {ports[i].link[1]:ports[j].link[1] for i,j in match.items()
                                   if ports[i].link[0]=='bridge'}

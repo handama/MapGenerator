@@ -41,6 +41,10 @@ struct WaterBody {
         enum State { Free, Placed, Bound } state=Free;
     };
     std::map<Point,Outlet> openMouths{};
+    // An exchangeable pair of outlets has no preferred upstream
+    // end. A single drop would change the two terminal roles.
+    bool reversible=false;
+    bool equalHeadwaters=false;
     bool CarriesReach(std::span<const RegionSpan> part,std::optional<Point> released={}) const;
     void BindOutlets(const std::set<Point>& pending={}) {
         for (auto& [end,outlet] : openMouths)
@@ -84,6 +88,8 @@ struct LakeIsland {
 
 // Survey clearance of a native shore, dry beach and usable bank.
 inline constexpr int ShoreClearance=6;
+// Includes the maximum lateral correction before paving.
+int PlayableBankRoom();
 
 struct BankApproach {
     Point a,b;
@@ -191,13 +197,21 @@ struct TerrainPlan {
 // Add one original, unsplit body through the common shape and shoreline checks.
 std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace& space,
     std::set<std::size_t>* affected=nullptr);
-int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region);
+int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
+    std::span<const RegionSpan> clearings={});
+void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims);
+enum class TributarySource { MapEdge, Spring };
+std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
+    WaterBody branch,int branchWidth,int areaLimit,TributarySource source=TributarySource::MapEdge);
 std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
     int target,int allowance,std::uint32_t seed);
 WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int players,int area,
     int connectivity,std::uint32_t seed);
 int StartingEnvelope(int area);
 std::pair<int,int> SizeForStarts(bool islands,int count,int area,int water,std::uint32_t seed);
+struct RegionalPlan;
+WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
+    StartPlan& settlement,int area,RegionalPlan& drawing,int highways=0);
 WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
     std::span<const StartPlan::Slot> homes={});
 CurveRegionValues DescribeWaterOwners(const MapDomain& ground,const WaterPlan& plan);

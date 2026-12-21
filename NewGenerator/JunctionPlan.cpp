@@ -1,5 +1,6 @@
 #include "CurveArrangement.h"
 #include "JunctionPlan.h"
+#include "MapFile.h"
 #include "FixedSpaceProjection.h"
 #include "CurveConnections.h"
 #include "TerrainRules/BoundaryRules.h"
@@ -40,10 +41,17 @@ struct Mouth {
         const auto high=[&](Point p) { return Above(p); };
         if (!high(river.course.front()) || high(river.course.back()) ||
             !std::ranges::is_partitioned(river.course,high)) return false;
-        if (river.containsLake && (river.lakeMouths.empty() || std::ranges::any_of(river.lakeMouths,high)))
-            return false;
+        if (river.containsLake) {
+            // A lake can meet a through river along its bank and have
+            // no named terminal. Its actual basin must stay below the
+            // lip, just like a terminal mouth retained by the low reach.
+            if (river.lakeMouths.empty() && river.lakeBasins.empty()) return false;
+            if (std::ranges::any_of(river.lakeMouths,high)) return false;
+            for (const auto& rim : river.lakeBasins) for (auto edge : rim.Edges())
+                if (high(edge.Low())) return false;
+        }
         for (const auto& branch : river.tributaries) {
-            if (branch.empty()) return false;
+            if (branch.empty() || (river.equalHeadwaters && !high(branch.front()))) return false;
             for (auto p : branch)
                 if (high(p)!=high(branch.front()) || std::abs(V(p))<8) return false;
         }
@@ -78,7 +86,7 @@ std::optional<Mouth> SelectSection(const MapDomain& map,const WaterBody& river,c
         const int width=std::min(section->past,prior->past)-first;
         if (width<minWidth || width>maxWidth) continue;
         Mouth mouth{horizontal ? Point{first,v} : Point{v,first},dir,width};
-        if (!mouth.High(mouth.V(line.front())) || mouth.High(mouth.V(line.back()))) continue;
+        if (!mouth.Divides(river)) continue;
         // On the lower bank the whole lip must face the upper
         // channel. A wider lower row exposes a strip of water cliff
         // at the drop socket, leaving no independent dry approach.
@@ -267,8 +275,13 @@ bool DivideReach(const HeightField& map,const Mouth& mouth,WaterBody& lower,Wate
 {
     if (!mouth.Divides(lower)) return false;
     std::vector<RimEdge> upstream,downstream;
-    for (const auto& ring : lower.rims) for (auto edge : ring.Edges())
-        (mouth.Above(edge.Low()) ? upstream : downstream).push_back(edge);
+    Spans overhang;
+    for (const auto& ring : lower.rims) for (auto edge : ring.Edges()) {
+        const auto p=edge.Low();
+        if (mouth.Above(p) && !mouth.Above(edge.high))
+            overhang.push_back({p.y,p.x,p.x+1});
+        (mouth.Above(p) ? upstream : downstream).push_back(edge);
+    }
     for (int u=0; u<mouth.width; ++u) {
         const auto e=mouth.Edge(u);
         upstream.push_back({e.Low(),e.outward^2});
@@ -281,6 +294,15 @@ bool DivideReach(const HeightField& map,const Mouth& mouth,WaterBody& lower,Wate
         return true;
     };
     if (!close(upper,std::move(upstream)) || !close(lower,std::move(downstream))) return false;
+    // The two reaches share exactly the wet lip. When the last high
+    // row is wider, its overhang would describe the same edge as both
+    // a high shore and a dry cliff in reverse. Turn the incoming bank
+    // one row earlier, leaving a dry shoulder outside each socket.
+    if (!overhang.empty()) {
+        auto dry=OutlineRegionSpans(UnionRegionSpans(std::move(overhang)),true);
+        upper.rims=CombineRegionRims(upper.rims,dry,RimOperation::Subtract,false);
+        if (upper.rims.empty()) return false;
+    }
     const auto high=[&](Point p) { return mouth.Above(p); };
     const auto cut=std::ranges::find_if_not(lower.course,high);
     upper.course.assign(lower.course.begin(),cut);
@@ -395,34 +417,67 @@ std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,cons
     Spans required;
     Point lo{map.Extent(),map.Extent()},hi{0,0};
     const auto core=RegionInterior(upper.rims,map.Extent());
+    // The upper river needs a shoulder on both banks, not the corners
+    // of its axis-aligned bounding box. Extend the sampling window only,
+    // leaving dry spurs free to merge into the sides of the same valley.
+    const int span=margin+std::max(margin,2*ShoreClearance);
     for (const auto s : core) {
-        lo={std::min(lo.x,s.first-margin-8),std::min(lo.y,s.y-margin-8)};
-        hi={std::max(hi.x,s.past+margin+8),std::max(hi.y,s.y+margin+8)};
-        for (int j=-margin; j<=margin; ++j) required.push_back({s.y+j,s.first-margin,s.past+margin});
+        lo={std::min(lo.x,s.first-span),std::min(lo.y,s.y-span)};
+        hi={std::max(hi.x,s.past+span),std::max(hi.y,s.y+span+1)};
+        for (int j=-margin; j<=margin; ++j) {
+            const int side=int(std::ceil(std::sqrt(double(margin*margin-j*j))));
+            required.push_back({s.y+j,s.first-side,s.past+side});
+        }
     }
-    // Apply the existing rim constraint to optional growth as well.
-    // The enclosing curve still has to contain the entire upper reach.
+    const int plane=mouth.Horizontal() ? mouth.origin.y : mouth.origin.x;
+    for (auto& row : required) {
+        if (mouth.Horizontal()) {
+            if (!mouth.High(row.y-mouth.origin.y)) row.past=row.first;
+        } else if (mouth.Front()) row.past=std::min(plane,row.past);
+        else row.first=std::max(plane,row.first);
+    }
+    std::erase_if(required,[](auto s) { return s.first>=s.past; });
+    required=UnionRegionSpans(std::move(required));
     const auto wet=DescribeWaterOwners(map,water);
     const std::array source{CurveRegionSource{1,parent}};
     const CurveRegionValues inside(map.Extent(),source);
     const auto permits=[&](Point p) {
         if (!map.Contains(p)) return true;
         const int region=wet[map.Index(p)];
-        return (!region || region==owner) && (parent.empty() || inside[map.Index(p)]);
+        return (!region || (region==owner && mouth.Above(p))) && (parent.empty() || inside[map.Index(p)]);
     };
-    required=UnionRegionSpans(std::move(required));
-    // Only the mandatory inlet may meet the perimeter. A remote
-    // optional tip would split the open terrace into separate arcs.
-    const auto growth=[&](Point p) { return !map.Bounds().PerimeterCell(p) && permits(p); };
-    auto area=SelectAnchoredPlateau(map,required,lo,hi,seed,parent,6,0,growth);
-    const int plane=mouth.Horizontal() ? mouth.origin.y : mouth.origin.x;
-    for (auto& row : area) {
-        if (mouth.Horizontal()) {
-            if (!mouth.High(row.y-mouth.origin.y)) row.past=row.first;
-        } else if (mouth.Front()) row.past=std::min(plane,row.past);
-        else row.first=std::max(plane,row.first);
+    // Only the mouth and its two approaches are straight. Beyond the
+    // approaches, a shoulder can reach downstream beside the lower river.
+    // Keep this free growth away from all water and the map perimeter.
+    const auto growth=[&](Point p) {
+        if (map.Bounds().PerimeterCell(p) || !permits(p)) return false;
+        if (mouth.Above(p)) return true;
+        const int side=std::max(-mouth.U(p),mouth.U(p)-mouth.width+1);
+        const int below=mouth.Front() ? mouth.V(p)+1 : -mouth.V(p);
+        if (side<margin+below) return false;
+        for (int dy=-ShoreClearance;dy<=ShoreClearance;++dy)
+            for (int dx=-ShoreClearance;dx<=ShoreClearance;++dx) {
+                const auto q=p+Point{dx,dy};
+                if (map.Contains(q) && wet[map.Index(q)]) return false;
+            }
+        return true;
+    };
+    double length=0;
+    for (std::size_t i=1;i<upper.course.size();++i) {
+        const auto d=upper.course[i]-upper.course[i-1];
+        length+=std::hypot(d.x,d.y);
     }
-    std::erase_if(area,[](auto s) { return s.first>=s.past; });
+    const auto shoulder=[&](Point p) {
+        double nearest=std::numeric_limits<double>::max();
+        for (const auto q : upper.course) {
+            const auto d=q-p;
+            nearest=std::min(nearest,double(d.x*d.x+d.y*d.y));
+        }
+        const double radius=margin+mouth.width*.5;
+        return -.5*nearest/(radius*radius);
+    };
+    const int target=RegionArea(map,required)+int(std::lround(2*ShoreClearance*length));
+    auto area=SelectAnchoredPlateau(map,required,lo,hi,seed,parent,ShoreClearance,target,growth,shoulder);
     auto rims=OutlineRegionSpans(area,true);
     // A new, simply connected terrace takes the exterior enclosing the
     // required inlet. The optional noise has no pre-existing hole owners.
@@ -563,7 +618,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
         PlanSpringTerraces(map,water,terraces,narrow->width-2,wide->width-2,density,budget,seed);
     for (std::size_t i=0; i<original; ++i) {
         const auto& river=water.regions[i];
-        if (river.kind!=WaterKind::River || !river.joinedRivers.empty() || river.course.size()<16) continue;
+        if (river.kind!=WaterKind::River || river.reversible || !river.joinedRivers.empty() || river.course.size()<16) continue;
         const auto rank=CoordinateHash(static_cast<int>(i),map.Width(),seed^0x77617472u);
         if (rank%100>=static_cast<unsigned>(density)) continue;
         std::size_t id=i,parent=0;
@@ -1326,6 +1381,47 @@ static std::vector<int> TerraceLevels(const TerrainPlan& terrain)
     return levels;
 }
 
+// On a repeated level the upper contact may belong to a hill in the
+// hollow. Edit that hill first. Cutting its landing out of the hollow
+// as well would create a second wall at the very same threshold.
+static RimSet FitDepression(const MapDomain& map,std::vector<RegionGuide>& regions,
+    std::vector<std::size_t>& absorbed,std::size_t basin,const RimSides& sides)
+{
+    const auto& hollow=regions[basin];
+    std::vector<std::size_t> hills;
+    for (std::size_t i=1; i<regions.size(); ++i) {
+        auto& r=regions[i];
+        if (absorbed[i] || RegionRoot(absorbed,r.parent)!=basin || r.heightDifference<=0) continue;
+        hills.push_back(i);
+        r.rims=CombineRegionRims(r.rims,sides.left,RimOperation::Subtract);
+    }
+    if (hills.empty()) return CombineRegionRims(hollow.rims,sides.right,RimOperation::Subtract,false);
+
+    PlateauContacts contacts{map,regions,absorbed};
+    for (const auto& part : RegionComponents(MapInterior(map,sides.right))) {
+        const auto joins=contacts.Joins(basin,-hollow.heightDifference,part);
+        if (joins.empty() || (joins.size()==1 && Difference(part,contacts.Inside(joins.front())).empty())) continue;
+        if (!MergePlateaus(map,regions,absorbed,joins,part,0,std::numeric_limits<int>::max(),false))
+            throw std::runtime_error("failed internal plateau union");
+        contacts.interiors.erase(joins.front());
+    }
+
+    RimSet raised=sides.right,internal;
+    for (auto id : hills) if (!absorbed[id]) {
+        const auto& land=contacts.Inside(id);
+        const bool reachesLip=std::ranges::any_of(hollow.rims,[&](const Contour& rim) {
+            return std::ranges::any_of(rim.Edges(),[&](RimEdge e){ return Covers(land,e.Low()); });
+        });
+        if (reachesLip) {
+            // The same-level connection is now part of the outer wall.
+            AppendRims(raised,regions[id].rims);
+            AbsorbRegionSource(regions,absorbed,hollow.parent,id);
+        } else AppendRims(internal,regions[id].rims);
+    }
+    auto cut=CombineRegionRims(raised,internal,RimOperation::Subtract);
+    return CombineRegionRims(hollow.rims,cut,RimOperation::Subtract,false);
+}
+
 void GuideAvoidance::FollowTerraces(TerrainPlan& draft) const
 {
     const auto& map=draft.levels;
@@ -1342,14 +1438,21 @@ void GuideAvoidance::FollowTerraces(TerrainPlan& draft) const
         for (std::size_t i=1; i<regions.size(); ++i) {
             auto& r=regions[i];
             if (absorbed[i] || r.heightDifference>=0 || levels[r.parent]!=z) continue;
-            auto rest=CombineRegionRims(r.rims,sides.right,RimOperation::Subtract,false);
+            auto rest=FitDepression(map,regions,absorbed,i,sides);
             const auto inside=MapInterior(map,rest);
             // A passage wholly inside a depression has not crossed
             // its rim. Only the part that cuts through can fuse it.
             const auto exposed=Difference(outside,inside);
             if (rest.empty() || RegionSpansMeet(inside,exposed)) {
-                sides.left=CombineRegionRims(sides.left,rest,RimOperation::Join);
-                outside=MapInterior(map,sides.left);
+                // Only its parent loses the hollow's entire area. Adding
+                // it to the global low demand would erase the inner
+                // hills again when processing positive lifts below.
+                auto& outer=regions[r.parent].rims;
+                outer=CombineRegionRims(outer,rest,RimOperation::Subtract);
+                // Hills left inside the opening still stand on the
+                // lower floor, even after the hollow loses its own ID.
+                for (auto& child : regions)
+                    if (RegionRoot(absorbed,child.parent)==i) child.parent=regions[r.parent].parent;
                 AbsorbRegionSource(regions,absorbed,r.parent,i);
             } else {
                 sides.left=CombineRegionRims(sides.left,rest,RimOperation::Subtract);
@@ -2120,6 +2223,12 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         water.junctions[index]=std::move(best);
         prior=std::move(*accepted);
         pending.erase(nextSite);
+    }
+    // Freeze the directed station owners before a short connecting arm
+    // can be displaced in its entirety between two fixed contacts.
+    if (!directory.empty() && !water.junctions.empty()) {
+        SaveContours(directory/"incoming-contacts.txt",original);
+        map.fixtures.SaveLinks(directory,"incoming");
     }
     RejoinContacts(map,water,regions,original,std::move(changes),faces,retained,&prior,directory);
     water.openContacts=false;
@@ -3292,10 +3401,10 @@ ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffR
     ContactPlanner planner;
     planner.envelope=[&] { return water.SurveyExtent(map); };
     planner.clearings=water.GrowthRoom(map,terraces,cliffDensity);
-    planner.waterArea=[&] {
-        int wet=0;
+    planner.waterCoverage=[&] {
+        WaterCoverage wet;
         for (const auto& body : water.regions)
-            wet+=RegionArea(map,MapInterior(map,body.rims));
+            wet.Add(body.level-map.BaseLevel(),RegionArea(map,MapInterior(map,body.rims)));
         return wet;
     };
     if (rules.Transitions().empty() || std::ranges::none_of(water.regions,[](const auto& b) { return !b.level; }))

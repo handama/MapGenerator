@@ -50,6 +50,14 @@ static void TestSurface()
         graph.Distance(goals,starts)!=-1 ||
         graph.Distance(starts,goals,-1,std::array{graph.Index({45,47})},&trace)!=-1 || !trace.empty())
         throw std::runtime_error("one-way contact or terrain obstacle");
+    const ShelfTransfer transfer{starts.front(),goals.front(),0,6,6};
+    std::vector<int> before(floor.size(),0);
+    if (transfer.Length(graph)!=-1 || transfer.Length(graph,{},&trace,before)!=6 ||
+        transfer.Length(graph,std::array{graph.Index({45,47})},nullptr,before)!=-1)
+        throw std::runtime_error("ordinary hill changed shelf identity or ignored a blocking object");
+    before[map.Index({45,47})]=4;
+    if (transfer.Length(graph,{},nullptr,before)!=-1)
+        throw std::runtime_error("different original floor used in a transfer");
     floor[map.Index({44,47})].slope=2;
     if (LocalWalkGraph(map,floor).Distance(starts,goals)!=-1)
         throw std::runtime_error("non-matching slope edges");
@@ -77,14 +85,17 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
     };
     check(true,"clear ground");
     // Only the named foundations are free. No walk is prescribed.
-    const auto choose=[&](std::set<Point> available,std::uint32_t seed=1) {
+    const auto choose=[&](std::set<Point> available,std::uint32_t seed=1,
+        std::span<const ShelfTransfer> transfers={}) {
         auto free=space;
         std::fill(free.reserved.begin(),free.reserved.end(),true);
         for (auto p : available) free.reserved[map.Index(p)]=false;
         PathBridges source;
         for (const auto& span : bridges) source.spans.push_back({span});
         BridgeService service(map,rules,cells,bridges,free);
-        const auto huts=service.AllocateRepairHuts(source,{},{},{},seed);
+        std::vector<int> walkable;
+        if (!transfers.empty()) walkable.resize(cells.size());
+        const auto huts=service.AllocateRepairHuts(source,walkable,{},{},seed,transfers);
         std::set<Point> result;
         for (const auto& hut : huts) result.insert(hut.at);
         return result;
@@ -97,6 +108,19 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
     expect({left,mirror,other},{left,mirror},"mirror before asymmetric");
     expect({left,other},{left,other},"asymmetric pair before single");
     expect({left},{left},"one bank");
+    // One extra step is insufficient to go around this hut. A different
+    // site still serves that bank. With room for two steps, the original
+    // site also works and must remain eligible.
+    ShelfTransfer passage{{55,61},{59,61},0,4,5};
+    const Point spare{57,55};
+    if (choose({left,spare,mirror},1,std::array{passage})!=std::set<Point>{spare,mirror})
+        throw std::runtime_error("competitive transfer did not move the repair hut");
+    passage.limit=6;
+    if (choose({left,mirror},1,std::array{passage})!=std::set<Point>{left,mirror})
+        throw std::runtime_error("hut solver incorrectly reserved a specific route");
+    space.floorGoals.insert(int(map.Index(left)));
+    check(false,"repair hut on a main approach");
+    space.floorGoals.clear();
     expect({},{},"no building");
     const std::set<Point> both{left,opposite,mirror,{57,55}};
     const auto first=choose(both);

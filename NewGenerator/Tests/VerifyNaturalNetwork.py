@@ -11,7 +11,7 @@ from VerifyOpenPathEnds import bindings
 from VerifyWater import map_cells, table
 
 
-def check_dense_relief(directory):
+def check_relief_projection(directory):
     # Reconstruct cumulative tiers from parent links before road supports.
     tier = {0: 0}
     areas = [0, 0, 0]
@@ -21,11 +21,24 @@ def check_dense_relief(directory):
         for i in range(min(lower, upper), max(lower, upper)):
             areas[i] += int(region['area']) * (1 if upper > lower else -1)
     water = directory / 'planned-water.tsv'
-    land = len(state(directory / 'road-plan-unfilled.state')) - (len(table(water)) if water.exists() else 0)
+    water_rows = table(water) if water.exists() else []
+    land = len(state(directory / 'road-plan-unfilled.state')) - len(water_rows)
     weighted = 10 * areas[0] + 7 * sum(areas[1:])
     stats, = table(directory / 'relief-coverage.tsv')
     require([land, *areas, weighted] == [int(stats[k]) for k in
             ('land', 'base', 'second', 'third', 'weighted-tenths')], f'{directory}: relief accounting')
+    if 'dry-base' in stats:
+        dry = [cells - sum(int(row['level']) >= 4*level for row in water_rows)
+               for level, cells in enumerate(areas, 1)]
+        score = 10 * dry[0] + 7 * sum(dry[1:])
+        require(min(dry) >= 0 and [*dry, score] == [int(stats[k]) for k in
+                ('dry-base', 'dry-second', 'dry-third', 'dry-weighted-tenths')],
+                f'{directory}: submerged area counted as dry land {dry}')
+    return land, weighted
+
+
+def check_dense_relief(directory):
+    land, weighted = check_relief_projection(directory)
     require(weighted >= 5 * land, f'{directory}: dense relief below 50%')
     print(f'PASS {directory}: weighted relief {10 * weighted / land:.3f}%')
 
@@ -234,6 +247,12 @@ def check_wood(directory, records, trails):
     for b in wood:
         site = accepted[tuple(b[k] for k in ('first-x', 'first-y', 'last-x', 'last-y'))]
         elevated = site['form'] == 'elevated'
+        if 'first-crossing' in site:
+            require((site['water'], site['level']) == (b['water'], b['level']),
+                    f"wood bridge {b['node']} changed its surveyed reach or level")
+            require(site['first-crossing'] in ('0', '1') and
+                    (site['water'] != '0' or site['first-crossing'] == '0'),
+                    f"wood bridge {b['node']} has an invalid reach claim")
         require(heads[b['node']] == (2 if elevated else 0), 'wrong number of locked wood heads')
         if island_link(b):
             islands = rows('primary-islands')

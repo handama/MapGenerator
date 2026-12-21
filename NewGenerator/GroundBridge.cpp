@@ -883,6 +883,31 @@ void PathBridges::Protect(const MapDomain& map,std::vector<bool>& cells) const
     }
 }
 
+// A detached loop can renumber every later wall. The two fixed ports
+// retain the identity of the head through those edits. Publish its
+// actual central edge to all users of the crossing, including the next
+// traffic survey, instead of keeping the original discovery indices.
+void PathBridges::BindHeadStations(std::span<const Contour> relief,std::span<const Contour> shores)
+{
+    for (auto& bridge : spans) if (bridge.span.elevated) {
+        for (std::size_t i=0;i<bridge.banks.size();++i) {
+            const auto& c=heads.at(bridge.firstHead.value()+i).arc.connection;
+            if (c.contour>=relief.size()+shores.size()) throw std::logic_error("lost bridge head contour");
+            const auto& rim=c.contour<relief.size() ? relief[c.contour] : shores[c.contour-relief.size()];
+            auto& hit=bridge.banks[i];
+            const auto high=hit.fromLevel>hit.toLevel ? hit.from : hit.to;
+            const auto& span=bridge.span;
+            const bool far=span.AlongX() ? high.x==span.last.x : high.y==span.last.y;
+            const auto wall=HeadBank(span,far ? span.Length() : 0);
+            if (rim.Edges().empty()) throw std::logic_error("empty bridge head contour");
+            const auto edge=std::size_t((c.cut.first+c.cut.last)/2)%rim.Edges().size();
+            if (rim.Edges()[edge]!=wall) throw std::runtime_error("bridge station left its head at "+Location(high));
+            hit.contour=c.contour;
+            hit.edge=edge;
+        }
+    }
+}
+
 void PathBridges::SaveHeads(const std::filesystem::path& file) const
 {
     std::ofstream out(file);
@@ -923,6 +948,9 @@ void PathBridges::ConfirmSpans(const HeightField& ground,const CurveRegionValues
             if (head.origin!=HeadOrigin(span,far ? span.Length() : 0) || c.datum!=span.Floor()
                 || span.WetHead(far)!=(rim.waterRegion!=0) || rim.waterRegion!=std::size_t(std::max(hit.fromOwner,hit.toOwner)))
                 throw std::runtime_error("bridge does not match its source bank at "+Location(head.origin));
+            if (hit.contour!=c.contour || hit.edge>=rim.Edges().size() ||
+                rim.Edges()[hit.edge]!=HeadBank(span,far ? span.Length() : 0))
+                throw std::logic_error("obsolete station at fixed head "+Location(head.origin));
             ConfirmCurveConnection(ground,rim,c);
             for (const auto& frame : head.frames) if (!frame.elevation) {
                 const auto p=head.origin+frame.offset;
@@ -949,7 +977,7 @@ void PathBridges::Save(const std::filesystem::path& file) const
 {
     std::ofstream out(file);
     out.exceptions(std::ios::failbit|std::ios::badbit);
-    out<<"node\tsection\twater\tfirst-x\tfirst-y\tlast-x\tlast-y\tlevel\tenter\tleave\tfrom-contour\tfrom-edge\tto-contour\tto-edge\tkind\tpurpose\tfirst-service\tlast-service\tfirst-unserved\tlast-unserved\n";
+    out<<"node\tsection\twater\tfirst-x\tfirst-y\tlast-x\tlast-y\tlevel\tenter\tleave\tfrom-contour\tfrom-edge\tto-contour\tto-edge\tkind\tpurpose\tfirst-service\tlast-service\tfirst-unserved\tlast-unserved\tenter-end\n";
     for (const auto& bridge : spans) {
         const auto& a=bridge.banks.front();
         const auto& b=bridge.banks.back();
@@ -964,7 +992,8 @@ void PathBridges::Save(const std::filesystem::path& file) const
             <<(bridge.optional ? "optional" : "required");
         for (int i : {0,span.Length()}) out<<'\t'<<(span.Open(i) ? "exit" : bridge.Direct(i) ? "direct" : bridge.nearby[i!=0] ? "nearby" : "independent");
         for (const auto& reason : bridge.unserved) out<<'\t'<<reason;
-        out<<'\n';
+        const bool backwards=span.AlongX() ? a.from.x>a.to.x : a.from.y>a.to.y;
+        out<<'\t'<<(backwards ? "last" : "first")<<'\n';
     }
 }
 

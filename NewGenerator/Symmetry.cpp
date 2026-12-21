@@ -130,6 +130,47 @@ std::vector<RimEdge> TurnSeam(const MapSymmetry& action,const Contour& source,in
 }
 }
 
+// A landmark can lie inside alternating high and low rings at the
+// same level. Walk the declared containment tree from the outside in.
+// On a valid arrangement two closed rings containing the same point
+// are nested, so the first one below the parent is well defined.
+std::vector<int> MapSymmetry::Fronts(std::span<const Contour> rims) const
+{
+    std::vector<int> result(rims.size(),-1);
+    if (fronts.empty()) return result;
+    std::vector<int> owner(fronts.size(),-1);
+    std::vector<std::vector<int>> candidates(fronts.size());
+    for (int i=0;i<int(rims.size());++i) {
+        const auto& rim=rims[i];
+        if (!rim.closed || rim.Edges().empty()) continue;
+        const auto one=rims.subspan(i,1);
+        const bool hill=Covers(one,rim.Edges().front().high);
+        for (int j=0;j<int(fronts.size());++j) {
+            const auto& p=fronts[j];
+            if (p.basin==rim.waterRegion && hill==p.hill && p.low==rim.low && Covers(one,p.inside))
+                candidates[j].push_back(i);
+        }
+    }
+    const auto contains=[&](int outer,int inner,bool hill) {
+        const auto edge=rims[inner].Edges().front();
+        return outer!=inner && Covers(rims.subspan(outer,1),hill ? edge.high : edge.Low());
+    };
+    for (int j=0;j<int(fronts.size());++j) {
+        const auto& p=fronts[j];
+        const int parent=p.enclosing<0 ? -1 : owner.at(p.enclosing);
+        if (p.enclosing>=0 && parent<0) continue;
+        for (int i : candidates[j]) {
+            if (parent>=0 && !contains(parent,i,p.hill)) continue;
+            if (owner[j]<0 || contains(i,owner[j],p.hill)) owner[j]=i;
+        }
+        if (owner[j]<0) continue;
+        auto& claim=result[owner[j]];
+        claim=claim==-1 ? j : -2;
+    }
+    for (auto& index : result) if (index<0) index=-1;
+    return result;
+}
+
 // Map directed faces once, before associating any ramp or bridge with
 // them. Geometry selects an identity among like roles. There is no
 // landing radius: a wide indentation may move a legal seat quite far.
@@ -142,6 +183,7 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
     };
     std::vector<Feature> centres;
     for (const auto& rim : rims) {
+        if (!rim.closed) { centres.push_back({}); continue; }
         double x=0,y=0,area=0;
         for (const auto& e : rim.Edges()) {
             const auto a=e.Start(),b=e.End();
@@ -150,14 +192,8 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             y+=(a.y+b.y)*wedge;
             area+=wedge;
         }
-        if (rim.closed && area) {
-            centres.push_back({x/(3*area)-.5,y/(3*area)-.5,area>0 ? 1 : -1});
-        } else {
-            x=y=0;
-            for (const auto& e : rim.Edges()) { x+=e.high.x; y+=e.high.y; }
-            const double size=double(std::max<std::size_t>(1,rim.Edges().size()));
-            centres.push_back({x/size,y/size,0});
-        }
+        if (area) centres.push_back({x/(3*area)-.5,y/(3*area)-.5,area>0 ? 1 : -1});
+        else centres.push_back({});
     }
     const auto role=[&](std::size_t i) {
         const auto& r=rims[i];
@@ -165,13 +201,34 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
     };
     const auto none=rims.size();
     std::vector<std::size_t> nearest(none,none),result(none,none);
+    const auto places=Fronts(rims);
+    std::vector<std::size_t> byPlace(fronts.size(),none);
+    for (std::size_t i=0;i<none;++i) if (places[i]>=0) byPlace[places[i]]=i;
     for (std::size_t i=0;i<none;++i) {
         if (rims[i].Edges().empty()) continue;
+        if (places[i]>=0) {
+            const int peer=fronts.at(places[i]).next;
+            if (peer>=0) nearest[i]=byPlace.at(peer);
+            continue;
+        }
+        // A meander can carry the average of *both* riverbanks to
+        // the same side. Open faces are identified by directed terminal
+        // pairs (edge or junction), not by where most of the run lies.
+        // Project seam vertices in the cell-centred coordinate system.
         const auto [x,y]=Project(centres[i].x,centres[i].y);
+        const auto& source=rims[i].Edges();
+        const auto first=source.front().Start(),last=source.back().End();
+        const auto gap=[&](Point a,Point b) {
+            const auto [u,v]=Project(a.x-.5,a.y-.5);
+            return std::max(std::abs(u-(b.x-.5)),std::abs(v-(b.y-.5)));
+        };
         double best=std::numeric_limits<double>::max();
         for (std::size_t j=0;j<none;++j) {
-            if (role(i)!=role(j) || rims[j].Edges().empty()) continue;
-            const double error=std::hypot(x-centres[j].x,y-centres[j].y);
+            if (places[j]>=0 || role(i)!=role(j) || rims[j].Edges().empty()) continue;
+            const auto& edges=rims[j].Edges();
+            const double error=rims[i].closed ? std::hypot(x-centres[j].x,y-centres[j].y) :
+                std::max(gap(Reflection() ? last : first,edges.front().Start()),
+                    gap(Reflection() ? first : last,edges.back().End()));
             if (error<best) { best=error; nearest[i]=j; }
         }
     }

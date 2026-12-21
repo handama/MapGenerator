@@ -1,4 +1,5 @@
 #include "OrdinarySurface.h"
+#include "WalkConnectivity.h"
 #include "RampGeometry.h"
 #include "ShoreBeach.h"
 #include "StartTransition.h"
@@ -70,7 +71,7 @@ struct Road {
 
 struct Cell {
     Point at;
-    int datum,road;
+    int datum,road,clearLevel;
     std::array<int,4> nodes{};
 };
 
@@ -366,11 +367,11 @@ struct Sheet {
     // Outside cells still share vertices and can take any native grade.
     std::pair<int,int> LocalRange(const Cell& cell) const {
         const auto p=cell.at;
-        if (!map.InsideLocalSize(p,cell.datum)) return {0,Highest};
+        if (!map.InsideLocalSize(p,cell.datum)) return {cell.clearLevel,Highest};
         int low=cell.datum,high=low;
         while (low>0 && map.InsideLocalSize(p,low-1)) --low;
         while (high<Highest && map.InsideLocalSize(p,high+1)) ++high;
-        return {low,high};
+        return {std::max(low,cell.clearLevel),high};
     }
 
     void RecordGoal(Point p) {
@@ -416,7 +417,11 @@ struct Sheet {
             }
             if (f.elevation>Highest) throw std::runtime_error("invalid original height at "+Location(at));
             index[i]=int(cells.size());
-            cells.push_back({at,int(f.elevation),road});
+            // A slope takes the minimum of its four vertices. Lowering
+            // one corner may put a previously visible cell behind rock.
+            // Bind that floor before solving shared terrain and road nodes.
+            const int visible=MinimumClearLevel(map,rules,surface,at);
+            cells.push_back({at,int(f.elevation),road,std::min(int(f.elevation),visible)});
         }
     }
 

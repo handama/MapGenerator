@@ -180,7 +180,7 @@ int DoorSpread(LocalWalkGraph& graph,std::span<const StartPlot> starts,unsigned 
 }
 }
 
-bool PlayableMap::KeepsSharedDoors(LocalWalkGraph& graph,std::span<const Point> removed,
+bool PlayableMap::KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> removed,
     std::set<int>* dependency) const
 {
     // During a removal-only phase the old optimum cannot become shorter.
@@ -190,11 +190,32 @@ bool PlayableMap::KeepsSharedDoors(LocalWalkGraph& graph,std::span<const Point> 
         return dependency->contains(graph.Index(p));
     })) return true;
     std::vector<int> blocked;
+    if (std::ranges::any_of(removed,[&](Point p){return space.floorGoals.contains(graph.Index(p));})) return false;
     std::set<int> evidence;
+    if (dependency) evidence=space.floorGoals;
+    for (const auto& t : paving.transfers) {
+        if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
+        std::vector<int> trace;
+        if (t.Length(graph,blocked,dependency ? &trace : nullptr,preGradeFloor)<0) return false;
+        if (dependency) evidence.insert(trace.begin(),trace.end());
+    }
     for (const auto& f : facilities) if (!f.island && std::popcount(f.players)>1) {
         if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
         if (DoorSpread(graph,objects.starts,f.players,f.door,blocked,dependency ? &evidence : nullptr)
             >SharedRouteTolerance) return false;
+    }
+    // A shared mineral bank is reached through any of its cells. Use
+    // the first arrival from each neighbouring team, including teammates.
+    for (const auto& bank : publicBanks) {
+        if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
+        std::array<int,2> costs;
+        for (int side=0;side<2;++side) {
+            std::vector<int> trace;
+            costs[side]=graph.Distance(bank.sides[side],bank.cells,-1,blocked,dependency ? &trace : nullptr);
+            if (costs[side]<0) return false;
+            if (dependency) evidence.insert(trace.begin(),trace.end());
+        }
+        if (std::abs(costs[0]-costs[1])>SharedRouteTolerance) return false;
     }
     if (dependency) dependency->swap(evidence);
     return true;
@@ -480,7 +501,18 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
             routes.open(stages/"technology-access.tsv");
             routes<<"type\tplayers\tx\ty\tbefore-spread\tblocked-spread\teligible\n";
         }
+        std::set<int> approachRoutes;
         grant=budget.Allocate(contests,salt,[&](const Grant& offer) {
+            if (!publicBanks.empty() || !paving.transfers.empty() || !space.floorGoals.empty()) {
+                if (approachRoutes.empty() && !KeepsApproaches(traffic,{},&approachRoutes)) return false;
+                std::vector<Point> removed;
+                for (auto* job : offer.jobs) for (auto p : TechTypes[job->type].Foundation(job->at))
+                    removed.push_back(p);
+                // Alternative offers are independent. Keep the evidence
+                // from the vacant sites until a single offer is committed.
+                if (std::ranges::any_of(removed,[&](Point p){return approachRoutes.contains(traffic.Index(p));})
+                    && !KeepsApproaches(traffic,removed)) return false;
+            }
             for (const auto* site : offer.jobs) if (!site->island && std::popcount(site->players)>1) {
                 std::vector<int> blocked;
                 for (auto* job : offer.jobs)

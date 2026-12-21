@@ -99,7 +99,7 @@ namespace
 // detour may reconnect several fronts and is always allowed.
 template<class Inside>
 std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> queue,
-    Inside inside,std::size_t minimumArea,std::span<const Point> landings={})
+    Inside inside,std::span<const Point> footprint,std::size_t minimumArea,std::span<const Point> landings={})
 {
     const auto count=queue.size();
     std::vector<std::size_t> parent(count),pending(count,1),area(count,1);
@@ -137,7 +137,7 @@ std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> qu
     }
     // The region limit counts floor cells, not centres of footprints.
     // Recover each small component's support by taking the union of
-    // its translates of the same cardinal footprint. Never join centres
+    // its translates of the same footprint. Never join centres
     // across components just because their footprints overlap.
     std::vector<std::size_t> labels(count,count);
     if (minimumArea>1) {
@@ -151,7 +151,7 @@ std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> qu
             if (area[group]>=minimumArea) continue;
             auto& cells=extent[group];
             cells.insert(domain.Index(p));
-            for (auto d : Direction) cells.insert(domain.Index(p+d));
+            for (auto d : footprint) cells.insert(domain.Index(p+d));
             area[group]=cells.size();
         }
         // A narrow landing can have far fewer cells than an ordinary
@@ -233,46 +233,52 @@ bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
         if (fresh) it->second=sides(p);
         return it->second;
     };
-    const auto interior=[&](Point p,int side,auto field) {
-        return at(p).*field==side && std::ranges::all_of(Direction,[&](Point d) {
-            return at(p+d).*field==side;
-        });
-    };
-    // Only a swept cell or its immediate neighbour can leave the
-    // interior. Every severed old path has surviving contacts here.
-    std::array<std::set<Point>,2> lost;
-    const auto consider=[&](Point p) {
-        const auto side=at(p).before;
-        if (side>=0 && interior(p,side,&InteriorSides::before) && !interior(p,side,&InteriorSides::after))
-            lost[side].insert(p);
-    };
-    for (Point p : sweep) {
-        consider(p);
-        for (Point d : Direction) consider(p+d);
-    }
-    for (int side=0; side<2; ++side) {
-        const auto before=[&](Point p) { return interior(p,side,&InteriorSides::before); };
-        const auto after=[&](Point p) { return interior(p,side,&InteriorSides::after); };
-        std::set<Point> contacts;
-        for (Point p : lost[side]) for (Point d : Direction)
-            if (!lost[side].contains(p+d) && before(p+d)) contacts.insert(p+d);
-        if (contacts.size()<2) continue;
-        const std::vector<Point> points(contacts.begin(),contacts.end());
-        const auto now=Partition(domain,points,after,minimumArea,landings);
-        const auto none=points.size();
-        const auto first=std::ranges::find_if(now,[&](auto id) { return id!=none; });
-        if (first==now.end() || std::ranges::all_of(now,[&](auto id) { return id==none || id==*first; })) continue;
-
-        // Separate old components need not be joined. Compare the
-        // entire edit at once, including simultaneous gains and losses.
-        const auto old=Partition(domain,points,before,1);
-        std::vector<std::size_t> remaining(points.size(),none);
-        for (std::size_t i=0; i<points.size(); ++i) if (now[i]!=none) {
-            auto& to=remaining[old[i]];
-            if (to!=none && to!=now[i]) return false;
-            to=now[i];
+    const auto survives=[&](std::span<const Point> footprint) {
+        const auto interior=[&](Point p,int side,auto field) {
+            return at(p).*field==side && std::ranges::all_of(footprint,[&](Point d) {
+                return at(p+d).*field==side;
+            });
+        };
+        // Only a footprint touching a swept cell can leave the
+        // interior. Every severed old path has surviving contacts here.
+        std::array<std::set<Point>,2> lost;
+        const auto consider=[&](Point p) {
+            const auto side=at(p).before;
+            if (side>=0 && interior(p,side,&InteriorSides::before) && !interior(p,side,&InteriorSides::after))
+                lost[side].insert(p);
+        };
+        for (Point p : sweep) {
+            consider(p);
+            for (Point d : footprint) consider(p-d);
         }
-    }
-    return true;
+        for (int side=0; side<2; ++side) {
+            const auto before=[&](Point p) { return interior(p,side,&InteriorSides::before); };
+            const auto after=[&](Point p) { return interior(p,side,&InteriorSides::after); };
+            std::set<Point> contacts;
+            for (Point p : lost[side]) for (Point d : Direction)
+                if (!lost[side].contains(p+d) && before(p+d)) contacts.insert(p+d);
+            if (contacts.size()<2) continue;
+            const std::vector<Point> points(contacts.begin(),contacts.end());
+            const auto now=Partition(domain,points,after,footprint,minimumArea,landings);
+            const auto none=points.size();
+            const auto first=std::ranges::find_if(now,[&](auto id) { return id!=none; });
+            if (first==now.end() || std::ranges::all_of(now,[&](auto id) { return id==none || id==*first; })) continue;
+
+            // Separate old components need not be joined. Compare the
+            // entire edit at once, including simultaneous gains and losses.
+            const auto old=Partition(domain,points,before,footprint,1);
+            std::vector<std::size_t> remaining(points.size(),none);
+            for (std::size_t i=0; i<points.size(); ++i) if (now[i]!=none) {
+                auto& to=remaining[old[i]];
+                if (to!=none && to!=now[i]) return false;
+                to=now[i];
+            }
+        }
+        return true;
+    };
+    // A two-cell throat can carry a 2x2 opening without ever containing
+    // a full cardinal neighbourhood. Test cell and vertex centres.
+    constexpr std::array square{Point{0,1},Point{1,0},Point{1,1}};
+    return survives(Direction) && survives(square);
 }
 }

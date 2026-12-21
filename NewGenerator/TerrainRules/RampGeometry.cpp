@@ -455,8 +455,16 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
     // Verify a traversable grade from low ground through compatible native
     // vertices to the same highland. The wall solver keeps both landings free.
     constexpr int rock=15;
-    const auto root=std::ranges::find_if(shape.frames,[](const RampFrame& cell) {
-        return !cell.wing && cell.elevation==2 && cell.slope;
+    // A turn can put the opposite wing over one of this ramp's own
+    // treads. Remove that tread before reaching either landing. The
+    // later ceiling only constrains pieces outside this same fixture.
+    const auto covered=[&](Point at,int terrain,int z) {
+        const auto high=frames.find(at+BackProbe);
+        return high!=frames.end() && CliffBackCovers(terrain,z,high->second.terrain,high->second.elevation);
+    };
+    const auto root=std::ranges::find_if(shape.frames,[&](const RampFrame& cell) {
+        return !cell.wing && cell.elevation==2 && cell.slope &&
+            !covered(cell.offset,cell.terrain,cell.elevation);
     });
     if (root==shape.frames.end()) return false;
     std::array<std::optional<Point>,2> banks;
@@ -472,13 +480,14 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
             const auto neighbor=frames.find(next);
             if (neighbor!=frames.end()) {
                 const auto& frame=neighbor->second;
-                if (frame.terrain==rock || profile!=RampEdge(frame.elevation,frame.slope,side^2)) continue;
+                if (frame.terrain==rock || covered(next,frame.terrain,frame.elevation) ||
+                    profile!=RampEdge(frame.elevation,frame.slope,side^2)) continue;
                 from.emplace(next,at);
                 open.push_back(next);
             } else {
                 const int level=levelAt(next)-datum;
                 if ((level!=0 && level!=4) || profile!=std::pair{level,level} || banks[level/4]) continue;
-                if (landings && next!=(*landings)[level/4]) continue;
+                if (covered(next,0,level) || (landings && next!=(*landings)[level/4])) continue;
                 if (std::ranges::any_of(Direction,[&](Point step) {
                     const auto peer=next+step;
                     return !frames.contains(peer) && levelAt(peer)!=datum+level;

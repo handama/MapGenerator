@@ -184,11 +184,12 @@ void InteriorPartitions()
     const MapDomain map(60,60);
     const auto cell=[](Point p) { return p.x+p.y*length; };
     const auto inside=[](Point p) { return p.x>=0 && p.y>=0 && p.x<length && p.y<length; };
-    const auto labels=[&](const Floor& plane,int minimum,std::span<const Point> landings={}) {
+    const auto labels=[&](const Floor& plane,int minimum,std::span<const Point> footprint,
+        std::span<const Point> landings={}) {
         Floor groups{};
         const auto ok=[&](Point p) {
             if (!inside(p) || plane[cell(p)]<0) return false;
-            for (auto d : Direction)
+            for (auto d : footprint)
                 if (!inside(p+d) || plane[cell(p+d)]!=plane[cell(p)]) return false;
             return true;
         };
@@ -206,7 +207,7 @@ void InteriorPartitions()
                 }
             }
             std::set<Point> support(queue.begin(),queue.end());
-            for (auto at : queue) for (auto d : Direction) support.insert(at+d);
+            for (auto at : queue) for (auto d : footprint) support.insert(at+d);
             if (static_cast<int>(support.size())<minimum && std::ranges::none_of(landings,[&](Point p) {
                 return support.contains(p-origin);
             })) for (auto tile : queue) groups[cell(tile)]=-1;
@@ -215,17 +216,22 @@ void InteriorPartitions()
     };
     int passes=0,refusals=0;
     const auto verify=[&](const Floor& a,const Floor& b,int minimum,std::span<const Point> landings={}) {
-        const auto before=labels(a,1),after=labels(b,minimum,landings);
-        std::map<int,int> kept;
         std::set<Point> delta;
-        bool expected=true;
-        for (int i=0; i<static_cast<int>(a.size()); ++i) {
+        for (int i=0; i<static_cast<int>(a.size()); ++i)
             if (a[i]!=b[i]) delta.insert(origin+Point{i%length,i/length});
-            else if (before[i]>0 && after[i]>0) {
+        const auto retained=[&](std::span<const Point> footprint) {
+            const auto before=labels(a,1,footprint),after=labels(b,minimum,footprint,landings);
+            std::map<int,int> kept;
+            for (int i=0; i<static_cast<int>(a.size()); ++i) {
+                if (a[i]!=b[i] || before[i]<=0 || after[i]<=0) continue;
                 const auto [it,inserted]=kept.emplace(before[i],after[i]);
-                if (!inserted && it->second!=after[i]) expected=false;
+                if (!inserted && it->second!=after[i]) return false;
             }
-        }
+            return true;
+        };
+        // Use the opposite corner of the square from the implementation.
+        const std::array corners{Point{-1,0},Point{0,-1},Point{-1,-1}};
+        const bool expected=retained(Direction) && retained(corners);
         const bool actual=RetainsMainInteriors(map,delta,[&](Point p) -> InteriorSides {
             p=p-origin;
             if (!inside(p)) return {};
@@ -245,14 +251,23 @@ void InteriorPartitions()
     auto detour=cut;
     for (int y=6; y<9; ++y) detour[cell({4,y})]=0;
     Check(verify(gate,detour,1),"simultaneous loss and detour");
-    // Each side has 2x7 centres. The union of their cross footprints
-    // is the 4x9 half minus its four corners.
-    Check(!verify(gate,cut,32) && verify(gate,cut,33),"inclusive main floor size");
+    // A two-cell opening admits squares even if a cross cannot pass.
+    // Shift it to the other end in one edit, then narrow it to one.
+    auto narrow=gate,shifted=detour;
+    narrow[cell({4,2})]=1;
+    shifted[cell({4,6})]=1;
+    auto pinched=narrow;
+    pinched[cell({4,1})]=1;
+    Check(verify(narrow,shifted,1) && !verify(narrow,pinched,1),"even passage lost or pinned");
+    Check(!verify(gate,narrow,1),"lost the wider passage despite surviving squares");
+    // The crosses on either side cover 32 cells. Square footprints
+    // also reach all four corners of each 4x9 bank.
+    Check(!verify(gate,cut,32) && !verify(narrow,cut,36) && verify(gate,cut,37),"inclusive floor area");
     const std::array ends{origin+Point{0,4},origin+Point{7,4}};
-    Check(!verify(gate,cut,33,ends),"small platforms lost access between their landings");
-    Check(verify(gate,detour,33,ends),"landings locked a specific route");
-    Check(verify(cut,detour,33,ends),"previously separate landings prevented a new opening");
-    Check(verify(gate,cut,33,std::span(ends).first(1)),"an unrelated small shelf became mandatory");
+    Check(!verify(gate,cut,37,ends),"small platforms lost access between their landings");
+    Check(verify(gate,detour,37,ends),"landings locked a specific route");
+    Check(verify(cut,detour,37,ends),"previously separate landings prevented a new opening");
+    Check(verify(gate,cut,37,std::span(ends).first(1)),"an unrelated small shelf became mandatory");
     auto doubleCut=plain;
     for (int y=0; y<length; ++y) {
         doubleCut[cell({3,y})]=-1;

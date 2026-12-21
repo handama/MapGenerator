@@ -66,7 +66,7 @@ struct Ground {
         return map.Contains({x,y}) ? cells[map.Index({x,y})].overlay : -1;
     }
 
-    bool Covered(Point p,NativeSurface frame) const {
+    bool HutObscured(Point p,NativeSurface frame) const {
         if (frame.slope || !MapGenHills::CanBeCoveredByCliff(frame.terrain)) return false;
         return MapGenHills::HasCliffBackAbove(p.x,p.y,cells[map.Index(p)].elevation,[&](int x,int y,int z) {
             if (!map.Contains({x,y})) return -1;
@@ -85,7 +85,7 @@ struct Ground {
             if (c.overlay!=255 && !MapGenBridgeTiles::High(c.overlay) &&
                 MapGenOre::OverlayKind(c.overlay)==MapGenOre::Kind::None) continue;
             const auto f=rules.Surface(c.tile,c.subTile);
-            if (!f.Wheel() || Covered(p,f)) continue;
+            if (!f.Wheel() || CoveredClear(map,rules,cells,p)) continue;
             if (std::ranges::find(rules.BridgeHeads(),c.tile,&BridgeHeadShape::Tile)!=rules.BridgeHeads().end()
                 || std::ranges::find(rules.WaterBridges(),c.tile,&WaterBridgeShape::tile)!=rules.WaterBridges().end()) continue;
             surface[i]={c.elevation,f.slope};
@@ -96,7 +96,7 @@ struct Ground {
             if (!map.Contains(p) || space.obstacles.contains(p)) continue;
             const auto& c=cells[map.Index(p)];
             const auto f=rules.Surface(c.tile,c.subTile);
-            if (c.elevation!=end.bank.z || f.slope) continue;
+            if (c.elevation!=end.bank.z || f.slope || CoveredClear(map,rules,cells,p)) continue;
             if (end.elevated ? !f.Wheel() : !MapGenBridgeTiles::Low(c.overlay)) continue;
             surface[map.Index(p)]={c.elevation,0,true};
         }
@@ -115,8 +115,8 @@ struct Ground {
             return "deck-clearance";
         if (c.overlay!=255 || space.obstacles.contains(p)) return "occupied";
         if (!f.Wheel()) return "terrain";
-        if (Covered(p,f)) return "covered";
-        if (!space.reserved.empty() && space.reserved[i]) return "reserved";
+        if (HutObscured(p,f) || CoveredClear(map,rules,cells,p)) return "covered";
+        if ((!space.reserved.empty() && space.reserved[i]) || space.floorGoals.contains(int(i))) return "reserved";
         if (!rules.IsFlatGround(c.tile,c.subTile)) {
             const auto* shape=rules.DecodeShape(c.tile);
             if (!shape || shape->family!=BoundaryFamily::Shore || f.terrain!=14) return "structure";
@@ -171,7 +171,8 @@ struct ServiceWalk {
     int end;
     Point target;
     bool required;
-    std::vector<int> trace;
+    std::vector<int> trace,bypass;
+    const ShelfTransfer* transfer=nullptr;
 };
 using Layout=std::vector<ServiceWalk>;
 
@@ -310,10 +311,17 @@ void WriteWalk(std::ostream& out,const std::vector<int>& trace,int width)
 }
 
 std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& bridges,std::span<const int> walkable,
-    std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed)
+    std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed,
+    std::span<const ShelfTransfer> transfers)
 {
     const auto& map=wheels_.Domain();
+    std::optional<LocalWalkGraph> through;
+    if (!transfers.empty()) {
+        through.emplace(map,walkable,ramps);
+        for (const auto& link : bridges.spans) link.span.Attach(*through);
+    }
     const auto reach=[&](ServiceWalk& walk,const std::vector<int>& blocked) {
+        if (walk.transfer) return walk.transfer->Length(*through,blocked,&walk.trace)>=0;
         const auto& end=ends_[walk.end];
         const std::array goals{walk.target};
         if (!walk.required)
@@ -324,11 +332,51 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
             if (j!=ends_[walk.end].spanIndex) bridges.spans[j].span.Attach(graph);
         return graph.Distance(std::array{Point{end.bank.x,end.bank.y}},goals,-1,blocked,&walk.trace)>=0;
     };
+    // A hut can be reachable from the bridge and still cut the bank in
+    // half. Keep the contacts of each foundation connected on the dry
+    // floor itself, even if the deck goes out of service. A bypass is
+    // evidence for grouping dependent choices, never a reserved route.
+    std::optional<LocalWalkGraph> bank;
+    if (!walkable.empty()) {
+        bank.emplace(map,walkable,ramps);
+        // Low decks replace the ground. Even a flat native head cannot
+        // serve as a sideways detour. Elevated spans retain the floor.
+        for (const auto& link : bridges.spans) if (!link.span.elevated) {
+            const auto& span=link.span;
+            std::vector<Point> deck;
+            for (int row=0;row<=span.Length();++row) for (int lane=-1;lane<=1;++lane) {
+                const auto p=span.At(row,lane);
+                if (map.Contains(p)) deck.push_back(p);
+            }
+            bank->RestrictToAxis(std::move(deck),MapDomain::Outside,span.AlongX());
+        }
+    }
+    const auto preservesBank=[&](ServiceWalk& w,std::span<const int> closed) {
+        if (!bank) return true;
+        const int index=bank->Index(w.target),width=map.Extent();
+        std::vector<Point> contacts;
+        bank->VisitOpenSteps(index,[&](LocalWalkGraph::Step link) {
+            const int i=link.peer;
+            if (std::ranges::find(closed,i)==closed.end()) contacts.push_back({i%width,i/width});
+            return false;
+        });
+        w.bypass.clear();
+        for (std::size_t k=1;k<contacts.size();++k) {
+            std::vector<int> trace;
+            if (bank->Distance(std::array{contacts.front()},std::array{contacts[k]},-1,closed,&trace)<0)
+                return false;
+            w.bypass.insert(w.bypass.end(),trace.begin(),trace.end());
+        }
+        return true;
+    };
     std::vector<ServiceGroup> groups;
     for (int i=0; i<int(ends_.size()); ++i) {
         ServiceGroup group{{i},{}};
-        for (const auto& site : sites_[i]) if (site.visible)
-            group.alternatives.push_back({{i,site.at,false,site.walk}});
+        for (const auto& site : sites_[i]) if (site.visible) {
+            ServiceWalk w{i,site.at,false,site.walk,{}};
+            if (preservesBank(w,std::array{wheels_.Index(site.at)}))
+                group.alternatives.push_back({std::move(w)});
+        }
         group.alternatives.emplace_back(); // A single bank may lack a legal site.
         groups.push_back(std::move(group));
         if (const auto& stop=bridges.spans[ends_[i].spanIndex].nearby[ends_[i].side]) {
@@ -337,12 +385,24 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
             groups.push_back({{},{{std::move(access)}}});
         }
     }
+    // Let a hut displace a transfer if another route of competitive
+    // length survives. The same dependency components handle alternative
+    // sites, several huts on one route, and the next route they expose.
+    for (const auto& t : transfers) {
+        ServiceWalk link{-1,t.last,true,{},{},&t};
+        if (!reach(link,{})) throw std::runtime_error("lost shelf transfer before bridge service");
+        groups.push_back({{},{{std::move(link)}}});
+    }
     const auto compatible=[&](Layout& layout) {
         std::vector<int> occupied;
-        for (const auto& w : layout) if (!w.required) {
+        for (auto& w : layout) if (!w.required) {
             const int id=wheels_.Index(w.target);
             if (std::ranges::find(occupied,id)!=occupied.end()) return false;
+            // Prove removal by induction. Earlier footprints are closed
+            // when testing the next one. A new dependency may merge more
+            // groups; re-evaluate the witness against this whole prefix.
             occupied.push_back(id);
+            if (!preservesBank(w,occupied)) return false;
         }
         for (auto& w : layout) {
             const bool touched=std::ranges::any_of(occupied,[&](int cell) {
@@ -369,8 +429,8 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
                 if (!unique) links.Join(i,it->second);
             }
         for (int i=0; i<int(groups.size()); ++i) for (const auto& layout : groups[i].alternatives)
-            for (const auto& w : layout) for (int p : w.trace)
-                if (auto it=owners.find(p); it!=owners.end()) links.Join(i,it->second);
+            for (const auto& w : layout) for (auto path : {&w.trace,&w.bypass})
+                for (int p : *path) if (auto it=owners.find(p);it!=owners.end()) links.Join(i,it->second);
         std::map<int,ServiceGroup> merged;
         for (int i=0; i<int(groups.size()); ++i) {
             auto& part=groups[i];

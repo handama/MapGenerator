@@ -1283,8 +1283,16 @@ void ConfirmCurveConnection(const MapDomain& ground,const Contour& contour,const
         throw std::runtime_error("invalid original curve interval for a fixed insertion");
     const auto& entry=contour.Edges()[first];
     const auto& exit=contour.Edges()[last%count];
-    if (connection.ports[0]!=PortAtEdge(entry,true) || connection.ports[1]!=PortAtEdge(exit,false))
-        throw std::runtime_error("curve interval does not match both fixed ports");
+    const auto check=[&](int i,int station,CliffPort actual) {
+        const auto wanted=connection.ports[i];
+        if (wanted==actual) return;
+        const auto point=[](Point p) { return "("+std::to_string(p.x)+","+std::to_string(p.y)+")"; };
+        throw std::runtime_error("curve interval does not match both fixed ports on contour "+
+            std::to_string(connection.contour)+" at "+std::to_string(station)+" of "+std::to_string(count)+
+            ", expected "+point(wanted.cell)+", found "+point(actual.cell));
+    };
+    check(0,first,PortAtEdge(entry,true));
+    check(1,last,PortAtEdge(exit,false));
     if (!ground.Contains(connection.ports[0].cell) || !ground.Contains(connection.ports[1].cell))
         throw std::runtime_error("fixed curve port is outside the map");
 }
@@ -1375,6 +1383,12 @@ void CaptureJunctionSources(std::span<BoundaryJunction> junctions,std::span<cons
                     }
                 }
             }
+            // Once the input socket has identified this arm, only the
+            // rebound arm can retain its stations. Another reach can pass
+            // through the same cell at a different water level.
+            const auto survives=[&](RimEdge edge) {
+                return incoming ? std::ranges::find(path,edge)!=path.end() : retained.contains(edge);
+            };
             // Retain a surviving station of this parent where possible.
             // An exposed shared wall may instead derive from the high rim.
             for (std::size_t i=0; i<path.size(); ++i) {
@@ -1389,7 +1403,7 @@ void CaptureJunctionSources(std::span<BoundaryJunction> junctions,std::span<cons
                 std::size_t count=0;
                 while (count+1<n) {
                     if (!parent.closed && (start ? k==count : k+1+count==n)) break;
-                    if (retained.contains(edges[(start ? k+n-count-1 : k+1+count)%n])) break;
+                    if (survives(edges[(start ? k+n-count-1 : k+1+count)%n])) break;
                     ++count;
                 }
                 const auto first=start ? (k+n-count)%n : k+1;
@@ -1404,7 +1418,7 @@ void CaptureJunctionSources(std::span<BoundaryJunction> junctions,std::span<cons
             const auto n=edges.size();
             std::size_t count=1;
             while (count<n && (parent.closed || (start ? k+count<n : k>=count)) &&
-                !retained.contains(edges[(start ? k+count : k+n-count)%n])) ++count;
+                !survives(edges[(start ? k+count : k+n-count)%n])) ++count;
             const auto first=start ? k : (k+n+1-count)%n;
             j.sources.push_back({true,guide,k,n,first,first+count});
         }

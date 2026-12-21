@@ -98,6 +98,25 @@ bool PlayableMap::FreeFlat(Point at,int level) const
     return !occupied[i] && !gradedFrames[i] && !c.tile && !c.slope && c.overlay==255 && c.elevation==level && walkable[i]==level;
 }
 
+void PlayableMap::CheckBacks(std::span<const MapCell> decoded) const
+{
+    auto trace=Audit(stages,"cliff-backs.tsv","x\ty\tlevel\tterrain\tslope\trock-x\trock-y\trock-level\trock-terrain\tlocal");
+    Each([&](Point p,std::size_t i) {
+        if (!CoveredClear(domain,rules,decoded,p)) return;
+        const auto& low=decoded[i];
+        const auto q=p+BackProbe;
+        const auto& rock=decoded[domain.Index(q)];
+        const auto frame=rules.Surface(low.tile,low.subTile);
+        if (trace.is_open()) trace<<p.x<<'\t'<<p.y<<'\t'<<int(low.elevation)<<'\t'<<frame.terrain
+            <<'\t'<<frame.slope<<'\t'<<q.x<<'\t'<<q.y<<'\t'<<int(rock.elevation)<<'\t'
+            <<rules.Surface(rock.tile,rock.subTile).terrain<<'\t'
+            <<domain.InsideLocalSize(p,low.elevation,frame.slope)<<'\n';
+        if (walkable[i]!=MapDomain::Outside || (!owner.empty() && owner[i]>=0))
+            throw std::runtime_error("covered clear cell still available at ("+
+                std::to_string(p.x)+","+std::to_string(p.y)+")");
+    });
+}
+
 void PlayableMap::Reserve(Point at)
 {
     const auto i=domain.Index(at);
@@ -144,14 +163,7 @@ std::vector<PlayableMap::Plot> PlayableMap::LandformSites() const
     struct Site { Point at; int radius; std::uint32_t rank; };
     std::vector<Site> candidates;
     Each([&](Point p,std::size_t i) {
-        int radius=clearance[i];
-        if (radius<minRadius) return;
-        const auto& action=domain.symmetry;
-        for (int k=1;k<action.order;++k) {
-            const auto other=action.Map(p,k);
-            if (other<=p || !domain.Contains(other) || cells[domain.Index(other)].elevation!=cells[i].elevation) return;
-            radius=std::min(radius,clearance[domain.Index(other)]);
-        }
+        const int radius=clearance[i];
         if (radius>=minRadius)
             candidates.push_back({p,radius,CoordinateHash(p.x,p.y,seed^0x4c414e44u)});
     });
@@ -165,19 +177,13 @@ std::vector<PlayableMap::Plot> PlayableMap::LandformSites() const
     for (const auto& site : candidates) {
         if (int(plots.size())>=target) break;
         const int level=cells[domain.Index(site.at)].elevation;
-        const int n=domain.symmetry.order;
-        const bool pit=level>=4 && (level>8 || ((site.rank&1) && 3*(pits+n)<=int(plots.size())-pits));
-        const auto before=plots.size();
-        for (int k=0;k<n;++k) {
-            const auto p=domain.symmetry.Map(site.at,k);
-            if (std::ranges::any_of(plots,[&](const Plot& other) {
-                const auto delta=p-other.center;
-                return std::max(std::abs(delta.x),std::abs(delta.y))<=site.radius+other.radius;
-            })) break;
-            plots.push_back({p,site.radius,level,pit ? -4 : 4,site.rank});
-        }
-        if (plots.size()!=before+n) plots.resize(before);
-        else if (pit) pits+=n;
+        if (std::ranges::any_of(plots,[&](const Plot& other) {
+            const auto delta=site.at-other.center;
+            return std::max(std::abs(delta.x),std::abs(delta.y))<=site.radius+other.radius;
+        })) continue;
+        const bool pit=level>=4 && (level>8 || ((site.rank&1) && 3*(pits+1)<=int(plots.size())-pits));
+        plots.push_back({site.at,site.radius,level,pit ? -4 : 4,site.rank});
+        if (pit) ++pits;
     }
     return plots;
 }
@@ -189,7 +195,6 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
     const auto plots=world.LandformSites();
     if (plots.empty()) return;
     auto traffic=world.Walking();
-    const auto n=std::size_t(world.domain.symmetry.order);
     struct Draft {
         std::vector<std::tuple<Point,MapCell,int>> edits;
         std::size_t pieces=0;
@@ -207,12 +212,6 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         const int inset=random%std::max(1,span/3);
         regions={{0,0,{}},{0,rise,PlanLandformRims(middle,span-((random&1) ? inset : 0),
             span-((random&1) ? 0 : inset),random,rise<0)}};
-        if (n>1) {
-            map.symmetry=world.domain.symmetry;
-            map.symmetry.center=middle;
-            map.symmetry.sum=2*side;
-            regions[1].rims=map.symmetry.Images(regions[1].rims,int(k%n));
-        }
         contours=DescribeRegionLevels(regions,map);
         const RampPlan ramps;
         local.Connect(ramps,{},{});
@@ -248,7 +247,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         }
         // Centre the actual occupied image, including native overhangs,
         // rather than the sampling rectangle of its guiding curve.
-        const auto pivot=n>1 ? middle : Point{(first.x+last.x)/2,(first.y+last.y)/2};
+        const auto pivot=Point{(first.x+last.x)/2,(first.y+last.y)/2};
         for (int y=1;y<map.Extent();++y) {
             const auto [lo,hi]=map.AxisRange(y);
             for (int x=lo;x<=hi;++x) {
@@ -267,38 +266,62 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         draft.pieces=result->placements.size();
         if (!fits || interior<4) draft.reason=fits ? "insufficient interior" : "outside plot";
     };
-    // An overhang on each of two remote rims can jointly close a passage.
-    // Validate the whole change to the walk graph before writing any cell.
-    for (std::size_t base=0;base<plots.size();base+=n) {
-        std::vector<Draft> drafts(n);
+    // These are local decorations only. The shared structural faces
+    // and the roles of their entrances were settled before paving.
+    for (std::size_t id=0;id<plots.size();++id) {
+        const auto& plot=plots[id];
+        Draft part;
+        prepare(id,part);
+        bool fits=part.reason.empty();
         std::vector<Point> removed;
-        bool fits=true;
-        for (std::size_t k=0;k<n;++k) {
-            prepare(base+k,drafts[k]);
-            fits&=drafts[k].reason.empty();
-            for (const auto& [p,c,z] : drafts[k].edits) if (z!=plots[base+k].level) removed.push_back(p);
-        }
-        const bool accepted=fits && world.KeepsSharedDoors(traffic,removed) && traffic.TryRemove(removed);
-        for (std::size_t k=0;k<n;++k) {
-            const auto id=base+k;
-            const auto& f=plots[id];
-            const auto& part=drafts[k];
-            log<<id<<'\t'<<f.center.x<<'\t'<<f.center.y<<'\t'<<f.radius<<'\t'<<f.level<<'\t'
-               <<f.rise<<'\t'<<f.seed<<'\t'<<part.pieces<<'\t'<<part.interior<<'\t';
-            if (!accepted) {
-                log<<(part.reason.empty() ? (fits ? "cut off existing ground" : "peer rejected") : part.reason)<<'\n';
-                continue;
+        for (const auto& [p,c,z] : part.edits) if (z!=plot.level) removed.push_back(p);
+        // A new high rock also changes a different cell, two rows
+        // behind it. Test both edits atomically on the existing graph.
+        std::set<Point> backs;
+        if (fits) {
+            std::map<Point,const MapCell*> native;
+            for (const auto& [p,c,z] : part.edits) native.emplace(p,&c);
+            for (const auto& [q,high,z] : part.edits) {
+                const Point p=q-BackProbe;
+                if (!world.domain.Contains(p) ||
+                    !MapGenHills::IsCliffBack(world.rules.Surface(high.tile,high.subTile).terrain)) continue;
+                const auto at=native.find(p);
+                const auto& low=at==native.end() ? world.cells[world.domain.Index(p)] : *at->second;
+                if (low.elevation+4>high.elevation ||
+                    !MapGenHills::CanBeCoveredByCliff(world.rules.Surface(low.tile,low.subTile).terrain)) continue;
+                const auto offset=p-plot.center;
+                if (at==native.end() && (!world.FreeFlat(p,plot.level) ||
+                    std::max(std::abs(offset.x),std::abs(offset.y))>=plot.radius)) {
+                    fits=false;
+                    part.reason="cliff back outside plot";
+                    break;
+                }
+                backs.insert(p);
+                if (at==native.end() || low.elevation==plot.level) removed.push_back(p);
             }
-            for (const auto& [p,c,z] : part.edits) {
-                const auto i=world.domain.Index(p);
-                world.cells[i]=c;
-                world.walkable[i]=z;
-                world.Reserve(p);
-                frames<<id<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
-                    <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<z<<'\n';
-            }
-            log<<"committed\n";
         }
+        const bool accepted=fits && world.KeepsApproaches(traffic,removed) && traffic.TryRemove(removed);
+        log<<id<<'\t'<<plot.center.x<<'\t'<<plot.center.y<<'\t'<<plot.radius<<'\t'<<plot.level<<'\t'
+           <<plot.rise<<'\t'<<plot.seed<<'\t'<<part.pieces<<'\t'<<part.interior<<'\t';
+        if (!accepted) {
+            log<<(part.reason.empty() ? "cut off existing ground" : part.reason)<<'\n';
+            continue;
+        }
+        // Commit each site once, including cells which the back of
+        // a new cliff covers beyond its own painted footprint.
+        const auto occupy=[&](Point p,int level) {
+            world.walkable[world.domain.Index(p)]=level;
+            world.Reserve(p);
+        };
+        for (const auto& [p,c,z] : part.edits) {
+            const auto i=world.domain.Index(p);
+            world.cells[i]=c;
+            occupy(p,backs.erase(p) ? MapDomain::Outside : z);
+            frames<<id<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
+                <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<world.walkable[i]<<'\n';
+        }
+        for (auto p : backs) occupy(p,MapDomain::Outside);
+        log<<"committed\n";
     }
 }
 

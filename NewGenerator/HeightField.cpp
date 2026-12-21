@@ -140,6 +140,19 @@ bool MapDomain::InsideLocalSize(Point at,int level,int slope) const
     return level!=Outside && Contains(at) && LocalSize().Contains(Width(),{at.x,at.y},level,slope);
 }
 
+// A closed interior shelf needs a playable skirt at both elevations.
+// The projection is a diamond, so the four extreme cells suffice.
+// Shores crossing the map perimeter and open river terraces have their
+// own terminal geometry and do not request an interior shelf.
+bool MapDomain::FitsInteriorShelf(Point at,int base,int top,int margin) const
+{
+    for (const auto d : Direction) {
+        const auto p=at+Point{d.x*margin,d.y*margin};
+        if (!InsideLocalSize(p,base) || (base!=top && !InsideLocalSize(p,top))) return false;
+    }
+    return true;
+}
+
 void HeightField::UseFilledLevels(std::vector<int> levels)
 {
     if (levels.size()!=static_cast<std::size_t>(Extent())*Extent())
@@ -341,6 +354,9 @@ class NoiseRegion {
     using Mask=std::vector<std::uint8_t>;
     using Landform=std::vector<Contour>;
 public:
+    static int Cutoff(std::uint32_t seed) { return 25+(seed>>16)%14; }
+    static double FadeWidth(int span) { return std::clamp(.23*span,3.,18.); }
+    int SupportWidth() const { return std::max(2,MinimumPlateauSection/pitch_); }
     explicit NoiseRegion(Bounds bounds,int pitch=1)
         : bounds_(bounds), columns_(bounds.Width()/pitch), rows_(bounds.Height()/pitch),
           count_(static_cast<std::size_t>(columns_)*rows_),pitch_(pitch) {}
@@ -350,10 +366,8 @@ public:
         return Outline(SelectShape(Mask(count_,1),seed),side);
     }
 
-    // A central lake or massif is its own image. Give each direction a
-    // seeded continuous radial score, averaged over its group, then use
-    // the same contour sampler and minimum cross section as free regions.
-    // Only samples whose full orbit fits are eligible on rectangular maps.
+    // A shared lake or massif is drawn once with the normal noise.
+    // The clearance belongs to this one face, even on a rectangle.
     Landform Central(const MapDomain& map,int target,int margin,std::uint32_t seed,InteriorSide side,
         std::span<const Point> arms) const
     {
@@ -361,26 +375,17 @@ public:
         const double mid=.5*group.sum;
         const double radius=std::sqrt(target/std::numbers::pi);
         const ReliefNoise noise{std::clamp(radius,17.,88.),seed};
-        const double gain=std::sqrt(double(group.order));
         Mask support(count_),selected(count_);
         std::vector<std::pair<double,std::size_t>> costs;
         for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
             const auto p=CellBounds({x,y});
             const auto d=std::hypot(p.left-mid,p.top-mid);
-            double ripple=0,clearance=std::numeric_limits<double>::max();
-            bool fits=true;
-            for (int k=0;k<group.order;++k) {
-                const auto [a,b]=group.Project(p.left,p.top,k);
-                clearance=std::min({clearance,map.Width()-margin-1-std::abs(a-b),
-                    map.Height()-margin-1-std::abs(a+b-group.sum)});
-                if (clearance<0) {
-                    fits=false;
-                    break;
-                }
-                const double r=radius/std::max(1.,d);
-                if (arms.empty()) ripple+=noise(mid+(a-mid)*r,mid+(b-mid)*r);
-            }
-            if (!fits) continue;
+            // A shared body occurs once. It can use real space that
+            // would not fit another copy in a different sector.
+            const int clearance=std::min(map.Width()-margin-1-std::abs(p.left-p.top),
+                map.Height()-margin-1-std::abs(p.left+p.top-group.sum));
+            if (clearance<0) continue;
+            const double ripple=noise(p.left,p.top);
             double distance=d;
             if (!arms.empty()) {
                 // Distance to the union of medials. Each arm may grow
@@ -390,12 +395,11 @@ public:
                     const double t=std::clamp((x0*arm.x+y0*arm.y)/(arm.x*arm.x+arm.y*arm.y),0.,1.);
                     distance=std::min(distance,std::hypot(x0-t*arm.x,y0-t*arm.y));
                 }
-                ripple=noise(p.left,p.top);
             }
             const auto id=Index({x,y});
             support[id]=1;
-            const double edge=std::max(0.,1.-clearance/std::max(1,margin));
-            costs.emplace_back(distance*std::exp(-ripple/gain+edge*edge),id);
+            const double edge=std::max(0.,1.-double(clearance)/std::max(1,margin));
+            costs.emplace_back(distance*std::exp(-ripple+edge*edge),id);
         }
         if (costs.empty() || target<=0) return {};
         auto limit=costs.begin()+std::min(target,int(costs.size()))-1;
@@ -404,7 +408,8 @@ public:
         return Outline(KeepMainLandform(SupportedCells(selected),support),side);
     }
 
-    Landform SelectBasin(const HeightField& map,std::uint32_t seed,int target,int openSide) const
+    Landform SelectBasin(const HeightField& map,std::uint32_t seed,int target,int openSide,
+        const std::function<bool(Point)>& allowed,const LandformPreference& preference) const
     {
         Mask support(count_);
         std::vector<int> coverage(count_);
@@ -415,13 +420,23 @@ public:
                 box.left+box.top-map.Width()-1, map.Width()+2*map.Height()-box.right-box.bottom+2}};
             bool eligible=true;
             for (int edge=0; edge<4; ++edge) if (edge!=openSide && rim[edge]<margin) eligible=false;
-            if (!eligible) continue;
+            if (!eligible || (allowed && !allowed({box.left,box.top}))) continue;
             const auto index=Index({x,y});
             for (int yy=box.top; yy<box.bottom; ++yy) for (int xx=box.left; xx<box.right; ++xx)
                 coverage[index]+=map.Contains({xx,yy});
             support[index]=coverage[index]>0;
         }
-        return Outline(SelectShape(support,seed,coverage,target),InteriorSide::Left);
+        auto rims=Outline(SelectShape(support,seed,coverage,target,{},nullptr,preference),InteriorSide::Left);
+        // A basin owns no unplanned islet smaller than the smallest
+        // walkable region. Never cover a reserved interior in doing this.
+        std::erase_if(rims,[&](const Contour& rim) {
+            const auto area=TwiceDirectedArea(rim.Edges());
+            if (area<=0 || area>=2*MinimumConnectedRegionArea) return false;
+            if (allowed) for (auto row : MapInterior(map,{rim}))
+                for (int x=row.first;x<row.past;++x) if (!allowed({x,row.y})) return false;
+            return true;
+        });
+        return rims;
     }
 
     // Choose the sampling lattice before drawing the landform.
@@ -458,7 +473,7 @@ public:
 
     template<typename CanUse>
     Landform SelectPlateau(std::uint32_t seed,CanUse canUse,const HeightField& boundary,int target,
-        std::span<const RegionSpan> required={}) const
+        std::span<const RegionSpan> required={},const LandformPreference& preference={},int maximum=0) const
     {
         Mask support(count_);
         std::vector<int> coverage(target ? count_ : 0);
@@ -475,11 +490,16 @@ public:
             for (int yy=box.top; yy<box.bottom; ++yy) for (int xx=box.left; xx<box.right; ++xx)
                 coverage[cell]+=boundary.Contains({xx,yy});
         }
-        const auto samples=SelectShape(support,seed,coverage,target,anchors);
+        std::vector<double> scores;
+        auto samples=SelectShape(support,seed,coverage,target,anchors,nullptr,preference,maximum ? &scores : nullptr);
         if (samples.empty()) return {};
-        if (std::ranges::all_of(support,[](auto cell) { return cell!=0; }))
-            return Outline(samples,InteriorSide::Right);
-        return SupportedPlateau(samples,support);
+        if (preference && !anchors.empty()) WidenNecks(samples,anchors);
+        if (!std::ranges::all_of(support,[](auto cell) { return cell!=0; })) {
+            samples=KeepMainLandform(SupportedCells(samples,SupportWidth()),support);
+            if (samples.empty()) return {};
+        }
+        if (maximum && target) FitArea(samples,anchors,required,coverage,scores,maximum);
+        return Outline(samples,InteriorSide::Right);
     }
 
     template<typename CanUse>
@@ -499,7 +519,24 @@ public:
 
     Landform Pit(const Landform& parent,std::uint32_t seed) const
     {
-        return Outline(SelectShape(Interior(SamplesInside(parent),8/pitch_,seed),seed),InteriorSide::Left);
+        const auto available=Interior(SamplesInside(parent),8/pitch_,seed);
+        auto basin=SelectShape(available,seed);
+        if (basin.empty()) return {};
+        // An enclosed lower shelf loses ground to the inside of the
+        // wall on every side. Give the principal floor space for an
+        // approach and its receiving room before drawing its contour.
+        const int width=(2*MinimumPlateauSection+pitch_-1)/pitch_;
+        Point start{};
+        int best=0;
+        EachSquare(available,width,[&](Point p) {
+            int retained=0;
+            for (int y=0;y<width;++y) for (int x=0;x<width;++x)
+                retained+=Has(basin,p+Point{x,y});
+            if (retained>best) { best=retained; start=p; }
+        });
+        if (!best) return {};
+        for (int y=0;y<width;++y) for (int x=0;x<width;++x) basin[Index(start+Point{x,y})]=1;
+        return Outline(basin,InteriorSide::Left);
     }
 
     std::vector<Landform> Peaks(const Landform& parent,int inset,std::uint32_t seed,bool split=true) const
@@ -537,11 +574,10 @@ private:
     }
 
     static constexpr std::array<Point,4> Block{{{0,0},{1,0},{0,1},{1,1}}};
-    Mask SupportedCells(const Mask& mask,int width=2) const
+    template<class Visit>
+    void EachSquare(const Mask& mask,int width,Visit visit) const
     {
         // Track supported horizontal windows across consecutive rows.
-        // A sample survives if any full-width square contains it.
-        Mask supported(count_);
         std::vector<int> heights(columns_);
         for (int y=0; y<rows_; ++y) {
             int run=0;
@@ -549,16 +585,193 @@ private:
                 run=Has(mask,{x,y}) ? run+1 : 0;
                 heights[x]=run>=width ? heights[x]+1 : 0;
                 if (heights[x]<width) continue;
-                for (int j=0; j<width; ++j) for (int i=0; i<width; ++i)
-                    supported[Index({x-i,y-j})]=1;
+                visit(Point{x-width+1,y-width+1});
             }
         }
+    }
+
+    Mask SupportedCells(const Mask& mask,int width=2) const
+    {
+        Mask supported(count_);
+        EachSquare(mask,width,[&](Point p) {
+            for (int dy=0;dy<width;++dy) for (int dx=0;dx<width;++dx)
+                supported[Index(p+Point{dx,dy})]=1;
+        });
         return supported;
+    }
+
+    // A square that can stand on each side of a bend may still be
+    // unable to pass through it. Label translations of one whole
+    // cross-section first. Expanding the footprints before this flood
+    // would merge rooms at a staggered throat narrower than the square.
+    std::vector<int> OpenRooms(const Mask& open,int width,Mask& seam) const
+    {
+        Mask positions(count_);
+        EachSquare(open,width,[&](Point p){positions[Index(p)]=1;});
+        std::vector<int> owners(count_),seen(count_);
+        std::vector<Point> queue,room;
+        int id=0;
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const Point start{x,y};
+            if (!Has(positions,start)) continue;
+            ++id;
+            positions[Index(start)]=0;
+            queue.assign(1,start);
+            room.clear();
+            for (std::size_t k=0;k<queue.size();++k) {
+                const auto at=queue[k];
+                for (auto d : Direction) if (Has(positions,at+d)) {
+                    positions[Index(at+d)]=0;
+                    queue.push_back(at+d);
+                }
+                for (int dy=0;dy<width;++dy) for (int dx=0;dx<width;++dx) {
+                    const auto p=at+Point{dx,dy};
+                    if (seen[Index(p)]==id) continue;
+                    seen[Index(p)]=id;
+                    room.push_back(p);
+                }
+            }
+            if (room.size()*pitch_*pitch_<MinimumConnectedRegionArea) continue;
+            for (auto p : room) {
+                auto& owner=owners[Index(p)];
+                if (owner) seam[Index(p)]=1;
+                else owner=id;
+            }
+        }
+        return owners;
+    }
+
+    // One consecutive run on each side of the point. A diagonal touch
+    // alone cannot carry a land connection or an opening.
+    bool SimpleEdge(const Mask& land,Point p) const
+    {
+        int turns=0,neighbors=0;
+        bool last=Has(land,p+GridStep(FacingFromOctant(7)));
+        for (int i=0;i<8;++i) {
+            const auto here=Has(land,p+GridStep(FacingFromOctant(i)));
+            turns+=here!=last;
+            if (!(i%2)) neighbors+=here;
+            last=here;
+        }
+        return turns==2 && neighbors>0 && neighbors<4;
+    }
+
+    // Several separated anchors can meet late in the ranked flood. At
+    // that point area spent growing free branches may exceed the budget.
+    // Peel only expendable leaves of the SAME growth, before tracing a
+    // rim. Preserve connectivity of the shape and of the translations
+    // of a full supporting square. No path between the anchors is frozen.
+    void FitArea(Mask& land,std::span<const Point> anchors,std::span<const RegionSpan> required,
+        std::span<const int> coverage,std::span<const double> scores,int maximum) const
+    {
+        int total=0;
+        for (std::size_t i=0;i<count_;++i) if (land[i]) total+=coverage[i];
+        // An exact anchor can fall between clipped coarse samples.
+        // Those cells will be included by the final union either way.
+        for (auto [y,first,past] : required) for (int x=first;x<past;++x)
+            if (x<bounds_.left || y<bounds_.top ||
+                !Has(land,{(x-bounds_.left)/pitch_,(y-bounds_.top)/pitch_})) ++total;
+        if (total<=maximum) return;
+        const int width=SupportWidth();
+        Mask held(count_),origins(count_),queued(count_);
+        for (auto p : anchors) held[Index(p)]=1;
+        std::vector<int> owned(count_);
+        const auto square=[&](Point corner,auto visit) {
+            for (int y=0;y<width;++y) for (int x=0;x<width;++x)
+                if (!visit(corner+Point{x,y})) return false;
+            return true;
+        };
+        EachSquare(land,width,[&](Point p) {
+            origins[Index(p)]=1;
+            square(p,[&](Point q){++owned[Index(q)]; return true;});
+        });
+        const auto rank=[&](Point p){return std::pair{scores[Index(p+Point{width/2,width/2})],p};};
+        const auto later=[&](Point a,Point b){return rank(a)>rank(b);};
+        std::priority_queue<Point,std::vector<Point>,decltype(later)> tips(later);
+        const auto offer=[&](Point p) {
+            if (!Has(origins,p) || Has(queued,p) || !SimpleEdge(origins,p)) return;
+            queued[Index(p)]=1;
+            tips.push(p);
+        };
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) offer({x,y});
+        while (total>maximum && !tips.empty()) {
+            const auto p=tips.top();
+            tips.pop();
+            queued[Index(p)]=0;
+            if (!SimpleEdge(origins,p)) continue;
+            // Charge the union. One position may leave without changing
+            // the footprint at all, until its last overlap is withdrawn.
+            if (!square(p,[&](Point q){return !Has(held,q) || owned[Index(q)]>1;})) continue;
+            origins[Index(p)]=0;
+            square(p,[&](Point q) {
+                const auto i=Index(q);
+                if (!--owned[i]) {
+                    land[i]=0;
+                    total-=coverage[i];
+                }
+                return true;
+            });
+            for (int i=0;i<8;++i) offer(p+GridStep(FacingFromOctant(i)));
+        }
+    }
+
+    // Widen only where substantial rooms meet. Their footprints
+    // can overlap, touch, or be linked by unsupported open samples.
+    // This remains a noise envelope, with no terrain or route bound.
+    void WidenNecks(Mask& land,std::span<const Point> anchors) const
+    {
+        if (land.empty()) return;
+        Mask open(count_),seam(count_);
+        for (std::size_t i=0;i<count_;++i) open[i]=!land[i];
+        const int width=SupportWidth();
+        const auto rooms=OpenRooms(open,width,seam);
+        std::vector<Point> cells,necks;
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const Point p{x,y};
+            const auto start=Index(p);
+            if (!open[start]) continue;
+            if (rooms[start]) {
+                if (seam[start] || std::ranges::any_of(Direction,[&](Point d){
+                    return Has(open,p+d) && rooms[Index(p+d)] && rooms[Index(p+d)]!=rooms[start];
+                })) necks.push_back(p);
+                continue;
+            }
+            open[start]=0;
+            cells.assign(1,p);
+            int neighbor=0;
+            bool joins=false;
+            for (std::size_t k=0;k<cells.size();++k) for (auto d : Direction) {
+                const auto q=cells[k]+d;
+                if (!Has(open,q)) continue;
+                const int other=rooms[Index(q)];
+                if (other) {
+                    if (neighbor && neighbor!=other) joins=true;
+                    neighbor=other;
+                } else {
+                    open[Index(q)]=0;
+                    cells.push_back(q);
+                }
+            }
+            if (joins) necks.insert(necks.end(),cells.begin(),cells.end());
+        }
+        if (necks.empty()) return;
+        std::vector<bool> held(count_);
+        for (auto p : anchors) held[Index(p)]=true;
+        for (int radius=0;radius<width/2 && !necks.empty();++radius) {
+            cells.clear();
+            for (auto p : necks) for (int i=0;i<8;++i) {
+                const auto q=p+GridStep(i);
+                if (!Has(land,q) || held[Index(q)] || !SimpleEdge(land,q)) continue;
+                land[Index(q)]=0;
+                cells.push_back(q);
+            }
+            necks.swap(cells);
+        }
     }
 
     Landform SupportedPlateau(const Mask& mask,const Mask& support,std::vector<Contour>* banks=nullptr) const
     {
-        auto supported=SupportedCells(mask,std::max(2,6/pitch_));
+        auto supported=SupportedCells(mask,SupportWidth());
         auto main=KeepMainLandform(supported,support);
         if (main.empty()) return {};
         // Both sides of a river can support the same original plateau.
@@ -584,33 +797,52 @@ private:
         return area;
     }
 
+    // Distance in sampling steps to the nearest unusable interval.
+    // The same fade used at a rectangular noise window should also
+    // follow the edge of the actual room, including a neighbouring
+    // inlet or a tilted LocalSize border. Never turn the score into an
+    // exclusion: an anchor can still reach the edge of its envelope.
+    std::vector<int> RoomMargin(const Mask& support) const
+    {
+        std::vector<int> depth(count_);
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const auto i=Index({x,y});
+            if (support[i]) depth[i]=1+std::min(x ? depth[i-1] : 0,y ? depth[i-columns_] : 0);
+        }
+        for (int y=rows_;y-->0;) for (int x=columns_;x-->0;) {
+            const auto i=Index({x,y});
+            depth[i]=std::min(depth[i],1+std::min(x+1<columns_ ? depth[i+1] : 0,
+                y+1<rows_ ? depth[i+columns_] : 0));
+        }
+        return depth;
+    }
+
     Mask SelectShape(const Mask& support,std::uint32_t seed,const std::vector<int>& coverage={},int target=0,
-        std::span<const Point> anchors={},std::vector<Mask>* secondary=nullptr) const
+        std::span<const Point> anchors={},std::vector<Mask>* secondary=nullptr,
+        const LandformPreference& preference={},std::vector<double>* priorities=nullptr) const
     {
         const auto area=Extent(support);
         if (area.Width()<3 || area.Height()<3) return {};
         const int span=std::min(area.Width(),area.Height())*pitch_;
         const ReliefNoise noise{std::clamp(.82*span,17.,88.),seed};
-        const double border=std::clamp(.23*span,3.,18.);
+        const double border=FadeWidth(span);
         std::vector<double> scores(count_);
         std::vector<double> values;
         Mask result(count_);
-        // No radial profile or prescribed axis. Rank the continuous noise
-        // directly. Fade only in the outer band of the sampling window,
-        // so its rectangular cutoff is not imprinted on a free boundary.
+        const auto margin=preference ? RoomMargin(support) : std::vector<int>{};
         for (int y=area.top; y<area.bottom; ++y) for (int x=area.left; x<area.right; ++x) {
             const Point at{x,y};
             if (!Has(support,at)) continue;
             const auto box=CellBounds(at);
-            const int clearance=std::min({box.left-bounds_.left,bounds_.right-box.right,
-                box.top-bounds_.top,bounds_.bottom-box.bottom});
+            const int clearance=margin.empty() ? std::min({box.left-bounds_.left,bounds_.right-box.right,
+                box.top-bounds_.top,bounds_.bottom-box.bottom}) : (margin[Index(at)]-1)*pitch_;
             const double fade=std::max(0.,1-clearance/border);
             const double score=noise((box.left+box.right)*.5,(box.top+box.bottom)*.5)-.62*fade*fade;
-            scores[Index(at)]=score;
-            if (!target) values.push_back(score);
+            scores[Index(at)]=score+(preference ? preference({box.left,box.top}) : 0.);
+            if (!target) values.push_back(scores[Index(at)]);
         }
         if (!target) {
-            const auto cutoff=values.begin()+values.size()*(25+(seed>>16)%14)/100;
+            const auto cutoff=values.begin()+values.size()*Cutoff(seed)/100;
             std::nth_element(values.begin(),cutoff,values.end());
             for (std::size_t i=0; i<count_; ++i) result[i]=support[i] && scores[i]>=*cutoff;
         }
@@ -636,19 +868,64 @@ private:
             Mask queued(count_);
             result=Mask(count_);
             int areaTaken=0;
+            // A shared face may have several disjoint cores. Flood from
+            // all of them on the same noise field. Join fronts only if
+            // the whole section that survives SupportedPlateau fits.
+            // Count the union of their areas once, including overlaps.
+            const bool join=preference && anchors.size()>1 && bounded;
+            const int width=join ? SupportWidth() : 1;
+            const auto section=[&](Point at,auto visit) {
+                for (int y=0;y<width;++y) for (int x=0;x<width;++x)
+                    if (!visit(at+Point{x-width/2,y-width/2})) return false;
+                return true;
+            };
+            std::vector<int> roots(join ? count_ : 0,-1);
+            int parts=0;
+            const auto root=[&](int id) {
+                while (roots[id]!=id) {
+                    roots[id]=roots[roots[id]];
+                    id=roots[id];
+                }
+                return id;
+            };
             const auto include=[&](Point at) {
-                if (Has(result,at)) return;
-                result[Index(at)]=1;
-                areaTaken+=coverage.empty() ? 1 : coverage[Index(at)];
+                const int id=int(Index(at));
+                if (join) {
+                    if (roots[id]>=0 || !section(at,[&](Point p){return Has(support,p);})) return;
+                    roots[id]=id;
+                    ++parts;
+                } else if (Has(result,at)) return;
+                section(at,[&](Point p) {
+                    if (!Has(result,p)) {
+                        result[Index(p)]=1;
+                        areaTaken+=coverage.empty() ? 1 : coverage[Index(p)];
+                    }
+                    return true;
+                });
                 for (const auto step : Direction) {
                     const auto next=at+step;
-                    if (!Has(support,next) || Has(queued,next) || Has(result,next)) continue;
+                    if (!Has(support,next)) continue;
+                    if (join && roots[Index(next)]>=0) {
+                        const int peer=root(int(Index(next)));
+                        if (peer!=id) { roots[peer]=id; --parts; }
+                        continue;
+                    }
+                    if (Has(queued,next) || (!join && Has(result,next))) continue;
                     queued[Index(next)]=1;
                     frontier.push(next);
                 }
             };
             if (anchors.empty()) include(center);
+            Mask mandatory(join ? count_ : 0);
+            if (join) for (auto at : anchors) mandatory[Index(at)]=1;
             for (const auto at : anchors) {
+                if (join) {
+                    // Only start complete sections inside a core. An
+                    // outer half-width of forced growth would emboss
+                    // each starting disk on the free contour.
+                    if (section(at,[&](Point p){return Has(mandatory,p);})) include(at);
+                    continue;
+                }
                 // A coarse block is free growth, not a mandatory cell.
                 // The exact spans are joined by SelectAnchoredPlateau.
                 if (bounded && (areaTaken>=target || Has(result,at))) continue;
@@ -669,7 +946,7 @@ private:
                 if (best!=std::numeric_limits<double>::lowest())
                     for (auto d : Block) include(origin+d);
             }
-            while (!frontier.empty() && areaTaken<target) {
+            while (!frontier.empty() && (areaTaken<target || parts>1)) {
                 const auto at=frontier.top();
                 frontier.pop();
                 include(at);
@@ -706,6 +983,7 @@ private:
             }
             result=SupportedCells(result,4/pitch_);
         }
+        if (priorities) *priorities=std::move(scores);
         return KeepMainLandform(result,support,anchors,secondary);
     }
 
@@ -879,6 +1157,79 @@ void AppendPlateau(std::vector<RegionGuide>& regions,const NoiseRegion& region,
     }
 }
 
+}
+
+// The centre of a supported square is stable under small independent
+// rim movements. Choose in physical map space. No projected mask or
+// sampled height participates in this survey.
+std::optional<Point> RoomCentre(std::span<const RegionSpan> rows,Point aim,int minimum)
+{
+    if (rows.empty()) return {};
+    int left=rows.front().first,right=rows.front().past;
+    for (const auto row : rows) {
+        left=std::min(left,row.first);
+        right=std::max(right,row.past);
+    }
+    std::vector<int> run(right-left+1),last(right-left+1,rows.front().y-2);
+    int size=0;
+    double best=std::numeric_limits<double>::max();
+    std::optional<Point> answer;
+    for (const auto row : rows) {
+        int diagonal=0;
+        for (int x=row.first;x<row.past;++x) {
+            const int i=x-left+1;
+            const int above=last[i]==row.y-1 ? run[i] : 0;
+            const int width=1+std::min({x==row.first ? 0 : run[i-1],diagonal,above});
+            diagonal=above;
+            run[i]=width;
+            last[i]=row.y;
+            if (width<minimum || width<size) continue;
+            const Point p{x-(width-1)/2,row.y-(width-1)/2};
+            const auto distance=std::hypot(aim.x-p.x,aim.y-p.y);
+            if (width>size || distance<best) { answer=p; size=width; best=distance; }
+        }
+    }
+    return answer;
+}
+
+namespace
+{
+// The focus of a shelf need not be round. Measure the principal axes
+// of the available intervals. Add the variance of a disk of the requested
+// area so a thin finger cannot dictate the whole shape. Normalising the
+// determinant keeps the same area scale for a slanted or elongated shelf.
+struct ShelfFocus {
+    double xx=0,xy=0,yy=0;
+    Point focus;
+
+    ShelfFocus(std::span<const RegionSpan> room,Point origin,int area) : focus(origin) {
+        double x=0,y=0,count=0;
+        for (const auto& row : room) {
+            const double width=row.past-row.first;
+            const double u=.5*(row.past+row.first-1)-origin.x,v=row.y-origin.y;
+            x+=width*u;
+            y+=width*v;
+            count+=width;
+            xx+=width*(u*u+(width*width-1)/12);
+            xy+=width*u*v;
+            yy+=width*v*v;
+        }
+        const double base=area/(4*std::numbers::pi);
+        xx=(xx-x*x/count)/count+base;
+        xy=(xy-x*y/count)/count;
+        yy=(yy-y*y/count)/count+base;
+        const double scale=-.5*std::numbers::pi/(area*std::sqrt(xx*yy-xy*xy));
+        xx*=scale;
+        xy*=scale;
+        yy*=scale;
+    }
+
+    double operator()(Point p) const {
+        const auto d=p-focus;
+        return yy*d.x*d.x-2*xy*d.x*d.y+xx*d.y*d.y;
+    }
+};
+
 class PlateauRoom {
 public:
     explicit PlateauRoom(std::vector<RegionSpan> spans={}) : rows_(std::move(spans)) {}
@@ -924,7 +1275,7 @@ private:
 
 std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
     Point low,Point high,std::uint32_t seed,std::span<const Contour> parent,int inset,int target,
-    const std::function<bool(Point)>& allowed)
+    const std::function<bool(Point)>& allowed,const LandformPreference& preference,int maximum)
 {
     const Bounds bounds{low.x,low.y,high.x,high.y};
     const std::array source{CurveRegionSource{1,parent}};
@@ -954,7 +1305,7 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
     };
     const NoiseRegion coarse(bounds,2);
     const auto region=coarse.HoldsAnchor(required,usable,domain,target) ? coarse : NoiseRegion(bounds,1);
-    auto shape=region.SelectPlateau(seed,usable,domain,target,required);
+    auto shape=region.SelectPlateau(seed,usable,domain,target,required,preference,maximum);
     auto area=RegionInterior(shape,domain.Extent());
     if (allowed) {
         for (auto& row : area) row=clip(row);
@@ -1000,11 +1351,12 @@ std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uin
     return basin.SelectLandform(seed,depression ? InteriorSide::Left : InteriorSide::Right);
 }
 
-std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,std::uint32_t seed)
+std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,
+    std::uint32_t seed,const std::function<bool(Point)>& allowed,const LandformPreference& preference)
 {
     const int left=center.x-span/2, top=center.y-span/2;
     const NoiseRegion basin({left,top,left+span,top+span});
-    return basin.SelectBasin(boundary,seed,area,openSide);
+    return basin.SelectBasin(boundary,seed,area,openSide,allowed,preference);
 }
 
 std::vector<RegionSpan> UnionRegionSpans(std::vector<RegionSpan> spans)
@@ -1200,7 +1552,7 @@ ReliefCoverage MeasureRelief(const MapDomain& domain,std::span<const RegionGuide
     return result;
 }
 
-std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,std::uint32_t seed,
+std::vector<RegionGuide> PlanDryGuides(HeightField& boundary,int density,std::uint32_t seed,
     int waterArea,std::vector<RegionGuide> regions,const ContactPlanner& contacts)
 {
     if (density < 0 || density > 100) throw std::runtime_error("cliffs must be in the range 0 to 100");
@@ -1248,70 +1600,288 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         bases.push_back({id,std::move(mask)});
         raised+=area;
     }
-    const auto& action=boundary.symmetry;
-    // For an orbit the available support is the intersection of the
-    // inverse images of all free space. Bisectors keep copies apart even
-    // while the representative and its higher tiers are still being drawn.
-    const auto family=[&](const NoiseRegion& region,Bounds bounds,int top,std::uint32_t salt) {
-        const int budget=(target+tolerance-raised)/action.order;
+    // The upper reaches are already inside the starting terraces.
+    // Reserve the entire footprint for separation, but charge the dry
+    // land quota only for what remains above the waterline. New bank
+    // contacts cut ground-level water and leave these reaches intact.
+    if (contacts.waterCoverage) raised-=contacts.waterCoverage().base;
+    auto& action=boundary.symmetry;
+    // A run of supporting ridges follows the districts it serves, even
+    // if the remaining gaps between them have become small. The number
+    // of players need not be the number of faces on this branch.
+    int landscapeOrder=action.order;
+    for (const auto& front : action.fronts)
+        if (front.accessOrder>1) landscapeOrder=std::min(landscapeOrder,front.accessOrder);
+    const auto family=[&](Bounds bounds,int top,std::uint32_t salt) {
+        const int order=landscapeOrder;
+        const int stride=action.order/order;
+        const int budget=(target+tolerance-raised)/order;
         if (budget<MinimumMainPlateauArea) return;
         const Point origin{(bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2};
-        struct Plane { double dx,dy,limit; };
-        std::vector<Plane> sides;
-        for (int k=1;k<action.order;++k) {
-            const auto [x,y]=action.Project(origin.x,origin.y,k);
-            const double dx=x-origin.x,dy=y-origin.y,len=std::hypot(dx,dy);
-            if (len<1) return;
-            sides.push_back({dx/len,dy/len,len*.5-5});
-        }
-        const auto eligible=[&](Bounds cell) {
-            const Point p{cell.left,cell.top};
-            for (const auto& [dx,dy,limit] : sides)
-                if ((p.x-origin.x)*dx+(p.y-origin.y)*dy>limit) return false;
-            for (int k=0;k<action.order;++k) {
-                const auto q=action.Map(p,k);
-                // A main plateau has a required playable upper landing.
-                // Keep support in the common projected interior instead of
-                // letting the last sector lose its whole top to LocalSize.
-                if (!boundary.InsideLocalSize(q,4) || banks.Contains(q) || room.Contains(q) || clearings.Contains(q)) return false;
-            }
-            // The common envelope already accounts for every shore apron.
-            // Applying another random setback in every sector would compound it.
-            return room.Fits(cell,salt^0x67902c4du);
+        const int w=int(std::lround(bounds.Width()*std::sqrt(stride)));
+        const int h=int(std::lround(bounds.Height()*std::sqrt(stride)));
+        // Keep the area of the offered patch separate from its sampling
+        // window. This lets the noise move material beyond any of the four
+        // sides without increasing the total allowance.
+        // Let a clipped patch follow an open slope past the original
+        // window. A full gap budget is useful as search room, never as
+        // a required amount of terrain in a narrow valley.
+        const int side=std::min(spacing,int(std::ceil(std::sqrt(double(budget)))));
+        const int margin=int(std::ceil(NoiseRegion::FadeWidth(std::max(side,std::min(w,h)))));
+        std::vector<Point> centres;
+        for (int k=0;k<order;++k) centres.push_back(action.Map(origin,k*stride));
+        struct Member {
+            std::vector<RegionGuide> layers{{0,0,{}}};
+            std::vector<RegionSpan> footprint;
+            std::vector<RegionSpan> available;
+            Bounds window{};
+            Point nucleus{};
+            std::uint32_t salt;
+            int capacity=0;
         };
-        auto base=region.SelectPlateau(salt,eligible,boundary,0);
-        if (base.size()!=1) return;
-        const int size=areaOf(RegionInterior(base,boundary.Extent()));
-        if (size<MinimumMainPlateauArea || size>budget) return;
-        std::vector<RegionGuide> layers{{0,0,{}}};
-        AppendPlateau(layers,region,std::move(base),top,random);
-        std::vector<RegionGuide> family;
-        std::vector<std::vector<RegionSpan>> keep;
+        std::vector<Member> batch(order);
+        for (int k=0;k<order;++k) {
+            auto& m=batch[k];
+            const auto centre=centres[k];
+            m.salt=CoordinateHash(centre.x,centre.y,salt);
+            const auto delta=action.Map(origin+Point{w,0},k*stride)-centre;
+            const bool swap=std::abs(delta.y)>std::abs(delta.x);
+            m.window=centered(centre,std::max(side,swap ? h : w)+2*margin,
+                std::max(side,swap ? w : h)+2*margin);
+            struct Limit { double x,y,d; };
+            std::vector<Limit> limits;
+            for (int b=0;b<order;++b) if (k!=b) {
+                const auto d=centres[b]-centre;
+                const auto len=std::hypot(d.x,d.y);
+                if (len<=10) return;
+                limits.push_back({d.x/len,d.y/len,len*.5-5});
+            }
+            const auto eligible=[&](Point p) {
+                const auto d=p-centre;
+                for (const auto& q : limits) if (q.x*d.x+q.y*d.y>q.d) return false;
+                return boundary.FitsInteriorShelf(p,0,4) && !clearings.Contains(p)
+                    && !banks.Contains(p) && room.Fits({p.x,p.y,p.x+1,p.y+1},m.salt^0x67902c4du);
+            };
+            const auto box=m.window;
+            for (int y=box.top;y<box.bottom;++y) for (int x=box.left;x<box.right;) {
+                if (!eligible({x,y})) { ++x; continue; }
+                const auto a=x++;
+                while (x<box.right && eligible({x,y})) ++x;
+                m.available.push_back({y,a,x});
+            }
+            // One cramped corner used to shrink every other ridge,
+            // leaving the same deficit to be spent in repeated groups
+            // of tiny knobs. Match access, never the bounding area.
+            m.capacity=std::min(w*h,areaOf(m.available));
+            if (m.capacity<MinimumMainPlateauArea) return;
+            const NoiseRegion region(box);
+            const auto focus=RoomCentre(m.available,centre,region.SupportWidth());
+            if (!focus) return;
+            m.nucleus=*focus;
+        }
+        // The rectangles and bisectors above distribute capacity and
+        // choose good nuclei. They do not prescribe a boundary. Decide
+        // whether the nuclei share ground before drawing any outline.
+        const auto free=[&](Point p,std::uint32_t key) {
+            return boundary.FitsInteriorShelf(p,0,4) && !clearings.Contains(p) &&
+                !banks.Contains(p) && room.Fits({p.x,p.y,p.x+1,p.y+1},key^0x67902c4du);
+        };
+        const auto allowance=[&](const Member& m) {
+            return std::clamp(m.capacity*(100-NoiseRegion::Cutoff(m.salt))/100,
+                MinimumMainPlateauArea,budget);
+        };
+        std::vector<ShelfFocus> attraction;
+        int combined=0;
+        for (auto& m : batch) {
+            const int area=allowance(m);
+            combined+=area;
+            attraction.emplace_back(m.available,m.nucleus,area);
+            // A patch that lies against a sampling window can continue
+            // beyond it. Bound the influence by its area about the
+            // actual nucleus, even when the nominal centre was wet.
+            const int pad=int(std::ceil(2*std::sqrt(area/std::numbers::pi)))+margin;
+            auto& r=m.window;
+            r={std::min(r.left,m.nucleus.x-pad),std::min(r.top,m.nucleus.y-pad),
+                std::max(r.right,m.nucleus.x+pad+1),std::max(r.bottom,m.nucleus.y+pad+1)};
+        }
+        const auto compatible=[&](const Member& a,const Member& b) {
+            const auto d=b.nucleus-a.nucleus;
+            const auto radius=[](int amount) { return std::sqrt(amount/std::numbers::pi); };
+            const auto length=std::hypot(d.x,d.y);
+            if (length>radius(allowance(a))+radius(allowance(b))+MinimumPlateauSection) return false;
+            // Test a full dry section between the two areas. Required
+            // clearings, riverbanks and previous districts are barriers.
+            // No path, connecting cells or native pieces are reserved.
+            const int steps=std::max(1,int(std::ceil(length)));
+            for (int i=0;i<=steps;++i) {
+                const Point p=a.nucleus+Point{int(std::lround(double(d.x)*i/steps)),
+                    int(std::lround(double(d.y)*i/steps))};
+                constexpr int r=MinimumPlateauSection/2;
+                for (int y=-r;y<=r;++y) for (int x=-r;x<=r;++x)
+                    if (!free(p+Point{x,y},salt)) return false;
+            }
+            return true;
+        };
+        bool shared=order>1;
+        for (int k=0;k<order && shared;++k)
+            shared=compatible(batch[k],batch[(k+1)%order]);
+        // A shelf can have several boundaries. Only the outside wall
+        // relates neighbouring districts. A dry hollow created inside
+        // the shelf can be a leaf with at most one way back to it.
+        // Do not give other owners or a reserved clearing that role.
+        const auto oneShelf=[&](std::vector<Contour>& rims,const auto& eligible) {
+            if (std::ranges::count_if(rims,[](const Contour& r) {
+                return TwiceDirectedArea(r.Edges())>0;
+            })!=1) return false;
+            for (const auto& ring : rims) if (TwiceDirectedArea(ring.Edges())<0)
+                for (auto s : RegionInterior({ring},boundary.Extent()))
+                    for (int x=s.first;x<s.past;++x)
+                        if (!eligible({x,s.y,x+1,s.y+1})) return false;
+            // Only absorb specks the common outline rules already discard.
+            std::erase_if(rims,[](const Contour& ring) {
+                return TwiceDirectedArea(ring.Edges())<0 && IsDiscardableClosedLoop(ring);
+            });
+            return true;
+        };
+        const auto hollows=[&](const std::vector<Contour>& rims,int owner) {
+            const int low=action.fronts[owner].low;
+            for (const auto& ring : rims) if (TwiceDirectedArea(ring.Edges())<0) {
+                const auto inside=RoomCentre(MapInterior(boundary,{ring}),origin,1);
+                if (!inside) throw std::logic_error("empty hollow on a planned shelf");
+                const int id=int(action.fronts.size());
+                action.fronts.push_back({*inside,*inside,id,low,1,false,0,1,owner});
+            }
+        };
+        // An enclosed floor belongs to this shelf even where it drops
+        // back to the original level. No later proposal may build in it.
+        const auto reserveShelf=[&](const std::vector<Contour>& rims,const auto& area) {
+            room.Reserve(area);
+            for (const auto& ring : rims) if (TwiceDirectedArea(ring.Edges())<0)
+                room.Reserve(MapInterior(boundary,{ring}));
+        };
+        std::vector<Contour> field;
+        std::vector<RegionSpan> footprint;
         int total=0;
-        for (int k=0;k<action.order;++k) {
-            const auto offset=regions.size()+family.size()-1;
-            for (std::size_t i=1;i<layers.size();++i) {
-                const auto& layer=layers[i];
-                auto rims=action.Images(layer.rims,k);
-                for (const auto& rim : rims)
-                    if (rim.Edges().empty() || !SeparatedExits(boundary,rim,8)) return;
-                if (i==1) {
-                    auto spans=MapInterior(boundary,rims);
-                    const int area=areaOf(spans);
-                    if (area<MinimumMainPlateauArea) return;
-                    for (auto row : spans) {
-                        const Bounds strip{row.first,row.y,row.past,row.y+1};
-                        if (!banks.IsClear(strip) || !room.IsClear(strip) || !clearings.IsClear(strip)) return;
-                    }
-                    total+=area;
-                    keep.push_back(std::move(spans));
-                }
-                family.push_back({layer.parent ? offset+layer.parent : 0,layer.heightDifference,std::move(rims)});
+        if (shared) {
+            std::vector<RegionSpan> anchors;
+            auto domain=batch.front().window;
+            for (const auto& m : batch) {
+                const auto& box=m.window;
+                domain={std::min(domain.left,box.left),std::min(domain.top,box.top),
+                    std::max(domain.right,box.right),std::max(domain.bottom,box.bottom)};
+                const auto q=m.nucleus;
+                constexpr int r=MinimumPlateauSection/2;
+                for (int y=q.y-r;y<=q.y+r;++y) anchors.push_back({y,q.x-r,q.x+r+1});
+            }
+            const auto eligible=[&](Bounds cell) { return free({cell.left,cell.top},salt); };
+            const auto weight=[&](Point p) {
+                double best=std::numeric_limits<double>::lowest();
+                for (const auto& f : attraction) best=std::max(best,f(p));
+                return best;
+            };
+            field=NoiseRegion(domain).SelectPlateau(salt,eligible,boundary,combined,anchors,weight);
+            if (!oneShelf(field,eligible)) return;
+            footprint=MapInterior(boundary,field);
+            total=areaOf(footprint);
+            if (total<order*MinimumMainPlateauArea || total>budget*order) return;
+            for (const auto& m : batch) if (!Covers(footprint,m.nucleus)) return;
+        }
+        // Distinct uplands on a common base may still face each other.
+        // Their usable strip meanders with one shared field. Use the
+        // same signed offset on both sides of every such strip.
+        const ReliefNoise drift{double(spacing),salt};
+        const auto separated=[&](int k,Point p) {
+            const auto q=p-centres[k];
+            for (int j=0;j<order;++j) if (j!=k) {
+                const auto d=centres[j]-centres[k];
+                const double length=std::hypot(d.x,d.y);
+                const double offset=std::min(length*.25,double(margin))*drift(p.x,p.y);
+                if ((q.x*d.x+q.y*d.y)/length>length*.5-5+(k<j ? offset : -offset)) return false;
+            }
+            return true;
+        };
+        std::size_t common=0;
+        for (int k=0;k<order;++k) {
+            auto& m=batch[k];
+            const NoiseRegion region(m.window);
+            const auto p=m.nucleus;
+            const std::array core{RegionSpan{p.y,p.x,p.x+1}};
+            std::mt19937 local(m.salt);
+            if (shared) {
+                // Only upper levels are individual. A cut in this
+                // support cannot become a cliff on the common floor.
+                const auto cap=region.ClipPlateau(field,[&](Bounds cell) {
+                    return separated(k,{cell.left,cell.top});
+                });
+                AppendPlateau(m.layers,region,{},top,local,&cap);
+            } else {
+                const auto eligible=[&](Bounds cell) {
+                    const Point at{cell.left,cell.top};
+                    return free(at,m.salt) && separated(k,at);
+                };
+                auto base=region.SelectPlateau(m.salt,eligible,boundary,allowance(m),core,attraction[k]);
+                if (!oneShelf(base,eligible)) return;
+                m.footprint=MapInterior(boundary,base);
+                const int size=areaOf(m.footprint);
+                if (size<MinimumMainPlateauArea || size>budget) return;
+                total+=size;
+                AppendPlateau(m.layers,region,std::move(base),top,local);
+            }
+            common=k ? std::min(common,m.layers.size()) : m.layers.size();
+            for (std::size_t j=2;j<common;++j) {
+                const auto& first=batch.front().layers[j];
+                auto& next=m.layers[j];
+                // A small secondary patch carries no separate front
+                // until it has room for a stable interior like a base.
+                if (first.parent!=next.parent || first.heightDifference!=next.heightDifference ||
+                    (next.heightDifference<0 ? next.rims.size()!=1 :
+                        !oneShelf(next.rims,[](Bounds) { return true; })) ||
+                    areaOf(MapInterior(boundary,next.rims))<MinimumMainPlateauArea)
+                    common=j;
             }
         }
-        if (total+raised>target+tolerance) return;
-        for (auto& layer : family) regions.push_back(std::move(layer));
-        for (const auto& mask : keep) room.Reserve(mask);
+        // Register each related face with a witness inside its own
+        // boundary. There is no need to infer identity from the nearest
+        // projected centroid after the banks have moved.
+        const std::size_t sharedId=regions.size();
+        const std::size_t first=shared ? 2 : 1;
+        if (shared) {
+            const int face=int(action.fronts.size());
+            const auto inside=RoomCentre(footprint,origin,1);
+            if (!inside) throw std::logic_error("common plateau without a dry interior");
+            action.fronts.push_back({*inside,batch.front().nucleus,face,0,order,true,0,order});
+            hollows(field,face);
+            reserveShelf(field,footprint);
+            regions.push_back({0,4,std::move(field)});
+        }
+        for (std::size_t j=first;j<common;++j) {
+            const int start=int(action.fronts.size());
+            for (int k=0;k<order;++k) {
+                const auto& m=batch[k];
+                const auto& layer=m.layers[j];
+                int z=0;
+                for (auto ancestor=layer.parent;ancestor;ancestor=m.layers[ancestor].parent)
+                    z+=m.layers[ancestor].heightDifference;
+                const auto inside=RoomCentre(MapInterior(boundary,layer.rims),m.nucleus,1);
+                if (!inside) throw std::logic_error("empty plateau in a planned family");
+                action.fronts.push_back({*inside,*inside,start+(k+1)%order,
+                    std::min(z,z+layer.heightDifference),0,layer.heightDifference>0,0,order==action.order ? 0 : order});
+            }
+            for (int k=0;k<order;++k) {
+                const auto& layer=batch[k].layers[j];
+                if (layer.heightDifference>0) hollows(layer.rims,start+k);
+            }
+        }
+        for (auto& m : batch) {
+            if (!shared) reserveShelf(m.layers[1].rims,m.footprint);
+            const auto offset=regions.size()-first;
+            for (std::size_t j=first;j<common;++j) {
+                auto& layer=m.layers[j];
+                if (shared && layer.parent==1) layer.parent=sharedId;
+                else if (layer.parent) layer.parent+=offset;
+                regions.push_back(std::move(layer));
+            }
+        }
         raised+=total;
         merged.resize(regions.size());
     };
@@ -1321,7 +1891,7 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         // large massifs, pits, merging candidates and multi-tier plateaus.
         const auto shapeSeed=random();
         if (action.Enabled()) {
-            family(region,bounds,top,shapeSeed);
+            family(bounds,top,shapeSeed);
             return;
         }
         auto plateau=region.SelectPlateau(shapeSeed,[&](Bounds cell) {
@@ -1434,8 +2004,8 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
             const double angle=2*std::numbers::pi*random()/std::mt19937::max();
             const int radius=scale/3;
             const Point at{center+int(radius*std::cos(angle)),center+int(radius*std::sin(angle))};
-            const int size=std::min(span,int(std::sqrt(1.6*target/action.order)));
-            massif=centered(at,size,size-3);
+            const int size=std::min(span,int(std::sqrt(double(std::max(0,target-raised))/action.order)));
+            massif=centered(at,std::max(1,size),std::max(1,size-3));
         }
         place(massif,density>=70 ? 12 : 8,false,largeMassif ? target-tolerance/2 : 0);
     }
@@ -1448,8 +2018,8 @@ std::vector<RegionGuide> PlanDryGuides(const HeightField& boundary,int density,s
         if (!ReliefCoverage::UsesWeightedTarget(density)) return raised && raised>=initialTarget-tolerance;
         if (measured==raised) return satisfied;
         measured=raised;
-        const int wet=contacts.waterArea ? contacts.waterArea() : waterArea;
-        const int deficit=MeasureRelief(boundary,regions,wet).Deficit(density);
+        const auto wet=contacts.waterCoverage ? contacts.waterCoverage() : WaterCoverage{waterArea};
+        const int deficit=MeasureRelief(boundary,regions,wet.area).Dry(wet).Deficit(density);
         satisfied=!deficit;
         target=std::max(initialTarget,raised+deficit);
         return satisfied;

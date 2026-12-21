@@ -400,6 +400,9 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None, *, terrain=No
         require(check_ramp_water(directory) == {at for at, r in owners.items() if r['structure'] == 'ramp'},
                 f'{directory}: ramp footprint changed after confirmation')
     path_frames(directory, owners, paved)
+    # A pier mounts on an already filled water region. Keep the
+    # perimeter owners separate from the subsequent elevated stamp.
+    fill_owners = owners.copy()
     supports = pier_frames(directory, owners, paved, bridge_tiles)
     ordinary = paved.keys() - owners.keys()
     check_stages(directory, owners, paved)
@@ -440,8 +443,8 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None, *, terrain=No
     for contour, (closed, _, edges) in actual.items():
         require(follows_path(list(map(edge_vertices, edges)), closed),
                 f'{directory}: actual contour {contour} has a broken path')
-    native, perimeter = native_faces(directory / 'native-fill-boundaries.tsv', owners)
-    require(native.keys() <= ordinary and all(contour in actual for contour, _ in native.values()),
+    native, perimeter = native_faces(directory / 'native-fill-boundaries.tsv', fill_owners)
+    require(native.keys() <= paved.keys() - fill_owners.keys() and all(contour in actual for contour, _ in native.values()),
             f'{directory}: a native region is outside ordinary terrain')
 
     height_sides = {owner: (level, level + steps.get(owner, 4)) for owner, (_, level, _) in actual.items()}
@@ -483,7 +486,7 @@ def verify_boundary_fill(directory, water_tile, bridge_tiles=None, *, terrain=No
     if shores:
         checks.append(('water', {owner: (region, 0) for owner, region in shores.items()}, planned_water, filled_water))
     changed = Counter()
-    coordinates = sorted(ordinary)
+    coordinates = sorted(ordinary | {p for p, _ in supports})
     for material, sides, before, after in checks:
         measured = actual.copy()
         seam_path = directory / 'junction-seams.tsv'

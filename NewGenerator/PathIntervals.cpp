@@ -109,7 +109,8 @@ namespace
 // An interval ends at the next material or level change on this
 // guide. A change between two land levels requests a grade.
 PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersection> hits,
-    BoundarySurfaceCell start,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction)
+    BoundarySurfaceCell start,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction,
+    const std::set<Point>* scheduled)
 {
     const int size=int(path.Guide().size());
     const auto road=[](BoundarySurfaceCell p) -> PathRun {
@@ -172,8 +173,9 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
             (path.Profile().family==BoundaryFamily::Highway || length+1<=BridgeSpan::MaximumWoodRows);
         // Without permission to create relay land a preferred bridge has
         // only the existing banks. Leave an oversize dry valley at grade.
+        const auto prefer=scheduled ? scheduled->contains(a.from) : PreferBridge(interval,seed);
         if (!NeedsElevatedSpan(path,interval) &&
-            (!straight || (!single && !path.AllowsSupport()) || !PreferBridge(interval,seed))) continue;
+            (!straight || (!single && !path.AllowsSupport()) || !prefer)) continue;
         const CurveCut cut{int(a.station)-1,int(b.station)};
         if (BridgeSpan::OverWater(terrain,path.Guide(),cut) && (!single || hasJunction(cut))) continue;
         result.Set(cut,{PathRun::HighBridge,a.fromLevel});
@@ -364,7 +366,9 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
                 return (i==line.source_ || j==line.source_) && std::ranges::find(reach,contact.second.at)!=reach.end();
             });
         };
-        line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction);
+        const auto route=returns_.find(line.source_);
+        line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction,
+            route==returns_.end() ? nullptr : &route->second.decks);
         if (line.AllowsSupport()) for (int side : {0,1}) if (line.Ends()[side].fixed) {
             const int station=side ? int(guide.size())-1 : 0;
             line.intervals_.Anchor({station,station},{PathRun::Land,line.EndLevel(side)});

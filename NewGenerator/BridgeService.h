@@ -20,6 +20,8 @@ struct RepairEnd {
 struct ServiceSpace {
     std::vector<bool> reserved;
     std::set<Point> obstacles;
+    // Existing approach endpoints can be graded or paved, but not blocked.
+    std::set<int> floorGoals;
 };
 
 struct ServiceSite {
@@ -41,7 +43,8 @@ public:
     BridgeService(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
         std::span<const BridgeSpan> spans,const ServiceSpace& space,const std::filesystem::path& log={});
     std::vector<RepairHut> AllocateRepairHuts(const PathBridges& bridges,std::span<const int> walkable,
-        std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed=0);
+        std::span<const RampPlacement> ramps,const std::filesystem::path& directory,std::uint32_t seed=0,
+        std::span<const ShelfTransfer> transfers={});
     void VerifyRepairHuts(std::span<const Point> buildings,std::span<const RepairHut> expected,
         const std::filesystem::path& directory);
     std::span<const RepairEnd> Ends() const { return ends_; }

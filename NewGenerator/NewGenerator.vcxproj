@@ -51,6 +51,7 @@
     <ClCompile Include="Technology.cpp" />
     <ClCompile Include="IslandPlan.cpp" />
     <ClCompile Include="StartPlan.cpp" />
+    <ClCompile Include="RegionalPlan.cpp" />
     <ClCompile Include="Symmetry.cpp" />
     <ClCompile Include="IslandSpace.cpp" />
     <ClCompile Include="BankLinks.cpp" />
@@ -82,6 +83,7 @@
     <ClCompile Include="CurveArrangement.cpp" />
     <ClCompile Include="MapCurves.cpp" />
     <ClCompile Include="RampPlan.cpp" />
+    <ClCompile Include="PassageOrder.cpp" />
     <ClCompile Include="GroundBridge.cpp" />
     <ClCompile Include="ElevatedBridge.cpp" />
     <ClCompile Include="BridgeService.cpp" />
@@ -106,6 +108,7 @@
     <ClInclude Include="TerrainRules\Footprint.h" />
     <ClInclude Include="Gameplay.h" />
     <ClInclude Include="StartPlan.h" />
+    <ClInclude Include="RegionalPlan.h" />
     <ClInclude Include="GameplaySymmetry.h" />
     <ClInclude Include="BankLinks.h" />
     <ClInclude Include="JunctionPlan.h" />
@@ -123,6 +126,8 @@
     <ClInclude Include="FixedSpaceProjection.h" />
     <ClInclude Include="ContourHistory.h" />
     <ClInclude Include="RampPlan.h" />
+    <ClInclude Include="PassageOrder.h" />
+    <ClInclude Include="PassageBenefit.h" />
     <ClInclude Include="GroundBridge.h" />
     <ClInclude Include="ElevatedBridge.h" />
     <ClInclude Include="BridgeService.h" />
