@@ -1455,7 +1455,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (settings.hills) {
         stage="grade-surface";
         if (snapshots) SaveMapState(settings.stages/"before-hills.state",ground,mapCells);
-        if (!paving.transfers.empty()) {
+        if (!paving.transfers.empty() || !terraceFloor.empty()) {
             world.preGradeFloor.reserve(mapCells.size());
             for (const auto& c : mapCells)
                 world.preGradeFloor.push_back(c.slope ? MapDomain::Outside : int(c.elevation));

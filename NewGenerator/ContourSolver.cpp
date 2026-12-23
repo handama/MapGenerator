@@ -1863,6 +1863,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         int lostBend=0;
         bool closesPassage=false;
         Cost pressure=0;
+        Cost recovery=0;
     };
     // A completed arc can separate two banks without colliding with a
     // single tile. Prefer a different footprint at that cut. Keep every
@@ -1934,16 +1935,30 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     const double bendWeight=profile_ && wave.strength && span && !edit.open.entry && !edit.open.exit
         ? wave.At(guide[span/2].at)/100. : 0.;
     bool preferStyle=false,enforceRate=false,preferRemaining=false;
+    // The connector travels in half-cell units. Only price its present
+    // offset: a detour that returns to the guide has paid for its length.
+    const auto measureRecovery=[&](Prefix& p) {
+        const auto v=InterfacePoint(p.step.next);
+        int back=guide.empty() ? 0 : std::numeric_limits<int>::max();
+        int remaining=std::numeric_limits<int>::max();
+        for (const auto& g : guide)
+            back=std::min(back,distance(v,g.at+(g.normal ? g.Peer() : g.at)));
+        for (auto end : exits) remaining=std::min(remaining,distance(v,InterfacePoint(end)));
+        p.recovery=Cost(p.travel)+(p.terminal ? 0 : remaining)+2*back;
+    };
     std::set<std::tuple<Vertex,Cost,int,int>> alternatives;
     const auto worse=[&](const Priority& a,const Priority& b) {
         if (edit.finalOpening && std::get<0>(a)/unit!=std::get<0>(b)/unit)
             return std::get<0>(a)/unit>std::get<0>(b)/unit;
         if (!passageCuts.empty()) {
-            const auto blocked=[&](const Priority& key) { return labels[std::get<4>(key)].closesPassage; };
-            if (blocked(a)!=blocked(b)) return blocked(a);
-            const auto cost=[&](const Priority& key) {
+            // Once passage cuts are known, follow the guide except where it
+            // forces a crossing. Price physical detour travel, diminishing contact
+            // pressure and current (not historical) guide deviation so a bypass
+            // can return to the curve instead of cutting the passage.
+            const auto cost=[&](const Priority& key) -> Cost {
                 const auto& p=labels[std::get<4>(key)];
-                return std::get<0>(key)+contactWeight*p.pressure+12*p.drift;
+                const Cost spread=std::get<0>(key)-p.distance-std::get<2>(key);
+                return p.recovery+spread+Cost(std::sqrt(double(p.pressure)*contactWeight))+(p.closesPassage ? contactWeight : 0);
             };
             if (cost(a)!=cost(b)) return cost(a)>cost(b);
         }
@@ -2056,6 +2071,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 node.winding=winding;
                 node.travel=prefix->travel+distance({},step.displacement);
                 if (!passageCuts.empty()) {
+                    measureRecovery(node);
                     updatePressure(node);
                     node.closesPassage=prefix->closesPassage || std::ranges::any_of(passageCuts,
                         [&](const auto& cut){ return closes(node,cut); });
@@ -2204,8 +2220,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         // a lower bound increases, re-order before extending this prefix.
         const Vertex vertex{next,bool(prefix.winding%2)};
         const auto spread=done || !prefix.parent ? 0 : expanded[vertex];
-        const auto limit=choices.empty() ? std::numeric_limits<Cost>::max() :
-            std::max(total,std::get<0>(choices.front()))-prefix.distance;
+        const auto limit=passageCuts.empty()
+            ? (choices.empty() ? std::numeric_limits<Cost>::max() : std::max(total,std::get<0>(choices.front()))-prefix.distance)
+            : std::max<Cost>(Cost(0),total-prefix.distance);
         if (!done && enclosed.contains(vertex)) continue;
         const bool settled=done || advance(vertex,limit);
         if (!settled && enclosed.contains(vertex)) continue;
@@ -2242,11 +2259,17 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 return selection;
             }
             int lastContact=0;
-            if (edit.passageCut && !edit.passageCut->empty() && !prefix.closesPassage
-                && closes(prefix,*edit.passageCut,&lastContact)) {
+            if (edit.passageCut) {
+                auto& cut=*edit.passageCut;
+                std::ranges::sort(cut);
+                cut.erase(std::unique(cut.begin(),cut.end()),cut.end());
+            }
+            if (edit.passageCut && !edit.passageCut->empty() && closes(prefix,*edit.passageCut,&lastContact)
+                && !std::ranges::any_of(passageCuts,[&](const auto& known) { return known==*edit.passageCut; })) {
                 entryCutsOnly&=lastContact<prefix.travel;
                 passageCuts.push_back(std::move(*edit.passageCut));
                 for (auto at : passageCuts.back()) ++demand[at];
+                if (passageCuts.size()==1) for (auto& p : labels) measureRecovery(p);
                 for (auto& p : labels) if (p.parent) {
                     updatePressure(p);
                     p.closesPassage|=p.parent->closesPassage || closes(p,passageCuts.back());
@@ -4647,6 +4670,28 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
         auto lockedForWave=protection;
         lockedForWave.resize(approaches.size());
         for (std::size_t cell=0; cell<approaches.size(); ++cell) if (approaches[cell]) lockedForWave[cell]=true;
+        // Removing the line's own halo also removes the opposite wall of
+        // a returning arm. Preserve the shared cross section where two
+        // distant stations approach within the width of both shoulders.
+        // This mask limits wave edits only. Native search sees no mask.
+        const auto& edges=contour.Edges();
+        std::map<RimEdge,int> stations;
+        for (int i=0;i<int(edges.size());++i) stations.emplace(edges[i],i);
+        for (const auto& [e,i]:stations) {
+            const auto n=Direction[e.outward];
+            auto p=e.Low();
+            for (int width=1;width<=2*nativeApproach;++width) {
+                p=p+n;
+                const auto other=stations.find({p,e.outward^2});
+                if (other==stations.end()) continue;
+                int apart=std::abs(other->second-i);
+                if (contour.closed) apart=std::min(apart,int(edges.size())-apart);
+                if (apart>2*(width+nativeApproach))
+                    for (auto q=e.Low();q!=p;q=q+n)
+                        if (surface.Contains(q)) lockedForWave[surface.Index(q)]=true;
+                break;
+            }
+        }
         TerrainCurve curve(id,contour,ProfileFor(contour),styles[id],rules.WaterTile());
         appliedWave.push_back(curve.PrepareCourse(surface,lockedForWave,&wet,
             Variation(contour.Edges().front().high,seed),walking,{fixed.crossings,actual}));

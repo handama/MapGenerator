@@ -709,6 +709,10 @@ std::vector<int> Lowest(const LocalWalkGraph::Regions& components,std::span<cons
 std::size_t RaisedMainland(const MapDomain& map,const StartPlan& layout,const LocalWalkGraph::Regions& regions,
     std::size_t main,std::span<const int> low,int bottom,std::span<const StartPlot> starts={})
 {
+    // At low connectivity no banks are mandated. An inhabited majority
+    // plateau can still be the mainland, with only offshore flats below.
+    if (!main && !layout.slots.empty() && !layout.slots.front().island)
+        main=regions.label[map.Index(starts.empty() ? layout.slots.front().target : starts.front().at)];
     if (!main || low[main]<bottom+4) return 0;
     for (std::size_t a=0;a<layout.slots.size();++a) {
         const auto& slot=layout.slots[a];
@@ -772,10 +776,6 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         sources.push_back({int(sources.size()+1),island.rims});
     const CurveRegionValues origin(domain.Extent(),sources);
     const auto homes=HomeFloors(domain,layout,cells,paving.wet);
-    const auto belongs=[&](const StartPlan::Slot& slot,Point p) {
-        if (slot.island) return origin[domain.Index(p)]==slot.island;
-        return slot.preferredLevel<0 || homes[domain.Index(p)]==homes[domain.Index(slot.target)];
-    };
     auto walk=Walking();
     const auto regions=walk.Components();
     const auto lowest=Lowest(regions,walkable);
@@ -810,6 +810,10 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         }
     });
     baseFloor=bottom;
+    const auto belongs=[&](const StartPlan::Slot& slot,Point p) {
+        if (slot.island) return origin[domain.Index(p)]==slot.island;
+        return slot.preferredLevel<0 || homes[domain.Index(p)]==homes[domain.Index(slot.target)];
+    };
     const auto mainland=RaisedMainland(domain,layout,regions,main,lowest,bottom);
     const auto level=[&](Point p) { return domain.Contains(p) ? floor[domain.Index(p)] : -1; };
     std::vector<int> room,nearby(cells.size());
@@ -936,6 +940,12 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                         (group==groups[formation.Slot(0,b)] && ids[k]!=ids[b])) valid=false;
                 }
             }
+            if (!valid) continue;
+            // Rotating the players must preserve their reachability relation,
+            // including slots for which the layout requires no particular group.
+            const auto component=[&](int k) { return regions.label[domain.Index(seats[k%formation.order])]; };
+            for (int k=0;k<formation.order;++k) for (int j=0;j<k;++j)
+                if ((component(k)==component(j))!=(component(k+1)==component(j+1))) valid=false;
             if (!valid) continue;
             auto& sites=combinations[ids];
             for (int m=0;m<formation.members;++m) {
@@ -1076,6 +1086,11 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto i=domain.Index(p);
                 const int id=static_cast<int>(regions.label[i]);
                 if (!belongs(slot,p) || (assignment[a] && id!=assignment[a])) return;
+                for (int j=0;j<m;++j) for (int b=0;b<formation.order;++b) {
+                    const int next=(k+1)%formation.order;
+                    if ((id==bases[formation.Slot(j,b)].region)!=
+                        (int(regions.label[domain.Index(seats[next])])==bases[formation.Slot(j,(b+1)%formation.order)].region)) return;
+                }
                 onLevel&=slot.preferredLevel<0 || floor[i]==slot.preferredLevel;
                 int onShelf=used[piece[i]];
                 const auto separateFrom=[&](Point other) {

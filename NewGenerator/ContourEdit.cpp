@@ -1956,8 +1956,8 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return false;
             };
             constexpr std::array broadWidths{18,14,22,10}, broadDepths{5,6,4,3};
-            constexpr std::array shortWidths{10,8,12};
-            constexpr std::array shortDepths{3,4,2,1};
+            constexpr std::array shortWidths{10,8,12,16,20};
+            constexpr std::array shortDepths{3,4,2,5,1,6};
             const auto widths=broad ? std::span<const int>(broadWidths) : std::span<const int>(shortWidths);
             const auto depths=broad ? std::span<const int>(broadDepths) : std::span<const int>(shortDepths);
             // A constrained reach may already bend at its midpoint.
@@ -1975,7 +1975,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return depth;
             };
             const bool pinched=depthLimit(center,n)+depthLimit(center,Point{}-n)<2*depths.front();
-            const int spread=pinched ? std::max(8,(last-first)/4) : 8;
+            const int spread=std::max(8,(last-first)/4);
             std::array stations{center,center-4,center+4,center-spread,center+spread};
             if (pinched && broad) {
                 // Prefer spans with room for the nominal offset. A single
@@ -2070,21 +2070,13 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
     // room on the other side for the next contour. Measure from both
     // sides of the *current* edges. Existing close joins remain editable
     // towards free space. No particular walking route is reserved.
-    if (!MeasureMacroReaches(contour,true).empty()) {
+    if (!MeasureMacroReaches(contour).empty()) {
         // Clearance belongs to the incident face. A square halo
         // projected straight through a second rim also blocks a legal
         // retreat on the far side of that rim.
         const auto protect=[&](const Contour& other) {
             if (&other==&contour) return;
-            // A through ledge between successive walls needs a full
-            // landing on both sides. Do not consume it in a style edit.
-            const auto& outer=other.low>contour.low ? other : contour;
-            const auto& inner=other.low>contour.low ? contour : other;
-            const bool through=outer.low-inner.low==outer.heightStep &&
-                outer.heightStep>0 && inner.heightStep>0 && outer.closed && inner.closed &&
-                TwiceDirectedArea(outer.Edges())<0 && TwiceDirectedArea(inner.Edges())<0 &&
-                Covers(std::span(&outer,1),inner.Edges().front().Low());
-            const int reach=through ? MinimumPlateauSection+2*CliffPortApproach : CliffPortApproach-1;
+            const int reach=CliffPortApproach-1;
             for (const auto e : other.Edges()) for (auto p : {e.high,e.Low()}) {
                 const auto z=ground.Level(p);
                 for (int dy=-reach;dy<=reach;++dy) for (int dx=-reach;dx<=reach;++dx) {
@@ -2105,7 +2097,7 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
         fixed.insert(edge);
         for (auto p : {edge.high,edge.Low()}) if (ground.Contains(p)) locked[ground.Index(p)]=true;
     }
-    ContourEditor(ground,contour,locked).ShapeMacroGuide(seed,{},true);
+    ContourEditor(ground,contour,locked).ShapeMacroGuide(seed);
     const auto shape=[&](Contour& arc) -> std::optional<GuideMacroFault> {
         const auto reaches=MeasureMacroReaches(arc);
         if (reaches.empty()) return {};
@@ -3544,7 +3536,7 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
 {
     constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
     struct Contact { RimEdge before,after; };
-    using Corridor=std::tuple<std::size_t,std::size_t,int,int,int,int>;
+    using Corridor=std::tuple<std::size_t,std::size_t,int,int,int,int,int,int>;
     std::map<RimEdge,std::size_t> faces;
     std::map<Corridor,std::vector<Contact>> corridors;
     for (std::size_t id=0; id<contours.size(); ++id) {
@@ -3563,25 +3555,39 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
         const auto& first=contours[owner];
         const auto& firstProfile=ProfileFor(first);
         const int line=edge.high.x*normal.x+edge.high.y*normal.y;
-        const auto addContact=[&](RimEdge peer,int side,int otherSide) {
+        const auto addContact=[&](RimEdge peer,int side,int otherSide,int kind=0,int probe=0) {
             const auto target=faces.find(peer);
-            if (target==faces.end() || (target->second==owner && side!=right)) return;
+            if (target==faces.end() || (target->second==owner && side!=right && kind!=2)) return;
             if (side==otherSide && std::pair{target->second,peer}<std::pair{owner,edge}) return;
             const auto& second=contours[target->second];
             const auto& secondProfile=ProfileFor(second);
             // The shared strip belongs to the same surface even
             // when the two boundaries describe different transitions.
             if (firstProfile.SurfaceForSide(first,side)!=secondProfile.SurfaceForSide(second,otherSide)) return;
-            corridors[{owner,target->second,edge.outward,line,side,otherSide}].push_back({edge,peer});
+            corridors[{owner,target->second,edge.outward,line,side,otherSide,kind,probe}].push_back({edge,peer});
         };
         // Two opposite sockets sharing their own station cannot both
         // be occupied, even on the returning arm of a single curve.
         addContact({edge.high,edge.outward^2},right,right);
         addContact({edge.high+normal+normal,edge.outward^2},left,left);
         addContact({edge.high+normal,edge.outward},left,right);
+        // Two parallel faces on the same level strip two cells apart
+        // still leave too little room for both native frames. Probe the
+        // far face of that strip and widen it to full approach clearance.
+        addContact({edge.high+normal+normal,edge.outward},left,right,1);
+        // Facing low-side strips of two to five rows (lattice separation
+        // two to five, so peer.high is three to six normal steps from
+        // edge.high) still overlap both banks' native shore bands. Unlike
+        // single-cell shared strips, both facing banks may belong to the
+        // same returning hairpin of one curve.
+        for (int probe=3; probe<=6; ++probe) {
+            auto targetHigh=edge.high;
+            for (int step=0; step<probe; ++step) targetHigh=targetHigh+normal;
+            addContact({targetHigh,edge.outward^2},left,left,2,probe);
+        }
     }
     for (auto& [key,contacts] : corridors) {
-        const auto [firstOwner,secondOwner,outward,line,firstSide,secondSide]=key;
+        const auto [firstOwner,secondOwner,outward,line,firstSide,secondSide,kind,probe]=key;
         constexpr std::size_t minimumLength=2;
         if (contacts.size()<minimumLength) continue;
         const auto station=[](const Contact& contact) { return contact.before.high; };
@@ -3595,13 +3601,116 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
             }
             if (past-first<minimumLength) continue;
             const auto section=std::span(contacts).subspan(first,past-first);
-            if (std::ranges::any_of(section,[&](const Contact& contact) {
+            if (kind!=1 && std::ranges::any_of(section,[&](const Contact& contact) {
                 return nearMouth(contours[firstOwner],contact.before.high)
                     || nearMouth(contours[secondOwner],contact.after.high);
             })) continue;
+            if (kind==2) {
+                // Widen the low-side channel from either bank until the two
+                // native frame bands have room, or neither bank can move.
+                const auto normal=Direction[outward];
+                const auto project=[&](const RimEdge& e) { return e.Start().x*normal.x+e.Start().y*normal.y; };
+                const auto findEdge=[](const Contour& rim,Point near,int expectedOutward) -> const RimEdge* {
+                    const RimEdge* best=nullptr;
+                    int bestD=std::numeric_limits<int>::max();
+                    for (const auto& e : rim.Edges()) {
+                        if (e.outward!=expectedOutward) continue;
+                        const int d=std::abs(e.high.x-near.x)+std::abs(e.high.y-near.y);
+                        if (d<bestD) { bestD=d; best=&e; }
+                    }
+                    return bestD<=CliffPortApproach ? best : nullptr;
+                };
+                auto measureWidth=[&]() {
+                    int minimum=std::numeric_limits<int>::max();
+                    for (const auto& contact : section) {
+                        const auto* fe=findEdge(contours[firstOwner],contact.before.high,outward);
+                        const auto* se=findEdge(contours[secondOwner],contact.after.high,outward^2);
+                        if (!fe || !se) return 0;
+                        minimum=std::min(minimum,project(*se)-project(*fe));
+                    }
+                    return minimum;
+                };
+                for (int round=0; round<2*CliffPortApproach; ++round) {
+                    const int before=measureWidth();
+                    if (before>=2*CliffPortApproach) break;
+                    bool moved=false;
+                    for (bool moveLater : {true,false}) {
+                        auto& contour=contours[moveLater ? secondOwner : firstOwner];
+                        const int expectedOutward=moveLater ? outward^2 : outward;
+                        const auto& anchorRim=contours[moveLater ? firstOwner : secondOwner];
+                        const int anchorOutward=moveLater ? outward : outward^2;
+                        std::vector<Point> requested;
+                        bool ready=true;
+                        for (const auto& contact : section) {
+                            const auto* me=findEdge(contour,moveLater ? contact.after.high : contact.before.high,expectedOutward);
+                            const auto* fe=findEdge(anchorRim,moveLater ? contact.before.high : contact.after.high,anchorOutward);
+                            if (!me || !fe || nearMouth(contour,me->high)) { ready=false; break; }
+                            const auto at=me->high;
+                            if (!ground.Contains(at) || protectedCells[ground.Index(at)]) { ready=false; break; }
+                            requested.push_back(at);
+                        }
+                        if (!ready) continue;
+                        if (ContourEditor(ground,contour,protectedCells,&wet,walking,crossings).MakeRoom({requested,left},CliffPortApproach))
+                            moved=true;
+                    }
+                    if (!moved) break;
+                    const int after=measureWidth();
+                    if (after>=2*CliffPortApproach || after<=before) break;
+                }
+                continue;
+            }
             for (bool moveLater : {true,false}) {
+                if (kind==1) {
+                    // Only the curve that moves must keep its own socket fan clear.
+                    const auto& mover=contours[moveLater ? secondOwner : firstOwner];
+                    if (std::ranges::any_of(section,[&](const Contact& contact) {
+                            return nearMouth(mover,moveLater ? contact.after.high : contact.before.high);
+                        })) continue;
+                }
                 auto& contour=contours[moveLater ? secondOwner : firstOwner];
                 const int side=moveLater ? secondSide : firstSide;
+                if (kind==1) {
+                    // One MakeRoom exchange only claims the adjoining rank of the
+                    // facing floor. Repeat on the moved positions until the shared
+                    // strip holds full approach clearance or cannot move further.
+                    const auto& fixedRim=contours[moveLater ? firstOwner : secondOwner];
+                    const auto normal=Direction[outward];
+                    bool movedAny=false;
+                    for (int iter=0; iter<4; ++iter) {
+                        std::vector<Point> requested,highs,fixedHighs;
+                        bool ready=true;
+                        const auto nearest=[](const std::vector<RimEdge>& edges,Point p) {
+                            const RimEdge* best=nullptr;
+                            int bestD=std::numeric_limits<int>::max();
+                            for (const auto& e : edges) {
+                                const int d=std::abs(e.high.x-p.x)+std::abs(e.high.y-p.y);
+                                if (d<bestD) { bestD=d; best=&e; }
+                            }
+                            return best;
+                        };
+                        for (const auto& contact : section) {
+                            const auto* me=nearest(contour.Edges(),moveLater ? contact.after.high : contact.before.high);
+                            const auto* fe=nearest(fixedRim.Edges(),moveLater ? contact.before.high : contact.after.high);
+                            if (!me || !fe) { ready=false; break; }
+                            const auto moved=side==left ? me->high : me->Low();
+                            if (!ground.Contains(moved) || protectedCells[ground.Index(moved)]) { ready=false; break; }
+                            requested.push_back(moved);
+                            highs.push_back(me->high);
+                            fixedHighs.push_back(fe->high);
+                        }
+                        if (!ready || requested.size()!=section.size()) break;
+                        bool wide=true;
+                        for (std::size_t k=0;k<highs.size();++k) {
+                            const int gap=std::abs((fixedHighs[k].x-highs[k].x)*normal.x+(fixedHighs[k].y-highs[k].y)*normal.y);
+                            if (gap<CliffPortApproach+1) { wide=false; break; }
+                        }
+                        if (wide) break;
+                        if (!ContourEditor(ground,contour,protectedCells,&wet,walking,crossings).MakeRoom({requested,side},CliffPortApproach)) break;
+                        movedAny=true;
+                    }
+                    if (movedAny) break;
+                    continue;
+                }
                 std::vector<Point> requested;
                 for (const auto& contact : section) {
                     const auto [before,after]=contact;

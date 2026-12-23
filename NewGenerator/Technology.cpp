@@ -515,6 +515,12 @@ bool PlayableMap::KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> r
     if (std::ranges::any_of(removed,[&](Point p){return space.floorGoals.contains(graph.Index(p));})) return false;
     std::set<int> evidence;
     if (dependency) evidence=space.floorGoals;
+    for (int level=4;level<4*domain.symmetry.descentLevels;level+=4) {
+        if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
+        std::vector<int> trace;
+        if (!graph.TerraceCircuit(level,trace,preGradeFloor,blocked)) return false;
+        if (dependency) evidence.insert(trace.begin(),trace.end());
+    }
     for (const auto& t : paving.transfers) {
         if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
         std::vector<int> trace;

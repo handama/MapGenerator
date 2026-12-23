@@ -34,7 +34,24 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             if (first<=hi) floor.push_back({y,first,hi+1});
         }
         const int minimum=map.MainlandArea();
-        for (auto& part : RegionComponents(floor)) if (RegionArea(map,part)>=minimum) {
+        std::vector<Rows> objectives;
+        for (const auto& island : water.islands)
+            objectives.push_back(RegionInterior({island.rim},map.Extent()));
+        for (auto& part : RegionComponents(floor)) {
+            const int area=RegionArea(map,part);
+            if (area<minimum) continue;
+            // A registered lake objective is an isolated goal, not a shore
+            // that must join the mainland. When it exceeds MainlandArea it
+            // still sits beyond bridge reach and must not demand a crossing.
+            const bool objective=std::ranges::any_of(objectives,[&](const Rows& spans) {
+                int shared=0;
+                for (auto row : part) for (auto other : spans) if (row.y==other.y) {
+                    const int lo=std::max(row.first,other.first),hi=std::min(row.past,other.past);
+                    if (hi>lo) shared+=hi-lo;
+                }
+                return 2*shared>=area;
+            });
+            if (objective) continue;
             network.land.push_back(std::move(part));
             network.group.push_back(1);
         }
@@ -492,7 +509,27 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                 }
             }
         }
-        for (auto i : sites) {
+        // Projected decks share limited space on the central bank. Discard
+        // a seat if any other role has no compatible mate left. Propagate
+        // those removals before ranking, independently of enumeration order.
+        std::map<Edge,std::vector<std::size_t>> domains;
+        if (conflict && !action.Exact()) {
+            for (int k : turns) {
+                auto role=key(peer(edge.first,k),peer(edge.second,k));
+                if (auto it=catalogue.find(role);it!=catalogue.end()) domains.emplace(role,it->second);
+            }
+            bool changed=true;
+            while (changed) {
+                changed=false;
+                for (auto& [role,options] : domains)
+                    changed|=std::erase_if(options,[&](auto j) {
+                        for (const auto& [other,seats] : domains) if (other!=role &&
+                            std::ranges::none_of(seats,[&](auto t){return !overlap(j,t);})) return true;
+                        return false;
+                    })!=0;
+            }
+        }
+        for (auto i : domains.empty() ? sites : domains.at(edge)) {
             const auto& s=choices[i];
             Group group;
             group.alternative=s.elevated;
@@ -525,10 +562,18 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                     if (choices[j].to!=u || s.elevated!=choices[j].elevated || overlap(i,j)) break;
                     group.alternative=true;
                 } else if (pair!=edge) {
-                    auto candidates=list->second;
+                    auto candidates=domains.empty() ? list->second : domains.at(pair);
                     std::ranges::sort(candidates,{},rank);
                     const auto found=std::ranges::find_if(candidates,[&](auto index) {
-                        return std::ranges::none_of(group.sites,[&](auto p){return overlap(p,index);});
+                        if (std::ranges::any_of(group.sites,[&](auto p){return overlap(p,index);})) return false;
+                        for (int pos=placed+1;!domains.empty() && pos<action.order;++pos) {
+                            const auto role=key(peer(s.from,turns[pos]),peer(s.to,turns[pos]));
+                            if (role==edge || role==pair) continue;
+                            if (!domains.contains(role) || std::ranges::none_of(domains.at(role),[&](auto t) {
+                                return !overlap(index,t) && std::ranges::none_of(group.sites,[&](auto p){return overlap(p,t);});
+                            })) return false;
+                        }
+                        return true;
                     });
                     if (found==candidates.end()) break;
                     j=*found;

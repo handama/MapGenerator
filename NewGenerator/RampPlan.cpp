@@ -102,7 +102,7 @@ LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& lan
         const Point at{x,y};
         const auto index=ground.Index(at);
         const int label=land.labels[index];
-        if (label<0 || land.area[label]<MinimumConnectedRegionArea) continue;
+        if (label<0) continue;
         if (std::ranges::any_of(Direction,[&](Point step) {
             const auto next=at+step;
             return !ground.Contains(next) || land.labels[ground.Index(next)]!=label;
@@ -524,6 +524,15 @@ struct ApproachIntervals {
     }
 };
 
+bool DisjointCuts(const PlannedRamp& a,const PlannedRamp& b,const Contour& contour)
+{
+    const auto* first=&a;
+    const auto* next=&b;
+    if (first->first>next->first) std::swap(first,next);
+    return first->last<next->first
+        && (!contour.closed || next->last<first->first+static_cast<int>(contour.Edges().size()));
+}
+
 std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Contour> rims,
     std::span<const Candidate* const> seats,
     const CliffRules* highway=nullptr,bool allowFit=false)
@@ -557,6 +566,23 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
     // It cannot hide a remote candidate that is the only valid entrance.
     const auto across=[&](const Candidate* s){return top(s).x;};
     for (auto& [key,list] : groups) std::ranges::stable_sort(list,{},across);
+    // Lazily cache each member's physical space so a family never pairs two
+    // seats that cannot both be placed by the assignment's overlap rules.
+    std::map<const Candidate*,std::pair<Envelope,FixedSpace>> familySpaces;
+    const auto spaceOf=[&](const Candidate* c)->const std::pair<Envelope,FixedSpace>& {
+        auto [it,fresh]=familySpaces.try_emplace(c);
+        if (fresh) {
+            auto space=RampFrames(c->ramp);
+            Envelope box;
+            for (auto p : space.body) box.Add(p);
+            for (auto [p,z] : space.approaches.Cells()) box.Add(p);
+            it->second={box,std::move(space)};
+        }
+        return it->second;
+    };
+    const auto stampCells=[&](const Candidate* c,std::set<Point>& cells) {
+        VisitRampFootprint(map,c->ramp,[&](Point at) { cells.insert(at); return true; });
+    };
     std::set<std::vector<const Candidate*>> seen;
     for (const auto* s : seats) {
         const auto& source=s->ramp;
@@ -564,6 +590,9 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
         if (highway && front>=0 && action.fronts[front].terminalOf>=0) continue;
         SeatFamily group;
         group.members.push_back(s);
+        std::vector<Envelope> memberBoxes{spaceOf(s).first};
+        std::set<Point> memberCells;
+        stampCells(s,memberCells);
         // A native highway can have a different centre lane. Measure
         // the real highway mouths against the plain pedestrian peers.
         const auto& shape=highway ? highway->PathRamp(BoundaryFamily::Highway,source.outward) : *source.shape;
@@ -590,6 +619,15 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
             bool aligned=false;
             const auto assess=[&](const Candidate* t) {
                 if (std::ranges::find(group.members,t)!=group.members.end()) return;
+                // Overlapping cuts, footprints or blocked port approaches make
+                // the family unplaceable even when each seat is valid alone.
+                for (const auto* member : group.members)
+                    if (member->ramp.contour==t->ramp.contour &&
+                        !DisjointCuts(member->ramp,t->ramp,rims[t->ramp.contour])) return;
+                if (!VisitRampFootprint(map,t->ramp,[&](Point at) { return !memberCells.contains(at); })) return;
+                const auto& [box,space]=spaceOf(t);
+                if (!t->ramp.pathNode) for (std::size_t m=0;m<group.members.size();++m)
+                    if (box.Meets(memberBoxes[m]) && !spaceOf(group.members[m]).second.AllowsApproaches(space)) return;
                 // Compare distances only inside the corresponding gap
                 // between fixed approaches. Otherwise a nearer seat on
                 // the wrong side of a bridge masks the legal family.
@@ -612,6 +650,8 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
             for (auto it=mid;it!=choices.begin() && (!aligned || a.x-across(*(it-1))<=error);) assess(*--it);
             if (!best) break;
             group.members.push_back(best);
+            memberBoxes.push_back(spaceOf(best).first);
+            stampCells(best,memberCells);
             group.unmatched+=!aligned;
             group.error=std::max(group.error,error);
         }
@@ -639,15 +679,6 @@ std::vector<SeatFamily> RampFamilies(const HeightField& map,std::span<const Cont
         return std::tuple{g.crowdsCut,g.unmatched,g.secondary,g.Miss(),g.access.rank,!g.FavorsCorner(),g.trailCost,g.error,g.changes,g.combined};
     });
     return result;
-}
-
-bool DisjointCuts(const PlannedRamp& a,const PlannedRamp& b,const Contour& contour)
-{
-    const auto* first=&a;
-    const auto* next=&b;
-    if (first->first>next->first) std::swap(first,next);
-    return first->last<next->first
-        && (!contour.closed || next->last<first->first+static_cast<int>(contour.Edges().size()));
 }
 
 bool WideConnector(const RampPlacement& ramp)
@@ -2449,14 +2480,21 @@ static std::vector<AccessSeat> RelatedAccess(const HeightField& map,const LandRe
         // A water contact may have split a shared shelf into several
         // open rims. The graph has one edge for that pair of floors,
         // but every directed interval remains a separate entrance.
-        std::set<std::pair<int,int>> seen;
-        for (const auto& edge:contours[owner].Edges()) {
-            const auto sides=std::pair{land.At(map,edge.high),land.At(map,edge.Low())};
-            if (!required.contains(sides) || !seen.insert(sides).second) continue;
-            const AccessSeat candidate{sides,owner};
-            const auto [u,v]=anchor(candidate);
-            const double error=std::hypot(a-u,b-v);
-            if (error<distance) { distance=error; best=candidate; }
+        // Prefer a required peer pair; if this rim's matching floor just
+        // fell below the required area threshold, still carry its actual
+        // floor pair so one rim's required ramp is not blocked by symmetry.
+        for (bool onlyRequired : {true,false}) {
+            std::set<std::pair<int,int>> seen;
+            for (const auto& edge:contours[owner].Edges()) {
+                const auto sides=std::pair{land.At(map,edge.high),land.At(map,edge.Low())};
+                if (sides.first<0 || sides.second<0 || (onlyRequired && !required.contains(sides)) ||
+                    !seen.insert(sides).second) continue;
+                const AccessSeat candidate{sides,owner};
+                const auto [u,v]=anchor(candidate);
+                const double error=std::hypot(a-u,b-v);
+                if (error<distance) { distance=error; best=candidate; }
+            }
+            if (best) break;
         }
         if (!best) break;
         group.push_back(*best);
@@ -2472,7 +2510,8 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
 {
     const auto& action=ground.symmetry;
     const auto firstRim=group.front().second;
-    const int front=action.Fronts(contours).at(firstRim);
+    const auto fronts=action.Fronts(contours);
+    const int front=fronts.at(firstRim);
     const int period=action.AccessOrder(front);
     if (int(group.size())!=period || action.order%period) {
         diagnosis="; no matching local regions on every turn";
@@ -2490,37 +2529,234 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     auto rims=contours;
     auto placed=fixed;
     auto space=held;
-    auto occupied=claims;
     std::vector<Point> used;
     const ApproachIntervals original(action,front,contours[firstRim]);
+
+    // Choose the whole entrance family before committing any member. A
+    // sequential placement changes the shared rim and adds its own approach
+    // reservations to `locked`, which can strand the mirror partner of an
+    // individually valid first cut. Survey each member's domain once, pair
+    // physically disjoint peers near the projected landings, and insert one
+    // complete set into a single local curve update.
+    auto locked=waterReserve;
+    locked.resize(land.labels.size());
+    for (const auto& ramp : fixed)
+        VisitApproach(ground,ramp,[&](Point at) { locked[ground.Index(at)]=true; return true; });
+    const auto required=MainCliffPairs(ground,land,contours);
+    const auto& landmarks=interior.landmarks;
+    for (const auto& [pair,owner] : required) {
+        locked[ground.Index(landmarks[pair.first])]=true;
+        locked[ground.Index(landmarks[pair.second])]=true;
+    }
+    std::vector<CurveInsertion> prior;
+    for (const auto& earlier : fixed) {
+        auto& kept=prior.emplace_back(InsertRamp(earlier));
+        kept.retainLandings=kept.replacement.empty();
+    }
+    const auto priorCount=prior.size();
+    std::map<std::tuple<std::size_t,const RampShape*,Point>,SpaceConflict> approachFits;
+    const auto supported=[&](const PlannedRamp& ramp) {
+        auto [cached,fresh]=approachFits.try_emplace({ramp.contour,ramp.shape,ramp.origin});
+        if (fresh) {
+            const auto s=ramp.Space();
+            cached->second=held.ApproachConflict(s);
+            if (!cached->second && !PreservesEnclosedFaces(contours,ramp.contour,s))
+                cached->second={ramp.origin,"enclosed face covered by ramp"};
+        }
+        return !cached->second;
+    };
+    int playable=0,clear=0;
+    std::vector<std::vector<AccessCut>> options(period);
     for (int k=0;k<period;++k) {
         const auto& [sides,id]=group[k];
-        const auto current=k ? PlayableLand(surface,wet) : land;
-        const auto a=current.At(surface,interior.landmarks[sides.first]);
-        const auto b=current.At(surface,interior.landmarks[sides.second]);
-        if (a<0 || b<0 || !FitRequiredSeat(surface,rims,rules,current,wet,waterReserve,{a,b},id,space,
-            occupied,placed,used,diagnosis,k ? &placed[fixed.size()] : nullptr,k*action.order/period,
-            k ? std::span<const AccessSeat>{} : std::span<const AccessSeat>(group),familyWidth,additional,
-            id==firstRim && !original.targets.empty() ? std::optional<Point>(original.targets.front()) : std::nullopt,preferTrail)) {
-            diagnosis="; turn "+std::to_string(k)+diagnosis;
-            if (k) {
-                const auto& lead=placed[fixed.size()];
-                const auto p=lead.origin+lead.shape->upperLanding;
-                diagnosis+="; first upper ("+std::to_string(p.x)+","+std::to_string(p.y)+"), facing "
-                    +std::to_string(lead.outward)+", lanes "+std::to_string(lead.shape->lanes);
-            }
-            return false;
-        }
-        space.Add(RampFrames(placed.back()));
-        occupied.Mark(surface,placed.back(),true);
+        const int rotation=k*action.order/period;
+        options[k]=SurveyAccessCuts(ground,contours,rules,land,wet,waterReserve,sides,id,held,claims,fixed,
+            nullptr,rotation,fronts,playable,clear,false,familyWidth,additional,
+            id==firstRim && !original.targets.empty() ? std::optional<Point>(original.targets.front()) : std::nullopt,
+            preferTrail);
     }
-    if (additional) {
-        const auto fitted=PlayableLand(surface,wet);
-        WalkRegions joint(surface);
-        if (!KeepsLandingWalks(surface,fitted,SurveyLandInterior(surface,fitted,placed),joint,occupied,placed)) {
-            diagnosis="; incompatible landing walks";
-            return false;
+    // Compare the whole family's landing costs before choosing a lead.
+    // A cheap lead can force every other entrance to the end of a shelf.
+    for (int k=1;k<period && !options[0].empty();++k)
+        RankSharedCuts(action,k*action.order/period,options[0],options[k],
+            group[k].second==firstRim ? &contours[firstRim] : nullptr,supported);
+    std::ranges::stable_sort(options[0],{},[](const AccessCut& s) { return std::pair{s.clipped,s.score}; });
+    std::map<const AccessCut*,FixedSpace> optionSpaces;
+    const auto spaceOf=[&](const AccessCut* c)->const FixedSpace& {
+        auto [it,fresh]=optionSpaces.try_emplace(c);
+        if (fresh) it->second=c->ramp.Space();
+        return it->second;
+    };
+    const auto top=[](const PlannedRamp& r) { return r.origin+r.shape->upperLanding; };
+    const auto foot=[](const PlannedRamp& r) { return r.origin+r.shape->lowerLanding; };
+    const auto gap=[](Point a,Point b) { return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)); };
+
+    bool groupPlaced=false;
+    int paired=0,joined=0;
+    std::string nearestConflict;
+    for (const auto& firstCut : options[0]) {
+        if (!supported(firstCut.ramp)) continue;
+        if (!claims.Disjoint(firstCut.ramp,contours[firstCut.ramp.contour])) continue;
+        const auto& r0=firstCut.ramp;
+        const Point top0=top(r0),foot0=foot(r0);
+        const int steps=RampSteps(*r0.shape),room=steps+CliffPortApproach;
+        std::vector<const AccessCut*> chosen(period,nullptr);
+        chosen[0]=&firstCut;
+        bool complete=true;
+        for (int k=1;k<period;++k) {
+            std::set<Point> cells;
+            FixedSpace memberSpace;
+            for (int j=0;j<k;++j) {
+                VisitRampFootprint(ground,chosen[j]->ramp,[&](Point at) { cells.insert(at); return true; });
+                memberSpace.Add(RampFrames(chosen[j]->ramp));
+            }
+            const int rotation=k*action.order/period;
+            const auto hi=action.Map(top0,rotation),lo=action.Map(foot0,rotation);
+            const AccessCut* best=nullptr;
+            int bestPrice=INT_MAX,bestError=INT_MAX;
+            for (const auto& cand : options[k]) {
+                if (cand.ramp.shape->lanes!=r0.shape->lanes || RampSteps(*cand.ramp.shape)!=steps) continue;
+                if (!supported(cand.ramp)) continue;
+                if (!claims.Disjoint(cand.ramp,contours[cand.ramp.contour])) continue;
+                const auto a=top(cand.ramp),b=foot(cand.ramp);
+                const int error=std::max(gap(hi,a),gap(lo,b));
+                if (error>room || !action.SameApproach(foot0-top0,b-a,rotation)) continue;
+                bool clash=false;
+                for (int j=0;j<k;++j)
+                    if (chosen[j]->ramp.contour==cand.ramp.contour &&
+                        !DisjointCuts(chosen[j]->ramp,cand.ramp,contours[cand.ramp.contour])) { clash=true; break; }
+                if (clash) continue;
+                if (!VisitRampFootprint(ground,cand.ramp,[&](Point at) { return !cells.contains(at); })) continue;
+                if (memberSpace.ApproachConflict(spaceOf(&cand))) continue;
+                const int price=cand.score+error*room;
+                if (!best || price<bestPrice || (price==bestPrice && (error<bestError || (error==bestError && cand.score<best->score)))) {
+                    best=&cand; bestPrice=price; bestError=error;
+                }
+            }
+            if (!best) { complete=false; break; }
+            chosen[k]=best;
         }
+        if (!complete) continue;
+        ++paired;
+
+        auto ts=ground;
+        auto te=contours;
+        auto inserts=prior;
+        inserts.reserve(priorCount+period);
+        for (int k=0;k<period;++k) {
+            const auto& ramp=chosen[k]->ramp;
+            auto& ins=inserts.emplace_back(InsertRamp(ramp));
+            const auto tangent=Direction[(ramp.outward+1)%4];
+            for (int i=0; i<Span(*ramp.shape); ++i)
+                ins.replacement.push_back({chosen[k]->wall+Offset(tangent,i),ramp.outward});
+            SupportStraightRamp(ramp,ins);
+        }
+        std::string conflict;
+        if (!ConnectCurveInsertions(ts,te,inserts,CliffPortApproach,locked,nullptr,nullptr,&conflict)) {
+            if (nearestConflict.empty())
+                nearestConflict=conflict.empty() ? "; invalid family cut or socket" : "; "+std::move(conflict);
+            continue;
+        }
+        bool ok=true;
+        for (int k=0;k<period && ok;++k) {
+            const auto arc=inserts[priorCount+k].connection;
+            if (!LeavesOrdinaryArcs(te[arc.contour],arc.cut,RampFrames(chosen[k]->ramp))) {
+                if (nearestConflict.empty()) nearestConflict="; ordinary return trapped inside family ramp";
+                ok=false;
+            }
+        }
+        if (!ok) continue;
+        if (!wet.empty()) {
+            for (int k=0;k<period && ok;++k) {
+                const auto arc=inserts[priorCount+k].connection;
+                const auto& fittedRim=te[arc.contour];
+                const auto& profile=ProfileFor(fittedRim);
+                const auto right=profile.SurfaceForSide(fittedRim,BoundaryProfile::RightLayer).waterOwner;
+                const auto left=profile.SurfaceForSide(fittedRim,BoundaryProfile::LeftLayer).waterOwner;
+                const auto mismatch=std::ranges::find_if(fittedRim.Edges(),[&](const RimEdge& e) {
+                    return e.InMap(ts) && (wet[ts.Index(e.high)]!=right || wet[ts.Index(e.Low())]!=left);
+                });
+                if (mismatch!=fittedRim.Edges().end()) {
+                    if (nearestConflict.empty())
+                        nearestConflict="; changed water contact at ("+std::to_string(mismatch->high.x)+","+
+                            std::to_string(mismatch->high.y)+")";
+                    ok=false;
+                }
+            }
+        }
+        if (!ok) continue;
+        ++joined;
+        const auto fitted=PlayableLand(ts,wet);
+        const auto retained=MainCliffPairs(ts,fitted,te);
+        for (const auto& entry : required) {
+            const auto [upper,lower]=entry.first;
+            if (!retained.contains({fitted.labels[ts.Index(landmarks[upper])],fitted.labels[ts.Index(landmarks[lower])]})) {
+                ok=false; break;
+            }
+        }
+        if (!ok) continue;
+        const auto successor=[&](int prior) {
+            if (prior<0 || prior>=int(land.area.size())) return -1;
+            std::vector<int> overlap(fitted.area.size());
+            for (std::size_t cell=0;cell<land.labels.size();++cell)
+                if (land.labels[cell]==prior && fitted.labels[cell]>=0) ++overlap[fitted.labels[cell]];
+            const auto largest=std::ranges::max_element(overlap);
+            return largest==overlap.end() || !*largest ? -1 : static_cast<int>(largest-overlap.begin());
+        };
+        std::vector<int> memberUpper(period,-1),memberLower(period,-1);
+        for (int k=0;k<period && ok;++k) {
+            memberUpper[k]=fitted.At(ts,top(chosen[k]->ramp));
+            memberLower[k]=fitted.At(ts,foot(chosen[k]->ramp));
+            if (memberUpper[k]!=successor(group[k].first.first) || memberLower[k]!=successor(group[k].first.second))
+                ok=false;
+        }
+        if (!ok) continue;
+        auto adjusted=fixed;
+        try {
+            BindRampPorts(contours,te,adjusted);
+            for (int k=0;k<period;++k) {
+                auto ramp=chosen[k]->ramp;
+                const auto arc=inserts[priorCount+k].connection;
+                ramp.contour=arc.contour;
+                const auto cut=LocateFixedCurveCut(te[ramp.contour],arc.ports);
+                if (cut.last-cut.first!=arc.cut.last-arc.cut.first) throw std::runtime_error("family cut length changed");
+                ramp.first=cut.first;
+                ramp.last=cut.last;
+                adjusted.push_back(ramp);
+            }
+        } catch (const std::runtime_error&) { continue; }
+        const auto teFronts=action.Fronts(te);
+        if (!PassageOrder::Ramps(action,te,teFronts,adjusted)) {
+            if (nearestConflict.empty()) nearestConflict="; family approach order";
+            continue;
+        }
+        // Test every landing with all new frames present simultaneously.
+        // No single ramp can rely on a path through its partner's footprint.
+        RampClaims combined(land.labels.size(),te.size());
+        for (const auto& r:adjusted) combined.Mark(ts,r,true);
+        WalkRegions joint(ts);
+        if (!KeepsLandingWalks(ts,fitted,SurveyLandInterior(ts,fitted,adjusted),joint,combined,adjusted)) {
+            if (nearestConflict.empty()) nearestConflict="; incompatible landing walks";
+            continue;
+        }
+        std::vector<Point> tused;
+        for (int k=0;k<period;++k) {
+            const auto& reservation=inserts[priorCount+k].reservation;
+            tused.insert(tused.end(),reservation.begin(),reservation.end());
+        }
+        for (std::size_t i=fixed.size();i<adjusted.size();++i) {
+            space.Add(RampFrames(adjusted[i]));
+        }
+        surface=std::move(ts);
+        rims=std::move(te);
+        placed=std::move(adjusted);
+        used=std::move(tused);
+        groupPlaced=true;
+        break;
+    }
+    if (!groupPlaced) {
+        diagnosis="; family fit failed, paired "+std::to_string(paired)+", joined "+std::to_string(joined)+nearestConflict;
+        return false;
     }
     held=std::move(space);
     ground=std::move(surface);

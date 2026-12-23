@@ -245,6 +245,23 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
         if (places[i]>=0) {
             const int peer=fronts.at(places[i]).next;
             if (peer>=0) nearest[i]=byPlace.at(peer);
+            // A default self-linked front may still face a mirrored partner
+            // front. A closed rim can only map to itself when its centroid
+            // is fixed by the symmetry projection.
+            if (nearest[i]==i && rims[i].closed && (centres[i].x!=0 || centres[i].y!=0)) {
+                const int step=order/AccessOrder(places[i]);
+                const auto [x,y]=Project(centres[i].x,centres[i].y,step);
+                if (std::hypot(x-centres[i].x,y-centres[i].y)>2.) {
+                    double best=std::numeric_limits<double>::max();
+                    std::size_t found=none;
+                    for (std::size_t j=0;j<none;++j) {
+                        if (role(j)!=role(i) || rims[j].Edges().empty()) continue;
+                        const double error=std::hypot(x-centres[j].x,y-centres[j].y);
+                        if (error<best) { best=error; found=j; }
+                    }
+                    nearest[i]=found==i ? none : found;
+                }
+            }
             continue;
         }
         // A meander can carry the average of *both* riverbanks to

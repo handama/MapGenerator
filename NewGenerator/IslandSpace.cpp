@@ -487,7 +487,11 @@ std::vector<PrimaryIsland> CoastalBelt(const HeightField& map,const StartPlan& s
     auto inlet=basin;
     for (int k=1;k<action.order;++k)
         inlet=CombineRegionRims(inlet,action.Images(basin,k),RimOperation::Join,false);
-    if (inlet.size()!=1) throw std::runtime_error("inner sea has disconnected banks");
+    // Overlapping images can trap tiny dry holes between lobes. Keep the
+    // single outer bank, just as interior noise pockets were excluded above.
+    std::erase_if(inlet,[&](const Contour& rim) { return TwiceDirectedArea(rim.Edges())>=0; });
+    if (inlet.size()!=1 || !Covers(inlet,action.center))
+        throw std::runtime_error("inner sea has disconnected banks");
 
     // Return the basin and the two channel allowances to the envelope
     // budget. They will be subtracted from the same outer shoreline.

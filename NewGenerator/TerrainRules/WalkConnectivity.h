@@ -77,6 +77,9 @@ public:
     bool AllowsRemoval(std::span<const Point> sites) const;
     bool TryRemove(std::span<const Point> sites);
     bool TryBlock(Point at);
+    // Trace is a replaceable witness, never an occupancy reservation.
+    bool TerraceCircuit(int level,std::vector<int>& trace,std::span<const int> floors={},
+        std::span<const int> blocked={}) const;
 
     enum class Status { Reached, Disconnected, Blocked, Limited };
     struct Trip {
@@ -143,8 +146,8 @@ public:
     struct Population {
         int component=-1, size=0;
         Point witness{};
-        int runnerUp=0;
-        Point other{};
+        bool split=false;
+        std::vector<Point> otherMajor;
     };
     std::size_t Observe(std::span<const Point> sites,int floor=MapDomain::Outside);
     std::vector<Population> DominantComponents();
@@ -245,6 +248,12 @@ private:
     };
     std::vector<Transfer> transfers_;
     void BindTransfers(const HeightField& ground,std::span<const RampPlacement> ramps);
+    struct Circuit {
+        int level=0;
+        std::vector<int> members;
+        bool dirty=false;
+    };
+    std::vector<Circuit> circuits_;
     std::size_t transferRejections_=0;
     std::size_t passageRejections_=0;
     std::size_t bridgeChecks_=0, bridgeRejections_=0;

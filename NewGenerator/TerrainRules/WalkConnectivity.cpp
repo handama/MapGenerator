@@ -413,17 +413,17 @@ std::vector<WalkRegions::Population> WalkRegions::DominantComponents()
         total.component=root;
         total.size+=part.size;
     }
-    for (const auto& [key,total] : extra) {
+    for (auto& [key,total] : extra) {
         auto& best=result[key.first];
         if (total.size>best.size || (total.size==best.size && total.witness<best.witness)) {
-            const auto previous=best;
-            best=total;
-            best.runnerUp=previous.size;
-            best.other=previous.witness;
-        } else if (total.size>best.runnerUp) {
-            best.runnerUp=total.size;
-            best.other=total.witness;
+            std::swap(best.component,total.component);
+            std::swap(best.size,total.size);
+            std::swap(best.witness,total.witness);
         }
+        // The largest detached piece can be a projected cliff apron.
+        // Keep witnesses for every substantial piece behind it as well.
+        best.split=true;
+        if (total.size>=MinimumConnectedRegionArea) best.otherMajor.push_back(total.witness);
     }
     return result;
 }
@@ -661,6 +661,8 @@ void WalkConnectivity::Apply(const Changes& changes,Changes* previous,std::map<P
         if (regions_) regions_->Invalidate(at);
         for (auto& t : transfers_) if (!t.dirty && std::ranges::binary_search(t.certificate,graph.Index(at)))
             t.dirty=true;
+        for (auto& c : circuits_) if (!c.dirty && std::ranges::binary_search(c.members,graph.Index(at)))
+            c.dirty=true;
     }
 }
 
@@ -669,7 +671,8 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     std::span<const WaterBridgePlacement> bridges,const CliffRules* rules)
     : fixed_(fixed)
 {
-    if (bridges.empty() && fixed.walkLandings.empty() && fixed.walkInteriors.empty() && fixed.walkEntrances.empty()) return;
+    if (ground.symmetry.descentLevels<=1 && bridges.empty() && fixed.walkLandings.empty()
+        && fixed.walkInteriors.empty() && fixed.walkEntrances.empty()) return;
     auto& graph=graph_.emplace(ground,wet,ramps);
     Changes locked;
     std::set<Point> trailShelves;
@@ -728,6 +731,70 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
         if (issue.empty()) bridgeRoutes_.push_back(route);
         else bridgeIssuesAtStart_.push_back({route.FirstLanding(),route.LastLanding(),issue});
     }
+    if (ground.symmetry.descentLevels>1) {
+        for (int level=4; level<4*ground.symmetry.descentLevels; level+=4) {
+            Circuit circuit;
+            circuit.level=level;
+            if (graph.TerraceCircuit(level,circuit.members)) circuits_.push_back(std::move(circuit));
+        }
+    }
+}
+
+// Find one closed walk at the given level with non-zero winding around the
+// symmetry pivot. Certificates only speed up checks; no route is reserved.
+bool LocalWalkGraph::TerraceCircuit(int level,std::vector<int>& cycle,std::span<const int> floors,
+    std::span<const int> blocked) const
+{
+    cycle.clear();
+    const auto& graph=*this;
+    const auto& domain=Domain();
+    const auto eligible=[&](int i) {
+        return Level(i)!=MapDomain::Outside && (floors.empty() ? Level(i) : floors[i])==level;
+    };
+    const int extent=domain.Extent(),unseen=std::numeric_limits<int>::max();
+    std::vector<int> turns(graph.Size(),unseen),parent(graph.Size(),-1),queue;
+    for (int i : blocked) { turns[i]=0; parent[i]=-2; }
+    for (int start=0; start<int(graph.Size()) && cycle.empty(); ++start) {
+        if (turns[start]!=unseen || !eligible(start)) continue;
+        queue.assign(1,start);
+        turns[start]=0;
+        parent[start]=-1;
+        for (std::size_t head=0; head<queue.size() && cycle.empty(); ++head) {
+            const int a=queue[head];
+            const Point pa{a%extent,a/extent};
+            graph.VisitOpenSteps(a,[&](LocalWalkGraph::Step step) {
+                const int b=step.peer;
+                if (!eligible(b) || parent[b]==-2) return false;
+                const Point pb{b%extent,b/extent};
+                const int w=turns[a]+WindingStep(pa,pb,domain.symmetry.center);
+                if (turns[b]==unseen) {
+                    turns[b]=w;
+                    parent[b]=a;
+                    queue.push_back(b);
+                    return false;
+                }
+                if (turns[b]==w) return false;
+                std::vector<int> pathA,pathB,candidate;
+                for (int u=a; u>=0; u=parent[u]) pathA.push_back(u);
+                for (int u=b; u>=0; u=parent[u]) pathB.push_back(u);
+                std::size_t i=pathA.size(),j=pathB.size();
+                while (i>0 && j>0 && pathA[i-1]==pathB[j-1]) { --i; --j; }
+                if (i==pathA.size()) return false;
+                for (std::size_t k=0; k<=i; ++k) candidate.push_back(pathA[k]);
+                for (std::size_t k=j; k>0; --k) candidate.push_back(pathB[k-1]);
+                // A directed crossing need not allow the return leg.
+                if (candidate.size()<4) return false;
+                for (std::size_t k=0;k<candidate.size();++k)
+                    if (!VisitOpenSteps(candidate[k],[&](Step s) { return s.peer==candidate[(k+1)%candidate.size()]; }))
+                        return false;
+                cycle=std::move(candidate);
+                std::ranges::sort(cycle);
+                return true;
+            });
+            if (!cycle.empty()) return true;
+        }
+    }
+    return false;
 }
 
 // Consecutive legs with a shared waypoint describe a transfer on one
@@ -797,7 +864,8 @@ std::span<const Point> WalkConnectivity::ApproachRoom(Point landing) const
 
 bool WalkConnectivity::Active() const
 {
-    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty() || !transfers_.empty();
+    return !bridgeRoutes_.empty() || !fixed_.walkLandings.empty() || !passages_.empty() || !transfers_.empty()
+        || !circuits_.empty();
 }
 
 void WalkConnectivity::AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const
@@ -840,13 +908,45 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
         // A few fringe sites may peel away. Retain each main part of
         // a landing's floor and every surviving deepest site. Report two
         // genuinely separated witnesses even for a split within one bank.
+        // A cliff back and its projected shadow can enclose a long ribbon
+        // of clear contacts. It remains walkable, but is not a second floor
+        // if the *entire* component fits inside the actual projection band.
+        // Never exempt an entrance, destination or an independent bank.
+        const auto apronOnly=[&](Point seed,int level) {
+            const int extent=graph.Domain().Extent();
+            std::vector<int> queue{graph.Index(seed)};
+            std::set<int> seen{queue.front()};
+            bool shadow=false;
+            for (std::size_t head=0;head<queue.size();++head) {
+                const int i=queue[head];
+                const Point p{i%extent,i/extent};
+                if (graph.Level(i)!=level || !Raw(p).clear) return false;
+                bool under=false;
+                for (int y=0;y<=BackProbe.y;++y) for (int x=0;x<=BackProbe.x;++x) {
+                    const auto rock=p+Point{x,y};
+                    if (!graph.Domain().Contains(rock) || Raw(rock).rock<level+CliffOcclusionRise) continue;
+                    under=true;
+                    const auto back=rock-BackProbe;
+                    if (graph.Domain().Contains(back) && Raw(back).walk==level && Raw(back).clear &&
+                        graph.Level(graph.Index(back))==MapDomain::Outside) shadow=true;
+                }
+                if (!under) return false;
+                graph.VisitOpenSteps(i,[&](LocalWalkGraph::Step step) {
+                    if (seen.insert(step.peer).second) queue.push_back(step.peer);
+                    return false;
+                });
+            }
+            return shadow;
+        };
         const auto detached=[&](std::size_t i) -> std::optional<Point> {
-            if (!live[i].runnerUp) return {};
+            if (!live[i].split) return {};
             const auto& origin=origins_[i];
-            if (origin.floor!=MapDomain::Outside && live[i].runnerUp>=MinimumConnectedRegionArea)
-                return live[i].other;
+            if (origin.floor!=MapDomain::Outside)
+                for (auto p : live[i].otherMajor)
+                    if (!apronOnly(p,origin.floor)) return p;
             for (auto p : origin.deepest)
-                if (graph.Level(graph.Index(p))==origin.floor && !regions_->Connected(p,live[i].witness))
+                if (graph.Level(graph.Index(p))==origin.floor && !regions_->Connected(p,live[i].witness)
+                    && !apronOnly(p,origin.floor))
                     return p;
             return {};
         };
@@ -866,6 +966,19 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
             restore();
             return WalkRejection{from,to,"separated playable banks"};
         }
+    }
+    for (auto& c : circuits_) if (c.dirty) {
+        std::vector<int> replacement;
+        if (!graph.TerraceCircuit(c.level,replacement)) {
+            if (cut) for (const auto& [at,prior] : displaced)
+                if (prior==c.level || graph.Level(graph.Index(at))==c.level) cut->push_back(at);
+            const int extent=graph.Domain().Extent();
+            const int a=c.members.front(),b=c.members[c.members.size()/2];
+            restore();
+            return WalkRejection{{a%extent,a/extent},{b%extent,b/extent},"lost terrace circuit"};
+        }
+        c.members=std::move(replacement);
+        c.dirty=false;
     }
     for (auto& t : transfers_) if (t.dirty) {
         if (t.Length(graph,{},&t.certificate)<0) {

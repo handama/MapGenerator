@@ -7,6 +7,7 @@
 #include "StudioRandom.h"
 #include "GroundBridge.h"
 #include "../MapGenerator/MapGenHillSurface.h"
+#include "../MapGenerator/MapGenMacroTerrain.h"
 
 #include <bit>
 #include <cmath>
@@ -2591,7 +2592,9 @@ struct Drawing {
             while (map.InsideLocalSize(action.center+Point{a*t,b*t},base)) ++t;
             playable=std::min(playable,(t-1)*std::numbers::sqrt2);
         }
-        const double outer=playable-half-MinimumPlateauSection;
+        // A native cliff back can shadow the outer strip beyond the cap.
+        // Include the diagonal projection in the common bypass clearance.
+        const double outer=playable-half-MinimumPlateauSection-(low ? 0. : std::hypot(BackProbe.x,BackProbe.y));
         if (outer-inner<half+2*head) return false;
         const int steps=int(std::ceil((outer-inner)*factor));
         const auto section=[&](int tier,int i) {
@@ -2612,10 +2615,19 @@ struct Drawing {
         if (volume*n>relief) return false;
         // Offset every nested wall from the same meandering spine.
         // Moving each rim independently would pinch out the ledge.
+        // A narrow stem has no room to break a long alignment afterwards.
+        // Bend the shared axis before excluding homes, tapering the lateral
+        // offset to zero at the inner tip and the outer landing.
+        const double stemLength=(outer-inner)*factor;
+        constexpr double wavelength=MapGenMacroTerrain::MaximumSimpleReach;
+        const double bendPhase=StudioRandom(shapeSeed,"divide-bend-phase")()*2*Pi;
         const auto twist=[&](double r) {
-            const double station=(r-inner)*factor/(2*MinimumPlateauSection);
+            const double s=(r-inner)*factor;
+            const double station=s/(2*MinimumPlateauSection);
             const double bend=MapGenHills::Noise(station,.5,shapeSeed);
-            return pitch*std::log(r/inner)+std::atan2(head*art.grain*bend,r);
+            const double taper=std::min({1.,s/landing,(stemLength-s)/landing});
+            const double offset=CliffPortApproach*taper*std::sin(2*Pi*s/wavelength+bendPhase);
+            return pitch*std::log(r/inner)+std::atan2(head*art.grain*bend+offset,r);
         };
         std::vector<std::pair<double,double>> blocked;
         for (auto& seat:plan.seats) {

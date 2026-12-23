@@ -10,6 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <queue>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -1890,7 +1891,7 @@ private:
     // layout. Where the preferred splice displaces another arm, project
     // that connected set together instead of committing a shortcut that
     // can seal a neighbour inside a loop. Uncontested guides are untouched.
-    bool JointRoute(std::size_t k) {
+    bool JointRouteCached(std::size_t k) {
         if (!support_ || !graph_) return false;
         std::vector<std::size_t> group{k};
         std::vector<const std::vector<RimEdge>*> routes;
@@ -1934,6 +1935,108 @@ private:
             Index(group[i],arm.route);
         }
         return true;
+    }
+
+    bool JointRouteTrace(std::size_t k,const std::set<std::size_t>& peers,const std::set<Point>& held) {
+        if (held.empty()) return false;
+        std::vector<std::size_t> group{k};
+        for (auto id : peers) {
+            if (id==k) continue;
+            const auto& other=arms_[id];
+            if (other.ring || other.anchor || other.slides[0].size() || other.slides[1].size()) return false;
+            group.push_back(id);
+        }
+        const auto& arm=arms_[k];
+        if (arm.ring || arm.anchor || arm.slides[0].size() || arm.slides[1].size()) return false;
+
+        const auto edgeOk=[&](std::size_t id,RimEdge e) {
+            const auto& a=arms_[id];
+            if (!e.InMap(domain_)) return false;
+            if (a.first && e.End()==a.first->Start()) return false;
+            if (a.last && e.Start()==a.last->End()) return false;
+            return SupportsGuideEdge(domain_.fixtures,guides_[a.line],a.access,e);
+        };
+
+        // Vertices of arms outside this exchange cannot yield. A shared
+        // vertex stays fixed if even one of its owners is outside the group.
+        auto retained=fixed_;
+        for (const auto& [point,owners] : at_)
+            if (std::ranges::any_of(owners,[&](auto id) { return id!=k && !peers.contains(id); }))
+                retained.insert(point);
+
+        // Estimate a corridor between each peer's terminals, minimizing
+        // crossings of the proposed arm. This hint sees fixed obstacles only.
+        // Actual routes below must also avoid all retained vertices.
+        std::set<Point> avoid;
+        for (std::size_t j : peers) {
+            const auto start=arms_[j].Tip(0),goal=arms_[j].Tip(1);
+            if (start==goal) return false;
+            using Cost=std::pair<int,int>;
+            const auto h=[&](Point p){return std::abs(p.x-goal.x)+std::abs(p.y-goal.y);};
+            std::priority_queue<std::tuple<int,int,int,int>,std::vector<std::tuple<int,int,int,int>>,std::greater<>> open;
+            std::map<Point,Cost> dist;
+            std::map<Point,Point> prev;
+            dist[start]={0,0};
+            open.emplace(0,h(start),start.x,start.y);
+            bool found=false;
+            while (!open.empty()) {
+                const auto [crossings,estimate,x,y]=open.top(); open.pop();
+                const Point u{x,y};
+                const auto current=dist.at(u);
+                if (crossings!=current.first || estimate-h(u)!=current.second) continue;
+                if (u==goal) { found=true; break; }
+                for (int facing=0;facing<4;++facing) {
+                    const RimEdge edge{u-RimEdge{{},facing}.Start(),facing};
+                    const Point t=edge.End();
+                    if ((t!=goal && fixed_.contains(t)) || !edgeOk(j,edge)) continue;
+                    const Cost next{crossings+(held.contains(t)?1:0),current.second+1};
+                    const auto it=dist.find(t);
+                    if (it!=dist.end() && it->second<=next) continue;
+                    dist[t]=next;
+                    prev[t]=u;
+                    open.emplace(next.first,next.second+h(t),t.x,t.y);
+                }
+            }
+            if (!found) return false;
+            for (Point at=goal;;at=prev.at(at)) {
+                avoid.insert(at);
+                if (at==start) break;
+            }
+        }
+        avoid.erase(arm.Tip(0));
+        avoid.erase(arm.Tip(1));
+
+        // Verify the actual returned paths, including their face witnesses.
+        // Finding a second abstract connection would not certify these paths.
+        std::vector<std::vector<RimEdge>> newRoutes(group.size());
+        const std::set<Point> movable;
+        for (std::size_t m=0;m<group.size();++m) {
+            const auto id=group[m];
+            const auto& current=arms_[id];
+            const auto a=current.Tip(0),b=current.Tip(1);
+            const auto guide=current.Project(a,b,graph_);
+            GuideIncidence incidence{movable,current.slides,ReturnWitnesses(current,guide)};
+            auto blocked=retained;
+            if (!m) blocked.insert(avoid.begin(),avoid.end());
+            auto& path=newRoutes[m];
+            path=TraceNativeArc(domain_,current.source,guide,{},[&](RimEdge e){return edgeOk(id,e);},blocked,&incidence);
+            if (path.empty() || path.front().Start()!=a || path.back().End()!=b ||
+                !current.PreservesFaces(path,graph_) || !PreservesFacePoints(guide,path,a,b,incidence.witnesses)) return false;
+            for (const auto& e : path)
+                if (e.End()!=b && !retained.insert(e.End()).second) return false;
+        }
+        for (auto id : group) Release(id);
+        for (std::size_t m=0;m<group.size();++m) {
+            auto& target=arms_[group[m]];
+            target.route=std::move(newRoutes[m]);
+            edited_.insert(target.line);
+            Index(group[m],target.route);
+        }
+        return true;
+    }
+
+    bool JointRoute(std::size_t k,const std::set<std::size_t>& peers,const std::set<Point>& held) {
+        return JointRouteCached(k) || JointRouteTrace(k,peers,held);
     }
 
     SpaceConflict Connect(std::size_t k,int depth) {
@@ -2005,7 +2108,7 @@ private:
             if (auto it=at_.find(v);it!=at_.end()) peers.insert(it->second.begin(),it->second.end());
             if (!fixed_.contains(v)) held.insert(v);
         }
-        if (!peers.empty() && support_ && Separates(peers,held) && JointRoute(k)) return {};
+        if (!peers.empty() && support_ && Separates(peers,held) && JointRoute(k,peers,held)) return {};
         fixed_.insert(held.begin(),held.end());
         if (!peers.empty() && depth>=5) return {b,"curve displacement depth exceeded"};
         for (auto other : peers) Release(other);

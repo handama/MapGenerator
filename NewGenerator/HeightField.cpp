@@ -2022,6 +2022,7 @@ int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int dens
         enclosing=id;
     }
     art.descentLevels=depth;
+    map.symmetry.descentLevels=depth;
     return 4*depth;
 }
 
@@ -2364,7 +2365,14 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
         };
         const bool open=!belt && divides.empty() && (action.Exact() ?
             (action.order!=4 || map.Width()==map.Height()) : exteriorBase || commonShelf());
+        // On a shared outer bank an oblique turn can close just some
+        // home clearings against the frame. Keep the first shelf inside
+        // the common playable extent before deriving its holes.
+        const bool sharedFrame=!open && !tier && !action.Exact() && pool.innerArea &&
+            int(map.residences.size())==action.order && divides.empty();
         const auto eligible=[&](Point p) {
+            if (sharedFrame) for (int k=1;k<action.order;++k)
+                if (!map.FitsInteriorShelf(action.Map(p,k),0,4,MinimumPlateauSection)) return false;
             return (open || map.FitsInteriorShelf(p,4*tier,4*(tier+1),MinimumPlateauSection)) &&
                 !homes.Contains(p) && !banks.Contains(p) && !occupied.Contains(p) &&
                 (tier || island.empty() || !Covers(island,p));

@@ -136,6 +136,8 @@ struct MapSymmetry {
     std::vector<std::size_t> RimPeers(std::span<const Contour> rims) const;
     Contour Image(const Contour& ring,int k=1) const;
     std::vector<Contour> Images(std::span<const Contour> rings,int k=1) const;
+    // Common inter-cliff terraces must keep a walk circuit around center.
+    int descentLevels=0;
 };
 
 struct CurveRegionSource {

@@ -124,17 +124,17 @@ static void CheckWalkRegions()
             int largest=0;
             for (auto p : area) if (const auto component=linked.label[map.Index(p)])
                 largest=std::max(largest,++sizes[component]);
-            std::vector<int> ranked;
-            for (auto [component,count] : sizes) ranked.push_back(count);
-            std::ranges::sort(ranked,std::greater<>{});
-            const auto [label,count,witness,second,other]=live[id];
-            if (count!=largest || second!=(ranked.size()>1 ? ranked[1] : 0) || (label>=0)!=(largest>0) ||
+            const auto& [label,count,witness,split,others]=live[id];
+            if (count!=largest || split!=(sizes.size()>1) || (label>=0)!=(largest>0) ||
                 (count && (std::ranges::find(area,witness)==area.end() ||
-                    sizes[linked.label[map.Index(witness)]]!=largest)) ||
-                (second && (std::ranges::find(area,other)==area.end() ||
-                    linked.label[map.Index(witness)]==linked.label[map.Index(other)] ||
-                    sizes[linked.label[map.Index(other)]]!=second)))
+                    sizes.at(linked.label[map.Index(witness)])!=largest)))
                 throw std::runtime_error("incremental bank size disagrees with flood");
+            if (count) sizes.erase(linked.label[map.Index(witness)]);
+            std::erase_if(sizes,[](const auto& entry){return entry.second<MinimumConnectedRegionArea;});
+            for (auto p : others)
+                if (std::ranges::find(area,p)==area.end() || !sizes.erase(linked.label[map.Index(p)]))
+                    throw std::runtime_error("unexpected detached bank");
+            if (!sizes.empty()) throw std::runtime_error("missing detached bank");
         }
         for (auto p : samples) for (auto q : samples) {
             const auto matches=[&](const LocalWalkGraph::Regions& regions) {
@@ -362,6 +362,62 @@ static void CheckCliffBackContacts()
         walk.Undo(previous);
     }
     std::cout<<"PASS cliff backs: far diagonal, rock 7/8/15, height, material-only change, simultaneous edit and undo\n";
+}
+
+static void CheckProjectedApron()
+{
+    HeightField map(100,100);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkEntrances={{88,100},{90,100}};
+    WalkConnectivity walk(map,{},fixed,{});
+    WalkConnectivity::Changes strip,previous;
+    // The walkable strip at x=100 is sandwiched between native rock
+    // at 101 and the real projected shadow at 99. Length exceeds 50.
+    for (int y=65;y<=135;++y) strip[{101,y}]={MapDomain::Outside,7,4};
+    strip[{100,67}]=strip[{100,133}]=MapDomain::Outside;
+    if (walk.Accept(strip,previous)) throw std::runtime_error("cliff apron counted as a separate area");
+    walk.Undo(previous);
+    auto mixed=strip;
+    for (int y=85;y<=97;++y) for (int x=110;x<=116;++x)
+        if (y==85 || y==97 || x==110 || x==116) mixed[{x,y}]=MapDomain::Outside;
+    WalkConnectivity::Changes refused;
+    if (!walk.Accept(mixed,refused)) throw std::runtime_error("apron hid a smaller disconnected floor");
+    // Just one usable extension beyond the projection restores the
+    // ordinary area check, irrespective of the size of the main floor.
+    strip[{101,102}]=MapDomain::Outside;
+    strip[{97,100}]=strip[{98,99}]=strip[{98,101}]=MapDomain::Outside;
+    WalkConnectivity::Changes rejected;
+    if (!walk.Accept(strip,rejected)) throw std::runtime_error("real peripheral area lost to apron filtering");
+    fixed.walkEntrances.push_back({100,100});
+    WalkConnectivity withLanding(map,{},fixed,{});
+    strip[{101,102}]={MapDomain::Outside,7,4};
+    if (!withLanding.Accept(strip,rejected)) throw std::runtime_error("explicit landing lost in apron");
+    std::cout<<"PASS projected ribbon, attached real floor and mandatory landing\n";
+}
+
+static void CheckTerraceDetour()
+{
+    HeightField map(55,45);
+    map.symmetry.center={50,50};
+    std::vector<int> floor(map.Extent()*map.Extent(),MapDomain::Outside);
+    for (int y=42;y<=58;++y) for (int x=42;x<=58;++x) {
+        const int radius=std::max(std::abs(x-50),std::abs(y-50));
+        if (radius>=5) floor[map.Index({x,y})]=4;
+    }
+    LocalWalkGraph graph(map,floor,{});
+    std::vector<int> cycle;
+    if (!graph.TerraceCircuit(4,cycle) || cycle.empty())
+        throw std::runtime_error("missing terrace circuit");
+    std::array first{cycle.front()};
+    if (!graph.TerraceCircuit(4,cycle,floor,first) || std::ranges::find(cycle,first[0])!=cycle.end())
+        throw std::runtime_error("terrace detour pinned the first circuit");
+    std::vector<int> wall;
+    for (int x=55;x<=58;++x) wall.push_back(graph.Index({x,50}));
+    if (graph.TerraceCircuit(4,cycle,floor,wall) || !graph.TerraceCircuit(4,cycle))
+        throw std::runtime_error("lost terrace cut or rollback");
+    std::cout<<"PASS terrace circuit, replacement, complete cut and rollback\n";
 }
 
 static void CheckPassageCuts()
@@ -651,6 +707,8 @@ int main()
     CheckNarrowApproach();
     CheckWalkWithdrawal();
     CheckCliffBackContacts();
+    CheckProjectedApron();
+    CheckTerraceDetour();
     CheckPassageCuts();
     using Status=LocalWalkGraph::Status;
     using Trip=LocalWalkGraph::Trip;
