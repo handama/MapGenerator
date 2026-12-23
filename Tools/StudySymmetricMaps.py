@@ -225,6 +225,15 @@ def read_structures(m):
     return tech, huts
 
 
+def covered_clear(xy, z, land):
+    """Lua clear/rock names, (+2,+2) probe on the full map, including ramps."""
+    rock = np.full((514, 514), -1, dtype=np.int32)
+    x, y = xy.T
+    valid = np.isin(land, (7, 8, 15))
+    rock[y[valid], x[valid]] = z[valid]
+    return np.isin(land, (0, 13)) & (rock[y+2, x+2] >= z + 4)
+
+
 def components(scene, family, land, slope):
     """Four-neighbour terrain graph. Add clear longitudinal crossings as edges.
 
@@ -237,6 +246,9 @@ def components(scene, family, land, slope):
     sys.path.pop(0)
     flat = (land < 0) & np.isin(family, (35,38,40))
     traversable = (np.isin(land,(0,11,12,13,14)) | flat) & scene.inside
+    scene.covered = scene.inside & covered_clear(scene.xy, scene.z, land)
+    scene.covered_slopes = int(np.sum(scene.covered & (slope != 0)))
+    traversable &= ~scene.covered
     # A low bridge can only be crossed along its centre line. The terminal
     # overlays can stand on a wet shore, so join the dry approaches.
     low_cells = set()
@@ -688,6 +700,7 @@ def measure(scene):
                 cut=count['cut'], empty=count['absent'], unresolved=count['unresolved'],
                 huts=scene.huts, base_pairs=reach[0], shallow_pairs=reach[1],
                 terrain_pairs=reach[2], all_pairs=reach[3], missing_tmp=scene.excluded,
+                blocked_clear=int(scene.covered.sum()), blocked_slopes=scene.covered_slopes,
                 missing_sets=csv_numbers(sorted(scene.unknown)), sha256=scene.digest)
 
 

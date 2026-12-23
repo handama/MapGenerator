@@ -11,7 +11,7 @@ namespace NewGenerator
 {
 // A neutral island cannot be reached on the land graph. For these
 // objectives only, measure proximity to the physical foundation centre.
-IslandInterest IslandContenders(std::span<const StartPlot> starts,const TechType& type,Point at)
+IslandInterest IslandContenders(std::span<const StartPlot> starts,const TechType& type,Point at,const MapDomain& map)
 {
     if (starts.empty()) return {};
     const double x=at.x+(type.width-1)*.5,y=at.y+(type.height-1)*.5;
@@ -22,10 +22,14 @@ IslandInterest IslandContenders(std::span<const StartPlot> starts,const TechType
         distances[a]=std::hypot(x-p.x,y-p.y);
         result.nearest=std::min(result.nearest,distances[a]);
     }
+    // A fixed objective belongs to everyone, including the more distant
+    // members of each team. Still price its full distance spread.
+    const bool shared=map.symmetry.Enabled() &&
+        SharedAxis(type.CentralOffset2(at,map.Width()+map.Height()),map.symmetry.transform);
     const double tolerance=std::min(8.,.30*result.nearest);
     for (std::size_t a=0;a<starts.size();++a) {
         const double difference=distances[a]-result.nearest;
-        if (difference>tolerance) continue;
+        if (!shared && difference>tolerance) continue;
         result.players|=1u<<a;
         result.spread=std::max(result.spread,difference);
     }

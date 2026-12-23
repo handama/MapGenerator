@@ -1,0 +1,107 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一片海与两道山</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edece4;color:#173748;font:15px/1.55 'Microsoft YaHei',sans-serif}
+main{max-width:1220px;padding:20px 24px;margin:auto}header,nav,.key{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}h1{font-size:25px;margin-right:auto}h2{font-size:18px}h3{font-size:15px;margin:14px 0 8px}small{color:#526a70;font-size:13px}
+nav{gap:0}button{font:inherit;padding:5px 12px;background:#fffdf9;color:inherit;border:1px solid #d4d1c6;cursor:pointer}
+button.active{background:#156457;color:white}input{accent-color:#146759}.key{gap:18px;margin:12px 0;font-size:14px}.key i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:5px}
+section{display:grid;grid-template-columns:290px 1fr 302px;gap:12px}article{background:#fffdf7;border-radius:6px;padding:14px 16px}
+canvas{display:block;width:100%;margin:9px auto}#coast{max-width:251px}#valley{max-width:525px}footer{font-size:13px;margin-top:10px;color:#4a636d}
+.row{display:grid;grid-template-columns:48px 1fr 35px;align-items:center;gap:6px;font-size:13px;margin:7px 0}
+.row div{display:flex;height:17px;position:relative;background:#f1efe7}.row b{text-align:right}.row i{flex:1}
+.row mark{position:absolute;width:4px;background:#bc3420;top:-2px;bottom:-2px}
+p{margin-top:9px;font-size:14px}.rule{border-top:1px solid #d6dacd;margin-top:18px;padding-top:14px}
+@media(max-width:1050px){section{grid-template-columns:32fr 55fr}article:last-child{grid-column:1/-1}}
+@media(max-width:700px){section{display:block}article{margin-bottom:12px}main{padding:12px}}
+@media(min-width:761px){
+ main.simple{max-width:945px}
+ main.simple section{grid-template-columns:290px 1fr}
+}
+main.simple article:last-child{display:none}
+</style>
+<main><header><h1>一片海与两道山</h1><nav><button>只看分隔</button><button class="active">叠加第二层</button><button>只看第二层</button></nav>
+<label><input type="checkbox" id="start" checked>出生点</label><label><input type="checkbox" id="sections">剖线</label></header>
+<div class="key"><span><i style="background:#216686"></i>水面</span><span><i style="background:#b4d1ad"></i>低地</span><span><i style="background:#ebc482"></i>第一层</span><span><i style="background:#a86844"></i>第二层</span><small>手工图逐格回读　·　同一张图切换显示层</small></div>
+<section><article><h2>非洲海岸　/　单侧深入</h2><small>上、下两端共用左侧海面</small><canvas id="coast"></canvas></article>
+<article><h2>秘密山谷　/　两侧错开</h2><small>上方伸向右下，下方伸向左上</small><canvas id="valley"></canvas>
+<p>交换两家，左图的海湾仍是双方共用的一片海。右图的两道山则互换位置。山头彼此错开，长侧面之间自然留出一条斜谷。</p></article>
+<article><h2>对照原图断面</h2><small>切换显示层时保留完整断面</small>
+<h3>海湾　从左往右读</h3><div id="a"></div><p>数字为最右水格以右的陆地采样数。中段海湾深入，陆地收在画面右侧。蓝色中的短绿段是岛。</p>
+<h3 class="rule">山谷　从上往下读</h3><div id="b"></div><p>数字为两片高地间的低地采样数。红线标出这段低地的中点。宽度变化很小，位置却沿谷向持续移动。</p>
+<p class="rule">剖线沿画面横向 V 或纵向 U 取样。间隔以平面投影计算，包含不可走的崖面格。不能当作可通行宽度。</p></article></section>
+<footer>仅显示可玩区域内的原地图格，去掉高度带来的视觉位移。非洲海岸按 4、8 级分色，秘密山谷按 6、10 级分色。绿色包含低处自然起伏，虚线标出断面位置。</footer>
+</main>
+<script>
+const data=/*DATA*/[], $=id=>document.getElementById(id)
+const colors=['#216686','#b4d1ad','#ebc482','#a86844'],cuts=[[15,35,55,65,95],[17,20,23,26,29]]
+let mode=location.hash==='#base'?0:location.hash==='#upper'?2:1
+function draw({cells,starts},id){
+ const canvas=$(id?'valley':'coast'),ctx=canvas.getContext('2d')
+ const W=Math.max(...cells.map(p=>p[0]))+1,H=Math.max(...cells.map(p=>p[1]))+1
+ const px=id?12:10
+ canvas.width=W*px;canvas.height=H*px;ctx.scale(px,px)
+ const terrain=([x,y,z,wet])=>wet?0:z>=8+2*id?3:z>=4+2*id?2:1
+ const key=p=>{
+  const c=terrain(p)
+  if(mode===0)return id?Math.min(c,2):c===0?0:1
+  if(mode===2)return c===3?3:1
+  return c
+ }
+ const at=new Map(cells.map(p=>[p[0]+p[1]*1000,key(p)]))
+ for(const p of cells){
+  const [x,y]=p,k=key(p)
+  ctx.beginPath();ctx.moveTo(x-1,y);ctx.lineTo(x,y-1);ctx.lineTo(x+1,y);ctx.lineTo(x,y+1);ctx.closePath()
+  ctx.fillStyle=ctx.strokeStyle=colors[k];ctx.lineWidth=.12;ctx.fill();ctx.stroke()
+ }
+ ctx.beginPath()
+ for(const p of cells)for(const dx of [-1,1]){
+  const [x,y]=p,k=key(p),n=at.get(x+dx+(y+1)*1000)
+  if(n===undefined||k===n)continue
+  ctx.moveTo(x+dx,y);ctx.lineTo(x,y+1)
+ }
+ ctx.strokeStyle='#534735';ctx.lineWidth=.24;ctx.stroke()
+ const root=$(id?'b':'a');root.replaceChildren()
+ for(const t of cuts[id]){
+  const k=id?0:1,axis=1-k
+  const line=cells.filter(p=>p[k]===t*2).sort((a,b)=>a[axis]-b[axis])
+  const samples=line.map(terrain)
+  let n=samples.length-1-samples.lastIndexOf(0),mid=''
+  if(id){
+   let best=0,pos=0
+   for(let i=0;i<samples.length;i++){
+    if(samples[i]!==1)continue
+    let j=i
+    while(samples[i]===1)i++
+    if(j&&i<samples.length&&i-j>best){best=i-j;pos=(line[j][1]+line[i-1][1])/4}
+   }
+   n=best;mid='<mark style="left:'+pos*200/H+'%"></mark>'
+  }
+  const positive=new Map(line.map(p=>[p[axis]/2,terrain(p)]))
+  const strip=Array.from({length:Math.floor((id?H:W)/2)},(_,i)=>'<i style="background:'+(colors[positive.get(i+1)]||'transparent')+'"></i>').join('')
+  const row=document.createElement('div')
+  row.className='row';row.innerHTML='<span>'+(id?'U ':'V ')+t+'</span><div>'+strip+mid+'</div><b>'+n+'</b>'
+  root.append(row)
+  if($('sections').checked){
+   ctx.beginPath();ctx.setLineDash([.63,.66])
+   if(id){ctx.moveTo(2*t,5);ctx.lineTo(2*t,H)}else{ctx.moveTo(1,2*t);ctx.lineTo(W,2*t)}
+   ctx.strokeStyle='#132f40a6';ctx.lineWidth=id?.24:.36;ctx.stroke();ctx.setLineDash([])
+   ctx.font='bold '+(id?2.5:4.5)+'px Arial';ctx.fillStyle=id?'#183747':'white';ctx.textAlign='center'
+   ctx.fillText(t,id?t*2:4.3,id?3.8:2*t-1)
+  }
+ }
+ if($('start').checked)starts.forEach((i,k)=>{
+  const [x,y]=cells[i];ctx.beginPath();ctx.arc(x,y,id?3:4.7,0,2*Math.PI)
+  ctx.fillStyle='#143048';ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=.36;ctx.stroke()
+  ctx.fillStyle='white';ctx.font='bold '+(id?3.5:5.6)+'px Arial';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(k+1,x,y+.12)
+ })
+}
+const buttons=Array.from(document.querySelectorAll('button'))
+function render(){
+ document.querySelector('main').classList.toggle('simple',!$('sections').checked)
+ buttons.forEach((b,i)=>b.classList.toggle('active',mode===i));data.forEach(draw)
+}
+buttons.forEach((b,i)=>b.onclick=()=>{mode=i;render()})
+$('sections').onchange=$('start').onchange=render
+render()
+</script></html>

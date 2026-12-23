@@ -15,7 +15,7 @@ import sys
 
 from VerifyCurveArchitecture import verify_curve_architecture
 from VerifyDryCliffs import (check_output, check_stage_order, edge_grade, footprint, inside_local_size, local_bounds,
-                             ramp_lengths, require, run, verify_main_cliff_access)
+                             ramp_lengths, require, run, theater_tiles, verify_main_cliff_access)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools"))
 from CheckTerrain import map_cells, verified_dry_contacts
@@ -249,7 +249,11 @@ def verify_landmarks(owners, widths, projections, cells, wet, beach_tile):
                     f"SHORE{slot}: repeated landmark near {(x, y)}")
             minimum, extension = LANDMARK_BEACH[slot]
             required = {(x + dx, y + dy) for dx, dy in minimum}
-            datum = cells[x, y][2]
+            # The TMP drawing origin can be a transparent corner outside
+            # the map diamond. Only the painted subtiles have a datum.
+            levels = {cells[p][2] for p in frames}
+            require(len(levels)==1, f"SHORE{slot} at {(x,y)}: uneven shore {levels}")
+            datum, = levels
             missing = {at for at in required if cells.get(at) != (beach_tile, 0, datum, 0)
                        and not (at in cells and hidden_apron(cells, at, datum))
                        and not (owners.get(at, {}).get("structure") == "shore" and at not in wet
@@ -258,11 +262,11 @@ def verify_landmarks(owners, widths, projections, cells, wet, beach_tile):
             maximum = required | {(x + dx, y + dy) for dx, dy in extension}
             allowed.update(maximum)
             xx, yy = zip(*({(x, y)} | frames | maximum))
-            windows.append((slot, (x, y), range(min(xx), max(xx)+1), range(min(yy), max(yy)+1), frames))
-    for slot, origin, xs, ys, frames in windows:
+            windows.append((slot, (x, y), range(min(xx), max(xx)+1), range(min(yy), max(yy)+1), frames, datum))
+    for slot, origin, xs, ys, frames, datum in windows:
         excess = {(x, y) for x in xs for y in ys if (x, y) not in allowed
                   and any(max(abs(x-a), abs(y-b)) <= 2 for a, b in frames)
-                  and cells.get((x, y)) == (beach_tile, 0, cells[origin][2], 0)}
+                  and cells.get((x, y)) == (beach_tile, 0, datum, 0)}
         require(not excess, f"SHORE{slot} at {origin}: sand outside the maximum at {sorted(excess)}")
     return tuple(len(anchors[slot]) for slot in (41, 42))
 
@@ -457,6 +461,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
             p = point(r)
             dx, dy = p[0]+2, p[1]+2
             low, high = cells[p], cells[dx,dy]
+            require(int(r['local']) == inside_local_size(p,low[2],int(r['slope']),bounds),
+                    f'{directory}: projected cliff back disagrees at {p}')
             require((int(r['terrain']),int(r['level']),int(r['rock-x']),int(r['rock-y']),
                      int(r['rock-terrain']),int(r['rock-level'])) ==
                     (land(*low[:2]),low[2],dx,dy,land(*high[:2]),high[2]),
@@ -527,8 +533,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
     return flat, steps
 
 
-def verify_published_bridge_routes(directory, crossings, native_frames):
-    flat, steps = published_walk_graph(directory, native_frames)
+def verify_published_bridge_routes(directory, crossings, native_frames, artifact=None):
+    flat, steps = published_walk_graph(directory, native_frames, artifact=artifact)
 
     def distance(starts, goals, limit, excluded=frozenset()):
         seen = set(starts) & flat.keys()
@@ -592,7 +598,7 @@ def verify_published_access(directory, native_frames, artifact=None):
     return flat, components
 
 
-def verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name):
+def verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name, artifact=None):
     path = directory / "water-bridges.tsv"
     if not path.exists():
         require(not name.startswith("water-bridge-"), "the native cross-river fixture did not place a bridge")
@@ -656,13 +662,32 @@ def verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bri
                 "the original landing was flooded by the curve insertion")
         require(any((row["x"], row["y"]) == ("28", "152") for row in confirmed),
                 "the original crossing site was not preserved")
-    verify_published_bridge_routes(directory, crossings, bridge_walk_frames(with_paths=True))
+    verify_published_bridge_routes(directory, crossings, bridge_walk_frames(with_paths=True), artifact)
 
 
 def map_edges(at, width, height):
     x, y = at
     return {i for i, distance in enumerate((x-y+width-1, width-1-x+y, x+y-width-1, width+2*height-x-y))
             if distance == 0}
+
+
+def single_boundary_opening(border):
+    """One continuous lip can turn around a corner of the map diamond."""
+    remaining = set(border)
+    if not remaining:
+        return False
+    pending = [remaining.pop()]
+    while pending:
+        x, y = pending.pop()
+        # Consecutive diamond cells are diagonal on a side and
+        # orthogonal where two sides meet. Only follow the perimeter.
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                p = x+dx, y+dy
+                if p in remaining:
+                    remaining.remove(p)
+                    pending.append(p)
+    return not remaining
 
 
 def width_samples(wet, course, cells, junctions):
@@ -807,8 +832,272 @@ def read_water_owners(directory, phase, regions):
     return owners
 
 
+def source_cliffs(directory):
+    """Reassemble a mixed dry/water circuit without adding map-edge closures."""
+    source = contours(directory/'raw-guides.txt')
+    if any(not closed for closed, _, _ in source.values()):
+        from VerifySymmetry import closed_contacts
+        rings, _ = closed_contacts(directory, 'source', (source, {}), len(source), None)
+        source.update((i, ring) for i, ring in rings.items() if i % 2)
+    return source
+
+
+def exterior_shelf_area(source, width, height, level, witness):
+    """Only a low-facing inner ring can subtract its footprint from the diamond."""
+    from VerifyLakeIslands import interior
+    candidates = []
+    for closed, low, edges in source.values():
+        if closed and low == level:
+            floor = interior(edges)
+            if edges[0][:2] not in floor and witness in floor:
+                candidates.append(floor)
+    require(len(candidates) == 1, f"ambiguous exterior at +{level} around {witness}")
+    return height * (2 * width - 1) - len(candidates[0])
+
+
+def wet_exterior_floor(directory):
+    """One closed cliff can simultaneously be the outer shore of a lake."""
+    if not (directory/'confirmed-shore-owners.tsv').exists():
+        return None
+    owners = table(directory/'confirmed-shore-owners.tsv')
+    walls = [row for row in owners if row['height-step'] == '4']
+    if len(walls) != 1 or not (directory/'regional-faces.tsv').exists():
+        return None
+    wall, = walls
+    i = int(wall['shore'])
+    original = contours(directory/'original-shores.txt')
+    confirmed = contours(directory/'confirmed-shore-guides.txt')
+    if not confirmed[i][0] or confirmed[i][1] or i not in original or not original[i][0]:
+        return None
+    from VerifyLakeIslands import interior
+    edge = original[i][2]
+    floor = interior(edge)
+    if edge[0][:2] in floor:
+        return None  # An offshore island has the opposite winding.
+    faces = [r for r in table(directory/'regional-faces.tsv')
+             if r['low'] == r['hill'] == '0' and r['basin'] == wall['water-region']
+             and r['next'] == r['face'] and int(r['place']) >= 0]
+    if len(faces) != 1:
+        return None
+    face, = faces
+    at = int(face['x']), int(face['y'])
+    actual = contours(directory/'contours.txt')[len(contours(directory/'confirmed-contours.txt')) + i]
+    require(actual[0] and actual[1] == 0 and at in floor and at in interior(actual[2])
+            and actual[2][0][:2] not in interior(actual[2]), f'wet descent detached at {at}')
+    return int(face['face']), len(floor)
+
+
+def valley_floors(curves, width, height):
+    """Walk the lower side of each physical wall, including open ends."""
+    from VerifyLakeIslands import interior
+    floors, outside, lips = [], set(), set()
+    banks = []
+    for uid, (closed, level, edges) in curves.items():
+        require(edges and not level, 'unexpected valley datum')
+        if closed:
+            area = interior(edges)
+            if edges[0][:2] not in area:
+                floors.append(area)
+            elif uid < 0:
+                banks.append(area)
+            continue
+        for x, y, d in edges:
+            dx, dy = DIRECTIONS[d]
+            outside.add((x, y))
+            lips.add((x+dx, y+dy))
+    if banks:
+        top = set().union(*banks)
+        require(not (lips or floors) and sum(map(len, banks)) == len(top),
+                'overlapping or incomplete upper banks')
+        floor = {(x, y) for x in range(1, width+height) for y in range(1, width+height)
+                 if abs(x-y) < width and width < x+y <= width+2*height} - top
+        require(connected(floor), 'disconnected lower valley')
+        return [floor], 1
+    rings = len(floors)+1
+    # A high cell on an open cliff cannot be part of the lower face.
+    # Walk only in the diamond, so the map edge closes each cut without
+    # imposing a particular edge interval or a numbered terminal.
+    while lips:
+        area, pending = set(), [next(iter(lips))]
+        while pending:
+            p = pending.pop()
+            if p in area or p in outside:
+                continue
+            x, y = p
+            if abs(x-y) >= width or not width < x+y <= width+2*height:
+                continue
+            area.add(p)
+            pending.extend((x+dx, y+dy) for dx, dy in DIRECTIONS)
+        require(area.intersection(lips) and any(map_edges(p, width, height) for p in area),
+                'open valley does not meet the edge')
+        lips.difference_update(area)
+        floors.append(area)
+    return floors, rings
+
+
+def valley_walls(directory, action, paved=None):
+    """Rejoin physical cliff arcs with their wet sections and drop seams."""
+    from VerifySymmetry import closed_contacts
+    if paved is None:
+        raw = contours(directory/'raw-guides.txt')
+        joined, members = closed_contacts(directory, 'source', (raw, {}), len(raw), action)
+    else:
+        raw = {i:paved[i] for i in contours(directory/'confirmed-contours.txt')}
+        joined, members = action.joined, action.parts
+    walls = {i:r for i,r in joined.items() if i % 2}
+    used = set().union(*(members[i] for i in walls))
+    walls.update((i,r) for i,r in raw.items() if i not in used)
+    return walls
+
+
+def valley_base_walls(directory, walls):
+    """Separate added ridges only after proving each planned landing survived."""
+    from VerifyLakeIslands import interior
+    path = directory/'local-sections.tsv'
+    heads = {}
+    for row in table(path) if path.exists() else []:
+        child = row['child']
+        require(row['rise']=='4', 'unexpected cut over a surveyed valley')
+        if child not in heads or float(row['radius']) > float(heads[child]['radius']):
+            heads[child] = row
+    base = {}
+    for uid, (closed, level, edges) in walls.items():
+        if not level:
+            base[uid] = closed, level, edges
+            continue
+        area = interior(edges)
+        matches = [k for k,r in heads.items() if (int(r['x']),int(r['y'])) in area]
+        require(closed and level==4 and edges[0][:2] in area and len(matches)==1,
+                f'unplanned or inverted ridge on valley shoulder {uid}')
+        del heads[matches[0]]
+    require(not heads, f'missing valley shoulder ridges {list(heads)}')
+    return base
+
+
+def valley_exterior(directory, width, height):
+    """Account for each distinct valley subtracted from the common upland."""
+    plan, = table(directory/'valley.tsv')
+    count = int(plan['cuts'])
+    symmetric = (directory/'symmetry.tsv').exists()
+    order = int(table(directory/'symmetry.tsv')[0]['order']) if symmetric else 1
+    require(count == (order if int(plan['divide']) else 1), 'inconsistent valley divide')
+    witnesses = directory/'regional-faces.tsv'
+    faces = [r for r in (table(witnesses) if witnesses.exists() else [])
+             if r['low'] == r['hill'] == r['basin'] == '0' and r['place'] == '-1']
+    from VerifySymmetry import Action
+    walls = valley_walls(directory, Action(directory)) if symmetric else contours(directory/'raw-guides.txt')
+    floors, rings = valley_floors(valley_base_walls(directory, walls), width, height)
+    require(len(floors) == count and rings == len(faces)+1, 'lost an exterior valley wall')
+    covered = set()
+    for i, floor in enumerate(floors):
+        require(floor.isdisjoint(covered) and
+                sum((int(r['x']), int(r['y'])) in floor for r in faces) == int(i < rings-1),
+                'overlapping or unclaimed valley cuts')
+        covered.update(floor)
+    return height * (2 * width - 1) - len(covered), rings
+
+
+def annular_shelf_area(d, action=None, owners=None):
+    """Measure an edge-spanning shelf around an independent island lake."""
+    from VerifyLakeIslands import interior
+    from VerifySymmetry import Action, boundary_stages, closed_contacts
+    places = table(d/'regional-places.tsv')
+    if places[0]['arrangement'] != 'annulus':
+        return None
+    if action is None:
+        action = Action(d)
+        owners = boundary_stages(d, action, {})
+    paved = {**contours(d/'contours.txt'), **action.joined}
+    core, = [p for p in places if p['kind'] == 'islet']
+    def footprint_of(place):
+        return interior(paved[action.paved_rims[action.place[int(place)]]][2])
+    island, lake = footprint_of(core['place']), footprint_of(core['parent'])
+    if (action.size//2,)*2 not in island or not island < lake:
+        return None
+    homes = [(int(h['x']), int(h['y'])) for h in table(d/'starting-areas.tsv')]
+    source = contours(d/'raw-guides.txt')
+    shores = contours(d/'original-shores.txt')
+    rings, parts = closed_contacts(d, 'source', (source, shores), len(source), action)
+
+    def shelf(curves, joined, pieces, water):
+        for key, arcs in pieces.items():
+            if key % 2 == 0 or len(arcs) != action.n or joined[key][1] != 0:
+                continue
+            outside = interior(joined[key][2])
+            sides = {side for p in outside for side in map_edges(p, action.width, action.height)}
+            if len(sides) != 4 or any(h in outside for h in homes):
+                continue
+            holes = [inside for closed, level, edges in curves.values()
+                     if closed and level == 0 and edges[0][:2] not in (inside := interior(edges))
+                     and inside < outside]
+            if len(holes) == 1 and water < holes[0]:
+                return arcs, len(outside) - len(holes[0])
+        return None, None
+
+    original = [interior(edges) for closed, level, edges in shores.values() if closed and level == 0]
+    if not original:
+        return None
+    _, area = shelf(source, rings, parts, set().union(*original))
+    cliffs = {i: paved[i] for i in range(len(contours(d/'confirmed-contours.txt')))}
+    arcs, _ = shelf(cliffs, action.joined, action.parts, lake)
+    if not arcs:
+        return None
+    orbit = set()
+    i = next(iter(arcs))
+    while i not in orbit:
+        orbit.add(i)
+        i = owners[i]
+    return area if orbit == arcs else None
+
+
+def verify_shelf_limit(directory, relief, width, height):
+    maximum = height * (2 * width - 1) // 2
+    large = [r for r in relief if r["parent"] == "0" and int(r["area"]) > maximum]
+    if not large:
+        return
+    layout = directory/'regional-places.tsv'
+    if layout.exists() and any(r['arrangement']=='narrow-troughs' for r in table(layout)):
+        from VerifyLakeIslands import interior
+        order = int(table(directory/'symmetry.tsv')[0]['order'])
+        cuts = [interior(edges) for closed, level, edges in source_cliffs(directory).values()
+                if closed and level==0 and edges[0][:2] not in interior(edges)]
+        area = sum(map(len, cuts))
+        require(len(cuts)==order and len(set().union(*cuts))==area and len(large)==1
+                and int(large[0]['rims'])==order+1 and large[0]['height-step']=='4'
+                and int(large[0]['area'])==height*(2*width-1)-area,
+                'exterior shoulder does not match disjoint troughs')
+        return
+    if (directory/'valley.tsv').exists():
+        outside, rings = valley_exterior(directory, width, height)
+        require(len(large) == 1 and large[0]['height-step'] == '4' and large[0]['source-count'] == '1'
+                and int(large[0]['rims']) == rings and int(large[0]['area']) == outside,
+                'exterior plateau disagrees with its valley cuts')
+        return
+    # The outer plateau occupies the entire map except its central cut.
+    # Require the declared descent, both rims and the exact source area.
+    message = "an individual relief region covers more than half the map"
+    require(len(large) == 1 and large[0]["height-step"] == "4" and large[0]["rims"] == "2"
+            and large[0].get("source-count") == "1" and (directory/"symmetry.tsv").exists()
+            and (directory/"regional-faces.tsv").exists(), message)
+    symmetry, = table(directory/"symmetry.tsv")
+    faces = [r for r in table(directory/"regional-faces.tsv")
+             if r["low"] == r["hill"] == r["basin"] == "0" and r["next"] == r["face"]
+             and r["place"] == r["terminal-of"] == "-1" and r["access-order"] == symmetry["order"]]
+    if not faces:
+        if (directory/'regional-places.tsv').exists() and annular_shelf_area(directory) == int(large[0]['area']):
+            return
+        wet = wet_exterior_floor(directory)
+        require(wet and height * (2 * width - 1) - wet[1] == int(large[0]['area']), message)
+        return
+    require(len(faces) == 1, message)
+    at = int(faces[0]["x"]), int(faces[0]["y"])
+    area = exterior_shelf_area(source_cliffs(directory), width, height, 0, at)
+    require(int(large[0]["area"]) == area, f"exterior plateau disagrees with its source ring at {at}")
+
+
 def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile, mixed_landmarks, bridge_walk_frames,
-                      name, width, height, expected_layout, *, live_survey=False, read=None, artifact=None):
+                      name, width, height, expected_layout, *, live_survey=False, read=None, artifact=None,
+                      bridge_tiles=None):
     clipped_terminals = None
     layout, = table(directory / "water-layout.tsv")
     require(layout["layout"] == expected_layout, f"expected {expected_layout}, got {layout['layout']}")
@@ -832,6 +1121,13 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
                for key, row in regions.items()}
     lake_mouths = {key: {tuple(map(int, point.split(","))) for point in row["lake-mouths"].split()}
                    for key, row in regions.items()}
+    # Lake mouths are survey samples. Keep the original receiving lobe
+    # independent of the realigned banks, as in WaterBodyConnected.
+    basins = defaultdict(set)
+    basin_file = directory / "receiving-basins.tsv"
+    if basin_file.exists():
+        for r in table(basin_file):
+            basins[int(r['region'])].update((x, int(r['y'])) for x in range(int(r['first']), int(r['past'])))
     if name == "river-ending-in-lake":
         require(any(lake_mouths.values()), "expected a river terminating inside a lake")
     if name in ("river", "mixed"):
@@ -850,15 +1146,28 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
         require(raised >= .24 * planned_dry, f"cliffs at density 100 cover only {raised / planned_dry:.1%} of dry land")
     relief = directory / "relief-regions.tsv"
     if relief.exists():
-        require(all(int(row["area"]) <= height * (2 * width - 1) // 2
-                    for row in table(relief) if row["parent"] == "0"),
-                "an individual relief region covers more than half the map")
+        verify_shelf_limit(directory, table(relief), width, height)
     source = contours(directory / "shore-guides.txt")
     actual = contours(directory / "contours.txt")
     offset = len(actual) - len(source)
     wave = {int(row["contour"]): (float(row["min-multiplier"]), float(row["max-multiplier"]))
             for row in table(directory / "paving-wave.tsv")}
     drop_ends = defaultdict(list)
+    incoming = defaultdict(dict)
+    springs = {}
+    if expected_layout in ('continent', 'team-continent', 'archipelago') and (directory/'primary-islands.tsv').exists():
+        from VerifyLakeIslands import interior
+        island_rims = contours(directory / 'primary-rims.txt')
+        for row in table(directory / 'primary-islands.tsv'):
+            if not int(row['chord']):
+                continue
+            spring = int(row['source-x']), int(row['source-y'])
+            mouth = int(row['mouth-x']), int(row['mouth-y'])
+            closed, _, edges = island_rims[int(row['island'])-1]
+            island = interior(edges)
+            require(closed and spring in island and mouth not in island and spring not in springs,
+                    f'invalid island spring {spring} to {mouth}')
+            springs[spring] = mouth, island
     if (directory / "junction-seams.tsv").exists():
         for r in table(directory / "junction-seams.tsv"):
             lo, hi = int(r["left-owner"]), int(r["right-owner"])
@@ -870,7 +1179,10 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             at = int(r["x"]), int(r["y"])
             drop_ends[lo, 0].append(at)
             drop_ends[hi, 1].append(at)
+            dx, dy = DIRECTIONS[int(r['outward'])]
+            incoming[lo][at[0]+dx, at[1]+dy] = (hi, at)
     river_waves = []
+    receiving_waves = defaultdict(list)
     walls = set()
     endpoints = defaultdict(set)
     ports = []
@@ -881,7 +1193,10 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             endpoints[i].add(int(p["start"]))
     painted = {(int(row["x"]), int(row["y"])): row for row in table(directory / "paving-owners.tsv")}
     terminals = shore_terminals(ports)
-    for row in table(directory / "shore-owners.tsv"):
+    bound_path = directory / "confirmed-shore-owners.tsv"
+    bound = table(bound_path if bound_path.exists() else directory / "shore-owners.tsv")
+    final_owners = {int(r["shore"]): int(r["water-region"]) for r in bound}
+    for row in bound:
         minimum, maximum = wave[offset + int(row["shore"])]
         region = regions[int(row["water-region"])]
         kind = region["kind"]
@@ -925,16 +1240,26 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             require(region["contains-lake"] == "1" and courses[int(row["water-region"])],
                     "a channel-fed lake needs a named level and an approach")
             channel = [SHORE_WAVE_GAIN * (.1 + .4 * i / 9) for i in range(10)]
-            require(any(math.isclose(minimum, value, abs_tol=1e-6) for value in channel)
-                    and math.isclose(maximum, SHORE_WAVE_GAIN * 2 / 3, abs_tol=1e-6),
-                    f"missing channel or basin wave on a joined bank: {(minimum, maximum)}")
+            # A waterfall can split the outer rim into channel-only and
+            # basin-only arcs. The island rim may have no channel at all.
+            basin = SHORE_WAVE_GAIN * 2 / 3
+            require(minimum <= maximum and all(any(math.isclose(v, a, abs_tol=1e-6)
+                    for a in channel + [basin]) for v in (minimum, maximum)),
+                    f"invalid joined bank wave: {(minimum, maximum)}")
+            receiving_waves[int(row["water-region"])].extend((minimum, maximum))
         elif kind == "lake":
             require(all(math.isclose(value, SHORE_WAVE_GAIN * 2 / 3, abs_tol=1e-6) for value in (minimum, maximum)),
                     f"lake multiplier differs from 1.30 × 2/3: {(minimum, maximum)}")
+    for region, values in receiving_waves.items():
+        require(min(values) <= SHORE_WAVE_GAIN * .5 + 1e-6 and
+                math.isclose(max(values), SHORE_WAVE_GAIN * 2 / 3, abs_tol=1e-6),
+                f"missing channel or basin wave on joined banks of region {region}")
     if name == "river":
         require(any(minimum < maximum for minimum, maximum in river_waves), "river bank ignored along-course width")
     shape_owners = {int(row["shore"]): int(row["water-region"]) for row in table(directory / "shore-owners.tsv")}
     require(shape_owners.keys() == source.keys(), "unowned shore guide")
+    require(final_owners.keys() == source.keys() and sorted(shape_owners.values()) == sorted(final_owners.values()),
+            "changed set of bound shores")
     if name == "wet-massif":
         open_banks = [i for i in walls if not source[i][0]]
         require(len({shape_owners[i] for i in open_banks}) >= 2 and max(len(source[i][2]) for i in open_banks) >= 100,
@@ -1004,10 +1329,40 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
         for bank, (_, _, edges) in planned.items():
             reference[shape_owners[bank]].update((x, y) for x, y, _ in edges)
 
+    # An original drop can move along the banks when the road and its
+    # fixed sockets are confirmed. Resolve BOTH ends of that exact seam
+    # for each phase. A dry point in the wrong water face is never OK.
+    actual_courses, actual_joins, actual_incoming = courses, joins, incoming
+    planned_drops = directory / 'planned-drops.tsv'
     stages = {}
     for phase in ("planned-water.tsv", "paved-water.tsv"):
+        courses, joins, incoming = actual_courses, actual_joins, actual_incoming
+        if phase == 'planned-water.tsv' and planned_drops.exists():
+            courses = {i:list(path) for i,path in actual_courses.items()}
+            joins = [(i,list(path)) for i,path in actual_joins]
+            incoming = defaultdict(dict)
+            pairs = set()
+            for r in table(planned_drops):
+                hi, lo = int(r['upper']), int(r['lower'])
+                above = int(r['x']), int(r['y'])
+                below = int(r['to-x']), int(r['to-y'])
+                require((hi,lo) not in pairs and math.dist(above,below)==1,
+                        f'invalid planned drop {hi} to {lo} at {above}')
+                pairs.add((hi,lo))
+                incoming[lo][below] = hi, above
+                old = actual_courses[hi][-1]
+                mouths = [path for path in [courses[lo]] + [p for i,p in joins if i==lo]
+                          if path and actual_incoming[lo].get(path[0]) == (hi,old)]
+                require(len(mouths)==1, f'confirmed waterfall {hi} to {lo} lost its receiving arm')
+                courses[hi][-1] = above
+                mouths[0][0] = below
+            require(pairs == {(hi,lo) for lo,edge in actual_incoming.items() for hi,_ in edge.values()},
+                    'waterfall incidence changed between planning and confirmation')
+        received = defaultdict(set)
         def water_anchors(path, owner):
             ends = set(path[:1] + path[-1:])
+            if len(path)>1 and path[-1] in received[owner]:
+                ends.discard(path[-1])
             if phase != "planned-water.tsv":
                 return ends
             if live_survey:
@@ -1039,6 +1394,22 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
                         contours(directory / "native-paving-contours.txt"),painted,cells)
                 component = wet-clipped_terminals[region]
             require(connected(component), f"{phase}: disconnected water region {region}")
+            if kind == 'lake' and phase != 'planned-water.tsv':
+                for sample in lake_mouths[region] - component:
+                    if sample not in basins[region]:
+                        continue
+                    lobe = {sample}
+                    queue = [sample]
+                    for p in queue:
+                        adj = (neighbors(p) & basins[region]) - lobe
+                        lobe.update(adj)
+                        queue.extend(adj)
+                    # Require a surviving interior in the very same lobe,
+                    # not just a channel touching a single boundary cell.
+                    retained = component & lobe
+                    require(any(all((x+dx,y+dy) in retained for dx in range(-2,3) for dy in range(-2,3))
+                                for x,y in retained), f'{phase}: lost receiving basin at {sample}')
+                    received[region].add(sample)
             border = [at for at in wet if map_edges(at,width,height)]
             course = courses[region]
             require(water_anchors(course, region) <= component, f"{phase}: lost a river mouth or junction")
@@ -1054,14 +1425,54 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
                         require(min(math.dist(course[-end], p) for p in sockets) <= 12,
                                 f"{phase}: course disconnected from waterfall in region {region}")
                         mouth_edges[end].add(("fall", end))
-                if course[-1] in lake_mouths[region]:
+                feeders = [course] + [path for owner, path in joins if owner == region]
+                if course[0] in springs:
+                    # Island water can start on the island. Prove the
+                    # entire path to sea through the actual waterfall.
+                    mouth, island = springs[course[0]]
+                    coast = owners.get(mouth)
+                    require(not border and component <= island and coast and regions[coast]['kind'] == 'coast',
+                            f'{phase}: misplaced upper river {region} or missing outlet at {mouth}')
+                    outlets = [courses[coast]] + [path for owner, path in joins if owner == coast]
+                    require(any(path and path[-1] == mouth and path[0] in region_cells[coast] and
+                                incoming[coast].get(path[0]) == (region, course[-1]) for path in outlets),
+                            f'{phase}: island spring {course[0]} does not drain through {course[-1]} to {mouth}')
+                elif not border and not mouth_edges[0] and drop_ends.get((region, 1)):
+                    # An interior spring must end at a real descending
+                    # seam, then continue on the receiving lake's course.
+                    exits = [(lo, at) for lo, edges in incoming.items() for at, (hi, above) in edges.items()
+                             if hi == region and above == course[-1] and regions[lo]['kind'] == 'lake']
+                    require(len(exits) == 1 and course[0] in component and course[-1] in component,
+                            f'{phase}: closed spring {region} has no unique outlet')
+                    lo, at = exits[0]
+                    channels = [courses[lo]] + [path for owner, path in joins if owner == lo]
+                    require(owners.get(at) == lo and sum(
+                        bool(path) and path[0] == at and path[-1] in lake_mouths[lo] for path in channels) == 1,
+                        f'{phase}: spring {region} disconnected from lake {lo} at {at}')
+                elif len({hi for hi, _ in incoming[region].values()}) > 1 and not border:
+                    # An internal receiver has no downstream map exit. Prove
+                    # every inlet on its actual seam, including the second
+                    # bank of a reversed reach, in both published states.
+                    require(all(feeders) and len({p[-1] for p in feeders}) == 1 and
+                            course[-1] in component, f"{phase}: missing common receiving station")
+                    fed = set()
+                    for path in feeders:
+                        edge = incoming[region].get(path[0])
+                        require(edge and path[0] in component, f"{phase}: missing inflow at {path[0]}")
+                        hi, at = edge
+                        require(courses[hi][-1] == at and owners.get(at) == hi and hi not in fed,
+                                f"{phase}: incorrect upper river {hi} at {at}")
+                        fed.add(hi)
+                    require(fed == {hi for hi, _ in incoming[region].values()},
+                            f"{phase}: not all upper rivers reach the common receiver")
+                elif course[-1] in lake_mouths[region]:
                     x, y = course[-1]
                     require(regions[region]["contains-lake"] == "1" and mouth_edges[0] and not mouth_edges[1]
                             and {(x+dx, y+dy) for dx in range(-2, 3) for dy in range(-2, 3)} <= wet,
                             f"{phase}: river {region} does not terminate inside its receiving lake")
                     if not any(owner == region for owner, _ in branches + joins):
-                        require(len({side for at in border for side in map_edges(at,width,height)}) == 1,
-                                f"{phase}: lake-ending river {region} still has a downstream map exit")
+                        require(single_boundary_opening(border) if border else bool(drop_ends.get((region, 0))),
+                                f"{phase}: lake-ending river {region} has disjoint map openings")
                 else:
                     require(any(first != last for first in mouth_edges[0] for last in mouth_edges[1]),
                             f"{phase}: through river must reach both map exits")
@@ -1077,7 +1488,7 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
                     feeders = [course] + [path for owner, path in joins if owner == region]
                     require(all(feeders) and regions[region]["contains-lake"] == "1"
                             and {path[-1] for path in feeders} == lake_mouths[region]
-                            and lake_mouths[region] <= component,
+                            and lake_mouths[region] <= component | received[region],
                             f"{phase}: lake {region} lost an inlet or its bank")
         for region, path in branches + joins:
             require(path and water_anchors(path, region) <= region_cells[region], f"{phase}: river reach lost its connection")
@@ -1134,13 +1545,20 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
     # Elevated road/trail heads can consume native water-cliff cells.
     # Match every affected cell to the actual declared wall side, original
     # stamp and top face. A bare 'head' owner does not grant an exception.
+    from VerifyBoundaryFill import pier_frames, wet_head_frames
     heads = set()
     if any(row["structure"] == "head" for row in painted.values()):
-        from VerifyBoundaryFill import wet_head_frames
         heads = wet_head_frames(directory, painted, cells)
         require(all(at in wet and int(regions[wet[at]]["level"]) == z for at,z in heads),
                 "bridge abutment lost its declared wet face")
         raised_frames.update(at for at,_ in heads)
+    # A pier covers ten cells of its supporting water face. Check each
+    # native frame and its declared mounting before comparing ordinary
+    # wet frames. The underlying water must survive through paving.
+    for at, (region, level) in pier_frames(directory, painted.copy(), cells, bridge_tiles):
+        require(wet.get(at) == region and int(regions[region]["level"]) == level,
+                f"bridge pier lost its supporting water at {at}")
+        raised_frames.add(at)
     require(wet.keys() - raised_frames == {at for at, cell in cells.items() if cell[:2] in wet_frames},
             "native wet cells differ from solved regions")
     require(all(cells[at][2:] == (int(regions[wet[at]].get("level", 0)), 0)
@@ -1184,10 +1602,11 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             require(region and wet.get(p) == region, f"paved-water.tsv: changed endpoint face at {p}")
     # The original island is replayed from its directed banks in RunJunctionFixtures.
     # A new layout for the same seed need not contain it at the old coordinates.
-    for coast, region in shape_owners.items():
-        kind = regions[region]["kind"]
+    for coast in shape_owners:
         for phase, contour in ([(phase, survey[coast]) for phase, survey in surveys.items()]
                                + [("paved-water.tsv", actual[offset + coast])]):
+            region = (final_owners if phase in ("confirmed-water.tsv", "paved-water.tsv") else shape_owners)[coast]
+            kind = regions[region]["kind"]
             closed, level, edges = contour
             if phase == "paved-water.tsv" and omitted.get(offset + coast) == region:
                 before = source[coast][2]
@@ -1230,8 +1649,14 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
     roads = directory / "roads.state"
     beach_cells = ({(x,y):(tile,sub,z,slope) for x,y,tile,sub,z,slope in footprint(roads)}
                    if roads.is_file() else cells)
-    beach = verify_beach(directory / "beach-widths.tsv", beach_cells, wet, painted, actual, beach_tile)
-    verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name)
+    if walls and walls == set(source):
+        require(not table(directory/'beach-widths.tsv') and
+                not any(r['structure'] == 'shore' for r in painted.values()),
+                'beach or shore stamp on a wholly cliff-lined water body')
+        beach = 0
+    else:
+        beach = verify_beach(directory / "beach-widths.tsv", beach_cells, wet, painted, actual, beach_tile)
+    verify_water_bridges(directory, actual, cells, wet, painted, beach_tile, bridge_walk_frames, name, artifact)
     # Final LAT can replace a walkable beach even when roads and ground
     # decoration are disabled. Verify every published terrain family.
     verify_published_access(directory, bridge_walk_frames(with_paths=True), artifact)
@@ -1241,7 +1666,6 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
 def verify_current_survey(directory, args, command, case, native):
     """The unmodified CLI still has to pass the original seed end-to-end."""
     from VerifyBoundaryFill import verify_boundary_fill
-    from VerifyDryCliffs import theater_tiles
     from VerifyFinishing import verify as verify_finishing
     directory.mkdir(parents=True, exist_ok=True)
     yrm = directory / "map.yrm"
@@ -1255,7 +1679,8 @@ def verify_current_survey(directory, args, command, case, native):
     verify_finishing(directory, args.ini, args.tiles, yrm)
     from VerifyJunctions import native_catalog
     wet, *_ = verify_water_plan(directory, *native, "current-survey", case.width, case.height,
-                                case.layout, live_survey=True, read=native_catalog(args.ini,args.tiles))
+                                case.layout, live_survey=True, read=native_catalog(args.ini,args.tiles),
+                                bridge_tiles=theater_tiles(args.ini, "BridgeSet"))
     report = directory / "audit.json"
     checked = check_output(args, yrm, report)
     require(checked.returncode == 0 and not json.loads(report.read_text(encoding="utf-8"))["hard_errors"],
@@ -1293,11 +1718,12 @@ def main():
         require(generated.returncode == 0, f"{name}: {generated.stdout}")
         has_ramps = len((directory / "confirmed-ramps.txt").read_text(encoding="ascii").splitlines()) > 1
         check_stage_order(directory, args.ini, has_ramps=has_ramps, has_water=True)
-        wet_areas[name], offsets, beach, landmarks = verify_water_plan(directory, *native, name, case.width, case.height, case.layout)
+        wet_areas[name], offsets, beach, landmarks = verify_water_plan(directory, *native, name, case.width,
+            case.height, case.layout, bridge_tiles=theater_tiles(args.ini, "BridgeSet"))
         require(sum(length > 15 for length in ramp_lengths(directory)) <= 2, "more than two ramps exceed width 15")
         if case.connectivity <= 50:
             require(all(length <= 10 for length in ramp_lengths(directory)), "long automatic ramp at 50 connectivity or lower")
-        if case.connectivity>50 and has_ramps:
+        if case.connectivity>=50 and has_ramps:
             planned_wet = {(int(row["x"]), int(row["y"])) for row in table(directory / "planned-water.tsv")}
             wet = {(int(row["x"]), int(row["y"])) for row in table(directory / "paved-water.tsv")}
             walls = {(int(row["x"]), int(row["y"])) for row in table(directory / "paving-owners.tsv")

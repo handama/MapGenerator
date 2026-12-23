@@ -1,0 +1,105 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Handama · 22 张对战图读图册</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2eee5;color:#183543;font:15px/1.55 "Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:16px}header,.row,h2,#key{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1,h2{margin:0}h1{font-size:24px;letter-spacing:1px;margin-right:auto}h2{font-size:18px;margin-bottom:8px}
+button,select{font:inherit;cursor:pointer;color:inherit;padding:4px 9px;background:white;border:1px solid #c8cbbe;border-radius:4px}
+input{accent-color:#0c6362}#key{font-size:13px;margin:11px 0}i{display:inline-block;width:13px;height:13px;margin-right:5px;vertical-align:-2px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}article{background:#fffdf7;padding:12px 14px;border-radius:7px}
+small{font-weight:400;color:#476475;font-size:13px;margin-left:auto}canvas,img{display:block;width:100%;cursor:zoom-in}
+canvas{background:#fbf8f0}footer,p{font-size:13px;color:#486572;margin:10px 0 0}.one section{grid-template-columns:1fr}.one main{max-width:980px}
+.one canvas{cursor:zoom-out}.real main{max-width:1450px}.real.one main{max-width:1180px}
+@media(max-width:730px){section{grid-template-columns:1fr}main{padding:8px}}
+</style>
+<main><header><h1>Handama　对战图读图册</h1><select id="group"></select><select id="single"><option value="">单图放大</option></select><select id="mode"><option>地形与跨越</option><option>水陆与高度</option><option>原图实景</option></select>
+<label><input type="checkbox" checked id="players">出生点</label><label><input type="checkbox" checked id="ore">资源</label><label id="pair"><input type="checkbox" checked id="compare">新点对照</label></header>
+<div id="key"></div><section></section>
+<footer>编号按路点加一。平面图按原格标高绘制，省略树木与多数建筑，岸崖按图块族概括，虚线仅表示两端关系。实景图从本机渲染目录读取。点击平面图放大，移动鼠标可查看坐标。</footer></main>
+<script>
+const maps=/*MAPS*/[], $=id=>document.getElementById(id)
+const sets=[['同图加人',[9,10,16,17]],['水把什么隔开',[5,15,20,22]],['从哪一侧接近',[6,3,7,13]],['城市里的跨越',[8,18,19,4]],['多人图怎样分组',[1,2,12,14]],['同一场地的变化',[9,11,22,21]],['全部 22 张',maps.map(m=>m.number)]]
+sets.forEach(([name],i)=>$('group').add(new Option(name,i)))
+maps.forEach(m=>$('single').add(new Option(m.title,m.number)))
+const labels=['水','低地','高一层','高两层','高三层','崖与冰缝','坡段','公路','桥面','断跨','普通矿','宝石','油井','其他设施','隧道']
+const colors=['#235e80','#a7c99a','#e1d7a6','#d8a270','#b66f4b','#68473a','#fffbe8','#50616b','#f36727','#ec8973','#ffd12e','#af235f','#143d3b','#663879','#823792']
+const kinds=['陆地','水','崖或冰缝','坡段','浅水桥','公路或桥台','瀑布','岸','小路']
+function paint(m){
+ const art=document.createElement('article'),h=document.createElement('h2'),desc=document.createElement('small')
+ h.textContent=String(m.number).padStart(2,'0')+'　'+m.title
+ const summary=m.starts.length+' 人　出生标高 '+m.starts.map(p=>p[2]).join(' / ')
+ desc.textContent=summary;h.append(desc);art.append(h);document.querySelector('section').append(art)
+ if($('mode').selectedIndex===2){
+  const a=document.createElement('a'),img=document.createElement('img');a.target='_blank';a.href=m.image
+  img.src=m.image;img.alt='原图实景需本机渲染文件';a.append(img);art.append(a);return
+ }
+ const c=document.createElement('canvas'),g=c.getContext('2d'),[w,l,t,W,H]=m.bounds
+ const s=Math.min(11,1150/Math.max(W*2,H*2)),R=s*1.25
+ c.width=Math.ceil((W*2+2)*s);c.height=Math.ceil((H*2+4)*s);art.append(c)
+ const pos=(x,y)=>[(x-y+w-2*l+1)*s,(x+y-w-2*t+1)*s]
+ const detail=$('mode').selectedIndex===0,ore=$('ore').checked
+ const compare=$('compare').checked && +$('group').value===0 && [9,10,16,17].includes(m.number)
+ const cells=new Map()
+ for(const [x,y,z,b,o,n] of m.cells)for(let k=0;k<n;k++){
+  const [u,v]=pos(x+k,y)
+  let color=colors[Math.min(4,1+Math.floor((z+1)/4))]
+  if(b===1)color=colors[0]
+  if(detail)color=([null,null,colors[5],colors[6],'#51caca',colors[7],'#9ce3f9','#739e9b','#9c946e'])[b]||color
+  if(ore&&o)color=colors[9+o]
+  g.fillStyle=color;g.beginPath();g.moveTo(u-R,v);g.lineTo(u,v-R);g.lineTo(u+R,v);g.lineTo(u,v+R);g.fill()
+  cells.set((x+k)*1000+y,[z,b,o])
+ }
+ if(detail){
+  for(const [x,y,a,b,status] of m.spans.concat(m.tunnels.map(t=>[...t,'tube']))){
+   const gap=status!=='continuous',tube=status==='tube'
+   g.strokeStyle=colors[tube?14:gap?9:8];g.lineWidth=(tube?0.75:3.4)*s
+   g.setLineDash(gap?[2.1*s,1.9*s]:[]);g.beginPath();g.moveTo(...pos(x,y));g.lineTo(...pos(a,b));g.stroke()
+  }
+  g.setLineDash([])
+ }
+ if(ore)for(const [type,x,y] of m.tech){
+  const [u,v]=pos(x,y),r=Math.max(7,s*1.6)
+  g.fillStyle=colors[type==='CAOILD'?12:13];g.lineWidth=2.5;g.strokeStyle='white'
+  g.beginPath();g.rect(u-r,v-r,r*2,r*2);g.fill();g.stroke()
+ }
+ if($('players').checked)m.starts.forEach(([x,y,z],i)=>{
+  const [u,v]=pos(x,y),r=Math.min(c.width,c.height)*.022
+  g.fillStyle='#132e43';g.beginPath();g.arc(u,v,r,0,Math.PI*2);g.fill()
+  g.lineWidth=3;g.strokeStyle='white';g.stroke();g.fillStyle='white';g.font='bold '+r*1.25+'px Arial';g.textAlign='center';g.textBaseline='middle';g.fillText(i+1,u,v+1)
+ })
+ if(compare){
+  const next=maps[m.number<12?9:16]
+  for(const n of [2,5]){
+   const [x,y]=next.starts[n], [u,v]=pos(x,y), r=Math.min(c.width,c.height)*.036
+   for(const [line,width] of [['white',9],['#0e3947',5]]){
+    g.strokeStyle=line;g.lineWidth=width;g.beginPath();g.arc(u,v,r,0,Math.PI*2);g.stroke()
+   }
+  }
+  const p=document.createElement('p')
+  p.textContent='圆圈标出 3V3 的 3、6 号位　'+[2,5].map(n=>{
+   const [x,y]=next.starts[n], [z,b,o]=cells.get(x*1000+y)
+   return '('+x+', '+y+') '+z+' 级'+['','普通矿','宝石'][o]
+  }).join('　')
+  art.append(p)
+ }
+ c.onmousemove=e=>{
+  let u=e.offsetX*c.width/c.clientWidth/s+2*l-w-1,v=e.offsetY*c.height/c.clientHeight/s+2*t+w-1
+  let x=Math.round((u+v)/2),y=Math.round((v-u)/2),d=cells.get(x*1000+y)
+  if(d)desc.textContent='('+x+', '+y+')　标高 '+d[0]+'　'+kinds[d[1]]+['',' · 普通矿',' · 宝石'][d[2]]
+ }
+ c.onmouseleave=()=>desc.textContent=summary
+ c.onclick=()=>{$('single').value=$('single').value?'':m.number;draw();window.scrollTo(0,0)}
+}
+function draw(){
+ const id=+$('single').value,mode=$('mode').selectedIndex
+ $('pair').style.display=+$('group').value===0&&mode!==2?'':'none'
+ document.body.className=(id?'one ':'')+(mode===2?'real':'')
+ document.querySelector('section').replaceChildren()
+ const key=mode===2?[]:[0,1,2,3,4,...(mode===0?[5,6,7,8,9,14]:[]),...($('ore').checked?[10,11,12,13]:[])]
+ $('key').innerHTML=key.map(i=>'<span><i style="background:'+colors[i]+'"></i>'+labels[i]+'</span>').join('')
+ for(const n of id?[id]:sets[+$('group').value][1]) paint(maps[n-1])
+}
+$('group').onchange=()=>{$('single').value='';draw()}
+for(const key of ['mode','ore','players','single','compare'])$(key).onchange=draw
+const q=new URLSearchParams(location.search);$('group').value=q.get('g')||0;$('single').value=q.get('id')||'';draw()
+</script></html>

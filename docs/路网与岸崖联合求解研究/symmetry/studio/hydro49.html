@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>49 · 汇水与过河</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f2eb;color:#183639;font:15px/1.58 system-ui,"Microsoft Yahei",sans-serif}main{max-width:1240px;margin:auto;padding:16px}
+header,.row,footer,#legend,nav{display:flex;align-items:center;gap:9px;flex-wrap:wrap}h1,h2,p{margin:0}h1{font-size:23px}b,a{color:#146d68}header a{margin-left:auto}h2{font-size:16px;margin-bottom:8px}
+article{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:14px}aside{display:flex;flex-direction:column;gap:12px}
+section,figure{border-radius:10px;border:1px solid #d2dacf;background:#fffcf5;padding:14px;margin:0}figure{align-self:start;padding:9px}canvas{width:100%;display:block}#legend{font-size:12px;justify-content:center;padding:8px 0 0}i{display:inline-block;width:11px;height:11px;margin-right:4px}
+button,input,select{font:inherit;background:#fffdf6;color:inherit;border:1px solid #bccdc3;border-radius:6px;padding:5px 9px;cursor:pointer}button:hover,button.pri{color:white;background:#1b5956}input[type=number]{width:128px}input{accent-color:#17635d}
+nav{margin:13px 0}.row{margin:6px 0}#options{display:grid;grid-template-columns:1fr 1fr;gap:8px}#options label{display:flex;justify-content:space-between;align-items:center;font-size:14px}#options select{min-width:75px;padding:5px 3px}
+small,footer{color:#57706e;font-size:13px}#length{font-size:20px;color:#126a65;font-weight:650}#info,#delta,#system{white-space:pre-line}#err{color:#9c4334}footer{margin-top:10px}#example{margin-left:auto}#system{font-size:14px}
+@media(max-width:860px){article{grid-template-columns:1fr}main{padding:8px}aside{display:grid;grid-template-columns:repeat(auto-fit,minmax(308px,1fr))}#example{margin-left:0}}
+</style>
+<main>
+<header><h1><b>49</b>　汇水与过河</h1><a href="structure48.html">四种场地关系 ↗</a><a style="margin:0" href="index.html">自由构图 ↗</a></header>
+<nav>种子 <input id="seed" type="number" min="0" max="4294967295" value="1"><button id="apply">生成</button><button class="pri" id="next">随机组合</button><button id="example">双侧汇流示例</button><button id="save">保存全图</button></nav>
+<article><figure><canvas id="map" width="1050" height="1050"></canvas><div id="legend"></div></figure>
+<aside>
+<section><h2>规划条件</h2><div id="options"></div><p id="err"></p>
+<div class="row"><label><input id="show" type="checkbox" checked> 流向</label><label><input id="land" type="checkbox"> 用地</label><label><input id="ore" type="checkbox" checked> 矿区</label></div>
+<p id="info"></p></section>
+<section><h2>步行比较</h2><div class="row"><select id="from"></select>→<select id="to"></select><label><input id="trace" type="checkbox"> 路线</label></div>
+<div class="row"><label><input id="off" type="checkbox"> 关主桥</label><label><input id="other" type="checkbox"> 关联络桥</label><label><input id="ford" type="checkbox"> 关浅水口</label></div>
+<p id="length"></p><p id="delta"></p><small>距离和最近对手随开关更新。预断桥始终不通。</small></section>
+<section><h2>水系与桥位</h2><p id="system"></p><small id="pos">在地图上移动鼠标，查看格点和标高。</small></section>
+</aside></article>
+<footer>研究草图 · 地形、路口与资源为规划表达，未接入原生铺装。<a href="../handama/index.html?g=2">手工图对照 ↗</a></footer>
+<section><h2>同一套规划规则 · 随机样本</h2><div id="samples" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px"></div></section>
+</main>
+<script src="engine.js"></script><script src="terrain.js"></script><script src="structure48.js"></script><script src="hydro49.js"></script><script src="view49.js"></script></html>

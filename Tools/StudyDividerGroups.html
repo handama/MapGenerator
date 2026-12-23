@@ -1,0 +1,100 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>四张八人图 · 主体怎样分隔空间</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeeae1;color:#153342;font:15px/1.5 'Microsoft YaHei',sans-serif}
+main{max-width:1090px;margin:auto;padding:16px 22px}header,nav,.key,h2{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1,h2{margin:0}h1{font-size:23px;margin-right:auto}h2{font-size:18px;margin-bottom:8px}small{font-size:13px;color:#48636f;font-weight:400;margin-left:auto}
+nav{gap:0}button,select{font:inherit;background:#fffdf6;color:inherit;border:1px solid #d0cec5;padding:5px 10px;cursor:pointer}
+.active{background:#126459;color:white}input{accent-color:#126459}
+.key{font-size:13px;gap:15px;margin:11px 0}.key i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:4px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}article{border-radius:6px;padding:11px 13px 13px;background:#fffdf7}
+canvas,img{width:100%;display:block;cursor:zoom-in}footer{padding-top:9px;font-size:13px;color:#48636f}
+body.focus section{grid-template-columns:1fr}body.focus main{max-width:1010px}body.real main{max-width:1490px}
+body.focus canvas{cursor:zoom-out}
+[hidden]{display:none}
+@media(max-width:700px){section{grid-template-columns:1fr}main{padding:10px}}
+</style>
+<main><header><h1>八家之间，什么把空间分开？</h1><nav><button>主分隔</button><button>叠层</button><button>岸崖与开口</button><button>实景</button></nav>
+<label><input type="checkbox" id="players" checked>出生点</label><label><input type="checkbox" id="ore">矿物</label>
+<select id="zoom"><option value="">四图</option></select></header>
+<div class="key" id="legend"></div><section></section><footer id="note"></footer></main>
+<script>
+const data=/*DATA*/[], $=id=>document.getElementById(id)
+const titles=['两道长弧，两端各有接法','四组高地与四片低地相间','高台之间留缝，向内逐层汇合','两岸同时降阶，支流横切两翼']
+const palette=['#226989','#b0d0a1','#e7d9a7','#dba86c','#b77143','#673d30','#fffbe1','#51efcf','#ef572b','#a2326b','#ffcc32','#4687ac','#74abc9','#a5d4e6','#f3fdff']
+const words=['水面','低地','第一层','第二层','第三层','崖面','坡面','浅水桥','连续桥面','宝石','普通矿','水位 4','水位 8','水位 12','瀑布']
+let mode=1
+const fields=data.map(({title,id,starts,lines,image},k)=>{
+ const o=document.createElement('option');o.value=id;o.textContent=title;$('zoom').append(o)
+ const el=document.createElement('article')
+ el.innerHTML='<h2>'+title+'<small>'+titles[k]+'</small></h2><canvas></canvas><a target="_blank"><img></a>'
+ document.querySelector('section').append(el)
+ const c=el.querySelector('canvas'),link=el.querySelector('a'),img=el.querySelector('img')
+ link.href=image;img.alt=title+' · 实景文件在本机渲染目录'
+ c.onclick=()=>{$('zoom').value=$('zoom').value?'':id;render()}
+ const uv=(x,y)=>[x-y,x+y],pts=[]
+ let a=Infinity,b=Infinity,e=-Infinity,f=-Infinity
+ for(const [x,y,z,m,n] of lines)for(let i=0;i<n;i++){
+  const [u,v]=uv(x+i,y)
+  a=Math.min(a,u-1);b=Math.min(b,v-1);e=Math.max(e,u+1);f=Math.max(f,v+1)
+  pts.push([u,v,z,m])
+ }
+ return {el,c,link,img,a,b,e,f,pts,uv}
+})
+function draw(d,k){
+ const {el,c,link,img,a,b,e,f,pts,uv}=fields[k]
+ el.hidden=!!$('zoom').value&&$('zoom').value!==d.id
+ if(el.hidden)return
+ c.hidden=mode===3;link.hidden=mode!==3
+ if(mode===3){if(!img.hasAttribute('src'))img.src=d.image;return}
+ const ctx=c.getContext('2d'),scale=6
+ c.width=(e-a)*scale;c.height=(f-b)*scale;ctx.scale(scale,scale);ctx.translate(-a,-b)
+ const ink=([u,v,z,m])=>{
+  if(mode===2&&m===1)return 7
+  if($('ore').checked&&(m===3||m===4))return m+6
+  if(mode===2&&m===6)return 14
+  if(z<0)return mode===2&&z<=-5?10+Math.min(3,Math.floor((-1-z)/4)):0
+  if(mode===2){if(m===2)return 6;if(m===5)return 5}
+  if(!mode){
+   if(d.id==='64'||d.id==='59')return 1
+   if(d.id==='61')return z>=8?3:1
+   return z>=4?2:1
+  }
+  return 1+Math.min(3,Math.floor(z/4))
+ }
+ for(const p of pts){
+  const [x,y]=p
+  ctx.fillStyle=ctx.strokeStyle=palette[ink(p)];ctx.lineWidth=.13
+  ctx.beginPath();ctx.moveTo(x-1,y);ctx.lineTo(x,y-1);ctx.lineTo(x+1,y);ctx.lineTo(x,y+1);ctx.closePath();ctx.fill();ctx.stroke()
+ }
+ if(mode===2)for(const [x,y,u,v,status] of d.bridges)if(status==='continuous'){
+  ctx.lineWidth=2.5;ctx.strokeStyle=palette[8];ctx.beginPath();ctx.moveTo(...uv(x,y));ctx.lineTo(...uv(u,v));ctx.stroke()
+ }
+ if($('players').checked)d.starts.forEach(([x,y],i)=>{
+  const p=uv(x,y),r=(e-a)*.023
+  ctx.beginPath();ctx.arc(...p,r,0,Math.PI*2);ctx.fillStyle='#163044';ctx.fill()
+  ctx.strokeStyle='#fff';ctx.lineWidth=.5;ctx.stroke();ctx.fillStyle='#fff'
+  ctx.font='bold '+r*1.28+'px Arial';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(i+1,p[0],p[1]+r*.08)
+ })
+}
+const buttons=Array.from(document.querySelectorAll('button'))
+function render(){
+ document.body.classList.toggle('focus',!!$('zoom').value);document.body.classList.toggle('real',mode===3)
+ buttons.forEach((el,i)=>el.classList.toggle('active',i===mode))
+ for(const id of ['players','ore'])$(id).parentNode.hidden=mode===3
+ const keys=mode===0?[0,1,2,3]:mode===1?[0,1,2,3,4]:[0,11,12,13,14,1,2,3,4,5,6,7,8]
+ if($('ore').checked)keys.push(9,10)
+ $('legend').innerHTML=mode===3?'此前保存的手工图实景，点击查看大图。':keys.map(i=>'<span><i style="background:'+palette[i]+'"></i>'+(mode===0?['水面','其余陆地','一级及以上','二级及以上'][i]:words[i])+'</span>').join('')+'<small>原图地形平面　·　点击放大</small>'
+ $('note').textContent=['绿岛蓝洞、激流勇进只看水陆。渊汀岳峙保留至少 4 级的陆地，狭路相逢保留至少 8 级的陆地。','按 0、4、8、12 级分层，保留主要起伏。','按原图标出瀑布、浅水桥和连续桥面。地形投影不代表净通行范围。',''][mode]
+ data.forEach(draw)
+}
+buttons.forEach((b,i)=>b.onclick=()=>{mode=i;render()})
+for(const id of ['players','ore','zoom'])$(id).onchange=render
+function openView(){
+ const [m,id]=location.hash.slice(1).split('-')
+ mode=({mass:0,levels:1,openings:2,real:3})[m]??1
+ $('zoom').value=data.some(d=>d.id===id)?id:''
+ render()
+}
+window.onhashchange=openView;openView()
+</script></html>

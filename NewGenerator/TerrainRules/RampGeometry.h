@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CliffRules.h"
+#include <functional>
 
 namespace NewGenerator
 {
@@ -12,6 +13,7 @@ bool TraceRampTread(const CliffRules& rules,RampShape& shape);
 struct RampGrade {
     std::uint32_t seed{};
     double strength{};
+    int crossingWidth{};
     int MaximumGap() const;
 };
 
@@ -23,6 +25,11 @@ std::optional<RampShape> GuidedRamp(const CliffRules& rules,CliffPort inlet,Clif
 std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
     double variation=0.,std::span<const Point> fixedLandings={},RampGrade grade={});
 
+// Extend the exposed lips of an existing native tread without moving its
+// middle contour. The clearance query receives a cell and the bank level.
+std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& original,
+    std::span<const Point> anchors,RampGrade grade,const std::function<bool(Point,int)>& freeTread);
+
 bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point origin={},
-    std::optional<std::array<Point,2>> landings={});
+    std::optional<std::array<Point,2>> landings={},std::optional<Point> reference={});
 }

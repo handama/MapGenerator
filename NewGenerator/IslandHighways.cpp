@@ -29,8 +29,10 @@ int SeatChange(const BankApproach& before,const BankApproach& after)
         distance(before.b,flip ? after.a : after.b));
     for (std::size_t i=0;i<before.access[0].size();++i)
         for (std::size_t j=0;j<before.access[1].size();++j) {
-            const int a=before.access[0][i]-after.access[flip][i];
-            const int b=before.access[1][j]-after.access[!flip][j];
+            // Once a seat has been chosen, measure its displacement
+            // at the fixed centreline on both banks.
+            const int a=before.access[0][i][1]-after.access[flip][i][1];
+            const int b=before.access[1][j][1]-after.access[!flip][j][1];
             change=std::max({change,std::abs(a),std::abs(b),std::abs(a+b+before.length-after.length)});
         }
     return change;
@@ -245,8 +247,34 @@ void PathGraph::IslandRoads::Fit(const TerrainPlan& terrain,const CliffRules& ru
     // Keep each edge in its original orbit. A hub, a forest, missing
     // banks or a different topology cannot acquire a closing bridge.
     std::map<IslandPair,std::size_t> original;
+    bool parallel=false;
     for (const auto& group : groups) for (auto i : group)
-        if (!original.emplace(PairOf(sites[i]),i).second) return;
+        if (!original.emplace(PairOf(sites[i]),i).second) parallel=true;
+    // Spend road density on whole orbits. Sliding one mouth along
+    // the same pair of coasts must not roll a different road demand.
+    // Prefer crossings where every member has dry room at both ends.
+    std::vector<std::size_t> priority;
+    for (std::size_t k=0;k<groups.size();++k) priority.push_back(k);
+    std::ranges::sort(priority,{},[&](std::size_t k) {
+        const auto& group=groups[k];
+        const auto [u,v]=PairOf(sites[group.front()]);
+        const bool complete=std::ranges::all_of(group,[&](auto i){return sites[i].highway;});
+        return std::tuple{!complete,CoordinateHash(u,v,seed),u,v,k};
+    });
+    const auto quota=(density*priority.size()+50)/100;
+    // Different straits between the same two islands have separate
+    // road demands. Never slide one onto another by looking up only
+    // the pair of banks. Each orbit keeps its approved walking seats.
+    if (parallel) {
+        for (std::size_t k=0;k<priority.size();++k)
+            for (auto i : groups[priority[k]]) demand[sites[i].a]=k<quota;
+        return;
+    }
+    std::map<IslandPair,bool> requests;
+    for (std::size_t k=0;k<priority.size();++k)
+        for (auto i : groups[priority[k]]) requests.emplace(PairOf(sites[i]),k<quota);
+    for (const auto& site : sites)
+        if (auto it=requests.find(PairOf(site));it!=requests.end()) demand[site.a]=it->second;
     const auto accept=[&] {
         std::vector<std::size_t> proposed;
         for (const auto& [edge,id] : original) {
@@ -258,7 +286,62 @@ void PathGraph::IslandRoads::Fit(const TerrainPlan& terrain,const CliffRules& ru
         return true;
     };
     if (!n) {
-        if (FitHub(terrain,rules,clearance,sites,bridges,original) && !accept()) {
+        // A straight crossing through relay islands has only two outside
+        // approaches. Do not terminate its road at each intermediate deck.
+        // Keep the walking solver's exact seats and never take a junction
+        // away from the hub planner.
+        std::map<int,std::vector<std::size_t>> incident;
+        for (const auto& [pair,i] : original) {
+            incident[pair.first].push_back(i);
+            incident[pair.second].push_back(i);
+        }
+        auto separate=original;
+        for (const auto& [start,edges] : incident) {
+            if (edges.size()!=1 || !separate.contains(PairOf(sites[edges.front()]))) continue;
+            std::vector<Leg> chain;
+            std::vector<std::size_t> spans;
+            std::optional<CliffPort> last;
+            int island=start;
+            for (auto i=edges.front();;) {
+                const auto& site=sites[i];
+                auto deck=*bridges[i];
+                deck.span.paved=true;
+                if (!deck.span.ValidExtent() || (!spans.empty() && deck.span.level!=bridges[spans.front()]->span.level)) break;
+                deck.passage=deck.span.Passage();
+                if (fixed.PlacementConflict(map,deck.Declaration(rules,map,surface))) break;
+                const bool reverse=site.to==island;
+                const auto entry=At(deck.passage.ports[reverse].seam,deck.span.first);
+                if (last) {
+                    const auto axis=GridStep(last->facing),gap=entry.cell-last->cell;
+                    if (axis+GridStep(entry.facing)!=Point{} || gap.x*axis.y!=gap.y*axis.x ||
+                        gap.x*axis.x+gap.y*axis.y<=0) break;
+                    auto guide=PathCurve::OpenGuide(Across(*last),Across(entry));
+                    if (!Turns(guide,rules)) break;
+                    chain.push_back({last->cell,entry.cell,std::move(guide)});
+                }
+                spans.push_back(i);
+                last=At(deck.passage.ports[!reverse].seam,deck.span.first);
+                island=reverse ? site.from : site.to;
+                const auto& next=incident.at(island);
+                if (next.size()==1) {
+                    // Sample road demand once for the whole crossing.
+                    if (!chain.empty() && spans.size()>2) {
+                        if (Wants(std::min(sites[spans.front()].a,sites[spans.back()].a)))
+                            runs.push_back(std::move(chain));
+                        for (auto id : spans) {
+                            separate.erase(PairOf(sites[id]));
+                            throughDecks.insert(sites[id].a);
+                        }
+                    }
+                    break;
+                }
+                if (next.size()!=2) break;
+                i=next.front()==i ? next.back() : next.front();
+            }
+        }
+        if (!FitHub(terrain,rules,clearance,sites,bridges,separate)) return;
+        for (auto [edge,id] : separate) original.at(edge)=id;
+        if (!accept()) {
             spokes.clear();
             legs.clear();
         }
@@ -371,6 +454,7 @@ void PathGraph::IslandRoads::Fit(const TerrainPlan& terrain,const CliffRules& ru
 
 bool PathGraph::IslandRoads::Wants(Point at) const
 {
+    if (const auto it=demand.find(at);it!=demand.end()) return it->second;
     return int(CoordinateHash(at.x,at.y,seed)%100)<density;
 }
 
@@ -391,7 +475,7 @@ std::optional<PathCurve> PathGraph::BankArm(const TerrainPlan& terrain,const Pat
     std::optional<PathEnd> stop;
     auto station=mouth.cell+step;
     for (int run=0;full(station);station=station+step,++run) {
-        if (run<2*CliffPortApproach) continue;
+        if (run+1<BankApproach::ArmRows) continue;
         const auto terminal=PathEnd::Stop(terrain.levels,rules.PathFixtures(),profile.family,
             {station,mouth.facing^2,CliffPort::Center},free);
         if (terminal && full(terminal->socket.cell)) stop=terminal;
@@ -462,10 +546,23 @@ bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_
         for (int end : {0,1}) {
             const auto& tip=host.Ends()[end];
             if (!tip.IsStop() || (host.reasons_[end]!="island" && !services_.contains(id))) continue;
-            const auto u=GridStep(tip.socket.facing),d=tip.terminal-at;
-            if (step.x*u.x+step.y*u.y || d.x*u.y!=d.y*u.x || d.x*u.x+d.y*u.y<0 ||
-                std::abs(d.x)+std::abs(d.y)>profile.lanes/2+CliffPortApproach) continue;
-            if (hit==line.end() && tip.terminal!=at) continue;
+            const auto u=GridStep(tip.socket.facing);
+            if (step.x*u.x+step.y*u.y) continue;
+            // Either stop can be the one facing the side of the other
+            // line. A bank arm has no commitment beyond this contact.
+            // In the reverse case trim its free tail and retire the
+            // local cap, keeping the original bridge mouth unchanged.
+            const int gap=1+profile.lanes/2;
+            const auto facing=tip.terminal+Point{u.x*gap,u.y*gap};
+            const auto bank=arm.Guide();
+            const bool reverse=std::ranges::find(bank,facing)!=bank.end();
+            const auto corner=reverse ? facing : at;
+            if (!reverse) {
+                const auto d=tip.terminal-at;
+                if (d.x*u.y!=d.y*u.x || d.x*u.x+d.y*u.y<0 ||
+                    std::abs(d.x)+std::abs(d.y)>profile.lanes/2+CliffPortApproach) continue;
+                if (hit==line.end() && tip.terminal!=at) continue;
+            }
             PathCurve bend(host.Id(),profile);
             bend.level_=host.Level();
             bend.source_=id;
@@ -475,7 +572,7 @@ bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_
             bend.nodes_[end]=node;
             bend.reasons_[1-end]=host.reasons_[1-end];
             bend.guide_=PathCurve::OpenGuide(bend.Entry(),bend.Exit());
-            if (Turns(bend.guide_,rules)!=1 || std::ranges::find(bend.guide_,at)==bend.guide_.end()) continue;
+            if (Turns(bend.guide_,rules)!=1 || std::ranges::find(bend.guide_,corner)==bend.guide_.end()) continue;
 
             std::set<Point> prior,claimed;
             const auto keep=[&](Point p){prior.insert(p);};
@@ -511,7 +608,7 @@ bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_
 bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
     std::set<Point>& clearance,const CliffRules& rules)
 {
-    if (islandRoads_.order.empty() && islandRoads_.spokes.empty() && islandRoads_.legs.empty()) return false;
+    if (islandRoads_.order.empty() && islandRoads_.spokes.empty() && islandRoads_.legs.empty() && islandRoads_.runs.empty()) return false;
     auto& map=terrain.levels;
     const auto& profile=CliffRules::Highway();
     const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
@@ -636,7 +733,9 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
     // outer approach on one of them must not discard another crossing.
     const auto& roads=islandRoads_;
     if (roads.order.empty()) {
-        bool bound=bind({},roads.spokes);
+        bool bound=false;
+        for (const auto& run : roads.runs) bound|=bind(run,{});
+        bound|=bind({},roads.spokes);
         for (const auto& leg : roads.legs)
             bound|=bind(std::span(&leg,1),{});
         return bound;

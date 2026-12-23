@@ -221,7 +221,13 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
     // sockets' clear lengths, but no intervening straight run.
     constexpr int bendSpace=2*CliffPortApproach;
     if (!gates.empty() && count>=2*bendSpace) {
-        const auto vertex=[&](int i){return rim[(i+count)%count].End();};
+        // A leading gate has station -1. On an open course the last
+        // edge is the other terminal, not the edge before this gate.
+        // Wrapping here invents a bend near the first real socket.
+        const auto vertex=[&](int i) {
+            if (i<0 && !contour.closed) return rim.front().Start();
+            return rim[(i+count)%count].End();
+        };
         const auto refine=[&](auto&& self,int first,int last) -> void {
             if (last-first<2*bendSpace) return;
             const auto a=vertex(first),chord=vertex(last)-a;
@@ -1056,7 +1062,7 @@ public:
     CurveWaveReport PrepareCourse(HeightField& surface,const std::vector<bool>& locked,
         CurveRegionValues* wet,std::uint32_t seed,WalkConnectivity* walking,CurveCrossings crossings);
     void Pave(CurvePavingWork& work,std::uint32_t seed) const;
-    bool TryWindow(const CurvePavingWork& work,const EditableArc& edit,std::uint32_t seed) const;
+    bool TryWindow(const CurvePavingWork& work,BoundaryWindow window,const EditableArc& edit,std::uint32_t seed) const;
     void CollectFixedPortSeats(const CurvePavingWork& work,std::span<const CurveConnection> connections,
         std::vector<FixedPortSeats>& seats) const;
     const BoundaryFill& Fill() const { return fill_.value(); }
@@ -2738,14 +2744,51 @@ std::vector<bool> RampLandings(const MapDomain& ground,const std::vector<Planned
 }
 }
 
+// Only physically joined pieces extend a run. A fixed port may interrupt
+// the sequence even when the original guide was a closed ring.
+static int AdjacentOffsets(const CliffRules& rules,const Contour& contour,BoundaryWindow window,bool before)
+{
+    const auto pieces=window.course;
+    auto current=before ? window.first : window.past-1;
+    const auto retained=pieces.size()-(window.past-window.first);
+    int offsets=0;
+    while (offsets<MaximumShoreOffsetRun && std::size_t(offsets)<retained) {
+        if (!contour.closed && (before ? current==0 : current+1==pieces.size())) break;
+        const auto next=(current+(before ? pieces.size()-1 : 1))%pieces.size();
+        if (!rules.Shape(pieces[next].shape).lateralOffset ||
+            ConnectedEnd(rules,pieces[current],pieces[next])<0) break;
+        current=next;
+        ++offsets;
+    }
+    return offsets;
+}
+
 bool NativeBoundaryRunFits(const CliffRules& rules,const Contour& contour,std::span<const BoundaryPlacement> pieces)
 {
+    for (std::size_t i=0; i<pieces.size(); ++i)
+        if (rules.Shape(pieces[i].shape).lateralOffset &&
+            AdjacentOffsets(rules,contour,{pieces,i,i+1},true)>=MaximumShoreOffsetRun) return false;
     return PreservesRing(rules,contour,pieces);
 }
 
-bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPlacement> pieces)
+bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPlacement> pieces,
+    std::span<const BoundaryPlacement> before)
 {
-    return FindNativeMacroReach(rules,pieces,0,true).empty();
+    const auto after=FindNativeMacroReach(rules,pieces,0,before.empty());
+    if (after.empty() || before.empty()) return after.empty();
+    // A completed course may already carry a distant style advisory.
+    // Only the exact same measured reach can survive a local exchange.
+    // Compare native ports and both smoothed ends, never station numbers
+    // (which move with a splice) or just the number of long reaches.
+    const auto existing=FindNativeMacroReach(rules,before);
+    return std::ranges::all_of(after,[&](const NativeMacroReach& reach) {
+        return std::ranges::any_of(existing,[&](const NativeMacroReach& prior) {
+            return prior.measure.circular==reach.measure.circular &&
+                prior.measure.measuredStart==reach.measure.measuredStart &&
+                prior.measure.measuredEnd==reach.measure.measuredEnd &&
+                prior.ports==reach.ports;
+        });
+    });
 }
 
 TerrainDraft TerrainGeneration::StageKeyTerrain(const MapDomain& ground,const std::vector<PlannedRamp>& ramps,
@@ -2872,7 +2915,7 @@ std::optional<ProjectedArc> TerrainCurve::ProjectArc(const CurvePavingWork& work
     return projection;
 }
 
-bool TerrainCurve::TryWindow(const CurvePavingWork& work,const EditableArc& edit,std::uint32_t seed) const
+bool TerrainCurve::TryWindow(const CurvePavingWork& work,BoundaryWindow window,const EditableArc& edit,std::uint32_t seed) const
 {
     const auto& anchor=*edit.anchor;
     const auto& anchorShape=work.catalog.Shape(anchor.shape);
@@ -2880,11 +2923,14 @@ bool TerrainCurve::TryWindow(const CurvePavingWork& work,const EditableArc& edit
     const auto start=Across(At(anchorShape.ports[anchor.entry^1],anchor.origin));
     const auto& last=edit.oldPieces.back();
     const auto goal=Across(At(work.catalog.Shape(last.shape).ports[last.entry^1],last.origin));
-    RunState incoming;
+    RunState incoming,closing;
+    incoming.offsets=AdjacentOffsets(work.catalog,*course_,window,true);
+    closing.offsets=AdjacentOffsets(work.catalog,*course_,window,false);
     NativeRun(anchorShape,anchor.entry).Append(incoming);
+    if (!incoming.Fits()) return false;
     ContourHistory history;
     history.Append(InterfacePoint(start)-InterfacePoint(entry));
-    return SelectTiles(work,start,goal,{},incoming,{},history,{},false,edit,wave_,seed).failure.empty();
+    return SelectTiles(work,start,goal,{},incoming,closing,history,{},false,edit,wave_,seed).failure.empty();
 }
 
 std::vector<RimEdge> TerrainCurve::AvailableGuide(const CurvePavingWork& work,const PavedArcWindow& window,
@@ -4466,6 +4512,7 @@ CurveWaveReport TerrainCurve::PrepareCourse(HeightField& surface,const std::vect
     const auto guide=course_->edges_;
     ContourEditor editor(surface,*course_,locked,wet,walking,crossings);
     const auto sections=editor.ShapeRuns(wave_,seed);
+    const int runs=TwiceDirectedArea(course_->edges_);
     std::vector<int> offsets;
     std::map<Point,bool> permitted;
     const auto withinWave=[&](const RimEdge& edge) {
@@ -4485,7 +4532,13 @@ CurveWaveReport TerrainCurve::PrepareCourse(HeightField& surface,const std::vect
         return known->second;
     };
     editor.ShapeMacroGuide(seed,withinWave);
-    return {wave_.strength,sections.bent,sections.complex};
+    CurveWaveReport report{wave_.strength,sections.bent,sections.complex};
+    // For open arcs only the difference between fixed endpoints has
+    // geometric meaning. Record twice the signed area to keep half cells.
+    report.guideArea2=TwiceDirectedArea(guide);
+    report.runsArea2=runs;
+    report.macroArea2=TwiceDirectedArea(course_->edges_);
+    return report;
 }
 
 namespace
@@ -4515,6 +4568,13 @@ std::vector<CurveWave> MakePavingWaves(std::size_t dryCount,const WaterPlan& wat
         const bool river=region.kind==WaterKind::River && !region.containsLake;
         CurveWave wave{strength,shoreGain*(river ? RiverWaveMultiplier(10) : basinMultiplier),river ? 0 : 4,{},.12,
             static_cast<int>(std::lround(recede*shore.Edges().size()))};
+        // The area limit on a prescribed water layout is shared across
+        // its whole perimeter. Without it, a locked inner shoulder on
+        // every bend can displace the entire coastline towards the sea.
+        if (water.layout!=WaterLayout::Inland && shoreLength && water.target>0) {
+            const auto room=std::max(0,WaterPlan::DraftTolerance(water.target)-std::abs(water.area-water.target));
+            wave.areaAllowance=int(room*shore.Edges().size()/shoreLength);
+        }
         wave.samples.reserve(region.bankWidths.size());
         for (const auto& sample : region.bankWidths)
             wave.samples.push_back({sample.at,shoreGain*RiverWaveMultiplier(sample.width)});
@@ -4554,7 +4614,10 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     std::vector<CurveWaveReport> appliedWave;
     // Keep neighboring native approaches available while proposing wave
     // geometry. The reservation follows every adopted working curve.
-    constexpr int nativeApproach=2;
+    // Two adjacent courses can each consume an apron. Avoid pushing a
+    // wave across the last intervening walkable cell. This only limits
+    // displacement; the original pair can still meet as a divider.
+    constexpr int nativeApproach=CliffPortApproach;
     std::vector<int> approaches(static_cast<std::size_t>(ground.Extent())*ground.Extent());
     // Preserve just the scarce starting room during guide variation.
     // This mask never enters native selection, filling or road clearance.
@@ -4762,6 +4825,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
             seed,walking.Active() ? &walking : nullptr));
         nextPhase("select-native-tiles");
         auto& [draftSurface,actual,ramps,workingBridges,workingWet,appliedWave]=*candidate;
+        for (std::size_t id=0;id<actual.size();++id) appliedWave[id].draftArea2=TwiceDirectedArea(actual[id].Edges());
         if (!stages.empty()) {
             SaveContours(stages/"paving-draft-contours.txt",actual);
             if (!ramps.empty()) SaveRamps(stages/"paving-draft-ramps.txt",ramps);
@@ -4792,8 +4856,9 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         std::vector<std::size_t> windowOwners;
             CurvePavingWork windows{domain,rules,fixed,windowOwners,placements,joinedWindows,
             projectedArcs,cornerMerges};
-        const auto searchWindow=[&](std::span<const BoundaryPlacement> oldPieces,const BoundaryPlacement& anchor,
+        const auto searchWindow=[&](BoundaryWindow window,const BoundaryPlacement& anchor,
             const BoundaryWindowCommit& commit,const BoundaryFrameLookup& remaining) {
+            const auto oldPieces=window.Withdrawn();
             for (const auto& connection : connections) {
                 if (!connection.straightApproach || connection.contour!=anchor.contour) continue;
                 for (const auto port : connection.ports)
@@ -4806,7 +4871,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
             }
             auto& course=actual[anchor.contour];
             const TerrainCurve curve(anchor.contour,course,ProfileFor(course),styles[anchor.contour],rules.WaterTile());
-            if (!curve.TryWindow(windows,{oldPieces,&anchor,commit,remaining},seed)) return false;
+            if (!curve.TryWindow(windows,window,{oldPieces,&anchor,commit,remaining},seed)) return false;
             projectedWindows.emplace_back(anchor.contour,anchor.origin);
             return true;
         };
@@ -4837,6 +4902,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
                 minimum=std::min(minimum,multiplier);
                 maximum=std::max(maximum,multiplier);
             }
+            appliedWave[id].finalArea2=TwiceDirectedArea(actual[id].Edges());
             appliedWave[id].minimumMultiplier=source.Edges().empty() ? style.multiplier : minimum;
             appliedWave[id].maximumMultiplier=source.Edges().empty() ? style.multiplier : maximum;
         }

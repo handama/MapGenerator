@@ -1,0 +1,13 @@
+# Cell axes 0 = X, 1 = Y. Distances are in cells.
+axis 0
+setback 25
+# Signed bend as a percentage of the short map dimension.
+bend -23
+throat 10
+lip 7
+# Percentage of the upstream length from each fall to its source.
+crossing 48
+# Prefer one continuous raised home bank for each side.
+bankHomes 1
+# Extra wood crossings over water. 0 = connect only, 1 = unserved reaches, 2 = free.
+bypasses 0

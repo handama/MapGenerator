@@ -85,6 +85,7 @@ public:
     };
     Trip Measure(Point first,Point last,int limit=-1);
     std::vector<int> Distances(Point start,int unreachable) const;
+    std::vector<int> DistancesFrom(std::span<const Point> starts,int unreachable) const;
     int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={},
         std::vector<int>* trace=nullptr,int floor=MapDomain::Outside,std::span<const int> originalFloor={});
 
@@ -184,6 +185,7 @@ struct ShelfTransfer {
 
 struct ConnectivityReport {
     std::size_t components=0, majorComponents=0, disconnected=0, unavailable=0;
+    std::optional<MainCliffAccess> firstFailure;
 };
 
 ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,

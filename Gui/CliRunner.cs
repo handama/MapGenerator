@@ -12,6 +12,7 @@ namespace MapGeneratorGui
     {
         public const string RandomChoice = "random";
         public const int DefaultTerrainWave = 50;
+        public const int DefaultStartingArea = 800;
 
         // Fifteen equal outcomes give inland 60% and each island type 2/15.
         private static readonly string[] RandomLandChoices =
@@ -136,7 +137,7 @@ namespace MapGeneratorGui
         public int TerrainWave = DefaultTerrainWave;
         public bool Tech;
         public int Players = 4;
-        public int StartingArea = 400;
+        public int StartingArea = DefaultStartingArea;
         public bool FullMap;
         public bool EmphasizeOre;
         public bool MarkPlayers;

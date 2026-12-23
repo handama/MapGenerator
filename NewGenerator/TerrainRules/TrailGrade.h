@@ -32,6 +32,9 @@ struct TrailGradeSpace {
     std::function<bool(Point,int)> landing;
     std::function<bool(Point,int,int)> playable;
     std::function<bool(const TrailCrossing&)> accepts;
+    // Keep the structural endpoints and crossing cost. The two-lane
+    // road may use other sockets on this same ramp.
+    bool preserveRampAccess=false;
 };
 
 struct TrailGradeReport {

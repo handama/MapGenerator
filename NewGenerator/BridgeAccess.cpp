@@ -151,7 +151,8 @@ void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::
     for (auto& link : bridges.spans) {
         const auto& deck=link.span;
         if (!link.symmetryGroup || !link.optional || !link.fixture || !link.passage.ports.empty() ||
-            deck.paved || deck.elevated || !deck.Repairable() || !islandRoads_.Wants(deck.first)) continue;
+            deck.paved || deck.elevated || !deck.Repairable() || islandRoads_.throughDecks.contains(deck.first) ||
+            !islandRoads_.Wants(deck.first)) continue;
         auto paved=link;
         paved.span.paved=true;
         if (!paved.span.ValidExtent()) continue;

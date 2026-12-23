@@ -9,6 +9,7 @@ struct MapCell;
 struct RepairHut;
 struct MapObjects;
 struct WaterPlan;
+struct BankApproach;
 struct BeachStation;
 struct RampPlacement;
 struct WaterBridgePlacement;
@@ -26,6 +27,8 @@ void SaveLevelView(const std::filesystem::path& path,const HeightField& ground);
 void SaveContours(const std::filesystem::path& path,const std::vector<Contour>& contours);
 void SaveReliefPlan(const std::filesystem::path& path,const HeightField& domain,std::span<const RegionGuide> regions);
 void SaveWaterPlan(const std::filesystem::path& path,const WaterPlan& plan);
+void SaveBankSurvey(const std::filesystem::path& path,const WaterPlan& plan,std::span<const BankApproach> choices);
+void SaveShoreOwners(const std::filesystem::path& path,const WaterPlan& plan);
 void SaveWaterSurface(const std::filesystem::path& path,const HeightField& ground,const std::vector<int>& wet,
     std::span<const MapCell> cells);
 void SaveWaterSurface(const std::filesystem::path& path,const HeightField& ground,const CurveRegionValues& wet);

@@ -242,6 +242,7 @@ private:
     };
     std::array<ExitBinding,2> exits_{};
     PathIntervals intervals_;
+    std::optional<Point> shortcut_; // down-going contact of a surveyed dry crossing
     std::set<Point> underpasses_;
     std::array<std::string,2> reasons_{};
     std::vector<Point> guide_;
@@ -277,7 +278,8 @@ public:
     bool CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
         std::span<const PathFixture> fixtures) const;
     void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
-        const std::filesystem::path& directory,RampPlan* plan=nullptr,std::span<const Point> upperRoute={});
+        const std::filesystem::path& directory,RampPlan* plan=nullptr,std::span<const Point> upperRoute={},
+        std::span<const Point> crossings={},std::span<const std::pair<Point,Point>> chords={},int districtStride=1);
     static PathMaterials Materials(std::span<const PathDemand> demands);
     static PathGraph Plan(const HeightField& domain,std::span<const PathDemand> demands,
         std::span<const PathFixture> terminals);
@@ -341,6 +343,9 @@ private:
         std::uint32_t seed=0;
         std::vector<int> order;
         std::vector<Leg> legs;
+        std::vector<std::vector<Leg>> runs;
+        std::set<Point> throughDecks;
+        std::map<Point,bool> demand;
         std::vector<PathCurve> local;
         std::vector<Point> spokes;
         Point hub{};
@@ -458,10 +463,10 @@ private:
     // range when the crossing is shared by the whole group.
     struct GradePeers { std::size_t first,count; };
     std::map<std::pair<Point,int>,GradePeers> gradePeers_;
-    // A coordinated through route traverses the same ordered sequence
-    // of district boundaries as its partner, in the opposite direction.
+    // A coordinated route traverses the same ordered boundaries as its
+    // next image. A mirror can retain or reverse station order.
     // Deck choices refer to the original down-going stations only.
-    struct ReturnRoute { std::size_t partner; std::set<Point> decks; };
+    struct ReturnRoute { std::size_t partner; std::set<Point> decks; bool reversed=true; };
     std::map<std::size_t,ReturnRoute> returns_;
     using GradeKey=std::pair<Point,int>;
     std::map<GradeKey,GradeKey> partners_;

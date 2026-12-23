@@ -3,6 +3,7 @@
 #include "CurveConnections.h"
 #include "StartPlan.h"
 #include <algorithm>
+#include <functional>
 #include <set>
 
 namespace NewGenerator
@@ -45,6 +46,9 @@ struct WaterBody {
     // end. A single drop would change the two terminal roles.
     bool reversible=false;
     bool equalHeadwaters=false;
+    // Only a basin initially covering the entire water face follows
+    // subsequent contour edits. Confluences keep their own basin rims.
+    bool lakeFollowsRims=false,seaFollowsRims=false;
     bool CarriesReach(std::span<const RegionSpan> part,std::optional<Point> released={}) const;
     void BindOutlets(const std::set<Point>& pending={}) {
         for (auto& [end,outlet] : openMouths)
@@ -71,6 +75,8 @@ struct PrimaryIsland {
     std::optional<WaterBody> spring;
     int chord=0;
     int relayPeer=0;  // one-based image of a bridge relay, zero for an original coast
+    bool sound=false; // the inner and outer coasts belong to a shared belt
+    bool roadHub=false; // the transfer site was requested by the arterial axes
 };
 
 struct IslandSurvey {
@@ -84,6 +90,12 @@ struct LakeIsland {
     std::size_t host, relief, bank, firstJunction, junctions;
     int level, area, raised;
     Contour rim;
+    // Optional flat interior for a foundation and its entrance. The
+    // economy still has to price and validate the actual building.
+    std::vector<Point> lot;
+    // An existing dry bank is already excluded from the lake's water
+    // area. Only a new subtraction spends the island allowance.
+    bool originalShore=false;
 };
 
 // Survey clearance of a native shore, dry beach and usable bank.
@@ -96,24 +108,43 @@ struct BankApproach {
     int from,to,length,slack=0;
     // Travel from each home on a bank to its dry landing. A neutral
     // island uses its common inland anchor. Empty at geometric survey.
-    std::array<std::vector<int>,2> access{};
+    using LaneCosts=std::array<int,3>;
+    std::array<std::vector<LaneCosts>,2> access{};
+    // Keep the two port approaches and a terminal row behind the
+    // dry setback. At the physical survey the actual stops decide.
+    static constexpr int ArmRows=2*CliffPortApproach+1;
+    bool highway=false;
+    std::array<int,2> shortfall{};
+    bool elevated=false;
     // Two dry rows for the beach, two for the native mouth, two for
     // the flat bank. The three-lane axis needs one spare row either side.
     static constexpr int Apron=ShoreClearance,HalfWidth=2,Setback=2;
+    static constexpr int DryDepth(int highways) { return highways>=50 ? Setback+ArmRows : Apron; }
     bool Overlaps(Point first,Point last,int margin) const;
+    static constexpr int SameReachSpacing=30;
+    static int Separation(Point a,Point b,Point p,Point q) {
+        return std::max({0,p.x-b.x,a.x-q.x,p.y-b.y,a.y-q.y});
+    }
 };
 
 struct WaterPlan {
+    // Affects only discretionary shortcuts after planned crossings.
+    enum class Bypasses { Connections, NewReaches, Free };
+    Bypasses bypasses=Bypasses::Free;
     static std::set<Point> ExposedApron(const MapDomain& domain,const FixedSpace& space);
     static std::map<FixtureId,std::set<Point>> ExposedAprons(const MapDomain& domain);
     std::vector<WaterBody> regions;
     // Indices into regions. A single central body maps to itself.
     std::vector<std::vector<std::size_t>> basinGroups;
+    // A common receiver may have several spring-fed arms. Their terraces
+    // are one proposal, evaluated together at the waterfall survey.
+    bool sharedSprings=false;
     std::vector<Contour> shores;
     // Explicit external claims only. Surveyed basins and samples
     // never become a second set of reservations on the tile grid.
     std::set<Point> anchors;
-    std::vector<RegionSpan> SurveyExtent(const MapDomain& map) const;
+    enum class Apron { Contact, Valley };
+    std::vector<RegionSpan> SurveyExtent(const MapDomain& map,Apron apron=Apron::Contact) const;
     std::vector<bool> FixtureLocks(const MapDomain& map) const;
     // Sparse attachment points on the current directed faces.
     std::set<Point> RetainedEndpoints(const MapDomain& domain) const;
@@ -121,6 +152,7 @@ struct WaterPlan {
     std::vector<bool> GuideLocks(const MapDomain& ground) const;
     WaterLayout layout=WaterLayout::Inland;
     int target=0, area=0;
+    static constexpr int DraftTolerance(int budget) { return std::max(60,budget/40); }
     std::vector<BoundaryJunction> junctions;
     void DeclareContacts(MapDomain& map,const CliffRules& rules) const;
     std::set<RimEdge> sharedEdges;
@@ -132,19 +164,41 @@ struct WaterPlan {
     std::vector<PrimaryIsland> primary;
     StartPlan settlement;
     std::vector<BankApproach> approaches;
-    void SurveyApproaches(const HeightField& map);
+    // A proposed road on the common island between two bridges.
+    // Only the bridge survey binds the actual crossing coordinates.
+    struct BankTurn {
+        int island;
+        Point first,bend,last;
+        void EachLeg(const auto& visit) const { visit(first,bend); visit(bend,last); }
+    };
+    std::vector<BankTurn> bankTurns;
+    using BankSurvey=std::function<void(const WaterPlan&,std::span<const BankApproach>)>;
+    void SurveyApproaches(const HeightField& map,int highways=0,const BankSurvey& trace={});
     // Components are labelled from the directed dry faces at bridge
     // planning. No ground is stamped, locked or painted by a reach test.
     CurveRegionValues islandGroups;
     bool independentCoasts=false;
     int startArea=0;
+    // Shared by the home survey and relief planner. This bounds the
+    // extra space for growth only, never the actual start area or core.
+    int forelandRadius=0;
     // Locations where a full growth envelope did not fit. Constrain
     // discretionary guide variation only, never native piece selection.
     std::vector<RegionSpan> compactStarts;
-    std::vector<RegionSpan> GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,int cliffDensity);
+    std::vector<RegionSpan> GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,
+        int cliffDensity,std::vector<RegionSpan>& lowApproaches);
     // Which original mainland lies at either end of a proposed crossing?
     bool ChangesIsland(std::span<const Point> line,int first,int last) const;
-    static constexpr int FullConnectivity=80;
+    static constexpr int FullConnectivity=Connectivity::Full;
+    // Only a direct pair of residential shores. The relay chain of a
+    // long crossing is one route, not a collection of local shortcuts.
+    int ExtraIslandDecks(const MapDomain& map) const {
+        if (!map.symmetry.Enabled() || map.symmetry.order!=2 || primary.size()!=2 ||
+            settlement.coasts.size()!=2 || settlement.coasts[0].link!=settlement.coasts[1].link ||
+            !primary[0].players || !primary[1].players) return 0;
+        constexpr int range=100-FullConnectivity;
+        return std::clamp((2*(settlement.connectivity-FullConnectivity)+range/2)/range,0,2);
+    }
     bool AllowsLink(const MapDomain& map,Point a,Point b) const {
         if (islandGroups.empty()) return true;
         if (!map.Contains(a) || !map.Contains(b)) return false;
@@ -198,22 +252,26 @@ struct TerrainPlan {
 std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace& space,
     std::set<std::size_t>* affected=nullptr);
 int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
-    std::span<const RegionSpan> clearings={});
+    std::span<const RegionSpan> clearings={},std::string* issue=nullptr);
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims);
 enum class TributarySource { MapEdge, Spring };
+std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Contour>& joined);
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
-    WaterBody branch,int branchWidth,int areaLimit,TributarySource source=TributarySource::MapEdge);
+    WaterBody branch,int branchWidth,int areaLimit,TributarySource source=TributarySource::MapEdge,
+    std::string* issue=nullptr);
+struct RegionalPlan;
 std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
-    int target,int allowance,std::uint32_t seed);
+    int target,int allowance,int growthRadius,std::uint32_t seed,int water,int cliffs,RegionalPlan& drawing,
+    int highways=0);
 WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int players,int area,
-    int connectivity,std::uint32_t seed);
+    int connectivity,std::uint32_t seed,int cliffs,RegionalPlan& drawing,int highways=0,
+    const WaterPlan::BankSurvey& trace={});
 int StartingEnvelope(int area);
 std::pair<int,int> SizeForStarts(bool islands,int count,int area,int water,std::uint32_t seed);
-struct RegionalPlan;
 WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
     StartPlan& settlement,int area,RegionalPlan& drawing,int highways=0);
 WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensity,std::uint32_t seed,
-    std::span<const StartPlan::Slot> homes={});
+    std::span<const StartPlan::Slot> homes={},int startArea=0);
 CurveRegionValues DescribeWaterOwners(const MapDomain& ground,const WaterPlan& plan);
 bool WaterBodyConnected(const HeightField& map,const WaterBody& body);
 std::vector<RegionSpan> ChannelReturns(const MapDomain& map,const WaterBody& body,
@@ -251,11 +309,11 @@ void RebuildWaterGuides(const HeightField& boundary,WaterPlan& water);
 void ShapeLandings(const HeightField& map,WaterPlan& water,std::span<const Point> anchors);
 void CheckWaterRegions(const HeightField& ground,std::span<const int> levels,const std::vector<int>& wet);
 
-// One forest of complete crossing groups. Use the same coast identities
+// Complete crossing groups. Use the same coast identities
 // for initial geometric approaches and for the later physical deck survey.
 CurveRegionValues IslandBankValues(const MapDomain& map,const WaterPlan& plan);
 void CenterIslandCrossing(const MapSymmetry& action,Point& first,Point& last);
 std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map,const WaterPlan& plan,
     std::span<const BankApproach> choices,const std::function<bool(std::size_t,std::size_t)>& conflict={},
-    const std::function<bool(std::span<const std::size_t>)>& connects={});
+    const std::function<bool(std::span<const std::size_t>)>& connects={},int existingDecks=0);
 }

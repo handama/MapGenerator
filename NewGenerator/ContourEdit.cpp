@@ -1011,7 +1011,9 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         // and after the same guide edit. A moved high cell also affects
         // its rear diagonal, even when that cell's own side did not move.
         // No path is pinned. Actual occlusion uses native materials later.
-        if (!landings.empty() && rules_.heightStep) {
+        // A closed rim already identifies both interiors before
+        // landings exist. Open contacts need the joined walk graph.
+        if (rules_.heightStep && (contour_.closed || !landings.empty())) {
             auto affected=sweep;
             for (auto p : sweep) if (ground_.Contains(p-BackProbe)) affected.insert(p-BackProbe);
             const auto exposed=[&](Point p) {
@@ -1369,7 +1371,7 @@ void ContourEditor::VaryRepeatedBends(const CurveWave& wave,std::uint32_t seed)
 int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWave& wave,double areaBalance,int targetArea)
 {
     auto& actual=contour_.edges_;
-    int areaChange=areaBalance ? TwiceDirectedArea(actual)-targetArea : 0;
+    int areaChange=areaBalance || wave.areaAllowance ? TwiceDirectedArea(actual)-targetArea : 0;
     constexpr int window=15, context=12;
     int changed=0;
     for (int at=0; at+window<static_cast<int>(actual.size());) {
@@ -1458,9 +1460,10 @@ int ContourEditor::RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWa
                 neighborhood.insert(neighborhood.end(),replacement.begin(),replacement.end());
                 neighborhood.insert(neighborhood.end(),current.begin()+end,current.begin()+right);
                 const double after=SimplicityPenalty(neighborhood);
-                const int change=areaBalance ? TwiceDirectedArea(replacement)-TwiceDirectedArea(source) : 0;
-                if (after+.12<before) choices.push_back({start,end,depth,split,std::move(replacement),
-                    after+.012*depth+AreaChangeCost(areaChange,change,areaBalance),change});
+                const int change=areaBalance || wave.areaAllowance ? TwiceDirectedArea(replacement)-TwiceDirectedArea(source) : 0;
+                if (after+.12<before && wave.AllowsArea(areaChange,change))
+                    choices.push_back({start,end,depth,split,std::move(replacement),
+                        after+.012*depth+AreaChangeCost(areaChange,change,areaBalance),change});
             }
         }
         std::ranges::stable_sort(choices,{},&Choice::score);
@@ -1546,8 +1549,8 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
     const int cornerRoom=shaping.cornerRoom, minimumWidth=shaping.minimumShoulder;
     const bool fitShortRuns=shaping.fitShortRuns;
     double areaBalance=wave.strength ? wave.areaBalance : 0.;
-    const int initialArea=areaBalance || (contour_.closed && wave.strength) ? TwiceDirectedArea(contour_.edges_) : 0;
-    if (contour_.closed && initialArea) {
+    const int initialArea=areaBalance || wave.areaAllowance || (contour_.closed && wave.strength) ? TwiceDirectedArea(contour_.edges_) : 0;
+    if (contour_.closed && wave.strength && initialArea) {
         // One normal wave can displace a large fraction of a short loop.
         // Prefer bends that balance one another without limiting amplitude.
         constexpr double windowArea=MediumWindows.back()*MediumWindows.back();
@@ -1579,6 +1582,23 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
         combined.insert(combined.end(),guide.begin()+keptFrom,guide.begin()+first);
         combined.insert(combined.end(),replacement.begin(),replacement.end());
         combined.insert(combined.end(),guide.begin()+past,guide.end());
+        // A corner and its return both need native shoulder room. Do
+        // not introduce a deep bend whose sides are closer than that
+        // room. Test just the replacement and its two joins.
+        const int start=int(actual.size())+first-keptFrom;
+        const int finish=start+int(replacement.size());
+        for (int i=start;i<finish;++i) {
+            const auto edge=combined[i];
+            const auto normal=Direction[edge.outward];
+            for (int j=std::max(0,i-int(replacement.size()));j<std::min(int(combined.size()),i+int(replacement.size()));++j) {
+                if (combined[j].outward!=(edge.outward^2)) continue;
+                const auto d=combined[j].high-edge.high;
+                const int across=d.x*normal.x+d.y*normal.y;
+                const int width=std::abs(across-1);
+                if (width>=minimumWidth || std::abs(j-i)<=2*width) continue;
+                if (d==Point{across*normal.x,across*normal.y}) return false;
+            }
+        }
         return ContinuousGuide(combined,contour_.closed);
     };
     const int count=static_cast<int>(guide.size());
@@ -1591,7 +1611,7 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
         double cost=0;
         int areaChange=0;
     };
-    int areaChange=areaBalance ? TwiceDirectedArea(guide)-targetArea : 0;
+    int areaChange=areaBalance || wave.areaAllowance ? TwiceDirectedArea(guide)-targetArea : 0;
     const auto chooseSection=[&](int keptFrom,int first,std::vector<SectionChoice> choices) {
         std::erase_if(choices,[&](const SectionChoice& choice) { return !hasNativeClearance(choice.edges); });
         const double strength=strengths[first]/100.;
@@ -1613,13 +1633,14 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
                     +(1.0-strength)*.25*i/std::max<std::size_t>(1,choices.size()-1);
             }
         }
-        if (areaBalance) for (auto& choice : choices) {
+        if (areaBalance || wave.areaAllowance) for (auto& choice : choices) {
             const auto source=std::span<const RimEdge>(guide).subspan(first,choice.past-first);
             choice.areaChange=TwiceDirectedArea(choice.edges)-TwiceDirectedArea(source);
             choice.cost+=AreaChangeCost(areaChange,choice.areaChange,areaBalance);
         }
         if (rankStyle || areaBalance) std::ranges::stable_sort(choices,{},&SectionChoice::cost);
         for (const auto& choice : choices) {
+            if (!wave.AllowsArea(areaChange,choice.areaChange)) continue;
             const auto source=std::span<const RimEdge>(guide).subspan(first,choice.past-first);
             if (!fitsCourse(keptFrom,first,choice.past,choice.edges)) continue;
             if (!Apply(source,choice.edges,{},true)) continue;
@@ -1755,6 +1776,9 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
 {
     auto& edges=contour_.edges_;
     if (edges.size()<19) return 0;
+    // A local style window owns neither join. A planning survey can
+    // realign both and must track every true reach sharing the edit.
+    const bool adaptable=wholeGuide || !styleWindow;
     int edited=0;
     const auto excess=[](const Contour& curve,std::span<const MapGenMacroTerrain::Reach> reaches) {
         double total=0;
@@ -1776,18 +1800,26 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
         const auto guideFits=[&](const Contour& c) {
             return ScanGuide(c,wholeGuide,MapGenMacroTerrain::ReachStarts::Disjoint,&padded);
         };
-        const auto reaches=guideFits(contour_);
-        if (reaches.empty()) return edited;
+        const auto measured=guideFits(contour_);
+        if (measured.empty()) return edited;
         // A padded planning fit may conceal several intersecting violations.
         // Count the actual failing stations first. The broad silhouette is
         // a secondary objective, with the original fit and margin unchanged.
         const auto violations=[&](const Contour& c) {
-            return wholeGuide ? ScanGuide(c,false,MapGenMacroTerrain::ReachStarts::All,&actual)
+            return adaptable ? ScanGuide(c,false,MapGenMacroTerrain::ReachStarts::All,&actual)
                 : std::vector<MapGenMacroTerrain::Reach>{};
         };
         const auto witnesses=violations(contour_);
         const auto outstanding=witnesses.size();
-        const double before=excess(contour_,reaches);
+        // Shape the measured offending part of an arc before adjusting
+        // its wider margin. A padded fit may span several real bends.
+        std::vector<MapGenMacroTerrain::Reach> focused;
+        if (wholeGuide) for (const auto& w : witnesses) {
+            if (!focused.empty() && w.first<focused.back().last) continue;
+            focused.push_back(w);
+        }
+        const auto& reaches=focused.empty() ? measured : focused;
+        const double before=excess(contour_,measured);
         bool changed=false;
         for (const auto& reach : reaches) {
             const int count=static_cast<int>(edges.size());
@@ -1802,6 +1834,11 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             if (seam) {
                 // Work on contiguous stations while keeping both ends of the edit fixed.
                 std::rotate(edges.begin(),edges.begin()+first,edges.end());
+                // Prefix windows have a different origin after rotation.
+                // Seed both caches in this frame before testing splices.
+                padded={}; actual={};
+                guideFits(contour_);
+                violations(contour_);
                 last-=first;
                 first=0;
             }
@@ -1819,6 +1856,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             // that group. No proposal is applied more than once.
             struct Splice { int begin,finish; std::vector<RimEdge> replacement; };
             std::vector<Splice> repairs,settling;
+            std::set<std::tuple<int,int,bool,std::vector<RimEdge>>> examined;
             const auto project=[&](const Splice& edit) {
                 Contour local=contour_;
                 auto& next=local.edges_;
@@ -1842,7 +1880,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             // that clearance and a change of at most one cell per step.
             const auto displaced=[&](std::span<const RimEdge> source,Point delta) {
                 const int depth=std::abs(delta.x)+std::abs(delta.y);
-                if (!wholeGuide || !depth) return ShiftSection(source,delta,true);
+                if (!adaptable || !depth) return ShiftSection(source,delta,true);
                 const auto move=[&](int k) { return Point{delta.x*k/depth,delta.y*k/depth}; };
                 std::vector<int> roomAt;
                 bool clipped=false;
@@ -1870,7 +1908,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             };
             const auto tryEdit=[&](int begin,int finish,Point delta,int wave) {
                 const int originalBegin=begin,originalFinish=finish;
-                if (wholeGuide && !wave) {
+                if (adaptable && !wave) {
                     // Repair the joins during full-guide acceptance. The
                     // earlier local style pass cannot move either seam.
                     // A normal displacement of a stair step can retrace
@@ -1894,6 +1932,10 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     return (!styleWindow || styleWindow(edge)) && room(edge.high) && room(edge.Low())
                         && (room(edge.high-normal) || room(edge.Low()+normal));
                 })) return false;
+                // Different requested depths often clip to the same
+                // section. Retain the first priority for identical joins.
+                if (std::ranges::equal(source,replacement) ||
+                    !examined.emplace(begin,finish,begin==originalBegin && finish==originalFinish,replacement).second) return false;
                 Splice edit{begin,finish,std::move(replacement)};
                 const auto local=project(edit);
                 if (!ContinuousGuide(local.Edges(),contour_.closed)) return false;
@@ -1957,7 +1999,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 // Disjoint fits can hide a second reach sharing just a
                 // corner. Use the last slot for an uncovered actual failure.
                 // The witnesses were measured before rotating this window.
-                if (wholeGuide && slot+1==stations.size()) {
+                if (adaptable && slot+1==stations.size()) {
                     for (const auto& inner : witnesses) {
                         const int lo=Station(int(inner.first)-seam,count),hi=lo+int(inner.last-inner.first);
                         if (lo>=last || hi<=first || hi>count) continue;
@@ -2003,7 +2045,12 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return improvesFit(project(edit)) && commit(edit);
             });
             if (changed) break;
-            if (seam) std::rotate(edges.begin(),edges.end()-seam,edges.end());
+            if (seam) {
+                std::rotate(edges.begin(),edges.end()-seam,edges.end());
+                padded={}; actual={};
+                guideFits(contour_);
+                violations(contour_);
+            }
         }
         if (changed) ++edited;
         else return edited;
@@ -2024,14 +2071,27 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
     // sides of the *current* edges. Existing close joins remain editable
     // towards free space. No particular walking route is reserved.
     if (!MeasureMacroReaches(contour,true).empty()) {
+        // Clearance belongs to the incident face. A square halo
+        // projected straight through a second rim also blocks a legal
+        // retreat on the far side of that rim.
         const auto protect=[&](const Contour& other) {
             if (&other==&contour) return;
-            constexpr int reach=CliffPortApproach-1;
-            for (const auto e : other.Edges()) for (auto p : {e.high,e.Low()})
+            // A through ledge between successive walls needs a full
+            // landing on both sides. Do not consume it in a style edit.
+            const auto& outer=other.low>contour.low ? other : contour;
+            const auto& inner=other.low>contour.low ? contour : other;
+            const bool through=outer.low-inner.low==outer.heightStep &&
+                outer.heightStep>0 && inner.heightStep>0 && outer.closed && inner.closed &&
+                TwiceDirectedArea(outer.Edges())<0 && TwiceDirectedArea(inner.Edges())<0 &&
+                Covers(std::span(&outer,1),inner.Edges().front().Low());
+            const int reach=through ? MinimumPlateauSection+2*CliffPortApproach : CliffPortApproach-1;
+            for (const auto e : other.Edges()) for (auto p : {e.high,e.Low()}) {
+                const auto z=ground.Level(p);
                 for (int dy=-reach;dy<=reach;++dy) for (int dx=-reach;dx<=reach;++dx) {
                     const auto at=p+Point{dx,dy};
-                    if (ground.Contains(at)) locked[ground.Index(at)]=true;
+                    if (ground.Contains(at) && ground.Level(at)==z) locked[ground.Index(at)]=true;
                 }
+            }
         };
         for (const auto& c : relief) protect(c);
         for (const auto& c : banks) protect(c);

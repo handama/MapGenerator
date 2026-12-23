@@ -1505,39 +1505,57 @@ std::vector<PathPassage> PathGraph::ProposePassages(std::span<const PathIntersec
 void PathGraph::RelatePassages(std::span<PathPassage> crossings,const TerrainPlan& terrain)
 {
     if (returns_.empty()) return;
-    const auto peers=terrain.levels.symmetry.RimPeers(terrain.relief);
+    // Path intersections index the concatenated relief and shore arcs.
+    const auto& action=terrain.levels.symmetry;
+    const auto peers=action.RimPeers(terrain.Boundaries());
     std::map<std::size_t,std::vector<PathPassage*>> along;
     for (auto& item : crossings) along[Part(item.hit.section).source_].push_back(&item);
-    std::size_t group=0;
+    // A junction allocates new section ids. The order on a coordinated
+    // route is still its original station order, including after a split.
+    for (auto& [id,items] : along)
+        std::ranges::sort(items,{},[&](const auto* p){return Part(p->hit.section).first_+p->hit.station;});
+    std::map<PathBridge*,PathBridge*> next;
     for (const auto& [source,route] : returns_) {
-        if (source>route.partner) continue;
         const auto& a=along[source];
         const auto& b=along[route.partner];
         if (a.empty() || a.size()!=b.size()) throw std::runtime_error("through routes lost corresponding contacts");
         for (std::size_t i=0;i<a.size();++i) {
-            const auto j=b.size()-1-i;
-            if (source==route.partner && j<i) break;
+            const auto j=route.reversed ? b.size()-1-i : i;
             auto& p=*a[i];
             auto& q=*b[j];
             if (p.piece.index()!=q.piece.index())
                 throw std::runtime_error("through route crosses peer bank at a different level");
             if (const auto* r=std::get_if<PlannedRamp>(&p.piece)) {
                 const auto& s=std::get<PlannedRamp>(q.piece);
-                if (r==&s || r->datum!=s.datum || peers.at(r->contour)!=s.contour)
+                if (r->datum!=s.datum || peers.at(r->contour)!=s.contour)
                     throw std::runtime_error("through grade changed paired cliff");
                 GradeKey left{r->origin,r->outward},right{s.origin,s.outward};
                 partners_.emplace(left,right);
-                partners_.emplace(right,left);
             } else {
                 auto& u=std::get<PathBridge>(p.piece);
                 auto& v=std::get<PathBridge>(q.piece);
                 if (u.span.level!=v.span.level || u.banks.size()!=2 || v.banks.size()!=2 ||
-                    peers.at(u.banks.front().contour)!=v.banks.back().contour ||
-                    peers.at(u.banks.back().contour)!=v.banks.front().contour)
+                    peers.at(u.banks.front().contour)!=v.banks[route.reversed].contour ||
+                    peers.at(u.banks.back().contour)!=v.banks[!route.reversed].contour)
                     throw std::runtime_error("through span changed paired banks");
-                u.symmetryGroup=v.symmetryGroup=++group;
+                next.emplace(&u,&v);
             }
         }
+    }
+    std::size_t group=0;
+    for (auto& item : crossings) {
+        auto* first=std::get_if<PathBridge>(&item.piece);
+        if (!next.contains(first) || first->symmetryGroup) continue;
+        ++group;
+        auto* link=first;
+        int period=0;
+        do {
+            if (link->symmetryGroup || ++period>action.order)
+                throw std::runtime_error("incomplete through bridge group");
+            link->symmetryGroup=group;
+            link=next.at(link);
+        } while (link!=first);
+        if (action.order%period) throw std::runtime_error("wrong through bridge period");
     }
 }
 
@@ -2028,8 +2046,8 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         }
     }
     if (!path.partners_.empty()) {
-        // Physical order on a route runs in the opposite direction on
-        // its partner. Export approach groups in the declared turn order.
+        // Export each complete family in action order. The two arms of
+        // a centre crossing can belong to the same physical itinerary.
         std::map<PathGraph::GradeKey,std::size_t> index;
         for (std::size_t i=0;i<plan.ramps.size();++i) {
             const auto& r=plan.ramps[i];
@@ -2037,14 +2055,21 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         }
         std::vector<PlannedRamp> joined;
         std::vector<PathIntersection> hits;
+        const auto fronts=ground.symmetry.Fronts(rims);
+        std::vector<bool> seen(plan.ramps.size());
         for (std::size_t i=0;i<plan.ramps.size();++i) {
-            const auto& r=plan.ramps[i];
-            const auto j=index.at(path.partners_.at({r.origin,r.outward}));
-            if (i>j) continue;
-            for (auto k : {i,j}) {
-                joined.push_back(plan.ramps[k]);
+            if (seen[i]) continue;
+            auto k=i;
+            const int period=ground.symmetry.AccessOrder(fronts.at(plan.ramps[i].contour));
+            for (int turn=0;turn<period;++turn) {
+                if (seen[k]) throw std::runtime_error("repeated through grade");
+                seen[k]=true;
+                const auto& r=plan.ramps[k];
+                joined.push_back(r);
                 hits.push_back(dryHits.at(k));
+                k=index.at(path.partners_.at({r.origin,r.outward}));
             }
+            if (k!=i) throw std::runtime_error("wrong through grade period");
         }
         if (joined.size()!=dryHits.size()) throw std::runtime_error("incomplete through grade group");
         plan.ramps=std::move(joined);

@@ -40,6 +40,30 @@ void Write(MapCell& c,std::pair<int,int> art)
 }
 std::string At(Point p) { return "("+std::to_string(p.x)+","+std::to_string(p.y)+")"; }
 
+// A break changes only the native variant on an existing mount. Keep
+// the full ten-frame footprint. Readback proves it before restoring
+// the structural view used to recover the complete bridge span.
+void ReplaceSupport(const MapDomain& domain,std::span<MapCell> cells,Point center,bool x,
+    std::span<const RampFrame> from,std::span<const RampFrame> to)
+{
+    const auto origin=center-(x ? Point{0,2} : Point{2,0});
+    if (!domain.Contains(origin) || from.empty() || from.size()!=to.size())
+        throw std::runtime_error("invalid exit pier at "+At(center));
+    const int floor=cells[domain.Index(origin)].elevation;
+    for (std::size_t i=0;i<from.size();++i) {
+        const auto p=origin+from[i].offset;
+        if (!domain.Contains(p)) throw std::runtime_error("partial exit pier at "+At(p));
+        auto& c=cells[domain.Index(p)];
+        if (c.tile!=from[i].tile || c.subTile!=from[i].subTile || c.elevation!=floor+from[i].elevation ||
+            c.slope!=from[i].slope || (p==center && c.overlay!=255))
+            throw std::runtime_error("invalid exit pier frame at "+At(p));
+        c.tile=to[i].tile;
+        c.subTile=to[i].subTile;
+        c.elevation=static_cast<std::uint8_t>(floor+to[i].elevation);
+        c.slope=to[i].slope;
+    }
+}
+
 bool On(const BridgeSpan& span,const BridgeDamage& change)
 {
     if (span.elevated!=change.elevated || span.paved!=change.paved ||
@@ -53,10 +77,10 @@ bool On(const BridgeSpan& span,const BridgeDamage& change)
         using MapGenWoodBridges::DecorativeStubMinimum;
         if (change.exitSide==0) {
             if (a || span.DeckPast()-b<DecorativeStubMinimum) return false;
-            return span.piers.empty() || b+1<span.piers.front();
+            return std::ranges::none_of(span.piers,[&](int r){return std::abs(r-b)<2 || r==b-2;});
         }
         if (b!=span.Length() || a-span.DeckFirst()+1<DecorativeStubMinimum) return false;
-        return span.piers.empty() || a-1>span.piers.back();
+        return std::ranges::none_of(span.piers,[&](int r){return std::abs(r-a)<2;});
     }
     return a>=std::max(1,span.DeckFirst()) && b<std::min(span.Length(),span.DeckPast()) &&
         std::ranges::none_of(span.piers,[&](int row){return row>=a && row<=b;});
@@ -76,6 +100,9 @@ bool OpenTip(const MapDomain& map,const CliffRules& rules,std::span<const MapCel
     constexpr int minimumGap=2;
     if (gap<minimumGap) return false;
     const int floor=span.Floor();
+    if (rules.WreckPier(span.AlongX(),0).empty() || rules.WreckPier(span.AlongX(),1).empty()) {
+        if (std::ranges::any_of(span.piers,[&](int r){return (r-tip)*outward>0;})) return false;
+    }
     for (int step=0;step<=gap;++step) {
         const int row=tip+outward*step;
         bool visible=false,nextVisible=false,waterEdge=true;
@@ -89,7 +116,8 @@ bool OpenTip(const MapDomain& map,const CliffRules& rules,std::span<const MapCel
                 continue;
             }
             const auto& c=cells[map.Index(p)];
-            const bool wet=c.elevation==floor && !c.slope && rules.IsWaterFrame(c.tile,c.subTile);
+            const bool support=step>1 && std::ranges::any_of(span.piers,[&](int r){return r==row || r+1==row;});
+            const bool wet=support || (c.elevation==floor && !c.slope && rules.IsWaterFrame(c.tile,c.subTile));
             if ((inside || step<=1) && !wet) return false;
             if (step==gap) {
                 const auto plain=[&](const WaterImage& image){return image.tile==c.tile;};
@@ -128,6 +156,7 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
 {
     std::vector<BridgeDamage> found;
     std::vector<MapCell> restored;
+    std::set<Point> wrecks;
     std::set<Point> used;
     for (int y=1;y<domain.Extent();++y) {
         const auto [lo,hi]=domain.AxisRange(y);
@@ -151,7 +180,16 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
                         if (restored.empty()) restored.assign(cells.begin(),cells.end());
                         for (auto v=p;v!=q;v=v+step) {
                             if (!used.insert(v).second) throw std::runtime_error("overlapping exit tail at "+At(v));
-                            Write(restored[domain.Index(v)],deck.Original(v,0));
+                            const auto& cell=cells[domain.Index(v)];
+                            for (int k=0;k<2;++k) {
+                                const auto wreck=rules.WreckPier(deck.x,k);
+                                if (wreck.empty() || cell.tile!=wreck.front().tile) continue;
+                                const auto frame=std::ranges::find(wreck,cell.subTile,&RampFrame::subTile);
+                                if (frame==wreck.end() || frame->offset!=(deck.x ? Point{0,2}:Point{2,0})) continue;
+                                ReplaceSupport(domain,restored,v,deck.x,wreck,rules.BridgePier(deck.x));
+                                wrecks.insert(v);
+                            }
+                            if (!wrecks.contains(v)) Write(restored[domain.Index(v)],deck.Original(v,0));
                         }
                         found.push_back({side ? p : q-step,side ? q-step : p,true,true,true,side});
                         continue;
@@ -189,6 +227,8 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
         if (span==spans.end() || (change.broken && !cuts.insert(span->first).second))
             throw std::runtime_error("damage has no single span at "+At(change.begin));
         if (change.exitSide>=0) {
+            for (int r:span->piers) if (const auto p=span->At(r); used.contains(p) && !wrecks.erase(p))
+                throw std::runtime_error("intact pier in exposed tail at "+At(p));
             if (!OpenTip(domain,rules,cells,*span,change))
                 throw std::runtime_error("invalid exposed exit at "+At(change.begin));
         } else if (change.broken && change.paved) {
@@ -205,6 +245,7 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
         if (used.contains(change.begin-step) || used.contains(change.end+step))
             throw std::runtime_error("adjacent bridge damage at "+At(change.begin));
     }
+    if (!wrecks.empty()) throw std::runtime_error("unclaimed ruined pier at "+At(*wrecks.begin()));
     if (damage) *damage=std::move(found);
     return spans;
 }
@@ -249,10 +290,13 @@ bool ConnectedBanks(const BridgeSpan& span,const LocalWalkGraph& network)
 void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes)
 {
     if (bridges.spans.empty()) return;
-    std::ofstream log,changes;
+    std::ofstream log,changes,exits;
     if (!stages.empty()) {
         log.exceptions(std::ios::failbit|std::ios::badbit);
         changes.exceptions(std::ios::failbit|std::ios::badbit);
+        exits.exceptions(std::ios::failbit|std::ios::badbit);
+        exits.open(stages/"exit-bridge-wear.tsv");
+        exits<<"node\tbank-x\tbank-y\ttips\tdraw\tbroken\n";
         log.open(stages/"bridge-damage.tsv");
         log<<"node\tfirst-x\tfirst-y\tlast-x\tlast-y\televated\tpaved\tbroken\troll\tcondition\n";
         changes.open(stages/"damage-frames.tsv");
@@ -273,14 +317,32 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
     std::map<std::size_t,std::vector<Weather>> gaps;
     std::map<std::size_t,std::size_t> cohort;
     std::map<std::size_t,std::uint32_t> draws;
+    // A random gap must not turn two independent routes back into a
+    // single bottleneck at game start. Count physical crossings, not
+    // the number of lanes, and price each complete symmetry group.
+    std::set<const PathBridge*> crossings;
+    if (hydrology.ExtraIslandDecks(domain)) {
+        const auto coast=IslandBankValues(domain,hydrology);
+        for (const auto& link : bridges.spans) {
+            const auto& s=link.span;
+            if (!s.Repairable() || !link.symmetryGroup) continue;
+            const auto u=coast[domain.Index(s.At(-1))],v=coast[domain.Index(s.At(s.Length()+1))];
+            if (u && v && u!=v) crossings.insert(&link);
+        }
+    }
     const auto publish=[&](std::span<const Weather> pending,bool complete) {
         bool clear=complete;
         if (clear && pending.front().gap && pending.front().link->span.Repairable()) {
+            const auto lost=std::ranges::count_if(pending,[&](const auto& change){
+                return crossings.contains(change.link);
+            });
             auto projected=damage;
             for (const auto& change : pending) projected.push_back(change.Part());
             auto network=Traffic(slopes,projected);
-            clear=std::ranges::all_of(pending,[&](const auto& edit){return ConnectedBanks(edit.link->span,network);})
+            clear=(!lost || int(crossings.size())-lost>=2)
+                && std::ranges::all_of(pending,[&](const auto& edit){return ConnectedBanks(edit.link->span,network);})
                 && KeepsApproaches(network);
+            if (clear && lost) for (const auto& change : pending) crossings.erase(change.link);
         }
         for (const auto& change : pending) {
             const auto& link=*change.link;
@@ -298,6 +360,12 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
             damage.push_back(part);
             const auto art=deck.Pattern(gap);
             for (int row=first;row<=last;++row) {
+                if (span.exitSide>=0 && std::ranges::find(span.piers,row)!=span.piers.end()) {
+                    const auto p=span.At(row);
+                    const int variant=CoordinateHash(p.x,p.y,seed)&1;
+                    ReplaceSupport(domain,cells,p,deck.x,rules.BridgePier(deck.x),rules.WreckPier(deck.x,variant));
+                    continue;
+                }
                 const int piece=row==first && span.exitSide!=0 ? art.nearEnd :
                     row==last && span.exitSide!=1 ? art.farEnd : art.middle;
                 for (int lane=-deck.Half();lane<=deck.Half();++lane) {
@@ -329,16 +397,22 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
         if (span.exitSide>=0 && span.elevated && span.paved) {
             const auto bank=span.exitSide ? span.first : span.last;
             std::mt19937 random(CoordinateHash(bank.x,bank.y,seed^0xb41d6eu));
-            const int roll=random()%4;
-            if (roll<2) continue;
             std::vector<int> tips;
             for (int row=span.DeckFirst();row<span.DeckPast();++row) {
                 const BridgeDamage part{span.exitSide ? span.At(row) : span.first,
                     span.exitSide ? span.last : span.At(row),true,true,true,span.exitSide};
+                const int outward=span.exitSide ? 1 : -1;
+                if (!domain.InsideLocalSize(span.At(row),span.Floor()) ||
+                    !domain.InsideLocalSize(span.At(row+2*outward),span.Floor())) continue;
                 if (OpenTip(domain,rules,cells,span,part)) tips.push_back(row);
             }
-            if (!tips.empty()) {
-                const int row=tips[random()%tips.size()];
+            // One draw per eligible span, independent of the number of
+            // legal tips. A wet tail can retain isolated ruined supports.
+            const int roll=tips.empty() ? -1 : std::uniform_int_distribution<int>(0,3)(random);
+            if (exits.is_open()) exits<<link.node<<'\t'<<bank.x<<'\t'<<bank.y<<'\t'<<tips.size()
+                <<'\t'<<roll<<'\t'<<(roll>0)<<'\n';
+            if (roll>0) {
+                const int row=tips[std::uniform_int_distribution<std::size_t>(0,tips.size()-1)(random)];
                 apply(span.exitSide ? row : 0,span.exitSide ? span.Length() : row,true,roll);
             }
             continue;

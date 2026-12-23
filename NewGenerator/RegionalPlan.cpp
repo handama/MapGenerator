@@ -1,8 +1,10 @@
 #include "RegionalPlan.h"
+#include "FreeHighways.h"
 #include "ContourEdit.h"
 #include "MapObjects.h"
 #include "WaterPlan.h"
 #include "RiverCourse.h"
+#include "StudioRandom.h"
 #include "GroundBridge.h"
 #include "../MapGenerator/MapGenHillSurface.h"
 
@@ -11,8 +13,10 @@
 #include <fstream>
 #include <numbers>
 #include <limits>
+#include <map>
 #include <random>
 #include <ranges>
+#include <unordered_map>
 #include <stdexcept>
 
 namespace NewGenerator
@@ -88,6 +92,7 @@ struct Drawing {
     std::mt19937 random;
     RegionalPlan plan;
     WaterPlan water;
+    std::map<int,Rows> innerBanks;
     Drawing(const HeightField& map,const StartPlan& slots,int area,int density,int wet,std::uint32_t seed)
         : map(map),action(map.symmetry),n(action.order),members(int(slots.slots.size())/n),
           players(n*members),area(area),
@@ -103,6 +108,11 @@ struct Drawing {
     }
     unsigned Group(int turn) const { return ((1u<<members)-1)<<(members*turn); }
     unsigned All() const { return (1u<<players)-1; }
+    bool Reject(std::string_view reason,Point p) const {
+        if (action.Enabled()) throw std::runtime_error(std::string(reason)+" at ("+
+            std::to_string(p.x)+","+std::to_string(p.y)+")");
+        return false;
+    }
     int Place(std::string_view name,unsigned owners,Vec witness,Vec front,
         int parent=-1,int rise=0,int entrances=0) {
         const int id=int(plan.places.size());
@@ -187,6 +197,25 @@ struct Drawing {
         return rims;
     }
     Vec Bearing(const StartPlan& settlement) const {
+        if (n==1) {
+            // No prescribed axis. Maximise the narrower of the two bank
+            // clearances, using the actual distances of all home sites.
+            double best=-1.;
+            Vec normal{};
+            for (const auto& seat:settlement.slots) {
+                const auto a=Position(seat.target)-centre;
+                for (const auto& other:settlement.slots) for (int sign:{-1,1}) {
+                    const auto delta=a-(Position(other.target)-centre)*sign;
+                    if (delta.Length()<1.) continue;
+                    const auto axis=Unit(delta).Side();
+                    double gap=reach;
+                    for (const auto& h:settlement.slots)
+                        gap=std::min(gap,std::abs(Dot(Position(h.target)-centre,axis)));
+                    if (gap>best) { best=gap; normal=axis; }
+                }
+            }
+            return best>0 ? normal : Polar(0.);
+        }
         Vec d{};
         for (int j=0;j<members;++j)
             d=d+Position(settlement.slots[j].target)-Position(settlement.slots[members+j].target);
@@ -216,25 +245,47 @@ struct Drawing {
         // Retain the actual inner banks for contact and island surveys.
         if (std::ranges::count_if(rims,[](const Contour& c) {
             return TwiceDirectedArea(c.Edges())<0;
-        })!=1) return false;
+        })!=1) return Reject("expected one exterior basin rim",plan.places[id].inside);
         WaterBody lake{WaterKind::Lake,{},std::move(rims),{},{},{}};
         lake.level=FloorLevel(plan.places[id].parent);
+        // An isolated lake on the uncut shoulder shares its datum.
+        const auto& reliefPlan=plan.composition;
+        if (!reliefPlan.divides.empty() && reliefPlan.land==4)
+            lake.level=4*reliefPlan.tiers;
+        // The bridges survey uses basin identity to distinguish a lake
+        // crossing from ordinary ocean. Preserve it even without feeders.
+        const bool coastal=std::ranges::any_of(lake.rims,[&](const Contour& rim) {
+            return std::ranges::any_of(rim.Edges(),[&](auto edge) { return !edge.InMap(map); });
+        });
+        if (coastal) {
+            lake.kind=WaterKind::Coast;
+            lake.seaBasins=lake.rims;
+        } else if (lake.rims.size()>1) lake.lakeBasins=lake.rims;
         if (!feeders.empty()) {
             lake.containsLake=true;
             lake.lakeBasins=lake.rims;
             for (auto& stream : feeders) {
-                if (!Covers(lake.lakeBasins,stream.course.back())) return false;
+                if (!Covers(lake.lakeBasins,stream.course.back())) return Reject("mouth outside reservoir",stream.course.back());
                 lake.rims=CombineRegionRims(lake.rims,stream.rims,RimOperation::Join,false);
                 if (lake.rims.size()>1) CloseNarrowGaps(map,lake.rims);
-                if (!Covers(lake.rims,stream.course.front())) return false;
+                if (!Covers(lake.rims,stream.course.front())) return Reject("head outside joined channel",stream.course.front());
+                lake.openMouths.merge(stream.openMouths);
                 for (auto& branch : stream.tributaries) lake.tributaries.push_back(std::move(branch));
                 lake.lakeMouths.push_back(stream.course.back());
                 if (lake.course.empty()) lake.course=std::move(stream.course);
                 else lake.joinedRivers.push_back(std::move(stream.course));
                 lake.bankWidths.insert(lake.bankWidths.end(),stream.bankWidths.begin(),stream.bankWidths.end());
             }
+            // As for a river ending in a lake, it is the channel that
+            // owns the open arcs. The original pool stays a closed basin.
+            if (!lake.openMouths.empty()) lake.kind=WaterKind::River;
         }
-        if (!WaterBodyConnected(map,lake) || !PlanBody(map,water,std::move(lake),aprons)) return false;
+        const auto where=plan.places[id].inside;
+        if (!WaterBodyConnected(map,lake)) return Reject("disconnected water body",where);
+        std::string issue;
+        if (!PlanBody(map,water,std::move(lake),aprons,&issue))
+            return Reject((issue.empty() ? std::string("open or empty lake") : issue+" in lake")+
+                " "+std::to_string(water.regions.size()+1)+" with "+std::to_string(feeders.size())+" feeders",where);
         auto& place=plan.places[id];
         const auto point=RoomCentre(MapInterior(map,water.regions.back().rims),place.inside,1);
         if (!point) return false;
@@ -246,94 +297,42 @@ struct Drawing {
         const auto outer=place.inside;
         const auto owners=place.players;
         for (const auto& bank : water.regions.back().rims) if (TwiceDirectedArea(bank.Edges())>0) {
-            const auto at=RoomCentre(MapInterior(map,{bank}),outer,1);
+            auto dry=MapInterior(map,{bank});
+            const auto at=RoomCentre(dry,outer,1);
             if (!at) return false;
             const auto island=Place("islet",owners,Position(*at),Position(outer),id);
             plan.places[island].basin=water.regions.size();
+            if (action.Enabled()) innerBanks.emplace(island,std::move(dry));
         }
         return true;
     }
 
-    bool Basin(Vec focus,Vec axis,double stretch,const Rows& aprons={}) {
-        if (water.target<MinimumConnectedRegionArea) return true;
-        const double r=std::sqrt(water.target/Pi);
-        const int id=Place("basin",All(),focus,focus);
-        Outlook zone;
-        zone.Add(focus,r);
-        for (const auto dir : {-1,1})
-            zone.Add(focus+axis*(dir*stretch*r)+axis.Side()*Draw(-.42,.42)*r,r*Draw(.45,.98));
-        Record(id,zone);
-        auto rims=PlanBroadLakeRims(map,focus.Cell(),int(std::ceil(4*r)),water.target,-1,
-            Salt(id),[&](Point p){return map.FitsInteriorShelf(p,0,0,bankRoom) && !Covers(aprons,p);},zone);
-        if (!Lake(id,std::move(rims),aprons)) return false;
-        water.basinGroups.push_back({water.regions.size()-1});
-        return true;
-    }
-
-    // A low home can be served by a surrounding district instead of
-    // the outer plain. Budget the excavated area once and keep enough
-    // of its real shoulder on the enclosing shelf for a landing.
-    bool LowHome(int id,Vec p,Vec gate,Vec lean,double radius,Rows& support,
-        int& gross,const std::function<bool(Point)>& allowed) {
-        Outlook bowl;
-        bowl.Add(p,radius);
-        bowl.Add(gate+lean,home);
-        Rows seat;
-        HomeRoom(seat,p,core);
-        if (!Shelf(id,bowl,int(Pi*radius*radius),std::move(seat),allowed)) return false;
-        const auto& hollow=plan.shelves[id].rims;
-        const auto shoulder=MapInterior(map,ExpandRegionRims(map,hollow,ShoreClearance+1));
-        support.insert(support.end(),shoulder.begin(),shoulder.end());
-        gross+=RegionArea(map,MapInterior(map,hollow));
-        return true;
-    }
-
-    // Two recessed homes open onto one high ground. The crossing
-    // can run through the middle or pass to one side of a common bay.
-    bool Hollows(Vec axis,double lake) {
-        const auto side=axis.Side()*(random()%2 ? -1. : 1.);
-        const bool inlet=lake>0;
-        plan.arrangement=inlet ? "head-of-bay" : "shared-saddle";
-        const double radius=home+ShoreClearance;
-        const double span=std::min(reach-radius-3*ShoreClearance,reach*Draw(.4,.58));
-        const auto origin=centre+side*(inlet ? std::min(.16*reach,lake*.25) : 0.);
-        const auto bend=origin+side*(inlet ? -radius-lake*.55 : Draw(-radius,radius));
-        const int field=Place("saddle",All(),bend,bend+side*radius,-1,4);
-        Outlook ridge;
-        ridge.Add(bend,radius*1.5);
-        Rows shelf;
-        int net=relief;
-        std::vector<int> family;
-        for (int k=0;k<n;++k) {
-            const auto dir=Aim(axis,k);
-            const auto p=origin+dir*span;
-            const auto gate=p+Unit(bend-p)*radius;
-            const int id=Place("hollow",Group(k),p,gate,field,-4,1);
-            family.push_back(id);
-            if (!LowHome(id,p,gate,side*Draw(-home,home),radius,shelf,net,[&](Point at) {
-                return Dot(Position(at)-origin,dir)>=ShoreClearance*2 &&
-                    (Position(at)-p).Length()<radius+home;
-            })) return false;
-            ridge.Add(p,radius*1.65);
-            Seat(k,0,origin+axis*span,id,0);
+    // An inner bank inherits the image of its enclosing water. In
+    // particular two bars inside a single shared lake can exchange,
+    // while an island containing the centre may be its own image.
+    // Shape changes can move a landmark, so compare the whole face.
+    bool RelateInnerBanks() {
+        for (const auto& [id,rows]:innerBanks) {
+            auto& island=plan.places[id];
+            const int basin=plan.places[island.parent].next;
+            int best=0,peer=-1;
+            for (const auto& [other,inside]:innerBanks) {
+                if (plan.places[other].parent!=basin) continue;
+                int overlap=0;
+                for (auto row:rows) for (int x=row.first;x<row.past;++x)
+                    overlap+=Covers(inside,action.Map({x,row.y}));
+                if (overlap>best) { best=overlap; peer=other; }
+                else if (overlap==best) peer=-1;
+            }
+            if (peer<0) return Reject("ambiguous island in corresponding basin",island.inside);
+            island.next=peer;
         }
-        Relate(family);
-        // Put a bay BETWEEN the two homes before the shoulder grows.
-        // The headland on its far side has to turn around the actual
-        // water. An outside lake would not constrain the crossing.
-        const double waist=inlet ? home : std::max(home,span-radius);
-        HomeRoom(shelf,bend,waist);
-        if (!inlet) return Shelf(field,ridge,net,std::move(shelf));
-        for (int k=0;k<n;++k) {
-            const auto back=origin+Aim(axis,k)*span-side*radius;
-            ridge.Add((back+bend)*.5,radius);
+        for (const auto& [id,rows]:innerBanks) {
+            int here=id;
+            for (int k=0;k<action.order;++k) here=plan.places[here].next;
+            if (here!=id) return Reject("incomplete island family",plan.places[id].inside);
         }
-        const auto outline=OutlineRegionSpans(UnionRegionSpans(shelf),true);
-        const auto land=MapInterior(map,ExpandRegionRims(map,outline,ShoreClearance+1));
-        const auto sea=origin+side*(lake*.6);
-        if (!Basin(sea,side,1.,land)) return false;
-        const auto wet=water.SurveyExtent(map);
-        return Shelf(field,ridge,net,std::move(shelf),[&](Point q) { return !Covers(wet,q); });
+        return true;
     }
 
     // The plan can have one front per player, a shared front with
@@ -514,7 +513,8 @@ struct Drawing {
     // A private foothold has one opening on the surrounding plain.
     // An upper home has two approaches to that same foothold. If
     // several players live on a shoulder it is drawn and paid for once.
-    bool HomeFront(District& d,int index,std::span<const Valley> cuts,int low,const Rows& wet) {
+    bool HomeFront(District& d,int index,std::span<const Valley> cuts,int low,const Rows& wet,
+        Outlook shoulder={}) {
         const auto point=[&](int i) {
             if (!d.side.Length() || !action.Enabled()) return Position(plan.seats[i].slot.target);
             return d.hub+d.side*((i%members-.5*(members-1))*d.pitch);
@@ -522,7 +522,6 @@ struct Drawing {
         const auto direction=Unit(centre-d.hub);
         const bool shared=(d.residents&(d.residents-1))!=0;
         d.place=Place(shared ? "terrace" : "spur",d.residents,d.hub,d.tip,low,4,1);
-        Outlook shoulder;
         Rows required;
         shoulder.Add(d.tip,d.width*.65);
         for (int i=0;i<players;++i) if (d.residents&(1u<<i)) {
@@ -556,605 +555,26 @@ struct Drawing {
         return true;
     }
 
-    // The axis sets the order of the home fronts. The valley on each
-    // side, local bank and number of inhabitants set the individual
-    // faces. No contour is constructed by rotating an earlier contour.
-    bool Terraces(Vec axis,double lake) {
-        const double share=double(relief)/n;
-        const double minSpacing=2*home+ShoreClearance;
-        const double pitch=members==1 ? 0. : std::max(minSpacing,std::min(3.*home,
-            (reach*1.3*std::sin(Pi/n)-minSpacing-2*ShoreClearance)/(members-1)));
-        const double extent=pitch*(members-1);
-        const double maxRadius=std::sqrt(std::max(0.,std::pow(reach-home-ShoreClearance,2)-extent*extent*.25));
-        const double radius=std::min(maxRadius,
-            std::max(reach*Draw(.53,.73),lake+home+2*ShoreClearance));
-        if (radius<home || (n>2 && radius*std::sin(Pi/n)<.5*extent+core+ShoreClearance)) return false;
-        std::vector<District> districts;
-        for (int k=0;k<n;++k)
-            districts.push_back({Group(k),0u,centre+Aim(axis,k)*radius,{},0.,share});
-        std::vector<Valley> cuts;
-        for (int k=0;k<n;++k) {
-            cuts.push_back(Between(districts,k,(k+1)%n,extent+minSpacing));
-            if (n==2) break;
-        }
-        const bool raised=share>Pi*home*home+extent*home*2;
-        const double upper=home+2*ShoreClearance;
-        const bool crown=raised && share>Pi*upper*upper+extent*home*2 &&
-            radius-lake>upper && (random()&1);
-        const auto side=axis.Side();
-        Rows aprons;
-        for (int k=0;k<n;++k) for (int j=0;j<members;++j) {
-            const auto p=Turn(centre+axis*radius+side*(pitch*j-extent*.5),k);
-            const double open=home+ShoreClearance*(crown && j==members/2 ? 5 : 2);
-            HomeRoom(aprons,p,open);
-        }
-        // With an even number of allies, the shared shoulder lies
-        // between their two homes. It needs its own dry clearance.
-        if (raised && members%2==0) for (int k=0;k<n;++k)
-            HomeRoom(aprons,centre+Aim(axis,k)*radius,home+2*ShoreClearance);
-        if (!Basin(centre,Polar(Draw(0.,Pi)),Draw(.25,.83),UnionRegionSpans(std::move(aprons)))) return false;
-        const auto wet=water.SurveyExtent(map);
-        const auto low=Place(lake>0 ? "lakeside" : "plain",All(),centre,centre);
-        const double width=std::max(home,std::sqrt(share/Pi+extent*extent/(Pi*Pi))-extent/Pi);
-        plan.arrangement=crown ? "nested-fronts" : members>1 ? "allied-fronts" : raised ? "spurs" : "lowland";
-        for (int k=0;k<n;++k) {
-            auto& d=districts[k];
-            const auto dir=Aim(axis,k),across=Aim(side,k);
-            const double span=std::max(0.,std::min(radius-lake-ShoreClearance,width*Draw(.85,1.45)));
-            d.tip=d.hub-dir*span+across*(Draw(-.58,.58)*width);
-            d.width=width;
-            d.crown=crown ? 1u<<(k*members+members/2) : 0u;
-            d.side=across;
-            d.pitch=pitch;
-            if (crown) d.shift=Draw(-home,home);
-            for (int j=0;j<members;++j)
-                Seat(k,j,centre+axis*radius+side*(pitch*j-extent*.5),low,0);
-        }
-        if (!raised) return true;
-        if (n>2 && crown) Interpose(districts,cuts,wet,low);
-        std::vector<int> homes,tops;
-        for (int k=0;k<n;++k) {
-            auto& d=districts[k];
-            if (!HomeFront(d,k,cuts,low,wet)) return false;
-            homes.push_back(d.place);
-            if (crown) tops.push_back(d.summit);
-        }
-        Relate(homes);
-        Relate(tops);
-        return true;
-    }
-
-    // A common outer face and an inner depression. These are both
-    // singletons. The cadence of the headlands around the water may
-    // differ from the number of spawn points around the outer face.
-    bool Circuit(Vec axis,double lake) {
-        plan.arrangement="ring";
-        const double bank=ShoreClearance+2;
-        const double inner=lake+2*bank;
-        const double radius=std::min(reach-home-bank*2,inner+home+bank);
-        const auto headlands=n%2==0 && n>=6 ? n/2 : n;
-        const double phase=std::atan2(axis.y,axis.x)+Pi/n;
-        Rows reserved,land;
-        Outlook upper,lower;
-        const auto ridge=Place("circuit",All(),centre+axis*radius,centre,-1,4);
-        const auto hollow=Place("hollow",All(),centre,centre+Polar(phase)*inner,ridge,-4);
-        // Each inner headland is shared by adjacent outside fronts.
-        plan.places[hollow].accessOrder=headlands;
-        for (int k=0;k<n;++k) {
-            const auto p=Turn(centre+axis*radius,k);
-            upper.Add(p,home*1.65);
-            HomeRoom(reserved,p,home+bank*1.6);
-            HomeRoom(land,p,core);
-            Seat(k,0,centre+axis*radius,ridge,4);
-        }
-        for (int j=0;j<headlands;++j) {
-            const auto dir=Polar(phase+2*Pi*j/headlands);
-            upper.Add(centre+dir*(radius+home*Draw(0.,.65)),home*Draw(1.,2.));
-            lower.Add(centre+dir*(inner*.7),home*Draw(.78,1.18));
-        }
-        reserved=UnionRegionSpans(std::move(reserved));
-        if (!Basin(centre,Polar(phase),Draw(.12,.42),reserved)) return false;
-        Rows basin;
-        HomeRoom(basin,centre,lake*.55);
-        for (const auto& body : water.regions) {
-            auto extra=RegionInterior(ExpandRegionRims(map,body.rims,ShoreClearance+2),map.Extent());
-            basin.insert(basin.end(),extra.begin(),extra.end());
-        }
-        lower.Add(centre,inner);
-        if (!Shelf(hollow,lower,int(Pi*inner*inner),std::move(basin),
-            [&](Point q){return !Covers(reserved,q);} )) return false;
-        const auto& pit=plan.shelves[hollow].rims;
-        const auto shoulder=RegionInterior(ExpandRegionRims(map,pit,ShoreClearance*2),map.Extent());
-        land.insert(land.end(),shoulder.begin(),shoulder.end());
-        const int footprint=RegionArea(map,MapInterior(map,pit))+relief;
-        return Shelf(ridge,upper,footprint,std::move(land));
-    }
-
-    // How many separate fronts still fit at this station? If a full
-    // turn crowds the next neighbour, combine adjacent catchments.
-    // Equal groups preserve the order of players around the terrain.
-    int FrontCount(double radius,double width,int limit) const {
-        for (int q=std::min(n,limit);q>1;--q)
-            if (n%q==0 && 2*radius*std::sin(Pi/q)>=width) return q;
-        return 1;
-    }
-
-    // Separate water only where the adjacent fronts have room. The
-    // fingers of one common upland meet between the inlets. A basin
-    // uses the actual slack between two neighbouring catchments.
-    // A lobe dipping into the upland must have a low side leading
-    // outward. Its fan is a limit on the growth of this shelf only.
-    // It does not specify a walk, an embankment, or a final coastline.
-    struct OutletFan {
-        Vec at,away;
-        double opening;
-        bool Contains(Vec q) const {
-            const auto d=q-at;
-            const auto run=Dot(d,away);
-            return run>=0 && std::abs(Dot(d,away.Side()))<=ShoreClearance+opening*run;
-        }
-    };
-    bool Recesses(Vec axis,double radius,int shoulders,Rows aprons,std::vector<OutletFan>& exits) {
-        if (water.target<MinimumMainPlateauArea) return true;
-        // Keep the deep clefts between separate shoulders. When
-        // several valleys feed just one shoulder, the outer chord
-        // determines how far apart their mouths can still sit.
-        const int period=shoulders==1 ? n : shoulders;
-        const int arms=FrontCount(radius,2*(home+ShoreClearance),
-            std::min(period,water.target/MinimumConnectedRegionArea));
-        const int count=action.Reflection() ? 1 : arms;
-        const int amount=water.target/count;
-        if (amount<MinimumConnectedRegionArea) return false;
-        const int step=n/arms;
-        const double size=std::sqrt(amount/Pi);
-        const double bearing=std::atan2(axis.y,axis.x)+(2*step-1)*Pi/n;
-        aprons=UnionRegionSpans(std::move(aprons));
-        std::vector<int> inlets;
-        std::vector<std::size_t> basins;
-        for (int k=0;k<count;++k) {
-            const auto dir=Polar(bearing+2*Pi*k/arms);
-            // Wide mouths can reach into the long ends of a rectangular
-            // board. Keep the head of the inlet near the common shoulder.
-            const double margin=1./std::max(std::abs(dir.x+dir.y)/map.Height(),
-                std::abs(dir.x-dir.y)/map.Width());
-            // Only when the inner front has merged, project the reserved
-            // upper rims onto this ray. The far end of the swept disk
-            // fits the main lobe without sealing the common shoulder.
-            // The tip can still grow into the gap.
-            double beyond=0;
-            if (count>shoulders) for (auto r : aprons) for (int x=r.first;x<r.past;++x) {
-                const auto p=Position({x,r.y})-centre;
-                const auto side=Dot(p,dir.Side());
-                if (std::abs(side)>=size) continue;
-                beyond=std::max(beyond,Dot(p,dir)+std::sqrt(size*size-side*side));
-            }
-            const double depth=std::min(margin-size-ShoreClearance,
-                std::max(beyond,radius*Draw(.76,1.02)+(step-1)*.5*size));
-            const auto at=centre+dir*depth;
-            const auto tip=centre+dir*std::max(home+ShoreClearance,depth-size*1.55)
-                +dir.Side()*(size*Draw(-.45,.45));
-            const auto left=(k+1)*step-1;
-            const auto id=Place("inlet",count==1 ? All() : Group(left)|Group((left+1)%n),at,tip);
-            inlets.push_back(id);
-            Outlook basin;
-            basin.Add(at,size);
-            basin.Add(tip,size*Draw(.42,.73));
-            basin.Add(at+dir*(size*.86),size*Draw(.64,1.2));
-            Record(id,basin);
-            const auto room=[&](Point p) {
-                if (!map.FitsInteriorShelf(p,0,0,bankRoom) || Covers(aprons,p)) return false;
-                const auto d=Position(p)-centre;
-                if (count==1) return Dot(d,dir)>0;
-                return Dot(d,dir)*std::sin(Pi/arms)-std::abs(Dot(d,dir.Side()))*std::cos(Pi/arms)>ShoreClearance;
-            };
-            auto rims=PlanBroadLakeRims(map,at.Cell(),int(std::ceil(size*5)),amount,-1,Salt(id),room,basin);
-            if (!Lake(id,std::move(rims),aprons)) return false;
-            const auto shore=Position(plan.places[id].inside);
-            exits.push_back({shore,dir,std::min(size,radius)/(radius+size)});
-            basins.push_back(water.regions.size()-1);
-        }
-        Relate(inlets);
-        water.basinGroups.push_back(std::move(basins));
-        return true;
-    }
-
-    // Keep reducing the number of independent fronts as the arms
-    // approach one another. A summit can carry several shoulders.
-    // Its ends reach outward into the same land as the player fronts.
-    bool UpperValleys(int field,std::span<const int> shoulders,double inner,double radius,Rows& held) {
-        const int arms=int(shoulders.size());
-        const double spacing=core+ShoreClearance;
-        const double meet=inner*Draw(.42,.94);
-        int count=FrontCount(meet,2*spacing,n);
-        while (count>1 && (count>arms || arms%count)) --count;
-        const int group=arms/count;
-        const int each=n/arms;
-        const double width=std::min(.5*(radius-inner),core);
-        const double depth=std::min(width-ShoreClearance,inner*.25);
-        if (depth<ShoreClearance) return true;
-        Rows homes;
-        for (const auto& seat : plan.seats)
-            HomeRoom(homes,Position(seat.slot.target),spacing);
-        homes=UnionRegionSpans(std::move(homes));
-        std::vector<int> peaks;
-        for (int g=0;g<count;++g) {
-            unsigned owners=0;
-            Vec mean{};
-            for (int k=g*group;k<(g+1)*group;++k) {
-                const auto& fork=plan.places[shoulders[k]];
-                owners|=fork.players;
-                mean=mean+Position(fork.inside)-centre;
-            }
-            const auto dir=Unit(mean);
-            const auto hub=count==1 ? centre : centre+dir*meet;
-            const int id=Place("crest",owners,hub,centre,field,4);
-            plan.places[id].accessOrder=count;
-            peaks.push_back(id);
-            Outlook ridge;
-            Rows coreSpace;
-            ridge.Add(hub,width*1.25);
-            HomeRoom(coreSpace,hub,depth);
-            double budget=Pi*width*width;
-            for (int k=g*group;k<(g+1)*group;++k) {
-                const auto bend=Position(plan.places[shoulders[k]].inside);
-                const auto away=Unit(bend-centre);
-                const auto arm=bend+away*(Draw(-.3,.55)*depth);
-                const double spread=width*Draw(.76,1.22);
-                ridge.Add(arm,spread);
-                ridge.Add((hub+arm)*.5+away.Side()*Draw(-depth,depth),spread*.9);
-                // Let one side protrude through the gap between neighbours.
-                if (each>1) ridge.Add(arm+away*(width*Draw(.42,1.5)),spread*.81);
-                HomeRoom(coreSpace,arm,depth);
-                budget+=2*spread*(arm-hub).Length();
-            }
-            const auto free=[&](Point p) {
-                if (Covers(homes,p)) return false;
-                if (count==1) return true;
-                const auto d=Position(p)-centre;
-                return Dot(d,dir)*std::sin(Pi/count)-std::abs(Dot(d,dir.Side()))*std::cos(Pi/count)>ShoreClearance;
-            };
-            if (!Shelf(id,ridge,int(budget),std::move(coreSpace),free)) return false;
-            auto band=MapInterior(map,ExpandRegionRims(map,plan.shelves[id].rims,ShoreClearance));
-            held.insert(held.end(),band.begin(),band.end());
-        }
-        Relate(peaks);
-        return true;
-    }
-
-    // A turn repeats a district. Its residents can occupy different
-    // floors. The outermost seat and the inner ridgeline must both fit;
-    // measure the available chord before committing to this allocation.
-    double TeamPitch() const { return 2*(core+ShoreClearance)+ShoreClearance; }
-    double TeamReach() const {
-        const double spread=(members-1)*TeamPitch()*.5;
-        const double inset=reach-core-2*ShoreClearance;
-        return std::sqrt(std::max(0.,inset*inset-spread*spread));
-    }
-    bool TeamRoom() const {
-        const auto radius=TeamReach();
-        const double edge=radius*std::sin(Pi/n)-(members-1)*.5*TeamPitch()*std::cos(Pi/n);
-        return radius>2*home && edge>core+ShoreClearance;
-    }
-
-    // The shallow side of a home ridge and the central saddle need
-    // not be one uninterrupted floor. A transverse depression can be
-    // reached from either, passed around the nose or crossed above.
-    // Its two ends borrow their bearings from the neighbouring homes.
-    // Grow the equivalent places independently and reserve their
-    // enclosing shoulders as a unit before drawing the parent rim.
-    void CrossValleys(int field,Vec axis,double radius,Rows& held,int& gross) {
-        const double span=radius*.5-core;
-        if (span<2*MinimumPlateauSection) return;
-        const double width=std::min(home,span*.5);
-        const double length=std::min(width*2.,.5*TeamPitch());
-        const auto wave=Draw(-1.,1.)*width;
-        const auto aim=centre+axis*(core+width)+axis.Side()*wave;
-        const auto lean=Draw(-width,width);
-        Rows exclude;
-        HomeRoom(exclude,centre,core);
-        for (const auto& seat : plan.seats)
-            HomeRoom(exclude,Position(seat.slot.target),core+ShoreClearance);
-        for (std::size_t i=0;i<plan.places.size();++i) {
-            if (plan.places[i].parent!=field || plan.shelves[i].rims.empty()) continue;
-            const auto apron=MapInterior(map,ExpandRegionRims(map,plan.shelves[i].rims,ShoreClearance+1));
-            exclude.insert(exclude.end(),apron.begin(),apron.end());
-        }
-        exclude=UnionRegionSpans(std::move(exclude));
-        const auto free=[&](Point p) {
-            return map.FitsInteriorShelf(p,0,4,2*ShoreClearance) && !Covers(exclude,p);
-        };
-        // Erode by the full central seat of the valley. Pick one
-        // common region with clearance at every related location;
-        // otherwise a spur near just one home could close its peer.
-        Rows available,window;
-        HomeRoom(window,aim,width+MinimumPlateauSection);
-        for (auto row : window) for (int x=row.first;x<row.past;++x) {
-            const Point p{x,row.y};
-            const auto d=Position(p)-centre;
-            if (Dot(d,axis)*std::sin(Pi/n)-std::abs(Dot(d,axis.Side()))*std::cos(Pi/n)<=ShoreClearance) continue;
-            if (std::ranges::all_of(std::views::iota(0,n),[&](int k){return free(action.Map(p,k));}))
-                available.push_back({row.y,x,x+1});
-        }
-        const auto focus=RoomCentre(UnionRegionSpans(std::move(available)),aim.Cell(),2*MinimumPlateauSection+1);
-        if (!focus) return;
-        const auto centreline=Position(*focus);
-        struct ValleyArm {
-            RegionalPlan::Place place;
-            Outlook shape;
-            std::vector<Contour> rims;
-        };
-        std::vector<ValleyArm> drawn;
-        for (int k=0;k<n;++k) {
-            const auto dir=Aim(axis,k);
-            const auto here=Turn(centreline,k);
-            const auto hub=here.Cell();
-            const auto fits=[&](Point p) {
-                const auto delta=Position(p)-centre;
-                return Dot(delta,dir)*std::sin(Pi/n)-std::abs(Dot(delta,dir.Side()))*std::cos(Pi/n)>ShoreClearance &&
-                    free(p);
-            };
-            Outlook channel;
-            channel.Add(here,width);
-            for (int s : {-1,1})
-                channel.Add(here+dir.Side()*(s*length)+dir*(s*lean),width*Draw(.65,1.15));
-            RegionalPlan::Place place{"cross-valley",Group(k),-1,hub,centre.Cell(),field,-4,2};
-            Rows required;
-            HomeRoom(required,Position(hub),MinimumPlateauSection);
-            const int budget=int(Pi*width*width+2*length*width);
-            auto rims=DrawShelf(place,channel,budget,std::move(required),fits);
-            const auto rows=MapInterior(map,rims);
-            if (RegionArea(map,rows)<MinimumMainPlateauArea) return;
-            for (auto row : rows) for (int x=row.first;x<row.past;++x)
-                if (!fits({x,row.y})) return;
-            drawn.push_back({place,std::move(channel),std::move(rims)});
-        }
-        std::vector<int> valleys;
-        for (auto& arm : drawn) {
-            int id=int(plan.places.size());
-            valleys.push_back(id);
-            plan.places.push_back(arm.place);
-            Record(id,arm.shape);
-            const auto band=MapInterior(map,ExpandRegionRims(map,arm.rims,ShoreClearance+1));
-            held.insert(held.end(),band.begin(),band.end());
-            gross+=RegionArea(map,MapInterior(map,arm.rims));
-            plan.shelves.push_back({0,-4,std::move(arm.rims)});
-        }
-        Relate(valleys);
-    }
-
-    bool Watershed(Vec axis) {
-        const double drawn=std::min(reach-home*1.6,reach*Draw(.54,.72));
-        const auto pitch=TeamPitch();
-        const double spread=(members-1)*pitch*.5;
-        const double apart=(spread*std::cos(Pi/n)+core+ShoreClearance)/std::sin(Pi/n);
-        const double radius=members==1 ? drawn : std::clamp(drawn,apart,TeamReach());
-        const auto inner=radius*.5;
-        const double room=home+ShoreClearance;
-        const int arms=FrontCount(inner,2*room,n);
-        const int step=n/arms;
-        const double spacing=2*Pi/n;
-        const double angle=std::atan2(axis.y,axis.x);
-        const double rim=core+std::numbers::sqrt2*ShoreClearance;
-        const bool raised=relief>n*Pi*rim*rim && radius>2*rim &&
-            radius*std::sin(Pi/n)>rim+ShoreClearance;
-        // Choose an exposed flank once. Its opposite keeps the crest,
-        // with allies on the common shelf between those two roles.
-        const int flank=members>1 && (!raised || members>2 || random()%2) ?
-            int(random()%2)*(members-1) : -1;
-        const int crown=raised && (flank<0 || members>2) ?
-            (flank==members-1 ? (members-1)/2 : members/2) : -1;
-        std::vector<Vec> positions;
-        for (int j=0;j<members;++j) {
-            const double t=pitch*j-spread;
-            // Arc the line towards the centre when there is room to do
-            // so without entering the neighbouring district.
-            const double advance=members==1 ? 0 : std::min(radius-apart,home*Draw(0.,1.));
-            positions.push_back(centre+axis*(radius-advance)+axis.Side()*t);
-        }
-        Rows held;
-        Outlook spine;
-        const int field=Place("watershed",All(),centre,centre,-1,4);
-        const double width=std::max(home,std::min(radius*.56,std::sqrt(relief/Pi)*.5));
-        spine.Add(centre,width);
-        HomeRoom(held,centre,core);
-        std::vector<int> shoulders,peaks;
-        for (int i=0;i<arms;++i) {
-            unsigned catchment=0;
-            for (int j=0;j<step;++j) catchment|=Group(i*step+j);
-            const auto a=angle+(i*step+(step-1)*.5)*spacing;
-            // One catchment belongs to all districts. Its shoulder cannot
-            // pull every front towards a single arbitrary player.
-            const auto bend=centre+Polar(a+spacing*Draw(-.18,.18))*(arms==1 ? 0 : inner);
-            shoulders.push_back(Place("shoulder",catchment,bend,centre,field));
-            spine.Add(bend,width*Draw(.85,1.34));
-            HomeRoom(held,bend,core);
-        }
-        Relate(shoulders);
-        // A low seat with room for its own shoulder has a distinct
-        // floor. Otherwise it opens directly onto the outer plain.
-        // Decide once for the whole circuit of equivalent seats.
-        const bool sheltered=flank>=0 && crown>=0 && members>2 &&
-            relief>players*Pi*room*room &&
-            std::ranges::all_of(std::views::iota(0,n),[&](int k) {
-                return map.FitsInteriorShelf(Turn(positions[flank],k).Cell(),0,4,
-                    int(std::ceil(core))+3*ShoreClearance);
-            });
-        int gross=relief;
-        std::vector<int> foothills;
-        std::vector<OutletFan> exits;
-        Rows foot;
-        for (int k=0;k<n;++k) for (int j=0;j<members;++j) {
-            const auto p=Turn(positions[j],k);
-            const auto contact=Position(plan.places[shoulders[k/step]].inside);
-            const auto facing=Unit(contact-p);
-            const auto resident=1u<<(k*members+j);
-            if (j==flank) {
-                const int id=sheltered ? Place("hollow",resident,p,contact,field,-4,members-1)
-                    : Place("foothill",resident,p,contact);
-                foothills.push_back(id);
-                if (sheltered) {
-                    spine.Add(p,room*1.25);
-                    spine.Add((p+contact)*.5,room);
-                    const auto lateral=Aim(axis,k).Side();
-                    const auto fits=[&](Point q) {
-                        return map.FitsInteriorShelf(q,0,4,2*ShoreClearance+1) &&
-                            std::abs(Dot(Position(q)-p,lateral))<pitch-core-ShoreClearance &&
-                            (Position(q)-p).Length()<pitch-ShoreClearance;
-                    };
-                    if (!LowHome(id,p,p+facing*home,lateral*Draw(-home,home),room,held,gross,fits)) return false;
-                } else {
-                    HomeRoom(foot,p,room);
-                    exits.push_back({p,Unit(p-centre),home/radius});
-                }
-                Seat(k,j,positions[j],id,0);
-                continue;
-            }
-            spine.Add(p,room*1.25);
-            spine.Add((p+contact)*.5,room);
-            if (j!=crown) {
-                HomeRoom(held,p,core);
-                Seat(k,j,positions[j],field,4);
-                continue;
-            }
-            const int id=Place("height",resident,p,p+facing*home,field,4,2);
-            peaks.push_back(id);
-            Rows roomAtTop;
-            HomeRoom(roomAtTop,p,core);
-            Outlook summit;
-            summit.Add(p,home);
-            summit.Add(p+facing*home,home*.76);
-            const auto roomForPeak=[&](Point q) {
-                const auto d=Position(q)-centre;
-                const auto dir=Aim(axis,k);
-                if (members>1 && std::abs(Dot(Position(q)-p,dir.Side()))>pitch-core-ShoreClearance)
-                    return false;
-                return Dot(d,dir)*std::sin(Pi/n)-std::abs(Dot(d,dir.Side()))*std::cos(Pi/n)>ShoreClearance &&
-                    d.Length()<reach-2*ShoreClearance;
-            };
-            if (!Shelf(id,summit,int(Pi*home*room),std::move(roomAtTop),roomForPeak)) return false;
-            // Include the true upper rim and all of its oblique corners.
-            auto band=MapInterior(map,ExpandRegionRims(map,plan.shelves[id].rims,ShoreClearance));
-            held.insert(held.end(),band.begin(),band.end());
-            Seat(k,j,positions[j],id,8);
-        }
-        Relate(peaks);
-        Relate(foothills);
-        if (!sheltered && !foothills.empty()) {
-            auto& front=plan.places[field];
-            front.front=plan.places[foothills.front()].inside;
-            front.accessOrder=n;
-        }
-        if (crown>=0 && members>1 && arms==n) CrossValleys(field,axis,radius,held,gross);
-        if (crown<0 && arms>1 && step>1 && !UpperValleys(field,shoulders,inner,radius,held)) return false;
-        foot=UnionRegionSpans(std::move(foot));
-        auto reserved=held;
-        reserved.insert(reserved.end(),foot.begin(),foot.end());
-        auto footprint=OutlineRegionSpans(UnionRegionSpans(std::move(reserved)),true);
-        auto reserve=MapInterior(map,ExpandRegionRims(map,footprint,ShoreClearance+1));
-        if (!Recesses(axis,radius,arms,std::move(reserve),exits)) return false;
-        const auto wet=water.SurveyExtent(map);
-        const auto eligible=[&](Point p){
-            return !Covers(wet,p) && !Covers(foot,p) &&
-                std::ranges::none_of(exits,[&](const auto& v){return v.Contains(Position(p));});
-        };
-        if (!Shelf(field,spine,gross,std::move(held),eligible)) return false;
-        for (auto id : foothills)
-            if (Covers(plan.shelves[field].rims,plan.places[id].inside)!=sheltered) return false;
-        plan.arrangement=members>1 ? "allied-watershed" : "watershed";
-        return true;
-    }
-
-    // The axis can be a watershed instead of a watercourse. Plan the
-    // two sides together, then spend the length of the axis just once:
-    // headland at one end, a lower saddle and optionally a bay below.
-    struct CrossSection {
-        double separation,pitch;
-    };
-    std::optional<CrossSection> DivideRoom() const {
-        // A long axis can carry several allies on each side. Fit
-        // both rows by their real end plots, independent of team size.
-        const double bank=home+ShoreClearance;
-        const double run=reach-bank;
-        const double half=(members-1)*.5;
-        const double span=half*(2*home+ShoreClearance);
-        if (run<=span) return {};
-        const double separation=std::min(reach*.66,std::sqrt(run*run-span*span));
-        if (separation<core+2*ShoreClearance) return {};
-        const double space=std::sqrt(std::max(0.,run*run-separation*separation));
-        return CrossSection{separation,half>0 ? std::min(3*home,space/half) : 0.};
-    }
-    bool Divide(Vec normal,CrossSection room) {
-        const Vec along=normal.Side()*(random()%2 ? 1. : -1.);
-        const double bank=home+ShoreClearance;
-        const bool wet=water.target>=MinimumConnectedRegionArea;
-        const double end=1./std::max(std::abs(along.x+along.y)/map.Height(),
-            std::abs(along.x-along.y)/map.Width());
-        const auto [separation,pitch]=room;
-        const double shoulder=std::min(separation-core-ShoreClearance,std::sqrt(relief/Pi)*.58);
-        if (shoulder<ShoreClearance) return false;
-        const Vec saddle=centre+along*(wet ? bank*.55 : 0.);
-        const Vec high=centre+along*std::min(end-2*bank,end*Draw(.44,.66));
-        const int field=Place("divide",All(),saddle,centre,-1,4);
-        Rows aprons,held;
-        std::vector<int> banks;
-        for (int k=0;k<2;++k) {
-            const auto at=centre+Aim(normal,k)*separation;
-            const int id=Place("bank",Group(k),at,saddle);
-            banks.push_back(id);
-            for (int j=0;j<members;++j) {
-                const auto offset=along*(pitch*(j-.5*(members-1)));
-                HomeRoom(aprons,at+offset,core+ShoreClearance);
-                Seat(k,j,centre+normal*separation+offset,id,0);
-            }
-        }
-        Relate(banks);
-        aprons=UnionRegionSpans(std::move(aprons));
-        Outlook ridge;
-        const auto crown=high+normal*(shoulder*Draw(-.46,.46));
-        const auto tip=wet ? centre : centre-along*(end*Draw(.56,.78));
-        ridge.Add(crown,shoulder*Draw(1.05,1.45));
-        ridge.Add((crown+saddle)*.5,shoulder);
-        ridge.Add(saddle,shoulder);
-        ridge.Add((saddle+tip)*.5,shoulder*Draw(.6,1.12));
-        ridge.Add(tip,shoulder);
-        HomeRoom(held,saddle,std::min(shoulder,core));
-        HomeRoom(held,tip,core);
-        // Build any summit first so its complete setback, including
-        // corners, participates in the shared dry and wet survey.
-        if (shoulder>=bank && relief>Pi*bank*bank*2 && (high-centre).Length()>2*bank) {
-            const int upper=Place("crest",All(),crown,saddle,field,4);
-            Outlook cap;
-            cap.Add(crown,bank);
-            cap.Add(crown-along*home,home);
-            cap.Add(crown+along*home+normal*(home*Draw(-1.,1.)),home);
-            Rows top;
-            HomeRoom(top,crown,core);
-            const auto fits=[&](Point p){return !Covers(aprons,p);};
-            if (!Shelf(upper,cap,int(Pi*home*bank),std::move(top),fits)) return false;
-            auto band=MapInterior(map,ExpandRegionRims(map,plan.shelves[upper].rims,ShoreClearance));
-            held.insert(held.end(),band.begin(),band.end());
-        } else HomeRoom(held,crown,core);
-        if (wet) {
-            auto keep=MapInterior(map,ExpandRegionRims(map,OutlineRegionSpans(UnionRegionSpans(held),true),
-                ShoreClearance+1));
-            keep.insert(keep.end(),aprons.begin(),aprons.end());
-            const double r=std::sqrt(water.target/Pi);
-            const auto bay=centre-along*std::min(end-bank,std::max(end*.45,end-r-bank*.5));
-            if (!Basin(bay,normal,Draw(.73,1.42),UnionRegionSpans(std::move(keep)))) return false;
-        }
-        const auto waterRoom=water.SurveyExtent(map);
-        const auto clear=[&](Point p){return !Covers(aprons,p) && !Covers(waterRoom,p);};
-        const double span=2*shoulder*(high-tip).Length()+Pi*shoulder*shoulder;
-        if (!Shelf(field,ridge,std::min(relief,int(span)),std::move(held),clear)) return false;
-        plan.arrangement=wet ? "ridge-and-bay" : "divide";
-        return true;
-    }
-
     // One watershed for both banks. Choose a direction of flow here.
     // The reach, split, upper terrace and junctions are ordinary
     // water-system proposals. No counterpart lip is manufactured.
     bool FitBankSeats(Vec normal,Vec axis) {
         const auto wet=water.SurveyExtent(map);
+        // The shared headland between two upper courses cannot be the
+        // home bank of just one team. Keep each pair in the two outer
+        // districts, including the projected landing on the other side.
+        Rows bank;
+        if (plan.composition.wet==FreeComposition::Fork) {
+            const auto floor=OutlineRegionSpans(water.SurveyExtent(map,WaterPlan::Apron::Valley),true);
+            const auto land=CombineRegionRims(MapRims(map),floor,RimOperation::Subtract);
+            double best=0.;
+            for (auto& part:RegionComponents(MapInterior(map,land))) {
+                double score=0.;
+                for (auto row:part) score+=Dot(Position({(row.first+row.past-1)/2,row.y})-centre,normal)*(row.past-row.first);
+                if (score>best) { best=score; bank=std::move(part); }
+            }
+            if (bank.empty()) return false;
+        }
         std::vector<Point> options;
         const auto free=[&](Point p) { return map.InsideLocalSize(p,0) && !Covers(wet,p) ? 0 : -1; };
         for (int y=1;y<map.Extent();++y) {
@@ -1162,7 +582,28 @@ struct Drawing {
             for (int x=first;x<=last;++x) if (free({x,y})>=0) options.push_back({x,y});
         }
         const auto room=StartingRoom(map,options,int(home*home),free);
-        const auto spacing=2*home+ShoreClearance;
+        // The plot can grow along the bank. A grow radius is a search
+        // bound, whereas the equivalent disk pays for the entire area.
+        // Work backwards once to leave a feasible station for every
+        // later member, then select the closest paired plots in order.
+        const double radius=std::sqrt(area/Pi);
+        const auto spacing=2*radius+ShoreClearance;
+        const auto station=[&](Point p){return Dot(Position(p)-centre,axis);};
+        std::erase_if(options,[&](Point p) {
+            if (Dot(Position(p)-centre,normal)<radius || (!bank.empty() && !Covers(bank,p))) return true;
+            const auto q=action.Plot(p);
+            return !map.Contains(q) || std::min(room[map.Index(p)],room[map.Index(q)])<area/Pi;
+        });
+        std::vector<double> last(members);
+        double end=std::numeric_limits<double>::lowest();
+        for (int i=members-1;i>=0;--i) {
+            last[i]=end;
+            for (auto p:options) {
+                const auto t=station(p);
+                if (i+1==members || t+spacing<=last[i+1]) last[i]=std::max(t,last[i]);
+            }
+            if (last[i]==end) return false;
+        }
         double before=-std::numeric_limits<double>::max();
         for (int i=0;i<members;++i) {
             Point best{};
@@ -1170,19 +611,116 @@ struct Drawing {
             const auto aim=Position(plan.seats[i].slot.target);
             for (auto p : options) {
                 const auto delta=Position(p)-aim;
-                const double d=Dot(delta,delta);
-                if (d>=score || room[map.Index(p)]<home*home) continue;
-                if (Dot(Position(p)-centre,normal)<home || Dot(Position(p)-centre,axis)<before+spacing) continue;
+                if (station(p)>last[i] || station(p)<before+spacing) continue;
                 const auto q=action.Plot(p);
-                if (!map.Contains(q) || room[map.Index(q)]<home*home) continue;
+                const auto space=std::min(room[map.Index(p)],room[map.Index(q)]);
+                const double d=Dot(delta,delta)+(home*home-space);
+                if (d>=score) continue;
                 best=p;
                 score=d;
             }
-            if (score>reach*reach) return false;
+            if (score==std::numeric_limits<double>::max()) return false;
             before=Dot(Position(best)-centre,axis);
             for (int k=0;k<n;++k) plan.seats[i+k*members].slot.target=action.Plot(best,k);
         }
         return true;
+    }
+
+    bool Inward(const BasinRecipe& recipe,int highways) {
+        WaterBody channel{};
+        const auto section=DrawBasin(map,recipe,water.target,shapeSeed,channel);
+        if (!PlanBody(map,water,std::move(channel))) return false;
+        plan.arrangement="inward";
+        if (highways>=50) water.bypasses=static_cast<WaterPlan::Bypasses>(recipe.bypasses);
+        plan.basin=recipe;
+        // Let a dry bar participate in the same central relief survey as
+        // any enclosed island. Its usable footprint comes from the two
+        // actual banks after both falls and their terraces are known.
+        if (recipe.barRadius)
+            plan.composition.pool.innerArea=int(Pi*recipe.barRadius*recipe.barRadius);
+        plan.section=section;
+        const auto& body=water.regions.front();
+        const Vec along=Position(recipe.Axis()),normal=along.Side();
+        const int sink=Place("receiver",All(),Position(section.sink),centre);
+        std::vector<int> arms,banks;
+        const auto middle=std::ranges::find(body.course,section.sink);
+        if (middle==body.course.end()) return false;
+        for (int k=0;k<2;++k) {
+            const int id=Place("inflow",All(),Position(section.inlets[k]),centre,sink);
+            arms.push_back(id);
+            const auto begin=k ? body.course.end()-1 : body.course.begin();
+            const auto lip=std::ranges::find(body.course,section.inlets[k]);
+            if (lip==body.course.end()) return false;
+            if (highways>=50) plan.crossings.push_back(*(lip+(begin-lip)*recipe.crossing/100));
+            for (auto it=begin;;it+=k ? -1 : 1) {
+                plan.stations.push_back({id,*it,Breadth(body,*it,recipe.lip)});
+                if (it==middle) break;
+            }
+            const double radius=reach*.62;
+            const int bank=Place("bank",Group(k),centre+Aim(normal,k)*radius,centre);
+            banks.push_back(bank);
+            const double space=std::max(2*home+ShoreClearance,2*(reach-home)/(members+1));
+            for (int j=0;j<members;++j)
+                Seat(k,j,centre+normal*radius+along*((j-.5*(members-1))*space),bank,0);
+        }
+        Relate(arms);
+        Relate(banks);
+        if (!FitBankSeats(normal,along) || !SurveyPlots(water.SurveyExtent(map))) return false;
+        plan.section->clearings=plan.foreland;
+        return true;
+    }
+
+    // Account for the two upper rivers before allocating any more
+    // relief. A bank is shared by a whole team and approaches the
+    // crossing, instead of spending that area on unrelated outcrops.
+    bool BankDistricts(const WaterPlan& rivers,std::span<const RegionGuide> existing) {
+        Rows held=rivers.SurveyExtent(map);
+        int available=relief;
+        for (const auto& shelf : existing) if (shelf.heightDifference) {
+            available-=RegionArea(map,MapInterior(map,shelf.rims));
+            auto room=MapInterior(map,ExpandRegionRims(map,shelf.rims,ShoreClearance));
+            held.insert(held.end(),room.begin(),room.end());
+        }
+        for (const auto& r : rivers.regions) if (r.level)
+            available+=RegionArea(map,MapInterior(map,r.rims));
+        // Leave room in the relief budget for a summit and its low
+        // approaches, only if the surveyed bar still has usable land.
+        if (plan.composition.pool.innerArea) {
+            const auto shore=rivers.SurveyExtent(map,WaterPlan::Apron::Valley);
+            for (const auto& rim:OutlineRegionSpans(shore,true)) {
+                const auto one=std::span(&rim,1);
+                if (TwiceDirectedArea(rim.Edges())>=0 || !Covers(one,action.center)) continue;
+                const int room=RegionArea(map,MapInterior(map,{rim}));
+                if (room>=2*MinimumMainPlateauArea)
+                    available-=std::min(room,std::max(0,available-int(std::ceil(players*Pi*core*core))));
+            }
+        }
+        if (available<players*Pi*core*core) return false;
+        held=UnionRegionSpans(std::move(held));
+        std::vector<int> districts;
+        for (int k=0;k<n;++k) {
+            const auto at=[&](int j){return Position(plan.seats[k*members+j].slot.target);};
+            const Vec hub=(at(0)+at(members-1))*.5;
+            const auto& targets=plan.crossings;
+            const auto road=std::ranges::min_element(targets,{},[&](Point p){return (Position(p)-hub).Length();});
+            const Vec tip=hub+Unit((targets.empty() ? centre : Position(*road))-hub)*home;
+            const double share=double(available)/n;
+            District bank{Group(k),0,hub,tip,std::sqrt(share/(members*Pi)),share};
+            if (!HomeFront(bank,k,{},plan.seats[k*members].place,held)) return false;
+            plan.places[bank.place].entrances=std::max(2,members);
+            districts.push_back(bank.place);
+        }
+        Relate(districts);
+        return SurveyPlots(rivers.SurveyExtent(map));
+    }
+
+    Point LastRiverStation(Vec along) const {
+        auto p=centre.Cell();
+        for (int t=1;;++t) {
+            const auto q=(centre+along*t).Cell();
+            if (!map.Contains(q)) return p;
+            p=q;
+        }
     }
 
     // Both sides of a through system are ordered from one terminal
@@ -1190,68 +728,153 @@ struct Drawing {
     // exchanges them. A fork adds a third, shared landing.
     enum class Course { Valley, Fork, Meander };
     bool Channel(Vec normal,int width,Course form) {
-        const auto axis=normal.Side()*(random()%2 ? 1. : -1.);
-        const auto end=[&](Vec along) {
-            auto p=centre.Cell();
-            for (int t=1;;++t) {
-                const auto q=(centre+along*t).Cell();
-                if (!map.Contains(q)) return p;
-                p=q;
-            }
+        // Convert the studio trunk to the native river's inlet, bend
+        // stations and outlet. The river planner owns bank clearances.
+        const auto first=std::ranges::find(plan.composition.strokes,FreeComposition::Stream,
+            &FreeComposition::Stroke::layer);
+        if (first==plan.composition.strokes.end()) throw std::logic_error("missing river spine");
+        const auto at=[&](double t) {
+            const auto& pt=first->path[std::size_t(std::lround(t*(first->path.size()-1)))];
+            return Vec{pt.x,pt.y}-centre;
         };
-        auto source=end(axis);
-        const auto mouth=end(axis*(-1.));
+        auto axis=normal.Side();
+        if (form==Course::Meander) {
+            axis=Unit(at(0));
+            normal=axis.Side()*(Dot(normal,axis.Side())<0?-1.:1.);
+        } else if (Dot(axis,at(0))<0) axis=axis*(-1.);
+        auto source=LastRiverStation(axis);
+        const auto mouth=LastRiverStation(axis*(-1.));
         const int river=Place("river",All(),centre,Position(mouth));
         const auto salt=Salt(river);
         std::vector<Point> bends;
         Vec join=centre;
+        // Extra water belongs downstream, not in both headwaters.
+        const bool broad=plan.composition.estuary && width>reach/3;
+        // Size the channel at its widest bridgeable reach before the
+        // flare. Reserve room on both banks for settlements and landings.
+        const double channelRoom=(Position(LastRiverStation(normal))-centre).Length()-2*(home+bankRoom);
+        const int streamBudget=broad ? int(2*reach*std::clamp(channelRoom,double(ShoreClearance),
+            double(BridgeSpan::MaximumWoodRows-2*(BankApproach::Setback+CliffPortApproach)))) : water.target;
+        if (broad) width=std::max(ShoreClearance,int(streamBudget/(2*reach)));
         int share=0;
         double swing=0;
         if (form==Course::Fork) {
             // One downstream reach, two distinct entrances on the
             // catchment boundary. Keep the central bank wide enough
             // for a pair of independent crossings.
-            source=end(Unit(axis+normal*Draw(.55,1.05)));
-            join=centre+axis*Draw(-home,home);
+            const auto& arm=(first+n)->path;
+            const auto tip=Vec{arm.back().x,arm.back().y}-centre;
+            const auto root=Vec{arm.front().x,arm.front().y}-centre;
+            // A fork pointing into a corner can consume the two outer
+            // districts. Allow the headwaters to diverge only as far as
+            // the remaining transverse plot and shore room permit.
+            // For a transverse section parallel to a side of the frame
+            // the bank does not narrow upstream. At a corner both
+            // supporting lines cut into it at once.
+            const double taper=std::abs((normal.x+normal.y)*(normal.x-normal.y));
+            const double spreadLimit=broad ? std::lerp(1.,std::clamp(channelRoom/reach,.5,1.),taper) : 1.;
+            source=LastRiverStation(Unit(axis+normal*std::clamp(std::abs(Dot(tip,normal))/reach,.5,spreadLimit)));
+            // Keep an identifiable stem before the receiving water.
+            // A large downstream pool must not drown the junction.
+            const double upstreamLimit=broad ? double(ShoreClearance) : -home;
+            join=centre+axis*std::clamp(Dot(root,axis),upstreamLimit,home);
             bends.push_back(join.Cell());
             bends.push_back((join-axis*(reach*.45)).Cell());
-            const double length=(join-Position(mouth)).Length()+2*(join-Position(source)).Length();
-            share=int(std::lround(water.target*(join-Position(source)).Length()/length));
-            width=std::max(4,int(std::lround(water.target/length)));
+            const auto upstream=(join-Position(source)).Length();
+            const auto downstream=(join-Position(mouth)).Length();
+            const double length=downstream+2*upstream;
+            // Match the two inlet sections. Charge the downstream flare
+            // against the common quota instead of widening one source.
+            const double spread=plan.composition.estuary ? 2. : 1.;
+            share=int(std::lround(streamBudget*upstream/(2*upstream+spread*downstream)));
+            width=std::max(4,int(std::lround(streamBudget/length)));
         } else if (form==Course::Meander) {
             // One crest and its opposite trough, joined through the
             // middle. Local bends, width and both banks remain free.
-            swing=reach*Draw(.26,.40)*(random()%2 ? 1. : -1.);
-            const double along=(Position(source)-centre).Length()*Draw(.36,.54);
+            const auto bend=at(.58);
+            swing=std::clamp(Dot(bend,normal),-.4*reach,.4*reach);
+            const double along=std::clamp(Dot(bend,axis),.25*reach,.65*reach);
             const auto offset=axis*along+normal*swing;
             bends={(centre+offset).Cell(),centre.Cell(),(centre-offset).Cell()};
             const double length=2*((Position(source)-centre-offset).Length()+offset.Length());
             width=std::max(4,int(std::lround(water.target/length)));
+        } else {
+            // In a reflection the two copies meet on the axis. Preserve
+            // their common longitudinal station, not a one-sided bend.
+            bends.push_back((centre+axis*std::clamp(Dot(at(.58),axis),-.5*reach,.5*reach)).Cell());
         }
-        auto course=PlanRiverReach(map,width,salt,source,mouth,bends,
-            form==Course::Valley ? 0 : water.target-share);
-        if (course.course.empty()) return false;
+        const auto profile=form==Course::Meander ? ValleyProfile::Reversible :
+            plan.composition.estuary ? ValleyProfile::Estuary : ValleyProfile::Outlet;
+        auto course=PlanRiverReach(map,width,salt,source,mouth,bends,streamBudget-share,profile,
+            form==Course::Fork ? RiverDestination::ThroughJunction : RiverDestination::Boundary);
+        if (course.course.empty()) return Reject("empty river from perimeter",source);
         if (form==Course::Fork) {
-            const auto point=*std::ranges::min_element(course.course,{},[&](Point p) {
-                return (Position(p)-join).Length();
-            });
-            const auto from=action.Map(source);
-            const std::array via{((Position(from)+join)*.5).Cell()};
-            auto branch=PlanWindingTributary(map,width,CoordinateHash(from.x,from.y,salt),
-                from,point,course.course,via,share);
+            const auto point=join.Cell();
+            const auto from=LastRiverStation(Unit(Position(action.Map(source))-centre));
+            // Both sources own their approach to the same surveyed
+            // station. End inside the main stem, retaining the terminal
+            // tangent and a real overlap under the common bank union.
+            const auto opposite=action.Map(course.course[std::size_t(
+                std::ranges::find(course.course,point)-course.course.begin())/2]);
+            const std::array via{opposite};
+            auto branch=PlanRiverReach(map,width,CoordinateHash(from.x,from.y,salt),from,point,
+                via,share,ValleyProfile::Headwater,RiverDestination::Basin);
+            if (branch.course.empty()) return Reject("empty tributary from perimeter",from);
+            std::string issue;
             auto joined=JoinTributary(map,course,std::move(branch),width,
-                water.target+width*int(reach*.5));
-            if (!joined) return false;
+                water.target+width*int(reach*.5),TributarySource::MapEdge,&issue);
+            if (!joined) return Reject("invalid tributary junction, "+issue,point);
             course=std::move(*joined);
             const int id=Place("tributary",All(),Position(from),Position(point),river);
-            for (auto p : course.tributaries.back()) plan.stations.push_back({id,p,double(width)});
+            for (auto p : course.tributaries.back()) plan.stations.push_back({id,p,Breadth(course,p,width)});
             Place("confluence",All(),Position(point),Position(mouth),river);
+        }
+        if (broad) {
+            // Sweep a curved shore upstream. Charge only the additional
+            // land it covers, never the underlying channel a second time.
+            const auto dry=MapInterior(map,CombineRegionRims(MapRims(map),course.rims,RimOperation::Subtract));
+            const int need=water.target-RegionArea(map,MapInterior(map,course.rims));
+            const double span=map.Extent();
+            const double bend=reach*Draw(.08,.24);
+            const auto arc=[&](double cross) { return bend*(1.-std::cos(Pi*cross/reach)); };
+            std::vector<double> stations;
+            for (auto row:dry) for (int x=row.first;x<row.past;++x) {
+                const auto delta=Position({x,row.y})-centre;
+                stations.push_back(Dot(delta,axis)+arc(Dot(delta,normal)));
+            }
+            if (need<=0 || need>=int(stations.size())) return Reject("invalid downstream area",mouth);
+            auto lip=stations.begin()+need-1;
+            std::nth_element(stations.begin(),lip,stations.end());
+            std::vector<GuideSection> outlet;
+            for (double t=-span;t<=span;++t) {
+                const auto station=centre+normal*t+Vec{.5,.5};
+                const auto nearBank=station+axis*(*lip-arc(t)),farBank=station-axis*span;
+                outlet.push_back({{nearBank.x,nearBank.y},{farBank.x,farBank.y},int((nearBank-farBank).Length())});
+            }
+            auto shore=SectionRims(map,outlet,salt,false);
+            // A shallow cut across a frame corner can leave a detached
+            // tip outside LocalSize. Only the mouth-bearing component
+            // belongs to this downstream reach.
+            auto bays=RegionComponents(MapInterior(map,shore));
+            const auto receiving=std::ranges::find_if(bays,[&](const auto& bay) {
+                return Covers(bay,course.course.back());
+            });
+            if (receiving==bays.end()) return Reject("outlet misses receiving shore",mouth);
+            course.seaBasins=bays.size()==1 ? std::move(shore) : OutlineRegionSpans(*receiving,false);
+            course.rims=CombineRegionRims(course.rims,course.seaBasins,RimOperation::Join,false);
         }
         course.reversible=form==Course::Meander;
         course.equalHeadwaters=form==Course::Fork;
-        if (!PlanBody(map,water,std::move(course))) return false;
-        plan.arrangement=form==Course::Fork ? "confluence" : form==Course::Meander ? "meander" : "river";
-        for (auto p : water.regions.front().course) plan.stations.push_back({river,p,double(width)});
+        if (broad) {
+            // The two banks are the only approaches around an open
+            // basin. Keep a playable landing between cliff and water.
+            plan.foreland=MapInterior(map,ExpandRegionRims(map,course.rims,ShoreClearance+CliffPortApproach));
+        }
+        if (!PlanBody(map,water,std::move(course))) return Reject("unsupported channel",mouth);
+        plan.arrangement=form==Course::Fork ? (plan.composition.estuary ? "tidal-confluence" : "confluence") :
+            form==Course::Meander ? "meander" : plan.composition.estuary ? "estuary" : "river";
+        const auto& body=water.regions.front();
+        for (auto p : body.course) plan.stations.push_back({river,p,Breadth(body,p,width)});
         const double spacing=std::min(reach*.62,(2*reach-3*home)/members);
         const double radius=std::min(reach*.62,std::sqrt(std::max(0.,
             std::pow(reach-home-ShoreClearance,2)-std::pow(.5*spacing*(members-1),2))));
@@ -1268,7 +891,7 @@ struct Drawing {
             }
         }
         Relate(banks);
-        if (form!=Course::Valley && !FitBankSeats(normal,axis)) return false;
+        if ((form!=Course::Valley || plan.composition.estuary) && !FitBankSeats(normal,axis)) return Reject("unavailable bank plots",join.Cell());
         return true;
     }
 
@@ -1278,47 +901,75 @@ struct Drawing {
     // intact. The two landings may extend different distances.
     bool ReachHomes(const WaterPlan& rivers,std::vector<RegionGuide>& terraces) {
         if (rivers.drops.empty() || terraces.size()<2 || !members) return false;
-        const auto [high,low]=rivers.drops.front();
-        const auto& inlet=rivers.regions.at(high);
-        const auto& outlet=rivers.regions.at(low);
-        if (inlet.course.empty() || outlet.course.empty() || inlet.level!=4 || outlet.level!=0) return false;
-        const auto lip=Position(inlet.course.back());
-        const auto up=Unit(lip-Position(outlet.course.front()));
-        const auto station=[&](Vec p) { return Dot(p-lip,up); };
-        const double length=station(Position(inlet.course.front()));
-        if (length<2*home) return false;
-        const auto& base=terraces[1].rims;
-        const auto old=MapInterior(map,base);
-        // Charge the dry quota once, as in PlanDryGuides. The upper
-        // water occupies part of the same footprint.
-        int dry=RegionArea(map,old);
+        // A reflection can share a reach. A half turn exchanges the
+        // two inflows, so measure each home from its own downstream lip.
+        struct Bank {
+            std::size_t reach,shelf;
+            Vec lip,up;
+            double length;
+            Rows old;
+            std::vector<Contour> extended;
+            double Station(Vec p) const { return Dot(p-lip,up); }
+        };
+        std::vector<Bank> banks;
+        for (const auto& [high,low]:rivers.drops) {
+            const auto& inlet=rivers.regions.at(high);
+            const auto& outlet=rivers.regions.at(low);
+            if (inlet.level!=4 || outlet.level!=0) continue;
+            if (inlet.course.empty() || outlet.course.empty()) return false;
+            const auto lip=Position(inlet.course.back());
+            auto up=Unit(lip-Position(outlet.course.front()));
+            if (plan.basin) {
+                up=Position(plan.basin->Axis());
+                if (Dot(up,lip-centre)<0) up=up*(-1.);
+            }
+            const auto length=Dot(Position(inlet.course.front())-lip,up);
+            if (length<2*home) return false;
+            const auto shelf=std::ranges::find_if(terraces,[&](const auto& r) {
+                return !r.parent && r.heightDifference==4 && Covers(r.rims,inlet.course.back());
+            });
+            if (shelf==terraces.end()) return false;
+            banks.push_back({high,std::size_t(shelf-terraces.begin()),lip,up,length,
+                MapInterior(map,shelf->rims),shelf->rims});
+            if (!plan.basin) break;
+        }
+        if (banks.size()!=std::size_t(plan.basin ? n : 1)) return false;
+        const auto index=[&](int k){return plan.basin ? k : 0;};
+        int dry=0;
+        Rows blocked=rivers.SurveyExtent(map);
+        for (std::size_t i=1;i<terraces.size();++i) {
+            // Nested tiers already lie inside the parent footprint.
+            if (!terraces[i].parent) dry+=RegionArea(map,MapInterior(map,terraces[i].rims));
+            if (std::ranges::any_of(banks,[&](const Bank& b){return b.shelf==i;})) continue;
+            const auto band=MapInterior(map,ExpandRegionRims(map,terraces[i].rims,ShoreClearance));
+            blocked.insert(blocked.end(),band.begin(),band.end());
+        }
         for (const auto& body : rivers.regions)
             if (body.level>0) dry-=RegionArea(map,MapInterior(map,body.rims));
         const int balance=relief-dry;
         if (balance<n*Pi*home*home) return false;
-        Rows blocked=rivers.SurveyExtent(map);
-        for (std::size_t i=2;i<terraces.size();++i) {
-            const auto band=MapInterior(map,ExpandRegionRims(map,terraces[i].rims,ShoreClearance));
-            blocked.insert(blocked.end(),band.begin(),band.end());
-        }
         blocked=UnionRegionSpans(std::move(blocked));
-        const auto courseAt=[&](double u) {
-            return Position(*std::ranges::min_element(inlet.course,{},[&](Point q) {
-                return std::abs(station(Position(q))-u);
+        const auto courseAt=[&](const Bank& bank,double u) {
+            const auto& course=rivers.regions[bank.reach].course;
+            return Position(*std::ranges::min_element(course,{},[&](Point q) {
+                return std::abs(bank.Station(Position(q))-u);
             }));
         };
+        const auto& first=banks.front();
         // Move a whole group transversely onto the reach. No member
         // changes its order along the bank. The admissible depth of
         // a shoulder depends on the remaining dry area and its width.
         int member=-1;
         double score=std::numeric_limits<double>::max();
         Point plot{};
-        const double extend=(balance/n-Pi*home*home)/(2*home+ShoreClearance);
+        // The disk itself reaches one radius toward the bank. Only a
+        // residual gap beyond that disk consumes additional strip area.
+        const double extend=home+(balance/n-Pi*home*home)/(2*home+ShoreClearance);
         for (int j=0;j<members;++j) {
             const auto original=Position(plan.seats[j].slot.target);
-            const double u=std::clamp(station(original),home,length-home);
-            const auto at=original+up*(u-station(original));
-            const auto aim=courseAt(u);
+            const double u=std::clamp(first.Station(original),home,first.length-home);
+            const auto at=original+first.up*(u-first.Station(original));
+            const auto aim=courseAt(first,u);
             const auto axis=Unit(aim-at);
             for (int i=0;i<(aim-at).Length();++i) {
                 const auto p=(at+axis*i).Cell();
@@ -1328,14 +979,16 @@ struct Drawing {
                 bool fits=true;
                 for (int k=0;k<n && fits;++k) {
                     const auto q=Position(action.Plot(p,k));
-                    const double pos=station(q);
-                    if (pos<home || pos>length-home) { fits=false; break; }
-                    const auto near=courseAt(pos);
+                    const auto& bank=banks[index(k)];
+                    const double pos=bank.Station(q);
+                    if (pos<home || pos>bank.length-home) { fits=false; break; }
+                    const auto near=courseAt(bank,pos);
                     const auto along=Unit(near-q);
-                    if (!Covers(old,(q+along*std::min(extend,(near-q).Length())).Cell())) { fits=false; break; }
+                    if (!Covers(bank.old,(q+along*std::min(extend,(near-q).Length())).Cell())) { fits=false; break; }
+                    const auto order=bank.Station(Position(plan.seats[k*members+j].slot.target));
                     for (int r=0;r<members;++r) if (r!=j) {
                         const auto other=Position(plan.seats[k*members+r].slot.target);
-                        if ((station(original)-station(other))*(pos-station(other))<=0 ||
+                        if ((order-bank.Station(other))*(pos-bank.Station(other))<=0 ||
                             (q-other).Length()<2*home+ShoreClearance) fits=false;
                     }
                     Rows disk;
@@ -1354,18 +1007,20 @@ struct Drawing {
         for (int i=0;i<players;++i) if (i%members!=member)
             HomeRoom(others,Position(plan.seats[i].slot.target),home+ShoreClearance);
         others=UnionRegionSpans(std::move(others));
-        const auto available=[&](Point p) {
-            return map.FitsInteriorShelf(p,0,4) && !Covers(others,p) &&
-                (Covers(old,p) || !Covers(blocked,p));
-        };
-        auto extended=base;
         std::vector<int> shoulders;
         for (int k=0;k<n;++k) {
+            auto& bank=banks[index(k)];
+            auto& extended=bank.extended;
+            const auto& old=bank.old;
+            const auto available=[&](Point p) {
+                return map.FitsInteriorShelf(p,0,4) && !Covers(others,p) &&
+                    (Covers(old,p) || !Covers(blocked,p));
+            };
             const int player=k*members+member;
             auto& h=plan.seats[player];
             const auto homeAt=Position(h.slot.target);
-            const double u=station(homeAt);
-            const auto current=courseAt(u);
+            const double u=bank.Station(homeAt);
+            const auto current=courseAt(bank,u);
             const auto delta=current-homeAt;
             const auto dir=Unit(delta);
             const double run=delta.Length();
@@ -1400,17 +1055,23 @@ struct Drawing {
             if (extended.size()!=1 || !Covers(extended,a)) return false;
             const int id=Place("upper-bank",1u<<player,homeAt,current,h.place,4,0);
             Record(id,wing);
-            plan.places[id].reach=high+1;
+            plan.places[id].reach=bank.reach+1;
             shoulders.push_back(id);
             h.place=id;
             h.level=h.slot.preferredLevel=4;
         }
-        if (RegionArea(map,MapInterior(map,extended))-RegionArea(map,old)>balance) return false;
+        int added=0;
+        for (const auto& bank:banks) {
+            added+=RegionArea(map,MapInterior(map,bank.extended))-RegionArea(map,bank.old);
+            if (plan.basin && ClipContourToMap(map,bank.extended.front()).size()!=1) return false;
+        }
+        if (added>balance) return false;
+        if (banks.size()>1 && !CombineRegionRims(ExpandRegionRims(map,banks.front().extended,ShoreClearance),
+                banks.back().extended,RimOperation::Intersect).empty()) return false;
         Relate(shoulders);
         plan.foreland.clear();
-        plan.plots.clear();
         if (!SurveyPlots(rivers.SurveyExtent(map))) return false;
-        terraces[1].rims=std::move(extended);
+        for (auto& bank:banks) terraces[bank.shelf].rims=std::move(bank.extended);
         return true;
     }
 
@@ -1418,6 +1079,49 @@ struct Drawing {
     // level reach the two main banks are distinct districts. Choose
     // the same residents on either side, then let each bend provide
     // its own space and direction to the water.
+    // The pair belongs to a common section, even near a tight bend
+    // where the opposite bank of the next reach can be closer.
+    static double Breadth(const WaterBody& body,Point p,double fallback) {
+        double best=std::numeric_limits<double>::max(),width=fallback;
+        for (std::size_t i=1;i<body.bankWidths.size();i+=2) {
+            const auto& left=body.bankWidths[i-1];
+            const auto& right=body.bankWidths[i];
+            const auto d=(Position(left.at)+Position(right.at))*.5-Position(p);
+            if (Dot(d,d)<best) {
+                best=Dot(d,d);
+                width=left.width;
+            }
+        }
+        return width;
+    }
+    // Associate one continuous length of bank with this front. Following
+    // station order keeps the spur out of an unrelated arm at a fork.
+    Outlook BankShoulder(const WaterBody& river,Vec homeAt,Vec foot,double radius) const {
+        const std::vector<Point>* arm=&river.course;
+        for (const auto& points : river.tributaries)
+            if (std::ranges::find(points,foot.Cell())!=points.end()) arm=&points;
+        const auto at=std::ranges::find(*arm,foot.Cell());
+        const auto facing=Unit(homeAt-foot);
+        Outlook zone;
+        for (const int dir : {-1,1}) {
+            double along=0;
+            auto last=foot;
+            for (auto j=at-arm->begin();j>=0 && j<std::ssize(*arm);j+=dir) {
+                const auto p=Position((*arm)[j]);
+                along+=(p-last).Length();
+                if (along>radius || Dot(homeAt-p,facing)<=0) break;
+                last=p;
+                const double bank=Breadth(river,p.Cell(),0)*.5+ShoreClearance;
+                // Wider reaches get a low floodplain, narrows a projecting
+                // nose. No hard offset is imposed on the native shore.
+                const double span=radius*(1-.5*along/radius)*.5;
+                const auto q=p+facing*(bank+std::min(span,bank));
+                if ((q-homeAt).Length()<2*radius && (j!=at-arm->begin() || dir>0))
+                    zone.Add(q,span);
+            }
+        }
+        return zone;
+    }
     bool BankHeights(const WaterPlan& rivers) {
         if (rivers.regions.size()!=1 || !rivers.drops.empty() || n!=2) return false;
         const auto& river=rivers.regions.front();
@@ -1462,7 +1166,7 @@ struct Drawing {
             const auto approach=nearest(at)-at;
             const auto tip=at+Unit(approach)*std::min(approach.Length()-home,radius);
             District district{1u<<player,0u,at,tip,radius,share};
-            if (!HomeFront(district,k,{},bank,open)) return false;
+            if (!HomeFront(district,k,{},bank,open,BankShoulder(river,at,nearest(at),radius))) return false;
             terraces.push_back(district.place);
         }
         Relate(terraces);
@@ -1612,114 +1316,6 @@ struct Drawing {
         return SurveyPlots(excludes);
     }
 
-    // Two ways to reach the opposite district. Ramps serve the common
-    // bottom, while a sequence of separate crests can carry a high route.
-    // Grow land around the visits, leaving space for the intervening
-    // valleys. Road stationing and the actual bank pairs are still open.
-    bool HighGround(Vec axis,double lake) {
-        plan.arrangement="high-pass";
-        const Vec along=std::abs(axis.x)>=std::abs(axis.y) ? Vec{1,0} : Vec{0,1};
-        const auto across=along.Side()*(random()%2 ? -1. : 1.);
-        const double clearance=ShoreClearance+CliffPortApproach;
-        const double elbow=clearance+2*CliffRules::Highway().lanes;
-        const double gap=std::min<double>(BridgeSpan::MaximumHighLength-2,
-            std::max(2*clearance,2*(lake+ShoreClearance)));
-        const auto offset=std::ceil(elbow+gap*.5);
-        const double leading=std::max(core+clearance,elbow*1.5);
-        const double run=std::ceil(elbow+leading+Draw(ShoreClearance*2,clearance*2));
-        const double pitch=2*core+ShoreClearance;
-        const Vec turn=centre+across*offset;
-        const Vec landing=turn-along*run;
-        const auto setback=Draw(0.,core*.5);
-        const int low=Place("valley",All(),centre-along*run*.5,centre);
-        std::array<int,2> bases{},summits{};
-        const int crown=int(Pi*elbow*elbow*Draw(1.15,1.65));
-        const int plateau=(relief-2*crown)/2;
-        if (plateau<core*core*Pi*members) return false;
-        struct Patch {
-            Vec anchor;
-            Outlook zone;
-            Rows room;
-            int id,target;
-            double radius;
-        };
-        std::vector<Patch> crests;
-        Rows shoulders;
-        for (int k=0;k<2;++k) {
-            const auto cap=Turn(turn,k);
-            const auto p=Turn(landing,k);
-            const auto side=Aim(across,k),dir=Aim(along,k);
-            summits[k]=Place("spur",Group(k),cap,p,low,4,1);
-            bases[k]=Place("upland",Group(k),p,cap,low,4,2);
-            Patch spur{cap,{},{},summits[k],crown,elbow};
-            spur.zone.Add(cap,elbow);
-            spur.zone.Add(cap+(side+dir*Draw(-1.,1.))*elbow,elbow*Draw(.72,1.24));
-            HomeRoom(spur.room,cap,elbow);
-            crests.push_back(std::move(spur));
-
-            Patch base{p,{},{},bases[k],plateau,leading};
-            const double width=std::sqrt(plateau/(members*Pi));
-            HomeRoom(base.room,p,leading);
-            base.zone.Add(p,width);
-            for (int j=0;j<members;++j) {
-                const auto site=landing-across*(pitch*j)-along*setback;
-                const auto at=Turn(site,k);
-                Seat(k,j,site,bases[k],4);
-                HomeRoom(base.room,at,core);
-                base.zone.Add(at,width);
-                base.zone.Add(at-dir*width+side*Draw(-width,width),width*Draw(.55,1.12));
-            }
-            crests.push_back(std::move(base));
-        }
-        Relate(bases);
-        Relate(summits);
-        for (int i : {bases[0],summits[0],summits[1],bases[1]}) plan.upperRoute.push_back(plan.places[i].inside);
-
-        // The lake is free to extend along the valley under the upper
-        // crossing. Each adjoining shoulder owns its dry approach.
-        for (const auto& patch : crests) {
-            const auto rims=OutlineRegionSpans(UnionRegionSpans(patch.room),true);
-            const auto band=MapInterior(map,ExpandRegionRims(map,rims,ShoreClearance+1));
-            shoulders.insert(shoulders.end(),band.begin(),band.end());
-        }
-        if (!Basin(centre,along,Draw(.85,1.65),UnionRegionSpans(std::move(shoulders)))) return false;
-        auto used=water.SurveyExtent(map);
-        for (const auto& patch : crests) {
-            // Future shoulders and the closest approaches to them remain
-            // available. The other side of a spur can grow freely.
-            const auto eligible=[&](Point p) {
-                if (Covers(used,p)) return false;
-                const auto v=Position(p);
-                for (const auto& other : crests) if (&patch!=&other) {
-                    const auto between=other.anchor-patch.anchor;
-                    const double separation=between.Length();
-                    const double projection=Dot(v-patch.anchor,between)/separation;
-                    const auto here=patch.radius;
-                    const auto there=other.radius;
-                    if (projection<=here) continue;
-                    const double lateral=Dot(v-patch.anchor,between.Side())/separation;
-                    if (std::abs(lateral)<2*clearance && projection*2+there-here+ShoreClearance>separation) return false;
-                }
-                return true;
-            };
-            for (auto row : patch.room) for (int x=row.first;x<row.past;++x) {
-                Point q{x,row.y};
-                if (!map.FitsInteriorShelf(q,0,4) || !eligible(q)) return false;
-            }
-            if (!Shelf(patch.id,patch.zone,patch.target,patch.room,eligible)) return false;
-            const auto band=MapInterior(map,ExpandRegionRims(map,plan.shelves[patch.id].rims,ShoreClearance+1));
-            used.insert(used.end(),band.begin(),band.end());
-            used=UnionRegionSpans(std::move(used));
-        }
-        // Keep room between the visited faces against unassigned new
-        // massifs. No ground path is allocated or protected here.
-        for (std::size_t i=1;i<plan.upperRoute.size();++i) {
-            const Vec a=Position(plan.upperRoute[i-1]),b=Position(plan.upperRoute[i]);
-            HomeRoom(plan.foreland,(a+b)*.5,(b-a).Length()*.5);
-        }
-        return true;
-    }
-
     // Give a basin an upstream approach of its own. Only the surveyed
     // reach outside the receiving lake is a candidate for a low bridge.
     bool FeedBasin(int id,Vec source,Vec mouth,Vec dir,int supply,const Rows& plots,
@@ -1785,16 +1381,154 @@ struct Drawing {
         double length;
         bool tributaries;
         int apron;
+        double station=0,spacing=0;
+        bool island=false;
+        std::vector<Point> inlets{};
+        int stride=1;
     };
-    bool JoinStreams(std::span<const Front> groups,int field,Vec joint,const Rows& plots,Catchment basin) {
-        const int count=int(groups.size());
-        const auto [volume,length,tributaries,apron]=basin;
+    // In a symmetric catchment the homes occupy the bisectors of the
+    // dry sectors. Price the full row, the two bends and a playable
+    // bank before offering a hydraulic layout to the composition draw.
+    std::optional<Catchment> SurveyCatchment(int connectivity,Vec axis,int highways) const {
+        if (!members || !water.target || !Connectivity::Main(connectivity)) return {};
+        const double radius=reach-home-bankRoom;
+        if (radius<=0.) return {};
+        // A shared stream occupies the bisector between neighbouring
+        // districts. Keep all seats, but price complete subgroups of
+        // streams independently of the order of the player orbit.
+        const double run=radius;
+        int count=n;
+        if (!action.Reflection() && n>=6 && n%2==0) {
+            const int capacity=int(water.target*.68/(run*ShoreClearance));
+            std::vector<int> orders;
+            for (int arms=2;arms<=std::min(n,capacity);++arms)
+                if (n%arms==0) orders.push_back(arms);
+            if (orders.empty()) return {};
+            count=orders[int(StudioRandom(shapeSeed,"catchment-order")()*orders.size())];
+        }
+        const double depth=water.target*.68/(count*run);
+        const double width=std::clamp(std::floor(depth),double(ShoreClearance),3.*ShoreClearance);
+        // The outermost home must clear the angled river. Spend only
+        // surplus lateral room on the gap between teammates. For a
+        // station at angle a the perpendicular clearance is
+        // radius * sin(pi/n - a), independent of the river heading.
+        const double clearance=home+ShoreClearance+width+SpringBend(run,int(width));
+        if (radius<clearance) return {};
+        double pitch=2*home+ShoreClearance;
+        if (members>1) {
+            const double angle=Pi/n-std::asin(clearance/radius);
+            pitch=std::min(pitch,std::floor(2*radius*std::sin(angle)/(members-1)));
+            if (pitch<2*home) return {};
+        }
+        const double offset=(members-1)*pitch*.5;
+        if (radius<=offset) return {};
+        const double station=std::sqrt(radius*radius-offset*offset);
+        const double gap=station*std::sin(Pi/n)-offset*std::cos(Pi/n);
+        const double room=station-home-bankRoom;
+        if (gap<clearance ||
+            room<=2*ShoreClearance || water.target<count*run*ShoreClearance+MinimumConnectedRegionArea ||
+            water.target>Pi*room*room+count*width*std::max(0.,run-room)) return {};
+        StudioRandom layout(shapeSeed,"river-junction");
+        const bool split=depth>=1.5*ShoreClearance && layout()<.5;
+        const bool island=room>=4*ShoreClearance && run>width+4*ShoreClearance+std::sqrt(water.target/(3*Pi))
+            && water.target>=3*Pi*std::pow(3*ShoreClearance,2)
+            && layout()<.5;
+        Catchment basin{water.target,run,split,0,station,pitch,island};
+        basin.stride=n/count;
+        if (count<n) return basin;
+        // A complete fan of exterior sources separates the districts.
+        // Each sector must have two permitted links, a crossable reach
+        // and a distinct opening with room for both banks on that edge.
+        if (split || connectivity<Connectivity::Full || action.Reflection() ||
+            StudioRandom(shapeSeed,"open-headwaters")()<5./6) return basin;
+        const auto ray=axis*std::cos(Pi/n)+axis.Side()*std::sin(Pi/n);
+        const double pool=std::sqrt(water.target/(3*Pi));
+        const int apron=BankApproach::DryDepth(highways);
+        std::vector<Point> inlets;
+        double length=0;
+        for (int k=0;k<n;++k) {
+            const auto dir=Aim(ray,k);
+            auto inlet=LastRiverStation(dir);
+            // A diagonal step can pass over the last single row.
+            const auto [lo,hi]=map.AxisRange(inlet.y);
+            inlet.x=inlet.x-lo<hi-inlet.x ? lo : hi;
+            const auto delta=Position(inlet)-centre;
+            const double corner=std::max(map.Width()-std::abs(delta.x-delta.y),
+                map.Height()-std::abs(delta.x+delta.y));
+            const double landing=(delta.Length()+pool)*.5;
+            const double span=width/std::max(std::abs(dir.x),std::abs(dir.y));
+            if (corner<2*bankRoom+width || landing-pool<apron+2*bankRoom ||
+                landing*std::sin(Pi/n)<apron+bankRoom+span*.5 ||
+                span+2*(BankApproach::Setback+BankApproach::HalfWidth)>BridgeSpan::MaximumWoodRows)
+                return basin;
+            length+=delta.Length();
+            inlets.push_back(inlet);
+        }
+        if (water.target*.68>=length*ShoreClearance) {
+            basin.inlets=std::move(inlets);
+            basin.length=length/n;
+        }
+        return basin;
+    }
+    bool Watershed(Vec axis,const Catchment& basin,int cliffs) {
+        // When high springs are requested, orient the fan towards the
+        // native fall axes. Each sector still has its original owners.
+        water.sharedSprings=basin.inlets.empty() && !basin.tributaries &&
+            StudioRandom(shapeSeed,"upper-reaches")()<cliffs*.01;
+        if (water.sharedSprings && (action.Exact() || 4%(n/basin.stride)==0) && !action.Reflection()) {
+            const double interval=Pi/2,offset=Pi/n;
+            axis=Polar(interval*std::round((std::atan2(axis.y,axis.x)+offset)/interval)-offset);
+        }
+        const auto field=Place("districts",All(),centre,centre);
+        std::vector<Front> groups;
+        std::vector<int> homes;
+        Rows plots;
+        for (int k=0;k<n;++k) {
+            auto& f=groups.emplace_back();
+            f.bearing=Aim(axis,k);
+            f.base=centre+f.bearing*basin.station;
+            f.id=Place("bank",Group(k),f.base,centre,field);
+            homes.push_back(f.id);
+            for (int j=0;j<members;++j) {
+                const auto p=centre+axis*basin.station+axis.Side()*((j-.5*(members-1))*basin.spacing);
+                Seat(k,j,p,f.id,0);
+                HomeRoom(plots,Position(plan.seats[k*members+j].slot.target),home+ShoreClearance);
+            }
+        }
+        Relate(homes);
+        plots=UnionRegionSpans(std::move(plots));
+        // Each retained arm uses its original pair of banks. In
+        // particular, two opposite arms must not average opposite bases.
+        plan.composition.streamStride=basin.stride;
+        if (!JoinStreams(groups,field,centre,plots,basin)) return Reject("invalid shared receiving basin",centre.Cell());
+        auto& art=plan.composition;
+        const auto& body=water.regions.front();
+        const auto record=[&](const auto& path) {
+            auto& s=art.strokes.emplace_back(FreeComposition::Stroke{FreeComposition::Stream,{}});
+            for (auto p:path) s.path.push_back({p.x+.5,p.y+.5,.5*Breadth(body,p,ShoreClearance)});
+        };
+        record(body.course);
+        for (const auto& path:body.joinedRivers) record(path);
+        for (const auto& path:body.tributaries) record(path);
+        art.hydro=body.tributaries.empty() ? 1 : 2;
+        plan.arrangement=!basin.inlets.empty() ? "open-junction" :
+            basin.island ? "lake-junction" : art.hydro==2 ? "branched-junction" : "river-junction";
+        for (int k=0;k<n;++k)
+            plan.trips.push_back({plan.seats[k*members].slot.target,plan.seats[((k+1)%n)*members].slot.target,true});
+        return SurveyPlots(water.SurveyExtent(map));
+    }
+    bool JoinStreams(std::span<const Front> groups,int field,Vec joint,const Rows& plots,const Catchment& basin) {
+        const int count=int(groups.size())/basin.stride;
+        const auto volume=basin.volume,apron=basin.apron;
+        const double length=basin.length;
+        const bool island=basin.island;
+        const bool open=!basin.inlets.empty();
         const int level=FloorLevel(field);
         const int margin=std::max(apron,bankRoom);
         // Divide the available volume by total channel length, including
         // the upstream portions before the confluences.
         const double flow=volume*.68/(length*count);
-        const bool forks=tributaries && flow>=ShoreClearance*1.5;
+        const bool forks=basin.tributaries && flow>=ShoreClearance*1.5;
         const int width=std::clamp(int(flow/(forks ? 1.5 : 1.)),ShoreClearance,3*ShoreClearance);
         const double throat=(width+ShoreClearance)/(2*std::sin(Pi/count));
         const int reserve=std::max(int(Pi*throat*throat),volume/3);
@@ -1802,30 +1536,47 @@ struct Drawing {
         const auto pond=Place("reservoir",All(),joint,joint+axis*core,field);
         std::vector<WaterBody> inflow;
         const double r=std::sqrt(reserve/Pi);
-        int demand=volume;
+        std::vector<Contour> bar;
+        double bank=0.;
+        if (island) {
+            bar=PlanCentralRims(map,reserve/5,ShoreClearance,Salt(pond),false);
+            // This bar declares a single dry face. A counter-wound
+            // pocket from the noise field would introduce a second,
+            // disconnected reservoir with no inlet of its own.
+            std::erase_if(bar,[](const Contour& c) { return TwiceDirectedArea(c.Edges())<0; });
+            if (bar.empty()) return Reject("empty central bar",joint.Cell());
+            for (auto& rim:bar) for (auto e:rim.Edges())
+                bank=std::max(bank,(Position(e.high)-joint).Length());
+        }
+        int demand=volume+(island ? RegionArea(map,MapInterior(map,bar)) : 0);
         Outlook bowl;
         bowl.Add(joint,r);
+        double sharedLeft=0.,sharedRight=0.;
         for (int k=0;k<count;++k) {
-            const auto [dir,end]=Arm(groups,k,joint);
-            const double run=std::min(end-2*ShoreClearance-width,length*Draw(.88,1.22));
+            const int first=k*basin.stride;
+            const auto [dir,end]=Arm(groups,first,joint);
+            const double run=open ? (Position(basin.inlets[k])-joint).Length() :
+                basin.station ? std::min(length,reach-margin-width-SpringBend(length,width)) :
+                std::min(end-2*ShoreClearance-width,length*Draw(.88,1.22));
             // Keep the entire fan of possible channels clear, including
             // the shorter spring and the bend before its confluence.
             // At each section a plot cuts off a chord of that fan. Project
             // its near end back to the shortest allowable head station.
             const double depthMin=.86;
-            const double mouth=r*.42,drift=.24*r;
-            const auto room=[&](double sign) {
-                const auto head=joint+dir*run;
-                const auto flank=dir.Side()*sign;
+            const double mouth=island ? bank+ShoreClearance+width*.5 : r*.42,drift=.24*r;
+            const auto room=[&](Vec ray,double sign) {
+                const auto head=joint+ray*run;
+                const auto flank=ray.Side()*sign;
                 double space=0.;
                 for (;space<run*.5;++space)
                     if (!map.FitsInteriorShelf((head+flank*space).Cell(),0,level,margin+width)) break;
                 // All lower shelves need the full corner of their
                 // square expansion, even on a diagonal approach.
-                const double buffer=core+ShoreClearance+1+width+SpringBend(run,width)+std::numbers::sqrt2*apron;
+                const double buffer=(basin.station ? home : core)+ShoreClearance+1+width+
+                    SpringBend(run,width)+std::numbers::sqrt2*apron;
                 for (const auto& seat : plan.seats) {
                     const auto v=Position(seat.slot.target)-joint;
-                    const auto a=Dot(v,dir),b=Dot(v,flank);
+                    const auto a=Dot(v,ray),b=Dot(v,flank);
                     if (b<0 || b>space+buffer || a+buffer<mouth || a-buffer>run) continue;
                     const double first=std::max(mouth,a-buffer),last=std::min(run,a+buffer);
                     for (double u=first;u<=last;++u) {
@@ -1837,16 +1588,34 @@ struct Drawing {
                 }
                 return space;
             };
-            const double left=forks ? room(-1.) : 0.,right=forks ? room(1.) : 0.;
+            // A split is a topological decision. Intersect the available
+            // fans before drawing any tributary, so a single narrow
+            // sector cannot acquire a different number of sources.
+            const bool common=basin.station && forks;
+            if (common && !k) {
+                sharedLeft=sharedRight=run;
+                for (int j=0;j<count;++j) {
+                    const auto ray=Arm(groups,j*basin.stride,joint).direction;
+                    sharedLeft=std::min(sharedLeft,room(ray,-1.));
+                    sharedRight=std::min(sharedRight,room(ray,1.));
+                }
+            }
+            const double left=open ? 0. : common ? sharedLeft : room(dir,-1.);
+            const double right=open ? 0. : common ? sharedRight : room(dir,1.);
             const double splitRoom=std::max<double>(width,(width+ShoreClearance)*.5);
-            const bool split=std::min(left,right)>splitRoom;
+            const bool split=forks && std::min(left,right)>splitRoom;
             const double turn=right>left ? 1. : -1.;
-            const double fork=split ? turn*Draw(splitRoom,std::max(left,right)) : Draw(-width,width);
-            const auto high=joint+dir*run+dir.Side()*fork;
+            const double fork=split ? turn*Draw(splitRoom,std::max(left,right)) :
+                Draw(-std::min<double>(width,left),std::min<double>(width,right));
+            const auto high=open ? Position(basin.inlets[k]) : joint+dir*run+dir.Side()*fork;
             const auto low=joint+dir*mouth+dir.Side()*Draw(-drift,drift);
             const auto salt=CoordinateHash(high.Cell().x,high.Cell().y,shapeSeed);
-            auto stream=PlanSpringRiver(map,width,salt,high.Cell(),low.Cell());
-            if (stream.rims.size()!=1 || stream.course.empty()) return false;
+            auto stream=open ? PlanRiverReach(map,width,salt,high.Cell(),low.Cell(),{},
+                int((run-mouth)*width),ValleyProfile::Local,RiverDestination::Basin) :
+                PlanSpringRiver(map,width,salt,high.Cell(),low.Cell());
+            if (stream.rims.size()!=1 || stream.course.empty()) return Reject("invalid spring reach",high.Cell());
+            if (open && (stream.openMouths.size()!=1 || !stream.openMouths.contains(high.Cell())))
+                return Reject("lost river inlet",high.Cell());
             if (split) {
                 const double depth=Draw(.34,.62);
                 const auto start=joint+dir*(run*Draw(depthMin,1.))+dir.Side()*(-turn*Draw(splitRoom,std::min(left,right)));
@@ -1855,30 +1624,37 @@ struct Drawing {
                 const auto key=CoordinateHash(origin.x,origin.y,shapeSeed);
                 auto brook=PlanSpringRiver(map,width,key,origin,meet);
                 auto network=JoinTributary(map,stream,std::move(brook),width,volume,TributarySource::Spring);
-                if (!network) return false;
+                if (!network) return Reject("invalid tributary junction",meet);
                 stream=std::move(*network);
                 demand-=int((start-Position(meet)).Length()*width);
                 for (auto p : stream.tributaries.back()) plan.stations.push_back({pond,p,double(width)});
             }
-            const auto& a=groups[k];
-            const auto& b=groups[(k+1)%count];
+            const auto& a=groups[first];
+            const auto& b=groups[(first+1)%groups.size()];
             // These are stations of one shared body, never separate
             // shores requiring a second copy of the centre.
             for (auto p : stream.course) plan.stations.push_back({pond,p,double(width)});
             for (auto row : MapInterior(map,stream.rims)) for (int x=row.first;x<row.past;++x)
-                if (Covers(plots,{x,row.y}) || !map.FitsInteriorShelf({x,row.y},0,level,margin)) return false;
+                if (Covers(plots,{x,row.y}) || (!open && !map.FitsInteriorShelf({x,row.y},0,level,margin))) {
+                    if (action.Enabled()) throw std::runtime_error("stream conflicts with plot or margin at "+std::to_string(x)+","+std::to_string(row.y));
+                    return false;
+                }
             const auto approach=(a.base+b.base)*.5;
             bowl.Add(low+(low-joint)*.7+Unit(approach-joint)*r*.25,r*Draw(.75,1.1));
             demand-=int(std::max(0.,run-r)*width);
             inflow.push_back(std::move(stream));
         }
-        if (demand<MinimumConnectedRegionArea) return false;
+        if (demand<MinimumConnectedRegionArea) return Reject("receiving basin below area threshold",joint.Cell());
         Rows anchors;
         HomeRoom(anchors,joint,throat);
+        if (island) HomeRoom(anchors,joint,bank+2*ShoreClearance);
         for (const auto& body : inflow) HomeRoom(anchors,Position(body.course.back()),width*.5+1);
         auto rims=DrawShelf(plan.places[pond],bowl,demand,std::move(anchors),
             [&](Point p){return !Covers(plots,p) && map.FitsInteriorShelf(p,0,level,margin);});
-        if (rims.empty() || !Lake(pond,std::move(rims),plots,inflow)) return false;
+        if (island) rims=CombineRegionRims(rims,bar,RimOperation::Subtract,false);
+        if (rims.empty()) return Reject("empty receiving basin",joint.Cell());
+        if (!Lake(pond,std::move(rims),plots,inflow)) return Reject("invalid receiving shoreline",joint.Cell());
+        if (island && Covers(water.regions.back().rims,joint.Cell())) return Reject("central island flooded",joint.Cell());
         Record(pond,bowl);
         water.basinGroups.push_back({water.regions.size()-1});
         return true;
@@ -1967,6 +1743,9 @@ struct Drawing {
         const int count=int(groups.size());
         const int room=ShoreClearance+CliffPortApproach;
         const int margin=room+(layers-1)*(ShoreClearance+1);
+        // Each square expansion consumes both X and Y clearance at
+        // a diagonal LocalSize edge. The bottom shelf needs its skirt too.
+        const int edgeRoom=2*margin+MinimumPlateauSection;
         const auto arm=Arm(groups,profile.shoulder,joint).direction;
         const int level=FloorLevel(host);
         const double arc=std::sin(Pi/count);
@@ -2012,7 +1791,7 @@ struct Drawing {
         }
         std::vector<int> sites;
         std::vector<std::size_t> basins;
-        const auto obstacles=below ? OutlineRegionSpans(exclusions,true) : std::vector<Contour>{};
+        const auto obstacles=OutlineRegionSpans(exclusions,true);
         std::map<int,Rows> noRoom;
         for (int i=0;i<bodies;++i) {
             const auto& left=groups[i];
@@ -2025,7 +1804,7 @@ struct Drawing {
                 return Dot(v,normal)*arc-std::abs(Dot(v,normal.Side()))*std::cos(Pi/count);
             };
             auto at=joint+normal*dist;
-            if (below) {
+            if (below || action.Enabled()) {
                 // Select a disk on the spare frontage before drawing its
                 // outline. Sharing the same role does not require equal
                 // radial distances from the joint.
@@ -2042,8 +1821,9 @@ struct Drawing {
                         const auto d=Position(p)-goal;
                         if (Dot(d,d)>=best) continue;
                         const auto v=Position(p)-joint;
-                        if (width(v)<room+held || v.Length()<core+held ||
-                            !map.FitsInteriorShelf(p,0,level,margin+held) || Covers(unavailable,p)) continue;
+                        if ((spread && width(v)<room+held) || (shoulder && v.Length()<core+held) ||
+                            !map.FitsInteriorShelf(p,0,level,edgeRoom+int(std::ceil(held*std::numbers::sqrt2))) ||
+                            Covers(unavailable,p)) continue;
                         best=Dot(d,d);
                         at=Position(p);
                     }
@@ -2059,7 +1839,7 @@ struct Drawing {
                 basin.Add(at+bearing*(radius*Draw(.35,.95)*sign),radius*Draw(.55,1.1));
             const auto fits=[&](Point p) {
                 const auto v=Position(p)-joint;
-                if (Covers(exclusions,p) || !map.FitsInteriorShelf(p,0,level,margin) ||
+                if (Covers(exclusions,p) || !map.FitsInteriorShelf(p,0,level,edgeRoom) ||
                     (shoulder && v.Length()<core)) return false;
                 if (spread && width(v)<room) return false;
                 return true;
@@ -2067,9 +1847,9 @@ struct Drawing {
             Rows centreRoom;
             HomeRoom(centreRoom,at,radius*.5);
             for (auto row : centreRoom) for (int x=row.first;x<row.past;++x)
-                if (!fits({x,row.y})) return false;
+                if (!fits({x,row.y})) return Reject("upland lake exceeds its supporting shelf",{x,row.y});
             auto rims=DrawShelf(plan.places[id],basin,volumes[i],std::move(centreRoom),fits);
-            if (rims.empty() || !Lake(id,std::move(rims),exclusions)) return false;
+            if (rims.empty() || !Lake(id,std::move(rims),exclusions)) return Reject("invalid upland lake",at.Cell());
             Record(id,basin);
             basins.push_back(water.regions.size()-1);
             auto apron=MapInterior(map,ExpandRegionRims(map,water.regions.back().rims,room));
@@ -2170,7 +1950,7 @@ struct Drawing {
         int supply=0;
         for (int i=layers-1;i>=0;--i) {
             const int id=stack[i];
-            if (shares[i] && !UplandWater(groups,joint,plots,id,i+1,shares[i],profile,mandatory)) return false;
+            if (shares[i] && !UplandWater(groups,joint,plots,id,i+1,shares[i],profile,mandatory)) return Reject("invalid upland water",joint.Cell());
             supply+=shares[i];
             const double lake=std::sqrt(supply/Pi);
             const double radius=std::max(core,lake+edge*(layers-i));
@@ -2221,7 +2001,7 @@ struct Drawing {
                 if (!i) ends.push_back(joint+dir*(end-edge*.6));
             }
             for (auto row : mandatory) for (int x=row.first;x<row.past;++x)
-                if (!available({x,row.y}) || !map.FitsInteriorShelf({x,row.y},0,4)) return false;
+                if (!available({x,row.y}) || !map.FitsInteriorShelf({x,row.y},0,4)) return Reject("ridge anchor exceeds clearance",{x,row.y});
             // A near-minimum parent would just trace the same offset
             // around the whole child. Give it extra frontage according
             // to the perimeter it supports and the relief budget.
@@ -2247,7 +2027,10 @@ struct Drawing {
             // occupy the target, leave enough room for the noise sampler
             // to choose an exposed shoulder instead of tracing the offset.
             const int gross=std::max(target,held+int(frontage*MinimumPlateauSection));
-            if (!Shelf(id,range,gross,std::move(mandatory),available)) return false;
+            if (!Shelf(id,range,gross,std::move(mandatory),available)) {
+                if (action.Enabled()) throw std::runtime_error("cannot join ridge tier "+std::to_string(i+1)+" of "+std::to_string(layers));
+                return false;
+            }
             const auto& rim=plan.shelves[id].rims;
             if (i) mandatory=MapInterior(map,ExpandRegionRims(map,rim,ShoreClearance+1));
         }
@@ -2312,14 +2095,16 @@ struct Drawing {
         // watershed needs a common support for every higher face, and a
         // shared basin must be wide enough to receive all of its arms.
         const double pool=std::sqrt(water.target/Pi);
-        const bool flooded=wet && draw%3==0 && water.target>count*reach*ShoreClearance;
-        const bool raised=draw%3==2 && relief>count*reach*ShoreClearance*2 &&
+        const bool flooded=
+            wet && draw%3==0 && water.target>count*reach*ShoreClearance;
+        const bool raised=
+            draw%3==2 && relief>count*reach*ShoreClearance*2 &&
             std::max(core,pool)+clearance*2+core<reach*.69;
         const auto pitch=2*core+(raised ? 2 : 1)*ShoreClearance;
         const int middle=Place(flooded || raised ? "districts" : "meeting",All(),joint,joint);
         const auto pass=ShoreClearance+CliffPortApproach;
         const auto inner=std::max<double>(pass,ShoreClearance/std::sin(Pi/count));
-        const double approach=reach*(raised ? Draw(.62,.72) : Draw(.49,.64));
+        double approach=reach*(raised ? Draw(.62,.72) : Draw(.49,.64));
         const int share=relief/count;
         const int allowance=wet ? water.target/count : int(share*.55);
         const int upland=share-(wet ? 0 : allowance);
@@ -2476,7 +2261,9 @@ struct Drawing {
                 return true;
             };
             for (auto row : room) for (int x=row.first;x<row.past;++x)
-                if (!free({x,row.y}) || !map.FitsInteriorShelf({x,row.y},0,4)) return false;
+                if (!free({x,row.y}) || !map.FitsInteriorShelf({x,row.y},0,4)) {
+                    return false;
+                }
             if (!Shelf(f.id,base,upland,std::move(room),free)) return false;
             auto extra=MapInterior(map,ExpandRegionRims(map,plan.shelves[f.id].rims,ShoreClearance+1));
             taken.insert(taken.end(),extra.begin(),extra.end());
@@ -2494,65 +2281,953 @@ struct Drawing {
         return true;
     }
 
-    bool Compose(const StartPlan& settlement,std::uint32_t seed,int highways) {
-        if (!members || players!=int(settlement.slots.size()) || reach<home*2+ShoreClearance*2) return false;
-        const bool independent=!action.Enabled();
-        const auto axis=independent ? Vec{1.,0.} : Bearing(settlement);
-        const bool meeting=(players>=3 || (players==2 && highways<50)) &&
-            settlement.connectivity>50 && reach>home*4+ShoreClearance*4 &&
-            relief>players*Pi*core*core && (water.target==0 || water.target>=players*ShoreClearance*reach ||
-            CoordinateHash(players,n,seed^0x6a6f696eu)%3==2) &&
-            CoordinateHash(players,n,seed^0x67617465u)%3==0;
-        if (meeting) return MeetingGround(settlement,axis) && SurveyPlots(water.SurveyExtent(map));
-        if (independent) return false;
-        const double lake=std::sqrt(water.target/Pi);
-        if (reach-lake<2*home+ShoreClearance) return false;
-        const double pocket=home+ShoreClearance;
-        const double shoulder=pocket+2*ShoreClearance;
-        const bool bowls=n==2 && members==1 && reach>2*shoulder+home &&
-            relief>2*Pi*(shoulder*shoulder-pocket*pocket) && lake<reach*.46 &&
-            (lake==0 || action.Reflection()) && (random()%3!=0);
-        const double bank=ShoreClearance+2;
-        const double inner=lake+bank*2,outer=inner+2*home+bank;
-        const int choice=CoordinateHash(players,n,seed^0x63697263u)%3;
-        const bool circuit=n>=3 && members==1 && lake>home*.5 &&
-            reach>=outer+bank*1.5 && relief>=Pi*(outer*outer-inner*inner) &&
-            choice==0;
-        const bool linked=members==1 ? choice==1 || !water.target :
-            TeamRoom() && (!water.target || (CoordinateHash(players,n,seed^0x7465616du)&1));
-        const bool watershed=!bowls && linked &&
-            relief>(players+1)*Pi*home*home && lake<reach*.56;
-        const double span=std::max(std::abs(axis.x+axis.y)/map.Width(),std::abs(axis.x-axis.y)/map.Height());
-        const int stream=int(std::lround(water.target*span*.5));
-        const auto flow=CoordinateHash(players,n,seed^0x77617665u);
-        const bool through=n==2 && stream>=4 && stream<=18 &&
-            settlement.connectivity>=WaterPlan::FullConnectivity && (action.Reflection() || flow%3==0);
-        const Course route=!action.Reflection() ? Course::Meander :
-            stream>=8 && members>=2 && flow%3==0 ? Course::Fork : Course::Valley;
-        const auto divide=action.Reflection() && choice==2 && reach>3*pocket &&
-            relief>Pi*pocket*pocket*2 ? DivideRoom() : std::nullopt;
-        const bool overpass=highways>=50 && action.transform==MapSymmetry::Transform::Center &&
-            settlement.connectivity>=WaterPlan::FullConnectivity && lake<=home+ShoreClearance &&
-            (members-1)*(2*core+ShoreClearance)<reach-home*2 &&
-            relief>2*Pi*(members*core*core+home*home*2) && reach>=home*3+ShoreClearance*8 &&
-            CoordinateHash(players,n,seed^0x62726964u)%3==0;
-        if (overpass) {
-            if (!HighGround(axis,lake)) return false;
-        } else if (divide) {
-            if (!Divide(axis,*divide)) return false;
-        } else if (through) {
-            if (!Channel(axis,stream,route)) return false;
-        } else if (watershed) {
-            if (!Watershed(axis)) return false;
-        } else if (circuit) {
-            if (!Circuit(axis,lake)) return false;
-        } else if (!(bowls ? Hollows(axis,lake) : Terraces(axis,lake))) return false;
+    // Use water which did not fit inside the broad basins for tributaries
+    // on the same composition. Match an entire set of mouths *before*
+    // changing a bank. In particular a three-way rotation may use different
+    // native axes, but may not turn only one of its arms into a river.
+    std::vector<std::vector<WaterBody>> FeederArms(const FreeComposition::Bands& lakes,
+        const std::vector<Rows>& limits,const Rows& reserved,int connectivity) const {
+        std::vector<std::vector<WaterBody>> result(lakes.size());
+        const auto& art=plan.composition;
+        if (!Connectivity::Main(connectivity) || (art.hydro!=2 && art.wet!=FreeComposition::Reaches)) return result;
+        const int spare=(water.target-art.surveys.front().grouped)/n;
+        // A spring widens above the crossing, and the two banks fan out
+        // again at the mouth. Leave a full straight reach between them.
+        constexpr int fan=CliffPortApproach;
+        constexpr int throat=2*CliffPortApproach+2;
+        const int minimum=2*fan+throat;
+        const int maximum=std::min(spare/4,int(reach*.4));
+        if (maximum<minimum) return result;
+        struct Arm {
+            int lake;
+            Point lip,dir,side;
+            double score;
+            int run=0;
+            Point at(int t,int offset=0) const {
+                return lip+Point{t*dir.x+offset*side.x,t*dir.y+offset*side.y};
+            }
+        };
+        std::vector<std::vector<Arm>> sites(lakes.size());
+        for (int i=0;i<int(lakes.size());++i) {
+            const auto& rims=lakes[i].rims;
+            if (rims.size()!=1) continue;
+            const auto basin=MapInterior(map,rims);
+            const auto fits=[&](Arm& a) {
+                // Seat the mouth inside the receiving body, with the same
+                // lateral clearance as the flared end of the reach.
+                for (int depth=1;depth<=ShoreClearance;++depth) {
+                    const int radius=std::min(depth-1,fan/2);
+                    for (int j=-radius;j<=1+radius;++j)
+                        if (!Covers(basin,a.at(-depth,j))) return false;
+                }
+                for (int t=0;t<=maximum;++t) {
+                    for (int s=-2;s<=3;++s) {
+                        const auto p=a.at(t,s);
+                        // The short reach carries its own width samples.
+                        // Leave one extra source half-width for its curve
+                        // on top of the full native shore clearance.
+                        if (!map.FitsInteriorShelf(p,0,0,ShoreClearance+fan) || Covers(reserved,p) ||
+                            art.PassageDistance(p,true)<=0.) return a.run>=minimum;
+                        if ((t>=fan || s==0 || s==1) && Covers(basin,p)) return a.run>=minimum;
+                        for (int j=0;j<int(limits.size());++j)
+                            if (j!=i && Covers(limits[j],p)) return a.run>=minimum;
+                    }
+                    a.run=t;
+                }
+                return true;
+            };
+            for (auto edge:rims.front().Edges()) {
+                Arm a{i,edge.high,Direction[edge.outward^2],Direction[(edge.outward+1)%4],0.};
+                if (!fits(a)) continue;
+                // Compare how much of the source and channel is on an
+                // existing stream stroke rather than cutting into a ridge.
+                for (int t=0;t<=minimum;t+=fan)
+                    a.score+=art.Score(a.at(t),true)-std::max(0.,art.Score(a.at(t),false));
+                sites[i].push_back(a);
+            }
+        }
+        double best=-std::numeric_limits<double>::infinity();
+        std::vector<Arm> family;
+        for (const auto& list:sites) for (const auto& a:list) {
+            std::vector<Arm> group{a};
+            double value=a.score;
+            int length=a.run;
+            int j=a.lake;
+            for (int k=1;k<n;++k) {
+                j=lakes[j].next;
+                const auto goal=action.Map(a.at(fan),k);
+                const Arm* match=nullptr;
+                double loss=std::numeric_limits<double>::infinity();
+                for (const auto& b:sites[j]) {
+                    if (!action.SameApproach(a.dir,b.dir,k)) continue;
+                    const double gap=(Position(b.at(fan))-Position(goal)).Length();
+                    // An oblique orbit can round a direction by 45°.
+                    // Compare corresponding bank aprons, not the width
+                    // of the short fan at one native channel mouth.
+                    if (gap>ShoreClearance || gap>=loss) continue;
+                    const bool separate=std::ranges::all_of(group,[&](const Arm& c) {
+                        // Orthogonal bounding intervals of the two full
+                        // reaches must leave both banks their native aprons.
+                        const auto p=b.at(std::min(length,b.run)),q=c.at(std::min(length,b.run));
+                        for (auto f:{&Point::x,&Point::y})
+                            if (std::max(std::min(p.*f,b.lip.*f),std::min(q.*f,c.lip.*f))-
+                                std::min(std::max(p.*f,b.lip.*f),std::max(q.*f,c.lip.*f))>
+                                2*(fan+1)+(b.lake==c.lake ? 0 : 2*ShoreClearance)) return true;
+                        return false;
+                    });
+                    if (separate) {loss=gap; match=&b;}
+                }
+                if (!match) break;
+                group.push_back(*match);
+                length=std::min(length,match->run);
+                value+=match->score-loss/length;
+            }
+            value+=double(length)/maximum;
+            if (int(group.size())==n && value>best) {
+                best=value;
+                family=std::move(group);
+                for (auto& b:family) b.run=length;
+            }
+        }
+        for (const auto& arm:family) {
+            const int length=arm.run;
+            auto& river=result[arm.lake].emplace_back();
+            river.kind=WaterKind::River;
+            std::vector<GuideSection> sections;
+            const GuidePosition along{double(arm.dir.x),double(arm.dir.y)};
+            const GuidePosition across{double(arm.side.x),double(arm.side.y)};
+            // End the section a full flare inside the surveyed basin,
+            // leaving room on the far side of the junction as well.
+            for (int t=length;t>=-fan;--t) {
+                const auto cell=arm.at(t);
+                const auto axis=GuidePosition{cell.x+.5,cell.y+.5}+across*.5+along*.5;
+                const double taper=std::clamp(1.-double(std::min(t,length-t))/fan,0.,1.);
+                const double width=1.+taper*taper*(3.-2.*taper)*2.;
+                sections.push_back({axis-across*width,axis+across*width,int(std::lround(2*width))});
+                river.course.push_back(cell);
+                river.bankWidths.push_back({sections.back().left.Cell(),sections.back().width});
+                river.bankWidths.push_back({sections.back().right.Cell(),sections.back().width});
+            }
+            river.rims=SectionRims(map,sections,shapeSeed,false);
+            // Follow the inlet to the locally deepest part of the lake.
+            // An axial extension alone can hit a curving opposite bank.
+            const auto& rim=lakes[arm.lake].rims.front();
+            int bestDepth=fan,bestSide=0,bestRoom=-1;
+            // Both the distance travelled into the lake and the space
+            // beyond the sample count toward the clearance survey.
+            for (int depth=fan;depth<=2*ShoreClearance && bestRoom<ShoreClearance*ShoreClearance;++depth) {
+                const int drift=std::min(fan,depth-fan);
+                for (int side=-drift;side<=drift;++side) {
+                    const auto p=arm.at(-depth,side);
+                    if (!Covers(lakes[arm.lake].rims,p)) continue;
+                    int room=ShoreClearance*ShoreClearance;
+                    for (auto edge:rim.Edges()) {
+                        const auto delta=edge.high-p;
+                        room=std::min(room,delta.x*delta.x+delta.y*delta.y);
+                    }
+                    if (room<=bestRoom) continue;
+                    bool inside=true;
+                    for (int t=fan+1;t<depth && inside;++t)
+                        inside=Covers(lakes[arm.lake].rims,arm.at(-t,side*(t-fan)/(depth-fan)));
+                    if (inside) {
+                        bestDepth=depth;
+                        bestSide=side;
+                        bestRoom=room;
+                    }
+                }
+            }
+            for (int depth=fan+1;depth<=bestDepth;++depth) {
+                const auto p=arm.at(-depth,bestSide*(depth-fan)/(bestDepth-fan));
+                river.course.push_back(p);
+            }
+        }
+        return result;
+    }
 
+    // With an oblique rotation the playable corners have no equivalent
+    // sector. When the drawing fills the shared disc, let the ridges bid
+    // for a foothold before the water level is chosen. These clearings
+    // apply to water only. Relief still selects the actual cliff rims.
+    void RidgeRoom(Rows& space) const {
+        if (!water.forelandRadius || water.forelandRadius>=home ||
+            relief<n*MinimumMainPlateauArea || !plan.composition.passages.empty()) return;
+        const auto& art=plan.composition;
+        const double shelfRadius=std::sqrt(MinimumMainPlateauArea/Pi)+CliffPortApproach;
+        const double buffer=shelfRadius+ShoreClearance;
+        const double spacing=buffer/std::sin(Pi/n);
+        const double radius=reach-MinimumPlateauSection-shelfRadius;
+        double best=-std::numeric_limits<double>::infinity();
+        std::vector<Point> chosen;
+        // One representative per orbit suffices. Compare actual native
+        // centres, including the rounded images at the other bearings.
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            for (int x=a;x<=b;++x) {
+                const auto delta=Position({x,y})-centre;
+                const double length=delta.Length();
+                if (length<spacing || length>radius || delta.y<0 || std::atan2(delta.y,delta.x)>=2*Pi/n) continue;
+                std::vector<Point> group;
+                double rank=0.;
+                for (int k=0;k<n;++k) {
+                    const auto p=action.Map({x,y},k);
+                    if (!map.FitsInteriorShelf(p,0,4,MinimumPlateauSection+int(std::ceil(shelfRadius))) ||
+                        std::ranges::any_of(plan.seats,[&](const auto& h) {
+                            return (Position(p)-Position(h.slot.target)).Length()<shelfRadius+water.forelandRadius;
+                        })) break;
+                    group.push_back(p);
+                    rank+=art.Score(p,false)-art.Score(p,true);
+                }
+                if (int(group.size())==n && rank>best) {
+                    best=rank;
+                    chosen=std::move(group);
+                }
+            }
+        }
+        for (auto p:chosen) HomeRoom(space,Position(p),buffer);
+    }
+
+    // Seat one shared depression or two nested banks in the common
+    // footprint. Price the wet band, not the disk that encloses it.
+    // This choice precedes BOTH the passage axes and the water guides.
+    void SurveyPool() {
+        auto& art=plan.composition;
+        if (!water.target) return;
+        const double plot=std::sqrt(area/Pi);
+        double limit=reach-bankRoom;
+        for (const auto& h:plan.seats)
+            limit=std::min(limit,(Position(h.slot.target)-centre).Length()-plot-bankRoom);
+        const double radius=std::sqrt(water.target/Pi);
+        if (limit<radius+CliffPortApproach) return;
+        StudioRandom profile(shapeSeed,"rim-profile");
+        // Only propose facets which close after the prescribed turn.
+        // A mirror retains a facet normal along its axis.
+        const int sides=profile.choose({0,0,6,8});
+        const int facets=!sides || action.Reflection() ? sides : ((sides+n-1)/n)*n;
+        const double allowance=facets ? std::cos(Pi/facets) : 1.;
+        int island=0;
+        {
+            const double maxOuter=std::max(0.,(limit-CliffPortApproach)*allowance);
+            const double channel=ShoreClearance+CliffPortApproach;
+            const double inner=std::min({radius*(.6+.35*profile()),
+                std::sqrt(std::max(0.,maxOuter*maxOuter-radius*radius)),
+                (radius*radius-channel*channel)/(2*channel)});
+            if (inner>=2*ShoreClearance) island=int(Pi*inner*inner);
+        }
+        const auto axis=action.Map(action.center+Point{1,0})-action.center;
+        const double angle=action.Reflection() ? std::atan2(double(axis.y),double(axis.x))*.5 : Pi*profile();
+        art.pool={island,facets,limit,angle};
+    }
+
+    // An inhabited inner bank needs room for one member of every
+    // team. Size the two coastlines and both rows of homes together.
+    // The difference of the two disk areas still pays the water quota.
+    bool SplitRingHomes(Vec axis,int connectivity) {
+        auto& pool=plan.composition.pool;
+        if (!pool.innerArea || members!=2 || !plan.seats.front().slot.team ||
+            action.Reflection() || !Connectivity::Main(connectivity) ||
+            StudioRandom(shapeSeed,"ring-residents")()>=.5) return false;
+        const double margin=home+bankRoom;
+        const double innerHome=home/std::sin(Pi/n)+CliffPortApproach;
+        const double outerHome=reach-margin;
+        const double minRadius=innerHome+margin;
+        const double maxRadius=outerHome-margin;
+        const double minWidth=ShoreClearance+CliffPortApproach;
+        const double maxWidth=BridgeSpan::MaximumWoodRows-2*(BankApproach::Setback+CliffPortApproach)-1;
+        const double wet=water.target/Pi;
+        if (maxRadius<=minRadius || maxWidth<minWidth) return false;
+        const double low=std::max(minRadius,(wet-maxWidth*maxWidth)/(2*maxWidth));
+        const double high=std::min(std::sqrt(std::max(0.,maxRadius*maxRadius-wet)),
+            (wet-minWidth*minWidth)/(2*minWidth));
+        if (high<low) return false;
+        const double radius=std::lerp(low,high,StudioRandom(shapeSeed,"ring-radius")());
+        pool.innerArea=int(Pi*radius*radius);
+        pool.sides=0;
+        pool.limit=std::sqrt(wet+radius*radius)+CliffPortApproach;
+        const double near=radius-margin;
+        for (int k=0;k<n;++k) {
+            const auto a=centre+axis*near,b=centre+axis*outerHome;
+            Seat(k,0,a,-1,0);
+            Seat(k,1,b,-1,0);
+            plan.trips.push_back({plan.seats[k*members].slot.target,plan.seats[k*members+1].slot.target,true});
+        }
+        return true;
+    }
+
+    // Value the dry cross section before assigning a water body.
+    // Length, headroom at the player plots and the open side of a
+    // reflected team district all constrain the same longitudinal axis.
+    // All turns share a pitch and a continuous interval of admissible
+    // phases. A home excludes an arc on each sampled station circle.
+    // Intersect those constraints before choosing either sign of relief.
+    bool PlanDivides(int cliffs) {
+        auto& art=plan.composition;
+        StudioRandom pick(shapeSeed,"winding-divides");
+        // A positive wall may present either side to a free shoreline.
+        // A through valley or waterfall already owns its cross section.
+        const bool low=water.target ? !art.shoreContact : StudioRandom(shapeSeed,"divide-sign")()<.5;
+        const bool coastal=water.target>0 && !low;
+        if (water.target && (art.pool.limit ||
+            art.wet==FreeComposition::Through || art.wet==FreeComposition::Fork ||
+            art.wet==FreeComposition::Inflow || art.wet==FreeComposition::Watershed)) return false;
+        if (!members || n<2 || action.Reflection() || pick()>=cliffs/300.) return false;
+        const double period=2*Pi/n;
+        const int depth=1+int(StudioRandom(shapeSeed,"divide-depth")()*art.tiers);
+        const double head=MinimumPlateauSection*(1.+pick()*.4);
+        constexpr double landing=MinimumPlateauSection+CliffPortApproach;
+        const double half=head+(depth-1)*landing;
+        const double pitch=art.armPitch;
+        const double factor=std::hypot(1.,pitch);
+        // A lower bound on separation, including the radial offset
+        // between adjacent turns' closest stations.
+        const double apron=(depth+1)*CliffPortApproach+head;
+        const double inner=apron*factor/std::sin(period*.5);
+        // All terminal caps share one radial budget. The upper edge of
+        // LocalSize is lower than the edge of the map, even at level 0.
+        // Measure a common playable disk at the bypass elevation.
+        double playable=reach;
+        const int base=low ? 4*depth : 0;
+        for (int a:{-1,1}) for (int b:{-1,1}) {
+            int t=0;
+            while (map.InsideLocalSize(action.center+Point{a*t,b*t},base)) ++t;
+            playable=std::min(playable,(t-1)*std::numbers::sqrt2);
+        }
+        const double outer=playable-half-MinimumPlateauSection;
+        if (outer-inner<half+2*head) return false;
+        const int steps=int(std::ceil((outer-inner)*factor));
+        const auto section=[&](int tier,int i) {
+            const int outside=depth-1-tier;
+            // At a shoreline the transition fan is another usable
+            // landing. Give its supporting tier a continuous approach
+            // back to the head. Upper ledges retain the narrow profile.
+            const double bank=coastal && tier==0 ? MinimumPlateauSection : 0.;
+            // A depressed stem has two inward-facing cliff footprints.
+            // Reserve a continuous floor between them for its approach.
+            const double core=low ? .5*MinimumPlateauSection : CliffPortApproach-1.75;
+            const double stem=core+(CliffPortApproach-1)*outside+bank;
+            return i==steps ? head+outside*landing : stem;
+        };
+        const auto radius=[&](int i){return inner+(outer-inner)*i/steps;};
+        double volume=Pi*half*half;
+        for (int i=0;i<steps;++i) volume+=2*section(0,i);
+        if (volume*n>relief) return false;
+        // Offset every nested wall from the same meandering spine.
+        // Moving each rim independently would pinch out the ledge.
+        const auto twist=[&](double r) {
+            const double station=(r-inner)*factor/(2*MinimumPlateauSection);
+            const double bend=MapGenHills::Noise(station,.5,shapeSeed);
+            return pitch*std::log(r/inner)+std::atan2(head*art.grain*bend,r);
+        };
+        std::vector<std::pair<double,double>> blocked;
+        for (auto& seat:plan.seats) {
+            const auto p=Position(seat.slot.target)-centre;
+            const double d=p.Length();
+            for (int i=0;i<=steps;++i) {
+                const double room=std::sqrt(area/Pi)+CliffPortApproach+1+section(0,i);
+                const double r=radius(i);
+                if (std::abs(d-r)>=room) continue;
+                if (d+r<=room) return false;
+                const double spread=std::acos(std::clamp((d*d+r*r-room*room)/(2*d*r),-1.,1.));
+                if (2*spread>=period) return false;
+                const double a=std::remainder(std::atan2(p.y,p.x)-twist(r),period);
+                for (double mid:{a-period,a,a+period})
+                    if (mid+spread>0 && mid-spread<period)
+                        blocked.emplace_back(std::max(0.,mid-spread),std::min(period,mid+spread));
+            }
+        }
+        blocked.emplace_back(period,period);
+        std::ranges::sort(blocked);
+        double end=0.,phase=0.,gap=0.;
+        for (auto [a,b]:blocked) {
+            if (a-end>gap) { gap=a-end; phase=(a+end)*.5; }
+            end=std::max(end,b);
+        }
+        if (!gap) return false;
+
+        if (water.target) {
+            const auto room=map.Height()*(2*map.Width()-1)-players*area-water.target;
+            const double buffer=2*(steps+Pi*half)*ShoreClearance+Pi*ShoreClearance*ShoreClearance;
+            if (n*(volume+buffer)>room) return false;
+        }
+        auto drainage=std::move(art.strokes);
+        art.strokes.clear();
+        art.narrowDivide=true;
+        art.land=low ? 4 : 2;
+        art.tiers=depth;
+        if (!coastal) art.shoreContact=0.;
+        art.growth=0;
+        art.divides.resize(depth);
+        for (int tier=0;tier<depth;++tier) for (int k=0;k<n;++k) {
+            auto& rims=art.divides[tier];
+            Rows sections;
+            auto& stroke=art.strokes.emplace_back(FreeComposition::Stroke{
+                low ? FreeComposition::Valley : FreeComposition::Ridge,{},tier});
+            for (int i=0;i<=steps;++i) {
+                const double r=radius(i);
+                const auto p=centre+Aim(Polar(phase+twist(r)),k)*r;
+                // Only the outer head needs a landing. Along the stem
+                // reserve the two cliff footprints, not a plateau.
+                const double width=section(tier,i);
+                HomeRoom(sections,p,width);
+                if (i%CliffPortApproach==0 || i==steps) stroke.path.push_back({p.x,p.y,width});
+            }
+            auto outline=OutlineRegionSpans(UnionRegionSpans(std::move(sections)),true);
+            // A swept divider declares one solid face. At the tangent
+            // between the stem and the cap a counter-wound pocket has
+            // no owner. Preserve every outer component and never swallow
+            // a reserved home when selecting the exterior.
+            if (outline.size()>1) std::erase_if(outline,[&](const Contour& rim) {
+                if (!rim.closed || TwiceDirectedArea(rim.Edges())>=0) return false;
+                return std::ranges::none_of(plan.seats,[&](const auto& seat) {
+                    return Covers(std::span(&rim,1),seat.slot.target);
+                });
+            });
+            if (outline.size()!=1) throw std::logic_error("narrow divide lost a bank");
+            rims.push_back(std::move(outline.front()));
+        }
+        if (water.target) for (auto& line:drainage)
+            if (line.layer==FreeComposition::Stream || line.layer==FreeComposition::Bar)
+                art.strokes.push_back(std::move(line));
+        return true;
+    }
+
+    struct ValleySection {
+        Vec axis;
+        double extent,radius,divide,peak,wetGap;
+        bool paired,open,inlet,flanks;
+    };
+    std::optional<ValleySection> SurveyValley(const StartPlan& settlement,int cliffs,int highways) const {
+        const auto& art=plan.composition;
+        if (!members || cliffs<=25 || !Connectivity::Main(settlement.connectivity) ||
+            art.pool.limit || art.wet==FreeComposition::Through || art.wet==FreeComposition::Fork ||
+            art.wet==FreeComposition::Inflow || art.wet==FreeComposition::Watershed) return {};
+        StudioRandom pick(shapeSeed,"valley-section");
+        const double c=cliffs*.01;
+        if (pick()>(art.land==4 ? 1. : c/(1.+c))) return {};
+        const auto normal=Bearing(settlement);
+        // A straight native road can follow the shared divide. A point
+        // rotation admits both axes; a mirror fixes the valley direction.
+        const auto ax=std::abs(normal.x)>=std::abs(normal.y) ? Vec{0,1} : Vec{1,0};
+        const auto axis=n>2 ? normal*std::cos(Pi/n)+normal.Side()*std::sin(Pi/n) :
+            n==1 || action.Reflection() ? normal.Side() : (highways>=50 || pick()<.5 ? ax : normal.Side());
+        const double plot=std::sqrt(area/Pi)+CliffPortApproach;
+        double available=reach;
+        // Measure against the whole orbit of rays. In an odd order a
+        // ray's negative half does not belong to the same valley.
+        for (int k=0;k<(n>2 ? n : 1);++k) {
+            const auto ray=Aim(axis,k);
+            for (const auto& seat:plan.seats) {
+                const auto p=Position(seat.slot.target)-centre;
+                if (n>2 && Dot(p,ray)<0) continue;
+                available=std::min(available,std::abs(Dot(p,ray.Side()))-plot);
+            }
+        }
+        // The rounded heads need a strip of playable upland beyond
+        // them. Count their projection on both sides of the diamond.
+        double dx=0.,dy=0.;
+        for (int k=0;k<n;++k) {
+            const auto ray=Aim(axis,k);
+            dx=std::max(dx,std::abs(ray.x-ray.y));
+            dy=std::max(dy,std::abs(ray.x+ray.y));
+        }
+        const auto halfLength=[&](double r) {
+            const double margin=std::numbers::sqrt2*(r+MinimumPlateauSection);
+            const double x=dx>0 ? (map.Width()-margin)/dx : reach*2;
+            const double y=dy>0 ? (map.Height()-margin)/dy : reach*2;
+            return std::min(x,y)+r;
+        };
+        constexpr int minRadius=ShoreClearance+MinimumPlateauSection;
+        const double wide=std::min(available/(1.+.35*art.grain),halfLength(minRadius)/3.);
+        if (wide<minRadius || halfLength(minRadius)<4*minRadius) return {};
+        const double gap=CliffPortApproach+CliffRules::Highway().lanes/2+MinimumPlateauSection;
+        const bool saddle=n>1 && pick()<.5;
+        // A land saddle lies between two extended arms. Keep room
+        // for at least a diameter of travel between their round heads.
+        const double reachLimit=saddle ? std::max(double(minRadius),(halfLength(wide)-gap)/4.) : wide;
+        // A paired cross-valley highway needs both high shoulders
+        // within a legal span. Price it before drawing the lower floor.
+        const bool flanks=action.transform==MapSymmetry::Transform::Center &&
+            HighwayCapacity(map,highways)>=2 && std::min(std::abs(axis.x),std::abs(axis.y))<1.e-8 &&
+            StudioRandom(shapeSeed,"valley-crossings")()<.5;
+        const double spanRoom=(BridgeSpan::MaximumHighLength-1)*.5;
+        const double radius=std::lerp(double(minRadius),std::min({wide,reachLimit,
+            flanks ? spanRoom : wide}),std::sqrt(c)*(.5+.5*pick()));
+        StudioRandom ends(shapeSeed,"valley-ends");
+        const bool open=n>1 && ends()<.65 && (n==2 || map.Width()==map.Height());
+        double end=halfLength(radius);
+        if (!open) {
+            // A closed tip promises a return on the raised, playable
+            // side. Reserve the whole rounded head against all four
+            // projected LocalSize edges, including the thinner top.
+            const double clearance=radius+MinimumPlateauSection+CliffPortApproach;
+            for (int k=0;k<n;++k) {
+                const auto ray=Aim(axis,k);
+                for (int x:{-1,1}) for (int y:{-1,1}) {
+                    const auto lip=centre+Vec{double(x),double(y)}*(clearance/std::numbers::sqrt2);
+                    while (end>radius && !map.InsideLocalSize((lip+ray*(end-radius)).Cell(),4))
+                        end-=1.;
+                }
+            }
+        }
+        // Keep a traversable neck between successive round tips.
+        const double divide=saddle ? (radius+gap)/std::sin(Pi/n)-radius : 0.;
+        if (divide+2*radius>=end) return {};
+        const double peakRoom=radius-2*MinimumPlateauSection;
+        const double peak=n>1 && !saddle && peakRoom>=MinimumPlateauSection && pick()<.5 ?
+            std::min(.45*radius,peakRoom) : 0.;
+        // Two opposed lips each need the real bank apron. A remnant
+        // also owns the clearance outside its furthest possible rim.
+        const double maxLip=radius-ShoreClearance;
+        const double inner=std::max({divide+ShoreClearance,(maxLip+bankRoom)/(n==1 ? 1. : std::sin(Pi/n))-maxLip,
+            peak ? radius-MinimumPlateauSection+CliffPortApproach+bankRoom : 0.});
+        const double usable=end-ShoreClearance;
+        const double maxWet=std::min(radius-ShoreClearance,usable);
+        const double pairSpan=usable-inner;
+        // Choose the extent of the dry floor independently of the
+        // length of the channel. Closed arms have a return at the far
+        // end. Open arms share the actual boundary of the diamond.
+        const double edge=1./std::max(dx/map.Width(),dy/map.Height());
+        const double run=edge-inner;
+        const bool river=open && run>=BankApproach::SameReachSpacing+2*MinimumPlateauSection &&
+            water.target>=n*std::max(4*run,Pi*std::pow(ShoreClearance+BankApproach::HalfWidth,2)+
+                4*BankApproach::SameReachSpacing) && water.target<=2*n*maxWet*run && ends()<.75;
+        const double pairRadius=std::min(maxWet,pairSpan*.5);
+        const bool paired=river || (n>1 && water.target && (n>2 || divide || peak || pick()<.5) &&
+            pairSpan>=2*MinimumPlateauSection && water.target>=n*MinimumMainPlateauArea &&
+            water.target<=2*n*pairRadius*(pairSpan-pairRadius*(1.-Pi/4.)));
+        if (water.target && !paired && (n>2 || divide || peak || water.target<MinimumMainPlateauArea ||
+            water.target>2*maxWet*(2*usable-maxWet*(2.-Pi/2.)))) return {};
+        return ValleySection{axis,end,radius,divide,peak,inner,paired,open,river,flanks};
+    }
+
+    bool CutValley(const ValleySection& section,int highways) {
+        auto& art=plan.composition;
+        auto& cut=art.valley;
+        const auto [axis,extent,radius,divide,peak,inner,paired,open,inlet,flanks]=section;
+        const auto normal=axis.Side();
+        cut.divided=divide>0;
+        art.upperBanks=open && !divide;
+        plan.arrangement=divide ? (inlet ? "river-saddle" : "land-saddle") :
+            peak ? "valley-remnant" : inlet ? "river-valley" : water.target ? "partial-riverbed" : "dry-valley";
+        art.strokes.clear();
+        art.land=4; // valleys
+        art.growth=divide ? 2 : peak ? 4 : 0;
+        art.tiers=1;
+        // Only separated banks have an independent shore-facing side.
+        if (!art.upperBanks || !inlet) art.shoreContact=0.;
+        art.wet=inlet ? FreeComposition::Reaches : water.target ? FreeComposition::Lakes : FreeComposition::Dry;
+        art.hydro=0;
+        const double crossing=flanks ? std::round((divide+extent)*.5) : 0.;
+        if (n==2 && highways>=50 && std::min(std::abs(normal.x),std::abs(normal.y))<1.e-8) {
+            const auto width=double(CliffRules::Highway().lanes/2+CliffPortApproach);
+            for (int sign:{-1,1}) {
+                const auto at=centre+axis*(sign*crossing);
+                art.passages.push_back({at.x,at.y,normal.x,normal.y,width,true});
+                if (!flanks) break;
+            }
+        }
+        // Sweep rounded sections of the same spine. The slow bend is
+        // shared. Each bank has its own finer noise. A dry divide ends
+        // both strokes; a water gap only ends the two wet strokes.
+        const double endStation=open ? (Position(LastRiverStation(axis))-centre).Length() : extent;
+        const auto path=[&](double a,double b,double width,FreeComposition::Layer layer,int turn=0) {
+            const auto ray=Aim(axis,turn);
+            const bool wet=layer==FreeComposition::Stream;
+            auto& stroke=art.strokes.emplace_back(FreeComposition::Stroke{layer,{}});
+            Rows spans;
+            const double range=std::max(0.,b-a-2*width);
+            const int steps=std::max(1,int(std::ceil(range)));
+            for (int i=0;i<=steps;++i) {
+                const double t=.5*(a+b)+range*(double(i)/steps-.5);
+                const double u=std::abs(t)/radius;
+                const double bend=MapGenHills::Noise(u*.5,.5,shapeSeed);
+                // Continue the same cross section through the edge.
+                // A rippled rim tangent to the diamond otherwise leaves
+                // detached tips between two adjacent exits.
+                const double edgeGain=!wet ?
+                    std::clamp((endStation-std::abs(t)-radius)/radius,0.,1.) : 1.;
+                const double swing=action.Reflection() ? 0. : std::copysign(1.,t)*std::min(1.,u)*bend*edgeGain;
+                const auto p=centre+ray*t+ray.Side()*(.3*radius*art.grain*swing);
+                const double change=MapGenHills::Noise(u*1.5,t/extent,CoordinateHash(turn,int(layer),shapeSeed));
+                const auto d=p-centre;
+                const double room=std::min(map.Width()-std::abs(d.x-d.y),map.Height()-std::abs(d.x+d.y))
+                    /std::numbers::sqrt2-MinimumPlateauSection-(wet ? ShoreClearance : 0);
+                const double limit=open && !wet ? width*2 : room;
+                // The pool centre is a surveyed river mouth. Its
+                // minimum wet section must survive the local bank noise.
+                const double r=std::min({t-a,b-t,limit,width*(1.+.5*art.grain*change*edgeGain)});
+                if (flanks && !wet) {
+                    // Constrain the whole approach, including adjacent
+                    // sections whose rounded shoulders reach the lane.
+                    const double approach=CliffPortApproach+CliffRules::Highway().lanes/2;
+                    const double lateral=std::max(0.,std::abs(std::abs(t)-crossing)-approach);
+                    const double half=(BridgeSpan::MaximumHighLength-2)*.5-
+                        std::abs(Dot(p-centre,normal));
+                    HomeRoom(spans,p,std::min(r,std::hypot(lateral,half)));
+                } else HomeRoom(spans,p,r);
+                if (i%CliffPortApproach==0 || i==steps) stroke.path.push_back({p.x,p.y,r});
+            }
+            if (wet && inlet) HomeRoom(spans,Position((centre+ray*(.5*(a+b))).Cell()),width);
+            if (open && !wet) {
+                for (auto& row:spans) {
+                    const auto [lo,hi]=map.AxisRange(row.y);
+                    row.first=std::max(row.first,lo);
+                    row.past=std::min(row.past,hi+1);
+                }
+                std::erase_if(spans,[](auto row){return row.first>=row.past;});
+            }
+            return OutlineRegionSpans(UnionRegionSpans(std::move(spans)),!wet);
+        };
+        const double end=open ? endStation+2*radius : extent;
+        const int arms=n>2 ? n : divide ? 2 : 1;
+        for (int k=0;k<arms;++k) {
+            const bool backward=n==2 && k;
+            const double a=n>2 ? (divide ? divide : -radius) : divide && !k ? divide : -end;
+            const double far=open && n>2 ? (Position(LastRiverStation(Aim(axis,k)))-centre).Length()+2*radius : end;
+            auto floor=path(a,backward ? -divide : far,radius,FreeComposition::Valley,n>2 ? k : 0);
+            if (floor.size()!=1) return Reject("disconnected valley floor",centre.Cell());
+            if (!divide && k) cut.cuts=CombineRegionRims(cut.cuts,floor,RimOperation::Join);
+            else cut.cuts.push_back(std::move(floor.front()));
+        }
+        // This union describes a single floor. Opposing rounded arms
+        // can enclose sub-resolution gaps at a tangent. A real remnant
+        // is surveyed separately below, with its own bank and approaches.
+        if (!divide && arms>1) std::erase_if(cut.cuts,[](const auto& rim) {
+            const auto a=TwiceDirectedArea(rim.Edges());
+            return a<0 && -a<2*MinimumConnectedRegionArea;
+        });
+        if (int(cut.cuts.size())!=(divide ? n : 1)) {
+            std::string detail="changed valley incidence";
+            for (const auto& loop:cut.cuts) {
+                const auto p=loop.Edges().front().high;
+                detail+=" "+std::to_string(TwiceDirectedArea(loop.Edges()))+"@"+std::to_string(p.x)+","+std::to_string(p.y);
+            }
+            return Reject(detail,centre.Cell());
+        }
+        if (water.target) {
+            const double outer=extent-ShoreClearance;
+            const int count=paired ? n : 1;
+            const double capacity=inlet ? endStation-inner : paired ? outer-inner : 2*outer;
+            const double areaPer=double(water.target)/count;
+            // Invert the area of a capsule, including both end caps.
+            // Low quotas shorten the wet reach before narrowing its bed.
+            const double length=std::min(capacity,std::max(2*std::sqrt(areaPer/Pi),
+                areaPer/(2*MinimumPlateauSection)+(2.-Pi/2.)*MinimumPlateauSection));
+            const double width=areaPer/(length+std::sqrt(std::max(0.,length*length-(4-Pi)*areaPer)));
+            const double station=inlet ? .5*(inner+endStation) : paired ? std::lerp(inner+length*.5,outer-length*.5,Draw(0.,1.)) : 0.;
+            std::vector<int> basins;
+            std::vector<std::size_t> group;
+            for (int k=0;k<count;++k) {
+                const bool backward=n==2 && k;
+                const auto direction=n>2 ? Aim(axis,k) : axis*(backward ? -1. : 1.);
+                const int id=Place("basin",All(),centre+direction*station,centre);
+                if (inlet) {
+                    // Let the native river survey own the full open reach.
+                    // Its terminal pool and its banks share one water budget.
+                    const auto source=LastRiverStation(direction);
+                    const double run=(Position(source)-centre).Length()-inner;
+                    // The terminal pool must retain the mouth after
+                    // the legal bank displacement, not only on the draft.
+                    // The receiving mouth is a square, while the survey
+                    // uses a circular pool. Account for its corners even
+                    // when a bank approaches on a diagonal.
+                    const double cap=std::max(ShoreClearance+std::ceil(std::numbers::sqrt2*BankApproach::HalfWidth),
+                        std::min(std::sqrt(areaPer/Pi)*.5,radius-ShoreClearance));
+                    // A narrow water budget shortens the river from
+                    // the valley end, preserving its external inlet.
+                    const double lengthWet=std::min(run-cap,cap+std::max(0.,areaPer-Pi*cap*cap)/4.);
+                    const double offset=inner+run-lengthWet;
+                    const auto mouth=(centre+direction*offset).Cell();
+                    const double freeRun=std::max(1.,lengthWet-cap);
+                    const int span=std::max(4,int(std::lround((areaPer-Pi*cap*cap)/freeRun)));
+                    const int budget=int(std::max(4.*lengthWet,areaPer-Pi*cap*cap+span*cap));
+                    auto stream=PlanRiverReach(map,span,shapeSeed,source,mouth,{},budget,
+                        ValleyProfile::Local,RiverDestination::Basin);
+                    if (stream.course.empty() || stream.openMouths.empty())
+                        return Reject("incomplete valley inlet",source);
+                    const double at=backward ? -offset : offset;
+                    auto lake=path(at-cap,at+cap,cap,FreeComposition::Stream,n>2 ? k : 0);
+                    if (!Lake(id,std::move(lake),{},std::span(&stream,1))) return Reject("invalid valley inlet",source);
+                } else {
+                    const double t=backward ? -station : station;
+                    auto lake=path(t-length*.5,t+length*.5,width,FreeComposition::Stream,n>2 ? k : 0);
+                    if (!Lake(id,std::move(lake),{})) return Reject("invalid valley pool",plan.places[id].inside);
+                }
+                basins.push_back(id);
+                if (count==1 || !action.Reflection()) group.push_back(plan.places[id].basin-1);
+                else water.basinGroups.push_back({plan.places[id].basin-1});
+            }
+            if (!group.empty()) { Relate(basins); water.basinGroups.push_back(std::move(group)); }
+        }
+        auto wetRoom=water.SurveyExtent(map);
+        if (peak) {
+            // Survey the whole orbit against both the actual banks and
+            // river aprons. A summit needs a walkable belt around it.
+            double station=0.;
+            const double belt=MinimumPlateauSection+CliffPortApproach;
+            const double clearance=peak+belt;
+            if (n>2 && extent>2*clearance) {
+                const auto dry=CombineRegionRims(cut.cuts,OutlineRegionSpans(wetRoom,true),RimOperation::Subtract);
+                const double start=clearance/std::sin(Pi/n);
+                std::vector<double> sites;
+                for (double t=std::ceil(start);t+clearance<=extent;t+=1.) {
+                    bool inside=true;
+                    for (int k=0;k<n && inside;++k) {
+                        const auto here=(centre+Aim(axis,k)*t).Cell();
+                        if (!Covers(dry,here)) { inside=false; break; }
+                        for (const auto& rim:dry) for (const auto& edge:rim.Edges()) {
+                            const auto delta=edge.high-here;
+                            if (delta.x*delta.x+delta.y*delta.y<clearance*clearance) { inside=false; break; }
+                        }
+                    }
+                    if (inside) sites.push_back(t);
+                }
+                // Give the common summit and the family of independent
+                // summits weight in proportion to usable axial space.
+                const double choice=StudioRandom(shapeSeed,"valley-summits")()*(sites.size()+clearance);
+                if (choice<sites.size()) station=sites[std::size_t(choice)];
+            }
+            for (int k=0;k<(station ? n : 1);++k) {
+                const auto anchor=(centre+Aim(axis,k)*station).Cell();
+                const auto offset=anchor-action.center;
+                auto local=PlanCentralRims(map,int(Pi*peak*peak),MinimumPlateauSection,
+                    station ? CoordinateHash(k,n,shapeSeed) : shapeSeed,false,{},
+                    [&](Point p){return (station ? peak+CliffPortApproach : radius-MinimumPlateauSection)-
+                        (Position(p)-centre).Length();});
+                if (local.size()!=1) return Reject("invalid valley remnant",anchor);
+                auto edges=local.front().Edges();
+                for (auto& e:edges) e.high=e.high+offset;
+                cut.remnant.emplace_back(0,true,std::move(edges));
+            }
+        }
+        return SurveyPlots(wetRoom);
+    }
+
+    bool Compose(const StartPlan& settlement,std::uint32_t seed,int highways,int wet,int cliffs,
+        const std::optional<BasinRecipe>& basin,std::string_view& requested,int wave,bool forced) {
+        if (!action.Enabled()) {
+            if (!members || players!=int(settlement.slots.size()) || reach<home*2+ShoreClearance*2) return false;
+            const bool meeting=(players>=3 || (players==2 && highways<50)) &&
+                settlement.connectivity>50 && reach>home*4+ShoreClearance*4 &&
+                relief>players*Pi*core*core && (water.target==0 || water.target>=players*ShoreClearance*reach ||
+                CoordinateHash(players,n,seed^0x6a6f696eu)%3==2) &&
+                CoordinateHash(players,n,seed^0x67617465u)%3==0;
+            if (meeting) return MeetingGround(settlement,{1.,0.}) && SurveyPlots(water.SurveyExtent(map));
+            plan.composition.dimensions={map.Width(),map.Height()};
+            plan.composition.scale=reach;
+            plan.composition.grain=.55+.009*wave;
+            const auto valley=SurveyValley(settlement,cliffs,highways);
+            if (!valley) return false;
+            const int bank=Place("bank",All(),Position(plan.seats.front().slot.target),centre);
+            for (auto& seat:plan.seats) seat.place=bank;
+            requested="valley";
+            if (!CutValley(*valley,highways)) throw std::runtime_error("invalid surveyed valley");
+            return true;
+        }
+        auto& art=plan.composition;
+        const auto axis=members ? Bearing(settlement) : Vec{1.,0.};
+        const auto catchment=SurveyCatchment(settlement.connectivity,axis,highways);
+        SurveyPool();
+        art.Draw(map,seed,cliffs,wet,wave,int(settlement.slots.size()),settlement.connectivity,
+            false,basin.has_value(),forced,axis.x,axis.y,catchment.has_value(),home);
+        art.roads=FreeHighwayStyle(seed,highways,action.order);
+        const bool splitRing=SplitRingHomes(axis,settlement.connectivity);
+        if (art.pool.limit) water.forelandRadius=int(std::ceil(std::sqrt(area/Pi)));
+        // A common centre can belong to neighbouring pairs. Align each
+        // lobe with their bisector, without rotating the home or ramp orbit.
+        if (art.pool.limit && members==1 && n>=6 && n%2==0 &&
+            StudioRandom(seed,"paired-centre")()<.5) {
+            const auto a=Unit(Position(plan.seats[0].slot.target)-centre);
+            const auto b=Unit(Position(plan.seats[1].slot.target)-centre);
+            art.pool.sides=n/2;
+            art.pool.angle=std::atan2(a.y+b.y,a.x+b.x);
+            art.pool.paired=true;
+        }
+        const bool divider=PlanDivides(cliffs);
+        const auto section=divider || art.armPitch ? std::nullopt : SurveyValley(settlement,cliffs,highways);
+        if (!section) art.PlanPassages(map,settlement,highways,water.target);
+        requested=FreeComposition::waters[art.wet];
+        plan.arrangement=divider ? (art.land==4 ? "narrow-troughs" : "narrow-ridges") :
+            art.armPitch ? (water.target ? "spiral-waters" : "spiral-relief") : requested;
+        if (art.wet==FreeComposition::Watershed) return Watershed(axis,*catchment,cliffs);
+        if (art.wet==FreeComposition::Inflow) return Inward(*basin,highways);
+        if (art.wet==FreeComposition::Through || art.wet==FreeComposition::Fork) {
+            const double span=std::max(std::abs(axis.x+axis.y)/map.Width(),std::abs(axis.x-axis.y)/map.Height());
+            const auto course=art.wet==FreeComposition::Fork ? Course::Fork :
+                action.Reflection() ? Course::Valley : Course::Meander;
+            if (!Channel(axis,int(std::lround(water.target*span*.5)),course)) return false;
+            return SurveyPlots(water.SurveyExtent(map));
+        }
+        Rows space;
+        std::vector<int> homes;
+        for (int k=0;k<n && members;++k) {
+            const auto at=Position(plan.seats[k*members].slot.target);
+            homes.push_back(Place("bank",Group(k),at,centre));
+            for (int j=0;j<members;++j) plan.seats[k*members+j].place=homes.back();
+        }
+        Relate(homes);
+        if (!members) {
+            const int field=Place("plain",All(),centre,centre);
+            for (auto& seat:plan.seats) seat.place=field;
+        }
+        if (section) {
+            requested="valley";
+            return CutValley(*section,highways);
+        }
+        if (art.pool.limit) {
+            const bool ring=art.pool.innerArea>0;
+            plan.arrangement=splitRing ? "settled-annulus" : ring ? "annulus" : art.land==8 && cliffs>25 ? "caldera" : "central-lake";
+            auto banks=art.PoolRims(map,water.target,seed^0x77617472u);
+            const int lake=Place("lake",All(),centre,centre);
+            for (auto& seat:plan.seats)
+                HomeRoom(space,Position(seat.slot.target),water.forelandRadius+ShoreClearance);
+            if (!Lake(lake,std::move(banks),UnionRegionSpans(std::move(space)))) return false;
+            const auto& body=water.regions.front();
+            if (innerBanks.size()!=std::size_t(ring) || Covers(body.rims,action.center)==ring)
+                return Reject("lost central shore circuit",action.center);
+            water.basinGroups.push_back({0});
+            const auto rows=MapInterior(map,body.rims);
+            int overlap=0;
+            for (auto r:rows) for (int x=r.first;x<r.past;++x)
+                overlap+=Covers(rows,action.Map({x,r.y}));
+            art.surveys.push_back({true,0,water.target,int(Pi*art.pool.limit*art.pool.limit),
+                water.area,water.area,water.area,{{plan.places[lake].inside,water.area,water.area,overlap,0,0}}});
+            return SurveyPlots(water.SurveyExtent(map));
+        }
+        // At a shared ring the foreland grows along the shore. Budget
+        // the full plot area in the equivalent disk plus the bank apron;
+        // the larger search radius is not an exclusion zone for water.
+        const bool quarter=n==4 && map.Width()!=map.Height();
+        const auto shoreRoom=art.perimeter>0. || !action.Exact() || quarter ? std::sqrt(area/Pi) : home;
+        for (auto& seat:plan.seats) HomeRoom(space,Position(seat.slot.target),shoreRoom+ShoreClearance);
+        if (!action.Exact() && !plan.seats.empty() && relief>0) {
+            const double radius=std::max(0.,reach-MinimumPlateauSection);
+            const double spare=(Pi*radius*radius-water.target-relief)/plan.seats.size();
+            // The equal-area disk measures usable ground. A native cliff
+            // also consumes its landing strip inside the guide, and its
+            // back faces must stay clear of the shared mineral anchors.
+            const int buildable=int(std::ceil(std::sqrt(area/Pi)));
+            water.forelandRadius=std::min(int(home),std::max(buildable+CliffPortApproach,
+                int(std::ceil(std::sqrt(std::max(double(area),spare)/Pi)))));
+            RidgeRoom(space);
+        }
+        if (art.wet==FreeComposition::Dry) return SurveyPlots({});
+        if (divider) {
+            const auto apron=ExpandRegionRims(map,art.divides.front(),ShoreClearance);
+            const auto held=MapInterior(map,apron);
+            space.insert(space.end(),held.begin(),held.end());
+        }
+        space=UnionRegionSpans(std::move(space));
+        // A free basin is a closed figure in the drawing plane. Its
+        // visible bank may stop at the map edge. Interior-only pools
+        // and raised lakes still have their own surrounding shelf.
+        const bool wholeOrbit=action.Exact() && (n==2 || map.Width()==map.Height());
+        const auto eligible=[&](Point p) {
+            // An oblique image of a frame edge usually lies strictly
+            // inside the diamond. Keep the bank apron in the common
+            // frame so that shaping and confirmation can still close
+            // every image without cutting an arc at the perimeter.
+            return (wholeOrbit || (map.Contains(p) && std::ranges::all_of(Direction,
+                [&](Point d){return map.Contains(p+Point{d.x*ShoreClearance,d.y*ShoreClearance});}))) &&
+                !Covers(space,p);
+        };
+        // Budget feeder cross sections before broad basin growth. Do not
+        // ask every lake to fill the sector and then try to add a river.
+        const bool feeds=Connectivity::Main(settlement.connectivity) &&
+            (art.hydro==2 || art.wet==FreeComposition::Reaches);
+        const int reachArea=4*(4*CliffPortApproach+2)*n;
+        constexpr int bankSpan=2*ShoreClearance+MinimumPlateauSection;
+        const int allowance=feeds && art.passages.empty() &&
+            water.target>=reachArea+n*bankSpan*bankSpan ? reachArea : 0;
+        auto lakes=art.Boundaries(map,seed^0x77617472u,water.target-allowance,true,0,eligible);
+        if (lakes.empty()) {
+            const auto& s=art.surveys.back();
+            std::string detail;
+            for (const auto& face:s.faces)
+                detail+=" "+std::to_string(face.area)+"/"+std::to_string(face.overlap)+"->"+std::to_string(face.next);
+            return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", room="+std::to_string(s.room)+
+                " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
+        }
+        // Shore styling is part of the same survey as the drawing.
+        // It may round a bay into its shoulder but it must not swing
+        // through the strip of a designed passage. No traffic route or
+        // tile is committed here: only the temporary shaping view uses it.
+        if (!art.passages.empty()) {
+            const auto half=CliffRules::Highway().lanes/2;
+            const double inset=art.passages.front().width-half;
+            for (int y=1;y<map.Extent();++y) {
+                const auto [lo,hi]=map.AxisRange(y);
+                int first=-1;
+                for (int x=lo;x<=hi+1;++x) {
+                    const bool gap=x<=hi && art.PassageDistance({x,y},true)<=-inset;
+                    if (gap && first<0) first=x;
+                    if (!gap && first>=0) { space.push_back({y,first,x}); first=-1; }
+                }
+            }
+            space=UnionRegionSpans(std::move(space));
+        }
+        // All the strokes were drawn together. The shared bank clearance
+        // must hold while any one of them is shaped, even when its peer
+        // has not yet been submitted. Use the same Minkowski sum as the
+        // placement survey (diamond around the other bank, square around
+        // this one). Keep the space free on both sides of the passage.
+        const auto clearance=[&](const std::vector<Contour>& rims) {
+            Rows guard;
+            for (const auto& rim:rims) for (auto e:rim.Edges())
+                // The editor protects the cell that would change sides.
+                // The clearance survey measures the *dry* neighbour one
+                // edge beyond that cell. Include this edge in the sum.
+                for (int dy=-2*ShoreClearance-1;dy<=2*ShoreClearance+1;++dy) {
+                    const int w=2*ShoreClearance+1-std::max(0,std::abs(dy)-ShoreClearance);
+                    guard.push_back({e.high.y+dy,e.high.x-w,e.high.x+w+1});
+                }
+            return UnionRegionSpans(std::move(guard));
+        };
+        std::vector<Rows> limits(lakes.size());
+        if (lakes.size()>1)
+            for (std::size_t i=0;i<lakes.size();++i) limits[i]=clearance(lakes[i].rims);
+        auto springs=FeederArms(lakes,limits,space,settlement.connectivity);
+        for (std::size_t i=0;i<springs.size();++i) for (const auto& arm:springs[i]) {
+            auto extra=clearance(arm.rims);
+            limits[i].insert(limits[i].end(),extra.begin(),extra.end());
+            limits[i]=UnionRegionSpans(std::move(limits[i]));
+        }
+        std::vector<int> basins;
+        for (auto& band:lakes) {
+            const auto at=RoomCentre(MapInterior(map,band.rims),centre.Cell(),1);
+            if (!at) return false;
+            const int id=Place("basin",All(),Position(*at),centre);
+            Rows occupied=space;
+            for (std::size_t i=0;i<lakes.size();++i) if (i!=basins.size())
+                occupied.insert(occupied.end(),limits[i].begin(),limits[i].end());
+            auto& feeders=springs[basins.size()];
+            for (const auto& stream:feeders) for (auto p:stream.course)
+                plan.stations.push_back({id,p,Breadth(stream,p,2)});
+            if (!Lake(id,std::move(band.rims),occupied,feeders)) return Reject("invalid free water contour",*at);
+            if (lakes.size()>1) limits[basins.size()]=clearance(water.regions.back().rims);
+            basins.push_back(id);
+        }
+        for (int i=0;i<int(lakes.size());++i)
+            plan.places[basins[i]].next=basins.at(lakes[i].next);
+        for (auto a:basins) {
+            std::vector<std::size_t> group;
+            int b=a;
+            do {
+                group.push_back(plan.places[b].basin-1);
+                b=plan.places[b].next;
+            } while (b>a);
+            if (b==a) water.basinGroups.push_back(std::move(group));
+        }
+        for (int k=0;k<n && players>1;++k)
+            plan.trips.push_back({plan.seats[k*members].slot.target,plan.seats[((k+1)%n)*members].slot.target,true});
         return SurveyPlots(water.SurveyExtent(map));
     }
     // Check inclusion before the draft enters the ordinary contact
     // survey. Region interiors are intervals of directed curves.
     bool SurveyPlots(const Rows& wet) {
+        // This is a derived view of the current seats. A later bank
+        // district may refine their level after the water-only survey.
+        // Never compare that new survey with the same homes' old disks.
+        plan.plots.clear();
         // SurveyExtent already includes the full shore clearance.
         // Adjacent intervals are legal. Reject actual intersection.
         const auto reserved=[&](const auto& rims) {
@@ -2568,13 +3243,13 @@ struct Drawing {
                 const auto& lake=water.regions.at(p.basin-1);
                 const auto waterRoom=ExpandRegionRims(map,lake.rims,ShoreClearance);
                 if (!CombineRegionRims(waterRoom,plan.shelves[p.parent].rims,RimOperation::Subtract).empty())
-                    return false;
+                    return Reject("lake exceeds parent",p.inside);
             }
             if (rims.empty()) continue;
             if (p.parent>=0 && plan.places[p.parent].step) {
                 const auto& boundary=plan.shelves[p.parent].rims;
                 auto grown=ExpandRegionRims(map,rims,ShoreClearance);
-                if (!CombineRegionRims(grown,boundary,RimOperation::Subtract).empty()) return false;
+                if (!CombineRegionRims(grown,boundary,RimOperation::Subtract).empty()) return Reject("shelf exceeds parent",p.inside);
             } else if (reserved(rims)) {
                 auto above=rims;
                 for (int j=i+1;j<int(plan.places.size());++j)
@@ -2590,15 +3265,29 @@ struct Drawing {
                     auto held=ExpandRegionRims(map,body.rims,ShoreClearance+1);
                     above=CombineRegionRims(above,held,RimOperation::Subtract);
                 }
-                if (reserved(above)) return false;
+                if (reserved(above)) return Reject("shelf overlaps bank",p.inside);
             }
         }
+        // The grow radius is a search limit. On oblique rotations the
+        // corners beyond the common inscribed disc cannot pay for a
+        // symmetric ridge. Share the disc's surplus among the homes before
+        // reserving extra buffer. The core and actual plot area stay fixed.
+        const double foreland=water.forelandRadius ? water.forelandRadius : home;
         for (auto& h : plan.seats) {
             const auto p=h.slot.target;
-            if (!map.InsideLocalSize(p,h.level) || Covers(wet,p)) return false;
-            if (h.level && !plan.places[h.place].reach && !Covers(plan.shelves[h.place].rims,p)) return false;
-            HomeRoom(plan.foreland,Position(p),home);
+            if (!map.InsideLocalSize(p,h.level) || Covers(wet,p)) return Reject("home outside bank",p);
+            if (h.level && !plan.places[h.place].reach && !Covers(plan.shelves[h.place].rims,p)) return Reject("home outside shelf",p);
+            HomeRoom(plan.foreland,Position(p),foreland);
+            const auto first=plan.plots.size();
             DiskRows(plan.plots,Position(p),StartPlot::DiskSquared(area));
+            for (std::size_t i=first;i<plan.plots.size();++i) {
+                const auto row=plan.plots[i];
+                for (std::size_t j=0;j<first;++j) {
+                    const auto previous=plan.plots[j];
+                    if (row.y==previous.y && row.first<previous.past && previous.first<row.past)
+                        return Reject("overlapping home cores",p);
+                }
+            }
         }
         plan.plots=UnionRegionSpans(std::move(plan.plots));
         plan.foreland=UnionRegionSpans(std::move(plan.foreland));
@@ -2607,11 +3296,442 @@ struct Drawing {
 };
 }
 
+using SectionStation=RegionalPlan::SectionStation;
+
+// Coastal supports may have merged during dry growth. Resolve both IDs
+// against the same region list used by the relief accounting snapshot.
+void RegionalPlan::SaveSections(const std::filesystem::path& stages,std::span<const RegionGuide> regions) const
+{
+    if (surveys.empty()) return;
+    std::ofstream report(stages/"local-sections.tsv");
+    report<<"parent\tchild\trise\tshared\tx\ty\tradius\tpaired-request\n";
+    for (const auto& s:surveys) {
+        const auto head=std::ranges::max_element(s.line,{},&SectionStation::radius)->p;
+        const auto child=std::ranges::find_if(regions,[&](const RegionGuide& r) {
+            return r.parent && r.heightDifference==s.rise && Covers(r.rims,head);
+        });
+        if (child==regions.end()) throw std::logic_error("missing section in relief plan");
+        for (auto a:s.line)
+            report<<child->parent<<'\t'<<(child-regions.begin())<<'\t'<<s.rise<<'\t'<<s.shared
+                <<'\t'<<a.p.x<<'\t'<<a.p.y<<'\t'<<a.radius<<'\t'<<s.paired<<'\n';
+    }
+}
+
+// Parameterise the inner ledge by the selected arc of its parent.
+// Use the free spine's width profile, but select positions jointly
+// inside the new boundary, including re-entrant bays. Counterparts share station order and
+// widths, but use their own actual bank and corners.
+static std::vector<SectionStation> FollowSectionArc(const MapDomain& map,const Contour& parent,
+    std::vector<SectionStation> line,int clearance,
+    const std::function<bool(RimEdge)>& selected)
+{
+    const auto& edges=parent.Edges();
+    const int count=int(edges.size());
+    int first=0,length=0;
+    for (int i=0;i<count;++i) {
+        if (!selected(edges[i]) || selected(edges[(i+count-1)%count])) continue;
+        int size=1;
+        while (size<count && selected(edges[(i+size)%count])) ++size;
+        if (size>length) { first=i; length=size; }
+    }
+    if (!length) return line;
+    // The joins at both ends still need space for the turn from the wet
+    // wall into the dry wall and shore. Keep the tip off that fan.
+    const int margin=std::min(ShoreClearance,length/4);
+    first=(first+margin)%count;
+    length-=2*margin;
+    const auto bank=[&](double t) {
+        return Position(edges[(first+int(std::round(t*(length-1))))%count].high);
+    };
+    const auto pairCost=[&](double t) {
+        return (Position(line.front().p)-bank(t)).Length()+(Position(line.back().p)-bank(1-t)).Length();
+    };
+    const bool reverse=pairCost(1)<pairCost(0);
+    // Each station needs a disk inside the support. Distances come
+    // directly from the directed rim, not from a filled height map.
+    struct Site { Point p; int room; };
+    std::vector<Site> sites;
+    const auto square=[](Point d) { return d.x*d.x+d.y*d.y; };
+    const int stride=std::max(CliffPortApproach,(length+int(line.size())-1)/int(line.size()));
+    for (auto row:MapInterior(map,{parent})) for (int x=row.first;x<row.past;++x) {
+        const Point p{x,row.y};
+        int room=INT_MAX;
+        for (auto e:edges) room=std::min(room,square(e.Low()-p));
+        if (room>clearance*clearance) sites.push_back({p,room});
+    }
+    // Dynamic programming in station order prevents independent normal
+    // projections from jumping across a notch or folding around a cape.
+    struct Label { double cost; int previous; };
+    std::vector<std::vector<Label>> layers;
+    constexpr auto inf=std::numeric_limits<double>::infinity();
+    std::unordered_map<int,int> index;
+    const auto key=[&](Point p){return p.y*map.Extent()+p.x;};
+    for (int j=0;j<int(sites.size());++j) index[key(sites[j].p)]=j;
+    for (int i=0;i<int(line.size());++i) {
+        const double t=double(i)/(line.size()-1);
+        const auto aim=bank(reverse ? 1-t : t).Cell();
+        const double inset=line[i].radius+clearance;
+        auto& labels=layers.emplace_back(sites.size(),Label{inf,-1});
+        for (int j=0;j<int(sites.size());++j) {
+            const auto [p,room]=sites[j];
+            if (room<inset*inset) continue;
+            const double distance=square(p-aim);
+            if (!i) { labels[j]={distance,-1}; continue; }
+            const int range=std::min(stride,int(line[i].radius+line[i-1].radius)-1);
+            for (int dy=-range;dy<=range;++dy) for (int dx=-range;dx<=range;++dx) {
+                const int step=dx*dx+dy*dy;
+                if (step>range*range) continue;
+                const Point q{p.x+dx,p.y+dy};
+                if (!map.Contains(q)) continue;
+                auto it=index.find(key(q));
+                if (it==index.end()) continue;
+                const double cost=layers[i-1][it->second].cost+distance+step;
+                if (cost<labels[j].cost) labels[j]={cost,it->second};
+            }
+        }
+    }
+    const auto end=std::ranges::min_element(layers.back(),{},&Label::cost);
+    if (end==layers.back().end() || !std::isfinite(end->cost))
+        throw std::logic_error("no continuous section on supporting rim");
+    int j=int(end-layers.back().begin());
+    for (int i=int(line.size())-1;i>=0;--i) {
+        line[i].p=sites[j].p;
+        j=layers[i][j].previous;
+    }
+    return line;
+}
+
+// Extend the surveyed landing toward one continuous part of its support.
+// The same offset applies on both sides of a dry/wet material transition.
+static std::vector<Contour> PairedFlank(const MapDomain& map,const std::vector<Contour>& support,
+    const std::vector<SectionStation>& line,bool existing,const std::function<bool(RimEdge)>& eligible)
+{
+    constexpr int gap=2; // native adjacent walls, measured from the low side
+    Rows sweep,excluded;
+    for (auto a:line) HomeRoom(sweep,Position(a.p),a.radius);
+    std::vector<Point> bank;
+    for (const auto& rim:support) {
+        const auto& edges=rim.Edges();
+        const int size=int(edges.size());
+        int start=0,length=0,run=0;
+        for (auto e:edges) HomeRoom(excluded,Position(e.Low()),gap);
+        for (int i=0;i<2*size && run<size;++i) {
+            run=eligible(edges[i%size]) ? run+1 : 0;
+            if (run>length) { length=run; start=i-run+1; }
+        }
+        if (length>int(bank.size())) {
+            bank.clear();
+            for (int j=0;j<length;++j) bank.push_back(edges[(start+j)%size].high);
+        }
+    }
+    // Taper into the two returns. Keep only the connected sweep containing
+    // the surveyed landing, even where a cape folds back on itself.
+    for (int i=0;i<int(bank.size());++i) {
+        const int reach=std::min({MinimumPlateauSection,i,int(bank.size())-1-i});
+        if (reach>gap) HomeRoom(sweep,Position(bank[i]),reach);
+    }
+    // On a pre-existing platform the station survey has reserved an
+    // extra ledge around each disk. Use only its bank-facing portion.
+    if (existing && !bank.empty()) for (auto a:line) {
+        const auto origin=Position(a.p);
+        const auto distance=[&](Point p){return (Position(p)-origin).Length();};
+        const auto q=*std::ranges::min_element(bank,{},distance);
+        if (distance(q)>a.radius+2*MinimumPlateauSection) continue;
+        const auto forward=Unit(Position(q)-origin);
+        for (int j=1;j<=MinimumPlateauSection;++j) HomeRoom(sweep,origin+forward*j,a.radius);
+    }
+    auto envelope=OutlineRegionSpans(UnionRegionSpans(std::move(sweep)),true);
+    auto apron=OutlineRegionSpans(UnionRegionSpans(std::move(excluded)),true);
+    auto clipped=CombineRegionRims(envelope,support,RimOperation::Intersect);
+    auto wall=CombineRegionRims(clipped,apron,RimOperation::Subtract);
+    const auto head=std::ranges::max_element(line,{},&SectionStation::radius)->p;
+    for (const auto& part:RegionComponents(MapInterior(map,wall)))
+        if (Covers(part,head)) return OutlineRegionSpans(part,true);
+    throw std::logic_error("missing paired landing");
+}
+
+// Survey a narrow section with an independent local datum. The outer
+// shelf and the signed inner face share stations, including the landing.
+// Only the directed rims survive the survey.
+void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactPlanner& contacts,
+    std::vector<RegionGuide>& regions,int density,std::uint32_t seed)
+{
+    surveys.clear();
+    if (!density) return;
+    const bool anchored=HasPrimaryRelief();
+    StudioRandom choose(seed,"local-sections");
+    StudioRandom flank(seed,"paired-flank");
+    if (choose()>=density/150.) return;
+    auto& group=map.symmetry;
+    const int n=group.order;
+    const int quota=DryPlateauLimits(map,density,seed,water.area).target;
+    const double home=std::sqrt(water.startArea/Pi)+CliffPortApproach;
+    Rows avoid=contacts.clearings;
+    Rows protectedRoom=contacts.clearings;
+    // Existing supports are usable on the inside. Keep the ledge
+    // clear on both sides of every rim, including punched-out holes.
+    const auto original=regions.size();
+    std::vector<Rows> support(original);
+    for (std::size_t id=1;id<original;++id) {
+        const auto& rims=regions[id].rims;
+        if (regions[id].parent || regions[id].heightDifference!=4) {
+            auto room=MapInterior(map,rims);
+            avoid.insert(avoid.end(),room.begin(),room.end());
+            protectedRoom.insert(protectedRoom.end(),room.begin(),room.end());
+        } else support[id]=MapInterior(map,rims);
+        for (const auto& rim:rims) for (auto e:rim.Edges())
+            avoid.push_back({e.high.y,e.high.x,e.high.x+1});
+    }
+    for (const auto& slot:water.settlement.slots) for (auto rows:{&avoid,&protectedRoom})
+        HomeRoom(*rows,Position(slot.target),home);
+    avoid=UnionRegionSpans(std::move(avoid));
+    Rows blocked=avoid;
+    if (contacts.envelope) {
+        const auto banks=contacts.envelope();
+        blocked.insert(blocked.end(),banks.begin(),banks.end());
+        protectedRoom.insert(protectedRoom.end(),banks.begin(),banks.end());
+    }
+    protectedRoom=UnionRegionSpans(std::move(protectedRoom));
+    blocked=UnionRegionSpans(std::move(blocked));
+    const auto fits=[&](Point p,int r,const Rows& room,bool checkMap=true) {
+        if (checkMap && !map.FitsInteriorShelf(p,0,8,r+CliffPortApproach)) return false;
+        auto it=std::ranges::lower_bound(room,p.y-r,{},&RegionSpan::y);
+        for (;it!=room.end() && it->y<=p.y+r;++it) {
+            const int dx=p.x-std::clamp(p.x,it->first,it->past-1),dy=p.y-it->y;
+            if (dx*dx+dy*dy<=r*r) return false;
+        }
+        return true;
+    };
+    const auto image=[&](Point p,int k) { return k ? group.Map(p,k) : p; };
+    const int spacing=CliffPortApproach;
+    const double side=std::min(map.Width(),map.Height());
+    const auto owner=[&](Point p) {
+        for (std::size_t id=1;id<original;++id) if (Covers(support[id],p)) return id;
+        return std::size_t{};
+    };
+    int budget=quota-MeasureRelief(map,regions,water.area).base;
+    const bool cut=choose()<.5;
+    // An unrelated second district can carry the opposite relief.
+    const bool coast=!anchored && contacts.coast && !water.shores.empty();
+    const int count=!coast && n==1 && side>=12*MinimumPlateauSection && choose()<density/100. ? 2 : 1;
+    for (int district=0;district<count;++district) {
+        // A pre-existing cut already owns the low floor. Further
+        // relief on its shoulder must stay above it.
+        const bool pit=!anchored && (cut!=(district!=0));
+        const int ledge=MinimumPlateauSection+(pit ? 1 : 0);
+        const bool paired=!pit && flank()<density/100.;
+        const int neck=pit ? MinimumPlateauSection : CliffPortApproach;
+        const double landing=MinimumPlateauSection*(1.2+choose()*.65);
+        const double centre=choose()*.6+.2;
+        const double length=std::min(side*(.28+.32*choose()),double(quota)/n/(2*(ledge+neck)));
+        if (length<4*MinimumPlateauSection) break;
+        using Station=SectionStation;
+        std::vector<Station> best;
+        double score=0;
+        const auto available=[&](RimEdge e) {
+            return e.InMap(map) && fits(e.high,ledge,protectedRoom) &&
+                (!anchored || composition.PassageDistance(e.high,false)>ledge);
+        };
+        Rows nearby;
+        if (paired) {
+            for (std::size_t id=1;id<original;++id) if (!support[id].empty())
+                for (const auto& rim:regions[id].rims) for (auto e:rim.Edges())
+                    if (available(e)) nearby.push_back({e.high.y,e.high.x,e.high.x+1});
+            nearby=UnionRegionSpans(std::move(nearby));
+        }
+        const auto survey=[&](Vec at,Vec direction,bool along=false) {
+            const auto normal=direction.Side();
+            const double bend=choose()*2-1;
+            std::vector<Station> line;
+            int streak=0,longest=0;
+            for (int j=0;j<=length;j+=spacing) {
+                const double t=j/length;
+                const double bump=std::max(0.,1.-std::abs(t-centre)*length/(2*landing));
+                const double radius=neck+(landing-neck)*bump;
+                const double offset=along ? radius-landing+spacing : bend*neck*std::sin(2*Pi*t);
+                const auto p=(at+direction*(j-length*.5)+normal*offset).Cell();
+                const int r=int(std::ceil(radius))+ledge;
+                bool ok=true;
+                for (int k=0;k<n && ok;++k) {
+                    const auto q=image(p,k);
+                    // At the landing allow an approach beyond the
+                    // ledge. Between separate hills retain both returns.
+                    const int apron=owner(q) ? (bump>0 ? CliffPortApproach : 0) : MinimumPlateauSection;
+                    ok=fits(q,r,blocked) && (!apron || fits(q,r+apron,avoid)) &&
+                        (!anchored || composition.PassageDistance(q,false)>r);
+                    for (int m=0;m<k && ok;++m) {
+                        if ((Position(q)-Position(image(p,m))).Length()<2*r+spacing) ok=false;
+                        for (auto a:line) if ((Position(q)-Position(image(a.p,m))).Length()<
+                            r+a.radius+ledge+spacing ||
+                            (Position(image(p,m))-Position(image(a.p,k))).Length()<
+                            r+a.radius+ledge+spacing) { ok=false; break; }
+                    }
+                }
+                if (ok) {
+                    const bool raised=owner(p)!=0;
+                    if (!raised && (anchored || budget<(2*r+4*MinimumPlateauSection)*2*r*n)) ok=false;
+                    for (int k=1;k<n && ok;++k) ok=bool(owner(image(p,k)))==raised;
+                }
+                if (!ok) { line.clear(); streak=longest=0; continue; }
+                line.push_back({p,radius});
+                if (paired && owner(p)) {
+                    bool nearAll=true;
+                    for (int k=0;k<n && nearAll;++k)
+                        nearAll=!fits(image(p,k),int(radius)+2*ledge,nearby,false);
+                    streak=nearAll ? streak+1 : 0;
+                    longest=std::max(streak,longest);
+                }
+                if (line.size()*spacing<4*MinimumPlateauSection) continue;
+                const double room=std::ranges::max_element(line,{},&Station::radius)->radius;
+                if (room<MinimumPlateauSection+1) continue;
+                const double value=(line.size()+longest)*spacing+2*room+choose()*MinimumPlateauSection;
+                if (value>score) { best=line; score=value; }
+            }
+        };
+        if (coast) {
+            for (const auto& rim:water.shores) {
+                if (rim.low || !rim.waterRegion) continue;
+                const auto& edges=rim.Edges();
+                const int size=int(edges.size()),span=2*MinimumPlateauSection;
+                for (int i=span;i<size-span;i+=spacing) {
+                    const auto tangent=Unit(Position(edges[i+span].high)-Position(edges[i-span].high));
+                    if (tangent.Length()<.5) continue;
+                    auto inward=tangent.Side();
+                    if (Dot(inward,Position(edges[i].high)-Position(edges[i].Low()))<0) inward=inward*(-1);
+                    const auto bank=Position(edges[i].high);
+                    const double setback=ledge+landing+ShoreClearance+spacing;
+                    survey(bank+inward*setback,tangent);
+                }
+            }
+        } else {
+            if (paired) for (std::size_t id=1;id<original;++id) if (!support[id].empty()) {
+                for (const auto& rim:regions[id].rims) {
+                    const auto& edges=rim.Edges();
+                    const int size=int(edges.size()),span=2*ledge;
+                    for (int i=0;size>2*span && i<size;i+=ledge) {
+                        const auto e=edges[i];
+                        if (!available(e)) continue;
+                        const auto tangent=Unit(Position(edges[(i+span)%size].high)-Position(edges[(i+size-span)%size].high));
+                        if (tangent.Length()<.5) continue;
+                        auto inward=tangent.Side();
+                        if (Dot(inward,Position(e.high)-Position(e.Low()))<0) inward=inward*(-1);
+                        const auto at=Position(e.high)+inward*(ledge+landing);
+                        if (owner(at.Cell())==id) survey(at,Dot(inward,tangent.Side())>0 ? tangent : tangent*(-1),true);
+                    }
+                }
+            }
+            const int stride=ledge+neck;
+            for (int y=stride;y<map.Extent();y+=stride) for (int x=stride;x<map.Extent();x+=stride)
+                if (fits({x,y},stride,blocked)) survey(Position({x,y}),Polar(choose()*Pi));
+        }
+        if (best.empty()) continue;
+        std::vector<ContactPlanner::Face> bases;
+        std::vector<std::vector<Contour>> nested;
+        Rows reserve;
+        int area=0;
+        for (int k=0;k<n;++k) {
+            Rows outer,inner;
+            for (auto a:best) {
+                const auto p=Position(image(a.p,k));
+                HomeRoom(outer,p,a.radius+ledge);
+                HomeRoom(inner,p,a.radius);
+                HomeRoom(reserve,p,a.radius+ledge+MinimumPlateauSection);
+            }
+            outer=UnionRegionSpans(std::move(outer));
+            area+=RegionArea(map,outer);
+            bases.push_back({OutlineRegionSpans(outer,true),(k+1)%n});
+            nested.push_back(OutlineRegionSpans(UnionRegionSpans(std::move(inner)),!pit));
+        }
+        const bool reuse=owner(best.front().p)!=0;
+        if ((!reuse && area>budget) || std::ranges::any_of(bases,[](const auto& b){return b.rims.size()!=1;}) ||
+            std::ranges::any_of(nested,[](const auto& b){return b.size()!=1;})) continue;
+        if (!reuse && coast) contacts.coast(bases,.5,[&](Point p){
+            return map.FitsInteriorShelf(p,0,4) && !Covers(avoid,p) && !owner(p);
+        },[](Point){return 1.;});
+        // Claim a new coastal base only as part of a real joint shore.
+        // Otherwise the free coast remains owned by the water planner.
+        if (coast && !reuse && std::ranges::none_of(bases,[&](const auto& face) {
+            return std::ranges::any_of(face.rims.front().Edges(),contacts.shared);
+        })) continue;
+        if (regions.empty()) regions.push_back({0,0,{}});
+        const auto parent=regions.size();
+        const auto normal=Unit(Position(best.back().p)-Position(best.front().p)).Side()*(flank()<.5 ? 1 : -1);
+        std::vector<std::vector<Station>> paths;
+        for (int k=0;k<n;++k) {
+            auto line=best;
+            for (auto& a:line) a.p=image(a.p,k);
+            if (!reuse && coast) {
+                line=FollowSectionArc(map,bases[k].rims.front(),std::move(line),
+                    pit ? MinimumPlateauSection : CliffPortApproach+1,contacts.shared);
+                Rows inside;
+                for (auto a:line) HomeRoom(inside,Position(a.p),a.radius);
+                nested[k]=OutlineRegionSpans(UnionRegionSpans(std::move(inside)),!pit);
+                if (nested[k].size()!=1) throw std::logic_error("disconnected inner ledge");
+            }
+            if (paired) {
+                const auto p=best.front().p;
+                const Vec facing=k ? Unit(Position(image((Position(p)+normal*ledge).Cell(),k))-Position(image(p,k))) : normal;
+                const auto& host=reuse ? regions[owner(line.front().p)].rims : bases[k].rims;
+                auto wall=PairedFlank(map,host,line,reuse,[&](RimEdge e) {
+                    if (!reuse && coast) return contacts.shared(e);
+                    if (!e.InMap(map)) return false;
+                    if (reuse && !available(e)) return false;
+                    for (const auto& a:line) {
+                        const auto delta=Position(e.high)-Position(a.p);
+                        if ((reuse || Dot(delta,facing)>0) && delta.Length()<=a.radius+2*ledge) return true;
+                    }
+                    return false;
+                });
+                if (wall.size()!=1) throw std::logic_error("split paired flank");
+                nested[k]=std::move(wall);
+            }
+            paths.push_back(std::move(line));
+        }
+        for (int tier=reuse ? 1 : 0;tier<2;++tier) {
+            const int first=int(group.fronts.size());
+            for (int k=0;k<n;++k) {
+                const auto at=std::ranges::max_element(paths[k],{},&Station::radius)->p;
+                const bool up=!tier || !pit;
+                if (group.Enabled()) group.fronts.push_back({at,at,first+(k+1)%n,tier && up ? 4 : 0,1,up});
+                const auto base=reuse ? owner(at) : parent+k;
+                regions.push_back({tier ? base : 0,up ? 4 : -4,std::move(tier ? nested[k] : bases[k].rims)});
+                if (tier) {
+                    int shared=0;
+                    if (contacts.shared) for (auto& rim:regions[base].rims)
+                        shared+=int(std::ranges::count_if(rim.Edges(),contacts.shared));
+                    surveys.push_back({up ? 4 : -4,shared,paired,std::move(paths[k])});
+                }
+            }
+        }
+        if (!reuse) budget-=area;
+        if (coast) {
+            contacts.clearings.insert(contacts.clearings.end(),reserve.begin(),reserve.end());
+            contacts.clearings=UnionRegionSpans(std::move(contacts.clearings));
+        }
+        for (auto rows:{&blocked,&avoid,&protectedRoom}) {
+            rows->insert(rows->end(),reserve.begin(),reserve.end());
+            *rows=UnionRegionSpans(std::move(*rows));
+        }
+    }
+}
+
 bool ComposeInland(const HeightField& map,StartPlan& settlement,int area,int density,
-    std::uint32_t seed,WaterPlan& water,RegionalPlan& drawing,int highways)
+    std::uint32_t seed,WaterPlan& water,RegionalPlan& drawing,int highways,int waterDensity)
 {
     Drawing draft(map,settlement,area,density,water.target,seed);
-    if (!draft.Compose(settlement,seed,highways)) return false;
+    const auto offer=BasinRecipe::Choose(map,water.target,int(settlement.slots.size()),settlement.connectivity,
+        density,seed,drawing.basin.has_value());
+    if (drawing.basin && !offer)
+        throw std::runtime_error("basin plan requires two sides, center symmetry, size >=144, compatible water, cliffs >=60 and connectivity >=80");
+    if (!draft.Compose(settlement,seed,highways,waterDensity,density,drawing.basin ? drawing.basin : offer,
+        drawing.selection.requested,drawing.wave,drawing.basin.has_value())) return false;
+    if (!draft.RelateInnerBanks()) return false;
+    // With no crossings a high home cannot reach a lower shelf. Keep
+    // low homes and depressions eligible. Leave other heights to the
+    // normal dry-face planner around the starting catchments.
+    if (!settlement.connectivity && std::ranges::any_of(draft.plan.seats,
+        [](const auto& h){return h.level>0;})) return false;
+    draft.plan.selection=std::move(drawing.selection);
     drawing=std::move(draft.plan);
     water=std::move(draft.water);
     for (std::size_t i=0;i<water.regions.size();++i) water.regions[i].system=i+1;
@@ -2624,12 +3744,59 @@ void RegionalPlan::PlanNeighbourhoods(const HeightField& map,WaterPlan& water,
 {
     if (!water.primary.empty() || water.settlement.slots.size()<2 || !density) return;
     Drawing draft(map,water.settlement,water.startArea,density,water.area,seed);
-    if (!places.empty() && places.front().kind=="river") {
+    if (basin) {
+        if (basin->bankHomes) {
+            draft.plan=*this;
+            const bool onReach=draft.members>1 && water.drops.size()>2;
+            if (onReach ? draft.ReachHomes(water,terraces) : draft.BankDistricts(water,terraces))
+                *this=std::move(draft.plan);
+        }
+        for (std::size_t i=0;i<seats.size();++i) water.settlement.slots[i]=seats[i].slot;
+        // A traveller from a raised home needs TWO changes of level.
+        // Expose the intervening low floor as a destination so that
+        // both ramps can earn access before either one has been built.
+        const auto axis=Position(basin->Axis());
+        for (auto crossing : crossings) for (int side : {-1,1}) {
+            const auto across=axis.Side()*side;
+            const auto origin=Position(crossing);
+            const auto near=std::ranges::min_element(seats,{},[&](const Home& h) {
+                const auto delta=Position(h.slot.target)-origin;
+                return Dot(delta,across)>0 ? delta.Length() : std::numeric_limits<double>::max();
+            });
+            const auto start=near->slot.target;
+            std::optional<Point> bank,gap;
+            for (int t=1;t<map.Extent();++t) {
+                const auto p=(origin+across*t).Cell();
+                if (!map.Contains(p) || Dot(Position(start)-Position(p),across)<=0) break;
+                if (std::ranges::any_of(water.regions,[&](const auto& r){return Covers(r.rims,p);})) continue;
+                const bool high=std::ranges::any_of(terraces,[&](const auto& r){
+                    return r.heightDifference && Covers(r.rims,p);
+                });
+                if (high) bank=p;
+                else if (bank) {
+                    const auto q=(Position(p)+across*CliffPortApproach).Cell();
+                    if (map.InsideLocalSize(q,0) && !std::ranges::any_of(shelves,[&](const auto& r){
+                        return !r.rims.empty() && Covers(r.rims,q);
+                    })) gap=q;
+                    break;
+                }
+            }
+            if (!bank) continue;
+            if (near->level && gap) {
+                trips.push_back({start,*gap});
+                trips.push_back({*gap,*bank});
+            }
+            trips.push_back({start,*bank,bool(near->level)});
+        }
+        return;
+    } else if (map.symmetry.Enabled()) {
+        return; // Independent mountain strokes own the remaining bank relief.
+    } else if (!places.empty() && places.front().kind=="river") {
         draft.plan=*this;
         if (water.drops.empty()) {
             if (!draft.BankHeights(water)) return;
         } else if (!draft.ReachHomes(water,terraces)) return;
-    } else if (map.symmetry.Enabled() || !places.empty() || !draft.Neighbourhoods(water,terraces)) return;
+    } else if (!places.empty() || !draft.Neighbourhoods(water,terraces)) return;
     *this=std::move(draft.plan);
     for (std::size_t i=0;i<seats.size();++i) water.settlement.slots[i]=seats[i].slot;
 }
@@ -2645,7 +3812,8 @@ void RegionalPlan::Insert(std::vector<RegionGuide>& terraces,MapSymmetry& action
         if (p.basin) {
             front[i]=int(action.fronts.size());
             const bool island=p.parent>=0 && places[p.parent].basin==p.basin;
-            level[i]=p.parent<0 ? 0 : level[p.parent];
+            level[i]=p.parent<0 ? (!composition.divides.empty() && composition.land==4 ? 4*composition.tiers : 0) :
+                level[p.parent];
             action.fronts.push_back({p.inside,p.front,-1,level[i],0,island,p.basin,0,-1,island ? front[p.parent] : -1,i});
             continue;
         }
@@ -2667,6 +3835,18 @@ void RegionalPlan::Insert(std::vector<RegionGuide>& terraces,MapSymmetry& action
 
 void RegionalPlan::Save(const std::filesystem::path& stages) const
 {
+    if (!selection.requested.empty()) {
+        std::ofstream out(stages/"layout.tsv");
+        out<<"planner\twater-layout\tarrangement\n";
+        out<<"free\t"<<selection.requested<<'\t'<<arrangement<<'\n';
+        composition.Save(stages);
+    }
+    if (basin) basin->Save(stages/"basin.plan");
+    if (!crossings.empty()) {
+        std::ofstream out(stages/"regional-crossings.tsv");
+        out<<"x\ty\n";
+        for (auto p : crossings) out<<p.x<<'\t'<<p.y<<'\n';
+    }
     if (places.empty()) return;
     if (!trips.empty()) {
         std::ofstream demands(stages/"regional-trips.tsv");

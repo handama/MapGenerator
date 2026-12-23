@@ -838,6 +838,15 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             for (const auto& frame : read(set,slot))
                 rules.bridgePiers_[alongX].push_back({frame.offset,set.base+slot-1,frame.subTile,
                     frame.elevation,frame.slope,false,frame.terrain});
+            for (int i=0;i<2;++i) {
+                const int index=MapGenBridgeTiles::BrokenPavedPierOffset(alongX)+i;
+                if (index>=set.count) continue;
+                auto& broken=rules.wreckPiers_[alongX][i];
+                for (const auto& f:read(set,index+1))
+                    broken.push_back({f.offset,set.base+index,f.subTile,f.elevation,f.slope,false,f.terrain});
+                if (!std::ranges::equal(broken,rules.bridgePiers_[alongX],{},&RampFrame::offset,&RampFrame::offset))
+                    throw std::runtime_error("broken pier footprint differs from intact pier");
+            }
         }
         for (const auto head : MapGenWoodBridges::Heads) {
             BridgeHeadShape shape{head,paved,{}};

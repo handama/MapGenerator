@@ -76,10 +76,14 @@ private:
     LocalWalkGraph Traffic(std::span<const std::uint8_t> slopes,std::span<const BridgeDamage> changes) const;
     std::vector<std::vector<int>> PlayerDistances(std::span<const std::uint8_t> slopes={}) const;
     std::vector<int> UnownedIslands() const;
-    std::vector<Point> potentialLots;
+    std::vector<Point> potentialLots,potentialMines;
+    void ProtectStartingViews();
     struct GrowthPlan { int limit; std::vector<Point> exterior; };
     GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
+    int HomeMineralRoom(int budget) const;
+    bool MineralGround(Point p,std::size_t i) const;
     void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
+    void ReserveLakeTechnology(const AccessCosts& distance);
     void PlaceFacilities(const std::vector<std::vector<int>>& distance);
     bool KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> removed={},
         std::set<int>* dependency=nullptr) const;
@@ -87,7 +91,9 @@ private:
     LocalWalkGraph Walking(std::span<const std::uint8_t> slopes={}) const;
     bool Visible(Point at,int level) const;
     void ProtectView(Point at,int level);
-    std::vector<bool> occupied,gradedFrames,startingRoad;
+    enum class StartSurface : std::uint8_t { Excluded, Flat, Road };
+    std::vector<bool> occupied,gradedFrames;
+    std::vector<StartSurface> startSurface;
     LocalWalkGraph::Regions beforeNature;
     void CheckRegionalAccess(std::span<const std::uint8_t> slopes) const;
     struct Detail { const DetailImage* image; Point origin; int gap; };

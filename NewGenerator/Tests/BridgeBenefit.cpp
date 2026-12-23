@@ -314,6 +314,22 @@ static void CheckNarrowApproach()
     std::cout<<"PASS diagonal clearance proposal, reduced approach and final cut\n";
 }
 
+// FA2sp blue box for Size=100,100 and LocalSize=3,5,94,89.
+// In 15 px rows the top hairline is at 10 and the bottom line at
+// 191. The same cell can cross either as its surface rises.
+constexpr MapGenConnections::LocalSizeRect blueBox{3,5,94,89};
+static_assert(blueBox.Contains(100,{55,56},0));
+static_assert(!blueBox.Contains(100,{55,56},1));
+static_assert(!blueBox.Contains(100,{145,146},0));
+static_assert(blueBox.Contains(100,{145,146},1));
+static_assert(blueBox.Contains(100,{55,56},0,1));
+static_assert(!blueBox.Contains(100,{55,56},0,13));
+static_assert(blueBox.Contains(100,{145,146},0,1));
+static_assert(!blueBox.Contains(100,{145,146},0,5));
+static_assert(!blueBox.Contains(100,{33,127},0));
+static_assert(!blueBox.Contains(100,{127,33},8));
+static_assert(blueBox.Contains(100,{34,126},0));
+
 static void CheckCliffBackContacts()
 {
     HeightField map(55,45);
@@ -566,14 +582,40 @@ static void CheckTeamRelayLinks()
     sea.rims=CombineRegionRims(MapRims(map),land,RimOperation::Subtract,false);
     sea.seaBasins=sea.rims;
     sea.system=1;
+    const auto sameFace=[&](const auto& a,const auto& b) {
+        return std::ranges::equal(RegionInterior(a,map.Extent()),RegionInterior(b,map.Extent()),
+            [](RegionSpan x,RegionSpan y){return x.y==y.y && x.first==y.first && x.past==y.past;});
+    };
+    // A sea covering the entire water face must follow a bank edit.
+    // A distinct inland basin in a joined system must stay a subset.
+    auto combined=plan;
+    auto body=sea;
+    std::vector<RegionSpan> basin;
+    for (int y=150;y<=170;++y) basin.push_back({y,150,171});
+    body.lakeBasins=OutlineRegionSpans(basin,false);
+    const auto inland=body.lakeBasins;
+    if (!PlanBody(map,combined,std::move(body)) || !sameFace(inland,combined.regions.front().lakeBasins))
+        throw std::runtime_error("a distinct inland basin expanded to the complete water system");
     if (!PlanBody(map,plan,std::move(sea))) throw std::runtime_error("invalid relay fixture");
+    const auto checkSea=[&] {
+        const auto& face=plan.regions.front();
+        if (!sameFace(face.rims,face.seaBasins))
+            throw std::runtime_error("coastal basin does not follow the current shore");
+    };
+    checkSea();
     plan.SurveyApproaches(map);
+    checkSea();
     if (plan.primary.size()<=4 || plan.approaches.size()!=plan.primary.size()-2)
         throw std::runtime_error("missing teammate relays");
     const auto& coasts=plan.settlement.coasts;
     for (const auto& s : plan.approaches)
         if (coasts.at(s.from-1).link!=coasts.at(s.to-1).link)
             throw std::runtime_error("a reflected relay inherited its opponent's walking group");
+    auto& rims=plan.regions.front().rims;
+    rims=CombineRegionRims(rims,inland,RimOperation::Subtract,false);
+    RebuildWaterGuides(map,plan);
+    checkSea();
+    std::cout<<"PASS edited banks preserve whole and partial basin ownership\n";
     std::cout<<"PASS symmetric relay stations retain their own team's component\n";
 }
 

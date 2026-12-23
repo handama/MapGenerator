@@ -23,17 +23,54 @@ bool FullRow(const TrailComponent& part)
 
 // The two level shelves are outside the editable sheet. In a concave
 // opening they can overlap, or require different heights at a shared corner.
+bool AddLandingCell(std::vector<std::pair<Point,int>>& shelves,Point p,int z)
+{
+    for (const auto& [q,h] : shelves) {
+        if (q==p) return h==z;
+        if (h!=z && std::abs(p.x-q.x)<=1 && std::abs(p.y-q.y)<=1) return false;
+    }
+    shelves.emplace_back(p,z);
+    return true;
+}
+
 bool AddLanding(std::vector<std::pair<Point,int>>& shelves,const TrailComponent& part,
     Point origin,CliffPort port,int z)
 {
     const auto step=GridStep(port.facing);
-    for (const auto& frame : part.frames) {
-        const auto p=origin+frame.offset+step;
-        for (const auto& [q,h] : shelves)
-            if (h!=z && std::abs(p.x-q.x)<=1 && std::abs(p.y-q.y)<=1) return false;
-        shelves.emplace_back(p,z);
-    }
+    for (const auto& frame : part.frames)
+        if (!AddLandingCell(shelves,origin+frame.offset+step,z)) return false;
     return true;
+}
+
+// Both the road strip and the complete ramp must have a physical walk.
+// A socket on a two-cell strip need not be the ramp's structural landing.
+std::vector<Point> TreadWalk(const std::map<Point,const RampFrame*>& cells,
+    Point lower,int low,Point upper,int high)
+{
+    std::map<Point,Point> from{{lower,lower}};
+    std::vector<Point> queue{lower};
+    for (std::size_t i=0;i<queue.size();++i) {
+        const auto at=queue[i];
+        if (at==upper) {
+            std::vector<Point> walk;
+            for (auto p=at;;p=from.at(p)) {
+                walk.push_back(p);
+                if (p==lower) return walk;
+            }
+        }
+        for (int side=0;side<4;++side) {
+            const auto p=at+Direction[side];
+            if (from.contains(p) || (p!=upper && !cells.contains(p))) continue;
+            const auto a=at==lower ? std::pair{low,low}
+                : RampEdge(cells.at(at)->elevation,cells.at(at)->slope,side);
+            const auto b=p==upper ? std::pair{high,high}
+                : RampEdge(cells.at(p)->elevation,cells.at(p)->slope,side^2);
+            if (a!=b) continue;
+            from.emplace(p,at);
+            queue.push_back(p);
+        }
+    }
+    return {};
 }
 
 struct Vertex {
@@ -273,38 +310,6 @@ class TrailGradeSolver {
         }
     }
 
-    // Reconstruct an actual four-neighbor walking line through the full
-    // native footprint. Diagonal shelf sockets can be off the walk axis.
-    bool Walk(TrailCrossing& shape,const std::map<Point,const RampFrame*>& road) const
-    {
-        const auto lower=Across(shape.passage.ports[0].seam).cell,upper=Across(shape.passage.ports[1].seam).cell;
-        std::map<Point,Point> from{{lower,lower}};
-        std::vector<Point> queue{lower};
-        for (std::size_t i=0;i<queue.size();++i) {
-            const auto at=queue[i];
-            if (at==upper) {
-                shape.walk.clear();
-                for (auto p=at;;p=from.at(p)) {
-                    shape.walk.push_back(p);
-                    if (p==lower) break;
-                }
-                return true;
-            }
-            for (int side=0;side<4;++side) {
-                const auto p=at+Direction[side];
-                if (from.contains(p) || (p!=upper && !road.contains(p))) continue;
-                const auto a=at==lower ? std::pair{original.low,original.low}
-                    : RampEdge(road.at(at)->elevation,road.at(at)->slope,side);
-                const auto b=p==upper ? std::pair{original.high,original.high}
-                    : RampEdge(road.at(p)->elevation,road.at(p)->slope,side^2);
-                if (a!=b) continue;
-                from.emplace(p,at);
-                queue.push_back(p);
-            }
-        }
-        return false;
-    }
-
     std::optional<TrailCrossing> Finish(const Route& route)
     {
         TrailCrossing grade{};
@@ -349,7 +354,8 @@ class TrailGradeSolver {
                 road.emplace(f.offset,&f);
             }
         }
-        if (!Walk(grade,road) || (space.accepts && !space.accepts(grade))) return {};
+        grade.walk=TreadWalk(road,Across(lower).cell,original.low,Across(upper).cell,original.high);
+        if (grade.walk.empty() || (space.accepts && !space.accepts(grade))) return {};
         report.changedCells=changed;
         for (std::size_t i=0;i<vertices.size();++i)
             report.changedVertices+=route.field.values[i].Nearest(vertices[i].original)!=vertices[i].original;
@@ -420,9 +426,9 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
     report={};
     if (ramp.passage) return {};
     TrailSlope patch{{},{},0,4,{ramp.lowerLanding,ramp.upperLanding}};
-    std::set<Point> wings;
+    std::map<Point,const RampFrame*> wings;
     for (const auto& f : ramp.frames) {
-        if (f.wing) wings.insert(f.offset);
+        if (f.wing) wings.emplace(f.offset,&f);
         else patch.editable.push_back({f.offset,TreadCorners(f.elevation,f.slope)});
     }
     auto fitted=ramp;
@@ -430,6 +436,14 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
     allowed.landing=[&](Point at,int z) {
         return !wings.contains(at) && (!space.landing || space.landing(at,z));
     };
+    const auto clear=[&](Point at,int terrain,int z) {
+        const auto high=wings.find(at+BackProbe);
+        return high==wings.end() || !CliffBackCovers(terrain,z,high->second->terrain,high->second->elevation);
+    };
+    if (space.preserveRampAccess) for (auto at : patch.preferredLandings) {
+        const int z=at==ramp.lowerLanding ? patch.low : patch.high;
+        if (!allowed.landing(at,z) || !clear(at,0,z) || (space.playable && !space.playable(at,z,0))) return {};
+    }
     allowed.accepts=[&](const TrailCrossing& crossing) {
         if (space.accepts && !space.accepts(crossing)) return false;
         auto frame=crossing.frames.begin();
@@ -443,11 +457,27 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
         // against the material and elevation of the proposed tread.
         for (auto at : crossing.walk) {
             if (!wings.contains(at+BackProbe)) continue;
-            const auto high=std::ranges::find(fitted.frames,at+BackProbe,&RampFrame::offset);
             const auto low=std::ranges::find(fitted.frames,at,&RampFrame::offset);
             const bool landing=low==fitted.frames.end();
             const int z=landing ? (at==crossing.walk.front() ? patch.high : patch.low) : low->elevation;
-            if (CliffBackCovers(landing ? 0 : low->terrain,z,high->terrain,high->elevation)) return false;
+            if (!clear(at,landing ? 0 : low->terrain,z)) return false;
+        }
+        if (space.preserveRampAccess) {
+            // The coordinated crossing is priced between the original
+            // landings. Recompute it on this candidate's real subcells,
+            // including any walkable wing. No interior step is reserved.
+            fitted.treadClearance=crossing.clearance;
+            if (!AddLandingCell(fitted.treadClearance,ramp.lowerLanding,patch.low) ||
+                !AddLandingCell(fitted.treadClearance,ramp.upperLanding,patch.high)) return false;
+            std::map<Point,const RampFrame*> passable;
+            for (const auto& f : fitted.frames) {
+                if (f.terrain==15 || !clear(f.offset,f.terrain,f.elevation)) continue;
+                if (space.playable && !space.playable(f.offset,f.elevation,f.slope)) continue;
+                passable.emplace(f.offset,&f);
+            }
+            fitted.walk=TreadWalk(passable,ramp.lowerLanding,patch.low,ramp.upperLanding,patch.high);
+            const auto count=ramp.walk.empty() ? std::size_t(ramp.LandingDistance()+1) : ramp.walk.size();
+            if (fitted.walk.size()!=count) return false;
         }
         if (changed) return TraceRampTread(rules,fitted);
         fitted.treadLine=ramp.treadLine;
@@ -455,10 +485,12 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
     };
     auto crossing=SolveTrailSurface(rules,patch,allowed,report);
     if (!crossing) return {};
-    fitted.upperLanding=crossing->walk.front();
-    fitted.lowerLanding=crossing->walk.back();
-    fitted.walk=std::move(crossing->walk);
-    fitted.treadClearance=std::move(crossing->clearance);
+    if (!space.preserveRampAccess) {
+        fitted.upperLanding=crossing->walk.front();
+        fitted.lowerLanding=crossing->walk.back();
+        fitted.walk=std::move(crossing->walk);
+        fitted.treadClearance=std::move(crossing->clearance);
+    }
     fitted.passage=std::move(crossing->passage);
     return fitted;
 }

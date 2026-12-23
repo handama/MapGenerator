@@ -15,12 +15,17 @@ def pair(row, prefix):
     return int(row[prefix+'-x2']), int(row[prefix+'-y2'])
 
 
-def check(case, read, joints, native, ring=False, junction=None):
+def check(case, read, joints, native, ring=False, junction=None, bridge_junction=None):
     d = case/'stages'
-    sequence = [r['stage'] for r in rows(d, 'pipeline') if r['status'] == 'done']
+    pipeline = rows(d, 'pipeline')
     required = ['road-plan', 'plan-wood-bridges', 'confirm-structure', 'stage-key-terrain',
                 'solve-contours', 'commit-structure', 'pave-roads', 'readback-yrm', 'publish-yrm']
-    require([k for k in sequence if k in required] == required, f'{case}: missing or reordered stages')
+    islands = rows(d, 'primary-islands')
+    isolated = len(islands)>1 and len({r['link'] for r in islands}) == len(islands)
+    skipped = isolated and not rows(d, 'confirmed-ground-bridges')
+    expected = [(k, 'skipped' if k == 'plan-wood-bridges' and skipped else 'done') for k in required]
+    require([(r['stage'], r['status']) for r in pipeline if r['stage'] in required] == expected,
+            f'{case}: missing or reordered stages')
     for name in ('path-nodes', 'path-sections', 'path-ports', 'path-moves', 'path-junctions'):
         require(rows(d, 'confirmed-'+name) == rows(d, name), f'{case}: changed after confirmation: {name}')
     require(rows(d, 'planned-ground-bridges') == rows(d, 'confirmed-ground-bridges'),
@@ -135,6 +140,36 @@ def check(case, read, joints, native, ring=False, junction=None):
             unseen -= neighbours
             stack.extend(neighbours)
     measure = ''
+    if bridge_junction:
+        # A cosmetic tee elsewhere on the island cannot certify a bridge
+        # connection. Follow the actual paved arms, through any two-port
+        # pieces, up to the first split or the first intact deck.
+        def decks(node):
+            reached = set()
+            for branch in graph[node]:
+                prev, here = node, branch
+                while here != node:
+                    if here in bridges:
+                        if here in passages:
+                            reached.add(here)
+                        break
+                    onward = graph[here] - {prev}
+                    if len(onward) != 1:
+                        break
+                    prev, here = here, next(iter(onward))
+            return reached
+
+        links = {point(row): decks(node) for node, row in nodes.items()
+                 if physical.get(point(row)) == bridge_junction and len(graph[node]) == bridge_junction}
+        # A through road with a lateral bridge makes a tee. A crossing
+        # transfer site needs four different spokes on that one junction.
+        arms = 4 if bridge_junction == 4 else 1
+        require(any(len(banks) >= arms for banks in links.values()),
+                f'{case}: no physical {bridge_junction}-way served by {arms} highway bridge(s): {links}')
+        if bridge_junction == 4:
+            require(components == 1 and bridges <= passages.keys(),
+                    f'{case}: disconnected roads or unusable spoke on transfer island')
+        measure = f' served_junctions={links}'
     if ring:
         require(len(bridges) == len(rows(d, 'primary-islands')) >= 3 and
                 bridges <= passages.keys() and bridges <= nodes.keys(), f'{case}: missing playable bridge')
@@ -151,6 +186,8 @@ def check(case, read, joints, native, ring=False, junction=None):
         measure = f' loop_cells={length:g} bends={turns}'
     print(f'PASS {case.name} components={components} paved_bridges={len(bridges)} caps={len(stops)} '
           f'junctions={physical}{measure}', flush=True)
+    return dict(components=components, paved_bridges=len(bridges), caps=len(stops),
+                junctions=[(x, y, degree) for (x, y), degree in sorted(physical.items())])
 
 
 if __name__ == '__main__':
@@ -158,6 +195,7 @@ if __name__ == '__main__':
     parser.add_argument('--ini', type=Path, required=True)
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--ring', action='store_true')
+    parser.add_argument('--bridge-junction', type=int, choices=(3, 4))
     parser.add_argument('--junction', type=int, nargs=3, metavar=('X', 'Y', 'DEGREE'))
     parser.add_argument('cases', nargs='+', type=Path)
     args = parser.parse_args()
@@ -165,4 +203,4 @@ if __name__ == '__main__':
     joints = paved_ports(args.ini, 3) | paved_ports(args.ini, 4)
     native = native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
     for case in args.cases:
-        check(case, read, joints, native, args.ring, args.junction)
+        check(case, read, joints, native, args.ring, args.junction, args.bridge_junction)

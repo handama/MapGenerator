@@ -20,7 +20,7 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             network.land.push_back(RegionInterior(water.primary[i].rims,map.Extent()));
             network.group.push_back(water.settlement.coasts.at(i).link);
         }
-    } else if (water.settlement.connectivity>50 && !water.regions.empty()) {
+    } else if (Connectivity::Main(water.settlement.connectivity) && !water.regions.empty()) {
         Rows floor;
         for (int y=1;y<map.Extent();++y) {
             const auto [lo,hi]=map.AxisRange(y);
@@ -33,8 +33,7 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             }
             if (first<=hi) floor.push_back({y,first,hi+1});
         }
-        const auto local=map.LocalSize();
-        const int minimum=std::max(400,(2*local.width-1)*local.height/28);
+        const int minimum=map.MainlandArea();
         for (auto& part : RegionComponents(floor)) if (RegionArea(map,part)>=minimum) {
             network.land.push_back(std::move(part));
             network.group.push_back(1);
@@ -297,18 +296,47 @@ int Overrun(int length,bool survey) {
 
 std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map,const WaterPlan& plan,
     std::span<const BankApproach> choices,const std::function<bool(std::size_t,std::size_t)>& conflict,
-    const std::function<bool(std::span<const std::size_t>)>& connects)
+    const std::function<bool(std::span<const std::size_t>)>& connects,int existingDecks)
 {
     const auto& action=map.symmetry;
     const auto& coasts=plan.settlement.coasts;
     const BankAction peer(plan,action.order);
     const int count=int(coasts.size()),members=peer.members,residential=peer.residential;
-    const bool ring=action.order>2 && peer.original==residential &&
+    // Half-turn teams with several islands each also have two distinct
+    // cross-team edges around the perimeter. Neither has to be a single
+    // deck through the centre, which may already be occupied by water.
+    // A shared landing on the perimeter has two different neighbours.
+    // Unlike a central hub, it participates in the angular order. The
+    // reflected pair of arms at that end and the exchanged deck at the
+    // other end are separate orbits of the same coastal circuit.
+    const bool belt=action.Reflection() && peer.original>residential &&
+        std::ranges::all_of(std::span(plan.primary).first(peer.original),&PrimaryIsland::sound);
+    const bool ring=peer.original>2 && (belt || (!action.Reflection() && peer.original==residential)) &&
         plan.settlement.connectivity>=WaterPlan::FullConnectivity;
     const bool survey=plan.approaches.empty();
+    const int extras=plan.ExtraIslandDecks(map)-existingDecks;
+    if (extras<0) return {};
     using Edge=std::pair<int,int>;
     const auto key=[](int a,int b)->Edge { return std::minmax(a,b); };
+    std::set<Edge> neighbours;
+    if (ring) {
+        std::vector<int> order(peer.original);
+        std::iota(order.begin(),order.end(),1);
+        if (belt) std::ranges::sort(order,{},[&](int id) {
+            const auto d=plan.primary[id-1].center-action.center;
+            return std::atan2(d.y,d.x);
+        });
+        for (int j=0;j<peer.original;++j)
+            neighbours.insert(key(order[j],order[(j+1)%peer.original]));
+    }
     std::map<Edge,std::vector<std::size_t>> catalogue;
+    // Cost the actual transverse alignment of both pairs of approaches.
+    // A half-cell rotation can leave every individual bridge perfectly
+    // symmetric yet miss the common intersection by several lanes.
+    const auto roadHub=[&](const BankApproach& s)->const PrimaryIsland* {
+        for (int i : {s.from,s.to}) if (plan.primary[i-1].roadHub) return &plan.primary[i-1];
+        return nullptr;
+    };
     std::vector<int> pressure(choices.size()),axisOffset(choices.size());
     for (std::size_t i=0;i<choices.size();++i) {
         const auto& s=choices[i];
@@ -327,9 +355,17 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             axisOffset[i]=leg->a.x==leg->b.x ?
                 std::max(std::abs(s.a.x-leg->a.x),std::abs(s.b.x-leg->a.x)) :
                 std::max(std::abs(s.a.y-leg->a.y),std::abs(s.b.y-leg->a.y));
+        } else if (const auto* hub=roadHub(s)) {
+            axisOffset[i]=s.a.x==s.b.x ? std::abs(s.a.x-hub->center.x) : std::abs(s.a.y-hub->center.y);
         } else if (ring) {
-            const int gap=std::abs(s.from-s.to);
-            if (gap!=1 && gap!=residential-1) continue;
+            if (!neighbours.contains(key(s.from,s.to))) continue;
+            if (belt && s.from<=residential && s.to<=residential) {
+                // The direct link closes the far gap. It must not cross
+                // the inner sea or duplicate a landing at the shared end.
+                const auto cape=plan.primary[peer.original-1].center-action.center;
+                const auto middle=(s.a-action.center)+(s.b-action.center);
+                if (cape.x*middle.x+cape.y*middle.y>=0 || Overrun(s.length,survey)) continue;
+            }
             // Two mouths now share each residential island. Compare
             // clearance for the adjoining plots and the straight lead
             // of each trail. Negative slack records blocked leads at
@@ -357,7 +393,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
     // Each endpoint represents a role, independent of span direction
     // or bridge material. At first survey only a geometric trip is
     // available. Replace it with ground distances before commitment.
-    using Access=std::array<std::vector<int>,2>;
+    using Access=std::array<std::vector<BankApproach::LaneCosts>,2>;
     std::vector<Access> routes;
     for (const auto& s : choices) {
         auto& route=routes.emplace_back(s.access);
@@ -365,12 +401,21 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             const int id=end ? s.to : s.from;
             const auto measure=[&](Point start) {
                 const auto d=start-(end ? s.b : s.a);
-                route[end].push_back(int(std::lround(std::hypot(d.x,d.y))));
+                const int distance=int(std::lround(std::hypot(d.x,d.y)));
+                route[end].push_back({distance,distance,distance});
             };
             for (const auto& slot : plan.settlement.slots) if (slot.island==id) measure(slot.target);
             if (route[end].empty()) measure(plan.primary[id-1].center);
         }
     }
+    // Ground bridges admit longitudinal movement only. Both ends of
+    // a trip must use the same lane. Retain all equally short trips,
+    // since their walking distances on either bank may differ.
+    const auto shortest=[](const auto& left,const auto& right) {
+        int best=std::numeric_limits<int>::max();
+        for (int k=0;k<3;++k) best=std::min(best,left[k]+right[k]);
+        return best;
+    };
     const auto imbalance=[&](std::size_t i,std::size_t j,bool reversed) {
         const auto& a=routes[i];
         const auto& b=routes[j];
@@ -378,10 +423,17 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         // Compare the same pair of player slots. A shorter deck can
         // compensate a longer approach but cannot excuse a missing one.
         for (std::size_t u=0;u<a[0].size();++u) for (std::size_t v=0;v<a[1].size();++v) {
-            const int du=a[0][u]-b[reversed].at(u);
-            const int dv=a[1][v]-b[!reversed].at(v);
-            trip=std::max(trip,std::abs(du+choices[i].length-choices[j].length+dv));
-            approach=std::max({approach,std::abs(du),std::abs(dv)});
+            const auto& l=a[0][u];
+            const auto& r=a[1][v];
+            const auto& p=b[reversed].at(u);
+            const auto& q=b[!reversed].at(v);
+            const auto x=shortest(l,r),y=shortest(p,q);
+            trip=std::max(trip,std::abs(x-y+choices[i].length-choices[j].length));
+            int gap=std::numeric_limits<int>::max();
+            for (int s=0;s<3;++s) if (l[s]+r[s]==x)
+                for (int t=0;t<3;++t) if (p[t]+q[t]==y)
+                    gap=std::min(gap,std::max(std::abs(l[s]-p[t]),std::abs(r[s]-q[t])));
+            approach=std::max(approach,gap);
         }
         return std::pair{trip,approach};
     };
@@ -389,6 +441,8 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         std::vector<std::size_t> sites;
         int error=0,slack=BankApproach::HalfWidth,length=0,drift=0,pressure=0;
         std::pair<int,int> travel{};
+        bool highway=true;
+        bool alternative=false;
     };
     std::vector<Group> groups;
     for (const auto& [edge,sites] : catalogue) {
@@ -398,6 +452,12 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         for (int k=1;k<action.order;++k)
             if (key(peer(edge.first,k),peer(edge.second,k))<edge) representative=false;
         if (!representative) continue;
+        // A half-turn can exchange two off-centre decks on the very
+        // same pair of islands. Index exact counterparts once. The
+        // centre crossing remains an independent, single-deck orbit.
+        std::map<std::pair<Point,Point>,std::size_t> opposite;
+        if (extras>=2 && action.transform==MapSymmetry::Transform::Center)
+            for (auto i : sites) opposite.emplace(std::pair{choices[i].a,choices[i].b},i);
         // At a common island an oblique bank may have only one dry
         // three-lane approach. Seat constrained images before a wider
         // neighbour can consume their only landing. All distances still
@@ -435,6 +495,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         for (auto i : sites) {
             const auto& s=choices[i];
             Group group;
+            group.alternative=s.elevated;
             std::vector<bool> reversed;
             int placed=0;
             for (;placed<action.order;++placed) {
@@ -457,7 +518,13 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                     return std::tuple{std::pair{lower,axisOffset[j]},std::max(over,worst),error,travel,pressure[j],-t.slack,t.length,j};
                 };
                 auto j=i;
-                if (pair!=edge) {
+                if (k && !opposite.empty() && distance(a,s.b)>1) {
+                    const auto it=opposite.find({b,a});
+                    if (it==opposite.end() || it->second<=i) break;
+                    j=it->second;
+                    if (choices[j].to!=u || s.elevated!=choices[j].elevated || overlap(i,j)) break;
+                    group.alternative=true;
+                } else if (pair!=edge) {
                     auto candidates=list->second;
                     std::ranges::sort(candidates,{},rank);
                     const auto found=std::ranges::find_if(candidates,[&](auto index) {
@@ -468,7 +535,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                 }
                 const auto fit=rank(j);
                 const auto& t=choices[j];
-                if (k && pair==edge) {
+                if (k && pair==edge && i==j) {
                     // One straight deck counts once only when its two
                     // landings exchange. A half-cell centre can put the
                     // transverse axis exactly between two grid lines.
@@ -485,11 +552,12 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                 }
                 reversed.push_back(u!=t.from);
                 group.sites.push_back(j);
+                group.highway&=t.highway;
                 group.error=std::max(group.error,std::get<2>(fit));
                 group.pressure=std::max(group.pressure,pressure[j]);
                 group.slack=std::min(group.slack,t.slack);
                 group.length=std::max(group.length,t.length);
-                if (peer.Leg(t.from,t.to)) group.drift=std::max(group.drift,axisOffset[j]);
+                if (peer.Leg(t.from,t.to) || roadHub(t)) group.drift=std::max(group.drift,axisOffset[j]);
                 else if (!plan.approaches.empty()) {
                     int drift=map.Extent();
                     for (const auto& original : plan.approaches)
@@ -509,8 +577,12 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         const bool between=(s.from-1)/members!=(s.to-1)/members;
         const int worst=std::max({g.travel.first,g.travel.second,g.error});
         const bool leg=peer.Leg(s.from,s.to);
-        return std::tuple{!leg,between,Overrun(g.length,survey),leg ? g.drift : 0,
-            worst,g.travel,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
+        // A spare opening can move far along its own coast. Use the
+        // same short-span and clear-arm cost as the physical survey
+        // before measuring drift from any of the geometric openings.
+        const int approach=plan.ExtraIslandDecks(map) && !survey ? g.length+4*std::max(0,-g.slack) : 0;
+        return std::tuple{!leg,between,Overrun(g.length,survey),(leg || roadHub(s)) ? g.drift : approach,
+            worst,g.travel,!g.highway,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
     });
     // Darts on the same island form a cyclic word in actual rim
     // order. A rotation preserves the word. A reflection reverses it.
@@ -538,7 +610,8 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             if (list.size()!=next.size()) return false;
             const int n=int(list.size()),dir=action.Reflection() ? -1 : 1;
             const int first=peer(list[0].second,1);
-            // The forest (or one simple ring) has no parallel edges.
+            // Repeated neighbours on a two-island strait have the
+            // same label. Physical mouth order is bound by PassageOrder.
             int pivot=0;
             while (pivot<n && next[pivot].second!=first) ++pivot;
             if (pivot==n) return false;
@@ -550,6 +623,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
     std::iota(parent.begin(),parent.end(),0);
     std::vector<std::vector<std::size_t>> selected;
     for (const auto& group : groups) {
+        if (group.alternative) continue;
         auto trial=parent;
         const auto root=[&](int id){while (trial[id]!=id) id=trial[id]; return id;};
         bool allowed=true;
@@ -560,7 +634,10 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
             // Keep that last crossing with its partners as one unit.
             const bool closing=ring && i==group.sites.back();
             if ((a==b && !closing) || std::ranges::any_of(selected,[&](const auto& prior) {
-                return std::ranges::any_of(prior,[&](auto j){return overlap(i,j);});
+                return std::ranges::any_of(prior,[&](auto j){
+                    const auto& t=choices[j];
+                    return (ring && key(s.from,s.to)==key(t.from,t.to)) || overlap(i,j);
+                });
             })) { allowed=false; break; }
             trial[a]=b;
         }
@@ -576,12 +653,73 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         auto r=id;
         while (parent[r]!=r) r=parent[r];
         const auto [it,added]=roots.try_emplace(coasts[id-1].link,r);
-        if (!added && it->second!=r) {
+        if (!added && it->second!=r && !existingDecks) {
             const auto p=plan.primary[id-1].center;
             throw std::runtime_error("no complete group of corresponding "+
                 std::string(plan.approaches.empty() ? "bank approaches" : "bridge sites")+
                 " for island "+std::to_string(id)+" at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
         }
+    }
+    if (!extras || selected.empty() || Overrun(choices[selected.front().front()].length,survey)) return selected;
+
+    // Add a route only after the required component is complete. Compare
+    // journeys between corresponding player targets, allowing a different
+    // crossing for each pair. At confirmation the lane costs come from
+    // the LocalSize walk graph. Never extend a cape or add a relay just
+    // for a shortcut. Actual detour savings are checked on the full graph.
+    const auto trip=[&](std::size_t i,std::size_t a,std::size_t b) {
+        const auto reverse=choices[i].from!=1;
+        return choices[i].length+shortest(routes[i][reverse][a],routes[i][!reverse][b]);
+    };
+    auto chosen=selected.front();
+    const auto& home=routes[chosen.front()];
+    const auto reverse=choices[chosen.front()].from!=1;
+    while (int(chosen.size())<=extras) {
+        using Rank=std::tuple<int,int,int,int,int>;
+        std::vector<std::pair<Rank,const Group*>> offers;
+        for (const auto& group : groups) {
+            if (chosen.size()+group.sites.size()>std::size_t(extras+1) || Overrun(group.length,survey)) continue;
+            if (survey && std::ranges::any_of(group.sites,[&](auto i) {
+                return choices[i].shortfall!=std::array<int,2>{};
+            })) continue;
+            int gap=map.Extent();
+            auto combined=chosen;
+            for (auto i : group.sites) {
+                const auto& s=choices[i];
+                for (auto j : combined) {
+                    const auto& t=choices[j];
+                    gap=std::min(gap,BankApproach::Separation(s.a,s.b,t.a,t.b));
+                }
+                combined.push_back(i);
+            }
+            if (gap<=BankApproach::SameReachSpacing) continue;
+            int saved=0;
+            for (std::size_t a=0;a<home[reverse].size();++a) for (std::size_t b=0;b<home[!reverse].size();++b) {
+                const auto cost=[&](auto i){return trip(i,a,b);};
+                const int before=cost(*std::ranges::min_element(chosen,{},cost));
+                const int after=cost(*std::ranges::min_element(group.sites,{},cost));
+                saved+=std::max(0,before-after);
+            }
+            // Compare average journey improvement against the length
+            // and the cost of a blocked approach. A remote long deck
+            // should not win just by being a few cells farther away.
+            const int trips=int(home[0].size()*home[1].size());
+            const int cost=group.length+4*std::max(0,-group.slack);
+            offers.emplace_back(Rank{saved-trips*cost,int(choices[group.sites.front()].elevated),gap,group.slack,-group.length},&group);
+        }
+        std::ranges::stable_sort(offers,std::greater<>{},[](const auto& offer){return offer.first;});
+        const auto best=std::ranges::find_if(offers,[&](const auto& offer) {
+            const auto& sites=offer.second->sites;
+            if (std::ranges::any_of(sites,[&](auto i) {
+                return std::ranges::any_of(chosen,[&](auto j){return overlap(i,j);});
+            })) return false;
+            auto combined=chosen;
+            combined.insert(combined.end(),sites.begin(),sites.end());
+            return ordered(combined) && (!connects || connects(combined));
+        });
+        if (best==offers.end()) break;
+        selected.push_back(best->second->sites);
+        chosen.insert(chosen.end(),selected.back().begin(),selected.back().end());
     }
     return selected;
 }
@@ -747,11 +885,33 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
     std::vector<Point> fixed;
     constexpr int apron=BankApproach::Apron;
     constexpr int shoulder=BankApproach::HalfWidth;
+    // A close pair of opposite capes can leave the native two- or
+    // three-cell throat with at most one shoulder of growth per bank.
+    // Keep a separate full-width crossing and the same rounded aprons.
+    // The later shallow survey still has to bind all four bank ports.
+    const auto narrow=std::ranges::min_element(plan.approaches,{},&BankApproach::length);
+    const bool strait=plan.ExtraIslandDecks(map) && plan.approaches.size()>1 &&
+        map.symmetry.Reflection() && plan.regions.size()==1 && plan.regions.front().course.empty() &&
+        !narrow->highway && narrow->slack==shoulder && narrow->length<=4+2*shoulder;
     for (auto& axis : plan.approaches) {
-        if (axis.length<=SingleWaterGap) continue;
         // Allow one shoulder at each end for the difference between a
         // nominal endpoint and the final three parallel native banks.
-        const int need=axis.length-(SingleWaterGap-2*shoulder);
+        const int need=axis.length>SingleWaterGap ? axis.length-(SingleWaterGap-2*shoulder) : 0;
+        int left=need/2,right=need-left;
+        if (strait && &axis==&*narrow && axis.length>4)
+            left=right=(axis.length-3)/2;
+        // An arterial may be one or two dry rows short at a tip even
+        // when the bridge itself is short enough. Move the mouth into
+        // the channel only where both shore clearances will remain.
+        if (axis.shortfall[0] || axis.shortfall[1]) {
+            const int a=std::max(left,axis.shortfall[0]),b=std::max(right,axis.shortfall[1]);
+            if (axis.length-a-b>2*ShoreClearance) {
+                left=a;
+                right=b;
+                axis.highway=true;
+            }
+        }
+        if (!left && !right) continue;
         const Point u=axis.a.x==axis.b.x ? Point{0,1} : Point{1,0};
         const Point v{u.y,u.x};
         const auto nose=[&](int id,Point& tip,int shift) {
@@ -765,12 +925,13 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
                 else for (int lane=-width;lane<=width;++lane) rows.push_back({p.y+lane,p.x,p.x+1});
             }
             tip=tip+Point{u.x*shift,u.y*shift};
-            for (int j=0;j<=apron;++j) for (int lane=-1;lane<=1;++lane)
+            const int lead=axis.highway ? BankApproach::ArmRows+BankApproach::Setback : apron;
+            for (int j=0;j<=lead;++j) for (int lane=-1;lane<=1;++lane)
                 fixed.push_back(tip+Point{v.x*lane-u.x*sign*j,v.y*lane-u.y*sign*j});
         };
-        nose(axis.from,axis.a,need/2);
-        nose(axis.to,axis.b,-(need-need/2));
-        axis.length-=need;
+        if (left) nose(axis.from,axis.a,left);
+        if (right) nose(axis.to,axis.b,-right);
+        axis.length-=left+right;
     }
     if (fixed.empty()) return false;
     auto& sea=plan.regions.front();
@@ -809,7 +970,7 @@ void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionVa
 // measured from the directed coast before relief or highways can consume
 // the last crossing. This reserves bridge geometry only. The final span
 // and any walking route are still selected against the actual banks.
-void WaterPlan::SurveyApproaches(const HeightField& map)
+void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankSurvey& trace)
 {
     if (!settlement.JoinsIslands()) return;
     const auto wet=DescribeWaterOwners(map,*this);
@@ -862,7 +1023,18 @@ void WaterPlan::SurveyApproaches(const HeightField& map)
                 if (id && id!=from && id!=to) { fits=false; break; }
             }
         }
-        if (fits) choices.push_back({a,b,from,to,gap.x+gap.y});
+        if (!fits) continue;
+        auto& site=choices.emplace_back(BankApproach{a,b,from,to,gap.x+gap.y});
+        if (map.symmetry.Enabled() && highways>=50) {
+            const int depth=BankApproach::DryDepth(highways);
+            for (int j=reach+1;j<=depth;++j) for (int lane=-1;lane<=1;++lane) {
+                if (source(span.At(-j,lane))!=from)
+                    site.shortfall[0]=std::max(site.shortfall[0],depth+1-j);
+                if (source(span.At(span.Length()+j,lane))!=to)
+                    site.shortfall[1]=std::max(site.shortfall[1],depth+1-j);
+            }
+            site.highway=!site.shortfall[0] && !site.shortfall[1];
+        }
     }
     const auto seat=[](const BankApproach& item,int offset=0){
         const bool across=item.a.y==item.b.y;
@@ -876,6 +1048,7 @@ void WaterPlan::SurveyApproaches(const HeightField& map)
     }
     std::ranges::sort(choices,{},[](const auto& item){return std::tuple{Overrun(item.length,true)+BankApproach::HalfWidth-item.slack,
         -item.slack,item.length,item.a};});
+    if (trace) trace(*this,choices);
     std::vector<LandingGroup> groups;
     if (map.symmetry.Enabled()) {
         groups=SelectIslandCrossings(map,*this,choices);

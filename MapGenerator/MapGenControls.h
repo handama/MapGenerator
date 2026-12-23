@@ -5,7 +5,7 @@
 
 namespace MapGenControls
 {
-    constexpr int DefaultStartingArea = 400;
+    constexpr int DefaultStartingArea = 800;
     constexpr int DefaultSurfaceDensity = 50;
     constexpr int DefaultWetness = 50;
     constexpr int DefaultTerrainWavePercent = 50;

@@ -39,7 +39,14 @@ struct BoundaryFrames {
 };
 using BoundaryFrameLookup=std::function<BoundaryFrameClaim(Point)>;
 using BoundaryWindowCommit=std::function<bool(const NativeBoundaryChain&)>;
-using BoundaryWindowSearch=std::function<bool(std::span<const BoundaryPlacement>,const BoundaryPlacement&,
+// A local exchange keeps both neighbours. Their run constraints still
+// apply to the first and last native pieces of the replacement.
+struct BoundaryWindow {
+    std::span<const BoundaryPlacement> course;
+    std::size_t first,past;
+    auto Withdrawn() const { return course.subspan(first,past-first); }
+};
+using BoundaryWindowSearch=std::function<bool(BoundaryWindow,const BoundaryPlacement&,
     const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,

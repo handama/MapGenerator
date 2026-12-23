@@ -3,7 +3,9 @@
 #include "CliffRules.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
+#include <optional>
 #include <span>
 
 namespace NewGenerator
@@ -33,6 +35,12 @@ struct CurveWave {
     std::vector<CurveWaveSample> samples;
     double areaBalance=0.;
     int targetAreaDelta=0;
+    // Optional edits spend signed area, not lateral distance. If earlier
+    // constraints put the guide outside its allowance, accept improvements.
+    std::optional<int> areaAllowance;
+    bool AllowsArea(int current2,int change2) const {
+        return !areaAllowance || std::abs(current2+change2)<=std::max(2*(*areaAllowance),std::abs(current2));
+    }
 
     double MultiplierAt(Point at) const;
     int RunWidth(Point at,std::uint32_t variation) const;

@@ -77,7 +77,7 @@ namespace MapGeneratorGui
         private Button _generate, _stop;
         private ProgressBar _progress;
         private Label _status;
-        private readonly Label[] _mapInfoLines = new Label[3];
+        private Label _mapInfo;
         private ListView _list;
         private PictureBox _preview;
         private bool _fitted;
@@ -283,15 +283,7 @@ namespace MapGeneratorGui
                 _list.Columns[1].Text = L("状态", "State");
                 _list.Columns[2].Text = L("生成耗时", "Time");
                 _list.Columns[3].Text = L("结果", "Result");
-                // Re-apply the widths, and let the last column take exactly the
-                // remainder: writing a header text makes the control recompute
-                // its horizontal extent, and a total wider than the view would
-                // pop up a horizontal scroll bar that is not there at startup.
-                _list.Columns[0].Width = S(84);
-                _list.Columns[1].Width = S(72);
-                _list.Columns[2].Width = S(70);
-                _list.Columns[3].Width = Math.Max(S(60),
-                    _list.ClientSize.Width - S(84 + 72 + 70));
+                FitResultColumn();
             }
 
             SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立生成器", "New generator") });
@@ -487,7 +479,7 @@ namespace MapGeneratorGui
                 text.Append(", \"state\": ").Append(SelfTest.Quote(row.SubItems.Count > 1 ? row.SubItems[1].Text : ""));
                 text.Append(", \"seconds\": ").Append(SelfTest.Quote(row.SubItems.Count > 2 ? row.SubItems[2].Text : ""));
                 text.Append(", \"detail\": ").Append(SelfTest.Quote(row.SubItems.Count > 3 ? row.SubItems[3].Text : ""));
-                var mapInfo = string.Join("\n", Array.ConvertAll(_mapInfoLines, line => line.Text));
+                var mapInfo = _mapInfo.Text;
                 text.Append(", \"params\": ").Append(SelfTest.Quote(mapInfo));
                 var outcome = _outcomes[i];
                 passed &= outcome != null && outcome.Succeeded
@@ -535,8 +527,12 @@ namespace MapGeneratorGui
             var ok = _symmetry.Text == L("对称", "Symmetry")
                 && _symmetry.Width >= preferred.Width && _symmetry.Height >= preferred.Height
                 && _symmetry.Parent.ClientRectangle.Contains(_symmetry.Bounds)
+                && _land.Parent.ClientRectangle.Contains(_land.Bounds)
+                && _land.Height == _theater.Height && _land.Height == _generator.Height
                 && _generator.Parent.ClientRectangle.Contains(_generator.Bounds)
-                && !_symmetry.Bounds.IntersectsWith(_generator.Bounds)
+                && _symmetry.Parent == _land.Parent && !_symmetry.Bounds.IntersectsWith(_land.Bounds)
+                && _symmetry.PointToScreen(Point.Empty).X == _randomSize.PointToScreen(Point.Empty).X
+                && _mapInfo.PointToScreen(Point.Empty).X >= _list.PointToScreen(Point.Empty).X + _list.Width
                 && !_symmetry.Enabled && !_symmetry.Checked;
             _generator.SelectedIndex = 1;
             ok &= _symmetry.Enabled && SymmetryArgumentsMatch(false);
@@ -602,7 +598,7 @@ namespace MapGeneratorGui
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(S(540), S(470));
-            ClientSize = new Size(S(850), S(650));
+            ClientSize = new Size(S(1120), S(650));
 
             var root = new TableLayoutPanel
             {
@@ -623,7 +619,6 @@ namespace MapGeneratorGui
 
             RefreshGeneratorStatus();
             _generator.SelectedIndexChanged += (sender, e) => RefreshGeneratorStatus();
-            _symmetry.CheckedChanged += (sender, e) => RefreshGeneratorStatus();
             UpdateDensityModes();
             UpdateSeedMode();
             WatchSettingsChanges();
@@ -639,10 +634,6 @@ namespace MapGeneratorGui
             _generate.Enabled = File.Exists(cli);
             if (!_generate.Enabled)
                 SetStatus("找不到 " + Path.GetFileName(cli), Path.GetFileName(cli) + " not found");
-            else if (useNewGenerator && _symmetry.Checked)
-                SetStatus("双方随机镜像或中心对称，多方旋转对称", "Two sides use a random mirror or half-turn. More sides rotate.");
-            else if (useNewGenerator)
-                SetStatus("独立生成器 · 温和", "New generator · Temperate");
             else
                 SetStatus("就绪", "Ready");
         }
@@ -701,13 +692,14 @@ namespace MapGeneratorGui
 
             _generator = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Font, Width = S(133) };
             SetComboItems(_generator, new[] { L("经典生成器", "Classic"), L("独立生成器", "New generator") });
-            _symmetry = OptionCheckBox("对称", "Symmetry");
-            var generatorRow = OptionRow(_generator, _symmetry, _generator.Width + S(8), _symmetry.Width);
-            AddRow(table, "生成器", "Generator", generatorRow);
+            AddRow(table, "生成器", "Generator", _generator);
 
-            _land = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
+            // OptionRow measures the combo before it can inherit the form font.
+            _land = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Font, Width = S(133) };
             SetComboItems(_land, _english ? LandNamesEn : LandNames);
-            AddRow(table, "地形", "Terrain", _land);
+            _symmetry = OptionCheckBox("对称", "Symmetry");
+            var terrainRow = OptionRow(_land, _symmetry, S(SliderWidth + NumberWidth + 6), _symmetry.Width);
+            AddRow(table, "地形", "Terrain", terrainRow);
 
             _theater = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(133) };
             SetComboItems(_theater, _english ? TheaterNamesEn : TheaterNames);
@@ -775,7 +767,7 @@ namespace MapGeneratorGui
             for (var i = 0; i <= 8; ++i)
                 _players.Items.Add(i.ToString(CultureInfo.InvariantCulture));
             _players.SelectedIndex = 4;
-            _area = MakeNumber(36, 4000, 400, 56);
+            _area = MakeNumber(36, 4000, MapSettings.DefaultStartingArea, 56);
             var playersRow = new Panel { Size = new Size(S(ContentWidth), S(23)), Margin = Padding.Empty };
             _players.Location = new Point(0, 0);
             playersRow.Controls.Add(_players);
@@ -837,7 +829,7 @@ namespace MapGeneratorGui
             var leftOptionWidth = Math.Max(_renderSize.Width, Math.Max(_tech.Width, _emphasizeOre.Width)) + S(8);
             var rightOptionWidth = Math.Max(_allRandom.Width, Math.Max(_frameMode.Width, _markPlayers.Width));
             var settingsColumn = ((TableLayoutPanel)host).ColumnStyles[0];
-            var optionWidth = Math.Max(generatorRow.Width, leftOptionWidth + rightOptionWidth);
+            var optionWidth = Math.Max(terrainRow.Width, leftOptionWidth + rightOptionWidth);
             settingsColumn.Width = Math.Max(settingsColumn.Width, S(CaptionWidth + 8) + optionWidth +
                                                                   SystemInformation.VerticalScrollBarWidth);
             AddRow(table, "", "", OptionRow(_tech, _allRandom, leftOptionWidth, rightOptionWidth));
@@ -909,8 +901,7 @@ namespace MapGeneratorGui
             var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(2), S(6), S(6), 0) };
             ((TableLayoutPanel)host).Controls.Add(panel, 1, 0);
 
-            const int firstMapInfoRow = 4;
-            var previewRow = firstMapInfoRow + _mapInfoLines.Length;
+            const int previewRow = 4;
             var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = previewRow + 1 };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             // Absolute: the title row holds the combo box, and an auto-sized row
@@ -918,9 +909,7 @@ namespace MapGeneratorGui
             table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(34)));  // title
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // progress
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));        // status
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(92))); // batch list, fixed
-            for (var i = 0; i < _mapInfoLines.Length; ++i)
-                table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, S(112))); // batch list and selected map
             table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));    // preview, grows
             panel.Controls.Add(table);
 
@@ -1004,24 +993,26 @@ namespace MapGeneratorGui
             _list.Columns.Add("结果", S(148));
             _list.SelectedIndexChanged += OnSelectionChanged;
             _list.DoubleClick += OnOpenMap;
-            table.Controls.Add(_list, 0, 3);
-
-            for (var i = 0; i < _mapInfoLines.Length; ++i)
+            var batch = new TableLayoutPanel
             {
-                var line = new Label
-                {
-                    // Allow a long translated line to wrap on narrow windows.
-                    // The percent-width column supplies the wrapping width.
-                    AutoSize = true,
-                    MinimumSize = new Size(0, S(18)),
-                    Dock = DockStyle.Fill,
-                    Margin = Padding.Empty,
-                    TextAlign = ContentAlignment.MiddleLeft
-                };
-                _mapInfoLines[i] = line;
-                table.Controls.Add(line, 0, firstMapInfoRow + i);
-            }
+                Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1
+            };
+            batch.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+            batch.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
+            batch.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            batch.Controls.Add(_list, 0, 0);
+            _list.ClientSizeChanged += (sender, e) => FitResultColumn();
 
+            var infoPanel = new Panel
+            {
+                Dock = DockStyle.Fill, AutoScroll = true, Margin = new Padding(S(8), 0, 0, S(2))
+            };
+            _mapInfo = new Label { AutoSize = true, Margin = Padding.Empty };
+            infoPanel.Controls.Add(_mapInfo);
+            infoPanel.ClientSizeChanged += (sender, e) =>
+                _mapInfo.MaximumSize = new Size(Math.Max(1, infoPanel.Width - SystemInformation.VerticalScrollBarWidth), 0);
+            batch.Controls.Add(infoPanel, 1, 0);
+            table.Controls.Add(batch, 0, 3);
             _preview = new PictureBox
             {
                 Dock = DockStyle.Fill,
@@ -1031,6 +1022,12 @@ namespace MapGeneratorGui
                 Margin = new Padding(0, S(2), 0, S(6))
             };
             table.Controls.Add(_preview, 0, previewRow);
+        }
+
+        private void FitResultColumn()
+        {
+            _list.Columns[3].Width = Math.Max(S(60), _list.ClientSize.Width
+                - _list.Columns[0].Width - _list.Columns[1].Width - _list.Columns[2].Width);
         }
 
         private void AddSpanRow(TableLayoutPanel table, Control content)
@@ -1573,17 +1570,6 @@ namespace MapGeneratorGui
                 if (otherWarnings > 0)
                     result.Text += L(" · 其他地形警告 ", " · other terrain warnings ") + otherWarnings;
             }
-            if (outcome.Succeeded && outcome.Settings != null && outcome.Settings.UseNewGenerator
-                && outcome.Settings.Symmetry && outcome.SymmetryTransform.Length > 0)
-            {
-                var mode = outcome.SymmetryTransform;
-                var symmetry = mode == "rotate" ? outcome.SymmetryOrder + L(" 方旋转对称", "-fold rotation")
-                    : mode == "center" ? L("中心对称", "Half-turn")
-                    : mode.StartsWith("mirror-", StringComparison.Ordinal) ? L("轴对称", "Mirror")
-                    : L("对称", "Symmetry");
-                result.Text += " · " + symmetry;
-                item.ToolTipText = item.ToolTipText.Length == 0 ? symmetry : symmetry + "\n" + item.ToolTipText;
-            }
             item.ForeColor = outcome.Succeeded
                 ? (fallback.Length > 0 || terrainWarnings > 0 ? Color.SaddleBrown : Color.ForestGreen)
                 : stopped ? SystemColors.GrayText : Color.Firebrick;
@@ -1701,14 +1687,13 @@ namespace MapGeneratorGui
             };
         }
 
-        /// <summary>Three short lines of the values a map was generated with.</summary>
+        /// <summary>Let the available panel width determine where parameters wrap.</summary>
         private void UpdateMapInfo(MapOutcome outcome)
         {
             var settings = outcome?.Settings;
             if (settings == null)
             {
-                foreach (var line in _mapInfoLines)
-                    line.Text = "";
+                _mapInfo.Text = "";
                 return;
             }
             var dimensions = settings.RandomSize ? L("随机尺寸", "Random size") : settings.Width + "×" + settings.Height;
@@ -1730,23 +1715,35 @@ namespace MapGeneratorGui
             var theater = (_english ? TheaterNamesEn : TheaterNames)[Math.Max(0, Array.IndexOf(TheaterValues, theaterId))];
             var timeOfDay = string.IsNullOrEmpty(outcome.TimeOfDay) ? settings.TimeOfDay : outcome.TimeOfDay;
             var lighting = (_english ? LightingNamesEn : LightingNames)[Math.Max(0, Array.IndexOf(LightingValues, timeOfDay))];
-            _mapInfoLines[0].Text = L("种子 ", "Seed ") + outcome.Seed + " · "
+            var identity = L("种子 ", "Seed ") + outcome.Seed + " · "
                 + theater + " " + land + " " + dimensions
                 + " · " + lighting
                 + " · " + settings.Players + L(" 人", " players")
                 + L(" · 出生区 ", " · start area ") + settings.StartingArea;
-            _mapInfoLines[1].Text = L("矿物 ", "Ore ") + settings.Ore
+            if (outcome.Succeeded && settings.UseNewGenerator && settings.Symmetry
+                && outcome.SymmetryTransform.Length > 0)
+            {
+                var mode = outcome.SymmetryTransform;
+                var symmetry = mode == "rotate" ? outcome.SymmetryOrder + L(" 方旋转对称", "-fold rotation")
+                    : mode == "center" ? L("中心对称", "Half-turn")
+                    : mode.StartsWith("mirror-", StringComparison.Ordinal) ? L("轴对称", "Mirror")
+                    : L("对称", "Symmetry");
+                identity += " · " + symmetry;
+            }
+            var resources = L("矿物 ", "Ore ") + settings.Ore
                 + L(" · 斜坡 ", " · slopes ") + settings.Slopes
                 + L(" · 植被 ", " · vegetation ") + settings.Vegetation
                 + L(" · 小路 ", " · roads ") + settings.Roads
                 + L(" · 水 ", " · water ") + settings.Water
                 + L(" · 科技 ", " · tech ") + (settings.Tech ? L("是", "yes") : L("否", "no"));
-            _mapInfoLines[2].Text = L("公路 ", "Highways ") + settings.Highways
+            var terrain = L("公路 ", "Highways ") + settings.Highways
                 + L(" · 悬崖 ", " · cliffs ") + settings.Cliffs
                 + L(" · 连通 ", " · connectivity ") + settings.Connectivity
                 + L(" · 装饰地表 ", " · surface cover ") + settings.SurfaceDensity
                 + L(" · 湿润度 ", " · wetness ") + settings.Wetness
                 + L(" · 地形波动 ", " · terrain wave ") + settings.TerrainWave;
+            ((Panel)_mapInfo.Parent).AutoScrollPosition = Point.Empty;
+            _mapInfo.Text = string.Join(" · ", identity, resources, terrain);
         }
 
         /// <summary>Short form of the failure for the state cell.</summary>

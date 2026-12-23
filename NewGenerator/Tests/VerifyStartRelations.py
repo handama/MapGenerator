@@ -152,7 +152,12 @@ def check_shared_ground(d, bases, flat, steps):
             i, z = parent, z-rise
     if not groups:
         return {}
-    floors = {(x, y): z for x, y, _, _, z, _ in footprint(d/'before-hills.state')}
+    # Main writes before-hills only when grading runs. Otherwise the
+    # last structural floor is the previous completed stage itself.
+    stages = {r['stage']: r['status'] for r in rows(d, 'pipeline')}
+    stage = ('before-hills' if 'grade-surface' in stages else
+             'landforms' if stages['decorate-landforms'] == 'done' else 'economy')
+    floors = {(x, y): z for x, y, _, _, z, _ in footprint(d/(stage+'.state'))}
     cuts = {}
     for level in sorted({z for _, z in groups}):
         # A native deck can stand above the floor below it.
@@ -229,7 +234,7 @@ def check_starts(d, bases, connected, joined=False):
         if split:
             permitted = a['island'] == b['island'] or rate >= 80 or (rate > 50 and bool(same_team))
             require(reach == permitted, f'island route {i}-{j} at {rate}, expected {permitted}, got {reach}')
-        if joined or (not old and rate > 50 and (same_team or (not coasts and wet))):
+        if joined or (not old and ((rate > 50 and same_team) or (rate >= 50 and not split))):
             require(reach, f'missing required player route {i}-{j} at {rate}')
 
 
@@ -279,6 +284,16 @@ def check_exits(d, ini, artifact):
     spans = {r['node']:r for r in rows(d,'confirmed-ground-bridges')}
     targets = {r['node'] for r in rows(d,'confirmed-repair-ends')}
     gap_records = {r['node']:r for r in rows(d,'bridge-damage') if r['condition']=='exit-break'}
+    if (d/'exit-bridge-wear.tsv').exists():
+        draws = rows(d,'exit-bridge-wear')
+        require(len(draws) == len({r['node'] for r in draws}), 'duplicate exit wear draw')
+        for draw in draws:
+            choices, roll = int(draw['tips']), int(draw['draw'])
+            require((choices > 0 and roll in (0,1,2,3)) or (choices == 0 and roll == -1),
+                    f'wrong exit wear domain {draw}')
+            require((draw['node'] in gap_records) == (roll > 0) == bool(int(draw['broken'])),
+                    f'inconsistent exit break decision {draw}')
+        require(set(gap_records) <= {r['node'] for r in draws}, 'undrawn exit break')
     if not gap_records:
         return
     deck = read_layers(d,'bridge-condition')
@@ -347,6 +362,103 @@ def verify_banks(d, artifact, labels, bases):
     return len(banks)
 
 
+def check_terrace_circuits(d, flat, slopes, steps):
+    """A route up another cliff cannot complete a shelf's circuit."""
+    if not (d/'terrace-circuits.tsv').is_file():
+        return
+    from VerifyWater import footprint
+    meta, = rows(d, 'symmetry')
+    cx, cy = int(meta['center2x'])//2, int(meta['center2y'])//2
+    state = next(d/(stage+'.state') for stage in ('before-hills', 'landforms', 'economy')
+                 if (d/(stage+'.state')).exists())
+    floor = {(x,y): z for x,y,_,_,z,slope in footprint(state) if not slope}
+    wanted = {int(r['level']) for r in rows(d, 'terrace-circuits') if r['closed'] == '1'}
+    require(wanted == set(range(4, int(rows(d, 'starting-areas')[0]['level']), 4)),
+            'missing inter-cliff ledge')
+    # Unwrap the polar angle via crossings of the vertical ray. This
+    # reads the final YRM graph, including vegetation and cliff backs.
+    seen = {}
+    for src in flat.keys() | slopes.keys():
+        level = floor.get(src)
+        if level not in wanted or src in seen:
+            continue
+        seen[src] = 0
+        todo = [src]
+        for p in todo:
+            for q in steps(p):
+                if floor.get(q) != level:
+                    continue
+                x,y = p[0]-cx,p[1]-cy
+                u,v = q[0]-cx,q[1]-cy
+                cross = x*v-y*u
+                turn = seen[p]+int(x <= 0 < u and cross < 0)-int(u <= 0 < x and cross > 0)
+                if q not in seen:
+                    seen[q] = turn
+                    todo.append(q)
+                elif seen[q] != turn:
+                    wanted.discard(level)
+    require(not wanted, f'{d}: interrupted terrace circuits at {sorted(wanted)}')
+
+
+def check_stream_neighbours(d, bases, steps, repaired):
+    """A route through a third bank must not mask a missing local crossing."""
+    if not (d/'composition.tsv').exists():
+        return
+    recipe, = rows(d, 'composition')
+    stride = int(recipe.get('stream-stride', 1))
+    if recipe['water'] != 'watershed' or stride <= 1:
+        return
+    banks = {int(p['place']): p for p in rows(d, 'regional-places') if p['kind'] == 'bank'}
+    next_bank = {i: int(b['next']) for i, b in banks.items()}
+    require(len(banks) >= 2*stride and len(banks) % stride == 0 and set(next_bank.values()) == set(banks),
+            f'invalid stream bank orbit {next_bank}')
+    centres = {i: point(b) for i, b in banks.items()}
+    homes = {int(b['player']): point(b) for b in bases}
+    seats = {int(s['player']): int(s['place']) for s in rows(d, 'regional-seats')}
+    require(set(seats) == set(homes) and set(seats.values()) == set(banks), 'missing river bank homes')
+    # Use planned centres so shifting a waypoint never shifts the separator.
+    # Boundary ties belong to both banks. This partition is diagnostic only.
+    owners = {}
+    def districts(p):
+        if p not in owners:
+            x, y = p
+            dist = {i: (x-a)**2 + (y-b)**2 for i, (a,b) in centres.items()}
+            best = min(dist.values())
+            owners[p] = {i for i, r in dist.items() if r == best}
+        return owners[p]
+
+    links = {}
+    for i, bank in seats.items():
+        peer = next_bank[bank]
+        allowed = {bank, peer}
+        queue = [homes[i]]
+        distances = {homes[i]: 0}
+        for p in queue:
+            for q in steps(p):
+                if q not in distances and not allowed.isdisjoint(districts(q)):
+                    distances[q] = distances[p]+1
+                    queue.append(q)
+        for j in seats:
+            if seats[j] == peer:
+                links[i,j] = distances.get(homes[j])
+    # Derive the corresponding player from the bank orbit, including
+    # the seat's position within a team. Bank IDs need not be consecutive.
+    groups = {bank: sorted(i for i in seats if seats[i] == bank) for bank in banks}
+    rotations = {}
+    for bank, players in groups.items():
+        peer = bank
+        for _ in range(stride):
+            peer = next_bank[peer]
+        require(len(players) == len(groups[peer]), f'changed team size at {bank} -> {peer}')
+        rotations.update(zip(players, groups[peer]))
+    for (i,j), length in links.items():
+        rotated = rotations[i], rotations[j]
+        require(rotated in links and (length is None) == (links[rotated] is None),
+                f'{d.parent.name} repair={repaired} unequal local routes {i,j} at {homes[i],homes[j]} '
+                f'and {rotated}: {links}')
+    print(f'BANKS {d.parent.name} repair={repaired} stride={stride} local walks {links}', flush=True)
+
+
 def verify(d, artifact, ini, tiles):
     from VerifyWater import native_water_frames, published_walk_graph, walk_components
     from VerifyFinishing import structural_overlays, read_layers
@@ -370,14 +482,18 @@ def verify(d, artifact, ini, tiles):
         labels = walk_components(flat,edges,slopes)[0]
         ids = [labels[point(b)] for b in bases]
         check_starts(d,bases,lambda i,j: ids[i]==ids[j])
-        if not repaired and rate and rate > 50:
+        check_stream_neighbours(d, bases, edges, repaired)
+        if not repaired and bases:
+            check_terrace_circuits(d, flat, slopes, edges)
+        if not repaired and rate is not None and rate >= 50:
             cuts = check_shared_ground(d, bases, flat, edges)
             if cuts:
                 print(f'CUTS {d.parent.name} players by lowest retained structural floor {cuts}')
-        if not rows(d,'primary-islands') and (d/'paved-water.tsv').exists() and rate and rate>50:
+        if not rows(d,'primary-islands') and (d/'paved-water.tsv').exists() and rate is not None and rate >= 50:
             verify_banks(d,artifact,labels,bases)
         result.append(ids)
     print(f'PASS {d.parent.name} connectivity={rate}, start components before/after repairs {result}',flush=True)
+    return result
 
 
 if __name__=='__main__':

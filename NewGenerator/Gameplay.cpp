@@ -37,7 +37,7 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
     std::uint32_t random,const std::filesystem::path& directory)
     : domain(map),rules(art),fixed(locks),paving(terrain),bridges(links),hydrology(coast),space(service),
       cells(surface),walkable(access),seed(random),stages(directory),occupied(surface.size()),gradedFrames(surface.size()),
-      startingRoad(surface.size())
+      startSurface(surface.size())
 {
     objects.naval=coast.layout==WaterLayout::Archipelago || coast.layout==WaterLayout::TeamContinent;
     space.reserved.resize(cells.size());
@@ -48,25 +48,32 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
         const bool structure=MapGenBridgeTiles::HighDeckObjectClearance(p.x,p.y,overlay) || fixed.clearLandings[i] ||
             fixed.boundaryFrames[i] || cells[i].overlay!=255 ||
             (!fixed.overhead.empty() && fixed.overhead[i]) ||
-            (!fixed.viewCeiling.empty() && (fixed.viewCeiling[i].visible || fixed.viewCeiling[i].cliffBack)) ||
             (!fixed.excludesApron.empty() && fixed.excludesApron[i]==TerrainDraft::ApronConflict::Attached);
-        occupied[i]=structure || space.reserved[i] || fixed.keyFrames[i];
+        // A height ceiling protects the view of the deck. It prevents
+        // subsequent scenery and grading, but is not a physical obstacle
+        // on an already level, visible and buildable street or clear cell.
+        const bool view=!fixed.viewCeiling.empty() && (fixed.viewCeiling[i].visible || fixed.viewCeiling[i].cliffBack);
+        occupied[i]=structure || space.reserved[i] || fixed.keyFrames[i] || view;
         // Bridge service inherits the road node stamps as reservations.
         // Keep them for scenery, but a level street junction is usable
         // ground in a starting plot. Physical approaches still take priority.
-        if (!structure && (!space.reserved[i] || fixed.keyFrames[i]) && !cells[i].slope)
-            startingRoad[i]=rules.BuildableRoad(cells[i].tile,cells[i].subTile);
+        if (structure || cells[i].slope || (space.reserved[i] && !fixed.keyFrames[i])) return;
+        if (!cells[i].tile && !fixed.keyFrames[i]) startSurface[i]=StartSurface::Flat;
+        else if (rules.BuildableRoad(cells[i].tile,cells[i].subTile)) startSurface[i]=StartSurface::Road;
     });
     // Unpainted corners of the native bank still need the same
     // clearance as a painted beach. Leave the visible shore art
     // eligible for scenery under the normal material rules.
     std::vector<bool> apron(cells.size());
     ReserveNativeAprons(domain,rules,paving,cells,apron);
-    for (std::size_t i=0;i<cells.size();++i) if (apron[i] && !cells[i].tile) occupied[i]=true;
+    for (std::size_t i=0;i<cells.size();++i) if (apron[i] && !cells[i].tile) {
+        occupied[i]=true;
+        startSurface[i]=StartSurface::Excluded;
+    }
     const auto hold=[&](Point p) {
         if (domain.Contains(p)) {
             occupied[domain.Index(p)]=true;
-            startingRoad[domain.Index(p)]=false;
+            startSurface[domain.Index(p)]=StartSurface::Excluded;
         }
     };
     for (const auto& ramp : paving.ramps) {

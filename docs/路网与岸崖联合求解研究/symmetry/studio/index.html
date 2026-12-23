@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自由构图 · 场地规划实验室</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeeee6;color:#183138;font:14px/1.55 "Microsoft YaHei","PingFang SC",sans-serif}button,input,select{font:inherit;color:inherit}
+main{max-width:1280px;margin:auto;padding:0 24px 14px}header,nav,.row,footer,.keys,summary,.top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:17px 0 14px;gap:18px}h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:1px}h1 small{display:inline-block;color:#177061;font:600 14px Consolas;letter-spacing:1px;border-right:1px solid #b3bdb5;padding:4px 11px 4px 0;margin-right:12px;vertical-align:3px}
+nav{gap:3px}a{color:#236759;text-decoration:none}a:hover{text-decoration:underline}button,select,input[type="number"]{background:#fffef9;cursor:pointer;border-radius:5px;border:1px solid #ccd3cc;min-height:32px;padding:4px 10px}
+button:hover,select:hover{border-color:#3e8a79}button:disabled{opacity:.45;cursor:default}
+button.on,.main{background:#105f55;color:white;border-color:#105f55}nav button{background:none;border:none}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #d77e2b}
+.push{margin-left:auto}.main:hover{background:#164f47}input[type="number"]{font:16px Consolas;width:99px;cursor:text}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 352px;gap:14px;align-items:start}
+.card,article{background:#fffef9;border:1px solid #dfe2d9;border-radius:9px}
+.view{background:#152e36;color:#eaf3e9;padding:12px 16px 13px;border-color:#142f37;min-width:0}
+.top{justify-content:space-between;margin:0 0 10px;font-size:13px;color:#d6e3df}
+.top strong{color:white;font-size:16px;letter-spacing:.6px}
+.top button{background:transparent;color:#d8e3df;border:1px solid #476266;font-size:13px;min-height:28px;padding:2px 9px}
+.top button.on{background:#dde9dd;color:#183f3e}
+#drawing{position:relative;width:min(100%,max(512px,calc(100vh - 218px)));margin:auto}
+canvas{display:block;width:100%;aspect-ratio:1}#map{cursor:crosshair}#tip{position:absolute;pointer-events:none;background:#102f36ee;color:white;font-size:13px;border-radius:5px;padding:5px 9px;box-shadow:0 3px 9px #0002;white-space:nowrap;z-index:3}
+.keys{margin:9px 0 0;gap:6px 15px;font-size:12px;justify-content:center;color:#e7efec}.keys i{width:12px;height:12px;vertical-align:-1px;display:inline-block;border:1px solid #ffffff30;margin-right:5px}
+.view label,.checks label{cursor:pointer}input[type=checkbox]{accent-color:#2b9680;vertical-align:-2px}.checks{justify-content:center;gap:5px 14px;margin-top:8px;font-size:13px}
+aside{padding:0 16px}aside section{padding:13px 0;border-bottom:1px solid #e1e3da}aside section:last-child{border:none}
+h2{font-size:16px;font-weight:700;margin-bottom:9px}h2 em{font:600 13px Consolas;margin-right:9px;color:#187266}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:9px 10px}aside select{width:100%;padding:4px 6px;margin-top:3px}aside label,.muted{font-size:13px;color:#50676b}aside select{color:#18353a;font-size:14px}
+.switch{display:flex;gap:5px}.switch button{flex:1;padding:4px 6px}
+#desc,#help,#evidence{font-size:13px;line-height:1.65;color:#50676b;margin-top:8px}#focus{display:flex;gap:8px;align-items:center;margin-bottom:9px}#focus select{font-size:13px;width:auto;margin:0;flex:1}
+#gateList{display:grid;gap:4px;margin-top:8px}#gateList div{display:flex;gap:6px;align-items:center}#gateList span{font-size:13px;flex:1}
+#gateList button{font-size:12px;min-height:25px;padding:2px 8px}#gateList button.shut{color:#a04930;background:#fcf2e7;border-color:#d89574}
+#metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}#metrics div{background:#f2f3eb;padding:6px 9px;border-radius:5px;font-size:12px;color:#586969}#metrics b{display:block;font:600 21px/1.4 Consolas;color:#163e3d}
+#status{font-size:13px;color:#116b5b}#status.warn,#error{color:#9a3d20}
+#error{padding:12px;background:#fff2df;margin-bottom:10px;border-radius:6px}
+footer{font-size:12px;padding:11px 0 0;color:#5a706d}
+#gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}article{padding:12px}article canvas{margin:9px 0;cursor:pointer}article h3{font-size:16px}
+article p{color:#506766;font-size:13px}article.focus{border-color:#197469;box-shadow:0 0 0 1px #197469}#compareHead{padding:0 0 11px}#compareHead strong{font-size:16px}
+#intro{padding:12px 0;color:#455d60}
+[hidden]{display:none!important}
+@media(max-width:970px){.grid{grid-template-columns:minmax(0,1fr) 305px}main{padding:0 10px 14px}.view{padding:10px}#gallery{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){.grid,#gallery{grid-template-columns:1fr}header{gap:8px}.push{margin-left:0}h1{font-size:20px}.top{gap:6px}.view{padding:9px}}
+
+#map{width:100%}.filter{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:6px 14px}
+.filter select{margin:0}a.pill{border:1px solid #a9bebb;border-radius:6px;padding:5px 10px}
+#gallery article{cursor:pointer}#gallery article:hover{border-color:#568d79}
+#compareHead{justify-content:space-between}.summary{font-size:13px;line-height:1.8;margin:8px 0;color:#335957}
+#pairs{margin-bottom:12px}.row select{flex:1;width:100px}#details{line-height:1.8;font-size:13px}
+#readout{background:#29434a;padding:6px 10px;min-height:31px;color:#dbe9dc;margin-top:8px;font-size:13px}
+#role{min-height:38px}#more{font-size:13px}label[for="num"]{color:#607872}
+#actions{gap:6px}#actions button{flex:1;padding:4px 6px}
+article h3{font-size:15px}#warning{color:#975121}
+#seed{width:142px}#audit{font-variant-numeric:tabular-nums}#details{margin-bottom:3px}
+@media(min-width:761px){#gallery.plans{grid-template-columns:repeat(2,minmax(0,1fr));max-width:1060px;margin:auto}}
+#gallery.plans h3{font-size:17px}#distribution{color:#195e54;margin:6px 0}#access{font-size:13px;margin-top:5px}
+#ledger{font-size:13px;margin:6px 0 10px}#ledger summary{cursor:pointer;color:#176558}
+#ledger summary:before{content:'＋'}#ledger[open] summary:before{content:'－'}
+#ledger table{width:100%;text-align:right;border-collapse:collapse;margin:5px 0;font-variant-numeric:tabular-nums}
+#ledger td,#ledger th{border-bottom:1px solid #dfe2d9;padding:3px}#ledger th{font-weight:500;color:#50676b}
+#gallery.showcase{display:block}
+.island-set{background:#fafaf5;border:1px solid #d2d9cc;border-radius:12px;padding:16px 18px 18px;margin-bottom:18px}
+.island-set header{padding:0 0 12px;display:flex;align-items:baseline;gap:12px}
+.island-set h2{font-size:21px;margin:0}.island-set header span{font-size:14px;color:#4d6964}
+.island-set header b{color:#1e7567;font:600 17px Consolas}
+.island-set>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.island-set article{padding:0;background:transparent;border:none}
+.island-set article h3{font-size:17px;margin:10px 0 4px}
+.island-set article canvas{margin:0;border-radius:4px}
+.island-set article:hover h3{color:#137364;text-decoration:underline}
+.island-set footer{padding:12px 0 0;margin-top:12px;border-top:1px solid #d6ded3;font-size:13px;gap:15px}
+.island-set footer i{display:inline-block;width:11px;height:11px;margin-right:5px}
+.showcase article p{font-size:13px}.showcase article small{font-size:12px;color:#58746e}
+@media(max-width:760px){.island-set>div{grid-template-columns:1fr}}
+</style>
+<main>
+<header><h1><small>45</small>自由构图</h1>
+<a href="structure48.html">四种场地关系 · 800 格 ↗</a>
+<a href="hydro49.html">汇水与过河 · 随机组合 ↗</a>
+<nav id="nav"><button class="on" id="desk">规划台</button><button id="grid">随机图册</button><button id="edit">同种变体</button><button id="ore">矿区对照</button><button id="island">岛屿选集</button><a class="pill" href="passages.html">入口实验 ↗</a></nav>
+<div class="row push"><label for="seed">种子</label><input type="number" id="seed" min="0" value="13"><button id="go">应用</button><button class="main" id="new">换一张 ↻</button><button id="save">导出图</button></div></header>
+<div id="error" role="alert" hidden></div>
+<div id="editor" class="grid">
+<div class="card view">
+<div class="top"><strong id="title"></strong><div class="row" id="layers"><button>骨架</button><button>地形</button><button class="on">全图</button></div></div>
+<div id="drawing"><canvas id="map" width="1206" height="1206"></canvas></div>
+<div id="legend" class="keys"></div><div class="row checks">
+<label><input type="checkbox" id="homes" checked>出生点</label><label><input type="checkbox" id="courts">留地</label><label><input type="checkbox" id="mine" checked>矿区</label><label><input type="checkbox" id="highways" checked>公路</label><label><input type="checkbox" id="short">最短路</label><label><input type="checkbox" id="via">经矿路线</label></div>
+<div id="readout">点击矿区选作目标，点击桥或坡口可以暂时关闭它。</div></div>
+<aside class="card">
+<section><h2><em>01</em>组合条件</h2>
+<div class="filter" id="opts"></div>
+<div class="row" style="margin-top:10px" id="actions"><button id="random" class="main">全随机</button><button id="hold">固定本组</button><button id="reset">撤销手选</button></div>
+<p class="muted" style="margin-top:7px">选“随机”会随种子重组。固定后换种子可以保留主要构图条件。</p></section>
+<section><h2><em>02</em>场地与连接</h2>
+<div id="role" class="summary"></div><p id="details"></p><p id="audit" class="muted"></p>
+<div id="pairs" class="row"><select id="a"></select>到<select id="b"></select></div>
+<p id="distribution"></p>
+<details id="ledger"><summary>逐家矿值与分配口径</summary>
+<table><thead><tr><th>玩家</th><th>家矿</th><th>外围</th><th>公共</th><th>家外倍数</th></tr></thead><tbody id="values"></tbody></table>
+<p class="muted">按相邻矿格密度估价，外围金矿按较近一方人数均分，公共富矿按全图人数均分。表中金额四舍五入，倍数用原值计算。</p></details>
+<div class="row"><label for="goal">目标</label><select id="goal"></select></div><p id="access"></p>
+<div class="row" style="margin:10px 0"><button id="restore">重开全部入口</button><button id="roadOff">关闭公路桥</button></div></section>
+<section><div class="row"><h2><em>03</em>路线变化</h2><span id="status" class="push"></span></div>
+<div id="metrics"></div><p id="evidence"></p><p id="warning" class="muted"></p></section>
+</aside></div>
+<div id="compare" hidden><div id="compareHead" class="row"></div><div id="gallery"></div><div id="intro"></div></div>
+<footer>独立规划草图 · 桥位、坡口与矿区均为研究标记，未做原生铺装。<a class="push" href="../handama/index.html">手工图册 ↗</a><button id="link">复制本机链接</button><button id="json">导出数据</button></footer>
+</main>
+<script src="engine.js"></script><script src="terrain.js"></script><script src="compose.js"></script></html>

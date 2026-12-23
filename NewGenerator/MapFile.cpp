@@ -397,6 +397,17 @@ void SaveReliefPlan(const std::filesystem::path& path,const HeightField& domain,
     }
 }
 
+void SaveBankSurvey(const std::filesystem::path& directory,const WaterPlan& plan,std::span<const BankApproach> choices)
+{
+    std::filesystem::create_directories(directory);
+    SaveWaterPlan(directory,plan);
+    auto out=Open(directory/"candidate-banks.tsv");
+    out<<"source\treceiver\tx\ty\tx2\ty2\tspan\tslack\tfirst-short\tlast-short\n";
+    for (const auto& s : choices)
+        out<<s.from<<'\t'<<s.to<<'\t'<<s.a.x<<'\t'<<s.a.y<<'\t'<<s.b.x<<'\t'<<s.b.y<<'\t'
+            <<s.length<<'\t'<<s.slack<<'\t'<<s.shortfall[0]<<'\t'<<s.shortfall[1]<<'\n';
+}
+
 void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
 {
     SaveContours(directory/"shore-guides.txt",plan.shores);
@@ -409,19 +420,22 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
     }
     if (!plan.islands.empty()) {
         auto islands=Open(directory/"lake-islands.tsv");
-        islands << "island\thost\tlevel\tbank\trelief\tarea\traised\tfirst-junction\tjunctions\n";
+        auto lots=Open(directory/"island-lots.tsv");
+        lots << "island\tx\ty\n";
+        islands << "island\thost\tlevel\tbank\trelief\tarea\traised\tfirst-junction\tjunctions\toriginal\n";
         std::vector<Contour> rims;
         for (const auto& island : plan.islands) {
             rims.push_back(island.rim);
+            for (auto p:island.lot) lots << rims.size() << '\t' << p.x << '\t' << p.y << '\n';
             islands << rims.size() << '\t' << island.host << '\t' << island.level << '\t' << island.bank << '\t'
                 << island.relief << '\t' << island.area << '\t' << island.raised << '\t'
-                << island.firstJunction << '\t' << island.junctions << '\n';
+                << island.firstJunction << '\t' << island.junctions << '\t' << int(island.originalShore) << '\n';
         }
         SaveContours(directory/"island-rims.txt",rims);
     }
     if (!plan.primary.empty()) {
         auto sites=Open(directory/"primary-islands.tsv");
-        sites<<"island\tx\ty\tplayers\ttarget\tarea\tchord\tsource-x\tsource-y\tmouth-x\tmouth-y\tteam\tlink\tgoal-x\tgoal-y\tpreferred-team\trelay-peer\n";
+        sites<<"island\tx\ty\tplayers\ttarget\tarea\tchord\tsource-x\tsource-y\tmouth-x\tmouth-y\tteam\tlink\tgoal-x\tgoal-y\tpreferred-team\trelay-peer\tsound\troad-hub\n";
         std::vector<Contour> rims;
         for (const auto& a : plan.primary) {
             const auto& slot=plan.settlement.coasts.at(rims.size());
@@ -429,27 +443,43 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
             const auto to=a.spring ? a.spring->course.back() : Point{};
             sites<<rims.size()+1<<'\t'<<a.center.x<<'\t'<<a.center.y<<'\t'<<a.players<<'\t'<<a.target<<'\t'
                 <<a.area<<'\t'<<a.chord<<'\t'<<from.x<<'\t'<<from.y<<'\t'<<to.x<<'\t'<<to.y<<'\t'<<slot.team<<'\t'
-                <<slot.link<<'\t'<<slot.site.x<<'\t'<<slot.site.y<<'\t'<<slot.preferredTeam<<'\t'<<a.relayPeer<<'\n';
+                <<slot.link<<'\t'<<slot.site.x<<'\t'<<slot.site.y<<'\t'<<slot.preferredTeam<<'\t'<<a.relayPeer<<'\t'<<a.sound<<'\t'<<a.roadHub<<'\n';
             rims.insert(rims.end(),a.rims.begin(),a.rims.end());
         }
         SaveContours(directory/"primary-rims.txt",rims);
         auto proposed=Open(directory/"island-approaches.tsv");
-        proposed<<"source\treceiver\tx\ty\tx2\ty2\tspan\tslack\n";
+        proposed<<"source\treceiver\tx\ty\tx2\ty2\tspan\tslack\thighway-room\n";
         for (const auto& site : plan.approaches)
             proposed<<site.from<<'\t'<<site.to<<'\t'<<site.a.x<<'\t'<<site.a.y<<'\t'
-                <<site.b.x<<'\t'<<site.b.y<<'\t'<<site.length<<'\t'<<site.slack<<'\n';
+                <<site.b.x<<'\t'<<site.b.y<<'\t'<<site.length<<'\t'<<site.slack<<'\t'<<site.highway<<'\n';
+        if (!plan.bankTurns.empty()) {
+            auto turns=Open(directory/"island-road-turns.tsv");
+            turns<<"island\tx\ty\tbend-x\tbend-y\tx2\ty2\n";
+            for (const auto& turn : plan.bankTurns)
+                turns<<turn.island<<'\t'<<turn.first.x<<'\t'<<turn.first.y<<'\t'<<turn.bend.x<<'\t'
+                    <<turn.bend.y<<'\t'<<turn.last.x<<'\t'<<turn.last.y<<'\n';
+        }
     }
     const char* kinds[]{"river","lake","coast"};
     auto layout=Open(directory/"water-layout.tsv");
     layout << "layout\ttarget\n" << LayoutName(plan.layout) << '\t' << plan.target << '\n';
     auto regions=Open(directory/"water-regions.tsv");
     regions << "region\tkind\tcentreline\tcontains-lake\tlake-mouths\tlevel\tsystem\n";
+    auto basins=Open(directory/"receiving-basins.tsv");
+    basins<<"region\ty\tfirst\tpast\n";
     auto branches=Open(directory/"river-branches.tsv");
     branches << "region\tcentreline\n";
     auto joins=Open(directory/"river-joins.tsv");
     joins << "region\tcentreline\n";
     for (std::size_t i=0; i<plan.regions.size(); ++i) {
         const auto& region=plan.regions[i];
+        if (!region.lakeMouths.empty() && !region.lakeBasins.empty()) {
+            int extent=0;
+            for (const auto& rim:region.lakeBasins) for (auto edge:rim.Edges())
+                extent=std::max({extent,edge.high.x+2,edge.high.y+2});
+            for (auto row:RegionInterior(region.lakeBasins,extent))
+                basins<<i+1<<'\t'<<row.y<<'\t'<<row.first<<'\t'<<row.past<<'\n';
+        }
         regions << i+1 << '\t' << kinds[static_cast<int>(region.kind)] << '\t';
         for (const auto at : region.course) regions << at.x << ',' << at.y << ' ';
         regions << '\t' << (region.containsLake || region.kind==WaterKind::Lake) << '\t';
@@ -465,7 +495,12 @@ void SaveWaterPlan(const std::filesystem::path& directory,const WaterPlan& plan)
         savePaths(branches,region.tributaries);
         savePaths(joins,region.joinedRivers);
     }
-    auto shores=Open(directory/"shore-owners.tsv");
+    SaveShoreOwners(directory/"shore-owners.tsv",plan);
+}
+
+void SaveShoreOwners(const std::filesystem::path& path,const WaterPlan& plan)
+{
+    auto shores=Open(path);
     shores << "shore\twater-region\theight-step\n";
     for (std::size_t i=0; i<plan.shores.size(); ++i)
         shores << i << '\t' << plan.shores[i].waterRegion << '\t' << plan.shores[i].heightStep << '\n';

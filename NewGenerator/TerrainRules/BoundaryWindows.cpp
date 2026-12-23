@@ -335,12 +335,14 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     if (cover && !editable.empty()) {
         std::deque<std::pair<Point,std::size_t>> open;
         for (const auto& terminal : suffix) open.emplace_back(terminal.first,0);
-        // The deque holds the current cost and the next one (0-1 BFS).
-        // Survey at most the size of the guide. This limits preprocessing
-        // only, never the length or extent of a splice.
+        // This 0-1 BFS is on physical vertices, not on winding states.
+        // Stop at the cheapest possible entry into the intact prefix.
+        // A short guide can still sit behind a long separating arm. A
+        // truncated bound of zero would make every winding on the near
+        // side look cheaper than the first unavoidable contact.
         while (!open.empty()) {
             const auto [p,cost]=open.front();
-            if (prefix.contains(p) || remaining.size()==editable.size()) {
+            if (prefix.contains(p)) {
                 contactFloor=cost;
                 break;
             }
@@ -1202,7 +1204,7 @@ private:
             if (AttachNativeFrame(ground_,rules_,fixed_,ProfileFor(contours_[anchor.contour]),
                 shape,anchor.origin,anchor.datum,remaining).conflict) continue;
             const auto apply=[&](const NativeBoundaryChain& chain) { return TrySpan(course,first,past,chain); };
-            if (search_(std::span(course).subspan(first,past-first),anchor,apply,remaining)) return true;
+            if (search_({course,first,past},anchor,apply,remaining)) return true;
         }
         return false;
     }
@@ -1279,7 +1281,7 @@ private:
         if (!contour.closed && (rim.front().Start()!=contour.Edges().front().Start() || rim.back().End()!=contour.Edges().back().End()))
             return false;
 
-        if (!NativeBoundaryMacroFits(rules_,replacement)) return false;
+        if (!NativeBoundaryMacroFits(rules_,replacement,course)) return false;
         if (walking_) {
             WalkConnectivity::Changes changed,previous;
             for (const auto& [at,side] : sweep) if (!frameAt(at).frame)

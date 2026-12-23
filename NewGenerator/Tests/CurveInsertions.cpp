@@ -346,6 +346,36 @@ std::vector<Contour> FixtureRim(HeightField& field,CurveRegionValues& wet,std::v
     return rims;
 }
 
+// Extending a socket by two cells must not attach it to the distant
+// shoulder after the source arm folds back. Mirror to test either end.
+void FoldedArm(int turn,bool island,bool mirror)
+{
+    const Section axis{turn};
+    const auto at=[&](int x,int y) {return axis.At(mirror ? -x : x,y);};
+    const auto edge=[&](int x,int y) {return RimEdge{at(x,y),turn};};
+    std::vector<RegionSpan> rows;
+    for (int y=0;y<26;++y) for (int x=-8;x<(y<6 ? 5 : y<18 ? 3 : 15);++x) {
+        const auto p=at(x,y);
+        rows.push_back({p.y,p.x,p.x+1});
+    }
+    HeightField field(104,104);
+    CurveRegionValues wet;
+    auto rims=FixtureRim(field,wet,std::move(rows),island);
+    const auto& before=rims.front().Edges();
+    const auto cut=AnchorCurveInsertion(std::span(before),edge(mirror ? 4 : -3,0),edge(mirror ? -3 : 4,0),true);
+    Check(cut.has_value(),"missing source lip");
+    std::vector<RimEdge> wall;
+    for (int k=0;k<10;++k) wall.push_back(edge(mirror ? 6-k : k-3,0));
+    CurveInsertion item{{0,0,*cut,{PortAtEdge(wall.front(),true),PortAtEdge(wall.back(),false)}},wall,{}};
+    for (auto e : wall) for (auto p : {e.high,e.Low()}) item.reservation.push_back(p);
+    Check(ConnectCurveInsertions(field,rims,std::span(&item,1),CliffPortApproach,{},&wet),
+        "cannot extend a lip beside a returning arm");
+    const auto& after=rims.front().Edges();
+    for (int x=6;x<=13;++x)
+        Check(std::ranges::find(after,edge(x,18))!=after.end(),"socket followed a distant folded arm");
+    Check(!field.HasFilledLevels(),"painted a folded arm during insertion");
+}
+
 // A single occupied patch can reach two previously independent
 // outlines. Only their common contact may change. The same geometry
 // in a lake joins dry islands while leaving the surrounding water open.
@@ -1596,6 +1626,9 @@ try {
     CheckBendRate();
     CheckContactOrder();
     CheckOrderedReturns();
+    for (int turn=0;turn<4;++turn) for (bool island : {false,true}) for (bool mirror : {false,true})
+        FoldedArm(turn,island,mirror);
+    std::cout<<"16 folded-arm insertions on cliffs and island shores passed"<<std::endl;
     for (int turn=0; turn<4; ++turn) for (bool inside : {false,true})
         for (bool wrong : {false,true}) for (bool reverse : {false,true})
             RetainedSeat(turn,inside,wrong,reverse);

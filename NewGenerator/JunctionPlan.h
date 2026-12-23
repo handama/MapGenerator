@@ -8,12 +8,13 @@
 namespace NewGenerator
 {
 using WallSpace=std::function<FixedSpace(int outward)>;
+struct BasinSection;
 std::vector<RegionGuide> PlanWaterfalls(const HeightField& domain,WaterPlan& water,const CliffRules& rules,
-    int density,std::uint32_t seed,const WallSpace& projected);
+    int density,std::uint32_t seed,const WallSpace& projected,const BasinSection* basin=nullptr,std::vector<Contour>* valleys=nullptr);
 inline std::vector<RegionGuide> PlanWaterfalls(const HeightField& domain,WaterPlan& water,const CliffRules& rules,
-    int density,std::uint32_t seed,const FixedSpace& reserved={})
+    int density,std::uint32_t seed,const FixedSpace& reserved={},const BasinSection* basin=nullptr,std::vector<Contour>* valleys=nullptr)
 {
-    return PlanWaterfalls(domain,water,rules,density,seed,[&](int){return reserved;});
+    return PlanWaterfalls(domain,water,rules,density,seed,[&](int){return reserved;},basin,valleys);
 }
 // A water/land transition is tentative until the road fixtures have
 // claimed their footprints. A waterfall has its own fixed rise.
@@ -117,8 +118,11 @@ std::vector<RegionSpan> AttachedHigh(const MapDomain& map,const std::vector<Regi
 void FitPlateau(std::vector<RegionSpan>& area,std::span<const RegionSpan> required,std::vector<RegionSpan> low);
 bool ShapeIslandGuide(const HeightField& map,std::vector<RegionSpan>& island,Point start,Point end,
     std::uint32_t seed,const std::vector<bool>& locked={},const RegionContains& allowed={});
+void RegisterLakeObjectives(const HeightField& map,WaterPlan& water,
+    std::span<const RegionGuide> relief,std::span<const Contour> originalBanks);
 void PlanLakeIslands(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     std::vector<RegionGuide>& relief,std::vector<Contour>& originalBanks,int density,std::uint32_t seed);
+bool PlanIslandBase(const HeightField& map,WaterPlan& water,std::vector<RegionGuide>& regions);
 ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     std::span<const RegionGuide> terraces={},int cliffDensity=0);
 std::vector<RegionGuide> IntersectPlateau(const HeightField& map,WaterPlan& water,const CliffRules& rules,

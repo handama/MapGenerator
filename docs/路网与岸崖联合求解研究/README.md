@@ -1,5 +1,33 @@
 # 路网与岸崖联合求解研究
 
+[49　从水系到过河选择](49-从水系到过河选择.md) · [汇水规划台](symmetry/studio/hydro49.html) · [连续 24 张](symmetry/studio/check49.csv)
+
+[48　从场地关系生成四种布局](48-从场地关系生成四种布局.md) · [打开 800 格规划台](symmetry/studio/structure48.html)
+
+[47　规划图与原生约束审查](47-规划图与原生约束审查.md) · [逐图对照](symmetry/studio/audit47.csv) · [坐标与关口记录](symmetry/studio/audit47.json)
+
+[46　中心高地实例](46-中心高地实例.md) · [中心标高抽样](symmetry/studio/summit46.csv)
+
+[45　岛屿设计选集](45-岛屿设计选集.md) · [打开三组九张规划图](symmetry/studio/index.html#seed=1&tab=4)
+
+[44　外围矿值与多方交锋](44-外围矿值与多方交锋.md) · [规划台](symmetry/studio/index.html#seed=39&target=8) · [逐种子对照](symmetry/studio/value44.csv)
+
+[43　中路争夺和外围发展可以分别选择](43-中路争夺与外围发展.md) · [矿区对照](symmetry/studio/index.html#seed=3054707723&tab=3)
+
+[42　对称路网、出生空间和逐层高地](42-对称路网与逐层高地.md) · [原批次新版图册](symmetry/studio/index.html#seed=3054707716&tab=1)
+
+[41　自由构图实验室](41-自由构图实验室.md) · [随机图册与规划台](symmetry/studio/index.html) · [场地与入口实验](symmetry/studio/passages.html)
+
+[40　从一块场地推到整张地图](40-从一块场地推到整张地图.md) · [入口和场地选择实验](symmetry/handama/planning.html)
+
+[39　Handama 比赛图的场地与选择](39-Handama比赛图的场地与选择.md) · [22 张原图分层对照](symmetry/handama/index.html)
+
+[38　四张八人图怎样分隔空间](38-四张八人图怎样分隔空间.md) · [四图分层对照](symmetry/choices/four.html)
+
+[37　一片海与两道山](37-一片海与两道山.md) · [原图结构对照](symmetry/choices/dividers.html)
+
+[36　主体与留白怎样分层对称](36-主体与留白怎样分层对称.md) · [形状实验室](symmetry/choices/shapes.html#forms)
+
 针对 `NewGenerator` 的资料包。01–05 记录初始基线 `de9d4ee`，06–27 记录后续研究、原始失败与运行对照。优先研究**固定端口能否同时接出**和**道路如何选取共享走廊**。两者的决策时点不同，可以分别验证。
 
 | 要解决的问题 | 从这里开始 |
@@ -34,6 +62,8 @@
 | 已经找到接片链却无法回写 | [反例与验证路线](03-反例与验证路线.md) 的 0002，先查投影、环与面 |
 | 需要定位原文、代码行、外部下载 | [论文与源码索引](01-资料索引.md) |
 | 开始设计接口或决定能否剪枝 | [兼容性与接入边界](02-兼容性与接入边界.md) |
+
+对战图初始资源的逐图统计见 [50 对战图金矿与富矿](50-对战图金矿与富矿.md)。
 
 ## 建议决策
 

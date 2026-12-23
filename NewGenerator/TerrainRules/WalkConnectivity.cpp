@@ -501,7 +501,7 @@ namespace
 // to identify the floor's broadest interior. A whole depth band is kept
 // together so the result does not depend on which landing is visited first.
 template<class Record>
-void ObserveApproaches(const LocalWalkGraph& graph,std::span<const Point> landings,
+void ObserveApproaches(const LocalWalkGraph& graph,const MapSymmetry& layout,std::span<const Point> landings,
     std::map<Point,std::vector<Point>>& room,Record record)
 {
     const auto& domain=graph.Domain();
@@ -568,6 +568,23 @@ void ObserveApproaches(const LocalWalkGraph& graph,std::span<const Point> landin
         // The deep band can stay on one side while most of the usable
         // floor is cut off on the other. Observe the entire original
         // floor as well. A thin rim peeling away is not a new main area.
+        // A declared landing district is a playable floor; its long
+        // double wall can have a one-cell fringe on the drawing. That
+        // fringe is still traversable in the graph, but cannot by itself
+        // constitute a second platform. Retain every deep site, every
+        // explicit destination and all contacts inside the district.
+        for (const auto& face:layout.fronts) {
+            if (!face.approachRadius || level!=face.low+(face.hill ? 4 : 0)) continue;
+            const auto within=[&](Point p) {
+                const auto d=p-face.goal;
+                return std::hypot(d.x,d.y)<=face.approachRadius;
+            };
+            if (!std::ranges::any_of(front,within)) continue;
+            std::erase_if(front,[&](Point p) {
+                return depth[graph.Index(p)]<CliffPortApproach && !within(p);
+            });
+            break;
+        }
         record(front,level,0);
     }
 }
@@ -690,7 +707,7 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
             for (auto p : core) if (label(p)==id) sites.push_back(p);
         }
         if (!fixed.walkEntrances.empty())
-            ObserveApproaches(graph,fixed.walkEntrances,approachRoom_,[&](std::vector<Point> sites,int floor,std::size_t deepest) {
+            ObserveApproaches(graph,ground.symmetry,fixed.walkEntrances,approachRoom_,[&](std::vector<Point> sites,int floor,std::size_t deepest) {
                 const auto id=parts.label[graph.Index(sites.front())];
                 groups[id].push_back({std::move(sites),floor,deepest});
             });
@@ -707,7 +724,7 @@ WalkConnectivity::WalkConnectivity(const HeightField& ground,const CurveRegionVa
     }
     for (const auto& bridge : bridges) {
         WaterBridgeRoute route(ground,bridge);
-        const auto issue=route.CrossingIssue(graph);
+        const auto issue=route.Issue(graph);
         if (issue.empty()) bridgeRoutes_.push_back(route);
         else bridgeIssuesAtStart_.push_back({route.FirstLanding(),route.LastLanding(),issue});
     }
@@ -876,7 +893,7 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
     for (const auto& bridge : bridgeRoutes_) {
         if (std::ranges::none_of(displaced,[&](const auto& entry) { return bridge.CouldChangeAt(entry.first); })) continue;
         ++bridgeChecks_;
-        const auto issue=bridge.CrossingIssue(graph);
+        const auto issue=bridge.Issue(graph);
         if (issue.empty()) continue;
         ++bridgeRejections_;
         restore();
@@ -934,12 +951,20 @@ bool LocalWalkGraph::TryBlock(Point at)
 
 std::vector<int> LocalWalkGraph::Distances(Point origin,int unreachable) const
 {
+    return DistancesFrom(std::span(&origin,1),unreachable);
+}
+
+std::vector<int> LocalWalkGraph::DistancesFrom(std::span<const Point> starts,int unreachable) const
+{
     std::vector<int> dist(Size(),unreachable);
     using Visit=std::pair<int,int>;
     std::priority_queue<Visit,std::vector<Visit>,std::greater<>> frontier;
-    const int start=Index(origin);
-    dist[start]=0;
-    frontier.emplace(0,start);
+    for (auto p : starts) {
+        const int start=Index(p);
+        if (!dist[start]) continue;
+        dist[start]=0;
+        frontier.emplace(0,start);
+    }
     while (!frontier.empty()) {
         const auto [steps,at]=frontier.top();
         frontier.pop();
@@ -1025,6 +1050,7 @@ ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
         const char* status="connected";
         if (!a || !b) { ++result.unavailable; status="endpoint-blocked"; }
         else if (a!=b) { ++result.disconnected; status="disconnected"; }
+        if ((!a || !b || a!=b) && !result.firstFailure) result.firstFailure=link;
         if (links.is_open()) links << link.contour << '\t' << link.upper.x << '\t' << link.upper.y
             << '\t' << link.lower.x << '\t' << link.lower.y << '\t' << a << '\t' << b << '\t' << status << '\n';
     }

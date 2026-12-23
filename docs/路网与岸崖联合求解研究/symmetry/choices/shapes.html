@@ -1,0 +1,1126 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>对称形状实验室 · 联合构图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeeae1;color:#153342;font:15px/1.55 'Microsoft YaHei',sans-serif}
+main{max-width:1230px;margin:auto;padding:18px 26px}header,nav,.group,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:25px;letter-spacing:1px;margin:0 auto 0 0}button,select,input{font:inherit;accent-color:#126859;color:inherit}button,select,input[type=number]{border:1px solid #b5b7ac;background:#fffcf5;padding:5px 10px;border-radius:5px}
+button{cursor:pointer}button:hover{background:#d9efe1}#go,button.active{background:#13665f;color:white;border-color:#13665f}
+.group{gap:0}.group button{border-radius:0}.group button:first-child{border-radius:6px 0 0 6px}.group button:last-child{border-radius:0 6px 6px 0}
+nav{margin:14px 0 10px;background:#e2dfd5;padding:11px 14px;border-radius:6px;gap:11px}label{display:inline-flex;align-items:center;gap:7px}input[type=range]{width:115px}#seed{width:88px}output{display:inline-block;width:24px;color:#135b57}small,.legend,footer{color:#4b6569;font-size:13px}
+.legend{gap:16px;margin:10px 0 15px}.legend i{display:inline-block;width:13px;height:13px;border-radius:2px;margin-right:6px;vertical-align:-2px;box-shadow:inset 0 0 0 1px #0002}.legend small{margin-left:auto}
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}figure{margin:0;background:#fffdf8;border-radius:6px;overflow:hidden}canvas{width:100%;aspect-ratio:1;display:block;cursor:zoom-in}
+figcaption{padding:8px 11px;display:flex;justify-content:space-between;gap:5px;align-items:center;font-size:14px}footer{padding-top:14px}
+dialog{border:none;padding:12px;border-radius:8px;background:#fffdf8;width:min(92vw,88vh)}dialog::backdrop{background:#071d27cf}dialog canvas{cursor:zoom-out}dialog button{float:right}dialog span{line-height:36px}button:focus-visible,canvas:focus-visible{outline:3px solid #f37e39}
+[hidden]{display:none!important}
+@media(max-width:820px){main{padding:12px}section{grid-template-columns:1fr}.legend small{margin-left:0}}
+</style>
+<main><header><h1>对称形状实验室</h1><div class="group" id="mode"><button class="active">联合构图</button><button>分层对照</button><button>形状原型</button><button>同种对照</button><button>形与留白</button><button>拆解</button></div><label>种子<input id="seed" type="number" min="1" max="999999" value="17"></label><button id="go">换一组</button></header>
+<nav>
+<label>镜像<select id="mirror"><option value="0">左右</option><option value="-1">上下</option><option value="-2">地图 X 轴 ↘</option><option value="-3">地图 Y 轴 ↙</option></select></label>
+<label>旋转<select id="order"><option>3</option><option selected>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select>向</label>
+<label id="mainLabel">中心<select id="center"><option value="auto">随机组合</option><option value="road">穿心公路</option><option value="river">贯穿河流</option><option value="ridge">主脊</option><option value="mixed">脊与河相接</option><option value="split">分汊合流</option><option value="lagoon">中心湖</option><option value="sound">内海外海相通</option><option value="none">不加中心元素</option></select></label>
+<label id="familyLabel" hidden>底形<select id="family"><option value="0">山麓</option><option value="1">支脊</option><option value="2">海缘</option></select></label>
+<label id="formLabel" hidden>构成<select id="form"><option value="0">长隙</option><option value="1">交错</option><option value="2">围合</option></select></label>
+<label id="pairLabel" hidden>内层<select id="pair"><option value="local">各自展开</option><option value="pair">隔位呼应</option><option value="none">只看主体</option></select></label>
+<label id="focusLabel" hidden>行<select id="focus"><option value="all">全部</option><option value="0">镜像</option><option value="1">半转</option><option value="2">旋转</option></select></label>
+<label>细节<select id="detail"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label>
+<label id="varLabel">局部差异<input id="variation" type="range" min="0" max="100" value="64"><output id="value">64</output></label>
+<button id="reset">地形对称</button><label id="waterLabel"><input type="checkbox" id="water" checked>水系</label><label id="roadLabel"><input type="checkbox" id="road" checked>公路</label>
+</nav>
+<div class="legend" id="legend"></div>
+<section id="grid"></section><footer id="hint"></footer></main>
+<dialog id="view"><canvas id="big"></canvas><button id="close">关闭</button><span id="caption"></span></dialog>
+<script>
+'use strict'
+
+
+const $=id=>document.getElementById(id), PI=Math.PI,T=PI*2,C=Math.cos,S=Math.sin,abs=Math.abs
+function rng(seed){let x=seed|0;return ()=>{x=(Math.imul(x,1664525)+1013904223)>>>0;return x/4294967296}}
+const names=['等值轮廓','分枝生长','共边接线'],cards=[],colors=['#102c38','#1e6f73','#69b5a3','#f6d890','#ef8050']
+function orbit(n,fn){const {transform,count}=geometry(n);for(let k=0;k<count;k++)fn(p=>transform(p,k),k)}
+function waves(ctx,w,h,n,depth,rand,variation,local){
+ const list=[]
+ for(let layer=0;layer<depth;layer++)for(let i=0;i<5;i++){
+  const a=T*rand(),f=(4+rand()*4)*1.92**layer,ph=T*rand(),amp=.52**layer
+  orbit(n,rot=>{const [x,y]=rot([f*C(a),f*S(a)]);list.push([x,y,ph,amp])})
+ }
+ if(variation>0)for(let j=0;j<19;j++){
+  const a=T*local(),r=13+24*local()
+  list.push([r*C(a),r*S(a),T*local(),variation*.31*Math.sqrt(geometry(n).count)])
+ }
+ // Sum plane waves using the addition formula so that sliders stay responsive.
+ const values=new Float32Array(w*h),a=new Float64Array(w),b=new Float64Array(w)
+ for(const [u,v,ph,amp] of list){
+  for(let x=0;x<w;x++){let t=(2*x+1-w)*u/h+ph;a[x]=amp*C(t);b[x]=amp*S(t)}
+  for(let y=0;y<h;y++){const t=(2*y+1-h)*v/h,c=C(t),s=S(t)
+   for(let x=0,j=y*w;x<w;x++)values[j+x]+=a[x]*c-b[x]*s
+  }
+ }
+ const total=values.length,m=values.reduce((s,v)=>s+v,0)/total
+ const sd=Math.sqrt(values.reduce((s,v)=>s+(v-m)*(v-m),0)/total)
+ const pixels=ctx.createImageData(w,h),buf=new Uint32Array(pixels.data.buffer)
+ const palette=colors.map(s=>parseInt('ff'+s.slice(5)+s.slice(3,5)+s.slice(1,3),16))
+ for(let j=0;j<total;j++){
+  let v=(values[j]-m)/sd
+  buf[j]=palette[+(v>-.42)+ +(v>.23)+ +(v>.86)+ +(v>1.5)]
+ }
+ ctx.putImageData(pixels,0,0)
+}
+function grow(ctx,n,depth,rand,variation,local){
+ const limbs=[],nodes=[],samples=[]
+ const gap=(p,q)=>Math.hypot(p[0]-q[0],p[1]-q[1])
+ // Grow towards the largest gaps among sampled points. A node is a possible branch attachment.
+ function limb(p,r,q,tier){
+  const bend=(rand()-.5)*1.52,dx=q[0]-p[0],dy=q[1]-p[1]
+  const cp=[p[0]+dx*.48-dy*bend,p[1]+dy*.48+dx*bend]
+  orbit(n,rot=>{
+   const pts=[]
+   for(let j=0;j<=24;j++){
+    let t=j/24,b=1-t
+    const point=rot([b*b*p[0]+2*b*t*cp[0]+t*t*q[0],b*b*p[1]+2*b*t*cp[1]+t*t*q[1]])
+    let radius=r*(.95-.64*t+.30*Math.sin(t*PI*2+.1))
+    pts.push([point,radius]);if(!(j%3)) nodes.push([point,radius])
+   }
+   limbs.push([pts,tier])
+  })
+ }
+ const a=rand()*T
+ limb([0,0],.127,[.79*C(a),.79*S(a)],0)
+ for(let j=0;j<850;j++){
+  const p=[2.1*rand()-1.05,1.72*rand()-.86]
+  if(Math.hypot(...p)<.89)samples.push([p,2,null])
+ }
+ let used=0
+ for(let i=0;i<depth*3;i++){
+  let best=null,score=-1
+  for(const cell of samples){
+   for(let k=used;k<nodes.length;k++){
+    const nd=nodes[k],d=gap(cell[0],nd[0])-nd[1]
+    if(d<cell[1]){cell[1]=d;cell[2]=nd[0]}
+   }
+   const r=Math.min(cell[1],1-Math.hypot(...cell[0]))
+   if(r>score){best=cell;score=r}
+  }
+  if(!best||score<.05)break
+  used=nodes.length
+  const p=best[2],q=best[0],len=gap(p,q),t=Math.min(1,(score*1.75+.11)/len)
+  limb(p,Math.min(.115,.48*score),[p[0]+(q[0]-p[0])*t,p[1]+(q[1]-p[1])*t],i+1)
+ }
+ // Short independent child branches. Parent skeleton and attachment points stay put.
+ for(const [parent,tier] of limbs.slice()){
+  if(local()>=variation*.71)continue
+  const [q,r]=parent[9+Math.floor(10*local())],a=local()*T
+  const dir=polar(a,.09+.15*local()),side=polar(a+PI/2,.05)
+  const curve=along(15,t=>[plus(q,plus(times(dir,t),times(side,S(t*PI)))),.035*(1-.8*t)])
+  limbs.push([curve,tier+1])
+ }
+ for(let j=0;j<3;j++)for(const [pts,tier] of limbs){
+  ctx.fillStyle=[colors[1],colors[2],tier===0?colors[4]:colors[3]][j]
+  ctx.strokeStyle=ctx.fillStyle;ctx.lineCap='round'
+  for(let i=1;i<pts.length;i++){
+   const [p,r]=pts[i],[q,s]=pts[i-1]
+   ctx.lineWidth=(r+s)*[1.23,.88,.51][j]
+   ctx.beginPath();ctx.moveTo(...q);ctx.lineTo(...p);ctx.stroke()
+  }
+ }
+}
+function weave(ctx,n,depth,rand,variation,local){
+ // Contiguous annular quadrilaterals. Each shared edge owns one trace endpoint.
+ const m=n<2?6:Math.max(2,Math.ceil(10/n)),width=T/(n<2?2:n),cells=[],circles=[]
+ for(let j=0;j<=depth+1;j++){
+  const r=.11+.76*j/(depth+1),phase=n<2?0:(rand()-.5)*.38
+  let row=[]
+  for(let i=0;i<=m;i++){
+   let a=(n<2?geometry(n).angle:-PI/2)+width*i/m+phase
+   const rad=r*(1+.095*S(i*T/m+1.6*j))
+   if(i>0&&i<m)a+=(rand()-.5)*.35*width/m
+   row.push([rad*C(a),rad*S(a)])
+  }
+  circles.push(row)
+ }
+ for(let j=0;j<circles.length-1;j++)for(let i=0;i<m;i++){
+  const p=[circles[j][i],circles[j][i+1],circles[j+1][i+1],circles[j+1][i]]
+  const shift=rand()<.5?0:1
+  orbit(n,rot=>cells.push([p.map(rot),local()<variation*.33?1-shift:shift]))
+ }
+ const avg=(p,q)=>p.map((v,k)=>(v+q[k])*.5),d=.185/(depth+1)
+ ctx.lineCap='round'
+ for(let layer=0;layer<4;layer++)for(const [v,k] of cells){
+  ctx.strokeStyle=[colors[1],colors[2],colors[3],colors[4]][layer]
+  ctx.lineWidth=d*[2.0,1.22,.71,.21][layer]
+  for(const j of [k,k+2]){
+   const p=v[j],a=avg(v[(j+3)%4],p),b=avg(p,v[(j+1)%4])
+   // Project the control points along the inward normals at the two contacts.
+   function inward(q,other){
+    const dx=q[0]-p[0],dy=q[1]-p[1],s=((other[1]-q[1])*dx-(other[0]-q[0])*dy)/(dx*dx+dy*dy)
+    return [q[0]-.48*s*dy,q[1]+.48*s*dx]
+   }
+   ctx.beginPath();ctx.moveTo(...a);ctx.bezierCurveTo(...inward(a,b),...inward(b,a),...b);ctx.stroke()
+  }
+ }
+}
+
+// Coordinates in the drawing plane. Cardinal and diagonal reflections act on a square.
+function geometry(kind){
+ const mirror=kind<2, count=mirror?2:kind
+ const angle=mirror?[PI/2,0,PI/4,-PI/4][-kind]:0
+ function transform([x,y],k){
+  if(!k)return [x,y]
+  if(mirror)return [[-x,y],[x,-y],[y,x],[-y,-x]][-kind]
+  if(kind===2)return [-x,-y]
+  const a=T*k/count
+  return [x*C(a)-y*S(a),x*S(a)+y*C(a)]
+ }
+ return {mirror,count,angle,transform}
+}
+const plus=([x,y],[u,v])=>[x+u,y+v], times=([x,y],a)=>[x*a,y*a]
+const mix=(p,q,a)=>plus(times(p,1-a),times(q,a))
+const gap=(p,q)=>Math.hypot(p[0]-q[0],p[1]-q[1])
+const polar=(a,r)=>[r*C(a),r*S(a)]
+const frame=(a,x,y)=>plus(polar(a,x),polar(a+PI/2,y))
+const along=(n,fn)=>Array.from({length:n+1},(_,i)=>fn(i/n))
+function randomStream(seed,label){
+ let z=seed|0
+ for(const ch of label)z=Math.imul(z^ch.charCodeAt(0),16777619)
+ return rng(z)
+}
+// A stroke contributes a signed distance to a variable-width envelope.
+// These sampled fields are diagram data only. No game cells are imported or emitted.
+const N=361,L=(N-1)/2
+function field(){return new Float32Array(N*N).fill(-4)}
+const ix=([x,y])=>Math.max(0,Math.min(N-1,Math.round((1+y)*L)))*N+Math.max(0,Math.min(N-1,Math.round((1+x)*L)))
+function band(buffer,pts,width,reach=.075){
+ for(let j=0;j<Math.max(1,pts.length-1);j++){
+  const [a,b]=pts[j], [c,d]=pts[j+1]||pts[j], dx=c-a,dy=d-b,dd=dx*dx+dy*dy
+  const w=typeof width==='number'?width:width[j],e=typeof width==='number'?width:width[j+1]??w
+  const r=Math.max(w,e)+reach
+  const x0=Math.max(0,Math.floor((1+Math.min(a,c)-r)*L)),x1=Math.min(N-1,Math.ceil((1+Math.max(a,c)+r)*L))
+  const y0=Math.max(0,Math.floor((1+Math.min(b,d)-r)*L)),y1=Math.min(N-1,Math.ceil((1+Math.max(b,d)+r)*L))
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+   const u=x/L-1-a,v=y/L-1-b,t=dd?Math.max(0,Math.min(1,(u*dx+v*dy)/dd)):0
+   const m=u-t*dx,h=v-t*dy,z=w+(e-w)*t-Math.sqrt(m*m+h*h),i=y*N+x
+   if(z>buffer[i])buffer[i]=z
+  }
+ }
+}
+function harmonics(r,{count,transform},frequency,harmonics,symmetric){
+  const out=new Float32Array(N*N)
+  for(let j=0;j<harmonics;j++){
+   const v=polar(T*r(),frequency*(1+r())*1.91**Math.floor(j/5)),phase=T*r()
+   const mult=symmetric?count:1,amp=.563**Math.floor(j/5)/Math.sqrt(mult*2.5)
+   for(let m=0;m<mult;m++){
+    const [a,b]=transform(v,m)
+    const c=along(N-1,t=>amp*C((t*2-1)*a+phase)),s=along(N-1,t=>amp*S((t*2-1)*a+phase))
+    for(let y=0;y<N;y++){
+     const u=C((y/L-1)*b),v=S((y/L-1)*b)
+     for(let x=0,i=y*N;x<N;x++)out[i+x]+=u*c[x]-v*s[x]
+    }
+   }
+  }
+  return out
+ }
+function makeDesign(seed,kind,family,center,depth){
+ const {count,mirror,angle,transform}=geometry(kind)
+ const many=count>2, stream=key=>randomStream(seed,'/'+kind+'/'+family+'/'+key)
+ const rnd=stream('layout'), axis=mirror?angle:Math.floor(rnd()*8)*PI/4
+ const phase=rnd()*T,sign=rnd()<.5?1:-1,turns=PI*(1.1+rnd()*.55)
+ const group=(p,k)=>p.map(q=>transform(q,k))
+ const repeat=(f)=>{for(let k=0;k<count;k++)f(k)}
+ const mass=field(),peak=field(),valley=field(),spine=field(),sill=field(),terrace=field()
+ const cores=['river','road','ridge','split','mixed','lagoon']
+ if(center==='auto'){
+  center=cores[(Math.floor(randomStream(seed,'composition'+kind)()*cores.length)+family*2)%cores.length]
+  if(center==='lagoon'&&family===2)center='sound'
+ }
+ const fan=center==='river'||center==='mixed',island=center==='split',sound=center==='sound',ring=center==='lagoon'||sound
+ const primary=[],parents=[]
+ function shape(buf,path,w){repeat(k=>band(buf,group(path,k),w,buf===mass||buf===peak?.24:.075))}
+ function strokeRock(path,w,top){
+  shape(mass,path,w);shape(peak,path,top)
+  repeat(k=>parents.push([group(path,k),w]))
+ }
+ // The long contours have an independent scale from the optional lateral features.
+ const r=stream('masses'), start=mirror?angle:phase
+ if(family===0){
+  const f=2+Math.floor(2*r()),offset=r()*T
+  for(let j=0;j<(many?1:2);j++){
+   const a=start+(mirror?PI/2:0)+j*PI*.34,t=.29+r()*.39
+   const pts=along(28,s=>frame(a,2.6*s-1.3,t+.23*S(s*PI*f+offset+j*PI)))
+   strokeRock(pts,along(28,s=>.13+.07*S(s*11+phase)+.05*C(s*6+offset)),along(28,s=>.042+.052*C(s*12+offset)))
+   for(let u=3;u<27;u+=6){
+    const p=pts[u],q=plus(p,polar(a+PI*.5,.15+r()*.24))
+    shape(mass,[p,q],[.09,.035+.06*r()])
+   }
+  }
+ }else if(family===1){
+  const parts=many?1:2+Math.floor(r()*2),delta=mirror?PI/parts:T/count/parts
+  const arc0=mirror?angle:phase
+  for(let j=0;j<parts;j++){
+   const a=arc0+(j+.5)*delta
+   const pts=along(20,t=>polar(a+sign*(.19*S(t*PI*1.45)+.07*C(8*t)),.14+.8*t))
+   const span=Math.min(.27,delta*.245)
+   strokeRock(pts,along(20,t=>span*(.19+.85*t+.16*S(t*12+phase))),along(20,t=>span*(.55*t-.12+.13*S(11*t+phase))))
+   const foot=plus(pts[11],polar(a+sign*1.36,span*.9))
+   shape(mass,[foot,plus(foot,polar(a+.33*sign,.30))],[span*.53,.033])
+   shape(peak,[pts[16]],span*.38)
+  }
+ }else{
+  const step=mirror?PI:T/count
+  const curve=along(34,t=>polar(start+step*(.045+.91*t),.685+.084*S(PI*2*t+phase)+.029*C(10*t)))
+  strokeRock(curve,along(34,t=>.122+.048*C(12*t+phase)),along(34,t=>.042+.048*S(15*t)))
+  for(let j=2;j<34;j+=7){
+   const p=curve[j],q=times(p,r()>.5?1.44:.60)
+   shape(mass,[p,q],[.085,.045+r()*.066])
+  }
+ }
+
+ // The drainage divide and the thalweg are opposite constraints on one relief.
+ // A reach owns its low corridor, its wider shoulders and optional dry divides.
+ const estuary=mirror&&family===0&&fan
+ const sea=sound||family===2&&center!=='none'&&center!=='ridge'
+ const basin=stream('watershed'),curl=sign*(.09+.14*basin())
+ const mouth=axis+(mirror?PI*(.29+.39*stream('mouth')()):phase)
+ const bend=u=>mirror?0:curl*S(turns*u)
+ const loc=(u,v=0)=>frame(axis,u,bend(u)+v)
+ const stations=(a,b,fn)=>along(20,t=>fn(a+(b-a)*t,t))
+ function reach(points,width,copy=true){
+  for(let k=0;k<(copy?count:1);k++){
+   const line=group(points,k)
+   band(valley,line,width,.36)
+   band(spine,line,typeof width==='number'?width*.39:width.map(w=>Math.max(.014,w*.43)),.27)
+  }
+ }
+ // Build land between the two arms, and abutments on the approaches.
+ function divide(pts,width){
+  shape(sill,pts,width)
+  shape(terrace,pts,width.map(w=>w*.8))
+ }
+ const ridge=(pts,w)=>strokeRock(pts,w,typeof w==='number'?w*.46:w.map(s=>s*.46))
+ if(fan||island){
+  if(many){
+   const inside=island?.31:center==='mixed'?.38:0
+   const riverline=stations(inside,1.48,(u,t)=>polar(axis+sign*.32*S(t*5.2)*4/count,u))
+   reach(riverline,along(20,t=>.041+.057*t+.018*C(11*t+phase)))
+   if(island){
+    const pts=along(12,t=>polar(axis+T*t/count,.332+.033*S(T*t)))
+    reach(pts,along(12,t=>.062+.019*C(T*t)))
+    divide([[0,0],polar(axis+PI/count,.135)],[.136,.065])
+   }
+   if(center==='mixed')ridge([[0,0],polar(axis+PI/count,.4)],[.24,.114])
+   ridge(stations(.18,.94,(u,t)=>polar(axis+PI/count+sign*.32*S(t*5.2)*4/count,u)),
+    along(20,t=>Math.min(4/count,1)*(.055+.137*t)))
+  }else if(island){
+   const span=.43+basin()*.21
+   const fork=stations(-span,span,(u,t)=>loc(u,.24*S(PI*t)+.037*S(3*PI*t)))
+   reach(fork,along(20,t=>.067+.017*C(4*PI*t)))
+   for(const dir of [-1,1])reach(stations(span,1.55,u=>loc(dir*u)),along(20,t=>.081+.081*t),mirror||dir>0)
+   divide(stations(-span*.58,span*.58,u=>loc(u)),along(20,t=>.086+.043*S(PI*t)))
+   ridge(stations(.32,1.2,(v,t)=>loc(.14+.12*S(t*6),v)),along(20,t=>.085+.105*t))
+  }else if(center==='mixed'){
+   if(mirror){
+    ridge(stations(-1.36,.04,u=>loc(u)),along(20,t=>.18+.071*S(10*t)))
+    reach(stations(.14,1.48,u=>loc(u)),along(20,t=>.025+.18*t),false)
+   }else{
+    ridge(stations(0,.44,u=>loc(u)),.18)
+    reach(stations(.39,1.55,u=>loc(u)),along(20,t=>.038+.19*t))
+   }
+  }else if(mirror){
+   const joint=-.11+basin()*.33
+   reach(stations(joint,1.5,u=>loc(u)),along(20,t=>.069+.087*t+.056*S(t*7)),false)
+   reach(stations(-1.55,joint,u=>loc(u,(joint-u)*.59+.076*S((joint-u)*8))),along(20,t=>.036+.022*t))
+   ridge(stations(-1.24,joint-.15,u=>loc(u)),along(20,t=>.31-.234*t))
+   if(estuary){
+    // Knuckles and islands interrupt the lower floodplain, before its outlet opens.
+    reach([loc(joint+.04,.023),loc(.36,.19),loc(.54,.28),loc(.77,.14)],[.029,.042,.033,.071])
+    divide([loc(.39,.12),loc(.52,.151)],[.042,.066])
+    shape(sill,[loc(.765,.31),loc(.85,.386)],[.041,.052])
+    ridge([loc(.16,.41),loc(.22,.68),loc(.08,1.15)],[.096,.20,.156])
+   }
+  }else{
+   reach(stations(0,1.55,u=>loc(u)),along(20,t=>.068+.019*C(13*t)+.069*t*t))
+  }
+ }else if(ring){
+  const extent=sound?.36:family===2?.441:.273
+  band(valley,[[0,0]],extent,.48)
+  band(spine,[[0,0]],extent*.51,.25)
+  // A bay may cut all the way through the rim. Its two headlands and the
+  // intervening navigable throat are laid out together before selecting roads.
+  if(sound){
+   const swing=.12*sign
+   const thalweg=stations(.15,1.36,(u,t)=>polar(mouth+swing*S((u-.68)*6),u))
+   reach(thalweg,along(20,t=>.045+.049*(1+C(T*t))))
+   for(const side of [-1,1]){
+    const width=Math.min(.285,PI/count*.52)
+    const cape=stations(.48,.89,(u,t)=>polar(mouth+swing*S((u-.68)*6)+side*width*(1+.55*t),u))
+    ridge(cape,along(20,t=>.046+.068*S(t*PI)))
+   }
+  }
+  const arms=sound?0:mirror?2:1
+  for(let j=0;j<arms;j++){
+   const a=axis+(mirror?.62+j*1.92:phase)
+   reach([polar(a,.13),polar(a+.13,extent),polar(a+.17,extent+.136)],[.152,.105,.035])
+   ridge([polar(a-.72,.19+extent*.54),polar(a-.88,extent+.29)],[.074,.142])
+  }
+ }else if(center==='ridge'){
+  if(mirror)ridge(stations(-1.38,1.35,u=>loc(u)),along(20,t=>.215+.089*C(15*t)))
+  else ridge(stations(0,many?.71:1.33,u=>loc(u)),.187)
+  if(family!==1)reach(stations(.43,1.5,u=>loc(u,.42+.113*S(6*u+phase))),along(20,t=>.021+.137*t))
+ }else if(center==='road'){
+  if(family!==0)reach(stations(.46,1.51,u=>loc(u,.17+.107*C(6*u))),along(20,t=>.03+.115*t))
+  ridge([polar(axis,.29),polar(axis+.21,.89)],[.12,.22])
+ }
+
+ // As in the contour study, sum frequencies over the symmetry group.
+ // Independent frequencies belong to the smaller features, never to the trunk.
+ const spectrum=(key,f,h,s)=>harmonics(stream(key),{count,transform},f,h,s)
+ const sweep=spectrum('ridges',4.4,10,true),ledge=spectrum('shoulders',11,5*(depth+1),true)
+ const delta=spectrum('local',12,5*depth,false)
+ const clamp=(a,l,h)=>Math.max(l,Math.min(a,h))
+ const shelf=new Float32Array(N*N),shoulder=shelf.slice(),top=shelf.slice(),floor=shelf.slice()
+ const base=new Uint8Array(N*N)
+ for(let i=0;i<base.length;i++){
+  const x=i%N/L-1,y=Math.floor(i/N)/L-1,u=x*C(axis)+y*S(axis),r=Math.sqrt(x*x+y*y)
+  const across=abs(x*S(axis)-y*C(axis))
+  const outfall=estuary?(u-.526-.341*across)*.69:sea?(r-(ring?.932:1.019))*.81:-2
+  const low=clamp(mass[i],-.20,.2),high=clamp(peak[i],-.18,.14)
+  const trend=estuary?-.144*u:family===1?.106*(r-.69):family===2?.031-.23*abs(.68-r):-.014
+  // Shore, break of slope and upper terrace all move with the same spur.
+  const spur=.59*low+.044*sweep[i]+.023*ledge[i]+trend
+  const bed=Math.max(-.38,valley[i],outfall)
+  const shore=.035*sweep[i]+.017*ledge[i]
+  const bank=Math.max(-bed+.011+clamp(.27*low+shore,-.111,.126),sill[i]+.38*shore)
+  const level=Math.min(bank,-spine[i])
+  floor[i]=level
+  const divideHeight=terrace[i]+.013*ledge[i]
+  const lip=.102-1.12*spur+.044*sweep[i]
+  shelf[i]=Math.min(lip,.058-divideHeight)
+  shoulder[i]=Math.max(divideHeight,spur+.023-.21*Math.max(0,.22-bank))
+  top[i]=.57*spur+.37*high-.061+.012*ledge[i]
+  base[i]=classify(i,0)
+ }
+ function classify(i,d){
+  const bank=Math.min(-spine[i],Math.max(sill[i],floor[i]+d*.57))
+  if(bank<0)return 0
+  const h=Math.min(shoulder[i]+d,bank-shelf[i]+d*.42)
+  return h<0?1:h<.038||top[i]+d*.72<0?2:3
+ }
+ // At each local root a different side spur, inlet or recessed bay may develop.
+ const local=stream('branch'),add=field(),cut=field()
+ for(const [path,w] of parents){
+  for(let j=0;j<depth;j++){
+   const t=(j+.22+.56*local())/depth*(path.length-1),k=Math.floor(t)
+   const p=mix(path[k],path[k+1],t-k)
+   const [x,y]=plus(path[k+1],times(path[k],-1)),side=local()<.5?1:-1
+   const a=Math.atan2(y,x)+side*PI/2,b=a+(local()-.5)*1.38
+   const span=Array.isArray(w)?w[k]:w
+   const q=plus(p,polar(a,span*.8)),end=plus(q,polar(b,.079+local()*.137))
+   band(local()<.54?add:cut,[p,q,end],[.038,.09,.052])
+  }
+ }
+ const shift=new Float32Array(N*N)
+ for(let i=0;i<shift.length;i++)shift[i]=.024*delta[i]+1.08*(Math.max(0,add[i])-Math.max(0,cut[i]))
+
+
+ // Work in the game's orthogonal axes. Only the landing objectives rotate freely.
+ const rr=stream('road'),diag=PI/4,rot=(p,a)=>frame(a,...p)
+ const basis=(p,a)=>rot(p,-a),fromUV=([x,y])=>[(x-y)*Math.SQRT1_2,(x+y)*Math.SQRT1_2]
+ const inside=p=>Math.max(abs(p[0]),abs(p[1]))<=1
+ function dry(p){
+  return inside(p)&&base[ix(p)]&&floor[ix(p)]>.017
+ }
+ const walk=(a,b,fn)=>{
+  const n=Math.ceil(gap(a,b)*L*1.5)
+  for(let i=0;i<=n;i++)fn(mix(a,b,i/n))
+ }
+ // Reject turns without a dry landing. Long spans compete against alternate
+ // alignments; a crossing must reach the opposite bank before the next bend.
+ function cost(path,mustCross){
+  let score=0,crossed=false,changes=0
+  for(let j=1;j<path.length;j++){
+   const a=path[j-1],b=path[j]
+   if(!dry(a)||!dry(b))return Infinity
+   const len=gap(a,b)
+   if(len<.098)return Infinity
+   let run=0,h=0,last=null
+   score+=len+.091
+   // Prefer turns and termini with space on one level.
+   for(const p of (j===1?[a,b]:[b])){
+    const h=base[ix(p)]
+    for(let k=0;k<8;k++){
+     const q=plus(p,polar(k*diag,.04))
+     if(inside(q)&&base[ix(q)]!==h)score+=base[ix(q)]?.067:.23
+    }
+   }
+   walk(a,b,p=>{
+    const i=ix(p),e=base[i]
+    if(!e)run++
+    else if(run){
+     const span=run/(1.5*L)
+     score+=.16+span*1.2+span*span*6
+     if(span>.026)crossed=true
+     run=0
+    }else if(h&&e!==h){
+     score+=.09
+     if(last&&gap(p,last)<.065)score+=.44
+     last=p;changes++
+    }
+    h=e
+   })
+  }
+  return score+(mustCross&&!crossed?6:0)+.18*Math.max(0,changes-4)
+ }
+ function best(options,mustCross=false){
+  let rank=Infinity,winner=null
+  for(const [path,bias] of options){
+   const v=cost(path,mustCross)+bias
+   if(v<rank){rank=v;winner=path}
+  }
+  return winner
+ }
+ function accept(path){
+  if(!path)return
+  // At-grade intersections are part of the same plan. No crossing of spans.
+  for(const other of primary)for(let j=1;j<other.length;j++)for(let k=1;k<path.length;k++){
+   const [a,b,c,d]=[other[j-1],other[j],path[k-1],path[k]].map(p=>basis(p,diag))
+   const u=abs(a[0]-b[0])<1e-6?0:1,v=1-u
+   if(abs(c[u]-d[u])<1e-6){
+    if(abs(a[u]-c[u])<.055&&Math.min(Math.max(a[v],b[v]),Math.max(c[v],d[v]))>Math.max(Math.min(a[v],b[v]),Math.min(c[v],d[v]))+.01)return
+   }else if((a[u]-c[u])*(a[u]-d[u])<=0&&(c[v]-a[v])*(c[v]-b[v])<=0){
+    if(!dry(fromUV(u===0?[a[0],c[1]]:[c[0],a[1]])))return
+   }
+  }
+  primary.push(path)
+ }
+ function connect(left,right,through=false,fixed=false){
+  const candidates=[]
+  const sites=p=>{
+   if(fixed)return [basis(p,diag)]
+   const out=[]
+   for(const dx of [-.12,0,.12])for(const dy of [-.12,0,.12]){
+    const q=plus(p,[dx,dy])
+    if(dry(q))out.push(basis(q,diag))
+   }
+   return out
+  }
+  for(const a of sites(left))for(const b of sites(right)){
+   for(let u=0;u<2;u++){
+    const v=1-u,away=gap(fromUV(a),left)+gap(fromUV(b),right)
+    const addPath=p=>candidates.push([p.map(fromUV),away*2.25])
+    if(abs(a[v]-b[v])<(fixed?1e-7:.136)){
+     const p=a.slice(),q=b.slice()
+     p[v]=q[v]=(a[v]+b[v])*.5
+     addPath([p,q])
+    }
+    for(const t of [0,.32,.5,.68]){
+     const p=a.slice(),q=b.slice()
+     p[u]=q[u]=a[u]+t*(b[u]-a[u])
+     addPath(t?[a,p,q,b]:[a,q,b])
+    }
+   }
+  }
+  return best(candidates,through)
+ }
+ // Shared landing sites form one circuit. Search over whole circuits, so an
+ // attractive first crossing cannot leave two unmatched stubs in the next bay.
+ function circuit(angle,radius){
+  const choices=[]
+  for(const dr of [-.11,0,.11,.21])for(const da of [-.21,0,.21]){
+   const hub=polar(angle+PI/count+da*4/count,radius+dr)
+   const sites=Array.from({length:count},(_,k)=>transform(hub,k))
+   if(!sites.every(dry))continue
+   const line=[hub]
+   for(let i=0;i<count;i++){
+    const edge=connect(sites[i],sites[(i+1)%count],false,true)
+    if(!edge)break
+    line.push(...edge.slice(1))
+   }
+   if(line.length<4||gap(line[0],line.at(-1))>.0001)continue
+   const v=line.map(p=>basis(p,diag)),m=v.length-1
+   let good=true
+   for(let i=0;i<m;i++){
+    const a=v[i],b=v[(i+1)%m],d=v[(i+2)%m]
+    if((b[0]-a[0])*(d[0]-b[0])+(b[1]-a[1])*(d[1]-b[1])<-.00001)good=false
+    const u=abs(b[0]-a[0])<1e-6?0:1,w=1-u
+    for(let j=i+2;j<m;j++){
+     if(!i&&j===m-1)continue
+     const c=v[j],e=v[j+1]
+     if(Math.max(Math.min(a[u],b[u]),Math.min(c[u],e[u]))<Math.min(Math.max(a[u],b[u]),Math.max(c[u],e[u]))+.05&&
+        Math.max(Math.min(a[w],b[w]),Math.min(c[w],e[w]))<Math.min(Math.max(a[w],b[w]),Math.max(c[w],e[w]))+.05)good=false
+    }
+   }
+   if(good)choices.push([line,abs(dr)*count*3])
+  }
+  return best(choices)
+ }
+ if(center==='road'){
+  // The centre is a shared dry junction. A diagonal dogleg may climb a terrace.
+  const ways=[]
+  for(let u=0;u<2;u++)for(const turn of [-1,1])for(const t of [.24,.38,.52,.68]){
+   for(const offset of [.21,.39,.57]){
+    const a=diag+u*PI/2,p=polar(a,t),q=plus(p,polar(a+turn*PI/2,offset))
+    const end=plus(q,polar(a,1.09-t))
+    ways.push([[[0,0],p,q,end],rr()*.26])
+   }
+   ways.push([[[0,0],polar(diag+u*PI/2,t+.32)],2.64-1.55*t])
+  }
+  const half=best(ways.filter(([p])=>isFinite(cost(mirror?group(p,1):p.map(q=>times(q,-1))))))
+  if(half){
+   accept(half)
+   if(mirror){
+    const q=group(half,1)
+    accept(gap(half[1],q[1])<.01?half.map(p=>times(p,-1)):q)
+   }else for(let k=1;k<(kind===4?4:2);k++){
+    const part=half.map(p=>rot(p,k*(kind===4?PI/2:PI)))
+    if(isFinite(cost(part)))accept(part)
+   }
+  }
+ }else if(many){
+  // Each sector requests a link between two shoulders, never a rotated road.
+  const radius=ring?.71:island?.56:.52+rr()*.22
+  const offset=sound?mouth-axis:fan||island?sign*.32*S(5.2*(radius-(island?.31:0))/(1.48-(island?.31:0)))*4/count:phase
+  const loop=(fan||island||ring||count>4)&&circuit(axis+offset,radius)
+  if(loop)accept(loop)
+  const half=Math.min(PI/count*.68,.57)
+  const left=polar(axis+offset-half,radius),right=polar(axis+offset+half,radius)
+  const aligned=kind===4
+  let first=null
+  if(!loop)repeat(k=>{
+   const link=aligned&&k?first&&group(first,k):connect(transform(left,k),transform(right,k),fan||island||sound)
+   if(!k)first=link
+   accept(link)
+  })
+ }else if(sound){
+  const left=polar(mouth-.47,.73),right=polar(mouth+.47,.73)
+  const link=connect(left,right,true)
+  if(link)repeat(k=>accept(group(link,k)))
+ }else if(mirror){
+  // On screen-horizontal/vertical mirrors, a symmetric dogleg needs solid
+  // ground at its apex. A wet axis instead gets a single oblique crossing.
+  const axial=kind<-1,opts=[]
+  for(let j=-8;j<=8;j++){
+   const u=j*.088,p=loc(u)
+   if(!axial&&!dry(p))continue
+   for(const side of [-1,1])for(const length of [.37,.53,.69]){
+    const a=axis+PI/2+(axial?0:side*diag)
+    const end=plus(p,polar(a,length))
+    const branch=[end,plus(end,polar(a-side*PI/2,.43))]
+    for(const wing of [[end],branch]){
+     const half=group(wing,1).reverse()
+     const path=axial?[...half,...wing]:[...half,p,...wing]
+     opts.push([path,abs(u-(island?0:-.19))*1.1+(wing.length===1?1.68:0)+abs(length-.53)])
+    }
+   }
+  }
+  if(center==='ridge'||center==='mixed'){
+   // A ridge can host a staggered ascent, or a road crossing the head of
+   // the valley. Solve from both shoulders, independently of the mirror.
+   const side=center==='mixed'?.39:-.37
+   const across=connect(loc(-side,-.77),loc(side,.77),center==='mixed')
+   if(across)opts.push([across,-.86])
+  }
+  accept(best(opts,fan||island)||connect(loc(.18,-.52),loc(-.18,.52),fan||island))
+ }else{
+  const u=ring?.585:island?.04:.32+rr()*.235
+  const t=ring?.63:island?.67:.56
+  const first=connect(loc(u-.17,-t),loc(u+.17,t),fan||island)
+  accept(first)
+  if(first&&!island)accept(group(first,1))
+ }
+ const roads=primary.slice(),protectedBand=field()
+ for(const path of roads)band(protectedBand,path,.035)
+ const detailCache=new Map()
+ function elaborate(variation){
+  if(detailCache.has(variation))return detailCache.get(variation)
+  const final=base.slice(),land=base.slice(),depth=new Float32Array(base.length)
+  for(let i=0;i<final.length;i++){
+   const change=variation*shift[i]*clamp(-protectedBand[i]/.077,0,1)
+   if(change)final[i]=classify(i,change)
+   land[i]=final[i]||1
+   depth[i]=Math.min(-spine[i],Math.max(sill[i],floor[i]+change*.57))
+  }
+  const out={final,land,depth}
+  if(detailCache.size>4)detailCache.clear()
+  detailCache.set(variation,out);return out
+ }
+ return {center,base,primary,roads,elaborate}
+}
+const themes=['#21698b','#accd9b','#e2daa9','#dcae77']
+const types={river:'贯穿河流',ridge:'主脊',road:'穿心公路',mixed:'脊与河相接',split:'分汊合流',lagoon:'中心湖',sound:'内海外海相通',none:'无中部占位'}
+function diagram(ctx,w,design,variation,showWater,showRoad){
+ const values=design.elaborate(variation),cells=showWater?values.final:values.land
+ const raster=document.createElement('canvas')
+ raster.width=raster.height=N
+ const g=raster.getContext('2d'),img=g.createImageData(N,N),buf=new Uint32Array(img.data.buffer)
+ const colors=[...themes,'#724736','#d7e4bc','#e0c595','#32839c','#95c4a2'].map(v=>parseInt('ff'+v.slice(5)+v.slice(3,5)+v.slice(1,3),16))
+ for(let k=0;k<cells.length;k++){
+  let c=cells[k]
+  if(c){
+   const v=Math.min(k%N?cells[k-1]:3,k%N===N-1?3:cells[k+1],cells[k-N]??3,cells[k+N]??3)
+   if(v<c)c=c===1?5:4
+   else if(!showWater&&c===1&&values.depth[k]<.057)c=8
+  }
+  if(!c&&values.depth[k]>-.031)c=7
+  buf[k]=colors[c]
+ }
+ g.putImageData(img,0,0)
+ ctx.drawImage(raster,0,0,w,w)
+ if(!showRoad)return
+ ctx.save()
+ ctx.translate(w/2,w/2);ctx.scale(w/2,w/2);ctx.lineJoin='round';ctx.lineCap='round'
+ function line(pts,color,size){
+  ctx.strokeStyle=color;ctx.lineWidth=size
+  ctx.beginPath();ctx.moveTo(...pts[0])
+  for(let i=1;i<pts.length;i++)ctx.lineTo(...pts[i])
+  ctx.stroke()
+ }
+ const joins=[]
+ for(let j=0;j<design.roads.length;j++){
+  const p=design.roads[j],secondary=j>=design.primary.length
+  line(p,'#eee0b9',secondary?.020:.025)
+  line(p,'#303c40',secondary?.013:.017)
+  for(let i=1;i<p.length;i++){
+   const a=p[i-1],b=p[i],len=gap(a,b)
+   if(!len)continue
+   const nodes=Math.ceil(len*L),radius=.019/len
+   let h=0,entry=null,prev=-1
+   for(let k=0;k<=nodes;k++){
+    const t=k/nodes,q=mix(a,b,t)
+    if(Math.max(abs(q[0]),abs(q[1]))>1)continue
+    const c=cells[ix(q)]
+    if(!c&&entry===null)entry=t
+    if(c&&entry!==null||k===nodes&&entry!==null){
+     joins.push([mix(a,b,Math.max(0,entry-radius*.5)),mix(a,b,Math.min(1,t+radius*.5)),true])
+     entry=null
+    }else if(c&&h&&h!==c&&t-prev>radius){
+     joins.push([mix(a,b,Math.max(0,t-radius*.72)),mix(a,b,Math.min(1,t+radius*.72)),false]);prev=t
+    }
+    h=c
+   }
+  }
+ }
+ ctx.lineCap='butt'
+ for(const [a,b,bridge] of joins){
+  line([a,b],bridge?'#7e442d':'#674d3f',bridge?.035:.033)
+  line([a,b],bridge?'#f37e39':'#fff8da',bridge?.024:.023)
+ }
+ ctx.restore()
+}
+
+// A sufficient local condition for preserving BOTH four-neighbour graphs.
+// Each colour must touch the centre by a side. The neighbours of each
+// colour must still be connected around the ring without the centre.
+function refineOutline(start,desired){
+ const out=start.slice(),ring=[-N,1-N,1,1+N,N,N-1,-1,-N-1]
+ const pending=[]
+ let moved=0
+ for(let i=0;i<start.length;i++)if(start[i]!==desired[i]&&i>N&&i<start.length-N&&i%N&&i%N<N-1)pending.push(i)
+ // Move only towards the proposal. Every accepted point leaves the list.
+ // No resampling, and no simultaneous removals across a thin neck.
+ let next=pending
+ while(next.length){
+  const todo=next
+  next=[]
+  for(const i of todo){
+   let changes=0,last=out[i+ring[7]],sides=0
+   for(let j=0;j<8;j++){
+    const x=out[i+ring[j]]
+    if(!(j%2))sides|=1<<x
+    changes+=x!==last;last=x
+   }
+   if(changes===2&&sides===6){out[i]=desired[i];moved++}
+   else next.push(i)
+  }
+  if(next.length===todo.length)break
+ }
+ // Don't leave a filament at a rejected cut. A separate difference
+ // component never touches the 3x3 neighbourhood of a reverted one.
+ const seen=new Uint8Array(start.length)
+ for(let i=0;i<out.length;i++)if(!seen[i]&&start[i]!==desired[i]&&out[i]!==desired[i]){
+  const part=[i]
+  seen[i]=1
+  for(const p of part){
+   if(out[p]!==start[p]){out[p]=start[p];moved--}
+   for(const off of ring){
+    const q=p+off
+    if(q>=0&&q<out.length&&abs(q%N-p%N)<=1&&!seen[q]&&start[q]!==desired[q]){
+     part.push(q);seen[q]=1
+    }
+   }
+  }
+ }
+ return {out,moved}
+}
+
+// Figure / ground study. A stroke belongs to one side of a shared outline.
+// Both sets can run through the symmetry centre. Distances are diagram units.
+function makeFigure(seed,kind,family,depth){
+ const sym=geometry(kind),{count,mirror,angle,transform}=sym
+ const stream=name=>randomStream(seed,'figure/'+kind+'/'+family+'/'+name)
+ const r=stream('coarse'),hand=r()<.5?-1:1,phase=r()*T
+ const axis=mirror?angle:Math.round(r()*8)*PI/4
+ const radius=mirror?PI:T/count
+ const pos=field(),neg=field(),lines=[]
+ function draw(sign,p,w){
+  for(let k=0;k<count;k++){
+   const points=p.map(q=>transform(q,k))
+   band(sign?pos:neg,points,w,.58)
+   lines.push({points,sign})
+  }
+ }
+ // A long shared gap with alternating bays. Reflection fixes the whole
+ // axis, a half-turn only fixes one point. Branches need not stop there.
+ if(family===0){
+  const bend=.18+r()*.21
+  const turn=t=>mirror?0:bend*S(PI*t*1.5)
+  const parts=mirror?2:1
+  for(let j=0;j<parts;j++){
+   const dir=j?-1:1,span=Math.min(1,3.8/count)
+   const at=(t,s=0)=>frame(axis,dir*t,turn(t)*Math.max(0,1-abs(s))+s*span)
+   const f=along(24,t=>at(1.48*t))
+   draw(false,f,along(24,t=>span*(.105+.087*C(PI*3*t+(mirror?phase+dir*.6:0)))))
+   const knots=2+Math.floor(r()*2)
+   for(let i=0;i<knots;i++){
+    const u=(i+.36+r()*.3)/knots*1.25
+    const v=mirror?1:hand
+    const z=(r()-.5)*.44
+    const low=.18+.10*r(),high=.80+.25*r()
+    draw(true,[at(u,v*low),at(u+z,v*(high+low)*.5),at(u+z*.5,v*high)],
+        [.04+.045*r(),.15+.11*r(),.10+.22*r()].map(a=>a*span))
+    const reach=(i+r()*.26)/knots*1.25
+    if(i||!j)draw(false,[at(reach),at(reach+z*.75,v*(.34+r()*.39))],[span*.064,span*(.025+.07*r())])
+    if(!mirror&&count===2){
+     const b=(i+.94)/knots*1.16
+     draw(true,[at(b,-v*.28),at(b-z,-v*.7),at(b+.11,-v)],[.074,.19,.15])
+    }
+   }
+  }
+ }else if(family===1){
+  // Interleave two rhythms. For example, four roomy gaps can separate
+  // four pairs of lobes. A shared centre may belong to either side.
+  const start=mirror?angle:axis+phase
+  const arms=mirror||count<=3?2+Math.floor(r()*2):1+Math.floor(r()*2)
+  const step=radius/arms,split=r()<.65 && step>.56
+  const sweep=hand*(.2+r()*.56)*Math.min(1,step)
+  const core=r()<.48
+  draw(core,[[0,0]],.067+r()*.10)
+  for(let j=0;j<arms;j++){
+   const a=start+(j+.5)*step
+   const at=(t,b=0)=>polar(a+b*step+sweep*S(4.2*t+phase)*(mirror?.52:1),t)
+   const wide=Math.min(.34,.26*step)
+   const u=.48+r()*.27
+   const shots=split?[-.192,.192]:[0]
+   for(const side of shots){
+    const from=.12+r()*.14,to=.84+r()*.36
+    draw(true,along(17,t=>at(from+(to-from)*t,side*(.45+t))),
+      along(17,t=>wide*(split?.71:1)*(.13+.72*t+.46*S(PI*t)+.19*C(t*10+phase))))
+   }
+   draw(false,along(16,t=>at(.095+1.32*t,-.5+.06*S(9*t+phase))),
+      along(16,t=>Math.min(.21,step*.2)*(.19+.7*t+.21*C(8*t+phase))))
+   if(split)draw(false,[at(.12),at(u*.7),at(u)], [.046,.05,.019])
+   const s=hand*(.21+.1*r())
+   draw(true,[at(u),at(u-.14,s),at(u-.23,s*.82)],[wide*.29,wide*.29,wide*.12])
+  }
+ }else{
+  // Two opposing contours determine a chain of lobes. The cuts belong
+  // to the gaps, so the number of cuts need not equal the lobe count.
+  const start=mirror?angle:phase
+  const bends=1+Math.floor(r()*3),span=Math.min(1,4/count)
+  const wide=.19+.085*r(),warp=.04+.065*r()
+  const path=(t,s=0)=>polar(start+radius*t,.674+warp*C(bends*T*t+phase)+.046*S(PI*4*t)+s)
+  const cut=mirror?0:r()*.26
+  const turns=along(44,t=>path(t))
+  draw(true,turns,along(44,t=>wide+.074*S(t*T*bends)+.033*C(t*T*3+phase)))
+  draw(false,along(44,t=>path(t,.508)),.19)
+  draw(false,along(44,t=>path(t,-.45)),.176)
+  draw(false,[[0,0]],.225)
+  const slant=mirror?0:(r()-.5)*.27
+  draw(false,along(16,t=>path(cut+slant*(t-.5),.94*t-.45)),
+      along(16,t=>span*(.23-.14*S(t*PI))))
+  for(let j=0;j<bends+1;j++){
+   const t=(j+.56)/(bends+1)
+   const side=j%2?-1:1
+   draw(true,[path(t),path(t+.067,side*(.19+.12*r())),path(t+.153,side*.25)],
+       [wide*.64,.084+.075*r(),.042])
+   if(j)draw(false,[path(t-.072,side*.46),path(t-.044,side*(.05+r()*.18))],[.09,.038])
+  }
+ }
+ const wave=(key,f,h,s=true)=>harmonics(stream(key),sym,f,h,s)
+ const swell=wave('drift',5,10),grain=wave('edge',14,5*(depth+1))
+ const fine=wave('detail',24,depth*5),random=wave('individual',17,depth*5,false)
+ const base=new Float32Array(N*N)
+ for(let i=0;i<base.length;i++){
+  const m=pos[i],n=neg[i]
+  base[i]=.5*(m-n)+.031*swell[i]+.017*grain[i]
+ }
+ // Measure the radius of an empty disk on BOTH sides, including clipped
+ // regions. The nearest change of sign bounds an interior subdivision.
+ const skeleton=Uint8Array.from(base,v=>v>0?2:1)
+ const d=new Float32Array(base.length).fill(N)
+ for(let i=0;i<base.length;i++){
+  const x=i%N,y=Math.floor(i/N)
+  if(!x||!y||x===N-1||y===N-1||[i-1,i+1,i-N,i+N].some(j=>(base[i]>0)!==(base[j]>0)))d[i]=0
+ }
+ for(const a of [1,-1]){
+  for(let j=N+1;j<base.length-N-1;j++){
+   const i=a===1?j:d.length-1-j
+   if(d[i])d[i]=Math.min(d[i],1+d[i-a],1+d[i-N*a],Math.SQRT2+Math.min(d[i-N*a-1],d[i-N*a+1]))
+  }
+ }
+ const candidates=[]
+ for(let y=2;y<N-2;y+=2)for(let x=2;x<N-2;x+=2){
+  const i=y*N+x
+  if(d[i]<L*.105||d[i]<Math.max(d[i-2],d[i+2],d[i-2*N],d[i+2*N]))continue
+  candidates.push({p:[x/L-1,y/L-1],width:d[i]/L,sign:base[i]>0})
+ }
+ const groups=[],taken=[]
+ for(const c of candidates.sort((a,b)=>b.width-a.width)){
+  const centers=Array.from({length:count},(_,k)=>transform(c.p,k))
+  const own=gap(c.p,centers[1]),w=c.width
+  if(Math.max(...centers.flat().map(abs))+w*.68>1)continue
+  if(taken.some(t=>gap(c.p,t.p)<(w+t.width)*.95))continue
+  if(own<1.85*w){
+   if(own>.48*w)continue
+   c.p=mirror?mix(c.p,centers[1],.5):[0,0]
+   c.width=Math.min(w,d[ix(c.p)]/L)
+   if(c.width<.10)continue
+   centers.splice(0,centers.length,c.p)
+  }
+  // Choose an intrinsic direction by how far a broad stroke could
+  // continue in BOTH directions before reaching the neighbouring shape.
+  const reach=a=>{
+   let t=0
+   for(;t<2.5*w;t+=.02){
+    const p=plus(c.p,polar(a,t)),i=ix(p)
+    if(d[i]<L*w*.30||(base[i]>0)!==c.sign)break
+   }
+   return t
+  }
+  const dirs=along(23,t=>t*PI).map(a=>({a,u:reach(a),v:reach(a+PI)}))
+  const {a,u,v}=dirs.sort((l,r)=>r.u+r.v-l.u-l.v)[0]
+  groups.push({...c,a,u,v,centers})
+  for(const p of centers)taken.push({p,width:w})
+ }
+ // Join adjacent pockets only when the space between them can also
+ // support a stroke. Select the widest passage, measured on the parent.
+ const links=[]
+ for(const [j,here] of groups.entries()){
+  const {p,width:w,sign}=here
+  let best=null
+  for(const there of groups.slice(0,j)){
+   if(there.sign!==sign)continue
+   for(const q of there.centers){
+    const len=gap(p,q)
+    if(len>1.67*(w+there.width))continue
+    const normal=[(p[1]-q[1])/len,(q[0]-p[0])/len]
+    for(const side of [-.23,-.115,0,.115,.23]){
+     const path=along(18,t=>plus(mix(p,q,t),times(normal,side*len*4*t*(1-t))))
+     const room=path.map(pt=>skeleton[ix(pt)]===1+sign?d[ix(pt)]/L:0)
+     const neck=Math.min(...room)
+     if(neck<.31*w)continue
+     const score=neck/(len*(1+side*side))
+     if(!best||score>best.score)best={score,path,w:room.map(t=>.35*Math.min(w,t)),sign}
+    }
+   }
+  }
+  if(best&&stream('join'+j)()<.66){
+   for(let k=0;k<count;k++)links.push({...best,j,k,path:best.path.map(p=>transform(p,k))})
+  }
+ }
+ function assemble(variation,relation='local'){
+  const inlay=[field(),field()],bays=[field(),field()],marks=[]
+  // An even rotation group has an index-two subgroup. Choosing once per
+  // coset lets the secondary structure recur every other arm.
+  const paired=relation==='pair'&&count%2===0&&count>2
+  const show=relation!=='none'
+  if(show)for(const {sign,path,w,j,k} of links){
+   const member=paired?k%2:k
+   if(member&&stream('split'+j+'/'+member)()<variation*.57)continue
+   band(inlay[+sign],path,w)
+  }
+  groups.forEach(({p,width:w,a,u,v,centers,sign},j)=>{
+   const shared=stream('module'+j),single=centers.length===1
+   const choice=Math.floor(shared()*4),tilt=(shared()-.5)*.9
+   const span=single?.69:.80+.16*shared()
+   const rest=shared()<(w<.165?.39:.14)
+   for(let k=0;k<count;k++){
+    const member=paired?k%2:k
+    const coin=stream('side'+j+'/'+member)
+    const diff=!single&&member>0&&coin()<variation
+    const mode=diff?(choice+1+Math.floor(coin()*3))%4:choice
+    const bend=diff?(coin()-.5)*1.15:tilt
+    const point=(x,y)=>transform(plus(p,frame(a,x*w*span,y*w*span)),k)
+    const front=Math.min(1.62,u/w-.14),back=Math.min(1.55,v/w-.14)
+    const add=(line,width,buf=inlay[+sign])=>band(buf,line.map(t=>point(...t)),width.map(z=>span*w*z))
+    if(centers[k])marks.push({p:centers[k],w,sign,mode:rest?-1:mode})
+    if(rest||!show)continue
+    if(mode===0){
+     add([[-back,.1],[0,bend*.47],[front,-.21]],[.14,.60,.23])
+     add([[.04,0],[-.45,.48],[-.72,.59]],[.32,.19,.09])
+    }else if(mode===1){
+     for(const s of [-1,1])add([[-back*.83,s*.26],[bend*.5*s,s*.4],[front*.75,s*.28]],[.10,.285,.135])
+    }else if(mode===2){
+     add([[-back*.82,-.22],[-.11,bend],[front*.9,-.04]],[.21,.34,.16])
+     add([[-.4,bend],[.2,.54],[front*.72,.44]],[.22,.215,.1])
+    }else{
+     add([[-back*.87,bend],[-.56,.43],[.27,.48],[front*.85,.04],[.45,-.44]],[.14,.26,.23,.30,.14])
+     add([[-.42,-.39],[-.24,-.43]],[.19,.215])
+    }
+    if(diff&&!paired&&w>.18){
+     const s=mode%2?1:-1
+     add([[-.54,s*1.84],[.1,s*1.22],[bend,s*.73]],[.36,.27,.09],bays[+sign])
+    }
+   }
+  })
+  const desired=skeleton.slice(),local=show&&!paired?variation:0
+  if(local)for(let i=0;i<base.length;i++){
+   // Keep an old interior witness even for a small component that
+   // could otherwise slide entirely off its original footprint.
+   if(!d[i]&&[i-N,i+1,i+N,i-1].every(j=>skeleton[j]!==skeleton[i]||!d[j]))continue
+   if(d[i]>0&&d[i]>=Math.max(d[i-N],d[i+1],d[i+N],d[i-1]))continue
+   const rough=local*.013*random[i]
+   const edge=base[i]+rough+1.28*(Math.max(0,bays[0][i]+rough)-Math.max(0,bays[1][i]+rough))
+   desired[i]=edge>0?2:1
+  }
+  const {out,moved}=refineOutline(skeleton,desired)
+  if(show)for(let i=0;i<out.length;i++){
+   const rough=.009*fine[i]+local*.009*random[i]
+   if(inlay[out[i]-1][i]+rough>0&&d[i]>L*.02&&out[i]===skeleton[i])out[i]=out[i]===2?3:0
+  }
+  return {out,skeleton,marks,desired,moved}
+ }
+ return {assemble,lines,groups,links}
+}
+const swatches=['#225f73','#9cc7ae','#f0dfac','#d98c57']
+function drawFigure(ctx,w,f,v,step,relation){
+ const {out,skeleton,marks}=f.assemble(v,relation)
+ const raster=document.createElement('canvas')
+ raster.width=raster.height=N
+ const g=raster.getContext('2d'),img=g.createImageData(N,N),buf=new Uint32Array(img.data.buffer)
+ const cells=step===0?skeleton:out
+ const palette=[...swatches,'#544639','#538886'].map(x=>parseInt('ff'+x.slice(5)+x.slice(3,5)+x.slice(1,3),16))
+ for(let i=0;i<cells.length;i++){
+  const c=cells[i],lo=Math.min(i%N?cells[i-1]:3,i%N===N-1?3:cells[i+1],cells[i+N]??3,cells[i-N]??3)
+  buf[i]=palette[c>lo?c===1?5:4:c]
+ }
+ g.putImageData(img,0,0);ctx.drawImage(raster,0,0,w,w)
+ if(step!==0)return
+ ctx.save();ctx.scale(w/2,w/2);ctx.translate(1,1)
+ ctx.lineCap='round';ctx.lineJoin='round'
+ for(const {points,sign} of f.lines){
+  ctx.beginPath();ctx.moveTo(...points[0])
+  for(const p of points.slice(1))ctx.lineTo(...p)
+  ctx.lineWidth=.012;ctx.strokeStyle=sign?'#a4421a':'#105367';ctx.stroke()
+ }
+ ctx.setLineDash([.025,.018]);ctx.lineWidth=.006;ctx.strokeStyle='#153342'
+ for(const {p,w} of marks){ctx.beginPath();ctx.arc(...p,w,0,T);ctx.stroke()}
+ ctx.setLineDash([]);ctx.lineWidth=.018;ctx.strokeStyle='#faf8e7'
+ for(const {path} of f.links){
+  ctx.beginPath();ctx.moveTo(...path[0])
+  for(const p of path.slice(1))ctx.lineTo(...p)
+  ctx.stroke()
+ }
+ ctx.restore()
+}
+
+let selected=0,mode=0,cache=new Map()
+const familyNames=['山麓','支脊','海缘'],mirrors=['左右镜像','上下镜像','地图 X 轴','地图 Y 轴']
+function render(canvas,i,h){
+ const row=Math.floor(i/3),col=i%3,seed=+$('seed').value||1
+ const n=[+$('mirror').value,2,+$('order').value][row],depth=+$('detail').value,v=+$('variation').value/100
+ const label=[mirrors[-n],'中心半转',n+' 向旋转'][row]
+ canvas.width=canvas.height=h
+ const ctx=canvas.getContext('2d')
+ if(mode>=4){
+  const family=mode===5?+$('form').value:col
+  const key=['fig',seed,n,family,depth].join('.')
+  if(!cache.has(key)){
+   if(cache.size>=14)cache.delete(cache.keys().next().value)
+   cache.set(key,makeFigure(seed,n,family,depth))
+  }
+  const relation=$('pair').value
+  const paired=relation==='pair'&&n>=4&&n%2===0
+  drawFigure(ctx,h,cache.get(key),mode===5&&col<2?0:v,mode===5?col:2,mode===5&&col<2?'local':relation)
+  return [mode===5?['主轮廓与空隙','各处同构',relation==='none'?'只看主体':paired?'隔位呼应':'各自展开'][col]:['长隙','交错','围合'][family],paired&&(mode===4||col===2)?label+' · 内层 '+n/2+' 向':label]
+ }
+ if(mode===2){
+  ctx.fillStyle=colors[0];ctx.fillRect(0,0,h,h)
+  ctx.save();ctx.translate(h/2,h/2);ctx.scale(h/2,h/2)
+  const rand=rng(seed*1977+col*3571),local=randomStream(seed,'pure'+col+n)
+  if(col===0)waves(ctx,h,h,n,depth,rand,v,local)
+  if(col===1)grow(ctx,n,depth,rand,v,local)
+  if(col===2)weave(ctx,n,depth,rand,v,local)
+  ctx.restore();return [names[col],label]
+ }
+ const family=mode===1||mode===3?+$('family').value:col
+ const center=$('center').value,key=[seed,n,family,center,depth].join('.')
+ if(!cache.has(key)){
+  if(cache.size>=14)cache.delete(cache.keys().next().value)
+  cache.set(key,makeDesign(seed,n,family,center,depth))
+ }
+ const plan=cache.get(key)
+ diagram(ctx,h,plan,mode===3?col*.5:v,mode===1?col>0:$('water').checked,mode===1?col>1:$('road').checked)
+ if(mode===3)return [types[plan.center]+' · 差异 '+(50*col),label]
+ return [mode===1?['谷底与台地','岸线与台地','通路与落点'][col]+' · '+types[plan.center]:familyNames[col]+' · '+types[plan.center],label]
+}
+function zoom(i){
+ selected=i;$('caption').textContent=render($('big'),i,1083).join('　·　')+'　 /　种子 '+$('seed').value
+ if(!$('view').open)$('view').showModal()
+}
+for(let i=0;i<9;i++){
+ const f=document.createElement('figure')
+ f.innerHTML='<canvas tabindex="0"></canvas><figcaption><b></b><small></small></figcaption>'
+ $('grid').append(f);cards.push(f);const c=f.firstChild
+ c.onclick=()=>zoom(i);c.onkeydown=e=>{if(e.key==='Enter')zoom(i)}
+}
+function refresh(){
+ $('value').value=$('variation').value
+ $('familyLabel').hidden=mode!==1&&mode!==3
+ $('varLabel').hidden=$('reset').hidden=mode===3
+ $('mainLabel').hidden=mode===2||mode>=4
+ $('formLabel').hidden=mode!==5
+ $('pairLabel').hidden=mode<4
+ $('focusLabel').hidden=mode<4
+ $('waterLabel').hidden=$('roadLabel').hidden=mode!==0&&mode!==3
+ Array.from($('mode').children).forEach((el,i)=>{el.classList.toggle('active',mode===i);el.setAttribute('aria-pressed',mode===i)})
+ $('legend').innerHTML=(mode===2?'':[[mode===1?'水域 / 谷底':'水域',themes[0]],['低地',themes[1]],['中层',themes[2]],['高台',themes[3]],['公路','#303c40'],['桥位','#f37e39'],['跨崖','#fff8da']].map(([n,c])=>'<span><i style="background:'+c+'"></i>'+n+'</span>').join(''))+'<small>依次为镜像、中心半转、多向旋转　·　点击放大，方向键切换</small>'
+ $('hint').textContent=mode===2?'等值轮廓加入独立短波，分枝各自抽生侧枝，共边接线可局部改变配对。滑到零恢复严格对称。':'规划示意图。橙色与白色标明公路与水、崖相交的位置，未检查原生桥台或坡口。公路只沿地图 X、Y 轴。局部差异保留已选路段。'
+ if(mode>=4){
+  $('legend').innerHTML=swatches.map((c,j)=>'<span><i style="background:'+c+'"></i>'+['留白内层','留白','主体','主体内层'][j]+'</span>').join('')+'<small>镜像、半转、多向旋转　·　点击放大，方向键切换</small>'
+  $('hint').textContent=(mode===5?'红蓝线引导主体和留白，虚线圈标出宽处，白线是可以连成一片的内层。':'只比较轮廓。点「拆解」看同一骨架怎样长出不同的分叉、内孔和凹口。')+($('pair').value==='pair'?' 隔位呼应用于四、六、八向，其余各自展开。':'')
+ }
+ cards.forEach((f,i)=>{
+  f.hidden=mode>=4&&$('focus').value!=='all'&&Math.floor(i/3)!==+$('focus').value
+  if(f.hidden)return
+  const [a,b]=render(f.firstChild,i,mode===2?490:722)
+  f.querySelector('b').textContent=a;f.querySelector('small').textContent=b
+  f.firstChild.setAttribute('aria-label',b+' '+a)
+ })
+ document.body.dataset.ready='1'
+}
+Array.from($('mode').children).forEach((el,i)=>el.onclick=()=>{mode=i;refresh()})
+$('go').onclick=()=>{$('seed').value=(+$('seed').value%999999)+1;refresh()}
+$('reset').onclick=()=>{$('variation').value=0;refresh()}
+for(const key of ['seed','mirror','order','detail','center','water','road','family','form','pair','focus'])$(key).onchange=refresh
+$('variation').oninput=()=>{$('value').value=$('variation').value}
+$('variation').onchange=refresh
+$('close').onclick=$('big').onclick=()=>$('view').close()
+$('view').onkeydown=e=>{
+ if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft')return
+ let i=selected
+ do{i=(i+(e.key==='ArrowRight'?1:8))%9}while(cards[i].hidden)
+ zoom(i)
+}
+function readView(){
+ const [tab,...args]=location.hash.slice(1).split('&')
+ if(!['forms','layers'].includes(tab))return
+ mode=tab==='forms'?4:5
+ for(const [id,val] of new URLSearchParams(args.join('&'))){
+  if(!['seed','variation','form','pair','order','mirror','detail','focus'].includes(id))continue
+  const el=$(id)
+  if(el.options?Array.from(el.options).some(o=>o.value===val):/^\d+$/.test(val)&&+val>=+el.min&&+val<=+el.max)el.value=val
+ }
+}
+readView()
+window.addEventListener('hashchange',()=>{readView();refresh()})
+refresh()
+</script></html>

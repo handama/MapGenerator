@@ -417,6 +417,7 @@ public:
     const std::vector<JunctionShape>& Transitions() const { return transitions_; }
     const std::vector<JunctionShape>& Waterfalls() const { return waterfalls_; }
     std::span<const RampFrame> BridgePier(bool alongX) const { return bridgePiers_[alongX]; }
+    std::span<const RampFrame> WreckPier(bool alongX,int variant) const { return wreckPiers_[alongX][variant]; }
     std::span<const BridgeHeadShape> BridgeHeads() const { return bridgeHeads_; }
     const std::vector<WaterBridgeShape>& WaterBridges() const { return waterBridges_; }
 
@@ -445,6 +446,7 @@ private:
     std::vector<TrailComponent> trailComponents_;
     std::vector<WaterBridgeShape> waterBridges_;
     std::array<std::vector<RampFrame>,2> bridgePiers_;
+    std::array<std::array<std::vector<RampFrame>,2>,2> wreckPiers_;
     std::vector<BridgeHeadShape> bridgeHeads_;
     std::vector<JunctionShape> waterfalls_,transitions_;
     std::map<std::pair<int,int>,NativeSurface> surfaces_;

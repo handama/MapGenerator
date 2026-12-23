@@ -207,11 +207,14 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
 enum class ReachStarts { Disjoint, All };
 
 // The descending scan probes every standard span between two failures.
-// Only failures can be skipped: accepted spans still need ordered extension,
-// their actual residual and exact endpoints. Record one row per start in
-// the original guide, and compare each splice directly with that guide.
+// Compare each splice with the original guide. Reuse a successful fit
+// only if the entire descending search and the accepted extension are
+// unchanged. Its next endpoint must still be tested in the new guide.
 struct RejectedWindows {
-    struct Row { std::size_t shortest=0,longest=0; };
+    struct Row {
+        std::size_t shortest=0,longest=0,probe=0,accepted=0;
+        SimpleFit fit{};
+    };
     std::vector<Point> points;
     std::vector<Row> rows;
     bool closed=false,guide=false;
@@ -344,15 +347,24 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
                 station+length)-stations.begin()-1);
         };
         RejectedWindows::Row prior;
+        const auto probe=(std::min)(longWindow,endLimit-i);
+        const auto reuse=[&](const RejectedWindows::Row& row,std::size_t through) {
+            if (row.accepted && row.probe==probe && (std::max)(probe,row.accepted)<=through) {
+                fit=row.fit;
+                prior.accepted=row.accepted;
+            }
+        };
         if (i<prefix) {
             prior=history->rows[i];
+            reuse(prior,prefix-1-i);
             prior.longest=(std::min)(prior.longest,prefix-1-i);
         }
         if (suffix && i+suffix>=sampleCount+(closed ? 0 : 1)) {
             const auto row=history->rows[history->rows.size()-(sampleCount-i)];
             // Closed windows may continue through the matching prefix.
             const auto through=sampleCount-i+(closed ? prefix : 1)-1;
-            if ((std::min)(row.longest,through)>prior.longest) {
+            reuse(row,through);
+            if (!fit && (std::min)(row.longest,through)>prior.longest) {
                 prior=row;
                 prior.longest=(std::min)(prior.longest,through);
             }
@@ -360,7 +372,8 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         std::size_t end=unit ? (std::min)(i+longWindow,endLimit) : endAt(longWindow,endLimit);
         // Start at long spans. A 100-cell bank can pass the longer limit
         // even when every shorter window through its bends fails the fit.
-        while (true) {
+        if (fit) end=i+prior.accepted;
+        while (!fit) {
             if (stations[end]<changedSince) break;
             auto span=end-i;
             // The first window on a short tail can have an arbitrary
@@ -400,6 +413,12 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
             if (!extended) break;
             fit=extended;
             ++end;
+        }
+        if (record) {
+            auto& row=history->rows[i];
+            row.probe=probe;
+            row.accepted=end-i;
+            row.fit=*fit;
         }
         reaches.push_back({source[i],(std::min)(source[end]+1,path.size()-1+(closed ? path.size()-1 : 0)),
             fit->length,fit->circular,smooth[i],smooth[end],fit->residual,fit->tolerance});

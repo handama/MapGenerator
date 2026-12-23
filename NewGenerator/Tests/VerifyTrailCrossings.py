@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from VerifyBoundaryFill import point
-from VerifyDryCliffs import edge_grade, footprint, inside_local_size, local_bounds, require, theater_tiles
+from VerifyDryCliffs import declared_ramps, edge_grade, footprint, inside_local_size, local_bounds, require, theater_tiles
 from VerifyJunctions import native_catalog
 from VerifyOpenPathEnds import bindings
 from VerifyPathCurves import OCTANTS, trail_ports
@@ -19,7 +19,13 @@ def adjacent(p, d):
 def stop_conflicts(directory):
     """A planned terminal must leave its own guide free, even before paving."""
     stops, ends = defaultdict(dict), {}
-    for row in table(directory / 'confirmed-path-stops.tsv'):
+    frames = directory / 'confirmed-path-stops.tsv'
+    if not frames.exists():
+        nodes = table(directory / 'confirmed-path-nodes.tsv')
+        require(nodes and not any(r['kind'] == 'stop' for r in nodes),
+                f'{directory}: missing terminal footprint data')
+        return
+    for row in table(frames):
         stops[row['node']][point(row)] = row['tile'], row['subtile']
     for row in table(directory / 'confirmed-path-sections.tsv'):
         if row['kind'] == 'trail':
@@ -94,6 +100,29 @@ def read_grade(stamps, cells, slopes, flat_ports, native):
     raise AssertionError('grade does not reach its upper mouth')
 
 
+def coordinated_access(directory):
+    """Recover the structural landings independently of the two road rows."""
+    if not (directory / 'symmetry.tsv').exists() or not (directory / 'planned-ramps.txt').exists():
+        return {}
+
+    def seats(name):
+        lines = (directory / name).read_text(encoding='ascii').splitlines()[1:]
+        return [(z, width, (hx, hy), (lx, ly)) for _, z, _, _, width, hx, hy, lx, ly in
+                (map(int, line.split()) for line in lines)]
+
+    planned = seats(declared_ramps(directory) + '.txt')
+    require(planned == seats('confirmed-ramps.txt') == seats('ramps.txt'),
+            'trail fitting moved coordinated structural landings')
+    courses = (directory / 'ramp-courses.txt').read_text(encoding='ascii').splitlines()[1:]
+    require(len(planned) == len(courses), 'missing coordinated walking courses')
+    result = {}
+    for i, ((z, _, high, low), line) in enumerate(zip(planned, courses)):
+        walk = [tuple(map(int, p.split(','))) for p in line.split()[3:]]
+        require(walk and (walk[0], walk[-1]) == (high, low), f'wrong structural walk for ramp {i}')
+        result[str(i)] = (z, low, high, walk)
+    return result
+
+
 def verify(directory, ini, tiles, focus=None):
     def rows(name):
         file = directory / (name + '.tsv')
@@ -113,7 +142,7 @@ def verify(directory, ini, tiles, focus=None):
     require(rows('planned-path-ramps') == rows('confirmed-path-ramps') == rows('path-ramps'),
             'planned, confirmed and published grade declarations differ')
     stamps = defaultdict(set)
-    expected, members = {}, defaultdict(set)
+    expected, members, landings = {}, defaultdict(set), defaultdict(set)
     for row in rows('confirmed-path-ramps'):
         if row['node'] in grades:
             p = point(row)
@@ -125,12 +154,15 @@ def verify(directory, ini, tiles, focus=None):
     for row in rows('confirmed-fixtures'):
         if row['kind'] == 'ramp' and row['role'] == 'body':
             members[row['source']].add(point(row))
+        if row['kind'] == 'ramp' and row['role'] == 'landing':
+            landings[row['source']].add((point(row), int(row['level'])))
     require(set(members) == {r['index'] for r in survey}, 'incomplete opening survey')
     for name in ('ramp-stamps', 'native-paving', 'cliffs', 'roads'):
         actual = {(x, y): (t, sub, z) for x, y, t, sub, z, slope in footprint(directory / (name + '.state'))
                   if (x, y) in expected}
         require(actual == expected, f'{name}: lost fixed grade frames')
-    _, decoded = map_cells(directory / 'map.yrm')
+    root = directory if (directory / 'map.yrm').exists() else directory.parent
+    _, decoded = map_cells(root / 'map.yrm')
     cells = {r[:2]: r[2:5] for line in decoded.splitlines()[1:] if not line.startswith('#')
              for r in [tuple(map(int, line.split()))]}
     require(all(cells[p] == value for p, value in expected.items()), 'YRM grade stamp changed')
@@ -157,10 +189,28 @@ def verify(directory, ini, tiles, focus=None):
     for node in grades:
         require(len(incident[node]) == 2, f'{directory}: incomplete through route at {node}')
     links = sum(peer in grades for near in incident.values() for peer in near) // 2
+    # A connected set of two-ended grades is a cycle exactly when
+    # neither end leaves the set. Routes may contain later T junctions.
+    unseen = set(grades)
+    cycles = 0
+    while unseen:
+        stack = [unseen.pop()]
+        closed = True
+        while stack:
+            node = stack.pop()
+            for peer in incident[node]:
+                if peer not in grades:
+                    closed = False
+                elif peer in unseen:
+                    unseen.remove(peer)
+                    stack.append(peer)
+        cycles += int(closed)
     mouths = defaultdict(list)
     for r in rows('path-mouths'):
         mouths[r['node']].append((int(r['level']), point(r), int(r['facing']), r['section']))
-    bounds = local_bounds(directory)
+    bounds = local_bounds(root)
+    coordinated = coordinated_access(directory)
+    offset = 0
     native = native_catalog(ini, tiles, ('SlopeSetPieces', 'RampBase', 'DirtRoadSlopes',
                                          'DirtRoadStraight', 'DirtRoadCurve'))
     slopes = set(theater_tiles(ini, 'DirtRoadSlopes'))
@@ -174,10 +224,12 @@ def verify(directory, ini, tiles, focus=None):
         require(flats == int(grade['flat-parts']), f'node {node}: wrong platform count')
         require([(z, p, 2*d) for z, p, d, section in sorted(mouths[node])] == [low, high],
                 f'node {node}: wrong sockets {low}, {high} for {mouths[node]}')
+        required = set()
         for z, p, d, section in mouths[node]:
             first = adjacent(p, DIRECTIONS[d])
             second = adjacent(first, (0, -1) if d % 2 else (1, 0))
             for q in (first, second):
+                required.add((q, z))
                 require(ordinary.get(q) == section and cells[q][2] == z,
                         f'node {node}: missing level landing lane at {q}')
         surface = {}
@@ -196,10 +248,25 @@ def verify(directory, ini, tiles, focus=None):
                 if q in surface:
                     require(edge_grade(here, side) == edge_grade(surface[q], side ^ 2),
                             f'{p}: incompatible native edge to {q}')
+        if coordinated:
+            base, foot, top, walk = coordinated[grade['ramp']]
+            sockets = tuple(adjacent(p, OCTANTS[d]) for _, p, d in (low, high))
+            offset += sockets != (foot, top)
+            for p, z in ((foot, base), (top, base + 4)):
+                required.add((p, z))
+                require(cells[p][2] == z, f'node {node}: shifted structural landing at {p}')
+                surface[p] = cells[p][0], z, 0
+            for p, q in zip(walk, walk[1:]):
+                d = DIRECTIONS.index((q[0] - p[0], q[1] - p[1]))
+                require(inside_local_size(p, *surface[p][1:], bounds) and
+                        inside_local_size(q, *surface[q][1:], bounds) and
+                        edge_grade(surface[p], d) == edge_grade(surface[q], d ^ 2),
+                        f'node {node}: broken structural walk at {p} to {q}')
+        require(landings[grade['ramp']] == required, f'node {node}: incomplete or excess landing claims')
     report = Counter(r['result'] for r in survey)
-    report.update(mixed=sum(int(r['flat-parts']) > 0 for r in grades.values()),
+    report.update(offset=offset, mixed=sum(int(r['flat-parts']) > 0 for r in grades.values()),
                   reshaped=sum(int(r['changed-vertices']) > 0 for r in grades.values()),
-                  links=links, between_grades=sum(all(peer in grades for peer in near) for near in incident.values()),
+                  links=links, cycles=cycles, between_grades=sum(all(peer in grades for peer in near) for near in incident.values()),
                   bends=sum(int(r['bends']) > 0 for r in grades.values()))
     print(f'PASS {directory} {dict(report)}', flush=True)
     return report
@@ -210,6 +277,10 @@ def main():
     parser.add_argument('--ini', type=Path, required=True)
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--focus', type=int, nargs=2, metavar=('X', 'Y'))
+    parser.add_argument('--min-served', type=int, default=0, help='minimum through crossings in each map')
+    parser.add_argument('--min-offset', type=int, default=0, help='minimum crossings using separate road sockets')
+    parser.add_argument('--min-cycles', type=int, default=0, help='minimum closed chains of trail grades')
+    parser.add_argument('--min-links', type=int, default=0, help='minimum direct trail links between ramps')
     parser.add_argument('stages', type=Path, nargs='+')
     args = parser.parse_args()
     # 20261219-001110, seed 2999195134. Exact confirmed rows for the
@@ -219,7 +290,11 @@ def main():
             'missed the frozen returning-terminal overlap on 0025')
     totals = Counter()
     for d in args.stages:
-        totals.update(verify(d, args.ini, args.tiles, tuple(args.focus or ())))
+        report = verify(d, args.ini, args.tiles, tuple(args.focus or ()))
+        for key in ('served', 'offset', 'links', 'cycles'):
+            minimum = getattr(args, 'min_' + key)
+            require(report[key] >= minimum, f'{d}: expected at least {minimum} {key}, got {report[key]}')
+        totals.update(report)
     print(f'PASS {len(args.stages)} maps {dict(totals)}')
 
 

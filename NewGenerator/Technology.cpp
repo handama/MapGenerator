@@ -1,5 +1,6 @@
 #include "Gameplay.h"
 #include "GameplaySymmetry.h"
+#include "ResourceIslands.h"
 #include "TerrainRules/ScenarioRules.h"
 
 #include <algorithm>
@@ -21,12 +22,293 @@ struct Site {
     unsigned players;
     Point at,door;
     int island;
+    bool lake=false;
     auto operator<=>(const Site&) const = default;
     unsigned Exclusive() const { return TechTypes[type].unique ? 1u<<type : 0; }
+    // Four bits per count accommodate an entire eight-player island orbit.
+    unsigned Kind() const { return 1u<<(4*type); }
     int Credit() const { return TechTypes[type].score*ScoreUnits/std::max(1,std::popcount(players)); }
+};
+
+std::optional<Point> FoundationImage(const MapDomain& map,const Site& site,int k)
+{
+    const auto& type=TechTypes[site.type];
+    const auto q=map.symmetry.Foundation(site.at,type.width,type.height,k);
+    if (!map.Contains(q)) return {};
+    if (map.symmetry.Exact()) {
+        // An axis exchange cannot map a mixed-parity foundation to
+        // an integral anchor while keeping the art facing unchanged.
+        const Point span{type.width-1,type.height-1};
+        if (map.symmetry.Map(site.at,k)+map.symmetry.Map(site.at+span,k)!=q+q+span) return {};
+    }
+    return q;
+}
+
+bool SharedFoundation(const MapDomain& map,PlayerOrbits formation,const Site& site)
+{
+    for (int k=1;k<formation.order;++k)
+        if (formation.Rotate(site.players,k)!=site.players || FoundationImage(map,site,k)!=site.at) return false;
+    return true;
+}
+
+// Use identical native foundations and doors before and after mineral
+// pricing. Only the cells occupied by the intervening grant can change.
+struct TechnologyGround {
+    const MapDomain& map;
+    std::span<const MapCell> cells;
+    std::span<const int> walkable,islands;
+    std::vector<bool> clear,lake,maritime;
+
+    TechnologyGround(const MapDomain& domain,std::span<const MapCell> surface,std::span<const int> walk,
+        std::span<const int> ids,const WaterPlan& water,const std::set<int>& goals,
+        const PlayableMap::AccessCosts& distance,bool lakesOnly,const auto& open)
+        : map(domain),cells(surface),walkable(walk),islands(ids),clear(cells.size()),
+          lake(water.islands.size()+1),maritime(lake.size(),true)
+    {
+        maritime[0]=false;
+        for (int id=1;id<int(lake.size());++id) lake[id]=LakeHost(water,id)!=0;
+        for (int y=1;y<map.Extent();++y) {
+            const auto [lo,hi]=map.AxisRange(y);
+            for (int x=lo;x<=hi;++x) {
+                const Point p{x,y};
+                const auto i=map.Index(p);
+                if (lakesOnly && !lake[islands[i]]) continue;
+                const int z=cells[i].elevation;
+                // An island with even one land approach enters the same
+                // door competition as the mainland. Its unreachable
+                // upper pockets cannot be claimed as offshore bonuses.
+                if (maritime[islands[i]] && IslandLanding(i,cells,walkable,distance,Unreachable))
+                    maritime[islands[i]]=false;
+                // A required landing can serve as the door, never as foundation.
+                clear[i]=!goals.contains(int(i)) && map.InsideLocalSize(p,z) && open(p,z);
+            }
+        }
+    }
+    bool Fits(Point p,std::size_t i,const TechType& type) const {
+        for (int x=0;x<type.width;++x) for (int y=0;y<type.height;++y) {
+            const auto q=p+Point{x,y};
+            if (!map.Contains(q)) return false;
+            const auto j=map.Index(q);
+            if (!clear[j] || cells[j].elevation!=cells[i].elevation || islands[j]!=islands[i]) return false;
+        }
+        return true;
+    }
+    bool Entry(Point q,std::size_t i) const {
+        const int z=cells[i].elevation;
+        if (!map.InsideLocalSize(q,z)) return false;
+        const auto j=map.Index(q);
+        // A traversable apron or road can be an entrance.
+        return walkable[j]==z && !cells[j].slope && islands[j]==islands[i];
+    }
+    Site Neutral(std::span<const StartPlot> starts,Point p,Point q,std::size_t t,
+        std::uint32_t key,int sought) const {
+        const auto interest=IslandContenders(starts,TechTypes[t],p,map);
+        const int cost=int(std::lround(12*interest.spread+std::abs(interest.nearest-sought)));
+        const int id=islands[map.Index(p)];
+        return {cost,key,t,interest.players,p,q,id,lake[id]};
+    }
 };
 using Lot=std::vector<const Site*>;
 using Team=std::vector<int>;
+
+// Each shared objective has one set of contenders. A singleton must
+// map to itself. A repeatable type can instead occupy a complete orbit
+// of real foundations, e.g. on either side of a mirror axis.
+bool Independent(const Site& a,const Site& b)
+{
+    const auto& u=TechTypes[a.type];
+    const auto& v=TechTypes[b.type];
+    return a.at.x+u.width+2<=b.at.x || b.at.x+v.width+2<=a.at.x ||
+           a.at.y+u.height+2<=b.at.y || b.at.y+v.height+2<=a.at.y;
+}
+
+void SharedGroups(const TechnologyGround& ground,PlayerOrbits formation,const std::vector<Site>& pool,
+    const auto& legal,std::array<int,TechTypes.size()>& placed,std::vector<Lot>& contests)
+{
+    if (pool.empty() || formation.Rotate(pool.front().players,1)!=pool.front().players) return;
+    const auto& map=ground.map;
+    std::map<std::pair<Point,std::size_t>,const Site*> lookup;
+    if (formation.order>1 && formation.order<=MaxSharedBuildings)
+        for (const auto& site : pool) if (!site.Exclusive()) lookup.emplace(std::pair{site.at,site.type},&site);
+
+    // Retain independent positions for each shape, so closely spaced
+    // variations of one foundation do not crowd out the next building.
+    std::array<std::array<Lot,MaxSharedBuildings+1>,TechTypes.size()> selected;
+    std::vector<Lot> orbits;
+    for (const auto& site : pool) {
+        const bool fixed=SharedFoundation(map,formation,site) ||
+            (site.players==(1u<<(formation.order*formation.members))-1 &&
+             SharedAxis(TechTypes[site.type].CentralOffset2(site.at,map.Width()+map.Height()),map.symmetry.transform));
+        if (!fixed && (site.Exclusive() || lookup.empty())) continue;
+        const int size=fixed ? 1 : formation.order;
+        auto& taken=selected[site.type][size];
+        if (int(taken.size())+size>MaxSharedBuildings) continue;
+        Lot orbit{&site};
+        for (int k=1;k<size;++k) {
+            const auto q=FoundationImage(map,site,k);
+            if (!q || *q<=site.at) break;
+            const auto found=lookup.find({*q,site.type});
+            if (found==lookup.end() || found->second->lake!=site.lake ||
+                ground.cells[map.Index(*q)].elevation!=ground.cells[map.Index(site.at)].elevation ||
+                std::ranges::any_of(orbit,[&](auto peer){return !Independent(*found->second,*peer);})) break;
+            orbit.push_back(found->second);
+        }
+        if (int(orbit.size())!=size) continue;
+        if (!map.symmetry.Exact() && size>1) {
+            // Every member represents the first team's claim. Rounding
+            // from any such member must reproduce the same orbit.
+            bool complete=true;
+            for (int j=1;j<size;++j) for (int k=1;k<size;++k)
+                if (FoundationImage(map,*orbit[j],k)!=orbit[(j+k)%size]->at) complete=false;
+            if (!complete) continue;
+        }
+        if (!std::ranges::all_of(orbit,[&](auto peer) {
+            return std::ranges::all_of(taken,[&](auto other){return Independent(*peer,*other);}) && legal(*peer);
+        })) continue;
+        taken.insert(taken.end(),orbit.begin(),orbit.end());
+        placed[site.type]+=size;
+        orbits.push_back(std::move(orbit));
+    }
+
+    // One compact placement per multiset of types. The two-cell bypass
+    // collar and unique-type rule apply across all its constituent orbits.
+    std::map<unsigned,std::pair<int,Lot>> groups;
+    Lot sites;
+    bool central=false;
+    std::vector<Point> offsets;
+    const int sum=map.Width()+map.Height();
+    const auto compose=[&](auto&& self,std::size_t begin,unsigned unique,unsigned kinds,int cost)->void {
+        for (auto i=begin;i<orbits.size();++i) {
+            const auto& orbit=orbits[i];
+            const auto bit=orbit.front()->Exclusive();
+            const auto count=sites.size();
+            if ((unique&bit) || count+orbit.size()>MaxSharedBuildings) continue;
+            if (std::ranges::any_of(orbit,[&](auto peer) {
+                return std::ranges::any_of(sites,[&](auto other){return !Independent(*peer,*other);});
+            })) continue;
+            int price=cost;
+            for (auto peer : orbit) {
+                price+=peer->cost;
+                if (central) offsets.push_back(TechTypes[peer->type].CentralOffset2(peer->at,sum));
+                for (auto other : sites) {
+                    const auto d=peer->at-other->at;
+                    price+=std::max(std::abs(d.x),std::abs(d.y));
+                }
+                sites.push_back(peer);
+            }
+            const unsigned key=kinds+unsigned(orbit.size())*orbit.front()->Kind();
+            if (!central || CentralCluster(offsets)) {
+                auto& [best,group]=groups[key];
+                if (group.empty() || price<best) { best=price; group=sites; }
+            }
+            if (sites.size()<MaxSharedBuildings) self(self,i+1,unique|bit,key,price);
+            sites.resize(count);
+            if (central) offsets.resize(count);
+        }
+    };
+    compose(compose,0,0,0,0);
+    if (formation.order>1 && pool.front().players==(1u<<(formation.order*formation.members))-1) {
+        // Keep one candidate per quadrant and type. A single central
+        // foundation would crowd out every nearby alternative of its kind.
+        std::array<std::array<const Site*,4>,TechTypes.size()> corners{};
+        for (const auto& site : pool) {
+            const auto d=TechTypes[site.type].CentralOffset2(site.at,sum);
+            if (std::max(std::abs(d.x),std::abs(d.y))>10) continue;
+            auto& pick=corners[site.type][2*(d.y<0)+(d.x<0)];
+            const auto rank=[&](const Site& candidate) {
+                const auto v=TechTypes[candidate.type].CentralOffset2(candidate.at,sum);
+                return std::abs(std::abs(v.x)-5)+std::abs(std::abs(v.y)-5);
+            };
+            if ((!pick || rank(site)<rank(*pick)) && legal(site)) pick=&site;
+        }
+        orbits.clear();
+        for (auto& row : corners) for (auto site : row) if (site) {
+            orbits.push_back({site});
+            ++placed[site->type];
+        }
+        central=true;
+        compose(compose,0,0,0,0);
+    }
+    for (auto& [key,group] : groups) contests.push_back(std::move(group.second));
+}
+
+// Price a single complete orbit. A lake centred on the action has
+// just one physical objective. Separate islands each need their own
+// native foundation, entrance and independent bypass. Round every image
+// from its representative, never from the previous rounded image.
+std::vector<Lot> OffshoreOrbits(const TechnologyGround& ground,PlayerOrbits formation,const WaterPlan& water,
+    const std::vector<Site>& pool,const auto& legal)
+{
+    const auto& map=ground.map;
+    using Key=std::pair<std::size_t,std::vector<unsigned>>;
+    std::map<std::pair<Point,std::size_t>,const Site*> lookup;
+    if (formation.order>1) for (const auto& site : pool) lookup.emplace(std::pair{site.at,site.type},&site);
+    struct Offer {
+        Lot sites;
+        int worst=0,total=0;
+        auto Rank() const {
+            return std::tuple{!sites.front()->lake,worst,total,sites.front()->tie};
+        }
+    };
+    const unsigned first=(1u<<formation.members)-1;
+    std::map<Key,Offer> best;
+    for (const auto& site : pool) {
+        if (formation.order>1 && !(site.players&first)) continue;
+        const auto& type=TechTypes[site.type];
+        const auto& origin=water.islands[site.island-1];
+        const int level=ground.cells[map.Index(site.at)].elevation;
+        Offer group{{&site},site.cost,site.cost};
+        const auto complete=[&] {
+            if (formation.order>1 && SharedAxis(type.CentralOffset2(site.at,map.Width()+map.Height()),
+                map.symmetry.transform)) return site.players==(1u<<(formation.order*formation.members))-1;
+            for (int k=1;k<formation.order;++k) {
+                const auto q=FoundationImage(map,site,k);
+                if (!q) return false;
+                const auto found=lookup.find({*q,site.type});
+                if (found==lookup.end()) return false;
+                const auto peer=found->second;
+                if (peer->players!=formation.Rotate(site.players,k) || peer->lake!=site.lake ||
+                    ground.cells[map.Index(*q)].elevation!=level ||
+                    water.islands[peer->island-1].level!=origin.level) return false;
+                if (std::ranges::find(group.sites,peer)!=group.sites.end()) continue;
+                for (const auto other : group.sites) if (other->island==peer->island ||
+                    (type.unique && (other->players&peer->players)) ||
+                    !IndependentFoundations(other->at,peer->at,type.width,type.height)) return false;
+                group.sites.push_back(peer);
+                group.worst=std::max(group.worst,peer->cost);
+                group.total+=peer->cost;
+            }
+            // In a shared claim several anchors can represent the first
+            // team. All such readings must identify the same group.
+            for (const auto other : group.sites) if (other!=&site && (other->players&first))
+                for (int k=1;k<formation.order;++k) {
+                    const auto q=FoundationImage(map,*other,k);
+                    if (!q || !std::ranges::any_of(group.sites,[&](const Site* peer) {
+                        return peer->at==*q && peer->players==formation.Rotate(other->players,k);
+                    })) return false;
+                }
+            return formation.order%group.sites.size()==0;
+        };
+        if (!complete()) continue;
+        Key key{site.type,{}};
+        for (auto peer : group.sites) key.second.push_back(peer->players);
+        std::ranges::sort(key.second);
+        auto& winner=best[key];
+        if (!winner.sites.empty() && winner.Rank()<=group.Rank()) continue;
+        if (std::ranges::all_of(group.sites,[&](const Site* peer){return legal(*peer);}))
+            winner=std::move(group);
+    }
+    std::vector<Lot> groups;
+    for (auto& [key,offer] : best) if (!offer.sites.empty()) groups.push_back(std::move(offer.sites));
+    std::ranges::sort(groups,{},[](const Lot& group) {
+        int cost=0;
+        unsigned owners=0;
+        for (auto site : group) { cost+=site->cost; owners|=site->players; }
+        return std::tuple{!group.front()->lake,-std::popcount(owners),-int(group.size()),cost,group.front()->tie};
+    });
+    return groups;
+}
+
 struct Grant {
     int cost=0;
     Lot jobs;
@@ -73,23 +355,37 @@ struct Budget {
     std::vector<Options> players;
     int largest=1,bonus=0;
 
-    // Each team receives the same physical quota. Land objectives
-    // count for one player per team. An offshore objective consumes just
-    // one team slot even when several members share its credit.
-    std::optional<Grant> Match(const Site* shared,int quota,int target) const {
+    // Each team receives the same physical quota. Charge a group one
+    // slot for every building the team contests, then equalise individual
+    // credit with private lots. Several teammates can share an island.
+    std::optional<Grant> Match(const Lot& contest,int quota,int target) const {
         Grant result;
-        if (shared) result={shared->cost,{shared}};
+        std::array<Account,MapGenControls::MaximumPlayers> credit{};
+        for (const auto site : contest) {
+            result.jobs.push_back(site);
+            result.cost+=site->cost;
+            for (auto bits=site->players;bits;bits&=bits-1) {
+                auto& account=credit[std::countr_zero(bits)];
+                if (account.unique&site->Exclusive()) return {};
+                account.unique|=site->Exclusive();
+                account.credit+=site->Credit();
+                ++account.slots;
+            }
+        }
         for (const auto& team : teams) {
-            if (shared && shared->island) {
-                const int open=quota-int(std::ranges::any_of(team,[&](int a){return shared->players&(1u<<a);}));
+            if (contest.size()>1 || (!contest.empty() && (contest.front()->island ||
+                contest.front()->players==(1u<<players.size())-1))) {
+                int open=quota;
+                for (auto site : contest)
+                    if (std::ranges::any_of(team,[&](int a){return site->players&(1u<<a);})) --open;
+                if (open<0) return {};
                 std::vector<std::optional<Grant>> choices(open+1);
                 choices[0].emplace();
                 for (int a : team) {
-                    const bool owns=shared->players&(1u<<a);
                     std::vector<std::optional<Grant>> next(open+1);
                     for (const auto& [state,offer] : players[a]) {
-                        if (owns && (state.unique&shared->Exclusive())) continue;
-                        if (state.credit+(owns ? shared->Credit() : 0)!=target) continue;
+                        if (state.unique&credit[a].unique) continue;
+                        if (state.credit+credit[a].credit!=target) continue;
                         for (int k=state.slots;k<=open;++k) if (const auto& prev=choices[k-state.slots]) {
                             auto& pick=next[k];
                             if (pick && pick->cost<=prev->cost+offer.cost) continue;
@@ -107,13 +403,12 @@ struct Budget {
             std::vector<std::optional<Grant>> counts(extra+1);
             counts[0].emplace();
             for (int a : team) {
-                const bool owns=shared && (shared->players&(1u<<a));
                 const Grant* choice[2]{};
                 for (const auto& [state,offer] : players[a]) {
-                    const int plus=state.slots+owns-ordinary;
+                    const int plus=state.slots+credit[a].slots-ordinary;
                     if (plus<0 || plus>int(extra>0)) continue;
-                    if (owns && (state.unique&shared->Exclusive())) continue;
-                    if (state.credit+(owns ? shared->Credit() : 0)!=target) continue;
+                    if (state.unique&credit[a].unique) continue;
+                    if (state.credit+credit[a].credit!=target) continue;
                     if (!choice[plus] || offer.cost<choice[plus]->cost) choice[plus]=&offer;
                 }
                 if (!choice[0] && !choice[1]) return {};
@@ -133,31 +428,58 @@ struct Budget {
         return result;
     }
 
-    Grant Allocate(const Lot& contests,std::uint32_t salt,const auto& permits) const {
-        Grant out;
-        std::tuple<int,bool,int,bool,std::uint32_t,int> best;
+    Grant Allocate(const std::vector<Lot>& contests,std::uint32_t salt,const auto& permits) const {
         const bool preferShared=salt%3!=0;
-        Lot choices{nullptr};
-        choices.insert(choices.end(),contests.begin(),contests.end());
-        for (auto site : choices) {
-            const bool offshore=site && site->island;
+        const int desired=1+int(salt%MaxSharedBuildings);
+        using Preference=std::tuple<int,bool,bool,int,std::uint32_t>;
+        std::map<Preference,std::vector<const Lot*>,std::greater<>> preferences;
+        for (const auto& contest : contests) {
+            const bool offshore=!contest.empty() && contest.front()->island;
+            bool lake=false;
+            unsigned interested=0,kinds=0;
+            for (auto site : contest) {
+                interested|=site->players;
+                lake|=site->lake;
+                kinds+=site->Kind();
+            }
             const int competitors=offshore ? int(std::ranges::count_if(teams,[&](const Team& group) {
-                return std::ranges::any_of(group,[&](int a){return site->players&(1u<<a);});
+                return std::ranges::any_of(group,[&](int a){return interested&(1u<<a);});
             })) : 0;
-            const int bonusCredit=site && (site->players&1u) ? site->Credit() : 0;
-            std::set<int> targets;
-            for (const auto& [s,grant] : players.front())
-                if (s.credit+bonusCredit) targets.insert(s.credit+bonusCredit);
-            for (int quota=largest;quota<=largest+bonus+offshore;++quota) for (auto score : targets) {
-                const auto variety=CoordinateHash(score,quota,salt);
-                if (auto offer=Match(site,quota,score)) {
-                    const auto rank=std::tuple{competitors,quota<=largest+bonus,quota,
-                        bool(site)==preferShared,variety,-offer->cost};
-                    if ((out.jobs.empty() || rank>best) && permits(*offer)) { out=std::move(*offer); best=rank; }
+            // Draw distinct compositions independently of their score.
+            // Otherwise same-score types always lose to the cheaper site.
+            const int size=int(contest.size());
+            const int fit=offshore ? 0 : -std::abs(size-desired);
+            const auto variety=CoordinateHash(int(kinds),size,salt);
+            preferences[{competitors,lake,(!contest.empty())==preferShared,fit,variety}].push_back(&contest);
+        }
+        // Compare all claimants for the same composition before measuring
+        // routes. Only complete, equal-credit grants need a joint walk test.
+        struct Bid { std::tuple<bool,int,std::uint32_t,int> rank; Grant grant; };
+        for (const auto& [preference,groups] : preferences) {
+            std::vector<Bid> bids;
+            for (const auto* group : groups) {
+                const bool offshore=!group->empty() && group->front()->island;
+                const int size=int(group->size());
+                int bonusCredit=0;
+                for (auto site : *group) if (site->players&1u) bonusCredit+=site->Credit();
+                std::set<int> targets;
+                for (const auto& [s,grant] : players.front())
+                    if (s.credit+bonusCredit) targets.insert(s.credit+bonusCredit);
+                // A cluster normally replaces one slot. Some score splits
+                // need all the original private lots for the other players.
+                const int extra=offshore ? 1 : size>1 ? size : 0;
+                const int limit=largest+bonus+extra;
+                for (int quota=std::max(largest,offshore ? 0 : size);quota<=limit;++quota) {
+                    for (auto score : targets) if (auto offer=Match(*group,quota,score)) {
+                        const auto rank=std::tuple{!extra || quota<limit,quota,CoordinateHash(score,quota,salt),-offer->cost};
+                        bids.push_back({rank,std::move(*offer)});
+                    }
                 }
             }
+            std::ranges::stable_sort(bids,std::greater<>{},&Bid::rank);
+            for (auto& bid : bids) if (permits(bid.grant)) return std::move(bid.grant);
         }
-        return out;
+        return {};
     }
 };
 
@@ -221,6 +543,41 @@ bool PlayableMap::KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> r
     return true;
 }
 
+void PlayableMap::ReserveLakeTechnology(const AccessCosts& distance)
+{
+    const auto islands=UnownedIslands();
+    const PlayerOrbits formation(domain,int(objects.starts.size()));
+    const int sought=objects.starts.empty() ? 0 : int(std::sqrt(objects.starts.front().ground.size()))+8;
+    const auto salt=seed^0x5ae7u;
+    const TechnologyGround ground(domain,cells,walkable,islands,hydrology,space.floorGoals,distance,true,
+        [&](Point p,int z){return FreeFlat(p,z) && Visible(p,z);});
+    std::vector<Site> pool;
+    Each([&](Point p,std::size_t i) {
+        if (!ground.clear[i] || !ground.maritime[islands[i]]) return;
+        for (std::size_t t=0;t<TechTypes.size();++t) {
+            const auto& type=TechTypes[t];
+            if (!ground.Fits(p,i,type)) continue;
+            for (auto door : type.Entrances(p)) if (ground.Entry(door,i)) {
+                const auto key=CoordinateHash(p.x,p.y,salt+int(t));
+                pool.push_back(ground.Neutral(objects.starts,p,door,t,key,sought));
+                break;
+            }
+        }
+    });
+    if (pool.empty()) return;
+    const auto graph=Walking();
+    const auto groups=OffshoreOrbits(ground,formation,hydrology,pool,[&](const Site& site) {
+        return graph.AllowsRemoval(TechTypes[site.type].Foundation(site.at));
+    });
+    if (groups.empty()) return;
+    // Only the optional island deposits see this hold. Actual placement
+    // still has to win an equal-credit grant on the post-pillar walk graph.
+    for (const auto site : groups.front()) {
+        for (auto p : TechTypes[site->type].Foundation(site->at)) potentialLots.push_back(p);
+        potentialLots.push_back(site->door);
+    }
+}
+
 void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
 {
     const int n=int(distance.size());
@@ -240,44 +597,27 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     const int visible=domain.LocalSize().width*domain.LocalSize().height*2;
     budget.bonus=std::min(2,(visible+int(salt%5001))/28000);
     const auto islands=UnownedIslands();
-    std::vector<bool> clear(cells.size());
+    const TechnologyGround ground(domain,cells,walkable,islands,hydrology,space.floorGoals,distance,false,
+        [&](Point p,int z){return FreeFlat(p,z) && Visible(p,z);});
     std::vector<int> taken(cells.size());
-    Each([&](Point p,std::size_t i) {
-        const int z=cells[i].elevation;
-        clear[i]=FreeFlat(p,z) && domain.InsideLocalSize(p,z) && Visible(p,z);
-    });
     std::map<unsigned,std::vector<Site>> offers;
     std::vector<Site> offshore;
     Each([&](Point p,std::size_t i) {
-        if (!clear[i]) return;
-        const int z=cells[i].elevation;
+        if (!ground.clear[i]) return;
+        const bool lake=ground.lake[islands[i]];
         for (std::size_t t=0;t<TechTypes.size();++t) {
             const auto& type=TechTypes[t];
-            const auto fits=[&] {
-                for (int x=0;x<type.width;++x) for (int y=0;y<type.height;++y) {
-                    const auto q=p+Point{x,y};
-                    if (!domain.Contains(q)) return false;
-                    const auto j=domain.Index(q);
-                    if (!clear[j] || cells[j].elevation!=z || islands[j]!=islands[i]) return false;
-                }
-                return true;
-            };
-            if (!fits()) continue;
+            if (!ground.Fits(p,i,type)) continue;
             std::optional<Site> contest,neutral;
             const auto key=CoordinateHash(p.x,p.y,salt+int(t));
             std::array<int,MapGenControls::MaximumPlayers> steps;
             steps.fill(Unreachable);
             std::array<Point,MapGenControls::MaximumPlayers> doors{};
             for (const auto q : type.Entrances(p)) {
-                if (!domain.InsideLocalSize(q,z)) continue;
+                if (!ground.Entry(q,i)) continue;
                 const auto j=domain.Index(q);
-                // A traversable apron or road is a valid entry even when
-                // it is reserved against construction. No marker is placed.
-                if (walkable[j]!=z || cells[j].slope || islands[j]!=islands[i]) continue;
-                if (!n || islands[i]) {
-                    const auto interest=IslandContenders(objects.starts,type,p);
-                    const int cost=int(std::lround(12*interest.spread+std::abs(interest.nearest-sought)));
-                    neutral=Site{cost,key,t,interest.players,p,q,islands[i]};
+                if (!n || ground.maritime[islands[i]]) {
+                    neutral=ground.Neutral(objects.starts,p,q,t,key,sought);
                     break;
                 }
                 int first=Unreachable;
@@ -290,15 +630,25 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
                 const int jitter=int(key%11);
                 unsigned close=0;
                 int far=first;
-                for (int b=0;b<n;++b) if (distance[b][j]-first<=SharedRouteTolerance-2) {
+                const auto d=type.CentralOffset2(p,domain.Width()+domain.Height());
+                const bool onAxis=formation.order>1 && SharedAxis(d,domain.symmetry.transform);
+                const bool central=formation.order>1 && (std::max(std::abs(d.x),std::abs(d.y))<=10 || onAxis) &&
+                    std::ranges::all_of(distance,[&](const auto& route){return route[j]-first<=SharedRouteTolerance;});
+                if (onAxis && !central) continue;
+                for (int b=0;b<n;++b) if (central || distance[b][j]-first<=SharedRouteTolerance-2) {
                     close|=1u<<b;
                     far=std::max(far,distance[b][j]);
                 }
-                if (std::popcount(close)<2 || std::ranges::any_of(budget.teams,[&](const auto& team) {
+                if (std::popcount(close)<2 || (!central && std::ranges::any_of(budget.teams,[&](const auto& team) {
                     return std::ranges::count_if(team,[&](int b){ return close&(1u<<b); })>1;
-                })) continue;
-                const int cost=12*(far-first)+std::abs(first-sought)+jitter;
-                if (!contest || contest->cost>cost) contest=Site{cost,key,t,close,p,q,0};
+                }))) continue;
+                const int middle=domain.Width()+domain.Height();
+                const int offset=(std::abs(2*p.x+type.width-1-middle)+std::abs(2*p.y+type.height-1-middle))/2;
+                const int cost=12*(far-first)+std::abs(first-sought)+offset+jitter-(lake ? sought : 0);
+                const bool nearCenter=formation.order>1 && std::max(std::abs(d.x),std::abs(d.y))<=10;
+                if (!contest || std::pair{nearCenter && !central,cost}<
+                    std::pair{nearCenter && contest->players!=(1u<<n)-1,contest->cost})
+                    contest=Site{cost,key,t,close,p,q,0,lake};
             }
             if (neutral) (islands[i] ? offshore : offers[0]).push_back(*neutral);
             const int a=int(std::ranges::min_element(steps)-steps.begin());
@@ -306,8 +656,9 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
                 int second=Unreachable;
                 for (int b=0;b<n;++b) if (b!=a) second=std::min(second,steps[b]);
                 if (second>steps[a]) {
-                    const int cost=3*std::abs(steps[a]-sought)+5*std::max(0,steps[a]+SharedRouteTolerance-second)+int(key%11);
-                    offers[1u<<a].push_back({cost,key,t,1u<<a,p,doors[a],0});
+                    const int cost=3*std::abs(steps[a]-sought)+5*std::max(0,steps[a]+SharedRouteTolerance-second)
+                        +int(key%11)-(lake ? 3*sought : 0);
+                    offers[1u<<a].push_back({cost,key,t,1u<<a,p,doors[a],0,lake});
                 }
             }
             if (contest) offers[contest->players].push_back(*contest);
@@ -363,27 +714,15 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
         for (auto& [mask,pool] : offers) if (std::has_single_bit(mask))
             for (auto& site : pool) index[domain.Index(site.at)][site.type]=&site;
     }
-    const auto image=[&](const Site& site,int k) -> std::optional<Point> {
-        const auto& type=TechTypes[site.type];
-        const auto q=domain.symmetry.Foundation(site.at,type.width,type.height,k);
-        if (!domain.Contains(q)) return {};
-        if (domain.symmetry.Exact()) {
-            // An axis exchange cannot map a mixed-parity foundation to
-            // an integral anchor while keeping the art facing unchanged.
-            const Point span{type.width-1,type.height-1};
-            if (domain.symmetry.Map(site.at,k)+domain.symmetry.Map(site.at+span,k)!=q+q+span) return {};
-        }
-        return q;
-    };
     using Sites=std::array<Site*,MapGenControls::MaximumPlayers>;
     const auto counterparts=[&](Site& first) -> std::optional<Sites> {
         Sites sites{&first};
         const auto& type=TechTypes[first.type];
         for (int k=1;k<formation.order;++k) {
-            const auto q=image(first,k);
+            const auto q=FoundationImage(domain,first,k);
             if (!q) return {};
             auto* other=index[domain.Index(*q)][first.type];
-            if (!other || other->players!=formation.Rotate(first.players,k)) return {};
+            if (!other || other->lake!=first.lake || other->players!=formation.Rotate(first.players,k)) return {};
             for (int b=0;b<k;++b)
                 if (!IndependentFoundations(*q,sites[b]->at,type.width,type.height)) return {};
             sites[k]=other;
@@ -450,45 +789,49 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
             break;
         }
     }
-    for (int k=0;n && k<int(anchors.size());++k) {
+    for (int k=0;k<int(anchors.size());++k) {
         const auto [mask,number,label]=anchors[k];
         std::array<bool,TechTypes.size()> seen{};
         seen[lots[mask][number].front()->type]=true;
         for (auto site : choices.at(mask))
             if (!seen[site->type] && addGroup(*site,number,label,true)) seen[site->type]=true;
     }
-    // Only one cross-team contest is considered in the budget. Its
-    // alternatives can therefore share a footprint with each other.
-    Lot contests;
-    const auto sharedSite=[&](const Site& site) {
-        for (int k=1;k<formation.order;++k)
-            if (formation.Rotate(site.players,k)!=site.players || image(site,k)!=site.at) return false;
-        return legal(site);
-    };
+    // One competing group per grant. Alternative groups can overlap.
+    // The empty option spends the whole budget on ordinary land lots.
+    std::vector<Lot> contests(1);
     for (const auto& [mask,pool] : offers) {
         std::array<int,TechTypes.size()> candidates{},placed{};
-        for (auto& site : pool) {
-            ++candidates[site.type];
-            if (std::popcount(mask)>1 && !placed[site.type] && sharedSite(site)) {
-                contests.push_back(&site);
-                ++placed[site.type];
-            }
-        }
+        for (const auto& site : pool) ++candidates[site.type];
+        if (std::popcount(mask)>1) SharedGroups(ground,formation,pool,legal,placed,contests);
         for (const auto& plot : lots[mask]) for (auto site : plot) ++placed[site->type];
         for (std::size_t t=0;t<TechTypes.size();++t)
             catalog<<mask<<'\t'<<TechTypes[t].name<<'\t'<<candidates[t]<<'\t'<<placed[t]<<'\n';
     }
-    // Offshore offers compete for the same quota as land sites. Two
-    // offers with identical owners and type have identical credit and
-    // exclusivity, so only the least costly legal foundation is needed.
-    std::ranges::sort(offshore);
-    std::set<std::pair<unsigned,std::size_t>> offered;
-    for (const auto& site : offshore) {
-        const auto key=std::pair{site.players,site.type};
-        if (offered.contains(key) || !sharedSite(site)) continue;
-        contests.push_back(&site);
-        offered.insert(key);
+    auto offshoreGroups=OffshoreOrbits(ground,formation,hydrology,offshore,legal);
+    if (!stages.empty() && !hydrology.islands.empty()) {
+        std::ofstream trace;
+        trace.exceptions(std::ios::failbit|std::ios::badbit);
+        trace.open(stages/"island-technology-sites.tsv");
+        trace<<"island\tlake\tmaritime\tclear\tsites\tfixed\tlegal-fixed\tgroups\n";
+        struct Survey { int clear=0,sites=0,centred=0,valid=0,grants=0; };
+        std::vector<Survey> survey(ground.lake.size());
+        for (std::size_t i=0;i<islands.size();++i)
+            if (islands[i] && ground.clear[i]) ++survey[islands[i]].clear;
+        for (const auto& site:offshore) {
+            auto& row=survey[site.island];
+            ++row.sites;
+            if (formation.order<=1 || !SharedFoundation(domain,formation,site)) continue;
+            ++row.centred;
+            if (legal(site)) ++row.valid;
+        }
+        for (const auto& group:offshoreGroups) for (auto* site:group) ++survey[site->island].grants;
+        for (int id=1;id<int(survey.size());++id) {
+            const auto& r=survey[id];
+            trace<<id<<'\t'<<ground.lake[id]<<'\t'<<ground.maritime[id]<<'\t'<<r.clear<<'\t'
+                <<r.sites<<'\t'<<r.centred<<'\t'<<r.valid<<'\t'<<r.grants<<'\n';
+        }
     }
+    for (auto& group : offshoreGroups) contests.push_back(std::move(group));
     Grant grant;
     if (n) {
         for (int a=0;a<n;++a) budget.players.push_back(Combinations(lots[1u<<a]));
@@ -513,9 +856,9 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
                 if (std::ranges::any_of(removed,[&](Point p){return approachRoutes.contains(traffic.Index(p));})
                     && !KeepsApproaches(traffic,removed)) return false;
             }
+            std::vector<int> blocked;
             for (const auto* site : offer.jobs) if (!site->island && std::popcount(site->players)>1) {
-                std::vector<int> blocked;
-                for (auto* job : offer.jobs)
+                if (blocked.empty()) for (auto* job : offer.jobs)
                     for (auto p : TechTypes[job->type].Foundation(job->at)) blocked.push_back(traffic.Index(p));
                 const int delta=DoorSpread(traffic,objects.starts,site->players,site->door,blocked);
                 if (routes.is_open()) {
@@ -534,8 +877,16 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
             return true;
         });
     } else {
-        for (const auto& plot : lots[0]) grant.jobs.push_back(plot.front());
-        if (!contests.empty()) grant.jobs.push_back(contests.front());
+        // With no players every neutral site belongs to the same pool.
+        // Include the optional island as one further lot of alternatives.
+        auto& plots=lots[0];
+        if (contests.size()>1) {
+            auto& island=plots.emplace_back();
+            for (const auto& group : contests) if (!group.empty()) island.push_back(group.front());
+        }
+        for (const auto& [state,offer] : Combinations(plots))
+            if (offer.jobs.size()>grant.jobs.size() || (offer.jobs.size()==grant.jobs.size() && offer.cost<grant.cost))
+                grant=offer;
     }
     if (n && !stages.empty()) {
         std::ofstream ledger;

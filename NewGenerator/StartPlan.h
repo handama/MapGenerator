@@ -8,6 +8,17 @@ namespace NewGenerator
 {
 enum class WaterLayout;
 
+// Terrain access and permission to connect separate coasts are different
+// obligations. At the boundary (50) we require the main floors, while the
+// legacy team rule starts strictly above it. Only at 80 may a bridge
+// change the relation between independent teams on different islands.
+struct Connectivity {
+    static constexpr int MainLand=50,Full=80;
+    static constexpr bool Main(int value) { return value>=MainLand; }
+    static constexpr bool Teams(int value) { return value>MainLand; }
+    static constexpr int Extras(int value) { return std::max(0,value-MainLand-1); }
+};
+
 // A team identifies a resource budget. A coast identifies the land a
 // player may start on. A link identifies which coasts can share bridges.
 // In particular, free players on different islands have team zero.
@@ -21,7 +32,7 @@ struct StartPlan {
     std::vector<Coast> coasts;
     std::string_view Name() const;
     bool JoinsIslands() const;
-    int RequiredGroup(std::size_t player,bool wet) const;
+    int RequiredGroup(std::size_t player) const;
 };
 
 // Largest concentric disk on one available shelf, capped at limit.

@@ -3,6 +3,10 @@
 #include "MapCurves.h"
 #include "JunctionPlan.h"
 #include "RegionalPlan.h"
+#include "FreeHighways.h"
+#include "FreeResources.h"
+#include "PlanPreview.h"
+#include "PassageOrder.h"
 #include "ContourSolver.h"
 #include "BridgeService.h"
 #include "BankLinks.h"
@@ -28,8 +32,9 @@ struct NewGenerator::GenerationOptions {
     int width=200, height=200, density=100, water=0, wave=50, connectivity=0, slopes=50, hills=0;
     std::uint32_t seed=1;
     bool symmetry=false;
-    bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false;
-    fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game;
+    bool guidesOnly=false;
+    bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false, regionsOnly=false;
+    fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game, basinPlan;
     std::vector<PathDemand> demands;
     PathDensity traffic;
     WaterLayout land=WaterLayout::Inland;
@@ -74,6 +79,14 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
     };
     for (int i=1; i<argc; ++i) {
         const std::wstring_view option=argv[i];
+        if (option==L"--guides-only") {
+            settings.guidesOnly=true;
+            continue;
+        }
+        if (option==L"--regions-only") {
+            settings.regionsOnly=true;
+            continue;
+        }
         if (option==L"--network-only") {
             settings.networkOnly=true;
             continue;
@@ -102,6 +115,7 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
         if (++i==argc) throw std::runtime_error("missing option value");
         const std::wstring value=argv[i];
         if (option==L"--ini") settings.ini=value;
+        else if (option==L"--basin-plan") settings.basinPlan=value;
         else if (option==L"--tiles") settings.tiles=value;
         else if (option==L"--out") settings.out=value;
         else if (option==L"--label") settings.label=value;
@@ -224,6 +238,8 @@ void Help()
               << "  [--width 200 --height 200 | --random-size] [--seed 1 --cliffs 100 --terrain-wave 50]\n"
               << "  [--highways 0..100]  short interior road below 50, boundary-to-boundary highways from 50\n"
               << "  [--roads 0..100]  plan trails along existing banks, bridges and ramps\n"
+              << "  [--regions-only]  stop after drawing water and allocating regions\n"
+              << "  [--guides-only]  save the terrain guides as .guides.svg before roads and fixtures\n"
               << "  [--network-only]  stop at the road plan before structure confirmation\n"
               << "  [--plan-only]  stop after confirming the structure and staging fixed subtiles, without writing a map\n"
               << "  [--geometry-only]  report bridge savings and guide style without enforcing them, omit support area targets\n"
@@ -233,7 +249,8 @@ void Help()
               << "  [--veg 0..100 --surface-density 0..100 --wetness 0..100]\n"
               << "  [--ore 0..100|low|medium|high|max --tech 0|1]\n"
               << "  [--symmetry]  seeded mirror or half-turn for two sides, rotation for three or more\n"
-              << "  [--players 0..8 --start-area 400]  equal connected flat starts (minimum 36 cells)\n"
+              << "  [--basin-plan FILE]  replay an inward river plan on a two-side center map\n"
+              << "  [--players 0..8 --start-area " << MapGenControls::DefaultStartingArea << "]  equal connected flat starts (minimum 36 cells)\n"
               << "  [--hills 0..100]  override ordinary relief (uses explicit --slopes on generated terrain, otherwise 0)\n"
               << "  [--stages <directory>] [--heightfield <width height, then x y level records>]\n"
               << "  [--highway-demand <file> | --trail-demand <file> | --access-demand <file>] (x y inward level per terminal)\n"
@@ -243,6 +260,96 @@ void Help()
               << "  Current terrain: temperate cliffs, inland rivers and lakes. Other GUI generation options are accepted as input.\n";
 }
 
+}
+
+// All sectors of a through terrace must still meet without climbing
+// either adjacent cliff. A cycle around the pivot is independent of
+// where the solver finally seated the ramps. Do not freeze a route.
+// A global component cannot distinguish a bypass from a return through
+// the centre. Cross each cap inside its own outward-facing window.
+static void CheckDividerBypasses(const NewGenerator::LocalWalkGraph& graph,
+    const NewGenerator::FreeComposition& art,const fs::path& stages)
+{
+    using namespace NewGenerator;
+    if (art.divides.empty()) return;
+    const auto& map=graph.Domain();
+    std::ofstream report;
+    if (!stages.empty()) {
+        report.open(stages/"divider-bypasses.tsv");
+        report<<"turn\tx\ty\tradius\topen\n";
+    }
+    int open=0;
+    for (int k=0;k<int(art.divides.front().size());++k) {
+        const auto head=art.strokes[k].path.back();
+        const double dx=head.x-map.symmetry.center.x,dy=head.y-map.symmetry.center.y;
+        const double len=std::hypot(dx,dy),span=head.r+2*MinimumPlateauSection;
+        std::vector<int> pending;
+        std::vector<char> side(graph.Size());
+        for (int i=0;i<int(graph.Size());++i) {
+            if (graph.Level(i)==MapDomain::Outside) continue;
+            const double x=i%map.Extent()-head.x,y=i/map.Extent()-head.y;
+            const double ahead=(x*dx+y*dy)/len,across=(x*dy-y*dx)/len;
+            // Exclude the cap itself: a pair of ramps can cross the
+            // summit but does not supply a route along the map edge.
+            if (ahead<0 || ahead>span || std::abs(across)>span || x*x+y*y<head.r*head.r) continue;
+            if (across<=-head.r) pending.push_back(i);
+            else side[i]=across>=head.r ? 2 : 1;
+        }
+        bool connected=false;
+        for (std::size_t j=0;j<pending.size() && !connected;++j)
+            connected=graph.VisitOpenSteps(pending[j],[&](auto step) {
+                auto& state=side[step.peer];
+                if (state==2) return true;
+                if (state) { state=0; pending.push_back(step.peer); }
+                return false;
+            });
+        open+=connected;
+        if (report.is_open()) report<<k<<'\t'<<head.x<<'\t'<<head.y<<'\t'<<head.r<<'\t'<<connected<<'\n';
+    }
+    if (open && open!=int(art.divides.front().size()))
+        throw std::runtime_error("asymmetric outer bypass around divider heads");
+}
+
+static void CheckTerraceCircuits(const NewGenerator::LocalWalkGraph& graph,
+    std::span<const int> floors,int depth,const fs::path& stages)
+{
+    using namespace NewGenerator;
+    const auto& domain=graph.Domain();
+    const int extent=domain.Extent();
+    const auto point=[&](int i){return Point{i%extent,i/extent};};
+    const int unseen=std::numeric_limits<int>::max();
+    std::vector<int> turns(floors.size(),unseen),queue;
+    std::vector<int> circuit(depth);
+    for (int start=0;start<int(floors.size());++start) {
+        const int z=floors[start];
+        if (z<4 || z>=4*depth || z%4 || circuit[z/4] || turns[start]!=unseen ||
+            graph.Level(start)==MapDomain::Outside) continue;
+        queue.clear();
+        queue.push_back(start);
+        turns[start]=0;
+        for (std::size_t j=0;j<queue.size();++j) {
+            const int at=queue[j];
+            graph.VisitOpenSteps(at,[&](auto step) {
+                const int next=step.peer;
+                if (floors[next]!=z) return false;
+                const int w=turns[at]+WindingStep(point(at),point(next),domain.symmetry.center);
+                if (turns[next]==unseen) {
+                    turns[next]=w;
+                    queue.push_back(next);
+                } else if (turns[next]!=w) circuit[z/4]=1;
+                return false;
+            });
+        }
+    }
+    std::ofstream report;
+    if (!stages.empty()) {
+        report.open(stages/"terrace-circuits.tsv");
+        report<<"level\tclosed\n";
+    }
+    for (int i=1;i<depth;++i) {
+        if (report.is_open()) report<<4*i<<'\t'<<circuit[i]<<'\n';
+        if (!circuit[i]) throw std::runtime_error("lost walk around terrace at +"+std::to_string(4*i));
+    }
 }
 
 void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const fs::path& executable,const char*& stage)
@@ -312,7 +419,14 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (snapshots) SaveMapState(settings.stages/filename,ground,mapCells);
     };
     RegionalPlan drawing;
+    drawing.wave=settings.wave;
+    settings.play.ReadEnvironment(settings.ini.parent_path());
     stage="water-plan";
+    if (!settings.basinPlan.empty()) {
+        if (settings.land!=WaterLayout::Inland || !settings.symmetry || settings.play.players<2)
+            throw std::runtime_error("--basin-plan requires inland --symmetry and two sides");
+        drawing.basin=BasinRecipe::Read(settings.basinPlan);
+    }
     if (!generateGuides && settings.land!=WaterLayout::Inland)
         throw std::runtime_error("island layouts require generated region guides");
     if (settings.land==WaterLayout::Inland) {
@@ -322,17 +436,47 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);
         water.startArea=settings.play.area;
         water.settlement=std::move(settlement);
-    } else water=PlanIslandSea(ground,settings.land,settings.water,settings.play.players,settings.play.area,
-        settings.connectivity,settings.seed);
+    } else {
+        if (settings.symmetry) {
+            const int coast=settings.land==WaterLayout::Continent?10:settings.land==WaterLayout::Archipelago?11:12;
+            drawing.composition.Draw(ground,settings.seed,settings.density,settings.water,settings.wave,
+                settings.play.players,settings.connectivity,coast,false,false,1.,0.);
+        }
+        WaterPlan::BankSurvey survey;
+        if (snapshots) survey=[&](const WaterPlan& plan,std::span<const BankApproach> choices) {
+            SaveBankSurvey(settings.stages/"island-survey",plan,choices);
+        };
+        water=PlanIslandSea(ground,settings.land,settings.water,settings.play.players,settings.play.area,
+            settings.connectivity,settings.seed,settings.density,drawing,
+            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0,survey);
+    }
     water.independentCoasts=water.primary.size()>1 && settings.connectivity<WaterPlan::FullConnectivity;
     if (snapshots && !water.regions.empty()) {
         SaveWaterPlan(settings.stages,water);
         SaveContours(settings.stages/"original-shores.txt",water.shores);
     }
     record(stage,water.regions.empty() ? "skipped" : "done");
+    if (settings.symmetry) {
+        if (drawing.arrangement.empty()) throw std::runtime_error("no symmetric region plan");
+        auto& art=drawing.composition;
+        art.roads=FreeHighwayStyle(settings.seed,settings.traffic.Highways(),ground.symmetry.order);
+        art.resources=FreeResourceStyle(settings.seed,settings.play.ore);
+        std::cout<<"LAYOUT name="<<drawing.arrangement<<" symmetry="<<ground.symmetry.Name()
+            <<" order="<<ground.symmetry.order<<" water="<<settings.water<<" cliffs="<<settings.density
+            <<" request="<<drawing.selection.requested<<" planner=free land="<<art.lands[art.land]
+            <<" growth="<<art.growths[art.growth]<<" hydro="<<art.operations[art.hydro]
+            <<" highways="<<art.roads<<" resources="<<art.resources<<std::endl;
+    }
+    if (settings.regionsOnly) {
+        if (snapshots) {
+            drawing.Save(settings.stages);
+            drawing.composition.SaveSurveys(settings.stages);
+        }
+        std::cout<<"RESULT regions seed="<<settings.seed<<" stage="<<stage<<'\n';
+        return;
+    }
 
     stage="read-native-rules";
-    settings.play.ReadEnvironment(settings.ini.parent_path());
     auto density=settings.traffic;
     if (settings.demands.empty() || density.highways || density.trails) density.walking=settings.connectivity;
     auto materials=PathGraph::Materials(settings.demands);
@@ -345,8 +489,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     originalBanks=water.shores;
     water.openContacts=generateGuides && (!water.regions.empty() || materials.highway || materials.trail);
     stage="plan-waterfalls";
-    auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed)
+    auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed,
+        FixedSpace{},drawing.section ? &*drawing.section : nullptr,
+        drawing.composition.valley.divided ? &drawing.composition.valley.cuts : nullptr)
         : std::vector<RegionGuide>{};
+    const bool descending=!drawing.composition.valley.cuts.empty() && !water.drops.empty();
+    if (descending) for (auto& place:drawing.places) if (place.basin)
+        place.inside=water.regions.at(place.basin-1).lakeMouths.at(0);
     originalBanks.insert(originalBanks.end(),water.dropIslands.begin(),water.dropIslands.end());
     if (snapshots && !water.dropIslands.empty()) {
         SaveContours(settings.stages/"original-shores.txt",originalBanks);
@@ -354,24 +503,81 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     record(stage,water.junctions.empty() && water.drops.empty() ? "skipped" : "done");
     stage="plan-guides";
+    if (generateGuides && settings.symmetry && settings.demands.empty() && settings.straightRamps.empty())
+        drawing.composition.PlanRiverCrossings(ground,water,density.Highways());
     if (generateGuides && settings.land==WaterLayout::Inland)
         drawing.PlanNeighbourhoods(ground,water,terraces,settings.density,settings.seed);
-    if (snapshots) drawing.Save(settings.stages);
     drawing.Insert(terraces,ground.symmetry);
-    ground.trips=std::move(drawing.trips);
+    if (water.primary.empty()) {
+        ground.trips=drawing.trips;
+        for (const auto& seat : drawing.seats) ground.residences.push_back(seat.slot.target);
+    }
     auto contacts=PlanContacts(ground,water,rules,terraces,settings.density);
+    // A surveyed fall has already divided the full bank envelope at
+    // its lip. Extending the low apron upstream would bury the drop.
+    if (descending) contacts.envelope={};
+    if (drawing.composition.upperBanks || drawing.composition.pool.innerArea)
+        contacts.envelope=[&] { return drawing.composition.ValleyFloor(ground,water); };
     if (!drawing.foreland.empty()) {
         contacts.clearings.insert(contacts.clearings.end(),drawing.foreland.begin(),drawing.foreland.end());
         contacts.clearings=UnionRegionSpans(std::move(contacts.clearings));
     }
+    const bool localSections=generateGuides && settings.demands.empty() && settings.straightRamps.empty();
+    if (localSections && settings.symmetry && drawing.composition.wet==FreeComposition::Islands &&
+        drawing.composition.shoreContact==1. && drawing.composition.tiers>1 && contacts.coast &&
+        contacts.lowApproaches.empty())
+        contacts.raisedIsland=PlanIslandBase(ground,water,terraces);
+    const bool onShore=!contacts.raisedIsland && !drawing.HasPrimaryRelief() && contacts.coast && !water.shores.empty();
+    if (localSections && onShore)
+        drawing.PlanSections(ground,water,contacts,terraces,settings.density,settings.seed);
     if (snapshots && !contacts.clearings.empty()) {
         std::ofstream file(settings.stages/"growth-room.tsv");
         file<<"y\tfirst\tpast\n";
         for (const auto& row : contacts.clearings)
             file<<row.y<<'\t'<<row.first<<'\t'<<row.past<<'\n';
     }
-    regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.area,std::move(terraces),contacts)
+    if (settings.symmetry || !drawing.composition.valley.cuts.empty()) {
+        const auto firstFace=ground.symmetry.fronts.size();
+        const int upland=drawing.composition.Relief(ground,settings.density,settings.seed,water.area,terraces,contacts);
+        if (upland) {
+            for (auto& slot:water.settlement.slots) slot.preferredLevel=upland;
+            if (drawing.composition.upperBanks) {
+                // The district already owns the seats. Bind it to the
+                // actual upper face on its side of both bordering arms.
+                for (const auto& seat:drawing.seats) {
+                    const auto face=std::ranges::find_if(terraces,[&](const auto& region) {
+                        return Covers(region.rims,seat.slot.target);
+                    });
+                    if (face==terraces.end()) throw std::runtime_error("home outside raised river district");
+                    auto& side=ground.symmetry.fronts.at(firstFace+std::size_t(face-terraces.begin())-1);
+                    auto& district=drawing.places.at(seat.place);
+                    if ((side.place>=0 && side.place!=seat.place) || (district.step && district.inside!=side.inside))
+                        throw std::runtime_error("river district spans different upper banks");
+                    side.place=seat.place;
+                    district.inside=side.inside;
+                    district.front=side.goal;
+                    district.step=upland;
+                    district.entrances=side.entrances;
+                    district.accessOrder=side.accessOrder;
+                }
+            }
+            // Keep the original coast or district owner. An island
+            // target can be on a low landing even when the preferred
+            // final residence is on its upper shelf.
+            for (auto& seat:drawing.seats) {
+                seat.slot.preferredLevel=upland;
+                if (water.primary.empty() || std::ranges::any_of(terraces,[&](const auto& r) {
+                    return Covers(r.rims,seat.slot.target);
+                })) seat.level=upland;
+            }
+        }
+        if (snapshots) drawing.composition.SaveSurveys(settings.stages);
+        regions=std::move(terraces);
+    } else regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.area,std::move(terraces),contacts)
         : std::move(importedRegions);
+    if (localSections && !onShore)
+        drawing.PlanSections(ground,water,contacts,regions,settings.density,settings.seed);
+    if (snapshots) drawing.Save(settings.stages);
     if (snapshots && !ground.symmetry.fronts.empty()) {
         std::ofstream file(settings.stages/"regional-faces.tsv");
         file<<"face\tnext\tx\ty\tlow\thill\tfront-x\tfront-y\tentrances\tbasin\taccess-order\tterminal-of\tenclosing\tplace\n";
@@ -380,7 +586,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             file<<id++<<'\t'<<face.next<<'\t'<<face.inside.x<<'\t'<<face.inside.y<<'\t'<<face.low<<'\t'
                 <<face.hill<<'\t'<<face.goal.x<<'\t'<<face.goal.y<<'\t'<<face.entrances<<'\t'<<face.basin<<'\t'<<face.accessOrder<<'\t'<<face.terminalOf<<'\t'<<face.enclosing<<'\t'<<face.place<<'\n';
     }
-    if (generateGuides) PlanLakeIslands(ground,water,rules,regions,originalBanks,settings.density,settings.seed);
+    if (generateGuides) {
+        PlanLakeIslands(ground,water,rules,regions,originalBanks,settings.density,settings.seed);
+        if (settings.play.ore || settings.play.technology)
+            RegisterLakeObjectives(ground,water,regions,originalBanks);
+    }
     // Trail-only layouts may bind natural bank contacts immediately.
     // Explicit demands and all highway densities defer that decision.
     // A local highway can create the same shared bank as a through
@@ -388,12 +598,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (water.openContacts && (!(materials.highway || materials.trail)
         || (settings.demands.empty() && !density.Highways())))
         BindBankContacts(ground,water,regions,rules,{}, {},originalBanks,settings.stages);
-    if (snapshots && !water.islandSurvey.empty()) {
+    if (snapshots && (!water.islandSurvey.empty() || !water.islands.empty())) {
         SaveWaterPlan(settings.stages,water);
         SaveContours(settings.stages/"original-shores.txt",originalBanks);
     }
     if (snapshots && !regions.empty()) {
         SaveReliefPlan(settings.stages/"relief-regions.tsv",ground,regions);
+        drawing.SaveSections(settings.stages,regions);
         const auto waterFootprint=contacts.waterCoverage();
         const auto area=MeasureRelief(ground,regions,waterFootprint.area);
         const auto dry=area.Dry(waterFootprint);
@@ -409,12 +620,34 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     // An imported file numbers open arcs before enclosed rings.
     if (!generateGuides) std::ranges::stable_partition(originalRelief,[](const Contour& c){return !c.closed;});
     const auto sourceGuides=BindRegionGuides(ground,water,originalRelief,originalBanks);
+    if (drawing.composition.streamStride>1 && !water.drops.empty()) {
+        auto& action=ground.symmetry;
+        action.circuitOrder=action.order/drawing.composition.streamStride;
+        for (const auto& [upper,lower]:water.drops)
+            for (const auto& edge:water.DropLine(upper,lower))
+                action.circuitEnds.emplace(edge.Start(),edge.End());
+    }
     if (snapshots && !water.junctions.empty()) {
         SaveContours(settings.stages/"original-relief.txt",originalRelief);
         SaveWaterPlan(settings.stages,water);
         SaveJunctions(settings.stages,ground,water.junctions);
     }
-    if (snapshots) SaveContours(settings.stages/"raw-guides.txt",sourceGuides);
+    if (snapshots) {
+        SaveContours(settings.stages/"raw-guides.txt",sourceGuides);
+        // A drop splits the original guides before highway confirmation
+        // creates native junctions. Record its own directed lip as well.
+        std::ofstream seams(settings.stages/"raw-junction-seams.tsv");
+        seams.exceptions(std::ios::failbit|std::ios::badbit);
+        seams<<"x\ty\toutward\tleft-level\tright-level\tleft-owner\tright-owner\n";
+        for (const auto& [e,a,b,c,d]:water.BoundarySeams())
+            seams<<e.high.x<<'\t'<<e.high.y<<'\t'<<e.outward<<'\t'<<a<<'\t'<<b<<'\t'<<c<<'\t'<<d<<'\n';
+        // Binding contacts may reorder two arcs of the same shoreline.
+        // Preserve the owners paired with the source cliff endpoints.
+        if (water.openContacts && !water.shores.empty()) {
+            SaveContours(settings.stages/"raw-shores.txt",water.shores);
+            SaveShoreOwners(settings.stages/"raw-shore-owners.tsv",water);
+        }
+    }
     record(stage);
 
     contours=sourceGuides;
@@ -430,11 +663,14 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     std::vector<PathPassage> pendingPassages;
     std::set<Point> pathClearance;
     const auto protectOpenGround=[&](std::vector<bool>& cells) {
-        if (drawing.plots.empty()) return;
+        if (drawing.plots.empty() && std::ranges::none_of(water.islands,
+            [](const LakeIsland& island) { return !island.lot.empty(); })) return;
         cells.resize(std::size_t(ground.Extent())*ground.Extent());
         for (const auto row : drawing.plots)
             for (int x=row.first;x<row.past;++x) if (ground.Contains({x,row.y}))
                 cells[ground.Index({x,row.y})]=true;
+        for (const auto& island:water.islands)
+            for (const auto at:island.lot) cells[ground.Index(at)]=true;
     };
     const auto withClearance=[&](std::vector<bool> cells) {
         protectOpenGround(cells);
@@ -450,7 +686,22 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     };
     const auto finalizeGuides=[&] {
         stage="finalize-guides";
+        auto clock=std::chrono::steady_clock::now();
+        std::ofstream shapeTimes;
+        if (snapshots) {
+            shapeTimes.open(settings.stages/"guide-timings.tsv");
+            shapeTimes<<"group\tcontour\tmilliseconds\n";
+        }
+        const auto measure=[&](const char* group,int index=-1) {
+            if (!snapshots) return;
+            const auto now=std::chrono::steady_clock::now();
+            shapeTimes<<group<<'\t'<<index<<'\t'<<std::chrono::duration<double,std::milli>(now-clock).count()<<'\n';
+            clock=now;
+        };
         auto attachedGuides=plan.ramps.empty() && pathBridges.heads.empty() ? std::vector<Contour>{} : contours;
+        // A bank can gain stations before a protected head. Retain the
+        // guide that owns the old cut until both endpoints are rebound.
+        const auto attachedBanks=pathBridges.heads.empty() ? std::vector<Contour>{} : water.shores;
         auto protectedCells=withClearance(water.GuideLocks(ground));
         protectedCells.resize(static_cast<std::size_t>(ground.Extent())*ground.Extent());
         ground.ProtectFootprints(FixtureId::Ramp,protectedCells);
@@ -460,6 +711,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             if (FinalizeBankGuides(ground,water,wet,locks))
                 BindJunctions(ground,water.junctions,contours,water.shores);
         }
+        measure("banks");
         // A relief-only style edit cannot claim the dry face of an
         // already attached shoreline. Preserve both sides of its edge.
         for (const auto& bank : water.shores) for (auto e : bank.Edges())
@@ -473,8 +725,9 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         }
         // Ledge shaping can change station numbers before a fixed
         // opening. Rebind the original cuts before measuring its two arms.
-        if (generateGuides && !attachedGuides.empty()) {
-            BindRampPorts(attachedGuides,contours,plan.ramps,pathBridges.heads,water.shores,water.shores);
+        const bool rebindBeforeRelief=generateGuides && (!attachedGuides.empty() || !attachedBanks.empty());
+        if (rebindBeforeRelief) {
+            BindRampPorts(attachedGuides,contours,plan.ramps,pathBridges.heads,attachedBanks,water.shores);
             attachedGuides=contours;
         }
         std::vector<std::vector<CurveCut>> reservedCuts(contours.size());
@@ -491,9 +744,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (generateGuides) std::stable_sort(order.begin(),order.end(),[&](auto a,auto b) {
             return contours[a].low>contours[b].low;
         });
+        measure("ledges");
         for (auto id : order) {
             const auto fault=FinalizeReliefGuide(ground,contours[id],protectedCells,reservedCuts[id],
                 settings.seed,contours,water.shores);
+            measure("relief",int(id));
             if (fault && !reliefFault) reliefFault.emplace(id,*fault);
         }
         if (snapshots) SaveContours(settings.stages/"guides.txt",contours);
@@ -513,7 +768,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
                 reportGuide("water",id,{shore.Edges()[reach.first].Start(),reach.length,reach.circular});
             }
         }
-        BindRampPorts(attachedGuides,contours,plan.ramps,pathBridges.heads,water.shores,water.shores);
+        BindRampPorts(attachedGuides,contours,plan.ramps,pathBridges.heads,
+            rebindBeforeRelief ? water.shores : attachedBanks,water.shores);
         pathBridges.BindHeadStations(contours,water.shores);
         record(stage);
     };
@@ -531,9 +787,53 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (snapshots && !wet.empty()) {
         SaveWaterSurface(settings.stages/"planned-water.tsv",ground,wet);
         SaveContours(settings.stages/"planned-shores.txt",water.shores);
+        // A reserved waterfall has a section on the original channel.
+        // The road survey can move its sockets before confirmation.
+        // Keep both endpoints with the same-stage owner table.
+        if (!water.drops.empty()) {
+            std::ofstream out(settings.stages/"planned-drops.tsv");
+            out<<"upper\tlower\tx\ty\tto-x\tto-y\n";
+            for (auto [upper,lower]:water.drops) {
+                const auto& river=water.regions[upper].course;
+                for (auto edge:water.DropLine(upper,lower)) if (!river.empty() && edge.high==river.back()) {
+                    const auto p=edge.high,q=edge.Low();
+                    out<<upper+1<<'\t'<<lower+1<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<q.x<<'\t'<<q.y<<'\n';
+                }
+            }
+        }
     }
     record(stage);
 
+    if (settings.guidesOnly) {
+        requireUnfilled();
+        auto preview=settings.out;
+        preview.replace_extension(L".guides.svg");
+        SavePlanPreview(preview,curves,drawing,plan,pathBridges,{},settings.seed,true);
+        // Count the clipped faces themselves. A coastal stroke can be
+        // inland after spacing; a river mouth alone is not an open lake.
+        int area=0,coastal=0,coastArea=0,coastEdges=0,shore=0,shared=0;
+        for (const auto& body:water.regions) {
+            const auto rows=MapInterior(ground,body.rims);
+            const int size=RegionArea(ground,rows);
+            area+=size;
+            if (body.kind!=WaterKind::Coast || !water.primary.empty()) continue;
+            int open=0;
+            for (const auto& rim:body.rims) for (const auto e:rim.Edges())
+                open+=ground.Contains(e.Low()) && !ground.Contains(e.high);
+            if (!open) continue;
+            ++coastal;
+            coastArea+=size;
+            coastEdges+=open;
+        }
+        for (const auto& bank:water.shores) {
+            shore+=int(bank.Edges().size());
+            if (bank.heightStep) shared+=int(bank.Edges().size());
+        }
+        std::cout<<"HYDRO area="<<area<<" coastal="<<coastal<<" coast-area="<<coastArea
+            <<" open-edges="<<coastEdges<<" banks="<<shore<<" shared="<<shared<<'\n';
+        std::cout<<"RESULT guides seed="<<settings.seed<<" stage="<<stage<<'\n';
+        return;
+    }
     stage="road-plan";
     requireUnfilled();
     auto demands=settings.demands;
@@ -541,7 +841,9 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     auto& path=curves.paths;
     if (!demands.empty() || automatic || settings.networkOnly) {
         path=PathGraph::Plan(ground,demands,rules.PathFixtures());
-        if (density.Highways()) path->PlanHighways(landscape,rules,density.Highways(),settings.seed,settings.stages,&plan,drawing.upperRoute);
+        if (density.Highways()) path->PlanHighways(landscape,rules,density.Highways(),settings.seed,settings.stages,
+            &plan,drawing.upperRoute,drawing.crossings,drawing.composition.HighwayChords(ground),
+            drawing.composition.streamStride);
     }
     std::optional<TerrainPlan> support;
     PathBridges elevated;
@@ -665,6 +967,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     stage="plan-ramps";
     requireUnfilled();
+    PassageOrder::BindApproaches(ground.symmetry,contours,pathBridges);
     water.DeclareContacts(ground,rules);
     plan.DeclareRamps(ground);
     auto rampReserve=withClearance(water.GuideLocks(ground));
@@ -685,6 +988,10 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);
     FinalizeRampPlan(ground,contours,rules,plan,rampReserve,settings.wave,settings.seed,wet);
     plan.DeclareRamps(ground);
+    // The selection snapshot precedes the tread survey and explicit
+    // moves. Record the actual structural contract before trail fitting.
+    if (snapshots && !plan.ramps.empty())
+        SaveRamps(settings.stages/"declared-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     recordUnfilled("plan-ramps-unfilled.state");
     const bool hasRamps=!plan.ramps.empty();
     record(stage,hasRamps ? "done" : "skipped");
@@ -707,7 +1014,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     ground.ProtectFootprints(FixtureId::Ramp,bridgeLocks);
     auto bridges=PlanWaterBridges(ground,water,wet,rules,plan.ramps,bridgeLocks,
         settings.connectivity,settings.seed,
-        bridgeSurvey.is_open() ? &bridgeSurvey : nullptr);
+        bridgeSurvey.is_open() ? &bridgeSurvey : nullptr,&pathBridges);
     if (bridgeSurvey.is_open()) bridgeSurvey.close();
     // Ordinary ramp and bank edits may have changed the indices of
     // previously fixed cuts. Rebind by the original ports and verify
@@ -810,6 +1117,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (!water.junctions.empty()) SaveJunctions(settings.stages,ground,water.junctions);
         if (!wet.empty()) {
             SaveContours(settings.stages/"confirmed-shore-guides.txt",water.shores);
+            SaveShoreOwners(settings.stages/"confirmed-shore-owners.tsv",water);
             SaveWaterSurface(settings.stages/"confirmed-water.tsv",ground,wet);
             if (!bridges.empty()) SaveWaterBridges(settings.stages/"confirmed-water-bridges.tsv",bridges);
         }
@@ -835,6 +1143,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     progress(25);
 
+    if (settings.symmetry) {
+        auto preview=settings.out;
+        preview.replace_extension(L".plan.svg");
+        SavePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);
+    }
     stage="stage-key-terrain";
     const bool hasPathFixtures=path && path->HasFixtures();
     auto terrain=StageKeyTerrain(ground,plan.ramps,bridges,water.junctions,hasPathFixtures ? &*path : nullptr,pathBridges.heads,0,pathBridges.piers);
@@ -855,7 +1168,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (terrain.viewCeiling.empty()) terrain.viewCeiling.resize(terrain.cells.size());
         FrameCeiling::Lower(terrain.viewCeiling[ground.Index(probe)].cliffBack,level+CliffOcclusionRise);
     }
-    if (settings.connectivity>50) for (const auto& ramp : plan.ramps) if (RampWalkLength(ground,ramp)) {
+    if (Connectivity::Main(settings.connectivity) || !ground.residences.empty())
+    for (const auto& ramp : plan.ramps) if (RampWalkLength(ground,ramp)) {
         terrain.walkEntrances.push_back(ramp.origin+ramp.shape->upperLanding);
         terrain.walkEntrances.push_back(ramp.origin+ramp.shape->lowerLanding);
     }
@@ -865,14 +1179,14 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     std::set<Point> goals;
     for (const auto& access : plan.accessTargets) for (auto p : {access.upper,access.lower})
         if (goals.insert(p).second) terrain.walkEntrances.push_back(p);
-    if (settings.connectivity>50 && !water.regions.empty())
+    if (Connectivity::Main(settings.connectivity) && !water.regions.empty())
         terrain.walkInteriors=BankNetwork::Survey(ground,water,[&](Point p){
             return ReadBoundaryCell(ground,wet,p);
         }).Interiors(ground);
     for (const auto& bridge : pathBridges.spans) for (int row : {0,bridge.span.Length()}) {
         if (bridge.span.Open(row)) continue;
         const auto landing=bridge.span.Landing(row);
-        if (!water.primary.empty() && settings.connectivity>50 && !bridge.span.scenic) {
+        if (!water.primary.empty() && Connectivity::Teams(settings.connectivity) && !bridge.span.scenic) {
             // The outer mouth must still reach its own island. Merely
             // keeping three bare cells can strand the entire bridge.
             const auto [x,y]=landing.ApronCell(0);
@@ -991,11 +1305,14 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         SavePavingOwners(settings.stages/"paving-owners.tsv",ground,rules,paving,water.junctions,pathBridges.heads);
         std::ofstream wave(settings.stages/"paving-wave.tsv");
         wave.exceptions(std::ios::failbit|std::ios::badbit);
-        wave << "contour\tstrength\tbent-sections\tcomplex-sections\tmin-multiplier\tmax-multiplier\n";
+        wave << "contour\tstrength\tbent-sections\tcomplex-sections\tmin-multiplier\tmax-multiplier"
+            "\tguide-area2\truns-area2\tmacro-area2\tdraft-area2\tfinal-area2\n";
         for (std::size_t id=0; id<paving.wave.size(); ++id) {
             const auto& style=paving.wave[id];
             wave << id << '\t' << style.strength << '\t' << style.bentSections << '\t' << style.complexSections
-                << '\t' << style.minimumMultiplier << '\t' << style.maximumMultiplier << '\n';
+                << '\t' << style.minimumMultiplier << '\t' << style.maximumMultiplier
+                << '\t' << style.guideArea2 << '\t' << style.runsArea2 << '\t' << style.macroArea2
+                << '\t' << style.draftArea2 << '\t' << style.finalArea2 << '\n';
         }
         std::ofstream profile(settings.stages/"paving-style.tsv");
         profile.exceptions(std::ios::failbit|std::ios::badbit);
@@ -1130,6 +1447,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (snapshots) SaveMapState(settings.stages/"landforms.state",ground,mapCells);
         record(stage);
     } else record(stage,"skipped");
+    std::vector<int> terraceFloor;
+    if (drawing.composition.descentLevels>1) {
+        terraceFloor.reserve(mapCells.size());
+        for (const auto& c:mapCells) terraceFloor.push_back(c.slope ? MapDomain::Outside : int(c.elevation));
+    }
     if (settings.hills) {
         stage="grade-surface";
         if (snapshots) SaveMapState(settings.stages/"before-hills.state",ground,mapCells);
@@ -1208,7 +1530,14 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     stage="report-connectivity";
     const auto accessGraph=world.Walking(relief.Slopes());
+    CheckDividerBypasses(accessGraph,drawing.composition,settings.stages);
+    if (!terraceFloor.empty())
+        CheckTerraceCircuits(accessGraph,terraceFloor,drawing.composition.descentLevels,settings.stages);
     const auto access=ReportConnectivity(accessGraph,plan.accessTargets,settings.stages,relief.Slopes());
+    if (const auto& failed=access.firstFailure)
+        throw std::runtime_error("required cliff "+std::to_string(failed->contour)+" disconnected between ("+
+            std::to_string(failed->upper.x)+","+std::to_string(failed->upper.y)+") and ("+
+            std::to_string(failed->lower.x)+","+std::to_string(failed->lower.y)+")");
     record(stage);
     stage="publish-yrm";
     fs::rename(candidate,settings.out);

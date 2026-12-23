@@ -1,4 +1,6 @@
 #include "StartPlan.h"
+#include "MapObjects.h"
+#include "StudioRandom.h"
 #include "WaterPlan.h"
 
 #include <algorithm>
@@ -67,13 +69,13 @@ bool StartPlan::JoinsIslands() const
     return false;
 }
 
-int StartPlan::RequiredGroup(std::size_t player,bool wet) const
+int StartPlan::RequiredGroup(std::size_t player) const
 {
     const auto& place=slots.at(player);
-    if (coasts.empty() && wet && connectivity>50) return 1;
+    if (coasts.size()<=1 && Connectivity::Main(connectivity)) return 1;
     if (place.island && (byIsland || connectivity>=WaterPlan::FullConnectivity))
         return coasts.at(place.island-1).link;
-    return connectivity>50 ? place.team : 0;
+    return Connectivity::Teams(connectivity) ? place.team : 0;
 }
 
 namespace
@@ -85,7 +87,7 @@ double Distance(Point a,Point b) { return std::hypot(a.x-b.x,a.y-b.y); }
 struct Survey {
     MapGenConnections::LocalSizeRect bounds;
     int width;
-    double diagonal,footprint;
+    double diagonal,footprint,coreDiameter;
     std::uint32_t salt;
     std::vector<Point> sites;
 
@@ -98,7 +100,8 @@ struct Survey {
     Survey(const MapDomain& domain,int area,std::uint32_t key)
         : bounds(domain.LocalSize()),width(domain.Width()),
           diagonal(std::numbers::sqrt2*std::hypot(bounds.width,bounds.height)),
-          footprint(std::ceil(std::sqrt(area/(2*std::numbers::pi)))+3),salt(key)
+          footprint(std::ceil(std::sqrt(area/(2*std::numbers::pi)))+3),
+          coreDiameter(2*std::sqrt(StartPlot::DiskSquared(area))),salt(key)
     {
         constexpr int divisions=MapGenControls::MaximumPlayers+1;
         const auto axis=[&](int extent,int i,double jitter) {
@@ -141,30 +144,56 @@ struct Survey {
     // Select one preference per member and evaluate its entire orbit against
     // the same LocalSize. Rectangular maps cannot use their long dimension
     // freely when a turn would put a teammate off the short side.
-    std::vector<Point> Orbit(const MapDomain& map,int members,double spacing,double separation) const {
+    std::vector<Point> Orbit(const MapDomain& map,int members,double spacing,double separation,bool radial) const {
         const auto& symmetry=map.symmetry;
         std::vector<Point> result;
         const auto n=symmetry.order;
         const auto deficit=[](double gap) { return gap>0 ? gap*gap : 0.; };
+        // Measure roles in the rotating team frame. The first row must
+        // leave room for the outer member while its inner peer still
+        // clears the neighbouring team. Scatter across the whole band.
+        const double pitch=std::max(spacing,2*std::numbers::sqrt2*footprint);
+        const double outer=std::min(bounds.width,bounds.height)-2*footprint;
+        const double chord=2*std::sin(std::numbers::pi/n);
+        const double inner=std::max(spacing/chord,(separation-(members-1)*pitch)/chord);
+        const double slack=outer-inner-(members-1)*pitch;
+        radial=radial && slack>=0.;
+        const double start=inner+Unit(members,n)*slack;
+        if (radial) separation=std::min(separation,start*chord);
         for (int m=0;m<members;++m) {
             const auto rank=[&](Point p) {
                 double border=0,loss=0,home=0;
+                bool overlap=false;
                 for (int i=0;i<n;++i) {
                     const auto at=symmetry.Plot(p,i);
                     const auto u=(at.x-at.y+width-1)*.5-bounds.left;
                     const auto v=(at.x+at.y-width)*.5-bounds.top;
                     const auto margin=std::min({u,v,bounds.width-u,bounds.height-v});
                     border+=deficit(footprint-margin);
-                    for (int j=0;j<i;++j)
-                        loss+=deficit(separation-Distance(at,symmetry.Plot(p,j)));
+                    if (radial) {
+                        const double r=Distance(at,symmetry.center);
+                        const double error=r-(start+m*pitch);
+                        home+=error*error;
+                        if (m) {
+                            const auto current=at-symmetry.center,first=result[i]-symmetry.center;
+                            const double lateral=(current.x*first.y-current.y*first.x)/std::max(1.,Distance(result[i],symmetry.center));
+                            home+=lateral*lateral;
+                        }
+                    }
+                    for (int j=0;j<i;++j) {
+                        const double d=Distance(at,symmetry.Plot(p,j));
+                        overlap|=d<=coreDiameter;
+                        loss+=deficit(separation-d);
+                    }
                     for (int j=0;j<int(result.size());++j) {
                         const double d=Distance(at,result[j]);
+                        overlap|=d<=coreDiameter;
                         const bool ally=j%n==i;
                         loss+=deficit((ally ? spacing : separation)-d);
-                        if (ally) home+=d*d;
+                        if (ally && !radial) home+=d*d;
                     }
                 }
-                return std::tuple{border,loss+home/(n*members),CoordinateHash(p.x,p.y,salt)};
+                return std::tuple{overlap,border,loss+home/(n*members),CoordinateHash(p.x,p.y,salt)};
             };
             const auto p=*std::ranges::min_element(sites,{},rank);
             for (int k=0;k<n;++k) result.push_back(symmetry.Plot(p,k));
@@ -226,6 +255,12 @@ MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,s
         constexpr std::array mirrors{T::MirrorXY,T::MirrorSum,T::MirrorX,T::MirrorY};
         transform=players!=1 && (draw&1) ? T::Center
             : mirrors[(draw>>1)%(map.Width()==map.Height() ? 4u : 2u)];
+        if (layout==WaterLayout::Inland && players>=2) {
+            const int kind=StudioRandom(seed,"top-level").kind();
+            if (kind==2) transform=T::Center;
+            constexpr std::array axes{T::MirrorXY,T::MirrorSum,T::MirrorY,T::MirrorX};
+            if (kind<=0 && (kind>=-1 || map.Width()==map.Height())) transform=axes[-kind];
+        }
     }
     const int sum=map.Width()+map.Height();
     return {transform,n,sum,{sum/2,sum/2}};
@@ -252,7 +287,7 @@ StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,in
     const auto coast=[&](Point at,int n,int affiliation) {
         const int island=int(plan.coasts.size())+1;
         const int link=connectivity>=WaterPlan::FullConnectivity ? 1
-            : connectivity>50 && affiliation ? affiliation : island;
+            : Connectivity::Teams(connectivity) && affiliation ? affiliation : island;
         plan.coasts.push_back({at,n,affiliation,link,affiliation});
         return island;
     };
@@ -265,7 +300,8 @@ StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,in
         const double gap=arch ? std::max(personal,allowance*std::sqrt(.55)) : personal;
         const auto spread=survey.diagonal*MapGenControls::SpreadDistance(n);
         const auto targets=survey.Orbit(map,members,gap,grouped || plan.mode==Distribution::Spread
-            ? std::max(gap,spread) : gap);
+            ? std::max(gap,spread) : gap,
+            grouped && members>1 && layout==WaterLayout::Inland && survey.Unit(n,members)<.5);
         for (int i=0;i<n;++i) {
             const int team=grouped ? i+1 : 0;
             Point center{};

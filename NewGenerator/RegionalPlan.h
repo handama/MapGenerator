@@ -1,6 +1,8 @@
 #pragma once
 
 #include "StartPlan.h"
+#include "BasinPlan.h"
+#include "FreeComposition.h"
 
 namespace NewGenerator
 {
@@ -10,6 +12,11 @@ struct WaterPlan;
 // The image of a place is a role, not a geometric transform. A shared
 // place occurs once, including when its two ends serve different uses.
 struct RegionalPlan {
+    struct { std::string_view requested; } selection;
+    int wave=50;
+    FreeComposition composition;
+    std::optional<BasinRecipe> basin;
+    std::optional<BasinSection> section;
     struct Place {
         std::string_view kind;
         unsigned players;
@@ -34,6 +41,9 @@ struct RegionalPlan {
     // One extra connection above the ground network. Each witness names
     // a face to visit, not a fixed centre line or a prescribed bridge.
     std::vector<Point> upperRoute;
+    // Corresponding water reaches to cross. The road survey owns the
+    // actual lane, banks, terminals and any resulting bridge reservation.
+    std::vector<Point> crossings;
     std::vector<TravelGoal> trips;
     struct Home { StartPlan::Slot slot; int place,level; };
     std::vector<Home> seats;
@@ -44,6 +54,22 @@ struct RegionalPlan {
     std::vector<RegionSpan> plots;
     void PlanNeighbourhoods(const HeightField& map,WaterPlan& water,
         std::vector<RegionGuide>& terraces,int density,std::uint32_t seed);
+    // The main drawing owns these supports. Secondary profiles can
+    // use them once their actual directed rims have been computed.
+    bool HasPrimaryRelief() const {
+        return basin || section || composition.upperBanks || composition.pool.limit ||
+            !composition.divides.empty() || !composition.valley.cuts.empty() || composition.land==8;
+    }
+    struct SectionStation { Point p; double radius; };
+    struct SectionSurvey {
+        int rise,shared;
+        bool paired;
+        std::vector<SectionStation> line;
+    };
+    std::vector<SectionSurvey> surveys;
+    void SaveSections(const std::filesystem::path&,std::span<const RegionGuide>) const;
+    void PlanSections(HeightField&,const WaterPlan&,ContactPlanner&,std::vector<RegionGuide>&,
+        int density,std::uint32_t seed);
     void Insert(std::vector<RegionGuide>& terraces,MapSymmetry& action);
     void Save(const std::filesystem::path& stages) const;
 };
@@ -51,6 +77,6 @@ struct RegionalPlan {
 // Negotiate the water, relief and seating as a single drawing. If the
 // space cannot support a composition, no part of that drawing is claimed.
 bool ComposeInland(const HeightField& map,StartPlan& settlement,int area,int density,
-    std::uint32_t seed,WaterPlan& water,RegionalPlan& drawing,int highways);
+    std::uint32_t seed,WaterPlan& water,RegionalPlan& drawing,int highways,int waterDensity);
 
 }

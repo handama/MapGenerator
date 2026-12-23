@@ -17,6 +17,7 @@ LEVEL = ['#abcfa0', '#dfd7af', '#dcb482', '#c28566']
 ROAD = '#33495e'
 BRIDGE = '#ff632c'
 FALLS = '#66f5fc'
+FORD = '#ffe476'
 DIRECTION = [(0, -1), (1, 0), (0, 1), (-1, 0)]
 LABEL = {'head-of-bay': '湾头洼地', 'shared-saddle': '共用鞍部', 'nested-fronts': '多级前沿',
          'allied-fronts': '同队共台', 'spurs': '山嘴与谷口', 'lowland': '低地', 'river': '共用河谷',
@@ -24,7 +25,7 @@ LABEL = {'head-of-bay': '湾头洼地', 'shared-saddle': '共用鞍部', 'nested
          'ridge-and-bay': '山脊与水湾', 'allied-watershed': '分层共用山脊',
          'high-pass': '双层山口', 'estuaries': '湾头争路', 'passes': '交会山口',
          'joined-waters': '支流汇湖', 'connected-ridges': '山脊交会', 'upland-basin': '台地湖盆',
-         'lake-streams': '河口与湖湾',
+         'lake-streams': '河口与湖湾', 'inward': '双向汇水',
          'meander': '双弯河谷', 'confluence': '两河汇流', 'frontiers': '邻区分层'}
 
 
@@ -145,6 +146,27 @@ def draw(sample, width=None, height=None, title=None, portals=True, pixels=880):
                 pen.line(line, '#b5bdaf', width=max(1,scale//2))
         for cell in junctions:
             marker((int(cell['x']),int(cell['y'])), FALLS, scale+1)
+        # Label the confirmed high-to-low water seams, not the requested
+        # stations. A land/water transition has no downstream direction.
+        falls = collections.defaultdict(list)
+        for s in tsv(d / 'junction-seams.tsv'):
+            if min(int(s['left-owner']), int(s['right-owner'])) > 0 and int(s['right-level']) > int(s['left-level']):
+                falls[s['junction']].append(s)
+        for seam in falls.values():
+            s = seam[len(seam)//2]
+            x, y = int(s['x']), int(s['y'])
+            dx, dy = DIRECTION[int(s['outward'])]
+            def project(u, v):
+                return xy((x+u*dx-v*dy, y+u*dy+v*dx))
+            arrow = [project(u, v) for u, v in [(-5,-1), (1,-1), (1,-3), (6,0), (1,3), (1,1), (-5,1)]]
+            pen.polygon(arrow, WHITE, BG, max(1, scale//2))
+        fords = collections.defaultdict(list)
+        for bank in tsv(d / 'confirmed-water-bridges.tsv'):
+            a, b = [(int(bank[k+'-x']), int(bank[k+'-y'])) for k in ('entry', 'exit')]
+            fords[bank['bridge']].append(xy(((a[0]+b[0])/2, (a[1]+b[1])/2)))
+        for pair in fords.values():
+            if len(pair) == 2:
+                pen.line(pair, FORD, width=4*scale)
         for filename in ('elevated-before-links.tsv', 'confirmed-ground-bridges.tsv'):
             for r in tsv(d / filename):
                 pair = [(int(r[k+'-x']), int(r[k+'-y'])) for k in ('first', 'last')]
@@ -171,8 +193,10 @@ def draw(sample, width=None, height=None, title=None, portals=True, pixels=880):
         if highways:
             legend.append((ROAD, '公路'))
         legend += [(RAMP,'坡口'), (BRIDGE,'桥位')]
+        if fords:
+            legend.append((FORD, '浅水桥'))
         if junctions:
-            legend += [(FALLS,'岸崖接口')]
+            legend += [(FALLS, '接口与流向' if falls else '岸崖接口')]
     for i, (c, text) in enumerate(legend):
         x = margin + i * ww // len(legend)
         y = hh + head + 50

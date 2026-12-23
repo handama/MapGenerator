@@ -88,6 +88,147 @@ void CheckGeometry(const CliffRules& rules,const RampShape& old,const RampShape&
     Check(rises==std::array{1,1,1,1},"a slope row must rise exactly once per tier");
 }
 
+void CoordinatedAccess(const CliffRules& rules,int face)
+{
+    const auto& ramp=rules.Ramps(face).at(8);
+    const auto down=Direction[face],side=Direction[(face+1)%4];
+    const auto upper=ramp.upperLanding,lower=ramp.lowerLanding;
+    const auto low=lower+side+side,high=upper+side+side;
+    TrailGradeSpace space;
+    space.approach=[&](CliffPort p,int z) { return Across(p).cell==(z ? high : low); };
+    TrailGradeReport report;
+    const auto ordinary=SolveTrailGrade(rules,ramp,space,report);
+    Check(ordinary && ordinary->lowerLanding==low && ordinary->upperLanding==high,
+        "ordinary crossing did not use the available sockets");
+    space.preserveRampAccess=true;
+    const auto grade=SolveTrailGrade(rules,ramp,space,report);
+    Check(grade && grade->walk.size()==6 && grade->upperLanding==upper && grade->lowerLanding==lower,
+        "offset road changed structural access");
+    CheckGeometry(rules,ramp,*grade);
+    const auto ends=ReadTrailGrade(rules,grade->frames,0,4);
+    Check(ends==ReadTrailGrade(rules,ordinary->frames,0,4),"different road mouths for identical surfaces");
+    Check(Across(ends[0]).cell==low && Across(ends[1]).cell==high,"lost offset trail sockets");
+    Check(grade->treadClearance.size()==6,"need both complete rows and the two original landings");
+    for (auto p : {lower,upper,low,high})
+        Check(std::ranges::count(grade->treadClearance,std::pair{p,p==upper || p==high ? 4 : 0})==1,
+            "lost a structural or trail landing");
+
+    // The road still fits when a central cell is clipped, but reaching
+    // the two original landings would now take two additional steps.
+    const auto clipped=upper+down+down;
+    space.playable=[&](Point p,int,int){return p!=clipped;};
+    Check(!SolveTrailGrade(rules,ramp,space,report),"a longer coordinated walk was accepted");
+
+    // With a lateral step already required, its position is free. A
+    // different walk around the very same obstruction has the same cost.
+    auto staggered=ramp;
+    staggered.upperLanding=upper-side;
+    staggered.walk={upper-side,upper-side+down,upper+down,clipped,clipped+down,lower-down,lower};
+    const auto alternate=SolveTrailGrade(rules,staggered,space,report);
+    Check(alternate && alternate->walk.size()==staggered.walk.size() &&
+        std::ranges::find(alternate->walk,clipped)==alternate->walk.end(),"locked the old interior walk");
+    CheckGeometry(rules,staggered,*alternate);
+    space.playable={};
+    space.landing=[&](Point at,int){return at!=upper;};
+    Check(!SolveTrailGrade(rules,ramp,space,report),"road displaced a blocked structural landing");
+}
+
+void ShiftedRows(const CliffRules& rules,int face)
+{
+    // Two opposite shoulders from 0028. With the same wing positions,
+    // the six-lane body has four one-cell offsets and two usable lanes.
+    const auto& flat=rules.Ramps(face).at(6);
+    for (int sign:{-1,1}) {
+        auto [a,b]=flat.ports;
+        const auto step=Direction[face];
+        b.cell=b.cell+Point{4*sign*step.x,4*sign*step.y};
+        auto ramp=ParallelRamp(rules,a,b,0.,{},RampGrade{0,0.,2});
+        Check(ramp && ramp->lanes==6 && std::abs(ramp->stagger)==4,"lost staggered opening");
+        TrailGradeReport report;
+        const auto crossing=SolveTrailGrade(rules,*ramp,{},report);
+        Check(crossing.has_value(),"split the two remaining lanes");
+        CheckGeometry(rules,*ramp,*crossing);
+    }
+}
+
+void LocalGradeSpacing(const CliffRules& rules,int face)
+{
+    // A paired trail crosses one side of the four-lane opening in 0045.
+    // Only the crest can expand here. Even a single remaining free vertex
+    // column can turn that rise. Wider openings also admit a flat shelf.
+    for (int lanes : {4,8}) {
+        const auto& original=rules.Ramps(face).at(lanes);
+        const auto side=face%2 ? Point{0,-1} : Point{-1,0};
+        const auto high=original.upperLanding,low=original.lowerLanding;
+        const std::array anchors{high,low,high+side,low+side};
+        const auto crest=[&](Point p) {
+            const auto d=p-high,down=Direction[face];
+            return d.x*down.x+d.y*down.y<=0;
+        };
+        auto ramp=TerraceRamp(rules,original,anchors,RampGrade{2969550069u,.68,2},
+            [&](Point p,int z) { return z==4 && crest(p); });
+        Check(ramp && !ramp->wave && ramp->ports==original.ports,"grade moved the wing axis");
+        for (const auto& f : original.frames) if (f.wing)
+            Check(std::ranges::find(ramp->frames,f)!=ramp->frames.end(),"grade changed a wing");
+        bool corner=false,shelf=false;
+        for (const auto& f : ramp->frames) if (!f.wing) {
+            const auto old=std::ranges::find(original.frames,f.offset,&RampFrame::offset);
+            Check(old!=original.frames.end() || crest(f.offset),"grade expanded past the blocked toe");
+            corner|=f.slope>4;
+            shelf|=!f.slope && f.elevation==3;
+        }
+        Check(corner && (lanes==4 || shelf),"unbroken rows remained beside the crossing");
+        ramp->upperLanding=high;
+        ramp->lowerLanding=low;
+        TrailGradeSpace space;
+        space.preserveRampAccess=true;
+        TrailGradeReport report;
+        const auto solved=SolveTrailGrade(rules,*ramp,space,report);
+        Check(solved && !report.changedVertices && solved->walk.size()==6,"lost the reserved two-lane grade");
+        CheckGeometry(rules,*ramp,*solved);
+    }
+}
+
+void CompactTurnSpacing(const CliffRules& rules)
+{
+    // 20261222-191801 / 0021, first turn. Neither arm has the length
+    // needed for a lateral wave. The low outside of the bend is free.
+    const CliffPort a{{112,193},0,1},b{{106,198},3,1};
+    const auto start=a.cell+rules.Wing(a).center,end=b.cell+rules.Wing(b).center;
+    auto original=GuidedRamp(rules,a,b,{start,{start.x,end.y},end},1);
+    Check(original && TraceRampTread(rules,*original),"missing the compact 0021 turn");
+    const std::array landings{Point{110,196},Point{115,196}};
+    const auto toe=[](Point,int level) { return level==0; };
+    constexpr std::uint32_t seed=3952158268u; // grade seed at (112,193)
+    Check(!TerraceRamp(rules,*original,landings,{seed,0.},toe),"zero wave altered the turn");
+    Check(!TerraceRamp(rules,*original,landings,{seed,1.},[](Point,int){return false;}),
+        "expanded into a blocked bank");
+    std::size_t previous=original->frames.size();
+    for (const double wave : {.25,1.}) {
+        const auto ramp=TerraceRamp(rules,*original,landings,{seed,wave},toe);
+        Check(ramp && ramp->frames.size()>previous,"higher wave did not extend the short outside bank");
+        previous=ramp->frames.size();
+        Check(ramp->ports==original->ports && ramp->turn==90 && ramp->treadLine==original->treadLine,
+            "moved a fixed end or the traced 2/3 contour");
+        std::map<Point,const RampFrame*> frames;
+        for (const auto& f : ramp->frames) {
+            Check(frames.emplace(f.offset,&f).second,"overlapping turn");
+            Check(std::ranges::find(landings,f.offset)==landings.end(),"covered a fixed landing");
+        }
+        for (const auto& f : original->frames) if (f.wing)
+            Check(f==*frames.at(f.offset),"changed the compact wing");
+        for (const auto& f : ramp->frames) if (!f.wing) for (int side=0;side<4;++side) {
+            const auto edge=RampEdge(f.elevation,f.slope,side);
+            const auto other=frames.find(f.offset+Direction[side]);
+            if (other==frames.end())
+                Check(edge==std::pair{0,0} || edge==std::pair{4,4},"exposed a shelf edge");
+            else if (other->second->terrain!=15)
+                Check(edge==RampEdge(other->second->elevation,other->second->slope,side^2),
+                    "shelf cracked at a shared edge");
+        }
+    }
+}
+
 void OrdinarySlope(const CliffRules& rules)
 {
     // No cliff, ramp template, fixed wings or four-level assumption.
@@ -274,8 +415,16 @@ try {
         Check(result.has_value() && !report.changedVertices,"lost a two-lane slope");
         CheckGeometry(rules,slope,*result);
         Check(!SolveTrailGrade(rules,rules.Ramps(face).at(1),{},report),"one lane cannot own two subcells");
+        CoordinatedAccess(rules,face);
+        ShiftedRows(rules,face);
+        LocalGradeSpacing(rules,face);
     }
     std::cout<<"PASS four native axes and narrow counterexamples\n";
+    std::cout<<"PASS two crossing lanes with four lateral steps in both directions\n";
+    std::cout<<"PASS independent road rows and equal-cost alternate walks on four coordinated ramps\n";
+    std::cout<<"PASS local crest breaks on four and eight lanes with a blocked toe and two trail lanes\n";
+    CompactTurnSpacing(rules);
+    std::cout<<"PASS 0021 compact turn, increasing outer shelf depth with fixed axis, wings and landings\n";
     OrdinarySlope(rules);
     OpposedLandings(rules);
     ShoreContact(rules,fixtures/"TrailShore0009.tsv");

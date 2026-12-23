@@ -148,6 +148,8 @@ void CheckIslands(const CliffRules& rules)
         PlanLakeIslands(map,sample,rules,levels,banks,100,9);
         Require(sample.islands.empty() && sample.junctions.empty() && sample.sharedEdges.empty()
             && levels.size()==1 && banks.size()==sample.shores.size() && area==sample.area,reason);
+        RegisterLakeObjectives(map,sample,levels,banks);
+        Require(sample.islands.empty() && sample.area==area,"reserved a site without its supporting lake floor");
     };
     checkRejected(water,"elevated water without a parent");
     auto shortfall=water;
@@ -165,7 +167,20 @@ void CheckIslands(const CliffRules& rules)
         std::cout<<"upper lake "<<site.width<<"x"<<site.height<<" "<<site.result<<std::endl;
     Require(water.islands.size()==1 && levels.size()==3 && levels.back().parent==1
         && water.islands.front().junctions==2,"lost upper island or mixed ports");
+    const auto volume=water.area;
+    const auto shores=banks.size();
+    RegisterLakeObjectives(map,water,levels,banks);
+    RegisterLakeObjectives(map,water,levels,banks);
+    std::set<std::size_t> indexed;
+    for (const auto& site : water.islands) if (site.originalShore) {
+        Require(site.level==4 && !site.raised && !site.junctions && site.host==1,"bad original island");
+        indexed.insert(site.bank);
+    }
+    Require(water.islands.size()==3 && indexed==std::set<std::size_t>{1,2}
+        && banks.size()==shores && water.area==volume && levels.size()==3,
+        "original island counted twice or changed the upper basin");
     CheckBindings(map,water,levels);
+    std::cout<<"PASS upper lake support, one new island, two existing dry banks"<<std::endl;
 }
 
 void CheckWaterJoins(int direction)

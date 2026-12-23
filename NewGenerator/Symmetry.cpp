@@ -56,6 +56,19 @@ Point MapSymmetry::Plot(Point p,int k) const
 
 Point MapSymmetry::Map(Point p,int k) const { return Foundation(p,1,1,k); }
 
+// Project the unrounded travel vector. Oblique turns can be exactly
+// halfway between two playable axes. Both are legal, turning back or
+// crossing the projected approach at right angles is not.
+bool MapSymmetry::SameApproach(Point direction,Point peer,int k) const
+{
+    const double mid=sum*.5;
+    const auto [x,y]=Project(mid+direction.x,mid+direction.y,k);
+    const double dot=(x-mid)*peer.x+(y-mid)*peer.y;
+    const double length2=double(direction.x*direction.x+direction.y*direction.y)*
+        (peer.x*peer.x+peer.y*peer.y);
+    return dot>0 && 2*dot*dot>=length2*(1-1e-10);
+}
+
 int MapSymmetry::Facing(int facing,int k) const
 {
     if (!Reflection()) return (facing+(8*((k%order+order)%order)+order)/(2*order))%4;
@@ -137,7 +150,7 @@ std::vector<RimEdge> TurnSeam(const MapSymmetry& action,const Contour& source,in
 std::vector<int> MapSymmetry::Fronts(std::span<const Contour> rims) const
 {
     std::vector<int> result(rims.size(),-1);
-    if (fronts.empty()) return result;
+    if (fronts.empty() && circuitEnds.empty()) return result;
     std::vector<int> owner(fronts.size(),-1);
     std::vector<std::vector<int>> candidates(fronts.size());
     for (int i=0;i<int(rims.size());++i) {
@@ -158,7 +171,9 @@ std::vector<int> MapSymmetry::Fronts(std::span<const Contour> rims) const
     for (int j=0;j<int(fronts.size());++j) {
         const auto& p=fronts[j];
         const int parent=p.enclosing<0 ? -1 : owner.at(p.enclosing);
-        if (p.enclosing>=0 && parent<0) continue;
+        // A terrace can end on the map rim while its summit remains
+        // closed. Keep an unambiguous witness on that upper shelf.
+        if (p.enclosing>=0 && parent<0 && candidates[j].size()!=1) continue;
         for (int i : candidates[j]) {
             if (parent>=0 && !contains(parent,i,p.hill)) continue;
             if (owner[j]<0 || contains(i,owner[j],p.hill)) owner[j]=i;
@@ -167,7 +182,28 @@ std::vector<int> MapSymmetry::Fronts(std::span<const Contour> rims) const
         auto& claim=result[owner[j]];
         claim=claim==-1 ? j : -2;
     }
-    for (auto& index : result) if (index<0) index=-1;
+    for (std::size_t i=0;i<rims.size();++i) if (result[i]<0) {
+        const auto& r=rims[i];
+        result[i]=-1;
+        if (r.closed || r.waterRegion || r.Edges().empty()) continue;
+        if (frameOrder && r.low>=4) {
+            result[i]=FrameCircuit;
+            continue;
+        }
+        if (circuitEnds.empty()) continue;
+        // The raw lip and its native sockets can differ in length.
+        // The directed chord between the sockets must cover a lip edge.
+        const auto a=r.Edges().back().End(),b=r.Edges().front().Start();
+        const auto d=b-a;
+        for (const auto& [p,q]:circuitEnds) {
+            const auto v=q-p,u=p-a;
+            if (u.x*v.y!=u.y*v.x || d.x*v.y!=d.y*v.x) continue;
+            if (u.x*v.x+u.y*v.y>=0 && (b.x-q.x)*v.x+(b.y-q.y)*v.y>=0) {
+                result[i]=OpenCircuit;
+                break;
+            }
+        }
+    }
     return result;
 }
 
@@ -215,16 +251,17 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
         // the same side. Open faces are identified by directed terminal
         // pairs (edge or junction), not by where most of the run lies.
         // Project seam vertices in the cell-centred coordinate system.
-        const auto [x,y]=Project(centres[i].x,centres[i].y);
+        const int step=order/AccessOrder(places[i]);
+        const auto [x,y]=Project(centres[i].x,centres[i].y,step);
         const auto& source=rims[i].Edges();
         const auto first=source.front().Start(),last=source.back().End();
         const auto gap=[&](Point a,Point b) {
-            const auto [u,v]=Project(a.x-.5,a.y-.5);
+            const auto [u,v]=Project(a.x-.5,a.y-.5,step);
             return std::max(std::abs(u-(b.x-.5)),std::abs(v-(b.y-.5)));
         };
         double best=std::numeric_limits<double>::max();
         for (std::size_t j=0;j<none;++j) {
-            if (places[j]>=0 || role(i)!=role(j) || rims[j].Edges().empty()) continue;
+            if (places[j]!=places[i] || role(i)!=role(j) || rims[j].Edges().empty()) continue;
             const auto& edges=rims[j].Edges();
             const double error=rims[i].closed ? std::hypot(x-centres[j].x,y-centres[j].y) :
                 std::max(gap(Reflection() ? last : first,edges.front().Start()),

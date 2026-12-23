@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -341,12 +342,24 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
             fixedStations.insert(lane+1);
         }
     }
+    // A stagger of s consumes |s| lateral changes, leaving lanes-|s|
+    // level intervals. Spread those changes around one crossing section
+    // before choosing landings. Spreading them over the whole tread can
+    // split every usable pair even though both wings have enough room.
+    const int spanWidth=grade.crossingWidth;
+    const int free=lanes-spanWidth;
+    const bool gather=spanWidth>1 && free>=std::abs(shift) && lanes<=spanWidth*std::abs(shift);
+    const auto stationAt=[&](int lane) {
+        if (!gather) return shift*lane/lanes;
+        const int progress=lane-std::clamp(lane-free/2,0,spanWidth);
+        return int(std::lround(double(shift)*progress/free));
+    };
     int first=0;
     for (const auto last : fixedStations | std::views::drop(1)) {
-        const int end=shift*last/lanes;
+        const int end=stationAt(last);
         for (int lane=first+1; lane<=last; ++lane) {
             const double fraction=static_cast<double>(lane-first)/(last-first);
-            const int station=shift*lane/lanes+static_cast<int>(std::lround(variation*std::sin(std::numbers::pi*fraction)));
+            const int station=stationAt(lane)+static_cast<int>(std::lround(variation*std::sin(std::numbers::pi*fraction)));
             const int remaining=last-lane, before=offsets[lane-1];
             offsets[lane]=std::clamp(station,std::max(before-1,end-remaining),std::min(before+1,end+remaining));
         }
@@ -363,7 +376,11 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
     for (int lane=0; lane<=lanes; ++lane) {
         const auto after=fixedStations.lower_bound(lane);
         const int room=after==fixedStations.begin() ? 0 : std::min(*after-lane,lane-*std::prev(after));
-        const auto thresholds=gap ? GradeThresholds(grade,lane,std::min(1.,room/2.)) : std::array<int,4>{};
+        // For aligned wings ConstrainGrade already tapers the sampled
+        // rise to one step per edge at fixed columns, including a wave.
+        // For staggered wings leave room for the required net shift.
+        const double taper=shift ? std::min(1.,room/2.) : double(room!=0);
+        const auto thresholds=gap ? GradeThresholds(grade,lane,taper) : std::array<int,4>{};
         for (int down=highEdge; down<=lowEdge+1; ++down) {
             const auto at=index(lane,down);
             levels[at]=gap ? GradeLevel(thresholds,offsets[lane]-down)
@@ -398,13 +415,121 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
     shape.ports={inlet,outlet};
     shape.lanes=lanes;
     shape.stagger=shift;
-    for (int i=1; i<lanes; ++i) shape.wave=std::max(shape.wave,std::abs(offsets[i]-shift*i/lanes));
+    for (int i=1; i<lanes; ++i) shape.wave=std::max(shape.wave,std::abs(offsets[i]-stationAt(i)));
     for (const auto& [at,frame] : frames) shape.frames.push_back(frame);
     return shape;
 }
 
+std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& original,
+    std::span<const Point> anchors,RampGrade grade,const std::function<bool(Point,int)>& freeTread)
+{
+    if (!grade.MaximumGap() || original.passage) return {};
+    Frames frames;
+    std::map<Point,int> levels;
+    for (const auto& f : original.frames) {
+        frames.emplace(f.offset,f);
+        if (f.wing) continue;
+        const auto z=TreadCorners(f.elevation,f.slope);
+        for (int k=0;k<4;++k) levels.emplace(f.offset+Vertex[k],z[k]);
+    }
+    // At a bend the outer bank has more space than the inner bank. Sample
+    // from the actual exposed edges, including one-cell steps in the lip.
+    // Equal samples at a shared vertex give both incident cells one height.
+    struct Lip { Point at,step; int bank,depth,middle; };
+    std::vector<Lip> lips;
+    for (const auto& f : original.frames) if (!f.wing) for (int side=0;side<4;++side) {
+        const auto step=Direction[side];
+        if (frames.contains(f.offset+step)) continue;
+        const auto [z,end]=RampEdge(f.elevation,f.slope,side);
+        if (z!=end || (z!=0 && z!=4)) return {};
+        for (const int corner : EdgeVertices[side]) {
+            const auto at=f.offset+Vertex[corner];
+            const auto delta=at-original.ports.front().cell;
+            const auto sample=GradeThresholds(grade,std::abs(delta.x)+std::abs(delta.y),1.);
+            int depth=z ? sample[3]-1 : -2-sample[0];
+            if (!depth && grade.strength>=.5) depth=1;
+            if (depth) lips.push_back({at,step,z,depth,z ? 0 : -1-sample[1]});
+        }
+    }
+
+    const auto fixed=[&](Point p) {
+        const auto it=frames.find(p);
+        return (it!=frames.end() && it->second.wing) || std::ranges::find(anchors,p)!=anchors.end();
+    };
+    // A vertex belongs to four cells. Extend only across available bank
+    // cells with the same original edge profile. A blocked vertex trims
+    // its own shelf, leaving the other bank and the rest of this one free.
+    const auto extend=[&](Point at,int z) {
+        for (const auto d : Vertex) {
+            const auto p=at-d;
+            if (fixed(p)) return false;
+            if (frames.contains(p)) continue;
+            if (!freeTread(p,z)) return false;
+            for (const auto v : Vertex) {
+                const auto it=levels.find(p+v);
+                if (it!=levels.end() && it->second!=z) return false;
+            }
+        }
+        for (const auto d : Vertex) {
+            const auto p=at-d;
+            if (frames.emplace(p,RampFrame{p,0,0,static_cast<std::uint8_t>(z),0}).second)
+                for (const auto v : Vertex) levels.emplace(p+v,z);
+        }
+        return true;
+    };
+    std::set<Point> shifted;
+    std::vector<Point> middle;
+    for (int row=0;!lips.empty();++row) {
+        std::vector<Lip> next;
+        for (auto lip : lips) {
+            const auto at=lip.at;
+            const auto it=levels.find(at);
+            if (it==levels.end() || it->second!=lip.bank || !extend(at,lip.bank)) continue;
+            shifted.insert(at);
+            if (row<lip.middle) middle.push_back(at-lip.step);
+            lip.at=at+lip.step;
+            if (row+1<lip.depth) next.push_back(lip);
+        }
+        // Isolated columns can round a corner but cannot grow long spurs.
+        std::erase_if(next,[&](const Lip& lip) {
+            const auto prior=lip.at-lip.step;
+            const Point tangent{lip.step.y,-lip.step.x};
+            return !shifted.contains(prior+tangent) && !shifted.contains(prior-tangent);
+        });
+        lips=std::move(next);
+    }
+    if (shifted.empty()) return {};
+    for (const auto at : shifted) levels[at]=levels[at] ? 3 : 1;
+    // The second low shelf advances behind the first, never across a
+    // zero neighbor. No vertex crosses the 2/3 division traced by the rim.
+    for (const auto at : middle) {
+        if (levels.at(at)!=1 || std::ranges::any_of(Vertex,[&](Point d) {
+            return fixed(at-d) || !frames.contains(at-d);
+        })) continue;
+        if (std::ranges::all_of(Direction,[&](Point d) { return levels.at(at+d)>0; }))
+            levels[at]=2;
+    }
+    RampShape result;
+    result.ports=original.ports;
+    result.turn=original.turn;
+    result.lanes=original.lanes;
+    result.stagger=original.stagger;
+    for (auto& [at,f] : frames) {
+        if (!f.wing) {
+            std::array<int,4> z;
+            for (int k=0;k<4;++k) z[k]=levels.at(at+Vertex[k]);
+            const int base=std::ranges::min(z),slope=Pattern(z,base);
+            if (slope<0) return {};
+            f={at,rules.TreadTile(slope),0,static_cast<std::uint8_t>(base),static_cast<std::uint8_t>(slope)};
+        }
+        result.frames.push_back(f);
+    }
+    if (!TraceRampTread(rules,result)) return {};
+    return result;
+}
+
 bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point origin,
-    std::optional<std::array<Point,2>> landings)
+    std::optional<std::array<Point,2>> landings,std::optional<Point> reference)
 {
     Frames frames;
     std::set<Point> reserve;
@@ -462,11 +587,25 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
         const auto high=frames.find(at+BackProbe);
         return high!=frames.end() && CliffBackCovers(terrain,z,high->second.terrain,high->second.elevation);
     };
-    const auto root=std::ranges::find_if(shape.frames,[&](const RampFrame& cell) {
+    const auto usable=[&](const RampFrame& cell) {
         return !cell.wing && cell.elevation==2 && cell.slope &&
             !covered(cell.offset,cell.terrain,cell.elevation);
-    });
+    };
+    auto root=std::ranges::find_if(shape.frames,usable);
     if (root==shape.frames.end()) return false;
+    if (reference && (shape.turn || landings)) {
+        // Lexicographic order can put the two searches on opposite arms
+        // of corresponding bends. Pick the same radial side of each rim.
+        // For a fixed crossing start near its actual walking axis so a
+        // remote tread cannot add spurious steps to the paired journey.
+        const auto distance=[&](Point p) {
+            const auto delta=landings ? p+p-(*landings)[0]-(*landings)[1]
+                : p+origin-*reference;
+            return delta.x*delta.x+delta.y*delta.y;
+        };
+        for (auto it=std::next(root);it!=shape.frames.end();++it)
+            if (distance(it->offset)<distance(root->offset) && usable(*it)) root=it;
+    }
     std::array<std::optional<Point>,2> banks;
     std::map<Point,Point> from{{root->offset,root->offset}};
     std::vector<Point> open{root->offset};

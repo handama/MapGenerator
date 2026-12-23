@@ -54,7 +54,7 @@ param(
     [int]$Roads = 0,
     [int]$Highways = 0,
     [ValidateRange(0,8)][int]$Players = 2,
-    [int]$StartingArea = 400,
+    [int]$StartingArea = 800,
     [int]$Veg = 50,
     [int]$Ore = 50,
     [int]$Slopes = 50,

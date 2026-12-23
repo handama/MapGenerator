@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from VerifyDryCliffs import require
-from VerifyFinishing import point, public_shores, rows
+from VerifyFinishing import point, public_lots, rows
 from CheckTerrain import overlays
 
 
@@ -53,6 +53,14 @@ def owners(mask):
 def building_center(r):
     x,y = point(r)
     return x+(int(r['width'])-1)/2, y+(int(r['height'])-1)/2
+
+
+def shared_axis(r, meta):
+    x,y = building_center(r)
+    dx,dy = x-int(meta['center2x'])/2,y-int(meta['center2y'])/2
+    axis = {'mirror-x':abs(dx),'mirror-y':abs(dy),'mirror-xy':abs(dx-dy),
+            'mirror-sum':abs(dx+dy)}.get(meta['transform'],max(abs(dx),abs(dy)))
+    return int(meta['order']) > 1 and axis <= .5
 
 
 def check_economy(case: Path) -> dict:
@@ -154,6 +162,12 @@ def check_economy(case: Path) -> dict:
         field_at[p] = field
         cells[field][p] = kind,tile,frame
     require(not deposits and not pillars, f'{case}: unrecorded YRM deposits or pillars')
+    if (d/'mineral-contacts.tsv').is_file():
+        joined = {int(r['field']) for r in rows(d, 'mineral-contacts') if int(r['joined'])}
+        touching = {field_at[x,y] for x,y in mineral_cells
+                    for i in (-1,0,1) for j in (-1,0,1)
+                    if (x+i,y+j) in mineral_cells and field_at[x+i,y+j] != field_at[x,y]}
+        require(touching == joined, f'{case}: contact accounts {joined} differ from YRM {touching}')
 
     # VerifyFinishing independently derives these distances from the final
     # graph. Here they measure spread between corresponding offers.
@@ -163,13 +177,29 @@ def check_economy(case: Path) -> dict:
         require(0 <= a < count and steps >= 0, f'{case}: invalid route to {p}')
         if r['kind'] in ('ore','gems','public'):
             f = field_at[p]
-            kind='gems' if r['kind']=='public' else r['kind']
+            kind=cells[f][p][0] if rights[f]['award']=='public' and r['kind']=='public' else r['kind']
             require(cells[f][p][0] == kind and (f,a) not in mine_steps, f'{case}: wrong mine route {p}')
             mine_steps[f,a] = steps
         else:
             tech_steps[r['kind'],p,a] = steps
 
     public = {int(r['field']):r for r in rows(d, 'public-gems')}
+    # Check the pivot island separately. A full prize on a different
+    # shore must not mask token offshore deposits on the island itself.
+    home = Counter()
+    for i, claim in enumerate(rights):
+        if claim['award'] == 'home':
+            for a in owners(int(claim['players'])):
+                home[a] += prices[i]
+    if order > 1 and rows(d, 'lake-islands'):
+        from VerifyLakeIslands import interior
+        from VerifyWater import contours
+        rims = contours(d/'island-rims.txt')
+        for lake in rows(d, 'lake-islands'):
+            island = int(lake['island'])
+            if (size//2, size//2) in interior(rims[island-1][2]):
+                require(not any(int(r['island']) == island for r in rights),
+                        f'{case}: central lake island priced as offshore lots')
     result['public_cells']=0
     variants=defaultdict(set)
     visited = defaultdict(set)
@@ -184,18 +214,28 @@ def check_economy(case: Path) -> dict:
                     not int(g['players']) and not int(rights[i]['players']) and
                     not int(g['island']), f'{case}: private claim on public gems')
             info = public.pop(i)
+            exterior=sum(prices.values())-sum(home.values())
+            rich=sum(50*frame for kind,_,frame in cells[i].values() if kind=='gems')
+            require(int(info['home-value']) == max(home.values(), default=0) > 0 and
+                    10*prices[i]>=exterior and 2*rich>=prices[i],
+                    f'{case}: public prize {prices[i]}, gems {rich}, exterior {exterior}')
             center = tuple(int(info[k])/2 for k in ('center2x','center2y'))
             require(math.dist(center, image(center,transform,size,order,1))<1e-6 and
                     point(g)==tuple(map(math.floor,center)), f'{case}: public anchor off fixed set')
             require(int(info['value'])==int(rights[i]['value'])==prices[i]>0 and
                     int(info['cells'])==len(cells[i])>=4 and
-                    all(data[0]=='gems' for data in cells[i].values()) and
+                    all(data[0] in ('gems','ore') for data in cells[i].values()) and
                     all((i,a) in mine_steps for a in range(count)),
                     f'{case}: unreachable or mispriced public deposit')
             inner,outer=int(info['inner']),int(info['outer'])
-            banks = public_shores(d, i, cells[i], order, prices[i])
+            banks = public_lots(d, i, cells[i], order, prices[i])
+            summits = rows(d, 'public-gem-shelves')
+            for turn, lot in enumerate(summits):
+                compare(point(summits[0]), point(lot), turn, 'mineral_error')
+            sectors={(x>=center[0],y>=center[1]) for x,y in cells[i]}
+            opposed = info.get('shape')=='clusters' and all(len({s[k] for s in sectors})==2 for k in (0,1))
             require(all(inner-1<=math.dist(p,center)<=outer+1 for p in cells[i]) and
-                    (banks or len({(x>=center[0],y>=center[1]) for x,y in cells[i]})==4),
+                    (banks or opposed or len(sectors)==4),
                     f'{case}: one-sided public footprint at {center}')
             result['public_cells'] += len(cells[i])
             continue
@@ -239,6 +279,25 @@ def check_economy(case: Path) -> dict:
         if name[1] != 'CABHUT':
             actual[name[1], (int(name[3]), int(name[4]))] += 1
     require(actual == Counter((r['type'],point(r)) for r in tech), f'{case}: wrong YRM technology')
+    shared = [r for r in tech if not int(r['island']) and int(r['players']).bit_count() > 1]
+    result['shared_technology'] = [r['type'] for r in shared]
+    require(len(shared) <= 4 and len({r['players'] for r in shared}) <= 1,
+            f'{case}: inconsistent shared technology group')
+    # The same exclusive type can go to disjoint mirrored owners. Count
+    # every shared building against each of its individual contenders.
+    exclusive = defaultdict(int)
+    for r in tech:
+        kind, mask = r['type'], int(r['players'])
+        if kind not in ('CAOILD','CAPOWR'):
+            require(not exclusive[kind] & (mask or 1), f'{case}: duplicate {kind} at {point(r)}')
+            exclusive[kind] |= mask or 1
+    for i,r in enumerate(shared):
+        for other in shared[:i]:
+            x,y = point(r)
+            u,v = point(other)
+            require(x+int(r['width'])+2 <= u or u+int(other['width'])+2 <= x or
+                    y+int(r['height'])+2 <= v or v+int(other['height'])+2 <= y,
+                    f'{case}: shared foundations lack bypass space at {(x,y)} and {(u,v)}')
     matched = set()
 
     def steps(site, player):
@@ -247,8 +306,25 @@ def check_economy(case: Path) -> dict:
         require(key in tech_steps, f'{case}: missing technology route for {player} at {door}')
         return tech_steps[key]
 
+    centres = [building_center(r) for r in shared]
+    cluster = (order > 1 and len(shared) >= 2 and int(shared[0]['players']) == (1 << count)-1
+               and all(max(abs(v-size/2) for v in axis) <= 5
+                       and abs(sum(axis)/len(axis)-size/2) <= 1 for axis in zip(*centres)))
+    result['central_cluster'] = cluster
     for r in tech:
         mask = int(r['players'])
+        fixed = order > 1 and shared_axis(r, meta)
+        if fixed and int(r['island']):
+            require(mask == (1 << count)-1, f'{case}: partial offshore award at {point(r)}')
+            matched.add(point(r))
+            continue
+        if order > 1 and mask == (1 << count)-1 and r in shared and (cluster or fixed):
+            costs = [steps(r,a) for a in range(count)]
+            require(min(costs) >= 0 and max(costs)-min(costs) <= 8,
+                    f'{case}: unfair central technology at {point(r)}: {costs}')
+            tech_lengths[building_center(r),0].extend(costs)
+            matched.add(point(r))
+            continue
         if order > 1 and not mask & ((1 << members)-1):
             continue
         first = building_center(r)

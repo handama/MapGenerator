@@ -110,7 +110,7 @@ namespace
 // guide. A change between two land levels requests a grade.
 PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersection> hits,
     BoundarySurfaceCell start,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction,
-    const std::set<Point>* scheduled)
+    const std::set<Point>* scheduled,std::optional<Point> shortcut)
 {
     const int size=int(path.Guide().size());
     const auto road=[](BoundarySurfaceCell p) -> PathRun {
@@ -173,7 +173,7 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
             (path.Profile().family==BoundaryFamily::Highway || length+1<=BridgeSpan::MaximumWoodRows);
         // Without permission to create relay land a preferred bridge has
         // only the existing banks. Leave an oversize dry valley at grade.
-        const auto prefer=scheduled ? scheduled->contains(a.from) : PreferBridge(interval,seed);
+        const auto prefer=scheduled ? scheduled->contains(a.from) : shortcut==a.from || PreferBridge(interval,seed);
         if (!NeedsElevatedSpan(path,interval) &&
             (!straight || (!single && !path.AllowsSupport()) || !prefer)) continue;
         const CurveCut cut{int(a.station)-1,int(b.station)};
@@ -368,7 +368,7 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         };
         const auto route=returns_.find(line.source_);
         line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction,
-            route==returns_.end() ? nullptr : &route->second.decks);
+            route==returns_.end() ? nullptr : &route->second.decks,line.shortcut_);
         if (line.AllowsSupport()) for (int side : {0,1}) if (line.Ends()[side].fixed) {
             const int station=side ? int(guide.size())-1 : 0;
             line.intervals_.Anchor({station,station},{PathRun::Land,line.EndLevel(side)});

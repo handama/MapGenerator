@@ -1,0 +1,123 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>两张双人图的陆路选择</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeeae0;color:#18394a;font:15px/1.55 'Microsoft YaHei',sans-serif}
+main{max-width:1140px;padding:18px 24px;margin:auto}header,nav,.key,h2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:19px;margin-bottom:9px}h2 b{margin-left:auto;font-size:16px;color:#086958}
+nav{margin:12px 0;padding:9px 12px;background:#e1dccf;border-radius:6px}label{display:flex;align-items:center;gap:6px}
+button,select,input{font:inherit;accent-color:#116854;color:inherit}select,button{background:#fffdf6;border:1px solid #bbb8a9;padding:4px 9px;border-radius:5px;cursor:pointer}button{background:#096457;color:white;margin-left:auto}
+.key{font-size:13px;gap:16px;margin-bottom:12px}.key i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:4px;border:1px solid #0002}
+section{display:grid;grid-template-columns:40fr 60fr;gap:14px}article{background:#fffcf6;border-radius:8px;padding:12px 16px}canvas{display:block;max-width:100%;margin:auto;cursor:crosshair}
+aside{display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:14px;margin-top:10px}aside div{padding:8px 11px;border-radius:5px;background:#eef0e7}aside b{color:#195847}footer,small{font-size:13px;color:#496270}footer{margin:12px 0}small{margin-left:auto}p{margin-top:9px}output{font-variant-numeric:tabular-nums}
+@media(max-width:760px){section{display:block}main{padding:12px}article{margin-bottom:14px}button,small{margin:0}}
+</style>
+<main><header><h1>同样两处上坡，封住以后会怎样？</h1><small>手工图回读　/　地形步行关系</small></header>
+<nav>
+<label>封闭<select id="cut"><option value="0">不封闭</option><option value="1">1 号侧上坡</option><option value="2">2 号侧上坡</option><option value="3">两侧上坡</option><option value="4">仅标记坡口的格子</option><option value="5">主路半程</option></select></label>
+<label>比较<select id="compare"><option value="0">两家之间</option><option value="1">普通矿 / 油井</option><option value="2">普通矿 / 医院</option><option value="3">宝石 / 机器商店</option></select></label>
+<label>多走 <input type="range" id="more" min="0" max="40" value="8"><output id="value">8 步</output></label>
+<label>试封半径 <select id="radius"><option>1</option><option>3</option><option selected>5</option><option>7</option><option>9</option></select></label><button id="reset">恢复原图</button></nav>
+<div class="key"><span><i style="background:#158675"></i>所有最短走法</span><span><i style="background:#a6dfc0"></i>可绕行范围</span><span><i style="background:#ec6b34"></i>上坡横断面</span><span><i style="background:#ffda46"></i>普通矿</span><span><i style="background:#ae3374"></i>宝石</span><span>油 · 油井　修 · 机器商店　医 · 医院</span></div>
+<div class="key" id="second" hidden></div>
+<section><article><h2>非洲海岸<b></b></h2><canvas></canvas><aside></aside></article>
+<article><h2>秘密山谷<b></b></h2><canvas></canvas><aside></aside>
+<p><strong>试一下</strong>　选择「两侧上坡」，比较两家能否互达、各自还能走到哪些资源。再点图中的深绿色路线，试封一小段。点击另一处会替换这一处试封。</p>
+<p id="info"></p></article></section>
+<footer>平面投影，不计高度造成的视觉位移。四邻接按坡面顶点连边，去掉悬崖背面禁行格。资源取最近矿格，建筑取外围一圈。未模拟树木、建筑占位、海空运输、火力或单位速度。试封只在本页更改图上的通行关系。</footer></main>
+<script>
+const data=/*DATA*/[], $=id=>document.getElementById(id)
+const panels=Array.from(document.querySelectorAll('article'))
+const manual=[null,null],step=n=>isFinite(n)?n+' 步':'不通'
+function draw(d,id){
+ const node=panels[id],canvas=node.querySelector('canvas'),ctx=canvas.getContext('2d')
+ const cut=+$('cut').value,r=+$('radius').value,extra=+$('more').value
+ const {cells,edges,goals,starts}=d,block=manual[id]||(cut===5?d.center:null)
+ const banned=cells.map(([x,y,z,c])=>block?(x-block[0])**2+(y-block[1])**2<=r*r:cut===4&&c===6)
+ const links=cells.map(()=>[]),locked=g=>!block&&g>0&&(cut===3||cut===g)
+ for(const [a,b,g] of edges)if(!locked(g)&&!banned[a]&&!banned[b]){
+  links[a].push(b);links[b].push(a)
+ }
+ function distance(sources){
+  const q=sources.filter(i=>!banned[i]),t=new Float64Array(cells.length).fill(Infinity)
+  for(const i of q)t[i]=0
+  for(const i of q)for(const j of links[i])if(!isFinite(t[j])){t[j]=t[i]+1;q.push(j)}
+  return t
+ }
+ const dist=starts.map(i=>distance([i]))
+ const [A,B]=dist,D=A[starts[1]]
+ const choice=+$('compare').value
+ const type=[null,['普通矿','CAOILD'],['普通矿','CATHOSP'],['宝石','CAMACH']][choice]?.[id]
+ const target=['',['普通矿','油井'],['普通矿','医院'],['宝石','机器商店']][choice]?.[id]
+ const alt=new Uint8Array(cells.length),last=[]
+ if(type){
+  const toGoal=distance(goals.filter(([s])=>s.includes(type)).flatMap(([,q])=>q))
+  for(const [k,from] of dist.entries()){
+   let end=-1
+   const best=toGoal[starts[k]]
+   if(isFinite(best))for(let i=0;i<cells.length;i++)if(from[i]+toGoal[i]===best){
+    alt[i]=1
+    if(isFinite(D)&&A[i]+B[i]===D&&(end<0||from[i]>from[end]))end=i
+   }
+   last.push(end)
+  }
+ }
+ if(!block&&!cut&&D!==d.reference)throw Error('land graph distance changed')
+ node.querySelector('h2 b').textContent='两家陆路　'+step(D)
+ const uv=cells.map(([x,y])=>[x-y,x+y]),u=uv.map(p=>p[0]),v=uv.map(p=>p[1])
+ const left=Math.min(...u)-1,top=Math.min(...v)-1,W=Math.max(...u)+1-left,H=Math.max(...v)+1-top
+ const scale=Math.min((id?554:369)/W,(id?512:645)/H)
+ canvas.style.width=W*scale+'px';canvas.width=W*scale*2;canvas.height=H*scale*2
+ ctx.scale(scale*2,scale*2);ctx.translate(-left,-top)
+ const at=([x,y])=>[x-y,x+y]
+ const marker=(pos,text,col,size=1)=>{
+  ctx.beginPath();ctx.arc(...pos,2.44*size,0,Math.PI*2);ctx.fillStyle=col;ctx.fill()
+  ctx.lineWidth=.31;ctx.strokeStyle='#fffcf6';ctx.stroke()
+  ctx.fillStyle='white';ctx.font='bold '+2.64*size+'px Microsoft YaHei';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(text,pos[0],pos[1]+.12)
+ }
+ for(let i=0;i<cells.length;i++){
+  const [x,y,z,c]=cells[i],[p,q]=uv[i],h=A[i]+B[i]
+  let color=c===1?'#236688':c===2||c===3?'#694b3d':z<3?'#e3d6b8':z<6?'#c8b594':'#a58f78'
+  if(isFinite(D)&&h<=D+extra)color=h===D?'#158675':'#a6dfc0'
+  if(alt[i])color=isFinite(D)&&h===D?'#123f62':'#e29254'
+  if(c===4||c===5)color=c===4?'#ffda46':'#ae3374'
+  if(banned[i])color='#bd3b35'
+  ctx.beginPath();ctx.moveTo(p,q-1);ctx.lineTo(p+1,q);ctx.lineTo(p,q+1);ctx.lineTo(p-1,q);ctx.closePath()
+  ctx.fillStyle=ctx.strokeStyle=color;ctx.lineWidth=.13;ctx.fill();ctx.stroke()
+ }
+ for(const [a,b,g] of edges)if(g){
+  const [x,y]=uv[a],[u,v]=uv[b]
+  ctx.beginPath();ctx.moveTo(x,v);ctx.lineTo(u,y)
+  ctx.strokeStyle=locked(g)?'#aa153c':'#ec6b34';ctx.lineWidth=1.06;ctx.stroke()
+ }
+ for(const [type,x,y] of d.tech)marker(at([x,y]),{CAOILD:'油',CATHOSP:'医',CAMACH:'修'}[type],'#604459',id?.82:1.24)
+ starts.forEach((i,k)=>marker(uv[i],String(k+1),'#152f44',id?1.19:1.9))
+ for(const i of last)if(i>=0){
+  ctx.beginPath();ctx.arc(...uv[i],id?1.04:1.72,0,Math.PI*2)
+  ctx.fillStyle='#fff';ctx.fill();ctx.strokeStyle='#162f49';ctx.lineWidth=.42;ctx.stroke()
+ }
+ canvas.onclick=e=>{
+  const rect=canvas.getBoundingClientRect(),p=(e.clientX-rect.left)*W/rect.width+left,q=(e.clientY-rect.top)*H/rect.height+top
+  manual[0]=manual[1]=null;manual[id]=[Math.round((p+q)/2),Math.round((q-p)/2)]
+  $('cut').value=0;render()
+ }
+ node.querySelector('aside').innerHTML=dist.map((t,k)=>{
+  const best=name=>Math.min(...goals.filter(([s])=>s.includes(name)).map(([,q])=>Math.min(...q.map(i=>t[i]))))
+  const share=type?'<br><b>去'+target+(last[k]<0?'，无共同路线':'最多顺路 '+step(t[last[k]]))+'</b>':''
+  return '<div><b>'+(k+1)+' 号出发</b><br>'+(id?'油井 '+step(best('CAOILD'))+'<br>机器商店 '+step(best('CAMACH'))+'<br>医院 '+step(best('CATHOSP')):'宝石 '+step(best('宝石'))+'<br>普通矿 '+step(best('普通矿'))+'<br>油井 '+step(best('CAOILD'))) +share+'</div>'
+ }).join('')
+ return block?['非洲海岸','秘密山谷'][id]+'　('+block.join(',')+') 半径 '+r+' 格，'+d.reference+' 步 → '+step(D):''
+}
+function render(){
+ $('value').value=$('more').value+' 步'
+ $('second').style.display=+$('compare').value?'flex':'none'
+ $('second').innerHTML='<span><i style="background:#e29254"></i>去最近目标的最短走法</span><span><i style="background:#123f62"></i>与对战路线重合</span><span>○ 最远可共用的位置，等距时标一处</span><small>顺路步数只比较两种最短走法</small>'
+ $('info').textContent=data.map(draw).filter(Boolean).join('　/　')||'橙线表示离开出生层后上升两级的位置。红线表示该段已封闭。'
+}
+$('cut').onchange=()=>{manual.fill(null);render()}
+$('reset').onclick=()=>{manual.fill(null);$('cut').value=0;$('compare').value=0;$('more').value=8;$('radius').value=5;render()}
+$('compare').onchange=$('radius').onchange=$('more').oninput=render
+const choice=location.hash.slice(1)
+if(['1','2','3','4','5'].includes(choice))$('cut').value=choice
+if(['aim1','aim2','aim3'].includes(choice))$('compare').value=choice.slice(-1)
+render()
+</script></html>

@@ -116,6 +116,7 @@ struct BeachStation {
 struct CurveWaveReport {
     int strength, bentSections, complexSections;
     double minimumMultiplier=1., maximumMultiplier=1.;
+    int guideArea2=0,runsArea2=0,macroArea2=0,draftArea2=0,finalArea2=0;
 };
 
 struct PavingPlan {
@@ -173,5 +174,6 @@ private:
         const std::vector<RampPlacement>& ramps,const CliffRules& rules);
 };
 bool NativeBoundaryRunFits(const CliffRules& rules,const Contour& contour,std::span<const BoundaryPlacement> pieces);
-bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPlacement> pieces);
+bool NativeBoundaryMacroFits(const CliffRules& rules,std::span<const BoundaryPlacement> pieces,
+    std::span<const BoundaryPlacement> before={});
 }

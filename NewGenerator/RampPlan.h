@@ -44,6 +44,7 @@ struct RampPlan {
     std::vector<std::string> seatDiagnostics;
     std::vector<Point> clearance; // diagnostics, no prescribed surface
     bool preserveLongRampAllocation=false;
+    bool preferTrail=false;
 };
 
 // One highway crossing and the corresponding ordinary openings. All

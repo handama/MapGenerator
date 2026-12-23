@@ -47,6 +47,29 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def declared_ramps(directory):
+    """Check the tread survey before testing the exact frozen landings."""
+    if not (directory / 'declared-ramps.txt').exists():
+        return 'planned-ramps'  # older snapshots still require exact equality
+
+    def records(name):
+        lines = (directory / (name + '.txt')).read_text(encoding='ascii').splitlines()[1:]
+        return [tuple(map(int, line.split())) for line in lines]
+
+    selected, declared = records('planned-ramps'), records('declared-ramps')
+    require(len(selected) == len(declared), 'tread survey changed ramp count')
+    for i, (a, b) in enumerate(zip(selected, declared)):
+        require((a[0], a[1], a[4]) == (b[0], b[1], b[4]),
+                f'ramp {i}: tread survey changed owner, datum or lanes')
+        # Same axis for both landings. FinalizeRampPlan allows one
+        # transverse cell and CliffPortApproach cells longitudinally.
+        dx = max(abs(a[j]-b[j]) for j in (5, 7))
+        dy = max(abs(a[j]-b[j]) for j in (6, 8))
+        require(max(dx, dy) <= 3 and min(dx, dy) <= 1,
+                f'ramp {i}: tread survey moved landings outside approach ({dx}, {dy})')
+    return 'declared-ramps'
+
+
 def check_output(args, artifact, report, *flags):
     return run([sys.executable, args.checker, artifact, "--report", report,
                 "--ini-dir", args.ini.parent, "--tile-dir", args.tiles, *flags])
@@ -637,10 +660,14 @@ def local_bounds(directory):
 def inside_local_size(at, level, slope, bounds):
     map_width, (left, top, width, height) = bounds
     x, y = at
-    top_edge = map_width + 2 * top + level
-    slope_edge = int(bool(slope) and x + y < top_edge + 4)
-    return (x - y < 2 * (left + width) - map_width and y - x < map_width - 2 * left
-            and top_edge + slope_edge < x + y <= top_edge + slope_edge + 2 * height + 2)
+    # Project FA2sp's two flat corner coordinates, then move just the
+    # cell centre. The top gameplay line is 75 px below the thick one.
+    nw = (map_width + top - left - 3, top + left - 2)
+    se = (nw[0] - width + height + 4, nw[1] + width + height + 4)
+    offset = 15 if 13 <= slope <= 16 else 7 if slope in (1,2,3,4,9,10,11,12,17,18,19,20) else 0
+    cx, cy = (x-y+1)*30, (x+y-level)*15 - offset
+    return ((nw[1]-nw[0])*30 < cx < (se[1]-se[0])*30
+            and sum(nw)*15+75 < cy < sum(se)*15)
 
 
 def ramp_graph(directory, other_dry_ground=(), beach_tile=None, *, blocked=frozenset()):
@@ -699,6 +726,14 @@ def verify_dry_regions(directory, ini, tiles):
     # upper deck. Check both the exact surviving cells and their components.
     blocked = {point(r) for r in rows(directory, "nature")}
     blocked.update(point(r) for r in rows(directory, "repair-huts") if r["result"] == "placed")
+    # This is the plan-side inventory. verify_published_access below
+    # recalculates cliff backs independently from the decoded YRM.
+    blocked.update(point(r) for r in rows(directory, "cliff-backs"))
+    blocked.update(point(r) for r in rows(directory, "junction-frames"))
+    blocked.update(point(r) for r in rows(directory, "minerals") if r["kind"] == "pillar")
+    for r in rows(directory, "technology"):
+        x, y = point(r)
+        blocked.update((x+i, y+j) for i in range(int(r["width"])) for j in range(int(r["height"])))
     _, labels, areas, links = ramp_graph(directory, blocked=blocked)
     frames = native_water_frames(ini, tiles)[-1](with_paths=True)
     flat, _ = verify_published_access(directory, frames)
@@ -819,13 +854,13 @@ def nested_ramps(args):
         require(generated.returncode == 0, generated.stdout)
         uses.append(ramp_reach(directory))
         long_ramps.append(sum(length > 10 for length in ramp_lengths(directory)))
-        if connectivity > 50:
+        if connectivity >= 50:
             require(verify_main_cliff_access(directory) > 1, "the layered fixture has no required cliff access")
         else:
-            require(not (directory / "main-cliff-access.tsv").exists(), "main cliff access started at 50 or lower")
+            require(not (directory / "main-cliff-access.tsv").exists(), "main cliff access started below 50")
     counts, reachable = zip(*uses)
-    require(uses[0] == (0, 1) and all(a < b for a, b in zip(counts, counts[1:]))
-            and 1 < reachable[1] < reachable[3],
+    require(uses[0] == (0, 1) and counts[0] < counts[1] < counts[2] <= counts[3] < counts[4] < counts[5]
+            and 1 < reachable[1] < reachable[2] and reachable[2] == reachable[3],
             f"connectivity did not increase the ramp count and accessible ground: {uses}")
     require(long_ramps[:3] == [0, 0, 0] and long_ramps == sorted(long_ramps) and long_ramps[-1] > 0,
             f"long ramp counts should rise only above 50 connectivity: {long_ramps}")
@@ -986,6 +1021,74 @@ def rectangular_ramp_offsets(args):
             require(len(native) == 1 and {tuple(native[0]["trace"][0]), tuple(native[0]["trace"][-1])} == expected,
                     f"offset {offset} did not preserve both native interfaces on readback")
         print(f"PASS rectangular-ramp-offset-{offset}")
+
+
+def compact_ramps(args):
+    """A corner fits a normal opening. A narrow grade can vary without a full terrace."""
+    root = args.out / "compact-ramps"
+    root.mkdir(parents=True, exist_ok=True)
+    fixture = args.out / "rectangular-ramp-offsets" / "input.txt"
+    plan = root / "narrow.txt"
+    plan.write_text("0 41 50 0 109 74 4\n", encoding="ascii")
+    for name, options in (("corner", ["--slopes", "100", "--connectivity", "25", "--terrain-wave", "0"]),
+                          ("narrow", ["--straight-ramps", plan, "--terrain-wave", "25"])):
+        folder = root / name
+        yrm = folder / "map.yrm"
+        generated = run([args.cli.resolve(), "--ini", args.ini, "--tiles", args.tiles, "--heightfield", fixture,
+                         "--seed", "4817", "--out", yrm, "--stages", folder, *options])
+        require(generated.returncode == 0, generated.stdout)
+        check_stage_order(folder, args.ini, has_ramps=True)
+        require(ramp_reach(folder) == (1, 2), f"{name}: missing ramp access")
+        course = (folder / "ramp-courses.txt").read_text(encoding="ascii").splitlines()[1].split()
+        angle, stagger, wave = map(int, course[:3])
+        if name == "corner":
+            require(abs(angle) == 90 and not wave and 0 < ramp_lengths(folder)[0] <= 10,
+                    f"long rectangular sides should allow a compact corner: {course}")
+        else:
+            require(not (angle or stagger or wave) and ramp_ports(folder) == {(0, 0, (109, 74, 3), (118, 74, 1))},
+                    f"narrow grade moved its original axis or wings: {course}")
+            # X=112..115 excludes both native wings. Check the actual
+            # cells before paving and again on the committed surface.
+            for stage in ("ramp-stamps", "cliffs"):
+                tread = [slope for x, y, _, _, _, slope in footprint(folder / f"{stage}.state")
+                         if 112 <= x <= 115 and 70 <= y <= 78]
+                require(any(slope > 4 for slope in tread), f"{stage}: narrow tread lost its corner slopes")
+        if args.checker:
+            report = folder / "audit.json"
+            checked = check_output(args, yrm, report, "--contour-fit")
+            require(checked.returncode == 0, checked.stdout)
+            native = json.loads(report.read_text(encoding="utf-8"))["contour_fit"]["ramps"]
+            require(len(native) == 1 and measured_turn(native[0]["trace"]) == abs(angle),
+                    f"{name}: YRM tread no longer follows the planned wing pair")
+        print(f"PASS compact ramp {name}")
+
+
+def two_lane_grade(args):
+    """Minimal straight walking opening, pinned wings and variable banks."""
+    root = args.out / "two-lane-grade"
+    root.mkdir(parents=True, exist_ok=True)
+    fixture = args.out / "rectangular-ramp-offsets" / "input.txt"
+    plan = root / "plan.txt"
+    plan.write_text("0 41 48 0 109 74 2\n", encoding="ascii")
+    changes = []
+    for wave in (0, 25, 50, 100):
+        folder = root / str(wave)
+        yrm = folder / "map.yrm"
+        generated = run([args.cli.resolve(), "--ini", args.ini, "--tiles", args.tiles, "--heightfield", fixture,
+                         "--seed", "4817", "--terrain-wave", str(wave), "--straight-ramps", plan,
+                         "--out", yrm, "--stages", folder])
+        require(generated.returncode == 0, generated.stdout)
+        check_stage_order(folder, args.ini, has_ramps=True)
+        require(ramp_ports(folder) == {(0, 0, (109, 74, 3), (116, 74, 1))}
+                and ramp_reach(folder) == (1, 2), "two-lane grade changed the ports or lost a bank")
+        def corners(stage):
+            return {(x,y,level,slope) for x,y,_,_,level,slope in footprint(folder / (stage + ".state"))
+                    if 112 <= x <= 113 and 67 <= y <= 81 and slope > 4}
+        stamped = corners("ramp-stamps")
+        require(stamped == corners("cliffs"), "two-lane grading did not survive structure fill")
+        changes.append(len(stamped))
+    require(changes[0] == 0 < changes[1] < changes[2] <= changes[3], f"unexpected narrow grade {changes}")
+    print("PASS two-lane grade corner cells", changes)
 
 
 def ramp_tread_wave(args):
@@ -1330,6 +1433,16 @@ def rotated_ramps(args):
         if seed == 9:
             check_stage_order(folder, args.ini, has_ramps=True)
             verify_dry_regions(folder, args.ini, args.tiles)
+            # The long turn formerly spread onto its own low-floor
+            # endpoint during grading, after the seat had passed.
+            with (folder / "main-cliff-access.tsv").open(encoding="ascii") as source:
+                targets = {(int(row[side + "-x"]), int(row[side + "-y"]))
+                           for row in csv.DictReader(source, delimiter="\t") for side in ("upper", "lower")}
+            with (folder / "paving-owners.tsv").open(encoding="ascii") as source:
+                stamped = {(int(row["x"]), int(row["y"])) for row in csv.DictReader(source, delimiter="\t")
+                           if row["structure"] == "ramp"}
+            require((61, 209) in targets and not targets.intersection(stamped),
+                    f"ramp grading covered a reserved floor endpoint: {targets.intersection(stamped)}")
             without_stages = folder / "without-stages.yrm"
             generated = run(command + ["--out", without_stages])
             require(generated.returncode == 0, generated.stdout)
@@ -1416,6 +1529,8 @@ def main():
     local_size_region_area(args)
     nested_ramps(args)
     rectangular_ramp_offsets(args)
+    compact_ramps(args)
+    two_lane_grade(args)
     ramp_tread_wave(args)
     ramp_grade_spacing(args)
     diagonal_wide_ramp(args)

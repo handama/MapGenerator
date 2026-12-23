@@ -15,13 +15,16 @@ struct PassagePort {
 class PassageOrder {
 public:
     using Deck=std::array<PassagePort,2>;
+    enum class Domain { WithRelief, ShoresOnly };
     PassageOrder(const MapSymmetry& action,std::span<const Contour> rims,
-        std::span<const PlannedRamp> ramps);
+        std::span<const PlannedRamp> ramps,Domain domain=Domain::WithRelief);
 
     // Corresponding bridge mouths must be in corresponding intervals
     // of the *existing* order. This is independent of physical length.
     bool Matches(const PassagePort& from,const PassagePort& to,int turns) const;
     bool Insert(std::span<const Deck> group);
+    static void BindApproaches(MapSymmetry& action,std::span<const Contour> rims,
+        const struct PathBridges& bridges);
     const std::vector<std::size_t>& Peers() const { return peers_; }
 
     static bool Contacts(const MapSymmetry& action,std::span<const Contour> rims,

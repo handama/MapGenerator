@@ -1,4 +1,8 @@
 #include "HeightField.h"
+#include "FreeComposition.h"
+#include "StudioRandom.h"
+#include "GroundBridge.h"
+#include "WaterPlan.h"
 #include "ContourEdit.h"
 
 #include <algorithm>
@@ -7,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <map>
 #include <random>
 #include <queue>
@@ -348,6 +353,16 @@ struct ReliefNoise {
 
 enum class InteriorSide { Right, Left };
 
+// An oblique image of a map corner can lie outside the map. A
+// continuous upper shelf beyond the common disk has no unmatched
+// terminal. Charge its whole visible area before drawing the inner rim.
+static bool OuterShelf(const MapDomain& map,Point p)
+{
+    const auto d=p-map.symmetry.center;
+    const int r=std::min(map.Width(),map.Height())-2*MinimumPlateauSection;
+    return 2*(d.x*d.x+d.y*d.y)>=r*r || !map.FitsInteriorShelf(p,0,4,2*MinimumPlateauSection+CliffPortApproach);
+}
+
 class NoiseRegion {
     // Local noise samples have no terrain material, height or owner.
     // Only the resulting closed outlines leave the sampler.
@@ -369,7 +384,8 @@ public:
     // A shared lake or massif is drawn once with the normal noise.
     // The clearance belongs to this one face, even on a rectangle.
     Landform Central(const MapDomain& map,int target,int margin,std::uint32_t seed,InteriorSide side,
-        std::span<const Point> arms) const
+        std::span<const Point> arms,const LandformPreference& bankDistance,
+        const LandformPreference& radialDistance={}) const
     {
         const auto& group=map.symmetry;
         const double mid=.5*group.sum;
@@ -385,6 +401,16 @@ public:
             const int clearance=std::min(map.Width()-margin-1-std::abs(p.left-p.top),
                 map.Height()-margin-1-std::abs(p.left+p.top-group.sum));
             if (clearance<0) continue;
+            const double gap=bankDistance ? bankDistance({p.left,p.top}) : std::numeric_limits<double>::infinity();
+            if (gap<=0) continue;
+            if (radialDistance) {
+                // Nested shorelines share one ordering of the samples.
+                // Rescaling the noise per radius can make the banks cross.
+                const auto id=Index({x,y});
+                support[id]=1;
+                costs.emplace_back(radialDistance({p.left,p.top}),id);
+                continue;
+            }
             const double ripple=noise(p.left,p.top);
             double distance=d;
             if (!arms.empty()) {
@@ -398,7 +424,7 @@ public:
             }
             const auto id=Index({x,y});
             support[id]=1;
-            const double edge=std::max(0.,1.-double(clearance)/std::max(1,margin));
+            const double edge=std::max(0.,1.-std::min(double(clearance),gap*std::numbers::sqrt2)/std::max(1,margin));
             costs.emplace_back(distance*std::exp(-ripple+edge*edge),id);
         }
         if (costs.empty() || target<=0) return {};
@@ -406,6 +432,397 @@ public:
         std::nth_element(costs.begin(),limit,costs.end());
         for (const auto& [cost,id] : costs) selected[id]=cost<=limit->first;
         return Outline(KeepMainLandform(SupportedCells(selected),support),side);
+    }
+
+    // A footprint is one proposal together with all its images. In particular,
+    // the gap between two arms is a proposal too. Do not pick a largest lobe
+    // and then eliminate its neighbours according to their scan order.
+    FreeComposition::Bands Bands(const MapDomain& map,std::uint32_t seed,FreeComposition::BandSurvey& stats,
+        const std::function<bool(Point)>& eligible,const LandformPreference& preference,
+        const Landform* parent,bool open=false) const
+    {
+        // Only turns preserving the rectangular frame act on the upper
+        // perimeter. Keep the full action on the inhabited inner cut.
+        std::optional<MapSymmetry> frame;
+        if (open && parent && map.symmetry.frameOrder) {
+            frame=map.symmetry;
+            frame->order=frame->frameOrder;
+        }
+        const auto& action=frame ? *frame : map.symmetry;
+        const Point origin{bounds_.left,bounds_.top};
+        const auto quota=stats.target;
+        const bool water=stats.water;
+        auto room=parent ? Interior(SamplesInside(*parent),MinimumPlateauSection,seed,false) : Mask(count_,1);
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const Point p{x,y};
+            if (room[Index(p)] && !eligible(p+origin)) room[Index(p)]=0;
+        }
+        // Give the entire outer strip one noise coordinate along each
+        // inward normal. A ridge either crosses the boundary or stays
+        // inland. A reserved bank or a missing parent blocks the whole
+        // section before ranking, never leaving a thin apron behind.
+        std::vector<std::size_t> station;
+        // A lake and its images must agree on whether their outlines
+        // cross the frame. Use the same normal as a cliff approach, but
+        // only across the shore clearance of a free, uncontained lake.
+        const bool edgeWater=water && !parent && action.Exact() &&
+            (action.order==2 || map.Width()==map.Height());
+        if (edgeWater || (open && (action.Exact() || parent))) {
+            station.resize(count_);
+            Mask blocked(count_);
+            const int depth=std::min(std::min(map.Width(),map.Height())/4,
+                edgeWater ? ShoreClearance : 2*MinimumPlateauSection+4*(stats.tier+1)+CliffPortApproach);
+            const auto inset=[&](int v,int span) {
+                // Keep parity so both projected coordinates land on a
+                // cell centre even after a reflection or a quarter turn.
+                const int limit=span-depth;
+                const int cap=limit-(std::abs(v-limit)%2);
+                return std::clamp(v,-cap,cap);
+            };
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const Point p{x,y},at=p+origin;
+                const int u=at.x-at.y,v=at.x+at.y-action.sum;
+                const int a=inset(u,map.Width()),b=inset(v,map.Height());
+                const Point sample=Point{(action.sum+a+b)/2,(action.sum-a+b)/2}-origin;
+                const auto i=Index(p);
+                if (!Has(room,sample)) { room[i]=0; station[i]=i; continue; }
+                station[i]=Index(sample);
+                if (!room[i] && map.Contains(at)) blocked[station[i]]=1;
+            }
+            for (std::size_t i=0;i<count_;++i) if (blocked[station[i]]) room[i]=0;
+        }
+        // Only the shared playable domain has images in every sector.
+        // At oblique angles a coastline may grow into a corner that has no
+        // counterpart off the short side. Treat it as an extension of its
+        // parent, without letting that corner cast a shadow on the others.
+        const auto projected=[&](Point p,int k){return action.Map(p+origin,k)-origin;};
+        const auto exterior=[&](Point q) {
+            return !water && (open ? !action.Exact() && !map.Contains(q+origin) :
+                !parent && !map.FitsInteriorShelf(q+origin,0,4));
+        };
+        Mask support=room;
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const Point p{x,y};
+            for (int k=1;k<action.order && support[Index(p)];++k) {
+                const auto q=projected(p,k);
+                support[Index(p)]=Has(room,q) || exterior(q);
+            }
+        }
+
+        support=water && !action.Exact() ? RoundRoom(support,SupportWidth()/2) :
+            SupportedCells(support,SupportWidth());
+        const auto margin=RoomMargin(support);
+        const double fadeWidth=FadeWidth(std::min(columns_,rows_));
+        // A hard rectangular clip under a long ridge produces a straight
+        // wall with a continuous blind strip behind it. Vary the requested
+        // ledge depth at the sampling stage. Price its width out of the
+        // available surplus: a crowded face keeps its minimum section.
+        const auto capacity=int(std::ranges::count(support,1));
+        const auto rim=std::ranges::count(margin,1);
+        const double surplus=std::clamp(double(capacity-quota)/std::max<double>(1.,rim),
+            0.,double(MinimumPlateauSection));
+        const ReliefNoise ledge{3.*MinimumPlateauSection,seed^0x7192d3adu};
+        std::vector<double> scores(count_),ranked;
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const Point p{x,y};
+            const auto id=Index(p);
+            if (!support[id]) continue;
+            double distance=margin[id];
+            for (int k=1;k<action.order;++k) {
+                const auto q=projected(p,k);
+                distance+=Has(support,q) ? margin[Index(q)] : margin[id];
+            }
+            const double fade=std::max(0.,1.-(distance/action.order-1.)/fadeWidth);
+            // Quantize only the score, so that ties in a reflected pair
+            // cannot be decided by the order of floating-point additions.
+            double value=preference(p+origin);
+            if (!water && !parent && surplus>0 && distance<2*surplus*action.order) {
+                double roll=0;
+                for (int k=0;k<action.order;++k) {
+                    const auto q=projected(p,k)+origin;
+                    roll+=ledge(q.x,q.y);
+                }
+                const auto depth=surplus*std::clamp(1.+roll/std::sqrt(double(action.order)),0.,2.);
+                const auto shift=std::clamp((depth+1.-distance/action.order)/CliffPortApproach,0.,1.);
+                value-=shift*std::max(0.,value+1.);
+            }
+            scores[id]=std::round((value-.62*fade*fade)*1.e7);
+            // A free water stroke can continue beyond the diamond.
+            // Only its in-map section spends the requested water area.
+            if (!open && !edgeWater && (!water || map.Contains(p+origin))) ranked.push_back(scores[id]);
+        }
+        if (open || edgeWater) {
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const auto i=Index({x,y});
+                if (!support[i]) continue;
+                if (!station.empty()) {
+                    if (!support[station[i]]) { support[i]=0; continue; }
+                    scores[i]=scores[station[i]];
+                } else if (OuterShelf(map,Point{x,y}+origin)) scores[i]=std::numeric_limits<double>::max();
+                if (map.Contains(Point{x,y}+origin)) ranked.push_back(scores[i]);
+            }
+        }
+        stats.room=int(ranked.size());
+        if (ranked.empty()) return {};
+        // A small allowance spread over all stroke peaks can leave no
+        // complete cross section. Concentrate it on the strongest orbit
+        // with room for the equivalent disks and both shore aprons.
+        constexpr int bankSpan=2*ShoreClearance+MinimumPlateauSection;
+        if (water && quota<action.order*bankSpan*bankSpan) {
+            const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*action.order))));
+            Point focus{};
+            // A channel can carry the quota longitudinally. Rank by
+            // common inscribed radius first, then by the stroke score.
+            // The requested equivalent disk need not fit across it.
+            const int minimum=SupportWidth()/2;
+            std::pair<int,double> best{minimum-1,0.};
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const Point p{x,y};
+                int clearRadius=std::min(radius,margin[Index(p)]-1);
+                const double score=scores[Index(p)];
+                if (std::pair{clearRadius,score}<=best) continue;
+                for (int k=0;k<action.order && clearRadius>=minimum;++k) {
+                    const auto q=projected(p,k);
+                    if (!Has(support,q)) { clearRadius=0; break; }
+                    clearRadius=std::min(clearRadius,margin[Index(q)]-1);
+                    if (k) clearRadius=std::min(clearRadius,int(std::ceil(std::hypot(q.x-x,q.y-y)/2))-ShoreClearance-2);
+                    if (!map.FitsInteriorShelf(q+origin,0,0,minimum)) clearRadius=0;
+                }
+                if (clearRadius>=minimum && std::pair{clearRadius,score}>best) { focus=p; best={clearRadius,score}; }
+            }
+            if (best.first>=minimum) {
+                ranked.clear();
+                for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                    const Point p{x,y};
+                    if (!Has(support,p)) continue;
+                    int d=columns_*columns_+rows_*rows_;
+                    for (int k=0;k<action.order;++k) {
+                        const auto q=projected(focus,k)-p;
+                        d=std::min(d,q.x*q.x+q.y*q.y);
+                    }
+                    scores[Index(p)]=-d+.25*std::tanh(scores[Index(p)]/1.e7);
+                    if (map.Contains(p+origin)) ranked.push_back(scores[Index(p)]);
+                }
+            }
+        }
+        auto cut=ranked.end()-std::min(int(ranked.size()),quota);
+        std::nth_element(ranked.begin(),cut,ranked.end());
+        Mask shape(count_);
+        for (std::size_t i=0;i<count_;++i) shape[i]=support[i] && scores[i]>=*cut;
+
+        // Open the two sides of the same level set. Narrow notches between
+        // facing banks close together. An excluded core can never be filled.
+        const int gap=water ? 2*ShoreClearance+2 : MinimumPlateauSection;
+        const auto complement=[&](Mask m) {
+            for (auto& a:m) a=!a;
+            return m;
+        };
+        const auto clear=complement(RoundRoom(complement(shape),gap/2));
+        for (std::size_t i=0;i<count_;++i) shape[i]=support[i] && clear[i];
+        // Oblique rotations must use the same cross-section irrespective
+        // of the direction in which each arc happens to meet the grid.
+        const auto supported=[&](const Mask& mask) {
+            return water && !action.Exact() ? RoundRoom(mask,SupportWidth()/2) :
+                SupportedCells(mask,SupportWidth());
+        };
+        // Only a supported section in the physical diamond can join
+        // two water faces. Remove thin links before comparing aprons.
+        if (water) for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            if (!map.Contains(Point{x,y}+origin)) shape[Index({x,y})]=0;
+        }
+        shape=supported(shape);
+        // Exterior continuations support the next ledge but do not
+        // buy area, votes or a new playable region.
+        const auto visibleArea=[&] {
+            if (!open) return int(std::ranges::count(shape,1));
+            int area=0;
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x)
+                area+=shape[Index({x,y})] && map.Contains(Point{x,y}+origin);
+            return area;
+        };
+        stats.selected=visibleArea();
+        using Lobe=std::vector<Point>;
+        std::vector<int> labels(count_,-1);
+        const auto partition=[&]() {
+            std::ranges::fill(labels,-1);
+            std::vector<Lobe> parts;
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const Point a{x,y};
+                if (!Has(shape,a) || labels[Index(a)]>=0) continue;
+                const int id=int(parts.size());
+                auto& queue=parts.emplace_back(1,a);
+                labels[Index(a)]=id;
+                for (std::size_t i=0;i<queue.size();++i) for (auto d:Direction) {
+                    const Point b=queue[i]+d;
+                    if (!Has(shape,b) || labels[Index(b)]>=0) continue;
+                    labels[Index(b)]=id;
+                    queue.push_back(b);
+                }
+            }
+            return parts;
+        };
+        auto parts=partition();
+
+        // An extension into a corner outside the common playable domain
+        // may join two shelves whose images are separated elsewhere.
+        // Recover their common cores before spacing the shoulders. Grow
+        // each extension only from its own core, stopping on the bisector.
+        // A declared continuous frame connects the corners by design.
+        // Cutting it back to the common core would erase its off-map
+        // support and detach its extremities as isolated capes.
+        if (!water && !parent && !open && !action.Exact() && parts.size()>1) {
+            const bool split=std::ranges::any_of(parts,[&](const Lobe& part) {
+                std::map<int,int> overlap;
+                int peers=0;
+                for (auto p:part) {
+                    const auto q=projected(p,1);
+                    if (Has(shape,q) && ++overlap[labels[Index(q)]]==MinimumMainPlateauArea && ++peers>1)
+                        return true;
+                }
+                return false;
+            });
+            if (split) {
+                const auto extent=shape;
+                for (const auto& part:parts) for (auto p:part)
+                    for (int k=1;k<action.order;++k) if (!Has(extent,projected(p,k))) {
+                        shape[Index(p)]=0;
+                        break;
+                    }
+                shape=supported(shape);
+                auto cores=partition();
+                std::vector<Point> queue;
+                for (const auto& core:cores) queue.insert(queue.end(),core.begin(),core.end());
+                Mask divide(count_);
+                for (std::size_t i=0;i<queue.size();++i) for (auto d:Direction) {
+                    const auto p=queue[i],q=p+d;
+                    if (!Has(extent,q)) continue;
+                    auto& owner=labels[Index(q)];
+                    if (owner<0) {
+                        owner=labels[Index(p)];
+                        queue.push_back(q);
+                    } else if (owner!=labels[Index(p)]) divide[Index(p)]=divide[Index(q)]=1;
+                }
+                for (std::size_t i=0;i<count_;++i) shape[i]=extent[i] && !divide[i];
+                parts=partition();
+            }
+        }
+
+        // Distinct faces must have room for BOTH aprons. The medial bisector
+        // trims both tips equally, even if they are rotated images of one
+        // another. Never let the first accepted component own the whole gap.
+        if (parts.size()>1) {
+            const auto depth=RoomMargin(shape);
+            Mask trim(count_);
+            for (const auto& part:parts) for (const auto p:part) {
+                const auto i=Index(p);
+                if (water) {
+                    // A bank owns a square, its neighbour a diamond (see
+                    // WaterPlan::SurveyExtent). Their sum is an octagon,
+                    // plus one edge on each water face. At a diagonal tip
+                    // a one-cell inset can change taxicab depth by two.
+                    // Compare conflicting pairs before trimming either.
+                    constexpr int diagonal=3*ShoreClearance+2;
+                    if (depth[i]>diagonal) continue;
+                    for (int v=-gap;v<=gap && !trim[i];++v) {
+                        const int r=std::min(gap,diagonal-std::abs(v));
+                        for (int u=-r;u<=r;++u) {
+                            const auto q=p+Point{u,v};
+                            if (!Has(shape,q)) continue;
+                            const auto j=Index(q);
+                            if (labels[i]!=labels[j] && depth[i]<=depth[j]) { trim[i]=1; break; }
+                        }
+                    }
+                } else if (depth[i]==1) {
+                    for (int v=-gap;v<=gap;++v) for (int u=-gap;u<=gap;++u) {
+                        const auto q=p+Point{u,v};
+                        if (!Has(shape,q) || labels[i]==labels[Index(q)]) continue;
+                        if (std::max(std::abs(u),std::abs(v))+depth[Index(q)]<=gap+1)
+                            trim[Index(q)]=1;
+                    }
+                }
+            }
+            for (std::size_t i=0;i<count_;++i) if (trim[i]) shape[i]=0;
+            shape=supported(shape);
+            const auto original=water ? labels : std::vector<int>{};
+            parts=partition();
+            if (water) {
+                // A medial cut can split one lake into two bodies which
+                // never competed for clearance. Within each former lake
+                // allocate the new banks by area, retaining detached arms
+                // only where both aprons still fit.
+                std::map<int,int> siblings;
+                for (const auto& part:parts) ++siblings[original[Index(part.front())]];
+                std::vector<int> order;
+                for (int i=0;i<int(parts.size());++i)
+                    if (siblings[original[Index(parts[i].front())]]>1) order.push_back(i);
+                std::ranges::stable_sort(order,[&](int i,int j){return parts[i].size()>parts[j].size();});
+                std::vector<bool> kept(parts.size());
+                for (int i:order) {
+                    const bool conflict=std::ranges::any_of(parts[i],[&](Point p) {
+                        for (int v=-gap;v<=gap;++v) {
+                            const int radius=std::min(gap,3*ShoreClearance+2-std::abs(v));
+                            for (int u=-radius;u<=radius;++u) {
+                                const auto q=p+Point{u,v};
+                                if (Has(shape,q) && original[Index(q)]==original[Index(p)] &&
+                                    kept[labels[Index(q)]]) return true;
+                            }
+                        }
+                        return false;
+                    });
+                    kept[i]=!conflict;
+                    if (conflict) for (auto p:parts[i]) shape[Index(p)]=0;
+                }
+                if (!order.empty()) parts=partition();
+            }
+        }
+
+        if (!water) {
+            // Supporting squares can meet at a single corner. Give
+            // their shared neck the same room as a lowland passage,
+            // without growing through a reserved clearing or apron.
+            auto outside=complement(shape);
+            WidenNecks(outside,{},support);
+            shape=complement(std::move(outside));
+            parts=partition();
+        }
+        stats.spaced=visibleArea();
+        // Identify a face by the overlap of its entire projected interior.
+        // A shared hub maps to itself only if its interior really does.
+        const int n=int(parts.size());
+        std::vector<int> next(n,-1),output(n,-1);
+        for (int i=0;i<n;++i) {
+            const auto& part=parts[i];
+            std::vector<int> cover(n);
+            int visible=0,area=0;
+            Point first=part.front()+origin;
+            for (auto p:part) {
+                if (open && !map.Contains(p+origin)) continue;
+                if (!area++) first=p+origin;
+                const auto q=projected(p,1);
+                if (Has(shape,q) && (!open || map.Contains(q+origin))) ++cover[labels[Index(q)]];
+                if (!exterior(q) || (!open && Has(shape,q))) ++visible;
+            }
+            const auto best=std::ranges::max_element(cover);
+            if (area>=(water ? MinimumConnectedRegionArea : MinimumMainPlateauArea)
+                && 2*(*best)>visible) next[i]=int(best-cover.begin());
+            stats.faces.push_back({first,area,visible,*best,next[i],-1});
+        }
+        FreeComposition::Bands bands;
+        Mask selected(count_);
+        for (int i=0;i<n;++i) {
+            int peer=i;
+            for (int k=0;k<action.order && peer>=0;++k) peer=next[peer];
+            if (peer!=i) continue;
+            for (auto p:parts[i]) selected[Index(p)]=1;
+            auto rims=Outline(selected,water ? InteriorSide::Left : InteriorSide::Right);
+            for (auto p:parts[i]) selected[Index(p)]=0;
+            output[i]=int(bands.size());
+            stats.faces[i].output=output[i];
+            stats.grouped+=stats.faces[i].area;
+            bands.push_back({std::move(rims),next[i]});
+        }
+        for (auto& band:bands) band.next=output.at(band.next);
+        return bands;
     }
 
     Landform SelectBasin(const HeightField& map,std::uint32_t seed,int target,int openSide,
@@ -600,6 +1017,47 @@ private:
         return supported;
     }
 
+    // Union of the round sections fitting on one side of the isolevel.
+    // A square would impose four favoured bearings on a six/eight-way
+    // composition. Sliding row intervals keep this O(area * radius).
+    Mask RoundRoom(const Mask& room,int radius) const
+    {
+        std::vector<int> half;
+        for (int d=-radius;d<=radius;++d)
+            half.push_back(int(std::sqrt(radius*radius-d*d)));
+        std::vector<int> run(count_),delta(count_);
+        for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+            const auto i=Index({x,y});
+            if (room[i]) run[i]=1+(x ? run[i-1] : 0);
+        }
+        for (int y=radius;y<rows_-radius;++y) for (int x=radius;x<columns_-radius;++x) {
+            if (!room[Index({x,y})]) continue;
+            const auto fits=[&] {
+                for (int j=-radius;j<=radius;++j) {
+                    const int w=half[j+radius];
+                    if (run[Index({x+w,y+j})]<2*w+1) return false;
+                }
+                return true;
+            };
+            if (!fits()) continue;
+            for (int j=-radius;j<=radius;++j) {
+                const int w=half[j+radius];
+                ++delta[Index({x-w,y+j})];
+                if (x+w+1<columns_) --delta[Index({x+w+1,y+j})];
+            }
+        }
+        Mask result(count_);
+        for (int y=0;y<rows_;++y) {
+            int depth=0;
+            for (int x=0;x<columns_;++x) {
+                const auto i=Index({x,y});
+                depth+=delta[i];
+                result[i]=depth>0;
+            }
+        }
+        return result;
+    }
+
     // A square that can stand on each side of a bend may still be
     // unable to pass through it. Label translations of one whole
     // cross-section first. Expanding the footprints before this flood
@@ -718,7 +1176,7 @@ private:
     // Widen only where substantial rooms meet. Their footprints
     // can overlap, touch, or be linked by unsupported open samples.
     // This remains a noise envelope, with no terrain or route bound.
-    void WidenNecks(Mask& land,std::span<const Point> anchors) const
+    void WidenNecks(Mask& land,std::span<const Point> anchors,const Mask& allowed={}) const
     {
         if (land.empty()) return;
         Mask open(count_),seam(count_);
@@ -761,7 +1219,8 @@ private:
             cells.clear();
             for (auto p : necks) for (int i=0;i<8;++i) {
                 const auto q=p+GridStep(i);
-                if (!Has(land,q) || held[Index(q)] || !SimpleEdge(land,q)) continue;
+                if (!Has(land,q) || held[Index(q)] || (!allowed.empty() && !Has(allowed,q)) ||
+                    !SimpleEdge(land,q)) continue;
                 land[Index(q)]=0;
                 cells.push_back(q);
             }
@@ -819,7 +1278,8 @@ private:
 
     Mask SelectShape(const Mask& support,std::uint32_t seed,const std::vector<int>& coverage={},int target=0,
         std::span<const Point> anchors={},std::vector<Mask>* secondary=nullptr,
-        const LandformPreference& preference={},std::vector<double>* priorities=nullptr) const
+        const LandformPreference& preference={},std::vector<double>* priorities=nullptr,double roughness=1.,
+        int separation=4) const
     {
         const auto area=Extent(support);
         if (area.Width()<3 || area.Height()<3) return {};
@@ -837,12 +1297,15 @@ private:
             const int clearance=margin.empty() ? std::min({box.left-bounds_.left,bounds_.right-box.right,
                 box.top-bounds_.top,bounds_.bottom-box.bottom}) : (margin[Index(at)]-1)*pitch_;
             const double fade=std::max(0.,1-clearance/border);
-            const double score=noise((box.left+box.right)*.5,(box.top+box.bottom)*.5)-.62*fade*fade;
+            const double score=roughness*noise((box.left+box.right)*.5,(box.top+box.bottom)*.5)-.62*fade*fade;
             scores[Index(at)]=score+(preference ? preference({box.left,box.top}) : 0.);
-            if (!target) values.push_back(scores[Index(at)]);
+            if (!target || secondary) values.push_back(scores[Index(at)]);
         }
-        if (!target) {
-            const auto cutoff=values.begin()+values.size()*Cutoff(seed)/100;
+        // A composite envelope has one area quota across all its peaks.
+        // Flooding out of the strongest peak alone loses disconnected arms.
+        if (!target || secondary) {
+            const auto cutoff=values.begin()+(target ? values.size()-std::min(values.size(),std::size_t(target))
+                : values.size()*Cutoff(seed)/100);
             std::nth_element(values.begin(),cutoff,values.end());
             for (std::size_t i=0; i<count_; ++i) result[i]=support[i] && scores[i]>=*cutoff;
         }
@@ -854,7 +1317,7 @@ private:
                 return std::ranges::all_of(Block,[&](Point d) { return Has(result,p-offset+d); });
             });
         });
-        if (target || (!anchors.empty() && !attached)) {
+        if ((target && !secondary) || (!anchors.empty() && !attached)) {
             const bool bounded=target>0;
             if (!target) target=static_cast<int>(std::ranges::count(result,1));
             const auto rank=[&](Point at) { return std::pair{scores[Index(at)],at}; };
@@ -981,13 +1444,13 @@ private:
                 for (const auto row : rows) for (int x=row.first; x<row.past; ++x)
                     result[Index({x,row.y})]=1;
             }
-            result=SupportedCells(result,4/pitch_);
+            result=SupportedCells(result,(secondary && target ? MinimumPlateauSection : 4)/pitch_);
         }
         if (priorities) *priorities=std::move(scores);
-        return KeepMainLandform(result,support,anchors,secondary);
+        return KeepMainLandform(result,support,anchors,secondary,separation);
     }
 
-    Mask Interior(const Mask& plateau,int clearance,std::uint32_t seed) const
+    Mask Interior(const Mask& plateau,int clearance,std::uint32_t seed,bool vary=true) const
     {
         // Compute square inset distances on the parent samples. Preserve
         // the mandatory shelf, but do not copy the lower rim onto the peak.
@@ -1007,7 +1470,7 @@ private:
                 distance({x,y+1}),distance({x+1,y+1})}));
             if (value<=clearance) continue;
             const auto p=CellBounds({x,y});
-            const int extra=value>clearance+3 ? 0 :
+            const int extra=!vary || value>clearance+3 ? 0 :
                 std::clamp(int(std::lround(1.+4*variation(p.left,p.top))),0,3);
             interior[Index({x,y})]=value>clearance+extra;
         }
@@ -1049,7 +1512,7 @@ private:
     }
 
     Mask KeepMainLandform(const Mask& mask,const Mask& support,std::span<const Point> anchors={},
-        std::vector<Mask>* secondary=nullptr) const
+        std::vector<Mask>* secondary=nullptr,int separation=4) const
     {
         Mask visited(count_),anchor(count_);
         for (auto p : anchors) anchor[Index(p)]=1;
@@ -1113,7 +1576,7 @@ private:
             Mask occupied=regularized;
             for (const auto& part : others) {
                 const auto separate=[&](Point p) {
-                    for (int dy=-4; dy<=4; ++dy) for (int dx=-4; dx<=4; ++dx)
+                    for (int dy=-separation; dy<=separation; ++dy) for (int dx=-separation; dx<=separation; ++dx)
                         if (Has(occupied,p+Point{dx,dy})) return false;
                     return true;
                 };
@@ -1271,6 +1734,898 @@ public:
 private:
     std::vector<RegionSpan> rows_;
 };
+
+
+}
+
+FreeComposition::Bands FreeComposition::Boundaries(const HeightField& map,std::uint32_t seed,
+    int area,bool water,int tier,const std::function<bool(Point)>& eligible,const std::vector<Contour>* parent,bool open)
+{
+    if (area<=0) return {};
+    Bounds box{0,0,map.Extent(),map.Extent()};
+    if (parent) {
+        box={map.Extent(),map.Extent(),0,0};
+        for (const auto& rim:*parent) for (const auto& e:rim.Edges()) {
+            box.left=std::min(box.left,e.high.x-1);
+            box.top=std::min(box.top,e.high.y-1);
+            box.right=std::max(box.right,e.high.x+2);
+            box.bottom=std::max(box.bottom,e.high.y+2);
+        }
+    }
+    const ReliefNoise broad{std::clamp(scale*.46,17.,88.),seed};
+    const ReliefNoise shoulder{3.*MinimumPlateauSection,seed^0x7468726fu};
+    const auto room=[&](Point p) {
+        const double lateral=PassageDistance(p,water);
+        if (lateral>2*ShoreClearance) return lateral;
+        double change=0.;
+        for (int k=0;k<map.symmetry.order;++k) {
+            const auto q=map.symmetry.Map(p,k);
+            change+=shoulder(q.x,q.y);
+        }
+        const double cap=water || !map.symmetry.Exact() ? 1. : CliffPortApproach;
+        return lateral+std::clamp(change*ShoreClearance/std::sqrt(double(map.symmetry.order)),-cap,cap);
+    };
+    const auto value=[&](Point p) {
+        // An initial isolevel controls the entire family. Local variation
+        // belongs to the edges, after the number of faces is known.
+        double common=0;
+        for (int k=0;k<map.symmetry.order;++k) {
+            const auto q=map.symmetry.Map(p,k);
+            common+=broad(q.x,q.y);
+        }
+        const auto u=std::clamp(1.-room(p)/ShoreClearance,0.,1.);
+        const auto pressure=u*u*(3.-2.*u);
+        const auto level=Score(p,water,tier);
+        return 10*(level-pressure*(std::max(0.,level)+double(PlayableBankRoom())/scale))+
+            .65*grain*common/std::sqrt(double(map.symmetry.order));
+    };
+    const auto available=[&](Point p) {
+        // A cut through the original drawing must survive the area
+        // threshold. The width is a terrain design constraint here. No
+        // cell is reserved for walking, routing or native piece selection.
+        if (water || open) {
+            const int pad=water ? 2*MinimumPlateauSection : 2*MinimumPlateauSection*(tiers-tier);
+            if (std::abs(p.x-p.y)>=map.Width()+pad || p.x+p.y<=map.Width()-pad ||
+                p.x+p.y>map.Width()+2*map.Height()+pad) return false;
+        }
+        return eligible(p) && room(p)>0.;
+    };
+    auto& stats=surveys.emplace_back(BandSurvey{water,tier,area});
+    auto result=NoiseRegion(box).Bands(map,seed,stats,available,value,parent,open);
+    for (auto& band:result) {
+        // Remove only enclosed noise specks wholly within the permitted
+        // room. A reserved island, landing or home is never filled.
+        std::erase_if(band.rims,[&](const Contour& rim) {
+            const auto a=TwiceDirectedArea(rim.Edges())*(water?1:-1);
+            if (a<=0) return false;
+            // A playable terminal pocket must host a landing plus its
+            // approach. Area alone admits thin rings with no ramp seat.
+            // Keep all reserved cuts, including water and home clearings.
+            const auto floor=MapInterior(map,{rim});
+            if (a>=2*MinimumConnectedRegionArea && (water || a>=2*MinimumMainPlateauArea ||
+                RoomCentre(floor,map.symmetry.center,MinimumPlateauSection+CliffPortApproach))) return false;
+            for (auto row:floor) for (int x=row.first;x<row.past;++x)
+                if (!eligible({x,row.y})) return false;
+            return true;
+        });
+    }
+    return result;
+}
+
+static void ClipSpans(const MapDomain& map,std::vector<RegionSpan>& spans);
+
+namespace {
+// Offset intervals of the original face. The section of a ball
+// depends on the clearance metric, while clipping and winding do not.
+template<class HalfWidth>
+std::vector<Contour> OffsetRims(const MapDomain& map,const std::vector<Contour>& rims,
+    int reach,HalfWidth halfWidth)
+{
+    std::vector<RegionSpan> spans;
+    for (auto r:MapInterior(map,rims)) for (int dy=-reach;dy<=reach;++dy) {
+        const int dx=halfWidth(dy);
+        spans.push_back({r.y+dy,r.first-dx,r.past+dx});
+    }
+    ClipSpans(map,spans);
+    return OutlineRegionSpans(UnionRegionSpans(std::move(spans)),true);
+}
+
+// A shared angular profile survives rotation/reflection. Only the
+// envelope repeats; native coasts and individual ledges have local noise.
+struct RimProfile {
+    int lobes;
+    double angle;
+    RimProfile(const MapSymmetry& group,StudioRandom& draw) {
+        lobes=group.order;
+        if (lobes==2 && draw()<.5) lobes*=2;
+        const auto axis=group.Map(group.center+Point{1,0})-group.center;
+        angle=group.Reflection() ? .5*std::atan2(double(axis.y),double(axis.x)) :
+            draw()*2*std::numbers::pi/lobes;
+    }
+    double operator()(double x,double y) const {
+        return std::cos(lobes*(std::atan2(y,x)-angle));
+    }
+};
+
+// A variable offset is the envelope of disks on the original rim.
+// The minimum radius is the through ledge. The maximum is charged
+// against the room for every subsequent level before any rim is drawn.
+std::vector<Contour> LedgeEnvelope(const MapDomain& map,const std::vector<Contour>& floor,
+    const RimProfile& profile,int narrow,int wide)
+{
+    auto spans=MapInterior(map,floor);
+    for (const auto& rim:floor) for (auto e:rim.Edges()) {
+        const auto p=e.high;
+        const auto d=p-map.symmetry.center;
+        // A diagonal pair of native wings consumes clearance on both
+        // grid axes. Project that square onto the local radial normal.
+        const double projected=(std::abs(d.x)+std::abs(d.y))/std::max(1.,std::hypot(d.x,d.y));
+        const int approach=int(std::ceil((MinimumPlateauSection+CliffPortApproach)*projected));
+        const int r=std::clamp(int(std::lround(std::lerp(double(narrow),double(wide),
+            .5+.5*profile(d.x,d.y)))),std::min(approach,wide),wide);
+        for (int y=-r;y<=r;++y) {
+            const int dx=int(std::sqrt(r*r-y*y));
+            spans.push_back({p.y+y,p.x-dx,p.x+dx+1});
+        }
+    }
+    ClipSpans(map,spans);
+    return OutlineRegionSpans(UnionRegionSpans(std::move(spans)),true);
+}
+
+// The central floor and its tributaries cut into a continuous upland.
+// Measure the room for the whole descent before drawing any of the
+// levels. A shore already includes its own landing clearance.
+int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int density,
+    const ContactPlanner::Spans& shore,const ContactPlanner& contacts,
+    std::vector<RegionGuide>& regions)
+{
+    auto& action=map.symmetry;
+    const auto& homes=contacts.clearings;
+    const auto center=action.center;
+    const double mid=.5*action.sum;
+    // Both facing cliffs need an approach. Neither one's ramp wings
+    // can spend the other one's allowance or the walkable ledge.
+    constexpr int landing=MinimumPlateauSection+2*CliffPortApproach;
+    double room=art.scale-3*MinimumPlateauSection;
+    for (auto row:homes) {
+        const double x=std::clamp(mid,double(row.first),double(row.past-1));
+        room=std::min(room,std::hypot(x-mid,row.y-mid)-CliffPortApproach);
+    }
+    if (room<2*landing) return 0;
+    // A through channel has two different outside banks. Only a single
+    // inland receiving basin can share a closed, inward-facing rim.
+    const auto basin=[](std::vector<Contour> rims) {
+        // The low floor includes dry land inside the receiving lake.
+        // The actual inner shore still belongs to its water region.
+        std::erase_if(rims,[](const Contour& rim) { return TwiceDirectedArea(rim.Edges())<0; });
+        return rims;
+    };
+    auto floor=basin(OutlineRegionSpans(shore,true));
+    if (!shore.empty() && (floor.size()!=1 || !Covers(floor,center))) return 0;
+    // Project the landing reserve onto a diagonal wall. Keep the
+    // minimum for axial walls when the available room is smaller.
+    const int diagonal=int(std::ceil(landing*std::numbers::sqrt2));
+    const int preferred=std::max(diagonal,int(room/4));
+    const int bands=std::min(2,std::max(0,art.tiers-1));
+    int width=density>65 ? std::min(bands*preferred,int(room-2*landing)) : 0;
+    for (const auto row:shore) {
+        // Use the same physical setback at a bend as along an axis.
+        // The closest pair of intervals limits the whole descent.
+        for (auto h=std::ranges::lower_bound(homes,row.y-width,{},&RegionSpan::y);
+             h!=homes.end() && h->y<=row.y+width;++h) {
+            const int dx=std::max({0,row.first-h->past+1,h->first-row.past+1});
+            const int dy=h->y-row.y;
+            if (!dx && !dy) return 0;
+            width=std::min(width,int(std::sqrt(dx*dx+dy*dy-1)));
+        }
+        // A round offset projects by at most sqrt(2) on either
+        // diagonal of LocalSize. Both endpoints bound the full row.
+        int span=0;
+        for (;span<=width;++span) {
+            const int top=span>=2*landing ? 12 : span ? 8 : 4,margin=MinimumPlateauSection+int(span*std::numbers::sqrt2);
+            if (!map.FitsInteriorShelf({row.first,row.y},0,top,margin) ||
+                !map.FitsInteriorShelf({row.past-1,row.y},0,top,margin)) break;
+        }
+        if (!span) return 0;
+        width=span-1;
+    }
+    StudioRandom shape(seed,"upland-spacing");
+    const int depth=width>=2*landing && bands==2 && shape()<density*.01 ? 3 : width>=landing ? 2 : 1;
+    std::array<int,3> gap{},remaining{};
+    for (int i=depth-1;i>0;--i) {
+        const int available=std::min(preferred,width-remaining[i]-(i-1)*landing);
+        const int reserve=std::min(diagonal,available);
+        gap[i]=std::min(available,reserve+int(shape()*(available-reserve+1)));
+        remaining[i-1]=remaining[i]+gap[i];
+    }
+    const RimProfile form(action,shape);
+    // The landing on an inward-facing cliff occupies part of the dry
+    // annulus. When there is no water-cliff contact, keep the available
+    // approach outside the shore survey, including at diagonal bends.
+    const int apron=std::min(CliffPortApproach,width-remaining[0]);
+    if (apron>0 && !floor.empty() && !art.shoreContact)
+        floor=LedgeEnvelope(map,floor,form,apron,apron);
+    const double amplitude=std::min(.32,1.4/form.lobes)*shape();
+    const auto outside=MapRims(map);
+    // A valley stroke points into a lobe of the floor, never through
+    // a district. The two ledges can have different widths and bends.
+    std::vector<Point> arms;
+    for (const auto& s:art.strokes) if (s.layer==FreeComposition::Valley && s.path.size()>1) {
+        const auto& end=s.path.back();
+        const double dx=end.x-mid,dy=end.y-mid;
+        const double r=.34*room/std::max(1.,std::hypot(dx,dy));
+        const Point arm{int(std::lround(dx*r)),int(std::lround(dy*r))};
+        if (arm!=Point{}) arms.push_back(arm);
+    }
+    std::size_t parent=0;
+    bool waterFloor=false;
+    for (int tier=0;tier<depth;++tier) {
+        const double limit=room-remaining[tier];
+        const double radius=limit*(.48+.0016*density+.14*tier/std::max(1,depth-1));
+        const int area=int(std::numbers::pi*radius*radius);
+        const auto bowl=PlanCentralRims(map,area,MinimumPlateauSection,CoordinateHash(tier,0,seed),false,
+            arms,[&](Point p) {
+                const double x=p.x-mid,y=p.y-mid;
+                return limit*(1.-amplitude*(1.-form(x,y))*.5)-std::hypot(x,y);
+            });
+        if (tier) {
+            const RimProfile ledge(action,shape);
+            // The inward wall can mask the back of a neighbouring
+            // walkable tile. Keep an approach beyond the clear ledge.
+            // Both neighbouring walls may open here. Reserve the two
+            // landing approaches in addition to the through strip.
+            const int reserve=std::min(diagonal,gap[tier]);
+            const int narrow=reserve+int(shape()*(gap[tier]-reserve+1));
+            floor=LedgeEnvelope(map,floor,ledge,narrow,gap[tier]);
+        }
+        const int capacity=map.Height()*(2*map.Width()-1)-RegionArea(map,MapInterior(map,floor));
+        floor=basin(CombineRegionRims(floor,bowl,RimOperation::Join));
+        if (floor.size()!=1 || !Covers(floor,center))
+            throw std::runtime_error("disconnected central descent");
+        auto shelf=CombineRegionRims(outside,floor,RimOperation::Subtract);
+        // Only the lowest shelf faces the lake. Its dry shoulders may
+        // advance together to the water. Keep the next setback measured
+        // from the original floor so this never narrows the upper ledge.
+        if (!tier && !shore.empty() && art.shoreContact && contacts.coast) {
+            ContactPlanner::Face bank{std::move(shelf),0};
+            contacts.coast(std::span(&bank,1),art.shoreContact,[&](Point p) {
+                return map.FitsInteriorShelf(p,0,4) && !Covers(homes,p) && art.PassageDistance(p,false)>0.;
+            },[](Point){return 1.;});
+            shelf=std::move(bank.rims);
+            waterFloor=contacts.shared && std::ranges::any_of(shelf,[&](const Contour& rim) {
+                return !rim.Edges().empty() && std::ranges::all_of(rim.Edges(),contacts.shared);
+            });
+        }
+        const auto spans=MapInterior(map,shelf);
+        const int size=RegionArea(map,spans);
+        int visible=0,overlap=0;
+        for (const auto row:spans) for (int x=row.first;x<row.past;++x) {
+            const auto image=action.Map({x,row.y});
+            visible+=map.Contains(image);
+            overlap+=Covers(spans,image);
+        }
+        auto& stats=art.surveys.emplace_back(FreeComposition::BandSurvey{
+            false,tier,map.Height()*(2*map.Width()-1)-area,capacity,size,size,size});
+        stats.faces.push_back({{spans.front().first,spans.front().y},size,visible,overlap,0,0});
+        regions.push_back({parent,4,std::move(shelf)});
+        parent=regions.size()-1;
+    }
+    // Index the inward curves from outside in. The common high face
+    // has no visible exterior edge. Each descent is a full circuit
+    // shared by all players, not a terminal hollow off a single ridge.
+    int enclosing=-1;
+    for (int tier=depth-1;tier>=int(waterFloor);--tier) {
+        // A wholly wet bottom has only the lake witness. Demanding
+        // a second dry rim here would also demand ramps into water.
+        const auto id=int(action.fronts.size());
+        action.fronts.push_back({center,center,id,4*tier,action.order,false,0,action.order,-1,enclosing});
+        enclosing=id;
+    }
+    art.descentLevels=depth;
+    return 4*depth;
+}
+
+int PlanUpperBanks(FreeComposition& art,HeightField& map,
+    const ContactPlanner::Spans& valley,const ContactPlanner& contacts,std::vector<RegionGuide>& regions);
+
+// The valley, its water bodies and the inner rock are different faces.
+// A gap in the water does not raise the floor. Only disjoint low cuts
+// leave a land saddle at the original upper datum.
+int PlanValleyRelief(FreeComposition& art,HeightField& map,const ContactPlanner::Spans& shore,
+    const ContactPlanner& contacts,std::vector<RegionGuide>& regions)
+{
+    auto& group=map.symmetry;
+    const auto& valley=art.valley;
+    auto cuts=valley.cuts;
+    if (!shore.empty()) cuts=CombineRegionRims(cuts,OutlineRegionSpans(shore,true),RimOperation::Join);
+    // A sub-tile pocket between the shoulder of a meander and the
+    // surveyed floor cannot support a separate cliff. Real summits
+    // are surveyed up front and kept as explicit remnant regions.
+    std::erase_if(cuts,[](const Contour& c) {
+        return TwiceDirectedArea(c.Edges())<0 && IsDiscardableClosedLoop(c);
+    });
+    if (regions.size()!=1 || cuts.size()!=valley.cuts.size()) {
+        std::string detail="valley clearance changed the number of cuts";
+        for (const auto& c:cuts) {
+            const auto p=c.Edges().front().high;
+            detail+=" ("+std::to_string(p.x)+","+std::to_string(p.y)+") area2="+
+                std::to_string(TwiceDirectedArea(c.Edges()));
+        }
+        throw std::logic_error(detail);
+    }
+    for (auto home:map.residences) if (Covers(cuts,home))
+        throw std::runtime_error("valley entered a residential bank");
+    if (art.upperBanks) {
+        // A through cut actually separates the two plateaus. Use the
+        // same ownership, frontage and approach survey as a wet gorge.
+        PlanUpperBanks(art,map,MapInterior(map,cuts),contacts,regions);
+    } else {
+        const auto first=int(group.fronts.size());
+        for (int i=0;i<int(cuts.size());++i) {
+            // Open walls are paired by their actual exposed arcs.
+            if (std::ranges::any_of(cuts[i].Edges(),[&](auto e){return !e.InMap(map);})) continue;
+            const auto p=RoomCentre(MapInterior(map,{cuts[i]}),group.center,MinimumPlateauSection);
+            if (!p) throw std::runtime_error("missing valley interior");
+            const bool paired=valley.divided && !group.Reflection();
+            int next=first+i;
+            if (paired) {
+                const auto target=group.Map(*p);
+                const auto peer=std::ranges::find_if(cuts,[&](const auto& rim) {
+                    return Covers(std::span(&rim,1),target);
+                });
+                if (peer==cuts.end()) throw std::runtime_error("unpaired valley tip");
+                next=first+int(peer-cuts.begin());
+            }
+            group.fronts.push_back({*p,*p,next,0,paired ? 1 : group.order,false,0,group.order});
+        }
+        auto upper=CombineRegionRims(MapRims(map),cuts,RimOperation::Subtract);
+        const int area=RegionArea(map,MapInterior(map,upper));
+        art.surveys.push_back({false,0,area,area,area,area,area});
+        regions.push_back({0,4,std::move(upper)});
+    }
+    if (!valley.remnant.empty()) {
+        const auto& ridge=valley.remnant;
+        const auto room=ExpandRegionRims(map,ridge,CliffPortApproach);
+        if (!CombineRegionRims(room,cuts,RimOperation::Subtract).empty() ||
+            std::ranges::any_of(shore,[&](auto row) {
+                for (int x=row.first;x<row.past;++x) if (Covers(room,{x,row.y})) return true;
+                return false;
+            })) throw std::runtime_error("valley remnant overlaps a bank");
+        const int first=int(group.fronts.size()),count=int(ridge.size());
+        for (int i=0;i<count;++i) {
+            auto inside=RoomCentre(MapInterior(map,{ridge[i]}),group.center,MinimumPlateauSection);
+            if (!inside) throw std::runtime_error("no usable summit in valley");
+            const auto at=count==1 ? group.center : *inside;
+            const auto peer=group.Map(at);
+            if (!Covers(std::span(&ridge[(i+1)%count],1),peer))
+                throw std::runtime_error("lost valley summit correspondence");
+            group.fronts.push_back({at,at,first+(i+1)%count,0,count==1 ? group.order : 1,true});
+            regions.push_back({0,4,{ridge[i]}});
+        }
+    }
+    return 4;
+}
+
+// A through valley separates the exterior into several banks. Keep the
+// map-edge closures in the region plan. Only the exposed arcs reach the
+// cliff planner, so a highway can cross the valley at the upper datum.
+int PlanUpperBanks(FreeComposition& art,HeightField& map,
+    const ContactPlanner::Spans& valley,const ContactPlanner& contacts,std::vector<RegionGuide>& regions)
+{
+    auto& action=map.symmetry;
+    const int count=action.order;
+    const auto floor=OutlineRegionSpans(valley,true);
+    // A diameter that exchanges ends is a complete orbit. It carries
+    // no ordered terminals, so let the faces vote for their peers.
+    const bool directed=std::ranges::any_of(art.passages,[](const auto& a){return a.reach>0;});
+    if (floor.empty() || regions.size()!=1 || (directed && int(art.passages.size())!=count))
+        throw std::logic_error("missing common valley floor for raised banks");
+    auto outside=CombineRegionRims(MapRims(map),floor,RimOperation::Subtract);
+    std::vector<FreeComposition::Band> banks;
+    std::vector<ContactPlanner::Spans> interiors;
+    for (auto& rim:outside) {
+        const auto arcs=ClipContourToMap(map,rim);
+        // A dry island inside the water belongs to the basin. It is not
+        // a fifth upper bank and cannot serve as an outside abutment.
+        if (arcs.empty() || arcs.front().closed) continue;
+        // A diagonal mouth can leave a detached tip of the clearance
+        // envelope with no interior cells at all. It belongs to the
+        // low apron. Only connected land extending inward can rise.
+        auto spans=MapInterior(map,{rim});
+        const bool interior=std::ranges::any_of(spans,[&](RegionSpan row) {
+            const auto [lo,hi]=map.AxisRange(row.y);
+            return std::max(row.first,lo+1)<std::min(row.past,hi);
+        });
+        if (!interior) continue;
+        // A tip several cells deep can still lie entirely beyond the
+        // playable rectangle at both elevations. It has no bank landing.
+        if (RegionArea(map,spans)<MinimumConnectedRegionArea &&
+            std::ranges::none_of(spans,[&](RegionSpan row) {
+                for (int x=row.first;x<row.past;++x)
+                    if (map.InsideLocalSize({x,row.y},0) || map.InsideLocalSize({x,row.y},4)) return true;
+                return false;
+            })) continue;
+        if (arcs.size()!=1 || !SeparatedExits(map,rim,8)) {
+            std::string detail="fragmented cliff at a valley inlet";
+            for (const auto& arc:arcs) {
+                const auto p=arc.Edges().front().high;
+                detail+=" ("+std::to_string(p.x)+","+std::to_string(p.y)+") length="+
+                    std::to_string(arc.Edges().size());
+            }
+            throw std::runtime_error(detail);
+        }
+        banks.push_back({{std::move(rim)},-1});
+        interiors.push_back(std::move(spans));
+    }
+    int faces=int(banks.size());
+    const bool fork=art.wet==FreeComposition::Fork;
+    if (faces!=count+int(fork)) {
+        std::string detail="wrong number of raised valley banks: "+std::to_string(faces);
+        for (const auto& b:interiors) detail+=" area="+std::to_string(RegionArea(map,b))+
+            " at "+std::to_string(b.front().first)+","+std::to_string(b.front().y);
+        throw std::runtime_error(detail);
+    }
+    const auto owner=[&](Point p) {
+        for (int i=0;i<faces;++i) if (Covers(interiors[i],p)) return i;
+        throw std::runtime_error("missing upper bank at ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
+    };
+    // The oriented cross streets and the places must induce the same
+    // circuit. Bank order does not depend on scan order or rim numbers.
+    if (directed) for (const auto& axis:art.passages) {
+        const auto end=[&](double t) {
+            return owner({int(std::lround(axis.x+axis.dx*t)),int(std::lround(axis.y+axis.dy*t))});
+        };
+        const int a=end(-axis.reach),b=end(axis.reach);
+        if (a==b || banks[a].next!=-1) throw std::runtime_error("valley crossings do not pair the banks");
+        banks[a].next=b;
+    }
+    // A bend may put the reflected centre in water. Pair whole banks
+    // first. Only the divide between two inlets maps onto itself.
+    if (!directed) for (int i=0;i<faces;++i) {
+        std::vector<int> votes(faces);
+        for (const auto row:interiors[i]) for (int x=row.first;x<row.past;++x) {
+            const auto q=action.Map({x,row.y});
+            for (int j=0;j<faces;++j) if (Covers(interiors[j],q)) ++votes[j];
+        }
+        banks[i].next=int(std::ranges::max_element(votes)-votes.begin());
+    }
+    int fixed=0;
+    for (int i=0;i<faces;++i) {
+        const int peer=banks[i].next;
+        if (peer<0 || (count==2 && banks[peer].next!=i)) throw std::runtime_error("unpaired upper banks");
+        fixed+=peer==i;
+    }
+    if (fixed!=int(fork)) throw std::runtime_error("wrong number of shared upper banks");
+    // A shared divide needs room for two independent approaches.
+    // A narrow tongue stays on the valley floor and keeps its
+    // low landings on *both* sides available to the bridge survey.
+    ContactPlanner::Spans approaches;
+    for (int i=0;i<faces;++i) if (banks[i].next==i) {
+        // This frontage is reached from either inlet. The two approach
+        // fans meet at its apex and share the same low shelf; give the
+        // entrances their return depth in addition to the bank apron.
+        constexpr int depth=2*CliffPortApproach;
+        const auto apron=OffsetRims(map,floor,depth,[](int dy) {
+            return int(std::sqrt(depth*depth-dy*dy));
+        });
+        // Both inlets must admit the same approach to this shared face.
+        // Transfer the valley clearance, not the opposite shoreline.
+        const auto paired=CombineRegionRims(apron,action.Images(apron),RimOperation::Join);
+        auto shelf=CombineRegionRims(banks[i].rims,paired,RimOperation::Subtract);
+        // An inlet can leave small detached spurs at the outer edge.
+        // Only the part carrying the actual divide can rise.
+        std::erase_if(shelf,[&](const Contour& rim) {
+            return !RoomCentre(MapInterior(map,{rim}),action.center,MinimumPlateauSection);
+        });
+        auto spans=MapInterior(map,shelf);
+        if (shelf.size()==1 && RoomCentre(spans,action.center,2*(BankApproach::Apron+BankApproach::ArmRows))) {
+            banks[i].rims=std::move(shelf);
+            interiors[i]=std::move(spans);
+            break;
+        }
+        constexpr int room=2*BankApproach::Apron+BankApproach::ArmRows;
+        approaches=MapInterior(map,OffsetRims(map,banks[i].rims,room,[](int dy) {
+            return int(std::sqrt(room*room-dy*dy));
+        }));
+        banks.erase(banks.begin()+i);
+        interiors.erase(interiors.begin()+i);
+        --faces;
+        for (auto& bank:banks) if (bank.next>i) --bank.next;
+        break;
+    }
+    if (art.shoreContact && contacts.coast) {
+        contacts.coast(banks,art.shoreContact,[&](Point p) {
+            return map.FitsInteriorShelf(p,0,4) && !Covers(contacts.clearings,p) && !Covers(approaches,p) &&
+                art.PassageDistance(p,false)>0.;
+        },[&](Point p) {
+            return art.scale/(art.scale+std::hypot(p.x-action.center.x,p.y-action.center.y));
+        });
+        for (int i=0;i<faces;++i) interiors[i]=MapInterior(map,banks[i].rims);
+    }
+    const int first=int(action.fronts.size());
+    const int capacity=map.Height()*(2*map.Width()-1)-RegionArea(map,valley);
+    auto& stats=art.surveys.emplace_back(FreeComposition::BandSurvey{false,0,capacity,capacity});
+    for (int i=0;i<faces;++i) {
+        const auto& rows=interiors[i];
+        auto& bank=banks[i];
+        const int area=RegionArea(map,rows);
+        int visible=0,overlap=0;
+        ContactPlanner::Spans common;
+        for (auto row:rows) {
+            int start=row.first;
+            for (int x=row.first;x<row.past;++x) {
+                const auto q=action.Map({x,row.y});
+                visible+=map.Contains(q);
+                if (Covers(interiors[bank.next],q)) { ++overlap; continue; }
+                if (start<x) common.push_back({row.y,start,x});
+                start=x+1;
+            }
+            if (start<row.past) common.push_back({row.y,start,row.past});
+        }
+        const auto site=RoomCentre(common,action.center,MinimumPlateauSection);
+        if (!site) throw std::runtime_error("no shared interior on raised valley bank");
+        stats.faces.push_back({*site,area,visible,overlap,bank.next,i});
+        stats.grouped+=area;
+        action.fronts.push_back({*site,*site,first+bank.next,0,bank.next==i ? count : 1,true,0,count});
+        regions.push_back({0,4,std::move(bank.rims)});
+    }
+    stats.selected=stats.spaced=stats.grouped;
+    return 4;
+}
+}
+
+int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int waterArea,
+    std::vector<RegionGuide>& regions,const ContactPlanner& contacts)
+{
+    if (regions.empty()) regions.push_back({0,0,{}});
+    if (!density) return 0;
+    PlateauRoom occupied;
+    auto shore=contacts.envelope ? contacts.envelope() : ContactPlanner::Spans{};
+    if (!divides.empty() && land==4) {
+        // Each cut exposes a lower face. Build the supporting regions
+        // bottom up, then register the inward walls from outside in.
+        auto& group=map.symmetry;
+        const int count=group.order;
+        const auto outside=MapRims(map);
+        for (int level=0;level<tiers;++level) {
+            const auto& cuts=divides[tiers-1-level];
+            auto shelf=CombineRegionRims(outside,cuts,RimOperation::Subtract);
+            if (shelf.size()!=outside.size()+cuts.size()) throw std::logic_error("joined narrow cuts");
+            const int size=RegionArea(map,MapInterior(map,shelf));
+            surveys.push_back({false,level,size,size,size,size,size});
+            regions.push_back({regions.size()-1,4,std::move(shelf)});
+        }
+        for (int tier=0;tier<tiers;++tier) {
+            const int first=int(group.fronts.size());
+            for (int i=0;i<count;++i) {
+                auto site=RoomCentre(MapInterior(map,{divides[tier][i]}),group.center,MinimumPlateauSection);
+                if (!site) throw std::runtime_error("missing narrow trough landing");
+                group.fronts.push_back({*site,*site,first+(i+1)%count,4*(tiers-tier-1),1,false,
+                    0,count,-1,tier ? first+i-count : -1});
+                const auto& head=strokes[tier*count+i].path.back();
+                group.fronts.back().goal={int(std::lround(head.x)),int(std::lround(head.y))};
+                group.fronts.back().approachRadius=head.r+CliffPortApproach;
+            }
+        }
+        return 4*tiers;
+    }
+    if (!valley.cuts.empty()) return PlanValleyRelief(*this,map,shore,contacts,regions);
+    if (upperBanks) return PlanUpperBanks(*this,map,shore,contacts,regions);
+    const bool upland=land==8 && density>25 && regions.size()==1;
+    if (upland && wet!=Islands && !pool.innerArea)
+        if (const int level=PlanUpland(*this,map,seed,density,shore,contacts,regions)) return level;
+    const bool belt=upland && contacts.coastalBelt;
+    // A bank inside a closed circuit has an independent relief budget.
+    // Measure its dry shoulder from the actual surveyed inner shore.
+    // Do not let the exterior noise field consume this island as one
+    // of its disconnected minor lobes.
+    std::vector<RegionSpan> island;
+    if (pool.innerArea) {
+        for (const auto& rim:OutlineRegionSpans(shore,true))
+            if (TwiceDirectedArea(rim.Edges())<0 && Covers(std::span(&rim,1),map.symmetry.center))
+                island=MapInterior(map,{rim});
+    }
+    const PlateauRoom banks(std::move(shore));
+    const PlateauRoom homes(belt ? contacts.lowApproaches : contacts.clearings);
+    int budget=DryPlateauLimits(map,density,seed,waterArea).target;
+    if (belt) budget=(map.Height()*(2*map.Width()-1)-waterArea)*(50+density/2)/100;
+    const std::size_t base=contacts.raisedIsland ? 1u : 0u;
+    for (std::size_t id=base+1;id<regions.size();++id) if (!regions[id].parent) {
+        const auto rows=MapInterior(map,regions[id].rims);
+        occupied.Reserve(rows);
+        budget-=RegionArea(map,rows);
+    }
+    if (contacts.waterCoverage) budget+=contacts.waterCoverage().base;
+    auto& action=map.symmetry;
+    // The coast itself already spends the first tier. Give its interior
+    // the same support and home clearance checks as any raised shelf.
+    std::vector<std::size_t> parents{base};
+    bool exteriorBase=false;
+    for (int tier=int(contacts.raisedIsland);tier<(belt ? 1 : tiers) && !parents.empty();++tier) {
+        std::vector<std::size_t> next;
+        int first=int(action.fronts.size());
+        std::vector<Contour> support;
+        for (auto parent:parents) if (parent) {
+            const auto& bottom=regions[parent].rims;
+            support.insert(support.end(),bottom.begin(),bottom.end());
+        }
+        const auto commonShelf=[&] {
+            if (tier || action.order%2 || !passages.empty() || regions.size()!=1) return false;
+            int cost=0;
+            for (int y=1;y<map.Extent();++y) {
+                const auto [lo,hi]=map.AxisRange(y);
+                for (int x=lo;x<=hi;++x) {
+                    const Point p{x,y};
+                    if (!OuterShelf(map,p)) continue;
+                    if (++cost>budget || homes.Contains(p) || banks.Contains(p) || occupied.Contains(p)) return false;
+                }
+            }
+            return cost>0;
+        };
+        const bool open=!belt && divides.empty() && (action.Exact() ?
+            (action.order!=4 || map.Width()==map.Height()) : exteriorBase || commonShelf());
+        const auto eligible=[&](Point p) {
+            return (open || map.FitsInteriorShelf(p,4*tier,4*(tier+1),MinimumPlateauSection)) &&
+                !homes.Contains(p) && !banks.Contains(p) && !occupied.Contains(p) &&
+                (tier || island.empty() || !Covers(island,p));
+        };
+        const int quota=tier ? int(RegionArea(map,MapInterior(map,support))*(.27+.003*density)) : budget;
+        if (quota<MinimumMainPlateauArea) break;
+        const auto salt=CoordinateHash(tier,0,seed);
+        Bands bands;
+        if (!divides.empty()) {
+            auto& stats=surveys.emplace_back(BandSurvey{false,tier,quota});
+            const auto& walls=divides[tier];
+            const int count=int(walls.size());
+            for (int i=0;i<count;++i) {
+                const int peer=(i+1)%count;
+                const auto rows=MapInterior(map,{walls[i]});
+                const int area=RegionArea(map,rows);
+                int overlap=0;
+                for (auto row:rows) for (int x=row.first;x<row.past;++x)
+                    overlap+=Covers(std::span(&walls[peer],1),action.Map({x,row.y}));
+                stats.faces.push_back({walls[i].Edges().front().high,area,area,overlap,peer,i});
+                stats.selected+=area;
+                bands.push_back({{walls[i]},peer});
+            }
+            stats.room=stats.spaced=stats.grouped=stats.selected;
+        } else if (belt) {
+            auto& stats=surveys.emplace_back(BandSurvey{false,tier,quota});
+            bands=NoiseRegion({0,0,map.Extent(),map.Extent()}).Bands(map,salt,stats,eligible,
+                [&](Point p){return Score(p,false);},nullptr);
+        } else bands=Boundaries(map,salt,quota,false,tier,eligible,tier ? &support : nullptr,open);
+        const int peak=int(bands.size());
+        if (!tier && !island.empty() && density>25) {
+            // One common summit needs space for a full family of ramps
+            // and an independent low landing at the foot of each one.
+            const int size=RegionArea(map,island);
+            // SurveyExtent has already set back this interior by one
+            // full bank apron, including the diagonal turns.
+            // The inner bank may itself be a starting district.
+            // Price the summit out of its free centre, including the
+            // dry strip each home needs between the cliff and water.
+            int target=std::min(quota/2,size/2);
+            for (const auto p:map.residences) if (Covers(island,p)) {
+                double room=std::hypot(p.x-action.center.x,p.y-action.center.y);
+                for (auto row:island) for (int x=row.first;x<row.past;++x)
+                    if (homes.Contains({x,row.y}))
+                        room=std::min(room,std::hypot(x-action.center.x,row.y-action.center.y));
+                target=std::min(target,int(std::numbers::pi*std::pow(std::max(0.,room-MinimumPlateauSection),2)));
+                break;
+            }
+            const int arc=MinimumPlateauSection+2*CliffPortApproach;
+            if (target>=std::max(MinimumMainPlateauArea,action.order*arc*CliffPortApproach)) {
+                // A summit shared by every sector needs comparable
+                // approaches. Average its radial perturbation over the
+                // orbit before spending the common dry shoulder.
+                const double mid=.5*action.sum;
+                const ReliefNoise ripple{std::max(17.,std::sqrt(target/std::numbers::pi)),salt};
+                const auto profile=[&](Point p) {
+                    double change=0.;
+                    for (int k=0;k<action.order;++k) {
+                        const auto q=action.Map(p,k);
+                        change+=ripple(q.x,q.y);
+                    }
+                    return std::hypot(p.x-mid,p.y-mid)-CliffPortApproach*change/action.order;
+                };
+                const int start=std::min(island.front().y,std::ranges::min(island,{},&RegionSpan::first).first);
+                const int end=std::max(island.back().y+1,std::ranges::max(island,{},&RegionSpan::past).past);
+                auto top=NoiseRegion({start,start,end,end}).Central(map,target,MinimumPlateauSection,salt,
+                    InteriorSide::Right,{},[&](Point p){return Covers(island,p) ? double(ShoreClearance) : 0.;},profile);
+                if (top.size()==1 && Covers(top,action.center)) {
+                    const auto rows=MapInterior(map,top);
+                    const int count=RegionArea(map,rows);
+                    int overlap=0;
+                    for (auto r:rows) for (int x=r.first;x<r.past;++x)
+                        overlap+=Covers(rows,action.Map({x,r.y}));
+                    auto& stats=surveys.back();
+                    stats.faces.push_back({action.center,count,count,overlap,int(stats.faces.size()),peak});
+                    stats.selected+=count;
+                    stats.grouped+=count;
+                    stats.spaced+=count;
+                    bands.push_back({std::move(top),peak});
+                }
+            }
+        }
+        if (!tier && shoreContact && contacts.coast && !bands.empty()) {
+            std::vector<Contour> inward;
+            if (belt) for (const auto& band:bands) for (const auto& rim:band.rims)
+                if (TwiceDirectedArea(rim.Edges())<0 && Covers(std::span(&rim,1),action.center))
+                    inward.push_back(rim);
+            contacts.coast(bands,shoreContact,[&](Point p) {
+                return map.FitsInteriorShelf(p,0,4) && !homes.Contains(p) && !occupied.Contains(p) &&
+                    PassageDistance(p,false)>0.;
+            },[&](Point p){
+                if (Covers(inward,p)) return 1.;
+                if (int(bands.size())>peak && Covers(bands.back().rims,action.center) &&
+                    std::hypot(p.x-action.center.x,p.y-action.center.y)<std::sqrt(pool.innerArea/std::numbers::pi)+ShoreClearance)
+                    return 1.;
+                // A slender wall has no broad noise shoulder outside
+                // its footprint. Measure the available bank reach from
+                // the surveyed axis, independently of water pressure.
+                if (!divides.empty()) {
+                    const auto f=Envelope(p.x,p.y,false,true);
+                    return f[Ridge]*scale+ShoreClearance+2*CliffPortApproach;
+                }
+                return Score(p,false);
+            });
+        }
+        if (open && !action.Exact() && !tier) {
+            // The common shelf may surround other independent pinnacles.
+            // Remove its invisible outside from the list of ordinary
+            // faces, retaining every inner island and its original peer.
+            const auto frame=std::ranges::find_if(bands,[&](const auto& band) {
+                return std::ranges::any_of(band.rims, [&](const auto& rim) {
+                    return TwiceDirectedArea(rim.Edges())>0 && ClipContourToMap(map,rim).empty();
+                });
+            });
+            if (frame==bands.end() || frame->next!=frame-bands.begin()) {
+                std::string why="missing raised perimeter";
+                for (auto& b:bands) for (auto& r:b.rims) why+=" area="+std::to_string(TwiceDirectedArea(r.Edges())/2)+
+                    " arcs="+std::to_string(ClipContourToMap(map,r).size());
+                for (const auto& face:surveys.back().faces) why+=" face="+std::to_string(face.area)+"/"+std::to_string(face.overlap);
+                throw std::runtime_error(why);
+            }
+            const int index=int(frame-bands.begin());
+            auto& rims=frame->rims;
+            for (const auto& rim:rims) if (TwiceDirectedArea(rim.Edges())<0) {
+                const auto at=RoomCentre(MapInterior(map,{rim}),action.center,1);
+                if (!at) throw std::runtime_error("empty common cut");
+                const int id=int(action.fronts.size());
+                action.fronts.push_back({*at,*at,id,0,action.order,false,0,action.order});
+            }
+            const auto frameId=regions.size();
+            regions.push_back({0,4,std::move(rims)});
+            bands.erase(frame);
+            for (auto& band:bands) if (band.next>index) --band.next;
+            first=int(action.fronts.size());
+            next.push_back(frameId);
+            frameOrder=std::gcd(action.order,map.Width()==map.Height() ? 4 : 2);
+            action.frameOrder=frameOrder;
+            exteriorBase=true;
+        }
+        for (int i=0;i<int(bands.size());++i) {
+            auto& band=bands[i];
+            auto rows=MapInterior(map,band.rims);
+            auto site=RoomCentre(rows,action.center,MinimumPlateauSection);
+            if (!site) throw std::runtime_error("unsupported ridge in free composition");
+            const auto parent=std::ranges::find_if(parents,[&](std::size_t id) {
+                return !id || Covers(regions[id].rims,*site);
+            });
+            if (parent==parents.end()) throw std::logic_error("upper shelf has no supporting face");
+            const int localOrder=exteriorBase && tier ? frameOrder : action.order;
+            int entrances=band.next==i ? localOrder : 0;
+            // Overlap after one turn only identifies the face. A clipped
+            // lobe may overlap itself without carrying a full circuit of
+            // landings. On a common summit, leave a wall and both port
+            // approaches between adjacent upper landings.
+            // The shared-landing reduction belongs to a closed circuit.
+            // Clipping against the frame produces directed open arcs
+            // whose ports still exchange in the full symmetry group.
+            const bool circuit=entrances && std::ranges::all_of(band.rims.front().Edges(),
+                [&](const auto& edge){return edge.InMap(map);});
+            if (circuit && action.Reflection() && tier>0) {
+                // A shared summit centred on the mirror can have room
+                // for only one approach across its transverse section.
+                // Keep that passage shared instead of pairing overlapping wings.
+                const int span=MinimumPlateauSection+2*CliffPortApproach;
+                double breadth=0.;
+                for (const auto e:band.rims.front().Edges()) {
+                    const auto d=e.high-action.Map(e.high);
+                    breadth=std::max(breadth,std::hypot(d.x,d.y));
+                }
+                if (breadth<2*span) entrances=1;
+            }
+            if (circuit && !action.Reflection() && (!action.Exact() || tier>0)) {
+                const auto& rim=band.rims.front();
+                int radius=map.Extent();
+                for (const auto& e:rim.Edges()) {
+                    const auto d=e.high-action.center;
+                    radius=std::min(radius,int(std::hypot(d.x,d.y)));
+                }
+                const int room=MinimumPlateauSection+2*CliffPortApproach;
+                for (;entrances>1;--entrances) {
+                    if (action.order%entrances) continue;
+                    // Keep the full port approach inside the rim.
+                    // A turn that does not preserve the native axes
+                    // needs a second wall on a common straight section.
+                    constexpr int inset=CliffPortApproach;
+                    const int span=room+(4%entrances ? MinimumPlateauSection : 0);
+                    if (2*(radius-inset)*std::sin(std::numbers::pi/entrances)<span) continue;
+                    int k=1;
+                    while (k<entrances && Covers(rows,action.Map(*site,k*action.order/entrances))) ++k;
+                    if (k==entrances) break;
+                }
+            }
+            // If a common outer rim runs beyond its rotated playable
+            // image, the native approaches cannot form that full orbit.
+            // Give neighbouring homes one shared gate on their bisector.
+            Point goal=*site;
+            if (!tier && entrances==action.order && !action.Exact() && entrances%2==0 &&
+                int(map.residences.size())==entrances && divides.empty() &&
+                std::ranges::any_of(band.rims,[](const auto& r){return TwiceDirectedArea(r.Edges())<0;})) {
+                const auto& outer=band.rims.front();
+                const bool clipped=std::ranges::any_of(outer.Edges(),[&](auto e){
+                    return !map.FitsInteriorShelf(action.Map(e.high),0,4,CliffPortApproach);
+                });
+                if (clipped) {
+                    const auto a=map.residences.front(),b=action.Map(a);
+                    goal={(a.x+b.x)/2,(a.y+b.y)/2};
+                    entrances/=2;
+                }
+            }
+            action.fronts.push_back({*site,goal,first+band.next,4*tier,entrances,true,0,
+                entrances ? (entrances==action.order ? 0 : entrances) : (localOrder==action.order ? 0 : localOrder)});
+            if (!divides.empty()) {
+                const auto& head=strokes[tier*action.order+i].path.back();
+                action.fronts.back().goal={int(std::lround(head.x)),int(std::lround(head.y))};
+                action.fronts.back().approachRadius=head.r+CliffPortApproach;
+            }
+            next.push_back(regions.size());
+            regions.push_back({*parent,4,std::move(band.rims)});
+        }
+        const int offset=int(next.size()-bands.size());
+        for (int i=0;i<int(bands.size());++i) {
+            for (const auto& rim:regions[next[i+offset]].rims) if (TwiceDirectedArea(rim.Edges())<0) {
+                const auto at=RoomCentre(MapInterior(map,{rim}),action.fronts[first+i].inside,1);
+                if (!at) continue;
+                // A shore around another hill is a shared landing, not a
+                // terminal hollow. The two hills have the same signed
+                // level. Identify the inner one by its enclosing circuit.
+                const auto hole=std::span(&rim,1);
+                // A shared bank divides the circuit into separate dry
+                // landings. They must have corresponding entrances.
+                const bool inhabited=std::ranges::any_of(map.residences,[&](Point p){return Covers(hole,p);});
+                bool through=inhabited || (contacts.shared && std::ranges::any_of(rim.Edges(),contacts.shared));
+                for (int j=0;j<int(bands.size());++j) if (j!=i && Covers(hole,action.fronts[first+j].inside)) {
+                    action.fronts[first+j].enclosing=first+i;
+                    through=true;
+                }
+                // A higher ring can surround a depression on its support.
+                // Its inner bank then leads down to the older depression.
+                // Neither bank is a terminal directly on its outer shelf.
+                // Both shores of an inhabited annulus use the same
+                // realizable entrance orbit (including paired sectors).
+                int period=inhabited ? action.AccessOrder(first+i) : action.order;
+                for (int j=0;j<first;++j) {
+                    auto& lower=action.fronts[j];
+                    if (lower.hill || lower.basin || lower.low+4!=4*tier || !Covers(hole,lower.inside)) continue;
+                    if (lower.terminalOf>=0) {
+                        lower.enclosing=lower.terminalOf;
+                        lower.terminalOf=-1;
+                    }
+                    if (!through) period=action.AccessOrder(first+i);
+                    through=true;
+                }
+                if (through) action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,period,
+                    false,0,period,-1,first+i});
+                else action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,1,false,0,1,first+i});
+            }
+        }
+        if (offset) next.resize(1); // Only the continuous frame carries the reduced upper orbit.
+        parents=std::move(next);
+    }
+    return (belt || contacts.raisedIsland) && regions.size()>1 ? 4 : 0;
 }
 
 std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::span<const RegionSpan> required,
@@ -1331,12 +2686,59 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
 }
 
 std::vector<Contour> PlanCentralRims(const MapDomain& map,int area,int margin,std::uint32_t seed,bool depression,
-    std::span<const Point> arms)
+    std::span<const Point> arms,const LandformPreference& bankDistance)
 {
     const int span=std::min(map.Extent(),std::max(12,int(std::ceil(3*std::sqrt(double(area))))));
     const int start=(map.symmetry.sum-span+1)/2;
     const NoiseRegion region({start,start,start+span,start+span});
-    return region.Central(map,area,margin,seed,depression ? InteriorSide::Left : InteriorSide::Right,arms);
+    return region.Central(map,area,margin,seed,depression ? InteriorSide::Left : InteriorSide::Right,arms,bankDistance);
+}
+
+std::vector<Contour> FreeComposition::PoolRims(const MapDomain& map,int area,std::uint32_t seed) const
+{
+    const double mid=.5*map.symmetry.sum;
+    const int outer=area+pool.innerArea;
+    const double radius=std::sqrt(outer/std::numbers::pi);
+    const ReliefNoise noise{radius,seed};
+    StudioRandom style(seed,"pool-outline");
+    const RimProfile outline(map.symmetry,style);
+    const double free=std::max(0.,pool.limit-radius-CliffPortApproach);
+    const double stretch=pool.paired || style()<.5 ? 0. : std::min({free/radius,1.6/outline.lobes,
+        pool.innerArea ? .24 : .46});
+    const auto distance=[&](Point p) {
+        const double x=p.x-mid,y=p.y-mid,r=std::hypot(x,y);
+        const double sector=2*std::numbers::pi/std::max(1,pool.sides);
+        const double delta=std::remainder(std::atan2(y,x)-pool.angle,sector);
+        const double normal=pool.paired ? 1.-std::min(free/radius,1./pool.sides)*std::cos(pool.sides*delta) :
+            pool.sides ? std::cos(delta) : 1.;
+        // Shared facets carry the large form. Close banks drift together,
+        // with finer local differences left to the common shore solver.
+        const double ripple=std::clamp(noise(p.x,p.y),-1.,1.);
+        return r*normal/(1.+stretch*outline(x,y))-std::min(r/radius,1.)*grain*CliffPortApproach*ripple;
+    };
+    const auto room=[&](Point p){return pool.limit-std::hypot(p.x-mid,p.y-mid);};
+    const int margin=int(std::ceil(pool.limit))+1;
+    const int low=int(mid)-margin,high=int(mid)+margin+1;
+    const NoiseRegion field({low,low,high,high});
+    // A wet circuit is crossed in the native directions. In the
+    // common profile draw the two banks towards each other at those
+    // stations and return the displaced water to the flanking bays.
+    const double gap=radius-std::sqrt(pool.innerArea/std::numbers::pi);
+    const double span=BridgeSpan::MaximumWoodRows-2*(BankApproach::Setback+CliffPortApproach)-1;
+    const double shift=pool.innerArea ? std::max(0.,(gap-span)*.5) : 0.;
+    const auto neck=[&](Point p) {
+        const double d=std::min(std::abs(p.x-mid),std::abs(p.y-mid));
+        return shift*std::max(0.,1.-d*d/(4.*ShoreClearance*ShoreClearance));
+    };
+    auto rims=field.Central(map,outer,ShoreClearance,seed,InteriorSide::Left,{},room,
+        [&](Point p){return distance(p)+neck(p);});
+    if (pool.innerArea) {
+        auto core=field.Central(map,pool.innerArea,ShoreClearance,seed,InteriorSide::Right,{},room,
+            [&](Point p){return distance(p)-neck(p);});
+        if (core.size()!=1) throw std::runtime_error("missing interior bank in closed water circuit");
+        rims.push_back(std::move(core.front()));
+    }
+    return rims;
 }
 
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed)
@@ -2161,13 +3563,7 @@ std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan
 std::vector<Contour> ExpandRegionRims(const MapDomain& map,const std::vector<Contour>& rims,int reach,bool square)
 {
     if (reach<0) throw std::invalid_argument("negative outline offset");
-    std::vector<RegionSpan> spans;
-    for (auto r : MapInterior(map,rims)) for (int y=-reach; y<=reach; ++y) {
-        const int delta=square ? reach : reach-std::abs(y);
-        spans.push_back({r.y+y,r.first-delta,r.past+delta});
-    }
-    ClipSpans(map,spans);
-    return OutlineRegionSpans(UnionRegionSpans(std::move(spans)),true);
+    return OffsetRims(map,rims,reach,[&](int dy) { return square ? reach : reach-std::abs(dy); });
 }
 
 std::vector<Contour> OrderRegionRims(std::vector<RimEdge> edges)

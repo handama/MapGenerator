@@ -1,5 +1,6 @@
 """Temperate density controls, unfilled planning, physical forks and published road graph."""
 import argparse
+import heapq
 from collections import Counter, defaultdict
 from itertools import combinations, groupby
 from math import gcd
@@ -8,18 +9,39 @@ from pathlib import Path
 from VerifyBoundaryFill import point, state
 from VerifyDryCliffs import require, run
 from VerifyOpenPathEnds import bindings
-from VerifyWater import map_cells, table
+from VerifyWater import map_cells, table, native_water_frames, published_walk_graph
 
 
 def check_relief_projection(directory):
     # Reconstruct cumulative tiers from parent links before road supports.
     tier = {0: 0}
     areas = [0, 0, 0]
-    for region in table(directory / 'relief-regions.tsv'):
+    regions = {int(r['region']):r for r in table(directory / 'relief-regions.tsv')}
+    for region in regions.values():
         lower = tier[int(region['parent'])]
         upper = tier[int(region['region'])] = lower + int(region['height-step']) // 4
         for i in range(min(lower, upper), max(lower, upper)):
             areas[i] += int(region['area']) * (1 if upper > lower else -1)
+    sections = directory / 'local-sections.tsv'
+    if sections.exists():
+        groups = defaultdict(list)
+        for station in table(sections):
+            groups[int(station['child'])].append(station)
+        if groups:
+            surface = state(directory / 'cliffs.state')
+        for child, stations in groups.items():
+            region = regions[child]
+            parent = int(region['parent'])
+            require(tier[parent] == 1 and all(
+                r['parent'] == region['parent'] and r['rise'] == region['height-step']
+                for r in stations), f'{directory}: local section lost supporting tier {child}')
+            # The landing can slide. Look for the receiving level within
+            # the surveyed head, never require a fixed centre cell.
+            head = max(stations, key=lambda r:float(r['radius']))
+            x, y, radius = int(head['x']), int(head['y']), float(head['radius'])
+            require(any(z == 4*tier[child] and not slope and (u-x)**2+(v-y)**2 <= radius**2
+                        for (u,v), (_,_,z,slope) in surface.items()),
+                    f'{directory}: missing level {4*tier[child]} around {(x,y)}')
     water = directory / 'planned-water.tsv'
     water_rows = table(water) if water.exists() else []
     land = len(state(directory / 'road-plan-unfilled.state')) - len(water_rows)
@@ -43,7 +65,7 @@ def check_dense_relief(directory):
     print(f'PASS {directory}: weighted relief {10 * weighted / land:.3f}%')
 
 
-def check(directory, highways, trails, *, network_only=False):
+def check(directory, highways, trails, *, network_only=False, terrain=None, paired=False):
     def rows(name):
         return table(directory / (name + '.tsv'))
 
@@ -107,22 +129,47 @@ def check(directory, highways, trails, *, network_only=False):
     require(bool(arms) == bool(trails), 'missing/unexpected trail')
     if trails:
         require(any(int(m['turns']) for m in arms), 'all trails are straight')
-        require(any(r['result'] == 'tee' for r in rows('trail-growth')), 'no planned fork')
-        require(any(n['kind'] == 'junction' and len(uses[k]) >= 2 for k, n in nodes.items()), 'unbound fork')
+        if paired:
+            # Low density can spend the whole budget on two-sided access.
+            # Every arm in this fixture must reach a real, distinct mouth.
+            mouths = [r for r in rows('confirmed-path-mouths') if r['kind']=='trail']
+            ends = {(r['node'], r['section']) for r in mouths}
+            require(len(ends)==len(mouths)==len(arms) and
+                    {r['section'] for r in mouths}=={k for k,r in sections.items() if r['kind']=='trail'},
+                    'unaccounted approach')
+            fixtures = {r['node'] for r in mouths}
+            require({nodes[k]['kind'] for k in fixtures}=={'bridge','ramp'}, 'missing bridge or ramp')
+            for k in fixtures:
+                pair = [r for r in mouths if r['node']==k]
+                require({r['port'] for r in pair}=={'0','1'} and len(pair)==len(uses[k])==2 and
+                        all(k in (sections[r['section']]['from'],sections[r['section']]['to']) for r in pair),
+                        f'unpaired approach to {k}')
+        else:
+            require(any(r['result'] == 'tee' for r in rows('trail-growth')), 'no planned fork')
+            require(any(n['kind'] == 'junction' and len(uses[k]) >= 2 for k, n in nodes.items()), 'unbound fork')
         require(all(float(m['length']) > 12 for m in arms if 'coverage' in m.values()), 'short dead arm')
     if not highways:
         require(len({r['network'] for r in rows('path-components')}) == 1, 'flat trails fragmented')
 
     # Decode the published YRM independently. Include its overlay when present.
-    _, decoded = map_cells(directory / 'map.yrm')
+    root = directory if (directory / 'map.yrm').is_file() else directory.parent
+    _, decoded = map_cells(root / 'map.yrm')
     records = [tuple(map(int, line.split())) for line in decoded.splitlines()[1:] if not line.startswith('#')]
     cells = {r[:2]: r[2:5] for r in records}
     from VerifyFinishing import final_surface
     surface = final_surface(directory, state(directory / 'roads.state'))
     require(cells == {p: c[:3] for p, c in surface.items()}, 'changed YRM surface')
-    require(Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('native-path')) ==
-            Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('readback-path')),
-            'physical path missing after export')
+    if (directory / 'hill-owners.tsv').exists() and terrain is not None:
+        # A graded straight can become several slope/flat rows. Compare the
+        # original and decoded footprints, physical ports and owned images
+        # against the native catalog and the grade-surface edit ledger.
+        from VerifyOrdinarySurface import verify_roads, Catalog
+        verify_roads(directory, Catalog(*terrain), state(directory / 'before-hills.state'),
+                     state(directory / 'hills.state'))
+    else:
+        require(Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('native-path')) ==
+                Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in rows('readback-path')),
+                'physical path missing after export')
     stamps = state(directory / 'path-stamps.state') if (directory / 'path-stamps.state').exists() else {}
     for kind in ('junctions', 'stops', 'ramps'):
         for r in optional('confirmed-path-' + kind):
@@ -141,10 +188,35 @@ def check(directory, highways, trails, *, network_only=False):
     # has to touch at least one of its confirmed footprint cells.
     grades = {point(r) for r in optional('confirmed-fixtures')
               if r['kind'] == 'ramp' and r['role'] == 'body'}
+    graph = None
+    def near_grade(start, limit):
+        # A wing of a ramp is not a crossing. If the geometric lower
+        # bound is inconclusive, measure the actual structural trip,
+        # including the grade and all three lanes of any usable deck.
+        nonlocal graph
+        if graph is None:
+            frames = native_water_frames(*terrain)[-1](with_paths=True)
+            graph = published_walk_graph(directory, frames, artifact=root/'map.yrm', structural=True)
+        _, steps = graph
+        require(steps(start), f'unwalkable stop at {start}')
+        queue = [(0, start)]
+        reached = {}
+        while queue:
+            cost, p = heapq.heappop(queue)
+            if p in reached:
+                continue
+            reached[p] = cost
+            for q in steps(p):
+                n = cost + abs(p[0]-q[0]) + abs(p[1]-q[1])
+                if q not in reached and n <= limit:
+                    heapq.heappush(queue, (n, q))
+        return reached
+
     for node, end in nodes.items():
         if end['kind'] != 'stop':
             continue
         x, y = point(end)
+        reachable = None
         own = {part['section'] for route in uses[node] for part in routes[route]}
         for section, points in owners.items():
             if section in own:
@@ -156,11 +228,16 @@ def check(directory, highways, trails, *, network_only=False):
                 if cells[x, y][2] != cells[u, v][2]:
                     distance = min((abs(x-a) + abs(y-b) + abs(u-a) + abs(v-b)
                                     for a, b in grades), default=float('inf'))
+                    if distance <= 15 and terrain is not None:
+                        if reachable is None:
+                            reachable = near_grade((x, y), 15)
+                        require(graph[1]((u, v)), f'unwalkable road at {(u, v)}')
+                        distance = reachable.get((u, v), float('inf'))
                 require(distance > 15, f'{directory}: short gap at {(x, y)} to {(u, v)} ({distance})')
     bindings(directory)
     if trails:
         check_runs(directory)
-    wood = check_wood(directory, records, trails)
+    wood = check_wood(directory, records, trails, terrain)
     print(f'PASS {directory}: {len(layouts)} highways, {len(arms)} trails, {len(wood)} wood bridges')
 
 
@@ -184,7 +261,7 @@ def check_runs(directory):
     return turns
 
 
-def check_wood(directory, records, trails):
+def check_wood(directory, records, trails, terrain=None):
     def rows(name):
         file = directory / (name + '.tsv')
         return table(file) if file.exists() else []
@@ -198,6 +275,8 @@ def check_wood(directory, records, trails):
         return accepted.get(tuple(b[k] for k in ('first-x','first-y','last-x','last-y')), {})
     def island_link(b):
         return crossing(b).get('island-link')=='1'
+    def extra_link(b):
+        return island_link(b) and crossing(b).get('required-bank')=='0'
     heads = Counter(r['node'] for r in rows('confirmed-heads'))
     supports = defaultdict(list)
     for pier in rows('bridge-piers'):
@@ -244,6 +323,7 @@ def check_wood(directory, records, trails):
     excluded = {(r['region'], x, int(r['y'])) for r in rows('wood-excluded-water')
                 for x in range(int(r['first']), int(r['past']))}
     mouths = Counter(r['node'] for r in rows('confirmed-path-mouths'))
+    grouped = set()
     for b in wood:
         site = accepted[tuple(b[k] for k in ('first-x', 'first-y', 'last-x', 'last-y'))]
         elevated = site['form'] == 'elevated'
@@ -260,8 +340,24 @@ def check_wood(directory, records, trails):
             allowed = (len(islands)>1 and water[b['water']]['kind']=='coast' and
                        (max(sources.values(),default=0)>1 if sources else not (directory/'island-links.tsv').exists()))
             inland = not islands and water[b['water']]['kind'] in ('lake','coast','river')
-            require((allowed or inland) and site.get('required-bank','1')=='1' and site['without']=='-1',
-                    f"nonessential or forbidden bank crossing {b['node']}")
+            if extra_link(b):
+                chosen = [r for r in rows('bank-costs') if int(r['group']) and
+                          all(r[k] == site[k] for k in ('x','y','x2','y2'))]
+                starts = rows('starting-areas')
+                require(allowed and len(islands)==2 and all(int(r['players']) for r in islands) and
+                        len(chosen)==1 and {chosen[0]['from'],chosen[0]['to']}=={'1','2'} and
+                        rows('symmetry')[0]['order']=='2' and starts and
+                        all(int(r['connectivity'])>80 for r in starts) and int(site['without'])>=0,
+                        f"unauthorized additional sea crossing {b['node']}")
+            elif inland and site['without']!='-1':
+                # The travel baseline includes the other members of a
+                # simultaneous group. Check necessity by cutting the group.
+                require(site['required-bank']=='1' and site['first-crossing']=='1',
+                        f"unexpected alternate island approach {b['node']}")
+                grouped.add(b['node'])
+            else:
+                require((allowed or inland) and site.get('required-bank','1')=='1' and site['without']=='-1',
+                        f"nonessential or forbidden bank crossing {b['node']}")
         elif not elevated or b['water'] != '0':
             region = water[b['water']]
             require(region['kind'] == 'river' or (region['centreline'] and excluded),
@@ -276,8 +372,43 @@ def check_wood(directory, records, trails):
                 int(site['without']) - int(site['with']) >= saving), 'insufficient wood saving')
         direct = (b['first-service'], b['last-service']).count('direct')
         require(mouths[b['node']] == direct and (trails or not direct), 'incorrect direct bank service')
+    if grouped:
+        require(terrain, 'native frames required for grouped island readback')
+        groups = defaultdict(set)
+        for r in rows('symmetry-bridges'):
+            if int(r['group']):
+                groups[r['group']].add(r['node'])
+        gates = {}
+        root = directory if (directory/'map.yrm').exists() else directory.parent
+        native = native_water_frames(*terrain)[-1](with_paths=True)
+        _, steps = published_walk_graph(directory, native, artifact=root/'map.yrm', passages=gates)
+        for group in groups.values():
+            if not group & grouped:
+                continue
+            require(len(group)>1 and group <= grouped and group <= gates.keys(), f'incomplete deck group {group}')
+            cuts = {edge for node in group for p,q in gates[node] for edge in ((p,q),(q,p))}
+            # Connected components of the published game without the group.
+            labels = {}
+            for start, _ in cuts:
+                if start in labels:
+                    continue
+                queue = [start]
+                labels[start] = start
+                for p in queue:
+                    for q in steps(p):
+                        if q not in labels and (p,q) not in cuts:
+                            labels[q] = start
+                            queue.append(q)
+            banks = {labels[p] for p,q in cuts}
+            require(len(banks)==2 and all(labels[p]!=labels[q] and q in steps(p) for p,q in cuts),
+                    f'group {group} does not independently link two banks')
+            grouped -= group
+            print(f'PASS {directory}: {len(group)} independent bridges across two banks')
+        require(not grouped, f'missing symmetry group for {grouped}')
     for a, b in combinations(wood, 2):
-        if island_link(a) or island_link(b) or a['water'] != b['water'] or a['water'] == '0':
+        if a['water'] != b['water'] or a['water'] == '0':
+            continue
+        if (island_link(a) or island_link(b)) and not (extra_link(a) or extra_link(b)):
             continue
         x, y, u, v = (int(a[k]) for k in ('first-x', 'first-y', 'last-x', 'last-y'))
         X, Y, U, V = (int(b[k]) for k in ('first-x', 'first-y', 'last-x', 'last-y'))
@@ -347,6 +478,8 @@ def main():
     for field in ('cli', 'ini', 'tiles', 'out'):
         parser.add_argument('--' + field, required=True, type=Path)
     parser.add_argument('--terrain', nargs=3, action='append', metavar=('DIR', 'HIGHWAYS', 'TRAILS'))
+    parser.add_argument('--approaches', nargs=3, action='append', metavar=('DIR', 'HIGHWAYS', 'TRAILS'),
+                        help='Require paired trail arms on both ramps and bridges instead of a fork fixture')
     parser.add_argument('--dense', type=Path, action='append', help='density 100 planning snapshot')
     parser.add_argument('--samples', type=Path)
     parser.add_argument('--pinch', nargs=2, type=Path, metavar=('BEFORE', 'AFTER'))
@@ -366,7 +499,9 @@ def main():
         require(result.returncode == 0, f'{directory}: {result.stdout}')
         check(directory, h, t, network_only=stop)
     for directory, h, t in args.terrain or ():
-        check(Path(directory), int(h), int(t))
+        check(Path(directory), int(h), int(t), terrain=(args.ini, args.tiles))
+    for directory, h, t in args.approaches or ():
+        check(Path(directory), int(h), int(t), terrain=(args.ini, args.tiles), paired=True)
     for directory in args.dense or ():
         check_dense_relief(directory)
     if args.samples:

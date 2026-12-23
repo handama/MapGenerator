@@ -8,7 +8,7 @@ from pathlib import Path
 from fractions import Fraction
 import sys
 
-from VerifyDryCliffs import require, footprint, theater_tiles
+from VerifyDryCliffs import inside_local_size, local_bounds, require, footprint, theater_tiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools"))
 from CheckTerrain import map_cells
@@ -146,7 +146,27 @@ def final_surface(d, structural=None):
     require(art == state(d, "cover") == state(d, "nature"), "unaccounted final cover edits")
     if not (d/"finished.state").exists():
         return art  # frozen pre-finish snapshots
-    require(art == state(d,"bridge-condition"), "wear changed the tile plane")
+    worn = state(d, "bridge-condition")
+    gaps = {r['node']:r for r in rows(d, 'bridge-damage') if r['condition']=='exit-break'}
+    for pier in rows(d, 'bridge-piers'):
+        gap = gaps.get(pier['node'])
+        if not gap:
+            continue
+        x, y = point(pier)
+        a, b, u, v = (int(gap[k]) for k in ('first-x','first-y','last-x','last-y'))
+        if not (a<=x<=u and b<=y<=v):
+            continue
+        old, new = art[x,y][0], worn[x,y][0]
+        require(new-old in (3,4), f'missing native wreck at {(x,y)}')
+        floor = int(pier['level'])-4
+        for i in range(2):
+            for lane in range(-2,3):
+                p = (x+i,y+lane) if a!=u else (x+lane,y+i)
+                sub = 2*(lane+2)+i if a!=u else 5*i+lane+2
+                raised = i==0 and abs(lane)<=1
+                require(art[p]==(old,sub,floor+4*raised,0), f'wrong intact mount at {p}')
+                art[p] = new,sub,floor+(4 if new-old==3 else 1)*raised,0
+    require(art == worn, "unaccounted wear on the tile plane")
     occupied = set()
     for r in rows(d,"lat"):
         p = point(r)
@@ -209,7 +229,7 @@ def damage_contract(d):
             require(high and paved and span["kind"]=="highway" and steps>=1 and
                     (b if exit_side else a)==limit and distance(bank,tip)>=5 and
                     distance(bank,tip)+steps==distance(a,b) and
-                    all(distance(bank,p)+2<=distance(bank,tip) for p in piers[node]),
+                    all(distance(p,tip)>=2 for p in piers[node]),
                     f"invalid exit tail or detached pier at {tip}")
         if broken:
             require(node not in cuts, f"multiple gaps on {node}")
@@ -226,6 +246,9 @@ def damage_contract(d):
             part = art[0 if not i and exit_side!=0 else 2 if i==steps and exit_side!=1 else 1]
             for lane in (0,) if high else (-1,0,1):
                 p = (x+i,y+lane) if along_x else (x+lane,y+i)
+                if exit_side is not None and p in piers[node]:
+                    require(part<0, f"tip on support at {p}")
+                    continue
                 require(p not in expected, f"repeated wear frame at {p}")
                 if high:
                     tile = (24 if paved else 237) + int(not along_x)
@@ -356,16 +379,23 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
             require(p not in structures, f"duplicate structure at {p}")
             structures[p] = name[1]
     access,unique = [],defaultdict(int)
-    offshore = 0
+    common = set()
+    offshore = {}
+    records = rows(d, "offshore-technology")
+    maritime = {point(r):r for r in records}
+    require(len(maritime)==len(records), "duplicate offshore award")
     for r in rows(d,"technology"):
         x,y = p = point(r)
         t,mask = r["type"],int(r["players"])
         w,h,score = types[t]
         require(structures.pop(p,None)==t and tuple(int(r[k]) for k in ("width","height","score"))==(w,h,score),
                 f"incorrect YRM foundation {t} at {p}")
-        if t in ("CAMACH","CATHOSP","CAAIRP","CASLAB"):
-            require(not unique[t]&mask, f"repeated exclusive type {t}")
-            unique[t] |= mask
+        if t not in ("CAOILD","CAPOWR"):
+            require(not unique[t]&(mask or 1), f"repeated exclusive type {t}")
+            unique[t] |= mask or 1
+            if not int(r.get("island",0)) and mask.bit_count()>1:
+                require(t not in common, f"repeated public building {t}")
+                common.add(t)
         for i in range(w):
             for j in range(h):
                 q=x+i,y+j
@@ -379,19 +409,26 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
         if island:
             from VerifyLakeIslands import interior
             from VerifyWater import contours
-            closed, _, rim = contours(d/"island-rims.txt")[island-1]
+            if not offshore:
+                from SymmetricEconomy import shared_axis
+                rims = contours(d/"island-rims.txt")
+                bases = rows(d,"starting-areas")
+                symmetry = rows(d, "symmetry") if len(bases)>1 else []
+            require(1<=island<=len(rims), f"missing island {island} for technology at {p}")
+            closed, _, rim = rims[island-1]
             land = interior(rim)
             footprint = {(x+i,y+j) for i in range(w) for j in range(h)}
-            offshore += 1
-            bases = rows(d,"starting-areas")
-            require(offshore==1 and closed and (footprint|{door}) <= land and
+            require(island not in offshore and closed and (footprint|{door}) <= land and
                     not any(point(b) in land for b in bases), f"invalid offshore technology at {p}")
+            offshore[island] = r
             if (d/"offshore-technology.tsv").exists():
-                obj, = rows(d,"offshore-technology")
+                require(p in maritime, f"missing offshore award at {p}")
+                obj = maritime.pop(p)
                 a,b = x+(w-1)*.5,y+(h-1)*.5
                 dist = [math.hypot(a-u,b-v) for u,v in map(point,bases)]
                 closest = min(dist,default=0)
-                owners = [k for k,z in enumerate(dist) if z-closest<=min(8,.30*closest)]
+                fixed = symmetry and shared_axis(r, symmetry[0])
+                owners = [k for k,z in enumerate(dist) if fixed or z-closest<=min(8,.30*closest)]
                 spread = max((dist[k]-closest for k in owners),default=0)
                 require(point(obj)==p and int(obj["island"])==island and
                         int(obj["players"])==mask==sum(1<<i for i in owners) and
@@ -402,6 +439,33 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
                 require(not mask, f"unexpected offshore owners {p}")
         else:
             access.append((mask,t,{door},score))
+    require(not maritime, "unmatched offshore award")
+    if offshore:
+        if not symmetry or any(shared_axis(r, symmetry[0]) for r in offshore.values()):
+            require(len(offshore)==1, "multiple independent offshore awards")
+        else:
+            # An orbit is one grant. All native foundations, actual island
+            # identities and rotated sets of contenders must agree.
+            from SymmetricEconomy import building_center, image
+            meta, = symmetry
+            order, n = int(meta['order']), len(bases)
+            require(order>0 and n%order==0, "invalid offshore team formation")
+            members = n//order
+            first = next((r for r in offshore.values() if int(r['players'])&((1<<members)-1)), None)
+            require(first is not None, "offshore grant lacks a representative")
+            levels = {(rims[i-1][1],actual[point(r)][2]) for i,r in offshore.items()}
+            require(len(levels)==1, "unequal offshore water or foundation levels")
+            tolerance = 1e-6 if 4%order==0 else .500001
+            matched = set()
+            for k in range(order):
+                x,y = image(building_center(first),meta['transform'],int(meta['center2x']),order,k)
+                owner, shift = int(first['players']), k*members
+                mask = ((owner<<shift)|(owner>>(n-shift)))&((1<<n)-1)
+                peers = [r for r in offshore.values() if r['type']==first['type'] and int(r['players'])==mask
+                         and max(abs(x-building_center(r)[0]),abs(y-building_center(r)[1]))<=tolerance]
+                require(len(peers)==1, f"missing offshore counterpart at {(x,y)}")
+                matched.add(int(peers[0]['island']))
+            require(matched==offshore.keys(), "incomplete offshore technology orbit")
     require(not structures, "unexpected buildings in YRM")
     return access
 
@@ -434,51 +498,152 @@ def check_technology_budget(d, bases, scores):
         require(0 <= lots <= alternatives <= sites and bool(lots)==bool(alternatives),
                 f"invalid private technology options for player {a}")
         awards = [int(t["players"]) for t in tech if int(t["players"]) & (1<<a)]
+        private = sum(not int(t["island"]) and int(t["players"])==1<<a for t in tech)
         status = ("allocated" if awards else "no-foundation" if not sites
                   else "no-independent-lot" if not lots else "no-common-score")
         require(int(r["player"])==a and r["team"]==bases[a]["team"] and
                 int(r["awards"])==len(awards) and int(r["score-840"])==scores[a] and
-                r["status"]==status and awards.count(1<<a)<=lots,
+                r["status"]==status and private<=lots,
                 f"published technology disagrees with budget for player {a}")
 
 
-def public_shores(d, field, cells, order, price):
-    """Partition one public award by its actual shore lots, not geometric quadrants."""
-    banks = rows(d, 'public-gem-banks')
+def public_lots(d, field, cells, order, price):
+    """Check every separate part of a common award on its own terrain."""
+    coast = rows(d, 'public-gem-banks')
+    upland = rows(d, 'public-gem-shelves')
+    require(not (coast and upland), 'two different ledgers for one common award')
+    banks = coast or upland
     if not banks:
         return []
     require(len(banks) == order and all(b['field'] == str(field) and int(b['turn']) == k
-            for k, b in enumerate(banks)), 'incomplete shared-shore group')
+            for k, b in enumerate(banks)), 'incomplete public group')
     require(order > 1 and len({b['level'] for b in banks}) == len({b['value'] for b in banks}) == 1
-            and int(banks[0]['value'])*order == price, 'unbalanced shore prizes')
+            and int(banks[0]['value'])*order == price, 'unbalanced public prizes')
     wet = {point(r): (r['region'], r['level']) for r in rows(d, 'paved-water')}
-    info, = rows(d, 'public-gems')
-    centre = tuple(int(info[k])//2 for k in ('center2x', 'center2y'))
-    require(centre in wet and wet[centre][1] == banks[0]['level'], 'shore award without its lake')
+    if coast:
+        host = public_lake(d, wet)
+        require(host[1] == banks[0]['level'], 'shore award without its lake')
     frames = {point(r): int(r['frame']) for r in rows(d, 'minerals') if r['field'] == str(field)}
     assigned, lots = set(), []
     for b in banks:
         at, radius = point(b), float(b['radius'])
-        group = {p for p in cells if math.dist(p, at) <= radius + 1e-4}
+        group = {p for p in cells if math.dist(p, at) <= radius + 1e-4 and
+                 (not coast or all(math.dist(p,at)<math.dist(p,point(peer)) for peer in banks if peer!=b))}
         require(at in group and len(group) == int(b['cells']) and group.isdisjoint(assigned)
-                and not group.intersection(wet), f'overlapping or misplaced public shore {at}')
+                and not group.intersection(wet), f'overlapping or misplaced public lot {at}')
         require(50*sum(frames[p] for p in group) == int(b['value']), f'wrong public value at {at}')
-        require(any(host == wet[centre] and math.dist(at, p) <= math.ceil(radius)+1
-                    for p, host in wet.items()), f'lot at {at} is not on the common lake')
+        if coast:
+            require(any(body == host and math.dist(at, p) <= math.ceil(radius)+1
+                        for p, body in wet.items()), f'lot at {at} is not on the common lake')
         assigned.update(group)
         lots.append(group)
-    require(assigned == set(cells), 'incomplete shore coverage')
+    require(assigned == set(cells), 'incomplete public coverage')
     return lots
 
 
-def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=False):
+def public_lake(d, wet):
+    info, = rows(d, 'public-gems')
+    centre = tuple(int(info[k])//2 for k in ('center2x', 'center2y'))
+    host = wet.get(centre)
+    if host is None:
+        # A dry pivot must be a recorded lake island. Independently
+        # recover its actual perimeter before accepting the host ID.
+        from VerifyLakeIslands import interior, region
+        from VerifyWater import contours, neighbors
+        islands = rows(d, 'lake-islands')
+        require(islands and (d/'island-rims.txt').exists(), 'shore award without its lake')
+        rims = contours(d/'island-rims.txt')
+        matches = []
+        for r in islands:
+            closed, level, edges = rims[int(r['island'])-1]
+            if closed and level == int(r['level']) and centre in interior(edges):
+                matches.append((r['host'], r['level']))
+        dry = state(d, 'cliffs').keys() - wet.keys()
+        require(len(matches) == 1 and centre in dry, 'shore award without a unique lake island')
+        host, = matches
+        land = region(centre, dry)
+        perimeter = {peer for p in land for peer in neighbors(p) if peer not in land}
+        require(perimeter and all(wet.get(p) == host for p in perimeter),
+                'common island does not belong to the surrounding lake')
+    return host
+
+
+def verify_mineral_shelves(d, frames, artifact, bases):
+    """Rebuild the flat components before pillars and buildings block them."""
+    from VerifyLakeIslands import interior
+    from VerifyWater import contours, neighbors, published_walk_graph
+    flat, _ = published_walk_graph(d, frames, artifact=artifact, structural=True)
+    starts = set(map(point, bases))
+    bottom = min(flat.values()) if starts else 0
+    excluded = set(map(point, rows(d, "paved-water")))
+    if (d/"island-rims.txt").is_file():
+        for _, _, rim in contours(d/"island-rims.txt").values():
+            island = interior(rim)
+            if island.isdisjoint(starts):
+                excluded.update(island)
+    ground = state(d, "economy")
+    remaining = {p for p,z in flat.items() if z>=bottom+4 and p not in excluded and ground[p][2]==z}
+    deposits = {point(r):int(r["field"]) for r in rows(d,"minerals") if r["kind"]!="pillar"}
+    for field in rows(d, "public-gems"):
+        if field.get("shape") != "terraces":
+            continue
+        tiers = defaultdict(set)
+        for p, index in deposits.items():
+            if index != int(field["field"]):
+                continue
+            require(p in remaining, f"terrace grant outside a walkable highland at {p}")
+            tiers[flat[p]].add((2*p[0]>=int(field["center2x"]), 2*p[1]>=int(field["center2y"])))
+        require(len(tiers)>=2 and all(len({q[k] for q in sectors})==2
+                                      for sectors in tiers.values() for k in (0,1)),
+                f"missing or one-sided terrace grant {tiers}")
+    shared = {point(r): r for r in rows(d, 'public-gem-shelves')}
+    pending = set(shared)
+    expected = {}
+    while remaining:
+        component = [remaining.pop()]
+        for p in component:
+            for q in neighbors(p) & remaining:
+                if flat[q]==flat[p]:
+                    remaining.remove(q)
+                    component.append(q)
+        if len(component)<96:  # MinimumMainPlateauArea
+            continue
+        at = min(component, key=lambda p:(p[1],p[0]))
+        first = min((deposits[p] for p in component if p in deposits), default=-1)
+        sites = pending.intersection(component)
+        if sites:
+            require(len(sites) == 1 and starts.isdisjoint(component), f'not a distinct neutral shelf at {at}')
+            site, = sites
+            lot = shared[site]
+            cells = {p for p in component if p in deposits}
+            require(int(lot['level']) == flat[at] and len(cells) == int(lot['cells']) and
+                    all(deposits[p] == int(lot['field']) and math.dist(p, site) <= float(lot['radius'])+1e-4
+                        for p in cells), f'public lot crosses a cliff or another grant at {site}')
+            pending.remove(site)
+        expected[at] = flat[at],len(component),int(not starts.isdisjoint(component)),first
+    require(not pending, f'public lot missing a major plateau at {sorted(pending)}')
+    for r in rows(d,"mineral-shelves"):
+        p = point(r)
+        recorded = tuple(int(r[k]) for k in ("level","area","settled","field"))
+        require(expected.pop(p,None)==recorded and 0<=int(r["eligible-cells"])<=recorded[1],
+                f"incorrect mineral shelf or deposit at {p}")
+    require(not expected, f"unreported mineral shelves at {sorted(expected)[:3]}")
+
+
+def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, joined=False):
     """Use exported frames and actual damage. No generator route is an input."""
     from VerifyWater import native_water_frames, published_walk_graph
     import heapq
     from functools import lru_cache
+    shelves = (d/"mineral-shelves.tsv").is_file()
+    if not bases and not shelves:
+        return
+    frames = native_water_frames(ini,tiles)[-1](with_paths=True)
+    if shelves:
+        verify_mineral_shelves(d,frames,artifact,bases)
     if not bases:
         return
-    flat, edges = published_walk_graph(d, native_water_frames(ini,tiles)[-1](with_paths=True), artifact=artifact)
+    flat, edges = published_walk_graph(d, frames, artifact=artifact)
     adjacent = lru_cache(None)(edges)
     def travel(start):
         require(start in flat, f"unwalkable start at {start}")
@@ -514,7 +679,7 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
                 f"wrong award for field {f}")
         if category=="public":
             require(n>1 and not mask and not int(r["island"]) and not int(records[f]["home"])
-                    and records[f]["kind"]=="gems" and len(locations[f])>=4, "invalid public deposit")
+                    and len(locations[f])>=4, "invalid public deposit")
             planned.append(((1<<n)-1, "public", locations[f], value))
             continue
         if category=="offshore":
@@ -542,21 +707,39 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
                         for b in range(n) if not (1<<b)&mask), f"closer nonowner of shared field {f}")
         planned.append((mask,records[f]["kind"],locations[f],value))
     bonus = [r for r in claims if r['award']=='public']
+    if (d/'mineral-map.tsv').exists():
+        physical, = rows(d, 'mineral-map')
+        # One price per decoded field, independent of the number of claimants.
+        raw = sum(prices.values())
+        home = sum(homes)
+        public = sum(prices[r['field']] for r in bonus)
+        offshore = sum(prices[r['field']] for r in claims if r['award']=='offshore')
+        require(raw-home == sum(wild)+public+offshore and 3*home <= 5*(raw-home) <= 10*home,
+                f'physical home {home}, outside {raw-home} (including {public} public, {offshore} offshore)')
+        require(tuple(map(int, physical.values())) ==
+                (n, home, sum(wild), public, offshore, raw-home, (3*home+4)//5, 2*home),
+                f'physical ledger disagrees with YRM {physical}')
     if bonus:
         check = rows(d,'public-gems')
-        require(len(bonus)==len(check)==1 and int(check[0]['value'])==prices[bonus[0]['field']]
-                and int(check[0]['home-value'])==max(homes)>0 and int(check[0]['value'])>=max(homes),
-                f"public gems below home endowment {check}, homes {homes}")
-    if rows(d, 'public-gem-banks'):
+        require(all(locations[bonus[0]['field']] <= route.keys() for route in distances),
+                "unreachable part of the public deposit")
+        value = prices[bonus[0]['field']]
+        rich = sum(50*int(r['frame']) for r in rows(d,'minerals')
+                   if r['field']==bonus[0]['field'] and r['kind']=='gems')
+        exterior = sum(prices.values())-sum(homes)
+        require(len(bonus)==len(check)==1 and int(check[0]['value'])==value
+                and int(check[0]['home-value'])==max(homes)>0 and 10*value>=exterior and 2*rich>=value,
+                f"public value {value}, gems {rich}, outside {exterior}")
+    if rows(d, 'public-gem-banks') or rows(d, 'public-gem-shelves'):
         meta, = rows(d, 'symmetry')
         order = int(meta['order'])
         f = bonus[0]['field']
-        lots = public_shores(d, f, locations[f], order, prices[f])
+        lots = public_lots(d, f, locations[f], order, prices[f])
         for k, group in enumerate(lots):
             eta = [min(distances[i].get(p, sys.maxsize) for p in group
                        for i in range(t*n//order, (t+1)*n//order)) for t in range(order)]
             require(max(eta) < sys.maxsize and abs(eta[k] - eta[(k+1) % order]) <= 8,
-                    f"YRM shore approaches {k} at {min(group)}, team costs {eta}")
+                    f"YRM public approaches {k} at {min(group)}, team costs {eta}")
     assigned = 0
     for mask, entries in sharing.items():
         require(not assigned & mask and len(entries)==mask.bit_count() and
@@ -565,9 +748,19 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
         assigned |= mask
     teams = [int(b["team"]) or -i-1 for i,b in enumerate(bases)]
     counts = dict.fromkeys(teams,0)
-    for r in rows(d,"technology"):
-        if not int(r["island"]):
-            continue
+    maritime = [t for t in rows(d,"technology") if int(t["island"])]
+    if maritime:
+        from VerifyLakeIslands import interior
+        from VerifyWater import contours
+        rims = contours(d/"island-rims.txt")
+    for r in maritime:
+        door = int(r["entry-x"]),int(r["entry-y"])
+        require(door in flat and all(door not in path for path in distances),
+                f"offshore technology has a blocked or land-reachable door at {door}")
+        island = int(r["island"])
+        land = interior(rims[island-1][2])
+        require(not any(flat[p]==actual[p][2] and any(p in path for path in distances)
+                        for p in land & flat.keys()), f"land access to offshore technology island {island}")
         mask = int(r["players"])
         interested = [a for a in range(n) if mask&(1<<a)]
         for team in {teams[a] for a in interested}:
@@ -582,11 +775,17 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
         credited = set()
         for a in range(n):
             if (1<<a)&mask:
-                require(teams[a] not in credited, f"same team charged twice for {t} at {points}")
+                require(mask==(1<<n)-1 or teams[a] not in credited, f"same team charged twice for {t} at {points}")
+                if teams[a] not in credited:
+                    counts[teams[a]] += 1
                 credited.add(teams[a])
-                counts[teams[a]] += 1
                 scores[a] += value*840//mask.bit_count()
     require(len(set(counts.values()))<=1, f"unequal team quotas {counts}")
+    for mask,kind,points,_ in planned:
+        for a in range(n):
+            if mask & (1<<a):
+                unreachable = points.difference(distances[a])
+                require(not unreachable, f"unreachable {kind} for player {a} at {min(unreachable, default=None)}")
     measurements = iter(rows(d,"economy-access"))
     for mask,t,points,value in planned+facilities:
         for a in range(n):
@@ -600,12 +799,48 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, joined=Fal
     check_technology_budget(d, bases, scores)
     totals = rows(d,"resource-totals")
     require(len(totals)==n, "missing player totals")
-    minimum = 2 if n<=4 else 1
+    budget = rows(d,"mineral-budget") if (d/"mineral-budget.tsv").exists() else []
+    if any(homes):
+        require(len(budget)==1, "missing mineral budget")
+        target = {k:int(v) for k,v in budget[0].items()}
+        require(target["min"]*10==9*target["nominal"] and target["max"]*10==11*target["nominal"]
+                and target["min"]<=target["home-target"]<=target["max"]
+                and 0<target["home"]<=target["home-target"]
+                and (target["home"]>=target["min"] or target["plot-capacity"]<target["min"])
+                and target["home"]==homes[0] and target["wild"]==wild[0]
+                and target["wild-min"]==(3*homes[0]+4)//5
+                and target["wild-min"]<=target["wild"]<=target["wild-target"]<=2*homes[0]
+                and 60<=target["percent"]<=200, "mineral budget disagrees with decoded deposits")
     for a,r in enumerate(totals):
         require((homes[a],wild[a],plots[a],scores[a])==tuple(int(r[k]) for k in ("base","wild","fields","tech-score-840"))
                 and homes[a]==homes[0] and wild[a]==wild[0] and scores[a]==scores[0]
-                and plots[a]<=4 and minimum*homes[a]<=wild[a]<=(minimum+2)*homes[a],
+                and plots[a]<=4 and 3*homes[a]<=5*wild[a]<=10*homes[a],
                 f"imbalanced player {a} in YRM")
+
+
+def verify_home_offers(d, prices):
+    """A chosen opening lot must survive assignment and final overlay smoothing."""
+    if not (d / "mineral-offers.tsv").is_file():
+        return  # Frozen layouts that predate the price book.
+    offers = [r for r in rows(d, "mineral-offers") if int(r["home"]) and int(r["price"])]
+    lots = defaultdict(list)
+    for cell in rows(d, "minerals"):
+        if int(cell["home"]):
+            lots[cell["field"]].append(cell)
+    require(len(lots) == len(offers) and set(lots) == {r["field"] for r in offers},
+            "missing or duplicate opening lot in mineral offers")
+    contacts = {r["field"]:int(r["added"])-int(r["removed"])
+                for r in rows(d,"mineral-contacts") if int(r["joined"])}
+    for r in offers:
+        field = r["field"]
+        cells = lots[field]
+        pillars = sum(c["kind"] == "pillar" for c in cells)
+        material = "gems" if int(r["gems"]) else "ore"
+        require(prices[field] == int(r["price"]) <= int(r["ceiling"])
+                and pillars == int(r["pillars"]) and
+                len(cells) - pillars == int(r["deposits"])+contacts.get(field,0)
+                and all(int(c["players"]) == 1 << int(r["player"]) and c["kind"] in (material, "pillar")
+                        for c in cells), f"opening lot {field} at {point(r)} differs from its quote")
 
 
 def verify(d, ini, tiles, artifact, *, joined=False):
@@ -718,8 +953,12 @@ def verify(d, ini, tiles, artifact, *, joined=False):
     for p in pillars:
         require(all(102 <= overlays.get((p[0]+dx,p[1]+dy),(-1,))[0] <= 121
                     for dx in (-1,0,1) for dy in (-1,0,1) if dx or dy), f"invalid pillar at {p}")
+    bounds = local_bounds(artifact.parent)
     prices = Counter()
     for r in rows(d,"minerals"):
+        pos = point(r)
+        require(pos not in hidden and inside_local_size(pos,actual[pos][2],0,bounds),
+                f"mineral or pillar behind a cliff or outside LocalSize at {pos}")
         if r["kind"]=="pillar":
             continue
         p=point(r)
@@ -729,8 +968,16 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         require(overlays[p][1]==frame,f"wrong smoothing at {p}")
         prices[r["field"]] += frame*(50 if r["kind"]=="gems" else 25)
     require(all(int(r["value"]) == prices[r["field"]] for r in rows(d,"minerals")), "field values do not match YRM")
+    if (d/"mineral-mix.tsv").exists():
+        gold = sum(25*data for tile,data in overlays.values() if 102<=tile<=121)
+        gems = sum(50*data for tile,data in overlays.values() if 27<=tile<=38)
+        mix, = rows(d,"mineral-mix")
+        require(gold+gems==sum(prices.values()) and 4*gems<=7*gold and
+                (gold,gems,7*gold//4)==tuple(int(mix[k]) for k in ("gold","gems","gem-limit")),
+                f"YRM gem/gold ratio or physical totals disagree {gems}/{gold}")
+    verify_home_offers(d, prices)
     require(all(int(r["steps"])>=0 for r in rows(d,"economy-access")), "inaccessible resource or tech")
-    verify_access(d,ini,tiles,artifact,bases,facilities,prices,joined)
+    verify_access(d,ini,tiles,artifact,bases,facilities,prices,actual,joined)
     print(f"PASS {d} {len(bases)} players, {len(prices)} fields, {len(pillars)} pillars, {len(trees)} trees, {len(touched)} decorative frames, "
           f"{road_plots['trail']} trail and {road_plots['highway']} highway cells in starting plots")
 

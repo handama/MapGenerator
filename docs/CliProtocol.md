@@ -48,7 +48,7 @@ MapGeneratorCli [options]
 | `--wetness <0…100>` | relative frequency and mean area of dark grass and drier surface patches | `50` |
 | `--terrain-wave <0…100>` | Integer cliff and shoreline variation. The midpoint reproduces the former default (`100`). Low values favor broad, quiet reaches. High values deepen selected bays and cliff shoulders during footprint planning. The high contour detail response above `50` is 30% stronger than in the previous version. Above `50`, sections of the same native contour can use the former full-wave guide, with more seeded sections offered at higher values. Those sections keep their original end ports and have to pass the usual terrain checks. Nominal native fitting gain is 0.30–1.00 for cliffs and 0.50–1.00 for water margins, reaching full gain at `50`. Sustained straight and circular fits become repair candidates from 54, 40 and 12 cells respectively. Ordinary hill relief and surface paint use their own controls. | `50` |
 | `--tech <0\|1>` | tech buildings on or off | rolled |
-| `--start-area <n>` | starting area in cells, raised to the 36-cell minimum when `--players` is not 0 | `400` |
+| `--start-area <n>` | starting area in cells, raised to the 36-cell minimum when `--players` is not 0 | `800` |
 | `--highway <n>` | shorthand for `--highways` | `50` |
 | `--user-seed <n>` | one editor-style seed: derives both seeds below | |
 | `--seed <n>` | 32-bit global seed; `0` means "one per run" | `0` |

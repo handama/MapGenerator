@@ -52,6 +52,8 @@
     <ClCompile Include="IslandPlan.cpp" />
     <ClCompile Include="StartPlan.cpp" />
     <ClCompile Include="RegionalPlan.cpp" />
+    <ClCompile Include="FreeComposition.cpp" />
+    <ClCompile Include="BasinPlan.cpp" />
     <ClCompile Include="Symmetry.cpp" />
     <ClCompile Include="IslandSpace.cpp" />
     <ClCompile Include="BankLinks.cpp" />
@@ -107,8 +109,18 @@
     <ClInclude Include="MapObjects.h" />
     <ClInclude Include="TerrainRules\Footprint.h" />
     <ClInclude Include="Gameplay.h" />
+    <ClInclude Include="MineralGeometry.h" />
     <ClInclude Include="StartPlan.h" />
     <ClInclude Include="RegionalPlan.h" />
+    <ClInclude Include="FreeComposition.h" />
+    <ClInclude Include="StudioRandom.h" />
+    <None Include="StudioRidges.inl" />
+    <None Include="StudioWater.inl" />
+    <None Include="StudioIslands.inl" />
+    <ClInclude Include="FreeHighways.h" />
+    <ClInclude Include="FreeResources.h" />
+    <ClInclude Include="PlanPreview.h" />
+    <ClInclude Include="BasinPlan.h" />
     <ClInclude Include="GameplaySymmetry.h" />
     <ClInclude Include="BankLinks.h" />
     <ClInclude Include="JunctionPlan.h" />

@@ -95,9 +95,30 @@ struct MapSymmetry {
         // The nearest planned parent of this boundary family.
         int enclosing=-1;
         int place=-1;
+        // Optional surveyed landing district around goal. Long narrow
+        // stems carry the wall but cannot host independent entrances.
+        double approachRadius=0.;
     };
     std::vector<Front> fronts;
+    // A previously chosen crossing splits the incident rim into ordered
+    // intervals. Addresses survive edits to ordinary edges before it.
+    struct Approach {
+        std::size_t contour;
+        Point high;
+        int outward;
+        std::size_t next;
+    };
+    std::vector<Approach> approaches;
+    // An open terrace ends at two fixed sockets and has no closed
+    // interior witness. Its directed terminals survive ordinary edits.
+    static constexpr int OpenCircuit=-2;
+    static constexpr int FrameCircuit=-3;
+    int frameOrder=0;
+    std::set<std::pair<Point,Point>> circuitEnds;
+    int circuitOrder=0;
     int AccessOrder(int front) const {
+        if (front==OpenCircuit) return circuitOrder;
+        if (front==FrameCircuit) return frameOrder;
         const int count=front<0 ? 0 : fronts.at(front).accessOrder;
         return count ? count : order;
     }
@@ -111,6 +132,7 @@ struct MapSymmetry {
     Point Plot(Point p,int k=1) const;
     Point Foundation(Point p,int width,int height,int k=1) const;
     int Facing(int direction,int k=1) const;
+    bool SameApproach(Point direction,Point peer,int k=1) const;
     std::vector<std::size_t> RimPeers(std::span<const Contour> rims) const;
     Contour Image(const Contour& ring,int k=1) const;
     std::vector<Contour> Images(std::span<const Contour> rings,int k=1) const;
@@ -234,6 +256,10 @@ public:
     std::pair<int,int> AxisRange(int lane) const;
     bool Contains(Point at) const;
     MapGenConnections::LocalSizeRect LocalSize() const { return {3,5,Width()-6,Height()-11}; }
+    int MainlandArea() const {
+        const auto local=LocalSize();
+        return std::max(400,(2*local.width-1)*local.height/28);
+    }
     bool InsideLocalSize(Point at,int level,int slope=0) const;
     bool FitsInteriorShelf(Point at,int base,int top,int margin=MinimumPlateauSection) const;
     std::size_t Index(Point at) const;
@@ -251,6 +277,7 @@ class HeightField : public MapDomain {
 public:
     using MapDomain::MapDomain;
     std::vector<TravelGoal> trips;
+    std::vector<Point> residences; // potential home shelves, never fixed waypoints
     HeightField(int width,int height,int base) : MapDomain(width,height),baseLevel_(base) {}
     int BaseLevel() const { return baseLevel_; }
     int Level(Point at) const;
@@ -381,8 +408,22 @@ ReliefCoverage MeasureRelief(const MapDomain& domain,std::span<const RegionGuide
 
 struct ContactPlanner {
     using Spans=std::vector<RegionSpan>;
+    struct Face { std::vector<Contour> rims; int next; };
+    using Available=std::function<bool(Point)>;
+    using Influence=std::function<double(Point)>;
+    // A shared waterfront is one decision for the complete set of
+    // related faces. The contact planner alone can amend water ownership.
+    std::function<void(std::span<Face>,double,const Available&,const Influence&)> coast;
+    std::function<bool(RimEdge)> shared;
     std::function<Spans()> envelope;
     Spans clearings;
+    // A home may sit entirely on a high shelf. Bridge landings and
+    // their intervening turns must stay at the planned bank level.
+    Spans lowApproaches;
+    bool coastalBelt=false;
+    // A complete dry side supported by the surveyed sea, including
+    // any inner water holes. No second cliff owns these same edges.
+    bool raisedIsland=false;
     std::function<WaterCoverage()> waterCoverage;
     std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int)> intersect;
     explicit operator bool() const { return bool(intersect); }
@@ -400,7 +441,7 @@ std::vector<RegionSpan> SelectAnchoredPlateau(const HeightField& domain,std::spa
     const std::function<bool(Point)>& allowed={},const LandformPreference& preference={},int maximum=0);
 std::vector<Contour> PlanLandformRims(Point center,int width,int height,std::uint32_t seed,bool depression);
 std::vector<Contour> PlanCentralRims(const MapDomain& map,int area,int margin,std::uint32_t seed,bool depression,
-    std::span<const Point> arms={});
+    std::span<const Point> arms={},const LandformPreference& bankDistance={});
 std::vector<Contour> PlanLakeRims(Point center,int width,int height,std::uint32_t seed);
 std::vector<Contour> PlanBroadLakeRims(const HeightField& boundary,Point center,int span,int area,int openSide,
     std::uint32_t seed,const std::function<bool(Point)>& allowed={},const LandformPreference& preference={});

@@ -1,4 +1,5 @@
 #include "PassageOrder.h"
+#include "GroundBridge.h"
 
 #include <algorithm>
 #include <numeric>
@@ -24,6 +25,19 @@ bool AppendRamps(const MapSymmetry& action,std::span<const int> fronts,
             ports.push_back({r.contour,r.first,first+(k+1)%period});
         }
         first+=period;
+    }
+    return true;
+}
+
+bool AppendApproaches(const MapSymmetry& action,std::span<const Contour> rims,std::vector<PassagePort>& ports)
+{
+    const auto base=ports.size();
+    for (const auto& contact:action.approaches) {
+        if (contact.contour>=rims.size()) return false;
+        const auto& edges=rims[contact.contour].Edges();
+        const auto found=std::ranges::find(edges,RimEdge{contact.high,contact.outward});
+        if (found==edges.end()) return false;
+        ports.push_back({contact.contour,int(found-edges.begin()),base+contact.next});
     }
     return true;
 }
@@ -68,11 +82,44 @@ bool PassageOrder::Ramps(const MapSymmetry& action,std::span<const Contour> curv
 {
     if (!action.Enabled() || ramps.empty()) return true;
     std::vector<PassagePort> ports;
-    return AppendRamps(action,fronts,ramps,ports) && Ordered(action.Reflection(),curves,ports);
+    return AppendRamps(action,fronts,ramps,ports) && AppendApproaches(action,curves,ports) &&
+        Ordered(action.Reflection(),curves,ports);
+}
+
+void PassageOrder::BindApproaches(MapSymmetry& action,std::span<const Contour> rims,
+    const PathBridges& bridges)
+{
+    action.approaches.clear();
+    if (!action.Enabled() || bridges.heads.empty()) return;
+    // A bridge over a valley already has two fixed cliff seats when
+    // walking ramps are chosen. Preserve the order of both types of
+    // entrance together. A shore-only head is outside the relief graph.
+    std::map<std::size_t,std::vector<Deck>> groups;
+    std::set<std::size_t> mixed;
+    for (const auto& bridge:bridges.spans) {
+        if (!bridge.symmetryGroup || !bridge.span.elevated || !bridge.firstHead || bridge.banks.size()!=2) continue;
+        Deck ends{};
+        for (int side:{0,1}) {
+            const auto& arc=bridges.heads.at(*bridge.firstHead+side).arc.connection;
+            if (arc.contour>=rims.size()) { mixed.insert(bridge.symmetryGroup); break; }
+            const int n=int(rims[arc.contour].Edges().size());
+            ends[side]={arc.contour,((arc.cut.first+arc.cut.last)/2)%n,0};
+        }
+        groups[bridge.symmetryGroup].push_back(ends);
+    }
+    if (groups.empty()) return;
+    PassageOrder order(action,rims,{});
+    for (const auto& [id,group]:groups)
+        if (!mixed.contains(id) && !order.Insert(group))
+            throw std::logic_error("bridge heads have incompatible approach order");
+    for (const auto& p:order.ports_) {
+        const auto& e=rims[p.contour].Edges().at(p.first);
+        action.approaches.push_back({p.contour,e.high,e.outward,p.next});
+    }
 }
 
 PassageOrder::PassageOrder(const MapSymmetry& action,std::span<const Contour> rims,
-    std::span<const PlannedRamp> ramps)
+    std::span<const PlannedRamp> ramps,Domain domain)
     : action_(action),rims_(rims)
 {
     if (!action.Enabled()) return;
@@ -81,7 +128,9 @@ PassageOrder::PassageOrder(const MapSymmetry& action,std::span<const Contour> ri
     const auto fronts=action.Fronts(rims);
     for (std::size_t i=0;i<fronts.size();++i)
         if (fronts[i]>=0 && action.fronts[fronts[i]].terminalOf>=0) peers_[i]=rims.size();
-    if (!AppendRamps(action,fronts,ramps,ports_) || !Ordered(action.Reflection(),rims,ports_))
+    if (!AppendRamps(action,fronts,ramps,ports_) ||
+        (domain==Domain::WithRelief && !AppendApproaches(action,rims,ports_)) ||
+        !Ordered(action.Reflection(),rims,ports_))
         throw std::logic_error("unbound approach order before bridge planning");
 }
 

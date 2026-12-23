@@ -119,12 +119,15 @@ def crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=Fa
     print('PASS',name,len(piers),'wet piers, no service, tip',[(p,raw[p]) for p in worn] or 'intact',flush=True)
 
 
-def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=False, inside=False, lip=False):
+def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, wood=False, inside=False, lip=False,
+                 overlong=False):
     d = args.out / name
     d.mkdir(parents=True)
     def xy(u,v):
         return (v,u) if axis else (u,v)
-    lo,hi = (184 if not wood and not inside else 126),(201 if lip else 209)
+    # Keep the original long wooden exit as a rejection. Both sorts
+    # of legal exit use the same short approach to the map boundary.
+    lo,hi = (126 if overlong or inside else 184),(201 if lip else 209)
     if minus:
         lo,hi = 209-hi,209-lo
     left,top = xy(lo,70)
@@ -148,6 +151,11 @@ def low_crossing(args, cli, name, *, axis=False, reverse=False, minus=False, woo
     result = run(cmd+['--stages', d, '--out', d/'map.yrm'])
     (d/'generate.log').write_text(result.stdout,encoding='utf8')
     print(name, result.stdout.strip()[-350:], flush=True)
+    if overlong:
+        require(wood and result.returncode and 'ground deck exceeds its available span' in result.stdout,
+                'overlong wooden exit accepted or failed for an unrelated reason')
+        require(not (d/'map.yrm').exists() and not (d/'bridge-stamps.tsv').exists(), 'overlong exit leaked')
+        return
     if inside:
         require(result.returncode and ('route has no opposite bank' in result.stdout or
                 'junction lacks a common dry plane at (186,102)' in result.stdout), 'accepted interior terminus')
@@ -286,10 +294,12 @@ def main():
         for minus in (False, True):
             crossing(args, cli, ('y' if axis else 'x')+('-' if minus else '+'),
                      axis=axis, minus=minus, reverse=axis!=minus,
-                     expected=((8,7),(16,0))[axis][minus])
+                     expected=((8,7),(16,17))[axis][minus])
             for wood in (False, True):
                 name=('wood' if wood else 'paved')+('-y' if axis else '-x')+('-' if minus else '+')
                 low_crossing(args,cli,name,axis=axis,minus=minus,wood=wood,reverse=axis!=wood)
+    low_crossing(args,cli,'wood-overlong',wood=True,overlong=True)
+    crossing(args,cli,'y-intact',axis=True,minus=True,seed=20,expected=0)
     crossing(args,cli,'y-cut',axis=True,minus=True,seed=21,expected=17)
     for reverse in (False,True):
         crossing(args,cli,'low-island-reverse' if reverse else 'low-island',reverse=reverse,low_island=True)

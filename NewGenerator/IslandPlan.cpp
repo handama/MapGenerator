@@ -1,4 +1,6 @@
 #include "WaterPlan.h"
+#include "ContourEdit.h"
+#include "RegionalPlan.h"
 #include "GameplaySymmetry.h"
 #include "GroundBridge.h"
 #include "TerrainRules/BoundaryWindows.h"
@@ -70,7 +72,7 @@ Chord OutwardValley(const HeightField& map,const PrimaryIsland& island,bool shar
     const auto& action=map.symmetry;
     const auto at=island.center;
     auto direction=at-action.center;
-    if (shared) {
+    if (shared && !island.sound) {
         if (action.Reflection()) {
             const auto p=action.center+Point{10,20};
             direction=p-action.Map(p);
@@ -84,7 +86,7 @@ Chord OutwardValley(const HeightField& map,const PrimaryIsland& island,bool shar
     };
     int end=0;
     while (Covers(rows,sample(end))) ++end;
-    const int first=shared ? end/2 : end/5;
+    const int first=shared && !island.sound ? end/2 : end/5;
     if (end-first<16 || !map.Contains(sample(end+4))) return {};
     return {sample(first),sample(end+4),2*end};
 }
@@ -187,7 +189,7 @@ int IslandAllowance(int area);
 // A clearing constrains cliff contours only. It owns no ground and the
 // final waypoints can move to better shelves, including upper slopes.
 Spans PlayerClearings(const MapDomain& map,const WaterPlan& plan,std::span<const RegionGuide> terraces,
-    int cliffDensity,Spans& compactStarts)
+    int cliffDensity,Spans& compactStarts,bool initial=false)
 {
     const auto& slots=plan.settlement.slots;
     if (slots.empty()) return {};
@@ -201,7 +203,8 @@ Spans PlayerClearings(const MapDomain& map,const WaterPlan& plan,std::span<const
     // Measure the whole growth catchment. The inner disk fits inside
     // that radius, leaving room for visible native faces, slope landings
     // and the distance between the drawn and the actual cliff edge.
-    const int radius=MapGenControls::StartingPlotGrowRadius(area);
+    const int grow=MapGenControls::StartingPlotGrowRadius(area);
+    const int radius=plan.forelandRadius ? std::min(grow,plan.forelandRadius) : grow;
     // Waterfall terraces already exist at this point. A plot may be
     // placed on either shelf, but it cannot straddle their shared rim.
     std::vector<CurveRegionSource> faces;
@@ -271,11 +274,22 @@ Spans PlayerClearings(const MapDomain& map,const WaterPlan& plan,std::span<const
                     plan.primary[slot.island-1].center : slot.target;
                 loss+=distance(q,goal);
             }
+            const auto& slot=slots[formation.Slot(m,0)];
+            const auto island=slot.island;
+            // Keep the interior free for later members on the same coast.
+            if (available>0 && island && plan.primary[island-1].players>1 &&
+                plan.primary[island-1].area<plan.primary[island-1].players*IslandAllowance(area)) {
+                available=std::min(available,int(std::ceil(double(area)/std::numbers::pi))+
+                    int(std::ceil(std::sqrt(area/std::numbers::pi)))*ShoreClearance/2);
+                loss-=distance(p,plan.primary[island-1].center)*formation.order;
+            }
             const auto score=std::pair{available,-loss};
             if (score>rank) { rank=score; best=group; }
         }
         if (rank.first<=0) continue;
-        const int r=int(std::sqrt(rank.first));
+        const int depth=int(std::sqrt(rank.first));
+        const int r=initial ? std::max(0,std::min(depth-2,
+            int(std::ceil(std::sqrt(area/(2*std::numbers::pi))))+ShoreClearance/2)) : depth;
         const auto home=slots[formation.Slot(m,0)].island;
         const bool free=home && r==radius && interior[home-1]>=plan.primary[home-1].players*IslandAllowance(area);
         for (const auto p : std::span(best).first(formation.order)) {
@@ -298,27 +312,116 @@ int IslandAllowance(int area)
     const int radius=MapGenControls::StartingPlotGrowRadius(area);
     return int(std::ceil(std::numbers::pi*radius*radius/MaxStartingShare));
 }
+
+// The angular order comes from the studio's residential strokes. On a
+// belt their radial targets are the middle of the actual dry section,
+// not the centre of a team disk (which may now lie in open water).
+void SeatsAlongBank(const MapDomain& map,WaterPlan& plan,const FreeComposition& art)
+{
+    const auto& action=map.symmetry;
+    auto& slots=plan.settlement.slots;
+    const int members=int(slots.size())/action.order;
+    const auto& first=plan.primary.front();
+    const auto land=RegionInterior(first.rims,map.Extent());
+    const double mid=action.sum*.5;
+    const auto normal=first.center-action.Map(first.center);
+    int j=0;
+    for (const auto& line:art.strokes) {
+        // A joining stroke has equal widths; an outward one broadens.
+        if (line.owner!=0 || line.path.size()!=3 || line.path.front().r>=line.path.back().r) continue;
+        const int stride=plan.primary.size()==1 ? action.order : 1;
+        if (j++%stride) continue;
+        const int member=(j-1)/stride;
+        const auto& site=line.path.back();
+        double dx=site.x-mid,dy=site.y-mid;
+        if (plan.primary.size()>1 && normal.x*dx+normal.y*dy<0.) {
+            const auto [x,y]=action.Project(site.x,site.y);
+            dx=x-mid; dy=y-mid;
+        }
+        const double length=std::hypot(dx,dy);
+        const auto point=[&](int t) {
+            return Point{int(std::lround(mid+dx*t/length)),int(std::lround(mid+dy*t/length))};
+        };
+        int best=0,depth=0;
+        Point goal=first.center;
+        for (int t=0;t<map.Extent();++t) {
+            depth=Covers(land,point(t)) ? depth+1 : 0;
+            if (depth>best) {best=depth;goal=point(t-depth/2);}
+        }
+        for (int k=0;k<action.order;++k)
+            slots.at(k*members+member).target=action.Plot(goal,k);
+    }
+}
 }
 
 // Even on a large island, a fragmented interior can lack a single
 // visible disk. Keep a catchment per player during relief selection. It
 // describes a possible plateau-free area, not a base, route or tile mask.
 // Its final location can move freely after roads, bridges and ramps.
-std::vector<RegionSpan> WaterPlan::GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,int cliffDensity)
+std::vector<RegionSpan> WaterPlan::GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,
+    int cliffDensity,std::vector<RegionSpan>& lowApproaches)
 {
     compactStarts.clear();
     Spans clearings=PlayerClearings(map,*this,terraces,cliffDensity,compactStarts);
+    const auto homeRows=clearings.size();
+    // Leave room for the two axes while choosing the relief. The exact
+    // intersection and the four approaches are still fitted together by
+    // the road planner against the real banks.
+    for (const auto& island : primary) if (island.roadHub) {
+        constexpr int margin=BankApproach::HalfWidth;
+        for (auto row : RegionInterior(island.rims,map.Extent())) {
+            if (std::abs(row.y-island.center.y)>margin) {
+                row.first=std::max(row.first,island.center.x-margin);
+                row.past=std::min(row.past,island.center.x+margin+1);
+            }
+            if (row.first<row.past) clearings.push_back(row);
+        }
+    }
+    // An island between two bridges is part of the trunk. A dry spot
+    // at either mouth alone leaves the turn between them open to a
+    // cliff. The actual road can still slide with either bridge.
+    bankTurns.clear();
+    for (int id=1;id<=int(primary.size());++id) {
+        struct Inlet { Point at,step; };
+        std::vector<Inlet> incoming;
+        for (const auto& site : approaches) if (site.highway) {
+            const Point u=site.a.x==site.b.x ? Point{0,1} : Point{1,0};
+            if (id==site.from) incoming.push_back({site.a,Point{}-u});
+            if (id==site.to) incoming.push_back({site.b,u});
+        }
+        if (incoming.size()!=2) continue;
+        const auto [a,u]=incoming.front();
+        const auto [b,v]=incoming.back();
+        const auto run=GridLegLengths(a,u,b,Point{}-v);
+        if (!run || std::min(run->first,run->second)<BankApproach::ArmRows+BankApproach::Setback) continue;
+        const auto bend=a+Point{u.x*run->first,u.y*run->first};
+        const auto land=RegionInterior(primary[id-1].rims,map.Extent());
+        const auto reaches=[&](Point at,Point step) {
+            for (;at!=bend;at=at+step) if (!Covers(land,at)) return false;
+            return true;
+        };
+        if (!Covers(land,bend) || !reaches(a,u) || !reaches(b,v)) continue;
+        const auto& turn=bankTurns.emplace_back(BankTurn{id,a,bend,b});
+        turn.EachLeg([&](Point p,Point q) {
+            const int margin=BankApproach::HalfWidth+CliffPortApproach;
+            for (int y=std::min(p.y,q.y)-margin;y<=std::max(p.y,q.y)+margin;++y)
+                clearings.push_back({y,std::min(p.x,q.x)-margin,std::max(p.x,q.x)+margin+1});
+        });
+    }
     for (const auto& site : approaches) {
-        const int dx=site.a.x==site.b.x ? BankApproach::HalfWidth : BankApproach::Apron;
-        const int dy=site.a.y==site.b.y ? BankApproach::HalfWidth : BankApproach::Apron;
+        const int lead=site.highway ? BankApproach::ArmRows+BankApproach::Setback : BankApproach::Apron;
+        const int dx=site.a.x==site.b.x ? BankApproach::HalfWidth : lead;
+        const int dy=site.a.y==site.b.y ? BankApproach::HalfWidth : lead;
         for (int y=site.a.y-dy;y<=site.b.y+dy;++y)
             clearings.push_back({y,site.a.x-dx,site.b.x+dx+1});
     }
+    lowApproaches=UnionRegionSpans(Spans(clearings.begin()+homeRows,clearings.end()));
     return UnionRegionSpans(std::move(clearings));
 }
 
 WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int players,int area,
-    int connectivity,std::uint32_t seed)
+    int connectivity,std::uint32_t seed,int cliffs,RegionalPlan& drawing,int highways,
+    const WaterPlan::BankSurvey& trace)
 {
     WaterPlan plan;
     plan.layout=layout;
@@ -326,7 +429,9 @@ WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int 
     plan.settlement=PlanSettlements(map,layout,players,area,connectivity,seed);
     const auto local=map.LocalSize();
     const int visible=(2*local.width-1)*local.height;
-    const int minLand=(35*visible+99)/100, maxLand=55*visible/100;
+    const double corridor=MapGenControls::StartingPlotGrowRadius(area)+ShoreClearance/std::numbers::sqrt2;
+    const int served=int(std::ceil(std::numbers::pi*corridor*corridor))*players;
+    const int minLand=(35*visible+99)/100, maxLand=std::max(55*visible/100,std::min(visible,served));
     if (maxLand<minLand) throw std::runtime_error("not enough visible area to allocate islands");
     const auto draw=CoordinateHash(map.Width(),map.Height(),seed^0x49534c44u);
     // Allocate room for the whole grow radius (including the apron), not
@@ -335,11 +440,15 @@ WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int 
     const int reserve=IslandAllowance(area);
     const int target=std::clamp(minLand+int(draw%(maxLand-minLand+1)),
         std::min(maxLand,players*reserve),maxLand);
-    plan.primary=AllocateIslandSpace(map,plan.settlement,target,reserve,seed);
+    plan.primary=AllocateIslandSpace(map,plan.settlement,target,reserve,
+        MapGenControls::StartingPlotGrowRadius(area),seed,water,cliffs,drawing,highways);
     if (map.symmetry.Enabled()) {
         auto& coasts=plan.settlement.coasts;
         auto& slots=plan.settlement.slots;
-        if (layout==WaterLayout::TeamContinent && !slots.empty()) {
+        if (plan.primary.front().sound && (layout==WaterLayout::Continent ||
+            (layout==WaterLayout::TeamContinent && coasts.size()==2))) {
+            SeatsAlongBank(map,plan,drawing.composition);
+        } else if (layout==WaterLayout::TeamContinent && !slots.empty()) {
             // Preserve the team's relative preferences when its district
             // turns toward a usable common bridge axis. Transform the
             // representative 6x6 cores directly, including half-cell ties.
@@ -362,20 +471,57 @@ WaterPlan PlanIslandSea(const HeightField& map,WaterLayout layout,int water,int 
         if (plan.primary.size()>coasts.size())
             coasts.push_back({plan.primary.back().center,0,0,coasts.front().link});
     }
+    WaterBody lagoon{};
     std::vector<Contour> land;
-    for (const auto& island : plan.primary)
-        land.insert(land.end(),island.rims.begin(),island.rims.end());
+    for (const auto& island : plan.primary) for (const auto& rim : island.rims) {
+        // A closed inner bank owns a separate connected water face.
+        // Open sounds remain part of the same ocean as the outer coast.
+        if (island.sound && TwiceDirectedArea(rim.Edges())<0) {
+            lagoon.kind=WaterKind::Lake;
+            lagoon.rims.push_back(rim);
+        } else land.push_back(rim);
+    }
     WaterBody ocean{};
     ocean.kind=WaterKind::Coast;
     ocean.rims=CombineRegionRims(MapRims(map),land,RimOperation::Subtract,false);
     ocean.seaBasins=ocean.rims;
     ocean.system=1;
     DrawRivers(map,plan,ocean,water,area,seed);
-    if (!PlanBody(map,plan,std::move(ocean)))
+    Spans landings;
+    if (players && target<players*reserve && int(plan.settlement.coasts.size())==players) {
+        // A thin sector can spend its whole dry face on styling, long
+        // before native shores or relief. Preserve the inner part of
+        // each growth catchment in the first shoreline survey.
+        auto survey=plan;
+        survey.regions.push_back(ocean);
+        Spans compact;
+        landings=PlayerClearings(map,survey,{},0,compact,true);
+    }
+    if (!PlanBody(map,plan,std::move(ocean),landings))
         throw std::runtime_error("island coast leaves a disconnected sea or insufficient native shore space");
+    if (!lagoon.rims.empty()) {
+        lagoon.lakeBasins=lagoon.rims;
+        std::string issue;
+        if (!PlanBody(map,plan,std::move(lagoon),landings,&issue))
+            throw std::runtime_error("inner sea lost its dry coastal belt: "+issue);
+    }
     plan.target=plan.area;
     plan.CheckConnections(map,"island sea is disconnected");
-    plan.SurveyApproaches(map);
+    plan.SurveyApproaches(map,highways,trace);
+    if (map.symmetry.Enabled()) {
+        // Capture the actual island graph including transfer land. Island
+        // coast ownership remains in WaterPlan, never a second coastline.
+        for (std::size_t i=0;i<plan.primary.size();++i) {
+            const auto& island=plan.primary[i];
+            unsigned mask=0;
+            for (std::size_t j=0;j<plan.settlement.slots.size();++j)
+                if (plan.settlement.slots[j].island==int(i+1)) mask|=1u<<j;
+            drawing.places.push_back({mask ? "island" : "relay",mask,int(i),island.center,island.center,-1,0,0});
+        }
+        for (const auto& slot : plan.settlement.slots) drawing.seats.push_back({slot,slot.island-1,0});
+        for (const auto& edge : plan.approaches)
+            drawing.trips.push_back({plan.primary[edge.from-1].center,plan.primary[edge.to-1].center});
+    }
     return plan;
 }
 

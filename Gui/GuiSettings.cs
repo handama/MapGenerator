@@ -32,7 +32,7 @@ namespace MapGeneratorGui
         public int Height = 120;
         public bool RandomSize;
         public int Players = 4;
-        public int StartArea = 400;
+        public int StartArea = MapSettings.DefaultStartingArea;
         public bool Tech;
         public int[] Densities = { 0, 83, 37, 100, 31, 0, 100, 100, 50, 50, MapSettings.DefaultTerrainWave };
         public bool[] Random = new bool[DensityCount];

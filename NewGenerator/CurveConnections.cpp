@@ -2567,6 +2567,7 @@ int FollowArm(const Contour& contour,std::span<const CurveInsertion> inserts,
     auto contact=before ? insert.replacement.front() : insert.replacement.back();
     const auto along=Direction[binding.ports[before ? 0 : 1].facing];
     const auto advance=[&]() -> std::optional<Point> {
+        std::optional<Point> fold;
         for (int n=0; n<count; ++n,station+=sign) {
             if (!contour.closed && (station<=0 || station+1>=count)) break;
             const int index=(station%count+count)%count;
@@ -2579,6 +2580,15 @@ int FollowArm(const Contour& contour,std::span<const CurveInsertion> inserts,
                 if (remaining>=0 && remaining<=sign*(station-origin)) return {};
             }
             const auto& edge=edges[index];
+            // A short jog may recover its original projection within
+            // the socket approach. Once the returning arm leaves that
+            // neighbourhood a later crossing is on another bend.
+            if (!fold && edge.outward==(contact.outward^2)) fold=before ? edge.End() : edge.Start();
+            if (fold) {
+                const auto delta=(before ? edge.Start() : edge.End())-*fold;
+                if (std::max(std::abs(delta.x),std::abs(delta.y))>binding.approach) break;
+                if (delta.x*along.x+delta.y*along.y>=0) fold.reset();
+            }
             const auto gap=edge.high-contact.high;
             const int ahead=gap.x*along.x+gap.y*along.y;
             if (ahead>0) break;
