@@ -68,7 +68,7 @@ struct RegionalPlan {
     };
     std::vector<SectionSurvey> surveys;
     void SaveSections(const std::filesystem::path&,std::span<const RegionGuide>) const;
-    void PlanSections(HeightField&,const WaterPlan&,ContactPlanner&,std::vector<RegionGuide>&,
+    void PlanSections(HeightField&,WaterPlan&,ContactPlanner&,std::vector<RegionGuide>&,
         int density,std::uint32_t seed);
     void Insert(std::vector<RegionGuide>& terraces,MapSymmetry& action);
     void Save(const std::filesystem::path& stages) const;

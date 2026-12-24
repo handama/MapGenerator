@@ -1,0 +1,157 @@
+"""Regression checks for the 2026-12-24 batch repairs and review follow-ups.
+
+Default mode checks source contracts that guard against reintroducing the
+reviewed defects. Pass --run-cases to replay representative frozen cases
+against a built NewGeneratorCli.exe and run the independent audits.
+"""
+import argparse
+import concurrent.futures
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / 'NewGenerator'
+
+
+def function_body(text, signature):
+    start = text.index(signature)
+    brace = text.index('{', start)
+    depth = 0
+    for pos in range(brace, len(text)):
+        if text[pos] == '{':
+            depth += 1
+        elif text[pos] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start:pos + 1]
+    raise AssertionError(f'unclosed function {signature}')
+
+
+def check_contracts():
+    solver = (SRC / 'ContourSolver.cpp').read_text(encoding='utf-8')
+    regional = (SRC / 'RegionalPlan.cpp').read_text(encoding='utf-8')
+    symmetry = (SRC / 'Symmetry.cpp').read_text(encoding='utf-8')
+    edit = (SRC / 'ContourEdit.cpp').read_text(encoding='utf-8')
+    windows = (SRC / 'TerrainRules/BoundaryWindows.cpp').read_text(encoding='utf-8')
+
+    assert 'ranked.emplace_back(-near' not in solver, 'projection failure ranking must use positive distance'
+    assert 'ranked.emplace_back(near,at)' in solver
+    select = function_body(solver, 'TerrainCurve::Selection TerrainCurve::SelectTiles(')
+    assert 'bool entryCutsOnly=true;' in select, 'history must not disable entryCutsOnly at start'
+    assert 'selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();' in select
+    assert re.search(r'updatePressure=.*?if \(p\.parent\).*?catalog\.Shape\(p\.step\.shape\)', select, re.S), \
+        'updatePressure must skip root prefixes (step.shape is NoBoundaryPiece)'
+    prefilled = select.index('knownOutlineCuts')
+    heap = select.index('std::make_heap(choices.begin(),choices.end(),worse);', prefilled)
+    assert prefilled < heap < select.index('const auto complete=', prefilled), \
+        'choices heap must be rebuilt after preloading shared footprints'
+    assert 'knownOutlineCuts' in solver and 'outlineCut' in solver
+    attempt = function_body(solver, 'const auto attempt = [&](std::size_t start,std::size_t next)')
+    assert 'ranked.emplace_back(near,at)' in attempt and 'outlineCut.push_back(at)' in attempt
+
+    sections = function_body(regional, 'void RegionalPlan::PlanSections(')
+    coast_call = sections.index('contacts.coast(')
+    tail = sections[coast_call:]
+    rollback = tail.index('rollbackCoast(); continue;')
+    valid_check = tail.index('if (!valid || paths.size()')
+    assert sections.index('const WaterPlan waterBeforeCoast=water;') < coast_call
+    assert rollback < valid_check, 'coast failure continues must roll back water state'
+    assert 'rollbackCoast(); continue; }' in tail[valid_check:valid_check + 100]
+    assert 'if (!contained) return {};' in function_body(regional, 'static std::vector<Contour> PairedFlank(')
+    assert 'adjacent!=1' in regional, 'river mouth fallback bay must be unique'
+
+    assert 'centres[i].radius/3.' in function_body(symmetry, 'std::vector<std::size_t> MapSymmetry::RimPeers(')
+
+    fallback = edit[edit.index('// `first` and `last` are in the current (already de-seamed) frame.'):]
+    fallback = fallback[:fallback.index('if (changed) break;')]
+    assert 'reach.first' not in fallback and 'windowFirst' not in fallback
+    assert 'for (int depth : {4,7,10})' in fallback and ',33)' not in fallback
+
+    assert 'chainBlocks.reserve(1<<20)' not in windows
+    assert 'if (simple) chainBlocks.reserve(' in windows
+    assert 'simple ? pushChain(' in windows
+
+
+def run_case(label, args, out_dir, cli, ini, tiles, fa2, game, max_seconds):
+    dest = out_dir / label
+    dest.mkdir(parents=True, exist_ok=True)
+    stages = dest / 'stages'
+    cmd = [str(cli), '--ini', str(ini), '--tiles', str(tiles), '--out', str(dest / 'map.yrm'),
+           '--stages', str(stages), '--fa2-root', str(fa2), '--game-root', str(game)] + args
+    t0 = time.perf_counter()
+    with (dest / 'run.log').open('wb') as handle:
+        proc = subprocess.run(cmd, cwd=str(cli.parent), stdout=handle, stderr=subprocess.STDOUT,
+                              timeout=max_seconds + 60)
+    wall = time.perf_counter() - t0
+    text = (dest / 'run.log').read_text(encoding='utf-8', errors='replace')
+    m = re.search(r'^RESULT .*$', text, re.M)
+    result = m.group(0) if m else 'NO_RESULT'
+    ok = proc.returncode == 0 and result.startswith('RESULT ok')
+    audits = {}
+    if ok:
+        scripts = [
+            ('VerifyBoundaryFill', ['NewGenerator/Tests/VerifyBoundaryFill.py', '--ini', str(ini), '--tiles', str(tiles), str(stages)]),
+            ('VerifyPavedTopology', ['NewGenerator/Tests/VerifyPavedTopology.py', str(stages)]),
+            ('VerifyOrdinarySurface', ['NewGenerator/Tests/VerifyOrdinarySurface.py', '--ini', str(ini), '--tiles', str(tiles), str(stages)]),
+        ]
+        for name, script_args in scripts:
+            p = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(ROOT / script_args[0])] + script_args[1:],
+                               cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+            audits[name] = p.returncode == 0
+    passed = ok and all(audits.values()) and wall <= max_seconds
+    return {'label': label, 'ok': passed, 'wall': round(wall, 2), 'result': result, 'audits': audits}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run-cases', action='store_true')
+    parser.add_argument('--cli', type=pathlib.Path, default=ROOT / 'Release/NewGeneratorCli.exe')
+    parser.add_argument('--out', type=pathlib.Path, default=ROOT / 'Release/Batch20261224Fix/regression-cases')
+    parser.add_argument('--only', nargs='*', default=[])
+    args = parser.parse_args()
+    check_contracts()
+    print('source contracts OK')
+    if not args.run_cases:
+        return
+
+    ini = ROOT / '相关INI/temperatmd.ini'
+    tiles = ROOT.parent / 'Release/MapGenerator-master/Tile资源/温和'
+    fa2 = ROOT.parent / 'Release'
+    game = pathlib.Path(r'E:\YURI\地编\库图佐夫')
+    if not game.exists():
+        game = fa2
+    cases = [
+        ('econ-floor-0003', ['--user-seed', '1909076034', '--width', '200', '--height', '200', '--land', 'continent',
+         '--theater', 'temperate', '--water', '69', '--cliffs', '100', '--connectivity', '49', '--veg', '44',
+         '--ore', '50', '--slopes', '59', '--roads', '97', '--highways', '46', '--surface-density', '75',
+         '--wetness', '29', '--terrain-wave', '70', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 300),
+        ('taper-0001', ['--user-seed', '2207351657', '--width', '200', '--height', '200', '--land', 'inland',
+         '--theater', 'temperate', '--water', '32', '--cliffs', '100', '--connectivity', '60', '--veg', '16',
+         '--ore', '50', '--slopes', '67', '--roads', '48', '--highways', '68', '--surface-density', '57',
+         '--wetness', '61', '--terrain-wave', '15', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 300),
+        ('flank-0047', ['--user-seed', '1680354152', '--width', '200', '--height', '200', '--land', 'inland',
+         '--theater', 'temperate', '--water', '59', '--cliffs', '100', '--connectivity', '71', '--veg', '77',
+         '--ore', '50', '--slopes', '16', '--roads', '18', '--highways', '44', '--surface-density', '19',
+         '--wetness', '25', '--terrain-wave', '83', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 300),
+        ('slow-0011', ['--user-seed', '2298561594', '--width', '200', '--height', '200', '--land', 'continent',
+         '--theater', 'temperate', '--water', '44', '--cliffs', '100', '--connectivity', '83', '--veg', '59',
+         '--ore', '50', '--slopes', '4', '--roads', '23', '--highways', '79', '--surface-density', '11',
+         '--wetness', '22', '--terrain-wave', '11', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 180),
+    ]
+    if args.only:
+        cases = [c for c in cases if c[0] in args.only]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda c: run_case(c[0], c[1], args.out, args.cli.resolve(), ini, tiles, fa2, game, c[2]), cases))
+    (args.out / 'summary.json').write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
+    for r in results:
+        print(f"{r['label']} ok={r['ok']} wall={r['wall']}s :: {r['result'][:100]}")
+    if not all(r['ok'] for r in results):
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

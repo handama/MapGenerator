@@ -390,8 +390,39 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         }
     };
     struct Arrival { State parent; RimEdge edge; };
-    struct Label { Cost cost; std::optional<Arrival> arrival; };
+    struct Label { Cost cost; std::optional<Arrival> arrival; int chain=-1; };
     std::unordered_map<State,Label,Hash> labels;
+    // Cache-line aligned persistent chain blocks, maintained only when
+    // cross-arm winding self-intersection checks are active (`simple`).
+    struct alignas(64) ChainBlock {
+        std::array<std::uint64_t,7> keys{};
+        int next=-1;
+        int count=0;
+    };
+    static_assert(sizeof(ChainBlock)==64);
+    const bool simple=cover && !editable.empty();
+    std::vector<ChainBlock> chainBlocks;
+    if (simple) chainBlocks.reserve(std::min<std::size_t>(std::size_t(editable.size())*16+1024,1<<16));
+    const auto packPoint=[](Point p) {
+        return (std::uint64_t(std::uint32_t(p.x))<<32)|std::uint32_t(p.y);
+    };
+    const auto pushChain=[&](int parentBlock,Point point) {
+        ChainBlock block{};
+        block.count=1;
+        if (parentBlock>=0) {
+            const auto& prev=chainBlocks[parentBlock];
+            if (prev.count<7) {
+                std::copy(prev.keys.begin(),prev.keys.begin()+prev.count,block.keys.begin());
+                block.count=prev.count+1;
+                block.next=prev.next;
+            } else {
+                block.next=parentBlock;
+            }
+        }
+        block.keys[block.count-1]=packPoint(point);
+        chainBlocks.push_back(block);
+        return static_cast<int>(chainBlocks.size())-1;
+    };
     // Include the intact prefix and suffix in the winding of the
     // replacement. Every splice keeps the same side of the winding witness.
     std::vector<Winding> parity(editable.size()+1,zero);
@@ -424,7 +455,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
         const Cost cost{movable.contains(p),loss};
-        labels.emplace(initial,Label{cost,{}});
+        labels.emplace(initial,Label{cost,{},simple ? pushChain(-1,p) : -1});
         pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial);
     };
     if (editable.empty()) for (const auto entry : entries) seed(entry,source && entry!=*source);
@@ -473,14 +504,15 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // must not dominate a simple arrival on the target sheet. Only
     // inspect ancestry at an already settled projection. Equal-sheet
     // returns have already been dominated by their cheaper prefix.
-    const bool simple=cover && !editable.empty();
     std::unordered_set<Point,VertexHash> settled;
     const auto repeats=[&](const State& state,Point next) {
         if (!simple || !settled.contains(next)) return false;
-        auto at=&state;
-        while (const auto& parent=labels.at(*at).arrival) {
-            at=&parent->parent;
-            if (at->point==next) return true;
+        const auto found=labels.find(state);
+        if (found==labels.end()) return false;
+        const std::uint64_t key=packPoint(next);
+        for (int id=found->second.chain; id>=0; id=chainBlocks[id].next) {
+            const auto& block=chainBlocks[id];
+            for (int i=0;i<block.count;++i) if (block.keys[i]==key) return true;
         }
         return false;
     };
@@ -534,7 +566,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             }
             if (freeGuide && !accepts(edge)) return;
             if (repeats(state,to.point)) return;
-            labels.insert_or_assign(to,Label{cost,Arrival{state,edge}});
+            const int block=simple ? pushChain(current.chain,to.point) : -1;
+            labels.insert_or_assign(to,Label{cost,Arrival{state,edge},block});
             pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to);
         };
         if (freeGuide) {
@@ -1351,3 +1384,4 @@ bool FitBoundaryWindows(const MapDomain& ground,const CliffRules& rules,
     return fitCourses(true) || changed;
 }
 }
+

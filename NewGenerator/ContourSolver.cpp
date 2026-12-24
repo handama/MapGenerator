@@ -69,6 +69,9 @@ public:
     bool cutAtEntry=false;
     std::vector<BoundaryPlacement> settled;
     NativeCollisions contacts;
+    // Grid cells returned by LostContacts when a candidate chain cuts a
+    // required walk passage, independent of static native collisions.
+    std::vector<Point> passageCut;
     std::size_t primary=0,contactEnd=0,observedEnd=0;
     void Include(const ContourSolveFailure& span) {
         if (contacts.empty()) {
@@ -78,6 +81,8 @@ public:
         const auto before=contacts.size();
         IncludeContacts(contacts,span.contacts);
         if (before!=contacts.size()) observedEnd=span.contactEnd;
+        for (const auto at : span.passageCut)
+            if (std::ranges::find(passageCut,at)==passageCut.end()) passageCut.push_back(at);
     }
 };
 
@@ -429,6 +434,7 @@ struct EditableArc {
     };
     std::optional<Enclosure> enclosure{};
     std::vector<Point>* passageCut=nullptr;
+    std::vector<Point>* outlineCut=nullptr;
 };
 
 struct PavedArcWindow {
@@ -673,6 +679,11 @@ struct CurvePavingWork {
     std::span<const MapCell> committed{};
     std::ostream* trace=nullptr;
     std::ostream* passageLog=nullptr;
+    // Learned severed-walk frame contacts per contour, shared across the
+    // windows and reconnect searches of the same curve pass. Each entry is
+    // only a preference input for the existing frontier budget.
+    mutable std::map<std::size_t,std::vector<std::vector<Point>>> knownPassageCuts;
+    mutable std::map<std::size_t,std::vector<std::vector<Point>>> knownOutlineCuts;
     std::string_view stage{};
     std::size_t section=0;
 
@@ -1868,7 +1879,28 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // A completed arc can separate two banks without colliding with a
     // single tile. Prefer a different footprint at that cut. Keep every
     // prefix: another turn may provide a bypass outside the old cut.
+    // Heuristic ranking evidence: shared walk cuts plus compact outline
+    // rejection summaries. Never used for entryCutsOnly / cutAtEntry.
     std::vector<std::vector<Point>> passageCuts;
+    auto nearGuide=[&](const std::vector<Point>& cut) {
+        if (cut.empty() || cut.size()>12 || guide.empty()) return false;
+        const int nearCount=std::ranges::count_if(cut,[&](Point at) {
+            int best=999;
+            for (const auto& g:guide) best=std::min(best,std::abs(at.x-g.at.x)+std::abs(at.y-g.at.y));
+            return best<=12;
+        });
+        return nearCount*2>=static_cast<int>(cut.size());
+    };
+    if (edit.commit) {
+        if (auto it=work.knownPassageCuts.find(id_);it!=work.knownPassageCuts.end())
+            for (const auto& cut:it->second)
+                if (nearGuide(cut) && passageCuts.size()<16) passageCuts.push_back(cut);
+        if (auto it=work.knownOutlineCuts.find(id_);it!=work.knownOutlineCuts.end())
+            for (const auto& cut:it->second)
+                if (nearGuide(cut) && passageCuts.size()<16) passageCuts.push_back(cut);
+    }
+    // Only walk cuts discovered inside this window drive cutAtEntry.
+    std::vector<std::vector<Point>> walkCuts;
     bool entryCutsOnly=true;
     // Each learned cut names physical contacts in this window. A
     // contact common to many cuts is a poor place to spend the next
@@ -1876,8 +1908,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // This term affects queue order alone, never reachability or budget.
     std::map<Point,Cost> demand;
     const auto updatePressure=[&](Prefix& p) {
-        p.pressure=p.parent->pressure;
-        for (const auto& frame : catalog.Shape(p.step.shape).frames)
+        p.pressure=p.parent ? p.parent->pressure : 0;
+        if (p.parent) for (const auto& frame : catalog.Shape(p.step.shape).frames)
             if (LocalWalkGraph::FrameLevel(frame,datum_)==MapDomain::Outside)
                 if (auto it=demand.find(p.step.origin+frame.offset);it!=demand.end()) p.pressure+=it->second;
     };
@@ -2073,7 +2105,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (!passageCuts.empty()) {
                     measureRecovery(node);
                     updatePressure(node);
-                    node.closesPassage=prefix->closesPassage || std::ranges::any_of(passageCuts,
+                    node.closesPassage=prefix->closesPassage || std::ranges::any_of(walkCuts,
                         [&](const auto& cut){ return closes(node,cut); });
                 }
                 if (bendWeight) {
@@ -2181,6 +2213,14 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         labels.push_back({nullptr,{{},NoBoundaryPiece,entry,incoming},0,displacement,0});
         push({displacement,false,0,0,labels.size()-1});
     }
+    if (!passageCuts.empty()) {
+        for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
+        for (auto& p : labels) {
+            measureRecovery(p);
+            p.closesPassage=std::ranges::any_of(walkCuts,[&](const auto& cut){ return closes(p,cut); });
+        }
+        std::make_heap(choices.begin(),choices.end(),worse);
+    }
     while (!choices.empty() && !separated) {
         std::pop_heap(choices.begin(),choices.end(),worse);
         const auto [total,faults,suffix,score,index]=choices.back();
@@ -2254,28 +2294,57 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 continue;
             }
             if (edit.passageCut) edit.passageCut->clear();
+            if (edit.outlineCut) edit.outlineCut->clear();
             if (complete()) {
                 reportCuts("connected");
                 return selection;
             }
-            int lastContact=0;
-            if (edit.passageCut) {
-                auto& cut=*edit.passageCut;
+            const auto cleanCut=[](std::vector<Point>& cut) {
                 std::ranges::sort(cut);
                 cut.erase(std::unique(cut.begin(),cut.end()),cut.end());
+            };
+            bool learned=false;
+            if (edit.passageCut && !edit.passageCut->empty()) {
+                auto walkCut=*edit.passageCut;
+                cleanCut(walkCut);
+                int lastContact=0;
+                if (closes(prefix,walkCut,&lastContact) &&
+                    std::ranges::find(walkCuts,walkCut)==walkCuts.end()) {
+                    entryCutsOnly&=lastContact<prefix.travel;
+                    walkCuts.push_back(walkCut);
+                    auto& known=work.knownPassageCuts[id_];
+                    if (known.size()<64 && walkCut.size()<=12 &&
+                        std::ranges::find(known,walkCut)==known.end()) known.push_back(walkCut);
+                    learned=true;
+                }
             }
-            if (edit.passageCut && !edit.passageCut->empty() && closes(prefix,*edit.passageCut,&lastContact)
-                && !std::ranges::any_of(passageCuts,[&](const auto& known) { return known==*edit.passageCut; })) {
-                entryCutsOnly&=lastContact<prefix.travel;
-                passageCuts.push_back(std::move(*edit.passageCut));
-                for (auto at : passageCuts.back()) ++demand[at];
-                if (passageCuts.size()==1) for (auto& p : labels) measureRecovery(p);
-                for (auto& p : labels) if (p.parent) {
+            if (edit.outlineCut && !edit.outlineCut->empty()) {
+                auto outline=*edit.outlineCut;
+                cleanCut(outline);
+                if (outline.size()<=12 && closes(prefix,outline,nullptr) &&
+                    std::ranges::find(passageCuts,outline)==passageCuts.end()) {
+                    auto& known=work.knownOutlineCuts[id_];
+                    if (known.size()<64 && std::ranges::find(known,outline)==known.end()) known.push_back(outline);
+                    passageCuts.push_back(outline);
+                    learned=true;
+                }
+            }
+            for (const auto& cut:walkCuts)
+                if (std::ranges::find(passageCuts,cut)==passageCuts.end()) {
+                    passageCuts.push_back(cut);
+                    learned=true;
+                }
+            if (learned && !passageCuts.empty()) {
+                demand.clear();
+                for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
+                for (auto& p : labels) {
+                    measureRecovery(p);
                     updatePressure(p);
-                    p.closesPassage|=p.parent->closesPassage || closes(p,passageCuts.back());
+                    p.closesPassage=p.closesPassage ||
+                        std::ranges::any_of(walkCuts,[&](const auto& cut){ return closes(p,cut); });
                 }
                 std::make_heap(choices.begin(),choices.end(),worse);
-            } else if (!track && !guide.empty() && !prefix.closesPassage) {
+            } else if (!learned && !track && !guide.empty() && !prefix.closesPassage) {
                 track=true;
                 for (auto& p : labels) align(p);
                 std::make_heap(choices.begin(),choices.end(),worse);
@@ -2295,7 +2364,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         ++expanded[vertex];
         extend(&prefix,next,prefix.step.run,histories.back());
     }
-    selection.cutAtEntry=entryCutsOnly && !passageCuts.empty();
+    selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();
     reportCuts(selection.cutAtEntry ? "entry-cut" : "unresolved");
     selection.failure=budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
     if (firstExclusion) selection.failure+=", excluded cell at "+Coordinate(*firstExclusion);
@@ -3391,10 +3460,38 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         WalkConnectivity::Changes previousWalk;
         std::string attachment;
         std::vector<Point> cut;
+        std::vector<Point> outlineCut;
+        std::vector<Point> passageCutPoints;
         const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
+            outlineCut.clear();
             projected=ProjectArc(work,guide,guide,chain,retained,&attachment);
-            if (!projected) return false;
+            if (!projected) {
+                // Summarize the detour frames farthest from the guide so the
+                // outline learner penalizes the aberrant bend, not its joins.
+                std::vector<std::pair<int,Point>> ranked;
+                for (const auto& piece : chain.Pieces())
+                    for (const auto& frame : rules.Shape(piece.shape).frames)
+                        if (LocalWalkGraph::FrameLevel(frame,contour.low)==MapDomain::Outside) {
+                            const auto at=piece.origin+frame.offset;
+                            int near=guide.empty() ? 0 : std::numeric_limits<int>::max();
+                            for (const auto& g:guide) near=std::min(near,std::abs(at.x-g.high.x)+std::abs(at.y-g.high.y));
+                            ranked.emplace_back(near,at);
+                        }
+                std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+                for (const auto& [distanceToGuide,at] : ranked) {
+                    (void)distanceToGuide;
+                    if (std::ranges::find(outlineCut,at)!=outlineCut.end()) continue;
+                    outlineCut.push_back(at);
+                    if (outlineCut.size()==8) break;
+                }
+                return false;
+            }
             if (const auto missing=CheckPassages(work,*projected,chain.Pieces(),previousWalk,cut)) {
+                // Keep the actual severed-walk contacts even though Accept
+                // rolls back its temporary graph changes before returning.
+                for (const auto at : cut)
+                    if (std::ranges::find(passageCutPoints,at)==passageCutPoints.end())
+                        passageCutPoints.push_back(at);
                 attachment=std::string(missing->reason)+" "+Coordinate(missing->first)+" to "+Coordinate(missing->last);
                 return false;
             }
@@ -3402,6 +3499,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         };
         EditableArc edit{{},nullptr,commit,{},window.straightEntry,window.straightExit,{},window.open};
         edit.passageCut=&cut;
+        edit.outlineCut=&outlineCut;
         if (!closing && closure) edit.returnTo=&*closure;
         auto selection=SelectTiles(work,window.entry,window.exit,BoundaryStations(guide),window.incoming,window.closing,
             window.history,closing ? std::span<const Point>(opening) : std::span<const Point>{},
@@ -3416,6 +3514,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             if (end-first.station>2)
                 failure.interior=contour.Edges()[(first.station+(end-first.station)/2)%count].high;
             failure.contacts=std::move(selection.blockers);
+            failure.passageCut=std::move(passageCutPoints);
             failure.cutAtEntry=selection.cutAtEntry;
             failure.primary=failure.contacts.size();
             failure.contactEnd=next;
@@ -3440,7 +3539,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
     constexpr std::size_t nearbyJoints=2;
     const auto exchangeWindow=[&](std::size_t start,std::size_t next,const ContourSolveFailure& obstruction,
         const auto& moveJoint) -> std::optional<std::size_t> {
-        if (obstruction.contacts.empty()) return {};
+        if (obstruction.contacts.empty() && obstruction.passageCut.empty()) return {};
         std::vector<ObstructingSegment> runs;
         std::size_t offset=0;
         for (auto& run : work.pavedRuns) {
@@ -3452,17 +3551,50 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         collectRuns([&](PavedRun run,std::size_t begin,std::size_t a,std::size_t b) {
             runs.push_back({&current.emplace_back(std::move(run)),begin,0,0,a,b});
         });
+        // Passage cuts name walk-grid cells, not native frame contacts.
+        // Bind each cut cell to the already placed pieces (settled runs or
+        // earlier provisional arcs of this contour) whose frames stand
+        // beside it, so the exchange withdraws what blocks the waist rather
+        // than what merely collided with the static selector.
+        NativeCollisions passageContacts;
+        for (const auto at : obstruction.passageCut) {
+            if (!ground.Contains(at)) continue;
+            for (const auto& run : runs) {
+                const auto size=run.run->native.Size();
+                for (std::size_t i=0; i<size; ++i) {
+                    const auto index=run.runStart+i;
+                    const auto& piece=work.pieces[index];
+                    for (const auto& frame : rules.Shape(piece.shape).frames) {
+                        const auto frameAt=piece.origin+frame.offset;
+                        if (std::abs(frameAt.x-at.x)<=2 && std::abs(frameAt.y-at.y)<=2 && ground.Contains(frameAt)) {
+                            const NativeContact contact{index,frameAt,piece.contour};
+                            IncludeContacts(passageContacts,std::span<const NativeContact>(&contact,1));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // An unseatable provisional joint can hide the obstacle. Release
         // against the first interval that actually encountered it.
         const auto failedEnd=next;
         next=std::max(next,obstruction.contactEnd);
         auto source=arcGuide(start,next);
-        const auto& initial=obstruction.contacts;
         // A later provisional gate can reveal a second contact with
         // the same run. Solve up to that contact in this exchange,
         // even when the adjoining piece lies just off the guide.
         const auto seen=std::max(next,obstruction.observedEnd);
-        auto neighbor=LocateObstruction(work,runs,initial,{ground,arcGuide(start,seen)},{},obstruction.primary);
+        const NativeCollisions* contacts=&obstruction.contacts;
+        std::size_t contactPrimary=obstruction.primary;
+        auto neighbor=passageContacts.empty() ? std::optional<ObstructingSegment>{}
+            : LocateObstruction(work,runs,passageContacts,{ground,arcGuide(start,seen)},{},passageContacts.size());
+        if (neighbor) {
+            contacts=&passageContacts;
+            contactPrimary=passageContacts.size();
+        } else {
+            neighbor=LocateObstruction(work,runs,obstruction.contacts,{ground,arcGuide(start,seen)},{},obstruction.primary);
+        }
+        const auto& initial=*contacts;
         if (!neighbor) {
             if (work.exchanges) work.exchanges->push_back({id_,id_,gates[start].exit.cell,gates[next%gates.size()].exit.cell,
                 0,0,"no movable segment at this contact"});
@@ -3615,8 +3747,8 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 // until the contacted intervals of this run are clear.
                 if (!parent && frontier.empty()) {
                     const auto first=neighbor->runStart,past=first+neighbor->run->native.Size();
-                    for (const auto& c : std::span(initial).first(obstruction.primary))
-                        if (c.piece>=first && c.piece<past && work.owners[ground.Index(c.cell)]==c.piece)
+                    for (const auto& c : std::span(initial).first(contactPrimary))
+                        if (c.piece>=first && c.piece<past && ground.Contains(c.cell) && work.owners[ground.Index(c.cell)]==c.piece)
                             frontier.push_back(c);
                 }
                 if (frontier.empty()) return true;

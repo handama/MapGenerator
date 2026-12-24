@@ -215,6 +215,7 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
 {
     struct Feature {
         double x=0,y=0;
+        double radius=0;
         int orientation=0;
     };
     std::vector<Feature> centres;
@@ -228,7 +229,7 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             y+=(a.y+b.y)*wedge;
             area+=wedge;
         }
-        if (area) centres.push_back({x/(3*area)-.5,y/(3*area)-.5,area>0 ? 1 : -1});
+        if (area) centres.push_back({x/(3*area)-.5,y/(3*area)-.5,std::sqrt(std::abs(area)/6.283185307179586),area>0 ? 1 : -1});
         else centres.push_back({});
     }
     const auto role=[&](std::size_t i) {
@@ -246,9 +247,11 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             const int peer=fronts.at(places[i]).next;
             if (peer>=0) nearest[i]=byPlace.at(peer);
             // A default self-linked front may still face a mirrored partner
-            // front. A closed rim can only map to itself when its centroid
-            // is fixed by the symmetry projection.
-            if (nearest[i]==i && rims[i].closed && (centres[i].x!=0 || centres[i].y!=0)) {
+            // front. Keep the self-link unless a different rim with the same
+            // role actually matches the projected centre: concentric shared
+            // rims and lone rims legitimately self-map through sectors even
+            // when local noise shifts their area centroid by several cells.
+            if (nearest[i]==i && rims[i].closed) {
                 const int step=order/AccessOrder(places[i]);
                 const auto [x,y]=Project(centres[i].x,centres[i].y,step);
                 if (std::hypot(x-centres[i].x,y-centres[i].y)>2.) {
@@ -259,7 +262,16 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
                         const double error=std::hypot(x-centres[j].x,y-centres[j].y);
                         if (error<best) { best=error; found=j; }
                     }
-                    nearest[i]=found==i ? none : found;
+                    if (found<none && found!=i && best<=std::hypot(x-centres[i].x,y-centres[i].y)) {
+                        nearest[i]=found;
+                    } else {
+                        // Self-map through sectors only when the projected
+                        // centroid stays close to the ring itself (a shared
+                        // concentric or lightly perturbed ring), not a lone
+                        // off-axis ring that merely lacked a partner.
+                        const double offset=std::hypot(x-centres[i].x,y-centres[i].y);
+                        if (offset>std::max(4.,centres[i].radius/3.)) nearest[i]=none;
+                    }
                 }
             }
             continue;

@@ -2006,7 +2006,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 if (KeepsApproaches(*transfers,proposed,&evidence)) return true;
                 proposed.pop_back();
                 return false;
-            });
+            },contest ? minimum : 0);
         if (offersLog.is_open()) for (int a=0;a<participants;++a) {
             const auto& f=batch[a];
             offersLog<<fields.size()+a<<'\t'<<a<<'\t'<<home<<'\t'<<gems<<'\t'
@@ -2161,8 +2161,8 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             std::max(int(requiredGold>0),rockGoal/std::max(1,rockMinimum)));
         const int viable=rockMinimum+MineralPrice(false)*MineralOffers::MaxLoss;
         for (int k=0;k<oreGroups;++k) {
-            const int cap=std::min(goal-wild,std::max((rockGoal-wild)/(oreGroups-k),
-                wild<requiredGold ? std::max(requiredGold-wild,viable) : 0));
+            const int cap=std::min(goal-wild,std::max({(rockGoal-wild)/(oreGroups-k),floor-wild,
+                wild<requiredGold ? std::max(requiredGold-wild,viable) : 0}));
             if (cap<rockMinimum) break;
             const int value=book(false,false,cap,std::min(2,wildPillars-2*k),rockMinimum);
             if (!value) break;
@@ -2193,7 +2193,9 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         room>=DepositsFor(first,true)+DepositsFor(goal-first,true)) grant=first;
                 }
             }
-            const int add=book(false,true,grant);
+            const bool needFloor=wild<floor;
+            int add=book(false,needFloor?false:true,grant);
+            if (!add && needFloor) add=book(false,true,grant);
             if (!add) break;
             wild+=add;
         }

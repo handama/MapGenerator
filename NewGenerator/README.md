@@ -4,6 +4,13 @@
 
 当前架构、实际阶段表、参数行为、美观规则和新旧河湖对照见 [独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)。
 
+针对 2026-12-24 批次修复与审查整改的定向回归脚本为 `NewGenerator/Tests/VerifyBatch20261224Repairs.py`。默认只做源码契约检查（核对投影拒绝代表点取最远而非最近、共享足迹预填后重建堆序、根前缀不查原生 shape 压力、历史足迹不改变 `cutAtEntry`、海岸候选失败回滚 `water`、配对高地重填不越出原连通分量、河口接收湾唯一归属、渐变兜底窗口限定当前区间且数量收敛、祖先链按需构造且不过度预留）。加 `--run-cases` 可对冻结代表样本（野矿下限 `0003`、长直线渐变 `0001`、配对高地 `0047`、慢图 `0011`）实跑完整生成并执行阶段审计：
+
+```powershell
+python -B -X utf8 NewGenerator/Tests/VerifyBatch20261224Repairs.py
+python -B -X utf8 NewGenerator/Tests/VerifyBatch20261224Repairs.py --run-cases --out Release/Batch20261224Fix/regression-cases
+```
+
 对照普通和对称图的坡口接路时，先看阶段目录的 `trail-ramps.tsv` 与 `trail-reach.tsv`，再用 `Tests/VerifyTrailCrossings.py` 读取 YRM 核对。可指定 `--min-served`、`--min-offset`、`--min-links` 分别检查跨坡数、使用独立小路端口的坡数和直连坡口的路段数。矿物总额、富矿上限及金矿接缝分别见 `mineral-map.tsv`、`mineral-mix.tsv`、`mineral-contacts.tsv`，计价取存档中实际帧值。
 
 在 MapGenerator 目录的 Visual Studio Developer PowerShell 中构建和运行。独立 CLI 也支持 Release x64。将下例的构建平台和输出路径中的 `Win32` 同时换成 `x64` 即可。阶段回归的 Win32 入口保持可用。

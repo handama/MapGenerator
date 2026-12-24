@@ -857,10 +857,20 @@ struct Drawing {
             // tip outside LocalSize. Only the mouth-bearing component
             // belongs to this downstream reach.
             auto bays=RegionComponents(MapInterior(map,shore));
-            const auto receiving=std::ranges::find_if(bays,[&](const auto& bay) {
-                return Covers(bay,course.course.back());
+            const Point mouthPoint=course.course.back();
+            const auto touches=[&](const Rows& bay) {
+                return std::ranges::any_of(Direction,[&](Point d){return Covers(bay,mouthPoint+d);});
+            };
+            auto receiving=std::ranges::find_if(bays,[&](const Rows& bay) {
+                return Covers(bay,mouthPoint);
             });
-            if (receiving==bays.end()) return Reject("outlet misses receiving shore",mouth);
+            if (receiving==bays.end()) {
+                // Scanline rounding can leave a one-cell seam on the exact
+                // centreline point. Only use a bordering bay when its owner is unique.
+                const auto adjacent=std::ranges::count_if(bays,touches);
+                if (adjacent!=1) return Reject("outlet misses unique receiving shore",mouth);
+                receiving=std::ranges::find_if(bays,touches);
+            }
             course.seaBasins=bays.size()==1 ? std::move(shore) : OutlineRegionSpans(*receiving,false);
             course.rims=CombineRegionRims(course.rims,course.seaBasins,RimOperation::Join,false);
         }
@@ -2582,19 +2592,35 @@ struct Drawing {
         // between adjacent turns' closest stations.
         const double apron=(depth+1)*CliffPortApproach+head;
         const double inner=apron*factor/std::sin(period*.5);
-        // All terminal caps share one radial budget. The upper edge of
-        // LocalSize is lower than the edge of the map, even at level 0.
-        // Measure a common playable disk at the bypass elevation.
-        double playable=reach;
+        // All terminal caps share one radial budget. CheckDividerBypasses
+        // crosses the outside window from the cap centre out to `span` and
+        // sideways to ±span. Every corner of that outer rectangle must lie
+        // inside the common LocalSize clearance at the bypass elevation.
+        // Sample every direction so the budget does not depend on `phase`
+        // (LocalSize is rectangular in screen axes and not 45°-symmetric).
         const int base=low ? 4*depth : 0;
-        for (int a:{-1,1}) for (int b:{-1,1}) {
-            int t=0;
-            while (map.InsideLocalSize(action.center+Point{a*t,b*t},base)) ++t;
-            playable=std::min(playable,(t-1)*std::numbers::sqrt2);
+        const double span=half+2*MinimumPlateauSection;
+        const auto windowFits=[&](double centreRadius) {
+            for (int deg=0;deg<360;deg+=2) {
+                const double a=deg*(Pi/180.);
+                const Vec dir{std::cos(a),std::sin(a)};
+                const Vec side{-std::sin(a),std::cos(a)};
+                for (const double across : {-span,0.,span})
+                    for (const double ahead : {0.,span}) {
+                        const auto p=(centre+dir*(centreRadius+ahead)+side*across).Cell();
+                        if (!map.InsideLocalSize(p,base)) return false;
+                    }
+            }
+            return true;
+        };
+        int loR=0, hiR=int(std::ceil(reach));
+        while (loR<hiR) {
+            const int mid=(loR+hiR+1)/2;
+            if (windowFits(mid)) loR=mid; else hiR=mid-1;
         }
         // A native cliff back can shadow the outer strip beyond the cap.
         // Include the diagonal projection in the common bypass clearance.
-        const double outer=playable-half-MinimumPlateauSection-(low ? 0. : std::hypot(BackProbe.x,BackProbe.y));
+        const double outer=loR-MinimumPlateauSection-(low ? 0. : std::hypot(BackProbe.x,BackProbe.y));
         if (outer-inner<half+2*head) return false;
         const int steps=int(std::ceil((outer-inner)*factor));
         const auto section=[&](int tier,int i) {
@@ -3457,15 +3483,38 @@ static std::vector<Contour> PairedFlank(const MapDomain& map,const std::vector<C
     auto clipped=CombineRegionRims(envelope,support,RimOperation::Intersect);
     auto wall=CombineRegionRims(clipped,apron,RimOperation::Subtract);
     const auto head=std::ranges::max_element(line,{},&SectionStation::radius)->p;
-    for (const auto& part:RegionComponents(MapInterior(map,wall)))
-        if (Covers(part,head)) return OutlineRegionSpans(part,true);
-    throw std::logic_error("missing paired landing");
+    for (const auto& part:RegionComponents(MapInterior(map,wall))) {
+        if (!Covers(part,head)) continue;
+        auto rings=OutlineRegionSpans(part,true);
+        if (rings.size()==1) return rings;
+        // Interior apron pockets or a pinch vertex split one connected flank
+        // into extra outlines. Redrawing the outer ring is only valid when the
+        // filled interior stays inside `part` (which already excludes the apron).
+        if (rings.empty()) return {};
+        const auto outer=std::ranges::max_element(rings,[](const Contour& a,const Contour& b){
+            return std::abs(TwiceDirectedArea(a.Edges()))<std::abs(TwiceDirectedArea(b.Edges()));
+        });
+        const auto solid=MapInterior(map,std::vector<Contour>{*outer});
+        for (const auto& row:solid) {
+            bool contained=false;
+            for (const auto& allowed:part) {
+                if (allowed.y<row.y) continue;
+                if (allowed.y>row.y) break;
+                if (allowed.first<=row.first && row.past<=allowed.past) { contained=true; break; }
+            }
+            if (!contained) return {};
+        }
+        auto single=solid.empty()?std::vector<Contour>{}:OutlineRegionSpans(solid,true);
+        if (single.size()==1 && Covers(single,head)) return single;
+        return {};
+    }
+    return {};
 }
 
 // Survey a narrow section with an independent local datum. The outer
 // shelf and the signed inner face share stations, including the landing.
 // Only the directed rims survive the survey.
-void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactPlanner& contacts,
+void RegionalPlan::PlanSections(HeightField& map,WaterPlan& water,ContactPlanner& contacts,
     std::vector<RegionGuide>& regions,int density,std::uint32_t seed)
 {
     surveys.clear();
@@ -3657,6 +3706,8 @@ void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactP
         const bool reuse=owner(best.front().p)!=0;
         if ((!reuse && area>budget) || std::ranges::any_of(bases,[](const auto& b){return b.rims.size()!=1;}) ||
             std::ranges::any_of(nested,[](const auto& b){return b.size()!=1;})) continue;
+        const WaterPlan waterBeforeCoast=water;
+        const auto rollbackCoast=[&](){ water=waterBeforeCoast; };
         if (!reuse && coast) contacts.coast(bases,.5,[&](Point p){
             return map.FitsInteriorShelf(p,0,4) && !Covers(avoid,p) && !owner(p);
         },[](Point){return 1.;});
@@ -3664,11 +3715,16 @@ void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactP
         // Otherwise the free coast remains owned by the water planner.
         if (coast && !reuse && std::ranges::none_of(bases,[&](const auto& face) {
             return std::ranges::any_of(face.rims.front().Edges(),contacts.shared);
-        })) continue;
+        })) { rollbackCoast(); continue; }
         if (regions.empty()) regions.push_back({0,0,{}});
         const auto parent=regions.size();
         const auto normal=Unit(Position(best.back().p)-Position(best.front().p)).Side()*(flank()<.5 ? 1 : -1);
+        // Pre-validate paired flank rings after contacts.coast and the normal
+        // side draw so their order and side effects match ordinary candidates.
+        // Rejecting an inconsistent district here is a candidate filter on
+        // the single district pass, not a retry.
         std::vector<std::vector<Station>> paths;
+        bool valid=true;
         for (int k=0;k<n;++k) {
             auto line=best;
             for (auto& a:line) a.p=image(a.p,k);
@@ -3678,7 +3734,10 @@ void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactP
                 Rows inside;
                 for (auto a:line) HomeRoom(inside,Position(a.p),a.radius);
                 nested[k]=OutlineRegionSpans(UnionRegionSpans(std::move(inside)),!pit);
-                if (nested[k].size()!=1) throw std::logic_error("disconnected inner ledge");
+                if (nested[k].size()!=1) {
+                    if (paired) { valid=false; break; }
+                    throw std::logic_error("disconnected inner ledge");
+                }
             }
             if (paired) {
                 const auto p=best.front().p;
@@ -3694,11 +3753,12 @@ void RegionalPlan::PlanSections(HeightField& map,const WaterPlan& water,ContactP
                     }
                     return false;
                 });
-                if (wall.size()!=1) throw std::logic_error("split paired flank");
+                if (wall.size()!=1) { valid=false; break; }
                 nested[k]=std::move(wall);
             }
             paths.push_back(std::move(line));
         }
+        if (!valid || paths.size()!=std::size_t(n)) { rollbackCoast(); continue; }
         for (int tier=reuse ? 1 : 0;tier<2;++tier) {
             const int first=int(group.fronts.size());
             for (int k=0;k<n;++k) {

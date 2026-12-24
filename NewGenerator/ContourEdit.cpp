@@ -200,6 +200,27 @@ std::vector<RimEdge> WaveSection(std::span<const RimEdge> source,int offset,std:
     return result;
 }
 
+std::vector<RimEdge> TaperSection(std::span<const RimEdge> source,Point normal,int offset,int peakPercent)
+{
+    // A uniform translation of a window leaves a straight chord collinear
+    // with the retained arms on both sides. Tapering the offset from zero
+    // at the joins to `offset` at one interior crest bends the chord at
+    // the crest while keeping both endpoints fixed.
+    const int width=static_cast<int>(source.size());
+    const int crest=std::clamp(width*peakPercent/100,1,width-1);
+    std::vector<RimEdge> result;
+    Point cursor=source.front().Start();
+    for (int i=0; i<width; ++i) {
+        const int ratio=i<=crest ? i*offset/crest : (width-i)*offset/(width-crest);
+        const Point target=source[i].Start()+Point{normal.x*ratio,normal.y*ratio};
+        JoinCorners(result,cursor,target,true);
+        result.push_back({source[i].high+Point{normal.x*ratio,normal.y*ratio},source[i].outward});
+        cursor=result.back().End();
+    }
+    JoinCorners(result,cursor,source.back().End(),true);
+    return result;
+}
+
 std::vector<RimEdge> TrimOverlappingJoins(std::span<const RimEdge> route)
 {
     // An inward projection may lie on the source itself. Trim only the
@@ -1906,9 +1927,9 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 JoinCorners(path,cursor,source.back().End(),true);
                 return path;
             };
-            const auto tryEdit=[&](int begin,int finish,Point delta,int wave) {
+            const auto tryEdit=[&](int begin,int finish,Point delta,int wave,Point taperNormal={},int taperOffset=0,int taperPercent=0) {
                 const int originalBegin=begin,originalFinish=finish;
-                if (adaptable && !wave) {
+                if (adaptable && !wave && !taperPercent) {
                     // Repair the joins during full-guide acceptance. The
                     // earlier local style pass cannot move either seam.
                     // A normal displacement of a stair step can retrace
@@ -1926,7 +1947,8 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 const auto source=std::span<const RimEdge>(edges).subspan(begin,finish-begin);
                 auto replacement=wave
                     ? WaveSection(source,wave,CoordinateHash(anchor.x,anchor.y,seed))
-                    : TrimOverlappingJoins(displaced(source,delta));
+                    : taperPercent ? TrimOverlappingJoins(TaperSection(source,taperNormal,taperOffset,taperPercent))
+                        : TrimOverlappingJoins(displaced(source,delta));
                 if (!std::ranges::all_of(replacement,[&](const RimEdge& edge) {
                     const auto normal=Direction[edge.outward];
                     return (!styleWindow || styleWindow(edge)) && room(edge.high) && room(edge.Low())
@@ -2051,6 +2073,42 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 guideFits(contour_);
                 violations(contour_);
             }
+            // Fallback only when the original displacement/wave candidates
+            // could not advance this reach. A narrow translation inside a
+            // long reach leaves Scan fitting across it, so apply tapered
+            // crests over windows scaled to the actual failing reach.
+            if (!changed && adaptable) {
+                // `first` and `last` are in the current (already de-seamed) frame.
+                const int rf=first;
+                const int rl=last;
+                const int reachLength=rl-rf;
+                if (reachLength>=16) {
+                    std::set<std::pair<int,int>> windows;
+                    for (int w : {int(reachLength*45/100),int(reachLength*70/100)}) {
+                        if (w<10 || w+6>reachLength) continue;
+                        for (int at : {rf+reachLength/2, rf+reachLength/3}) {
+                            const int b=std::max(rf+3,std::min(at-w/2,rl-3-w));
+                            windows.emplace(b,w);
+                        }
+                    }
+                    for (auto [begin,width] : windows) {
+                        const auto source=std::span<const RimEdge>(edges).subspan(begin,width);
+                        const auto chord=source.back().End()-source.front().Start();
+                        const Point normal=std::abs(chord.x)>=std::abs(chord.y) ? Point{0,1} : Point{1,0};
+                        for (int side : {preferred,-preferred}) {
+                            for (int depth : {4,7,10}) {
+                                if (tryEdit(begin,begin+width,{},0,normal,side*depth,50)) {
+                                    changed=true;
+                                    break;
+                                }
+                            }
+                            if (changed) break;
+                        }
+                        if (changed) break;
+                    }
+                }
+            }
+            if (changed) break;
         }
         if (changed) ++edited;
         else return edited;
