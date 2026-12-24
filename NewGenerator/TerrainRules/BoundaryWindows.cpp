@@ -6,6 +6,7 @@
 #include "ShoreBeach.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -378,7 +379,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (fresh) it->second=ProjectGuideVertex(guideVertices,p);
         return it->second;
     };
-    using Node=std::tuple<Cost,Cost,State>;
+    using Node=std::tuple<Cost,Cost,State,int>;
     std::priority_queue<Node,std::vector<Node>,std::greater<>> pending;
     // One record per directed state. Heap order still breaks ties on
     // the full state, independently of hash buckets and insertion order.
@@ -389,40 +390,15 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 ^std::hash<std::size_t>{}(s.winding.vertex);
         }
     };
-    struct Arrival { State parent; RimEdge edge; };
-    struct Label { Cost cost; std::optional<Arrival> arrival; int chain=-1; };
+    // Immutable parent links: a cheaper label for an earlier state must
+    // never rewrite the ancestry of paths that already branched from it.
+    struct TraceNode { int parent; Point start,end; RimEdge edge; };
+    struct Label { Cost cost; int node; };
     std::unordered_map<State,Label,Hash> labels;
-    // Cache-line aligned persistent chain blocks, maintained only when
-    // cross-arm winding self-intersection checks are active (`simple`).
-    struct alignas(64) ChainBlock {
-        std::array<std::uint64_t,7> keys{};
-        int next=-1;
-        int count=0;
-    };
-    static_assert(sizeof(ChainBlock)==64);
+    std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};
+    traceNodes.reserve(4096);
     const bool simple=cover && !editable.empty();
-    std::vector<ChainBlock> chainBlocks;
-    if (simple) chainBlocks.reserve(std::min<std::size_t>(std::size_t(editable.size())*16+1024,1<<16));
-    const auto packPoint=[](Point p) {
-        return (std::uint64_t(std::uint32_t(p.x))<<32)|std::uint32_t(p.y);
-    };
-    const auto pushChain=[&](int parentBlock,Point point) {
-        ChainBlock block{};
-        block.count=1;
-        if (parentBlock>=0) {
-            const auto& prev=chainBlocks[parentBlock];
-            if (prev.count<7) {
-                std::copy(prev.keys.begin(),prev.keys.begin()+prev.count,block.keys.begin());
-                block.count=prev.count+1;
-                block.next=prev.next;
-            } else {
-                block.next=parentBlock;
-            }
-        }
-        block.keys[block.count-1]=packPoint(point);
-        chainBlocks.push_back(block);
-        return static_cast<int>(chainBlocks.size())-1;
-    };
+    const std::size_t nodeCap=1500000;
     // Include the intact prefix and suffix in the winding of the
     // replacement. Every splice keeps the same side of the winding witness.
     std::vector<Winding> parity(editable.size()+1,zero);
@@ -455,8 +431,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
         const Cost cost{movable.contains(p),loss};
-        labels.emplace(initial,Label{cost,{},simple ? pushChain(-1,p) : -1});
-        pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial);
+        traceNodes.push_back(TraceNode{-1,p,p,{}});
+        labels.emplace(initial,Label{cost,static_cast<int>(traceNodes.size())-1});
+        pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial,static_cast<int>(traceNodes.size())-1);
     };
     if (editable.empty()) for (const auto entry : entries) seed(entry,source && entry!=*source);
     else for (auto [point,i] : prefix) {
@@ -474,59 +451,33 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (it->second!=editable.size() || !slides) return mark==end;
         return mark==turn(p,1);
     };
-    const auto recover=[&](State cursor) {
-        std::vector<RimEdge> arc;
-        std::set<Point> vertices;
-        const auto finish=cursor.point;
-        while (labels.at(cursor).arrival) {
-            const auto& current=*labels.at(cursor).arrival;
-            arc.push_back(current.edge);
-            if (!vertices.insert(cursor.point).second) return std::vector<RimEdge>{};
-            cursor=current.parent;
-        }
-        std::ranges::reverse(arc);
-        if (!editable.empty()) {
-            // A label may reach the same vertex in another winding class.
-            // Simplicity belongs to the full projection, including the two
-            // unchanged tails. An early visit to the retained suffix
-            // invalidates this splice, not the other exits in the queue.
-            if (!vertices.insert(cursor.point).second) return std::vector<RimEdge>{};
-            const auto head=editable.first(prefix.at(cursor.point)),tail=editable.subspan(suffix.at(finish));
-            for (auto e : head) if (!vertices.insert(e.Start()).second) return std::vector<RimEdge>{};
-            for (auto e : tail) if (!vertices.insert(e.End()).second) return std::vector<RimEdge>{};
-            arc.insert(arc.begin(),head.begin(),head.end());
-            arc.insert(arc.end(),tail.begin(),tail.end());
-        }
-        return arc;
-    };
     // Labels on different sheets can project to the same physical
     // vertex. A winding detour that folds back onto its own prefix
     // must not dominate a simple arrival on the target sheet. Only
     // inspect ancestry at an already settled projection. Equal-sheet
     // returns have already been dominated by their cheaper prefix.
     std::unordered_set<Point,VertexHash> settled;
-    const auto repeats=[&](const State& state,Point next) {
+    const auto repeats=[&](int node,Point next) {
         if (!simple || !settled.contains(next)) return false;
-        const auto found=labels.find(state);
-        if (found==labels.end()) return false;
-        const std::uint64_t key=packPoint(next);
-        for (int id=found->second.chain; id>=0; id=chainBlocks[id].next) {
-            const auto& block=chainBlocks[id];
-            for (int i=0;i<block.count;++i) if (block.keys[i]==key) return true;
-        }
+        for (int id=node; id>0; id=traceNodes[id].parent)
+            if (traceNodes[id].end==next) return true;
         return false;
     };
     std::optional<Cost> best;
     std::vector<RimEdge> result;
+    bool nodeCapHit=false;
+    std::size_t validExpanded=0;
     while (!pending.empty()) {
-        const auto [estimate,length,state]=pending.top();
+        const auto [estimate,length,state,node]=pending.top();
         pending.pop();
+        const auto found=labels.find(state);
+        if (found==labels.end() || found->second.cost!=length || found->second.node!=node) continue;
         if (best && *best<=estimate) break;
         if (maximumLength && estimate.second>*maximumLength) continue;
-        const auto& current=labels.at(state);
-        if (current.cost!=length) continue;
+        if (traceNodes.size()>=nodeCap) { nodeCapHit=true; break; }
+        ++validExpanded;
         if (simple) settled.insert(state.point);
-        if (current.arrival && finished(state)) {
+        if (traceNodes[node].parent>0 && finished(state)) {
             auto score=length;
             if (!editable.empty()) {
                 const auto i=suffix.at(state.point);
@@ -535,28 +486,46 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 score.second+=(i-past)*withdraw+slide*deviation;
             }
             if (best && *best<=score) continue;
-            auto arc=recover(state);
-            if (arc.empty() || (cover && !cover->Matches(arc,*slides))) continue;
+            int rootNode=node;
+            std::vector<RimEdge> arc;
+            std::set<Point> vertices;
+            vertices.insert(state.point);
+            for (int id=node; traceNodes[id].parent>=0; id=traceNodes[id].parent) {
+                rootNode=id;
+                arc.push_back(traceNodes[id].edge);
+                if (!vertices.insert(traceNodes[id].start).second) { arc.clear(); break; }
+            }
+            if (arc.empty()) continue;
+            const Point startVertex=traceNodes[rootNode].start;
+            std::ranges::reverse(arc);
+            if (!editable.empty()) {
+                const auto pi=prefix.find(startVertex);
+                if (pi==prefix.end()) continue;
+                const auto head=editable.first(pi->second),tail=editable.subspan(suffix.at(state.point));
+                for (auto e : head) if (!vertices.insert(e.Start()).second) { arc.clear(); break; }
+                if (arc.empty()) continue;
+                for (auto e : tail) if (!vertices.insert(e.End()).second) { arc.clear(); break; }
+                if (arc.empty()) continue;
+                arc.insert(arc.begin(),head.begin(),head.end());
+                arc.insert(arc.end(),tail.begin(),tail.end());
+            }
+            if (cover && !cover->Matches(arc,*slides)) continue;
             result=std::move(arc);
             best=score;
             if (score==length) break;
-            // Continuing through a possible exit would revisit that
-            // point after appending the rest of the same suffix.
             continue;
         }
+        const auto lastEdge=node>0 ? std::optional<RimEdge>(traceNodes[node].edge) : std::optional<RimEdge>{};
+        const bool hasArrival=node>0;
         const auto from=editable.empty() ? 0 : station(state.point);
         const bool onContact=movable.contains(state.point);
         const auto advance=[&](const RimEdge& edge) {
             // Every entry already owns the intact prefix up to it.
             if (prefix.contains(edge.End())) return;
-            if (current.arrival && !follows(current.arrival->edge,edge)) return;
-            // Displacing a continuous piece costs one contact, even
-            // when its replacement temporarily follows the same run.
+            if (hasArrival && lastEdge && !follows(*lastEdge,edge)) return;
             const bool entering=!onContact && movable.contains(edge.End());
             const State to{edge.End(),cross(state.winding,edge),freeGuide ? -1 : edge.outward};
             const auto previous=labels.find(to);
-            // Charge at least one step before projecting the far end.
-            // Most back edges already have a cheaper directed label.
             Cost cost{length.first+entering,length.second+1};
             if (previous!=labels.end() && previous->second.cost<=cost) return;
             if (!preferred.contains(edge)) {
@@ -565,10 +534,11 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 if (previous!=labels.end() && previous->second.cost<=cost) return;
             }
             if (freeGuide && !accepts(edge)) return;
-            if (repeats(state,to.point)) return;
-            const int block=simple ? pushChain(current.chain,to.point) : -1;
-            labels.insert_or_assign(to,Label{cost,Arrival{state,edge},block});
-            pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to);
+            if (repeats(node,to.point)) return;
+            const int id=static_cast<int>(traceNodes.size());
+            traceNodes.push_back(TraceNode{node,edge.Start(),edge.End(),edge});
+            labels.insert_or_assign(to,Label{cost,id});
+            pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to,id);
         };
         if (freeGuide) {
             for (int facing=0; facing<4; ++facing) {
@@ -578,6 +548,16 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         } else if (const auto next=departures->find(state.point); next!=departures->end()) {
             for (const auto edge : next->second) advance(edge);
         }
+    }
+    char* diag=nullptr;
+    std::size_t diagLength=0;
+    if (_dupenv_s(&diag,&diagLength,"NG_TRACE_DIAG")==0 && diag) {
+        if (diag[0]=='1' && (nodeCapHit || traceNodes.size()>50000)) {
+            fprintf(stderr,"TRACEGUIDE-DIAG capHit=%d hasSolution=%d nodes=%zu labels=%zu pending=%zu expanded=%zu guide=%zu movable=%zu marks=%zu\n",
+                (int)nodeCapHit,(int)!result.empty(),traceNodes.size(),labels.size(),pending.size(),validExpanded,
+                editable.size(),movable.size(),marks);
+        }
+        free(diag);
     }
     return result;
 }

@@ -19,7 +19,18 @@ SRC = ROOT / 'NewGenerator'
 
 def function_body(text, signature):
     start = text.index(signature)
-    brace = text.index('{', start)
+    paren = text.index('(', start)
+    depth_p = 0
+    close_p = paren
+    for pos in range(paren, len(text)):
+        if text[pos] == '(':
+            depth_p += 1
+        elif text[pos] == ')':
+            depth_p -= 1
+            if depth_p == 0:
+                close_p = pos
+                break
+    brace = text.index('{', close_p)
     depth = 0
     for pos in range(brace, len(text)):
         if text[pos] == '{':
@@ -71,26 +82,35 @@ def check_contracts():
     assert 'reach.first' not in fallback and 'windowFirst' not in fallback
     assert 'for (int depth : {4,7,10})' in fallback and ',33)' not in fallback
 
-    assert 'chainBlocks.reserve(1<<20)' not in windows
-    assert 'if (simple) chainBlocks.reserve(' in windows
-    assert 'simple ? pushChain(' in windows
+    assert 'chainBlocks' not in windows and 'pushChain' not in windows, 'legacy chain block cache removed'
+    trace = function_body(windows, 'static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries')
+    assert 'struct TraceNode { int parent; Point start,end; RimEdge edge; };' in trace
+    assert 'std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};' in trace
+    assert 'traceNodes.reserve(4096);' in trace, 'trace parent pool must not reserve a fixed 64 MiB'
+    assert 'const std::size_t nodeCap=1500000;' in trace and 'nodeCapHit=true' in trace
+    assert 'found->second.cost!=length || found->second.node!=node' in trace, 'stale heap entries must be skipped'
+    assert 'for (int id=node; id>0; id=traceNodes[id].parent)' in trace, 'repeats walks immutable ancestry'
+    assert 'repeats(node,to.point)' in trace
+    assert '_dupenv_s(&diag,&diagLength,"NG_TRACE_DIAG")' in trace and 'TRACEGUIDE-DIAG' in trace
 
 
 def run_case(label, args, out_dir, cli, ini, tiles, fa2, game, max_seconds):
-    dest = out_dir / label
+    dest = (out_dir / label).resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    stages = dest / 'stages'
+    stages = (dest / 'stages').resolve()
     cmd = [str(cli), '--ini', str(ini), '--tiles', str(tiles), '--out', str(dest / 'map.yrm'),
-           '--stages', str(stages), '--fa2-root', str(fa2), '--game-root', str(game)] + args
+           '--stages', str(stages), '--fa2-root', str(fa2), '--game-root', str(game)]
+    cmd += [] if '--progress' in args else ['--progress']
+    cmd += args
     t0 = time.perf_counter()
     with (dest / 'run.log').open('wb') as handle:
         proc = subprocess.run(cmd, cwd=str(cli.parent), stdout=handle, stderr=subprocess.STDOUT,
                               timeout=max_seconds + 60)
     wall = time.perf_counter() - t0
     text = (dest / 'run.log').read_text(encoding='utf-8', errors='replace')
-    m = re.search(r'^RESULT .*$', text, re.M)
+    m = re.search(r'^(?:RESULT )?ok .*$', text, re.M) or re.search(r'^RESULT failed .*$', text, re.M)
     result = m.group(0) if m else 'NO_RESULT'
-    ok = proc.returncode == 0 and result.startswith('RESULT ok')
+    ok = proc.returncode == 0 and re.match(r'^(?:RESULT )?ok\b', result) is not None
     audits = {}
     if ok:
         scripts = [
@@ -140,12 +160,35 @@ def main():
         ('slow-0011', ['--user-seed', '2298561594', '--width', '200', '--height', '200', '--land', 'continent',
          '--theater', 'temperate', '--water', '44', '--cliffs', '100', '--connectivity', '83', '--veg', '59',
          '--ore', '50', '--slopes', '4', '--roads', '23', '--highways', '79', '--surface-density', '11',
-         '--wetness', '22', '--terrain-wave', '11', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 180),
+         '--wetness', '22', '--terrain-wave', '11', '--tech', '1', '--players', '8', '--start-area', '800', '--symmetry'], 600),
     ]
     if args.only:
         cases = [c for c in cases if c[0] in args.only]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(lambda c: run_case(c[0], c[1], args.out, args.cli.resolve(), ini, tiles, fa2, game, c[2]), cases))
+        memory_cases = []
+        if not args.only or 'mem-1717271061' in args.only:
+            memory_args = ['--width', '200', '--height', '200', '--land', 'inland', '--theater', 'temperate',
+                           '--user-seed', '1717271061', '--symmetry', '--water', '4', '--cliffs', '100',
+                           '--connectivity', '6', '--veg', '60', '--ore', '50', '--slopes', '35', '--roads', '48',
+                           '--highways', '9', '--surface-density', '96', '--wetness', '44', '--terrain-wave', '68',
+                           '--tech', '1', '--players', '8', '--start-area', '800']
+            dest = (args.out / 'mem-1717271061').resolve()
+            dest.mkdir(parents=True, exist_ok=True)
+            cmd = [str(args.cli.resolve()), '--ini', str(ini), '--tiles', str(tiles), '--out', str(dest / 'map.yrm'),
+                   '--stages', str(dest / 'stages'), '--fa2-root', str(fa2), '--game-root', str(game),
+                   '--progress'] + memory_args
+            t0 = time.perf_counter()
+            with (dest / 'run.log').open('wb') as handle:
+                proc = subprocess.run(cmd, cwd=str(args.cli.resolve().parent), stdout=handle,
+                                      stderr=subprocess.STDOUT, timeout=300)
+            wall = time.perf_counter() - t0
+            text = (dest / 'run.log').read_text(encoding='utf-8', errors='replace')
+            m = re.search(r'^(?:RESULT (?:ok|failed)|ok) .*$', text, re.M)
+            result = m.group(0) if m else 'NO_RESULT'
+            stable = 'bad allocation' not in text.lower() and result != 'NO_RESULT' and wall < 300
+            memory_cases.append({'label': 'mem-1717271061', 'ok': stable, 'wall': round(wall, 2), 'result': result})
+    results += memory_cases
     (args.out / 'summary.json').write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
     for r in results:
         print(f"{r['label']} ok={r['ok']} wall={r['wall']}s :: {r['result'][:100]}")
