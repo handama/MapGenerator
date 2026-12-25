@@ -227,7 +227,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const Point* source=nullptr,const Point* target=nullptr,std::size_t marks=0,
     const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr,
     std::optional<std::size_t> maximumLength={},const GuideCover* cover=nullptr,bool* capped=nullptr,
-    std::size_t nodeLimit=1500000,bool exactWord=false,bool* mismatch=nullptr,std::size_t* usedNodes=nullptr)
+    std::size_t nodeLimit=1500000,bool exactWord=false,bool* mismatch=nullptr,std::size_t* usedNodes=nullptr,
+    TraceStatus* status=nullptr)
 {
     if (capped) *capped=false;
     if (mismatch) *mismatch=false;
@@ -690,6 +691,36 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     }
     if (capped) *capped=nodeCapHit;
     if (usedNodes) *usedNodes=traceNodes.size();
+    if (status) *status=result.empty() ? (nodeCapHit ? TraceStatus::NodeBudgetExhausted : TraceStatus::FrontierExhausted)
+        : TraceStatus::Found;
+    // Deferred exact-word refinement. A parity-merged label can hide the
+    // only arrival whose ordered word matches the reference. It runs
+    // inside this same search entry, keeps the remaining node budget and
+    // never resets the caller's transaction. Frontier exhaustion of the
+    // parity pass alone does not prove the window unsolvable.
+    if (result.empty() && cover && !exactWord && mismatch && *mismatch && !nodeCapHit && traceNodes.size()<nodeCap) {
+        // The refinement shares the remaining budget and stays bounded:
+        // large windows keep the fast result instead of turning into a
+        // long exact-word search.
+        constexpr std::size_t refinementCap=100000;
+        const auto remaining=std::min(refinementCap,nodeCap-traceNodes.size());
+        bool refineCapped=false;
+        std::size_t refineUsed=0;
+        auto refined=TraceGuide(entries,exits,accepts,preferred,follows,crossing,departures,
+            source,target,marks,movable,editable,slides,maximumLength,cover,&refineCapped,remaining,
+            true,nullptr,&refineUsed);
+        if (!refined.empty()) {
+            result=std::move(refined);
+            nodeCapHit=false;
+        } else if (refineCapped) {
+            nodeCapHit=false;
+        }
+        if (usedNodes) *usedNodes=traceNodes.size()+refineUsed;
+        if (capped) *capped=nodeCapHit || refineCapped;
+        if (status) *status=!result.empty() ? TraceStatus::Found
+            : refineCapped ? TraceStatus::WordRefinementIncomplete : TraceStatus::FrontierExhausted;
+        return result;
+    }
     return result;
 }
 
@@ -704,7 +735,7 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained,const BoundaryFrames* art,
     const GuideIncidence* incident=nullptr,bool paired=false,bool* capped=nullptr,
-    std::size_t nodeLimit=1500000)
+    std::size_t nodeLimit=1500000,TraceStatus* status=nullptr)
 {
     if (capped) *capped=false;
     if (guide.empty()) return {};
@@ -840,34 +871,17 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
         freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
         freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
         cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,capped,nodeLimit,
-        false,&mismatch,&used);
-    // A parity-merged label can hide the only arrival whose ordered word
-    // matches the reference. When the fast search ran out of candidates
-    // after seeing such a mismatch, recheck the same window with the
-    // reduced word in the state. The recheck shares the node budget and
-    // is only affordable on small windows; large ones keep the fast
-    // result instead of turning into a capped search.
-    constexpr std::size_t exactRecheckBudget=100000;
-    if (arc.empty() && cover && mismatch && !(capped && *capped) && used<nodeLimit) {
-        const auto budget=std::min(exactRecheckBudget,nodeLimit-used);
-        bool recheckCapped=false;
-        std::size_t recheckUsed=0;
-        auto exact=TraceGuide(entries,exits,accepts,preferred,follows,crossing,
-            freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
-            freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
-            cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,&recheckCapped,budget,
-            true,nullptr,&recheckUsed);
-        if (!exact.empty()) arc=std::move(exact);
-    }
+        false,&mismatch,&used,status);
     if (!arc.empty() && !aligned(arc)) return {};
     return arc;
 }
 
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
-    const std::set<Point>& retained,const GuideIncidence* incident,bool* capped,std::size_t nodeLimit)
+    const std::set<Point>& retained,const GuideIncidence* incident,bool* capped,std::size_t nodeLimit,
+    TraceStatus* status)
 {
-    return TraceArc(domain,original,guide,footprint,supports,retained,nullptr,incident,false,capped,nodeLimit);
+    return TraceArc(domain,original,guide,footprint,supports,retained,nullptr,incident,false,capped,nodeLimit,status);
 }
 
 BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,

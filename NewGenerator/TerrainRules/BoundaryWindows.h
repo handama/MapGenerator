@@ -64,12 +64,18 @@ struct GuideIncidence {
     std::vector<Point> witnesses;
 };
 
+// How a guide search ended. A parity-merged label can hide the only
+// arrival whose ordered crossing word matches the reference; the
+// deferred exact-word refinement then runs inside the same search and
+// node budget. Only FrontierExhausted proves there is no legal arc.
+enum class TraceStatus { Found, FrontierExhausted, NodeBudgetExhausted, WordRefinementIncomplete };
+
 // An editable neighbourhood exposes the unblocked ends of the guide
 // as movable splice points. Materialized chains retain their actual ends.
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained,const GuideIncidence* incident=nullptr,bool* capped=nullptr,
-    std::size_t nodeLimit=1500000);
+    std::size_t nodeLimit=1500000,TraceStatus* status=nullptr);
 
 bool OwnsBoundaryFrame(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at);
 bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at,int facing,int neighbor);

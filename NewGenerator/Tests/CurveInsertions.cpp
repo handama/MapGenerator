@@ -1981,8 +1981,18 @@ void CheckTraceWordReference()
         const auto available=[&](RimEdge e) {
             return std::ranges::find(ab,e)!=ab.end() || std::ranges::find(ba,e)!=ba.end();
         };
-        const auto result=TraceNativeArc(map,ba,ba,{},available,{},&incidence);
+        TraceStatus status=TraceStatus::NodeBudgetExhausted;
+        const auto result=TraceNativeArc(map,ba,ba,{},available,{},&incidence,nullptr,1500000,&status);
         Check(std::ranges::find(legal,result)!=legal.end(),"search lost the legal ordered word");
+        Check(status==TraceStatus::Found,"legal ordered word did not report Found");
+        const auto wrong=[&](RimEdge e){return std::ranges::find(ab,e)!=ab.end();};
+        TraceStatus wrongStatus=TraceStatus::Found;
+        Check(TraceNativeArc(map,ba,ba,{},wrong,{},&incidence,nullptr,1500000,&wrongStatus).empty() &&
+            wrongStatus==TraceStatus::FrontierExhausted,"wrong-order search did not report exhaustion");
+        TraceStatus cappedStatus=TraceStatus::FrontierExhausted;
+        bool capped=false;
+        Check(TraceNativeArc(map,ba,ba,{},available,{},&incidence,&capped,1,&cappedStatus).empty() &&
+            capped && cappedStatus==TraceStatus::NodeBudgetExhausted,"node budget status lost");
         ++valid;
     }
     std::cout<<"PASS "<<valid<<" two-hole ordered-word reference enumerations"<<std::endl;
