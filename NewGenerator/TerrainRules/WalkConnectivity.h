@@ -285,6 +285,10 @@ public:
         std::string_view reason;
     };
     std::vector<StateRow> Inspect();
+    // Stable identity of a witness point: the origin area that owns it.
+    // Diagnostic lookup only; it never affects reachability or acceptance.
+    std::optional<std::size_t> OriginId(Point at) const;
+    std::optional<std::size_t> PassageId(Point first,Point last) const;
     std::vector<ShelfTransfer> Transfers() const { return {transfers_.begin(),transfers_.end()}; }
 
 private:

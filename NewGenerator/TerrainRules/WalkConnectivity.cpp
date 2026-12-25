@@ -1315,6 +1315,26 @@ std::vector<WalkConnectivity::StateRow> WalkConnectivity::Inspect()
     return rows;
 }
 
+std::optional<std::size_t> WalkConnectivity::OriginId(Point at) const
+{
+    for (std::size_t i=0; i<origins_.size(); ++i) {
+        if (origins_[i].center==at) return i;
+        if (std::ranges::find(origins_[i].deepest,at)!=origins_[i].deepest.end()) return i;
+    }
+    return {};
+}
+
+std::optional<std::size_t> WalkConnectivity::PassageId(Point first,Point last) const
+{
+    const auto a=OriginId(first), b=OriginId(last);
+    if (!a || !b) return {};
+    for (std::size_t k=0; k<passages_.size(); ++k) {
+        const auto [x,y]=passages_[k];
+        if ((x==*a && y==*b) || (x==*b && y==*a)) return k;
+    }
+    return {};
+}
+
 void WalkConnectivity::Report(std::ostream& output) const
 {
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';

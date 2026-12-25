@@ -161,6 +161,11 @@ struct PassageWitness {
     std::vector<Point> cut;
     std::vector<PassageObstruction> obstructions;
     bool atEntry=false;
+    // Identity of the failed production candidate that produced this witness.
+    // Diagnostics only; equality still compares the physical evidence above.
+    std::size_t windowSerial=0;
+    std::uint64_t candidateHash=0;
+    long long passageId=-1, firstOriginId=-1, lastOriginId=-1;
     bool operator==(const PassageWitness& other) const;
 };
 

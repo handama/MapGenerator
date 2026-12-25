@@ -50,6 +50,7 @@ struct NativeContact {
 };
 
 using NativeCollisions=std::vector<NativeContact>;
+std::string EscapePavingField(std::string_view text);
 }
 
 namespace
@@ -600,6 +601,8 @@ struct EditableArc {
     std::optional<Enclosure> enclosure{};
     std::vector<Point>* passageCut=nullptr;
     std::vector<Point>* outlineCut=nullptr;
+    // Last rejection witness produced by this commit, for diagnostics.
+    const PassageWitness* const* failureWitness=nullptr;
 };
 
 struct PavedArcWindow {
@@ -852,6 +855,10 @@ struct CurvePavingWork {
     // windows and reconnect searches of the same curve pass. Each entry is
     // only a preference input for the existing frontier budget.
     mutable std::map<std::size_t,std::vector<std::vector<Point>>> knownPassageCuts;
+    // Paved owners (contour, origin) each learned passage cut depended on.
+    // Aligned with knownPassageCuts; an empty list marks a candidate-only
+    // cut, which stays valid across withdrawals.
+    mutable std::map<std::size_t,std::vector<std::vector<std::pair<std::size_t,Point>>>> knownPassageDependencies;
     mutable std::map<std::size_t,std::vector<std::vector<Point>>> knownOutlineCuts;
     std::string_view stage{};
     std::size_t section=0;
@@ -2320,14 +2327,30 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         long generated=0, footprint=0, port=0, estimate=0, winding=0, run=0, runSeam=0, bend=0, bendPlanned=0;
         long lastMate=0, dominance=0, passage=0, outline=0, commitOther=0, completeChains=0, uniqueChains=0;
         long budgetExhausted=0;
+        // Frontier state at the first exhausted pop and what the budget skipped.
+        bool frontierRecorded=false;
+        long frontierAtBudget=0;
+        long long bestRemaining=-1;
+        long remainingNearGoal=0, remainingWithoutCut=0;
+        long skippedPrefix=0, skippedComplete=0;
+        long popsAfterLearn=0, learnEvents=0, completeAfterLearn=0, completeHitKnownCut=0;
+        long passageEffects=0;
     } diag;
-    std::set<std::uint64_t> diagChains;
+    std::set<std::uint64_t> diagChains, diagPassageEffects;
     const auto diagChainHash=[&](const Prefix& p) {
         std::uint64_t h=1469598103934665603ull;
         for (const Prefix* q=&p; q; q=q->parent) {
             h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(q->step.origin.x)); h*=1099511628211ull;
             h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(q->step.origin.y)); h*=1099511628211ull;
             h^=static_cast<std::uint64_t>(q->step.shape); h*=1099511628211ull;
+        }
+        return h;
+    };
+    const auto diagHashPoints=[&](const std::vector<Point>& points) {
+        std::uint64_t h=1469598103934665603ull;
+        for (const auto& p : points) {
+            h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)); h*=1099511628211ull;
+            h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.y)); h*=1099511628211ull;
         }
         return h;
     };
@@ -2343,13 +2366,20 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                  "\trejected_estimate\trejected_winding\trejected_run\trejected_run_seam\trejected_bend"
                  "\trejected_bend_planned\trejected_last_mate\trejected_dominance\trejected_passage"
                  "\trejected_outline\trejected_commit\tcomplete_chains\tunique_complete_chains\tbudget_exhausted"
-                 "\texpanded\tchoices_left\tallowance\tused\n";
+                 "\texpanded\tchoices_left\tallowance\tused\tfrontier_at_budget\tskipped_prefix_budget"
+                 "\tskipped_complete_budget\tbest_remaining_cost\tremaining_near_goal\tremaining_without_known_cut"
+                 "\tpops_after_learn\tlearn_events\tcomplete_after_learn\tcomplete_hit_known_cut"
+                 "\tpassage_effect_chains\n";
         out<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'<<goal.cell.y<<'\t'<<outcome<<'\t'
             <<diag.generated<<'\t'<<diag.footprint<<'\t'<<diag.port<<'\t'<<diag.estimate<<'\t'<<diag.winding<<'\t'
             <<diag.run<<'\t'<<diag.runSeam<<'\t'<<diag.bend<<'\t'<<diag.bendPlanned<<'\t'<<diag.lastMate<<'\t'
             <<diag.dominance<<'\t'<<diag.passage<<'\t'<<diag.outline<<'\t'<<diag.commitOther<<'\t'
             <<diag.completeChains<<'\t'<<diag.uniqueChains<<'\t'<<diag.budgetExhausted<<'\t'
-            <<expanded.size()<<'\t'<<choices.size()<<'\t'<<allowance<<'\t'<<(allowance-std::max(0,budget))<<'\n';
+            <<expanded.size()<<'\t'<<choices.size()<<'\t'<<allowance<<'\t'<<(allowance-std::max(0,budget))<<'\t'
+            <<diag.frontierAtBudget<<'\t'<<diag.skippedPrefix<<'\t'<<diag.skippedComplete<<'\t'
+            <<diag.bestRemaining<<'\t'<<diag.remainingNearGoal<<'\t'<<diag.remainingWithoutCut<<'\t'
+            <<diag.popsAfterLearn<<'\t'<<diag.learnEvents<<'\t'<<diag.completeAfterLearn<<'\t'
+            <<diag.completeHitKnownCut<<'\t'<<diag.passageEffects<<'\n';
     };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
@@ -2563,7 +2593,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         const auto next=prefix.step.next;
         const bool done=prefix.parent ? prefix.terminal
             : !wholeRing && !edit.open.entry && !edit.open.exit && endOf(next);
-        if (!done && budget<0) continue;
+        if (selectDiag) ++diag.popsAfterLearn;
+        if (!done && budget<0) { if (selectDiag) ++diag.skippedPrefix; continue; }
         if (entries.size()==1 && !prefix.parent && !done && stepsAt(next).empty()) continue;
         visit(&prefix);
         if (!matesLeft()) {
@@ -2616,7 +2647,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             flushDiag("connected");
             return selection;
         }
-        if (done && total>=unit && budget<0) continue;
+        if (done && total>=unit && budget<0) { if (selectDiag) ++diag.skippedComplete; continue; }
         if (done && (faults || prefix.contacts) && !preferStyle && !track) {
             preferStyle=true;
             choices.push_back({total,faults,suffix,score,index});
@@ -2649,6 +2680,15 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 std::ranges::sort(cut);
                 cut.erase(std::unique(cut.begin(),cut.end()),cut.end());
             };
+            std::vector<Point> diagCut;
+            bool diagMatchedPrior=false;
+            if (selectDiag && edit.passageCut && !edit.passageCut->empty()) {
+                diagCut=*edit.passageCut;
+                cleanCut(diagCut);
+                if (std::ranges::find(walkCuts,diagCut)!=walkCuts.end()) diagMatchedPrior=true;
+                if (auto it=work.knownPassageCuts.find(id_); it!=work.knownPassageCuts.end()
+                    && std::ranges::find(it->second,diagCut)!=it->second.end()) diagMatchedPrior=true;
+            }
             bool learned=false;
             const std::size_t priorWalkCuts=walkCuts.size();
             if (edit.passageCut && !edit.passageCut->empty()) {
@@ -2661,7 +2701,18 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     walkCuts.push_back(walkCut);
                     auto& known=work.knownPassageCuts[id_];
                     if (known.size()<64 && walkCut.size()<=12 &&
-                        std::ranges::find(known,walkCut)==known.end()) known.push_back(walkCut);
+                        std::ranges::find(known,walkCut)==known.end()) {
+                        known.push_back(walkCut);
+                        std::vector<std::pair<std::size_t,Point>> dependencies;
+                        if (edit.failureWitness && *edit.failureWitness)
+                            for (const auto& item : (*edit.failureWitness)->obstructions)
+                                for (const auto& owner : item.pavedOwners) {
+                                    const auto entry=std::pair{owner.contour,owner.origin};
+                                    if (std::ranges::find(dependencies,entry)==dependencies.end())
+                                        dependencies.push_back(entry);
+                                }
+                        work.knownPassageDependencies[id_].push_back(std::move(dependencies));
+                    }
                     learned=true;
                 }
             }
@@ -2681,6 +2732,90 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     passageCuts.push_back(cut);
                     learned=true;
                 }
+            if (selectDiag && !diagCut.empty()) {
+                const PassageWitness witness=edit.failureWitness && *edit.failureWitness
+                    ? **edit.failureWitness : PassageWitness{};
+                long candidateCaused=0, pavedCaused=0, fixedCaused=0;
+                for (const auto& item : witness.obstructions) {
+                    if (!item.candidateContacts.empty()) ++candidateCaused;
+                    if (!item.pavedOwners.empty()) ++pavedCaused;
+                    if (item.fixedContact) ++fixedCaused;
+                }
+                const auto cutHash=diagHashPoints(diagCut);
+                std::vector<Point> effect{diagCut.begin(),diagCut.end()};
+                effect.push_back(witness.first); effect.push_back(witness.last);
+                std::sort(effect.begin(),effect.end());
+                const auto effectHash=diagHashPoints(effect);
+                if (diagPassageEffects.insert(effectHash).second) ++diag.passageEffects;
+                const bool closesResult=closes(prefix,diagCut);
+                int firstClosingDepth=-1;
+                for (const Prefix* q=&prefix; q && q->parent; q=q->parent) {
+                    bool covers=true;
+                    for (const auto p : diagCut) {
+                        bool found=false;
+                        for (const auto& frame : catalog.Shape(q->step.shape).frames)
+                            if (q->step.origin+frame.offset==p
+                                && LocalWalkGraph::FrameLevel(frame,datum_)==MapDomain::Outside) { found=true; break; }
+                        if (!found) { covers=false; break; }
+                    }
+                    if (covers) firstClosingDepth=static_cast<int>(q->depth);
+                }
+                std::vector<Point> footprint;
+                for (const Prefix* q=&prefix; q && q->parent; q=q->parent)
+                    for (const auto& frame : catalog.Shape(q->step.shape).frames)
+                        footprint.push_back(q->step.origin+frame.offset);
+                std::sort(footprint.begin(),footprint.end());
+                footprint.erase(std::unique(footprint.begin(),footprint.end()),footprint.end());
+                const auto footprintHash=diagHashPoints(footprint);
+                const bool cutLearned=!diagMatchedPrior && std::ranges::find(walkCuts,diagCut)!=walkCuts.end();
+                std::string owners;
+                bool anyChanged=false;
+                for (const auto& item : witness.obstructions) for (const auto& owner : item.pavedOwners) {
+                    if (!owners.empty()) owners+=' ';
+                    owners+=std::to_string(owner.contour)+":"+Coordinate(owner.origin);
+                    bool present=false, covered=false;
+                    for (std::size_t i=0; i<work.pieces.size(); ++i) {
+                        if (work.pieces[i].contour!=owner.contour || work.pieces[i].origin!=owner.origin) continue;
+                        present=true;
+                        if (work.domain.Contains(owner.frameCell)) {
+                            const auto held=work.owners[work.domain.Index(owner.frameCell)];
+                            covered=held!=NoBoundaryPiece && work.pieces[held].contour==owner.contour;
+                        }
+                        break;
+                    }
+                    if (!present || !covered) anyChanged=true;
+                }
+                static std::map<std::pair<std::size_t,std::uint64_t>,std::pair<std::size_t,std::size_t>> cutOrigin;
+                const auto key=std::pair{id_,cutHash};
+                auto origin=cutOrigin.find(key);
+                if (origin==cutOrigin.end())
+                    origin=cutOrigin.emplace(key,std::pair{work.windowSerial,work.transactionSerial}).first;
+                const bool reusedAfterWithdraw=diagMatchedPrior && origin->second.second<work.transactionSerial;
+                const bool afterLearn=diag.learnEvents>0;
+                const auto path=work.stagesDir/"paving-cut-learning.tsv";
+                const bool fresh=!std::filesystem::exists(path);
+                std::ofstream out(path,std::ios::app);
+                if (fresh)
+                    out<<"window_serial\tcontour\tstart_x\tstart_y\tgoal_x\tgoal_y\tchain_hash\tfootprint_hash"
+                         "\tpassage_effect_hash\tcut_hash\tcut_size\tcandidate_caused\tpaved_caused\tfixed_caused"
+                         "\tcloses_result\tlearned_new\tmatched_prior_cut\tfirst_closing_depth\tpops_since_learn"
+                         "\tcut_origin_window\tcut_origin_transaction\tcut_dependency_owners\tcut_dependency_changed"
+                         "\tcut_reused_after_withdraw\tcut_still_valid\tcandidate_id\tpassage_id\tfirst_origin_id"
+                         "\tlast_origin_id\tfailure_kind\tcomplete_after_learn\thit_known_after_learn\n";
+                out<<work.windowSerial<<'\t'<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'
+                    <<goal.cell.y<<'\t'<<diagChainHash(prefix)<<'\t'<<footprintHash<<'\t'<<effectHash<<'\t'
+                    <<cutHash<<'\t'<<diagCut.size()<<'\t'<<candidateCaused<<'\t'<<pavedCaused<<'\t'<<fixedCaused
+                    <<'\t'<<(closesResult?1:0)<<'\t'<<(cutLearned?1:0)<<'\t'<<(diagMatchedPrior?1:0)<<'\t'
+                    <<firstClosingDepth<<'\t'<<diag.popsAfterLearn<<'\t'<<origin->second.first<<'\t'
+                    <<origin->second.second<<'\t'<<owners<<'\t'<<(anyChanged?1:0)<<'\t'
+                    <<(reusedAfterWithdraw?1:0)<<'\t'<<(anyChanged?0:1)<<'\t'<<witness.candidateHash<<'\t'
+                    <<witness.passageId<<'\t'<<witness.firstOriginId<<'\t'<<witness.lastOriginId<<'\t'
+                    <<EscapePavingField(witness.reason)<<'\t'<<(afterLearn?1:0)<<'\t'
+                    <<(afterLearn && diagMatchedPrior?1:0)<<'\n';
+                if (cutLearned) { ++diag.learnEvents; diag.popsAfterLearn=0; }
+                if (afterLearn) ++diag.completeAfterLearn;
+                if (afterLearn && diagMatchedPrior) ++diag.completeHitKnownCut;
+            }
             if (learned && !passageCuts.empty()) {
                 demand.clear();
                 for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
@@ -2702,7 +2837,20 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             }
             continue;
         }
-        if (prefix.parent && --budget<0) continue;
+        if (prefix.parent && --budget<0) {
+            if (selectDiag && !diag.frontierRecorded) {
+                diag.frontierRecorded=true;
+                diag.frontierAtBudget=static_cast<long>(choices.size());
+                for (const auto& key : choices) {
+                    const auto cost=std::get<0>(key);
+                    if (diag.bestRemaining<0 || cost<diag.bestRemaining) diag.bestRemaining=cost;
+                    const auto& label=labels[std::get<4>(key)];
+                    if (label.remainingDistance<=4) ++diag.remainingNearGoal;
+                    if (!label.closesPassage) ++diag.remainingWithoutCut;
+                }
+            }
+            continue;
+        }
         if (preferStyle && !preferRemaining && !track && prefix.parent &&
             !alternatives.emplace(vertex,prefix.distance,prefix.contacts,prefix.faults).second) {
             if (selectDiag) ++diag.dominance;
@@ -4134,6 +4282,37 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     const auto stateDigest=(freezing || replaying) ? PavingStateDigest(work) : std::string{};
     const auto solveSeed=replaying ? replay.seed : seed;
     if (replaying) request=replay.request;
+    // A learned passage cut describes the contact pattern that produced it.
+    // Once a paved owner it depended on has been withdrawn or replaced, the
+    // cut no longer names the same obstruction; drop it instead of letting
+    // stale pressure order later windows. Candidate-only cuts carry no
+    // dependency and stay valid.
+    {
+        auto& known=work.knownPassageCuts[id_];
+        auto& dependencies=work.knownPassageDependencies[id_];
+        if (!known.empty()) {
+            std::set<std::pair<std::size_t,Point>> present;
+            for (const auto owner : work.owners)
+                if (owner!=NoBoundaryPiece && owner<work.pieces.size())
+                    present.emplace(work.pieces[owner].contour,work.pieces[owner].origin);
+            std::vector<std::vector<Point>> keptCuts;
+            std::vector<std::vector<std::pair<std::size_t,Point>>> keptDependencies;
+            for (std::size_t i=0; i<known.size(); ++i) {
+                bool valid=true;
+                if (i<dependencies.size())
+                    for (const auto& entry : dependencies[i])
+                        if (!present.contains(entry)) { valid=false; break; }
+                if (!valid) continue;
+                keptCuts.push_back(std::move(known[i]));
+                if (i<dependencies.size()) keptDependencies.push_back(std::move(dependencies[i]));
+            }
+            if (!PavingEnv("NG_SELECT_DIAG").empty() && keptCuts.size()!=known.size())
+                fprintf(stderr,"CUTPRUNE contour=%zu serial=%zu before=%zu after=%zu deps=%zu\n",
+                    id_,serial,known.size(),keptCuts.size(),dependencies.size());
+            known=std::move(keptCuts);
+            dependencies=std::move(keptDependencies);
+        }
+    }
     PavingWindowOutcome outcome;
     const auto& ground=work.domain;
     const auto& rules=work.catalog;
@@ -4148,6 +4327,30 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     const std::string windowLabel=request.windowLabel;
     std::optional<ReturnApproach> closure;
     if (request.closureSeat) closure.emplace(ground,*request.closureSeat);
+    const PassageWitness* failureWitness=nullptr;
+    const auto stampWitness=[&](PassageWitness& witness,const NativeBoundaryChain& chain,
+        const WalkPassageEvidence& evidence) {
+        witness.windowSerial=work.windowSerial;
+        std::uint64_t hash=1469598103934665603ull;
+        for (const auto& piece : chain.Pieces()) {
+            for (const long long value : {static_cast<long long>(piece.origin.x),static_cast<long long>(piece.origin.y),
+                static_cast<long long>(piece.shape),static_cast<long long>(piece.contour),
+                static_cast<long long>(piece.datum),static_cast<long long>(piece.tile),
+                static_cast<long long>(piece.entry)}) {
+                hash^=static_cast<std::uint64_t>(value);
+                hash*=1099511628211ull;
+            }
+        }
+        witness.candidateHash=hash;
+        if (work.walking) {
+            if (const auto id=work.walking->PassageId(evidence.first,evidence.last))
+                witness.passageId=static_cast<long long>(*id);
+            if (const auto id=work.walking->OriginId(evidence.first))
+                witness.firstOriginId=static_cast<long long>(*id);
+            if (const auto id=work.walking->OriginId(evidence.last))
+                witness.lastOriginId=static_cast<long long>(*id);
+        }
+    };
     if (request.mode==PavingWindowRequest::Mode::Main) {
     const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
         outlineCut.clear();
@@ -4187,7 +4390,9 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             witness.cut=cut;
             witness.obstructions=ResolvePassageObstructions(work.domain,rules,chain.Pieces(),
                 work.pieces,work.fixed.keyFrames,evidence);
+            stampWitness(witness,chain,evidence);
             IncludePassageWitness(windowWitnesses,std::move(witness));
+            failureWitness=windowWitnesses.empty() ? nullptr : &windowWitnesses.back();
             return false;
         }
         return true;
@@ -4195,6 +4400,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     EditableArc edit{{},nullptr,commit,{},request.window.straightEntry,request.window.straightExit,{},request.window.open};
     edit.passageCut=&cut;
     edit.outlineCut=&outlineCut;
+    edit.failureWitness=&failureWitness;
     if (!request.closing && closure) edit.returnTo=&*closure;
     outcome.selection=SelectTiles(work,request.window.entry,request.window.exit,BoundaryStations(guide),
         request.window.incoming,request.window.closing,request.window.history,
@@ -4221,7 +4427,9 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
                 witness.cut=cut;
                 witness.obstructions=ResolvePassageObstructions(work.domain,rules,pieces,
                     work.pieces,work.fixed.keyFrames,evidence);
+                stampWitness(witness,chain,evidence);
                 IncludePassageWitness(windowWitnesses,std::move(witness));
+                failureWitness=windowWitnesses.empty() ? nullptr : &windowWitnesses.back();
                 return false;
             }
             if (request.exchange) request.exchange->undo.merge(previous);
@@ -4230,6 +4438,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
         };
         EditableArc edit{{},nullptr,commit,{},request.window.straightEntry,request.window.straightExit,{},request.window.open};
         edit.passageCut=&cut;
+        edit.failureWitness=&failureWitness;
         if (request.finalOpening) edit.finalOpening=*request.finalOpening;
         outcome.selection=SelectTiles(work,request.window.entry,request.window.exit,BoundaryStations(guide),
             request.window.incoming,request.window.closing,request.window.history,{},false,edit,wave_,solveSeed);
@@ -4797,7 +5006,13 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 for (const auto& owner : item.pavedOwners) addBlocking(owner.frameCell);
             }
         }
-        txnRecord("W1","window-"+std::to_string(txnWindow),{},{ },"failed candidate applied");
+        std::string w1Candidate="window-"+std::to_string(txnWindow);
+        if (!obstruction.passageWitnesses.empty()) {
+            const auto& w=obstruction.passageWitnesses.front();
+            w1Candidate=std::to_string(w.candidateHash)+"@w"+std::to_string(w.windowSerial)
+                +"p"+std::to_string(w.passageId)+"o"+std::to_string(w.firstOriginId)+"-"+std::to_string(w.lastOriginId);
+        }
+        txnRecord("W1",w1Candidate,{},{ },"failed candidate applied");
         std::set<std::pair<Point,std::string>> txnCellsSeen;
         const auto txnCellOnce=[&](const char* phase,Point at,std::size_t piece,const std::string& note) {
             if (!txnCellsSeen.emplace(at,note).second) return;
