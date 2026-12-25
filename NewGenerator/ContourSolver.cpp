@@ -2313,31 +2313,71 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         if (queue.empty()) return {};
         return queue.top().first;
     };
+    // Optional candidate-completeness counters. They observe the existing
+    // search only; nothing below reads them back.
+    static const bool selectDiag=[] { char* e=nullptr; std::size_t n=0; return _dupenv_s(&e,&n,"NG_SELECT_DIAG")==0 && e && e[0]=='1'; }();
+    struct SelectionDiag {
+        long generated=0, footprint=0, port=0, estimate=0, winding=0, run=0, runSeam=0, bend=0, bendPlanned=0;
+        long lastMate=0, dominance=0, passage=0, outline=0, commitOther=0, completeChains=0, uniqueChains=0;
+        long budgetExhausted=0;
+    } diag;
+    std::set<std::uint64_t> diagChains;
+    const auto diagChainHash=[&](const Prefix& p) {
+        std::uint64_t h=1469598103934665603ull;
+        for (const Prefix* q=&p; q; q=q->parent) {
+            h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(q->step.origin.x)); h*=1099511628211ull;
+            h^=static_cast<std::uint64_t>(static_cast<std::uint32_t>(q->step.origin.y)); h*=1099511628211ull;
+            h^=static_cast<std::uint64_t>(q->step.shape); h*=1099511628211ull;
+        }
+        return h;
+    };
+    const int allowance=anchor ? 640 : 5000;
+    int budget=allowance;
+    const auto flushDiag=[&](std::string_view outcome) {
+        if (!selectDiag || work.stagesDir.empty()) return;
+        const auto path=work.stagesDir/"native-selection-diagnostics.tsv";
+        const bool fresh=!std::filesystem::exists(path);
+        std::ofstream out(path,std::ios::app);
+        if (fresh)
+            out<<"contour\tstart-x\tstart-y\tgoal-x\tgoal-y\toutcome\tgenerated\trejected_footprint\trejected_port"
+                 "\trejected_estimate\trejected_winding\trejected_run\trejected_run_seam\trejected_bend"
+                 "\trejected_bend_planned\trejected_last_mate\trejected_dominance\trejected_passage"
+                 "\trejected_outline\trejected_commit\tcomplete_chains\tunique_complete_chains\tbudget_exhausted"
+                 "\texpanded\tchoices_left\tallowance\tused\n";
+        out<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'<<goal.cell.y<<'\t'<<outcome<<'\t'
+            <<diag.generated<<'\t'<<diag.footprint<<'\t'<<diag.port<<'\t'<<diag.estimate<<'\t'<<diag.winding<<'\t'
+            <<diag.run<<'\t'<<diag.runSeam<<'\t'<<diag.bend<<'\t'<<diag.bendPlanned<<'\t'<<diag.lastMate<<'\t'
+            <<diag.dominance<<'\t'<<diag.passage<<'\t'<<diag.outline<<'\t'<<diag.commitOther<<'\t'
+            <<diag.completeChains<<'\t'<<diag.uniqueChains<<'\t'<<diag.budgetExhausted<<'\t'
+            <<expanded.size()<<'\t'<<choices.size()<<'\t'<<allowance<<'\t'<<(allowance-std::max(0,budget))<<'\n';
+    };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
             return !catalog.Shape(step.shape).corner.cap;
         });
         const auto lastArt=previous==path.rend() ? precedingArt : std::optional{previous->shape};
         for (const auto& step : stepsAt(entry)) {
+            if (selectDiag) ++diag.generated;
             const auto& shape=catalog.Shape(step.shape);
-            if (!step.placement->fits || overlaps(shape,step.origin)) continue;
+            if (!step.placement->fits || overlaps(shape,step.origin)) { if (selectDiag) ++diag.footprint; continue; }
             const auto touchesEdge=[&](CliffPort port) {
                 return step.placement->edge || shape.DirectExit(ground.Bounds(),step.origin,port);
             };
-            if (!prefix->parent && edit.open.entry && !touchesEdge(entry)) continue;
+            if (!prefix->parent && edit.open.entry && !touchesEdge(entry)) { if (selectDiag) ++diag.port; continue; }
             if (shape.portWidth && (prefix->parent || !edit.open.entry)
-                && !VisibleCrossSection(ground,entry,shape.portWidth)) continue;
+                && !VisibleCrossSection(ground,entry,shape.portWidth)) { if (selectDiag) ++diag.port; continue; }
             trace("candidate",entry,step.origin,step.shape,"");
             const auto change=step.placement->winding;
             const auto winding=prefix->winding+(change && At(shape.ports[1],step.origin)==entry ? -change : change);
             const auto suffix=estimate({step.next,bool(winding%2)});
-            if (!suffix) continue;
+            if (!suffix) { if (selectDiag) ++diag.estimate; continue; }
             auto after=run;
             step.run.Append(after);
             auto style=prior;
             int repeat=style.Append(step.displacement);
             const bool arriving=edit.open.exit ? touchesEdge(Across(step.next)) : endOf(step.next);
             if (arriving && edit.enclosure && winding!=edit.enclosure->winding) {
+                if (selectDiag) ++diag.winding;
                 trace("reject",entry,step.origin,step.shape,"wrong winding");
                 continue;
             }
@@ -2354,6 +2394,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             const auto length=std::max(ContinueRun(run.heading,part).length,
                 arriving ? ContinueRun(after.heading,finish.heading).length : after.heading.length);
             if (!after.Fits()) {
+                if (selectDiag) ++diag.run;
                 trace("reject",entry,step.origin,step.shape,"offset run");
                 continue;
             }
@@ -2367,12 +2408,14 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             const bool split=edit.rate.minimum && prefix->parent &&
                 (!ground.Contains(entry.cell) || !ground.Contains(Across(entry).cell));
             if (split && !edit.rate.Fits(prefix->cells,prefix->bends)) {
+                if (selectDiag) ++diag.bend;
                 trace("reject",entry,step.origin,step.shape,"bend rate");
                 preferFeasibleBends();
                 continue;
             }
             const auto append=[&](bool terminal,Cost tail) {
                 if (terminal && !after.Fits(finish.offsets)) {
+                    if (selectDiag) ++diag.runSeam;
                     trace("reject",entry,step.origin,step.shape,"offset run across seam");
                     return;
                 }
@@ -2413,6 +2456,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     child.bendDemand=terminal ? std::pair{child.bends,0} :
                         edit.rate.Required(child.cells+edit.rate.ends[1],child.bends,step.next,target);
                     if (!edit.rate.AllowsTurns(child.bendDemand.first)) {
+                        if (selectDiag) ++diag.bendPlanned;
                         trace("reject",entry,step.origin,step.shape,"bend rate on planned run");
                         labels.pop_back();
                         return;
@@ -2425,6 +2469,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             if (arriving) append(true,12*distance(goal.cell,step.next.cell));
             if ((!arriving || edit.open.exit) && (!shape.portWidth ||
                 VisibleCrossSection(ground,Across(step.next),shape.portWidth))) append(false,*suffix);
+            else if (selectDiag && (!arriving || edit.open.exit)) ++diag.port;
         }
     };
 
@@ -2456,8 +2501,6 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             path.push_back(step);
         }
     };
-    const int allowance=anchor ? 640 : 5000;
-    int budget=allowance;
     const auto reportCuts=[&](std::string_view outcome) {
         if (!work.passageLog || passageCuts.empty()) return;
         auto& out=*work.passageLog;
@@ -2524,6 +2567,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         if (entries.size()==1 && !prefix.parent && !done && stepsAt(next).empty()) continue;
         visit(&prefix);
         if (!matesLeft()) {
+            if (selectDiag) ++diag.lastMate;
             trace("reject",next,prefix.step.origin,prefix.step.shape,"last unjoined mate");
             continue;
         }
@@ -2558,7 +2602,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         const bool settled=done || advance(vertex,limit);
         if (!settled && enclosed.contains(vertex)) continue;
         const auto expected=done ? std::optional<Cost>{suffix} : estimate(vertex);
-        if (!expected) continue;
+        if (!expected) { if (selectDiag) ++diag.estimate; continue; }
         if (!settled || total!=prefix.distance+*expected+spread) {
             push({prefix.distance+*expected+spread,faults,*expected,score,index});
             continue;
@@ -2569,6 +2613,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             // while opening both halves of the same native connection.
             IncludeContacts(selection.blockers,entered);
             IncludeContacts(selection.blockers,returned);
+            flushDiag("connected");
             return selection;
         }
         if (done && total>=unit && budget<0) continue;
@@ -2586,9 +2631,19 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             }
             if (edit.passageCut) edit.passageCut->clear();
             if (edit.outlineCut) edit.outlineCut->clear();
+            if (selectDiag) {
+                ++diag.completeChains;
+                if (diagChains.insert(diagChainHash(prefix)).second) ++diag.uniqueChains;
+            }
             if (complete()) {
                 reportCuts("connected");
+                flushDiag("connected");
                 return selection;
+            }
+            if (selectDiag) {
+                if (edit.passageCut && !edit.passageCut->empty()) ++diag.passage;
+                else if (edit.outlineCut && !edit.outlineCut->empty()) ++diag.outline;
+                else ++diag.commitOther;
             }
             const auto cleanCut=[](std::vector<Point>& cut) {
                 std::ranges::sort(cut);
@@ -2650,6 +2705,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         if (prefix.parent && --budget<0) continue;
         if (preferStyle && !preferRemaining && !track && prefix.parent &&
             !alternatives.emplace(vertex,prefix.distance,prefix.contacts,prefix.faults).second) {
+            if (selectDiag) ++diag.dominance;
             // Competing histories have met at one port with the same
             // approach cost and violations. Keep both footprints. Once
             // a complete route is waiting, break further quality ties
@@ -2661,8 +2717,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         extend(&prefix,next,prefix.step.run,histories.back());
     }
     selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();
+    if (selectDiag && budget<0) ++diag.budgetExhausted;
     reportCuts(selection.cutAtEntry ? "entry-cut" : "unresolved");
     selection.failure=budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
+    flushDiag(selection.cutAtEntry ? "entry-cut" : "unresolved");
     if (firstExclusion) selection.failure+=", excluded cell at "+Coordinate(*firstExclusion);
     if (firstFixed) selection.failure+=", encountered fixed terrain footprint or clearance at "+Coordinate(*firstFixed);
     if (firstRequired) selection.failure+=", encountered unjoined socket at "+Coordinate(*firstRequired);
