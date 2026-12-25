@@ -21,6 +21,53 @@ struct WalkRejection {
     std::string_view reason;
 };
 
+// Captured from the temporary walk graph before a rejected proposal is undone.
+// Each cut is a lost former walk contact from WalkRegions::LostContacts; level
+// and shadow fields explain how the proposal changed its walkability.
+struct WalkCutLevel {
+    Point at;
+    int beforeLevel=MapDomain::Outside, afterLevel=MapDomain::Outside;
+    bool proposalChanged=false;
+};
+
+struct WalkLostEdge {
+    Point a, b;
+    int aBefore=MapDomain::Outside, bBefore=MapDomain::Outside;
+    int aAfter=MapDomain::Outside, bAfter=MapDomain::Outside;
+};
+
+struct PassageOriginSite {
+    Point at;
+    int beforeLevel=MapDomain::Outside, afterLevel=MapDomain::Outside, floor=MapDomain::Outside;
+    bool direct=false, shadow=false;
+    std::string category; // walk-before, walk-after, direct, shadow, level-change, unwalked
+};
+
+struct PassageOriginSnapshot {
+    std::size_t area=0;
+    Point center{}; int floor=MapDomain::Outside;
+    std::size_t deepestCount=0, sitesCount=0;
+    int beforeSize=0, afterSize=0, beforeComponent=-1, afterComponent=-1;
+    Point beforeWitness{}, afterWitness{};
+    bool beforeSplit=false, afterSplit=false;
+    std::vector<PassageOriginSite> sites;
+};
+
+struct WalkPassageEvidence {
+    Point first{}, last{};
+    std::string reason;
+    std::string rejectionKind;
+    std::vector<WalkCutLevel> cuts;
+    std::vector<WalkCutLevel> changed;
+    std::vector<WalkLostEdge> lostEdges;
+    std::vector<PassageOriginSnapshot> origins;
+    long long firstAreaIndex=-1, lastAreaIndex=-1;
+    bool firstAreaHadSize=false, lastAreaHadSize=false;
+    // Nearby ramp/landing reachability rows: {from,to,connectedBefore,connectedAfter,levelBeforeA/B,levelAfterA/B}
+    struct LandingPair { Point from,to; bool before=false,after=false; int fromBefore=MapDomain::Outside,toBefore=MapDomain::Outside,fromAfter=MapDomain::Outside,toAfter=MapDomain::Outside; };
+    std::vector<LandingPair> landingPairs;
+};
+
 class LocalWalkGraph {
 public:
     struct Step {
@@ -151,6 +198,7 @@ public:
     };
     std::size_t Observe(std::span<const Point> sites,int floor=MapDomain::Outside);
     std::vector<Population> DominantComponents();
+    std::vector<int> AreaSites(std::size_t area) const;
 
 private:
     struct Sector {
@@ -222,7 +270,7 @@ public:
     }
     void AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const;
     std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous,
-        std::vector<Point>* cut=nullptr);
+        std::vector<Point>* cut=nullptr,WalkPassageEvidence* evidence=nullptr);
     void Undo(const Changes& previous);
     void Report(std::ostream& output) const;
     std::vector<ShelfTransfer> Transfers() const { return {transfers_.begin(),transfers_.end()}; }

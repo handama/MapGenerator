@@ -3335,6 +3335,164 @@ void AttachPlannedRamps(HeightField& ground,std::vector<Contour>& contours,RampP
     AttachRampCuts(ground,contours,plan.ramps,waterReserve,pieces,wet,freeMapEnds,edits);
 }
 
+namespace
+{
+// A floor representative picked before native boundary paving can lie in the
+// rock shadow that every legal tile closing a fixed ramp socket must cast.
+// Move only the representative to another sample of the same dry floor;
+// ramps, sockets and guides are never changed for a planning landmark.
+void RefineShadowedAccessTargets(const HeightField& ground,const CurveRegionValues& wet,
+    const CliffRules& rules,RampPlan& plan)
+{
+    if (plan.accessTargets.empty() || plan.ramps.empty()) return;
+    const int extent=ground.Extent();
+    std::vector<bool> body(extent*extent,false);
+    for (const auto& cell : ground.fixtures.All().body)
+        if (ground.Contains(cell)) body[ground.Index(cell)]=true;
+    for (const auto& ramp : plan.ramps)
+        for (const auto& f : ramp.shape->frames) {
+            const Point at=ramp.origin+f.offset;
+            if (ground.Contains(at)) body[ground.Index(at)]=true;
+        }
+
+    struct RockOffset { Point offset; int rockRise; };
+    std::vector<std::vector<RockOffset>> shapeRocks(rules.ShapeCount());
+    for (std::size_t id=0; id<rules.ShapeCount(); ++id) {
+        const auto& shape=rules.Shape(id);
+        if (shape.family!=BoundaryFamily::Cliff || shape.anchorPreference) continue;
+        for (const auto& f : shape.frames) {
+            const auto contact=WalkConnectivity::FrameContact(f,0);
+            if (contact.rock!=MapDomain::Outside)
+                shapeRocks[id].push_back({f.offset,contact.rock});
+        }
+    }
+    std::set<Point> uniqueCells;
+    for (const auto& ramp : plan.ramps) for (const auto& port : ramp.shape->ports) {
+        const Point at=At(port,ramp.origin).cell;
+        uniqueCells.insert(at);
+        uniqueCells.insert(Across(port).cell+ramp.origin);
+    }
+    std::set<Point> shadowedPoints;
+    for (const Point cell : uniqueCells) {
+        for (int facing=0; facing<4; ++facing) for (int side=1; side<=3; ++side) {
+            const CliffPort goal{cell,facing,side};
+            std::vector<std::vector<std::pair<Point,int>>> options;
+            for (std::size_t id=0; id<rules.ShapeCount(); ++id) {
+                if (shapeRocks[id].empty()) continue;
+                const auto& shape=rules.Shape(id);
+                for (int entry=0; entry<2; ++entry) {
+                    const auto localExit=shape.ports[entry^1];
+                    // In visitSteps, the chain cursor after a piece is
+                    // next = Across(At(localExit, origin)). A chain that is
+                    // about to close at fixed port `goal` must reach cursor
+                    // `goal`, so Across(At(localExit, origin)) == goal.
+                    if (localExit.facing!=(goal.facing^2) || localExit.side!=goal.side) continue;
+                    const Point origin=Across(goal).cell-localExit.cell;
+                    bool fits=true;
+                    for (const auto& f : shape.frames) {
+                        const Point at=origin+f.offset;
+                        if (!ground.Contains(at)) continue;
+                        if (body[ground.Index(at)]) { fits=false; break; }
+                    }
+                    if (!fits) continue;
+                    std::vector<std::pair<Point,int>> rocks;
+                    for (const auto& [offset,rise] : shapeRocks[id]) {
+                        const Point at=origin+offset;
+                        if (!ground.Contains(at)) continue;
+                        rocks.emplace_back(at,rise);
+                    }
+                    options.push_back(std::move(rocks));
+                }
+            }
+            if (options.empty()) continue;
+            std::set<Point> candidateTargets;
+            for (const auto& rocks : options) for (const auto& [at,rise] : rocks) {
+                (void)rise;
+                candidateTargets.insert(at-BackProbe);
+            }
+            for (const Point target : candidateTargets) {
+                if (!ground.Contains(target)) continue;
+                const int targetLevel=ground.Level(target);
+                if (!ground.InsideLocalSize(target,targetLevel)) continue;
+                const Point probe=target+BackProbe;
+                int holders=0;
+                for (const auto& rocks : options) {
+                    bool covers=false;
+                    for (const auto& [at,rise] : rocks)
+                        if (at==probe && rise>=targetLevel+CliffOcclusionRise) { covers=true; break; }
+                    if (covers) ++holders;
+                }
+                if (holders==static_cast<int>(options.size())) shadowedPoints.insert(target);
+            }
+        }
+    }
+    if (shadowedPoints.empty()) return;
+
+    const auto land=PlayableLand(ground,wet);
+    std::vector<std::vector<Point>> regionCells(land.labels.size());
+    for (int y=0; y<extent; ++y) {
+        const auto [lo,hi]=ground.AxisRange(y);
+        for (int x=lo; x<=hi; ++x) {
+            const Point at{x,y};
+            const int label=land.labels[ground.Index(at)];
+            if (label>=0) regionCells[label].push_back(at);
+        }
+    }
+    const auto floorDepth=[&](Point p) {
+        int depth=0;
+        for (int r=1; r<=4; ++r) {
+            bool full=true;
+            for (int dy=-r; dy<=r && full; ++dy) for (int dx=-r; dx<=r; ++dx) {
+                const Point q=p+Point{dx,dy};
+                if (!ground.Contains(q) || land.labels[ground.Index(q)]!=land.labels[ground.Index(p)]
+                    || land.labels[ground.Index(q)]<0 || body[ground.Index(q)]) {
+                    full=false; break;
+                }
+            }
+            if (!full) break;
+            depth=r;
+        }
+        return depth;
+    };
+    auto pickAlternative=[&](Point target) {
+        const int label=land.At(ground,target);
+        const int level=ground.Level(target);
+        std::vector<Point> pool;
+        if (label>=0 && land.area[label]>=MinimumConnectedRegionArea) pool=regionCells[label];
+        else {
+            for (int dy=-6; dy<=6; ++dy) for (int dx=-6; dx<=6; ++dx) {
+                const Point q=target+Point{dx,dy};
+                if (!ground.Contains(q) || ground.Level(q)!=level || !ground.InsideLocalSize(q,level)) continue;
+                if (!wet.empty() && wet[ground.Index(q)]) continue;
+                pool.push_back(q);
+            }
+        }
+        Point best{};
+        int bestScore=std::numeric_limits<int>::min();
+        for (const Point p : pool) {
+            if (shadowedPoints.contains(p) || body[ground.Index(p)]) continue;
+            if (ground.Level(p)!=level || !ground.InsideLocalSize(p,level)) continue;
+            bool nearPort=false;
+            for (const auto& ramp : plan.ramps) for (const auto& port : ramp.shape->ports) {
+                const Point socket=At(port,ramp.origin).cell;
+                if (std::abs(p.x-socket.x)+std::abs(p.y-socket.y)<=3) nearPort=true;
+            }
+            if (nearPort) continue;
+            const int score=10*std::min(4,floorDepth(p))-(std::abs(p.x-target.x)+std::abs(p.y-target.y));
+            if (score>bestScore) { bestScore=score; best=p; }
+        }
+        return bestScore==std::numeric_limits<int>::min() ? std::optional<Point>{} : std::optional<Point>{best};
+    };
+
+    for (auto& link : plan.accessTargets) {
+        for (Point* end : {&link.upper,&link.lower}) {
+            if (!shadowedPoints.contains(*end)) continue;
+            if (const auto replacement=pickAlternative(*end)) *end=*replacement;
+        }
+    }
+}
+}
+
 void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const CliffRules& rules,
     RampPlan& plan,const std::vector<bool>& waterReserve,int wave,std::uint32_t seed,const CurveRegionValues& wet)
 {
@@ -3349,7 +3507,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
         }
         AttachRampCuts(ground,contours,plan.ramps,waterReserve);
     }
-    if (!wave) return;
+    if (!wave) { RefineShadowedAccessTargets(ground,wet,rules,plan); return; }
     constexpr double maximumTreadOffset=6.;
     const double targetOffset=maximumTreadOffset*wave/100.;
 
@@ -3640,6 +3798,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
         }
         if (plan.preferTrail) body(ramp,true);
     }
+    RefineShadowedAccessTargets(ground,wet,rules,plan);
 }
 
 std::vector<Point> RampWalk(const RampPlacement& ramp)

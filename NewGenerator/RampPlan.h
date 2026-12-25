@@ -40,6 +40,9 @@ struct RampPlan {
     std::deque<RampShape> gradedShapes;
     std::vector<PlannedRamp> ramps;
     // Planning goals for the final report. Never reserve their endpoints.
+    // FinalizeRampPlan may move an endpoint off a rock shadow cast by every
+    // legal tail piece at a fixed ramp socket to another sample of the same
+    // dry floor; ramps, ports and guides stay unchanged.
     std::vector<MainCliffAccess> accessTargets;
     std::vector<std::string> seatDiagnostics;
     std::vector<Point> clearance; // diagnostics, no prescribed surface

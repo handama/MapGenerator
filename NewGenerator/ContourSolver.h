@@ -131,6 +131,86 @@ struct PavingPlan {
     std::vector<ShelfTransfer> transfers;
 };
 
+// Causal owner of a passage cut cell or a lost walk edge. Used by both the
+// main window and withdrawn-window reconnect so neither falls back to a
+// blind 5x5 neighbourhood around unrelated contacts.
+struct PassageObstruction {
+    Point cell{};
+    std::vector<Point> candidateContacts;
+    struct PavedOwner {
+        std::size_t contour;
+        Point origin;
+        Point frameCell;
+        bool operator==(const PavedOwner&) const = default;
+    };
+    std::vector<PavedOwner> pavedOwners;
+    bool fixedContact=false;
+    bool candidateOnly() const {
+        return !candidateContacts.empty() && pavedOwners.empty() && !fixedContact;
+    }
+};
+
+// One rejected CheckPassages candidate chain. Cut contacts are frame cells of
+// this candidate; owners reference settled pieces by stable (contour, origin).
+struct PassageWitness {
+    std::size_t contour=0;
+    std::string phase;   // "main" or "reconnect"
+    std::string window;
+    Point first{}, last{};
+    std::string reason;
+    std::vector<Point> cut;
+    std::vector<PassageObstruction> obstructions;
+    bool atEntry=false;
+    bool operator==(const PassageWitness& other) const;
+};
+
+void IncludePassageWitness(std::vector<PassageWitness>& target,const PassageWitness& witness);
+
+std::vector<PassageObstruction> ResolvePassageObstructions(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> candidatePieces,
+    std::span<const BoundaryPlacement> pavedPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    const WalkPassageEvidence& evidence);
+
+struct PassagePieceContact {
+    std::size_t piece;
+    Point cell;
+    std::size_t contour;
+    bool operator==(const PassagePieceContact&) const = default;
+};
+
+// Re-resolve saved PavedOwners against the current piece table. Piece indices
+// stored by value are never trusted; stale owners whose origin or contour no
+// longer matches are dropped, and each contact must still stand on `cell`.
+std::vector<PassagePieceContact> CurrentPassageContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<PassageWitness>& witnesses,
+    std::size_t* matchedWitnesses=nullptr);
+
+struct PassageExchangeRun {
+    std::size_t first, count; // half-open range of piece indices in this run
+};
+
+// Decide which settled native pieces an exchange window should withdraw for
+// passage obstruction. Only causal paved owners are eligible; candidate-only
+// cuts and fixed frames never select a piece.
+std::vector<PassagePieceContact> SelectPassageExchangeContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    std::span<const PassageExchangeRun> runs,
+    const std::vector<PassageWitness>& witnesses,
+    std::span<const Point> legacyPassageCut={});
+
+void AppendReconnectPassageContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    const std::vector<PassageWitness>& reconnectWitnesses,
+    std::vector<PassagePieceContact>& blockers);
+
 class PathGraph;
 struct PathSection;
 struct GenerationOptions;

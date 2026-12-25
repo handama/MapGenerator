@@ -40,7 +40,7 @@ static_assert(std::same_as<decltype(std::declval<PathGraph&>().Sections()),std::
 static_assert(std::same_as<decltype(std::declval<PathCurve&>().Guide()),std::span<const Point>>);
 
 using TraceArc = std::vector<RimEdge> (*)(const MapDomain&,std::span<const RimEdge>,std::span<const RimEdge>,
-    std::span<const Point>,const BoundaryEdgeSupport&,const std::set<Point>&,const GuideIncidence*);
+    std::span<const Point>,const BoundaryEdgeSupport&,const std::set<Point>&,const GuideIncidence*,bool*,std::size_t);
 static_assert(std::same_as<decltype(&TraceNativeArc),TraceArc>);
 
 }

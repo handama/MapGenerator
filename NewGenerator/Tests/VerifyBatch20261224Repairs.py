@@ -87,11 +87,21 @@ def check_contracts():
     assert 'struct TraceNode { int parent; Point start,end; RimEdge edge; };' in trace
     assert 'std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};' in trace
     assert 'traceNodes.reserve(4096);' in trace, 'trace parent pool must not reserve a fixed 64 MiB'
-    assert 'const std::size_t nodeCap=1500000;' in trace and 'nodeCapHit=true' in trace
+    assert 'const std::size_t nodeCap=nodeLimit;' in trace and 'nodeLimit=1500000' in trace and 'nodeCapHit=true' in trace
+    assert 'if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }' in trace, 'node cap belongs at node creation'
+    assert 'if (traceNodes.size()>=nodeCap) { nodeCapHit=true; break; }' not in trace, 'queued terminals must still be inspected after the cap'
+    assert 'if (capped) *capped=nodeCapHit;' in trace
+    assert 'const bool hasArrival=traceNodes[node].parent>=0;' in trace, 'root has no arrival edge'
+    assert 'const bool closes=' in trace and 'traceNodes[id].start==state.point' in trace, 'closed loop may return to seed once on its last edge'
     assert 'found->second.cost!=length || found->second.node!=node' in trace, 'stale heap entries must be skipped'
     assert 'for (int id=node; id>0; id=traceNodes[id].parent)' in trace, 'repeats walks immutable ancestry'
     assert 'repeats(node,to.point)' in trace
     assert '_dupenv_s(&diag,&diagLength,"NG_TRACE_DIAG")' in trace and 'TRACEGUIDE-DIAG' in trace
+
+    connections = (SRC / 'CurveConnections.cpp').read_text(encoding='utf-8')
+    assert 'searchCapped ? "native curve search capped before a passage was found"' in connections
+    insertions = (SRC / 'Tests/CurveInsertions.cpp').read_text(encoding='utf-8')
+    assert 'CheckTraceGuideLoops();' in insertions, 'TraceGuide behavioral tests must run in CurveInsertions'
 
 
 def run_case(label, args, out_dir, cli, ini, tiles, fa2, game, max_seconds):
@@ -129,12 +139,21 @@ def run_case(label, args, out_dir, cli, ini, tiles, fa2, game, max_seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-cases', action='store_true')
+    parser.add_argument('--run-behavior', action='store_true',
+                        help='compile and run CurveInsertions and CurveAvoidance C++ behavioral tests')
     parser.add_argument('--cli', type=pathlib.Path, default=ROOT / 'Release/NewGeneratorCli.exe')
     parser.add_argument('--out', type=pathlib.Path, default=ROOT / 'Release/Batch20261224Fix/regression-cases')
     parser.add_argument('--only', nargs='*', default=[])
     args = parser.parse_args()
     check_contracts()
     print('source contracts OK')
+    if args.run_behavior:
+        behavior_out = (args.out / 'behavior').resolve()
+        p = subprocess.run([sys.executable, '-B', '-X', 'utf8',
+                            str(SRC / 'Tests/VerifyCurveAvoidance.py'), '--out', str(behavior_out)],
+                           cwd=str(ROOT))
+        if p.returncode:
+            raise SystemExit(p.returncode)
     if not args.run_cases:
         return
 

@@ -357,6 +357,7 @@ public:
     static CliffRules Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,bool ramps,
         bool water=false,bool junctions=true,PathMaterials materials={});
     const CliffShape& Shape(std::size_t index) const { return shapes_.at(index); }
+    std::size_t ShapeCount() const { return shapes_.size(); }
     const std::vector<std::size_t>& WindowAnchors(BoundaryFamily family) const { return windowAnchors_[static_cast<int>(family)]; }
     const std::vector<RampShape>& Ramps(int outward) const { return ramps_[outward]; }
     const RampShape* CompactTrailSeat(const RampShape& slope,int outward) const;

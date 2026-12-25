@@ -68,7 +68,8 @@ struct GuideIncidence {
 // as movable splice points. Materialized chains retain their actual ends.
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
-    const std::set<Point>& retained,const GuideIncidence* incident=nullptr);
+    const std::set<Point>& retained,const GuideIncidence* incident=nullptr,bool* capped=nullptr,
+    std::size_t nodeLimit=1500000);
 
 bool OwnsBoundaryFrame(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at);
 bool FixedFrameSupportsEdge(const TerrainDraft& fixed,const MapDomain& domain,std::size_t contour,Point at,int facing,int neighbor);

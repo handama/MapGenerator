@@ -1620,12 +1620,309 @@ void CheckOrderedReturns()
     std::cout<<"PASS "<<slideCases<<" directed splices with sealed ends, slides and long detours"<<std::endl;
 }
 
+RimEdge EdgeBetween(Point from,Point to)
+{
+    constexpr std::array<Point,4> corners{{{0,0},{1,0},{1,1},{0,1}}};
+    for (int outward=0; outward<4; ++outward) {
+        const RimEdge edge{from-corners[outward],outward};
+        if (edge.Start()==from && edge.End()==to) return edge;
+    }
+    throw std::runtime_error("non-adjacent corner step");
+}
+
+std::vector<RimEdge> CornerPath(std::initializer_list<Point> points)
+{
+    std::vector<RimEdge> path;
+    Point previous{};
+    bool first=true;
+    for (Point at : points) {
+        if (!first) {
+            const auto leg=ProjectGuideEnds({},previous,at);
+            path.insert(path.end(),leg.begin(),leg.end());
+        }
+        previous=at;
+        first=false;
+    }
+    return path;
+}
+
+void CheckTraceGuideLoops()
+{
+    // MapDomain coordinates are isometric: a 96x96 diamond spans x+y in [97,288).
+    // All fixtures below lie well inside its interior (around (100,100)).
+    const MapDomain map(96,96);
+    const auto reverseArc=[](std::vector<RimEdge> arc) {
+        std::ranges::reverse(arc);
+        for (auto& edge : arc) edge={edge.Low(),edge.outward^2};
+        return arc;
+    };
+    const auto parity=[](const std::vector<RimEdge>& edges,Point p) {
+        int w=0; for (auto e : edges) w+=RayCrossing(e,p);
+        return std::abs(w)%2;
+    };
+
+    for (bool shore : {false,true}) {
+        // 16x12 rectangle ring starting at (96,96) along the top edge to the right.
+        std::vector<RegionSpan> rows;
+        for (int y=96; y<108; ++y) rows.push_back({y,96,112});
+        const auto ring=OutlineRegionSpans(rows,true).at(0).Edges();
+        Check(ring.size()==56 && ContinuousGuide(ring,true) && ring.front().Start()==Point{96,96},
+            "closed ring fixture is not a 16x12 rectangle at (96,96)");
+        const bool areaSign=TwiceDirectedArea(ring)>0;
+        const Point witness=SweptArcSides({},ring).begin()->first;
+
+        // Detour inward around two removed top edges (100,96)->(102,96) via y=97.
+        const auto detourLeg=std::vector<RimEdge>{EdgeBetween({100,96},{100,97}),
+            EdgeBetween({100,97},{101,97}),EdgeBetween({101,97},{102,97}),EdgeBetween({102,97},{102,96})};
+        std::vector<RimEdge> detourArc;
+        for (auto e : ring) {
+            if (e.Start()==Point{100,96}) detourArc.insert(detourArc.end(),detourLeg.begin(),detourLeg.end());
+            if (e.Start().y==96 && e.Start().x>=100 && e.Start().x<102) continue;
+            detourArc.push_back(e);
+        }
+        Check(ContinuousGuide(detourArc,true) && (TwiceDirectedArea(detourArc)>0)==areaSign,
+            "closed detour fixture is invalid");
+
+        // 1. Closed loop forced to detour around an obstacle: guide is the intact ring, but two
+        // top edges are absent from supports, forcing TraceGuide search and immutable-parent splicing.
+        std::set<RimEdge> pool(ring.begin(),ring.end());
+        pool.erase(EdgeBetween({100,96},{101,96}));
+        pool.erase(EdgeBetween({101,96},{102,96}));
+        pool.insert(detourLeg.begin(),detourLeg.end());
+        const auto traced=TraceNativeArc(map,ring,ring,{},[&](RimEdge e){return pool.contains(e);},{});
+        Check(!traced.empty() && ContinuousGuide(traced,true) && (TwiceDirectedArea(traced)>0)==areaSign &&
+            ArcWinding(traced,witness)==ArcWinding(ring,witness),
+            shore ? "shore loop failed closed detour" : "cliff loop failed closed detour");
+
+        // A wider forced detour must also close simply on its last edge only.
+        std::set<RimEdge> widePool(pool.begin(),pool.end());
+        const auto wideBypass=CornerPath({{98,96},{98,100},{104,100},{104,96}});
+        for (auto e : ring) if (e.Start().y==96 && e.Start().x>=98 && e.Start().x<104) widePool.erase(e);
+        for (auto e : wideBypass) widePool.insert(e);
+        const auto wideTraced=TraceNativeArc(map,ring,ring,{},[&](RimEdge e){return widePool.contains(e);},{});
+        Check(!wideTraced.empty() && ContinuousGuide(wideTraced,true) &&
+            (TwiceDirectedArea(wideTraced)>0)==areaSign,"forced wider closed detour failed to close simply");
+
+        // 2. A closed walk that revisits the seed mid-route must be rejected by backtracking.
+        // Construct pool where the ONLY closed walk reaching goal parity traverses K (S->A),
+        // then P1 (A->S, revisiting seed S mid-route), then P2 (S->S loop with zero witness crossing).
+        // Search from (96,96) returns to it once after P1, then loops around P2 and returns again.
+        const Point S=ring.front().Start();
+        const auto K=CornerPath({{96,96},{76,96},{76,100},{88,100}});
+        const auto P1=CornerPath({{88,100},{116,100},{116,88},{96,88},{96,96}});
+        Check(parity(K,witness)==1 && parity(P1,witness)==0,
+            "mid-route revisit fixture has wrong parity");
+
+        const auto vertsOf=[](std::span<const RimEdge> es) {
+            std::set<Point> v; for (auto e : es) { v.insert(e.Start()); v.insert(e.End()); } return v;
+        };
+        const auto edgesBoth=[](std::span<const RimEdge> es) {
+            std::set<RimEdge> s; for (auto e : es) { s.insert(e); s.insert(EdgeBetween(e.End(),e.Start())); } return s;
+        };
+        const auto bfsLeg=[&](Point from,Point to,const std::set<Point>& banned,const std::set<RimEdge>& banE) {
+            std::map<Point,Point> prev; std::set<Point> seen{from}; std::vector<Point> q{from};
+            for (std::size_t i=0;i<q.size() && !seen.contains(to);++i) {
+                for (int d=0; d<4; ++d) {
+                    const Point v=q[i]+Direction[d];
+                    if (v.x<60 || v.x>140 || v.y<60 || v.y>140 || (v!=to && banned.contains(v))) continue;
+                    const RimEdge e=EdgeBetween(q[i],v), rev=EdgeBetween(v,q[i]);
+                    if (banE.contains(e) || banE.contains(rev)) continue;
+                    if (seen.insert(v).second) { prev[v]=q[i]; q.push_back(v); }
+                }
+            }
+            if (!seen.contains(to)) return std::vector<RimEdge>{};
+            std::vector<RimEdge> out; Point cur=to;
+            while (cur!=from) { Point p=prev[cur]; out.push_back(EdgeBetween(p,cur)); cur=p; }
+            std::ranges::reverse(out); return out;
+        };
+        std::vector<RimEdge> P2;
+        bool foundP2=false;
+        auto allBan=vertsOf(K);
+        for (auto p : vertsOf(P1)) if (p!=S) allBan.insert(p);
+        allBan.erase(S);
+        auto banE=edgesBoth(K);
+        for (auto e : edgesBoth(P1)) banE.insert(e);
+        for (int dx=-10; dx<=10 && !foundP2; ++dx) for (int dy=-10; dy<=10 && !foundP2; ++dy) {
+            const Point u=S+Point{dx,dy};
+            if (dx==0 && dy==0 || allBan.contains(u)) continue;
+            const auto leg1=bfsLeg(S,u,allBan,banE);
+            if (leg1.empty() || leg1.size()>10) continue;
+            auto localV=vertsOf(leg1); localV.erase(S); localV.erase(u);
+            auto bothLeg1=edgesBoth(leg1);
+            auto leg2=bfsLeg(u,S,localV,bothLeg1);
+            if (leg2.empty()) continue;
+            auto cand=leg1; cand.insert(cand.end(),leg2.begin(),leg2.end());
+            if (ContinuousGuide(cand,true) && parity(cand,witness)==0) { P2=cand; foundP2=true; }
+        }
+        Check(foundP2,"failed to build zero-crossing P2 loop");
+        std::vector<RimEdge> nonSimpleOnly=K;
+        nonSimpleOnly.insert(nonSimpleOnly.end(),P1.begin(),P1.end());
+        nonSimpleOnly.insert(nonSimpleOnly.end(),P2.begin(),P2.end());
+        const std::set<RimEdge> nonSimplePool(nonSimpleOnly.begin(),nonSimpleOnly.end());
+        Check(nonSimplePool.size()==nonSimpleOnly.size(),"non-simple pool has duplicate edges");
+        const auto midSeedRoute=TraceNativeArc(map,ring,ring,{},[&](RimEdge e){return nonSimplePool.contains(e);},{});
+        Check(midSeedRoute.empty(),"closed walk revisiting seed mid-route was accepted");
+
+        // Adding one genuine simple detour loop around the witness to the pool must now succeed,
+        // proving the empty result above came from simplicity rejection rather than broken winding.
+        std::set<RimEdge> withSimple=nonSimplePool;
+        for (auto e : detourArc) withSimple.insert(e);
+        const auto rescued=TraceNativeArc(map,ring,ring,{},[&](RimEdge e){return withSimple.contains(e);},{});
+        Check(!rescued.empty() && ContinuousGuide(rescued,true),"simple closed alternative was not found beside non-simple pool");
+
+        // 3. Open arc repeating an interior vertex: pool edges come from one non-simple walk
+        // W = A (U->M) + L (simple loop M->...->M) + B (M->V). Only walks traversing L have
+        // goalWinding (parity 0 on the witness ray), and skipping L yields the simple A+B with
+        // opposite parity. Therefore accepting any route would require repeating M mid-route.
+        {
+            const Point U{60,140}, M{88,120}, witnessPoint{80,124};
+            const auto L=CornerPath({{88,120},{76,120},{76,128},{88,128},{88,120}});
+            Check(ContinuousGuide(L,true) && parity(L,witnessPoint)==1,
+                "open loop parity fixture invalid");
+
+            // Deterministic simple leg A from U to M avoiding all L vertices except M, with parity(A)=1.
+            struct SearchItem { Point p; int flip; };
+            std::set<std::pair<Point,int>> seen;
+            std::map<std::pair<Point,int>,std::pair<std::pair<Point,int>,RimEdge>> prev;
+            std::vector<SearchItem> queue{{{U.x,U.y},0}};
+            std::pair<Point,int> goal{U,-1};
+            const auto lVerts=vertsOf(L);
+            for (std::size_t qi=0; qi<queue.size(); ++qi) {
+                const auto cur=queue[qi];
+                const std::pair<Point,int> cs{cur.p,cur.flip};
+                if (cur.p==M && cur.flip==1) { goal=cs; break; }
+                for (int d=0; d<4; ++d) {
+                    const Point v=cur.p+Direction[d];
+                    if (v.x<50 || v.x>110 || v.y<100 || v.y>150 || (v!=M && lVerts.contains(v))) continue;
+                    const RimEdge e=EdgeBetween(cur.p,v);
+                    const std::pair<Point,int> ns{v,(cur.flip+std::abs(RayCrossing(e,witnessPoint)))%2};
+                    if (seen.insert(ns).second) { prev[ns]={cs,e}; queue.push_back({v,ns.second}); }
+                }
+            }
+            Check(goal.second==1,"failed to construct parity-1 leg A");
+            std::vector<RimEdge> reversedA;
+            while (goal!=std::pair<Point,int>{U,0}) {
+                reversedA.push_back(prev.at(goal).second);
+                goal=prev.at(goal).first;
+            }
+            std::ranges::reverse(reversedA);
+            const auto B=CornerPath({{88,120},{108,120},{108,108},{120,108}});
+
+            std::vector<RimEdge> nonSimpleOpen=reversedA;
+            nonSimpleOpen.insert(nonSimpleOpen.end(),L.begin(),L.end());
+            nonSimpleOpen.insert(nonSimpleOpen.end(),B.begin(),B.end());
+            Check(nonSimpleOpen.front().Start()==U && nonSimpleOpen.back().End()==Point{120,108} &&
+                parity(nonSimpleOpen,witnessPoint)==0,"open non-simple walk fixture invalid");
+
+            const std::set<RimEdge> openPool(nonSimpleOpen.begin(),nonSimpleOpen.end());
+            const std::set<Point> noMovable;
+            const BorderSlides noSlides;
+            const GuideIncidence openInc{noMovable,noSlides,{witnessPoint}};
+            const auto openGuide=CornerPath({{60,140},{130,140},{130,108},{120,108}});
+            const auto openResult=TraceNativeArc(map,openGuide,openGuide,{},
+                [&](RimEdge e){return openPool.contains(e);},{},&openInc);
+            Check(openResult.empty(),
+                shore ? "shore open arc repeated interior vertex M" : "cliff open arc repeated interior vertex M");
+        }
+
+        // 4. Native-frame projection (cliff and shore) on the closed detour.
+        static CliffFrame lowFrame{},highFrame{};
+        lowFrame.elevation=0; lowFrame.slope=0; lowFrame.terrain=14; lowFrame.dryNeighborFaces=0xF;
+        highFrame.elevation=4; highFrame.slope=0; highFrame.terrain=1; highFrame.dryNeighborFaces=0xF;
+        const auto contour=Contour(0,false,ring,shore ? 1u : 0u,shore ? 0 : 4);
+        const auto size=map.Extent()*map.Extent();
+        TerrainDraft fixed{};
+        fixed.cells.resize(size);
+        for (auto mask : {&fixed.keyFrames,&fixed.clearLandings,&fixed.walkableFrames,&fixed.boundaryFrames})
+            mask->resize(size);
+        BoundaryFrames art;
+        std::map<Point,BoundaryFrameClaim> claims;
+        for (auto edge : detourArc) {
+            claims[edge.high]={&highFrame,0,BoundaryProfile::RightLayer,nullptr,nullptr};
+            claims[edge.Low()]={&lowFrame,0,BoundaryProfile::LeftLayer,nullptr,nullptr};
+        }
+        for (const auto& [p,c] : claims) { art.cells[p]=c; art.pathOrder.push_back(p); }
+        const auto remaining=[](Point) -> BoundaryFrameClaim { return {}; };
+
+        std::array<Contour,1> contours{contour};
+        RetainedArc retained;
+        std::string rejection;
+        const auto projected=ProjectNativeArc(map,fixed,contours,0,ring,detourArc,art,remaining,retained,&rejection);
+        Check(bool(projected),(std::string("ProjectNativeArc rejected closed detour (")+(shore?"shore":"cliff")+"): "+rejection).c_str());
+        if (projected) {
+            Check(ContinuousGuide(projected->edges,true) && (TwiceDirectedArea(projected->edges)>0)==areaSign,
+                "ProjectNativeArc detour changed loop orientation");
+        }
+
+        // 5. Closed detour with reversed orientation must be rejected in both entry paths.
+        const auto reversed=reverseArc(detourArc);
+        std::set<RimEdge> reversedPool(reversed.begin(),reversed.end());
+        Check(TraceNativeArc(map,ring,detourArc,{},[&](RimEdge e){return reversedPool.contains(e);},{}).empty(),
+            "TraceNativeArc accepted reversed closed loop orientation");
+        Check(!ProjectNativeArc(map,fixed,contours,0,ring,reversed,art,remaining,retained,&rejection),
+            "ProjectNativeArc accepted reversed closed loop");
+
+        // 6. Closed loop that fails to preserve the original interior face winding must be rejected.
+        // D is a simple loop at S that does not wind around `witness` (parity 0 vs goal 1).
+        const auto D=CornerPath({{96,96},{96,88},{116,88},{116,96},{96,96}});
+        Check(parity(D,witness)==0,"enclosure-change fixture parity should be 0");
+        const std::set<RimEdge> dPool(D.begin(),D.end());
+        Check(TraceNativeArc(map,ring,D,{},[&](RimEdge e){return dPool.contains(e);},{}).empty(),
+            "closed loop changing enclosing face winding was accepted");
+    }
+
+    // Node cap semantics on TraceNativeArc:
+    {
+        std::vector<RegionSpan> rows;
+        for (int y=96; y<100; ++y) rows.push_back({y,96,108});
+        const auto ring=OutlineRegionSpans(rows,true).at(0).Edges();
+        std::vector<RimEdge> guide(ring.begin()+6,ring.begin()+20);
+        bool capped=true;
+        const auto noSupport=[](RimEdge){ return false; };
+        Check(TraceNativeArc(map,ring,guide,{},noSupport,{},nullptr,&capped,64).empty() && !capped,
+            "natural exhaustion reported capped=true");
+
+        // Cap small enough to fill on a wide open frontier before reaching target: must report capped.
+        const auto longGuide=CornerPath({{96,80},{120,80},{120,112}});
+        const auto wideOpen=[&map](RimEdge e) {
+            const auto s=e.Start();
+            return s.x>=88 && s.x<=128 && s.y>=72 && s.y<=120 && e.InMap(map);
+        };
+        const auto partial=[&longGuide,wideOpen](RimEdge e) {
+            if (e==longGuide[longGuide.size()/2]) return false;
+            return wideOpen(e);
+        };
+        const auto cappedResult=TraceNativeArc(map,longGuide,longGuide,{},partial,{},nullptr,&capped,16);
+        Check(cappedResult.empty() && capped,"cap at 16 nodes on a wide frontier was not reported");
+
+        // Cap at node creation vs pop: straight guide along (100,80)->(100,90) with one edge detoured via x=101.
+        // Sentinel node 0 plus seed node 1 already exist; 8 more nodes fill pool to 9 and enqueue the terminal
+        // that closes the route. A queue-pop cap would abort before inspecting that terminal; creation cap finds it.
+        std::vector<RimEdge> corridorGuide;
+        for (int y=80; y<90; ++y) corridorGuide.push_back(EdgeBetween({100,y},{100,y+1}));
+        std::set<RimEdge> corridorPool(corridorGuide.begin(),corridorGuide.end());
+        corridorPool.erase(EdgeBetween({100,84},{100,85}));
+        for (auto e : {EdgeBetween({100,84},{101,84}),EdgeBetween({101,84},{101,85}),EdgeBetween({101,85},{100,85})})
+            corridorPool.insert(e);
+        const auto atLimit=TraceNativeArc(map,corridorGuide,corridorGuide,{},
+            [&](RimEdge e){return corridorPool.contains(e);},{},nullptr,&capped,9);
+        Check(!atLimit.empty() && ContinuousGuide(atLimit,false) && !capped,
+            "terminal already queued at the node limit was dropped");
+        const auto belowLimit=TraceNativeArc(map,corridorGuide,corridorGuide,{},
+            [&](RimEdge e){return corridorPool.contains(e);},{},nullptr,&capped,8);
+        Check(belowLimit.empty() && capped,"pool filling before terminal enqueue did not report capped");
+    }
+    std::cout<<"PASS TraceGuide loop detours, self-touch rejection, native projection and cap semantics"<<std::endl;
+}
+
+
 int main()
 try {
     CheckPassages();
     CheckBendRate();
     CheckContactOrder();
     CheckOrderedReturns();
+    CheckTraceGuideLoops();
     for (int turn=0;turn<4;++turn) for (bool island : {false,true}) for (bool mirror : {false,true})
         FoldedArm(turn,island,mirror);
     std::cout<<"16 folded-arm insertions on cliffs and island shores passed"<<std::endl;

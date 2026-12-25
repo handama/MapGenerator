@@ -537,7 +537,7 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 `planned-ramps.txt` 保存偏移和踏面塑形前选中的坡位与原弧区间。规划阶段把偏移后的实际端口接回所属弧段，并在接受新踏面时同步更新分区曲线和派生标高。`confirmed-ramps.txt` 的区间索引指向 `confirmed-contours.txt` 中已回接的固定段，两端与登记原生坡翼的端口一致。
 
-`relief-regions.tsv` 保存曲线定型前各台地的实际图内面积、父区域及合并来源数。`water-regions.tsv` 的 `contains-lake` 表示水域包含湖盆，带中线的水域可同时含湖盆和支流。`water-regions.tsv` 的 `lake-mouths` 记录主河在湖内的终点。`river-branches.tsv` 继续记录支流汇入点和沿程。偏移回归在确认曲线上核对接线范围，在 `paving-draft-contours.txt` 和 `paving-draft-ramps.txt` 对账受保护的固定段，再用 YRM 回读验证实际端口和通行。`native-curve-timings.tsv` 分条记录各曲线的实际耗时和结果。`native-passage-cuts.tsv` 列出接片阶段实际截断步行联系的成组接触格、窗口端口、扩展次数及窗口结果。`entry-cut` 和 `unresolved` 均为局部窗口结果，可继续通过相邻弧的已有回撤处理。[冲突解释与回撤方向](../docs/独立地图生成器流程手册.md#已经接上但会断路的窗口)
+`relief-regions.tsv` 保存曲线定型前各台地的实际图内面积、父区域及合并来源数。`water-regions.tsv` 的 `contains-lake` 表示水域包含湖盆，带中线的水域可同时含湖盆和支流。`water-regions.tsv` 的 `lake-mouths` 记录主河在湖内的终点。`river-branches.tsv` 继续记录支流汇入点和沿程。偏移回归在确认曲线上核对接线范围，在 `paving-draft-contours.txt` 和 `paving-draft-ramps.txt` 对账受保护的固定段，再用 YRM 回读验证实际端口和通行。`native-curve-timings.tsv` 分条记录各曲线的实际耗时和结果。`native-passage-cuts.tsv` 列出接片阶段实际截断步行联系的成组接触格、窗口端口、扩展次数及窗口结果。设置 `NG_P1_DIAG=1` 时另写出 `native-passage-witnesses.tsv` 与 `native-passage-owners.tsv`（各失败候选的独立通行证据及断点对应的候选/已铺/固定归属），设置 `NG_WALK_DETAIL=1` 时采集观察区域采样与坡道落脚可达快照（默认关闭）。`entry-cut` 和 `unresolved` 均为局部窗口结果，可继续通过相邻弧的已有回撤处理。[冲突解释与回撤方向](../docs/独立地图生成器流程手册.md#已经接上但会断路的窗口)
 
 `plan-water-bridges` 规划原生浅水桥。引导线阶段按连通性保留成组的浅窄段，部分湖盆可用水量允许时会规划入湖支流。普通湖面、海面不提供桥位。扣除两岸的湿侧后，露水宽度至多一格。已有公路桥和坡口计入步行距离。过桥走五格，在 `LocalSize` 内须节省超过 15 格，或原本无法互达。对称岸段按实际端口和环上次序配对，整组检查落脚、通行权限和间隔后一起回接。每座桥用两个岸线区间和四个端口，普通岸片仍在 `solve-contours` 选取。用 `water-bridge-sites.tsv` 核对候选组、过桥前步数和拒绝原因，再查 `confirmed-water-bridges.tsv`、`water-bridges.tsv` 和 YRM。
 

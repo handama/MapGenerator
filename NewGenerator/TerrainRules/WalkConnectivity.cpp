@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <ostream>
@@ -428,6 +429,16 @@ std::vector<WalkRegions::Population> WalkRegions::DominantComponents()
     return result;
 }
 
+std::vector<int> WalkRegions::AreaSites(std::size_t area) const
+{
+    std::vector<int> out;
+    for (const auto& sector : sectors_)
+        for (const auto& site : sector.observed)
+            if (site.area==area) out.push_back(site.index);
+    std::ranges::sort(out);
+    return out;
+}
+
 int WalkRegions::Component(int i)
 {
     return local_[i]<0 ? -1 : ComponentRoot(parent_,ComponentRoot(local_,i));
@@ -465,12 +476,15 @@ std::vector<Point> WalkRegions::LostContacts(const LocalWalkGraph& graph,
         const auto i=graph.Index(at);
         graph.VisitSteps(i,[&](LocalWalkGraph::Step step) {
             const auto j=step.peer;
-            if (step.Open(level,graph.Level(j))) {
+            const auto it=previous.find(point(j));
+            const int priorPeer=it!=previous.end() ? it->second : graph.Level(j);
+            // Prior openness uses both prior levels. Link to the surviving
+            // component only if the peer still has a walk level now.
+            if (graph.Level(j)!=MapDomain::Outside && step.Open(level,priorPeer)) {
                 const auto root=Component(j);
                 edges[root].push_back(~i);
                 edges[~i].push_back(root);
             }
-            const auto it=previous.find(point(j));
             if (it!=previous.end() && step.Open(level,it->second)) edges[~i].push_back(~j);
             return false;
         });
@@ -874,15 +888,179 @@ void WalkConnectivity::AddGroundChange(Changes& proposed,Point at,BoundarySurfac
 }
 
 std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Changes& previous,
-    std::vector<Point>* cut)
+    std::vector<Point>* cut,WalkPassageEvidence* evidence)
 {
     if (cut) cut->clear();
+    if (evidence) *evidence={};
     auto& graph=*graph_;
+    char* detailEnvCheck=nullptr; std::size_t detailLenCheck=0;
+    const bool detailRequested=_dupenv_s(&detailEnvCheck,&detailLenCheck,"NG_WALK_DETAIL")==0 && detailEnvCheck!=nullptr;
+    std::vector<WalkRegions::Population> beforeLive;
+    if (evidence && regions_ && detailRequested) { regions_->Refresh(graph); beforeLive=regions_->DominantComponents(); }
     std::map<Point,int> displaced;
     Apply(proposed,&previous,&displaced);
     if (displaced.empty()) return {};
+    // Capture from the still-applied walk graph; restore() rewrites *cut to
+    // the rock cell and rolls the graph back, so evidence must be built first.
+    const auto capture=[&](Point from,Point to,std::vector<Point> contacts) {
+        if (!evidence) return;
+        evidence->first=from;
+        evidence->last=to;
+        const auto beforeLevelAt=[&](Point p,std::map<Point,int>& disp) {
+            if (!graph.Domain().Contains(p)) return MapDomain::Outside;
+            if (const auto it=disp.find(p); it!=disp.end()) return it->second;
+            return graph.Level(graph.Index(p));
+        };
+        const auto levelAfter=[&](Point p) {
+            return graph.Domain().Contains(p) ? graph.Level(graph.Index(p)) : MapDomain::Outside;
+        };
+        const auto levelBefore=[&](Point p) -> int {
+            if (!graph.Domain().Contains(p)) return MapDomain::Outside;
+            if (const auto it=displaced.find(p); it!=displaced.end()) return it->second;
+            return graph.Level(graph.Index(p));
+        };
+        evidence->cuts.clear();
+        evidence->changed.clear();
+        const auto fill=[&](Point at) {
+            if (!graph.Domain().Contains(at)) return WalkCutLevel{at};
+            WalkCutLevel row;
+            row.at=at;
+            row.beforeLevel=levelBefore(at);
+            row.afterLevel=levelAfter(at);
+            row.proposalChanged=proposed.contains(at) ||
+                (graph.Domain().Contains(at+BackProbe) && proposed.contains(at+BackProbe));
+            return row;
+        };
+        for (const Point at : contacts) {
+            if (!graph.Domain().Contains(at)) continue;
+            evidence->cuts.push_back(fill(at));
+        }
+        for (const auto& [at,level] : displaced) evidence->changed.push_back(fill(at));
+        // A walk step's openness depends only on its endpoint levels, so an
+        // edge that was open before and is closed now must touch a displaced
+        // cell. Capture those lost connections while the graph is applied.
+        std::map<std::pair<Point,Point>,WalkLostEdge> lost;
+        for (const auto& [at,prior] : displaced) {
+            if (!graph.Domain().Contains(at)) continue;
+            const int after=graph.Level(graph.Index(at));
+            graph.VisitSteps(graph.Index(at),[&](LocalWalkGraph::Step step) {
+                const Point peer{step.peer%graph.Domain().Extent(),step.peer/graph.Domain().Extent()};
+                if (!graph.Domain().Contains(peer)) return false;
+                int priorPeer=graph.Level(step.peer);
+                if (const auto it=displaced.find(peer); it!=displaced.end()) priorPeer=it->second;
+                const int afterPeer=graph.Level(step.peer);
+                if (step.Open(prior,priorPeer) && !step.Open(after,afterPeer)) {
+                    const auto pair=std::minmax(at,peer);
+                    auto& row=lost[pair];
+                    row.a=pair.first; row.b=pair.second;
+                    if (pair.first==at) {
+                        row.aBefore=prior; row.aAfter=after; row.bBefore=priorPeer; row.bAfter=afterPeer;
+                    } else {
+                        row.aBefore=priorPeer; row.aAfter=afterPeer; row.bBefore=prior; row.bAfter=after;
+                    }
+                }
+                return false;
+            });
+        }
+        for (const auto& [key,row] : lost) evidence->lostEdges.push_back(row);
+        static const bool detailWalk=[] { char* v=nullptr; std::size_t n=0; return _dupenv_s(&v,&n,"NG_WALK_DETAIL")==0 && v!=nullptr; }();
+        if (regions_ && detailWalk) {
+            regions_->Refresh(graph);
+            const auto afterLive=regions_->DominantComponents();
+            const auto levelAfterOf=[&](Point p) {
+                return graph.Domain().Contains(p) ? graph.Level(graph.Index(p)) : MapDomain::Outside;
+            };
+            const auto fillOrigin=[&](std::size_t index) {
+                PassageOriginSnapshot snap;
+                snap.area=index;
+                snap.center=origins_[index].center;
+                snap.floor=origins_[index].floor;
+                snap.deepestCount=origins_[index].deepest.size();
+                if (index<beforeLive.size()) {
+                    snap.beforeSize=beforeLive[index].size;
+                    snap.beforeComponent=beforeLive[index].component;
+                    snap.beforeWitness=beforeLive[index].witness;
+                    snap.beforeSplit=beforeLive[index].split;
+                }
+                if (index<afterLive.size()) {
+                    snap.afterSize=afterLive[index].size;
+                    snap.afterComponent=afterLive[index].component;
+                    snap.afterWitness=afterLive[index].witness;
+                    snap.afterSplit=afterLive[index].split;
+                }
+                const auto sites=regions_->AreaSites(index);
+                snap.sitesCount=sites.size();
+                const int extent=graph.Domain().Extent();
+                for (const int idx : sites) {
+                    const Point p{idx%extent,idx/extent};
+                    PassageOriginSite s;
+                    s.at=p;
+                    s.beforeLevel=beforeLevelAt(p,displaced);
+                    s.afterLevel=levelAfterOf(p);
+                    s.floor=snap.floor;
+                    s.direct=proposed.contains(p) && proposed.find(p)->second.walk==MapDomain::Outside;
+                    const Point q=p+BackProbe;
+                    if (proposed.contains(q) && proposed.find(q)->second.rock!=MapDomain::Outside
+                        && s.beforeLevel!=MapDomain::Outside && proposed.find(q)->second.rock>=s.beforeLevel+CliffOcclusionRise
+                        && s.afterLevel==MapDomain::Outside) s.shadow=true;
+                    if (s.afterLevel!=MapDomain::Outside) s.category="walk-after";
+                    else if (s.direct) s.category="direct";
+                    else if (s.shadow) s.category="shadow";
+                    else if (s.beforeLevel!=MapDomain::Outside) s.category="level-change";
+                    else s.category="unwalked";
+                    snap.sites.push_back(s);
+                }
+                evidence->origins.push_back(std::move(snap));
+            };
+            if (evidence->firstAreaIndex>=0) fillOrigin(static_cast<std::size_t>(evidence->firstAreaIndex));
+            if (evidence->lastAreaIndex>=0 && evidence->lastAreaIndex!=evidence->firstAreaIndex)
+                fillOrigin(static_cast<std::size_t>(evidence->lastAreaIndex));
+        }
+    };
     // A cut should point to the responsible rock in the proposed chain,
     // so that the shared native search can prune that contact.
+    const auto captureLandingPairsAfter=[&] {
+        if (!evidence || !regions_) return;
+        static const bool detailWalk=[] { char* v=nullptr; std::size_t n=0; return _dupenv_s(&v,&n,"NG_WALK_DETAIL")==0 && v!=nullptr; }();
+        if (!detailWalk) return;
+        std::vector<Point> probes={evidence->first,evidence->last};
+        std::vector<std::pair<int,Point>> landings;
+        for (const Point at : fixed_.walkEntrances) {
+            const int d=std::abs(at.x-evidence->last.x)+std::abs(at.y-evidence->last.y);
+            landings.push_back({d,at});
+        }
+        std::ranges::sort(landings,{},[](const auto& a){ return a.first; });
+        for (const auto& [d,at] : landings) {
+            (void)d;
+            if (probes.size()<6 && std::ranges::find(probes,at)==probes.end()) probes.push_back(at);
+        }
+        for (std::size_t i=0;i<probes.size();++i) for (std::size_t j=i+1;j<probes.size();++j) {
+            WalkPassageEvidence::LandingPair lp;
+            lp.from=probes[i]; lp.to=probes[j];
+            lp.fromAfter=graph.Domain().Contains(lp.from) ? graph.Level(graph.Index(lp.from)) : MapDomain::Outside;
+            lp.toAfter=graph.Domain().Contains(lp.to) ? graph.Level(graph.Index(lp.to)) : MapDomain::Outside;
+            lp.after=lp.fromAfter!=MapDomain::Outside && lp.toAfter!=MapDomain::Outside
+                && regions_->Connected(lp.from,lp.to);
+            evidence->landingPairs.push_back(lp);
+        }
+    };
+    const auto completeAfterRollback=[&] {
+        static const bool detailWalk=[] { char* v=nullptr; std::size_t n=0; return _dupenv_s(&v,&n,"NG_WALK_DETAIL")==0 && v!=nullptr; }();
+        if (!evidence || !detailWalk || !regions_) return;
+        for (auto& lp : evidence->landingPairs) {
+            lp.fromBefore=graph.Domain().Contains(lp.from) ? graph.Level(graph.Index(lp.from)) : MapDomain::Outside;
+            lp.toBefore=graph.Domain().Contains(lp.to) ? graph.Level(graph.Index(lp.to)) : MapDomain::Outside;
+            lp.before=lp.fromBefore!=MapDomain::Outside && lp.toBefore!=MapDomain::Outside
+                && regions_->Connected(lp.from,lp.to);
+        }
+        for (const auto& snap : evidence->origins) {
+            if (snap.afterSize==0 && snap.beforeSize>0) evidence->rejectionKind="vanished-origin";
+            else if (snap.afterSplit || snap.beforeSplit) {
+                if (evidence->rejectionKind.empty()) evidence->rejectionKind="detached-major";
+            }
+        }
+        if (evidence->rejectionKind.empty()) evidence->rejectionKind="separated-components";
+    };
     const auto restore=[&] {
         if (cut) for (auto& p : *cut) {
             const auto q=p+BackProbe;
@@ -891,14 +1069,22 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
         }
         Undo(previous);
         previous.clear();
+        completeAfterRollback();
     };
     if (regions_) regions_->Refresh(graph);
     for (const auto& [at,level,destination] : fixed_.walkLandings) {
         if (graph.Level(graph.Index(at))==level && (!destination
             || regions_->Connected(at,*destination))) continue;
-        if (cut) {
-            if (graph.Level(graph.Index(at))!=level) cut->push_back(at);
-            else if (destination) *cut=regions_->LostContacts(graph,displaced,at,*destination);
+        if (cut || evidence) {
+            if (graph.Level(graph.Index(at))!=level) {
+                if (cut) cut->push_back(at);
+                capture(at,destination.value_or(at),{at});
+            } else if (destination) {
+                auto contacts=regions_->LostContacts(graph,displaced,at,*destination);
+                if (cut) *cut=contacts;
+                capture(at,*destination,contacts);
+            }
+            captureLandingPairsAfter();
         }
         restore();
         return WalkRejection{at,destination.value_or(at),"blocked landing"};
@@ -961,8 +1147,21 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
                 else continue;
             }
             ++passageRejections_;
-            if (cut && a.size && b.size)
-                *cut=regions_->LostContacts(graph,displaced,from,to);
+            char* detailEnv=nullptr; std::size_t detailLen=0;
+            if (evidence && _dupenv_s(&detailEnv,&detailLen,"NG_WALK_DETAIL")==0 && detailEnv) {
+                evidence->firstAreaIndex=static_cast<long long>(first);
+                evidence->lastAreaIndex=static_cast<long long>(last);
+                evidence->firstAreaHadSize=a.size!=0;
+                evidence->lastAreaHadSize=b.size!=0;
+            }
+            if ((cut || evidence) && a.size && b.size) {
+                auto contacts=regions_->LostContacts(graph,displaced,from,to);
+                if (cut) *cut=contacts;
+                capture(from,to,contacts);
+            } else if (evidence) {
+                capture(from,to,{});
+            }
+            captureLandingPairsAfter();
             restore();
             return WalkRejection{from,to,"separated playable banks"};
         }
@@ -970,10 +1169,14 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
     for (auto& c : circuits_) if (c.dirty) {
         std::vector<int> replacement;
         if (!graph.TerraceCircuit(c.level,replacement)) {
-            if (cut) for (const auto& [at,prior] : displaced)
-                if (prior==c.level || graph.Level(graph.Index(at))==c.level) cut->push_back(at);
+            std::vector<Point> contacts;
+            for (const auto& [at,prior] : displaced)
+                if (prior==c.level || graph.Level(graph.Index(at))==c.level) contacts.push_back(at);
+            if (cut) *cut=contacts;
             const int extent=graph.Domain().Extent();
             const int a=c.members.front(),b=c.members[c.members.size()/2];
+            capture({a%extent,a/extent},{b%extent,b/extent},contacts);
+            captureLandingPairsAfter();
             restore();
             return WalkRejection{{a%extent,a/extent},{b%extent,b/extent},"lost terrace circuit"};
         }
@@ -987,7 +1190,8 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
             // a first lost contact next to the reached side. Limit the
             // feedback to this frontier. Subsequent arcs can open an
             // entirely different way through the same shelf.
-            if (cut) for (const auto& [at,z] : displaced) {
+            std::vector<Point> contacts;
+            for (const auto& [at,z] : displaced) {
                 if (z!=t.floor) continue;
                 const auto d=t.last-at;
                 const auto least=graph.gridMetric_ ? std::abs(d.x)+std::abs(d.y) : 0;
@@ -995,8 +1199,11 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
                     return graph.reached_[step.peer]==graph.traversal_ && step.Open(z,z) &&
                         graph.distances_[step.peer]+step.length+least<=t.limit;
                 };
-                if (at==t.first || graph.VisitSteps(graph.Index(at),touches)) cut->push_back(at);
+                if (at==t.first || graph.VisitSteps(graph.Index(at),touches)) contacts.push_back(at);
             }
+            if (cut) *cut=contacts;
+            capture(t.first,t.last,contacts);
+            captureLandingPairsAfter();
             restore();
             return WalkRejection{t.first,t.last,"lost direct transfer"};
         }
@@ -1009,6 +1216,8 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
         const auto issue=bridge.Issue(graph);
         if (issue.empty()) continue;
         ++bridgeRejections_;
+        capture(bridge.FirstLanding(),bridge.LastLanding(),{});
+        captureLandingPairsAfter();
         restore();
         return WalkRejection{bridge.FirstLanding(),bridge.LastLanding(),issue};
     }

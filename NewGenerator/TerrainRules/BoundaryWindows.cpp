@@ -263,8 +263,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const auto& follows,const auto& crossing,const std::map<Point,std::vector<RimEdge>>* departures,
     const Point* source=nullptr,const Point* target=nullptr,std::size_t marks=0,
     const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr,
-    std::optional<std::size_t> maximumLength={},const GuideCover* cover=nullptr)
+    std::optional<std::size_t> maximumLength={},const GuideCover* cover=nullptr,bool* capped=nullptr,
+    std::size_t nodeLimit=1500000)
 {
+    if (capped) *capped=false;
     struct Winding {
         std::string parity;
         std::size_t vertex=0;
@@ -398,7 +400,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};
     traceNodes.reserve(4096);
     const bool simple=cover && !editable.empty();
-    const std::size_t nodeCap=1500000;
+    const std::size_t nodeCap=nodeLimit;
+    bool nodeCapHit=false;
     // Include the intact prefix and suffix in the winding of the
     // replacement. Every splice keeps the same side of the winding witness.
     std::vector<Winding> parity(editable.size()+1,zero);
@@ -431,6 +434,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
         const Cost cost{movable.contains(p),loss};
+        if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }
         traceNodes.push_back(TraceNode{-1,p,p,{}});
         labels.emplace(initial,Label{cost,static_cast<int>(traceNodes.size())-1});
         pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial,static_cast<int>(traceNodes.size())-1);
@@ -465,7 +469,6 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     };
     std::optional<Cost> best;
     std::vector<RimEdge> result;
-    bool nodeCapHit=false;
     std::size_t validExpanded=0;
     while (!pending.empty()) {
         const auto [estimate,length,state,node]=pending.top();
@@ -474,7 +477,6 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (found==labels.end() || found->second.cost!=length || found->second.node!=node) continue;
         if (best && *best<=estimate) break;
         if (maximumLength && estimate.second>*maximumLength) continue;
-        if (traceNodes.size()>=nodeCap) { nodeCapHit=true; break; }
         ++validExpanded;
         if (simple) settled.insert(state.point);
         if (traceNodes[node].parent>0 && finished(state)) {
@@ -493,7 +495,15 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             for (int id=node; traceNodes[id].parent>=0; id=traceNodes[id].parent) {
                 rootNode=id;
                 arc.push_back(traceNodes[id].edge);
-                if (!vertices.insert(traceNodes[id].start).second) { arc.clear(); break; }
+                if (!vertices.insert(traceNodes[id].start).second) {
+                    // A closed free curve legitimately returns to its seed
+                    // on the last edge. Any earlier return, including a
+                    // repeated interior vertex, is still a self-intersection.
+                    const bool closes=source && target && *source==*target
+                        && traceNodes[traceNodes[id].parent].parent<0
+                        && traceNodes[id].start==state.point;
+                    if (!closes) { arc.clear(); break; }
+                }
             }
             if (arc.empty()) continue;
             const Point startVertex=traceNodes[rootNode].start;
@@ -516,9 +526,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             continue;
         }
         const auto lastEdge=node>0 ? std::optional<RimEdge>(traceNodes[node].edge) : std::optional<RimEdge>{};
-        const bool hasArrival=node>0;
+        const bool hasArrival=traceNodes[node].parent>=0;
         const auto from=editable.empty() ? 0 : station(state.point);
         const bool onContact=movable.contains(state.point);
+
         const auto advance=[&](const RimEdge& edge) {
             // Every entry already owns the intact prefix up to it.
             if (prefix.contains(edge.End())) return;
@@ -535,6 +546,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             }
             if (freeGuide && !accepts(edge)) return;
             if (repeats(node,to.point)) return;
+            // The cap belongs to node creation so a legal terminal already
+            // in the queue is still inspected after the pool fills.
+            if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }
             const int id=static_cast<int>(traceNodes.size());
             traceNodes.push_back(TraceNode{node,edge.Start(),edge.End(),edge});
             labels.insert_or_assign(to,Label{cost,id});
@@ -559,6 +573,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         }
         free(diag);
     }
+    if (capped) *capped=nodeCapHit;
     return result;
 }
 
@@ -572,8 +587,10 @@ std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set
 static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained,const BoundaryFrames* art,
-    const GuideIncidence* incident=nullptr,bool paired=false)
+    const GuideIncidence* incident=nullptr,bool paired=false,bool* capped=nullptr,
+    std::size_t nodeLimit=1500000)
 {
+    if (capped) *capped=false;
     if (guide.empty()) return {};
     const auto start=guide.front().Start(), finish=guide.back().End();
     const auto perimeter=[&](Point vertex) {
@@ -704,16 +721,16 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     auto arc=TraceGuide(entries,exits,accepts,preferred,follows,crossing,
         freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
         freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
-        cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr);
+        cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,capped,nodeLimit);
     if (!arc.empty() && !aligned(arc)) return {};
     return arc;
 }
 
 std::vector<RimEdge> TraceNativeArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
-    const std::set<Point>& retained,const GuideIncidence* incident)
+    const std::set<Point>& retained,const GuideIncidence* incident,bool* capped,std::size_t nodeLimit)
 {
-    return TraceArc(domain,original,guide,footprint,supports,retained,nullptr,incident);
+    return TraceArc(domain,original,guide,footprint,supports,retained,nullptr,incident,false,capped,nodeLimit);
 }
 
 BoundaryFrames NativeArcFrames(const MapDomain& domain,const CliffRules& rules,const BoundaryProfile& profile,
@@ -866,8 +883,11 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
             for (auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}}) includeMate(v+d);
         for (const auto& port : incoming.terminals) includeMate(Across(port).cell);
     }
-    auto edges=TraceArc(domain,original,guide,contacts,supports,retained.vertices,&incoming,nullptr,profile.needsBothFaces);
-    if (edges.empty()) return reject("no continuous native edge trace");
+    bool searchCapped=false;
+    auto edges=TraceArc(domain,original,guide,contacts,supports,retained.vertices,&incoming,nullptr,profile.needsBothFaces,
+        &searchCapped);
+    if (edges.empty()) return reject(searchCapped ? "native edge trace search capped before a passage was found"
+        : "no continuous native edge trace");
     // Compare the reduced crossing word of the two directed arcs.
     // An arm may bend freely or double back across a cut. Sweeping a
     // source or separating the branches of a junction changes the word.

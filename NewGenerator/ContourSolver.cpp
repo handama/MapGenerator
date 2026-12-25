@@ -49,7 +49,167 @@ struct NativeContact {
 };
 
 using NativeCollisions=std::vector<NativeContact>;
+}
 
+namespace
+{
+void AddUniquePoint(std::vector<Point>& list,Point at)
+{
+    if (std::ranges::find(list,at)==list.end()) list.push_back(at);
+}
+}
+
+bool PassageWitness::operator==(const PassageWitness& other) const
+{
+    if (contour!=other.contour || phase!=other.phase || window!=other.window
+        || first!=other.first || last!=other.last || cut!=other.cut
+        || obstructions.size()!=other.obstructions.size()) return false;
+    for (std::size_t i=0;i<obstructions.size();++i)
+        if (obstructions[i].cell!=other.obstructions[i].cell
+            || obstructions[i].candidateContacts!=other.obstructions[i].candidateContacts
+            || obstructions[i].pavedOwners!=other.obstructions[i].pavedOwners
+            || obstructions[i].fixedContact!=other.obstructions[i].fixedContact) return false;
+    return true;
+}
+
+void IncludePassageWitness(std::vector<PassageWitness>& target,const PassageWitness& witness)
+{
+    if (std::ranges::find(target,witness)!=target.end()) return;
+    // Bound stored distinct witnesses per failure; duplicates above are free.
+    if (target.size()<64) target.push_back(witness);
+}
+
+std::vector<PassageObstruction> ResolvePassageObstructions(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> candidatePieces,
+    std::span<const BoundaryPlacement> pavedPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    const WalkPassageEvidence& evidence)
+{
+    // Frame ownership lookup for candidate frames and settled pieces alike.
+    struct FrameInfo { Point cell; bool walk; int contour; };
+    std::map<Point,std::vector<FrameInfo>> candidateFrames;
+    for (const auto& piece : candidatePieces)
+        for (const auto& f : rules.Shape(piece.shape).frames)
+            candidateFrames[piece.origin+f.offset].push_back({piece.origin+f.offset,LocalWalkGraph::FrameLevel(f,piece.datum)!=MapDomain::Outside,static_cast<int>(piece.contour)});
+    std::map<Point,std::vector<std::pair<PassageObstruction::PavedOwner,bool>>> pavedFrames;
+    for (const auto& piece : pavedPieces)
+        for (const auto& f : rules.Shape(piece.shape).frames) {
+            const Point cell=piece.origin+f.offset;
+            if (!domain.Contains(cell)) continue;
+            pavedFrames[cell].push_back({{piece.contour,piece.origin,cell},LocalWalkGraph::FrameLevel(f,piece.datum)!=MapDomain::Outside});
+        }
+
+
+    std::map<Point,PassageObstruction> byCell;
+    const auto inspectCell=[&](Point cell,const WalkCutLevel* level) {
+        auto& obs=byCell[cell];
+        obs.cell=cell;
+        auto addProbe=[&](Point probe) {
+            if (!domain.Contains(probe)) return;
+            if (const auto it=candidateFrames.find(probe); it!=candidateFrames.end())
+                for (const auto& f : it->second) if (!f.walk) AddUniquePoint(obs.candidateContacts,f.cell);
+            const bool fixedFrame=!fixedKeyFrames.empty() && fixedKeyFrames[domain.Index(probe)];
+            if (fixedFrame) obs.fixedContact=true;
+            if (const auto it=pavedFrames.find(probe); it!=pavedFrames.end()) {
+                for (const auto& [owner,walk] : it->second) {
+                    if (walk || fixedFrame) continue;
+                    if (std::ranges::find(obs.pavedOwners,owner)==obs.pavedOwners.end())
+                        obs.pavedOwners.push_back(owner);
+                }
+            }
+        };
+        addProbe(cell);
+        addProbe(cell+BackProbe);
+        (void)level;
+    };
+    for (const auto& c : evidence.cuts) inspectCell(c.at,&c);
+    for (const auto& e : evidence.lostEdges) {
+        inspectCell(e.a,nullptr);
+        inspectCell(e.b,nullptr);
+    }
+    std::vector<PassageObstruction> result;
+    for (auto& [cell,obs] : byCell) {
+        std::ranges::sort(obs.candidateContacts);
+        std::ranges::sort(obs.pavedOwners,{},[](const auto& a){return std::tie(a.contour,a.origin.x,a.origin.y,a.frameCell.x,a.frameCell.y);});
+        result.push_back(std::move(obs));
+    }
+    std::ranges::sort(result,{},[](const auto& a){return std::tie(a.cell.x,a.cell.y);});
+    return result;
+}
+
+std::vector<PassagePieceContact> CurrentPassageContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<PassageWitness>& witnesses,
+    std::size_t* matchedWitnesses)
+{
+    std::map<std::pair<std::size_t,Point>,std::size_t> indexByIdentity;
+    for (std::size_t i=0;i<currentPieces.size();++i)
+        indexByIdentity.emplace(std::make_pair(currentPieces[i].contour,currentPieces[i].origin),i);
+    std::vector<PassagePieceContact> contacts;
+    std::size_t matched=0;
+    for (const auto& w : witnesses) {
+        bool any=false;
+        for (const auto& obs : w.obstructions) {
+            for (const auto& owner : obs.pavedOwners) {
+                const auto it=indexByIdentity.find({owner.contour,owner.origin});
+                if (it==indexByIdentity.end()) continue;
+                const std::size_t index=it->second;
+                const auto& piece=currentPieces[index];
+                const auto& frames=rules.Shape(piece.shape).frames;
+                const auto frame=std::ranges::find(frames,owner.frameCell-piece.origin,&CliffFrame::offset);
+                if (frame==frames.end() || LocalWalkGraph::FrameLevel(*frame,piece.datum)!=MapDomain::Outside) continue;
+                if (std::ranges::find(contacts,PassagePieceContact{index,owner.frameCell,owner.contour})==contacts.end())
+                    contacts.push_back({index,owner.frameCell,owner.contour});
+                any=true;
+            }
+        }
+        if (any) ++matched;
+    }
+    if (matchedWitnesses) *matchedWitnesses=matched;
+    (void)domain;
+    return contacts;
+}
+
+std::vector<PassagePieceContact> SelectPassageExchangeContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    std::span<const PassageExchangeRun> runs,
+    const std::vector<PassageWitness>& witnesses,
+    std::span<const Point> legacyPassageCut)
+{
+    (void)legacyPassageCut;
+    std::vector<PassagePieceContact> result;
+    for (const auto& item : CurrentPassageContacts(domain,rules,currentPieces,witnesses)) {
+        bool inRun=false;
+        for (const auto& run : runs)
+            if (item.piece>=run.first && item.piece<run.first+run.count) { inRun=true; break; }
+        if (!inRun) continue;
+        const Point origin=currentPieces[item.piece].origin;
+        if (domain.Contains(origin) && !fixedKeyFrames.empty() && fixedKeyFrames[domain.Index(origin)]) continue;
+        if (std::ranges::find(result,item)==result.end()) result.push_back(item);
+    }
+    return result;
+}
+
+void AppendReconnectPassageContacts(
+    const MapDomain& domain,const CliffRules& rules,
+    std::span<const BoundaryPlacement> currentPieces,
+    const std::vector<bool>& fixedKeyFrames,
+    const std::vector<PassageWitness>& reconnectWitnesses,
+    std::vector<PassagePieceContact>& blockers)
+{
+    for (const auto& item : CurrentPassageContacts(domain,rules,currentPieces,reconnectWitnesses)) {
+        const Point origin=currentPieces[item.piece].origin;
+        if (domain.Contains(origin) && !fixedKeyFrames.empty() && fixedKeyFrames[domain.Index(origin)]) continue;
+        if (std::ranges::find(blockers,item)==blockers.end()) blockers.push_back(item);
+    }
+}
+
+namespace
+{
 void IncludeContacts(NativeCollisions& contacts,std::span<const NativeContact> observed)
 {
     for (const auto& hit : observed)
@@ -72,6 +232,7 @@ public:
     // Grid cells returned by LostContacts when a candidate chain cuts a
     // required walk passage, independent of static native collisions.
     std::vector<Point> passageCut;
+    std::vector<PassageWitness> passageWitnesses;
     std::size_t primary=0,contactEnd=0,observedEnd=0;
     void Include(const ContourSolveFailure& span) {
         if (contacts.empty()) {
@@ -83,6 +244,8 @@ public:
         if (before!=contacts.size()) observedEnd=span.contactEnd;
         for (const auto at : span.passageCut)
             if (std::ranges::find(passageCut,at)==passageCut.end()) passageCut.push_back(at);
+        for (const auto& witness : span.passageWitnesses)
+            IncludePassageWitness(passageWitnesses,witness);
     }
 };
 
@@ -679,6 +842,10 @@ struct CurvePavingWork {
     std::span<const MapCell> committed{};
     std::ostream* trace=nullptr;
     std::ostream* passageLog=nullptr;
+    std::ostream* passageWitnessLog=nullptr;
+    std::ostream* passageOwnerLog=nullptr;
+    std::ostream* originDiagLog=nullptr;
+    std::size_t passageWitnessSerial=1;
     // Learned severed-walk frame contacts per contour, shared across the
     // windows and reconnect searches of the same curve pass. Each entry is
     // only a preference input for the existing frontier budget.
@@ -1104,11 +1271,13 @@ private:
     std::vector<RimEdge> AvailableGuide(const CurvePavingWork& work,const PavedArcWindow& window,
         std::span<const RimEdge> course,const RetainedArc& retained) const;
     std::optional<WalkRejection> CheckPassages(CurvePavingWork& work,const ProjectedArc& arc,
-        std::span<const BoundaryPlacement> pieces,WalkConnectivity::Changes& previous,std::vector<Point>& cut) const;
+        std::span<const BoundaryPlacement> pieces,WalkConnectivity::Changes& previous,std::vector<Point>& cut,
+        WalkPassageEvidence* evidence=nullptr) const;
     void RefreshSeats(const CurvePavingWork& work,PendingWithdrawal& part) const;
     std::optional<ReconnectedArc> ReconnectWindow(CurvePavingWork& work,const PendingWithdrawal& part,
         const RetainedArc& retained,std::uint32_t seed,
-        std::string& failure,NativeCollisions& blockers,NativeExchange& exchange) const;
+        std::string& failure,NativeCollisions& blockers,NativeExchange& exchange,
+        std::vector<PassageWitness>* passageWitnesses=nullptr) const;
     bool FitsNativeFootprint(const CurvePavingWork& work,const CliffShape& shape,const CliffFrame& frame,Point at,
         const ArcAccess& access,const BoundaryFrameLookup& remaining={},bool* reserved=nullptr) const;
     std::vector<NativeSeat> NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
@@ -3047,8 +3216,83 @@ std::vector<RimEdge> TerrainCurve::AvailableGuide(const CurvePavingWork& work,co
 
 // In either direction, evaluate only the swept cells and the actual
 // incoming frames. A retained frame already owns its passage level.
+static void RecordPassageWitness(CurvePavingWork& work,std::size_t contour,const std::string& phase,
+    const std::string& windowLabel,std::span<const BoundaryPlacement> pieces,
+    const WalkPassageEvidence& evidence,const std::map<Point,int>& sweep)
+{
+    if (!work.passageWitnessLog && !work.passageOwnerLog) return;
+    const std::size_t witnessId=work.passageWitnessSerial++;
+    if (work.passageWitnessLog) {
+        auto& out=*work.passageWitnessLog;
+        out<<witnessId<<'\t'<<phase<<'\t'<<contour<<'\t'<<windowLabel<<'\t'<<witnessId<<'\t'
+            <<evidence.reason<<'\t'<<evidence.first.x<<'\t'<<evidence.first.y<<'\t'
+            <<evidence.last.x<<'\t'<<evidence.last.y<<'\t'<<evidence.cuts.size()<<'\t'<<evidence.changed.size()<<'\n';
+    }
+    if (!work.passageOwnerLog) return;
+    auto& out=*work.passageOwnerLog;
+    const auto& domain=work.domain;
+    const auto& rules=work.catalog;
+    std::map<Point,std::size_t> candidateCells;
+    for (std::size_t i=0;i<pieces.size();++i)
+        for (const auto& f : rules.Shape(pieces[i].shape).frames) candidateCells[pieces[i].origin+f.offset]=i;
+
+    const auto pieceMovable=[&](std::size_t index) {
+        const auto& piece=work.pieces[index];
+        return !work.fixed.keyFrames[domain.Index(piece.origin)];
+    };
+    const auto probeSources=[&](Point cell) {
+        std::vector<std::pair<std::string,Point>> outCells;
+        outCells.push_back({"cell",cell});
+        if (domain.Contains(cell+BackProbe)) outCells.push_back({"back-probe",cell+BackProbe});
+        return outCells;
+    };
+    auto emitRow=[&](const char* kind,const WalkCutLevel& c,const char* source,const char* type,
+        long long ownerContour,long long ownerPiece,Point frameAt,bool movable,const std::string& why) {
+        out<<witnessId<<'\t'<<kind<<'\t'<<c.at.x<<'\t'<<c.at.y<<'\t'<<c.beforeLevel<<'\t'<<c.afterLevel<<'\t'
+            <<(c.proposalChanged?1:0)<<'\t'<<source<<'\t'<<type<<'\t'<<ownerContour<<'\t'<<ownerPiece<<'\t'
+            <<frameAt.x<<'\t'<<frameAt.y<<'\t'<<(movable?1:0)<<'\t'<<why<<"\t-\n";
+    };
+    const auto attribute=[&](const char* kind,const WalkCutLevel& c) {
+        bool found=false;
+        for (const auto& [source,probe] : probeSources(c.at)) {
+            if (!domain.Contains(probe)) continue;
+            bool hit=false;
+            if (const auto it=candidateCells.find(probe); it!=candidateCells.end()) {
+                emitRow(kind,c,source.c_str(),"candidate",contour,it->second,probe,false,source==std::string("cell")?"candidate-frame":"candidate-back-rock");
+                found=hit=true;
+            }
+            const auto owner=work.owners[domain.Index(probe)];
+            if (owner!=NoBoundaryPiece && owner<work.pieces.size()) {
+                const auto& piece=work.pieces[owner];
+                emitRow(kind,c,source.c_str(),"paved-piece",piece.contour,owner,probe,pieceMovable(owner),
+                    (source=="cell"?std::string("paved-frame"):std::string("paved-back-rock")));
+                found=hit=true;
+            }
+            if (work.fixed.keyFrames[domain.Index(probe)] || work.fixtures.RequiresFrame(probe)) {
+                emitRow(kind,c,source.c_str(),"fixed",0,-1,probe,false,
+                    source=="cell"?"fixed-frame":"fixed-back-rock");
+                found=hit=true;
+            }
+            if (!hit && source=="cell" && sweep.contains(probe)) {
+                emitRow(kind,c,source.c_str(),"sweep",contour,-1,probe,false,"candidate-sweep-ground");
+                found=true;
+            }
+        }
+        if (!found) emitRow(kind,c,"none","none",0,-1,c.at,false,"no-direct-cell-owner");
+    };
+    std::set<Point> emitted;
+    for (const auto& c : evidence.cuts) if (emitted.insert(c.at).second) attribute("lost-contact",c);
+    for (const auto& c : evidence.changed) attribute("changed",c);
+    for (const auto& e : evidence.lostEdges) {
+        out<<witnessId<<'\t'<<"lost-edge\t"<<e.a.x<<'\t'<<e.a.y<<'\t'<<e.aBefore<<'\t'<<e.aAfter<<'\t'
+            <<e.bBefore<<'\t'<<e.a.x<<'\t'<<e.a.y<<"\tedge\t0\t0\t"<<e.b.x<<'\t'<<e.b.y
+            <<"\t0\tB_after="<<e.bAfter<<'\n';
+    }
+}
+
 std::optional<WalkRejection> TerrainCurve::CheckPassages(CurvePavingWork& work,const ProjectedArc& arc,
-    std::span<const BoundaryPlacement> pieces,WalkConnectivity::Changes& previous,std::vector<Point>& cut) const
+    std::span<const BoundaryPlacement> pieces,WalkConnectivity::Changes& previous,std::vector<Point>& cut,
+    WalkPassageEvidence* evidence) const
 {
     if (!work.walking) return {};
     WalkConnectivity::Changes changed;
@@ -3059,7 +3303,94 @@ std::optional<WalkRejection> TerrainCurve::CheckPassages(CurvePavingWork& work,c
         const auto at=piece.origin+frame.offset;
         if (work.domain.Contains(at)) changed[at]=WalkConnectivity::FrameContact(frame,piece.datum);
     }
-    return work.walking->Accept(changed,previous,&cut);
+    WalkPassageEvidence localEvidence;
+    WalkPassageEvidence* activeEvidence=evidence ? evidence : (work.originDiagLog ? &localEvidence : nullptr);
+    auto rejection=work.walking->Accept(changed,previous,&cut,activeEvidence);
+    if (rejection && work.originDiagLog) {
+        const auto& ev=*activeEvidence;
+        auto& out=*work.originDiagLog;
+        for (const auto& snap : ev.origins) {
+            std::map<std::string,int> counts;
+            for (const auto& s : snap.sites) ++counts[s.category];
+            out<<"origin\t"<<id_<<":"<<ev.firstAreaHadSize<<":"<<ev.lastAreaHadSize<<"\t"<<ev.first.x<<","<<ev.first.y<<'\t'
+                <<ev.last.x<<","<<ev.last.y<<'\t'<<snap.area<<'\t'
+                <<snap.center.x<<","<<snap.center.y<<'\t'<<snap.floor<<'\t'
+                <<snap.sitesCount<<'\t'<<snap.deepestCount<<'\t'
+                <<snap.beforeSize<<'\t'<<snap.afterSize<<'\t'<<snap.beforeComponent<<'\t'<<snap.afterComponent<<'\t'
+                <<snap.beforeWitness.x<<","<<snap.beforeWitness.y<<'\t'<<snap.afterWitness.x<<","<<snap.afterWitness.y<<'\t'
+                <<(snap.beforeSplit?1:0)<<'\t'<<(snap.afterSplit?1:0)<<'\t'<<ev.rejectionKind<<'\t'
+                <<counts["walk-after"]<<'\t'<<counts["direct"]<<'\t'<<counts["shadow"]<<'\t'<<counts["level-change"]<<'\t'<<counts["unwalked"]<<'\n';
+        }
+        // Also dump the full site list of the last origin for the first 3 witnesses.
+        if (ev.lastAreaIndex>=0 && ev.lastAreaIndex<static_cast<long long>(ev.origins.size()+16)) {
+            for (const auto& snap : ev.origins) {
+                if (snap.area!=static_cast<std::size_t>(ev.lastAreaIndex)) continue;
+                static std::set<std::pair<int,int>> dumpedLast;
+                if (dumpedLast.emplace(ev.last.x,ev.last.y).second) {
+                    for (const auto& s : snap.sites)
+                        out<<"site\t"<<id_<<"\t"<<ev.first.x<<","<<ev.first.y<<'\t'
+                            <<ev.last.x<<","<<ev.last.y<<'\t'<<snap.area<<'\t'
+                            <<s.at.x<<','<<s.at.y<<"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"<<s.category<<"\n";
+                }
+            }
+        }
+        for (const auto& lp : ev.landingPairs) {
+            out<<"pair\t"<<id_<<"\t"<<ev.first.x<<","<<ev.first.y<<'\t'
+                <<ev.last.x<<","<<ev.last.y<<'\t'<<lp.from.x<<","<<lp.from.y<<'\t'<<lp.to.x<<","<<lp.to.y<<'\t'
+                <<(lp.before?1:0)<<'\t'<<(lp.after?1:0)<<'\t'<<lp.fromBefore<<'\t'<<lp.toBefore<<'\t'<<lp.fromAfter<<'\t'<<lp.toAfter<<'\t'
+                <<ev.rejectionKind<<"\t\t\t\t\t\n";
+        }
+        out.flush();
+    }
+    if (rejection && evidence) {
+        std::map<Point,std::pair<int,int>> priorLevels;
+        for (const auto& c : evidence->changed) priorLevels[c.at]={c.beforeLevel,c.afterLevel};
+        // Only candidate non-walk frames that directly cover a lost walk cell or
+        // cast a rock shadow that kills a prior walk cell are passage contacts.
+        // closes() requires every listed cell to sit on one prefix, so keeping
+        // only direct causal contacts yields a small, specific cut.
+        std::map<Point,int> responsibility;
+        for (const auto& piece : pieces) for (const auto& frame : work.catalog.Shape(piece.shape).frames) {
+            const Point at=piece.origin+frame.offset;
+            if (!work.domain.Contains(at) || LocalWalkGraph::FrameLevel(frame,piece.datum)!=MapDomain::Outside) continue;
+            const auto contact=WalkConnectivity::FrameContact(frame,piece.datum);
+            int cause=0;
+            if (const auto it=priorLevels.find(at); it!=priorLevels.end()
+                && it->second.first!=MapDomain::Outside && it->second.second==MapDomain::Outside) cause=2;
+            const Point target=at-BackProbe;
+            if (const auto it=priorLevels.find(target); it!=priorLevels.end()
+                && it->second.first!=MapDomain::Outside
+                && contact.rock!=MapDomain::Outside && contact.rock>=it->second.first+CliffOcclusionRise
+                && changed.contains(target) && changed[target].walk==MapDomain::Outside) cause=std::max(cause,1);
+            if (cause) responsibility[at]=std::max(responsibility[at],cause);
+        }
+        // Only contacts on the frontier that lost walking actually bridge the
+        // separated banks. Map each such ground contact to its rock frame on
+        // THIS candidate chain so every cell of the learned cut lies on a
+        // non-walk frame that closes() can match simultaneously.
+        if (!cut.empty()) return rejection;
+        // LostContacts produced no cut (for instance when one observation
+        // vanished). Group the candidate's responsible non-walk frames into
+        // one intact cut set so closes() still tests a coherent barrier
+        // footprint rather than punishing any single shared cell.
+        std::vector<std::pair<int,Point>> ranked;
+        for (const auto& [at,cause] : responsibility) {
+            const int nearEnd=std::min(std::abs(at.x-evidence->first.x)+std::abs(at.y-evidence->first.y),
+                std::abs(at.x-evidence->last.x)+std::abs(at.y-evidence->last.y));
+            ranked.emplace_back(-cause*100000+nearEnd,at);
+        }
+        std::ranges::sort(ranked,[](const auto& a,const auto& b) {
+            return std::tie(a.first,a.second.x,a.second.y)<std::tie(b.first,b.second.x,b.second.y);
+        });
+        std::vector<Point> chosen;
+        for (const auto& [score,at] : ranked) {
+            (void)score;
+            chosen.push_back(at);
+            if (chosen.size()>=12) break;
+        }
+        if (!chosen.empty()) cut=std::move(chosen);
+    }
+    return rejection;
 }
 
 void TerrainCurve::RefreshSeats(const CurvePavingWork& work,PendingWithdrawal& part) const
@@ -3080,13 +3411,18 @@ void TerrainCurve::RefreshSeats(const CurvePavingWork& work,PendingWithdrawal& p
 
 std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& work,const PendingWithdrawal& part,
     const RetainedArc& retained,std::uint32_t seed,
-        std::string& failure,NativeCollisions& blockers,NativeExchange& exchange) const
+        std::string& failure,NativeCollisions& blockers,NativeExchange& exchange,
+        std::vector<PassageWitness>* passageWitnesses) const
 {
     const auto& window=part.window;
     std::optional<ReconnectedArc> repaired;
     const auto guide=AvailableGuide(work,window,window.guide,retained);
     std::string_view rejected;
     std::vector<Point> cut;
+    std::vector<PassageWitness> localWitnesses;
+    const std::string witnessPhase="reconnect";
+    const std::string windowLabel=Coordinate(part.hit.run->native.Joint(part.hit.first).port.cell)+"->"
+        +Coordinate(part.hit.run->native.Joint(part.hit.past).port.cell);
     const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
         const auto reject=[&](std::string_view reason) { rejected=reason; return false; };
         auto projection=ProjectArc(work,window.guide,guide,chain,retained);
@@ -3095,7 +3431,20 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
         std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
         SelectBoundaryArt(work.catalog,pieces,0,seed);
         WalkConnectivity::Changes previous;
-        if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut)) return reject(blocked->reason);
+        WalkPassageEvidence evidence;
+        if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut,&evidence)) {
+            rejected=blocked->reason;
+            evidence.reason=std::string(blocked->reason)+" "+Coordinate(blocked->first)+" to "+Coordinate(blocked->last);
+            RecordPassageWitness(work,id_,witnessPhase,windowLabel,pieces,evidence,projection->sweep);
+            PassageWitness witness;
+            witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
+            witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
+            witness.cut=cut;
+            witness.obstructions=ResolvePassageObstructions(work.domain,work.catalog,pieces,
+                work.pieces,work.fixed.keyFrames,evidence);
+            IncludePassageWitness(localWitnesses,std::move(witness));
+            return false;
+        }
         exchange.undo.merge(previous);
         repaired=ReconnectedArc{std::move(*projection),std::move(pieces)};
         return true;
@@ -3123,6 +3472,7 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
         blockers=std::move(selection.blockers);
         failure=std::move(selection.failure);
         if (!rejected.empty()) failure+=" ("+std::string(rejected)+")";
+        if (passageWitnesses) for (const auto& w : localWitnesses) IncludePassageWitness(*passageWitnesses,w);
     }
     return repaired;
 }
@@ -3462,6 +3812,9 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         std::vector<Point> cut;
         std::vector<Point> outlineCut;
         std::vector<Point> passageCutPoints;
+        std::vector<PassageWitness> windowWitnesses;
+        const std::string witnessPhase="main";
+        const std::string windowLabel=Coordinate(window.entry.cell)+"->"+Coordinate(window.exit.cell);
         const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
             outlineCut.clear();
             projected=ProjectArc(work,guide,guide,chain,retained,&attachment);
@@ -3486,13 +3839,21 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 }
                 return false;
             }
-            if (const auto missing=CheckPassages(work,*projected,chain.Pieces(),previousWalk,cut)) {
-                // Keep the actual severed-walk contacts even though Accept
-                // rolls back its temporary graph changes before returning.
+            WalkPassageEvidence evidence;
+            if (const auto missing=CheckPassages(work,*projected,chain.Pieces(),previousWalk,cut,&evidence)) {
                 for (const auto at : cut)
                     if (std::ranges::find(passageCutPoints,at)==passageCutPoints.end())
                         passageCutPoints.push_back(at);
                 attachment=std::string(missing->reason)+" "+Coordinate(missing->first)+" to "+Coordinate(missing->last);
+                evidence.reason=attachment;
+                RecordPassageWitness(work,id_,witnessPhase,windowLabel,chain.Pieces(),evidence,projected->sweep);
+                PassageWitness witness;
+                witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
+                witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
+                witness.cut=cut;
+                witness.obstructions=ResolvePassageObstructions(work.domain,rules,chain.Pieces(),
+                    work.pieces,work.fixed.keyFrames,evidence);
+                IncludePassageWitness(windowWitnesses,std::move(witness));
                 return false;
             }
             return true;
@@ -3516,6 +3877,8 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             failure.contacts=std::move(selection.blockers);
             failure.passageCut=std::move(passageCutPoints);
             failure.cutAtEntry=selection.cutAtEntry;
+            for (auto& witness : windowWitnesses) witness.atEntry=failure.cutAtEntry;
+            failure.passageWitnesses=std::move(windowWitnesses);
             failure.primary=failure.contacts.size();
             failure.contactEnd=next;
             return failure;
@@ -3539,7 +3902,8 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
     constexpr std::size_t nearbyJoints=2;
     const auto exchangeWindow=[&](std::size_t start,std::size_t next,const ContourSolveFailure& obstruction,
         const auto& moveJoint) -> std::optional<std::size_t> {
-        if (obstruction.contacts.empty() && obstruction.passageCut.empty()) return {};
+        if (obstruction.contacts.empty() && obstruction.passageCut.empty()
+            && obstruction.passageWitnesses.empty()) return {};
         std::vector<ObstructingSegment> runs;
         std::size_t offset=0;
         for (auto& run : work.pavedRuns) {
@@ -3551,29 +3915,19 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         collectRuns([&](PavedRun run,std::size_t begin,std::size_t a,std::size_t b) {
             runs.push_back({&current.emplace_back(std::move(run)),begin,0,0,a,b});
         });
-        // Passage cuts name walk-grid cells, not native frame contacts.
-        // Bind each cut cell to the already placed pieces (settled runs or
-        // earlier provisional arcs of this contour) whose frames stand
-        // beside it, so the exchange withdraws what blocks the waist rather
-        // than what merely collided with the static selector.
+        // Use causal owners of the severed walk connections, resolved by
+        // stable (contour, origin) identity against the live piece table.
+        // Candidate-only contacts are handled by SelectTiles via cut and must
+        // not trigger withdrawal of unrelated nearby pieces.
+        std::vector<PassageExchangeRun> exchangeRuns;
+        exchangeRuns.reserve(runs.size());
+        for (const auto& run : runs)
+            exchangeRuns.push_back({run.runStart,run.run->native.Size()});
         NativeCollisions passageContacts;
-        for (const auto at : obstruction.passageCut) {
-            if (!ground.Contains(at)) continue;
-            for (const auto& run : runs) {
-                const auto size=run.run->native.Size();
-                for (std::size_t i=0; i<size; ++i) {
-                    const auto index=run.runStart+i;
-                    const auto& piece=work.pieces[index];
-                    for (const auto& frame : rules.Shape(piece.shape).frames) {
-                        const auto frameAt=piece.origin+frame.offset;
-                        if (std::abs(frameAt.x-at.x)<=2 && std::abs(frameAt.y-at.y)<=2 && ground.Contains(frameAt)) {
-                            const NativeContact contact{index,frameAt,piece.contour};
-                            IncludeContacts(passageContacts,std::span<const NativeContact>(&contact,1));
-                            break;
-                        }
-                    }
-                }
-            }
+        for (const auto& item : SelectPassageExchangeContacts(ground,rules,work.pieces,
+            work.fixed.keyFrames,exchangeRuns,obstruction.passageWitnesses,obstruction.passageCut)) {
+            const NativeContact contact{item.piece,item.cell,item.contour};
+            IncludeContacts(passageContacts,std::span<const NativeContact>(&contact,1));
         }
         // An unseatable provisional joint can hide the obstacle. Release
         // against the first interval that actually encountered it.
@@ -3591,7 +3945,9 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         if (neighbor) {
             contacts=&passageContacts;
             contactPrimary=passageContacts.size();
-        } else {
+        } else if (obstruction.passageWitnesses.empty()) {
+            // Pure geometric / static contact failure without passage evidence:
+            // keep the historical static obstruction lookup unchanged.
             neighbor=LocateObstruction(work,runs,obstruction.contacts,{ground,arcGuide(start,seen)},{},obstruction.primary);
         }
         const auto& initial=*contacts;
@@ -3784,8 +4140,18 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 if (!refresh()) return cancel(part,"a pending interval moved");
                 NativeCollisions blockers;
                 std::string why;
-                part.repair=displaced.ReconnectWindow(work,part,part.retained,seed,why,blockers,chain);
+                std::vector<PassageWitness> reconnectWitnesses;
+                part.repair=displaced.ReconnectWindow(work,part,part.retained,seed,why,blockers,chain,&reconnectWitnesses);
                 if (part.repair) break;
+                // Feed causal paved owners learned during the failed reconnect
+                // into the blocking contacts, instead of only static collisions.
+                std::vector<PassagePieceContact> reconnectBlockers;
+                for (const auto& b : blockers) reconnectBlockers.push_back({b.piece,b.cell,b.contour});
+                AppendReconnectPassageContacts(work.domain,rules,work.pieces,
+                    work.fixed.keyFrames,reconnectWitnesses,reconnectBlockers);
+                blockers.clear();
+                for (const auto& b : reconnectBlockers)
+                    blockers.push_back({b.piece,b.cell,b.contour});
                 auto wider=part.hit;
                 // If just one more ordinary piece can be released,
                 // prefer the end that reported the contact.
@@ -3933,6 +4299,23 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 const auto blocker=contact.piece;
                 if (blocker<selected[earliest].firstPiece) continue;
                 while (unwind>earliest && blocker<selected[unwind].firstPiece) --unwind;
+            }
+            // A passage cut on the incoming side can come from pieces that
+            // never collided with the new candidate. Rewind far enough to
+            // cover the earlier segment that produced those contacts, still
+            // within the original nearbyJoints bound.
+            for (const auto& w : failure->passageWitnesses) {
+                if (!w.atEntry && w.obstructions.empty()) continue;
+                for (const auto& obs : w.obstructions) {
+                    for (std::size_t k=earliest; k<unwind; ++k) {
+                        const auto& g=selected[k].guide;
+                        if (std::ranges::any_of(g,[&](const RimEdge& e) {
+                            const Point d1{e.high.x-obs.cell.x,e.high.y-obs.cell.y};
+                            const Point d2=e.Low()-obs.cell;
+                            return std::abs(d1.x)+std::abs(d1.y)<=4 || std::abs(d2.x)+std::abs(d2.y)<=4;
+                        })) { unwind=k; break; }
+                    }
+                }
             }
             const auto checkpoint=selected[unwind];
             // Keep the provisional seam editable while the neighbour
@@ -4103,7 +4486,9 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     const std::vector<bool>& surfaceLocks,std::vector<std::pair<std::size_t,Point>>& joinedWindows,
     std::vector<std::pair<std::size_t,Point>>& projectedArcs,std::vector<std::pair<std::size_t,Point>>& cornerMerges,
     WalkConnectivity& walking,
-    std::vector<LocalWindowExchange>& exchanges,std::ostream* timings,std::ostream* passageLog,int attempt)
+    std::vector<LocalWindowExchange>& exchanges,std::ostream* timings,std::ostream* passageLog,int attempt,
+    std::ostream* passageWitnessLog=nullptr,std::ostream* passageOwnerLog=nullptr,
+    std::ostream* originDiagLog=nullptr)
 {
     std::vector<BoundaryPlacement> result;
     std::vector<std::size_t> owners(draft.keyFrames.size(),NoBoundaryPiece);
@@ -4166,6 +4551,9 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     work.styles=styles;
     work.exchanges=&exchanges;
     work.passageLog=passageLog;
+    work.passageWitnessLog=passageWitnessLog;
+    work.passageOwnerLog=passageOwnerLog;
+    work.originDiagLog=originDiagLog;
     if (walking.Active()) work.walking=&walking;
     const auto announce=[&](std::size_t id,bool add) {
         const auto& curve=contours[id];
@@ -4949,7 +5337,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
     // map. ShapeRuns accounts for a closed curve's own area and clearance.
     const auto styles=MakePavingWaves(guides.size(),water,wave);
     std::string failure;
-    std::ofstream retryLog,timings,curveTimings,passageLog;
+    std::ofstream retryLog,timings,curveTimings,passageLog,passageWitnessLog,passageOwnerLog,originDiagStream;
     if (!stages.empty()) {
         retryLog.exceptions(std::ios::failbit|std::ios::badbit);
         retryLog.open(stages/"paving-retries.tsv");
@@ -4963,6 +5351,19 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         passageLog.exceptions(std::ios::failbit|std::ios::badbit);
         passageLog.open(stages/"native-passage-cuts.tsv");
         passageLog<<"contour\tstart-x\tstart-y\tgoal-x\tgoal-y\twindow\texpansions\tcuts\tcontacts\n";
+        char* p1DiagEnv=nullptr; std::size_t p1DiagLen=0;
+        const bool verboseP1Diag=_dupenv_s(&p1DiagEnv,&p1DiagLen,"NG_P1_DIAG")==0 && p1DiagEnv!=nullptr;
+        if (verboseP1Diag) {
+            passageWitnessLog.exceptions(std::ios::failbit|std::ios::badbit);
+            passageWitnessLog.open(stages/"native-passage-witnesses.tsv");
+            passageWitnessLog<<"witness\tphase\tcontour\twindow\tcandidate\treason\tfrom-x\tfrom-y\tto-x\tto-y\tlost-contacts\tchanged-cells\n";
+            passageOwnerLog.exceptions(std::ios::failbit|std::ios::badbit);
+            passageOwnerLog.open(stages/"native-passage-owners.tsv");
+            passageOwnerLog<<"witness\tkind\tcut-x\tcut-y\tbefore-level\tafter-level\tproposal-changed\tprobe-source\towner-type\towner-contour\towner-piece\tframe-x\tframe-y\tmovable\tevidence\tselected\n";
+            originDiagStream.exceptions(std::ios::failbit|std::ios::badbit);
+            originDiagStream.open(stages/"passage-origin-diagnostics.tsv");
+            originDiagStream<<"row-type\tcontour\tpassage-first\tpassage-last\tarea\tcenter\tfloor\tsites-count\tdeepest-count\tbefore-size\tafter-size\tbefore-comp\tafter-comp\tbefore-witness\tafter-witness\tbefore-split\tafter-split\trejection-kind\twalk-after\tdirect\tshadow\tlevel-change\tunwalked\n";
+        }
     }
     const auto recordRetry=[&](int attempt,std::string_view action,std::string_view reason,
         std::optional<std::size_t> contour={},std::optional<Point> at={}) {
@@ -5017,7 +5418,9 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         auto& connections=cuts.active;
         auto placements=SolveNativeBoundaries(domain,actual,rules,connections,fixed,styles,fills,seed,
             surfaceLocks,joinedWindows,projectedArcs,cornerMerges,walking,exchanges,
-            curveTimings.is_open() ? &curveTimings : nullptr,passageLog.is_open() ? &passageLog : nullptr,attempt);
+            curveTimings.is_open() ? &curveTimings : nullptr,passageLog.is_open() ? &passageLog : nullptr,attempt,
+            passageWitnessLog.is_open() ? &passageWitnessLog : nullptr,passageOwnerLog.is_open() ? &passageOwnerLog : nullptr,
+            originDiagStream.is_open() ? &originDiagStream : nullptr);
         saveExchanges();
         for (std::size_t i=0; i<ramps.size(); ++i) {
             const auto cut=cuts.At({FixtureId::Ramp,i}).cut;
@@ -5033,6 +5436,9 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         std::vector<std::size_t> windowOwners;
             CurvePavingWork windows{domain,rules,fixed,windowOwners,placements,joinedWindows,
             projectedArcs,cornerMerges};
+            windows.passageWitnessLog=passageWitnessLog.is_open() ? &passageWitnessLog : nullptr;
+            windows.passageOwnerLog=passageOwnerLog.is_open() ? &passageOwnerLog : nullptr;
+            windows.originDiagLog=originDiagStream.is_open() ? &originDiagStream : nullptr;
         const auto searchWindow=[&](BoundaryWindow window,const BoundaryPlacement& anchor,
             const BoundaryWindowCommit& commit,const BoundaryFrameLookup& remaining) {
             const auto oldPieces=window.Withdrawn();

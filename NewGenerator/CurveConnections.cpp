@@ -2094,11 +2094,14 @@ private:
         }
         GuideIncidence incidence{moving_,arm.slides,ReturnWitnesses(arm,guide)};
         if (seam) incidence.witnesses.push_back(seam->high);
+        bool searchCapped=false;
         arm.route=TraceNativeArc(domain_,original,guide,{},[&](RimEdge edge) {
             return (!pivot || edge.Start()!=a || edge.End()!=b) && accepts(edge);
-        },fixed_,&incidence);
+        },fixed_,&incidence,&searchCapped);
         if (pivot && !arm.route.empty()) arm.route.insert(arm.route.begin(),*pivot);
-        if (arm.route.empty()) return {b,arm.ring ? "open return on displaced ring" : "no clear passage between fixed contacts"};
+        if (arm.route.empty()) return {b,searchCapped ? "native curve search capped before a passage was found"
+            : arm.ring ? "open return on displaced ring"
+            : "no clear passage between fixed contacts"};
         edited_.insert(arm.line);
 
         std::set<std::size_t> peers;
