@@ -2659,16 +2659,18 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         // early prune would have rejected wrongly.
         long coupledConnectFail=0, coupledOrderFail=0, coupledOrderPass=0;
         long coupledContourMoved=0, coupledLog=0;
+        long coupledOrderFailImpossible=0, coupledOrderFailUndetermined=0;
     } orderShadow;
     static const bool orderPreLog=[] { char* e=nullptr; std::size_t n=0; return _dupenv_s(&e,&n,"NG_ORDER_DIAG")==0 && e && e[0]=='1'; }();
     struct OrderPreReport { long& n; OrderShadow& sh; bool log; ~OrderPreReport() {
         if (!log) return;
-        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld coupledConnectFail=%ld coupledOrderFail=%ld coupledOrderPass=%ld coupledContourMoved=%ld\n",
+        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld coupledConnectFail=%ld coupledOrderFail=%ld coupledOrderPass=%ld coupledContourMoved=%ld coupledFailImpossible=%ld coupledFailUndetermined=%ld\n",
             n,sh.predictedImpossible,sh.predictedCoupled,sh.predictedNonCoupled,
             sh.actualConnectFailed,sh.actualOrderFailed,sh.actualOrderPassed,sh.actualAccepted,
             sh.falseOrderPrediction,sh.falseCandidateRejection,
             sh.impossibleConnectFail,sh.impossibleOrderFail,sh.impossibleOrderPass,sh.impossibleAccepted,
-            sh.coupledConnectFail,sh.coupledOrderFail,sh.coupledOrderPass,sh.coupledContourMoved);
+            sh.coupledConnectFail,sh.coupledOrderFail,sh.coupledOrderPass,sh.coupledContourMoved,
+            sh.coupledOrderFailImpossible,sh.coupledOrderFailUndetermined);
     } } orderPreReport{orderPrePruned,orderShadow,orderPreLog};
     for (const auto& firstCut : options[0]) {
         if (!supported(firstCut.ramp)) continue;
@@ -2836,9 +2838,13 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                 if (inserts[priorCount+k].connection.contour!=chosen[k]->ramp.contour) ++moved;
             if (moved) ++orderShadow.coupledContourMoved;
             if (orderOk) ++orderShadow.coupledOrderPass; else ++orderShadow.coupledOrderFail;
+            const auto actual=PassageOrder::PredictRamps(action,te,teFronts,adjusted);
+            if (actual.feasibility==OrderFeasibility::Impossible) ++orderShadow.coupledOrderFailImpossible;
+            else ++orderShadow.coupledOrderFailUndetermined;
             if (orderPreLog && ++orderShadow.coupledLog<=24)
-                fprintf(stderr,"ORDERCOUPLE2 result=%s prior=%zu period=%zu moved=%d\n",
-                    orderOk ? "order-pass" : "order-fail",prior.size(),static_cast<std::size_t>(period),moved);
+                fprintf(stderr,"ORDERCOUPLE2 result=%s prior=%zu period=%zu moved=%d conflict=%d\n",
+                    orderOk ? "order-pass" : "order-fail",prior.size(),static_cast<std::size_t>(period),moved,
+                    static_cast<int>(actual.reason));
         }
         if (orderOk) {
             ++orderShadow.actualOrderPassed;
