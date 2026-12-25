@@ -2660,17 +2660,30 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         long coupledConnectFail=0, coupledOrderFail=0, coupledOrderPass=0;
         long coupledContourMoved=0, coupledLog=0;
         long coupledOrderFailImpossible=0, coupledOrderFailUndetermined=0;
+        // Every coupled candidate ends in exactly one of these terminal states.
+        long coupledOrdinaryArcFail=0, coupledWaterFail=0, coupledBindFail=0;
+        long coupledCutLocateFail=0, coupledCutLengthFail=0;
+        long coupledRetainedFail=0, coupledMemberFail=0, coupledLandingWalkFail=0, coupledAccepted=0;
+        long CoupledTerminalSum() const {
+            return coupledConnectFail+coupledOrdinaryArcFail+coupledWaterFail+coupledBindFail
+                +coupledCutLocateFail+coupledCutLengthFail+coupledOrderFail
+                +coupledRetainedFail+coupledMemberFail+coupledLandingWalkFail+coupledAccepted;
+        }
     } orderShadow;
     static const bool orderPreLog=[] { char* e=nullptr; std::size_t n=0; return _dupenv_s(&e,&n,"NG_ORDER_DIAG")==0 && e && e[0]=='1'; }();
     struct OrderPreReport { long& n; OrderShadow& sh; bool log; ~OrderPreReport() {
         if (!log) return;
-        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld coupledConnectFail=%ld coupledOrderFail=%ld coupledOrderPass=%ld coupledContourMoved=%ld coupledFailImpossible=%ld coupledFailUndetermined=%ld\n",
+        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld coupledConnectFail=%ld coupledOrderFail=%ld coupledOrderPass=%ld coupledContourMoved=%ld coupledFailImpossible=%ld coupledFailUndetermined=%ld coupledOrdinaryArcFail=%ld coupledWaterFail=%ld coupledBindFail=%ld coupledCutLocateFail=%ld coupledCutLengthFail=%ld coupledRetainedFail=%ld coupledMemberFail=%ld coupledLandingWalkFail=%ld coupledAccepted=%ld coupledConserved=%d\n",
             n,sh.predictedImpossible,sh.predictedCoupled,sh.predictedNonCoupled,
             sh.actualConnectFailed,sh.actualOrderFailed,sh.actualOrderPassed,sh.actualAccepted,
             sh.falseOrderPrediction,sh.falseCandidateRejection,
             sh.impossibleConnectFail,sh.impossibleOrderFail,sh.impossibleOrderPass,sh.impossibleAccepted,
             sh.coupledConnectFail,sh.coupledOrderFail,sh.coupledOrderPass,sh.coupledContourMoved,
-            sh.coupledOrderFailImpossible,sh.coupledOrderFailUndetermined);
+            sh.coupledOrderFailImpossible,sh.coupledOrderFailUndetermined,
+            sh.coupledOrdinaryArcFail,sh.coupledWaterFail,sh.coupledBindFail,
+            sh.coupledCutLocateFail,sh.coupledCutLengthFail,sh.coupledRetainedFail,
+            sh.coupledMemberFail,sh.coupledLandingWalkFail,sh.coupledAccepted,
+            sh.CoupledTerminalSum()==sh.predictedCoupled ? 1 : 0);
     } } orderPreReport{orderPrePruned,orderShadow,orderPreLog};
     for (const auto& firstCut : options[0]) {
         if (!supported(firstCut.ramp)) continue;
@@ -2796,7 +2809,10 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                 ok=false;
             }
         }
-        if (!ok) continue;
+        if (!ok) {
+            if (orderPrediction==2) ++orderShadow.coupledOrdinaryArcFail;
+            continue;
+        }
         if (!wet.empty()) {
             for (int k=0;k<period && ok;++k) {
                 const auto arc=inserts[priorCount+k].connection;
@@ -2815,21 +2831,40 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                 }
             }
         }
-        if (!ok) continue;
+        if (!ok) {
+            if (orderPrediction==2) ++orderShadow.coupledWaterFail;
+            continue;
+        }
         auto adjusted=fixed;
-        try {
-            BindRampPorts(contours,te,adjusted);
-            for (int k=0;k<period;++k) {
-                auto ramp=chosen[k]->ramp;
-                const auto arc=inserts[priorCount+k].connection;
-                ramp.contour=arc.contour;
-                const auto cut=LocateFixedCurveCut(te[ramp.contour],arc.ports);
-                if (cut.last-cut.first!=arc.cut.last-arc.cut.first) throw std::runtime_error("family cut length changed");
-                ramp.first=cut.first;
-                ramp.last=cut.last;
-                adjusted.push_back(ramp);
+        bool bound=true;
+        try { BindRampPorts(contours,te,adjusted); }
+        catch (const std::runtime_error&) {
+            bound=false;
+            if (orderPrediction==2) ++orderShadow.coupledBindFail;
+        }
+        if (!bound) continue;
+        for (int k=0;k<period && bound;++k) {
+            auto ramp=chosen[k]->ramp;
+            const auto arc=inserts[priorCount+k].connection;
+            ramp.contour=arc.contour;
+            int status=0; // 0 ok, 1 cut locate failed, 2 cut length changed
+            CurveCut cut{};
+            try { cut=LocateFixedCurveCut(te[ramp.contour],arc.ports); }
+            catch (const std::runtime_error&) { status=1; }
+            if (!status && cut.last-cut.first!=arc.cut.last-arc.cut.first) status=2;
+            if (status) {
+                bound=false;
+                if (orderPrediction==2) {
+                    if (status==1) ++orderShadow.coupledCutLocateFail;
+                    else ++orderShadow.coupledCutLengthFail;
+                }
+                break;
             }
-        } catch (const std::runtime_error&) { continue; }
+            ramp.first=cut.first;
+            ramp.last=cut.last;
+            adjusted.push_back(ramp);
+        }
+        if (!bound) continue;
         const auto teFronts=action.Fronts(te);
         const bool orderOk=PassageOrder::Ramps(action,te,teFronts,adjusted);
         if (orderPrediction==2) {
@@ -2869,7 +2904,10 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                 ok=false; break;
             }
         }
-        if (!ok) continue;
+        if (!ok) {
+            if (orderPrediction==2) ++orderShadow.coupledRetainedFail;
+            continue;
+        }
         const auto successor=[&](int prior) {
             if (prior<0 || prior>=int(land.area.size())) return -1;
             std::vector<int> overlap(fitted.area.size());
@@ -2885,7 +2923,10 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
             if (memberUpper[k]!=successor(group[k].first.first) || memberLower[k]!=successor(group[k].first.second))
                 ok=false;
         }
-        if (!ok) continue;
+        if (!ok) {
+            if (orderPrediction==2) ++orderShadow.coupledMemberFail;
+            continue;
+        }
         // Test every landing with all new frames present simultaneously.
         // No single ramp can rely on a path through its partner's footprint.
         RampClaims combined(land.labels.size(),te.size());
@@ -2893,6 +2934,7 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         WalkRegions joint(ts);
         const bool keptWalks=KeepsLandingWalks(ts,fitted,SurveyLandInterior(ts,fitted,adjusted),joint,combined,adjusted);
         if (!keptWalks) {
+            if (orderPrediction==2) ++orderShadow.coupledLandingWalkFail;
             if (nearestConflict.empty()) nearestConflict="; incompatible landing walks";
             continue;
         }
@@ -2910,6 +2952,7 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         used=std::move(tused);
         groupPlaced=true;
         ++orderShadow.actualAccepted;
+        if (orderPrediction==2) ++orderShadow.coupledAccepted;
         if (orderPrediction) {
             ++orderShadow.impossibleAccepted;
             if (orderPrediction==1) ++orderShadow.falseCandidateRejection;
