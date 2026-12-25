@@ -2654,15 +2654,21 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         long actualConnectFailed=0, actualOrderFailed=0, actualOrderPassed=0, actualAccepted=0;
         long falseOrderPrediction=0, falseCandidateRejection=0;
         long impossibleConnectFail=0, impossibleOrderFail=0, impossibleOrderPass=0, impossibleAccepted=0;
+        // Outcome of candidates whose prediction was Impossible but coupled:
+        // an order pass after real reconnection is a candidate the old
+        // early prune would have rejected wrongly.
+        long coupledConnectFail=0, coupledOrderFail=0, coupledOrderPass=0;
+        long coupledContourMoved=0, coupledLog=0;
     } orderShadow;
     static const bool orderPreLog=[] { char* e=nullptr; std::size_t n=0; return _dupenv_s(&e,&n,"NG_ORDER_DIAG")==0 && e && e[0]=='1'; }();
     struct OrderPreReport { long& n; OrderShadow& sh; bool log; ~OrderPreReport() {
         if (!log) return;
-        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld\n",
+        fprintf(stderr,"ORDERPRE pruned=%ld predImp=%ld predCoupled=%ld predNonCoupled=%ld connectFail=%ld orderFail=%ld orderPass=%ld accepted=%ld falseOrder=%ld falseReject=%ld impConnectFail=%ld impOrderFail=%ld impOrderPass=%ld impAccepted=%ld coupledConnectFail=%ld coupledOrderFail=%ld coupledOrderPass=%ld coupledContourMoved=%ld\n",
             n,sh.predictedImpossible,sh.predictedCoupled,sh.predictedNonCoupled,
             sh.actualConnectFailed,sh.actualOrderFailed,sh.actualOrderPassed,sh.actualAccepted,
             sh.falseOrderPrediction,sh.falseCandidateRejection,
-            sh.impossibleConnectFail,sh.impossibleOrderFail,sh.impossibleOrderPass,sh.impossibleAccepted);
+            sh.impossibleConnectFail,sh.impossibleOrderFail,sh.impossibleOrderPass,sh.impossibleAccepted,
+            sh.coupledConnectFail,sh.coupledOrderFail,sh.coupledOrderPass,sh.coupledContourMoved);
     } } orderPreReport{orderPrePruned,orderShadow,orderPreLog};
     for (const auto& firstCut : options[0]) {
         if (!supported(firstCut.ramp)) continue;
@@ -2770,6 +2776,12 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         if (!connectedOk) {
             ++orderShadow.actualConnectFailed;
             if (orderPrediction) ++orderShadow.impossibleConnectFail;
+            if (orderPrediction==2) {
+                ++orderShadow.coupledConnectFail;
+                if (orderPreLog && ++orderShadow.coupledLog<=24)
+                    fprintf(stderr,"ORDERCOUPLE2 result=connect-fail prior=%zu period=%zu conflict=%s\n",
+                        prior.size(),static_cast<std::size_t>(period),conflict.c_str());
+            }
             if (nearestConflict.empty())
                 nearestConflict=conflict.empty() ? "; invalid family cut or socket" : "; "+std::move(conflict);
             continue;
@@ -2818,6 +2830,16 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         } catch (const std::runtime_error&) { continue; }
         const auto teFronts=action.Fronts(te);
         const bool orderOk=PassageOrder::Ramps(action,te,teFronts,adjusted);
+        if (orderPrediction==2) {
+            int moved=0;
+            for (int k=0;k<period;++k)
+                if (inserts[priorCount+k].connection.contour!=chosen[k]->ramp.contour) ++moved;
+            if (moved) ++orderShadow.coupledContourMoved;
+            if (orderOk) ++orderShadow.coupledOrderPass; else ++orderShadow.coupledOrderFail;
+            if (orderPreLog && ++orderShadow.coupledLog<=24)
+                fprintf(stderr,"ORDERCOUPLE2 result=%s prior=%zu period=%zu moved=%d\n",
+                    orderOk ? "order-pass" : "order-fail",prior.size(),static_cast<std::size_t>(period),moved);
+        }
         if (orderOk) {
             ++orderShadow.actualOrderPassed;
             if (orderPrediction) {
