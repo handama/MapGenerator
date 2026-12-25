@@ -84,7 +84,7 @@ def check_contracts():
 
     assert 'chainBlocks' not in windows and 'pushChain' not in windows, 'legacy chain block cache removed'
     trace = function_body(windows, 'static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries')
-    assert 'struct TraceNode { int parent; Point start,end; RimEdge edge; };' in trace
+    assert 'struct TraceNode { int parent; Point start,end; RimEdge edge; int depth=0; int ckpt=-1; };' in trace
     assert 'std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};' in trace
     assert 'traceNodes.reserve(4096);' in trace, 'trace parent pool must not reserve a fixed 64 MiB'
     assert 'const std::size_t nodeCap=nodeLimit;' in trace and 'nodeLimit=1500000' in trace and 'nodeCapHit=true' in trace
@@ -94,7 +94,7 @@ def check_contracts():
     assert 'const bool hasArrival=traceNodes[node].parent>=0;' in trace, 'root has no arrival edge'
     assert 'const bool closes=' in trace and 'traceNodes[id].start==state.point' in trace, 'closed loop may return to seed once on its last edge'
     assert 'found->second.cost!=length || found->second.node!=node' in trace, 'stale heap entries must be skipped'
-    assert 'for (int id=node; id>0; id=traceNodes[id].parent)' in trace, 'repeats walks immutable ancestry'
+    assert 'if (n.end==next) return true;' in trace and 'n.depth%checkpointStride==0' in trace, 'repeats walks immutable ancestry through checkpoints'
     assert 'repeats(node,to.point)' in trace
     assert '_dupenv_s(&diag,&diagLength,"NG_TRACE_DIAG")' in trace and 'TRACEGUIDE-DIAG' in trace
 

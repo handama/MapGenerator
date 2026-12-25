@@ -9,6 +9,7 @@
 #include <cmath>
 #include <fstream>
 #include <queue>
+#include <unordered_map>
 #include <ranges>
 #include <stdexcept>
 
@@ -409,13 +410,19 @@ class StartingAccess {
             }
         }
     }
+    std::unordered_map<std::uint64_t,int> trips;
     int Trip(Point first,Point last)
     {
         const int a=graph.Index(first),b=graph.Index(last);
+        const std::uint64_t key=(std::uint64_t(static_cast<std::uint32_t>(a<b ? a : b))<<32)
+            |static_cast<std::uint32_t>(a<b ? b : a);
+        if (const auto cached=trips.find(key); cached!=trips.end()) return cached->second;
         if (flat[a]==flat[b]) {
             ++localTrips;
             const auto d=graph.Measure(first,last);
-            return d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+            const int result=d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+            trips.emplace(key,result);
+            return result;
         }
         ++throughCuts;
         const auto& left=departures[flat[a]];
@@ -431,6 +438,7 @@ class StartingAccess {
             const auto& d=it->second;
             best=std::min(best,d[index[a]]+d[index[b]]);
         }
+        trips.emplace(key,best);
         return best;
     }
     Markers Label(std::span<const Point> seats) const
@@ -484,7 +492,7 @@ public:
     // The farthest lower bound minus the nearest upper bound is a
     // lower bound for the spread of the entire orbit. Only discard
     // a candidate if even this optimistic rank cannot win.
-    int InlandTrips(std::span<const Point> seats,bool exact)
+    int InlandTrips(std::span<const Point> seats,bool exact,int abandon=std::numeric_limits<int>::max())
     {
         if (pivots.empty()) return 0;
         const int n=int(seats.size());
@@ -496,6 +504,9 @@ public:
                 int lo=0,hi=NoRoute;
                 if (exact) {
                     lo=hi=Trip(p,q);
+                    minUpper=std::min(minUpper,hi);
+                    maxLower=std::max(maxLower,lo);
+                    if (std::max(worst,maxLower-minUpper)>abandon) return std::max(worst,maxLower-minUpper);
                 } else {
                     const auto a=index[graph.Index(p)],b=index[graph.Index(q)];
                     for (const auto& row : pivots) {
@@ -509,6 +520,8 @@ public:
                 maxLower=std::max(maxLower,lo);
             }
             worst=std::max(worst,maxLower-minUpper);
+            // The spread only grows, so a rank that already loses cannot win.
+            if (worst>abandon) return worst;
         }
         return worst;
     }
@@ -1173,8 +1186,32 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                     return result;
                 };
                 ++labelled;
+                bool tied=false;
+                if (choice) {
+                    // The spread only lowers element 6, so a worse prefix can never win.
+                    const auto prefixOf=[](const Rank& rank) {
+                        return std::tuple{std::get<0>(rank),std::get<1>(rank),std::get<2>(rank),
+                            std::get<3>(rank),std::get<4>(rank),std::get<5>(rank)};
+                    };
+                    const auto here=prefixOf(item.rank),top=prefixOf(best);
+                    if (here<top) continue;
+                    tied=here==top;
+                }
                 if (choice && price(access.InlandTrips(group,false))<=best) continue;
-                const int actual=access.InlandTrips(group,true);
+                int abandon=std::numeric_limits<int>::max();
+                if (tied) {
+                    // Largest spread that can still outrank the current choice.
+                    const std::int64_t headroom=std::get<6>(item.rank)+item.spread*item.spread-std::get<6>(best);
+                    const bool tieWins=std::tuple{std::get<7>(item.rank),std::get<8>(item.rank)}
+                        >std::tuple{std::get<7>(best),std::get<8>(best)};
+                    const auto bound=headroom-(tieWins ? 0 : 1);
+                    if (bound<0) continue;
+                    int root=static_cast<int>(std::sqrt(static_cast<double>(bound)));
+                    while (std::int64_t(root+1)*(root+1)<=bound) ++root;
+                    while (std::int64_t(root)*root>bound) --root;
+                    abandon=root;
+                }
+                const int actual=access.InlandTrips(group,true,abandon);
                 if (!measured++) initial=actual;
                 const auto rank=price(actual);
                 if (!choice || rank>best) { choice=item.positions; best=rank; winning=actual; }

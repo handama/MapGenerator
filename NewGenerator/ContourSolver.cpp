@@ -57,6 +57,7 @@ void AddUniquePoint(std::vector<Point>& list,Point at)
 {
     if (std::ranges::find(list,at)==list.end()) list.push_back(at);
 }
+
 }
 
 bool PassageWitness::operator==(const PassageWitness& other) const
@@ -2044,6 +2045,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         bool closesPassage=false;
         Cost pressure=0;
         Cost recovery=0;
+        std::vector<std::uint64_t> mask;
+        int backDistance=0;
+        int remainingDistance=0;
     };
     // A completed arc can separate two banks without colliding with a
     // single tile. Prefer a different footprint at that cut. Keep every
@@ -2076,6 +2080,42 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // frame, even before another complete cut has been assembled.
     // This term affects queue order alone, never reachability or budget.
     std::map<Point,Cost> demand;
+    // Index every contact cell mentioned by a learned cut so each prefix
+    // keeps a compact bitmask of the non-walk frames it already covers.
+    // Closures then compare masks instead of re-walking parent chains.
+    std::vector<Point> maskCells;
+    std::map<Point,std::size_t> maskIndex;
+    std::size_t maskWords=0;
+    std::vector<std::vector<std::uint64_t>> walkCutMasks;
+    const auto indexMaskCells=[&] {
+        bool added=false;
+        const auto ensure=[&](Point at) {
+            if (maskIndex.contains(at)) return;
+            maskIndex.emplace(at,maskCells.size());
+            maskCells.push_back(at);
+            added=true;
+        };
+        for (const auto& cut : passageCuts) for (Point at : cut) ensure(at);
+        for (const auto& cut : walkCuts) for (Point at : cut) ensure(at);
+        const std::size_t words=(maskCells.size()+63)/64;
+        if (words!=maskWords) { maskWords=words; added=true; }
+        return added;
+    };
+    const auto cutMaskOf=[&](const std::vector<Point>& cut) {
+        std::vector<std::uint64_t> mask(maskWords,0);
+        for (Point at : cut) {
+            const auto it=maskIndex.find(at);
+            if (it!=maskIndex.end()) mask[it->second/64]|=1ULL<<(it->second%64);
+        }
+        return mask;
+    };
+    const auto closesMask=[&](const std::vector<std::uint64_t>& have,const std::vector<std::uint64_t>& want) {
+        for (std::size_t i=0;i<want.size();++i) {
+            const std::uint64_t word=i<have.size() ? have[i] : 0ULL;
+            if ((word&want[i])!=want[i]) return false;
+        }
+        return true;
+    };
     const auto updatePressure=[&](Prefix& p) {
         p.pressure=p.parent ? p.parent->pressure : 0;
         if (p.parent) for (const auto& frame : catalog.Shape(p.step.shape).frames)
@@ -2138,14 +2178,38 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     bool preferStyle=false,enforceRate=false,preferRemaining=false;
     // The connector travels in half-cell units. Only price its present
     // offset: a detour that returns to the guide has paid for its length.
-    const auto measureRecovery=[&](Prefix& p) {
+    // Distances to the guide and to the remaining exits depend only on the
+    // label's socket, so compute them once when the label is created.
+    const auto computeDistances=[&](Prefix& p) {
         const auto v=InterfacePoint(p.step.next);
         int back=guide.empty() ? 0 : std::numeric_limits<int>::max();
         int remaining=std::numeric_limits<int>::max();
         for (const auto& g : guide)
             back=std::min(back,distance(v,g.at+(g.normal ? g.Peer() : g.at)));
         for (auto end : exits) remaining=std::min(remaining,distance(v,InterfacePoint(end)));
-        p.recovery=Cost(p.travel)+(p.terminal ? 0 : remaining)+2*back;
+        p.backDistance=back;
+        p.remainingDistance=remaining;
+    };
+    const auto measureRecovery=[&](Prefix& p) {
+        p.recovery=Cost(p.travel)+(p.terminal ? 0 : p.remainingDistance)+2*p.backDistance;
+    };
+    const auto stepMaskOf=[&](const Step& step,std::vector<std::uint64_t>& into) {
+        into.assign(maskWords,0);
+        for (const auto& frame : catalog.Shape(step.shape).frames) {
+            if (LocalWalkGraph::FrameLevel(frame,datum_)!=MapDomain::Outside) continue;
+            const auto it=maskIndex.find(step.origin+frame.offset);
+            if (it!=maskIndex.end()) into[it->second/64]|=1ULL<<(it->second%64);
+        }
+    };
+    const auto rebuildMasks=[&] {
+        std::vector<std::uint64_t> stepMask;
+        for (auto& p : labels) {
+            if (!p.parent) { p.mask.assign(maskWords,0); continue; }
+            stepMaskOf(p.step,stepMask);
+            p.mask=p.parent->mask;
+            if (p.mask.size()<maskWords) p.mask.resize(maskWords,0);
+            for (std::size_t i=0;i<maskWords;++i) p.mask[i]|=stepMask[i];
+        }
     };
     std::set<std::tuple<Vertex,Cost,int,int>> alternatives;
     const auto worse=[&](const Priority& a,const Priority& b) {
@@ -2271,11 +2335,18 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 auto& node=labels.back();
                 node.winding=winding;
                 node.travel=prefix->travel+distance({},step.displacement);
+                computeDistances(node);
                 if (!passageCuts.empty()) {
                     measureRecovery(node);
                     updatePressure(node);
-                    node.closesPassage=prefix->closesPassage || std::ranges::any_of(walkCuts,
-                        [&](const auto& cut){ return closes(node,cut); });
+                    std::vector<std::uint64_t> stepMask;
+                    stepMaskOf(node.step,stepMask);
+                    node.mask=prefix->mask;
+                    if (node.mask.size()<maskWords) node.mask.resize(maskWords,0);
+                    for (std::size_t i=0;i<maskWords;++i) node.mask[i]|=stepMask[i];
+                    node.closesPassage=prefix->closesPassage;
+                    for (std::size_t k=0; k<walkCutMasks.size() && !node.closesPassage; ++k)
+                        if (closesMask(node.mask,walkCutMasks[k])) node.closesPassage=true;
                 }
                 if (bendWeight) {
                     // A direct remaining chord gives a provisional length.
@@ -2380,13 +2451,18 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     for (const auto entry : entries) {
         const Cost displacement=12*distance(start.cell,entry.cell);
         labels.push_back({nullptr,{{},NoBoundaryPiece,entry,incoming},0,displacement,0});
+        computeDistances(labels.back());
         push({displacement,false,0,0,labels.size()-1});
     }
     if (!passageCuts.empty()) {
         for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
+        if (indexMaskCells()) rebuildMasks();
+        while (walkCutMasks.size()<walkCuts.size()) walkCutMasks.push_back(cutMaskOf(walkCuts[walkCutMasks.size()]));
         for (auto& p : labels) {
             measureRecovery(p);
-            p.closesPassage=std::ranges::any_of(walkCuts,[&](const auto& cut){ return closes(p,cut); });
+            if (!p.closesPassage)
+                for (std::size_t k=0; k<walkCutMasks.size() && !p.closesPassage; ++k)
+                    if (closesMask(p.mask,walkCutMasks[k])) p.closesPassage=true;
         }
         std::make_heap(choices.begin(),choices.end(),worse);
     }
@@ -2473,6 +2549,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 cut.erase(std::unique(cut.begin(),cut.end()),cut.end());
             };
             bool learned=false;
+            const std::size_t priorWalkCuts=walkCuts.size();
             if (edit.passageCut && !edit.passageCut->empty()) {
                 auto walkCut=*edit.passageCut;
                 cleanCut(walkCut);
@@ -2506,11 +2583,15 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             if (learned && !passageCuts.empty()) {
                 demand.clear();
                 for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
+                if (indexMaskCells()) rebuildMasks();
+                while (walkCutMasks.size()<walkCuts.size()) walkCutMasks.push_back(cutMaskOf(walkCuts[walkCutMasks.size()]));
                 for (auto& p : labels) {
                     measureRecovery(p);
+                    if (!p.parent) { p.pressure=0; continue; }
                     updatePressure(p);
-                    p.closesPassage=p.closesPassage ||
-                        std::ranges::any_of(walkCuts,[&](const auto& cut){ return closes(p,cut); });
+                    if (!p.closesPassage)
+                        for (std::size_t k=priorWalkCuts; k<walkCutMasks.size() && !p.closesPassage; ++k)
+                            if (closesMask(p.mask,walkCutMasks[k])) p.closesPassage=true;
                 }
                 std::make_heap(choices.begin(),choices.end(),worse);
             } else if (!learned && !track && !guide.empty() && !prefix.closesPassage) {

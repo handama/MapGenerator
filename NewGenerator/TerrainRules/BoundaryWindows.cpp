@@ -291,12 +291,34 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // guide instead discovers outgoing edges as the frontier reaches
     // them. Each accepted edge costs at least one step.
     const bool freeGuide=!departures;
+    struct VertexHash {
+        std::size_t operator()(Point p) const noexcept {
+            return unsigned(p.x)*73856093u ^ unsigned(p.y)*19349663u;
+        }
+    };
+    // The native-face predicate is indirect and revisited many times by the
+    // frontier; cache its verdict per directed edge and hash the movable set
+    // used in the inner loop.
+    std::unordered_map<std::uint64_t,std::uint8_t> acceptedEdges;
+    const auto edgeAccepted=[&](const RimEdge& edge) {
+        const std::uint64_t key=(std::uint64_t(static_cast<std::uint32_t>(edge.high.x))<<32)
+            |(std::uint64_t(static_cast<std::uint32_t>(edge.high.y))<<8)|std::uint64_t(edge.outward);
+        if (const auto it=acceptedEdges.find(key); it!=acceptedEdges.end()) return it->second!=0;
+        const bool ok=accepts(edge);
+        acceptedEdges.emplace(key,ok ? 1 : 0);
+        return ok;
+    };
+    std::unordered_set<Point,VertexHash> movableHash;
+    if (movable.size()>32) movableHash.insert(movable.begin(),movable.end());
+    const auto isMovable=[&](Point p) {
+        return movableHash.empty() ? movable.contains(p) : movableHash.contains(p);
+    };
     // Keep an intact prefix or suffix at no cost. Every point on it
     // remains a possible splice. Retreating costs just the length
     // actually discarded, so a shortcut cannot swallow a long return.
     std::size_t first=0,past=editable.size();
     const auto clear=[&](RimEdge e) {
-        return accepts(e) && !movable.contains(e.Start()) && !movable.contains(e.End());
+        return edgeAccepted(e) && !isMovable(e.Start()) && !isMovable(e.End());
     };
     while (first<past && clear(editable[first])) ++first;
     while (past>first && clear(editable[past-1])) --past;
@@ -325,11 +347,6 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // Charge both sides of an edit: leaving a guide adds an edge,
     // jumping across its mouth also loses the intervening stations.
     // There is no distance gate. Only the frontier needs a projection.
-    struct VertexHash {
-        std::size_t operator()(Point p) const noexcept {
-            return unsigned(p.x)*73856093u ^ unsigned(p.y)*19349663u;
-        }
-    };
     // Estimate how many other contacts must move. Walk supported edges
     // backwards from every exit, charging one on entry into a movable
     // run in the forward direction. Turns and windings are relaxed.
@@ -355,8 +372,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             for (int facing=0;facing<4;++facing) {
                 const RimEdge edge{p-RimEdge{{},facing}.End(),facing};
                 const auto before=edge.Start();
-                if (remaining.contains(before) || !accepts(edge)) continue;
-                if (inside && !movable.contains(before)) open.emplace_back(before,cost+1);
+                if (remaining.contains(before) || !edgeAccepted(edge)) continue;
+                if (inside && !isMovable(before)) open.emplace_back(before,cost+1);
                 else open.emplace_front(before,cost);
             }
         }
@@ -394,7 +411,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     };
     // Immutable parent links: a cheaper label for an earlier state must
     // never rewrite the ancestry of paths that already branched from it.
-    struct TraceNode { int parent; Point start,end; RimEdge edge; };
+    struct TraceNode { int parent; Point start,end; RimEdge edge; int depth=0; int ckpt=-1; };
     struct Label { Cost cost; int node; };
     std::unordered_map<State,Label,Hash> labels;
     std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};
@@ -402,6 +419,51 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const bool simple=cover && !editable.empty();
     const std::size_t nodeCap=nodeLimit;
     bool nodeCapHit=false;
+    // A simple arrival may not repeat a vertex already on its own chain.
+    // Walking the immutable chain per candidate costs O(depth); instead
+    // keep a bitmap of ancestor vertices every `checkpointStride` levels,
+    // so a query scans at most that many links and one bitmap.
+    constexpr int checkpointStride=64;
+    std::unordered_map<Point,int,VertexHash> pointBit;
+    int pointCount=0;
+    std::size_t bitWords=0;
+    std::vector<std::vector<std::uint64_t>> checkpoints;
+    const auto pointIndex=[&](Point p) {
+        const auto [it,fresh]=pointBit.try_emplace(p,pointCount);
+        if (!fresh) return it->second;
+        const int id=pointCount++;
+        if (static_cast<std::size_t>(id)>=bitWords*64) {
+            const std::size_t words=(static_cast<std::size_t>(id)+64)/64;
+            for (auto& bits : checkpoints) bits.resize(words,0);
+            bitWords=words;
+        }
+        return id;
+    };
+    const auto recordNode=[&](int id) {
+        auto& node=traceNodes[id];
+        if (node.parent<0) {
+            node.depth=1;
+            if (simple) pointIndex(node.end);
+            return;
+        }
+        node.depth=traceNodes[node.parent].depth+1;
+        if (!simple) return;
+        const int self=pointIndex(node.end);
+        const int parent=node.parent;
+        node.ckpt=traceNodes[parent].ckpt;
+        if (node.depth%checkpointStride) return;
+        const auto cover=traceNodes[parent].ckpt;
+        std::vector<std::uint64_t> bits=cover>=0 ? checkpoints[cover]
+            : std::vector<std::uint64_t>(bitWords,0);
+        const auto mark=[&](int index) {
+            bits[static_cast<std::size_t>(index)>>6]|=std::uint64_t(1)<<(index&63);
+        };
+        for (int k=parent; k>0 && traceNodes[k].depth>node.depth-checkpointStride; k=traceNodes[k].parent)
+            mark(pointBit.at(traceNodes[k].end));
+        mark(self);
+        node.ckpt=static_cast<int>(checkpoints.size());
+        checkpoints.push_back(std::move(bits));
+    };
     // Include the intact prefix and suffix in the winding of the
     // replacement. Every splice keeps the same side of the winding witness.
     std::vector<Winding> parity(editable.size()+1,zero);
@@ -436,6 +498,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         const Cost cost{movable.contains(p),loss};
         if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }
         traceNodes.push_back(TraceNode{-1,p,p,{}});
+        recordNode(static_cast<int>(traceNodes.size())-1);
         labels.emplace(initial,Label{cost,static_cast<int>(traceNodes.size())-1});
         pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial,static_cast<int>(traceNodes.size())-1);
     };
@@ -463,8 +526,17 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     std::unordered_set<Point,VertexHash> settled;
     const auto repeats=[&](int node,Point next) {
         if (!simple || !settled.contains(next)) return false;
-        for (int id=node; id>0; id=traceNodes[id].parent)
-            if (traceNodes[id].end==next) return true;
+        const auto bit=pointBit.find(next);
+        if (bit==pointBit.end()) return false;
+        for (int id=node; id>0;) {
+            const auto& n=traceNodes[id];
+            if (n.end==next) return true;
+            if (n.depth%checkpointStride==0) {
+                const auto& bits=checkpoints[n.ckpt];
+                return ((bits[static_cast<std::size_t>(bit->second)>>6]>>(bit->second&63))&1u)!=0;
+            }
+            id=n.parent;
+        }
         return false;
     };
     std::optional<Cost> best;
@@ -479,7 +551,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         if (maximumLength && estimate.second>*maximumLength) continue;
         ++validExpanded;
         if (simple) settled.insert(state.point);
-        if (traceNodes[node].parent>0 && finished(state)) {
+        const bool isFinished=traceNodes[node].parent>0 && finished(state);
+        if (isFinished) {
             auto score=length;
             if (!editable.empty()) {
                 const auto i=suffix.at(state.point);
@@ -528,13 +601,13 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         const auto lastEdge=node>0 ? std::optional<RimEdge>(traceNodes[node].edge) : std::optional<RimEdge>{};
         const bool hasArrival=traceNodes[node].parent>=0;
         const auto from=editable.empty() ? 0 : station(state.point);
-        const bool onContact=movable.contains(state.point);
+        const bool onContact=isMovable(state.point);
 
         const auto advance=[&](const RimEdge& edge) {
             // Every entry already owns the intact prefix up to it.
             if (prefix.contains(edge.End())) return;
             if (hasArrival && lastEdge && !follows(*lastEdge,edge)) return;
-            const bool entering=!onContact && movable.contains(edge.End());
+            const bool entering=!onContact && isMovable(edge.End());
             const State to{edge.End(),cross(state.winding,edge),freeGuide ? -1 : edge.outward};
             const auto previous=labels.find(to);
             Cost cost{length.first+entering,length.second+1};
@@ -544,13 +617,15 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 cost.second=length.second+deviation*(1+(from<dest ? dest-from : from-dest));
                 if (previous!=labels.end() && previous->second.cost<=cost) return;
             }
-            if (freeGuide && !accepts(edge)) return;
-            if (repeats(node,to.point)) return;
+            if (freeGuide && !edgeAccepted(edge)) return;
+            const bool repeat=repeats(node,to.point);
+            if (repeat) return;
             // The cap belongs to node creation so a legal terminal already
             // in the queue is still inspected after the pool fills.
             if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }
             const int id=static_cast<int>(traceNodes.size());
             traceNodes.push_back(TraceNode{node,edge.Start(),edge.End(),edge});
+            recordNode(id);
             labels.insert_or_assign(to,Label{cost,id});
             pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to,id);
         };

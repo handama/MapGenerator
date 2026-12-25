@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -164,6 +165,64 @@ inline Fit FitLineAndCircle(const Point* first,const Point* last,
     return model.measures;
 }
 
+// Radial fit for a plausible arc. The net turn accumulates as a normalised
+// complex product of consecutive radius vectors, so no per-step atan2 is
+// needed; total turning is measured only when the arc can still qualify.
+inline bool MeasureArc(FitModel& model,const Point* first,const Point* last,double residualLimit,
+    const double* masses,double weight,double minTurn,double maxTurn,double minLength)
+{
+    if (!model.center) return false;
+    const auto center=*model.center;
+    auto& result=model.measures;
+    const auto size=last-first;
+    const double count=masses ? weight : static_cast<double>(size);
+    if (std::isfinite(residualLimit) && size>=20) {
+        double mean=0,variance=0,seen=0;
+        for (std::ptrdiff_t i=0; i<size; i+=size/8) {
+            const double radius=Distance(first[i],center);
+            const double error=radius-mean;
+            const double mass=masses ? masses[i] : 1.;
+            seen+=mass;
+            mean+=error*mass/seen;
+            variance+=mass*error*(radius-mean);
+            if (variance>count*residualLimit*residualLimit) return false;
+        }
+    }
+    double radius=0, squaredRadii=0;
+    for (auto p=first; p!=last; ++p) {
+        const double x=p->first-center.first, y=p->second-center.second;
+        const double squared=x*x+y*y;
+        const double mass=masses ? masses[p-first] : 1.;
+        radius+=mass*std::sqrt(squared);
+        squaredRadii+=mass*squared;
+    }
+    radius/=count;
+    result.circle=std::sqrt((std::max)(0.,squaredRadii/count-radius*radius));
+    if (result.circle>residualLimit) return false;
+    double px=first->first-center.first, py=first->second-center.second;
+    double qx=1, qy=0;
+    int wraps=0;
+    for (auto p=first+1; p!=last; ++p) {
+        const double x=p->first-center.first, y=p->second-center.second;
+        const double dot=px*x+py*y, cross=px*y-py*x;
+        const double length=std::sqrt(dot*dot+cross*cross);
+        if (length>0) {
+            const double nx=(qx*dot-qy*cross)/length, ny=(qx*cross+qy*dot)/length;
+            if (qy>=0 && ny<0 && nx<0) ++wraps;
+            else if (qy<0 && ny>=0 && nx<0) --wraps;
+            qx=nx; qy=ny;
+        }
+        px=x; py=y;
+    }
+    result.angle=std::abs(std::atan2(qy,qx)+wraps*2*std::numbers::pi);
+    result.arcLength=radius*result.angle;
+    if (!(result.angle>=minTurn && result.angle<=maxTurn && result.arcLength>minLength)) return false;
+    double totalTurn=0;
+    for (auto p=first+1; p!=last; ++p) totalTurn+=std::abs(TurnAt(p[-1],*p,center));
+    result.arcProgress=totalTurn>0 ? result.angle/totalTurn : 0.;
+    return true;
+}
+
 struct SimpleFit {
     double length, residual, tolerance;
     bool circular;
@@ -197,9 +256,10 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
     const double dot=a*x+b*y;
     static const double closest=std::cos(minArcTurn-1e-8), widest=std::cos(maxArcTurn+1e-8);
     if (dot>radii*closest || dot<radii*widest) return {};
-    MeasureCircle(model,first,last,ResidualLimit(FullToleranceReach,true)+.5*margin,masses,weight);
+    if (!MeasureArc(model,first,last,ResidualLimit(FullToleranceReach,true)+.5*margin,masses,weight,
+        minArcTurn,maxArcTurn,MaximumSimpleReach)) return {};
     const double arcLimit=ResidualLimit(fit.arcLength,true)+.5*margin;
-    if (fit.angle>=minArcTurn && fit.angle<=maxArcTurn && fit.arcProgress>=.90 && fit.arcLength>MaximumSimpleReach && fit.circle<=arcLimit)
+    if (fit.arcProgress>=.90 && fit.circle<=arcLimit)
         return SimpleFit{fit.arcLength,fit.circle,arcLimit,true};
     return {};
 }
