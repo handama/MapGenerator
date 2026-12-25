@@ -61,8 +61,17 @@ def check_contracts():
     assert prefilled < heap < select.index('const auto complete=', prefilled), \
         'choices heap must be rebuilt after preloading shared footprints'
     assert 'knownOutlineCuts' in solver and 'outlineCut' in solver
+    window_solve = function_body(solver, 'TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(')
+    assert 'ranked.emplace_back(near,at)' in window_solve and 'outlineCut.push_back(at)' in window_solve
     attempt = function_body(solver, 'const auto attempt = [&](std::size_t start,std::size_t next)')
-    assert 'ranked.emplace_back(near,at)' in attempt and 'outlineCut.push_back(at)' in attempt
+    assert 'SolvePavingWindow(work,request,seed)' in attempt, 'main window must use the shared paving entry'
+    reconnect = function_body(solver, 'std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(')
+    assert 'SolvePavingWindow(work,request,seed)' in reconnect, 'reconnect window must use the shared paving entry'
+    assert 'SelectTiles(work,request.window.entry' in window_solve
+    for marker in ('NG_FREEZE_WINDOW', 'NG_REPLAY_WINDOW', 'PavingStateDigest(work)', 'EncodePavingRequest(',
+                   'EncodePavingOutcome(', 'DecodePavingRequest('):
+        assert marker in window_solve, f'frozen window entry must keep {marker}'
+    assert 'stateSame && outcomeSame' in window_solve, 'replay must compare state digest and outcome'
 
     sections = function_body(regional, 'void RegionalPlan::PlanSections(')
     coast_call = sections.index('contacts.coast(')

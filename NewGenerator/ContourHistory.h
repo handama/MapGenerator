@@ -37,6 +37,23 @@ public:
         return Append(Point{2*step.x,2*step.y});
     }
 
+    struct Snapshot {
+        std::array<Point,Window> headings{};
+        std::array<std::uint8_t,Window> suffixLengths{};
+        std::uint64_t turns=0;
+        int next=0, size=0;
+        bool operator==(const Snapshot&) const=default;
+    };
+    Snapshot Save() const { return {headings_,suffixLengths_,turns_,next_,size_}; }
+    void Restore(const Snapshot& state)
+    {
+        headings_=state.headings;
+        suffixLengths_=state.suffixLengths;
+        turns_=state.turns;
+        next_=state.next;
+        size_=state.size;
+    }
+
 private:
     Point Back(int step) const { return headings_[(next_+Window-1-step)%Window]; }
 

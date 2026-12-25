@@ -28,6 +28,7 @@
 #include <queue>
 #include <unordered_set>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -854,6 +855,11 @@ struct CurvePavingWork {
     mutable std::map<std::size_t,std::vector<std::vector<Point>>> knownOutlineCuts;
     std::string_view stage{};
     std::size_t section=0;
+    // Frozen paving-window capture and replay. The serial counts every
+    // production window solve in this curve pass so a snapshot addresses one
+    // exact call; the directory is empty unless the run records stages.
+    std::filesystem::path frozenDir;
+    std::size_t windowSerial=0;
 
     void Trace(std::size_t id,std::string_view event,CliffPort port,Point origin,std::size_t shape,
         std::string_view reason,std::optional<Point> blocked,std::size_t first,std::size_t past) const {
@@ -1258,6 +1264,44 @@ private:
         bool cutAtEntry=false;
     };
 
+    // One production paving window: the complete input of a SelectTiles call
+    // and the actual outcome of its commit checks. Freeze and replay both use
+    // these structures so a recorded window is executed by the same code.
+    struct PavingWindowRequest {
+        enum class Mode { Main, Reconnect };
+        PavedArcWindow window{};
+        RetainedArc retained;
+        std::optional<FixedPortSeats> closureSeat;
+        std::vector<Point> opening;
+        bool closing=false;
+        Point firstExitCell{}, lastExitCell{};
+        std::optional<Point> interior;
+        std::string witnessPhase="main";
+        std::string windowLabel;
+        // Reconnect windows project against the original guide while the
+        // selection follows the available one, then select art for the chain.
+        Mode mode=Mode::Main;
+        std::vector<RimEdge> originalGuide;
+        std::optional<std::size_t> finalOpening;
+        NativeExchange* exchange=nullptr;
+    };
+    struct PavingWindowOutcome {
+        Selection selection;
+        std::optional<ProjectedArc> projected;
+        WalkConnectivity::Changes previousWalk;
+        std::string attachment;
+        std::vector<Point> cut, outlineCut, passageCutPoints;
+        std::vector<PassageWitness> windowWitnesses;
+        std::optional<ReconnectedArc> reconnected;
+        std::string rejected;
+    };
+    PavingWindowOutcome SolvePavingWindow(CurvePavingWork& work,PavingWindowRequest& request,std::uint32_t seed) const;
+    static std::string EncodePavingRequest(const PavingWindowRequest& request,std::size_t serial,std::size_t contour,
+        int datum,int family,std::uint32_t seed,const std::string& digest);
+    static bool DecodePavingRequest(const std::string& text,PavingWindowRequest& request,std::size_t& serial,
+        std::size_t& contour,int& datum,int& family,std::uint32_t& seed,std::string& digest);
+    static std::string EncodePavingOutcome(const PavingWindowOutcome& outcome);
+    static std::string PavingStateDigest(const CurvePavingWork& work);
     Selection SelectTiles(const CurvePavingWork& work,CliffPort start,CliffPort goal,std::span<const GuideStation> guide,RunState incoming,
         RunState closing,const ContourHistory& history,std::span<const Point> opening,
         bool wholeRing,const EditableArc& edit,const CurveWave& wave,std::uint32_t seed,
@@ -3496,47 +3540,22 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
         std::vector<PassageWitness>* passageWitnesses) const
 {
     const auto& window=part.window;
-    std::optional<ReconnectedArc> repaired;
-    const auto guide=AvailableGuide(work,window,window.guide,retained);
-    std::string_view rejected;
-    std::vector<Point> cut;
-    std::vector<PassageWitness> localWitnesses;
-    const std::string witnessPhase="reconnect";
-    const std::string windowLabel=Coordinate(part.hit.run->native.Joint(part.hit.first).port.cell)+"->"
+    PavingWindowRequest request;
+    request.mode=PavingWindowRequest::Mode::Reconnect;
+    request.window=window;
+    request.window.guide=AvailableGuide(work,window,window.guide,retained);
+    request.window.wholeRing=false;
+    request.retained=retained;
+    request.originalGuide=window.guide;
+    request.witnessPhase="reconnect";
+    request.windowLabel=Coordinate(part.hit.run->native.Joint(part.hit.first).port.cell)+"->"
         +Coordinate(part.hit.run->native.Joint(part.hit.past).port.cell);
-    const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
-        const auto reject=[&](std::string_view reason) { rejected=reason; return false; };
-        auto projection=ProjectArc(work,window.guide,guide,chain,retained);
-        if (!projection) return reject("no continuous projected arc");
-
-        std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
-        SelectBoundaryArt(work.catalog,pieces,0,seed);
-        WalkConnectivity::Changes previous;
-        WalkPassageEvidence evidence;
-        if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut,&evidence)) {
-            rejected=blocked->reason;
-            evidence.reason=std::string(blocked->reason)+" "+Coordinate(blocked->first)+" to "+Coordinate(blocked->last);
-            RecordPassageWitness(work,id_,witnessPhase,windowLabel,pieces,evidence,projection->sweep);
-            PassageWitness witness;
-            witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
-            witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
-            witness.cut=cut;
-            witness.obstructions=ResolvePassageObstructions(work.domain,work.catalog,pieces,
-                work.pieces,work.fixed.keyFrames,evidence);
-            IncludePassageWitness(localWitnesses,std::move(witness));
-            return false;
-        }
-        exchange.undo.merge(previous);
-        repaired=ReconnectedArc{std::move(*projection),std::move(pieces)};
-        return true;
-    };
-    EditableArc edit{{},nullptr,commit,{},window.straightEntry,window.straightExit,{},window.open};
-    edit.passageCut=&cut;
+    request.exchange=&exchange;
     auto span=part.hit;
-    if (!exchange.Expand(span,part)) edit.finalOpening=part.requester;
-    auto selection=SelectTiles(work,window.entry,window.exit,BoundaryStations(guide),window.incoming,window.closing,window.history,
-        {},false,edit,wave_,seed);
-    if (repaired && edit.finalOpening && work.exchanges) {
+    if (!exchange.Expand(span,part)) request.finalOpening=part.requester;
+    auto outcome=SolvePavingWindow(work,request,seed);
+    auto& repaired=outcome.reconnected;
+    if (repaired && request.finalOpening && work.exchanges) {
         const auto settled=[&](Point p){ return work.FrameAt(p); };
         for (const auto& piece : repaired->pieces) {
             const auto contact=AttachNativeFrame(work.domain,work.catalog,work.fixed,*profile_,
@@ -3550,12 +3569,680 @@ std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(CurvePavingWork& wor
         }
     }
     if (!repaired) {
-        blockers=std::move(selection.blockers);
-        failure=std::move(selection.failure);
-        if (!rejected.empty()) failure+=" ("+std::string(rejected)+")";
-        if (passageWitnesses) for (const auto& w : localWitnesses) IncludePassageWitness(*passageWitnesses,w);
+        blockers=std::move(outcome.selection.blockers);
+        failure=std::move(outcome.selection.failure);
+        if (!outcome.rejected.empty()) failure+=" ("+outcome.rejected+")";
+        if (passageWitnesses) for (const auto& w : outcome.windowWitnesses) IncludePassageWitness(*passageWitnesses,w);
     }
     return repaired;
+}
+
+namespace
+{
+std::string PavingEnv(const char* name)
+{
+    char* value=nullptr;
+    std::size_t size=0;
+    if (_dupenv_s(&value,&size,name)!=0 || !value) return {};
+    std::string text(value);
+    free(value);
+    return text;
+}
+
+std::string EscapePavingField(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size()+4);
+    for (const char c : text) {
+        if (c=='\\') out+="\\\\";
+        else if (c=='\t') out+="\\t";
+        else if (c=='\n') out+="\\n";
+        else if (c=='\r') out+="\\r";
+        else out+=c;
+    }
+    return out;
+}
+
+// Frozen window files are plain values in a fixed order: both the writer and
+// the reader below share one schema, so a replay cannot drift from the
+// production inputs it is meant to restore.
+class PavingBytes {
+public:
+    void Write(const void* data,std::size_t size) { bytes_.append(static_cast<const char*>(data),size); }
+    template<class T> void Pod(const T& value) {
+        static_assert(std::is_trivially_copyable_v<T>,"frozen paving windows store plain values");
+        Write(&value,sizeof value);
+    }
+    void Text(const std::string& value) {
+        Pod<std::uint64_t>(value.size());
+        Write(value.data(),value.size());
+    }
+    const std::string& Data() const { return bytes_; }
+private:
+    std::string bytes_;
+};
+
+class PavingReader {
+public:
+    explicit PavingReader(const std::string& data) : data_(data) {}
+    template<class T> T Pod() {
+        T value{};
+        if (!ok_ || offset_+sizeof(T)>data_.size()) { ok_=false; return value; }
+        std::memcpy(&value,data_.data()+offset_,sizeof value);
+        offset_+=sizeof value;
+        return value;
+    }
+    std::string Text() {
+        const auto size=Pod<std::uint64_t>();
+        if (!ok_ || size>data_.size()-offset_) { ok_=false; return {}; }
+        std::string value(data_.data()+offset_,static_cast<std::size_t>(size));
+        offset_+=static_cast<std::size_t>(size);
+        return value;
+    }
+    bool Ok() const { return ok_; }
+    bool Done() const { return ok_ && offset_==data_.size(); }
+private:
+    const std::string& data_;
+    std::size_t offset_=0;
+    bool ok_=true;
+};
+}
+
+std::string TerrainCurve::PavingStateDigest(const CurvePavingWork& work)
+{
+    std::uint64_t hash=1469598103934665603ull;
+    const auto mix=[&](std::string_view text) {
+        for (const char c : text) { hash^=static_cast<unsigned char>(c); hash*=1099511628211ull; }
+        hash^='\n'; hash*=1099511628211ull;
+    };
+    const auto number=[&](long long value) { mix(std::to_string(value)); };
+    const auto point=[&](Point p) { number(p.x); number(p.y); };
+    mix("owners"); number(static_cast<long long>(work.owners.size()));
+    for (const auto value : work.owners) number(static_cast<long long>(value));
+    mix("pieces"); number(static_cast<long long>(work.pieces.size()));
+    for (const auto& piece : work.pieces) {
+        point(piece.origin); number(static_cast<long long>(piece.shape));
+        number(static_cast<long long>(piece.contour)); number(piece.datum); number(piece.tile); number(piece.entry);
+    }
+    mix("contours"); number(static_cast<long long>(work.contours.size()));
+    for (const auto& contour : work.contours) {
+        number(contour.low); number(contour.closed); number(contour.heightStep);
+        number(static_cast<long long>(contour.waterRegion));
+        for (const auto& edge : contour.Edges()) { point(edge.high); number(edge.outward); }
+    }
+    mix("upcoming"); number(static_cast<long long>(work.upcoming.size()));
+    for (const auto value : work.upcoming) number(value);
+    mix("seats"); number(static_cast<long long>(work.fixedPortSeats.size()));
+    for (const auto& seat : work.fixedPortSeats) {
+        point(seat.port.cell); number(seat.port.facing); number(seat.port.side);
+        number(static_cast<long long>(seat.contour)); number(seat.sharedReach);
+        number(seat.flatSide ? 1 : 0);
+        if (seat.flatSide) point(*seat.flatSide);
+        for (const auto& footprint : seat.footprints) {
+            number(static_cast<long long>(footprint.size()));
+            for (const auto& cell : footprint) point(cell);
+        }
+    }
+    mix("connections"); number(static_cast<long long>(work.connections.size()));
+    for (const auto& connection : work.connections) {
+        number(static_cast<long long>(connection.contour)); number(connection.datum);
+        number(connection.cut.first); number(connection.cut.last);
+        for (const auto port : connection.ports) { point(port.cell); number(port.facing); number(port.side); }
+        number(connection.straightApproach); number(connection.approach);
+        number(static_cast<int>(connection.end));
+    }
+    mix("cornerBalance"); for (const int value : work.cornerBalance) number(value);
+    mix("pending"); number(static_cast<long long>(work.pending.size()));
+    for (const auto* part : work.pending) {
+        number(static_cast<long long>(part->window.contour));
+        point(part->window.entry.cell); point(part->window.exit.cell);
+        number(static_cast<long long>(part->window.guide.size()));
+        number(static_cast<long long>(part->retained.vertices.size()));
+        number(static_cast<long long>(part->retained.edges.size()));
+    }
+    mix("pavedRuns"); number(static_cast<long long>(work.pavedRuns.size()));
+    for (const auto& run : work.pavedRuns) {
+        number(static_cast<long long>(run.contour)); number(static_cast<long long>(run.native.Size()));
+    }
+    const auto cuts=[&](const char* label,const std::map<std::size_t,std::vector<std::vector<Point>>>& learned) {
+        mix(label); number(static_cast<long long>(learned.size()));
+        for (const auto& [contour,cuts] : learned) {
+            number(static_cast<long long>(contour)); number(static_cast<long long>(cuts.size()));
+            for (const auto& cut : cuts) { number(static_cast<long long>(cut.size())); for (const auto& at : cut) point(at); }
+        }
+    };
+    cuts("knownPassageCuts",work.knownPassageCuts);
+    cuts("knownOutlineCuts",work.knownOutlineCuts);
+    if (work.walking) {
+        std::ostringstream report;
+        work.walking->Report(report);
+        mix("walking"); mix(report.str());
+    } else mix("nowalking");
+    char buffer[32];
+    snprintf(buffer,sizeof buffer,"%016llx",static_cast<unsigned long long>(hash));
+    return buffer;
+}
+
+std::string TerrainCurve::EncodePavingRequest(const PavingWindowRequest& request,std::size_t serial,
+    std::size_t contour,int datum,int family,std::uint32_t seed,const std::string& digest)
+{
+    PavingBytes writer;
+    writer.Pod<std::uint32_t>(1);
+    writer.Pod<std::uint64_t>(contour);
+    writer.Pod<std::int32_t>(datum);
+    writer.Pod<std::int32_t>(family);
+    writer.Pod<std::uint32_t>(seed);
+    writer.Pod<std::uint64_t>(serial);
+    writer.Text(digest);
+    const auto& window=request.window;
+    writer.Pod<std::uint64_t>(window.contour);
+    writer.Pod(window.entry);
+    writer.Pod(window.exit);
+    writer.Pod(window.incoming);
+    writer.Pod(window.closing);
+    const auto history=window.history.Save();
+    writer.Pod(history.turns);
+    writer.Pod<std::int32_t>(history.next);
+    writer.Pod<std::int32_t>(history.size);
+    for (int i=0; i<ContourHistory::Window; ++i) {
+        writer.Pod(history.headings[i]);
+        writer.Pod<std::uint8_t>(history.suffixLengths[i]);
+    }
+    writer.Pod<std::uint64_t>(window.edges.size());
+    for (const auto& edge : window.edges) writer.Pod(edge);
+    writer.Pod<std::uint64_t>(window.guide.size());
+    for (const auto& edge : window.guide) writer.Pod(edge);
+    writer.Pod<std::uint8_t>(window.straightEntry ? 1 : 0);
+    writer.Pod<std::uint8_t>(window.straightExit ? 1 : 0);
+    writer.Pod<std::uint64_t>(window.first);
+    writer.Pod<std::uint64_t>(window.past);
+    writer.Pod<std::uint8_t>(window.wholeRing ? 1 : 0);
+    writer.Pod(window.open);
+    const auto& retained=request.retained;
+    writer.Pod<std::uint8_t>(retained.closingArea ? 1 : 0);
+    writer.Pod<std::int32_t>(retained.closingArea ? *retained.closingArea : 0);
+    writer.Pod<std::uint64_t>(retained.vertices.size());
+    for (const auto& vertex : retained.vertices) writer.Pod(vertex);
+    writer.Pod<std::uint64_t>(retained.edges.size());
+    for (const auto& edge : retained.edges) writer.Pod(edge);
+    writer.Pod<std::uint8_t>(request.closureSeat ? 1 : 0);
+    if (request.closureSeat) {
+        const auto& seat=*request.closureSeat;
+        writer.Pod(seat.port);
+        writer.Pod<std::uint64_t>(seat.contour);
+        writer.Pod<std::int32_t>(seat.sharedReach);
+        writer.Pod<std::uint8_t>(seat.flatSide ? 1 : 0);
+        if (seat.flatSide) writer.Pod(*seat.flatSide);
+        writer.Pod<std::uint64_t>(seat.footprints.size());
+        for (const auto& footprint : seat.footprints) {
+            writer.Pod<std::uint64_t>(footprint.size());
+            for (const auto& cell : footprint) writer.Pod(cell);
+        }
+    }
+    writer.Pod<std::uint64_t>(request.opening.size());
+    for (const auto& delta : request.opening) writer.Pod(delta);
+    writer.Pod<std::uint8_t>(request.closing ? 1 : 0);
+    writer.Pod(request.firstExitCell);
+    writer.Pod(request.lastExitCell);
+    writer.Pod<std::uint8_t>(request.interior ? 1 : 0);
+    if (request.interior) writer.Pod(*request.interior);
+    writer.Text(request.witnessPhase);
+    writer.Text(request.windowLabel);
+    writer.Pod<std::uint8_t>(request.mode==PavingWindowRequest::Mode::Reconnect ? 1 : 0);
+    writer.Pod<std::uint64_t>(request.originalGuide.size());
+    for (const auto& edge : request.originalGuide) writer.Pod(edge);
+    writer.Pod<std::uint8_t>(request.finalOpening ? 1 : 0);
+    writer.Pod<std::uint64_t>(request.finalOpening ? *request.finalOpening : 0);
+    return writer.Data();
+}
+
+bool TerrainCurve::DecodePavingRequest(const std::string& text,PavingWindowRequest& request,std::size_t& serial,
+    std::size_t& contour,int& datum,int& family,std::uint32_t& seed,std::string& digest)
+{
+    PavingReader reader(text);
+    if (reader.Pod<std::uint32_t>()!=1) return false;
+    contour=reader.Pod<std::uint64_t>();
+    datum=reader.Pod<std::int32_t>();
+    family=reader.Pod<std::int32_t>();
+    seed=reader.Pod<std::uint32_t>();
+    serial=reader.Pod<std::uint64_t>();
+    digest=reader.Text();
+    auto& window=request.window;
+    window.contour=reader.Pod<std::uint64_t>();
+    window.entry=reader.Pod<CliffPort>();
+    window.exit=reader.Pod<CliffPort>();
+    window.incoming=reader.Pod<RunState>();
+    window.closing=reader.Pod<RunState>();
+    const auto turns=reader.Pod<std::uint64_t>();
+    const auto next=reader.Pod<std::int32_t>();
+    const auto size=reader.Pod<std::int32_t>();
+    ContourHistory::Snapshot history{};
+    history.turns=turns;
+    history.next=next;
+    history.size=size;
+    for (int i=0; i<ContourHistory::Window; ++i) {
+        history.headings[i]=reader.Pod<Point>();
+        history.suffixLengths[i]=reader.Pod<std::uint8_t>();
+    }
+    if (!reader.Ok() || history.next<0 || history.next>=ContourHistory::Window
+        || history.size<0 || history.size>ContourHistory::Window) return false;
+    window.history.Restore(history);
+    const auto edgeCount=reader.Pod<std::uint64_t>();
+    if (edgeCount>1u<<20) return false;
+    std::vector<RimEdge> edges;
+    edges.reserve(static_cast<std::size_t>(edgeCount));
+    for (std::uint64_t i=0; i<edgeCount; ++i) edges.push_back(reader.Pod<RimEdge>());
+    const auto guideCount=reader.Pod<std::uint64_t>();
+    if (guideCount>1u<<20) return false;
+    window.guide.resize(static_cast<std::size_t>(guideCount));
+    for (auto& edge : window.guide) edge=reader.Pod<RimEdge>();
+    window.straightEntry=reader.Pod<std::uint8_t>()!=0;
+    window.straightExit=reader.Pod<std::uint8_t>()!=0;
+    window.first=reader.Pod<std::uint64_t>();
+    window.past=reader.Pod<std::uint64_t>();
+    window.wholeRing=reader.Pod<std::uint8_t>()!=0;
+    window.open=reader.Pod<OpenTerminals>();
+    auto& retained=request.retained;
+    const bool hasArea=reader.Pod<std::uint8_t>()!=0;
+    const auto area=reader.Pod<std::int32_t>();
+    if (hasArea) retained.closingArea=area;
+    const auto vertexCount=reader.Pod<std::uint64_t>();
+    if (vertexCount>1u<<22) return false;
+    for (std::uint64_t i=0; i<vertexCount; ++i) retained.vertices.insert(reader.Pod<Point>());
+    const auto retainedEdgeCount=reader.Pod<std::uint64_t>();
+    if (retainedEdgeCount>1u<<20) return false;
+    retained.edges.resize(static_cast<std::size_t>(retainedEdgeCount));
+    for (auto& edge : retained.edges) edge=reader.Pod<RimEdge>();
+    if (reader.Pod<std::uint8_t>()!=0) {
+        FixedPortSeats seat;
+        seat.port=reader.Pod<CliffPort>();
+        seat.contour=reader.Pod<std::uint64_t>();
+        seat.sharedReach=reader.Pod<std::int32_t>();
+        if (reader.Pod<std::uint8_t>()!=0) seat.flatSide=reader.Pod<Point>();
+        const auto footprintCount=reader.Pod<std::uint64_t>();
+        if (footprintCount>1u<<16) return false;
+        seat.footprints.resize(static_cast<std::size_t>(footprintCount));
+        for (auto& footprint : seat.footprints) {
+            const auto cellCount=reader.Pod<std::uint64_t>();
+            if (cellCount>1u<<20) return false;
+            footprint.resize(static_cast<std::size_t>(cellCount));
+            for (auto& cell : footprint) cell=reader.Pod<Point>();
+        }
+        request.closureSeat=std::move(seat);
+    }
+    const auto openingCount=reader.Pod<std::uint64_t>();
+    if (openingCount>1u<<20) return false;
+    request.opening.resize(static_cast<std::size_t>(openingCount));
+    for (auto& delta : request.opening) delta=reader.Pod<Point>();
+    request.closing=reader.Pod<std::uint8_t>()!=0;
+    request.firstExitCell=reader.Pod<Point>();
+    request.lastExitCell=reader.Pod<Point>();
+    if (reader.Pod<std::uint8_t>()!=0) request.interior=reader.Pod<Point>();
+    request.witnessPhase=reader.Text();
+    request.windowLabel=reader.Text();
+    request.mode=reader.Pod<std::uint8_t>()!=0 ? PavingWindowRequest::Mode::Reconnect : PavingWindowRequest::Mode::Main;
+    const auto originalCount=reader.Pod<std::uint64_t>();
+    if (originalCount>1u<<20) return false;
+    request.originalGuide.resize(static_cast<std::size_t>(originalCount));
+    for (auto& edge : request.originalGuide) edge=reader.Pod<RimEdge>();
+    const bool hasFinalOpening=reader.Pod<std::uint8_t>()!=0;
+    const auto finalOpening=reader.Pod<std::uint64_t>();
+    if (hasFinalOpening) request.finalOpening=static_cast<std::size_t>(finalOpening);
+    // The production window passes an empty rim span; keep the field empty so
+    // a frozen window cannot point at storage the replay does not own.
+    if (edgeCount) return false;
+    window.edges={};
+    return reader.Done();
+}
+
+std::string TerrainCurve::EncodePavingOutcome(const PavingWindowOutcome& outcome)
+{
+    PavingBytes writer;
+    const auto points=[&](const std::vector<Point>& list) {
+        writer.Pod<std::uint64_t>(list.size());
+        for (const auto& p : list) writer.Pod(p);
+    };
+    const auto& selection=outcome.selection;
+    writer.Pod<std::uint8_t>(selection.failure.empty() ? 1 : 0);
+    writer.Text(selection.failure);
+    writer.Pod(selection.entry);
+    writer.Pod(selection.tail);
+    writer.Pod(selection.head);
+    writer.Pod<std::uint64_t>(selection.path.size());
+    for (const auto& step : selection.path) {
+        writer.Pod(step.origin);
+        writer.Pod<std::uint64_t>(step.shape);
+        writer.Pod(step.next);
+        writer.Pod(step.run);
+    }
+    writer.Pod<std::uint64_t>(selection.blockers.size());
+    for (const auto& contact : selection.blockers) {
+        writer.Pod<std::uint64_t>(contact.piece);
+        writer.Pod(contact.cell);
+        writer.Pod<std::uint64_t>(contact.contour);
+    }
+    writer.Pod<std::uint8_t>(selection.cutAtEntry ? 1 : 0);
+    writer.Text(outcome.attachment);
+    writer.Pod<std::uint8_t>(outcome.projected ? 1 : 0);
+    if (outcome.projected) {
+        writer.Pod<std::uint64_t>(outcome.projected->edges.size());
+        for (const auto& edge : outcome.projected->edges) writer.Pod(edge);
+        writer.Pod<std::uint64_t>(outcome.projected->sweep.size());
+        for (const auto& [at,side] : outcome.projected->sweep) { writer.Pod(at); writer.Pod(side); }
+    }
+    writer.Pod<std::uint64_t>(outcome.previousWalk.size());
+    for (const auto& [at,contact] : outcome.previousWalk) {
+        writer.Pod(at);
+        writer.Pod(contact.walk);
+        writer.Pod(contact.rock);
+        writer.Pod<std::uint8_t>(contact.clear ? 1 : 0);
+    }
+    points(outcome.cut);
+    points(outcome.outlineCut);
+    points(outcome.passageCutPoints);
+    writer.Pod<std::uint64_t>(outcome.windowWitnesses.size());
+    for (const auto& witness : outcome.windowWitnesses) {
+        writer.Pod<std::uint64_t>(witness.contour);
+        writer.Text(witness.phase);
+        writer.Text(witness.window);
+        writer.Text(witness.reason);
+        writer.Pod(witness.first);
+        writer.Pod(witness.last);
+        points(witness.cut);
+        writer.Pod<std::uint8_t>(witness.atEntry ? 1 : 0);
+        writer.Pod<std::uint64_t>(witness.obstructions.size());
+        for (const auto& obstruction : witness.obstructions) {
+            writer.Pod(obstruction.cell);
+            points(obstruction.candidateContacts);
+            writer.Pod<std::uint64_t>(obstruction.pavedOwners.size());
+            for (const auto& owner : obstruction.pavedOwners) {
+                writer.Pod<std::uint64_t>(owner.contour);
+                writer.Pod(owner.origin);
+                writer.Pod(owner.frameCell);
+            }
+            writer.Pod<std::uint8_t>(obstruction.fixedContact ? 1 : 0);
+        }
+    }
+    writer.Pod<std::uint8_t>(outcome.reconnected ? 1 : 0);
+    if (outcome.reconnected) {
+        writer.Pod<std::uint64_t>(outcome.reconnected->arc.edges.size());
+        for (const auto& edge : outcome.reconnected->arc.edges) writer.Pod(edge);
+        writer.Pod<std::uint64_t>(outcome.reconnected->arc.sweep.size());
+        for (const auto& [at,side] : outcome.reconnected->arc.sweep) { writer.Pod(at); writer.Pod(side); }
+        writer.Pod<std::uint64_t>(outcome.reconnected->pieces.size());
+        for (const auto& piece : outcome.reconnected->pieces) {
+            writer.Pod(piece.origin);
+            writer.Pod<std::uint64_t>(piece.shape);
+            writer.Pod<std::uint64_t>(piece.contour);
+            writer.Pod<std::int32_t>(piece.datum);
+            writer.Pod<std::int32_t>(piece.tile);
+            writer.Pod<std::int32_t>(piece.entry);
+        }
+    }
+    writer.Text(outcome.rejected);
+    return writer.Data();
+}
+
+TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWork& work,PavingWindowRequest& request,
+    std::uint32_t seed) const
+{
+    const auto serial=++work.windowSerial;
+    // NG_FREEZE_WINDOW=contour:ex,ey:xx,xy[:serial] records the request and
+    // outcome of one production window solve. NG_REPLAY_WINDOW=<dir> reruns
+    // that recorded request through this same function against the live work
+    // state and compares the outcome before the run continues.
+    struct Control {
+        bool freeze=false, replay=false;
+        std::size_t contour=0, serial=0;
+        Point entry{}, exit{};
+        std::string dir;
+    };
+    static const Control control=[] {
+        Control parsed;
+        parsed.dir=PavingEnv("NG_FREEZE_DIR");
+        const auto freezeText=PavingEnv("NG_FREEZE_WINDOW");
+        if (!freezeText.empty()) {
+            std::vector<std::string> parts;
+            std::size_t start=0;
+            for (;;) {
+                const auto colon=freezeText.find(':',start);
+                if (colon==std::string::npos) { parts.push_back(freezeText.substr(start)); break; }
+                parts.push_back(freezeText.substr(start,colon-start));
+                start=colon+1;
+            }
+            const auto pairOf=[](const std::string& text,Point& at) {
+                const auto comma=text.find(',');
+                if (comma==std::string::npos) return false;
+                try { at={std::stoi(text.substr(0,comma)),std::stoi(text.substr(comma+1))}; }
+                catch (...) { return false; }
+                return true;
+            };
+            try {
+                if (parts.size()>=3 && parts.size()<=4 && pairOf(parts[1],parsed.entry) && pairOf(parts[2],parsed.exit)) {
+                    parsed.contour=std::stoull(parts[0]);
+                    if (parts.size()==4) parsed.serial=std::stoull(parts[3]);
+                    parsed.freeze=true;
+                }
+            } catch (...) { parsed.freeze=false; }
+        }
+        const auto replayDir=PavingEnv("NG_REPLAY_WINDOW");
+        if (!replayDir.empty()) { parsed.replay=true; parsed.dir=replayDir; }
+        return parsed;
+    }();
+    struct ReplayState {
+        bool loaded=false, ready=false;
+        PavingWindowRequest request;
+        std::string expected, digest;
+        std::size_t contour=0, serial=0;
+        int datum=0, family=0;
+        std::uint32_t seed=0;
+        Point entry{}, exit{};
+        std::filesystem::path dir;
+    };
+    static ReplayState replay;
+    if (control.replay && !replay.loaded) {
+        replay.loaded=true;
+        replay.dir=control.dir;
+        std::ifstream context(replay.dir/"window-context.bin",std::ios::binary);
+        std::ifstream expected(replay.dir/"expected-selection.bin",std::ios::binary);
+        if (!context || !expected) {
+            fprintf(stderr,"REPLAY load-failed dir=%s\n",replay.dir.string().c_str());
+        } else {
+            const std::string contextBytes{std::istreambuf_iterator<char>(context),std::istreambuf_iterator<char>()};
+            replay.expected.assign(std::istreambuf_iterator<char>(expected),std::istreambuf_iterator<char>());
+            std::size_t frozenSerial=0;
+            std::string frozenDigest;
+            if (DecodePavingRequest(contextBytes,replay.request,frozenSerial,replay.contour,replay.datum,
+                replay.family,replay.seed,frozenDigest)) {
+                replay.serial=frozenSerial;
+                replay.digest=frozenDigest;
+                replay.entry=replay.request.window.entry.cell;
+                replay.exit=replay.request.window.exit.cell;
+                replay.ready=true;
+            } else {
+                fprintf(stderr,"REPLAY decode-failed dir=%s\n",replay.dir.string().c_str());
+            }
+        }
+    }
+    const auto& live=request.window;
+    const bool replaying=control.replay && replay.ready && !control.freeze
+        && live.contour==replay.contour && live.entry.cell==replay.entry && live.exit.cell==replay.exit
+        && (replay.serial==0 || replay.serial==serial);
+    const bool freezing=control.freeze && !control.replay
+        && live.contour==control.contour && live.entry.cell==control.entry && live.exit.cell==control.exit
+        && (control.serial==0 || control.serial==serial);
+    const auto stateDigest=(freezing || replaying) ? PavingStateDigest(work) : std::string{};
+    const auto solveSeed=replaying ? replay.seed : seed;
+    if (replaying) request=replay.request;
+    PavingWindowOutcome outcome;
+    const auto& ground=work.domain;
+    const auto& rules=work.catalog;
+    auto& contour=*course_;
+    auto& guide=request.window.guide;
+    auto& cut=outcome.cut;
+    auto& outlineCut=outcome.outlineCut;
+    auto& passageCutPoints=outcome.passageCutPoints;
+    auto& windowWitnesses=outcome.windowWitnesses;
+    auto& attachment=outcome.attachment;
+    const std::string witnessPhase=request.witnessPhase;
+    const std::string windowLabel=request.windowLabel;
+    std::optional<ReturnApproach> closure;
+    if (request.closureSeat) closure.emplace(ground,*request.closureSeat);
+    if (request.mode==PavingWindowRequest::Mode::Main) {
+    const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
+        outlineCut.clear();
+        outcome.projected=ProjectArc(work,guide,guide,chain,request.retained,&attachment);
+        if (!outcome.projected) {
+            // Summarize the detour frames farthest from the guide so the
+            // outline learner penalizes the aberrant bend, not its joins.
+            std::vector<std::pair<int,Point>> ranked;
+            for (const auto& piece : chain.Pieces())
+                for (const auto& frame : rules.Shape(piece.shape).frames)
+                    if (LocalWalkGraph::FrameLevel(frame,contour.low)==MapDomain::Outside) {
+                        const auto at=piece.origin+frame.offset;
+                        int near=guide.empty() ? 0 : std::numeric_limits<int>::max();
+                        for (const auto& g:guide) near=std::min(near,std::abs(at.x-g.high.x)+std::abs(at.y-g.high.y));
+                        ranked.emplace_back(near,at);
+                    }
+            std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+            for (const auto& [distanceToGuide,at] : ranked) {
+                (void)distanceToGuide;
+                if (std::ranges::find(outlineCut,at)!=outlineCut.end()) continue;
+                outlineCut.push_back(at);
+                if (outlineCut.size()==8) break;
+            }
+            return false;
+        }
+        WalkPassageEvidence evidence;
+        if (const auto missing=CheckPassages(work,*outcome.projected,chain.Pieces(),outcome.previousWalk,cut,&evidence)) {
+            for (const auto at : cut)
+                if (std::ranges::find(passageCutPoints,at)==passageCutPoints.end())
+                    passageCutPoints.push_back(at);
+            attachment=std::string(missing->reason)+" "+Coordinate(missing->first)+" to "+Coordinate(missing->last);
+            evidence.reason=attachment;
+            RecordPassageWitness(work,id_,witnessPhase,windowLabel,chain.Pieces(),evidence,outcome.projected->sweep);
+            PassageWitness witness;
+            witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
+            witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
+            witness.cut=cut;
+            witness.obstructions=ResolvePassageObstructions(work.domain,rules,chain.Pieces(),
+                work.pieces,work.fixed.keyFrames,evidence);
+            IncludePassageWitness(windowWitnesses,std::move(witness));
+            return false;
+        }
+        return true;
+    };
+    EditableArc edit{{},nullptr,commit,{},request.window.straightEntry,request.window.straightExit,{},request.window.open};
+    edit.passageCut=&cut;
+    edit.outlineCut=&outlineCut;
+    if (!request.closing && closure) edit.returnTo=&*closure;
+    outcome.selection=SelectTiles(work,request.window.entry,request.window.exit,BoundaryStations(guide),
+        request.window.incoming,request.window.closing,request.window.history,
+        request.closing ? std::span<const Point>(request.opening) : std::span<const Point>{},
+        request.window.wholeRing,edit,wave_,solveSeed);
+    } else {
+        const auto original=request.originalGuide.empty()
+            ? std::span<const RimEdge>(guide) : std::span<const RimEdge>(request.originalGuide);
+        const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
+            const auto reject=[&](std::string_view reason) { outcome.rejected=std::string(reason); return false; };
+            auto projection=ProjectArc(work,original,guide,chain,request.retained);
+            if (!projection) return reject("no continuous projected arc");
+            std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
+            SelectBoundaryArt(work.catalog,pieces,0,solveSeed);
+            WalkConnectivity::Changes previous;
+            WalkPassageEvidence evidence;
+            if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut,&evidence)) {
+                outcome.rejected=std::string(blocked->reason);
+                evidence.reason=std::string(blocked->reason)+" "+Coordinate(blocked->first)+" to "+Coordinate(blocked->last);
+                RecordPassageWitness(work,id_,witnessPhase,windowLabel,pieces,evidence,projection->sweep);
+                PassageWitness witness;
+                witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
+                witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
+                witness.cut=cut;
+                witness.obstructions=ResolvePassageObstructions(work.domain,rules,pieces,
+                    work.pieces,work.fixed.keyFrames,evidence);
+                IncludePassageWitness(windowWitnesses,std::move(witness));
+                return false;
+            }
+            if (request.exchange) request.exchange->undo.merge(previous);
+            outcome.reconnected=ReconnectedArc{std::move(*projection),std::move(pieces)};
+            return true;
+        };
+        EditableArc edit{{},nullptr,commit,{},request.window.straightEntry,request.window.straightExit,{},request.window.open};
+        edit.passageCut=&cut;
+        if (request.finalOpening) edit.finalOpening=*request.finalOpening;
+        outcome.selection=SelectTiles(work,request.window.entry,request.window.exit,BoundaryStations(guide),
+            request.window.incoming,request.window.closing,request.window.history,{},false,edit,wave_,solveSeed);
+    }
+    static const bool windowLog=!PavingEnv("NG_WINDOW_LOG").empty();
+    if (windowLog)
+        fprintf(stderr,"WINDOW serial=%zu contour=%zu entry=%d,%d exit=%d,%d mode=%s label=%s outcome=%s failure=%s\n",
+            serial,id_,request.window.entry.cell.x,request.window.entry.cell.y,
+            request.window.exit.cell.x,request.window.exit.cell.y,
+            request.mode==PavingWindowRequest::Mode::Reconnect ? "reconnect" : "main",
+            EscapePavingField(request.windowLabel).c_str(),
+            outcome.selection.failure.empty() ? "ok" : "failed",
+            EscapePavingField(outcome.selection.failure).c_str());
+    if (freezing) {
+        const auto dir=!control.dir.empty() ? std::filesystem::path(control.dir) : work.frozenDir;
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir,ec);
+            const auto context=EncodePavingRequest(request,serial,id_,datum_,static_cast<int>(family_),seed,stateDigest);
+            const auto expected=EncodePavingOutcome(outcome);
+            {
+                std::ofstream out(dir/"window-context.bin",std::ios::binary|std::ios::trunc);
+                out.write(context.data(),static_cast<std::streamsize>(context.size()));
+            }
+            {
+                std::ofstream out(dir/"expected-selection.bin",std::ios::binary|std::ios::trunc);
+                out.write(expected.data(),static_cast<std::streamsize>(expected.size()));
+            }
+            std::ofstream manifest(dir/"manifest.txt",std::ios::trunc);
+            manifest << "version\t1\n"
+                     << "contour\t" << id_ << '\n'
+                     << "datum\t" << datum_ << '\n'
+                     << "family\t" << static_cast<int>(family_) << '\n'
+                     << "seed\t" << seed << '\n'
+                     << "serial\t" << serial << '\n'
+                     << "entry\t" << request.window.entry.cell.x << '\t' << request.window.entry.cell.y << '\n'
+                     << "exit\t" << request.window.exit.cell.x << '\t' << request.window.exit.cell.y << '\n'
+                     << "state-digest\t" << stateDigest << '\n'
+                     << "context-bytes\t" << context.size() << '\n'
+                     << "expected-bytes\t" << expected.size() << '\n'
+                     << "outcome\t" << (outcome.selection.failure.empty() ? "ok" : "failed") << '\n'
+                     << "failure\t" << EscapePavingField(outcome.selection.failure) << '\n'
+                     << "attachment\t" << EscapePavingField(outcome.attachment) << '\n';
+            fprintf(stderr,"FROZEN contour=%zu serial=%zu entry=%d,%d exit=%d,%d outcome=%s dir=%s\n",
+                id_,serial,request.window.entry.cell.x,request.window.entry.cell.y,
+                request.window.exit.cell.x,request.window.exit.cell.y,
+                outcome.selection.failure.empty() ? "ok" : "failed",dir.string().c_str());
+        }
+    }
+    if (replaying) {
+        const auto actual=EncodePavingOutcome(outcome);
+        const bool stateSame=stateDigest==replay.digest;
+        const bool outcomeSame=actual==replay.expected;
+        std::size_t difference=0;
+        while (difference<actual.size() && difference<replay.expected.size()
+            && actual[difference]==replay.expected[difference]) ++difference;
+        std::ofstream result(replay.dir/"replay-result.txt",std::ios::trunc);
+        result << "result\t" << (stateSame && outcomeSame ? "match" : "mismatch") << '\n'
+               << "state\t" << (stateSame ? "match" : "mismatch") << '\t' << stateDigest << '\t' << replay.digest << '\n'
+               << "outcome\t" << (outcomeSame ? "match" : "mismatch") << '\t'
+               << actual.size() << '\t' << replay.expected.size() << '\t' << difference << '\n'
+               << "live\t" << id_ << '\t' << serial << '\t' << datum_ << '\t' << static_cast<int>(family_) << '\n'
+               << "frozen\t" << replay.contour << '\t' << replay.serial << '\t' << replay.datum << '\t' << replay.family << '\n'
+               << "failure\t" << EscapePavingField(outcome.selection.failure) << '\n'
+               << "attachment\t" << EscapePavingField(outcome.attachment) << '\n';
+        result.close();
+        fprintf(stderr,"REPLAY result=%s state=%s outcome=%s contour=%zu serial=%zu dir=%s\n",
+            stateSame && outcomeSame ? "match" : "mismatch",stateSame ? "match" : "mismatch",
+            outcomeSame ? "match" : "mismatch",id_,serial,replay.dir.string().c_str());
+        std::fflush(nullptr);
+        std::exit(stateSame && outcomeSame ? 0 : 3);
+    }
+    return outcome;
 }
 
 void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
@@ -3882,90 +4569,46 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         const bool closing=contour.closed && next==arcs;
         const int count=static_cast<int>(contour.Edges().size());
         const int end=last.station+((contour.closed && last.station<=first.station) ? count : 0);
-        auto window=describe(start,next,arcGuide(start,next));
-        auto& guide=window.guide;
-        auto retained=currentRim((first.station+1)%count,guide.size());
-        // Only actual frames and already joined arcs own space. The next
-        // part of the guide is still free to follow its native joints.
-        std::optional<ProjectedArc> projected;
-        WalkConnectivity::Changes previousWalk;
-        std::string attachment;
-        std::vector<Point> cut;
-        std::vector<Point> outlineCut;
-        std::vector<Point> passageCutPoints;
-        std::vector<PassageWitness> windowWitnesses;
-        const std::string witnessPhase="main";
-        const std::string windowLabel=Coordinate(window.entry.cell)+"->"+Coordinate(window.exit.cell);
-        const BoundaryWindowCommit commit=[&](const NativeBoundaryChain& chain) {
-            outlineCut.clear();
-            projected=ProjectArc(work,guide,guide,chain,retained,&attachment);
-            if (!projected) {
-                // Summarize the detour frames farthest from the guide so the
-                // outline learner penalizes the aberrant bend, not its joins.
-                std::vector<std::pair<int,Point>> ranked;
-                for (const auto& piece : chain.Pieces())
-                    for (const auto& frame : rules.Shape(piece.shape).frames)
-                        if (LocalWalkGraph::FrameLevel(frame,contour.low)==MapDomain::Outside) {
-                            const auto at=piece.origin+frame.offset;
-                            int near=guide.empty() ? 0 : std::numeric_limits<int>::max();
-                            for (const auto& g:guide) near=std::min(near,std::abs(at.x-g.high.x)+std::abs(at.y-g.high.y));
-                            ranked.emplace_back(near,at);
-                        }
-                std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first>b.first;});
-                for (const auto& [distanceToGuide,at] : ranked) {
-                    (void)distanceToGuide;
-                    if (std::ranges::find(outlineCut,at)!=outlineCut.end()) continue;
-                    outlineCut.push_back(at);
-                    if (outlineCut.size()==8) break;
-                }
-                return false;
-            }
-            WalkPassageEvidence evidence;
-            if (const auto missing=CheckPassages(work,*projected,chain.Pieces(),previousWalk,cut,&evidence)) {
-                for (const auto at : cut)
-                    if (std::ranges::find(passageCutPoints,at)==passageCutPoints.end())
-                        passageCutPoints.push_back(at);
-                attachment=std::string(missing->reason)+" "+Coordinate(missing->first)+" to "+Coordinate(missing->last);
-                evidence.reason=attachment;
-                RecordPassageWitness(work,id_,witnessPhase,windowLabel,chain.Pieces(),evidence,projected->sweep);
-                PassageWitness witness;
-                witness.contour=id_; witness.phase=witnessPhase; witness.window=windowLabel;
-                witness.first=evidence.first; witness.last=evidence.last; witness.reason=evidence.reason;
-                witness.cut=cut;
-                witness.obstructions=ResolvePassageObstructions(work.domain,rules,chain.Pieces(),
-                    work.pieces,work.fixed.keyFrames,evidence);
-                IncludePassageWitness(windowWitnesses,std::move(witness));
-                return false;
-            }
-            return true;
-        };
-        EditableArc edit{{},nullptr,commit,{},window.straightEntry,window.straightExit,{},window.open};
-        edit.passageCut=&cut;
-        edit.outlineCut=&outlineCut;
-        if (!closing && closure) edit.returnTo=&*closure;
-        auto selection=SelectTiles(work,window.entry,window.exit,BoundaryStations(guide),window.incoming,window.closing,
-            window.history,closing ? std::span<const Point>(opening) : std::span<const Point>{},
-            window.wholeRing,edit,wave_,seed);
+        PavingWindowRequest request;
+        request.window=describe(start,next,arcGuide(start,next));
+        auto& guide=request.window.guide;
+        request.retained=currentRim((first.station+1)%count,guide.size());
+        request.closing=closing;
+        if (closing) request.opening=opening;
+        if (!closing && closure) request.closureSeat=closure->seat;
+        request.firstExitCell=first.exit.cell;
+        request.lastExitCell=last.exit.cell;
+        if (end-first.station>2)
+            request.interior=contour.Edges()[(first.station+(end-first.station)/2)%count].high;
+        request.witnessPhase="main";
+        request.windowLabel=Coordinate(request.window.entry.cell)+"->"+Coordinate(request.window.exit.cell);
+        auto outcome=SolvePavingWindow(work,request,seed);
+        auto& selection=outcome.selection;
         if (!selection.failure.empty()) {
-            const bool connected=!attachment.empty();
+            if (!PavingEnv("NG_WINDOW_LOG").empty())
+                fprintf(stderr,"ATTEMPT-FAIL serial=%zu contour=%zu entry=%d,%d exit=%d,%d guide=%zu what=%s\n",
+                    work.windowSerial,id_,request.window.entry.cell.x,request.window.entry.cell.y,
+                    request.window.exit.cell.x,request.window.exit.cell.y,guide.size(),
+                    EscapePavingField(outcome.attachment.empty() ? selection.failure : outcome.attachment).c_str());
+            const bool connected=!outcome.attachment.empty();
             ContourSolveFailure failure(id_,"contour "+std::to_string(id_)+" datum "+std::to_string(contour.low)
                 +(connected ? " has a connected chain from " : " has no native connection from ")
-                +Coordinate(first.exit.cell)+" to "+Coordinate(last.exit.cell)
-                +" ("+(connected ? attachment : selection.failure)+", "+std::to_string(guide.size())+" guide edges)",
-                first.exit.cell,last.exit.cell);
-            if (end-first.station>2)
-                failure.interior=contour.Edges()[(first.station+(end-first.station)/2)%count].high;
+                +Coordinate(request.firstExitCell)+" to "+Coordinate(request.lastExitCell)
+                +" ("+(connected ? outcome.attachment : selection.failure)+", "+std::to_string(guide.size())+" guide edges)",
+                request.firstExitCell,request.lastExitCell);
+            failure.interior=request.interior;
             failure.contacts=std::move(selection.blockers);
-            failure.passageCut=std::move(passageCutPoints);
+            failure.passageCut=std::move(outcome.passageCutPoints);
             failure.cutAtEntry=selection.cutAtEntry;
-            for (auto& witness : windowWitnesses) witness.atEntry=failure.cutAtEntry;
-            failure.passageWitnesses=std::move(windowWitnesses);
+            for (auto& witness : outcome.windowWitnesses) witness.atEntry=failure.cutAtEntry;
+            failure.passageWitnesses=std::move(outcome.windowWitnesses);
             failure.primary=failure.contacts.size();
             failure.contactEnd=next;
             return failure;
         }
         selected.push_back({start,next,result.size(),tail,head,history,opening.size(),
-            std::move(guide),std::move(*projected),std::move(previousWalk),selection.entry,selection.path.empty() ? selection.entry : selection.path.back().next,window.closing});
+            std::move(request.window.guide),std::move(*outcome.projected),std::move(outcome.previousWalk),
+            selection.entry,selection.path.empty() ? selection.entry : selection.path.back().next,request.window.closing});
         if (head.singleHeading || head.allOffsets) head.Append(selection.head);
         tail=selection.tail;
         auto entry=selection.entry;
@@ -4569,7 +5212,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     WalkConnectivity& walking,
     std::vector<LocalWindowExchange>& exchanges,std::ostream* timings,std::ostream* passageLog,int attempt,
     std::ostream* passageWitnessLog=nullptr,std::ostream* passageOwnerLog=nullptr,
-    std::ostream* originDiagLog=nullptr)
+    std::ostream* originDiagLog=nullptr,const std::filesystem::path& stages={})
 {
     std::vector<BoundaryPlacement> result;
     std::vector<std::size_t> owners(draft.keyFrames.size(),NoBoundaryPiece);
@@ -4620,6 +5263,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     ApproachOrder approaches(order.size());
     OrderJunctionApproaches(contours,draft.junctions,approaches);
     CurvePavingWork work{ground,rules,draft,owners,result,joinedWindows,projectedArcs,cornerMerges,{},connections};
+    if (!stages.empty()) work.frozenDir=stages/"frozen-window";
     std::vector<FixedPortSeats> fixedPortSeats;
     for (const auto id : order) if (!keys[id].empty()) {
         const TerrainCurve curve(id,contours[id],ProfileFor(contours[id]),styles[id],rules.WaterTile(),keys[id]);
@@ -5501,7 +6145,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
             surfaceLocks,joinedWindows,projectedArcs,cornerMerges,walking,exchanges,
             curveTimings.is_open() ? &curveTimings : nullptr,passageLog.is_open() ? &passageLog : nullptr,attempt,
             passageWitnessLog.is_open() ? &passageWitnessLog : nullptr,passageOwnerLog.is_open() ? &passageOwnerLog : nullptr,
-            originDiagStream.is_open() ? &originDiagStream : nullptr);
+            originDiagStream.is_open() ? &originDiagStream : nullptr,stages);
         saveExchanges();
         for (std::size_t i=0; i<ramps.size(); ++i) {
             const auto cut=cuts.At({FixtureId::Ramp,i}).cut;
