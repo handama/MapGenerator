@@ -269,7 +269,6 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     if (capped) *capped=false;
     struct Winding {
         std::string parity;
-        std::size_t vertex=0;
         auto operator<=>(const Winding&) const = default;
     };
     // Whether two actual edges can meet depends on the incoming
@@ -284,7 +283,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const Winding zero{std::string(marks,0)},goalWinding{std::string(marks,source && target && *source==*target)};
     const auto cross=[&](Winding value,RimEdge edge) {
         crossing(value.parity,edge);
-        if (cover) value.vertex=cover->Advance(value.vertex,edge);
+        // GuideCover's internal automaton state only certifies the full arc
+        // in cover->Matches. Including it in visited labels split one physical
+        // state into hundreds of history variants and burned the search cap.
         return value;
     };
     // A materialized arc can only follow actual native frames. A free
@@ -405,8 +406,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     struct Hash {
         std::size_t operator()(const State& s) const {
             const auto xy=VertexHash{}(s.point);
-            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<std::string>{}(s.winding.parity)
-                ^std::hash<std::size_t>{}(s.winding.vertex);
+            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<std::string>{}(s.winding.parity);
         }
     };
     // Immutable parent links: a cheaper label for an earlier state must
