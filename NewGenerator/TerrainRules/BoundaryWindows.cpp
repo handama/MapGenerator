@@ -177,56 +177,20 @@ static bool NativeBoundarySupports(const BoundaryProfile& profile,std::size_t co
     return profile.CoversEdge(coversRight,fixedLow || hasFace(low,left));
 }
 
-// A free guide names a path in the cut plane. The full reduced word
-// can grow without bound on a cyclic search graph. Complete the path
-// of the reference word to a finite cover instead: for each letter,
-// close every maximal run to a cycle and fix the unused vertices.
-// Inverse crossings always undo one another, including a detour that
-// leaves the reference path. Different words may still reach the same
-// vertex, so check the exact word of each prospective result.
+// A free guide names a path in the cut plane. Each prospective arc is
+// accepted only when its exact reduced crossing word equals the
+// reference word, including the hidden border transfers. Inverse
+// crossings always undo one another, including a detour that leaves
+// the reference path. A finite quotient would merge distinct words
+// such as AB and BA that the final comparison must keep apart.
 class GuideCover {
 public:
     GuideCover(std::span<const Point> marks,std::span<const RimEdge> guide) : cuts_(marks) {
         cuts_.Append(reference_,guide);
-        const auto step=[&](std::size_t a,int code,std::size_t b) {
-            steps_.emplace(std::pair{a,code},b);
-            steps_.emplace(std::pair{b,-code},a);
-        };
-        // An equally wound route can pass an extra cut before
-        // the guide and undo it only at the far end. Give even a
-        // letter absent from the guide a nontrivial transition.
-        auto path=reference_;
-        std::vector<bool> used(cuts_.Count());
-        for (int code : reference_) used[std::abs(code)-1]=true;
-        for (std::size_t i=0;i<used.size();++i) if (!used[i]) path.push_back(int(i+1));
-        // A run of m equal letters has signed prefixes -m through +m.
-        // Closing its permutation straight back to first conflates +1
-        // and -1 when m == 1. Complete the return through m distinct
-        // vertices so all those prefixes remain distinct on the cycle.
-        auto unused=path.size()+1;
-        for (std::size_t i=0;i<path.size();) {
-            const auto first=i;
-            const int code=path[i];
-            do {
-                step(i,code,i+1);
-                ++i;
-            } while (i<path.size() && path[i]==code);
-            auto at=i;
-            for (auto j=first;j<i;++j) {
-                step(at,code,unused);
-                at=unused++;
-            }
-            step(at,code,first);
-        }
     }
 
-    std::size_t Advance(std::size_t vertex,RimEdge edge) const {
-        cuts_.Cross(edge.Start(),edge.End(),[&](int code) {
-            const auto it=steps_.find({vertex,code});
-            if (it!=steps_.end()) vertex=it->second;
-        });
-        return vertex;
-    }
+    const FaceCuts& Cuts() const { return cuts_; }
+    std::size_t ReferenceSize() const { return reference_.size(); }
 
     bool Matches(std::span<const RimEdge> arc,const BorderSlides& slides) const {
         if (arc.empty()) return false;
@@ -253,7 +217,6 @@ public:
 private:
     FaceCuts cuts_;
     FaceCuts::Word reference_;
-    std::map<std::pair<std::size_t,int>,std::size_t> steps_;
 };
 
 // Shared directed guide traversal. A free edit can offer whole sets
@@ -264,11 +227,38 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     const Point* source=nullptr,const Point* target=nullptr,std::size_t marks=0,
     const std::set<Point>& movable={},std::span<const RimEdge> editable={},const BorderSlides* slides=nullptr,
     std::optional<std::size_t> maximumLength={},const GuideCover* cover=nullptr,bool* capped=nullptr,
-    std::size_t nodeLimit=1500000)
+    std::size_t nodeLimit=1500000,bool exactWord=false,bool* mismatch=nullptr,std::size_t* usedNodes=nullptr)
 {
     if (capped) *capped=false;
+    if (mismatch) *mismatch=false;
+    if (usedNodes) *usedNodes=0;
+    // Reduced ordered boundary-crossing words are interned: a word is
+    // a node in a persistent trie (parent + last letter), so appending a
+    // letter never copies the whole history. Two paths with the same
+    // physical vertex and parity may still allow different final
+    // GuideCover::Matches outcomes (AB vs BA), so the word identity is
+    // part of the visited state instead of a finite automaton quotient.
+    struct WordNode { std::uint32_t parent; int letter; };
+    std::vector<WordNode> words{{0,0}};
+    std::unordered_map<std::uint64_t,std::uint32_t> wordIds;
+    const auto pushWord=[&](std::uint32_t id,int code) -> std::uint32_t {
+        if (id && words[id].letter==-code) return words[id].parent;
+        const std::uint64_t key=(std::uint64_t(id)<<32)|static_cast<std::uint32_t>(code);
+        if (const auto it=wordIds.find(key); it!=wordIds.end()) return it->second;
+        const auto next=static_cast<std::uint32_t>(words.size());
+        words.push_back({id,code});
+        wordIds.emplace(key,next);
+        return next;
+    };
+    const auto wordLetters=[&](std::uint32_t id) {
+        std::vector<int> letters;
+        for (; id; id=words[id].parent) letters.push_back(words[id].letter);
+        std::ranges::reverse(letters);
+        return letters;
+    };
     struct Winding {
         std::string parity;
+        std::uint32_t word=0;
         auto operator<=>(const Winding&) const = default;
     };
     // Whether two actual edges can meet depends on the incoming
@@ -280,12 +270,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         int incoming=-1;
         auto operator<=>(const State&) const = default;
     };
-    const Winding zero{std::string(marks,0)},goalWinding{std::string(marks,source && target && *source==*target)};
+    const Winding zero{std::string(marks,0),0},goalWinding{std::string(marks,source && target && *source==*target),0};
     const auto cross=[&](Winding value,RimEdge edge) {
         crossing(value.parity,edge);
-        // GuideCover's internal automaton state only certifies the full arc
-        // in cover->Matches. Including it in visited labels split one physical
-        // state into hundreds of history variants and burned the search cap.
+        if (cover) cover->Cuts().Cross(edge.Start(),edge.End(),[&](int code) { value.word=pushWord(value.word,code); });
         return value;
     };
     // A materialized arc can only follow actual native frames. A free
@@ -401,19 +389,32 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     };
     using Node=std::tuple<Cost,Cost,State,int>;
     std::priority_queue<Node,std::vector<Node>,std::greater<>> pending;
-    // One record per directed state. Heap order still breaks ties on
-    // the full state, independently of hash buckets and insertion order.
+    // One record per directed state. The default key keeps the physical
+    // vertex, the incoming edge and the crossing parity. Ordered crossing
+    // relations (AB vs BA) can still change the final GuideCover::Matches
+    // outcome, so a bounded exact-word recheck keys the same map by the
+    // reduced word itself.
     struct Hash {
+        bool exactWord=false;
         std::size_t operator()(const State& s) const {
             const auto xy=VertexHash{}(s.point);
+            if (exactWord) return xy^(unsigned(s.incoming+1)*83492791u)
+                ^(std::size_t(s.winding.word)*2654435761u);
             return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<std::string>{}(s.winding.parity);
+        }
+    };
+    struct Equal {
+        bool exactWord=false;
+        bool operator()(const State& a,const State& b) const {
+            if (a.point!=b.point || a.incoming!=b.incoming) return false;
+            return exactWord ? a.winding.word==b.winding.word : a.winding.parity==b.winding.parity;
         }
     };
     // Immutable parent links: a cheaper label for an earlier state must
     // never rewrite the ancestry of paths that already branched from it.
     struct TraceNode { int parent; Point start,end; RimEdge edge; int depth=0; int ckpt=-1; };
     struct Label { Cost cost; int node; };
-    std::unordered_map<State,Label,Hash> labels;
+    std::unordered_map<State,Label,Hash,Equal> labels(0,Hash{exactWord},Equal{exactWord});
     std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};
     traceNodes.reserve(4096);
     const bool simple=cover && !editable.empty();
@@ -490,8 +491,23 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         }
         return bit;
     };
+    // The intact prefix already begins at the reference guide start. When
+    // that terminal slid along the border, the hidden transfer still
+    // belongs to the winding measured from the reference origin.
     const auto seed=[&](Point p,std::size_t loss) {
-        auto start=editable.empty() ? zero : prefix.at(p) ? parity[prefix.at(p)] : turn(p,0);
+        Winding start=zero;
+        if (!editable.empty()) {
+            if (const auto i=prefix.at(p)) {
+                start=parity[i];
+                const auto head=turn(editable.front().Start(),0);
+                if (head.word || head.parity!=zero.parity) {
+                    auto joined=head.word;
+                    for (const int code : wordLetters(start.word)) joined=pushWord(joined,code);
+                    start.word=joined;
+                    for (std::size_t k=0;k<start.parity.size();++k) start.parity[k]^=head.parity[k];
+                }
+            } else start=turn(p,0);
+        }
         const State initial{p,start};
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
@@ -515,8 +531,13 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         const auto it=suffix.find(p);
         if (it==suffix.end()) return false;
         const auto& end=parity[it->second];
-        if (it->second!=editable.size() || !slides) return mark==end;
-        return mark==turn(p,1);
+        if (it->second!=editable.size() || !slides) {
+            if (exactWord) return mark==end;
+            return mark.parity==end.parity;
+        }
+        const auto target=turn(p,1);
+        if (exactWord) return mark==target;
+        return mark.parity==target.parity;
     };
     // Labels on different sheets can project to the same physical
     // vertex. A winding detour that folds back onto its own prefix
@@ -592,7 +613,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 arc.insert(arc.begin(),head.begin(),head.end());
                 arc.insert(arc.end(),tail.begin(),tail.end());
             }
-            if (cover && !cover->Matches(arc,*slides)) continue;
+            if (cover && !cover->Matches(arc,*slides)) {
+                if (mismatch && !exactWord) *mismatch=true;
+                continue;
+            }
             result=std::move(arc);
             best=score;
             if (score==length) break;
@@ -642,13 +666,30 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     std::size_t diagLength=0;
     if (_dupenv_s(&diag,&diagLength,"NG_TRACE_DIAG")==0 && diag) {
         if (diag[0]=='1' && (nodeCapHit || traceNodes.size()>50000)) {
-            fprintf(stderr,"TRACEGUIDE-DIAG capHit=%d hasSolution=%d nodes=%zu labels=%zu pending=%zu expanded=%zu guide=%zu movable=%zu marks=%zu\n",
+            std::size_t maxWord=0,sumWord=0,overRef=0;
+            std::unordered_map<std::uint32_t,std::size_t> lengths{{0,0}};
+            const auto wordLength=[&](std::uint32_t id) {
+                std::vector<std::uint32_t> chain;
+                while (id && !lengths.contains(id)) { chain.push_back(id); id=words[id].parent; }
+                std::size_t n=lengths.at(id);
+                for (auto it=chain.rbegin(); it!=chain.rend(); ++it) lengths.emplace(*it,++n);
+                return n;
+            };
+            for (const auto& [state,label] : labels) {
+                const auto n=wordLength(state.winding.word);
+                maxWord=std::max(maxWord,n);
+                sumWord+=n;
+                if (n>2*(cover ? cover->ReferenceSize() : 0)) ++overRef;
+            }
+            fprintf(stderr,"TRACEGUIDE-DIAG capHit=%d hasSolution=%d nodes=%zu labels=%zu pending=%zu expanded=%zu guide=%zu movable=%zu marks=%zu ref=%zu maxWord=%zu avgWord=%.1f overRef=%zu\n",
                 (int)nodeCapHit,(int)!result.empty(),traceNodes.size(),labels.size(),pending.size(),validExpanded,
-                editable.size(),movable.size(),marks);
+                editable.size(),movable.size(),marks,cover ? cover->ReferenceSize() : 0,maxWord,
+                labels.empty() ? 0.0 : double(sumWord)/double(labels.size()),overRef);
         }
         free(diag);
     }
     if (capped) *capped=nodeCapHit;
+    if (usedNodes) *usedNodes=traceNodes.size();
     return result;
 }
 
@@ -793,10 +834,31 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     const bool freeGuide=!art && footprint.empty();
     std::optional<GuideCover> cover;
     if (anchored && freeGuide) cover.emplace(incident->witnesses,guide);
+    bool mismatch=false;
+    std::size_t used=0;
     auto arc=TraceGuide(entries,exits,accepts,preferred,follows,crossing,
         freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
         freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
-        cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,capped,nodeLimit);
+        cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,capped,nodeLimit,
+        false,&mismatch,&used);
+    // A parity-merged label can hide the only arrival whose ordered word
+    // matches the reference. When the fast search ran out of candidates
+    // after seeing such a mismatch, recheck the same window with the
+    // reduced word in the state. The recheck shares the node budget and
+    // is only affordable on small windows; large ones keep the fast
+    // result instead of turning into a capped search.
+    constexpr std::size_t exactRecheckBudget=100000;
+    if (arc.empty() && cover && mismatch && !(capped && *capped) && used<nodeLimit) {
+        const auto budget=std::min(exactRecheckBudget,nodeLimit-used);
+        bool recheckCapped=false;
+        std::size_t recheckUsed=0;
+        auto exact=TraceGuide(entries,exits,accepts,preferred,follows,crossing,
+            freeGuide ? nullptr : &departures,&start,&finish,marks,movable,
+            freeGuide && start!=finish ? guide : std::span<const RimEdge>{},
+            cover ? &incident->slides : nullptr,{},cover ? &*cover : nullptr,&recheckCapped,budget,
+            true,nullptr,&recheckUsed);
+        if (!exact.empty()) arc=std::move(exact);
+    }
     if (!arc.empty() && !aligned(arc)) return {};
     return arc;
 }

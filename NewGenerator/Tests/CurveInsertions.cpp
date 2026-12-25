@@ -1916,12 +1916,85 @@ void CheckTraceGuideLoops()
 }
 
 
+// Test-only reference: enumerate every simple path on the small two-hole
+// fixture and keep those whose ordered crossing word equals the guide.
+// The search must never lose the only legal path to a cheaper wrong-order
+// arrival, whichever rotation or direction the fixture takes.
+void CheckTraceWordReference()
+{
+    const MapDomain map(100,100);
+    int valid=0;
+    for (int turn=0;turn<4;++turn) for (bool reverse : {false,true}) {
+        const Section chart{turn};
+        const auto make=[&](std::string_view word) {
+            Point v{1,1};
+            std::vector<RimEdge> path;
+            for (auto c : word) {
+                const int direction=c-'0';
+                RimEdge e{v-RimEdge{{},direction}.Start(),direction};
+                v=e.End();
+                path.push_back({chart.At(e.high.x,e.high.y),(direction+turn)%4});
+            }
+            if (reverse) {
+                std::ranges::reverse(path);
+                for (auto& e : path) e=RimEdge{e.Low(),e.outward^2};
+            }
+            return path;
+        };
+        const auto ab=make("30011122303"),ba=make("10122333001");
+        const auto a=ba.front().Start(),b=ba.back().End();
+        const auto left=chart.At(1,0),right=chart.At(1,2);
+        const auto middleOnly=ba[6].Start();
+        const std::set<Point> moving{a,b,middleOnly};
+        const BorderSlides slides;
+        const GuideIncidence incidence{moving,slides,{right,left}};
+        std::map<Point,std::vector<RimEdge>> out;
+        for (const auto& e : ab) out[e.Start()].push_back(e);
+        for (const auto& e : ba) out[e.Start()].push_back(e);
+        const std::array marks{right,left};
+        FaceCuts cuts(marks);
+        FaceCuts::Word reference;
+        cuts.Append(reference,ba);
+        std::vector<std::vector<RimEdge>> legal;
+        std::vector<RimEdge> path;
+        std::set<Point> seen{a};
+        std::function<void(Point)> dfs=[&](Point at) {
+            if (at==b) {
+                FaceCuts::Word word;
+                cuts.Append(word,path);
+                if (word==reference) legal.push_back(path);
+                return;
+            }
+            if (path.size()>=24) return;
+            const auto it=out.find(at);
+            if (it==out.end()) return;
+            for (const auto& e : it->second) {
+                if (!seen.insert(e.End()).second) continue;
+                path.push_back(e);
+                dfs(e.End());
+                path.pop_back();
+                seen.erase(e.End());
+            }
+        };
+        dfs(a);
+        Check(!legal.empty(),"brute force found no legal path");
+        const auto available=[&](RimEdge e) {
+            return std::ranges::find(ab,e)!=ab.end() || std::ranges::find(ba,e)!=ba.end();
+        };
+        const auto result=TraceNativeArc(map,ba,ba,{},available,{},&incidence);
+        Check(std::ranges::find(legal,result)!=legal.end(),"search lost the legal ordered word");
+        ++valid;
+    }
+    std::cout<<"PASS "<<valid<<" two-hole ordered-word reference enumerations"<<std::endl;
+}
+
 int main()
 try {
     CheckPassages();
     CheckBendRate();
     CheckContactOrder();
     CheckOrderedReturns();
+    CheckTraceWordReference();
     CheckTraceGuideLoops();
     for (int turn=0;turn<4;++turn) for (bool island : {false,true}) for (bool mirror : {false,true})
         FoldedArm(turn,island,mirror);
