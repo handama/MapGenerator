@@ -511,7 +511,7 @@ struct CurveInsertion {
 // independent ConnectCut edits. Returns false and sets invalid when a
 // basic cut/replacement contract fails.
 bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contours,
-    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid);
+    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid,int* reason=nullptr);
 
 // A through fixture keeps its original cut and its physical stamp together.
 struct FixedBoundaryPiece {

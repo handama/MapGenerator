@@ -3159,10 +3159,11 @@ bool BindEditedInsertions(std::size_t original,std::span<const Contour> contours
     return true;
 }
 bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contours,
-    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid)
+    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid,int* reason)
 {
     invalid=false;
     bool coupled=false;
+    if (reason) *reason=0;
     const auto at=[&](Point p) {
         return BoundarySurfaceCell{ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0};
     };
@@ -3177,9 +3178,14 @@ bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contour
             || (!rim.closed && c.cut.last>=count)) { invalid=true; return false; }
         if (insert.replacement.empty()) continue;
         for (int i : {c.cut.first,c.cut.last+1})
-            coupled|=!anchors.emplace(c.contour,rim.closed ? i%count : i).second;
-        if (PortAtEdge(insert.replacement.front(),true)!=c.ports[0] || PortAtEdge(insert.replacement.back(),false)!=c.ports[1])
+            if (!anchors.emplace(c.contour,rim.closed ? i%count : i).second) {
+                coupled=true;
+                if (reason) *reason|=1;
+            }
+        if (PortAtEdge(insert.replacement.front(),true)!=c.ports[0] || PortAtEdge(insert.replacement.back(),false)!=c.ports[1]) {
+            if (reason) *reason|=2;
             return coupled;
+        }
         const auto offset=insert.replacement.front().high-source[c.cut.first].high;
         bool translation=inserts.size()==1 && c.Through() && offset!=Point{} &&
             int(insert.replacement.size())==c.cut.last-c.cut.first+1;
@@ -3192,12 +3198,19 @@ bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contour
             if (!edge.InMap(ground)) { invalid=true; return false; }
             const auto& profile=ProfileFor(rim);
             const auto high=profile.SurfaceLayer(rim,at(edge.high)),low=profile.SurfaceLayer(rim,at(edge.Low()));
-            coupled|=translation ? high<0 || low<0 :
+            const bool mismatch=translation ? high<0 || low<0 :
                 high!=BoundaryProfile::RightLayer || low!=BoundaryProfile::LeftLayer;
+            if (mismatch) {
+                coupled=true;
+                if (reason) *reason|=4;
+            }
         }
         for (int side : {0,1}) for (auto p : insert.sides[side].support) {
             if (!ground.Contains(p)) { invalid=true; return false; }
-            coupled|=ProfileFor(rim).SurfaceLayer(rim,at(p))!=side;
+            if (ProfileFor(rim).SurfaceLayer(rim,at(p))!=side) {
+                coupled=true;
+                if (reason) *reason|=8;
+            }
         }
         const auto first=source[c.cut.first].high-c.ports[0].cell;
         const auto last=source[c.cut.last%count].high-c.ports[1].cell;
@@ -3205,7 +3218,10 @@ bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contour
             const auto along=GridStep(port.facing);
             return delta.x*along.x+delta.y*along.y<0;
         };
-        coupled|=first!=last && inward(first,c.ports[0]) && inward(last,c.ports[1]);
+        if (first!=last && inward(first,c.ports[0]) && inward(last,c.ports[1])) {
+            coupled=true;
+            if (reason) *reason|=16;
+        }
     }
     return coupled;
 }

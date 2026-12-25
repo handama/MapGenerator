@@ -219,6 +219,108 @@ void TestPredictRampsOrder()
     (void)full;
 }
 
+void TestInsertionCoupledGuard()
+{
+    auto buildGround=[&](bool flip) {
+        HeightField ground(80,80,0);
+        std::vector<RimEdge> ring;
+        for (int x=70;x<90;++x) ring.push_back(EdgeBetween({x,70},{x+1,70}));
+        for (int y=70;y<90;++y) ring.push_back(EdgeBetween({90,y},{90,y+1}));
+        for (int x=90;x>70;--x) ring.push_back(EdgeBetween({x,90},{x-1,90}));
+        for (int y=90;y>70;--y) ring.push_back(EdgeBetween({70,y},{70,y-1}));
+        if (flip) {
+            std::vector<RimEdge> reversed;
+            for (auto it=ring.rbegin();it!=ring.rend();++it)
+                reversed.push_back(EdgeBetween(it->End(),it->Start()));
+            ring=reversed;
+        }
+        std::vector<RegionGuide> regions(2);
+        regions[1].parent=0;
+        regions[1].heightDifference=4;
+        regions[1].rims.push_back(Contour(0,true,ring));
+        auto guides=DescribeRegionLevels(regions,ground);
+        return std::pair{std::move(ground),std::move(guides)};
+    };
+    auto [ground,guides]=buildGround(false);
+    if (guides.empty() || ground.Level(guides[0].Edges()[0].high)!=4) {
+        auto other=buildGround(true);
+        ground=std::move(other.first);
+        guides=std::move(other.second);
+    }
+        Check(guides.size()==1 && guides[0].closed,"ring guide created");
+    const auto& es=guides[0].Edges();
+    int f=-1;
+    for (int i=0;i+2<int(es.size());++i) {
+        bool ok=es[i].outward==es[i+2].outward;
+        for (int k=0;k<3 && ok;++k)
+            ok=ground.Level(es[i+k].high)==4 && ground.Level(es[i+k].Low())==0;
+        if (ok) { f=i; break; }
+    }
+    Check(f>=0,"found matching cliff ring edges");
+    const std::vector<Contour> curves{guides[0]};
+    auto makeInsert=[&](int first,int last,int repFirst,int repLen,std::array<CliffPort,2> ports) {
+        CurveInsertion ins;
+        ins.connection.contour=0;
+        ins.connection.datum=0;
+        ins.connection.cut={first,last};
+        ins.connection.ports=ports;
+        ins.connection.approach=CliffPortApproach;
+        ins.connection.end=CurveConnection::End::Through;
+        for (int k=0;k<repLen;++k) ins.replacement.push_back(es[repFirst+k]);
+        return ins;
+    };
+    const std::array<CliffPort,2> ports{PortAtEdge(es[f],true),PortAtEdge(es[f+2],false)};
+    const auto clean=makeInsert(f,f+2,f,3,ports);
+    {
+        bool invalid=false;
+        int reason=0;
+        const bool coupled=InsertionCoupled(ground,curves,std::span<const CurveInsertion>(&clean,1),nullptr,invalid,&reason);
+        Check(!invalid && !coupled && reason==0,"independent matching cut is not coupled");
+    }
+    {
+        const auto second=makeInsert(f+3,f+5,f+3,3,{PortAtEdge(es[f+3],true),PortAtEdge(es[f+5],false)});
+        const std::array<CurveInsertion,2> both{clean,second};
+        bool invalid=false;
+        int reason=0;
+        const bool coupled=InsertionCoupled(ground,curves,both,nullptr,invalid,&reason);
+        Check(!invalid && coupled && (reason&1),"shared cut boundary vertex is coupled");
+    }
+    {
+        // Replacement edges on the low side with a mismatched length: layer mismatch.
+        std::vector<RimEdge> lowRep{EdgeBetween({72,60},{73,60}),EdgeBetween({73,60},{74,60})};
+        const auto bad=makeInsert(f,f+2,0,0,{PortAtEdge(lowRep.front(),true),PortAtEdge(lowRep.back(),false)});
+        auto badInsert=bad;
+        badInsert.replacement=lowRep;
+        bool invalid=false;
+        int reason=0;
+        const bool coupled=InsertionCoupled(ground,curves,std::span<const CurveInsertion>(&badInsert,1),nullptr,invalid,&reason);
+        Check(!invalid && coupled && (reason&4),"layer mismatch is coupled");
+    }
+    {
+        auto bad=clean;
+        bad.sides[BoundaryProfile::LeftLayer].support.push_back({80,80});
+        bool invalid=false;
+        int reason=0;
+        const bool coupled=InsertionCoupled(ground,curves,std::span<const CurveInsertion>(&bad,1),nullptr,invalid,&reason);
+        Check(!invalid && coupled && (reason&8),"support layer mismatch is coupled");
+    }
+    {
+        // PredictRamps with a bound approach edge: missing edge must stay Undetermined.
+        MapSymmetry rot;
+        rot.transform=MapSymmetry::Transform::Rotate;
+        rot.order=4; rot.center={50,50}; rot.sum=100;
+        rot.approaches.push_back({0,{80,80},0,0});
+        PlannedRamp r{};
+        r.contour=0; r.first=f; r.last=f+2; r.datum=0; r.outward=es[f].outward;
+        std::vector<PlannedRamp> ramps(4,r);
+        for (int k=0;k<4;++k) { ramps[k].first=f+k*4; ramps[k].last=ramps[k].first+2; }
+        const std::array<int,1> fronts{-1};
+        const auto prediction=PassageOrder::PredictRamps(rot,curves,fronts,ramps);
+        Check(prediction.feasibility==OrderFeasibility::Undetermined,
+            "missing approach edge stays undetermined");
+    }
+}
+
 void TestFitAccessPairingRules()
 {
     // Negative floorDiv, gcd normalisation and 3x3 bucket coverage vs linear scan.
@@ -347,6 +449,7 @@ int main()
     try {
         TestMeasureArcDifferential();
         TestPredictRampsOrder();
+        TestInsertionCoupledGuard();
         TestFitAccessPairingRules();
         TestTraceGuideAncestorCheckpoints();
         std::cout<<"PerfOptimizationContracts OK\n";
