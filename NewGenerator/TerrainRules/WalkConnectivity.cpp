@@ -1229,6 +1229,92 @@ void WalkConnectivity::Undo(const Changes& previous)
     Apply(previous,nullptr,nullptr);
 }
 
+std::vector<WalkConnectivity::StateRow> WalkConnectivity::Inspect()
+{
+    std::vector<StateRow> rows;
+    if (!graph_ || !regions_) return rows;
+    auto& graph=*graph_;
+    regions_->Refresh(graph);
+    for (std::size_t i=0; i<fixed_.walkLandings.size(); ++i) {
+        const auto& [at,level,destination]=fixed_.walkLandings[i];
+        const bool ok=graph.Level(graph.Index(at))==level && (!destination || regions_->Connected(at,*destination));
+        rows.push_back({"landing",i,at,destination.value_or(at),ok,ok ? std::string_view{} : "blocked landing"});
+    }
+    if (!passages_.empty()) {
+        const auto live=regions_->DominantComponents();
+        const auto apronOnly=[&](Point seed,int level) {
+            const int extent=graph.Domain().Extent();
+            std::vector<int> queue{graph.Index(seed)};
+            std::set<int> seen{queue.front()};
+            bool shadow=false;
+            for (std::size_t head=0;head<queue.size();++head) {
+                const int i=queue[head];
+                const Point p{i%extent,i/extent};
+                if (graph.Level(i)!=level || !Raw(p).clear) return false;
+                bool under=false;
+                for (int y=0;y<=BackProbe.y;++y) for (int x=0;x<=BackProbe.x;++x) {
+                    const auto rock=p+Point{x,y};
+                    if (!graph.Domain().Contains(rock) || Raw(rock).rock<level+CliffOcclusionRise) continue;
+                    under=true;
+                    const auto back=rock-BackProbe;
+                    if (graph.Domain().Contains(back) && Raw(back).walk==level && Raw(back).clear &&
+                        graph.Level(graph.Index(back))==MapDomain::Outside) shadow=true;
+                }
+                if (!under) return false;
+                graph.VisitOpenSteps(i,[&](LocalWalkGraph::Step step) {
+                    if (seen.insert(step.peer).second) queue.push_back(step.peer);
+                    return false;
+                });
+            }
+            return shadow;
+        };
+        const auto detached=[&](std::size_t i) -> std::optional<Point> {
+            if (!live[i].split) return {};
+            const auto& origin=origins_[i];
+            if (origin.floor!=MapDomain::Outside)
+                for (auto p : live[i].otherMajor)
+                    if (!apronOnly(p,origin.floor)) return p;
+            for (auto p : origin.deepest)
+                if (graph.Level(graph.Index(p))==origin.floor && !regions_->Connected(p,live[i].witness)
+                    && !apronOnly(p,origin.floor))
+                    return p;
+            return {};
+        };
+        for (std::size_t k=0; k<passages_.size(); ++k) {
+            const auto [first,last]=passages_[k];
+            const auto& a=live[first];
+            const auto& b=live[last];
+            auto from=a.size ? a.witness : origins_[first].center;
+            auto to=b.size ? b.witness : origins_[last].center;
+            bool ok=a.size && b.size && a.component==b.component;
+            if (ok) {
+                if (auto p=detached(first)) { ok=false; from=*p; }
+                else if (auto q=detached(last)) { ok=false; to=*q; }
+            }
+            rows.push_back({"passage",k,from,to,ok,ok ? std::string_view{} : "separated playable banks"});
+        }
+    }
+    const int extent=graph.Domain().Extent();
+    for (std::size_t i=0; i<circuits_.size(); ++i) if (circuits_[i].dirty) {
+        std::vector<int> replacement;
+        const bool ok=graph.TerraceCircuit(circuits_[i].level,replacement);
+        const int a=circuits_[i].members.front(), b=circuits_[i].members[circuits_[i].members.size()/2];
+        rows.push_back({"circuit",i,{a%extent,a/extent},{b%extent,b/extent},ok,
+            ok ? std::string_view{} : "lost terrace circuit"});
+    }
+    for (std::size_t i=0; i<transfers_.size(); ++i) if (transfers_[i].dirty) {
+        const bool ok=transfers_[i].Length(graph,{},&transfers_[i].certificate)>=0;
+        rows.push_back({"transfer",i,transfers_[i].first,transfers_[i].last,ok,
+            ok ? std::string_view{} : "lost direct transfer"});
+    }
+    for (std::size_t i=0; i<bridgeRoutes_.size(); ++i) {
+        const bool ok=bridgeRoutes_[i].Issue(graph).empty();
+        rows.push_back({"bridge",i,bridgeRoutes_[i].FirstLanding(),bridgeRoutes_[i].LastLanding(),ok,
+            ok ? std::string_view{} : "bridge route blocked"});
+    }
+    return rows;
+}
+
 void WalkConnectivity::Report(std::ostream& output) const
 {
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';

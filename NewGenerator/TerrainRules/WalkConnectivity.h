@@ -273,6 +273,18 @@ public:
         std::vector<Point>* cut=nullptr,WalkPassageEvidence* evidence=nullptr);
     void Undo(const Changes& previous);
     void Report(std::ostream& output) const;
+    // Read-only state check of every necessary passage, landing, terrace
+    // circuit, direct transfer and bridge route. Unlike Accept it applies no
+    // proposal and records no rejection counters; callers use it to describe
+    // the committed state at a transaction checkpoint.
+    struct StateRow {
+        std::string_view kind;
+        std::size_t id=0;
+        Point first{}, last{};
+        bool reachable=true;
+        std::string_view reason;
+    };
+    std::vector<StateRow> Inspect();
     std::vector<ShelfTransfer> Transfers() const { return {transfers_.begin(),transfers_.end()}; }
 
 private:

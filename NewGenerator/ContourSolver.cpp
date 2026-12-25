@@ -860,6 +860,8 @@ struct CurvePavingWork {
     // exact call; the directory is empty unless the run records stages.
     std::filesystem::path frozenDir;
     std::size_t windowSerial=0;
+    std::filesystem::path stagesDir;
+    std::size_t transactionSerial=0;
 
     void Trace(std::size_t id,std::string_view event,CliffPort port,Point origin,std::size_t shape,
         std::string_view reason,std::optional<Point> blocked,std::size_t first,std::size_t past) const {
@@ -4628,6 +4630,129 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         const auto& moveJoint) -> std::optional<std::size_t> {
         if (obstruction.contacts.empty() && obstruction.passageCut.empty()
             && obstruction.passageWitnesses.empty()) return {};
+        static const bool txnDiag=!PavingEnv("NG_TXN_DIAG").empty();
+        const auto txnOn=[&] { return txnDiag && !work.stagesDir.empty(); };
+        const std::size_t txnId=++work.transactionSerial;
+        const std::size_t txnWindow=work.windowSerial;
+        std::set<std::string> txnDone;
+        std::vector<Point> txnBlocking;
+        const auto txnAppend=[&](const char* file,const char* header,const std::string& row) {
+            if (!txnOn()) return;
+            const auto path=work.stagesDir/file;
+            const bool fresh=!std::filesystem::exists(path);
+            std::ofstream out(path,std::ios::app);
+            if (fresh) out<<header<<'\n';
+            out<<row<<'\n';
+        };
+        const auto txnRecord=[&](const char* phase,const std::string& candidate,
+            const std::vector<std::size_t>& removed,const std::vector<std::size_t>& restored,const std::string& note) {
+            if (!txnOn()) return;
+            txnDone.insert(phase);
+            const auto digest=PavingStateDigest(work);
+            std::string firstFailure, reason;
+            bool allReachable=true;
+            if (work.walking) {
+                const auto rows=work.walking->Inspect();
+                for (const auto& row : rows) {
+                    txnAppend("paving-transaction-passages.tsv",
+                        "transaction_id\tphase\tkind\tpassage_id\tfirst_x\tfirst_y\tlast_x\tlast_y\treachable\treason",
+                        std::to_string(txnId)+'\t'+phase+'\t'+std::string(row.kind)+'\t'+std::to_string(row.id)+'\t'
+                        +std::to_string(row.first.x)+'\t'+std::to_string(row.first.y)+'\t'
+                        +std::to_string(row.last.x)+'\t'+std::to_string(row.last.y)+'\t'
+                        +(row.reachable ? "1" : "0")+'\t'+std::string(row.reason));
+                    if (!row.reachable && allReachable) {
+                        allReachable=false;
+                        firstFailure=std::string(row.kind)+":"+std::to_string(row.id);
+                        reason=std::string(row.reason);
+                    }
+                }
+            }
+            if (std::string_view(phase)=="W1") {
+                // The failed candidate was already rolled back before the
+                // transaction started; its rejection witnesses are the only
+                // record of the temporarily applied state.
+                for (std::size_t index=0; index<obstruction.passageWitnesses.size(); ++index) {
+                    const auto& witness=obstruction.passageWitnesses[index];
+                    txnAppend("paving-transaction-passages.tsv",
+                        "transaction_id\tphase\tkind\tpassage_id\tfirst_x\tfirst_y\tlast_x\tlast_y\treachable\treason",
+                        std::to_string(txnId)+'\t'+phase+"\twitness\t"+std::to_string(index)+'\t'
+                        +std::to_string(witness.first.x)+'\t'+std::to_string(witness.first.y)+'\t'
+                        +std::to_string(witness.last.x)+'\t'+std::to_string(witness.last.y)+"\t0\t"+witness.reason);
+                    if (allReachable) {
+                        allReachable=false;
+                        firstFailure="witness:"+std::to_string(index);
+                        reason=witness.reason;
+                    }
+                }
+            }
+            std::string owners;
+            for (const auto p : txnBlocking) {
+                if (!work.domain.Contains(p)) continue;
+                const auto owner=work.owners[work.domain.Index(p)];
+                if (!owners.empty()) owners+=' ';
+                if (owner==NoBoundaryPiece) owners+='-';
+                else owners+=std::to_string(owner)+':'+std::to_string(work.pieces[owner].contour);
+            }
+            const auto joinIds=[](const std::vector<std::size_t>& ids) {
+                std::string text;
+                for (const auto id : ids) { if (!text.empty()) text+=','; text+=std::to_string(id); }
+                return text;
+            };
+            const auto& first=gates[start].exit.cell;
+            const auto& last=gates[next%gates.size()].exit.cell;
+            txnAppend("paving-transaction.tsv",
+                "transaction_id\tparent_transaction_id\twindow_id\tphase\tcontour\tentry_x\tentry_y\texit_x\texit_y\tcandidate_hash\tremoved_piece_ids\trestored_piece_ids\tstate_hash\treachable\tfirst_failure\treason\tblocking_cells\tblocking_owners\tnote",
+                std::to_string(txnId)+"\t0\t"+std::to_string(txnWindow)+'\t'+phase+'\t'+std::to_string(id_)+'\t'
+                +std::to_string(first.x)+'\t'+std::to_string(first.y)+'\t'
+                +std::to_string(last.x)+'\t'+std::to_string(last.y)+'\t'
+                +candidate+'\t'+joinIds(removed)+'\t'+joinIds(restored)+'\t'+digest+'\t'
+                +(allReachable ? "1" : "0")+'\t'+firstFailure+'\t'+reason+'\t'+std::to_string(txnBlocking.size())+'\t'+owners+'\t'+note);
+        };
+        const auto txnCell=[&](const char* phase,Point at,std::size_t piece,const std::string& note) {
+            if (!txnOn()) return;
+            const bool inside=work.domain.Contains(at);
+            const auto owner=inside ? work.owners[work.domain.Index(at)] : NoBoundaryPiece;
+            const bool referenced=piece!=NoBoundaryPiece && piece<work.pieces.size();
+            txnAppend("paving-transaction-cells.tsv",
+                "transaction_id\tphase\tx\ty\tcell_owner_piece\tcell_owner_contour\treferenced_piece\treferenced_contour\tinside\tnote",
+                std::to_string(txnId)+'\t'+phase+'\t'+std::to_string(at.x)+'\t'+std::to_string(at.y)+'\t'
+                +std::to_string(owner==NoBoundaryPiece ? std::size_t(-1) : owner)+'\t'
+                +std::to_string(owner==NoBoundaryPiece ? std::size_t(-1) : work.pieces[owner].contour)+'\t'
+                +std::to_string(piece)+'\t'
+                +(referenced ? std::to_string(work.pieces[piece].contour) : std::string("-"))+'\t'
+                +(inside ? "1" : "0")+'\t'+note);
+        };
+        const auto txnNotReached=[&](std::initializer_list<const char*> phases) {
+            for (const char* phase : phases)
+                if (!txnDone.contains(phase)) txnRecord(phase,"",{},{},"not-reached");
+        };
+        txnRecord("W0","",{},{ },"committed state");
+        const auto addBlocking=[&](Point at) {
+            if (std::ranges::find(txnBlocking,at)==txnBlocking.end()) txnBlocking.push_back(at);
+        };
+        for (const auto& contact : obstruction.contacts) addBlocking(contact.cell);
+        for (const auto p : obstruction.passageCut) addBlocking(p);
+        for (const auto& witness : obstruction.passageWitnesses) {
+            for (const auto p : witness.cut) addBlocking(p);
+            for (const auto& item : witness.obstructions) {
+                addBlocking(item.cell);
+                for (const auto& owner : item.pavedOwners) addBlocking(owner.frameCell);
+            }
+        }
+        txnRecord("W1","window-"+std::to_string(txnWindow),{},{ },"failed candidate applied");
+        std::set<std::pair<Point,std::string>> txnCellsSeen;
+        const auto txnCellOnce=[&](const char* phase,Point at,std::size_t piece,const std::string& note) {
+            if (!txnCellsSeen.emplace(at,note).second) return;
+            txnCell(phase,at,piece,note);
+        };
+        for (const auto& contact : obstruction.contacts) txnCellOnce("W1",contact.cell,contact.piece,"contact");
+        for (const auto& witness : obstruction.passageWitnesses) {
+            for (const auto p : witness.cut) txnCellOnce("W1",p,NoBoundaryPiece,"witness-cut");
+            for (const auto& item : witness.obstructions) {
+                txnCellOnce("W1",item.cell,NoBoundaryPiece,"witness-obstruction");
+                for (const auto& owner : item.pavedOwners) txnCellOnce("W1",owner.frameCell,NoBoundaryPiece,"paved-owner");
+            }
+        }
         std::vector<ObstructingSegment> runs;
         std::size_t offset=0;
         for (auto& run : work.pavedRuns) {
@@ -4706,6 +4831,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         NativeExchange chain(work);
         chain.locked.insert(id_);
         const auto cancel=[&](PendingWithdrawal& part,std::string reason) -> std::optional<std::size_t> {
+            txnNotReached({"W2","W3","W4"});
             chain.Record(part,std::move(reason));
             activeRuns.clear();
             for (auto& [owner,rim] : chain.previous) work.contours[owner].edges_=std::move(rim);
@@ -4842,9 +4968,25 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
 
         const auto requested=describe(start,next,std::move(source));
         if (!request(*neighbor,*this,requested,nullptr)) return {};
+        {
+            std::vector<std::size_t> removed;
+            for (const auto& part : chain.requests)
+                for (auto p=part.releasedFirst; p<part.releasedPast; ++p) removed.push_back(p);
+            const auto blocked=txnBlocking;
+            txnRecord("W2","",removed,{},"responsible arcs withdrawn");
+            for (const auto piece : removed)
+                if (piece<work.pieces.size()) txnCell("W2",work.pieces[piece].origin,piece,"withdrawn-piece");
+            for (const auto p : blocked) txnCell("W2",p,NoBoundaryPiece,"blocking-cell-after-withdraw");
+        }
         const auto failure=attempt(start,next);
         const auto joined=failure ? moveJoint(start,next,failedEnd+nearbyJoints) : std::optional{next};
         if (!joined) return cancel(chain.requests.front(),failure->what());
+        {
+            txnRecord("W3","window-"+std::to_string(work.windowSerial),{},{ },"main candidate applied");
+            const auto firstPiece=selected.back().firstPiece;
+            for (auto piece=firstPiece; piece<result.size(); ++piece)
+                txnCell("W3",result[piece].origin,piece,"applied-piece");
+        }
         const auto primaryEnd=result.size();
         const auto& previousWalk=selected.back().previousWalk;
         chain.undo.insert(previousWalk.begin(),previousWalk.end());
@@ -4969,6 +5111,12 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         chain.Committed();
         committedArcs=selected.size();
         hasExchange=true;
+        {
+            std::vector<std::size_t> restored;
+            for (const auto& part : chain.requests)
+                for (const auto& piece : part.repair->pieces) restored.push_back(static_cast<std::size_t>(&piece-&part.repair->pieces.front()));
+            txnRecord("W4","",{},restored,"combined state restored");
+        }
         return joined;
     };
     const auto paveArcs=[&] {
@@ -5263,7 +5411,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     ApproachOrder approaches(order.size());
     OrderJunctionApproaches(contours,draft.junctions,approaches);
     CurvePavingWork work{ground,rules,draft,owners,result,joinedWindows,projectedArcs,cornerMerges,{},connections};
-    if (!stages.empty()) work.frozenDir=stages/"frozen-window";
+    if (!stages.empty()) { work.frozenDir=stages/"frozen-window"; work.stagesDir=stages; }
     std::vector<FixedPortSeats> fixedPortSeats;
     for (const auto id : order) if (!keys[id].empty()) {
         const TerrainCurve curve(id,contours[id],ProfileFor(contours[id]),styles[id],rules.WaterTile(),keys[id]);
