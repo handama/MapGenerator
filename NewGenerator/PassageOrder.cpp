@@ -71,6 +71,50 @@ bool Ordered(bool reflect,std::span<const Contour> curves,std::span<const Passag
 }
 }
 
+OrderPrediction PassageOrder::CheckPortsOrder(bool reflect,std::span<const Contour> curves,
+    std::span<const PassagePort> ports)
+{
+    const auto count=ports.size();
+    if (!count) return {};
+    std::vector<std::size_t> order(count);
+    std::iota(order.begin(),order.end(),0);
+    std::ranges::sort(order,{},[&](auto i){return std::pair{ports[i].contour,ports[i].first};});
+    const auto image=[&](std::size_t i)->const PassagePort& {return ports[ports[order[i]].next];};
+    for (std::size_t begin=0;begin<count;) {
+        auto end=begin+1;
+        const auto id=ports[order[begin]].contour;
+        if (id>=curves.size()) return {};
+        while (end<count && ports[order[end]].contour==id) ++end;
+        int wraps=0;
+        for (auto i=begin;i<end;++i) {
+            if (ports[order[i]].next>=count || ports[order[begin]].next>=count) return {};
+            const auto& a=image(i);
+            if (a.contour!=image(begin).contour)
+                return {OrderFeasibility::Impossible,OrderConflict::ImageContourMismatch};
+            if (i+1==end && (!curves[id].closed || end==begin+1)) break;
+            const auto& b=image(i+1==end ? begin : i+1);
+            if (a.first==b.first) return {}; // subset monotonicity does not cover equality
+            if (reflect ? a.first<b.first : a.first>b.first) ++wraps;
+        }
+        if (wraps>int(curves[id].closed)) {
+            const OrderConflict why=curves[id].closed ? OrderConflict::ExcessWraps : OrderConflict::OpenOrderInversion;
+            return {OrderFeasibility::Impossible,why};
+        }
+        begin=end;
+    }
+    return {};
+}
+
+OrderPrediction PassageOrder::PredictRamps(const MapSymmetry& action,std::span<const Contour> curves,
+    std::span<const int> fronts,std::span<const PlannedRamp> ramps)
+{
+    if (!action.Enabled() || ramps.empty()) return {};
+    std::vector<PassagePort> ports;
+    if (!AppendRamps(action,fronts,ramps,ports)) return {};
+    if (!AppendApproaches(action,curves,ports)) return {};
+    return CheckPortsOrder(action.Reflection(),curves,ports);
+}
+
 bool PassageOrder::Contacts(const MapSymmetry& action,std::span<const Contour> rims,
     std::span<const PassagePort> ports)
 {

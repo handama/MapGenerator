@@ -2866,56 +2866,25 @@ bool SeatIntersections(HeightField& ground,std::vector<Contour>& contours,std::s
     };
     struct Contact { ArcAnchor arm; Point inward; const CurveConnection* source; };
     std::map<Point,Contact> contacts;
-    std::set<std::pair<std::size_t,int>> anchors;
     CurveFootprints faces;
-    for (const auto& insert : inserts) {
-        const auto& c=insert.connection;
-        if (c.contour>=contours.size()) return false;
-        const auto& rim=contours[c.contour];
-        const auto& source=rim.Edges();
-        const int count=static_cast<int>(source.size());
-        if (!count || c.cut.first<0 || c.cut.first>=count || c.cut.last<c.cut.first || c.cut.last-c.cut.first>=count
-            || (!rim.closed && c.cut.last>=count)) return report.Reject("out of bounds cut",c.ports[0].cell);
-        if (insert.replacement.empty()) continue;
-        // Two cuts sharing a source vertex leave no ordinary arm to
-        // reconnect independently. Move their two interfaces together.
-        for (int i : {c.cut.first,c.cut.last+1})
-            coupled|=!anchors.emplace(c.contour,rim.closed ? i%count : i).second;
-        if (PortAtEdge(insert.replacement.front(),true)!=c.ports[0] || PortAtEdge(insert.replacement.back(),false)!=c.ports[1])
-            return false;
-        // Translating one existing cut over its own two faces needs only
-        // the projected port window. A side change alone does not imply
-        // a second moving interface.
-        const auto offset=insert.replacement.front().high-source[c.cut.first].high;
-        bool translation=inserts.size()==1 && c.Through() && offset!=Point{} &&
-            int(insert.replacement.size())==c.cut.last-c.cut.first+1;
-        for (int i=c.cut.first; translation && i<=c.cut.last; ++i) {
-            auto edge=source[i%count];
-            edge.high=edge.high+offset;
-            translation=edge==insert.replacement[i-c.cut.first];
+    bool invalid=false;
+    coupled=InsertionCoupled(ground,contours,inserts,wet,invalid);
+    if (invalid) {
+        for (const auto& insert : inserts) {
+            const auto& c=insert.connection;
+            if (c.contour>=contours.size()) return false;
+            const auto& rim=contours[c.contour];
+            const auto& source=rim.Edges();
+            const int count=static_cast<int>(source.size());
+            if (!count || c.cut.first<0 || c.cut.first>=count || c.cut.last<c.cut.first || c.cut.last-c.cut.first>=count
+                || (!rim.closed && c.cut.last>=count)) return report.Reject("out of bounds cut",c.ports[0].cell);
+            if (insert.replacement.empty()) continue;
+            for (const auto& edge : insert.replacement)
+                if (!edge.InMap(ground)) return report.Reject("hidden edge",edge.high);
+            for (int side : {0,1}) for (auto p : insert.sides[side].support)
+                if (!ground.Contains(p)) return report.Reject("support outside map",p);
         }
-        for (const auto& edge : insert.replacement) {
-            if (!edge.InMap(ground)) return report.Reject("hidden edge",edge.high);
-            const auto& profile=ProfileFor(rim);
-            // When the native seam reaches another face, move both
-            // incident arms in one transaction, with no prior painting.
-            const auto high=profile.SurfaceLayer(rim,at(edge.high)),low=profile.SurfaceLayer(rim,at(edge.Low()));
-            coupled|=translation ? high<0 || low<0 :
-                high!=BoundaryProfile::RightLayer || low!=BoundaryProfile::LeftLayer;
-        }
-        for (int side : {0,1}) for (auto p : insert.sides[side].support) {
-            if (!ground.Contains(p)) return report.Reject("support outside map",p);
-            coupled|=ProfileFor(rim).SurfaceLayer(rim,at(p))!=side;
-        }
-        // Translating an interval moves both ends together. Only a
-        // contraction of the projected span can fold both arms inwards.
-        const auto first=source[c.cut.first].high-c.ports[0].cell;
-        const auto last=source[c.cut.last%count].high-c.ports[1].cell;
-        const auto inward=[](Point delta,CliffPort port) {
-            const auto along=GridStep(port.facing);
-            return delta.x*along.x+delta.y*along.y<0;
-        };
-        coupled|=first!=last && inward(first,c.ports[0]) && inward(last,c.ports[1]);
+        return false;
     }
     if (!coupled) return true;
     const auto add=[&](const Contour& rim,RimEdge edge,const CurveConnection* native=nullptr) {
@@ -3189,6 +3158,58 @@ bool BindEditedInsertions(std::size_t original,std::span<const Contour> contours
     }
     return true;
 }
+bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid)
+{
+    invalid=false;
+    bool coupled=false;
+    const auto at=[&](Point p) {
+        return BoundarySurfaceCell{ground.Level(p),wet && !wet->empty() ? (*wet)[ground.Index(p)] : 0};
+    };
+    std::set<std::pair<std::size_t,int>> anchors;
+    for (const auto& insert : inserts) {
+        const auto& c=insert.connection;
+        if (c.contour>=contours.size()) { invalid=true; return false; }
+        const auto& rim=contours[c.contour];
+        const auto& source=rim.Edges();
+        const int count=static_cast<int>(source.size());
+        if (!count || c.cut.first<0 || c.cut.first>=count || c.cut.last<c.cut.first || c.cut.last-c.cut.first>=count
+            || (!rim.closed && c.cut.last>=count)) { invalid=true; return false; }
+        if (insert.replacement.empty()) continue;
+        for (int i : {c.cut.first,c.cut.last+1})
+            coupled|=!anchors.emplace(c.contour,rim.closed ? i%count : i).second;
+        if (PortAtEdge(insert.replacement.front(),true)!=c.ports[0] || PortAtEdge(insert.replacement.back(),false)!=c.ports[1])
+            return coupled;
+        const auto offset=insert.replacement.front().high-source[c.cut.first].high;
+        bool translation=inserts.size()==1 && c.Through() && offset!=Point{} &&
+            int(insert.replacement.size())==c.cut.last-c.cut.first+1;
+        for (int i=c.cut.first; translation && i<=c.cut.last; ++i) {
+            auto edge=source[i%count];
+            edge.high=edge.high+offset;
+            translation=edge==insert.replacement[i-c.cut.first];
+        }
+        for (const auto& edge : insert.replacement) {
+            if (!edge.InMap(ground)) { invalid=true; return false; }
+            const auto& profile=ProfileFor(rim);
+            const auto high=profile.SurfaceLayer(rim,at(edge.high)),low=profile.SurfaceLayer(rim,at(edge.Low()));
+            coupled|=translation ? high<0 || low<0 :
+                high!=BoundaryProfile::RightLayer || low!=BoundaryProfile::LeftLayer;
+        }
+        for (int side : {0,1}) for (auto p : insert.sides[side].support) {
+            if (!ground.Contains(p)) { invalid=true; return false; }
+            coupled|=ProfileFor(rim).SurfaceLayer(rim,at(p))!=side;
+        }
+        const auto first=source[c.cut.first].high-c.ports[0].cell;
+        const auto last=source[c.cut.last%count].high-c.ports[1].cell;
+        const auto inward=[](Point delta,CliffPort port) {
+            const auto along=GridStep(port.facing);
+            return delta.x*along.x+delta.y*along.y<0;
+        };
+        coupled|=first!=last && inward(first,c.ports[0]) && inward(last,c.ports[1]);
+    }
+    return coupled;
+}
+
 bool ConnectCurveInsertions(HeightField& ground,std::vector<Contour>& contours,std::span<CurveInsertion> inserts,
     int approach,const std::vector<bool>& protectedCells,CurveRegionValues* wet,WalkConnectivity* walking,
     std::string* conflict,const std::set<std::size_t>& freeMapEnds,FootprintAvoidance* changes)

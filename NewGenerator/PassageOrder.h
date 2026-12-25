@@ -12,10 +12,36 @@ struct PassagePort {
     std::size_t next;
 };
 
+enum class OrderFeasibility { Impossible, Undetermined };
+
+enum class OrderConflict {
+    None,
+    InvalidPeriod,
+    TerminalConflict,
+    FixedPortConflict,
+    ImageContourMismatch,
+    DuplicatePort,
+    OpenOrderInversion,
+    ExcessWraps
+};
+
+struct OrderPrediction {
+    OrderFeasibility feasibility=OrderFeasibility::Undetermined;
+    OrderConflict reason=OrderConflict::None;
+};
+
 class PassageOrder {
 public:
     using Deck=std::array<PassagePort,2>;
     enum class Domain { WithRelief, ShoresOnly };
+
+    // Conservative necessary condition: Impossible only when a fixed-order
+    // relationship (cyclic port order on non-overlapping cuts) proves the
+    // full PassageOrder::Ramps check must also fail.
+    static OrderPrediction PredictRamps(const MapSymmetry& action,std::span<const Contour> curves,
+        std::span<const int> fronts,std::span<const PlannedRamp> ramps);
+    static OrderPrediction CheckPortsOrder(bool reflect,std::span<const Contour> curves,
+        std::span<const PassagePort> ports);
     PassageOrder(const MapSymmetry& action,std::span<const Contour> rims,
         std::span<const PlannedRamp> ramps,Domain domain=Domain::WithRelief);
 

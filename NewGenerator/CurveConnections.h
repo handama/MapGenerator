@@ -507,6 +507,12 @@ struct CurveInsertion {
     void Translate(Point d);
 };
 
+// True when the insertions need joint interface movement rather than
+// independent ConnectCut edits. Returns false and sets invalid when a
+// basic cut/replacement contract fails.
+bool InsertionCoupled(const HeightField& ground,std::span<const Contour> contours,
+    std::span<const CurveInsertion> inserts,const CurveRegionValues* wet,bool& invalid);
+
 // A through fixture keeps its original cut and its physical stamp together.
 struct FixedBoundaryPiece {
     Point origin;

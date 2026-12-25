@@ -2627,6 +2627,30 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     bool groupPlaced=false;
     int paired=0,joined=0;
     std::string nearestConflict;
+    std::map<const AccessCut*,CurveInsertion> insertCache;
+    const auto skeletonOf=[&](const AccessCut* cut)->const CurveInsertion& {
+        const auto [it,fresh]=insertCache.try_emplace(cut);
+        if (fresh) {
+            const auto& ramp=cut->ramp;
+            auto& ins=it->second;
+            ins=InsertRamp(ramp);
+            const auto tangent=Direction[(ramp.outward+1)%4];
+            for (int i=0; i<Span(*ramp.shape); ++i)
+                ins.replacement.push_back({cut->wall+Offset(tangent,i),ramp.outward});
+            SupportStraightRamp(ramp,ins);
+        }
+        return it->second;
+    };
+    static const int orderPruneMode=[] {
+        char* env=nullptr; std::size_t len=0;
+        if (_dupenv_s(&env,&len,"NG_ORDER_PRUNE")!=0 || !env) return 1;
+        const int mode=env[0]=='0' ? 0 : (env[0]=='2' ? 2 : 1);
+        free(env);
+        return mode;
+    }(); // 0=off, 1=enabled, 2=shadow (compute but never skip)
+    long orderPrePruned=0;
+    static const bool orderPreLog=[] { char* e=nullptr; std::size_t n=0; return _dupenv_s(&e,&n,"NG_ORDER_DIAG")==0 && e && e[0]=='1'; }();
+    struct OrderPreReport { long& n; bool log; ~OrderPreReport() { if (log) fprintf(stderr,"ORDERPRE impossibles=%ld\n",n); } } orderPreReport{orderPrePruned,orderPreLog};
     for (const auto& firstCut : options[0]) {
         if (!supported(firstCut.ramp)) continue;
         if (!claims.Disjoint(firstCut.ramp,contours[firstCut.ramp.contour])) continue;
@@ -2693,18 +2717,23 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         if (!complete) continue;
         ++paired;
 
-        auto ts=ground;
-        auto te=contours;
         auto inserts=prior;
         inserts.reserve(priorCount+period);
-        for (int k=0;k<period;++k) {
-            const auto& ramp=chosen[k]->ramp;
-            auto& ins=inserts.emplace_back(InsertRamp(ramp));
-            const auto tangent=Direction[(ramp.outward+1)%4];
-            for (int i=0; i<Span(*ramp.shape); ++i)
-                ins.replacement.push_back({chosen[k]->wall+Offset(tangent,i),ramp.outward});
-            SupportStraightRamp(ramp,ins);
+        for (int k=0;k<period;++k) inserts.push_back(skeletonOf(chosen[k]));
+        if (orderPruneMode) {
+            auto predicted=fixed;
+            for (int k=0;k<period;++k) predicted.push_back(chosen[k]->ramp);
+            const auto prediction=PassageOrder::PredictRamps(action,contours,fronts,predicted);
+            if (prediction.feasibility==OrderFeasibility::Impossible) {
+                ++orderPrePruned;
+                if (orderPruneMode==1) {
+                    if (nearestConflict.empty()) nearestConflict="; family approach order";
+                    continue;
+                }
+            }
         }
+        auto ts=ground;
+        auto te=contours;
         std::string conflict;
         const bool connectedOk=ConnectCurveInsertions(ts,te,inserts,CliffPortApproach,locked,nullptr,nullptr,&conflict);
         if (!connectedOk) {

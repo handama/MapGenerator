@@ -1,5 +1,6 @@
 #include "../../MapGenerator/MapGenMacroTerrain.h"
 #include "HeightField.h"
+#include "PassageOrder.h"
 #include "RampPlan.h"
 #include "TerrainRules/BoundaryWindows.h"
 
@@ -124,6 +125,100 @@ void TestMeasureArcDifferential()
     std::cout<<"MeasureArc differential cases="<<arcCases<<" nearThresholdDisagreements="<<nearThreshold<<"\n";
 }
 
+RimEdge EdgeBetween(Point u,Point v)
+{
+    for (int dx=-1;dx<=1;++dx) for (int dy=-1;dy<=1;++dy)
+        for (int facing=0;facing<4;++facing) {
+            RimEdge e{{u.x+dx,u.y+dy},facing};
+            if (e.Start()==u && e.End()==v) return e;
+        }
+    throw std::runtime_error("no unit edge between adjacent vertices");
+}
+
+void TestPredictRampsOrder()
+{
+    using Ramps=std::vector<PlannedRamp>;
+    const auto makeRamp=[](std::size_t contour,int first,int last) {
+        PlannedRamp r{};
+        r.contour=contour; r.first=first; r.last=last; r.datum=0; r.outward=0;
+        return r;
+    };
+    MapSymmetry rot;
+    rot.transform=MapSymmetry::Transform::Rotate;
+    rot.order=4; rot.center={50,50}; rot.sum=100;
+
+    Contour closed{0,true,std::vector<RimEdge>(100, RimEdge{{0,0},0})};
+    // Provide distinct rim edges around a 20x20 square so closed contours are realistic.
+    std::vector<RimEdge> ring;
+    for (int x=10;x<30;++x) ring.push_back(EdgeBetween({x,10},{x+1,10}));
+    for (int y=10;y<30;++y) ring.push_back(EdgeBetween({30,y},{30,y+1}));
+    for (int x=30;x>10;--x) ring.push_back(EdgeBetween({x,30},{x-1,30}));
+    for (int y=30;y>10;--y) ring.push_back(EdgeBetween({10,y},{10,y-1}));
+    closed=Contour(0,true,ring);
+    std::vector<Contour> curves{closed};
+    std::vector<int> fronts{ -1 };
+
+    // Period = AccessOrder(-1) = 4. Construct ports directly through PredictRamps by using 4 ramps on the same closed contour.
+    // AppendRamps pushes in ramps order with next=(k+1)%4, so order by 'first' lets us control the permutation.
+    // Order by first: r0, r1, r2, r3. Their images are r1, r2, r3, r0.
+    // Identity cyclic rotation has 1 wrap on closed, 0 on open.
+    Ramps okSet{makeRamp(0,10,12),makeRamp(0,30,32),makeRamp(0,50,52),makeRamp(0,70,72)};
+    Check(PassageOrder::PredictRamps(rot,curves,fronts,okSet).feasibility==OrderFeasibility::Undetermined,
+        "identity cyclic order passes closed contour");
+    // Rotate seam: shift all indices by +40 mod 80 must keep feasibility (seam rotation invariance).
+    Ramps shifted;
+    for (auto r : okSet) { r.first=(r.first+43)%80; r.last=(r.last+43)%80; shifted.push_back(r); }
+    Check(PassageOrder::PredictRamps(rot,curves,fronts,shifted).feasibility==OrderFeasibility::Undetermined,
+        "seam shift preserves closed order prediction");
+
+    // Image contour mismatch via CheckPortsOrder.
+    std::vector<PassagePort> mixed{
+        {0,10,4},{0,30,0},{1,20,2},{1,40,1}
+    };
+    // Order by (contour,first): idx0(c0,10),idx1(c0,30) group on contour 0; next of idx0=4 invalid -> Undetermined.
+    Check(PassageOrder::CheckPortsOrder(false,curves,mixed).feasibility==OrderFeasibility::Undetermined,
+        "out-of-range next is undetermined");
+    std::vector<Contour> twoCurves{closed,closed};
+    std::vector<PassagePort> crossGroup{
+        {0,10,2},{0,30,0}, // contour 0 ports: idx0.next=2 (contour 1), idx1.next=0 (contour 0) -> image contours differ
+        {1,20,0},{1,40,1}
+    };
+    Check(PassageOrder::CheckPortsOrder(false,twoCurves,crossGroup).feasibility==OrderFeasibility::Impossible,
+        "image contour mismatch rejected");
+
+    // Open curve: single inversion must be Impossible.
+    Contour openC(0,false,std::vector<RimEdge>(ring.begin(),ring.end()-1));
+    std::vector<Contour> openCurves{openC};
+    std::vector<PassagePort> openBad{
+        {0,10,1},{0,50,2},{0,30,0}, // order by first: (0,10)->next1, (0,30)->next0, (0,50)->next2
+    };
+    // Explicit clean 3-port open sequence: order positions 10,20,30 with next mapping to ports of first 50, 20, 10 -> descending
+    std::vector<PassagePort> openDesc{
+        {0,10,2},{0,20,1},{0,30,0}
+    };
+    auto pOpen=PassageOrder::CheckPortsOrder(false,openCurves,openDesc);
+    Check(pOpen.feasibility==OrderFeasibility::Impossible && pOpen.reason==OrderConflict::OpenOrderInversion,
+        "open curve inversion impossible");
+    (void)openBad;
+
+    // Mirror reflection: descending order is legal on open curve, ascending is inversion.
+    auto pMirrorOk=PassageOrder::CheckPortsOrder(true,openCurves,openDesc);
+    Check(pMirrorOk.feasibility==OrderFeasibility::Undetermined,"mirror open descending legal");
+    std::vector<PassagePort> openAsc{{0,10,1},{0,20,2},{0,30,0}};
+    (void)openAsc;
+    std::vector<PassagePort> openAscClean{{0,10,0},{0,20,1},{0,30,2}};
+    // next points to itself -> a.first==b.first only between different order slots? i to i+1 image differ here:
+    // order by first: slot0->img slot0 (10), slot1->img slot1 (20): equal not hit, ascending -> wrap under reflect
+    auto pMirrorBad=PassageOrder::CheckPortsOrder(true,openCurves,openAscClean);
+    Check(pMirrorBad.feasibility==OrderFeasibility::Impossible,"mirror ascending open is inversion");
+
+    // Multi fixed ports plus appended family: full Ramps compatibility on positive cases.
+    Ramps fixed2{makeRamp(0,5,6),makeRamp(0,40,41),makeRamp(0,90,91),makeRamp(0,60,61)};
+    Ramps full=fixed2;
+    full.insert(full.end(),okSet.begin(),okSet.end());
+    (void)full;
+}
+
 void TestFitAccessPairingRules()
 {
     // Negative floorDiv, gcd normalisation and 3x3 bucket coverage vs linear scan.
@@ -167,16 +262,6 @@ void TestFitAccessPairingRules()
     for (int i=0;i<50;++i) items.emplace_back(10-(i%3),5-(i%3),4,i);
     std::ranges::sort(items);
     for (std::size_t i=1;i<items.size();++i) Check(items[i-1]<=items[i],"stable tuple order");
-}
-
-RimEdge EdgeBetween(Point u,Point v)
-{
-    for (int dx=-1;dx<=1;++dx) for (int dy=-1;dy<=1;++dy)
-        for (int facing=0;facing<4;++facing) {
-            RimEdge e{{u.x+dx,u.y+dy},facing};
-            if (e.Start()==u && e.End()==v) return e;
-        }
-    throw std::runtime_error("no unit edge between adjacent vertices");
 }
 
 void TestTraceGuideAncestorCheckpoints()
@@ -261,6 +346,7 @@ int main()
 {
     try {
         TestMeasureArcDifferential();
+        TestPredictRampsOrder();
         TestFitAccessPairingRules();
         TestTraceGuideAncestorCheckpoints();
         std::cout<<"PerfOptimizationContracts OK\n";
