@@ -233,6 +233,60 @@ bool Banks()
     return results.Report("nested");
 }
 
+// Two observed banks on either side of a fixed strip. The only
+// openings are the enumerated lanes. Test all overlaps of the inlet
+// and outlet footprints, then apply each proposal to the live graph.
+// O0, O1, O2 and O3 must agree with the actual flat walk in this
+// fixture. In general only the disconnected implication is exact.
+bool Barriers()
+{
+    Results results;
+    for (int turn=0;turn<4;++turn) for (int lanes=1;lanes<=4;++lanes) {
+        HeightField map(55,45);
+        DescribeRegionLevels({{}},map);
+        const Chart chart{turn,{50,50}};
+        TerrainDraft fixed;
+        fixed.keyFrames.resize(map.Extent()*map.Extent());
+        fixed.walkInteriors={{chart.At(-6,0),chart.At(-5,0)},{chart.At(5,0),chart.At(6,0)}};
+        const CurveRegionValues wet;
+        WalkConnectivity walk(map,wet,fixed,{});
+        std::vector<Point> retained;
+        WalkConnectivity::Changes wall,restore;
+        for (int y=-map.Extent();y<=map.Extent();++y) {
+            const auto p=chart.At(0,y);
+            if (!map.Contains(p) || (0<=y && y<lanes)) continue;
+            retained.push_back(p);
+            wall[p]=MapDomain::Outside;
+        }
+        if (walk.Accept(wall,restore)) throw std::logic_error("initial strip has no open lane");
+        // A withdrawn frame still listed as retained would seal lane
+        // zero. Its current walk contact must take precedence.
+        retained.push_back(chart.At(0,0));
+        const int count=1<<lanes;
+        for (int entry=0;entry<count;++entry) for (int exit=0;exit<count;++exit) {
+            for (int mode=0;mode<4;++mode) {
+                const int covered=((mode&1) ? entry : 0) | ((mode&2) ? exit : 0);
+                WalkConnectivity::Changes change,prior;
+                std::vector<Point> blocked;
+                for (int j=0;j<lanes;++j) if (covered&(1<<j)) {
+                    const auto at=chart.At(0,j);
+                    blocked.push_back(at);
+                    change[at]=MapDomain::Outside;
+                }
+                const auto separated=walk.OptimisticFailures(blocked,retained);
+                const auto rejection=walk.Accept(change,prior);
+                results.Compare(covered!=count-1,!separated,
+                    separated==std::size_t(bool(rejection)) && (!rejection || rejection->reason=="separated playable banks"));
+                if (!rejection) walk.Undo(prior);
+            }
+        }
+        walk.Undo(restore);
+        if (walk.OptimisticFailures({},retained))
+            throw std::logic_error("withdrawn strip survived undo");
+    }
+    return results.Report("barriers");
+}
+
 // Compare transactional updates with a fresh walk over the full
 // domain. A broken ring with an off-centre island is still broken.
 // Undo must also recover a previous success after any nested proposal.
@@ -319,5 +373,6 @@ int main()
     ok&=Returns();
     ok&=Banks();
     ok&=Circuits();
+    ok&=Barriers();
     return ok ? 0 : 1;
 }

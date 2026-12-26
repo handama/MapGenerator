@@ -332,7 +332,10 @@ public:
     std::vector<StateRow> Inspect();
     // Number of bank pairs disconnected even when every mutable cell
     // can take any playable level and every crossing is open.
-    std::size_t OptimisticFailures(std::span<const Point> blocked) const;
+    // A retained frame must still be unwalkable before shadow projection.
+    // A surface hidden only by a neighbour can reopen during the edit.
+    std::size_t OptimisticFailures(std::span<const Point> blocked,
+        std::span<const Point> retained={}) const;
     // Stable identity of a witness point: the origin area that owns it.
     // Diagnostic lookup only; it never affects reachability or acceptance.
     std::optional<std::size_t> OriginId(Point at) const;

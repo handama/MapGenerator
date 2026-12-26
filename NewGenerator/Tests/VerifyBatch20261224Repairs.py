@@ -53,7 +53,16 @@ def check_contracts():
     assert 'ranked.emplace_back(near,at)' in solver
     select = function_body(solver, 'TerrainCurve::Selection TerrainCurve::SelectTiles(')
     assert 'bool entryCutsOnly=true;' in select, 'history must not disable entryCutsOnly at start'
-    assert 'selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();' in select
+    # A proved inlet obstruction can release the preceding joint. A
+    # joint two-ended barrier must leave an exit move available. Without
+    # a proof the historical rule remains local to cuts from this solve.
+    assert re.search(r'selection\.cutAtEntry=barrier==Barrier::Entry \|\|\s*'
+                     r'\(barrier==Barrier::None && entryCutsOnly && !walkCuts\.empty\(\)\);', select)
+    assert 'if (failures(3) && !failures(0))' in select
+    assert 'barrier=failures(1) ? Barrier::Entry : Barrier::Pair;' in select
+    assert select.index('if (complete())') < select.index('if (fixedPair && !testedBarrier')
+    assert 'mandatoryBlocks(departures,firstCells)' in select
+    assert 'mandatoryBlocks(arrivals,lastCells)' in select
     assert re.search(r'updatePressure=.*?if \(p\.parent\).*?catalog\.Shape\(p\.step\.shape\)', select, re.S), \
         'updatePressure must skip root prefixes (step.shape is NoBoundaryPiece)'
     prefilled = select.index('knownOutlineCuts')

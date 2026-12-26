@@ -1631,13 +1631,16 @@ std::vector<WalkConnectivity::StateRow> WalkConnectivity::Inspect()
     return rows;
 }
 
-std::size_t WalkConnectivity::OptimisticFailures(std::span<const Point> blocked) const
+std::size_t WalkConnectivity::OptimisticFailures(std::span<const Point> blocked,
+    std::span<const Point> retained) const
 {
     if (passages_.empty()) return 0;
     const auto& graph=*graph_;
     const auto& domain=graph.Domain();
     std::vector<int> component(graph.Size(),0);
     for (auto p:blocked) if (domain.Contains(p)) component[graph.Index(p)]=-1;
+    for (auto p:retained) if (domain.Contains(p) && Raw(p).walk==MapDomain::Outside)
+        component[graph.Index(p)]=-1;
     std::vector<int> queue;
     int count=0;
     const auto include=[&](int i) {

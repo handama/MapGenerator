@@ -2837,35 +2837,58 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         }
         return h;
     };
+    // Only an actual failed chain can open this check. Keep its owner
+    // and passage evidence for local withdrawal. A port barrier must
+    // still separate the banks with every mutable site and every ramp
+    // available, for *all* mates at the fixed sockets.
+    enum class Barrier { None, Entry, Pair };
+    Barrier barrier=Barrier::None;
+    bool testedBarrier=false;
+    const bool fixedPair=work.walking && !anchor && !wholeRing && !edit.open.entry && !edit.open.exit &&
+        entries.size()==1 && exits.size()==1 && start!=goal && !departures.empty() && !arrivals.empty();
+    struct PortBlocks {
+        std::vector<Point> first,last,retained;
+        std::array<std::optional<std::size_t>,4> failures;
+    };
+    std::optional<PortBlocks> portBlocks;
+    const auto barriers=[&]() -> PortBlocks& {
+        if (portBlocks) return *portBlocks;
+        auto& b=portBlocks.emplace();
+        b.first=mandatoryBlocks(departures,firstCells);
+        b.last=mandatoryBlocks(arrivals,lastCells);
+        for (const auto& piece:work.pieces)
+            for (const auto& f:catalog.Shape(piece.shape).frames) {
+                const auto p=piece.origin+f.offset;
+                if (ground.Contains(p) && !owners.empty() && owners[ground.Index(p)]==std::size_t(&piece-work.pieces.data())
+                    && LocalWalkGraph::FrameLevel(f,piece.datum)==MapDomain::Outside) b.retained.push_back(p);
+            }
+        return b;
+    };
+    const auto failures=[&](int mode) {
+        auto& b=barriers();
+        if (!b.failures[mode]) {
+            std::vector<Point> blocked;
+            if (mode&1) blocked.insert(blocked.end(),b.first.begin(),b.first.end());
+            if (mode&2) blocked.insert(blocked.end(),b.last.begin(),b.last.end());
+            b.failures[mode]=work.walking->OptimisticFailures(blocked,b.retained);
+        }
+        return *b.failures[mode];
+    };
     int budget=allowance;
     const auto flushDiag=[&](std::string_view outcome) {
         if (!selectDiag || work.stagesDir.empty()) return;
-        if (diag.budgetExhausted && work.walking && !edit.open.entry && !edit.open.exit &&
-            entries.size()==1 && exits.size()==1 && start!=goal && !departures.empty() && !arrivals.empty()) {
-            const auto first=mandatoryBlocks(departures,firstCells),last=mandatoryBlocks(arrivals,lastCells);
-            std::vector<Point> blocked;
-            for (const auto& piece:work.pieces)
-                for (const auto& f:catalog.Shape(piece.shape).frames) {
-                    const auto p=piece.origin+f.offset;
-                    if (ground.Contains(p) && !owners.empty() && owners[ground.Index(p)]==std::size_t(&piece-work.pieces.data())
-                        && LocalWalkGraph::FrameLevel(f,piece.datum)==MapDomain::Outside) blocked.push_back(p);
-                }
+        if (fixedPair && (diag.budgetExhausted || barrier!=Barrier::None)) {
+            const auto& b=barriers();
             const auto file=work.stagesDir/"optimistic-passages.tsv";
             const bool header=!std::filesystem::exists(file);
             std::ofstream log(file,std::ios::app);
             if (header) log<<"window\tcontour\tentry\texit\tentry_blocks\texit_blocks\tO0\tO1\tO2\tO3\n";
             log<<work.windowSerial<<'\t'<<id_<<'\t'<<Coordinate(start.cell)<<'\t'<<Coordinate(goal.cell);
-            for (const auto* cells:{&first,&last}) {
+            for (const auto* cells:{&b.first,&b.last}) {
                 log<<'\t';
                 for (auto p:*cells) log<<Coordinate(p);
             }
-            const auto base=blocked.size();
-            for (int mode=0;mode<4;++mode) {
-                blocked.resize(base);
-                if (mode&1) blocked.insert(blocked.end(),first.begin(),first.end());
-                if (mode&2) blocked.insert(blocked.end(),last.begin(),last.end());
-                log<<'\t'<<work.walking->OptimisticFailures(blocked);
-            }
+            for (int mode=0;mode<4;++mode) log<<'\t'<<failures(mode);
             log<<'\n';
         }
         const auto path=work.stagesDir/"native-selection-diagnostics.tsv";
@@ -2881,7 +2904,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                  "\tpops_after_learn\tlearn_events\tcomplete_after_learn\tcomplete_hit_known_cut"
                  "\tpassage_effect_chains\twindow_serial\tplacements\treturn_labels\treverse_settled"
                  "\tinvalidated_returns\tattachment_changes\tstale_estimates\tdeferred_estimates\testimates_frozen"
-                 "\tjoint_mate_checks\tjoint_mate_rejections\n";
+                 "\tjoint_mate_checks\tjoint_mate_rejections\tport_barrier\n";
         out<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'<<goal.cell.y<<'\t'<<outcome<<'\t'
             <<diag.generated<<'\t'<<diag.footprint<<'\t'<<diag.port<<'\t'<<diag.estimate<<'\t'<<diag.winding<<'\t'
             <<diag.run<<'\t'<<diag.runSeam<<'\t'<<diag.bend<<'\t'<<diag.bendPlanned<<'\t'<<diag.lastMate<<'\t'
@@ -2894,7 +2917,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             <<diag.completeHitKnownCut<<'\t'<<diag.passageEffects<<'\t'<<work.windowSerial<<'\t'<<costs.size()<<'\t'
             <<returns.size()<<'\t'<<settledReturns<<'\t'<<invalidatedReturns<<'\t'<<pricing.adjustments<<'\t'
             <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\t'
-            <<guards.front().JointChecks()<<'\t'<<guards.front().JointBlocks()<<'\n';
+            <<guards.front().JointChecks()<<'\t'<<guards.front().JointBlocks()<<'\t'
+            <<(barrier==Barrier::Entry ? "entry" : barrier==Barrier::Pair ? "pair" : "-")<<'\n';
     };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
@@ -3335,6 +3359,13 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (afterLearn) ++diag.completeAfterLearn;
                 if (afterLearn && diagMatchedPrior) ++diag.completeHitKnownCut;
             }
+            if (fixedPair && !testedBarrier && edit.passageCut && !edit.passageCut->empty()) {
+                testedBarrier=true;
+                if (failures(3) && !failures(0)) {
+                    barrier=failures(1) ? Barrier::Entry : Barrier::Pair;
+                    break;
+                }
+            }
             if (learned && !passageCuts.empty()) {
                 demand.clear();
                 for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
@@ -3405,10 +3436,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     }
     // The last inspected chain is part of the frozen failure record.
     if (deferredVisit) visit(deferredVisit);
-    selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();
+    selection.cutAtEntry=barrier==Barrier::Entry ||
+        (barrier==Barrier::None && entryCutsOnly && !walkCuts.empty());
     if (selectDiag && budget<0) ++diag.budgetExhausted;
     reportCuts(selection.cutAtEntry ? "entry-cut" : "unresolved");
-    selection.failure=budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
+    selection.failure=barrier!=Barrier::None ? "mandatory socket frames separate playable banks" :
+        budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
     flushDiag(selection.cutAtEntry ? "entry-cut" : "unresolved");
     if (firstExclusion) selection.failure+=", excluded cell at "+Coordinate(*firstExclusion);
     if (firstFixed) selection.failure+=", encountered fixed terrain footprint or clearance at "+Coordinate(*firstFixed);
