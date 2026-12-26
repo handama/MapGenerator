@@ -468,6 +468,13 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
         Point point;
         std::set<Id> owners;
     };
+    // A mounted footprint can lie well inside a face. A shortcut
+    // around it changes its supporting region without crossing a frame
+    // or touching any edge of the original arm. Preserve that incidence
+    // for the whole edit, including the terminal projection.
+    for (const auto& mount : domain.fixtures.All().mounted)
+        for (const auto& frame : mount.frames)
+            landmarks_.insert(mount.origin+frame.offset);
     std::map<Id,std::vector<Witness>> byFace;
     for (auto p : landmarks_) if (auto face=Containing(p)) byFace[face].push_back({p,{}});
 

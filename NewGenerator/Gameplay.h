@@ -76,7 +76,8 @@ private:
     LocalWalkGraph Traffic(std::span<const std::uint8_t> slopes,std::span<const BridgeDamage> changes) const;
     std::vector<std::vector<int>> PlayerDistances(std::span<const std::uint8_t> slopes={}) const;
     std::vector<int> UnownedIslands() const;
-    std::vector<Point> potentialLots,potentialMines;
+    std::vector<Point> potentialLots;
+    std::vector<std::pair<Point,int>> potentialMines;
     void ProtectStartingViews();
     struct GrowthPlan { int limit; std::vector<Point> exterior; };
     GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);

@@ -1483,6 +1483,25 @@ void CheckInteriorTouch(bool shore)
     const std::array pair{box(54),box(64)};
     const CurveArrangement graph(map,pair);
     Require(graph.Ends({64,64}).empty(),"unexpected terminal at touching corners");
+    // A turn around a fixed support may change which face contains it
+    // without any new edge touching it. Keep the support away from
+    // the centroid, which can already serve as a hole witness.
+    const std::array mountFrames{RampFrame{{},1,0,0,0},RampFrame{{1,0},1,1,0,0}};
+    FixedSpace support;
+    const Point inside{56,58};
+    support.mounted.push_back({inside,mountFrames,0,shore});
+    for (const auto& frame:mountFrames) support.Occupy(inside+frame.offset);
+    map.fixtures.Set({FixtureId::Bridge,0},std::move(support));
+    const CurveArrangement held(map,pair);
+    for (const auto& frame:mountFrames) {
+        const auto at=inside+frame.offset;
+        const auto has=[&](int id) {
+            const auto marks=held.Witnesses(id);
+            return std::ranges::find(marks,at)!=marks.end();
+        };
+        Require(held.Landmarks().contains(at) && has(0) && !has(1),
+            "interior support lost its face or constrained an unrelated loop");
+    }
     const auto bends=graph.SeparateTouches([](const auto&){return true;});
     Require(bends.size()==1,"point contact between intact bends remained");
     const auto [a,b]=bends.front().before;

@@ -585,6 +585,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
     if (budget) {
         const int wanted=std::max(9,DepositsFor(MineralBudget::OutsideFloor(money.home),true));
         FieldRoom extension;
+        std::vector<std::vector<Point>> parcels(count);
         for (int a=0;a<count;++a) if (open[a]) {
             const auto center=anchor[a];
             const int z=cells[domain.Index(center)].elevation;
@@ -601,10 +602,95 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                 return true;
             };
             extension.Measure(FieldReach(wanted),wanted,within);
-            for (auto d : extension.queue) {
-                potentialMines.push_back(center+d);
-                plan.exterior.push_back(center+d);
+            for (auto d : extension.queue) parcels[a].push_back(center+d);
+        }
+        // A team with several bases on one shelf can have a very
+        // narrow middle district. Moving individual cells after the
+        // plots grow may leave no corresponding centre. Price a whole
+        // spare parcel before displacing either player's home ground.
+        if (symmetric && formation.members>1) {
+            std::vector<std::pair<int,int>> needs;
+            for (int m=0;m<formation.members;++m) {
+                int free=wanted;
+                for (int k=0;k<formation.order;++k) {
+                    const int a=formation.Slot(m,k);
+                    free=std::min(free,int(std::ranges::count_if(parcels[a],[&](Point p) {
+                        return until[domain.Index(p)]>=plan.limit;
+                    })));
+                }
+                if (free<wanted) needs.emplace_back(free,m);
             }
+            std::ranges::sort(needs);
+            std::vector<bool> held(cells.size());
+            const auto protect=[&](Point p) {
+                held[domain.Index(p)]=true;
+                for (int d=0;d<8;++d)
+                    if (domain.Contains(p+GridStep(d))) held[domain.Index(p+GridStep(d))]=true;
+            };
+            for (auto p:potentialLots) protect(p);
+            for (const auto& parcel:parcels) for (auto p:parcel) protect(p);
+            auto log=Open(stages,"starting-exchanges.tsv","member\tavailable\tneeded\tx\ty\tsteps\tspread");
+            std::vector<int> surplus(count);
+            for (int a=0;a<count;++a) surplus[a]=supply[a][area]-wanted;
+            for (const auto& [free,m]:needs) {
+                // Compare complete centres by the worst trip and its
+                // spread. The connected fringes grow independently.
+                std::vector<std::tuple<int,int,Point>> offers;
+                const auto donor=[&](Point p,int k) {
+                    if (!domain.Contains(p)) return -1;
+                    const auto i=domain.Index(p);
+                    const int id=district[i];
+                    if (id<0 || id/formation.members!=k || held[i] || until[i]<area ||
+                        surplus[id]<wanted || !frontage[i] || costs[formation.Slot(m,k)][i]==NoRoute)
+                        return -1;
+                    return id;
+                };
+                Each([&](Point p,std::size_t i) {
+                    if (rings[i].last<area) return;
+                    int near=NoRoute,far=0;
+                    for (int k=0;k<formation.order;++k) {
+                        const auto q=domain.symmetry.Map(p,k);
+                        if (donor(q,k)<0) return;
+                        const auto j=domain.Index(q);
+                        if (rings[j].last<area) return;
+                        const int steps=costs[formation.Slot(m,k)][j];
+                        near=std::min(near,steps);
+                        far=std::max(far,steps);
+                    }
+                    offers.emplace_back(far,far-near,p);
+                });
+                std::ranges::sort(offers);
+                for (const auto& [trip,spread,p]:offers) {
+                    std::vector<std::vector<Point>> sites(formation.order);
+                    bool full=true;
+                    for (int k=0;k<formation.order && full;++k) {
+                        const auto q=domain.symmetry.Map(p,k);
+                        const int b=donor(q,k),z=cells[domain.Index(q)].elevation;
+                        const auto center=objects.starts[formation.Slot(m,k)].at;
+                        const auto v=q-center;
+                        full=extension.Measure(FieldReach(wanted),wanted,[&](Point d) {
+                            const auto r=q+d;
+                            if (donor(r,k)!=b || cells[domain.Index(r)].elevation!=z) return false;
+                            const auto u=r-center;
+                            const std::int64_t along=u.x*v.x+u.y*v.y;
+                            return along>0 && along*along>std::int64_t(StartPlot::DiskSquared(area))*Dist2(v,{});
+                        })==wanted;
+                        if (full) for (auto d:extension.queue) sites[k].push_back(q+d);
+                    }
+                    if (!full) continue;
+                    for (int k=0;k<formation.order;++k) {
+                        surplus[district[domain.Index(sites[k].front())]]-=wanted;
+                        for (auto r:sites[k]) protect(r);
+                        parcels[formation.Slot(m,k)]=std::move(sites[k]);
+                    }
+                    log<<m<<'\t'<<free<<'\t'<<wanted<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<trip<<'\t'<<spread<<'\n';
+                    break;
+                }
+            }
+        }
+        for (int a=0;a<count;++a) for (auto p:parcels[a]) {
+            potentialMines.emplace_back(p,a);
+            plan.exterior.push_back(p);
         }
     }
     return plan;
@@ -1566,7 +1652,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     };
     std::vector<int> district(cells.size(),-1);
     std::vector<bool> used(cells.size()),exterior(cells.size());
-    for (auto p : potentialMines) {
+    for (const auto& [p,recipient] : potentialMines) {
         exterior[domain.Index(p)]=true;
         for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) exterior[domain.Index(p+GridStep(d))]=true;
     }
@@ -1594,6 +1680,11 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (!players) { district[i]=0; return; }
         district[i]=Nearest(distance,i);
     });
+    for (const auto& [p,a] : potentialMines) {
+        const auto i=domain.Index(p);
+        if (district[i]>=0 && district[i]<players && owner[i]<0 && distance[a][i]!=NoRoute)
+            district[i]=a;
+    }
     if (players>1) BalanceDistricts(distance,district,owner,composition,exterior);
     // Hold the contact row out of the independent price books. It is
     // available to the joint boundary pricing pass before publication.
@@ -2199,7 +2290,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         // share of the floor. Do not consume the few remaining common
         // home anchors with a second gold field when gems can finish it.
         std::vector<int> reserve(players);
-        for (auto p:potentialMines) {
+        for (const auto& [p,recipient]:potentialMines) {
             const auto i=domain.Index(p);
             if (district[i]>=0 && district[i]<players && owner[i]<0 && !used[i]) ++reserve[district[i]];
         }

@@ -2298,6 +2298,13 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                     std::minmax(arm.access.ends[0]->owner,arm.access.ends[1]->owner);
             });
             fit.reverse+=(parallel ? 4 : 2)*reach;
+            // A pending arm has no measured return yet. Facing away
+            // under a fixed crossing would take its approach through
+            // the deck twice. Prefer the open side until the opposite
+            // contact supplies a real route and proves the return fits.
+            if (arm.pending[1-i] && std::ranges::any_of(room,[&](Point p) {
+                return domain_.fixtures.All().overhead.contains(p);
+            })) ++fit.separated;
         }
         if (arm.pending[0] || arm.pending[1]) {
             fit.length+=std::abs(delta.x)+std::abs(delta.y);
