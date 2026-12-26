@@ -1626,11 +1626,18 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             auto& least=inside[a%formation.members];
             least=std::min(least,inside[a]);
         }
+        // Compare the fraction of each grant that would fit without
+        // the disputed rim. The home anchor can be scarce on a broad
+        // continent, while a compact island may need the exterior more.
+        const int homeNeed=std::max(1,HomeMineralRoom(budget));
+        const int awayNeed=std::max(1,DepositsFor(MineralBudget::OutsideFloor(composition.home),false));
         const auto priority=[&](std::size_t i) {
             const int id=assigned[i];
-            if (owner[i]>=0 && id<players)
-                return std::tuple{0,inside[id%formation.members],id};
-            return std::tuple{1,id<players ? room[id] : INT_MAX,id};
+            // A fully funded plot has no competing claim. Its boundary
+            // follows the same district order as the surrounding fields.
+            const bool plot=owner[i]>=0 && id<players && inside[id%formation.members]<homeNeed;
+            const std::int64_t supply=plot ? inside[id%formation.members] : id<players ? room[id] : INT_MAX;
+            return std::tuple{supply*(plot ? awayNeed : homeNeed),!plot,id};
         };
         Each([&](Point p,std::size_t i) {
             if (assigned[i]<0) return;

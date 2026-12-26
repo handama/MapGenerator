@@ -2751,6 +2751,28 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             for (auto& entry : projections) {
                 if (entry.error) std::rethrow_exception(entry.error);
                 if (!entry.fit) continue;
+                // A contact can clear a landing and still send one of
+                // its other arms through the only grade left on that
+                // bank. Compare the projected curves, not just the stamp.
+                for (auto arm : faces.Ends(turn.vertex)) {
+                    const auto it=grades.find(arm.curve);
+                    if (it==grades.end() || it->second.empty()) continue;
+                    auto moved=shifted;
+                    moved.vertex=entry.position;
+                    const auto fixture=ConnectVertex(moved,frame,owner,datum).Space();
+                    std::set<Point> beside;
+                    for (const auto& [key,path] : entry.fit->routes) {
+                        const auto id=std::get<0>(key);
+                        if (id==arm.curve || std::ranges::none_of(faces.Ends(turn.vertex),
+                            [&](auto peer){return id==peer.curve;})) continue;
+                        for (auto edge : path) { beside.insert(edge.high); beside.insert(edge.Low()); }
+                    }
+                    if (std::ranges::none_of(it->second,[&](const RampPlacement& r) {
+                        const auto grade=r.Space();
+                        return !fixture.ApproachConflict(grade) && std::ranges::none_of(grade.body,
+                            [&](Point p){return beside.contains(p);});
+                    })) ++entry.fit->separated;
+                }
                 entry.fit->length+=turnLength;
                 if (accepted && accepted->Rank(crowded)<=entry.fit->Rank(entry.touches)) continue;
                 crowded=entry.touches;

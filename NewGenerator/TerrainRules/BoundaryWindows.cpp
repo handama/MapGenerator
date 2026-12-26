@@ -328,9 +328,19 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         for (auto point : exits) suffix.emplace(point,editable.size());
     }
     const auto goal=past<editable.size() ? editable[past].Start() : (target ? *target : Point{});
-    const auto lowerBound=[&](Point v) {
-        return freeGuide && target && exits.size()==1 && exits.contains(*target)
-            ? std::abs(v.x-goal.x)+std::abs(v.y-goal.y) : 0;
+    // Every step outside the bounding box of the retained guide
+    // pays the full deviation price. Count only the steps required
+    // to get back to the box, even if the real attachment is farther.
+    auto lo=goal,hi=goal;
+    if (freeGuide) for (const auto e : editable) for (auto p : {e.Start(),e.End()}) {
+        lo.x=std::min(lo.x,p.x); lo.y=std::min(lo.y,p.y);
+        hi.x=std::max(hi.x,p.x); hi.y=std::max(hi.y,p.y);
+    }
+    bool priceExcursion=false;
+    const auto lowerBound=[&](Point v) -> std::uint64_t {
+        if (!freeGuide || !target || exits.size()!=1 || !exits.contains(*target)) return 0;
+        const int outside=std::max({lo.x-v.x,0,v.x-hi.x})+std::max({lo.y-v.y,0,v.y-hi.y});
+        return std::abs(v.x-goal.x)+std::abs(v.y-goal.y)+(priceExcursion ? preferred.size()*outside : 0);
     };
     // For an editable guide minimize newly introduced edges, then
     // length. A shortcut across a long bend must not erase an intact
@@ -358,7 +368,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // exact reduced word and final incidence checks still apply.
     const bool pricedContacts=cover && !editable.empty() && (exactWord ||
         (!movable.empty() && entries.size()==1 && exits.size()==1 &&
-        cover->RequiresReturn(editable.front().Start(),editable.back().End())));
+        (cover->RequiresReturn(editable.front().Start(),editable.back().End()) ||
+            std::ranges::any_of(editable,[&](RimEdge edge){return !edgeAccepted(edge);}))));
     const auto contactPrice=exactWord ? deviation : withdraw*editable.size();
     const auto measureContacts=[&]() {
         // FIFO within a single contact count. Pushing every free step
@@ -613,9 +624,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // them lazily without restarting the search or creating nodes.
         if (deferredBound && traceNodes.size()>=initialPool) {
             deferredBound=false;
+            priceExcursion=true;
             if (!measureContacts()) return disconnected(traceNodes.size());
         }
-        if (pricedContacts && contactFloor) {
+        if (priceExcursion) {
             const auto revised=estimateCost(length,state.point);
             if (estimate<revised) {
                 pending.emplace(revised,length,state,node);
