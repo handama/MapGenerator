@@ -60,10 +60,17 @@ def check_selection(folder, seed, manifest):
         return row[prefix + '-x'], row[prefix + '-y']
 
     contour = [row for row in windows if row['contour'] == manifest['contour']]
-    i, = [i for i, row in enumerate(contour) if row['window_serial'] == manifest['serial']]
+    # Curve scheduling may change the global serial without changing
+    # either socket. Only accept an unambiguous occurrence and bind
+    # replay to its actual serial, state digest and complete outcome.
+    occurrences = [i for i, row in enumerate(contour)
+                   if port(row, 'start') == tuple(manifest['entry'].split('\t'))
+                   and port(row, 'goal') == tuple(manifest['exit'].split('\t'))]
+    if len(occurrences) != 1:
+        raise AssertionError(f'{seed} expected a unique directed socket pair, got {occurrences}')
+    i, = occurrences
     current = contour[i]
-    if (port(current, 'start') != tuple(manifest['entry'].split('\t')) or
-            port(current, 'goal') != tuple(manifest['exit'].split('\t'))):
+    if current['window_serial'] != manifest['serial']:
         raise AssertionError(f'{seed} selection does not match the recorded ports')
     if manifest['outcome'] == 'ok' and current['outcome'] == 'connected':
         return
@@ -88,7 +95,7 @@ def check_selection(folder, seed, manifest):
 
 
 def verify(args, root, seed, negative):
-    selector = CASES[seed][0]
+    selector, original_serial = CASES[seed][0].rsplit(':', 1)
     folder = root / str(seed)
     folder.mkdir()
     frozen = folder / 'frozen'
@@ -113,10 +120,12 @@ def verify(args, root, seed, negative):
         raise AssertionError(f'{seed} record did not publish the whole map')
     manifest = dict(line.split('\t', 1) for line in (frozen / 'manifest.txt').read_text().splitlines())
     fields = [manifest['contour'], manifest['entry'].replace('\t', ','),
-              manifest['exit'].replace('\t', ','), manifest['serial']]
+              manifest['exit'].replace('\t', ',')]
     if manifest['version'] != '2' or ':'.join(fields) != selector:
         raise AssertionError(f'{seed} wrong recorded request {fields}')
     check_selection(folder, seed, manifest)
+    if original_serial != manifest['serial']:
+        print(f"INFO {seed} global serial {original_serial} -> {manifest['serial']}, unique pair", flush=True)
     text = run('replay', {'NG_REPLAY_WINDOW': 'frozen'}, 0)
     if 'REPLAY result=match state=match outcome=match ' not in text:
         raise AssertionError(f'{seed} replay did not match')

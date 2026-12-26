@@ -19,27 +19,35 @@ public:
     void Apply(std::vector<std::size_t>& order) const;
     void Compete(std::size_t a,std::size_t b);
 
-    // Do not globally sort unrelated work by socket count. Starting at
-    // the next ready arm, advance a more constrained neighbour only if
-    // all its mandatory predecessors have already been handled.
+    // Among the ready arms of the current conflict component, use
+    // the tightest live port. A loose neighbour can hide a forced
+    // choice one step farther away. A settled arm can also split the
+    // component, so only traverse the remaining competition graph.
     template<class Count>
     void Advance(std::span<std::size_t> remaining,Count choices) const {
         if (remaining.size()<2 || peers_[remaining.front()].empty()) return;
-        auto first=remaining.begin(),best=first;
-        auto least=choices(*first);
-        for (;;) {
-            const auto active=best;
-            for (auto id : peers_[*active]) {
-                auto pos=std::ranges::find(remaining,id);
-                if (pos==remaining.end()) continue;
-                const auto count=choices(id);
-                if (count>=least || std::ranges::any_of(before_[id],[&](auto arm) {
-                    return std::ranges::find(remaining,arm)!=remaining.end();
-                })) continue;
-                least=count;
-                best=pos;
+        enum State : unsigned char { Settled, Waiting, Connected };
+        std::vector<State> state(peers_.size(),Settled);
+        for (auto id : remaining) state[id]=Waiting;
+        std::vector<std::size_t> group{remaining.front()};
+        state[group.front()]=Connected;
+        for (std::size_t i=0;i<group.size();++i)
+            for (auto peer : peers_[group[i]]) if (state[peer]==Waiting) {
+                state[peer]=Connected;
+                group.push_back(peer);
             }
-            if (active==best) break;
+        if (group.size()==1) return;
+        const auto first=remaining.begin();
+        auto best=first;
+        auto least=choices(*first);
+        for (auto pos=first+1;pos!=remaining.end();++pos) {
+            const auto id=*pos;
+            if (state[id]!=Connected || std::ranges::any_of(before_[id],
+                [&](auto arm){return state[arm]!=Settled;})) continue;
+            const auto count=choices(id);
+            if (count>=least) continue;
+            least=count;
+            best=pos;
         }
         if (best!=first) std::rotate(first,best,best+1);
     }
@@ -55,6 +63,7 @@ class ApproachSupports {
     struct Arc {
         std::size_t peer;
         std::vector<Word> rows;
+        bool exclusive;
     };
     struct Port {
         std::size_t offset,count;
@@ -68,14 +77,16 @@ class ApproachSupports {
     std::unordered_map<std::size_t,std::vector<Hit>> cells_;
     std::vector<Port> ports_;
     std::size_t size_=0;
+    bool hasExclusive_=false;
     static Word Bit(std::size_t i) { return Word{1}<<(i%64); }
 
-    void Exclude(std::size_t i,std::size_t a,std::size_t j,std::size_t b) {
+    void Exclude(std::size_t i,std::size_t a,std::size_t j,std::size_t b,bool exclusive) {
         auto& port=ports_[i];
         const auto width=ports_[j].Words();
         auto it=std::ranges::find(port.arcs,j,&Arc::peer);
         if (it==port.arcs.end()) {
-            port.arcs.push_back({j,std::vector<Word>(port.count*width,~Word{0})});
+            port.arcs.push_back({j,std::vector<Word>(port.count*width,~Word{0}),exclusive});
+            hasExclusive_|=exclusive;
             it=port.arcs.end()-1;
         }
         it->rows[a*width+b/64]&=~Bit(b);
@@ -85,7 +96,7 @@ public:
     using Domain=std::vector<Word>;
     ApproachSupports()=default;
     template<class Seat>
-    explicit ApproachSupports(std::span<const Seat> seats) {
+    explicit ApproachSupports(std::span<const Seat> seats,std::size_t Seat::* owner=nullptr) {
         using Cell=std::remove_cvref_t<decltype(seats[0].footprints[0][0])>;
         std::map<Cell,std::vector<std::pair<std::size_t,std::size_t>>> incidence;
         for (const auto& seat : seats) {
@@ -97,13 +108,21 @@ public:
                 for (auto cell : seat.footprints[a]) {
                     auto& rows=incidence[cell];
                     for (auto [j,b] : rows) if (i!=j) {
-                        Exclude(i,a,j,b);
-                        Exclude(j,b,i,a);
+                        const bool exclusive=owner && seat.*owner!=seats[j].*owner;
+                        Exclude(i,a,j,b,exclusive);
+                        Exclude(j,b,i,a,exclusive);
                     }
                     rows.emplace_back(i,a);
                 }
             }
         }
+    }
+    // Pairwise footprint conflicts also couple the scheduling of the
+    // real curves, even where their guide edges never touch.
+    template<class Visit> void VisitCompetitors(Visit visit) const {
+        for (std::size_t i=0;i<ports_.size();++i)
+            for (const auto& edge : ports_[i].arcs)
+                if (edge.exclusive && i<edge.peer) visit(i,edge.peer);
     }
     Domain Empty() const { return Domain(size_); }
     void Enable(Domain& live,std::size_t i,std::size_t a) const {
@@ -128,22 +147,30 @@ public:
                 }
     }
 
-    // Keep physical alternatives independent of the preference for
-    // pairwise disjoint approaches. A short connection may share mates.
+    // Different curves cannot own the same frame. Two ends of the
+    // same short return may share a mate. Keep that distinction out
+    // of the softer disjointness preference used for ranking.
     class Occupancy {
         const ApproachSupports& table_;
         Domain free_;
-        struct Change { std::size_t word; Word before; };
+        using Group=std::vector<std::size_t>;
+        std::vector<Group> groups_;
+        Group groupOf_;
+        struct Change { std::size_t word,port; Word before; };
         std::vector<Change> trail_;
-        struct Mark { std::size_t size; bool feasible; };
+        struct Mark { std::size_t size,checked; bool feasible; };
         std::vector<Mark> marks_;
+        std::size_t checked_=0,checks_=0,blocks_=0;
         bool feasible_=true;
+        bool Fits(const Group& group) const;
     public:
-        Occupancy(const ApproachSupports& table,const Domain& physical) : table_(table),free_(physical) {}
-        void Push() { marks_.push_back({trail_.size(),feasible_}); }
+        Occupancy(const ApproachSupports& table,const Domain& physical);
+        void Push() { marks_.push_back({trail_.size(),checked_,feasible_}); }
         void Take(std::size_t cell);
         void Pop();
-        bool Feasible() const { return feasible_; }
+        bool Feasible();
+        std::size_t JointChecks() const { return checks_; }
+        std::size_t JointBlocks() const { return blocks_; }
     };
 
     // Rebuild from the current live rows on every window. Joined ports

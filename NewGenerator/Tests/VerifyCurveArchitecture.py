@@ -366,8 +366,9 @@ def paving_phase_violations(sources, main_text):
         body = core[first:past]
         if not re.search(r'CollectFixedPortSeats\s*\(work,\w+,(\w+)\);.*?work\.SetApproaches\(\1\);',body,re.S):
             yield 'ContourSolver.cpp: both stages must index all mates of the same seat collection'
-    if not re.search(r'fixedPortSeats=seats;\s*approaches=ApproachSupports\(seats\);',core):
-        yield 'ContourSolver.cpp: shared support tables must use the current seat collection'
+    if not re.search(r'fixedPortSeats=seats;\s*approaches=ApproachSupports\(seats,\s*&FixedPortSeats::contour\);'
+                     r'\s*approaches\.IndexCells\(seats,',core):
+        yield 'ContourSolver.cpp: shared support tables must index the current seats with their curve owner'
     _, first, past = function_definition(core, 'SelectTiles')
     window = core[first:past]
     # The same physical activation builds permanent and free-ring domains.

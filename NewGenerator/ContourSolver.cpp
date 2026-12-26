@@ -891,7 +891,7 @@ struct CurvePavingWork {
     }();
     void SetApproaches(std::span<const FixedPortSeats> seats) {
         fixedPortSeats=seats;
-        approaches=ApproachSupports(seats);
+        approaches=ApproachSupports(seats,&FixedPortSeats::contour);
         approaches.IndexCells(seats,[&](Point p){return domain.Index(p);});
     }
     WalkConnectivity* walking=nullptr;
@@ -2880,7 +2880,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                  "\tskipped_complete_budget\tbest_remaining_cost\tremaining_near_goal\tremaining_without_known_cut"
                  "\tpops_after_learn\tlearn_events\tcomplete_after_learn\tcomplete_hit_known_cut"
                  "\tpassage_effect_chains\twindow_serial\tplacements\treturn_labels\treverse_settled"
-                 "\tinvalidated_returns\tattachment_changes\tstale_estimates\tdeferred_estimates\testimates_frozen\n";
+                 "\tinvalidated_returns\tattachment_changes\tstale_estimates\tdeferred_estimates\testimates_frozen"
+                 "\tjoint_mate_checks\tjoint_mate_rejections\n";
         out<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'<<goal.cell.y<<'\t'<<outcome<<'\t'
             <<diag.generated<<'\t'<<diag.footprint<<'\t'<<diag.port<<'\t'<<diag.estimate<<'\t'<<diag.winding<<'\t'
             <<diag.run<<'\t'<<diag.runSeam<<'\t'<<diag.bend<<'\t'<<diag.bendPlanned<<'\t'<<diag.lastMate<<'\t'
@@ -2892,7 +2893,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             <<diag.popsAfterLearn<<'\t'<<diag.learnEvents<<'\t'<<diag.completeAfterLearn<<'\t'
             <<diag.completeHitKnownCut<<'\t'<<diag.passageEffects<<'\t'<<work.windowSerial<<'\t'<<costs.size()<<'\t'
             <<returns.size()<<'\t'<<settledReturns<<'\t'<<invalidatedReturns<<'\t'<<pricing.adjustments<<'\t'
-            <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\n';
+            <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\t'
+            <<guards.front().JointChecks()<<'\t'<<guards.front().JointBlocks()<<'\n';
     };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
@@ -6443,9 +6445,13 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
         const TerrainCurve curve(id,contours[id],ProfileFor(contours[id]),styles[id],rules.WaterTile(),keys[id]);
         curve.CollectFixedPortSeats(work,connections,fixedPortSeats);
     }
+    work.SetApproaches(fixedPortSeats);
+    work.approaches.VisitCompetitors([&](std::size_t i,std::size_t j) {
+        const auto a=fixedPortSeats[i].contour,b=fixedPortSeats[j].contour;
+        if (contours[a].low==contours[b].low) approaches.Compete(a,b);
+    });
     OrderNarrowApproaches(contours,fixedPortSeats,order,approaches);
     approaches.Apply(order);
-    work.SetApproaches(fixedPortSeats);
     work.pathSupport.paths=paths;
     work.contours=contours;
     work.styles=styles;
@@ -6483,9 +6489,17 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
         return bound;
     };
     for (const auto id : order) announce(id,true);
+    std::ofstream scheduling;
+    if (timings && !stages.empty()) {
+        scheduling.open(stages/"approach-order.tsv");
+        scheduling<<"rank\tprevious\tselected\tprevious_options\tselected_options\n";
+    }
     for (std::size_t next=0; next<order.size(); ++next) {
+        const auto previous=order[next];
         approaches.Advance(std::span(order).subspan(next),freedom);
         const auto id=order[next];
+        if (id!=previous && scheduling.is_open())
+            scheduling<<next<<'\t'<<previous<<'\t'<<id<<'\t'<<freedom(previous)<<'\t'<<freedom(id)<<'\n';
         announce(id,false);
         const auto started=std::chrono::steady_clock::now();
         const auto record=[&](std::string_view status) {
@@ -7483,7 +7497,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         nextPhase("done");
         if (!stages.empty() && (!bridges.empty() || walking.Active())) {
             std::ofstream evidence(stages/"bridge-walk-checks.tsv");
-            walking.Report(evidence);
+            walking.Report(evidence,true);
         }
         return {std::move(actual),std::move(placements),std::move(fills),std::move(ramps),std::move(workingBridges),
             std::move(appliedWave),walking.Transfers(),std::move(backAccess)};

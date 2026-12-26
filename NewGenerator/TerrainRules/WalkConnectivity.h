@@ -4,6 +4,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 
 namespace NewGenerator
 {
@@ -148,7 +149,8 @@ public:
     bool TryBlock(Point at);
     // Trace is a replaceable witness, never an occupancy reservation.
     bool TerraceCircuit(int level,std::vector<int>& trace,std::span<const int> floors={},
-        std::span<const int> blocked={},std::vector<Point>* gaps=nullptr) const;
+        std::span<const int> blocked={},std::vector<Point>* gaps=nullptr,
+        std::vector<int>* absence=nullptr) const;
 
     enum class Status { Reached, Disconnected, Blocked, Limited };
     struct Trip {
@@ -315,7 +317,7 @@ public:
         std::vector<Point>* cut=nullptr,WalkPassageEvidence* evidence=nullptr,
         std::vector<WalkSample>* samples=nullptr);
     void Undo(const Changes& previous);
-    void Report(std::ostream& output) const;
+    void Report(std::ostream& output,bool statistics=false) const;
     // Read-only state check of every necessary passage, landing, terrace
     // circuit, direct transfer and bridge route. Unlike Accept it applies no
     // proposal and records no rejection counters; callers use it to describe
@@ -367,8 +369,15 @@ private:
         int level=0;
         std::vector<int> members;
         bool dirty=false;
+        // A failed traversal can certify all winding increments by
+        // vertex labels. The live graph may subsequently lose vertices
+        // or temporarily acquire new ones, including on undo.
+        std::vector<int> turns;
+        std::set<int> added;
+        bool ProvesNoCircuit(const LocalWalkGraph& graph,std::span<const Point> gaps);
     };
     std::vector<Circuit> circuits_;
+    std::size_t circuitTraversals_=0,circuitProofs_=0;
     struct Crossing {
         std::size_t window;
         std::vector<int> certificate;

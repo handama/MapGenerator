@@ -1251,6 +1251,50 @@ static void CheckPrefixOccupancy()
     std::cout<<"single return, nested withdrawals and cross-word restoration passed"<<std::endl;
 }
 
+
+static void CheckJointOccupancy()
+{
+    struct Seat { std::size_t owner; std::vector<std::vector<int>> footprints; };
+    // Ports 0 and 1 already conflict. Their shortage cannot be caused
+    // by an edit on the other side of the map. Ports 2 and 3 still
+    // have a joint assignment and must keep it across a deferred check.
+    const std::array seats{Seat{0,{{1}}},Seat{1,{{1}}},Seat{2,{{5},{6}}},Seat{3,{{6},{7}}},
+        Seat{4,{{8},{9}}},Seat{5,{{9},{10}}},Seat{6,{{5,7}}}};
+    const auto view=std::span<const Seat>(seats);
+    ApproachSupports table(view,&Seat::owner);
+    table.IndexCells(view,[](int i){return i;});
+    auto rows=table.Empty();
+    // The last port is already joined. Its rows are intentionally absent.
+    for (std::size_t i=0;i+1<seats.size();++i)
+        for (std::size_t j=0;j<seats[i].footprints.size();++j) table.Enable(rows,i,j);
+    ApproachSupports::Occupancy current(table,rows);
+    Check(current.Feasible(),"an old shortage vetoed an independent edit");
+    current.Push();
+    current.Take(5);
+    current.Take(7);
+    current.Push();
+    current.Take(8);
+    Check(!current.Feasible(),"a second push erased a pending joint check");
+    current.Pop();
+    Check(!current.Feasible(),"a partial rewind erased a pending joint check");
+    current.Pop();
+    Check(current.Feasible(),"rewind did not restore the previous completion");
+    current.Push();
+    current.Take(5);
+    current.Take(8);
+    Check(current.Feasible(),"independent components lost compatible options");
+    current.Push();
+    current.Take(10);
+    Check(!current.Feasible(),"missed a conflict in the second component");
+    current.Pop();
+    Check(current.Feasible(),"rewind contaminated a sibling branch");
+    current.Pop();
+    current.Push();
+    current.Take(1);
+    Check(!current.Feasible(),"old conflict disabled individual seat protection");
+    current.Pop();
+}
+
 static void CheckCyclicSupports()
 {
     struct Port { std::vector<std::vector<int>> footprints{{},{}}; };
@@ -2069,6 +2113,7 @@ try {
     std::cout<<"32 seated landings, moved cuts, wrong sides and rollback passed"<<std::endl;
     CheckApproachSupports();
     CheckPrefixOccupancy();
+    CheckJointOccupancy();
     CheckCyclicSupports();
     CheckCoupledSupports();
     CheckDenseSupports();

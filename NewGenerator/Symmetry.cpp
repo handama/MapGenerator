@@ -8,6 +8,42 @@
 
 namespace NewGenerator
 {
+// An inner bank can surround a residence, a lower terrace or a
+// shared shore. The enclosing face and the whole orbit determine
+// its mate. A terminal hollow is local and never enters this set.
+void MapSymmetry::LinkThroughBanks(const std::map<int,const Contour*>& banks)
+{
+    std::map<int,int> image;
+    for (const auto& [id,rim] : banks) {
+        const auto& face=fronts[id];
+        const int period=AccessOrder(id);
+        const auto p=Map(face.inside,order/period);
+        for (const auto& [other,bank] : banks) {
+            const auto& peer=fronts[other];
+            if (peer.low!=face.low || peer.enclosing!=fronts[face.enclosing].next ||
+                period!=AccessOrder(other) || !Covers(std::span(bank,1),p)) continue;
+            if (!image.emplace(id,other).second) { image.erase(id); break; }
+        }
+    }
+    for (const auto& [id,rim] : banks) {
+        int at=id;
+        for (int k=0;k<AccessOrder(id);++k) {
+            const auto nextBank=image.find(at);
+            if (nextBank==image.end()) { at=-1; break; }
+            at=nextBank->second;
+        }
+        auto& bank=fronts[id];
+        if (at==id) bank.next=image.at(id);
+        else {
+            // Only existing enclosed floors need their own exit.
+            // An open sector already drains to the outside bank.
+            // Keep the planned outline and give an unmatched floor
+            // a local access obligation, like a terminal hollow.
+            bank.accessOrder=bank.entrances=1;
+        }
+    }
+}
+
 std::string_view MapSymmetry::Name() const
 {
     switch (transform) {

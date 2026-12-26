@@ -2684,7 +2684,7 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
             regions.push_back({*parent,4,std::move(band.rims)});
         }
         const int offset=int(next.size()-bands.size());
-        std::map<int,const Contour*> inhabitedBanks;
+        std::map<int,const Contour*> throughBanks;
         for (int i=0;i<int(bands.size());++i) {
             for (const auto& rim:regions[next[i+offset]].rims) if (TwiceDirectedArea(rim.Edges())<0) {
                 const auto at=RoomCentre(MapInterior(map,{rim}),action.fronts[first+i].inside,1);
@@ -2720,42 +2720,10 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
                 if (through) action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,period,
                     false,0,period,-1,first+i});
                 else action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,1,false,0,1,first+i});
-                if (inhabited) inhabitedBanks.emplace(int(action.fronts.size())-1,&rim);
+                if (through) throughBanks.emplace(int(action.fronts.size())-1,&rim);
             }
         }
-        // One shelf may surround a separate hollow for each home. Its
-        // outside bank maps to itself, but the inhabited inside banks
-        // travel with their homes. Publish only whole, unambiguous
-        // orbits of the projected interior witnesses on the same tier.
-        std::map<int,int> image;
-        for (const auto& [id,rim] : inhabitedBanks) {
-            const auto& face=action.fronts[id];
-            const int period=action.AccessOrder(id);
-            const auto p=action.Map(face.inside,action.order/period);
-            for (const auto& [other,bank] : inhabitedBanks) {
-                const auto& peer=action.fronts[other];
-                if (peer.enclosing!=action.fronts[face.enclosing].next ||
-                    period!=action.AccessOrder(other) || !Covers(std::span(bank,1),p)) continue;
-                if (!image.emplace(id,other).second) { image.erase(id); break; }
-            }
-        }
-        for (const auto& [id,rim] : inhabitedBanks) {
-            int at=id;
-            for (int k=0;k<action.AccessOrder(id);++k) {
-                const auto nextBank=image.find(at);
-                if (nextBank==image.end()) { at=-1; break; }
-                at=nextBank->second;
-            }
-            auto& bank=action.fronts[id];
-            if (at==id) bank.next=image.at(id);
-            else {
-                // Only existing enclosed floors need their own exit.
-                // An open sector already drains to the outside bank.
-                // Keep the planned outline and give an unmatched floor
-                // a local access obligation, like a terminal hollow.
-                bank.accessOrder=bank.entrances=1;
-            }
-        }
+        action.LinkThroughBanks(throughBanks);
         if (offset) next.resize(1); // Only the continuous frame carries the reduced upper orbit.
         parents=std::move(next);
     }
