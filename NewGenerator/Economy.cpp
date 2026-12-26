@@ -1590,13 +1590,22 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     const auto assigned=district;
     const auto heldLots=used;
     if (players>1) {
+        // Field books must be separated by one unpriced contact row.
+        // Give the common edge to the smaller reachable grant, using
+        // one order for the whole boundary, including triple points.
+        std::vector<int> room(players);
+        for (std::size_t i=0;i<assigned.size();++i)
+            if (assigned[i]>=0 && assigned[i]<players && owner[i]<0 && !used[i]) ++room[assigned[i]];
+        const auto priority=[&](int id) {
+            return std::pair{id<players ? room[id] : INT_MAX,id};
+        };
         Each([&](Point p,std::size_t i) {
             if (assigned[i]<0) return;
             for (int d=0;d<8;++d) {
                 const auto q=p+GridStep(d);
                 if (!domain.Contains(q)) continue;
                 const auto other=assigned[domain.Index(q)];
-                if (other>=0 && other<assigned[i]) { district[i]=-1; return; }
+                if (other>=0 && other!=assigned[i] && priority(other)<priority(assigned[i])) { district[i]=-1; return; }
             }
         });
     }
@@ -2238,7 +2247,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             if (cap<rockMinimum) break;
             // Keep the dense option on a tight shelf if a gold field
             // would consume the only parcel without paying the floor.
-            const int backedFloor=formation.order>1 && gemRoom()/players>=floor-wild ? std::max(0,floor-wild) : 0;
+            const int backedFloor=gemRoom()/players>=floor-wild ? std::max(0,floor-wild) : 0;
             const int value=book(false,false,cap,std::min(2,wildPillars-2*k),rockMinimum,backedFloor);
             if (!value) break;
             wild+=value;

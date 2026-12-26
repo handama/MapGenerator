@@ -3905,6 +3905,32 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
         const auto& edges=contours[id].Edges();
         for (int k=0;k<int(edges.size());++k) faces.emplace(edges[k],Face{id,k});
     }
+    // A widening on one side of a folded rim can spend the same room
+    // as a widening on the other side. Keep a central row and its two
+    // native aprons on long returns. Short elbows still move as a unit.
+    // Only these optional shape exchanges use the reservation.
+    constexpr int core=2*FlatApronReach+1;
+    for (const auto& [edge,face] : faces) for (bool upper : {false,true}) {
+        const auto step=Direction[upper ? edge.outward^2 : edge.outward];
+        if (step.x<0 || step.y<0) continue;
+        const auto first=upper ? edge.high : edge.Low();
+        auto at=first;
+        for (int width=1;width<=core+2*CliffPortApproach;++width,at=at+step) {
+            const auto peer=faces.find({upper ? at : at+step,edge.outward^2});
+            if (peer==faces.end()) continue;
+            if (peer->second.owner!=face.owner) break;
+            const auto& rim=contours[face.owner];
+            int gap=std::abs(face.station-peer->second.station);
+            if (rim.closed) gap=std::min(gap,int(rim.Edges().size())-gap);
+            if (gap>2*(width+CliffPortApproach)) {
+                const int spare=std::max(0,(width-core)/2);
+                auto p=first+Point{step.x*spare,step.y*spare};
+                for (int i=spare;i<width-spare;++i,p=p+step)
+                    if (ground.Contains(p)) protectedCells[ground.Index(p)]=true;
+            }
+            break;
+        }
+    }
     // A free strip must not be widened through the approach of
     // another arm. Keep the socket fan of a nearby open end intact.
     const auto nearMouth=[](const Contour& line,Point p){return NearOpenMouth(line,p);};

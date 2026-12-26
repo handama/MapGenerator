@@ -1811,7 +1811,18 @@ private:
         exclude(vertices,occupied);
         FixedSpaceProjection::Exclude(rows,shape.clearance,*outer);
         rows=UnionRegionSpans(std::move(rows));
+        // A planned face uses its interior witness to find its opposite
+        // entrance. A rigid slide that leaves that point outside would
+        // silently turn both fronts into unrelated singletons. Let the
+        // ordinary exposed-arc exchange reshape the ring in that case.
+        std::optional<Point> landmark;
+        const auto& action=domain_.symmetry;
+        if (!action.fronts.empty()) {
+            const int front=action.Fronts(guides_).at(arm.line);
+            if (front>=0) landmark=action.fronts[front].inside;
+        }
         const auto shift=FixedOffsets{rows,shape}.Nearest([&](Point d) {
+            if (landmark && !shape.clearance.contains(*landmark-d)) return false;
             for (auto e : source) {
                 e.high=e.high+d;
                 if (!e.InMap(domain_) || !SupportsGuideEdge(fixtures,guides_[arm.line],arm.access,e)) return false;

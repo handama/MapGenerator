@@ -494,6 +494,23 @@ std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,cons
     }
     std::erase_if(required,[](auto s) { return s.first>=s.past; });
     required=UnionRegionSpans(std::move(required));
+    if (!parent.empty()) {
+        // The shoulders inferred from the river are wider than the water
+        // itself. Keep the two cliff faces apart even where the parent's
+        // outlet crosses the rounded end of this mandatory growth anchor.
+        Spans apron;
+        for (const auto& rim : parent) for (auto edge : rim.Edges()) if (edge.InMap(map)) {
+            const auto p=edge.Low();
+            for (int y=p.y-ShoreClearance; y<=p.y+ShoreClearance; ++y)
+                apron.push_back({y,p.x-ShoreClearance,p.x+ShoreClearance+1});
+        }
+        apron=UnionRegionSpans(std::move(apron));
+        if (!Intersection(required,apron).empty()) {
+            // Neither the reach nor the bank beside it may give way.
+            if (!Intersection(core,apron).empty()) return {};
+            required=Difference(required,apron);
+        }
+    }
     const auto wet=DescribeWaterOwners(map,water);
     const std::array source{CurveRegionSource{1,parent}};
     const CurveRegionValues inside(map.Extent(),source);
@@ -1568,7 +1585,7 @@ static ContactProjection ContactPositions(const MapDomain& map,Point point,Point
             return space.VisibleAt(map.Bounds(),d);
         };
         const auto admit=[&](FixedOffsets& candidate) {
-            const auto offset=candidate.Project(axis,sign,stop.has_value(),allows);
+            const auto offset=candidate.Project(axis,sign,stop.has_value(),allows,map.Bounds());
             if (!offset) return;
             const auto q=point+*offset;
             if (std::ranges::find(positions,q)==positions.end()) positions.push_back(q);
@@ -2499,7 +2516,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         grades=SurveyGradeFrontage(map,original,rules,DescribeWaterOwners(map,water),water.GuideLocks(map),required,exposed);
     // The intersection forbids only those translations which take the
     // last remaining grade. No ramp, cut or walking path is committed.
-    const auto blocksAll=[&](Point vertex,const FixedSpace& space) {
+    const auto blocksAll=[&](Point vertex,const FixedSpace& space,Spans& preferred) {
         Spans reserved;
         for (auto arm : faces.Ends(vertex)) {
             const auto list=grades.find(arm.curve);
@@ -2508,6 +2525,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             bool first=true;
             for (const auto& r : list->second) {
                 auto blocked=FixedSpaceProjection(r.Space()).Offsets(space,true);
+                // Keep an alternative projection clear of the least displaced
+                // grade. A far-side landing may be swept away by the return.
+                if (first) preferred.insert(preferred.end(),blocked.begin(),blocked.end());
                 common=first ? std::move(blocked) : Intersection(common,blocked);
                 first=false;
                 if (common.empty()) break;
@@ -2616,9 +2636,10 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             // edits only its own fixture layout. Reduce in survey order
             // so equal ranks are independent of scheduling.
             const auto space=joint.Space();
-            const auto reserved=blocksAll(turn.vertex,space);
+            auto preferred=bankOffsets;
+            const auto reserved=blocksAll(turn.vertex,space,preferred);
             const auto positions=ContactPositions(map,joint,water.junctions,required,claims,along,{},
-                space,pending,outside,ordinary,reserved,bankOffsets);
+                space,pending,outside,ordinary,reserved,preferred);
             struct Projection {
                 Point position;
                 std::optional<TerminalFit> fit;
@@ -2644,8 +2665,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                         // Moving toward the opposite end can erase one
                         // of the two landings instead of freeing it.
                         if (shift.x*chord.x+shift.y*chord.y<0) return;
+                        if (space.ApproachConflict(it->second.front().Space())) entry.touches=true;
                     }
-                    entry.touches=takesBank(entry.position) || required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks()) ||
+                    entry.touches=entry.touches || takesBank(entry.position) || required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks()) ||
                         std::ranges::any_of(pending,[&](auto peer) {
                             if (peer==*nextSite) return false;
                             const auto& domain=options[peer-water.junctions.data()-base];
@@ -2681,7 +2703,8 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             if (accepted && !crowded && !accepted->displaced && !accepted->unreachable && !accepted->separated &&
                 !accepted->intersections && !accepted->reverse) break;
         }
-        if (!accepted) throw std::runtime_error("no physical contact position");
+        if (!accepted) throw std::runtime_error("no physical contact position at ("+
+            std::to_string(turn.vertex.x)+","+std::to_string(turn.vertex.y)+")");
         if (best.origin+best.shape->vertex==turn.vertex) moving.erase(turn.vertex);
         auto occupied=best.Space();
         for (auto peer : pending) if (peer!=*nextSite)

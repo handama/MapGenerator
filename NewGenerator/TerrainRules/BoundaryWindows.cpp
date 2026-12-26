@@ -1064,6 +1064,22 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
 {
     const int side=profile.connectedLayer;
     if (side<0 || contacts.empty()) return false;
+    // At a convex turn the two outside cells have only two common
+    // neighbours. One belongs to the opposite face. If the other lies
+    // beyond the diamond, the connected side ends at a point contact.
+    const auto insideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.high : e.Low();};
+    const auto outsideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.Low() : e.high;};
+    const auto clipped=[&](RimEdge a,RimEdge b) {
+        if (a.End()!=b.Start() || insideTurn(a)!=insideTurn(b)) return false;
+        const auto p=outsideTurn(a),q=outsideTurn(b);
+        return domain.Contains(p) && domain.Contains(q) && !domain.Contains(p+q-insideTurn(a));
+    };
+    for (std::size_t i=1;i<edges.size();++i) if (clipped(edges[i-1],edges[i])) return true;
+    for (auto e : {edges.front(),edges.back()}) if (domain.Bounds().PerimeterCell(outsideTurn(e))) {
+        for (const auto& peer : retained.edges)
+            if ((clipped(peer,e) || clipped(e,peer)) && retained.vertices.contains(peer.Start()) &&
+                retained.vertices.contains(peer.End())) return true;
+    }
     Point lo=contacts.front(),hi=lo;
     for (auto at : contacts) {
         lo.x=std::min(lo.x,at.x); lo.y=std::min(lo.y,at.y);

@@ -264,30 +264,35 @@ void AssignReachableTeams(WaterPlan& plan,std::span<const BankApproach> choices)
 }
 }
 
+static std::span<const Contour> CurrentIslandRims(const MapDomain& map,const WaterPlan& plan,const PrimaryIsland& island)
+{
+    // A macro bend may move past the original coast by more than
+    // the depth of a landing. Keep the original identity, but use
+    // the current closed guide wherever that identity is unambiguous.
+    std::span<const Contour> land=island.rims;
+    if (map.symmetry.Enabled()) {
+        const auto current=[&](const Contour& rim) {
+            const auto ring=std::span(&rim,1);
+            if (!rim.closed || !Covers(ring,island.center) || TwiceDirectedArea(rim.Edges())<=0) return false;
+            if (std::ranges::any_of(plan.primary,[&](const auto& other) {
+                return &other!=&island && Covers(ring,other.center);
+            })) return false;
+            land=ring;
+            return true;
+        };
+        // Fixed sockets split a guide into open arcs. The region
+        // still owns the closed boundary through those same sockets.
+        if (!std::ranges::any_of(plan.shores,current))
+            for (const auto& region : plan.regions) if (std::ranges::any_of(region.rims,current)) break;
+    }
+    return land;
+}
+
 CurveRegionValues IslandBankValues(const MapDomain& map,const WaterPlan& plan)
 {
     std::vector<CurveRegionSource> sources;
     for (const auto& island : plan.primary) {
-        // A macro bend may move past the original coast by more than
-        // the depth of a landing. Keep the original identity, but use
-        // the current closed guide wherever that identity is unambiguous.
-        std::span<const Contour> land=island.rims;
-        if (map.symmetry.Enabled()) {
-            const auto current=[&](const Contour& rim) {
-                const auto ring=std::span(&rim,1);
-                if (!rim.closed || !Covers(ring,island.center) || TwiceDirectedArea(rim.Edges())<=0) return false;
-                if (std::ranges::any_of(plan.primary,[&](const auto& other) {
-                    return &other!=&island && Covers(ring,other.center);
-                })) return false;
-                land=ring;
-                return true;
-            };
-            // Fixed sockets split a guide into open arcs. The region
-            // still owns the closed boundary through those same sockets.
-            if (!std::ranges::any_of(plan.shores,current))
-                for (const auto& region : plan.regions) if (std::ranges::any_of(region.rims,current)) break;
-        }
-        sources.push_back({int(sources.size()+1),land});
+        sources.push_back({int(sources.size()+1),CurrentIslandRims(map,plan,island)});
     }
     return CurveRegionValues(map.Extent(),sources);
 }
@@ -1016,7 +1021,9 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
     for (auto& [id,rows] : additions) {
         auto& island=plan.primary.at(id-1);
         const auto caps=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true);
-        auto land=CombineRegionRims(island.rims,caps,RimOperation::Join);
+        // The axis was measured on the current coast. An old outline
+        // can leave a water gap behind a perfectly seated new landing.
+        auto land=CombineRegionRims(CurrentIslandRims(map,plan,island),caps,RimOperation::Join);
         if (land.size()!=1 || !land.front().closed)
             throw std::runtime_error("disconnected landing on island "+std::to_string(id));
         island.rims=std::move(land);

@@ -750,6 +750,34 @@ void CheckSocketPlanes(int side)
     }
 }
 
+void CheckContactAtBoundary()
+{
+    const MapBounds bounds{60,44};
+    const std::vector<RegionSpan> empty;
+    for (auto step : Direction) {
+        // Put the end cell just beyond a side of the physical diamond.
+        // Compare the projected displacement to a direct visibility test.
+        const auto [lo,hi]=bounds.AxisRange(40);
+        const int edge=step.x+step.y>0 ? lo : hi;
+        const auto body=step.x ? Point{edge,40} : Point{40,edge};
+        FixedSpace site;
+        site.Occupy(body);
+        site.sockets.insert(body-step);
+        site.socketPeers.insert(body-step-step);
+        const auto visible=[&](Point d){return site.VisibleAt(bounds,d);};
+        Require(!visible({}) && !visible(step) && visible(step+step),"bad contact boundary fixture");
+        FixedOffsets free{empty,site};
+        Require(free.Project(step,1,false,visible,bounds)==step+step,
+            "contact projection discarded the first visible socket pair");
+        Require(!free.Project(step,-1,false,visible,bounds),"contact projected through the opposite side");
+        const auto q=step+step;
+        const std::vector<RegionSpan> occupied{{q.y,q.x,q.x+1}};
+        FixedOffsets busy{occupied,site};
+        Require(busy.Project(step,1,false,visible,bounds)==q+step,
+            "contact projection ignored the obstacle at the first visible station");
+    }
+}
+
 void CheckStraightArm(int side)
 {
     const auto port=PortAtEdge({{70,50},side},false);
@@ -3672,6 +3700,7 @@ try {
         for (bool locked : {false,true}) CheckContactRings(rules,turn,true,locked);
     }
     std::cout<<"PASS dry holes and shared cut tips, both axes, open and locked"<<std::endl;
+    CheckContactAtBoundary();
     for (int side=0; side<4; ++side) CheckStraightArm(side);
     std::cout<<"PASS declared straight joins and direct landings, three lengths in four directions"<<std::endl;
     for (int side=0; side<4; ++side) CheckSocketPlanes(side);

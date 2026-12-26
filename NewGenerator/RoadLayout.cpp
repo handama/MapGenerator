@@ -218,10 +218,12 @@ struct Survey {
     }
     bool LevelGround(Point p,int margin,bool clip=false) const {
         if (!map.Contains(p) || At(p).waterOwner) return false;
-        // A movable bank can yield to the pavement apron. A retained
-        // spring or outlet still has to be wet after that edit.
+        // A movable bank can yield. At a retained wet endpoint the
+        // outer lane, the flat apron and the dry shore face must all
+        // fit before the first cell that must remain water.
+        const int setback=std::max(margin+FlatApronReach,half+FlatApronReach+1);
         if (std::ranges::any_of(retainedWater,[&](Point q) {
-            return std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))<=margin+FlatApronReach;
+            return std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))<=setback;
         })) return false;
         const auto center=At(p);
         for (int y=-margin;y<=margin;++y) for (int x=-margin;x<=margin;++x) {

@@ -2137,7 +2137,13 @@ static CurveInsertion InsertRamp(const PlannedRamp& ramp)
     return insert;
 }
 
-struct AccessCut { PlannedRamp ramp; Point wall; int score; bool clipped=false; };
+struct AccessCut {
+    PlannedRamp ramp;
+    Point wall;
+    int score;
+    bool clipped=false;
+    int orbitDrift=0;
+};
 
 static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const std::vector<Contour>& contours,
     const CliffRules& rules,const LandRegions& land,const CurveRegionValues& wet,const std::vector<bool>& reserve,
@@ -2446,7 +2452,7 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
     // Only the relative displacement matters for the two arms of the
     // same rim. Source intervals remain separate for DisjointCuts.
     std::map<std::tuple<const RampShape*,const RampShape*,Point>,bool> compatible;
-    struct Match { int price; const AccessCut* peer; std::optional<bool> fits; };
+    struct Match { int price; const AccessCut* peer; std::optional<bool> fits; int error; };
     std::vector<Match> matches;
     const RampShape* previous=nullptr;
     std::vector<const Lines::value_type*> directions;
@@ -2474,7 +2480,7 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
                 const auto [a,other]=*it;
                 if (a.y<y0 || a.y>y1) continue;
                 const int error=std::max(gap(hi,a),gap(lo,a+step));
-                matches.push_back({other->score+error*room,other,{}});
+                matches.push_back({other->score+error*room,other,{},error});
             }
         }
         std::ranges::make_heap(matches,std::greater<>{},&Match::price);
@@ -2500,7 +2506,11 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
                         m.fits=result->second;
                     }
                 }
-                if (*m.fits) { cost=m.price; break; }
+                if (*m.fits) {
+                    cost=m.price;
+                    s->orbitDrift+=m.error;
+                    break;
+                }
             }
             if (cost==INT_MAX) s->score=INT_MAX;
             else s->score+=cost;
@@ -2827,7 +2837,12 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     for (int k=1;k<period && !options[0].empty();++k)
         RankSharedCuts(action,k*action.order/period,options[0],options[k],
             group[k].second==firstRim ? &contours[firstRim] : nullptr,supported);
-    std::ranges::stable_sort(options[0],{},[](const AccessCut& s) { return std::pair{s.clipped,s.score}; });
+    // The projected station is only an aim. Prefer a family that
+    // preserves its actual landing offsets over one that independently
+    // pulls every member to the opposite edge of its allowed interval.
+    std::ranges::stable_sort(options[0],{},[](const AccessCut& s) {
+        return std::tuple{s.clipped,s.orbitDrift,s.score};
+    });
     std::map<const AccessCut*,FixedSpace> optionSpaces;
     const auto spaceOf=[&](const AccessCut* c)->const FixedSpace& {
         auto [it,fresh]=optionSpaces.try_emplace(c);
@@ -3386,7 +3401,10 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
     const auto land=PlayableLand(map,wet);
     RampClaims claims(land.labels.size(),contours.size());
     const auto fronts=map.symmetry.Fronts(contours);
-    for (const auto& [pair,id] : MainCliffPairs(map,land,contours)) {
+    // A movable contact can enlarge a floor past the required-area
+    // threshold. Survey its remaining openings before choosing the
+    // displacement. Actual obligations still use the fitted geometry.
+    for (const auto& [pair,id] : MainCliffPairs(map,land,contours,1)) {
         if (!exposed.contains(id)) continue;
         int playable=0,free=0;
         auto options=SurveyAccessCuts(map,contours,rules,land,wet,reserve,pair,id,held,claims,{},
@@ -3417,7 +3435,11 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     std::optional<RampSurvey> survey;
     if (Connectivity::Main(connectivity)) for (;;) {
         const auto land=PlayableLand(ground,wet);
-        const auto required=MainCliffPairs(ground,land,contours);
+        // Moving one row across a socket approach changes the area of
+        // its floor. Include that fringe in the same cut survey, after
+        // the required pairs. The fitted map still uses the full area
+        // threshold for retention and final connectivity.
+        const auto required=MainCliffPairs(ground,land,contours,MinimumConnectedRegionArea-CliffPortApproach);
         if (required.empty()) break;
         survey.emplace();
         auto& candidates=survey->candidates;
@@ -3547,6 +3569,10 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
                 auto next=sorted.begin();
                 for (auto i : competing) leads[i]=*next++;
             }
+            std::ranges::stable_partition(leads,[&](const auto& lead) {
+                const auto [a,b]=lead.first;
+                return std::min(land.area[a],land.area[b])>=MinimumConnectedRegionArea;
+            });
             pending=std::move(leads);
         }
         bool adjusted=false;
