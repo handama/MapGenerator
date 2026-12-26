@@ -225,7 +225,8 @@ def run_topology(compiler, env, tmp, output, objects):
         print(sample.stderr.decode(errors='replace'))
     sample.check_returncode()
     data = list(csv.DictReader(sample.stdout.decode('ascii').splitlines(), delimiter='\t'))
-    if {row['family'] for row in data} != {'order', 'returns', 'nested', 'circuits', 'barriers'} or len(data) != 5:
+    families = {'order', 'returns', 'nested', 'circuits', 'barriers', 'sealed'}
+    if {row['family'] for row in data} != families or len(data) != len(families):
         raise AssertionError('missing local structure family')
     for row in data:
         if not int(row['open']) or not int(row['blocked']) or any(

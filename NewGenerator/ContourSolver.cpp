@@ -23,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -904,6 +905,8 @@ struct CurvePavingWork {
     std::array<int,3> cornerBalance{};
     std::span<const CurveConnection> connections{};
     std::span<const FixedPortSeats> fixedPortSeats{};
+    // The physical map bounds and catalogue are constant for this pass.
+    mutable std::map<std::tuple<BoundaryFamily,int,bool,bool>,std::vector<CliffPort>> perimeterPorts;
     ApproachSupports approaches;
     // A bridge mouth requires a walkable frame at the actual socket
     // elevation. A different piece cannot repair a non-walkable native
@@ -918,7 +921,17 @@ struct CurvePavingWork {
             if (domain.Contains(end.at)) requirements.insert_or_assign(domain.Index(end.at),end.level);
         return requirements;
     }();
+    // A negative index only. RequiresFrame and Blocks still resolve
+    // every declared contact against the current port and live owners.
+    // ReserveNativeContacts can add declarations, so build this only
+    // once the fixture registrations for this pass are complete.
+    std::vector<bool> declaredContacts;
     void SetApproaches(std::span<const FixedPortSeats> seats) {
+        declaredContacts.assign(std::size_t(domain.Extent())*domain.Extent(),false);
+        fixtures.VisitBlocked([&](Point p) {
+            if (domain.Contains(p)) declaredContacts[domain.Index(p)]=true;
+        });
+        for (const auto& end : landingRequirements) declaredContacts[end.first]=true;
         fixedPortSeats=seats;
         approaches=ApproachSupports(seats,&FixedPortSeats::contour);
         approaches.IndexCells(seats,[&](Point p){return domain.Index(p);});
@@ -1500,7 +1513,8 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
 {
     const auto i=work.domain.Index(at);
     if (work.fixed.clearLandings[i] && !CliffRules::Material(shape.family)) return false;
-    if (!work.landingRequirements.empty()) {
+    const bool declared=work.declaredContacts.empty() || work.declaredContacts[i];
+    if (declared && !work.landingRequirements.empty()) {
         const auto end=work.landingRequirements.find(i);
         if (end!=work.landingRequirements.end() && LocalWalkGraph::FrameLevel(frame,datum_)!=end->second) return false;
     }
@@ -1513,8 +1527,8 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
     // Borrowed guide preferences have been released by the owner.
     if (!work.committed.empty() && (work.committed[i].tile || work.committed[i].slope
         || work.fixed.clearLandings[i])) return false;
-    if (work.fixtures.RequiresFrame(at,access)) return false;
-    if (reserved) *reserved=work.fixed.clearLandings[i] || work.Blocked(at,access,remaining);
+    if (declared && work.fixtures.RequiresFrame(at,access)) return false;
+    if (reserved) *reserved=work.fixed.clearLandings[i] || (declared && work.Blocked(at,access,remaining));
     return true;
 }
 
@@ -1887,10 +1901,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
 
     // A movable terminal has alternatives on the physical perimeter.
     // Their displacement affects ranking, never the set of interior cells.
-    const auto boundaryPorts=[&](CliffPort port,bool flexible,bool entering) {
-        std::vector<CliffPort> ports{port};
-        if (!flexible) return ports;
+    const auto boundaryPorts=[&](CliffPort port,bool entering) -> std::span<const CliffPort> {
         const auto socket=entering ? port : Across(port);
+        const auto key=std::tuple{family_,edit.open.directions,socket.side==CliffPort::Center,entering};
+        auto [it,fresh]=work.perimeterPorts.try_emplace(key);
+        auto& ports=it->second;
+        if (!fresh) return ports;
         // Register the possible sockets relative to a frame on the rim.
         // Verify the actual end piece when taking the terminal edge.
         std::set<CliffPort> offsets;
@@ -1918,15 +1934,36 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 }
             }
         }
-        std::ranges::sort(ports,{},[&](CliffPort p) {
-            return std::tuple{p!=port,distance(p.cell,port.cell),p};
-        });
+        std::ranges::sort(ports);
         ports.erase(std::unique(ports.begin(),ports.end()),ports.end());
         return ports;
     };
-    const auto entries=boundaryPorts(start,edit.open.entry,true);
-    const auto exits=boundaryPorts(goal,edit.open.exit,false);
-    const std::set<CliffPort> targets(exits.begin(),exits.end());
+    // The rim sockets are common to all movable ends of this kind.
+    // Within an equal displacement keep the canonical port order.
+    const auto ranked=[&](CliffPort home,std::span<const CliffPort> available) {
+        std::vector<CliffPort> ports{home};
+        if (available.empty()) return ports;
+        std::vector<std::size_t> counts;
+        for (auto p : available) if (p!=home) {
+            const std::size_t d=distance(p.cell,home.cell);
+            if (d>=counts.size()) counts.resize(d+1);
+            ++counts[d];
+        }
+        std::size_t size=1;
+        for (auto& count : counts) {
+            const auto width=count;
+            count=size;
+            size+=width;
+        }
+        ports.resize(size);
+        for (auto p : available) if (p!=home) ports[counts[distance(p.cell,home.cell)]++]=p;
+        return ports;
+    };
+    using Ports=std::span<const CliffPort>;
+    const auto targets=edit.open.exit ? boundaryPorts(goal,false) : Ports{};
+    const auto entries=ranked(start,edit.open.entry ? boundaryPorts(start,true) : Ports{});
+    const auto exits=ranked(goal,targets);
+    const auto endOf=[&](CliffPort p) { return p==goal || std::ranges::binary_search(targets,p); };
 
     // A lazy distance transform over the entire map. The guide contributes
     // a finite preference at each physical contact, including either end of a
@@ -2077,7 +2114,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     struct {
         std::uint64_t adjustments=0, stalePops=0, pendingPops=0;
     } pricing;
-    std::unordered_map<std::uint64_t,Placement> costs;
+    // Entries in these tables live until this selection ends. Return
+    // labels hold pointers into costs, so keep stable node addresses
+    // even across rehashes. The cleared or erased sets stay separate.
+    std::pmr::monotonic_buffer_resource memory(8192);
+    std::pmr::unordered_map<std::uint64_t,Placement> costs(&memory);
+    costs.reserve(512);
     // The retained anchor is part of every completion. Both frontiers
     // must see it, independent of the current forward prefix.
     enum { Vacant, Current, Retained };
@@ -2314,7 +2356,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         const Placement* via=nullptr;
     };
     std::priority_queue<Item,std::vector<Item>,std::greater<>> queue;
-    std::unordered_map<Vertex,Return,decltype(vertexHash)> returns(0,vertexHash);
+    std::pmr::unordered_map<Vertex,Return,decltype(vertexHash)> returns(256,vertexHash,&memory);
     const auto offer=[&](Vertex port,Cost cost,const Placement* via=nullptr) {
         auto& state=returns[port];
         if (cost>=state.cost) return;
@@ -2539,7 +2581,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 invalidate(previous,edge);
             });
         for (auto port : stale) {
-            if ((port.odd==oddGoal || preferWinding) && targets.contains(port.port)) offer(port,terminalCost(port));
+            if ((port.odd==oddGoal || preferWinding) && endOf(port.port)) offer(port,terminalCost(port));
             adjacent(port,false,nullptr,[&](const Placement& edge,Vertex next) {
                 const auto it=returns.find(next);
                 if (it!=returns.end() && it->second.settled) offer(port,it->second.cost+rank(edge),&edge);
@@ -2563,7 +2605,6 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         });
         return it->second;
     };
-    const auto endOf=[&](CliffPort p) { return targets.contains(p); };
     const auto hasNext=[&](CliffPort p) {
         return endOf(p) || std::ranges::any_of(stepsAt(p),[&](const auto& part) {
             return part.placement->fits && !overlaps(catalog.Shape(part.shape),part.origin);
@@ -2727,7 +2768,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // Different occupied prefixes can reach the same socket. Keep them
     // all, but let a fresh contact compete with repeated approaches to
     // the same dead end. This ordering term never enters path length.
-    std::unordered_map<Vertex,int,decltype(vertexHash)> expanded(0,vertexHash);
+    std::pmr::unordered_map<Vertex,int,decltype(vertexHash)> expanded(0,vertexHash,&memory);
     // Get a connected fallback before promoting style. Once a complete
     // chain is in the frontier, compare the number of avoidable breaks
     // on the entire prefix, including the closing seam. All branches

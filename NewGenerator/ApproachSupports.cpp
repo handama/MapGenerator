@@ -360,12 +360,30 @@ struct ApproachSupports::Solver {
     }
 
     void Run(Domain& rows) {
-        Domain original;
+        auto& previous=table.previous_;
+        Projection current;
+        current.input=rows;
+        current.groups.resize(ports.size());
         Components(rows,[&](const Group& group) {
-            if (original.empty()) original=rows;
-            if (!Project(rows,group)) for (auto i : group)
-                std::ranges::copy(Mask(original,i),rows.begin()+ports[i].offset);
+            const auto root=group.front();
+            current.groups[root]=group;
+            const auto restore=[&](const Domain& source) {
+                for (auto i : group)
+                    std::ranges::copy(Mask(source,i),rows.begin()+ports[i].offset);
+            };
+            // A split or a merge can change the set of supported
+            // rows even when this particular port hasn't changed.
+            if (!previous.groups.empty() && previous.groups[root]==group &&
+                std::ranges::all_of(group,[&](auto i) {
+                    return std::ranges::equal(Mask(previous.input,i),Mask(current.input,i));
+                })) {
+                restore(previous.output);
+                return;
+            }
+            if (!Project(rows,group)) restore(current.input);
         });
+        current.output=rows;
+        previous=std::move(current);
     }
 };
 
@@ -426,6 +444,7 @@ bool ApproachSupports::Occupancy::Feasible()
 
 void ApproachSupports::Filter(Domain& live) const
 {
-    Solver(*this).Run(live);
+    if (live==previous_.input) live=previous_.output;
+    else Solver(*this).Run(live);
 }
 }

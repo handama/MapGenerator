@@ -189,13 +189,21 @@ public:
         std::size_t JointBlocks() const { return blocks_; }
     };
 
-    // Rebuild from the current live rows on every window. Joined ports
+    // Filter the current live rows on every window. Joined ports
     // and ports with no visible option exert no preference. Two short
     // approaches can share a single piece, so a component with no
     // disjoint support falls back to its original, independent options.
     void Filter(Domain& live) const;
 
 private:
+    // Remote ports often have the same live choices across successive
+    // windows. Keep one projection per table, never the occupancy of a
+    // prefix. Replacing the seat table also discards this projection.
+    struct Projection {
+        Domain input,output;
+        std::vector<std::vector<std::size_t>> groups;
+    };
+    mutable Projection previous_;
     struct Solver;
 };
 }

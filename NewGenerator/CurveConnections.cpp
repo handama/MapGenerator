@@ -2213,6 +2213,28 @@ static int ClippedCorners(const MapDomain& map,const Contour& curve,std::span<co
 std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Point shift,const TerminalFit* best,
     bool requireReachable) const
 {
+    // A fixed strip or an obstacle blocks both orientations of an
+    // incident edge, except where a socket can use its own reserved
+    // room or turn across its own face. Remove every such cell from
+    // this fast rejection index. It is local to one fixture layout.
+    std::vector<unsigned char> closed;
+    const auto indexBarriers=[&] {
+        closed.resize(std::size_t(domain_.Extent())*domain_.Extent());
+        const auto mark=[&](Point p,bool blocked) {
+            if (domain_.Contains(p)) closed[domain_.Index(p)]=blocked;
+        };
+        const auto& layout=domain_.fixtures;
+        layout.Obstacles().VisitBlocked([&](Point p){mark(p,true);});
+        for (auto [p,level] : layout.Strips().Cells()) mark(p,true);
+        for (const auto& item : arms_) for (const auto& end : item.access.ends) if (end) {
+            const RimEdge root{end->port.cell,CliffOutward(end->port)};
+            mark(root.high,false);
+            mark(root.Low(),false);
+            const auto& ports=layout.Items().at(end->owner).portSpace;
+            if (auto it=ports.find(end->port);it!=ports.end())
+                for (auto p : it->second) mark(p,false);
+        }
+    };
     // Reachability ranks before crossings and displacement. One sealed
     // arm rules out this projection even if a sibling can take a detour.
     if (graph_ && (requireReachable || (best && !best->unreachable))) for (const auto& arm : arms_) {
@@ -2222,7 +2244,9 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         const auto marks=graph_->Witnesses(arm.line);
         if (marks.size()<2) continue;
         const auto guide=arm.Project(a,b,graph_);
+        if (closed.empty()) indexBarriers();
         if (SealedFaceSeparation(domain_,guide,marks,[&](RimEdge e) {
+            if (closed[domain_.Index(e.high)] || closed[domain_.Index(e.Low())]) return false;
             return (e.End()==b || !fixed_.contains(e.End())) &&
                 SupportsGuideEdge(domain_.fixtures,guides_[arm.line],arm.access,e);
         })) return {};

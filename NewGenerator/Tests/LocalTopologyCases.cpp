@@ -36,6 +36,50 @@ struct Results {
     }
 };
 
+// All directed support patterns on a four-cell ring. Enumerate the
+// clockwise sealed walks from every named cell, up to and including
+// a full circuit. The opposite walks have the same sums with opposite
+// sign. A fifth, isolated mark exercises disjoint components.
+bool SealedFaces()
+{
+    Results results;
+    const MapDomain map(16,16);
+    const std::array<RimEdge,4> ring{{{{16,16},1},{{17,16},2},{{17,17},3},{{16,17},0}}};
+    const auto opposite=[](RimEdge e) { return RimEdge{e.Low(),e.outward^2}; };
+    for (int open=0; open<256; ++open) {
+        const auto supports=[&](RimEdge e) {
+            for (int i=0; i<4; ++i) {
+                if (e==ring[i]) return bool(open&(1<<(2*i)));
+                if (e==opposite(ring[i])) return bool(open&(2<<(2*i)));
+            }
+            return true;
+        };
+        for (auto weights : {std::array{1,0,0,0},std::array{1,0,-1,0},
+            std::array{1,-1,1,-1},std::array{2,-1,0,1},std::array{0,0,0,0}}) {
+            std::vector<RimEdge> guide{ring[1],opposite(ring[1])};
+            for (int i=0; i<4; ++i) for (int j=0;j<std::abs(weights[i]);++j)
+                guide.push_back(weights[i]<0 ? opposite(ring[i]) : ring[i]);
+            for (int mask=0; mask<32; ++mask) {
+                std::vector<Point> marks;
+                for (int i=0; i<4; ++i) if ((mask>>i)&1) marks.push_back(ring[i].high);
+                if (mask&16) marks.push_back({19,16});
+                bool valid=true;
+                if (marks.size()>1) for (int i=0; i<4; ++i) if ((mask>>i)&1) {
+                    int sum=0;
+                    for (int k=i; k<i+4; ++k) {
+                        if (open&(3<<(2*(k%4)))) break;
+                        sum+=weights[k%4];
+                        if (sum && ((mask>>((k+1)%4))&1)) valid=false;
+                    }
+                }
+                if (!marks.empty()) marks.push_back(marks.front());
+                results.Compare(valid,!SealedFaceSeparation(map,guide,marks,supports));
+            }
+        }
+    }
+    return results.Report("sealed");
+}
+
 // Five arms can form a chain, a fork or a loop. A sixth arm has
 // no common footprint and must never jump in front of this component.
 // Check every assignment of one to three distinct remaining options.
@@ -374,5 +418,6 @@ int main()
     ok&=Banks();
     ok&=Circuits();
     ok&=Barriers();
+    ok&=SealedFaces();
     return ok ? 0 : 1;
 }

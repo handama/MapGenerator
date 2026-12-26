@@ -809,23 +809,43 @@ bool SealedFaceSeparation(const MapDomain& domain,std::span<const RimEdge> guide
         ++crossings[e];
         --crossings[{e.Low(),e.outward^2}];
     }
-    if (crossings.empty()) return false;
-    std::map<Point,int> value;
+    // Only the endpoints of a nonzero crossing need four signed
+    // increments. Give other cells the shared zero row. Unreachable
+    // components have no witness and never enter the queue.
+    if (std::ranges::none_of(crossings,[](const auto& step){return step.second!=0;})) return false;
+    if (std::ranges::all_of(witnesses,[&](Point p){return p==witnesses.front();})) return false;
+    constexpr int unseen=std::numeric_limits<int>::min();
+    struct Label { int value; std::size_t incident; };
+    std::vector<Label> cells(std::size_t(domain.Extent())*domain.Extent(),{unseen,0});
+    std::vector<std::array<int,4>> weights(1);
+    for (const auto& [e,amount] : crossings) if (amount) {
+        auto& at=cells[domain.Index(e.high)];
+        if (!at.incident) {
+            at.incident=weights.size();
+            weights.emplace_back();
+        }
+        weights[at.incident][e.outward]=amount;
+    }
     std::vector<Point> queue;
-    for (auto p : witnesses) if (value.emplace(p,0).second) queue.push_back(p);
-    if (queue.size()<2) return false;
+    for (auto p : witnesses) if (domain.Contains(p)) {
+        auto& at=cells[domain.Index(p)];
+        if (at.value!=unseen) continue;
+        at.value=0;
+        queue.push_back(p);
+    }
     for (std::size_t i=0;i<queue.size();++i) {
         const auto p=queue[i];
-        const int current=value.at(p);
+        const auto here=cells[domain.Index(p)];
         for (int dir=0;dir<4;++dir) {
             const RimEdge edge{p,dir};
-            const auto crossing=crossings.find(edge);
-            const int expected=current+(crossing==crossings.end() ? 0 : crossing->second);
-            const auto found=value.find(edge.Low());
-            if (found!=value.end() && found->second==expected) continue;
-            if (crossing==crossings.end() && !sealed(edge)) continue;
-            if (found!=value.end()) return true;
-            value.emplace(edge.Low(),expected);
+            if (!domain.Contains(edge.Low())) continue;
+            const int delta=weights[here.incident][dir];
+            const int expected=here.value+delta;
+            auto& next=cells[domain.Index(edge.Low())];
+            if (next.value==expected) continue;
+            if (!delta && !sealed(edge)) continue;
+            if (next.value!=unseen) return true;
+            next.value=expected;
             queue.push_back(edge.Low());
         }
     }

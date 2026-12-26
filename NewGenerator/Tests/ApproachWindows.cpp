@@ -118,7 +118,28 @@ int main()
         const NewGenerator::ApproachSupports table{std::span<const Port>(ports)};
         auto domain=table.Empty();
         for (auto [i,j] : enabled) table.Enable(domain,i,j);
-        table.Filter(domain);
+        const auto project=[&](auto live) {
+            auto cold=live;
+            const NewGenerator::ApproachSupports fresh{std::span<const Port>(ports)};
+            fresh.Filter(cold);
+            table.Filter(live);
+            if (live!=cold) throw std::runtime_error("stale projected support");
+            return live;
+        };
+        // Reuse the projection, then withdraw single rows, split and
+        // rejoin components. Compare every step with a cold projection.
+        project(domain);
+        project(domain);
+        for (std::size_t residue=0;residue<3;++residue) {
+            auto partial=table.Empty();
+            for (auto [i,j] : enabled) if (i%3!=residue) table.Enable(partial,i,j);
+            project(partial);
+            for (auto [i,j] : enabled) if (i%3==residue && j%2) table.Enable(partial,i,j);
+            project(partial);
+            project(domain);
+        }
+        project(table.Empty());
+        domain=project(domain);
         for (auto word : domain) std::cout << std::hex << word << ' ';
         std::cout << '\n';
     }
