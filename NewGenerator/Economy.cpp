@@ -1606,8 +1606,31 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         std::vector<int> room(players);
         for (std::size_t i=0;i<assigned.size();++i)
             if (assigned[i]>=0 && assigned[i]<players && owner[i]<0 && !used[i]) ++room[assigned[i]];
-        const auto priority=[&](int id) {
-            return std::pair{id<players ? room[id] : INT_MAX,id};
+        // A large exterior district does not give a base another home
+        // anchor. Price the uncontested plot separately, taking the
+        // smallest copy of a shared award before giving away its rim.
+        const auto foreign=[&](Point p,int a) {
+            if (!domain.Contains(p)) return false;
+            const auto peer=assigned[domain.Index(p)];
+            return peer>=0 && peer!=a;
+        };
+        std::vector<int> inside(players);
+        for (int a=0;a<players;++a) for (auto p : objects.starts[a].ground) {
+            const auto i=domain.Index(p);
+            if (assigned[i]!=a || used[i] || exterior[i]) continue;
+            bool shared=false;
+            for (int d=0;d<8 && !shared;++d) shared=foreign(p+GridStep(d),a);
+            if (!shared) ++inside[a];
+        }
+        for (int a=formation.members;a<players;++a) {
+            auto& least=inside[a%formation.members];
+            least=std::min(least,inside[a]);
+        }
+        const auto priority=[&](std::size_t i) {
+            const int id=assigned[i];
+            if (owner[i]>=0 && id<players)
+                return std::tuple{0,inside[id%formation.members],id};
+            return std::tuple{1,id<players ? room[id] : INT_MAX,id};
         };
         Each([&](Point p,std::size_t i) {
             if (assigned[i]<0) return;
@@ -1615,7 +1638,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 const auto q=p+GridStep(d);
                 if (!domain.Contains(q)) continue;
                 const auto other=assigned[domain.Index(q)];
-                if (other>=0 && other!=assigned[i] && priority(other)<priority(assigned[i])) { district[i]=-1; return; }
+                if (other>=0 && other!=assigned[i] && priority(domain.Index(q))<priority(i)) { district[i]=-1; return; }
             }
         });
     }

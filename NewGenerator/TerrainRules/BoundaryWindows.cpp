@@ -361,15 +361,22 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         cover->RequiresReturn(editable.front().Start(),editable.back().End())));
     const auto contactPrice=exactWord ? deviation : withdraw*editable.size();
     const auto measureContacts=[&]() {
-        std::deque<std::pair<Point,std::size_t>> open;
-        for (const auto& terminal : suffix) open.emplace_back(terminal.first,0);
+        // FIFO within a single contact count. Pushing every free step
+        // to the front can walk the perimeter of a whole open face
+        // before noticing a prefix one step from a different suffix.
+        // Finish the cheaper layer before taking a paid edge. Only
+        // distances strictly below the first prefix cost are observed.
+        std::deque<Point> open,paid;
+        std::size_t cost=0;
+        for (const auto& terminal : suffix) open.push_back(terminal.first);
         // This 0-1 BFS is on physical vertices, not on winding states.
         // Stop at the cheapest possible entry into the intact prefix.
         // A short guide can still sit behind a long separating arm. A
         // truncated bound of zero would make every winding on the near
         // side look cheaper than the first unavoidable contact.
-        while (!open.empty()) {
-            const auto [p,cost]=open.front();
+        while (!open.empty() || !paid.empty()) {
+            if (open.empty()) { open.swap(paid); ++cost; }
+            const auto p=open.front();
             if (prefix.contains(p)) {
                 contactFloor=cost;
                 break;
@@ -381,8 +388,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 const RimEdge edge{p-RimEdge{{},facing}.End(),facing};
                 const auto before=edge.Start();
                 if (remaining.contains(before) || !edgeAccepted(edge)) continue;
-                if (inside && !isMovable(before)) open.emplace_back(before,cost+1);
-                else open.emplace_front(before,cost);
+                (inside && !isMovable(before) ? paid : open).push_back(before);
             }
         }
         return !open.empty();

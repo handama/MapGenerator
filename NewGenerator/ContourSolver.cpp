@@ -848,6 +848,9 @@ bool StraightNativeMate(const CliffShape& shape)
 constexpr auto NoBoundaryPiece=static_cast<std::size_t>(-1);
 
 BendRate ThroughRate(const PathCurve&,const PathIncidence&,const std::map<std::size_t,int>&,const MapDomain&);
+// Valid for one immutable paving window. A cut records only positions
+// whose loss was actually tested in a failed port search.
+using PathCuts=std::map<std::size_t,std::vector<std::vector<Point>>>;
 struct PathSupport {
     const PathGraph* paths=nullptr;
     struct Connection {
@@ -1435,7 +1438,7 @@ private:
         const ArcAccess& access,const BoundaryFrameLookup& remaining={},bool* reserved=nullptr) const;
     std::vector<NativeSeat> NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
         const ArcAccess& access={},bool paired=false) const;
-    bool PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces) const;
+    bool PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces,PathCuts& cuts) const;
     bool NativePortReachable(const CurvePavingWork& work,CliffPort start,CliffPort goal,
         const std::function<bool(Point)>& blocked,std::vector<Point>& certificate,
         bool straightEntry=false,bool straightExit=false,int localMargin=0,int turnLimit=-1) const;
@@ -1605,7 +1608,7 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
 // Keep a replaceable native-port witness for each pending section. A
 // borrowed guide is not occupied terrain. Only a candidate disturbing
 // an actual witness has to show that the two ports can still be joined.
-bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces) const
+bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces,PathCuts& cuts) const
 {
     auto& support=work.pathSupport;
     if (!support.paths || support.paths->Sections().empty()) return true;
@@ -1616,24 +1619,53 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
         const auto it=added.find(p);
         return it==added.end() ? work.FrameAt(p) : it->second;
     };
-    const auto find=[&](const PathCurve& path,int turnLimit,std::vector<Point>& proof) {
+    const auto find=[&](const PathCurve& path,int turnLimit,std::vector<Point>& proof,bool learn=false) {
         const auto& profile=path.Profile();
         const TerrainCurve curve(path.Id(),path.Level(),profile.family,profile.allowsRepeatedArt,steady);
         // A witness belongs to this section. Before filling the banks, a
         // search over the entire map can escape around the far shore and
         // certify a route that cannot be paved in this section's vicinity.
-        auto lo=path.Entry().cell,hi=lo;
-        for (auto q:path.Guide()) {
-            lo.x=std::min(lo.x,q.x); lo.y=std::min(lo.y,q.y);
-            hi.x=std::max(hi.x,q.x); hi.y=std::max(hi.y,q.y);
-        }
-        const int room=std::max(CliffPortApproach,path.Range())+profile.lanes;
-        const auto blocked=[&](Point p) {
-            if (p.x<lo.x-room || p.x>hi.x+room || p.y<lo.y-room || p.y>hi.y+room) return true;
-            return added.contains(p) || std::ranges::find(path.Excluded(),p)!=path.Excluded().end() ||
-                BlocksPathContact(domain,work.fixed,p,path.Level(),lookup);
+        const auto taken=[&](Point p) {
+            return added.contains(p) || BlocksPathContact(domain,work.fixed,p,path.Level(),lookup);
         };
-        return curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,turnLimit);
+        // The allowed graph cannot have gained a route if every removed
+        // edge of a failed search is still blocked. Check the actual
+        // apron predicate again, since a new face can hide an old beach.
+        auto& prior=cuts[path.Id()];
+        if (learn) for (const auto& cut : prior)
+            if (std::ranges::all_of(cut,taken)) return false;
+        // Bound the support query along the guide. A global bounding
+        // box lets diagonal roads certify both ends via a remote loop.
+        // Both axes use the same margin, including their vertex contacts.
+        const int room=std::max(CliffPortApproach,path.Range())+profile.lanes;
+        std::vector<std::pair<int,int>> rows(domain.Extent(),{domain.Extent(),-1}),cols=rows;
+        const auto include=[&](auto& ranges,int row,int at) {
+            for (int i=std::max(0,row-room);i<=std::min(domain.Extent()-1,row+room);++i) {
+                auto& [lo,hi]=ranges[i];
+                lo=std::min(lo,at-room); hi=std::max(hi,at+room);
+            }
+        };
+        for (auto q:path.Guide()) {
+            include(rows,q.y,q.x);
+            include(cols,q.x,q.y);
+        }
+        std::vector<Point> lost;
+        const auto blocked=[&](Point p) {
+            if (p.x<rows[p.y].first || p.x>rows[p.y].second ||
+                p.y<cols[p.x].first || p.y>cols[p.x].second ||
+                std::ranges::find(path.Excluded(),p)!=path.Excluded().end()) return true;
+            if (!taken(p)) return false;
+            if (learn) lost.push_back(p);
+            return true;
+        };
+        if (curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,turnLimit))
+            return true;
+        if (learn && !lost.empty()) {
+            std::ranges::sort(lost);
+            lost.erase(std::unique(lost.begin(),lost.end()),lost.end());
+            prior.push_back(std::move(lost));
+        }
+        return false;
     };
     const auto replace=[&](std::size_t i,std::vector<Point> proof) {
         auto& current=support.open[i].footprint;
@@ -1690,7 +1722,7 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
     std::map<std::size_t,std::vector<Point>> replacements;
     for (auto id:affected) {
         const auto& current=support.open[id];
-        if (!find(*current.path,current.turnLimit,replacements[id])) return false;
+        if (!find(*current.path,current.turnLimit,replacements[id],true)) return false;
     }
     for (auto& [id,proof]:replacements) replace(id,std::move(proof));
     return true;
@@ -4894,6 +4926,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
         }
     }
     PavingWindowOutcome outcome;
+    PathCuts pathCuts;
     const auto& ground=work.domain;
     const auto& rules=work.catalog;
     auto& contour=*course_;
@@ -4999,7 +5032,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             }
             return false;
         }
-        if (!PreservesPaths(work,chain.Pieces())) {
+        if (!PreservesPaths(work,chain.Pieces(),pathCuts)) {
             attachment="separated pending path ports";
             return false;
         }
@@ -5042,7 +5075,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             if (!projection) return reject("no continuous projected arc");
             std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
             SelectBoundaryArt(work.catalog,pieces,0,solveSeed);
-            if (!PreservesPaths(work,pieces)) return reject("separated pending path ports");
+            if (!PreservesPaths(work,pieces,pathCuts)) return reject("separated pending path ports");
             WalkConnectivity::Changes previous;
             WalkPassageEvidence evidence;
             if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut,&evidence)) {

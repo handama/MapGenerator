@@ -124,6 +124,8 @@ struct LandInterior {
     std::vector<bool> onMainFloor;
 };
 
+FixedSpace RampFrames(const RampPlacement& ramp);
+
 LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& land,std::span<const PlannedRamp> fixed,
     bool surveyFloor=true)
 {
@@ -178,15 +180,25 @@ LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& lan
     // this layout. Use the deepest remaining flat sample of that same
     // region. A completely occupied region still fails the walk check.
     if (!fixed.empty()) {
-        std::vector<bool> occupied(land.labels.size());
-        for (const auto& ramp : fixed) for (const auto& frame : ramp.shape->frames) {
-            const Point p=ramp.origin+frame.offset;
-            if (ground.Contains(p)) occupied[ground.Index(p)]=true;
+        // A dry cell in the upper approach may become part of the
+        // mandatory return. Prefer an equally deep flat outside that
+        // room before making a point the endpoint of a walk obligation.
+        std::vector<unsigned char> occupied(land.labels.size());
+        for (const auto& ramp : fixed) {
+            const auto space=RampFrames(ramp);
+            for (auto [p,z] : space.room.upper.Cells())
+                if (ground.Contains(p) && ground.Level(p)==z && !occupied[ground.Index(p)])
+                    occupied[ground.Index(p)]=1;
+            for (const auto& frame : ramp.shape->frames) {
+                const Point p=ramp.origin+frame.offset;
+                if (ground.Contains(p)) occupied[ground.Index(p)]=2;
+            }
         }
         for (auto it=queue.rbegin(); it!=queue.rend(); ++it) {
             const auto i=ground.Index(*it);
             auto& target=result.landmarks[land.labels[i]];
-            if (occupied[ground.Index(target)] && !occupied[i]) target=*it;
+            const auto at=ground.Index(target);
+            if (occupied[at]>occupied[i] && (occupied[at]==2 || depth[i]>=depth[at])) target=*it;
         }
     }
     if (!surveyFloor) return result;

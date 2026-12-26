@@ -2186,6 +2186,30 @@ private:
     }
 };
 
+// Across a concave corner the two diagonal cells share just one
+// neighbour on their own side of the curve. A projection onto the
+// LocalSize edge can leave both cells playable and still lose that
+// neighbour. Count new cuts before choosing the orientation of a joint.
+static int ClippedCorners(const MapDomain& map,const Contour& curve,std::span<const RimEdge> path)
+{
+    const auto& profile=ProfileFor(curve);
+    const auto right=profile.SurfaceForSide(curve,BoundaryProfile::RightLayer);
+    const auto left=profile.SurfaceForSide(curve,BoundaryProfile::LeftLayer);
+    const auto clipped=[&](Point a,Point b,Point other,BoundarySurfaceCell side) {
+        return !side.waterOwner && !map.InsideLocalSize(a+b-other,side.level) &&
+            map.InsideLocalSize(a,side.level) && map.InsideLocalSize(b,side.level);
+    };
+    int cuts=0;
+    for (std::size_t i=1;i<path.size();++i) {
+        const auto& a=path[i-1];
+        const auto& b=path[i];
+        if (a.outward==b.outward) continue;
+        if (a.Low()==b.Low()) cuts+=clipped(a.high,b.high,a.Low(),right);
+        if (a.high==b.high) cuts+=clipped(a.Low(),b.Low(),a.high,left);
+    }
+    return cuts;
+}
+
 std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Point shift,const TerminalFit* best,
     bool requireReachable) const
 {
@@ -2268,7 +2292,12 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                 reach=std::max(reach,step.x*v.x+step.y*v.y);
             }
             // Reversing this projection travels both out and back.
-            fit.reverse+=reach+reach;
+            const bool parallel=arm.access.ends[1-i] && std::ranges::any_of(arms_,[&](const auto& peer){
+                if (&arm==&peer || !peer.access.ends[0] || !peer.access.ends[1]) return false;
+                return std::minmax(peer.access.ends[0]->owner,peer.access.ends[1]->owner)==
+                    std::minmax(arm.access.ends[0]->owner,arm.access.ends[1]->owner);
+            });
+            fit.reverse+=(parallel ? 4 : 2)*reach;
         }
         if (arm.pending[0] || arm.pending[1]) {
             fit.length+=std::abs(delta.x)+std::abs(delta.y);
@@ -2340,6 +2369,8 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         // A shortcut may then look valid relative to its projection
         // while the projection itself has swept over a whole island.
         if (!distance.empty() && !arm.PreservesFaces(distance,graph_)) ++fit.separated;
+        if (const auto cuts=ClippedCorners(domain_,curve,distance);
+            cuts && cuts>ClippedCorners(domain_,curve,arm.source)) ++fit.separated;
         fit.length+=distance.size();
         // A displaced perimeter endpoint can run past the original
         // terminal of a different arm. That can invert the intervening
