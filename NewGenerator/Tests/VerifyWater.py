@@ -13,6 +13,7 @@ from pathlib import Path
 import struct
 import sys
 
+from CliffBackRules import PROBES, covering_cliffs, read_rules
 from VerifyCurveArchitecture import verify_curve_architecture
 from VerifyDryCliffs import (check_output, check_stage_order, edge_grade, footprint, inside_local_size, local_bounds,
                              ramp_lengths, require, run, theater_tiles, verify_main_cliff_access)
@@ -123,7 +124,7 @@ def native_water_frames(ini_path, tiles):
         return sum(count for index, count in counts.items() if index < family)
 
     @cache
-    def template(family, slot):
+    def template(family, slot, *, with_height=False):
         prefix = ini.get(sections[family], "FileName").lower()
         data = (tiles / f"{prefix}{slot:02}.tem").read_bytes()
         width, height = struct.unpack_from("<II", data)
@@ -131,7 +132,7 @@ def native_water_frames(ini_path, tiles):
         for sub in range(width * height):
             offset, = struct.unpack_from("<I", data, 16 + 4 * sub)
             if offset:
-                frames[sub] = tuple(data[offset + 41:offset + 43])
+                frames[sub] = tuple(data[offset + (40 if with_height else 41):offset + 43])
         return base(family) + slot - 1, width, frames
 
     fill, beach = base(water) + 8, base(green)
@@ -160,6 +161,8 @@ def native_water_frames(ini_path, tiles):
             return 0
         return template(*families[tile])[2][sub][0]
 
+    land.back_rules = read_rules(Path(ini_path).with_name('rulesmd.ini'))
+
     @cache
     def bridge_walk_frames(*, with_paths=False):
         ordinary = ((ini.getint("General", "CliffSet"), 40), (shore, 42), (green, 1), (bridge, 2))
@@ -181,15 +184,22 @@ def native_water_frames(ini_path, tiles):
                      'PavedRoadEnds', 'DirtRoadSlopes', 'PavedRoadSlopes')
             covers = ('RoughTile','ClearToRoughLat','GreenTile','ClearToGreenLat',
                       'SandTile','ClearToSandLat','PaveTile','ClearToPaveLat')
-            for name in (*roads, 'WaterCliffs', *covers):
+            for name in (*roads, 'WaterCliffs', *covers, 'MiscPaveTile'):
                 if not ini.has_option('General', name):
                     continue
                 family = ini.getint('General', name)
+                if name == 'MiscPaveTile' and not counts.get(family):
+                    continue
                 prefix = ini.get(sections[family], 'FileName').lower()
-                for slot in range(1, counts[family] + 1):
+                count = 1 if name == 'MiscPaveTile' else counts[family]
+                for slot in range(1, count + 1):
                     if not (tiles / f'{prefix}{slot:02}.tem').is_file():
                         continue
-                    tile, _, frames = template(family, slot)
+                    tile, _, frames = template(family, slot, with_height=name == 'MiscPaveTile')
+                    if name == 'MiscPaveTile':
+                        if len(frames) == 1 and frames.get(0) in ((0, 11, 0), (0, 12, 0), (0, 14, 0)):
+                            flat.add((tile, 0))
+                        continue
                     for sub, (terrain, slope) in frames.items():
                         floor = name in covers and (terrain<=6 or 11<=terrain<=14)
                         if not slope and (name in roads or terrain == 14 or floor):
@@ -412,15 +422,15 @@ def published_decks(directory, overlays, bounds, flat, links, *, structural=Fals
     return axes
 
 
-def covered_clear(cells, land):
-    """Lua tile classification. Test the +2,+2 position before LocalSize clipping."""
-    hidden = set()
-    for (x, y), (tile, sub, z) in cells.items():
-        above = cells.get((x+2, y+2))
-        if (above and above[2] >= z+4 and land(tile, sub) in (0, 13)
-                and land(*above[:2]) in (7, 8, 15)):
-            hidden.add((x, y))
-    return hidden
+def covered_clear(cells, land, overlays=None):
+    return set(covering_cliffs(cells, land, overlays))
+
+
+def ordinary_step(a, b):
+    """FootClass::Can_Reach without a bridge. Corners are checked separately."""
+    _, za, sa = a
+    _, zb, sb = b
+    return za == zb or (za + 1 == zb and sa != 0) or (zb + 1 == za and sb != 0)
 
 
 def published_walk_graph(directory, native_frames, ordinary=None, artifact=None, *, structural=False, repaired=False,
@@ -437,8 +447,14 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
             if overlay and overlay[-2] != -1:
                 overlays[x, y] = tuple(overlay[-2:])
     from VerifyFinishing import rows, point
+    openings = rows(directory,'cliff-back-access')
+    # A later native slope can lower the sampled high shelf by one
+    # level. Verify the reason for each decision on the committed
+    # structure, and verify the resulting walk contact on the YRM.
+    if structural or openings:
+        committed = {(x,y):(tile,sub,z) for x,y,tile,sub,z,_ in footprint(directory / 'economy.state')}
     if structural:
-        cells = {(x,y):(tile,sub,z) for x,y,tile,sub,z,_ in footprint(directory / 'economy.state')}
+        cells = committed
     else:
         blocked.update(point(r) for r in rows(directory,'nature'))
         blocked.update(point(r) for r in rows(directory,'minerals') if r['kind']=='pillar')
@@ -450,7 +466,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
         blocked.update((int(row['x']), int(row['y'])) for row in table(fixed))
     bounds = local_bounds(artifact.parent)
     flat_frames, ramp_slopes, land = native_frames
-    hidden = covered_clear(cells, land)
+    shadows = covering_cliffs(cells, land, overlays)
+    hidden = set(shadows)
     blocked.update(hidden)
     if not structural and (directory/'cliff-backs.tsv').is_file():
         trace = rows(directory,'cliff-backs')
@@ -459,14 +476,28 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
                 f'{directory}: cliff backs disagree with YRM at {sorted(observed ^ hidden)[:3]}')
         for r in trace:
             p = point(r)
-            dx, dy = p[0]+2, p[1]+2
+            dx, dy = shadows[p]
             low, high = cells[p], cells[dx,dy]
+            require((int(r['dx']), int(r['dy'])) == (dx-p[0], dy-p[1]) and
+                    int(r['overlay']) == overlays.get(p, (255,))[0],
+                    f'{directory}: incorrect height probe or overlay at {p}')
             require(int(r['local']) == inside_local_size(p,low[2],int(r['slope']),bounds),
                     f'{directory}: projected cliff back disagrees at {p}')
             require((int(r['terrain']),int(r['level']),int(r['rock-x']),int(r['rock-y']),
                      int(r['rock-terrain']),int(r['rock-level'])) ==
                     (land(*low[:2]),low[2],dx,dy,land(*high[:2]),high[2]),
                     f'{directory}: incorrect cliff cover from {p} to {(dx,dy)}')
+    require(len(openings) == len(set(map(point, openings))), f'{directory}: repeated cliff-back access')
+    for r in openings:
+        p = point(r)
+        q = int(r['rock-x']), int(r['rock-y'])
+        tile, sub, z = cells[p]
+        require(p not in hidden and q in cells and (q[0]-p[0], q[1]-p[1]) in PROBES and
+                committed[p] == (int(r['tile']), 0, int(r['level'])) and z == int(r['level']) and
+                committed[q][2] == int(r['rock-level']) >= z+4 and land(tile, sub) in (11,12,14) and
+                int(r['terrain']) == land(int(r['tile']), 0) in (11,12,14) and
+                (tile, sub) in flat_frames,
+                f'{directory}: inaccessible or misplaced cliff-back surface at {p}')
     flat = {at: level for at, (tile, sub, level) in cells.items() if at not in blocked
             and (tile, sub) in flat_frames and inside_local_size(at, level, 0, bounds)}
     ramp_steps = defaultdict(set)
@@ -497,6 +528,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
                     continue
                 neighbor = ordinary.get(q) or ((0, flat[q], 0) if q in flat else None)
                 if neighbor and edge_grade(cell, d) == edge_grade(neighbor, d ^ 2):
+                    require(ordinary_step(cell, neighbor),
+                            f'{directory}: ordinary grade cannot move from {at} to {q}')
                     ramp_steps[at].add(q)
                     ramp_steps[q].add(at)
     ramps = directory / 'ramp-courses.txt'
@@ -515,7 +548,8 @@ def published_walk_graph(directory, native_frames, ordinary=None, artifact=None,
         require(hidden.isdisjoint(route), f"cliff covers a fixed ramp course at {hidden.intersection(route)}")
         for at, peer in zip(route, route[1:]):
             direction = DIRECTIONS.index((peer[0] - at[0], peer[1] - at[1]))
-            require(edge_grade(native[at], direction) == edge_grade(native[peer], direction ^ 2),
+            require(ordinary_step(native[at], native[peer]) and
+                    edge_grade(native[at], direction) == edge_grade(native[peer], direction ^ 2),
                     f"published ramp course loses its native grade between {at} and {peer}")
             if at not in hidden and peer not in hidden:
                 ramp_steps[at].add(peer)
@@ -1097,7 +1131,7 @@ def verify_shelf_limit(directory, relief, width, height):
 
 def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile, mixed_landmarks, bridge_walk_frames,
                       name, width, height, expected_layout, *, live_survey=False, read=None, artifact=None,
-                      bridge_tiles=None):
+                      bridge_tiles=None, generated_terminals=False):
     clipped_terminals = None
     layout, = table(directory / "water-layout.tsv")
     require(layout["layout"] == expected_layout, f"expected {expected_layout}, got {layout['layout']}")
@@ -1206,7 +1240,7 @@ def verify_water_plan(directory, wet_frames, shore_tiles, fill_tile, beach_tile,
             closed = source[coast][0]
             expected = set() if closed else {0, 1}
             fixed = endpoints[offset + coast].copy()
-            if live_survey and not closed:
+            if (live_survey or generated_terminals) and not closed:
                 # A true exit at the diamond edge needs no incident third arm.
                 # Require the identical directed end on both surveys and its
                 # own native water-cliff stamp. An interior open end still needs
@@ -1719,7 +1753,8 @@ def main():
         has_ramps = len((directory / "confirmed-ramps.txt").read_text(encoding="ascii").splitlines()) > 1
         check_stage_order(directory, args.ini, has_ramps=has_ramps, has_water=True)
         wet_areas[name], offsets, beach, landmarks = verify_water_plan(directory, *native, name, case.width,
-            case.height, case.layout, bridge_tiles=theater_tiles(args.ini, "BridgeSet"))
+            case.height, case.layout, bridge_tiles=theater_tiles(args.ini, "BridgeSet"),
+            generated_terminals=name not in MassifFixtures.CASES)
         require(sum(length > 15 for length in ramp_lengths(directory)) <= 2, "more than two ramps exceed width 15")
         if case.connectivity <= 50:
             require(all(length <= 10 for length in ramp_lengths(directory)), "long automatic ramp at 50 connectivity or lower")

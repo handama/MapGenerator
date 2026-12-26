@@ -437,8 +437,12 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
         return !wings.contains(at) && (!space.landing || space.landing(at,z));
     };
     const auto clear=[&](Point at,int terrain,int z) {
-        const auto high=wings.find(at+BackProbe);
-        return high==wings.end() || !CliffBackCovers(terrain,z,high->second->terrain,high->second->elevation);
+        return !CliffShadow(at,z,rules.CliffBacks().Converts(terrain),[&](Point p) {
+            const auto f=std::ranges::find(fitted.frames,p,&RampFrame::offset);
+            if (f!=fitted.frames.end()) return int(f->elevation);
+            for (const auto& [at,level] : fitted.treadClearance) if (at==p) return level;
+            return MapDomain::Outside;
+        });
     };
     if (space.preserveRampAccess) for (auto at : patch.preferredLandings) {
         const int z=at==ramp.lowerLanding ? patch.low : patch.high;
@@ -453,10 +457,13 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
             changed|=old.elevation!=frame->elevation || old.slope!=frame->slope;
             fitted.frames[i]=*frame++;
         }
-        // The wing is outside the editable vertex patch. Check it
-        // against the material and elevation of the proposed tread.
+        fitted.treadClearance=crossing.clearance;
+        if (space.preserveRampAccess &&
+            (!AddLandingCell(fitted.treadClearance,ramp.lowerLanding,patch.low) ||
+             !AddLandingCell(fitted.treadClearance,ramp.upperLanding,patch.high))) return false;
+        // Include flat landings as well as native wings. The proposed
+        // tread must be evaluated at its own material and elevation.
         for (auto at : crossing.walk) {
-            if (!wings.contains(at+BackProbe)) continue;
             const auto low=std::ranges::find(fitted.frames,at,&RampFrame::offset);
             const bool landing=low==fitted.frames.end();
             const int z=landing ? (at==crossing.walk.front() ? patch.high : patch.low) : low->elevation;
@@ -466,9 +473,6 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
             // The coordinated crossing is priced between the original
             // landings. Recompute it on this candidate's real subcells,
             // including any walkable wing. No interior step is reserved.
-            fitted.treadClearance=crossing.clearance;
-            if (!AddLandingCell(fitted.treadClearance,ramp.lowerLanding,patch.low) ||
-                !AddLandingCell(fitted.treadClearance,ramp.upperLanding,patch.high)) return false;
             std::map<Point,const RampFrame*> passable;
             for (const auto& f : fitted.frames) {
                 if (f.terrain==15 || !clear(f.offset,f.terrain,f.elevation)) continue;

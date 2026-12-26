@@ -160,6 +160,7 @@ struct TileFamilies {
     std::array<TileSet,4> falls;
     TileSet highways,highwayEnds,trailBends,trailStraights,trailJoints,highwaySlopes,trailSlopes,bridgeHeads,woodHeads;
     std::array<TileSet,8> covers;
+    TileSet miscPave,clear;
 };
 
 TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool water,PathMaterials materials)
@@ -172,7 +173,7 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
     std::array<int,8> coverIds{-1,-1,-1,-1,-1,-1,-1,-1};
     int waterCliffs=-1, paved=-1, ends=-1, bends=-1, straights=-1, joints=-1;
     int highwaySlopes=-1,trailSlopes=-1,bridgeHeads=-1,woodHeads=-1;
-    int cliffSet=-1, flankSet=-1, treadSet=-1;
+    int cliffSet=-1, flankSet=-1, treadSet=-1, miscPave=-1;
     int shoreSet=-1, waterSet=-1, beachSet=-1, transitionSet=-1, waterBridgeSet=-1;
     while (std::getline(input,line)) {
         const auto value=Trim(std::string_view(line).substr(0,line.find(';')));
@@ -191,6 +192,7 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
             constexpr std::string_view covers[]{"roughtile","cleartoroughlat","sandtile","cleartosandlat",
                 "greentile","cleartogreenlat","pavetile","cleartopavelat"};
             for (int i=0;i<8;++i) if (key==covers[i]) coverIds[i]=Number(data);
+            if (key=="miscpavetile") miscPave=Number(data);
             if (key=="pavedroadslopes") highwaySlopes=Number(data);
             if (key=="dirtroadslopes") trailSlopes=Number(data);
             if (key=="woodbridgeset") woodHeads=Number(data);
@@ -247,7 +249,8 @@ TileFamilies ReadTileFamilies(const std::filesystem::path& path,bool ramps,bool 
         ramps && materials.highway ? find(highwaySlopes,4,"missing PavedRoadSlopes") : TileSet{},
         ramps && materials.trail ? find(trailSlopes,8,"missing DirtRoadSlopes") : TileSet{},
         materials.highway && bridgeHeads>=0 ? find(bridgeHeads,6,"missing BridgeSet") : TileSet{},
-        materials.trail && woodHeads>=0 ? find(woodHeads,6,"missing WoodBridgeSet") : TileSet{},covers};
+        materials.trail && woodHeads>=0 ? find(woodHeads,6,"missing WoodBridgeSet") : TileSet{},covers,
+        sets.contains(miscPave) ? sets.at(miscPave) : TileSet{},sets.contains(0) ? sets.at(0) : TileSet{}};
 }
 
 std::string TemplateName(const TileSet& set,int slot)
@@ -255,7 +258,7 @@ std::string TemplateName(const TileSet& set,int slot)
     return set.prefix+(slot<10 ? "0" : "")+std::to_string(slot)+".tem";
 }
 
-std::vector<CliffFrame> ReadFrames(const std::filesystem::path& path,Point* imageSize=nullptr)
+std::vector<CliffFrame> ReadFrames(const std::filesystem::path& path,Point* imageSize,const auto& radar)
 {
     std::ifstream input(path,std::ios::binary);
     const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
@@ -274,6 +277,7 @@ std::vector<CliffFrame> ReadFrames(const std::filesystem::path& path,Point* imag
         const std::size_t frame=readU32(16+4*sub);
         if (!frame) continue;
         if (frame>=bytes.size() || bytes.size()-frame<43) throw std::runtime_error("truncated cliff TMP frame");
+        if (bytes.size()-frame>=49) radar(int(sub),bytes.data()+frame+43);
         const auto elevation=bytes[frame+40], terrain=bytes[frame+41], slope=bytes[frame+42];
         if (elevation>4 || slope>20) throw std::runtime_error("unsupported terrain TMP elevation or slope");
         result.push_back({{static_cast<int>(sub%width),static_cast<int>(sub/width)},
@@ -620,30 +624,85 @@ NativeSurface CliffRules::Surface(int tile,int sub) const
     return it==surfaces_.end() ? NativeSurface{} : it->second;
 }
 
+CliffBackRules CliffBackRules::Load(const std::filesystem::path& path)
+{
+    CliffBackRules result;
+    std::ifstream stream(path);
+    if (!stream) return result;
+    // RulesClass starts at zero. A later [General] without the key
+    // inherits the last explicit byte in the same rules file.
+    result.enabled=false;
+    struct Attributes { bool own=true,wall=false,mineral=false; };
+    std::map<std::string,Attributes> attributes;
+    std::vector<std::string> names;
+    std::set<std::string> registered;
+    std::string section;
+    for (std::string line;std::getline(stream,line);) {
+        const auto text=Trim(std::string_view(line).substr(0,line.find(';')));
+        if (text.empty()) continue;
+        if (text.front()=='[' && text.back()==']') {
+            section=Lower(Trim(text.substr(1,text.size()-2)));
+            continue;
+        }
+        const auto split=text.find('=');
+        if (split==text.npos) continue;
+        const auto key=Lower(Trim(text.substr(0,split)));
+        const auto value=Trim(text.substr(split+1));
+        if (section=="general" && key=="cliffbackimpassability") {
+            int mode=0;
+            if (std::from_chars(value.data(),value.data()+value.size(),mode).ec==std::errc{})
+                result.enabled=static_cast<std::uint8_t>(mode)==2;
+        } else if (section=="overlaytypes" && !value.empty()) {
+            // Indices are registration order, including gaps in the INI keys.
+            const auto name=Lower(value);
+            if (registered.insert(name).second) names.push_back(name);
+        } else if (key=="nousetilelandtype" || key=="land" || key=="tiberium") {
+            const auto word=Lower(value);
+            const bool on=word=="yes" || word=="true" || word=="1";
+            auto& entry=attributes[section];
+            if (key=="nousetilelandtype") entry.own=on;
+            if (key=="land") entry.wall=word=="wall" || word=="railroad";
+            if (key=="tiberium") entry.mineral=on;
+        }
+    }
+    for (std::size_t i=0;i<names.size() && i<255;++i) {
+        const auto& a=attributes[names[i]];
+        result.overlays[i]=(a.own || a.wall) ? Overlay::OwnLand : a.mineral ? Overlay::Mineral : Overlay::Tile;
+    }
+    return result;
+}
+
 CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,
     bool ramps,bool water,bool junctions,PathMaterials materials)
 {
     const auto sets=ReadTileFamilies(theaterIni,ramps,water,materials);
     CliffRules rules;
+    rules.backs_=CliffBackRules::Load(theaterIni.parent_path()/"rulesmd.ini");
     const auto read=[&](const TileSet& set,int slot,Point* size=nullptr) {
-        auto frames=ReadFrames(tiles/TemplateName(set,slot),size);
+        auto frames=ReadFrames(tiles/TemplateName(set,slot),size,[&](int sub,const auto* rgb) {
+            std::copy_n(rgb,6,rules.radar_[{set.base+slot-1,sub}].begin());
+        });
         for (const auto& f : frames)
             rules.surfaces_[{set.base+slot-1,f.subTile}]={f.terrain,f.slope};
         return frames;
+    };
+    if (sets.clear.count && std::filesystem::is_regular_file(tiles/TemplateName(sets.clear,1)))
+        ReadFrames(tiles/TemplateName(sets.clear,1),nullptr,[&](int sub,const auto* rgb) {
+            std::copy_n(rgb,6,rules.radar_[{0,sub}].begin());
+        });
+    const auto flatFloor=[&](const TileSet& group,int slot) {
+        if (!std::filesystem::is_regular_file(tiles/TemplateName(group,slot))) return false;
+        const auto frames=read(group,slot);
+        if (frames.size()!=1) return false;
+        const auto& frame=frames.front();
+        return !frame.subTile && !frame.elevation && !frame.slope && NativeSurface{frame.terrain,0}.Wheel();
     };
     for (int i=0;i<4;++i) {
         const auto& plain=sets.covers[i*2];
         const auto& lat=sets.covers[i*2+1];
         if (plain.count<1 || lat.count<16) continue;
-        const auto valid=[&](const TileSet& group,int slot) {
-            if (!std::filesystem::is_regular_file(tiles/TemplateName(group,slot))) return false;
-            const auto frames=read(group,slot);
-            if (frames.size()!=1) return false;
-            const auto& frame=frames.front();
-            return !frame.subTile && !frame.elevation && !frame.slope && NativeSurface{frame.terrain,0}.Wheel();
-        };
-        bool enabled=valid(plain,1);
-        for (int mask=1;enabled && mask<16;++mask) enabled=valid(lat,mask+1);
+        bool enabled=flatFloor(plain,1);
+        for (int mask=1;enabled && mask<16;++mask) enabled=flatFloor(lat,mask+1);
         if (!enabled) continue;
         auto& style=rules.styles_[i+1];
         style={plain.base,lat.base};
@@ -652,6 +711,28 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
             const int tile=style.Tile(mask);
             rules.flatTransitions_.insert(tile);
             style.buildable&=rules.Surface(tile,0).BuildableGround();
+        }
+    }
+    // Use a theater's real ground material. A transition to clear at any
+    // edge of the patch would close the route again on export.
+    for (const auto material : {Cover::Gravel,Cover::Beach,Cover::Pavement,Cover::Dark}) {
+        const auto& style=rules.Style(material);
+        if (!style.Active() || !style.buildable) continue;
+        bool open=true;
+        for (int mask=0;mask<16;++mask) {
+            const auto tile=rules.Surface(style.Tile(mask),0);
+            open&=tile.Wheel() && !CliffBackRules::Susceptible(tile.terrain);
+        }
+        if (open) { rules.backAccessTile_=style.plain; break; }
+    }
+    // MiscPaveTile's first image (Pave01 in temperate) has no LAT.
+    // Only consult it when no ordinary material preserves the passage.
+    const auto& reserve=sets.miscPave;
+    if (!rules.backAccessTile_ && reserve.count>0 && !reserve.prefix.empty() && flatFloor(reserve,1)) {
+        const auto tile=rules.Surface(reserve.base,0);
+        if (tile.BuildableGround() && !CliffBackRules::Susceptible(tile.terrain)) {
+            rules.backAccessTile_=reserve.base;
+            rules.flatTransitions_.insert(reserve.base);
         }
     }
     const auto detail=[&](DetailImage::Kind kind,const TileSet& set,int slot) {

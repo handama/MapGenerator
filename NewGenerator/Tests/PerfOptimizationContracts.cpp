@@ -3,6 +3,11 @@
 #include "PassageOrder.h"
 #include "RampPlan.h"
 #include "TerrainRules/BoundaryWindows.h"
+#include "TerrainRules/WalkConnectivity.h"
+#include "ContourSolver.h"
+#include "ContourHistory.h"
+#include "ContourEdit.h"
+#include "GameplaySymmetry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +29,133 @@ namespace
 void Check(bool condition,const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void TestRimCorners()
+{
+    // All local patterns, including an inner hole, corner contacts and
+    // disjoint cycles. Visit each side in both orientations. Reversing
+    // the input order may not change the ordered directed arcs.
+    for (unsigned mask=0;mask<512;++mask) for (bool right : {false,true}) {
+        std::set<Point> cells;
+        for (int i=0;i<9;++i)
+            if (mask & (1u<<i)) cells.insert({i%3-2,i/3-3});
+        std::vector<RimEdge> edges;
+        for (auto p : cells) for (int d=0;d<4;++d)
+            if (!cells.contains(p+Direction[d]))
+                edges.push_back(right ? RimEdge{p,d} : RimEdge{p+Direction[d],d^2});
+        const auto rims=OrderRegionRims(edges);
+        std::ranges::reverse(edges);
+        const auto reversed=OrderRegionRims(edges);
+        Check(rims.size()==reversed.size(),"changed rim count after reversing input");
+        std::vector<RimEdge> seen;
+        for (std::size_t i=0;i<rims.size();++i) {
+            const auto& arc=rims[i].Edges();
+            Check(rims[i].closed && ContinuousGuide(arc,true) && !ContinuousGuide(arc,false),
+                "invalid ring at shared corner");
+            Check(reversed[i].closed && reversed[i].Edges()==arc,"unstable order at shared corner");
+            seen.insert(seen.end(),arc.begin(),arc.end());
+            auto open=arc;
+            open.pop_back();
+            Check(ContinuousGuide(open,false) && !ContinuousGuide(open,true),"unclosed path mode");
+            open.push_back(arc.back());
+            open.push_back(arc.front());
+            Check(!ContinuousGuide(open,true) && !ContinuousGuide(open,false),"missed repeated vertex");
+        }
+        std::ranges::sort(seen);
+        std::ranges::sort(edges);
+        Check(seen==edges,"lost directed edge in rim ordering");
+    }
+    Check(!ContinuousGuide({},false) && !ContinuousGuide({},true),"empty guide accepted");
+    std::vector<RimEdge> path;
+    for (int i=-512;i<=512;++i) path.push_back({{i,-5},0});
+    Check(ContinuousGuide(path,false),"long open guide");
+    path.erase(path.begin()+511);
+    Check(!ContinuousGuide(path,false),"gap in long open guide");
+    const auto arcs=OrderRegionRims(path);
+    Check(arcs.size()==2 && !arcs.front().closed && !arcs.back().closed,"gap did not split arc");
+}
+
+void TestOrbitTripBounds()
+{
+    constexpr int capacity=MapGenControls::MaximumPlayers,absent=std::numeric_limits<int>::max()/4;
+    std::mt19937 rng(731921);
+    int tested=0,measured=0,possible=0;
+    for (int n=0;n<=capacity;++n) for (int sample=0;sample<1024;++sample) {
+        int actual[capacity][capacity]{};
+        OrbitTripBounds::Interval range[capacity][capacity]{};
+        int expected=0;
+        for (int step=1;step<=n/2;++step) {
+            int shortest=absent,longest=0;
+            for (int i=0;i<(step*2==n ? step : n);++i) {
+                const int j=(i+step)%n;
+                const int d=actual[i][j]=(sample%17==0 && rng()%2) ? absent : int(rng()%800);
+                shortest=std::min(shortest,d);
+                longest=std::max(longest,d);
+                const int slack=sample%3 ? int(rng()%50) : 0;
+                range[i][j]=sample%11 ? OrbitTripBounds::Interval{std::max(0,d-slack),std::min(absent,d+slack)}
+                    : OrbitTripBounds::Interval{0,absent};
+                ++possible;
+            }
+            expected=std::max(expected,longest-shortest);
+        }
+        OrbitTripBounds bounds(n,[&](int i,int j) { return range[i][j]; });
+        Check(bounds.Lower()<=expected,"optimistic start spread overestimated an orbit");
+        bool seen[capacity][capacity]{};
+        const auto distance=[&](int i,int j) {
+            Check(!seen[i][j] && range[i][j].lo<range[i][j].hi,"measured a resolved trip");
+            seen[i][j]=true;
+            ++measured;
+            return actual[i][j];
+        };
+        const int cutoff=int(rng()%800);
+        const int early=bounds.Measure(cutoff,distance);
+        Check(early<=expected && (early>cutoff || early==expected),"inexact start spread below cutoff");
+        Check(bounds.Measure(absent,distance)==expected,"wrong orbit spread after refinement");
+        ++tested;
+    }
+    Check(measured>0 && measured<possible,"start trip bounds saved no searches");
+    std::cout<<"PASS start distance bounds, "<<tested<<" orbits, "<<measured<<"/"<<possible<<" queries\n";
+}
+
+void TestContourHistory()
+{
+    std::mt19937 rng(33629);
+    const Point directions[]={{1,0},{1,1},{-1,2},{-3,-5},{0,1},{1,-1}};
+    int scored=0;
+    for (int group=0;group<64;++group) {
+        ContourHistory expected,restored;
+        std::vector<Point> chain;
+        for (int i=0;i<128;++i) {
+            const int distance=group<8 ? 4 : int(rng()%(i%11 ? 10 : 103));
+            const Point heading=directions[group<8 ? i%3 : rng()%std::size(directions)];
+            const Point step{heading.x*distance,heading.y*distance};
+            int price=0;
+            for (int j=0;j<distance;++j) {
+                chain.push_back(heading);
+                const int size=std::min(int(chain.size()),ContourHistory::Window);
+                const auto back=[&](int k) {return chain[chain.size()-1-k];};
+                int best=0;
+                for (int lag=8;lag<=size-8;++lag) {
+                    int match=0,turns=0;
+                    while (match<lag && match<28 && lag+match<size && back(match)==back(match+lag)) {
+                        if (match && back(match)!=back(match-1)) ++turns;
+                        ++match;
+                    }
+                    if (match>=8 && (turns>=2 || (turns && match>=12)))
+                        best=std::max(best,match-7+5*(match==lag));
+                }
+                price+=best;
+            }
+            scored+=price>0;
+            Check(expected.Append(step)==price,"wrong native motif penalty");
+            restored.Advance(step);
+            Check(expected.Save()==restored.Save(),"replayed prefix changed motif history");
+            if (i%17==0) restored.Restore(expected.Save());
+        }
+    }
+    Check(scored>0,"missing repeated motifs");
+    std::cout<<"PASS native motif scoring and unscored history, 8192 displacements\n";
 }
 
 std::optional<MapGenMacroTerrain::SimpleFit> ReferenceSimpleReach(
@@ -135,6 +267,67 @@ RimEdge EdgeBetween(Point u,Point v)
     throw std::runtime_error("no unit edge between adjacent vertices");
 }
 
+void TestReachCounts()
+{
+    namespace macro=MapGenMacroTerrain;
+    using Path=std::vector<macro::Point>;
+    const auto keys=[](const auto& r) {
+        return std::tie(r.first,r.last,r.length,r.circular,r.residual,r.tolerance,r.measuredStart,r.measuredEnd);
+    };
+    for (bool closed:{false,true}) for (bool guide:{false,true}) {
+        const auto course=[&](int offset,int width,int height) {
+            Path path{{0.,0.}};
+            const auto line=[&](int n,int dx,int dy) {
+                for (int i=0;i<n;++i) {
+                    auto [x,y]=path.back();
+                    path.emplace_back(x+dx,y+dy);
+                }
+            };
+            line(offset,1,0); line(height,0,-1); line(width,1,0); line(height,0,1);
+            line(143-offset-width,1,0);
+            for (int i=1;i<=50;++i) {
+                line(1,0,1);
+                if (i%5==0) line(1,-1,0);
+            }
+            if (closed) {
+                line(133,-1,0); line(50,0,-1);
+            }
+            return path;
+        };
+        macro::RejectedWindows history;
+        const auto verify=[&](const Path& path) {
+            constexpr auto all=macro::ReachStarts::All;
+            const auto expected=macro::Scan(path,closed,0,false,guide,all);
+            const auto measured=macro::Scan(path,closed,0,false,guide,all,&history);
+            Check(expected.size()==measured.size(),"cached reach count differs from full scan");
+            for (std::size_t i=0;i<measured.size();++i)
+                Check(keys(expected[i])==keys(measured[i]),"cached reach geometry differs from full scan");
+            const auto disjoint=macro::Scan(path,closed,0,false,guide,macro::ReachStarts::Disjoint);
+            for (std::size_t limit:{std::size_t{0},expected.size()/2,expected.size()+1}) {
+                macro::ReachCount tally{limit,9999};
+                Check(macro::Scan(path,closed,0,false,guide,all,&history,&tally).empty(),
+                    "count-only scan materialised reaches");
+                Check(tally.found==std::min(limit+1,expected.size()),"capped count omitted a changed start");
+                tally.disjoint=true;
+                const auto both=macro::Scan(path,closed,0,false,guide,all,&history,&tally);
+                Check(tally.found==std::min(limit+1,expected.size()),"combined report changed a capped count");
+                if (tally.found>limit) continue;
+                Check(both.size()==disjoint.size(),"combined report lost a disjoint reach");
+                for (std::size_t i=0;i<both.size();++i)
+                    Check(keys(both[i])==keys(disjoint[i]),"combined report changed a disjoint fit");
+            }
+        };
+        verify(course(0,0,0));
+        verify(course(86,34,5));
+        verify(course(2,26,4));
+        verify(course(119,24,8));
+        auto uneven=course(0,0,0);
+        uneven[51].second+=.37;
+        verify(uneven);
+        verify({{0.,0.},{1.,0.},{0.,0.}});
+    }
+}
+
 void TestPredictRampsOrder()
 {
     using Ramps=std::vector<PlannedRamp>;
@@ -163,6 +356,17 @@ void TestPredictRampsOrder()
     // Order by first: r0, r1, r2, r3. Their images are r1, r2, r3, r0.
     // Identity cyclic rotation has 1 wrap on closed, 0 on open.
     Ramps okSet{makeRamp(0,10,12),makeRamp(0,30,32),makeRamp(0,50,52),makeRamp(0,70,72)};
+    {
+        auto anchored=rot;
+        for (std::size_t i=0;i<4;++i) {
+            const auto edge=ring[20*i];
+            anchored.approaches.push_back({0,edge.high,edge.outward,(i+1)%4});
+        }
+        PassageOrder gaps(anchored,curves,{});
+        Check(gaps.MatchesInterval({0,79,0},{0,1,0},1),"bridge interval crosses seam");
+        Check(!gaps.MatchesInterval({0,79,0},{0,21,0},1),"cannot skip a retained bridge");
+        Check(gaps.MatchesInterval({0,79,0},{0,21,0},2),"second rotational image");
+    }
     Check(PassageOrder::PredictRamps(rot,curves,fronts,okSet).feasibility==OrderFeasibility::Undetermined,
         "identity cyclic order passes closed contour");
     // Rotate seam: shift all indices by +40 mod 80 must keep feasibility (seam rotation invariance).
@@ -366,6 +570,47 @@ void TestFitAccessPairingRules()
     for (std::size_t i=1;i<items.size();++i) Check(items[i-1]<=items[i],"stable tuple order");
 }
 
+void TestPricedContactBound()
+{
+    // Give the left side more room than the search pool. The single
+    // directed gate is still compulsory. The detour must keep the
+    // witness on its original side even though the chord is shorter.
+    const MapDomain domain(200,200);
+    const Point a{170,180},b{230,180},gate{200,240};
+    std::vector<RimEdge> guide;
+    Point p=a;
+    for (const auto end : {Point{170,240},Point{230,240},b}) while (p!=end) {
+        const auto q=p+Point{std::clamp(end.x-p.x,-1,1),std::clamp(end.y-p.y,-1,1)};
+        guide.push_back(EdgeBetween(p,q));
+        p=q;
+    }
+    const std::set<Point> movable{gate};
+    const BorderSlides slides;
+    const GuideIncidence incidence{movable,slides,{{200,210}}};
+    for (bool open : {false,true}) {
+        const auto accepts=[&](RimEdge edge) {
+            if (edge==guide.front() || edge==guide.back()) return false;
+            const auto u=edge.Start(),v=edge.End();
+            if ((u.x<gate.x)==(v.x<gate.x)) return true;
+            return open && v==gate;
+        };
+        bool capped=false;
+        TraceStatus status{};
+        const auto arc=TraceNativeArc(domain,guide,guide,{},accepts,{},&incidence,&capped,8192,&status);
+        Check(!capped,"priced splice spent its pool on the near bank");
+        if (!open) {
+            Check(arc.empty() && status==TraceStatus::FrontierExhausted,"closed directed gate was reachable");
+            continue;
+        }
+        Check(!arc.empty() && status==TraceStatus::Found && arc.front().Start()==a && arc.back().End()==b,
+            "lost legal completion through a movable arm");
+        Check(std::ranges::all_of(arc,accepts) &&
+            std::ranges::count_if(arc,[&](auto edge){return edge.End()==gate;})==1,
+            "bad directed contact in the returned arc");
+    }
+    std::cout<<"PASS priced movable contact and closed directed gate\n";
+}
+
 void TestTraceGuideAncestorCheckpoints()
 {
     for (int targetDepth : {60,63,64,65,127,128,129}) {
@@ -444,14 +689,104 @@ void TestTraceGuideAncestorCheckpoints()
 }
 }
 
+static void TestOptimisticBanks()
+{
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkInteriors={{{40,50},{41,50}},{{51,50},{52,50}}};
+    WalkConnectivity walk(map,{},fixed,{});
+    std::vector<Point> wall;
+    for (int y=0;y<map.Extent();++y)
+        if (map.Contains({46,y}) && y!=49 && y!=51) wall.push_back({46,y});
+    for (int mask=0;mask<4;++mask) {
+        auto blocked=wall;
+        if (mask&1) blocked.push_back({46,49});
+        if (mask&2) blocked.push_back({46,51});
+        Check(walk.OptimisticFailures(blocked)==std::size_t(mask==3),"mandatory port barrier");
+        WalkConnectivity::Changes complete,previous;
+        for (auto p:blocked) complete[p]=MapDomain::Outside;
+        complete[{40,50}]=MapDomain::Outside; // Another site in this bank survives.
+        const auto rejected=walk.Accept(complete,previous);
+        Check(bool(rejected)==(mask==3),"small complete chain agrees with optimistic check");
+        if (!rejected) walk.Undo(previous);
+    }
+}
+
+static void TestTerraceShadowGaps()
+{
+    MapDomain domain(55,45);
+    domain.symmetry.center={50,50};
+    std::vector<int> floor(domain.Extent()*domain.Extent(),MapDomain::Outside);
+    for (int dx=-5;dx<=5;++dx) for (int dy=-5;dy<=5;++dy)
+        if (std::max(std::abs(dx),std::abs(dy))==5)
+            floor[domain.Index({50+dx,50+dy})]=4;
+    const Point gap{55,50},other{45,50};
+    std::vector<int> cycle;
+    const auto check=[&](bool second) {
+        floor[domain.Index(gap)]=MapDomain::Outside;
+        if (second) floor[domain.Index(other)]=MapDomain::Outside;
+        LocalWalkGraph graph(domain,floor,{});
+        std::vector<Point> gaps{gap,{54,49},{54,45},{50,50}};
+        Check(!graph.TerraceCircuit(4,cycle,{},{},&gaps),"an open terrace has no circuit");
+        Check(second ? gaps.empty() : gaps==std::vector<Point>{gap},"only a winding gap qualifies for exchange");
+        floor[domain.Index(gap)]=4;
+        LocalWalkGraph reopened(domain,floor,{});
+        Check(reopened.TerraceCircuit(4,cycle)!=second,"gap report agrees with actual reopening");
+    };
+    check(false);
+    check(true);
+}
+
+static void TestLandmarkDistances()
+{
+    MapDomain map(55,45);
+    std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
+    for (int x=39;x<=61;++x) for (int y=40;y<=60;++y)
+        if ((x!=45 || y==58) && (x!=55 || y==42) && x!=59)
+            levels[map.Index({x,y})]=0;
+    LocalWalkGraph graph(map,levels,{});
+    const std::array sites{Point{40,41},Point{43,58},Point{49,51},Point{52,57},
+        Point{56,42},Point{58,56},Point{61,45}};
+    constexpr int absent=std::numeric_limits<int>::max()/4;
+    for (int pass=0;pass<2;++pass) {
+        // The second graph has a reciprocal shortcut shorter than its
+        // Manhattan distance. A separate island remains unreachable.
+        if (pass) graph.Connect({44,46},0,{56,46},0,5);
+        const std::array pivots{graph.Distances(sites[0],absent),graph.Distances(sites[3],absent),
+            graph.Distances(sites.back(),absent)};
+        for (const auto from : sites) {
+            const auto all=graph.Distances(from,absent);
+            for (const auto to : sites) {
+                const auto distance=[&](int limit) {
+                    return graph.Distance(std::array{from},std::array{to},limit,{},nullptr,MapDomain::Outside,{},pivots);
+                };
+                const int exact=all[graph.Index(to)];
+                Check(distance(-1)==(exact==absent ? -1 : exact),"landmark path differs from full distance");
+                if (exact>0 && exact!=absent)
+                    Check(distance(exact-1)==-1 && distance(exact)==exact,"landmark query changed a limit");
+            }
+        }
+    }
+}
+
 int main()
 {
     try {
+        TestRimCorners();
+        TestOrbitTripBounds();
+        TestContourHistory();
         TestMeasureArcDifferential();
+        TestReachCounts();
         TestPredictRampsOrder();
+        TestOptimisticBanks();
+        TestTerraceShadowGaps();
+        TestLandmarkDistances();
         TestInsertionCoupledGuard();
         TestFitAccessPairingRules();
         TestTraceGuideAncestorCheckpoints();
+        TestPricedContactBound();
         std::cout<<"PerfOptimizationContracts OK\n";
         return 0;
     } catch (const std::exception& e) {

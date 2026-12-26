@@ -28,6 +28,7 @@ from CheckTerrain import lzo1x, overlays
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'NewGenerator' / 'Tests'))
 from StrategicSymmetry import access_responses, exchange_pairs
+from CliffBackRules import BackRules, CONVERTED, PROBES, read_rules
 sys.path.pop(0)
 STUDY = ROOT / "docs" / "路网与岸崖联合求解研究" / "symmetry" / "reference"
 TECH = dict(CAMACH=(3,3), CAOUTP=(4,3), CATHOSP=(6,4), CAAIRP=(3,3),
@@ -225,16 +226,25 @@ def read_structures(m):
     return tech, huts
 
 
-def covered_clear(xy, z, land):
-    """Lua clear/rock names, (+2,+2) probe on the full map, including ramps."""
-    rock = np.full((514, 514), -1, dtype=np.int32)
-    x, y = xy.T
-    valid = np.isin(land, (7, 8, 15))
-    rock[y[valid], x[valid]] = z[valid]
-    return np.isin(land, (0, 13)) & (rock[y+2, x+2] >= z + 4)
+def covered_clear(xy, z, land, overlay=None, rules=BackRules()):
+    """Recalc_Attributes on the full map before clipping to LocalSize."""
+    if not rules.enabled:
+        return np.zeros_like(land, dtype=bool)
+    # The one-cell border on the low side prevents wraparound. Include
+    # high water and high roads in the samples regardless of TileType.
+    height = np.full((515, 515), -1, dtype=np.int32)
+    x, y = xy.astype(np.int32).T + 1
+    height[y, x] = z
+    dry = ((land >= 0) & (land <= 6)) | ((land >= 11) & (land <= 14))
+    subject = np.isin(land, CONVERTED)
+    if overlay is not None:
+        subject &= ~np.isin(overlay, tuple(rules.mineral))
+        subject |= np.isin(overlay, tuple(rules.own))
+    high = np.maximum.reduce([height[y+dy, x+dx] for dx, dy in PROBES])
+    return dry & subject & (high >= height[y, x]+4)
 
 
-def components(scene, family, land, slope):
+def components(scene, family, land, slope, overlay=None, rules=BackRules()):
     """Four-neighbour terrain graph. Add clear longitudinal crossings as edges.
 
     The graph intentionally omits object blocking, repairs and naval units.
@@ -246,7 +256,7 @@ def components(scene, family, land, slope):
     sys.path.pop(0)
     flat = (land < 0) & np.isin(family, (35,38,40))
     traversable = (np.isin(land,(0,11,12,13,14)) | flat) & scene.inside
-    scene.covered = scene.inside & covered_clear(scene.xy, scene.z, land)
+    scene.covered = scene.inside & covered_clear(scene.xy, scene.z, np.where(flat, 14, land), overlay, rules)
     scene.covered_slopes = int(np.sum(scene.covered & (slope != 0)))
     traversable &= ~scene.covered
     # A low bridge can only be crossed along its centre line. The terminal
@@ -330,7 +340,7 @@ def components(scene, family, land, slope):
 
 
 class Scene:
-    def __init__(self, source, count, lookup):
+    def __init__(self, source, count, lookup, rules=BackRules()):
         m = read_sections(source)
         if m['Map']['Theater'].upper() != 'TEMPERATE':
             raise ValueError(f'not a temperate map: {source}')
@@ -378,7 +388,7 @@ class Scene:
         for i in np.flatnonzero(family == 76):
             width = 2 if slot[i] == 1 else 4
             self.shallows[(int(x[i]-sub[i]%width), int(y[i]-sub[i]//width), int(slot[i]))] += 1
-        self.reach = components(self, family, land, slope)
+        self.reach = components(self, family, land, slope, ov, rules)
         self.shallow_points = self.xy[(family == 76) & inside]
 
 
@@ -738,7 +748,7 @@ def main():
         source = (args.root / row['file']).resolve()
         if not source.is_relative_to(args.root.resolve()):
             raise ValueError(f'outside map folder: {source}')
-        scene = Scene(source, int(fields['players']), lookup)
+        scene = Scene(source, int(fields['players']), lookup, read_rules(args.ini.with_name('rulesmd.ini')))
         modes = candidates(len(scene.p))
         options = [score(scene, mode) for mode in modes]
         picked, = [d for d in options if d['transform']==row['view']]

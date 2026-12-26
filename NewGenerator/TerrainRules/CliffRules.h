@@ -235,16 +235,16 @@ struct RampFrame {
     bool operator==(const RampFrame&) const = default;
 };
 
-// The engine tests the far diagonal only. The upper tile can be outside
-// LocalSize. Terrain type comes from the actual TMP subcell, even on a slope.
+// CellClass::Recalc_Attributes, in evaluation order. Each cell is
+// evaluated at its own height, including treads and the first diagonal.
+// A sample may be outside LocalSize and need not be a rock subcell.
 inline constexpr Point BackProbe{2,2};
+inline constexpr std::array<Point,6> BackProbes{{{0,-1},{-1,0},BackProbe,{1,1},{-1,1},{1,-1}}};
 inline constexpr int CliffOcclusionRise=4;
-inline constexpr bool CliffBackCovers(int terrain,int level,int otherTerrain,int otherLevel)
+inline constexpr bool CastsCliffShadow(int floor,int high)
 {
-    return otherLevel>=level+CliffOcclusionRise && MapGenHills::CanBeCoveredByCliff(terrain)
-        && MapGenHills::IsCliffBack(otherTerrain);
+    return floor!=MapDomain::Outside && high>=floor+CliffOcclusionRise;
 }
-
 struct RampShape {
     std::array<CliffPort,2> ports;
     std::vector<RampFrame> frames;
@@ -351,8 +351,38 @@ struct NativeSurface {
     }
 };
 
+struct CliffBackRules {
+    enum class Overlay : std::uint8_t { Tile, OwnLand, Mineral };
+    std::array<Overlay,256> overlays{};
+    bool enabled=true; // standard rulesmd.ini, also used by art-only fixtures
+    static CliffBackRules Load(const std::filesystem::path& path);
+    static constexpr bool Susceptible(int terrain) {
+        // Clear, Ice, Water and Beach. These are TMP TileType codes.
+        return (terrain>=0 && terrain<=4) || terrain==9 || terrain==10 || terrain==13;
+    }
+    bool Converts(int terrain,std::uint8_t overlay=255) const {
+        if (!enabled) return false;
+        if (overlays[overlay]!=Overlay::Tile) return overlays[overlay]==Overlay::OwnLand;
+        return Susceptible(terrain);
+    }
+};
+
+template<class HeightAt>
+std::optional<Point> CliffShadow(Point p,int floor,bool susceptible,const HeightAt& heightAt)
+{
+    if (!susceptible || floor==MapDomain::Outside) return {};
+    for (const auto d : BackProbes)
+        if (CastsCliffShadow(floor,heightAt(p+d))) return p+d;
+    return {};
+}
+
 class CliffRules {
 public:
+    using RadarPixels=std::array<std::uint8_t,6>;
+    RadarPixels Radar(int tile,int sub) const {
+        const auto it=radar_.find({tile,sub});
+        return it==radar_.end() ? RadarPixels{} : it->second;
+    }
     NativeSurface Surface(int tile,int sub) const;
     static CliffRules Load(const std::filesystem::path& theaterIni,const std::filesystem::path& tiles,bool ramps,
         bool water=false,bool junctions=true,PathMaterials materials={});
@@ -406,6 +436,9 @@ public:
     int WaterTile() const { return waterTile_; }
     std::span<const WaterImage> WaterImages(int width) const { return waterImages_.at(width-1); }
     int BeachTile() const { return beachTile_; }
+    // A dry, flat non-clear tile which preserves access through final LAT.
+    const CliffBackRules& CliffBacks() const { return backs_; }
+    int BackAccessTile() const { return backAccessTile_; }
     bool IsWaterFrame(int tile,int sub) const { return waterFrames_.contains({tile,sub}); }
     bool MatchesLowFace(int tile,int sub,bool wet) const {
         return IsWaterFrame(tile,sub)==wet || neutralFrames_.contains({tile,sub});
@@ -429,6 +462,7 @@ private:
     const std::vector<CliffTurn>& Entering(CliffPort port,BoundaryFamily family) const { return entering_[static_cast<int>(family)][PortIndex(port)]; }
     const std::vector<CliffTurn>& Leaving(CliffPort port,BoundaryFamily family) const { return leaving_[static_cast<int>(family)][PortIndex(port)]; }
     static int PortIndex(CliffPort port) { return (port.side==CliffPort::Center ? 8 : 4*(port.side-1))+port.facing; }
+    std::map<std::pair<int,int>,RadarPixels> radar_;
     std::array<FloorStyle,5> styles_{};
     std::vector<DetailImage> details_;
     std::vector<CliffShape> shapes_;
@@ -454,7 +488,8 @@ private:
     std::set<int> flatTransitions_;
     std::array<std::vector<WaterImage>,2> waterImages_;
     std::set<std::pair<int,int>> waterFrames_,neutralFrames_;
-    int treadBase_=0, waterTile_=0, beachTile_=0;
+    CliffBackRules backs_;
+    int treadBase_=0, waterTile_=0, beachTile_=0, backAccessTile_=0;
 };
 
 namespace detail

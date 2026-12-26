@@ -19,7 +19,7 @@ std::map<std::string,std::string> Header(const MapDomain& domain,std::span<const
     const auto local=domain.LocalSize();
     for (int y=0;y<domain.Extent();++y) for (int x=0;x<domain.Extent();++x) {
         const Point p{x,y};
-        const int height=domain.Contains(p) ? cells[domain.Index(p)].elevation : 0;
+        const int height=domain.Contains(p) ? cells[domain.Index(p)].subTile : 0;
         if (!local.Contains(domain.Width(),{y,x},height)) continue;
         const auto pixel=Preview(p);
         lo.x=std::min(lo.x,pixel.x); lo.y=std::min(lo.y,pixel.y);
@@ -56,7 +56,17 @@ std::vector<int> Fields(std::string_view data)
 }
 }
 
-void WritePlayers(std::ostream& out,const MapDomain& domain,std::span<const MapCell> cells,const MapObjects& objects)
+void WriteHeader(std::ostream& out,const MapDomain& domain,std::span<const MapCell> cells,const MapObjects& objects)
+{
+    const auto header=Header(domain,cells,objects.starts);
+    out<<"[Header]\n";
+    for (const auto key : {"Width","Height","StartX","StartY","Waypoint1","Waypoint2","Waypoint3","Waypoint4",
+                           "Waypoint5","Waypoint6","Waypoint7","Waypoint8","NumberStartingPoints"})
+        out<<key<<'='<<header.at(key)<<'\n';
+    out<<'\n';
+}
+
+void WritePlayers(std::ostream& out,const MapObjects& objects)
 {
     out<<"[Houses]\n";
     for (const auto& [index,house] : objects.houses) out<<index<<'='<<house.first<<'\n';
@@ -64,10 +74,7 @@ void WritePlayers(std::ostream& out,const MapDomain& domain,std::span<const MapC
         out<<"\n["<<house.first<<"]\nIQ=0\nEdge=North\nColor="<<house.second
             <<"\nAllies="<<house.first<<"\nCountry="<<house.first
             <<"\nCredits=0\nNodeCount=0\nTechLevel=1\nPercentBuilt=0\nPlayerControl=no\n";
-    out<<'\n';
     const auto& starts=objects.starts;
-    out<<"[Header]\n";
-    for (const auto& [field,value] : Header(domain,cells,starts)) out<<field<<'='<<value<<'\n';
     if (!starts.empty()) {
         out<<"\n[Waypoints]\n";
         for (std::size_t i=0;i<starts.size();++i) out<<i<<'='<<Packed(starts[i].at)<<'\n';
@@ -99,6 +106,7 @@ bool ScenarioReader::Read(std::string_view section,const std::string& line)
     }
     if (section!="[Houses]" && section!="[Lighting]" && section!="[Basic]" && section!="[Header]" && section!="[Terrain]" &&
         section!="[Waypoints]" && section!="[MapGeneratorPlayerRegions]") return false;
+    if (section=="[Basic]" && (line=="NextScenario=" || line=="AltNextScenario=")) return true;
     const auto split=line.find('=');
     if (split==0 || split==line.npos || split+1==line.size()) throw std::runtime_error("invalid scenario record "+line);
     const auto field=line.substr(0,split),value=line.substr(split+1);

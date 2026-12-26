@@ -47,6 +47,8 @@ struct Fork {
     Point at,step;
     std::size_t target;
     bool highway;
+    int station;
+    CurveCut cut{};
     Point Start() const { return at+Times(step,7); }
 };
 struct Arm {
@@ -90,6 +92,7 @@ struct Reach {
 class TrailSpace {
     // Measure to guides before paving. Leave room for a terminal image,
     // the other road's outer lane and the curve's lateral displacement.
+    static constexpr int forkLead=8;
     static constexpr int tipGap=18;
     static constexpr int stopWalk=20;
     const TerrainPlan& terrain;
@@ -97,6 +100,7 @@ class TrailSpace {
     const CliffRules& rules;
     LocalWalkGraph& walk;
     std::vector<Point> network;
+    std::vector<Fork> pendingForks;
     std::map<std::pair<BoundaryFamily,Point>,std::vector<Point>> branches;
     std::uint32_t seed;
     CurveWave wave;
@@ -122,10 +126,23 @@ class TrailSpace {
     bool Room(Point p) const {
         return Free(p) && edge[Index(p)]>=3 && tip[Index(p)]>tipGap;
     }
+    // The square distance is a cheap lower bound. At a curved
+    // junction the nearest road can be off the incident axis. Measure
+    // its radial distance to the nearest cell for the lead itself.
+    bool LeadRoom(Point p,int gap) const {
+        const int box=road[Index(p)];
+        if (box>=gap) return true;
+        if (2*box*box<gap*gap) return false;
+        for (auto q : network) {
+            const auto d=q-p;
+            if (d.x*d.x+d.y*d.y<gap*gap && map.Level(p)==map.Level(q)) return false;
+        }
+        return true;
+    }
     bool Open(Point p) const { return Room(p) && road[Index(p)]>=6; }
-    bool Forward(Point p,Point u,Point v,bool fromPort=false) const {
+    bool Forward(Point p,Point u,Point v,bool fromPort=false,bool joining=false) const {
         const auto q=p+v;
-        if (u.x*v.x+u.y*v.y<=0 || !Free(q) || road[Index(q)]<6 || map.Level(q)!=map.Level(p)) return false;
+        if (u.x*v.x+u.y*v.y<=0 || !Free(q) || (!joining && road[Index(q)]<6) || map.Level(q)!=map.Level(p)) return false;
         if (Room(q) && (!v.x || !v.y || (Room({q.x,p.y}) && Room({p.x,q.y})))) return true;
         // An attached trail may follow a narrow terrace. Check the
         // actual lane and the two vertex contacts, retaining a clear
@@ -216,10 +233,15 @@ class TrailSpace {
                 && !map.fixtures.All().landings.contains(q); });
     }
     bool ForkRoom(const Fork& f) const {
-        if (!Room(f.at) || !Open(f.Start())) return false;
+        // Two arms of a grade chain are surveyed before either is
+        // published. Measure to the same section ends that Split will
+        // expose when the other T takes its actual interval.
+        for (const auto& prior : pendingForks) if (prior.target==f.target &&
+            f.station>=prior.cut.first-forkLead && f.station<=prior.cut.last+forkLead) return false;
+        if (!Room(f.at)) return false;
         for (int j=1;j<=7;++j) {
             const auto p=f.at+Times(f.step,j);
-            if (!Room(p) || road[Index(p)]<std::min(j,6)) return false;
+            if (!Room(p) || !LeadRoom(p,std::min(j,6))) return false;
         }
         return true;
     }
@@ -228,7 +250,7 @@ class TrailSpace {
         for (const auto& line : paths.Sections()) {
             const auto g=line.Guide();
             const bool highway=line.Profile().family==BoundaryFamily::Highway;
-            for (int i=8;i+8<int(g.size());++i) {
+            for (int i=forkLead;i+forkLead<int(g.size());++i) {
                 const auto step=g[i]-g[i-1];
                 if (highway && step.x && step.y) continue;
                 // Only the rays cut by the actual T must be straight.
@@ -240,8 +262,8 @@ class TrailSpace {
                 const auto rays=branches.find({line.Profile().family,step});
                 if (rays==branches.end()) continue;
                 for (auto dir : rays->second) {
-                    Fork f{g[i],dir,line.Id(),highway};
-                    if (ForkRoom(f) && paths.CanJoinTrail(map,line,i,f.Start(),rules.PathFixtures())) forks.push_back(f);
+                    Fork f{g[i],dir,line.Id(),highway,i};
+                    if (ForkRoom(f) && paths.CanJoinTrail(map,line,i,f.Start(),rules.PathFixtures(),f.cut)) forks.push_back(f);
                 }
             }
         }
@@ -275,7 +297,7 @@ public:
         }
         for (auto p : map.fixtures.All().body) Mark(edge,p,3);
     }
-    void Restore(const TrailSpace& other) { road=other.road; tip=other.tip; network=other.network; }
+    void Restore(const TrailSpace& other) { road=other.road; tip=other.tip; network=other.network; pendingForks=other.pendingForks; }
     bool CanBranch(const PathGraph& paths) const { return !Forks(paths).empty(); }
     void Remember(std::span<const Point> guide,std::span<const PathEnd> ends) {
         for (auto p : guide) if (map.Contains(p)) {
@@ -288,6 +310,7 @@ public:
     }
     void Remember(const PathCurve& path) { Remember(path.Guide(),path.Ends()); }
     void Remember(const Arm& arm) {
+        if (arm.fork) pendingForks.push_back(*arm.fork);
         Remember(arm.points,arm.terminal ? std::span{&*arm.terminal,1} : std::span<const PathEnd>{});
     }
     bool Approach(CliffPort port) const { return !Leads(port).empty(); }
@@ -300,7 +323,8 @@ public:
         int run=CliffPortApproach-1;
         for (std::size_t i=CliffPortApproach;i<stem.size();++i) {
             const auto v=stem[i]-stem[i-1];
-            if (!Forward(stem[i-1],u,v,true)) return false;
+            const bool joining=arm.fork && i+2>=stem.size() && LeadRoom(stem[i],6);
+            if (!Forward(stem[i-1],u,v,true,joining)) return false;
             run=u==v ? run+1 : 1;
             u=v;
         }
@@ -390,6 +414,7 @@ public:
             queue.push({false,cost,at,id});
         };
         std::map<Point,int> joins;
+        std::set<Point> cornerLeads;
         std::multimap<Point,std::pair<Mate,LandingTurn>> targets;
         std::vector<Point> prefix;
         if (port) {
@@ -397,7 +422,19 @@ public:
             if (!Approach(*port)) return {};
             for (int i=1;i<=CliffPortApproach;++i) prefix.push_back(port->cell+Times(u,i));
             start(prefix.back(),u,-1,0);
-            for (int i=0;i<int(forks.size());++i) joins.emplace(forks[i].Start(),i);
+            // The final turn into a T consists of its lead and one
+            // incident step. Admit a round clearance here only as a
+            // terminal approach, never as an ordinary through passage.
+            for (int i=0;i<int(forks.size());++i) {
+                const auto lead=forks[i].Start();
+                joins.emplace(lead,i);
+                if (road[Index(lead)]<6) cornerLeads.insert(lead);
+                for (int face=0;face<CliffRules::Trail().directions;++face) {
+                    const auto v=GridStep(face),q=lead+v;
+                    if (v.x*forks[i].step.x+v.y*forks[i].step.y>0 && map.Contains(q) &&
+                        road[Index(q)]<6 && LeadRoom(q,6)) cornerLeads.insert(q);
+                }
+            }
             if (link) for (const auto& mate : mates) {
                 const auto target=mate.port;
                 if (map.Level(Across(target).cell)!=map.Level(prefix.back())) continue;
@@ -481,9 +518,10 @@ public:
             if (label.cost!=cost || label.early!=early) continue;
             const int steps=label.steps-(port ? 2 : 0);
             const auto u=label.dir;
+            const bool corner=label.steps && cornerLeads.contains(p);
             // A direct link spends the two shares of the arms it
             // replaces. Count the complete guide at both landings.
-            if (!targets.empty() && steps>=0 && label.steps+2*CliffPortApproach+1<=2*length) {
+            if (!corner && !targets.empty() && steps>=0 && label.steps+2*CliffPortApproach+1<=2*length) {
                 const auto [begin,end]=targets.equal_range(p);
                 for (auto it=begin;it!=end;++it) {
                     const auto& [mate,lead]=it->second;
@@ -521,7 +559,7 @@ public:
             // in this same search. They still need the fixed-port bound
             // and enough length on the independently selected other arm.
             const bool shelf=visible<minimum;
-            if ((!shelf || (sharedLength && visible+2*std::numbers::sqrt2>MinimumDeadLength-1))
+            if (!corner && (!shelf || (sharedLength && visible+2*std::numbers::sqrt2>MinimumDeadLength-1))
                 && steps<=length && (!early || earlyBest)) {
                 const auto advance=port ? std::hypot(p.x-port->cell.x,p.y-port->cell.y) : steps;
                 const int score=int(12*advance)-cost/2+std::min(36,road[Index(p)])*3
@@ -540,7 +578,8 @@ public:
             const int width=wave.RunWidth(origin,CoordinateHash(origin.x,origin.y,seed));
             for (int face=0;face<8;++face) {
                 const auto v=GridStep(face),q=p+v;
-                if (!Forward(p,u,v,port.has_value())) continue;
+                if (corner && !joins.contains(q)) continue;
+                if (!Forward(p,u,v,port.has_value(),cornerLeads.contains(q))) continue;
                 const int nextId=slot(q,face);
                 auto& next=labels[nextId];
                 const int run=v==u ? label.run+1 : 1;
@@ -631,8 +670,8 @@ struct PathGraph::WoodSurvey {
         const CliffRules& rules,const LocalWalkGraph::Regions* walk=nullptr,
         const LocalWalkGraph* ground=nullptr);
     std::vector<Group> Groups(const TerrainPlan& terrain,const PathBridges& existing,
-        const CliffRules& rules,const LocalWalkGraph::Regions& walk,
-        const LocalWalkGraph& ground,const PassageOrder& order);
+        const CliffRules& rules,const PassageOrder& order,const LocalWalkGraph::Regions* walk=nullptr,
+        const LocalWalkGraph* ground=nullptr);
     bool SupportsHighway(const TerrainPlan& terrain,const PathBridge& source,const CliffRules& rules) {
         const auto& map=terrain.levels;
         const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
@@ -804,7 +843,7 @@ static PassageOrder::Deck Mouths(const PathBridge& b)
 
 std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const TerrainPlan& terrain,
     const PathBridges& existing,const CliffRules& rules,
-    const LocalWalkGraph::Regions& walk,const LocalWalkGraph& ground,const PassageOrder& order)
+    const PassageOrder& order,const LocalWalkGraph::Regions* walk,const LocalWalkGraph* ground)
 {
     const auto& action=terrain.levels.symmetry;
     std::vector<Group> groups;
@@ -812,7 +851,7 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
         for (std::size_t i=0;i<candidates.size();++i) groups.push_back({i});
         return groups;
     }
-    groups=IslandGroups(terrain,existing,rules,&walk,&ground);
+    groups=IslandGroups(terrain,existing,rules,walk,ground);
     // Optional shortcuts are matched by the actual banks they join.
     // A long meander can place the counterpart on another native axis.
     // Physical clearance, benefit and both walking ends are still tested
@@ -1101,7 +1140,10 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     const bool inland=water.primary.empty() && Connectivity::Main(water.settlement.connectivity) &&
         map.symmetry.transform==MapSymmetry::Transform::Center && !water.sharedEdges.empty() &&
         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()==2; });
-    if (!inland && !water.settlement.JoinsIslands()) return;
+    const bool branches=water.primary.empty() && Connectivity::Main(water.settlement.connectivity) &&
+        map.symmetry.Enabled() &&
+        std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; });
+    if (!inland && !branches && !water.settlement.JoinsIslands()) return;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     // Preserve the pre-ramp survey even if one required group cannot
     // be formed. The later crossing survey sees different fixed space.
@@ -1115,6 +1157,55 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         for (int i=-2;i<=span.Length()+2;++i) for (int lane=-1;lane<=1;++lane)
             reserve[map.Index(span.At(i,lane))]=true;
     };
+    // A fork can leave two open mouths on different, reflected banks.
+    // A ramp clearing just one of them destroys the whole crossing group.
+    // Protect only the deck rows joining still separate mainland regions.
+    if (branches && projected.banks.land.size()>1) {
+        const auto& land=projected.banks.land;
+        std::vector<int> component(land.size()+1);
+        std::iota(component.begin(),component.end(),0);
+        const auto bank=[&](Point p) {
+            for (std::size_t i=0;i<land.size();++i) if (Covers(land[i],p)) return int(i+1);
+            return 0;
+        };
+        const auto join=[&](std::vector<int>& ids,const BridgeSpan& s) {
+            const auto a=ids[bank(s.At(-1))],b=ids[bank(s.At(s.Length()+1))];
+            if (!a || !b || a==b) return false;
+            std::ranges::replace(ids,a,b);
+            return true;
+        };
+        for (const auto& prior : bridges.spans) if (prior.span.exitSide<0) join(component,prior.span);
+        const PassageOrder order(map.symmetry,projected.rims,{});
+        const auto groups=projected.Groups(terrain,bridges,rules,order);
+        reserve.resize(std::size_t(map.Extent())*map.Extent());
+        std::vector<const BridgeSpan*> kept;
+        for (const auto& group : groups) {
+            auto next=component;
+            auto pending=kept;
+            bool valid=true;
+            for (auto i : group) {
+                const auto& b=projected.candidates[i].bridge;
+                const auto& s=b.span;
+                if (map.fixtures.All().PlacementConflict(map,b.Declaration(rules,map,surface)) ||
+                    std::ranges::any_of(bridges.spans,[&](const auto& prior){return s.Overlap(prior.span).has_value();}) ||
+                    std::ranges::any_of(pending,[&](const auto* prior){return s.Overlap(*prior).has_value();})) {
+                    valid=false;
+                    break;
+                }
+                join(next,s);
+                pending.push_back(&s);
+            }
+            if (!valid || next==component) continue;
+            for (auto i : group) {
+                const auto& s=projected.candidates[i].bridge.span;
+                projected.Record(s.first,s.last,s.level,"reserved-bank");
+                reserveDeck(s);
+            }
+            component=std::move(next);
+            kept=std::move(pending);
+        }
+        return;
+    }
     // Reserve just the surveyed deck and its dry returns. A centred
     // crossing has no second image to move to if a ramp takes one end.
     if (inland) {
@@ -1281,6 +1372,24 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     };
     std::vector<bool> placed(candidates.size());
     PassageOrder order(map.symmetry,rims,ramps.ramps);
+    // The shallow decks were attached before the wood survey. They
+    // divide the very same bank intervals, including the unbounded end
+    // intervals of a mirrored pair of open rivers. Use the actual bound
+    // stations after rejoining the banks, not the original survey cuts.
+    if (map.symmetry.Enabled() && !waterBridges.empty()) {
+        std::map<std::size_t,std::vector<PassageOrder::Deck>> groups;
+        for (const auto& bridge : waterBridges) {
+            PassageOrder::Deck mouths{};
+            for (int i:{0,1}) {
+                const auto& bank=bridge.banks[i];
+                mouths[i]={terrain.relief.size()+bank.contour,bank.cut.first,0};
+            }
+            groups[bridge.symmetryGroup].push_back(mouths);
+        }
+        for (const auto& [group,decks] : groups)
+            if (!group || !order.Insert(decks))
+                throw std::logic_error("inconsistent shallow bridge approaches after bank edits");
+    }
     // A fall splits a river into independently usable reaches. A short
     // crossing downstream should not consume the entire ground budget
     // before a bank pair upstream has even been considered. Keep the
@@ -1291,7 +1400,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         if (prior.span.exitSide<0) served.insert(prior.waters.begin(),prior.waters.end());
     for (const auto& shallow : waterBridges)
         served.insert(surface(shallow.origin+shallow.shape->Offset(0,1)).waterOwner);
-    const auto groups=projected.Groups(terrain,bridges,rules,regions,baseline,order);
+    const auto groups=projected.Groups(terrain,bridges,rules,order,&regions,&baseline);
     std::vector<std::size_t> pending(groups.size());
     std::iota(pending.begin(),pending.end(),0);
     const auto opensReach=[&](const PathBridge& bridge) {

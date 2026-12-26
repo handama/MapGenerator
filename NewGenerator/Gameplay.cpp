@@ -107,19 +107,21 @@ bool PlayableMap::FreeFlat(Point at,int level) const
 
 void PlayableMap::CheckBacks(std::span<const MapCell> decoded) const
 {
-    auto trace=Audit(stages,"cliff-backs.tsv","x\ty\tlevel\tterrain\tslope\trock-x\trock-y\trock-level\trock-terrain\tlocal");
+    auto trace=Audit(stages,"cliff-backs.tsv","x\ty\tlevel\tterrain\tslope\trock-x\trock-y\trock-level\trock-terrain\tlocal\tdx\tdy\toverlay");
     Each([&](Point p,std::size_t i) {
-        if (!CoveredClear(domain,rules,decoded,p)) return;
+        const auto shadow=CoveringCliff(domain,rules,decoded,p);
+        if (!shadow) return;
         const auto& low=decoded[i];
-        const auto q=p+BackProbe;
+        const auto q=*shadow;
         const auto& rock=decoded[domain.Index(q)];
         const auto frame=rules.Surface(low.tile,low.subTile);
         if (trace.is_open()) trace<<p.x<<'\t'<<p.y<<'\t'<<int(low.elevation)<<'\t'<<frame.terrain
             <<'\t'<<frame.slope<<'\t'<<q.x<<'\t'<<q.y<<'\t'<<int(rock.elevation)<<'\t'
             <<rules.Surface(rock.tile,rock.subTile).terrain<<'\t'
-            <<domain.InsideLocalSize(p,low.elevation,frame.slope)<<'\n';
+            <<domain.InsideLocalSize(p,low.elevation,frame.slope)<<'\t'
+            <<q.x-p.x<<'\t'<<q.y-p.y<<'\t'<<int(low.overlay)<<'\n';
         if (walkable[i]!=MapDomain::Outside || (!owner.empty() && owner[i]>=0))
-            throw std::runtime_error("covered clear cell still available at ("+
+            throw std::runtime_error("cliff shadow still available at ("+
                 std::to_string(p.x)+","+std::to_string(p.y)+")");
     });
 }
@@ -282,20 +284,31 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
         bool fits=part.reason.empty();
         std::vector<Point> removed;
         for (const auto& [p,c,z] : part.edits) if (z!=plot.level) removed.push_back(p);
-        // A new high rock also changes a different cell, two rows
-        // behind it. Test both edits atomically on the existing graph.
+        // Re-evaluate the inverse height probes, including hits outside
+        // the plot. A raised floor and a wall have the same influence.
         std::set<Point> backs;
         if (fits) {
             std::map<Point,const MapCell*> native;
             for (const auto& [p,c,z] : part.edits) native.emplace(p,&c);
+            std::set<Point> affected;
             for (const auto& [q,high,z] : part.edits) {
-                const Point p=q-BackProbe;
-                if (!world.domain.Contains(p) ||
-                    !MapGenHills::IsCliffBack(world.rules.Surface(high.tile,high.subTile).terrain)) continue;
+                affected.insert(q);
+                for (auto offset : BackProbes) affected.insert(q-offset);
+            }
+            const auto sample=[&](Point p) -> const MapCell& {
+                const auto f=native.find(p);
+                return f==native.end() ? world.cells[world.domain.Index(p)] : *f->second;
+            };
+            for (const auto p : affected) {
+                if (!world.domain.Contains(p)) continue;
                 const auto at=native.find(p);
-                const auto& low=at==native.end() ? world.cells[world.domain.Index(p)] : *at->second;
-                if (low.elevation+4>high.elevation ||
-                    !MapGenHills::CanBeCoveredByCliff(world.rules.Surface(low.tile,low.subTile).terrain)) continue;
+                const auto& low=sample(p);
+                const auto face=world.rules.Surface(low.tile,low.subTile);
+                if (!face.Wheel() || !CliffShadow(p,low.elevation,world.rules.CliffBacks().Converts(face.terrain,low.overlay),
+                    [&](Point q) {
+                        return world.domain.Contains(q) ? int(sample(q).elevation) : MapDomain::Outside;
+                    })) continue;
+                if (at==native.end() && world.walkable[world.domain.Index(p)]==MapDomain::Outside) continue;
                 const auto offset=p-plot.center;
                 if (at==native.end() && (!world.FreeFlat(p,plot.level) ||
                     std::max(std::abs(offset.x),std::abs(offset.y))>=plot.radius)) {

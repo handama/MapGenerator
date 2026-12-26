@@ -10,6 +10,8 @@ void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,
     PavingPlan& paving,std::span<MapCell> cells,std::uint32_t seed);
 void ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed);
+bool BlocksPathContact(const MapDomain& ground,const TerrainDraft& fixed,Point at,int level,
+    const BoundaryFrameLookup& frames);
 // A native frame can require a shared adjoining cell, for instance
 // the first row of flat sand along the dry face of a selected bank.
 struct FrameAttachment {

@@ -92,6 +92,7 @@
     <ClCompile Include="BridgeAccess.cpp" />
     <ClCompile Include="IslandHighways.cpp" />
     <ClCompile Include="MapFile.cpp" />
+    <ClCompile Include="MapPreview.cpp" />
     <ClCompile Include="RiverCourse.cpp" />
     <ClCompile Include="WaterPlan.cpp" />
     <ClCompile Include="WaterBridgePlan.cpp" />

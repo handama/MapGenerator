@@ -203,6 +203,22 @@ static bool BehindNativeFace(const MapDomain& map,const TerrainDraft& fixed,Poin
     });
 }
 
+bool BlocksPathContact(const MapDomain& ground,const TerrainDraft& fixed,Point at,int level,
+    const BoundaryFrameLookup& frames)
+{
+    const auto i=ground.Index(at);
+    if (!fixed.excludesApron.empty() && fixed.excludesApron[i]==TerrainDraft::ApronConflict::Face) return false;
+    for (int dx=-1;dx<=1;++dx) for (int dy=-1;dy<=1;++dy) {
+        const auto q=at+Point{dx,dy};
+        if (!ground.Contains(q)) continue;
+        const auto other=frames(q);
+        if (!other.frame || !other.settled || !ProfileFor(*other.settled).needsFlatApron) continue;
+        if (MapGenConnections::RoadNeedsShoreSetback(level,other.settled->low+other.frame->elevation,true))
+            return !BehindNativeFace(ground,fixed,at,level,frames,level);
+    }
+    return false;
+}
+
 void ReserveShoreContacts(const MapDomain& ground,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,TerrainDraft& fixed)
 {

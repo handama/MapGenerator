@@ -5,7 +5,8 @@
 
 namespace NewGenerator
 {
-void WritePlayers(std::ostream& out,const MapDomain& domain,std::span<const MapCell> cells,const MapObjects& objects);
+void WriteHeader(std::ostream& out,const MapDomain& domain,std::span<const MapCell> cells,const MapObjects& objects);
+void WritePlayers(std::ostream& out,const MapObjects& objects);
 class ScenarioReader {
 public:
     bool Read(std::string_view section,const std::string& line);

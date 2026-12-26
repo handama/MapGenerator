@@ -30,7 +30,7 @@ python Tools/CheckTerrain.py Release/DryCliffsQA/dry.yrm --report Release/DryCli
 
 ## 对称地图
 
-正式入口 `Release/NewGeneratorCli.exe` 的 `--symmetry` 强制使用自由构图。`--guides-only` 输出 `.guides.svg`，可查看路网规划前的山水引导线。`--plan-only` 或完整生成在结构确认后输出 `.plan.svg`，编号表示预定席位。`--regions-only --stages 目录` 单独检查水系、席位和笔画。用 `node NewGenerator/Tests/VerifyStudioComposition.js <stages目录>` 逐点对照研究台。参见[参数映射与验证边界](../docs/独立地图生成器流程手册.md#按滑块选择结构)。
+正式入口 `Release/NewGeneratorCli.exe` 的 `--symmetry` 强制使用自由构图。`--guides-only` 输出 `.guides.svg`，可查看路网规划前的山水引导线。`--plan-only` 或完整生成在结构确认后输出 `.plan.svg`，纯规划图编号表示预定席位，完整生成通过回读后按 YRM 的 `[Waypoints]` 顺序标记实际出生点（0 对应编号 1）。可用 `python NewGenerator/Tests/VerifyPlanPreview.py map.yrm` 检查同名 SVG 的编号、坐标和图例。`--regions-only --stages 目录` 单独检查水系、席位和笔画。用 `node NewGenerator/Tests/VerifyStudioComposition.js <stages目录>` 逐点对照研究台。参见[参数映射与验证边界](../docs/独立地图生成器流程手册.md#按滑块选择结构)。
 
 `--highways` 从 50 起优先贯穿。若两条进路之间有现成的公路，可以在两个丁字口接入同一段主线。看 `highway-legs.tsv` 的 `shared-with`、`confirmed-routes.tsv` 的共用段和 `route-areas.tsv` 的两侧面积。用 `composition-bands.tsv` 核对各层面积从目标到成组的变化。`ramp-seat-diagnostics.txt` 记录低连通度下的候选坡位、实际可用数和能配成组的数量。`mineral-shelves.tsv`、`island-lots.tsv` 和 `island-technology-sites.tsv` 分别记录高地矿场、岛内净空和已铺地形上的科技选址。
 
@@ -277,6 +277,30 @@ python -B NewGenerator/Tests/VerifyEnvironment.py @assets --cli $cli --out Relea
 ```powershell
 python -B NewGenerator/Tests/VerifyCurveAvoidance.py --out Release/TransportRewrite/step0/avoid-clean
 python -B NewGenerator/Tests/DrawCurveAvoidance.py Release/TransportRewrite/step0/avoid-clean
+```
+
+### 原生窗口冻结与回接
+
+从 MapGenerator 目录运行。脚本内置五个温和 200×200 输入及其窗口选择器，每次建立独立目录，默认用本项目的 Win32 Release CLI、温和 INI 和温和图块。可用 `--exe` 指向要复核的程序，指定游戏安装目录时加 `--game-root`。只测部分窗口时可多次写 `--seed`。
+
+```powershell
+python -B -X utf8 NewGenerator/Tests/VerifyFrozenWindowReplay.py --out Release/FrozenWindows
+python -B -X utf8 NewGenerator/Tests/VerifyBackAccessMaterials.py
+python -B -X utf8 NewGenerator/Tests/VerifyBatch20261224Repairs.py
+```
+
+先用 `NG_FREEZE_WINDOW` 录制指定窗口，要求录制进程成功发布整图。再用 `NG_REPLAY_WINDOW` 重建到该窗口，分别比较输入状态和单次求解结果。第一个窗口另改坏 `allOffsets` 做反向对照，预期结果不匹配且返回码为 3。脚本同时核查每窗额度和停止更新估价的前置条件。前四例要求指定窗口直接接通。154328321 若指定窗口失败，必须从之前已连接过的接头开始，沿连续的新链重新到达原出口，且录制进程仍要发布整图。上游曲线或窗口序号变化时，先核查输入摘要，再判断能否复用旧现场。
+
+材质回归 `VerifyBackAccessMaterials.py` 需要上述 Release 构建和匹配的 `obj` 目录。它在临时目录中复用温和原生悬崖、砂地及过渡片，构造简化的保底子格和覆盖物规则，核对安全的普通地表优先、缺失或不安全的保底片禁用、模式字节和覆盖物分支。原图块和 INI 保持原样。
+
+启用阶段快照和 `NG_SELECT_DIAG=1` 后，按 `native-selection-diagnostics.tsv` 的 `window_serial` 对照 `paving-cut-learning.tsv`。前者的 `reverse_settled` 和 `invalidated_returns` 分别统计反向估价结算和失效次数，`estimates_frozen` 表示此窗口停止继续更新估价。用 `paving-local-exchanges.tsv` 追踪回撤与回接。终图通行另核对 `walking-connectivity.tsv`、`cliff-back-access.tsv` 和 `cliff-backs.tsv`，后两表分别记录选用的通行地表及实际禁行格。
+
+以下命令读已有输出目录，每个种子目录含 `map.yrm` 和 `stages/`。第一条检查矿区额度、实际覆盖物和对称分配，可追加多个种子目录。第二条专门核对连通性 48 的同岸分区样本、八个 6×6 核心和玩家间实际可达关系。
+
+```powershell
+$batch = 'Release/Batch20261224Fix/perf/totalK'
+python -B -X utf8 NewGenerator/Tests/VerifyMineralAllocation.py "$batch/15885755" "$batch/243889055"
+python -B -X utf8 NewGenerator/Tests/VerifyDividedStarts.py --ini 相关INI/temperatmd.ini --tiles ../Release/MapGenerator-master/Tile资源/温和 "$batch/1047500871"
 ```
 
 ## 温和平地单路定向验证

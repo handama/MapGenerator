@@ -170,10 +170,13 @@ std::vector<int> MapSymmetry::Fronts(std::span<const Contour> rims) const
     };
     for (int j=0;j<int(fronts.size());++j) {
         const auto& p=fronts[j];
-        const int parent=p.enclosing<0 ? -1 : owner.at(p.enclosing);
+        // A terminal hollow belongs to its own shelf even if an outer
+        // exchange at the same height surrounds the same landmark.
+        const int outer=p.enclosing>=0 ? p.enclosing : p.terminalOf;
+        const int parent=outer<0 ? -1 : owner.at(outer);
         // A terrace can end on the map rim while its summit remains
         // closed. Keep an unambiguous witness on that upper shelf.
-        if (p.enclosing>=0 && parent<0 && candidates[j].size()!=1) continue;
+        if (outer>=0 && parent<0 && candidates[j].size()!=1) continue;
         for (int i : candidates[j]) {
             if (parent>=0 && !contains(parent,i,p.hill)) continue;
             if (owner[j]<0 || contains(i,owner[j],p.hill)) owner[j]=i;
@@ -253,6 +256,10 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             // when local noise shifts their area centroid by several cells.
             if (nearest[i]==i && rims[i].closed) {
                 const int step=order/AccessOrder(places[i]);
+                // A rotation fixes its centre. A self-linked ring enclosing
+                // that point cannot rotate into a disjoint peer. Another
+                // concentric shelf may have a closer centroid after rounding.
+                if (!Reflection() && Map(center,step)==center && Covers(rims.subspan(i,1),center)) continue;
                 const auto [x,y]=Project(centres[i].x,centres[i].y,step);
                 if (std::hypot(x-centres[i].x,y-centres[i].y)>2.) {
                     double best=std::numeric_limits<double>::max();

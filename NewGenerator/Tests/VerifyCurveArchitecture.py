@@ -1,6 +1,7 @@
 """Check phase ownership and compiler-enforced access in the curve solver."""
 
 import argparse
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -253,6 +254,7 @@ def code_only(text):
     return CPP_TEXT.sub(lambda match: ''.join('\n' if char == '\n' else ' ' for char in match[0]), text)
 
 
+@lru_cache(maxsize=512)
 def function_definition(source, name):
     member_init = r'[\w:]+\s*(?:\([^;{}]*?\)|\{[^;{}]*\})'
     signature = re.search(rf'\b{name}\s*\((?:[^;{{}}]|{{\s*}})*?\)\s*(?:const\s*)?'
@@ -321,6 +323,8 @@ def paving_phase_violations(sources, main_text):
             sites.append(('Gameplay.cpp',*function_definition(sources['Gameplay.cpp'],'DecorateLandforms')[1:]))
         allowed = [0]*len(sites)
         for path, code in sources.items():
+            if name not in code:
+                continue
             for use in re.finditer(rf'\b{name}\b', code):
                 if path == definition and use.start() == declared:
                     continue
@@ -379,21 +383,31 @@ def paving_phase_violations(sources, main_text):
         or not re.search(r'for \(auto& guard : guards\).*?guard\.Push\(\).*?guard\.Pop\(\).*?'
                          r'for \(auto& guard : guards\) guard\.Take\(i\)', window, re.S)
         or 'std::ranges::all_of(guards,&ApproachSupports::Occupancy::Feasible)' not in window
-        or not re.search(r'visit\(&prefix\);\s*if \(!matesLeft\(\)\)', window)):
+        or not re.search(r'visit\(&prefix\);\s*if \(!matesLeft\(\) \|\| !preservesArcs\(\)\)', window)):
         yield 'ContourSolver.cpp: prefix occupancy must preserve physical mates before joint preference filtering'
     if (not re.search(r'if \(const auto\* closure=edit\.returnTo\).*?enable\(closure->seat,closure->index,0,rows\)'
                       r'.*?guards\.emplace_back\(closure->index,rows\);', window, re.S)
         or 'index.IndexCells(std::span<const FixedPortSeats>(&seat,1),' not in core
         or 'ApproachAt(work,port,end==1,link.straightApproach!=0)' not in core
         or 'ApproachAt(work,gates.front().exit,false,false,gates.back().exit)' not in core
-        or 'if (!closing && closure) edit.returnTo=&*closure;' not in core):
+        or 'if (!closing && closure) request.closureSeat=closure->seat;' not in core
+        or 'if (request.closureSeat) closure.emplace(ground,*request.closureSeat);' not in core
+        or 'if (!request.closing && closure) edit.returnTo=&*closure;' not in core):
         yield 'ContourSolver.cpp: free-ring return must guard every nonclosing prefix with the shared approach rules'
     # Count actual solver calls. Taking an address, calling from a
     # projection callback or invoking a private alternate traversal fails.
     declarations = [m.start() for m in re.finditer(r'\bSelectTiles\s*\(', core)
                     if re.search(r'(?:Selection\s+|TerrainCurve::)$', core[max(0, m.start()-40):m.start()])]
     owners = {name: function_definition(core, name)[1:] for name in
-              ('PavePaths', 'TryWindow', 'ReconnectWindow', r'TerrainCurve\s*::\s*Pave')}
+              ('PavePaths', 'TryWindow', 'SolvePavingWindow', r'TerrainCurve\s*::\s*Pave')}
+    callers = [owners[r'TerrainCurve\s*::\s*Pave'], function_definition(core, 'ReconnectWindow')[1:]]
+    for path, code in sources.items():
+        for use in re.finditer(r'\bSolvePavingWindow\b', code):
+            if path == 'ContourSolver.cpp' and re.search(
+                    r'(?:PavingWindowOutcome\s+|TerrainCurve::)$', code[max(0, use.start()-50):use.start()]):
+                continue
+            if path != 'ContourSolver.cpp' or not any(a < use.start() < b for a, b in callers):
+                yield f'{path}: shared paving window outside paving'
     for path, code in sources.items():
         for use in re.finditer(r'\bSelectTiles\b', code):
             if path != 'ContourSolver.cpp' or (use.start() not in declarations and
@@ -612,7 +626,7 @@ def verify_curve_architecture():
     for call in ('work.SetApproaches(fixedPortSeats);', 'work.SetApproaches(seats);', 'work.approaches.Filter(live);',
                  'approaches.IndexCells(seats,', 'index.Enable(rows,i,a);', 'enable(seat,work.approaches,i,live);',
                  'guards.emplace_back(work.approaches,live);', 'guard.Push();', 'guard.Pop();', 'guard.Take(i);',
-                 'visit(&prefix);', 'guards.emplace_back(closure->index,rows);', 'if (!closing && closure)',
+                 'visit(&prefix);', ' || !preservesArcs()', 'guards.emplace_back(closure->index,rows);', 'if (!closing && closure)',
                  'enable(closure->seat,closure->index,0,rows)'):
         if not list(violations(sources | {'ContourSolver.cpp': core.replace(call, '', 1)}, main)):
             raise AssertionError(f'Missing approach support went undetected: {call}')
@@ -660,6 +674,10 @@ def verify_curve_architecture():
     proof = core + '\nvoid VerifyInsertionSeats() { SolveNativeBoundaries(); }\n'
     if not list(paving_phase_violations(sources | {'ContourSolver.cpp': proof}, main)):
         raise AssertionError('A paving helper called outside the paving stage escaped the phase check')
+    early_window = core + '\nvoid PlanClearance() { SolvePavingWindow(work, request, seed); }\n'
+    if not any('shared paving window outside' in issue for issue in
+               paving_phase_violations(sources | {'ContourSolver.cpp': early_window}, main)):
+        raise AssertionError('A shared window called from planning escaped the phase check')
     exchange = core + '\nvoid PlanClearance() { curve.ReconnectWindow(work, window, first, past, false, seed); }\n'
     if not list(paving_phase_violations(sources | {'ContourSolver.cpp': exchange}, main)):
         raise AssertionError('A local reconnection outside native paving escaped the phase check')

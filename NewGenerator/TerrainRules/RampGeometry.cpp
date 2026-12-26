@@ -528,7 +528,7 @@ std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& or
     return result;
 }
 
-bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point origin,
+bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int datum,RampShape& shape,Point origin,
     std::optional<std::array<Point,2>> landings,std::optional<Point> reference)
 {
     Frames frames;
@@ -584,8 +584,14 @@ bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point o
     // treads. Remove that tread before reaching either landing. The
     // later ceiling only constrains pieces outside this same fixture.
     const auto covered=[&](Point at,int terrain,int z) {
-        const auto high=frames.find(at+BackProbe);
-        return high!=frames.end() && CliffBackCovers(terrain,z,high->second.terrain,high->second.elevation);
+        return CliffShadow(at,z,backs.Converts(terrain),[&](Point p) {
+            const auto f=frames.find(p);
+            if (f!=frames.end()) return int(f->second.elevation);
+            // A flat landing is already part of the fixed grade even
+            // when it has no TMP. Its Height can cover the lower tread.
+            if (const auto flat=treadClearance.find(p);flat!=treadClearance.end()) return flat->second;
+            return MapDomain::Outside;
+        }).has_value();
     };
     const auto usable=[&](const RampFrame& cell) {
         return !cell.wing && cell.elevation==2 && cell.slope &&

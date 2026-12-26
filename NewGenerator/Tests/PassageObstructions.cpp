@@ -61,6 +61,52 @@ bool HasContact(const std::vector<PassagePieceContact>& list,
     return false;
 }
 
+void CheckActualCliffBacks(const CliffRules& rules)
+{
+    const MapDomain domain(55,45);
+    std::vector<MapCell> cells(domain.Extent()*domain.Extent());
+    const Point p{44,50},m=p+Point{1,1},q=p+Point{2,2};
+    auto& low=cells[domain.Index(p)];
+    auto& high=cells[domain.Index(q)];
+    const auto& sand=rules.Style(Cover::Gravel);
+    Check(rules.CliffBacks().enabled && sand.Active() && rules.BackAccessTile()==sand.plain,
+        "temperate: expected mode 2 and natural SandTile before fallback material");
+    high.elevation=3;
+    Check(!CoveredClear(domain,rules,cells,p),"three-level clear sample triggered");
+    high.elevation=4;
+    Check(CoveringCliff(domain,rules,cells,p)==q && CoveringCliff(domain,rules,cells,m)==q,
+        "clear high landing did not cover both low clear tiles");
+    PlaceBackAccess(domain,rules,cells,std::array{p},{});
+    Check(low.tile==sand.plain && !CoveredClear(domain,rules,cells,p) && CoveredClear(domain,rules,cells,m),
+        "sand changed the wrong diagonal cell");
+    for (int mask=0;mask<16;++mask) {
+        low.tile=sand.Tile(mask);
+        PlaceBackAccess(domain,rules,cells,std::array{p},{});
+        Check(low.tile==sand.Tile(mask) && !CoveredClear(domain,rules,cells,p),
+            "LAT transition failed to preserve the selected floor");
+    }
+    // These indices exercise actual OverlayTypes registration order in rulesmd.
+    low.overlay=102;
+    Check(CoveringCliff(domain,rules,cells,p)==q,"mineral overlay inherited the Rough exemption");
+    low.overlay=237;
+    Check(!CoveredClear(domain,rules,cells,p),"tile-based bridge overlay ignored the Rough exemption");
+    low.overlay=255;
+    cells[domain.Index(m)].elevation=1;
+    Check(!CoveredClear(domain,rules,cells,m),"an intervening tread used another square's height");
+    low.tile=rules.WaterTile();
+    PlaceBackAccess(domain,rules,cells,std::array{p},{});
+    Check(low.tile==rules.WaterTile(),"access surfacing overwrote water");
+    low={};
+    cells[domain.Index(m)]={};
+    cells[domain.Index(p+Point{-1,0})].elevation=4;
+    Check(CoveringCliff(domain,rules,cells,p)==p+Point{-1,0},"incorrect first hit for overlapping probes");
+    auto setting=rules.CliffBacks();
+    setting.enabled=false;
+    Check(!setting.Converts(0) && !setting.Converts(14,102),"disabled rule still converted land");
+    Check(rules.CliffBacks().Converts(9) && rules.CliffBacks().Converts(10) &&
+        rules.CliffBacks().Converts(3) && !rules.CliffBacks().Converts(6),"wrong Land conversion set");
+}
+
 void CheckOwners(const CliffRules& rules,BoundaryFamily family)
 {
     const MapDomain domain(100,80);
@@ -110,6 +156,26 @@ void CheckOwners(const CliffRules& rules,BoundaryFamily family)
     const auto obs=ResolvePassageObstructions(domain,rules,candPieces,paved,fixedKey,ev);
     Check(HasOwner(obs,pieceA),"P01: causal ordinary piece A not found");
     Check(!HasOwner(obs,decoy),"P02: nearby decoy piece wrongly attributed");
+    // Placing a piece in the retained vector is insufficient during an
+    // exchange. Undo and reapply only its actual footprint in the index.
+    std::vector<std::size_t> owners(fixedKey.size(),std::size_t(-1));
+    Check(!HasOwner(ResolvePassageObstructions(domain,rules,candPieces,paved,fixedKey,ev,owners),pieceA),
+        "P01: withdrawn piece still blamed through the placement vector");
+    owners[domain.Index(cutCell)]=0;
+    Check(HasOwner(ResolvePassageObstructions(domain,rules,candPieces,paved,fixedKey,ev,owners),pieceA),
+        "P01: restored subcell not attributed");
+    owners[domain.Index(cutCell)]=std::size_t(-1);
+    for (const auto offset : BackProbes) {
+        WalkPassageEvidence shadow;
+        shadow.shadowGaps.push_back(cutCell-offset);
+        shadow.coveredBy.emplace(cutCell-offset,cutCell);
+        owners[domain.Index(cutCell)]=0;
+        Check(HasOwner(ResolvePassageObstructions(domain,rules,candPieces,paved,fixedKey,shadow,owners),pieceA),
+            "P01: missing causal owner for a height probe");
+        owners[domain.Index(cutCell)]=std::size_t(-1);
+        Check(!HasOwner(ResolvePassageObstructions(domain,rules,candPieces,paved,fixedKey,shadow,owners),pieceA),
+            "P01: phantom shadow owner after local withdrawal");
+    }
 
     // P03: piece whose origin is a fixed key frame is never selected.
     PassageWitness wMain{7,"main","mainW",ev.first,ev.last,"separated playable banks",
@@ -237,6 +303,7 @@ try
 {
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,false,{false,true});
+    CheckActualCliffBacks(rules);
     CheckOwners(rules,BoundaryFamily::Cliff);
     CheckOwners(rules,BoundaryFamily::Shore);
 

@@ -30,6 +30,6 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
 std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& original,
     std::span<const Point> anchors,RampGrade grade,const std::function<bool(Point,int)>& freeTread);
 
-bool FitRampSurface(const HeightField& ground,int datum,RampShape& shape,Point origin={},
+bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int datum,RampShape& shape,Point origin={},
     std::optional<std::array<Point,2>> landings={},std::optional<Point> reference={});
 }

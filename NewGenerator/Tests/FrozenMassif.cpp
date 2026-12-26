@@ -109,7 +109,8 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t seed,StartPla
     return water;
 }
 
-std::vector<RegionGuide> FrozenFalls(const HeightField&,WaterPlan&,const CliffRules&,int,std::uint32_t,const WallSpace&)
+std::vector<RegionGuide> FrozenFalls(const HeightField&,WaterPlan&,const CliffRules&,int,std::uint32_t,
+    const WallSpace&,const BasinSection*,std::vector<Contour>*)
 {
     return {};
 }

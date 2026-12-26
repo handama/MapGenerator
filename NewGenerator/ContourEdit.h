@@ -287,7 +287,7 @@ void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<c
     const std::vector<bool>& protectedCells,int reach,std::optional<std::size_t> boundContour={},CurveRegionValues* wet=nullptr,
     WalkConnectivity* walking=nullptr);
 void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std::vector<bool>& protectedCells,
-    CurveRegionValues& wet,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
+    CurveRegionValues& wet,std::span<const CurveWave> styles,WalkConnectivity* walking,CurveCrossings crossings);
 // Geometry only. Includes pockets closed by the actual map perimeter.
 std::optional<Contour> SmallLoopRim(const MapDomain& domain,const Contour& contour);
 bool DiscardSmallLoop(const MapDomain& domain,Contour& contour,const std::vector<bool>& protectedCells,

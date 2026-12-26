@@ -22,13 +22,30 @@ public:
         const Point heading{delta.x/length,delta.y/length};
         int cost=0;
         for (int i=0; i<length; ++i) {
-            turns_=(turns_<<1)|(size_ && heading!=Back(0) ? 1u : 0u);
-            headings_[next_]=heading;
-            next_=(next_+1)%Window;
-            size_=std::min(size_+1,Window);
+            Push(heading);
             cost+=RepeatCost();
         }
         return cost;
+    }
+
+    // Restore an already scored prefix. For a run of equal headings,
+    // each lag compares against an overlapping slice of the same run
+    // and the old ring. Scan those slices together, oldest to newest,
+    // before overwriting the history. If every heading matched, extend
+    // the old suffix. Otherwise only matches after the last miss survive.
+    void Advance(Point delta)
+    {
+        const int length=std::gcd(delta.x,delta.y);
+        if (!length) return;
+        const Point heading{delta.x/length,delta.y/length};
+        int equal=0;
+        for (int lag=size_+length-1;lag>=Minimum;--lag) {
+            equal=lag<length || Back(lag-length)==heading ? equal+1 : 0;
+            if (lag>=Window) continue;
+            auto& suffix=suffixLengths_[lag];
+            suffix=static_cast<std::uint8_t>(std::min(Longest,equal>=length ? suffix+length : equal));
+        }
+        for (int i=0;i<length;++i) Push(heading);
     }
 
     int Append(const RimEdge& edge)
@@ -55,25 +72,33 @@ public:
     }
 
 private:
+    static constexpr int Minimum=8,Longest=28;
     Point Back(int step) const { return headings_[(next_+Window-1-step)%Window]; }
+
+    void Push(Point heading)
+    {
+        turns_=(turns_<<1)|(size_ && heading!=Back(0) ? 1u : 0u);
+        headings_[next_]=heading;
+        next_=(next_+1)%Window;
+        size_=std::min(size_+1,Window);
+    }
 
     int RepeatCost()
     {
-        constexpr int minimum=8, longest=28;
         int cost=0;
         const auto heading=Back(0);
-        for (int lag=minimum; lag<size_; ++lag) {
+        for (int lag=Minimum; lag<size_; ++lag) {
             // Appending a matching heading extends the already counted suffix
             // at this lag. Only the length inside the two disjoint spans counts.
             auto& suffix=suffixLengths_[lag];
-            suffix=static_cast<std::uint8_t>(heading==Back(lag) ? std::min<int>(suffix+1,longest) : 0);
-            const int match=std::min({lag,size_-lag,static_cast<int>(suffix)});
-            if (match<minimum) continue;
+            suffix=static_cast<std::uint8_t>(heading==Back(lag) ? std::min<int>(suffix+1,Longest) : 0);
+            if (suffix<Minimum || size_-lag<Minimum) continue;
+            const int match=std::min<int>(suffix,std::min(lag,size_-lag));
             const auto turns=turns_&((std::uint64_t{1}<<(match-1))-1);
             // Long straights are ranked separately. Score a motif
             // with multiple turns, or a longer repeated approach to a turn.
             if ((turns&(turns-1)) || (turns && match>=12))
-                cost=std::max(cost,match-minimum+1+(match==lag ? 5 : 0));
+                cost=std::max(cost,match-Minimum+1+(match==lag ? 5 : 0));
         }
         return cost;
     }

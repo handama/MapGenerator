@@ -269,8 +269,17 @@ void InsertWaterBody(WaterPlan& plan,WaterBody region,std::vector<Contour> shore
 void ShapeLandings(const HeightField& map,WaterPlan& water,std::span<const Point> anchors)
 {
     auto& sea=water.regions.front();
-    if (!ShapeWaterGuides(map,water,sea,1,anchors) || !WaterBodyConnected(map,sea))
-        throw std::runtime_error("unresolved island landing or disconnected sea");
+    if (!ShapeWaterGuides(map,water,sea,1,anchors)) {
+        for (const auto& rim:sea.rims) for (const auto& bank:ClipContourToMap(map,rim,1))
+            if (!MeasureMacroReaches(bank).empty()) {
+                const auto p=bank.Edges().front().high;
+                throw std::runtime_error("unresolved island landing shape on "+std::to_string(bank.Edges().size())+
+                    " edges near ("+std::to_string(p.x)+","+std::to_string(p.y)+")");
+            }
+        throw std::runtime_error("unresolved projected island landing");
+    }
+    if (!WaterBodyConnected(map,sea))
+        throw std::runtime_error("island landing disconnected the sea");
     RebuildWaterGuides(map,water);
     if (water.shores.size()!=water.primary.size())
         throw std::runtime_error("island landing changed the coast graph from "+
@@ -479,48 +488,19 @@ int ResizeBasin(int span,int target,int area,int limit)
 }
 
 // A basin can leave a long, apparently dry strip entirely outside
-// LocalSize. Work on the projected rim before the basin is accepted.
-// An isolated approach can turn away locally. A tangent longer than
-// the two available end adjustments needs room for a bank of its own.
-void KeepPlayableBanks(const MapDomain& map,Rings& rims,int opening)
+// LocalSize. Measure the playable bank envelope before allocating area:
+// clipping the completed basin would spend quota outside this envelope.
+auto PlayableBasin(const MapDomain& map,int opening)
 {
-    if (rims.empty()) return;
     const auto local=map.LocalSize();
     const int u0=2*local.left-map.Width()+1,u1=u0+2*local.width-2;
     const int v0=map.Width()+2*local.top+1,v1=v0+2*local.height+1;
     const int room=PlayableBankRoom();
-    std::array<std::set<int>,4> near;
-    bool atRisk=false;
-    for (const auto& rim : rims) for (const auto e : rim.Edges()) {
-        const auto p=e.Low();
-        if (!map.Contains(p)) continue;
+    return [=](Point p) {
         const int u=p.x-p.y,v=p.x+p.y;
-        const int depth[]={u-u0,u1-u,v-v0,v1-v};
-        for (int i=0;i<4;++i) if (i!=opening && depth[i]<=ShoreClearance) {
-            atRisk|=depth[i]<=0;
-            near[i].insert(i<2 ? v : u);
-        }
-    }
-    for (const auto& side : near) {
-        int previous=0,length=0;
-        for (const auto at : side) {
-            length=previous+1==at ? length+1 : 1;
-            previous=at;
-            if (length>=2*room) atRisk=true;
-        }
-    }
-    if (!atRisk) return;
-    std::vector<RegionSpan> allowed;
-    for (int y=1;y<map.Extent();++y) {
-        auto [a,b]=map.AxisRange(y);
-        if (opening!=0) a=std::max(a,y+u0+room);
-        if (opening!=1) b=std::min(b,y+u1-room);
-        if (opening!=2) a=std::max(a,v0-y+room);
-        if (opening!=3) b=std::min(b,v1-y-room);
-        if (a<=b) allowed.push_back({y,a,b+1});
-    }
-    auto fit=CombineRegionRims(rims,OutlineRegionSpans(allowed,true),RimOperation::Intersect,false);
-    if (!fit.empty() && RegionComponents(MapInterior(map,fit)).size()==1) rims=std::move(fit);
+        return (opening==0 || u>=u0+room) && (opening==1 || u<=u1-room)
+            && (opening==2 || v>=v0+room) && (opening==3 || v<=v1-room);
+    };
 }
 
 WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint32_t seed)
@@ -529,23 +509,27 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
     const int sizeLimit=map.Extent();
     const double drift=(static_cast<int>((seed>>16)%11)-5)*.005;
     const auto touch=enclosed ? 0u : 1u<<openSide;
+    const auto allowed=PlayableBasin(map,openSide);
     int span=std::clamp(static_cast<int>(std::sqrt(target/(enclosed ? .72 : .56))),12,sizeLimit);
-    const int tolerance=std::max(60,target/30);
+    const int tolerance=WaterPlan::DraftTolerance(target);
     for (int attempt=0; attempt<5; ++attempt) {
         const double reach=.65+.035*attempt;
         const double u=openSide==0 ? -reach : openSide==1 ? reach : drift;
         const double v=openSide==2 ? -reach : openSide==3 ? reach : -drift;
-        auto rims=PlanBroadLakeRims(map,MapRelative(map,u,v),span,target,openSide,seed);
-        KeepPlayableBanks(map,rims,openSide);
+        auto rims=PlanBroadLakeRims(map,MapRelative(map,u,v),span,target,openSide,seed,allowed);
         const auto rows=MapInterior(map,rims);
         const unsigned edges=TouchedEdges(map,rows);
-        const int area=RegionArea(map,rows);
+        int area=RegionArea(map,rows);
         if (edges==touch && std::abs(area-target)<=tolerance) {
             auto layout=enclosed ? WaterLayout::BroadLake : WaterLayout::Inlet;
             if (!enclosed && OpenThinCoastalStrips(map,rims,openSide) && TouchedEdges(map,MapInterior(map,rims))!=touch)
                 layout=WaterLayout::Coastal;
             auto plan=EmptyWaterPlan(map,target,layout);
-            if (PlanBody(map,plan,{enclosed ? WaterKind::Lake : WaterKind::Coast,{},std::move(rims),{},{},{}})) return plan;
+            // Shaping a long bank can move more area than the native
+            // shoulders. Size the basin from its adopted directed rims.
+            const int shaped=PlanBody(map,plan,{enclosed ? WaterKind::Lake : WaterKind::Coast,{},std::move(rims),{},{},{}});
+            if (shaped && std::abs(shaped-target)<=tolerance) return plan;
+            if (shaped) area=shaped;
         }
         const int adjusted=ResizeBasin(span,target,area,sizeLimit);
         if (edges&~touch) span=std::max(12,std::min(adjusted,span-4));
@@ -746,14 +730,37 @@ WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea
             const auto shape=PlanLakeRims(site,span,span,CoordinateHash(static_cast<int>(lobe++),side,salt));
             lobes.insert(lobes.end(),shape.begin(),shape.end());
         }
-        const auto coast=TrimCoastalTips(map,CombineRegionRims(boundary,lobes,RimOperation::Intersect));
+        auto coast=TrimCoastalTips(map,CombineRegionRims(boundary,lobes,RimOperation::Intersect));
         auto systems=CombineRegionRims(coast,CombineRegionRims(boundary,channels,RimOperation::Intersect),
             RimOperation::Join,false);
         CloseNarrowGaps(map,systems);
         OpenThinCoastalStrips(map,systems);
-        const auto rows=MapInterior(map,systems);
+        auto rows=MapInterior(map,systems);
         const int area=RegionArea(map,rows);
         if (std::abs(area-target)<=tolerance) {
+            // The corner belongs to the combined coast, including its
+            // river mouths. Give a dry tip a rounded continuation of the
+            // nearest bank after smoothing the four free lobes. Include
+            // it in the final area, not in the free lobes' scale estimate.
+            if (corners && !systems.empty()) for (auto [u,v] : anchors) {
+                const auto tip=MapRelative(map,u,v);
+                if (Covers(rows,tip)) continue;
+                double gap=std::numeric_limits<double>::max();
+                for (const auto& ring : systems) for (const auto e : ring.Edges()) {
+                    const auto d=e.Low()-tip;
+                    gap=std::min(gap,std::hypot(d.x,d.y));
+                }
+                const int radius=int(std::ceil(gap))+ShoreClearance;
+                std::vector<RegionSpan> cap;
+                for (int dy=-radius;dy<=radius;++dy) {
+                    const int width=int(std::sqrt(radius*radius-dy*dy));
+                    cap.push_back({tip.y+dy,tip.x-width,tip.x+width+1});
+                }
+                const auto join=CombineRegionRims(boundary,OutlineRegionSpans(cap,false),RimOperation::Intersect);
+                coast=CombineRegionRims(coast,join,RimOperation::Join);
+                systems=CombineRegionRims(systems,join,RimOperation::Join,false);
+                rows=MapInterior(map,systems);
+            }
             auto candidate=EmptyWaterPlan(map,target,corners ? WaterLayout::FourCorners : WaterLayout::Coastal);
             bool accepted=true;
             for (const auto& part : RegionComponents(rows)) {
@@ -770,7 +777,7 @@ WaterPlan PlanCoast(const HeightField& map,const WaterPlan& rivers,int riverArea
                 }
                 if (!PlanBody(map,candidate,std::move(body))) { accepted=false; break; }
             }
-            if (accepted) return candidate;
+            if (accepted && std::abs(candidate.area-target)<=tolerance) return candidate;
         }
         span=ResizeBasin(span,target-riverArea,area-riverArea,map.Extent());
     }

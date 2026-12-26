@@ -474,6 +474,7 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
             continue;
         }
         const auto first=result.size();
+        for (auto& bridge : proposals) bridge.symmetryGroup=first+1;
         result.insert(result.end(),proposals.begin(),proposals.end());
         // Rejoining may rotate, split or reorder the visible arcs.
         // Their original indices are not anchors. Only the ports are.
@@ -496,7 +497,7 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
             if (surveyLog) {
                 *surveyLog<<bridge.origin.x<<'\t'<<bridge.origin.y<<'\t'<<bridge.originalWidth<<'\t'<<bridge.routeBefore<<"\taccepted\t";
                 if (seat.delta!=Point{}) *surveyLog<<"projected from "<<seat.origin.x<<','<<seat.origin.y;
-                *surveyLog<<'\t'<<first+1<<'\t'<<group.size()<<'\n';
+                *surveyLog<<'\t'<<bridge.symmetryGroup<<'\t'<<group.size()<<'\n';
             }
             auto space=bridge.Space();
             roadSpace.Add(space);

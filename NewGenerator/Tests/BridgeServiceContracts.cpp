@@ -176,6 +176,11 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
     bridges.back().level=4;
     for (int i=0; i<=bridges.back().Length(); ++i) for (int lane=-1; lane<=1; ++lane)
         at(bridges.back().At(i,lane)).elevation=4;
+    // The raised lane at (+2,+2) covers Clear even when it is not
+    // rock. Use the walkable rough sample to isolate bridge ownership
+    // and the building's view from the independent movement rule.
+    check(false,"clear below a raised lane");
+    at(site)=rough;
     check(true,"different levels");
     // The upper bridge does not own the lower site's ground. Its
     // projected height nevertheless hides a building on that site.

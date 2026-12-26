@@ -12,13 +12,26 @@ struct BoundarySurfaceCell;
 struct MapCell;
 
 int MinimumClearLevel(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p);
+// First height hit that converts an otherwise traversable land cell to Rock.
+std::optional<Point> CoveringCliff(const MapDomain& domain,const CliffRules& rules,
+    std::span<const MapCell> cells,Point p);
 bool CoveredClear(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,Point p);
 void ExcludeCliffBacks(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     std::span<int> walkable);
+void PlaceBackAccess(const MapDomain& domain,const CliffRules& rules,std::span<MapCell> cells,
+    std::span<const Point> openings,const std::filesystem::path& stages);
 
 struct WalkRejection {
     Point first, last;
     std::string_view reason;
+};
+
+// A crossing is a relation between two sets of possible entrances
+// inside a geometric window. None of its cells is an occupied frame.
+struct WalkWindow {
+    std::vector<int> source,interior,target;
+    bool Trace(const class LocalWalkGraph& graph,std::vector<int>& certificate,
+        std::span<const int> blocked={}) const;
 };
 
 // Captured from the temporary walk graph before a rejected proposal is undone.
@@ -60,6 +73,12 @@ struct WalkPassageEvidence {
     std::vector<WalkCutLevel> cuts;
     std::vector<WalkCutLevel> changed;
     std::vector<WalkLostEdge> lostEdges;
+    // Unchanged cells hidden behind a settled frame. Restoring any one
+    // of these contacts would reconnect a circuit broken by this edit.
+    std::vector<Point> shadowGaps;
+    // First actual height hit while the rejected proposal is still
+    // applied. A neighbouring tile alone is not evidence that it blocks.
+    std::map<Point,Point> coveredBy;
     std::vector<PassageOriginSnapshot> origins;
     long long firstAreaIndex=-1, lastAreaIndex=-1;
     bool firstAreaHadSize=false, lastAreaHadSize=false;
@@ -126,7 +145,7 @@ public:
     bool TryBlock(Point at);
     // Trace is a replaceable witness, never an occupancy reservation.
     bool TerraceCircuit(int level,std::vector<int>& trace,std::span<const int> floors={},
-        std::span<const int> blocked={}) const;
+        std::span<const int> blocked={},std::vector<Point>* gaps=nullptr) const;
 
     enum class Status { Reached, Disconnected, Blocked, Limited };
     struct Trip {
@@ -136,8 +155,11 @@ public:
     Trip Measure(Point first,Point last,int limit=-1);
     std::vector<int> Distances(Point start,int unreachable) const;
     std::vector<int> DistancesFrom(std::span<const Point> starts,int unreachable) const;
+    // Optional landmark rows must be full distances on the same immutable,
+    // reciprocal graph. They only tighten a single-destination lower bound.
     int Distance(std::span<const Point> starts,std::span<const Point> goals,int limit=-1,std::span<const int> blocked={},
-        std::vector<int>* trace=nullptr,int floor=MapDomain::Outside,std::span<const int> originalFloor={});
+        std::vector<int>* trace=nullptr,int floor=MapDomain::Outside,std::span<const int> originalFloor={},
+        std::span<const std::vector<int>> landmarks={});
 
 private:
     friend class WalkConnectivity;
@@ -246,13 +268,20 @@ ConnectivityReport ReportConnectivity(const LocalWalkGraph& graph,
 // Fixed structures may require a landing or a route, never a chosen walk trace.
 class WalkConnectivity {
 public:
-    // A rejected arc has to restore material as well as walk height:
-    // exposed clear and rough cells at the same height respond differently
-    // when a later arc adds a rock two cells away.
+    // Keep Height independent of walkability. Water, rough frames, and
+    // treads represented by condensed steps all contribute to sampling.
     struct Contact {
-        int walk,rock=MapDomain::Outside;
-        bool clear;
-        Contact(int level=MapDomain::Outside) : walk(level),clear(level!=MapDomain::Outside) {}
+        int walk,height;
+        bool susceptible,ordinary;
+        // Consecutive windows of a folded curve can sweep the same
+        // cell in opposite directions before the curve closes.
+        struct Sweep {
+            std::size_t contour=0;
+            int winding=0,baseWalk=MapDomain::Outside,baseHeight=MapDomain::Outside;
+            bool operator==(const Sweep&) const=default;
+        } sweep;
+        Contact(int level=MapDomain::Outside)
+            : walk(level),height(level),susceptible(level!=MapDomain::Outside),ordinary(susceptible) {}
         Contact(int walk,int terrain,int elevation);
         bool operator==(const Contact&) const=default;
     };
@@ -269,8 +298,19 @@ public:
         return {LocalWalkGraph::FrameLevel(frame,datum),frame.terrain,datum+frame.elevation};
     }
     void AddGroundChange(Changes& proposed,Point at,BoundarySurfaceCell cell) const;
+    void AddArcChange(Changes& proposed,Point at,BoundarySurfaceCell cell,std::size_t contour,int side) const;
+    // Keep only those material changes needed by the accepted walk graph.
+    std::vector<Point> SelectBackAccess();
+    // Optional inspection of a *single* rejected proposal, before undo.
+    // The labels here come from a full traversal, independent of WalkRegions.
+    struct WalkSample {
+        Point at;
+        int before,after,raw,height;
+        std::size_t component,first,last;
+    };
     std::optional<WalkRejection> Accept(const Changes& proposed,Changes& previous,
-        std::vector<Point>* cut=nullptr,WalkPassageEvidence* evidence=nullptr);
+        std::vector<Point>* cut=nullptr,WalkPassageEvidence* evidence=nullptr,
+        std::vector<WalkSample>* samples=nullptr);
     void Undo(const Changes& previous);
     void Report(std::ostream& output) const;
     // Read-only state check of every necessary passage, landing, terrace
@@ -285,6 +325,9 @@ public:
         std::string_view reason;
     };
     std::vector<StateRow> Inspect();
+    // Number of bank pairs disconnected even when every mutable cell
+    // can take any playable level and every crossing is open.
+    std::size_t OptimisticFailures(std::span<const Point> blocked) const;
     // Stable identity of a witness point: the origin area that owns it.
     // Diagnostic lookup only; it never affects reachability or acceptance.
     std::optional<std::size_t> OriginId(Point at) const;
@@ -293,7 +336,12 @@ public:
 
 private:
     Changes contacts_; // sparse differences from the guide, after fixture lock
+    bool heightCheck_=true,allowBackAccess_=false;
+    Contact GuideContact(Point at) const;
     Contact Raw(Point at) const;
+    std::optional<Point> Shadow(Point at,const Contact& cell) const;
+    bool CanSurface(Point at,const Contact& cell) const;
+    std::optional<Point> Detached(std::size_t i,const WalkRegions::Population& live);
     void Apply(const Changes& changes,Changes* previous,std::map<Point,int>* displaced);
     std::optional<LocalWalkGraph> graph_;
     std::optional<WalkRegions> regions_;
@@ -318,6 +366,12 @@ private:
         bool dirty=false;
     };
     std::vector<Circuit> circuits_;
+    struct Crossing {
+        std::size_t window;
+        std::vector<int> certificate;
+        bool dirty=false;
+    };
+    std::vector<Crossing> crossings_;
     std::size_t transferRejections_=0;
     std::size_t passageRejections_=0;
     std::size_t bridgeChecks_=0, bridgeRejections_=0;

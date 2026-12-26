@@ -99,7 +99,7 @@ struct Origin {
 // there is ample room on the same island. Reassign surplus by the extra
 // trip from the receiving base. Never cross an unreachable barrier.
 void BalanceDistricts(const PlayableMap::AccessCosts& cost,std::vector<int>& district,
-    std::span<const int> owner,const MineralBudget& money)
+    std::span<const int> owner,const MineralBudget& money,const std::vector<bool>& reserved)
 {
     const int n=int(cost.size());
     if (n<2 || !money.home) return;
@@ -132,7 +132,7 @@ void BalanceDistricts(const PlayableMap::AccessCosts& cost,std::vector<int>& dis
         std::vector<std::size_t> market;
         for (std::size_t i=0;i<district.size();++i) {
             const auto b=district[i];
-            if (b<0 || b>=n || b==a || count[b]<=goal[b] || owner[i]>=0 || cost[a][i]==NoRoute) continue;
+            if (b<0 || b>=n || b==a || count[b]<=goal[b] || owner[i]>=0 || reserved[i] || cost[a][i]==NoRoute) continue;
             market.push_back(i);
         }
         std::ranges::sort(market,{},[&](auto i) {
@@ -291,7 +291,9 @@ bool PlayableMap::MineralGround(Point p,std::size_t i) const
 {
     const auto& cell=cells[i];
     return !cell.slope && walkable[i]==cell.elevation &&
-        domain.InsideLocalSize(p,cell.elevation) && !CoveredClear(domain,rules,cells,p) &&
+        // A mineral overlay with its own land type is converted even
+        // on a road or a rough tile. Test the future overlay footprint.
+        domain.InsideLocalSize(p,cell.elevation) && MinimumClearLevel(domain,rules,cells,p)<=cell.elevation &&
         Visible(p,cell.elevation);
 }
 
@@ -380,6 +382,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
     std::vector<int> open(count);
     std::vector<Point> anchor(count);
     std::vector<ExteriorSite> rings(symmetric && budget ? cells.size() : 0);
+    std::vector<bool> frontage(cells.size());
     const int wildRadius=int(std::sqrt(area))+14;
     Each([&](Point p,std::size_t i) {
         const int id=district[i];
@@ -394,6 +397,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
             if (district[j]>=0 && district[j]<id) return; // inter-district gap
             last=std::min(last,until[j]);
         }
+        frontage[i]=true;
         ++supply[id][last];
         if (!rings.empty() && clear && last>=core) {
             const auto steps=costs[id][i];
@@ -472,7 +476,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                         const auto q=p+d;
                         if (!domain.Contains(q)) return false;
                         const auto i=domain.Index(q);
-                        if (until[i]<core || district[i]!=a || cells[i].elevation!=z) return false;
+                        if (!frontage[i] || district[i]!=a || cells[i].elevation!=z) return false;
                         const auto u=q-objects.starts[a].at;
                         const std::int64_t along=u.x*v.x+u.y*v.y;
                         return along>0 && along*along>std::int64_t(StartPlot::DiskSquared(area))*vv;
@@ -554,9 +558,15 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
         // A compact site already surviving the full request is priced
         // by the field allocator itself. Only a shortage needs a split.
         if (budget && open[a]<area && (!symmetric || !open[a])) {
+            int productive=area;
             while (n>core && ((open[a]>=core && n>open[a]) ||
-                available<DepositsFor(MineralBudget::OutsideFloor(money.home),true)))
+                available<DepositsFor(MineralBudget::OutsideFloor(money.home),true))) {
                 available+=supply[a][--n];
+                if (supply[a][n] || n==open[a]) productive=n;
+            }
+            // Cells in the protected core have no release prefix. Cutting
+            // past the last new exterior cell only destroys home anchors.
+            n=productive;
         }
         plan.limit=std::min(plan.limit,n);
         out<<a<<'\t'<<area<<'\t'<<supply[a][area]<<'\t'<<open[a]<<'\t'<<n<<'\t'
@@ -582,19 +592,12 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                 const auto p=center+d;
                 if (!domain.Contains(p)) return false;
                 const auto i=domain.Index(p);
-                if (district[i]!=a || cells[i].elevation!=z || until[i]<core ||
+                if (district[i]!=a || cells[i].elevation!=z || !frontage[i] ||
                     std::ranges::find(potentialLots,p)!=potentialLots.end()) return false;
                 if (until[i]<plan.limit && open[a]>=plan.limit && !symmetric) return false;
                 const auto v=center-objects.starts[a].at,u=p-objects.starts[a].at;
                 const std::int64_t along=u.x*v.x+u.y*v.y;
                 if (along<=0 || along*along<=std::int64_t(StartPlot::DiskSquared(area))*Dist2(v,{})) return false;
-                for (int t=0;t<8;++t) {
-                    const auto q=p+GridStep(t);
-                    if (domain.Contains(q)) {
-                        const auto b=district[domain.Index(q)];
-                        if (b>=0 && b<a) return false;
-                    }
-                }
                 return true;
             };
             extension.Measure(FieldReach(wanted),wanted,within);
@@ -1581,7 +1584,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (!players) { district[i]=0; return; }
         district[i]=Nearest(distance,i);
     });
-    if (players>1) BalanceDistricts(distance,district,owner,composition);
+    if (players>1) BalanceDistricts(distance,district,owner,composition,exterior);
     // Hold the contact row out of the independent price books. It is
     // available to the joint boundary pricing pass before publication.
     const auto assigned=district;
@@ -1728,16 +1731,16 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         "field\tstyle\tpreference\tx\ty\tradius\tteam-steps\trival-steps");
     auto offersLog=Open(stages,"mineral-offers.tsv",
         "field\tplayer\thome\tgems\tx\ty\troom\tgrowth\tpillars\tdeposits\tceiling\tprice");
-    const auto keepClear=[&](std::span<const Point> parts) {
+    const auto keepClear=[&](std::vector<bool>& mask,std::span<const Point> parts) {
         for (auto p : parts) {
-            used[domain.Index(p)]=true;
-            for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) used[domain.Index(p+GridStep(d))]=true;
+            mask[domain.Index(p)]=true;
+            for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) mask[domain.Index(p+GridStep(d))]=true;
         }
     };
     const auto commitField=[&](Field&& field) {
         for (auto p : field.ore) shelves.Record(domain.Index(p),int(fields.size()));
-        keepClear(field.ore);
-        keepClear(field.pillars);
+        keepClear(used,field.ore);
+        keepClear(used,field.pillars);
         fields.push_back(std::move(field));
     };
     std::vector<OpeningLots<Field>> opening;
@@ -1749,7 +1752,8 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     // Compare sites jointly, then price the independent growth fronts.
     std::optional<LocalWalkGraph> transfers;
     if (!paving.transfers.empty()) transfers.emplace(Walking());
-    auto plan=[&](bool home,bool gems,int count,int pillars,int ceiling,int minimum,int island=0,bool contest=false) {
+    auto plan=[&](bool home,bool gems,int count,int pillars,int ceiling,int minimum,int island=0,
+                  bool contest=false,int backedFloor=0) {
         const bool privateFields=!island && players;
         const int members=privateFields ? formation.members : 1;
         const int participants=members*formation.order;
@@ -1857,6 +1861,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             auto operator<=>(const Rank&) const = default;
         };
         std::vector<Rank> best(members);
+        std::vector<std::vector<std::array<Point,MapGenControls::MaximumPlayers>>> anchors(members);
         for (const auto p : queue) {
             const auto i=domain.Index(p);
             const int a=island ? 0 : district[i];
@@ -1881,6 +1886,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             const auto trip=privateFields ? measureTrip(a,std::span(sites).first(formation.order),demand,reach,
                 routeFirst ? radius : 0,middle) : Trip{};
             if (trip.last==NoRoute) continue;
+            if (backedFloor) anchors[a].push_back(sites);
             const auto key=CoordinateHash(p.x,p.y,salt);
             if (contest && gap>=2) shared.Consider(domain,formation,a,sites,distance,wildRadius);
             const int spread=privateFields ? trip.Spread() : 0;
@@ -1949,7 +1955,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                     group.push_back(std::move(field));
                 }
                 if (!prices.Offer(std::move(group),deposits,best[a].capacity)) continue;
-                for (const auto& f : prices.lots.back().fields) keepClear(f.growth);
+                for (const auto& f : prices.lots.back().fields) keepClear(used,f.growth);
                 added=true;
             }
             return int(added);
@@ -2016,6 +2022,34 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (!value || value<minimum || (island && std::ranges::any_of(batch,[](const Field& f) {
             return f.ore.size()+f.pillars.size()<4;
         }))) return 0;
+        if (value<backedFloor) {
+            // A compact gold award may occupy the only usable parcel.
+            // Measure the remaining room at the same complete orbits,
+            // including the separation ring of the actual priced outline.
+            // A fringe need not line up with its counterparts.
+            std::vector<bool> blocked(cells.size());
+            for (const auto& f:batch) {
+                keepClear(blocked,f.ore);
+                keepClear(blocked,f.pillars);
+            }
+            const int need=DepositsFor(backedFloor-value,true);
+            const int extent=2*FieldRadius(need);
+            for (int m=0;m<members;++m) {
+                const bool fits=std::ranges::any_of(anchors[m],[&](const auto& sites) {
+                    for (int k=0;k<formation.order;++k) {
+                        const auto p=sites[k];
+                        if (blocked[domain.Index(p)]) return false;
+                        const int b=formation.Slot(m,k),z=cells[domain.Index(p)].elevation;
+                        if (room.Measure(extent,need,[&](Point d) {
+                            const auto q=p+d;
+                            return catchment(q,p,b,z) && !blocked[domain.Index(q)];
+                        })<need) return false;
+                    }
+                    return true;
+                });
+                if (!fits) return 0;
+            }
+        }
         for (auto& field : batch) {
             if (routeFirst && !stages.empty()) {
                 const auto p=field.center;
@@ -2043,9 +2077,9 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     } else {
         const MineralBudget money(budget,seed);
         const auto [requested,ordinary,homePillars]=OpeningGrant(money,density);
-        const auto book=[&](bool base,bool gems,int target,int pillars=0,int floor=1) {
+        const auto book=[&](bool base,bool gems,int target,int pillars=0,int floor=1,int backedFloor=0) {
             if (target<MineralPrice(gems)*2) return 0;
-            return plan(base,gems,DepositsFor(target,gems),pillars,target,floor);
+            return plan(base,gems,DepositsFor(target,gems),pillars,target,floor,0,false,backedFloor);
         };
         int home=book(true,false,ordinary,homePillars);
         // A fragmented plot can have enough land but insufficient gold
@@ -2056,7 +2090,46 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         // a productive gold field. Price the mandatory outside grant
         // alongside the opening, before spending the remaining gem cap.
         const int minimumTotal=money.lower+MineralBudget::OutsideFloor(money.lower);
-        while (home+gemRoom()/players<minimumTotal && home<ordinary) {
+        const int rockMinimum=(main*2+4)/5;
+        const int viable=rockMinimum+MineralPrice(false)*MineralOffers::MaxLoss;
+        // A reserved, productive exterior field can carry the ordinary
+        // share of the floor. Do not consume the few remaining common
+        // home anchors with a second gold field when gems can finish it.
+        std::vector<int> reserve(players);
+        for (auto p:potentialMines) {
+            const auto i=domain.Index(p);
+            if (district[i]>=0 && district[i]<players && owner[i]<0 && !used[i]) ++reserve[district[i]];
+        }
+        // Credit only the minimum productive gold grant. The actual gem
+        // price book is still capped by committed gold, never this forecast.
+        const int initialCapital=home+gemRoom()/players;
+        const int support=rockMinimum+MineralBudget::GemLimit(rockMinimum);
+        bool deferGold=formation.order>1 && initialCapital>=money.lower && initialCapital<minimumTotal &&
+            initialCapital+support>=minimumTotal && std::ranges::min(reserve)>=DepositsFor(viable,false)+1;
+        if (deferGold) {
+            // Deferring the ordinary lot also requires a distinct gem
+            // parcel for the unpaid exterior balance. A reservation for
+            // one dense grant cannot be counted for both kinds of ore.
+            const int balance=std::max(0,MineralBudget::OutsideFloor(money.lower)-rockMinimum);
+            const int need=DepositsFor(viable,false)+std::min(2,wildPillars)+DepositsFor(balance,true);
+            std::vector<int> room(players);
+            Each([&](Point p,std::size_t i) {
+                const int id=district[i];
+                if (id<0 || id>=players || owner[i]>=0 || used[i] || room[id]>=need) return;
+                // Count the interior after the same eight-neighbour
+                // clearance used by commitField. Isolated rim cells
+                // cannot accommodate a second independent field.
+                for (int d=0;d<8;++d) {
+                    const auto q=p+GridStep(d);
+                    if (!domain.Contains(q)) return;
+                    const auto j=domain.Index(q);
+                    if (district[j]!=id || owner[j]>=0 || used[j] || cells[j].elevation!=cells[i].elevation) return;
+                }
+                ++room[id];
+            });
+            deferGold=std::ranges::min(room)>=need;
+        }
+        while (!deferGold && home+gemRoom()/players<minimumTotal && home<ordinary) {
             // Spend only the gold needed to support the target mix.
             // A second full-size ordinary lot can exhaust the common
             // anchor space before the denser gem grant has a seat.
@@ -2068,7 +2141,8 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int homeGold=home;
         // Until another ordinary field is secured, reserve three exterior
         // credits for every five opening credits, rounded to whole gem units.
-        const int funded=(homeGold+gemRoom()/players)/money.Unit*5/8*money.Unit;
+        const int capital=homeGold+gemRoom()/players+(deferGold ? support : 0);
+        const int funded=capital/money.Unit*5/8*money.Unit;
         const int target=std::clamp(funded,money.lower,requested);
         // Quote additional compact lots separately. Their outlines can
         // turn in different directions around a base, but none can wind
@@ -2113,7 +2187,6 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                 std::max(home,(2*home*players+9)/10)+formation.order*MineralPrice(true)*MineralOffers::MaxLoss);
         }
         const int goal=std::clamp(money.Outside(home),guaranteed,2*home-(publicReserve+players-1)/players);
-        const int rockMinimum=(main*2+4)/5;
         // Use the full price of a central objective once, not once per
         // player. The global hard ceiling is also applied to actual lots.
         const int total=home+goal+(publicReserve+players-1)/players;
@@ -2159,12 +2232,14 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             (MineralBudget::Gold+MineralBudget::Gems);
         const int oreGroups=std::min((wildPillars+1)/2,
             std::max(int(requiredGold>0),rockGoal/std::max(1,rockMinimum)));
-        const int viable=rockMinimum+MineralPrice(false)*MineralOffers::MaxLoss;
         for (int k=0;k<oreGroups;++k) {
             const int cap=std::min(goal-wild,std::max({(rockGoal-wild)/(oreGroups-k),floor-wild,
                 wild<requiredGold ? std::max(requiredGold-wild,viable) : 0}));
             if (cap<rockMinimum) break;
-            const int value=book(false,false,cap,std::min(2,wildPillars-2*k),rockMinimum);
+            // Keep the dense option on a tight shelf if a gold field
+            // would consume the only parcel without paying the floor.
+            const int backedFloor=formation.order>1 && gemRoom()/players>=floor-wild ? std::max(0,floor-wild) : 0;
+            const int value=book(false,false,cap,std::min(2,wildPillars-2*k),rockMinimum,backedFloor);
             if (!value) break;
             wild+=value;
             ++grants;
@@ -2193,9 +2268,9 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         room>=DepositsFor(first,true)+DepositsFor(goal-first,true)) grant=first;
                 }
             }
-            const bool needFloor=wild<floor;
-            int add=book(false,needFloor?false:true,grant);
-            if (!add && needFloor) add=book(false,true,grant);
+            // A zero-pillar gold quote can never pass the productive
+            // wild-field rule. All pillar grants were priced above.
+            const int add=book(false,true,grant);
             if (!add) break;
             wild+=add;
         }

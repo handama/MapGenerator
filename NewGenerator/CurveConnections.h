@@ -322,7 +322,7 @@ struct TerminalFit {
 };
 std::optional<TerminalFit> MeasureTerminals(const MapDomain& domain,std::span<const Contour> guides,
     std::span<const RimEdge> retained,const CurveArrangement& graph,
-    const TerminalFit& previous,Point shift,const TerminalFit* best);
+    const TerminalFit& previous,Point shift,const TerminalFit* best,bool requireReachable=false);
 // Reattach the registered ends without changing any retained crossing.
 // The old guide is a preference. Physical frames, ports and the already
 // connected portions of the other curves come from the shared layout.

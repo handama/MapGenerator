@@ -419,8 +419,8 @@ class StartingAccess {
         if (const auto cached=trips.find(key); cached!=trips.end()) return cached->second;
         if (flat[a]==flat[b]) {
             ++localTrips;
-            const auto d=graph.Measure(first,last);
-            const int result=d.status==LocalWalkGraph::Status::Reached ? d.length : NoRoute;
+            const int d=graph.Distance(std::array{first},std::array{last},-1,{},nullptr,MapDomain::Outside,{},pivots);
+            const int result=d>=0 ? d : NoRoute;
             trips.emplace(key,result);
             return result;
         }
@@ -459,7 +459,10 @@ public:
         // Use an actual orbit of feasible homes for distance bounds.
         // On separate land masses the bridge labels already suffice.
         if (initial.size()>2 && lanes.empty()) {
-            pivots=Label(initial);
+            // Preserve the off-plot labels too. The same triangle bounds
+            // guide exact trips through ramps and around winding banks.
+            pivots.clear();
+            for (const auto p : initial) pivots.push_back(graph.Distances(p,NoRoute));
             if (flat.empty()) IndexFlats();
         }
         throughCuts=localTrips=0;
@@ -489,41 +492,24 @@ public:
     }
 
     // For every pivot z, |d(a,z)-d(b,z)| <= d(a,b) <= d(a,z)+d(b,z).
-    // The farthest lower bound minus the nearest upper bound is a
-    // lower bound for the spread of the entire orbit. Only discard
-    // a candidate if even this optimistic rank cannot win.
-    int InlandTrips(std::span<const Point> seats,bool exact,int abandon=std::numeric_limits<int>::max())
+    OrbitTripBounds BoundTrips(std::span<const Point> seats) const
     {
-        if (pivots.empty()) return 0;
-        const int n=int(seats.size());
-        int worst=0;
-        for (int step=1;step<=n/2;++step) {
-            int minUpper=NoRoute,maxLower=0;
-            for (int i=0;i<(step*2==n ? step : n);++i) {
-                const auto p=seats[i],q=seats[(i+step)%n];
-                int lo=0,hi=NoRoute;
-                if (exact) {
-                    lo=hi=Trip(p,q);
-                    minUpper=std::min(minUpper,hi);
-                    maxLower=std::max(maxLower,lo);
-                    if (std::max(worst,maxLower-minUpper)>abandon) return std::max(worst,maxLower-minUpper);
-                } else {
-                    const auto a=index[graph.Index(p)],b=index[graph.Index(q)];
-                    for (const auto& row : pivots) {
-                        if ((row[a]==NoRoute)!=(row[b]==NoRoute)) { lo=NoRoute; break; }
-                        if (row[a]==NoRoute) continue;
-                        lo=std::max(lo,std::abs(row[a]-row[b]));
-                        hi=std::min(hi,row[a]+row[b]);
-                    }
-                }
-                minUpper=std::min(minUpper,hi);
-                maxLower=std::max(maxLower,lo);
+        return OrbitTripBounds(pivots.empty() ? 0 : int(seats.size()),[&](int i,int j) {
+            const auto a=graph.Index(seats[i]),b=graph.Index(seats[j]);
+            OrbitTripBounds::Interval range{0,NoRoute};
+            for (const auto& row : pivots) {
+                if ((row[a]==NoRoute)!=(row[b]==NoRoute)) return OrbitTripBounds::Interval{NoRoute,NoRoute};
+                if (row[a]==NoRoute) continue;
+                range.lo=std::max(range.lo,std::abs(row[a]-row[b]));
+                range.hi=std::min(range.hi,row[a]+row[b]);
             }
-            worst=std::max(worst,maxLower-minUpper);
-            // The spread only grows, so a rank that already loses cannot win.
-            if (worst>abandon) return worst;
-        }
-        return worst;
+            return range;
+        });
+    }
+
+    int InlandTrips(std::span<const Point> seats,OrbitTripBounds& bounds,int abandon)
+    {
+        return bounds.Measure(abandon,[&](int i,int j) { return Trip(seats[i],seats[j]); });
     }
 
     StartingAccess(LocalWalkGraph& travel,const PathBridges& links,std::span<const Point> possible,
@@ -788,6 +774,18 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     for (const auto& island : hydrology.primary)
         sources.push_back({int(sources.size()+1),island.rims});
     const CurveRegionValues origin(domain.Extent(),sources);
+    // A terminal hollow is served by a single local entrance. It is
+    // reachable, but cannot host a player. Locate it by its parent and
+    // interior landmark on the published rims, after all local exchanges.
+    std::vector<CurveRegionSource> hollows;
+    if (std::ranges::any_of(domain.symmetry.fronts,[](const auto& face){ return face.terminalOf>=0; })) {
+        const auto rims=std::span<const Contour>(paving.contours);
+        const auto fronts=domain.symmetry.Fronts(rims);
+        for (std::size_t i=0;i<rims.size();++i)
+            if (fronts[i]>=0 && domain.symmetry.fronts[fronts[i]].terminalOf>=0)
+                hollows.push_back({1,rims.subspan(i,1)});
+    }
+    const CurveRegionValues terminal(domain.Extent(),hollows);
     const auto homes=HomeFloors(domain,layout,cells,paving.wet);
     auto walk=Walking();
     const auto regions=walk.Components();
@@ -812,7 +810,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     std::vector<Point> frontier;
     int bottom=12;
     Each([&](Point p,std::size_t i) {
-        if (!regions.label[i]) return;
+        if (!regions.label[i] || terminal[i]) return;
         const int z=walkable[i];
         bottom=std::min(bottom,z);
         // Require a visible 6x6 core, while capacity counts the entire
@@ -871,7 +869,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         if (clearance[i]<3) continue;
         bool clear=true;
         for (int y=-2;clear && y<=3;++y) for (int x=-2; x<=3;++x)
-            if (const auto q=p+Point{x,y};level(q)!=floor[i] || hidden[domain.Index(q)]) { clear=false; break; }
+            if (const auto q=p+Point{x,y};level(q)!=floor[i] || hidden[domain.Index(q)] ||
+                regions.label[domain.Index(q)]!=id) { clear=false; break; }
         if (clear) possible.push_back(p);
     }
     auto disks=StartingRoom(domain,possible,StartPlot::DiskSquared(demand),[&](Point p) {
@@ -944,8 +943,15 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto q=seats[k]=domain.symmetry.Plot(p,k);
                 if (!domain.Contains(q)) { valid=false; break; }
                 const auto j=domain.Index(q);
-                if (!eligible[j] || floor[j]!=level(p) || (main && main!=regions.label[j])) { valid=false; break; }
                 const int group=groups[formation.Slot(0,k)];
+                // A single coast has a principal bank even below the
+                // connectivity threshold. Only required links bind a
+                // player to that bank. The orbit check below still uses
+                // every actual component, including unbound seats.
+                if (!eligible[j] || floor[j]!=level(p) || (group && main && main!=regions.label[j])) {
+                    valid=false;
+                    break;
+                }
                 ids[k]=group ? int(regions.label[j]) : 0;
                 for (int b=0;b<k;++b) {
                     const auto d=q-seats[b];
@@ -1197,7 +1203,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                     if (here<top) continue;
                     tied=here==top;
                 }
-                if (choice && price(access.InlandTrips(group,false))<=best) continue;
+                auto trips=access.BoundTrips(group);
+                if (choice && price(trips.Lower())<=best) continue;
                 int abandon=std::numeric_limits<int>::max();
                 if (tied) {
                     // Largest spread that can still outrank the current choice.
@@ -1211,7 +1218,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                     while (std::int64_t(root)*root>bound) --root;
                     abandon=root;
                 }
-                const int actual=access.InlandTrips(group,true,abandon);
+                const int actual=access.InlandTrips(group,trips,abandon);
                 if (!measured++) initial=actual;
                 const auto rank=price(actual);
                 if (!choice || rank>best) { choice=item.positions; best=rank; winning=actual; }

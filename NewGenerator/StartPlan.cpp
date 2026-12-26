@@ -128,13 +128,16 @@ struct Survey {
         while (int(centers.size())<count) {
             const auto rank=[&](Point p) {
                 double loss=0,worst=0;
+                bool overlap=false;
                 for (Point q : centers) {
-                    if (p==q) return std::pair{std::numeric_limits<double>::max(),0u};
-                    const auto deficit=std::max(0.,gap-Distance(p,q));
+                    if (p==q) return std::tuple{true,std::numeric_limits<double>::max(),0u};
+                    const auto d=Distance(p,q);
+                    overlap|=d<=coreDiameter;
+                    const auto deficit=std::max(0.,gap-d);
                     loss+=deficit*deficit;
                     worst=std::max(worst,deficit*deficit);
                 }
-                return std::pair{loss+worst,CoordinateHash(p.x,p.y,salt)};
+                return std::tuple{overlap,loss+worst,CoordinateHash(p.x,p.y,salt)};
             };
             centers.push_back(*std::ranges::min_element(sites,{},rank));
         }
@@ -206,14 +209,19 @@ struct Survey {
             const double r=Distance(p,home);
             double nearest=r;
             for (auto c : centers) nearest=std::min(nearest,Distance(p,c));
+            // As in an orbit, separate the full starting disks before
+            // optimizing a teammate's distance to its preferred centre.
             double deficits=0;
+            bool overlap=false;
             for (const auto& peer : assigned) {
-                const auto gap=std::max(0.,spacing-Distance(p,peer.target));
+                const auto d=Distance(p,peer.target);
+                overlap|=d<=coreDiameter;
+                const auto gap=std::max(0.,spacing-d);
                 deficits+=gap*gap;
             }
             // Keep the legacy pair layout's preference for the own half
             // while accounting for both complete starting footprints.
-            return std::tuple{centers.size()==2 && nearest<r,r*r+4*(r*r-nearest*nearest)+12*deficits,
+            return std::tuple{overlap,centers.size()==2 && nearest<r,r*r+4*(r*r-nearest*nearest)+12*deficits,
                 CoordinateHash(p.x,p.y,salt)};
         };
         const auto best=std::ranges::min_element(sites,{},score);

@@ -48,6 +48,15 @@ struct Survey {
     const HeightField& map=terrain.levels;
     int half=CliffRules::Highway().lanes/2;
     const std::set<Point> retainedWater=terrain.water.RetainedEndpoints(map);
+    const std::vector<Point> lips=[&] {
+        std::vector<Point> cells;
+        for (auto [upper,lower] : terrain.water.drops)
+            for (auto edge : terrain.water.DropLine(upper,lower)) {
+                cells.push_back(edge.high);
+                cells.push_back(edge.Low());
+            }
+        return cells;
+    }();
     mutable std::map<std::pair<Point,Point>,int> detours;
 
     // A corridor may fit on the original faces, need a boundary edit,
@@ -163,6 +172,16 @@ struct Survey {
         const auto [lo,hi]=map.AxisRange(c.lane);
         const auto side=Direction[c.axis^1];
         const auto& held=map.fixtures.Established();
+        // An unbound fall still needs both arms of its surveyed lip.
+        // Interfering with either one couples the highway to a move of
+        // the whole junction, even when its centre line stays dry.
+        std::vector<CurveCut> drops;
+        for (auto p : lips) {
+            const int room=half+CliffPortApproach;
+            if (std::abs(Lane(c.axis,p)-c.lane)>room) continue;
+            const int along=Station(c.axis,p);
+            drops.push_back({along-room,along+room});
+        }
         for (int i=lo;i<=hi;++i) {
             const auto p=c.At(i);
             const auto face=At(p);
@@ -191,6 +210,8 @@ struct Survey {
             // independently owned faces that must move together.
             if (state==Edit && (i==lo || i==hi ||
                 (prior.level!=face.level && prior.waterOwner!=face.waterOwner))) state=Coupled;
+            if (state<Coupled && std::ranges::any_of(drops,[&](auto cut){return cut.first<=i && i<=cut.last;}))
+                state=Coupled;
             if (state!=Direct) events.stations[state].push_back(i);
         }
         return events.Query(a,b);
@@ -1657,9 +1678,9 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                     const auto& here=allowed[map.Index(p)][axis];
                     if (!here.open) continue;
                     auto& current=ray(p,axis);
-                    const auto add=[&](Lead offer,int length,int gain,unsigned joined) {
-                        if (localTarget && (offer.track || offer.length+length>localTarget)) return;
-                        if ((joined&offer.joined) || (offer.track && offer.turns>turnLimit)) return;
+                    const auto advance=[&](Lead& offer,int length,int gain,unsigned joined) {
+                        if (localTarget && (offer.track || offer.length+length>localTarget)) return false;
+                        if ((joined&offer.joined) || (offer.track && offer.turns>turnLimit)) return false;
                         if (joined) gain+=size;
                         offer.joined|=joined;
                         offer.value+=gain;
@@ -1672,6 +1693,10 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                             const int strip=length*(2*v+(axis ? -length : length));
                             offer.integral+=offer.track==1 ? strip : -strip;
                         }
+                        return true;
+                    };
+                    const auto add=[&](Lead offer,int length,int gain,unsigned joined) {
+                        if (!advance(offer,length,gain,joined)) return;
                         // A shorter prefix with fewer turns may be the
                         // only way of reaching the far bank within the
                         // normal mileage-per-elbow contract. Keep the
@@ -1691,7 +1716,13 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                     if (map.Contains(p-step)) {
                         const auto& prev=ray(p-step,axis);
                         current.straight+=prev.straight;
-                        for (auto before:prev.labels) add(before,1,mileage[map.Index(p)],here.joint);
+                        // The new ray starts empty. Straight propagation
+                        // adds identical costs per track, and the joint
+                        // mask is disjoint from every surviving label.
+                        // Their dominance relation and order cannot change.
+                        current.labels.reserve(prev.labels.size());
+                        for (auto before:prev.labels) if (advance(before,1,mileage[map.Index(p)],here.joint))
+                            current.labels.push_back(before);
                     }
                     const auto reach=[&](Point from,const HighwayGrade* grade) {
                         int gain=0;
@@ -2263,6 +2294,10 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             const auto consider=[&](Corridor a,Corridor b,int turn,int risk,Survey::Support support) {
                 if (turn<0) {
                     if (!islands.Admits(a,a.begin,a.end)) return;
+                    // A straight through road has no bend to supply a
+                    // landing. Two open deck ends alone do not form a
+                    // highway. Require an actual dry shelf on its axis.
+                    if (islands.Active() && !a.interior && !islands.Frontage(a)) return;
                 } else if (!islands.Admits(a,a.begin,turn) || !islands.Admits(b,turn,b.end) ||
                     !islands.Admits({a.axis^1,turn,0,0},std::min(a.lane,b.lane),std::max(a.lane,b.lane))) return;
                 int cost=10*risk+a.terminalCost+int(CoordinateHash(a.lane,b.lane,seed+n)%90);

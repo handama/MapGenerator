@@ -10,6 +10,7 @@
 #include "TerrainRules/WalkConnectivity.h"
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace NewGenerator
 {
@@ -65,27 +67,52 @@ LandRegions LabelLand(const HeightField& ground,LevelAt levelAt)
 {
     LandRegions result;
     result.labels.assign(static_cast<std::size_t>(ground.Extent())*ground.Extent(),-1);
-    std::vector<Point> cells;
-    std::size_t largest=0;
-    for (int y=0; y<ground.Extent(); ++y) for (int x=0; x<ground.Extent(); ++x) {
-        const Point at{x,y};
-        const int level=levelAt(at);
-        if (level==HeightField::Outside || result.labels[ground.Index(at)]>=0) continue;
-        const int id=static_cast<int>(result.area.size());
-        result.labels[ground.Index(at)]=id;
-        cells.assign(1,at);
-        for (std::size_t head=0; head<cells.size(); ++head) for (const auto step : Direction) {
-            const auto next=cells[head]+step;
-            if (levelAt(next)!=level || result.labels[ground.Index(next)]>=0) continue;
-            cells.push_back(next);
-            result.labels[ground.Index(next)]=id;
+    // Read each playable contact once. Only the preceding row is needed
+    // to join horizontal runs; no height field is materialized. Resolve
+    // labels in scan order to retain the flood's ids and largest-area ties.
+    const int width=ground.Extent();
+    std::vector<int> above(width,HeightField::Outside),parent;
+    const auto root=[&](int id) {
+        while (parent[id]!=id) {
+            parent[id]=parent[parent[id]];
+            id=parent[id];
         }
-        result.area.push_back(static_cast<int>(cells.size()));
-        if (cells.size()>largest) {
-            largest=cells.size();
-            result.trunk=id;
+        return id;
+    };
+    for (int y=0;y<width;++y) {
+        const auto [first,last]=ground.AxisRange(y);
+        int left=HeightField::Outside;
+        for (int x=first;x<=last;++x) {
+            const int level=levelAt(Point{x,y});
+            const int up=std::exchange(above[x],level);
+            const int prior=std::exchange(left,level);
+            if (level==HeightField::Outside) continue;
+            const auto i=ground.Index({x,y});
+            int id=prior==level ? result.labels[i-1] : -1;
+            if (up==level && y && result.labels[i-width]>=0) {
+                const int north=result.labels[i-width];
+                if (id<0) id=north;
+                else if (id!=north) parent[root(north)]=root(id);
+            }
+            if (id<0) {
+                id=static_cast<int>(parent.size());
+                parent.push_back(id);
+            }
+            result.labels[i]=id;
         }
     }
+    std::vector<int> dense(parent.size(),-1);
+    for (auto& id:result.labels) if (id>=0) {
+        auto& label=dense[root(id)];
+        if (label<0) {
+            label=static_cast<int>(result.area.size());
+            result.area.push_back(0);
+        }
+        id=label;
+        ++result.area[id];
+    }
+    if (!result.area.empty())
+        result.trunk=static_cast<int>(std::ranges::max_element(result.area)-result.area.begin());
     return result;
 }
 
@@ -95,7 +122,8 @@ struct LandInterior {
     std::vector<bool> onMainFloor;
 };
 
-LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& land,std::span<const PlannedRamp> fixed)
+LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& land,std::span<const PlannedRamp> fixed,
+    bool surveyFloor=true)
 {
     LandInterior result{std::vector<Point>(land.area.size()),std::vector<int>(land.labels.size()),
         std::vector<bool>(land.labels.size())};
@@ -159,6 +187,7 @@ LandInterior SurveyLandInterior(const HeightField& ground,const LandRegions& lan
             if (occupied[ground.Index(target)] && !occupied[i]) target=*it;
         }
     }
+    if (!surveyFloor) return result;
     queue.clear();
     for (std::size_t id=0; id<land.area.size(); ++id) if (land.area[id]>=MinimumConnectedRegionArea) {
         const auto at=result.landmarks[id];
@@ -799,9 +828,9 @@ std::optional<Point> RampReference(const HeightField& ground)
     return ground.symmetry.Enabled() ? std::optional{ground.symmetry.center} : std::nullopt;
 }
 
-bool StampOnRim(const HeightField& ground,const Contour& contour,int first,int last,RampShape& shape)
+bool StampOnRim(const CliffRules& rules,const HeightField& ground,const Contour& contour,int first,int last,RampShape& shape)
 {
-    if (!FitRampSurface(ground,contour.low,shape,{},{},RampReference(ground))) return false;
+    if (!FitRampSurface(ground,rules.CliffBacks(),contour.low,shape,{},{},RampReference(ground))) return false;
     std::set<Point> art,reserved(shape.reserve.begin(),shape.reserve.end());
     for (const auto& frame : shape.frames) art.insert(frame.offset);
     const int count=static_cast<int>(contour.Edges().size());
@@ -815,10 +844,10 @@ bool StampOnRim(const HeightField& ground,const Contour& contour,int first,int l
     return true;
 }
 
-void AddGraded(std::optional<RampShape> shape,std::vector<Candidate>& candidates,std::deque<RampShape>& storage,
+void AddGraded(const CliffRules& rules,std::optional<RampShape> shape,std::vector<Candidate>& candidates,std::deque<RampShape>& storage,
     const HeightField& ground,const Contour& contour,const LandRegions& land,std::size_t id,int first,int last,int score)
 {
-    if (!shape || shape->lanes>MaximumConnectingRampWidth || !StampOnRim(ground,contour,first,last,*shape)) return;
+    if (!shape || shape->lanes>MaximumConnectingRampWidth || !StampOnRim(rules,ground,contour,first,last,*shape)) return;
     const int count=static_cast<int>(contour.Edges().size());
     storage.push_back(std::move(*shape));
     const auto& built=storage.back();
@@ -866,7 +895,7 @@ void SurveyTurns(std::vector<Candidate>& candidates,std::deque<RampShape>& stora
                         const int lanes=delta.x*tangent.x+delta.y*tangent.y+1-ShortestRampArc;
                         if (lanes<2 || lanes>PreferredRampWidth) continue;
                         const int score=32*std::abs(lanes-familyWidth)+int((Rank(inlet.cell,seed)>>8)%32);
-                        AddGraded(parallel(inlet,outlet),candidates,storage,ground,contour,land,
+                        AddGraded(rules,parallel(inlet,outlet),candidates,storage,ground,contour,land,
                             id,first,last,score);
                     }
                 }
@@ -901,14 +930,14 @@ void SurveyTurns(std::vector<Candidate>& candidates,std::deque<RampShape>& stora
                     const auto cross=outlet.cell-inlet.cell;
                     const auto down=Direction[entry.outward];
                     if (cross.x*down.x+cross.y*down.y)
-                        AddGraded(parallel(inlet,outlet),candidates,storage,ground,contour,land,
+                        AddGraded(rules,parallel(inlet,outlet),candidates,storage,ground,contour,land,
                             id,first,last,score);
                     continue;
                 }
                 const auto guide=RampGuide(contour,first,last,inlet.cell+rules.Wing(inlet).center,
                     outlet.cell+rules.Wing(outlet).center);
                 if (guide.empty()) continue;
-                AddGraded(GuidedRamp(rules,inlet,outlet,guide,turn),candidates,storage,ground,contour,land,
+                AddGraded(rules,GuidedRamp(rules,inlet,outlet,guide,turn),candidates,storage,ground,contour,land,
                     id,first,last,score);
             }
             // A full turn can return to its original face if a separate
@@ -925,7 +954,7 @@ void SurveyTurns(std::vector<Candidate>& candidates,std::deque<RampShape>& stora
                     fullTurn+=(face(i).outward-face(i-1).outward+4)%4==1 ? 1 : -1;
                 fullTurn+=closing==1 ? 1 : -1;
                 if (std::abs(fullTurn)==4)
-                    AddGraded(GuidedRamp(rules,startPort,endPort,course,fullTurn),candidates,storage,
+                    AddGraded(rules,GuidedRamp(rules,startPort,endPort,course,fullTurn),candidates,storage,
                         ground,contour,land,id,start,end,16-slopes+static_cast<int>((rank>>8)%32));
             }
         }
@@ -965,18 +994,42 @@ bool ClippedApproach(const MapDomain& map,const RampPlacement& ramp)
 
 // A nearby fixed socket still needs room for its return. The flat
 // landing cannot double as a cliff frame, even on a moved ramp.
-int LandingPenalty(const RampPlacement& ramp,const FixedSpace& held)
-{
-    if (held.body.empty()) return 0;
-    int room=CliffPortApproach+1;
-    for (const auto landing : {ramp.shape->lowerLanding,ramp.shape->upperLanding}) {
-        const auto p=ramp.origin+landing;
-        for (int y=-CliffPortApproach;y<=CliffPortApproach;++y)
-            for (int x=-CliffPortApproach;x<=CliffPortApproach;++x)
-                if (held.body.contains(p+Point{x,y})) room=std::min(room,std::max(std::abs(x),std::abs(y)));
+// The survey can project many intervals onto the same landing. Spread
+// the Chebyshev distance penalty from the fixed cells once per survey.
+class LandingClearance {
+    Envelope bounds_;
+    int stride_=0;
+    std::vector<unsigned char> cost_;
+
+    int Index(Point p) const { return (p.y-bounds_.lo.y)*stride_+p.x-bounds_.lo.x; }
+    int At(Point p) const {
+        return bounds_.Meets({p,p}) ? cost_[Index(p)] : 0;
     }
-    return 64*(CliffPortApproach+1-room);
-}
+public:
+    explicit LandingClearance(const FixedSpace& held) {
+        if (held.body.empty()) return;
+        const auto upper=held.room.upper.Cells();
+        for (auto p:held.body) bounds_.Add(p);
+        for (auto [p,z]:upper) bounds_.Add(p);
+        constexpr Point margin{CliffPortApproach,CliffPortApproach};
+        bounds_.lo=bounds_.lo-margin;
+        bounds_.hi=bounds_.hi+margin;
+        stride_=bounds_.hi.x-bounds_.lo.x+1;
+        cost_.resize(stride_*(bounds_.hi.y-bounds_.lo.y+1));
+        const auto add=[&](Point p) {
+            for (int y=-CliffPortApproach;y<=CliffPortApproach;++y)
+                for (int x=-CliffPortApproach;x<=CliffPortApproach;++x) {
+                    auto& at=cost_[Index(p+Point{x,y})];
+                    at=static_cast<unsigned char>(std::max<int>(at,CliffPortApproach+1-std::max(std::abs(x),std::abs(y))));
+                }
+        };
+        for (auto p:held.body) add(p);
+        for (auto [p,z]:upper) add(p);
+    }
+    int Penalty(const RampPlacement& r) const {
+        return 64*std::max(At(r.origin+r.shape->lowerLanding),At(r.origin+r.shape->upperLanding));
+    }
+};
 
 struct RampSurvey {
     std::deque<RampShape> shapes;
@@ -1044,7 +1097,7 @@ std::vector<Candidate> Survey(const HeightField& ground,const std::vector<Contou
             if (lanes>PreferredRampWidth) return;
             const int last=first+lanes+5;
             const auto inlet=PortAtEdge(edges[first],true), outlet=PortAtEdge(edges[last],false);
-            AddGraded(ParallelRamp(rules,inlet,outlet),candidates,storage,ground,contour,land,
+            AddGraded(rules,ParallelRamp(rules,inlet,outlet),candidates,storage,ground,contour,land,
                 id,first,last,12-slopes/2+static_cast<int>((rank>>8)%32));
         }
     });
@@ -1076,7 +1129,7 @@ std::vector<Candidate> Survey(const HeightField& ground,const std::vector<Contou
 // The connectivity pass only needs one viable seat per disconnected
 // pair. Rank every alternative once, on the layout that will be used.
 void RankSeats(const HeightField& ground,const std::vector<Contour>& contours,
-    const FixedSpace& held,std::vector<Candidate>& candidates)
+    const FixedSpace& held,const LandingClearance& landingRoom,std::vector<Candidate>& candidates)
 {
     std::erase_if(candidates,[&](const Candidate& seat){ return !FitsSurvey(ground,contours,held,seat); });
     // Index directed incidence, not distance to another height. Covering
@@ -1126,7 +1179,7 @@ void RankSeats(const HeightField& ground,const std::vector<Contour>& contours,
             return 0;
         };
         candidate.score+=approachPenalty(0,ramp.first,-1)+approachPenalty(1,ramp.last,1);
-        candidate.score+=LandingPenalty(ramp,held);
+        candidate.score+=landingRoom.Penalty(ramp);
         // The lower landing of an upper-tier ramp must leave
         // the next cliff enough space for its ordinary return.
         if (ramp.datum>0) {
@@ -1296,6 +1349,22 @@ private:
     unsigned footprintTest_=0,walkTest_=0;
 };
 
+// On a descending ring the two landings can both reach their floor
+// while the inserted wall cuts its last way around the centre. Test
+// each intermediate floor with the whole proposed family in place.
+static bool KeepsTerraceCircuits(const HeightField& ground,const CurveRegionValues& wet,
+    std::span<const PlannedRamp> ramps)
+{
+    const int depth=ground.symmetry.descentLevels;
+    if (depth<2) return true;
+    const std::vector<RampPlacement> active(ramps.begin(),ramps.end());
+    const LocalWalkGraph graph(ground,wet,active);
+    std::vector<int> path;
+    for (int z=4;z<4*depth;z+=4)
+        if (!graph.TerraceCircuit(z,path)) return false;
+    return true;
+}
+
 static bool KeepsLandingWalks(const HeightField& ground,const LandRegions& land,const LandInterior& interior,
     WalkRegions& joint,const RampClaims& claims,std::span<const PlannedRamp> ramps)
 {
@@ -1339,7 +1408,8 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     // Transfer the backing shapes without invalidating candidate pointers.
     plan.gradedShapes.swap(survey->shapes);
     auto& candidates=survey->candidates;
-    RankSeats(ground,contours,held,candidates);
+    const LandingClearance landingRoom(held);
+    RankSeats(ground,contours,held,landingRoom,candidates);
     const auto fronts=ground.symmetry.Fronts(contours);
     std::map<std::pair<int,int>,int> clippedSeats;
     std::erase_if(candidates,[&](const Candidate& candidate) {
@@ -1444,7 +1514,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         };
         for (auto& candidate : candidates) {
             const auto& ramp=candidate.ramp;
-            candidate.crowdsCut=ClippedApproach(ground,ramp) || crowdsCut(ramp);
+            candidate.crowdsCut=ClippedApproach(ground,ramp) || landingRoom.Penalty(ramp) || crowdsCut(ramp);
             candidate.sharesMainFloor=sharesMainFloor(ramp.origin+ramp.shape->upperLanding)
                 && sharesMainFloor(ramp.origin+ramp.shape->lowerLanding);
         }
@@ -1459,7 +1529,8 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         // pinned ramps and alternatives restored by release().
         joint.emplace(ground);
         const auto keepsJointWalks=[&]() {
-            return KeepsLandingWalks(ground,land,interior,*joint,claims,plan.ramps);
+            return KeepsLandingWalks(ground,land,interior,*joint,claims,plan.ramps)
+                && KeepsTerraceCircuits(ground,wet,plan.ramps);
         };
         rankApproaches(interior);
         // A crossing is valued by the journeys it serves, not only by
@@ -2039,9 +2110,19 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
     // Several stations and offsets project onto the same physical
     // ramp. Its locked frames and approaches are independent of the cut.
     std::vector<AccessCut> seats;
-    std::set<std::tuple<Point,int,int,int,int>> footprints;
     enum class Support { Outside, Blocked, Clear };
-    std::map<std::pair<const RampShape*,Point>,Support> support;
+    struct Survey {
+        Support support=Support::Outside;
+        int penalty=0;
+        bool clipped=false,priced=false;
+    };
+    using Site=std::pair<const RampShape*,Point>;
+    const auto hash=[](const Site& site) {
+        const auto [shape,at]=site;
+        return unsigned(at.x)*73856093u ^ unsigned(at.y)*19349663u ^
+            unsigned(shape->lanes*4+shape->ports[0].facing)*83492791u;
+    };
+    std::unordered_map<Site,Survey,decltype(hash)> sites;
     const auto check=[&](const PlannedRamp& ramp) {
         if (!RampWalkInsideLocalSize(ground,ramp)) return Support::Outside;
         if (!VisitRampFootprint(ground,ramp,[&](Point at) {
@@ -2069,6 +2150,31 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
         // the two real ends; a bend can change the native facing.
         return std::max({std::abs(high.x-a.x),std::abs(high.y-a.y),std::abs(low.x-b.x),std::abs(low.y-b.y)});
     };
+    std::map<Point,int> shoulders;
+    const LandingClearance landingRoom(held);
+    const auto open=[&](Point p,int z) {
+        if (land.At(ground,p)!=(z ? sides.first : sides.second)) return false;
+        const auto i=ground.Index(p);
+        return (reserve.empty() || !reserve[i]) && !claims.occupied[i] && !held.Blocks(p);
+    };
+    // These measurements depend only on the translated shape. The
+    // binding to the original arc is still scored separately below.
+    const auto price=[&](Survey& site,const PlannedRamp& r) {
+        site.priced=true;
+        if (preferTrail) {
+            site.penalty+=reach*SurveyTrailExits(rules,r,open,[&](Point p,int z) {
+                auto [gap,added]=shoulders.try_emplace(p);
+                if (added) gap->second=TrailShoulder(p,z,open);
+                return gap->second;
+            }).cost;
+        }
+        site.clipped=ClippedApproach(ground,r);
+        if (StraddlesDrop(ground,r)) site.penalty+=8*reach;
+        if (anchor || guided) site.penalty+=drift(r)*4*reach;
+        site.penalty+=landingRoom.Penalty(r);
+        if (land.At(ground,r.origin+r.shape->upperLanding)!=sides.first) site.penalty+=2*reach;
+        if (land.At(ground,r.origin+r.shape->lowerLanding)!=sides.second) site.penalty+=2*reach;
+    };
     // Insertion may move or rotate the interval, but cannot pass an
     // existing fixed port. Exclude whole intervals of the wrong order
     // before enumerating orientations, profiles or translations.
@@ -2087,6 +2193,7 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
         for (int outward=0; outward<4; ++outward) {
             if (outward==(edge.outward^2)) continue;
             const auto& shapes=rules.Ramps(outward);
+            const auto facingStart=seats.size();
             for (const auto& shape : shapes) {
                 if (shape.lanes>std::max(PortRoom,familyWidth)) continue;
                 if (additional && shape.lanes<2) continue;
@@ -2104,6 +2211,12 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                 if (extended && !aligned) continue;
                 const int normal=extended ? PortRoom : reach;
                 const int slide=extended ? 0 : PortRoom;
+                // Normal and tangent offsets are injective for one
+                // profile. Only an earlier profile of equal width at
+                // this same station and facing can duplicate the cut.
+                const auto prior=std::span(shapes).first(&shape-shapes.data());
+                const bool repeated=std::ranges::find(prior,shape.lanes,&RampShape::lanes)!=prior.end();
+                const auto earlierEnd=seats.size();
                 for (int offset=-normal; offset<=normal; ++offset) for (int along=-slide; along<=slide; ++along) {
                     const auto start=edge.high+Offset(Direction[outward],offset)+Offset(tangent,along-(aligned ? 0 : length/2));
                     const auto end=start+Offset(tangent,length-1);
@@ -2113,11 +2226,12 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                     if (anchor && drift(ramp)>RampSteps(*anchor->shape)+CliffPortApproach) continue;
                     if (additional && (land.At(ground,ramp.origin+shape.upperLanding)!=sides.first ||
                         land.At(ground,ramp.origin+shape.lowerLanding)!=sides.second)) continue;
-                    auto [entry,fresh]=support.try_emplace({&shape,ramp.origin});
-                    if (fresh) entry->second=check(ramp);
-                    if (entry->second==Support::Outside) continue;
+                    auto [entry,fresh]=sites.try_emplace({&shape,ramp.origin});
+                    auto& site=entry->second;
+                    if (fresh) site.support=check(ramp);
+                    if (site.support==Support::Outside) continue;
                     ++playable;
-                    if (entry->second!=Support::Clear) continue;
+                    if (site.support!=Support::Clear) continue;
                     ++clear;
                     // Bind the actual end sockets. The source can turn or
                     // be shorter than the wall. Its two ends must be distinct.
@@ -2141,43 +2255,19 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                             return earlier.contour==id && !DisjointCuts(margin,earlier,contour);
                         })) continue;
                     }
-                    if (ramp.last>first && footprints.emplace(ramp.origin,outward,shape.lanes,first,ramp.last).second) {
-                        const int widthCost=familyWidth ? 2*reach*std::abs(shape.lanes-familyWidth) : 2*shape.lanes;
-                        seats.push_back({ramp,start,4*best+2*std::abs(offset)+std::abs(along)+4*!aligned+widthCost});
-                    }
+                    if (ramp.last<=first) continue;
+                    if (repeated && std::ranges::any_of(std::span(seats).subspan(facingStart,earlierEnd-facingStart),
+                        [&](const AccessCut& cut) {
+                            return cut.ramp.shape->lanes==shape.lanes && cut.ramp.origin==ramp.origin &&
+                                cut.ramp.last==ramp.last;
+                        })) continue;
+                    if (!site.priced) price(site,ramp);
+                    const int widthCost=familyWidth ? 2*reach*std::abs(shape.lanes-familyWidth) : 2*shape.lanes;
+                    const int cost=4*best+2*std::abs(offset)+std::abs(along)+4*!aligned+widthCost;
+                    seats.push_back({ramp,start,cost+site.penalty,site.clipped});
                 }
             }
         }
-    }
-    // A seat whose actual walk already touches the two intended
-    // regions needs less guide displacement than a reversed one.
-    std::map<std::pair<const RampShape*,Point>,int> trailCosts;
-    std::map<Point,int> shoulders;
-    const auto open=[&](Point p,int z) {
-        if (land.At(ground,p)!=(z ? sides.first : sides.second)) return false;
-        const auto i=ground.Index(p);
-        return (reserve.empty() || !reserve[i]) && !claims.occupied[i] && !held.Blocks(p);
-    };
-    for (auto& seat : seats) {
-        const auto& r=seat.ramp;
-        if (preferTrail) {
-            // Compare the two mouths before a common width and facing
-            // are committed. Multiple source intervals can describe
-            // the same physical cut and share one exit survey.
-            auto [cost,fresh]=trailCosts.try_emplace({r.shape,r.origin});
-            if (fresh) cost->second=SurveyTrailExits(rules,r,open,[&](Point p,int z) {
-                auto [gap,added]=shoulders.try_emplace(p);
-                if (added) gap->second=TrailShoulder(p,z,open);
-                return gap->second;
-            }).cost;
-            seat.score+=reach*cost->second;
-        }
-        seat.clipped=ClippedApproach(ground,r);
-        if (StraddlesDrop(ground,r)) seat.score+=8*reach;
-        if (anchor || guided) seat.score+=drift(r)*4*reach;
-        seat.score+=LandingPenalty(r,held);
-        if (land.At(ground,r.origin+r.shape->upperLanding)!=sides.first) seat.score+=2*reach;
-        if (land.At(ground,r.origin+r.shape->lowerLanding)!=sides.second) seat.score+=2*reach;
     }
     return seats;
 }
@@ -2222,19 +2312,86 @@ struct RampContact {
     }
 };
 
+// The surveyed cuts share a small set of translated native footprints.
+// First test their bounding boxes against the cells actually read by
+// ApproachConflict. A hit still goes through the full fixed-space test.
+class RampObstacles {
+    int stride_,low_=INT_MAX,high_=INT_MIN;
+    std::vector<int> sums_;
+    std::map<std::tuple<const RampShape*,int,int>,RampContact> shapes_;
+
+public:
+    RampObstacles(const MapDomain& ground,const FixedSpace& held,std::span<const Contour> contours)
+        : stride_(ground.Extent()+1),sums_(stride_*stride_) {
+        const auto mark=[&](Point p) {
+            if (p.x>=0 && p.y>=0 && p.x<stride_-1 && p.y<stride_-1)
+                sums_[(p.y+1)*stride_+p.x+1]=1;
+        };
+        for (const auto* part:{&held.body,&held.clearance}) for (auto p:*part) mark(p);
+        for (const auto* planes:{&held.approaches,&held.room.upper,&held.room.dryFeet,&held.landings,&held.faces})
+            for (auto [p,z]:planes->Cells()) {
+                mark(p);
+                low_=std::min(low_,z);
+                high_=std::max(high_,z);
+            }
+        for (const auto& [port,area]:held.portSpace) if (port.side) {
+            const auto e=ApproachEdge(port,1);
+            mark(e.high);
+            mark(e.Low());
+        }
+        for (const auto& wall:held.walls) if (wall.Wet()) for (auto e:wall.through) {
+            auto at=e.Low();
+            for (int n=0;n<ProfileFor(BoundaryFamily::Shore).ContactWidth();++n)
+                mark(at=at+Direction[e.outward]);
+        }
+        // A fully covered enclosed face necessarily touches its first
+        // edge, including when the ring winds in the opposite direction.
+        for (const auto& c:contours) if (c.closed && !c.Edges().empty()) {
+            mark(c.Edges().front().high);
+            mark(c.Edges().front().Low());
+        }
+        for (int y=1;y<stride_;++y) {
+            int row=0;
+            for (int x=1;x<stride_;++x) {
+                auto& total=sums_[y*stride_+x];
+                row+=total;
+                total=row+sums_[(y-1)*stride_+x];
+            }
+        }
+    }
+    bool Near(const RampPlacement& r) {
+        const auto& shape=shapes_.try_emplace({r.shape,r.outward,r.datum},r,true).first->second;
+        if (shape.walls || shape.low>shape.high) return true;
+        // FixturePlanes::InteriorEdges leaves both endpoint cells out.
+        const int span=low_>high_ ? 0 : std::max(high_-shape.low,shape.high-low_);
+        const int gap=span>0 ? 2+(span-1)/ProfileFor(BoundaryFamily::Cliff).heightStep : 0;
+        const Point margin{gap,gap};
+        const auto a=r.origin+shape.box.lo-margin,b=r.origin+shape.box.hi+margin+Point{1,1};
+        if (a.x<0 || a.y<0 || b.x>=stride_ || b.y>=stride_) return true;
+        const auto at=[&](int x,int y){return sums_[y*stride_+x];};
+        return at(b.x,b.y)-at(a.x,b.y)!=at(b.x,a.y)-at(a.x,a.y);
+    }
+};
+
 static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<AccessCut>& options,
     const std::vector<AccessCut>& peers,const Contour* shared,const auto& supported)
 {
     const auto top=[](const PlannedRamp& r){return r.origin+r.shape->upperLanding;};
     const auto foot=[](const PlannedRamp& r){return r.origin+r.shape->lowerLanding;};
     const auto gap=[](Point a,Point b){return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y));};
-    using Key=std::tuple<int,int,int>;
-    std::map<Key,std::map<std::pair<Point,Point>,const AccessCut*>> costs;
+    // Group by the actual displacement, not just a compass heading.
+    // All seats in a group have the same angular test and the same
+    // translation between their two landing windows.
+    struct Seat { Point high; const AccessCut* cut; };
+    using Lines=std::map<Point,std::vector<Seat>>;
+    std::map<std::pair<int,int>,Lines> costs;
     for (const auto& p : peers) {
         const auto& r=p.ramp;
-        auto& line=costs[{r.shape->lanes,RampSteps(*r.shape),top(r).x}];
-        auto [it,fresh]=line.try_emplace({top(r),foot(r)},&p);
-        if (!fresh && p.score<it->second->score) it->second=&p;
+        costs[{r.shape->lanes,RampSteps(*r.shape)}][foot(r)-top(r)].push_back({top(r),&p});
+    }
+    for (auto& [shape,lines]:costs) for (auto& [direction,line]:lines) {
+        std::ranges::stable_sort(line,{},[](const Seat& s) { return std::pair{s.high,s.cut->score}; });
+        line.erase(std::ranges::unique(line,{},&Seat::high).begin(),line.end());
     }
     // Price the peer domain once per physical lead, but keep the
     // disjointness test specific to each projected interval.
@@ -2244,35 +2401,61 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
     const auto contact=[&](const RampPlacement& r,bool full)->const RampContact& {
         return contacts.try_emplace({r.shape,r.outward,r.datum,full},r,full).first->second;
     };
+    // Only the relative displacement matters for the two arms of the
+    // same rim. Source intervals remain separate for DisjointCuts.
+    std::map<std::tuple<const RampShape*,const RampShape*,Point>,bool> compatible;
     struct Match { int price; const AccessCut* peer; std::optional<bool> fits; };
     std::vector<Match> matches;
+    const RampShape* previous=nullptr;
+    std::vector<const Lines::value_type*> directions;
     for (auto& [key,group]:leads) {
         const auto& r=group.front()->ramp;
         matches.clear();
         std::optional<FixedSpace> lead;
         const auto hi=action.Map(top(r),turn),lo=action.Map(foot(r),turn);
         const int steps=RampSteps(*r.shape),room=steps+CliffPortApproach;
-        for (int x=hi.x-room;x<=hi.x+room;++x) {
-            auto at=costs.find({r.shape->lanes,steps,x});
-            if (at==costs.end()) continue;
-            for (const auto& [ends,other] : at->second) {
-                const auto [a,b]=ends;
-                const int error=std::max(gap(hi,a),gap(lo,b));
-                if (error>room || !action.SameApproach(foot(r)-top(r),b-a,turn)) continue;
+        if (previous!=r.shape) {
+            previous=r.shape;
+            directions.clear();
+            if (const auto at=costs.find({r.shape->lanes,steps});at!=costs.end())
+                for (const auto& row:at->second)
+                    if (action.SameApproach(foot(r)-top(r),row.first,turn)) directions.push_back(&row);
+        }
+        for (const auto* row:directions) {
+            const auto& [step,line]=*row;
+            const auto near=lo-step;
+            const int x0=std::max(hi.x,near.x)-room,x1=std::min(hi.x,near.x)+room;
+            const int y0=std::max(hi.y,near.y)-room,y1=std::min(hi.y,near.y)+room;
+            if (x1<x0 || y1<y0) continue;
+            for (auto it=std::ranges::lower_bound(line,Point{x0,y0},{},&Seat::high);
+                it!=line.end() && it->high.x<=x1;++it) {
+                const auto [a,other]=*it;
+                if (a.y<y0 || a.y>y1) continue;
+                const int error=std::max(gap(hi,a),gap(lo,a+step));
                 matches.push_back({other->score+error*room,other,{}});
             }
         }
-        std::ranges::sort(matches,{},&Match::price);
+        std::ranges::make_heap(matches,std::greater<>{},&Match::price);
+        auto next=matches.end();
         for (auto s:group) {
             int cost=INT_MAX;
-            for (auto& m:matches) {
+            for (auto it=matches.end();it!=matches.begin();) {
+                if (it==next) {
+                    std::pop_heap(matches.begin(),next,[](const Match& a,const Match& b){return a.price>b.price;});
+                    --next;
+                }
+                auto& m=*--it;
                 const auto& other=m.peer->ramp;
                 if (shared && !DisjointCuts(s->ramp,other,*shared)) continue;
                 if (!m.fits) {
                     m.fits=supported(other);
                     if (*m.fits && shared && contact(r,false).Near(r.origin,contact(other,true),other.origin)) {
-                        if (!lead) lead=RampFrames(r);
-                        m.fits=!lead->ApproachConflict(other.Space());
+                        auto [result,fresh]=compatible.try_emplace({r.shape,other.shape,other.origin-r.origin});
+                        if (fresh) {
+                            if (!lead) lead=RampFrames(r);
+                            result->second=!lead->ApproachConflict(other.Space());
+                        }
+                        m.fits=result->second;
                     }
                 }
                 if (*m.fits) { cost=m.price; break; }
@@ -2296,7 +2479,7 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     for (const auto& ramp : fixed)
         VisitApproach(ground,ramp,[&](Point at) { locked[ground.Index(at)]=true; return true; });
     const auto required=MainCliffPairs(ground,land,contours);
-    const auto landmarks=SurveyLandInterior(ground,land,fixed).landmarks;
+    const auto landmarks=SurveyLandInterior(ground,land,fixed,false).landmarks;
     for (const auto& [pair,owner] : required) {
         locked[ground.Index(landmarks[pair.first])]=true;
         locked[ground.Index(landmarks[pair.second])]=true;
@@ -2432,6 +2615,7 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
         // A fitted family is binding when its final member is chosen.
         // It must preserve cyclic incidence just like a natural family.
         if (closes && !PassageOrder::Ramps(ground.symmetry,edited,fronts,adjusted)) continue;
+        if (!KeepsTerraceCircuits(surface,wet,adjusted)) continue;
         clearance.insert(clearance.end(),placed.reservation.begin(),placed.reservation.end());
         fixed=std::move(adjusted);
         ground=std::move(surface);
@@ -2557,10 +2741,11 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         kept.retainLandings=kept.replacement.empty();
     }
     const auto priorCount=prior.size();
+    RampObstacles obstacles(ground,held,contours);
     std::map<std::tuple<std::size_t,const RampShape*,Point>,SpaceConflict> approachFits;
     const auto supported=[&](const PlannedRamp& ramp) {
         auto [cached,fresh]=approachFits.try_emplace({ramp.contour,ramp.shape,ramp.origin});
-        if (fresh) {
+        if (fresh && obstacles.Near(ramp)) {
             const auto s=ramp.Space();
             cached->second=held.ApproachConflict(s);
             if (!cached->second && !PreservesEnclosedFaces(contours,ramp.contour,s))
@@ -2685,6 +2870,20 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
             sh.coupledMemberFail,sh.coupledLandingWalkFail,sh.coupledAccepted,
             sh.CoupledTerminalSum()==sh.predictedCoupled ? 1 : 0);
     } } orderPreReport{orderPrePruned,orderShadow,orderPreLog};
+    // On a shared closed rim a disjoint source cut belongs to the gap
+    // between two retained contacts. Its rotational image must use the image
+    // gap. Pair by that gap before choosing the cheapest seat: a cheaper
+    // seat across a fixed port would hide every valid mate in this bucket.
+    // No assumption about rebinding a coupled edit on other rims.
+    std::optional<PassageOrder> intervals;
+    if (orderPruneMode==1 && period>1 && !action.Reflection() && contours[firstRim].closed &&
+        (!fixed.empty() || !action.approaches.empty()) &&
+        std::ranges::all_of(group,[&](const auto& member) { return member.second==firstRim; }) &&
+        std::ranges::all_of(action.approaches,[&](const auto& a) {
+            return a.contour!=firstRim || (a.next<action.approaches.size() && action.approaches[a.next].contour==firstRim);
+        }) &&
+        PassageOrder::Ramps(action,contours,fronts,fixed))
+        intervals.emplace(action,contours,fixed);
     for (const auto& firstCut : options[0]) {
         if (!supported(firstCut.ramp)) continue;
         if (!claims.Disjoint(firstCut.ramp,contours[firstCut.ramp.contour])) continue;
@@ -2715,7 +2914,6 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                         matches.insert(matches.end(),cellIt->second.begin(),cellIt->second.end());
                     }
                 }
-                std::ranges::sort(matches);
             }
             // Price candidates cheaply first, then test the expensive
             // disjointness and approach constraints in ascending order.
@@ -2730,14 +2928,21 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
                 if (error>room || !action.SameApproach(foot0-top0,b-a,rotation)) continue;
                 ranked.emplace_back(cand.score+error*room,error,cand.score,index);
             }
-            std::ranges::sort(ranked);
-            for (const auto& [price,error,score,index] : ranked) {
+            // The option index is the final tie breaker, independent of
+            // bucket traversal. Only extract as many minima as we inspect.
+            std::ranges::make_heap(ranked,std::greater<>{});
+            while (!ranked.empty()) {
+                std::ranges::pop_heap(ranked,std::greater<>{});
+                const auto index=std::get<3>(ranked.back());
+                ranked.pop_back();
                 const auto& cand=options[k][index];
                 bool clash=false;
                 for (int j=0;j<k;++j)
                     if (chosen[j]->ramp.contour==cand.ramp.contour &&
                         !DisjointCuts(chosen[j]->ramp,cand.ramp,contours[cand.ramp.contour])) { clash=true; break; }
                 if (clash) continue;
+                if (intervals && !intervals->MatchesInterval({r0.contour,r0.first,0},
+                    {cand.ramp.contour,cand.ramp.first,0},k)) continue;
                 if (!VisitRampFootprint(ground,cand.ramp,[&](Point at) { return cellStamp[ground.Index(at)]!=cellToken; })) continue;
                 if (memberSpace.ApproachConflict(spaceOf(&cand))) continue;
                 best=&cand;
@@ -2932,8 +3137,8 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         RampClaims combined(land.labels.size(),te.size());
         for (const auto& r:adjusted) combined.Mark(ts,r,true);
         WalkRegions joint(ts);
-        const bool keptWalks=KeepsLandingWalks(ts,fitted,SurveyLandInterior(ts,fitted,adjusted),joint,combined,adjusted);
-        if (!keptWalks) {
+        const bool keptWalks=KeepsLandingWalks(ts,fitted,SurveyLandInterior(ts,fitted,adjusted,false),joint,combined,adjusted);
+        if (!keptWalks || !KeepsTerraceCircuits(ts,wet,adjusted)) {
             if (orderPrediction==2) ++orderShadow.coupledLandingWalkFail;
             if (nearestConflict.empty()) nearestConflict="; incompatible landing walks";
             continue;
@@ -3375,7 +3580,7 @@ RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& 
             const auto entry=PortAtEdge(guide.Edges()[first],true);
             const auto exit=PortAtEdge(guide.Edges()[last%count],false);
             auto parallel=ParallelRamp(rules,entry,exit);
-            if (CliffOutward(entry)!=outward || !parallel || parallel->lanes!=lanes || !StampOnRim(ground,guide,first,last,*parallel))
+            if (CliffOutward(entry)!=outward || !parallel || parallel->lanes!=lanes || !StampOnRim(rules,ground,guide,first,last,*parallel))
                 throw std::runtime_error("cannot fit the requested parallel ramp on contour "+std::to_string(contour)
                     +" at arc "+std::to_string(first)+".."+std::to_string(last));
             plan.gradedShapes.push_back(std::move(*parallel));
@@ -3554,7 +3759,7 @@ namespace
 void RefineShadowedAccessTargets(const HeightField& ground,const CurveRegionValues& wet,
     const CliffRules& rules,RampPlan& plan)
 {
-    if (plan.accessTargets.empty() || plan.ramps.empty()) return;
+    if (!rules.CliffBacks().enabled || plan.accessTargets.empty() || plan.ramps.empty()) return;
     const int extent=ground.Extent();
     std::vector<bool> body(extent*extent,false);
     for (const auto& cell : ground.fixtures.All().body)
@@ -3572,8 +3777,8 @@ void RefineShadowedAccessTargets(const HeightField& ground,const CurveRegionValu
         if (shape.family!=BoundaryFamily::Cliff || shape.anchorPreference) continue;
         for (const auto& f : shape.frames) {
             const auto contact=WalkConnectivity::FrameContact(f,0);
-            if (contact.rock!=MapDomain::Outside)
-                shapeRocks[id].push_back({f.offset,contact.rock});
+            if (contact.height>=CliffOcclusionRise)
+                shapeRocks[id].push_back({f.offset,contact.height});
         }
     }
     std::set<Point> uniqueCells;
@@ -3618,18 +3823,18 @@ void RefineShadowedAccessTargets(const HeightField& ground,const CurveRegionValu
             std::set<Point> candidateTargets;
             for (const auto& rocks : options) for (const auto& [at,rise] : rocks) {
                 (void)rise;
-                candidateTargets.insert(at-BackProbe);
+                for (auto d : BackProbes) candidateTargets.insert(at-d);
             }
             for (const Point target : candidateTargets) {
                 if (!ground.Contains(target)) continue;
                 const int targetLevel=ground.Level(target);
                 if (!ground.InsideLocalSize(target,targetLevel)) continue;
-                const Point probe=target+BackProbe;
                 int holders=0;
                 for (const auto& rocks : options) {
                     bool covers=false;
                     for (const auto& [at,rise] : rocks)
-                        if (at==probe && rise>=targetLevel+CliffOcclusionRise) { covers=true; break; }
+                        if (CastsCliffShadow(targetLevel,rise) &&
+                            std::ranges::find(BackProbes,at-target)!=BackProbes.end()) { covers=true; break; }
                     if (covers) ++holders;
                 }
                 if (holders==static_cast<int>(options.size())) shadowedPoints.insert(target);
@@ -3872,7 +4077,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
                 RampRimEdit edited{ground,boundary,cuts};
                 ContourEditor editor(edited.surface,edited.contour,protectedCells);
                 if (editor.ConnectCut(edited.cuts,selected,replacement,CliffPortApproach)
-                    && FitRampSurface(edited.surface,ramp.datum,shape,ramp.origin,fixedEnds,RampReference(ground))) return edited;
+                    && FitRampSurface(edited.surface,rules.CliffBacks(),ramp.datum,shape,ramp.origin,fixedEnds,RampReference(ground))) return edited;
             }
             return {};
         };
@@ -3902,7 +4107,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
                 return !frame.wing && !frame.slope && frame.elevation>0 && frame.elevation<4;
             }) && (amplitude || std::ranges::is_permutation(original.frames,shape->frames))) return false;
             std::optional<RampRimEdit> edited;
-            if (shape->wave || !FitRampSurface(ground,ramp.datum,*shape,ramp.origin,fixedEnds,RampReference(ground))) {
+            if (shape->wave || !FitRampSurface(ground,rules.CliffBacks(),ramp.datum,*shape,ramp.origin,fixedEnds,RampReference(ground))) {
                 edited=fitRim(*shape);
                 if (!edited) return false;
             }
@@ -4015,15 +4220,24 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
     }
 }
 
+// Surveying translated locations needs no temporary route. Keep the
+// projected landing check and the published walk in the same order.
+template<class Visit>
+static bool VisitRampWalk(const RampPlacement& ramp,Visit visit)
+{
+    if (ramp.shape->walk.empty()) {
+        auto at=ramp.origin+ramp.shape->upperLanding;
+        const auto step=Direction[ramp.outward];
+        for (int i=0;i<=5;++i,at=at+step) if (!visit(at)) return false;
+    } else for (auto offset : ramp.shape->walk) if (!visit(ramp.origin+offset)) return false;
+    return true;
+}
+
 std::vector<Point> RampWalk(const RampPlacement& ramp)
 {
-    auto route=ramp.shape->walk;
-    if (route.empty()) {
-        auto at=ramp.shape->upperLanding;
-        const auto step=Direction[ramp.outward];
-        for (int i=0; i<=5; ++i,at=at+step) route.push_back(at);
-    }
-    for (auto& at : route) at=at+ramp.origin;
+    std::vector<Point> route;
+    route.reserve(ramp.shape->walk.empty() ? 6 : ramp.shape->walk.size());
+    VisitRampWalk(ramp,[&](Point at) { route.push_back(at); return true; });
     return route;
 }
 
@@ -4032,15 +4246,16 @@ namespace
 template<class LandingLevel>
 std::optional<int> ProjectRampWalk(const MapDomain& domain,const RampPlacement& ramp,LandingLevel landingLevel)
 {
-    const auto walk=RampWalk(ramp);
-    for (const auto at : walk) {
+    int steps=-1;
+    const bool inside=VisitRampWalk(ramp,[&](Point at) {
+        ++steps;
         const auto frame=std::ranges::find(ramp.shape->frames,at-ramp.origin,&RampFrame::offset);
-        const bool inside=frame==ramp.shape->frames.end()
+        return frame==ramp.shape->frames.end()
             ? domain.InsideLocalSize(at,landingLevel(at))
             : domain.InsideLocalSize(at,ramp.datum+frame->elevation,frame->slope);
-        if (!inside) return {};
-    }
-    return static_cast<int>(walk.size())-1;
+    });
+    if (!inside) return {};
+    return steps;
 }
 }
 

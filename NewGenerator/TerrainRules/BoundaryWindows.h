@@ -49,6 +49,10 @@ struct BoundaryWindow {
 using BoundaryWindowSearch=std::function<bool(BoundaryWindow,const BoundaryPlacement&,
     const BoundaryWindowCommit&,const BoundaryFrameLookup&)>;
 using BoundaryEdgeSupport=std::function<bool(const RimEdge&)>;
+// Fixed endpoints only. A positive result rules out every supported
+// replacement having the reference winding at all named faces.
+bool SealedFaceSeparation(const MapDomain& domain,std::span<const RimEdge> guide,
+    std::span<const Point> witnesses,const BoundaryEdgeSupport& supports);
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,
     const BoundaryEdgeSupport& accepts,const std::set<Point>& movable={},
     std::optional<std::size_t> maximumLength={});

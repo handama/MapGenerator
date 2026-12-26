@@ -8,6 +8,7 @@ class CliffRules;
 struct MapCell;
 struct RepairHut;
 struct MapObjects;
+struct PlayOptions;
 struct WaterPlan;
 struct BankApproach;
 struct BeachStation;
@@ -17,8 +18,18 @@ struct PavingPlan;
 struct BoundaryJunction;
 struct FixedBoundaryPiece;
 
+struct ExportSettings {
+    std::uint32_t seed;
+    std::string_view land,time;
+    int water,cliffs,connectivity,slopes,roads,highways,orePercent;
+    bool userSeed;
+    const std::filesystem::path& ini;
+};
+std::vector<std::uint8_t> MapPreview(const MapDomain& ground,std::span<const MapCell> cells,
+    std::span<const RepairHut> huts,const MapObjects& objects,const CliffRules& rules,const std::filesystem::path& source);
 void SaveYrm(const std::filesystem::path& path,const MapDomain& ground,const std::vector<MapCell>& cells,
-    std::uint32_t seed,std::span<const RepairHut> huts,const MapObjects& objects);
+    const ExportSettings& settings,std::span<const RepairHut> huts,const MapObjects& objects,
+    const CliffRules& rules,const PlayOptions& play);
 std::filesystem::path YrmCandidate(const std::filesystem::path& destination);
 std::vector<MapCell> VerifyYrm(const std::filesystem::path& path,const MapDomain& ground,
     const std::vector<MapCell>& cells,std::vector<Point>& huts,const CliffRules& rules,MapObjects& objects);

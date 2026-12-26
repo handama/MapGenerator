@@ -17,6 +17,7 @@ struct WaterBridgePlacement {
     int datum, originalWidth, routeBefore;
     std::array<CurveConnection,2> banks;
     std::array<std::array<Point,2>,2> landings;
+    std::size_t symmetryGroup=0;
     FixedSpace Space() const;
 };
 

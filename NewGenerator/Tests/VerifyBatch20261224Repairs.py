@@ -63,8 +63,14 @@ def check_contracts():
     assert 'knownOutlineCuts' in solver and 'outlineCut' in solver
     window_solve = function_body(solver, 'TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(')
     assert 'ranked.emplace_back(near,at)' in window_solve and 'outlineCut.push_back(at)' in window_solve
-    attempt = function_body(solver, 'const auto attempt = [&](std::size_t start,std::size_t next)')
+    attempt = function_body(solver, 'const auto attempt = [&](std::size_t start,std::size_t next,')
     assert 'SolvePavingWindow(work,request,seed)' in attempt, 'main window must use the shared paving entry'
+    assert 'request.retained.vertices.contains(guide.back().End())' in attempt
+    assert 'request.window.exit=cut.exit;' in attempt and 'cut.guide.begin()' in attempt
+    exchange = function_body(solver, 'const auto exchangeWindow=[&](')
+    assert 'next==arcs && contour.closed && ports_.empty()' in exchange
+    assert 'prefix.window.first==firstPiece' in exchange and 'prefix.window.past<piecesBefore' in exchange
+    assert 'attempt(start,next,crossSeam ? &prefix : nullptr)' in exchange
     reconnect = function_body(solver, 'std::optional<ReconnectedArc> TerrainCurve::ReconnectWindow(')
     assert 'SolvePavingWindow(work,request,seed)' in reconnect, 'reconnect window must use the shared paving entry'
     assert 'SelectTiles(work,request.window.entry' in window_solve
@@ -95,7 +101,12 @@ def check_contracts():
     trace = function_body(windows, 'static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries')
     assert 'struct TraceNode { int parent; Point start,end; RimEdge edge; int depth=0; int ckpt=-1; };' in trace
     assert 'std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};' in trace
-    assert 'traceNodes.reserve(4096);' in trace, 'trace parent pool must not reserve a fixed 64 MiB'
+    assert ('constexpr std::size_t initialPool=4096;' in trace
+            and trace.count('traceNodes.reserve(') == 1
+            and 'traceNodes.reserve(initialPool);' in trace), 'trace parent pool must start at 4096 nodes'
+    assert ('if (deferredBound && traceNodes.size()>=initialPool)' in trace
+            and 'if (!measureContacts()) return disconnected(traceNodes.size());' in trace
+            and 'pending.emplace(revised,length,state,node);' in trace), 'reuse the existing frontier for priced contacts'
     assert 'const std::size_t nodeCap=nodeLimit;' in trace and 'nodeLimit=1500000' in trace and 'nodeCapHit=true' in trace
     assert 'if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }' in trace, 'node cap belongs at node creation'
     assert 'if (traceNodes.size()>=nodeCap) { nodeCapHit=true; break; }' not in trace, 'queued terminals must still be inspected after the cap'

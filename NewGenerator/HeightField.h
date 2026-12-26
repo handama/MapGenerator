@@ -427,10 +427,11 @@ struct ContactPlanner {
     // any inner water holes. No second cliff owns these same edges.
     bool raisedIsland=false;
     std::function<WaterCoverage()> waterCoverage;
-    std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int)> intersect;
+    std::function<std::vector<RegionGuide>(const Spans&,const Spans&,int,const Available&)> intersect;
     explicit operator bool() const { return bool(intersect); }
-    std::vector<RegionGuide> operator()(const Spans& region,const Spans& core={},int budget=0) const {
-        return intersect(region,core,budget);
+    std::vector<RegionGuide> operator()(const Spans& region,const Spans& core={},int budget=0,
+        const Available& open={}) const {
+        return intersect(region,core,budget,open);
     }
 };
 std::vector<RegionGuide> PlanDryGuides(HeightField& boundary,int density,std::uint32_t seed,

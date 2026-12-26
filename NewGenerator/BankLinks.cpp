@@ -171,12 +171,17 @@ using Labels=std::vector<int>;
 struct CrossingForest {
     std::vector<BankApproach> sites;
     int exposed=0,totalSpan=0;
-    CrossingForest(const Labels& link,std::span<const BankApproach> choices) {
+    CrossingForest(const Labels& link,std::span<const BankApproach> choices,
+        std::span<const BankApproach> existing={}) {
         Labels parent(link.size());
         std::iota(parent.begin(),parent.end(),0);
         const auto root=[&](int n){while (parent[n]!=n) n=parent[n]; return n;};
+        for (const auto& site : existing) parent[root(site.from)]=root(site.to);
         for (const auto& site : choices) {
             if (link[site.from]!=link[site.to]) continue;
+            if (std::ranges::any_of(existing,[&](const auto& prior){
+                return prior.Overlaps(site.a,site.b,0);
+            })) continue;
             const int u=root(site.from),v=root(site.to);
             if (u==v || std::ranges::any_of(sites,[&](const auto& prior){
                 return prior.Overlaps(site.a,site.b,BankApproach::Apron);
@@ -258,9 +263,20 @@ CurveRegionValues IslandBankValues(const MapDomain& map,const WaterPlan& plan)
         // the depth of a landing. Keep the original identity, but use
         // the current closed guide wherever that identity is unambiguous.
         std::span<const Contour> land=island.rims;
-        if (map.symmetry.Enabled()) for (const auto& shore : plan.shores) {
-            const auto ring=std::span(&shore,1);
-            if (shore.closed && Covers(ring,island.center)) { land=ring; break; }
+        if (map.symmetry.Enabled()) {
+            const auto current=[&](const Contour& rim) {
+                const auto ring=std::span(&rim,1);
+                if (!rim.closed || !Covers(ring,island.center) || TwiceDirectedArea(rim.Edges())<=0) return false;
+                if (std::ranges::any_of(plan.primary,[&](const auto& other) {
+                    return &other!=&island && Covers(ring,other.center);
+                })) return false;
+                land=ring;
+                return true;
+            };
+            // Fixed sockets split a guide into open arcs. The region
+            // still owns the closed boundary through those same sockets.
+            if (!std::ranges::any_of(plan.shores,current))
+                for (const auto& region : plan.regions) if (std::ranges::any_of(region.rims,current)) break;
         }
         sources.push_back({int(sources.size()+1),land});
     }
@@ -988,54 +1004,48 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
             throw std::runtime_error("disconnected landing on island "+std::to_string(id));
         island.rims=std::move(land);
         island.area=RegionArea(map,RegionInterior(island.rims,map.Extent()));
-        sea.rims=CombineRegionRims(sea.rims,caps,RimOperation::Subtract,false);
-        sea.seaBasins=CombineRegionRims(sea.seaBasins,caps,RimOperation::Subtract,false);
+        const auto extend=[&](std::vector<Contour>& water) {
+            water=CombineRegionRims(water,caps,RimOperation::Subtract,false);
+            // The actual bank can have a small indentation inside the
+            // original island outline. Where the new landing closes its
+            // mouth, carry the dry shoulder up to the landing instead of
+            // leaving a disconnected shard of the sea inside the island.
+            std::erase_if(water,[&](const Contour& rim) {
+                const auto area=TwiceDirectedArea(rim.Edges());
+                if (area>=0 || -area>=2*MinimumConnectedRegionArea ||
+                    !std::ranges::any_of(rim.Edges(),[&](auto e){ return Covers(caps,e.high); })) return false;
+                for (auto row:MapInterior(map,{rim})) for (int x=row.first;x<row.past;++x)
+                    if (!Covers(island.rims,{x,row.y})) return false;
+                return true;
+            });
+        };
+        extend(sea.rims);
+        extend(sea.seaBasins);
     }
     ShapeLandings(map,plan,fixed);
     return true;
 }
 
-void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionValues& wet,
-    std::span<const LandingGroup> groups)
+std::vector<BankApproach> SurveyBankAxes(const HeightField& map,const WaterPlan& plan,
+    const CurveRegionValues& wet,std::span<const Contour> rims,int highways,bool bothDirections)
 {
-    if (plan.approaches.empty() || plan.regions.empty()) return;
-    const BankAction peer(plan,map.symmetry.Enabled() ? map.symmetry.order : 1);
-    const auto axes=std::exchange(plan.approaches,{});
-    std::set<Point> claimed;
-    for (const auto& group : groups) {
-        if (DivideCrossings(map,plan,peer,axes,group,wet,claimed)) continue;
-        for (auto i : group) plan.approaches.push_back(axes[i]);
-    }
-    if (!ExtendLandings(map,plan) && !claimed.empty()) RebuildWaterGuides(map,plan);
-    plan.target=plan.area;
-}
-}
-
-// A prospective seat has three lanes and two deep, dry aprons. It is
-// measured from the directed coast before relief or highways can consume
-// the last crossing. This reserves bridge geometry only. The final span
-// and any walking route are still selected against the actual banks.
-void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankSurvey& trace)
-{
-    if (!settlement.JoinsIslands()) return;
-    const auto wet=DescribeWaterOwners(map,*this);
-    const auto coast=IslandBankValues(map,*this);
+    const auto coast=IslandBankValues(map,plan);
     const auto source=[&](Point p) {
         if (!map.InsideLocalSize(p,0) || wet[map.Index(p)]) return 0;
         return coast[map.Index(p)];
     };
     std::vector<BankApproach> choices;
     const int reach=BankApproach::Apron;
-    for (const auto& rim : shores) for (auto edge : rim.Edges()) {
+    for (const auto& rim : rims) for (auto edge : rim.Edges()) {
         auto a=edge.high;
         const auto step=Direction[edge.outward];
-        const int from=source(a);
-        if (!from || step.x+step.y<0) continue;
+        int from=source(a);
+        if (!from || (!bothDirections && step.x+step.y<0)) continue;
         auto b=a+step;
         if (!map.Contains(b) || !wet[map.Index(b)]) continue;
         while (map.Contains(b) && wet[map.Index(b)]) b=b+step;
         if (!map.Contains(b)) continue;
-        const int to=source(b);
+        int to=source(b);
         if (!to || from==to) continue;
         {
             // A shoulder on one side of a three-lane span can end much
@@ -1049,6 +1059,10 @@ void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankS
                 return false;
             };
             if (!dry(a,Point{}-step,from) || !dry(b,step,to)) continue;
+            if (step.x+step.y<0) {
+                std::swap(a,b);
+                std::swap(from,to);
+            }
             CenterIslandCrossing(map.symmetry,a,b);
             if (source(a)!=from || source(b)!=to) continue;
         }
@@ -1093,6 +1107,55 @@ void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankS
     }
     std::ranges::sort(choices,{},[](const auto& item){return std::tuple{Overrun(item.length,true)+BankApproach::HalfWidth-item.slack,
         -item.slack,item.length,item.a};});
+    return choices;
+}
+
+void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionValues& wet,
+    std::span<const LandingGroup> groups)
+{
+    if (plan.approaches.empty() || plan.regions.empty()) return;
+    const BankAction peer(plan,map.symmetry.Enabled() ? map.symmetry.order : 1);
+    const auto originalRims=plan.regions.front().rims.size();
+    const auto axes=std::exchange(plan.approaches,{});
+    std::set<Point> claimed;
+    for (const auto& group : groups) {
+        if (DivideCrossings(map,plan,peer,axes,group,wet,claimed)) continue;
+        for (auto i : group) plan.approaches.push_back(axes[i]);
+    }
+    // A long crossing can mask the only perpendicular line of sight
+    // between two more banks. Its new relay shores are also real banks.
+    // Continue the forest from those shores, keeping all existing legs.
+    if (!map.symmetry.Enabled() && !claimed.empty()) {
+        Labels links(1);
+        for (const auto& coast : plan.settlement.coasts) links.push_back(coast.link);
+        const std::set<int> components(links.begin()+1,links.end());
+        if (plan.approaches.size()+components.size()<plan.primary.size()) {
+            const auto rims=std::span(plan.regions.front().rims).subspan(originalRims);
+            const auto candidates=SurveyBankAxes(map,plan,DescribeWaterOwners(map,plan),rims,0,true);
+            const CrossingForest branches(links,candidates,plan.approaches);
+            auto occupied=plan.approaches;
+            const auto start=occupied.size();
+            occupied.insert(occupied.end(),branches.sites.begin(),branches.sites.end());
+            for (auto i=start;i<occupied.size();++i) {
+                if (!DivideCrossings(map,plan,peer,occupied,std::span(&i,1),wet,claimed))
+                    plan.approaches.push_back(occupied[i]);
+            }
+        }
+    }
+    if (!ExtendLandings(map,plan) && !claimed.empty()) RebuildWaterGuides(map,plan);
+    plan.target=plan.area;
+}
+}
+
+// A prospective seat has three lanes and two deep, dry aprons. It is
+// measured from the directed coast before relief or highways can consume
+// the last crossing. This reserves bridge geometry only. The final span
+// and any walking route are still selected against the actual banks.
+void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankSurvey& trace)
+{
+    if (!settlement.JoinsIslands()) return;
+    const auto wet=DescribeWaterOwners(map,*this);
+    const auto choices=SurveyBankAxes(map,*this,wet,shores,highways,false);
     if (trace) trace(*this,choices);
     std::vector<LandingGroup> groups;
     if (map.symmetry.Enabled()) {

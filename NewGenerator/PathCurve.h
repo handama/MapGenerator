@@ -276,7 +276,7 @@ public:
         PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules,int density,int wave,std::uint32_t seed,
         const std::filesystem::path& directory);
     bool CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
-        std::span<const PathFixture> fixtures) const;
+        std::span<const PathFixture> fixtures,CurveCut& occupied) const;
     void PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,int density,std::uint32_t seed,
         const std::filesystem::path& directory,RampPlan* plan=nullptr,std::span<const Point> upperRoute={},
         std::span<const Point> crossings={},std::span<const std::pair<Point,Point>> chords={},int districtStride=1);

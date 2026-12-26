@@ -128,7 +128,7 @@ class Action:
             require(i == first, f'{name}: wrong order at {first}')
 
 
-def regions(action, data, label):
+def regions(action, data, label, water=None):
     """Match owners by occupied interior, without relying on contour numbering."""
     areas, ports, kinds = {}, {}, defaultdict(list)
     for i, (closed, level, edges) in data.items():
@@ -156,10 +156,24 @@ def regions(action, data, label):
             if bool(basin) != label.endswith('_shore'):
                 continue
             candidates = kinds.get((level, side), ())
-            if face in action.enclosing:
-                parent = assigned[action.enclosing[face]]
+            outer = action.enclosing.get(face, action.terminals.get(face))
+            if outer is not None:
+                parent = assigned[outer]
                 candidates = [i for i in candidates if areas[i] < areas[parent]]
             matches = [i for i in candidates if p in areas[i]]
+            # A lake inside an island and its outer lake can have the
+            # same level, sign and centre. Identify the water touching
+            # the low side of each rim using this stage's actual cells.
+            if basin and len(matches) > 1 and water:
+                def belongs(i):
+                    wet = Counter()
+                    for x, y, facing in data[i][2]:
+                        dx, dy = DIRECTIONS[facing]
+                        owner = water.get((x+dx, y+dy))
+                        if owner:
+                            wet[owner] += 1
+                    return wet[basin]*2 > sum(wet.values())
+                matches = [i for i in matches if belongs(i)]
             # Resolve repeated signed levels from outside in. Test full
             # containment independently of the planner's point probes.
             if len(matches) > 1:
@@ -416,7 +430,11 @@ def boundary_stages(d, action, report):
             connected = {i for i in logical if i in action.stream_parts}
             shift = n if kind == 'shore' and name != 'paved' else 0
             action.stream_parts = connected | {j-shift for i in connected for j in parts[i]}
-            mapping, cover, error = regions(action, {**curves, **logical}, key)
+            wet = None
+            if kind == 'shore' and len(action.basins) > 1:
+                stage = 'planned' if name == 'source' else name
+                wet = {(int(r['x']), int(r['y'])): int(r['region']) for r in rows(d, stage+'-water')}
+            mapping, cover, error = regions(action, {**curves, **logical}, key, wet)
             action.stream_parts = contact_rings
             report[key] = dict(curves=len(curves), min_overlap=round(cover, 5) if cover is not None else None,
                                max_port_gap=round(error, 3))

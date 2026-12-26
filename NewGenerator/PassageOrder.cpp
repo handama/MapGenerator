@@ -183,6 +183,11 @@ bool PassageOrder::Matches(const PassagePort& from,const PassagePort& to,int tur
     auto owner=from.contour;
     for (int i=0;i<turns && owner<peers_.size();++i) owner=peers_[owner];
     if (owner!=to.contour || owner>=rims_.size()) return false;
+    return MatchesInterval(from,to,turns);
+}
+
+bool PassageOrder::MatchesInterval(const PassagePort& from,const PassagePort& to,int turns) const
+{
     // Identify a gap by the preceding occupied station. After a mirror
     // the same gap is named by its following station. This also handles
     // the unbounded intervals before and after a river mouth.
@@ -261,8 +266,25 @@ bool PassageOrder::Insert(std::span<const Deck> group)
             }
             return at==fixed && period==group.size();
         }
+        // An unanchored closed rim admits both cyclic directions.
+        // Even a pair of decks can have two images when both ends of
+        // each deck sit on one rim. Bind the physical image first so
+        // subsequent contacts see the corresponding interval.
+        std::vector<std::size_t> images(count-fixed);
+        std::iota(images.begin(),images.end(),fixed);
+        if (group.size()>1) {
+            const auto seat=[&](std::size_t at) {
+                const auto& port=ports[at];
+                return rims_[port.contour].Edges().at(port.first).high;
+            };
+            const auto target=action_.Map(seat(i),1);
+            std::ranges::stable_sort(images,{},[&](std::size_t j) {
+                const auto d=seat(j)-target;
+                return d.x*d.x+d.y*d.y;
+            });
+        }
         const auto checkpoint=assigned.size();
-        for (std::size_t j=fixed;j<count;++j) {
+        for (const auto j:images) {
             if (bind(bind,i,j) && self(self)) return true;
             while (assigned.size()>checkpoint) {
                 auto& arc=ports[assigned.back()];

@@ -1,4 +1,6 @@
 #include "ApproachSupports.h"
+#include <bit>
+#include <ranges>
 
 namespace NewGenerator
 {
@@ -221,6 +223,59 @@ struct ApproachSupports::Solver {
         return classes;
     }
 
+    // The signature is the exact intersection left on each neighbour
+    // by any one member of this class. Restricting the class and these
+    // intersections removes all its remaining incident conflicts.
+    bool Condition(Domain& branch,std::size_t i,const Domain& signature,const Domain& mask) const {
+        std::ranges::copy(mask,branch.begin()+ports[i].offset);
+        std::size_t at=0;
+        for (const auto* edge : nodes[i].edges) {
+            const auto& port=ports[edge->peer];
+            Word any=0;
+            for (std::size_t w=0;w<port.Words();++w) {
+                const auto left=signature[at++];
+                branch[port.offset+w]=left;
+                any|=left;
+            }
+            if (!any) return false;
+        }
+        return true;
+    }
+
+    // Find one completion, keeping every row it certifies. A universal
+    // mate stays universal when another port is conditioned. Thus each
+    // descent strictly decreases the number of constrained ports. The
+    // interaction graph built for this block remains valid on subsets.
+    bool Witness(const Domain& rows,const Group& group,Domain& supported) const {
+        auto pivot=ports.size();
+        std::size_t least=0;
+        for (auto i : group) {
+            if (HasUniversalMate(rows,i)) continue;
+            std::size_t count=0;
+            for (auto bits : Mask(rows,i)) count+=std::popcount(bits);
+            if (pivot==ports.size() || count<least ||
+                (count==least && nodes[i].edges.size()>nodes[pivot].edges.size())) {
+                pivot=i;
+                least=count;
+            }
+        }
+        if (pivot==ports.size()) {
+            // Fix any one remaining row. Universal rows at all other
+            // ports extend it to a simultaneous assignment.
+            for (auto i : group) for (std::size_t w=0;w<ports[i].Words();++w) {
+                const auto index=ports[i].offset+w;
+                supported[index]|=rows[index];
+            }
+            return true;
+        }
+        const auto choices=Classes(rows,pivot);
+        for (const auto& [signature,mask] : choices | std::views::reverse) {
+            auto branch=rows;
+            if (Condition(branch,pivot,signature,mask) && Witness(branch,group,supported)) return true;
+        }
+        return false;
+    }
+
     bool Project(Domain& rows,const Group& group) {
         if (!Propagate(rows,group)) return false;
         if (group.size()==2) return true;
@@ -248,34 +303,28 @@ struct ApproachSupports::Solver {
         for (auto i : group) if (!HasUniversalMate(rows,i)) constrained.push_back(i);
         if (constrained.size()<=1) return true;
 
-        // One irreducible cyclic block. Condition a constrained port and
-        // re-decompose after propagation. A fixed class removes every
-        // incident edge, so the remaining cyclic blocks strictly shrink.
-        auto pivot=constrained.front();
-        auto choices=Classes(rows,pivot);
-        for (auto i : constrained) if (i!=pivot) {
-            auto options=Classes(rows,i);
-            if (options.size()<choices.size() || (options.size()==choices.size()
-                && nodes[i].edges.size()>nodes[pivot].edges.size())) {
-                pivot=i;
-                choices=std::move(options);
-            }
-        }
+        // A cyclic block needs the projection onto each individual port.
+        // Seek a witness only for classes still missing from it. Failed
+        // queries exhaust the compatible classes, successful queries
+        // certify rows at several ports without enumerating every tuple.
         auto supported=table.Empty();
-        bool any=false;
-        for (const auto& [signature,mask] : choices) {
-            auto branch=rows;
-            std::ranges::copy(mask,branch.begin()+ports[pivot].offset);
-            if (!Project(branch,group)) continue;
-            any=true;
-            for (auto i : group) for (std::size_t w=0;w<ports[i].Words();++w) {
-                const auto index=ports[i].offset+w;
-                supported[index]|=branch[index];
+        for (auto i : group) {
+            const auto offset=ports[i].offset;
+            if (std::ranges::equal(Mask(supported,i),Mask(rows,i))) continue;
+            for (const auto& [signature,mask] : Classes(rows,i)) {
+                bool found=false;
+                for (std::size_t w=0;w<mask.size();++w) found|=(supported[offset+w]&mask[w])!=0;
+                if (!found) {
+                    auto branch=rows;
+                    found=Condition(branch,i,signature,mask) && Witness(branch,group,supported);
+                }
+                if (found) for (std::size_t w=0;w<mask.size();++w) supported[offset+w]|=mask[w];
             }
+            const auto valid=Mask(supported,i);
+            if (std::ranges::none_of(valid,[](Word bits){return bits!=0;})) return false;
+            std::ranges::copy(valid,rows.begin()+offset);
         }
-        if (any) for (auto i : group)
-            std::ranges::copy(Mask(supported,i),rows.begin()+ports[i].offset);
-        return any;
+        return true;
     }
 
     void Run(Domain& rows) {

@@ -6,80 +6,152 @@ state=match and outcome=match with exit code 0. Corrupting the recorded
 outcome must report a mismatch with exit code 3.
 """
 import argparse
-import pathlib
+import csv
+import os
+from pathlib import Path
 import shutil
-import sys
+import subprocess
+import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'Release/Batch20261224Fix/perf'))
-import pinned_run  # noqa: E402
+ROOT = Path(__file__).resolve().parents[2]
 
-CASES = [
-    (394109585, '5:265,152:275,142'),
-    (434924067, '4:305,158:313,164'),
-    (1262938059, '23:302,235:322,223'),
-]
+# Original 200x200 eight-player runs. Keep all controls here so the
+# regression also works without the ignored batch results or pinned_run.py.
+FIELDS = 'water connectivity veg slopes roads highways surface-density wetness terrain-wave tech'.split()
+CASES = {
+    394109585: ('5:265,152:275,142:65', 'archipelago', (51, 60, 70, 43, 45, 47, 42, 76, 92, 1)),
+    434924067: ('4:301,159:310,159:181', 'team-continent', (59, 68, 11, 59, 80, 31, 29, 81, 40, 1)),
+    1262938059: ('23:291,225:302,235:651', 'inland', (36, 27, 82, 25, 80, 28, 84, 37, 81, 1)),
+    1882589419: ('9:93,233:92,245:148', 'archipelago', (75, 51, 55, 52, 19, 18, 63, 45, 89, 0)),
+    # This intermediate failure used to serialize uninitialized bytes
+    # in CourseStart. The original whole run succeeds after local withdrawal.
+    154328321: ('6:177,212:163,204:367', 'inland', (95, 59, 17, 50, 42, 22, 72, 81, 63, 0)),
+}
 
 
-def label_for(seed, selector):
-    return f'{seed}-{selector.replace(":", "_").replace(",", "-")}'
+def command(args, seed):
+    _, land, settings = CASES[seed]
+    cmd = [args.exe.resolve(), '--ini', args.ini.resolve(), '--tiles', args.tiles.resolve(),
+           '--width', 200, '--height', 200, '--land', land, '--theater', 'temperate',
+           '--user-seed', seed, '--symmetry', '--progress', '--cliffs', 100, '--ore', 50,
+           '--players', 8, '--start-area', 800]
+    for key, value in zip(FIELDS, settings, strict=True):
+        cmd.extend(['--' + key, value])
+    for key, path in [('fa2-root', args.fa2_root), ('game-root', args.game_root)]:
+        if path:
+            cmd.extend(['--' + key, path.resolve()])
+    return list(map(str, cmd))
 
 
-def read_result(frozen):
-    path = frozen / 'replay-result.txt'
-    if not path.exists():
-        return 'no-result'
-    lines = path.read_text(encoding='utf-8').splitlines()
-    return lines[0].split('\t')[1] if lines else 'empty'
+def check_selection(folder, seed, manifest):
+    """A reproducible failed window is only useful when its arc is recovered."""
+    with (folder / 'record/stages/native-selection-diagnostics.tsv').open(encoding='utf-8-sig') as f:
+        windows = list(csv.DictReader(f, delimiter='\t'))
+    for row in windows:
+        allowance = int(row['allowance'])
+        if allowance not in (640, 5000) or not 0 <= int(row['used']) <= allowance:
+            raise AssertionError(f"{seed} wrong window budget at {row['window_serial']}")
+        if int(row['estimates_frozen']) and not (
+                int(row['reverse_settled']) >= allowance and int(row['invalidated_returns']) > 0
+                and int(row['attachment_changes']) > 0):
+            raise AssertionError(f"{seed} estimates stopped early at {row['window_serial']}")
+
+    def port(row, prefix):
+        return row[prefix + '-x'], row[prefix + '-y']
+
+    contour = [row for row in windows if row['contour'] == manifest['contour']]
+    i, = [i for i, row in enumerate(contour) if row['window_serial'] == manifest['serial']]
+    current = contour[i]
+    if (port(current, 'start') != tuple(manifest['entry'].split('\t')) or
+            port(current, 'goal') != tuple(manifest['exit'].split('\t'))):
+        raise AssertionError(f'{seed} selection does not match the recorded ports')
+    if manifest['outcome'] == 'ok' and current['outcome'] == 'connected':
+        return
+    if seed != 154328321 or manifest['outcome'] != 'failed' or current['outcome'] != 'unresolved':
+        raise AssertionError(f'{seed} expected the recorded window to connect')
+    # The failing request was preceded by two short connected spans.
+    # An earlier port becomes the start of the new chain after withdrawal.
+    earlier = {port(row, 'start') for row in contour[:i] if row['outcome'] == 'connected'}
+    earlier.discard(port(current, 'start'))
+    end = None
+    for row in contour[i+1:]:
+        if row['outcome'] != 'connected':
+            continue
+        start = port(row, 'start')
+        if (end is None and start not in earlier) or (end is not None and start != end):
+            break
+        end = port(row, 'goal')
+        if end == port(current, 'goal'):
+            print(f"PASS {seed} earlier port reconnected to {end} at window {row['window_serial']}", flush=True)
+            return
+    raise AssertionError(f'{seed} no recovered chain to the failed window exit')
+
+
+def verify(args, root, seed, negative):
+    selector = CASES[seed][0]
+    folder = root / str(seed)
+    folder.mkdir()
+    frozen = folder / 'frozen'
+
+    def run(name, env, rc):
+        output = folder / name
+        output.mkdir()
+        cmd = command(args, seed) + ['--stages', name + '/stages', '--out', name + '/map.yrm']
+        environ = {k: v for k, v in os.environ.items() if k not in
+                   ('NG_REPLAY_WINDOW', 'NG_FREEZE_WINDOW', 'NG_FREEZE_DIR')}
+        path = output / 'run.log'
+        with path.open('wb') as log:
+            process = subprocess.run(cmd, cwd=folder, env={**environ, **env},
+                                     stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        if process.returncode != rc:
+            raise AssertionError(f'{seed} {name} returned {process.returncode}, expected {rc}. See {path}')
+        return path.read_text(encoding='utf-8', errors='replace')
+
+    text = run('record', {'NG_FREEZE_WINDOW': selector, 'NG_FREEZE_DIR': 'frozen',
+                          'NG_SELECT_DIAG': '1'}, 0)
+    if 'RESULT ok ' not in text or not (folder / 'record/map.yrm').is_file():
+        raise AssertionError(f'{seed} record did not publish the whole map')
+    manifest = dict(line.split('\t', 1) for line in (frozen / 'manifest.txt').read_text().splitlines())
+    fields = [manifest['contour'], manifest['entry'].replace('\t', ','),
+              manifest['exit'].replace('\t', ','), manifest['serial']]
+    if manifest['version'] != '2' or ':'.join(fields) != selector:
+        raise AssertionError(f'{seed} wrong recorded request {fields}')
+    check_selection(folder, seed, manifest)
+    text = run('replay', {'NG_REPLAY_WINDOW': 'frozen'}, 0)
+    if 'REPLAY result=match state=match outcome=match ' not in text:
+        raise AssertionError(f'{seed} replay did not match')
+    print(f'PASS {seed} window={selector} outcome={manifest["outcome"]} published and replayed', flush=True)
+    if negative:
+        # Flip a real flag directly next to the former padding. The v2
+        # result is entirely significant, including these two flags.
+        bad = folder / 'corrupt'
+        shutil.copytree(frozen, bad)
+        expected = bad / 'expected-selection.bin'
+        data = bytearray(expected.read_bytes())
+        size = int.from_bytes(data[1:9], 'little')
+        data[9+size+16+16+16+1] ^= 1  # entry, tail, first run, singleHeading, allOffsets
+        expected.write_bytes(data)
+        text = run('negative', {'NG_REPLAY_WINDOW': 'corrupt'}, 3)
+        if 'REPLAY result=mismatch state=match outcome=mismatch ' not in text:
+            raise AssertionError(f'{seed} did not detect a corrupted outcome')
+        print(f'PASS {seed} corrupted allOffsets rejected', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=pathlib.Path,
-                        default=ROOT / 'Release/Batch20261224Fix/frozen-window-replay')
+    parser.add_argument('--out', type=Path, default=ROOT / 'Release/Batch20261224Fix/frozen-window-replay')
+    parser.add_argument('--exe', type=Path, default=ROOT / 'Release/NewGenerator/Win32/Release/NewGeneratorCli.exe')
+    parser.add_argument('--ini', type=Path, default=ROOT / '相关INI/temperatmd.ini')
+    parser.add_argument('--tiles', type=Path, default=ROOT.parent / 'Release/MapGenerator-master/Tile资源/温和')
+    parser.add_argument('--fa2-root', type=Path, default=ROOT.parent / 'Release')
+    parser.add_argument('--game-root', type=Path)
+    parser.add_argument('--seed', type=int, choices=CASES, action='append')
     args = parser.parse_args()
-    failures = []
-    for seed, selector in CASES:
-        label = label_for(seed, selector)
-        frozen = (args.out / label).resolve()
-        shutil.rmtree(frozen, ignore_errors=True)
-        freeze = pinned_run.run(seed, dest=str(args.out / 'run' / label), timeout=300,
-                                extra_env={'NG_FREEZE_WINDOW': selector, 'NG_FREEZE_DIR': str(frozen)})
-        if not (frozen / 'window-context.bin').exists():
-            failures.append((label, 'freeze', 'no context'))
-            print(f'{label}: freeze failed', flush=True)
-            continue
-        replay = pinned_run.run(seed, dest=str(args.out / 'replay' / label), timeout=300,
-                                extra_env={'NG_REPLAY_WINDOW': str(frozen)})
-        result = read_result(frozen)
-        ok = replay['rc'] == 0 and result == 'match'
-        print(f'{label}: freeze={freeze["wall"]}s replay={replay["wall"]}s rc={replay["rc"]} result={result}',
-              flush=True)
-        if not ok:
-            failures.append((label, 'replay', f'rc={replay["rc"]} result={result}'))
-
-    seed, selector = CASES[0]
-    label = f'{seed}-corrupt'
-    frozen = (args.out / label).resolve()
-    shutil.rmtree(frozen, ignore_errors=True)
-    shutil.copytree(args.out / label_for(seed, selector), frozen)
-    expected = frozen / 'expected-selection.bin'
-    data = bytearray(expected.read_bytes())
-    data[0] ^= 0xFF
-    expected.write_bytes(bytes(data))
-    replay = pinned_run.run(seed, dest=str(args.out / 'replay' / label), timeout=300,
-                            extra_env={'NG_REPLAY_WINDOW': str(frozen)})
-    result = read_result(frozen)
-    ok = replay['rc'] == 3 and result == 'mismatch'
-    print(f'{label}: rc={replay["rc"]} result={result}', flush=True)
-    if not ok:
-        failures.append((label, 'negative-control', f'rc={replay["rc"]} result={result}'))
-
-    if failures:
-        for item in failures:
-            print('FAIL', item)
-        return 1
-    print('frozen window replay OK')
+    args.out.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='windows-', dir=args.out.resolve()))
+    print(root, flush=True)
+    for i, seed in enumerate(dict.fromkeys(args.seed or CASES)):
+        verify(args, root, seed, negative=i == 0)
     return 0
 
 

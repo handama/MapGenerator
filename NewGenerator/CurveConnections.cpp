@@ -1274,7 +1274,15 @@ void ConfirmCurveConnection(const MapDomain& ground,const Contour& contour,const
         const auto port=connection.ports[start];
         if (contour.closed || !count || connection.datum!=contour.low || !ground.Contains(port.cell)
             || Across(port)!=PortAtEdge(start ? contour.Edges().front() : contour.Edges().back(),start))
-            throw std::runtime_error("fixed terminal no longer matches its curve endpoint");
+        {
+            const auto describe=[](CliffPort p) {
+                return "("+std::to_string(p.cell.x)+","+std::to_string(p.cell.y)+") facing "+std::to_string(p.facing);
+            };
+            const auto actual=count ? describe(PortAtEdge(start ? contour.Edges().front() : contour.Edges().back(),start)) : "empty";
+            throw std::runtime_error("fixed terminal no longer matches its curve endpoint on contour "+
+                std::to_string(connection.contour)+(start ? " start" : " end")+", expected "+
+                describe(Across(port))+", found "+actual);
+        }
         return;
     }
     if (connection.datum!=contour.low || first<0 || first>=count || last<first || last-first>=count
@@ -1615,7 +1623,8 @@ public:
         domain_(domain),guides_(guides),measuring_(measuring),pieces_(guides.size()) {}
 
     SpaceConflict Read(std::span<const RimEdge> retained,const CurveArrangement* graph);
-    std::optional<TerminalFit> Measure(const TerminalFit& previous,Point shift,const TerminalFit* best) const;
+    std::optional<TerminalFit> Measure(const TerminalFit& previous,Point shift,const TerminalFit* best,
+        bool requireReachable) const;
 
     void Anchor(std::size_t id,std::vector<RimEdge> edges) {
         for (auto e : edges) {
@@ -1750,11 +1759,20 @@ private:
         if (!graph_ || !arm.slides[0].empty() || !arm.slides[1].empty() || guide.empty()) return result;
         const auto witnesses=graph_->Witnesses(arm.line);
         if (witnesses.empty()) return result;
-        // Only sample the sparse witnesses. Materializing all cells
-        // between the chord and the guide for every seat costs its area.
+        // Rank the terminals against every incident face. With only the
+        // chord witnesses, an unmarked arm falls back to a shortest join
+        // even when its detour would cross an island. During the actual
+        // edit the surrounding arms participate in the exchange. Keep
+        // the displaced faces and explicit landmarks as winding labels.
+        if (measuring_ || (arm.access.ends[0] && arm.access.ends[1])) {
+            result.insert(result.end(),witnesses.begin(),witnesses.end());
+            return result;
+        }
         const auto shortcut=ProjectGuideEnds({},guide.front().Start(),guide.back().End());
         const auto changed=ChangedFacePoints(guide,shortcut,witnesses);
         result.insert(result.end(),changed.begin(),changed.end());
+        for (auto p : witnesses) if (graph_->Landmarks().contains(p) &&
+            std::ranges::find(result,p)==result.end()) result.push_back(p);
         return result;
     }
 
@@ -2122,8 +2140,23 @@ private:
     }
 };
 
-std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Point shift,const TerminalFit* best) const
+std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Point shift,const TerminalFit* best,
+    bool requireReachable) const
 {
+    // Reachability ranks before crossings and displacement. One sealed
+    // arm rules out this projection even if a sibling can take a detour.
+    if (graph_ && (requireReachable || (best && !best->unreachable))) for (const auto& arm : arms_) {
+        if (arm.pending[0] || arm.pending[1] || !arm.slides[0].empty() || !arm.slides[1].empty()) continue;
+        const auto a=arm.Tip(0),b=arm.Tip(1);
+        if (arm.Joined(a,b) || previous.routes.contains({arm.line,*arm.first,*arm.last})) continue;
+        const auto marks=graph_->Witnesses(arm.line);
+        if (marks.size()<2) continue;
+        const auto guide=arm.Project(a,b,graph_);
+        if (SealedFaceSeparation(domain_,guide,marks,[&](RimEdge e) {
+            return (e.End()==b || !fixed_.contains(e.End())) &&
+                SupportsGuideEdge(domain_.fixtures,guides_[arm.line],arm.access,e);
+        })) return {};
+    }
     TerminalFit fit{};
     fit.displaced=shift!=Point{};
     // Translation moves a rigid footprint on both axes at once.
@@ -2556,11 +2589,11 @@ SpaceConflict GuideExchange::Read(std::span<const RimEdge> retained,const CurveA
 
 std::optional<TerminalFit> MeasureTerminals(const MapDomain& domain,std::span<const Contour> guides,
     std::span<const RimEdge> retained,const CurveArrangement& graph,
-    const TerminalFit& previous,Point shift,const TerminalFit* best)
+    const TerminalFit& previous,Point shift,const TerminalFit* best,bool requireReachable)
 {
     GuideExchange exchange(domain,guides,true);
     if (exchange.Read(retained,&graph)) return {};
-    return exchange.Measure(previous,shift,best);
+    return exchange.Measure(previous,shift,best,requireReachable);
 }
 
 SpaceConflict ReconnectTerminals(const MapDomain& domain,std::span<Contour> guides,

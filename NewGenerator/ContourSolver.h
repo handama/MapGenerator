@@ -55,6 +55,10 @@ struct TerrainDraft {
     // Sparse landmarks of the confirmed arrangement. They carry no
     // material, elevation or occupied footprint.
     std::vector<Point> faceWitnesses{};
+    std::vector<WalkWindow> walkWindows{};
+    // Low bridge lanes replace the floor. The bank cannot use a
+    // sideways step across the deck, even at a dry landing.
+    std::array<std::vector<Point>,2> groundDecks{};
     bool OpenGround(std::size_t index) const {
         return !boundaryClearance.empty() && boundaryClearance[index];
     }
@@ -69,8 +73,7 @@ struct TerrainDraft {
         if (!viewCeiling.empty()) {
             const auto [visible,back]=viewCeiling[index];
             const int top=datum+frame.elevation;
-            if ((visible && top>=visible) ||
-                (back && top>=back && MapGenHills::IsCliffBack(frame.terrain))) return true;
+            if ((visible && top>=visible) || (back && top>=back)) return true;
         }
         if (overhead.empty() || !overhead[index]) return false;
         // A face with a low foot can still rise into the occupied deck.
@@ -129,6 +132,7 @@ struct PavingPlan {
     std::vector<BeachStation> beach;
     std::vector<CurveWaveReport> wave;
     std::vector<ShelfTransfer> transfers;
+    std::vector<Point> backAccess;
 };
 
 // Causal owner of a passage cut cell or a lost walk edge. Used by both the
@@ -141,6 +145,11 @@ struct PassageObstruction {
         std::size_t contour;
         Point origin;
         Point frameCell;
+        int sampledHeight=MapDomain::Outside;
+        bool Matches(const CliffFrame& frame,int datum) const {
+            return sampledHeight==MapDomain::Outside ? LocalWalkGraph::FrameLevel(frame,datum)==MapDomain::Outside
+                : datum+frame.elevation==sampledHeight;
+        }
         bool operator==(const PavedOwner&) const = default;
     };
     std::vector<PavedOwner> pavedOwners;
@@ -176,7 +185,7 @@ std::vector<PassageObstruction> ResolvePassageObstructions(
     std::span<const BoundaryPlacement> candidatePieces,
     std::span<const BoundaryPlacement> pavedPieces,
     const std::vector<bool>& fixedKeyFrames,
-    const WalkPassageEvidence& evidence);
+    const WalkPassageEvidence& evidence,std::span<const std::size_t> liveOwners={});
 
 struct PassagePieceContact {
     std::size_t piece;
@@ -234,6 +243,7 @@ private:
         std::vector<WaterBridgePlacement> bridges;
         std::vector<CurveWaveReport> wave;
         std::vector<ShelfTransfer> transfers;
+        std::vector<Point> backAccess;
     };
 
     static TerrainDraft StageKeyTerrain(const MapDomain& ground,const std::vector<PlannedRamp>& ramps,

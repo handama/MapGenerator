@@ -22,17 +22,6 @@
 
 namespace NewGenerator
 {
-bool ContinuousGuide(const std::vector<RimEdge>& edges,bool closed)
-{
-    if (edges.empty()) return false;
-    std::set<Point> vertices;
-    for (std::size_t i=0; i<edges.size(); ++i) {
-        if (!vertices.insert(edges[i].Start()).second) return false;
-        if (i>0 && edges[i-1].End()!=edges[i].Start()) return false;
-    }
-    return closed ? edges.back().End()==edges.front().Start() : !vertices.contains(edges.back().End());
-}
-
 namespace
 {
 RimEdge FromCorner(Point corner,int direction)
@@ -827,7 +816,8 @@ CurveSimplicity MeasureCurveSimplicity(const Contour& contour)
 }
 
 static std::vector<MapGenMacroTerrain::Reach> ScanGuide(const Contour& contour,bool wholeGuide,
-    MapGenMacroTerrain::ReachStarts starts,MapGenMacroTerrain::RejectedWindows* history)
+    MapGenMacroTerrain::ReachStarts starts,MapGenMacroTerrain::RejectedWindows* history,
+    MapGenMacroTerrain::ReachCount* tally=nullptr)
 {
     std::vector<MapGenMacroTerrain::Point> path;
     path.reserve(contour.Edges().size()+1);
@@ -839,7 +829,7 @@ static std::vector<MapGenMacroTerrain::Reach> ScanGuide(const Contour& contour,b
         const auto at=contour.Edges().back().End();
         path.emplace_back(at.x,at.y);
     }
-    return MapGenMacroTerrain::Scan(path,contour.closed,0,false,wholeGuide,starts,history);
+    return MapGenMacroTerrain::Scan(path,contour.closed,0,false,wholeGuide,starts,history,tally);
 }
 
 std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide,
@@ -1801,16 +1791,37 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
     // realign both and must track every true reach sharing the edit.
     const bool adaptable=wholeGuide || !styleWindow;
     int edited=0;
-    const auto excess=[](const Contour& curve,std::span<const MapGenMacroTerrain::Reach> reaches) {
+    // A local splice leaves most disjoint fits untouched. Compare the
+    // actual directed edges, since a changed join can shift both indices
+    // and the smoothing window. Only the reference fits are retained.
+    std::map<RimEdge,std::pair<std::vector<RimEdge>,double>> reference;
+    const auto excess=[&](const Contour& curve,std::span<const MapGenMacroTerrain::Reach> reaches,
+        std::optional<double> cutoff={}) {
         double total=0;
+        const auto& course=curve.Edges();
+        std::vector<RimEdge> wrapped;
         for (const auto& reach : reaches) {
+            const double extra=reach.length-MapGenMacroTerrain::MaximumSimpleReach;
+            // Each reported fit is longer than the threshold. An exact
+            // lower bound suffices when this proposal cannot improve it.
+            if (cutoff && total+(1+extra)>=*cutoff) return *cutoff;
             // The measured endpoints can shift into adjoining turns.
             // Use the existing window measure on the offending arc so a
             // partial edit can improve it before the entire reach breaks.
-            std::vector<RimEdge> arc;
-            for (auto i=reach.first; i<reach.last; ++i)
-                arc.push_back(curve.Edges()[i%curve.Edges().size()]);
-            total+=1+(reach.length-MapGenMacroTerrain::MaximumSimpleReach)*(1+SimplicityPenalty(arc));
+            const auto n=reach.last-reach.first;
+            std::span<const RimEdge> arc;
+            if (reach.last<=course.size()) arc=std::span(course).subspan(reach.first,n);
+            else {
+                wrapped.clear();
+                wrapped.reserve(n);
+                for (auto i=reach.first;i<reach.last;++i) wrapped.push_back(course[i%course.size()]);
+                arc=wrapped;
+            }
+            const auto found=reference.find(arc.front());
+            const double penalty=found!=reference.end() && std::ranges::equal(arc,found->second.first)
+                ? found->second.second : SimplicityPenalty(arc);
+            if (!cutoff) reference.emplace(arc.front(),std::pair{std::vector<RimEdge>(arc.begin(),arc.end()),penalty});
+            total+=1+extra*(1+penalty);
         }
         return total;
     };
@@ -1840,6 +1851,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             focused.push_back(w);
         }
         const auto& reaches=focused.empty() ? measured : focused;
+        reference.clear();
         const double before=excess(contour_,measured);
         bool changed=false;
         for (const auto& reach : reaches) {
@@ -1875,7 +1887,14 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             // the only splice that reduces actual failures. Keep it behind
             // all feasible progress, preferring the original joins within
             // that group. No proposal is applied more than once.
-            struct Splice { int begin,finish; std::vector<RimEdge> replacement; };
+            // Without a planning margin the all-starts measurement can
+            // also supply the disjoint report for this exact splice.
+            const bool sharedFit=adaptable && !wholeGuide;
+            struct Splice {
+                int begin,finish;
+                std::vector<RimEdge> replacement;
+                std::vector<MapGenMacroTerrain::Reach> fits{};
+            };
             std::vector<Splice> repairs,settling;
             std::set<std::tuple<int,int,bool,std::vector<RimEdge>>> examined;
             const auto project=[&](const Splice& edit) {
@@ -1885,8 +1904,10 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 next.insert(next.begin()+edit.begin,edit.replacement.begin(),edit.replacement.end());
                 return local;
             };
-            const auto improvesFit=[&](const Contour& c) {
-                return excess(c,guideFits(c))<before-.05;
+            const auto improvesFit=[&](const Contour& c,const Splice& edit) {
+                const auto limit=before-.05;
+                if (sharedFit) return excess(c,edit.fits,limit)<limit;
+                return excess(c,guideFits(c),limit)<limit;
             };
             const auto commit=[&](const Splice& edit) {
                 const auto old=std::span<const RimEdge>(edges).subspan(edit.begin,edit.finish-edit.begin);
@@ -1961,7 +1982,14 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 Splice edit{begin,finish,std::move(replacement)};
                 const auto local=project(edit);
                 if (!ContinuousGuide(local.Edges(),contour_.closed)) return false;
-                const auto remaining=violations(local).size();
+                // With no actual violations, neither an original join nor
+                // a repaired one can advance without a better padded fit.
+                // Test that first, before counting every unpadded start.
+                const bool planningOnly=wholeGuide && outstanding==0;
+                if (planningOnly && !improvesFit(local,edit)) return false;
+                MapGenMacroTerrain::ReachCount tally{outstanding,0,sharedFit};
+                if (adaptable) edit.fits=ScanGuide(local,false,MapGenMacroTerrain::ReachStarts::All,&actual,&tally);
+                const auto remaining=tally.found;
                 if (remaining>outstanding) return false;
                 if (active && remaining==outstanding) {
                     // No need to measure the padded fit unless this
@@ -1971,9 +1999,9 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 }
                 const bool direct=begin==originalBegin && finish==originalFinish;
                 if (direct) {
-                    if (improvesFit(local)) return commit(edit);
+                    if (planningOnly || improvesFit(local,edit)) return commit(edit);
                     if (remaining==outstanding) return false;
-                } else if (remaining==outstanding && !improvesFit(local)) return false;
+                } else if (remaining==outstanding && !planningOnly && !improvesFit(local,edit)) return false;
                 repairs.push_back(std::move(edit));
                 return false;
             };
@@ -2064,7 +2092,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
             }
             if (!changed) changed=std::ranges::any_of(repairs,commit);
             if (!changed) changed=std::ranges::any_of(settling,[&](const Splice& edit) {
-                return improvesFit(project(edit)) && commit(edit);
+                return improvesFit(project(edit),edit) && commit(edit);
             });
             if (changed) break;
             if (seam) {
@@ -3589,40 +3617,215 @@ void MakeContourRoom(HeightField& ground,std::span<Contour> contours,std::span<c
     follow(layers | std::views::reverse,BoundaryProfile::LeftLayer);
 }
 
-void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std::vector<bool>& protectedCells,
-    CurveRegionValues& wet,WalkConnectivity* walking,CurveCrossings crossings)
+static bool NearOpenMouth(const Contour& line,Point at,int apron=0)
+{
+    if (line.closed) return false;
+    const auto near=[&](Point origin,Point next) {
+        const auto d=at-origin,along=next-origin;
+        // The outer row supports the forward approach. Extending that
+        // clearance behind a socket can obstruct the neighbouring arm.
+        const int extra=d.x*along.x+d.y*along.y>0 ? apron : 0;
+        return std::max(std::abs(d.x),std::abs(d.y))<=CliffPortApproach+extra;
+    };
+    const auto& edges=line.Edges();
+    return near(edges.front().Start(),edges.front().End()) || near(edges.back().End(),edges.back().Start());
+}
+
+// A returning arm can approach a different station diagonally. Estimate
+// its available apron from the two directed faces and the rear projection
+// of a rise. Only ordinary local arcs may move. The actual walk graph and
+// fixed sockets still arbitrate each proposed exchange.
+static void SpaceExposedTurns(HeightField& ground,std::span<Contour> contours,
+    const std::vector<bool>& protectedCells,const std::vector<bool>& fixedCells,CurveRegionValues& wet,
+    WalkConnectivity& walking,CurveCrossings crossings)
+{
+    constexpr int left=BoundaryProfile::LeftLayer,right=BoundaryProfile::RightLayer;
+    struct Station { std::size_t id,edge; int side; };
+    std::map<Point,std::vector<Station>> banks;
+    for (std::size_t id=0;id<contours.size();++id) {
+        const auto& edges=contours[id].Edges();
+        for (std::size_t k=0;k<edges.size();++k) {
+            banks[edges[k].high].push_back({id,k,right});
+            banks[edges[k].Low()].push_back({id,k,left});
+        }
+    }
+    std::map<std::tuple<std::size_t,int,int>,std::set<Point>> requests;
+    std::set<std::pair<std::size_t,Point>> supported;
+    for (std::size_t id=0;id<contours.size();++id) {
+        const auto& source=contours[id];
+        const auto& profile=ProfileFor(source);
+        const auto floor=profile.SurfaceForSide(source,left);
+        const auto top=profile.SurfaceForSide(source,right);
+        const auto& edges=source.Edges();
+        for (std::size_t k=0;k<edges.size();++k) {
+            const auto e=edges[k];
+            const auto out=Direction[e.outward];
+            const auto nearby=[&](const Station& t) {
+                if (t.id!=id) return false;
+                auto gap=std::max(k,t.edge)-std::min(k,t.edge);
+                if (source.closed) gap=std::min(gap,edges.size()-gap);
+                return gap<=4*CliffPortApproach;
+            };
+            if (!floor.waterOwner && top.level-floor.level>=CliffOcclusionRise &&
+                out.x*BackProbe.x+out.y*BackProbe.y<0) {
+                const auto back=e.Low()-BackProbe;
+                VisitClearanceVicinity(ground,back,[&](Point p) {
+                    const auto it=banks.find(p);
+                    if (it==banks.end()) return;
+                    const bool close=std::abs(p.x-back.x)+std::abs(p.y-back.y)<=2*FlatApronReach;
+                    for (const auto& t:it->second) {
+                        if (nearby(t)) continue;
+                        const auto& peer=contours[t.id];
+                        if (ProfileFor(peer).SurfaceForSide(peer,t.side)!=floor) continue;
+                        const auto target=peer.Edges()[t.edge];
+                        const auto d=Direction[target.outward];
+                        if (t.side==right) {
+                            if (!close) continue;
+                            requests[{t.id,right,CliffPortApproach}].insert(back);
+                        } else if (d.x*out.x+d.y*out.y<=0 &&
+                            d.x*(e.high.x-p.x)+d.y*(e.high.y-p.y)>0) {
+                            requests[{t.id,left,FlatApronReach}].insert(target.high);
+                            // An oblique return can request clearance on
+                            // the other side of a narrow crest. Check the
+                            // opposite, high-side face before recessing it.
+                            const auto& touching=banks.at(target.high);
+                            const bool corner=std::ranges::any_of(touching,[&](const Station& s){
+                                return s.id==t.id && s.side==right && s.edge!=t.edge;
+                            });
+                            const bool oblique=back.x!=p.x && back.y!=p.y;
+                            bool pinches=false;
+                            auto behind=target.high;
+                            if (corner && oblique && !close) for (int step=1;step<=FlatApronReach+CliffPortApproach;++step) {
+                                behind=behind-d;
+                                const auto across=banks.find(behind);
+                                if (across==banks.end()) continue;
+                                pinches=std::ranges::any_of(across->second,[&](const Station& s){
+                                    return s.id==t.id && s.side==right &&
+                                        peer.Edges()[s.edge].outward==(target.outward^2);
+                                });
+                                if (pinches) break;
+                            }
+                            if (!pinches) supported.emplace(t.id,target.high);
+                        }
+                    }
+                },CliffPortApproach);
+            }
+            if (top.waterOwner) continue;
+            // A returning upper shelf can narrow to a single cell at
+            // a diagonal step. Check the whole inner half of the unit
+            // diamond, including coincident and staggered stations.
+            const Point tangent{-out.y,out.x};
+            for (auto p : {e.high-out,e.high,e.high+tangent,e.high-tangent}) {
+                const auto it=banks.find(p);
+                if (it==banks.end()) continue;
+                for (const auto& t:it->second) {
+                    if (t.side!=right || nearby(t)) continue;
+                    const auto& peer=contours[t.id];
+                    if (peer.Edges()[t.edge].outward!=(e.outward^2) ||
+                        ProfileFor(peer).SurfaceForSide(peer,right)!=top) continue;
+                    requests[{id,right,FlatApronReach}].insert(e.Low());
+                }
+            }
+        }
+    }
+    // A ramp's approach keeps other arcs out. On its own returning
+    // arm the upper socket room can accept more of the shelf. Never
+    // release an actual frame, landing, seam or shared reservation.
+    std::map<Point,std::size_t> lips;
+    for (const auto& [key,space] : ground.fixtures.Items()) if (key.kind==FixtureId::Ramp) {
+        const auto port=space.ports.find({CurveId::Boundary,0});
+        if (port==space.ports.end()) continue;
+        for (auto p : space.apron) {
+            if (!ground.Contains(p) || fixedCells[ground.Index(p)]) continue;
+            auto [it,fresh]=lips.emplace(p,port->second.curve.index);
+            if (!fresh || space.body.contains(p) || space.faces.contains(p) || space.landings.contains(p) ||
+                !space.room.upper.contains(p)) it->second=contours.size();
+        }
+    }
+    for (const auto& [key,contacts]:requests) {
+        const auto [id,side,reach]=key;
+        auto& mover=contours[id];
+        const auto displaced=ProfileFor(mover).SurfaceForSide(mover,side^1);
+        std::set<Point> requested;
+        for (const auto at:contacts) {
+            // Carry the full approach around a continuous facing bank.
+            // An isolated diagonal at the outer edge of that approach
+            // has no overlapping apron. Recessing that tip can pinch
+            // the playable shelf on its other side.
+            if (side==left && !supported.contains({id,at}) &&
+                std::ranges::none_of(Direction,[&](Point d){return contacts.contains(at+d);})) continue;
+            VisitClearanceVicinity(ground,at,[&](Point p) {
+                // Keep the outer apron too. A displaced return can otherwise
+                // take the last row of the fan from the opposite direction.
+                if (!NearOpenMouth(mover,p,FlatApronReach) &&
+                    displaced==BoundarySurfaceCell{ground.Level(p),wet.empty() ? 0 : wet[ground.Index(p)]})
+                    requested.insert(p);
+            },reach);
+        }
+        std::vector<bool> local;
+        if (side==right && !requested.empty()) for (auto p : requested) {
+            if (const auto it=lips.find(p); it!=lips.end() && it->second==id) {
+                if (local.empty()) local=protectedCells;
+                local[ground.Index(p)]=false;
+            }
+        }
+        while (!requested.empty()) {
+            const auto patch=TakeFootprintComponent(requested);
+            ContourSweep exact;
+            ContourEditor(ground,mover,local.empty() ? protectedCells : local,&wet,&walking,crossings)
+                .MakeRoom({patch,side},CliffPortApproach,&exact);
+        }
+    }
+}
+
+void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std::vector<bool>& fixedCells,
+    CurveRegionValues& wet,std::span<const CurveWave> styles,WalkConnectivity* walking,CurveCrossings crossings)
 {
     constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
+    auto protectedCells=fixedCells;
+    ground.ProtectFootprints(FixtureId::Ramp,protectedCells);
     struct Contact { RimEdge before,after; };
     using Corridor=std::tuple<std::size_t,std::size_t,int,int,int,int,int,int>;
-    std::map<RimEdge,std::size_t> faces;
+    struct Face { std::size_t owner; int station; };
+    std::map<RimEdge,Face> faces;
     std::map<Corridor,std::vector<Contact>> corridors;
     for (std::size_t id=0; id<contours.size(); ++id) {
-        for (const auto& edge : contours[id].Edges()) faces.emplace(edge,id);
+        const auto& edges=contours[id].Edges();
+        for (int k=0;k<int(edges.size());++k) faces.emplace(edges[k],Face{id,k});
     }
     // A free strip must not be widened through the approach of
     // another arm. Keep the socket fan of a nearby open end intact.
-    const auto nearMouth=[](const Contour& line,Point at) {
-        if (line.closed) return false;
-        for (auto p : {line.Edges().front().Start(),line.Edges().back().End()})
-            if (std::max(std::abs(at.x-p.x),std::abs(at.y-p.y))<=CliffPortApproach) return true;
-        return false;
-    };
-    for (const auto& [edge,owner] : faces) {
+    const auto nearMouth=[](const Contour& line,Point p){return NearOpenMouth(line,p);};
+    for (const auto& [edge,face] : faces) {
+        const auto owner=face.owner;
         const auto normal=Direction[edge.outward];
         const auto& first=contours[owner];
         const auto& firstProfile=ProfileFor(first);
         const int line=edge.high.x*normal.x+edge.high.y*normal.y;
         const auto addContact=[&](RimEdge peer,int side,int otherSide,int kind=0,int probe=0) {
             const auto target=faces.find(peer);
-            if (target==faces.end() || (target->second==owner && side!=right && kind!=2)) return;
-            if (side==otherSide && std::pair{target->second,peer}<std::pair{owner,edge}) return;
-            const auto& second=contours[target->second];
+            if (target==faces.end()) return;
+            const auto [other,station]=target->second;
+            if (other==owner && side!=right && kind!=2) return;
+            if (side==otherSide && std::pair{other,peer}<std::pair{owner,edge}) return;
+            if (other==owner && kind==2) {
+                // Both faces of a local bend can fit in a single wave
+                // together with its native approach. Widening it as an
+                // independent channel would erase the bend. Distant
+                // return arms still need room for both banks.
+                int apart=std::abs(face.station-station);
+                if (first.closed) apart=std::min(apart,int(first.Edges().size())-apart);
+                const int reach=probe-1+CliffPortApproach;
+                const auto& style=styles[owner];
+                const int allowance=firstProfile.curve.StyleOffset(std::min(style.At(edge.high),style.At(peer.high)));
+                if (apart<=2*reach && allowance>=std::max(reach,2*CliffPortApproach)) return;
+            }
+            const auto& second=contours[other];
             const auto& secondProfile=ProfileFor(second);
             // The shared strip belongs to the same surface even
             // when the two boundaries describe different transitions.
             if (firstProfile.SurfaceForSide(first,side)!=secondProfile.SurfaceForSide(second,otherSide)) return;
-            corridors[{owner,target->second,edge.outward,line,side,otherSide,kind,probe}].push_back({edge,peer});
+            corridors[{owner,other,edge.outward,line,side,otherSide,kind,probe}].push_back({edge,peer});
         };
         // Two opposite sockets sharing their own station cannot both
         // be occupied, even on the returning arm of a single curve.
@@ -3784,6 +3987,7 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
             }
         }
     }
+    if (walking) SpaceExposedTurns(ground,contours,protectedCells,fixedCells,wet,*walking,crossings);
 }
 
 

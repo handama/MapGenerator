@@ -606,6 +606,16 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
         std::vector<CurveGap> gaps;
         for (std::size_t i=1; i<steps.size(); ++i) {
             auto& gap=gaps.emplace_back();
+            const auto& prior=steps[i-1];
+            const auto& next=steps[i];
+            // When the grade and the abutment share their only flat
+            // row, every hut site on it can sever the dry bank. Ask the
+            // ordered projection for one more row on the upper landing.
+            // It grants only space supported by a complete placement.
+            if (next.before.form==PathRun::Land &&
+                ((next.after.form==PathRun::HighBridge && prior.before.level<prior.after.level) ||
+                 (prior.before.form==PathRun::HighBridge && next.after.level<next.before.level)))
+                gap.requested=1;
             if (steps[i].before.form==PathRun::LowBridge) {
                 const int width=ProfileFor(BoundaryFamily::Shore).ContactWidth();
                 const int rows=steps[i-1].Width()+steps[i].Width()-1;

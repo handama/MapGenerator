@@ -6,6 +6,7 @@
 #include "ContourEdit.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -14,6 +15,7 @@
 #include <numeric>
 #include <map>
 #include <random>
+#include <ranges>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
@@ -67,9 +69,22 @@ int CurveRegionValues::operator[](std::size_t index) const
 {
     if (empty()) return background_;
     const int x=static_cast<int>(index%extent_),y=static_cast<int>(index/extent_);
-    const auto crosses=[&](const auto& line) {return (std::ranges::upper_bound(line,x)-line.begin())%2;};
+    const auto crosses=[x](const std::vector<int>& line) {
+        // Rings and swept arcs both contribute sorted pairs. Most
+        // rows have a single interval or lie wholly beside the query.
+        if (x<line.front() || x>=line.back()) return false;
+        if (line.size()==2) return true;
+        if (line.size()==4) return x<line[1] || x>=line[2];
+        return (std::ranges::upper_bound(line,x)-line.begin())%2!=0;
+    };
     int value=background_;
-    for (const auto& region : (*rows_)[y]) if (crosses(region.x)) value=region.value;
+    // Later sources mask earlier ones. Edits, in contrast, compose in
+    // their original order because a swap depends on the current side.
+    for (const auto& region : (*rows_)[y] | std::views::reverse) if (crosses(region.x)) {
+        value=region.value;
+        break;
+    }
+    if (arcs_.empty()) return value;
     if (auto row=arcs_.find(y); row!=arcs_.end()) for (const auto& arm : row->second)
         if (crosses(arm.x)) value=value==arm.left ? arm.right : arm.left;
     return value;
@@ -237,7 +252,40 @@ void VaryDiagonalRuns(std::span<RegionSpan> rows,std::uint32_t seed,const std::f
 
 namespace
 {
-using EdgeKey = std::tuple<int,Point,int>;
+// Assign a dense id on the first visit to each corner. The caller
+// supplies a bound on the number of ends. No erasure or rehashing is
+// needed while a single proposed guide is being checked or assembled.
+class RimCorners {
+    struct Entry { Point at{}; std::size_t id=0; };
+    std::vector<Entry> entries;
+    std::size_t count=0;
+public:
+    explicit RimCorners(std::size_t capacity)
+        : entries(std::bit_ceil(capacity+capacity/2+1)) {}
+    std::size_t Index(Point p) {
+        const auto mask=entries.size()-1;
+        auto i=CoordinateHash(p.x,p.y,0)&mask;
+        while (entries[i].id && entries[i].at!=p) i=(i+1)&mask;
+        if (!entries[i].id) entries[i]={p,++count};
+        return entries[i].id-1;
+    }
+};
+}
+
+bool ContinuousGuide(const std::vector<RimEdge>& edges,bool closed)
+{
+    if (edges.empty() || closed!=(edges.back().End()==edges.front().Start())) return false;
+    RimCorners corners(edges.size()+1);
+    for (std::size_t i=0;i<edges.size();++i) {
+        const auto at=edges[i].Start();
+        if (i && edges[i-1].End()!=at) return false;
+        if (corners.Index(at)!=i) return false;
+    }
+    return closed || corners.Index(edges.back().End())==edges.size();
+}
+
+namespace
+{
 class AmbiguousRim : public std::runtime_error {
 public:
     AmbiguousRim() : std::runtime_error("ambiguous cliff contour") {}
@@ -249,56 +297,70 @@ auto TraceOrder(const RimEdge& edge)
     return std::tuple{low.y,low.x,edge.outward^2};
 }
 
-std::vector<Contour> OrderEdges(const std::vector<RimEdge>& edges,const std::vector<int>& datums)
+std::vector<Contour> OrderEdges(const std::vector<RimEdge>& edges)
 {
-    std::map<EdgeKey,std::size_t> index;
-    for (std::size_t i=0; i<edges.size(); ++i)
-        index.emplace(EdgeKey{datums[i],edges[i].Start(),edges[i].outward},i);
     const std::size_t stop=edges.size();
-    std::vector<std::size_t> successors(stop,stop);
+    // One region at a time, before assigning the rim its map datum.
+    // Preserve the first occurrence of a directed edge and the input
+    // order of all traces, including arcs sharing a diagonal contact.
+    struct Vertex {
+        std::array<std::size_t,4> outgoing{};
+        std::size_t station=0;
+    };
+    RimCorners corners(2*stop);
+    std::vector<Vertex> vertices;
+    vertices.reserve(stop+1);
+    const auto corner=[&](Point at) {
+        const auto id=corners.Index(at);
+        if (id==vertices.size()) vertices.emplace_back();
+        return id;
+    };
+    for (std::size_t i=0;i<stop;++i) {
+        auto& next=vertices[corner(edges[i].Start())].outgoing[edges[i].outward];
+        if (!next) next=i+1;
+    }
+    std::vector<std::size_t> successors(stop,stop),ends(stop);
     std::vector<bool> preceded(stop), used(stop);
-    for (std::size_t i=0; i<stop; ++i) {
+    for (std::size_t i=0;i<stop;++i) {
+        ends[i]=corner(edges[i].End());
+        const auto& outgoing=vertices[ends[i]].outgoing;
         // A right turn keeps diagonally touching regions on separate rings.
-        for (const int turn : {1,0,3}) {
-            const auto next=index.find({datums[i],edges[i].End(),(edges[i].outward+turn)%4});
-            if (next==index.end()) continue;
-            if (preceded[next->second]) throw AmbiguousRim();
-            successors[i]=next->second;
-            preceded[next->second]=true;
+        for (int turn : {1,0,3}) {
+            const auto next=outgoing[(edges[i].outward+turn)%4];
+            if (!next) continue;
+            if (preceded[next-1]) throw AmbiguousRim();
+            successors[i]=next-1;
+            preceded[next-1]=true;
             break;
         }
     }
     std::vector<Contour> result;
     const auto trace = [&](std::size_t first) {
         std::vector<RimEdge> path;
-        std::map<Point,std::size_t> stations{{edges[first].Start(),0}};
-        std::size_t edge=first;
-        while (edge!=stop && !used[edge]) {
-            used[edge]=true;
-            path.push_back(edges[edge]);
-            const auto [join,added]=stations.try_emplace(edges[edge].End(),path.size());
-            if (!added) {
-                // A lobe may touch another lobe or an open rim at one
-                // corner. Extract the closed interval at that vertex.
-                const auto start=join->second;
-                if (!start) {
-                    result.emplace_back(datums[first],true,std::move(path));
-                    path.clear();
-                    stations.clear();
-                    stations.emplace(edges[edge].End(),0);
-                } else {
-                    const auto from=path.begin()+start;
-                    result.push_back({datums[first],true,{from,path.end()}});
-                    for (auto part=from+1; part!=path.end(); ++part) stations.erase(part->Start());
-                    path.erase(from,path.end());
-                }
+        vertices[corners.Index(edges[first].Start())].station=0;
+        for (auto i=first;i!=stop && !used[i];i=successors[i]) {
+            used[i]=true;
+            path.push_back(edges[i]);
+            auto& start=vertices[ends[i]].station;
+            // A station in a removed lobe or an earlier trace is stale
+            // unless that precise corner is still on the current path.
+            if (start>=path.size() || path[start].Start()!=edges[i].End()) {
+                start=path.size();
+                continue;
             }
-            edge=successors[edge];
+            if (!start) {
+                result.emplace_back(0,true,std::move(path));
+                path.clear();
+            } else {
+                const auto from=path.begin()+start;
+                result.push_back({0,true,{from,path.end()}});
+                path.erase(from,path.end());
+            }
         }
-        if (!path.empty()) result.emplace_back(datums[first],false,std::move(path));
+        if (!path.empty()) result.emplace_back(0,false,std::move(path));
     };
-    for (std::size_t i=0; i<stop; ++i) if (!preceded[i] && !used[i]) trace(i);
-    for (std::size_t i=0; i<stop; ++i) if (!used[i]) trace(i);
+    for (std::size_t i=0;i<stop;++i) if (!preceded[i] && !used[i]) trace(i);
+    for (std::size_t i=0;i<stop;++i) if (!used[i]) trace(i);
     return result;
 }
 
@@ -452,10 +514,19 @@ public:
         const Point origin{bounds_.left,bounds_.top};
         const auto quota=stats.target;
         const bool water=stats.water;
+        constexpr int fullReach=2*ShoreClearance+MinimumPlateauSection+CliffPortApproach;
+        const bool compact=water && quota<action.order*fullReach*fullReach;
+        // An oblique lake can split the playable perimeter in just one
+        // sector. Intersect the whole bank apron with LocalSize before
+        // ranking continuous arms. For separate compact pools the focus
+        // survey below already checks the playable core of every image.
+        const bool interiorBanks=water && !parent && !compact &&
+            !(action.Exact() && (action.order==2 || map.Width()==map.Height()));
         auto room=parent ? Interior(SamplesInside(*parent),MinimumPlateauSection,seed,false) : Mask(count_,1);
         for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
             const Point p{x,y};
-            if (room[Index(p)] && !eligible(p+origin)) room[Index(p)]=0;
+            if (room[Index(p)] && (!eligible(p+origin) ||
+                (interiorBanks && !map.FitsInteriorShelf(p+origin,0,0,ShoreClearance)))) room[Index(p)]=0;
         }
         // Give the entire outer strip one noise coordinate along each
         // inward normal. A ridge either crosses the boundary or stays
@@ -567,8 +638,7 @@ public:
         // A small allowance spread over all stroke peaks can leave no
         // complete cross section. Concentrate it on the strongest orbit
         // with room for the equivalent disks and both shore aprons.
-        constexpr int bankSpan=2*ShoreClearance+MinimumPlateauSection;
-        if (water && quota<action.order*bankSpan*bankSpan) {
+        if (compact) {
             const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*action.order))));
             Point focus{};
             // A channel can carry the quota longitudinally. Rank by
@@ -1494,7 +1564,7 @@ private:
             if (!Has(mask,{x-1,y})) for (int q=top; q<bottom; ++q) append({left,q},3);
         }
         std::ranges::sort(edges,{},TraceOrder);
-        return OrderEdges(edges,std::vector<int>(edges.size(),0));
+        return OrderEdges(edges);
     }
 
 private:
@@ -2461,6 +2531,10 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
                 if (TwiceDirectedArea(rim.Edges())<0 && Covers(std::span(&rim,1),action.center))
                     inward.push_back(rim);
             contacts.coast(bands,shoreContact,[&](Point p) {
+                if (!divides.empty()) for (std::size_t k=0;k<divides.front().size();++k) {
+                    const auto cap=strokes[k].path.back();
+                    if (std::hypot(p.x-cap.x,p.y-cap.y)<=cap.r+2*MinimumPlateauSection) return false;
+                }
                 return map.FitsInteriorShelf(p,0,4) && !homes.Contains(p) && !occupied.Contains(p) &&
                     PassageDistance(p,false)>0.;
             },[&](Point p){
@@ -2593,6 +2667,7 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
             regions.push_back({*parent,4,std::move(band.rims)});
         }
         const int offset=int(next.size()-bands.size());
+        std::map<int,const Contour*> inhabitedBanks;
         for (int i=0;i<int(bands.size());++i) {
             for (const auto& rim:regions[next[i+offset]].rims) if (TwiceDirectedArea(rim.Edges())<0) {
                 const auto at=RoomCentre(MapInterior(map,{rim}),action.fronts[first+i].inside,1);
@@ -2628,7 +2703,33 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
                 if (through) action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,period,
                     false,0,period,-1,first+i});
                 else action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,1,false,0,1,first+i});
+                if (inhabited) inhabitedBanks.emplace(int(action.fronts.size())-1,&rim);
             }
+        }
+        // One shelf may surround a separate hollow for each home. Its
+        // outside bank maps to itself, but the inhabited inside banks
+        // travel with their homes. Publish only whole, unambiguous
+        // orbits of the projected interior witnesses on the same tier.
+        std::map<int,int> image;
+        for (const auto& [id,rim] : inhabitedBanks) {
+            const auto& face=action.fronts[id];
+            const int period=action.AccessOrder(id);
+            const auto p=action.Map(face.inside,action.order/period);
+            for (const auto& [other,bank] : inhabitedBanks) {
+                const auto& peer=action.fronts[other];
+                if (peer.enclosing!=action.fronts[face.enclosing].next ||
+                    period!=action.AccessOrder(other) || !Covers(std::span(bank,1),p)) continue;
+                if (!image.emplace(id,other).second) { image.erase(id); break; }
+            }
+        }
+        for (const auto& [id,peer] : image) {
+            int at=id;
+            for (int k=0;k<action.AccessOrder(id);++k) {
+                const auto nextBank=image.find(at);
+                if (nextBank==image.end()) { at=-1; break; }
+                at=nextBank->second;
+            }
+            if (at==id) action.fronts[id].next=peer;
         }
         if (offset) next.resize(1); // Only the continuous frame carries the reduced upper orbit.
         parents=std::move(next);
@@ -3324,7 +3425,8 @@ std::vector<RegionGuide> PlanDryGuides(HeightField& boundary,int density,std::ui
                 });
                 if (contacts && !occupied) {
                     const auto separated=bankRims.empty() ? std::vector<RegionSpan>{} : RegionInterior(bankRims,boundary.Extent());
-                    auto fragments=contacts(footprint,separated.empty() ? dry : separated,target+tolerance-raised);
+                    auto fragments=contacts(footprint,separated.empty() ? dry : separated,target+tolerance-raised,
+                        [&](Point p){return !room.Contains(p) && !clearings.Contains(p);});
                     if (!fragments.empty()) {
                         const auto source=regions.size();
                         const std::array original{CurveRegionSource{1,plateau}};
@@ -3577,7 +3679,7 @@ std::vector<Contour> ExpandRegionRims(const MapDomain& map,const std::vector<Con
 std::vector<Contour> OrderRegionRims(std::vector<RimEdge> edges)
 {
     std::ranges::sort(edges,{},TraceOrder);
-    return OrderEdges(edges,std::vector<int>(edges.size(),0));
+    return OrderEdges(edges);
 }
 
 std::vector<Contour> CombineRegionRims(std::span<const Contour> a,std::span<const Contour> b,

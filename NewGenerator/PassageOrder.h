@@ -48,6 +48,8 @@ public:
     // Corresponding bridge mouths must be in corresponding intervals
     // of the *existing* order. This is independent of physical length.
     bool Matches(const PassagePort& from,const PassagePort& to,int turns) const;
+    // The caller has already established the owner of each family member.
+    bool MatchesInterval(const PassagePort& from,const PassagePort& to,int turns) const;
     bool Insert(std::span<const Deck> group);
     static void BindApproaches(MapSymmetry& action,std::span<const Contour> rims,
         const struct PathBridges& bridges);

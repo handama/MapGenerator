@@ -29,7 +29,11 @@ def sample(args, time, wetness):
     raw = yrm.read_bytes()
     block, = re.findall(rb'(?ms)^\[Lighting\]\r?\n.*?(?=^\[|\Z)', raw)
     dark = sum(row['material']=='1' for row in rows(d,'surface-cover'))
-    return block, hashlib.sha256(raw.replace(block, b'')).hexdigest(), dark
+    preview, = re.findall(rb'(?ms)^\[PreviewPack\]\r?\n.*?(?=^\[)', raw)
+    # Time affects the lit preview, the export comment and the file digest.
+    payload = raw.split(b'[Digest]', 1)[0].replace(block, b'').replace(preview, b'')
+    payload = payload.replace(b' Time=' + time.encode() + b' ', b' Time=* ')
+    return block, hashlib.sha256(payload).hexdigest(), dark, preview
 
 
 def main():
@@ -39,9 +43,10 @@ def main():
     args = parser.parse_args()
     lit = [sample(args, time, 100) for time in ('morning','afternoon','dusk','night')]
     require(len({r[0] for r in lit})==4 and len({r[1] for r in lit})==1, 'time changed objects or terrain')
-    block, _, dry = sample(args, 'afternoon', 0)
+    require(len({r[3] for r in lit}) == 4, 'preview did not follow map lighting')
+    block, _, dry, _ = sample(args, 'afternoon', 0)
     require(lit[1][0] == block and lit[1][2] > dry, 'moisture controls or lighting coupled')
-    print(f'PASS four distinct times, common non-lighting SHA256 {lit[0][1]}, dark cells {dry} -> {lit[1][2]}')
+    print(f'PASS four distinct times, distinct previews, common non-lighting SHA256 {lit[0][1]}, dark cells {dry} -> {lit[1][2]}')
 
 
 if __name__=='__main__':

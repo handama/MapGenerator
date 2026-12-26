@@ -515,6 +515,18 @@ bool PlayableMap::KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> r
     if (std::ranges::any_of(removed,[&](Point p){return space.floorGoals.contains(graph.Index(p));})) return false;
     std::set<int> evidence;
     if (dependency) evidence=space.floorGoals;
+    // Global connectivity can survive a blocked outer bypass via the
+    // centre. Preserve each live crossing in its own window. A trace is
+    // only a cache dependency: a touched crossing may switch routes.
+    for (const auto& window : fixed.walkWindows) {
+        if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
+        std::vector<int> trace;
+        if (!window.Trace(graph,trace,blocked)) {
+            if (window.Trace(graph,trace)) return false;
+            continue;
+        }
+        if (dependency) evidence.insert(trace.begin(),trace.end());
+    }
     for (int level=4;level<4*domain.symmetry.descentLevels;level+=4) {
         if (blocked.empty()) for (auto p : removed) blocked.push_back(graph.Index(p));
         std::vector<int> trace;

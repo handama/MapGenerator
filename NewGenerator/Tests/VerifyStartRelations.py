@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 from itertools import combinations
+from math import ceil, hypot
 import argparse
 import re
 
@@ -333,6 +334,30 @@ def check_exits(d, ini, artifact):
                         for q in cross(gap) if q in surface), f'no open sea at physical edge {limit}')
 
 
+def lake_objectives(d):
+    """Recover registered isolated objectives from the original oriented banks."""
+    islands = rows(d, 'lake-islands')
+    if not islands:
+        return []
+    from VerifyLakeIslands import interior
+    from VerifyWater import contours
+    rims = contours(d/'island-rims.txt')
+    shores = contours(d/'original-shores.txt')
+    levels = {int(r['region']): int(r['level']) for r in rows(d, 'water-regions')}
+    claimed = {}
+    for row in islands:
+        i, bank = int(row['island']), int(row['bank'])
+        rim = rims[i-1]
+        closed, level, edges = rim
+        require(closed and int(row['level']) == level == levels[int(row['host'])]
+                and bank not in claimed and shores[bank] == rim,
+                f'{d}: invalid lake island {i} on bank {bank}')
+        area = interior(edges)
+        require(len(area) == int(row['area']), f'{d}: bad registered island area {i}')
+        claimed[bank] = area
+    return list(claimed.values())
+
+
 def verify_banks(d, artifact, labels, bases):
     """A geographic bank may have multiple pockets. Compare its main accessible area."""
     from VerifyDryCliffs import footprint
@@ -345,6 +370,7 @@ def verify_banks(d, artifact, labels, bases):
         if (x,y) not in wet and inside_local_size((x,y),z,r,bounds):
             land.add((x,y))
     minimum = max(400,(2*w-1)*h//28)
+    objectives = lake_objectives(d)
     banks = []
     while land:
         comp = [land.pop()]
@@ -354,6 +380,11 @@ def verify_banks(d, artifact, labels, bases):
                     land.remove(q)
                     comp.append(q)
         if len(comp)>=minimum:
+            # A large lake objective can be beyond bridge reach. Match
+            # the published land to its registered outline independently
+            # of the generator's bank numbering and actual walk labels.
+            if any(2*len(rim.intersection(comp)) >= len(comp) for rim in objectives):
+                continue
             sizes = Counter(labels[q] for q in comp if q in labels)
             require(sizes, f'no route on bank of {len(comp)} cells near {comp[0]}')
             banks.append((sizes.most_common(1)[0][0],len(comp),min(comp)))
@@ -459,6 +490,53 @@ def check_stream_neighbours(d, bases, steps, repaired):
     print(f'BANKS {d.parent.name} repair={repaired} stride={stride} local walks {links}', flush=True)
 
 
+def check_outer_bypasses(d, edges):
+    """Reconstruct each outward half-window from the full-precision guide."""
+    heads = rows(d, 'divider-bypasses')
+    if not heads:
+        return
+    symmetry = rows(d, 'symmetry')[0]
+    cx, cy = (int(symmetry['center2'+axis])/2 for axis in 'xy')
+    guides = {int(r['stroke']): (float(r['x']), float(r['y']), float(r['radius']))
+              for r in rows(d, 'composition-strokes') if r['layer'] in ('ridge', 'valley')}
+    require(sorted(int(r['turn']) for r in heads) == list(range(int(symmetry['order']))),
+            f'{d}: incomplete divider windows')
+    observed = []
+    for head in heads:
+        x, y, radius = guides[int(head['turn'])]
+        dx, dy = x-cx, y-cy
+        length, span = hypot(dx, dy), radius+12
+        cells, goal, fringe = set(), set(), []
+        reach = ceil(span*2**.5)
+        for a in range(int(x)-reach, int(x)+reach+1):
+            for b in range(int(y)-reach, int(y)+reach+1):
+                u, v = a-x, b-y
+                along, across = (u*dx+v*dy)/length, (u*dy-v*dx)/length
+                if not (0 <= along <= span and abs(across) <= span and u*u+v*v >= radius*radius):
+                    continue
+                if across <= -radius:
+                    fringe.append((a,b))
+                elif across >= radius:
+                    goal.add((a,b))
+                else:
+                    cells.add((a,b))
+        # Only decoded walk edges can enter a cell. A route back through
+        # the map centre is deliberately outside this local search.
+        connected = False
+        for at in fringe:
+            adjacent = edges(at)
+            if not goal.isdisjoint(adjacent):
+                connected = True
+                break
+            for peer in adjacent & cells:
+                cells.remove(peer)
+                fringe.append(peer)
+        require(connected == bool(int(head['open'])),
+                f'{d}: divider {head["turn"]} disagrees with the published terrain')
+        observed.append(connected)
+    require(len(set(observed)) == 1, f'{d}: unequal exterior bypasses {observed}')
+
+
 def verify(d, artifact, ini, tiles):
     from VerifyWater import native_water_frames, published_walk_graph, walk_components
     from VerifyFinishing import structural_overlays, read_layers
@@ -483,6 +561,8 @@ def verify(d, artifact, ini, tiles):
         ids = [labels[point(b)] for b in bases]
         check_starts(d,bases,lambda i,j: ids[i]==ids[j])
         check_stream_neighbours(d, bases, edges, repaired)
+        if not repaired:
+            check_outer_bypasses(d, edges)
         if not repaired and bases:
             check_terrace_circuits(d, flat, slopes, edges)
         if not repaired and rate is not None and rate >= 50:

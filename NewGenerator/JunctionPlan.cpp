@@ -922,7 +922,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
             auto originalArms=ReliefArcs(DescribeRegionLevels(terraces,draft),water);
             originalArms.insert(originalArms.end(),water.shores.begin(),water.shores.end());
             JointSources sources;
-            const CurveArrangement faces(draft,originalArms,water.BoundarySeams());
+            const CurveArrangement faces(draft,originalArms,water.BoundarySeams(),{},water.RetainedEndpoints(draft));
             BindDrops(draft,water,rules,projected,sources,faces,originalArms);
             water.DeclareContacts(draft,rules);
             ConnectBankArms(draft,water,terraces,originalArms,sources,faces,{});
@@ -1191,9 +1191,76 @@ static int WaterAllowance(const WaterPlan& water)
     return water.area-water.target+reserve;
 }
 
+// A dry return trapped between a shore and the playable edge has to
+// carry both the junction approach and a complete grade. Grow a single
+// shoulder from the existing coast before any junction or ramp is fixed.
+// The original upland and the water outline both remain inside their
+// respective regions. The caller owns the buildable space around it.
+static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vector<Spans>& basins,
+    const ContactPlanner::Available& open,int budget)
+{
+    constexpr int frontage=MinimumPlateauSection+2*CliffPortApproach;
+    const auto wet=[&](Point p) {
+        return std::ranges::any_of(basins,[&](const Spans& area){return Covers(area,p);});
+    };
+    auto enlarged=high;
+    for (const auto& rim : OutlineRegionSpans(high,true)) {
+        const auto& edges=rim.Edges();
+        if (edges.empty() || !std::ranges::any_of(edges,[&](auto e){return !e.InMap(map);})) continue;
+        const auto shore=[&](RimEdge e){return e.InMap(map) && wet(e.Low());};
+        const auto dry=[&](RimEdge e){return map.InsideLocalSize(e.high,4) &&
+            map.InsideLocalSize(e.Low(),0) && !wet(e.Low());};
+        const int n=int(edges.size());
+        int usable=0;
+        for (auto e : edges) if (dry(e)) ++usable;
+        if (!usable || usable>=frontage) continue;
+        for (int i=0;i<n;++i) {
+            const auto e=edges[i];
+            if (!shore(e)) continue;
+            const int sign=dry(edges[(i+1)%n]) ? 1 : dry(edges[(i+n-1)%n]) ? -1 : 0;
+            if (!sign) continue;
+            const auto along=Direction[(e.outward+(sign==1 ? 1 : 3))%4],inward=Direction[e.outward^2];
+            // Round both far corners and clip only to the dry space of
+            // this proposal. Never project the shoulder across a channel.
+            int previousFirst=0,previousPast=1;
+            for (int step=0;step<frontage;++step) {
+                const auto p=e.high+Point{along.x*step,along.y*step};
+                const int depth=MinimumPlateauSection+CliffPortApproach-
+                    std::max(0,step+CliffPortApproach-frontage);
+                int first=depth,past=0;
+                const auto at=[&](int t){return p+Point{inward.x*t,inward.y*t};};
+                for (int t=0;t<depth;++t) {
+                    const auto q=at(t);
+                    if (!map.Contains(q)) break;
+                    if (wet(q)) {
+                        if (past) break;
+                        continue;
+                    }
+                    if (!Covers(high,q) && !open(q)) break;
+                    first=std::min(first,t);
+                    past=t+1;
+                }
+                if (past<=previousFirst || previousPast<=first) break;
+                for (int t=first;t<past;++t) {
+                    const auto q=at(t);
+                    enlarged.push_back({q.y,q.x,q.x+1});
+                }
+                previousFirst=first;
+                previousPast=past;
+            }
+            break;
+        }
+    }
+    if (enlarged.size()==high.size()) return;
+    enlarged=UnionRegionSpans(std::move(enlarged));
+    if ((!budget || RegionArea(map,enlarged)<=budget) &&
+        RegionComponents(enlarged).size()==RegionComponents(high).size()) high=std::move(enlarged);
+}
+
 static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     const HeightField& map,WaterPlan& water,const CliffRules& rules,
-    const Spans& footprint,const Spans& core,int budget,const Spans& required,std::string* reason,const FixedSpace* fixtures,
+    const Spans& footprint,const Spans& core,int budget,const ContactPlanner::Available& available,
+    const Spans& required={},std::string* reason=nullptr,const FixedSpace* fixtures=nullptr,
     std::span<const RimEdge> retained={},const Spans& neighbors={})
 {
     const auto reject=[&](const char* cause) {
@@ -1250,6 +1317,8 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     if (!required.empty() && !natural) high=AttachedHigh(map,high,required);
     else if (!core.empty() && !projectBank) high=AttachedHigh(map,high,core);
     if (high.empty()) return reject("no attached high region");
+    if (available && Connectivity::Main(water.settlement.connectivity) && !projectBank)
+        GiveBankFrontage(map,high,basins,available,budget);
     if (!Difference(required,high).empty()) return reject("lost supporting footprint");
     outline=OutlineRegionSpans(high,true);
     for (auto id : touched) {
@@ -2136,7 +2205,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
     // A previous junction has a different original vertex for each
     // arm. Keep those incidences even when all three tangents change.
     const FixedSpaceProjection claims(required);
-    const CurveArrangement faces(draft,original,water.BoundarySeams());
+    const CurveArrangement faces(draft,original,water.BoundarySeams(),{},water.RetainedEndpoints(draft));
     // Reuse the same terminal measurement as first placement. A frame
     // can clear an obstacle yet close the only exit of an anchored arm.
     // Keep each unaffected socket in the graph, leaving moving ends free.
@@ -2480,7 +2549,8 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             };
             std::vector<Projection> projections;
             for (auto position : positions) projections.push_back({position});
-            std::for_each(std::execution::par,projections.begin(),projections.end(),[&](Projection& entry) {
+            bool reachable=accepted && !accepted->unreachable;
+            const auto measure=[&](Projection& entry) {
                 try {
                     auto moved=shifted;
                     moved.vertex=entry.position;
@@ -2492,9 +2562,18 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                     auto next=changes;
                     ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
                     entry.fit=MeasureTerminals(draft,original,retained,faces,prior,entry.position-turn.vertex,
-                        accepted && crowded==entry.touches ? &*accepted : nullptr);
+                        accepted && crowded==entry.touches ? &*accepted : nullptr,reachable);
                 } catch (...) { entry.error=std::current_exception(); }
-            });
+            };
+            // Use the nearest projection to establish whether every arm
+            // can join. Remaining workers share only this necessary test.
+            auto first=projections.begin();
+            if (!reachable && first!=projections.end()) {
+                measure(*first);
+                reachable=first->fit && !first->fit->unreachable;
+                ++first;
+            }
+            std::for_each(std::execution::par,first,projections.end(),measure);
             for (auto& entry : projections) {
                 if (entry.error) std::rethrow_exception(entry.error);
                 if (!entry.fit) continue;
@@ -3392,7 +3471,7 @@ static CurveFootprints OuterContactFaces(const HeightField& map,const WaterPlan&
 std::vector<RegionGuide> IntersectPlateau(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     const Spans& footprint,const Spans& core,int budget,const Spans& required,std::string* reason,const FixedSpace* fixtures)
 {
-    return IntersectPlateau(water,map,water,rules,footprint,core,budget,required,reason,fixtures);
+    return IntersectPlateau(water,map,water,rules,footprint,core,budget,{},required,reason,fixtures);
 }
 
 // Apply an anchored plateau to the current region geometry. The contour,
@@ -3466,7 +3545,7 @@ PlateauProposal AddPlateau(const HeightField& map,WaterPlan& water,const CliffRu
         Spans joining;
         for (auto id : neighbors.Joins(RegionRoot(neighbors.absorbed,*parent),4,footprint))
             FitPlateau(joining,neighbors.Inside(id),{});
-        auto parts=IntersectPlateau(water,map,*banks,rules,footprint,{},available,required,&reason,window.fixtures,window.retained,joining);
+        auto parts=IntersectPlateau(water,map,*banks,rules,footprint,{},available,{},required,&reason,window.fixtures,window.retained,joining);
         if (parts.empty()) {
             if (!projected) { projected.emplace(regions); pending=absorbed; }
             footprint=SeparatePlateau(map,*banks,std::move(footprint),required,datum,reason,window,std::move(projection),
@@ -3967,6 +4046,9 @@ static void ComposeWaterfronts(const HeightField& map,WaterPlan& water,const Cli
     // must be the same shore at each turn, with room for two returns.
     struct Incidence { int id; Seat seat; };
     std::vector<Incidence> selected;
+    const bool pairedReturns=share==1. && Connectivity::Main(water.settlement.connectivity);
+    const int dryChord=2*(minimum+ContactSpacing+BankApproach::ArmRows);
+    int bestClearance=-1;
     double best=0.;
     for (int i=0;i<int(faces.size());++i) {
         int representative=i;
@@ -3997,7 +4079,16 @@ static void ComposeWaterfronts(const HeightField& map,WaterPlan& water,const Cli
                 row.push_back({j,*hit});
                 basin=next[hit->basin];
             }
-            if (int(row.size())==n && rank>best) { selected=std::move(row);best=rank; }
+            if (int(row.size())!=n) continue;
+            int room=dryChord*dryChord;
+            if (pairedReturns) for (const auto& a:row) for (const auto& b:row)
+                if (a.id==b.id && a.seat.arc!=b.seat.arc)
+                    room=std::min(room,squared(a.seat.bank-b.seat.bank));
+            if (std::pair{room,rank}>std::pair{bestClearance,best}) {
+                selected=std::move(row);
+                best=rank;
+                bestClearance=room;
+            }
         }
     }
     if (selected.empty()) return;
@@ -4044,7 +4135,18 @@ static void ComposeWaterfronts(const HeightField& map,WaterPlan& water,const Cli
                     int index=site.station+(group.Reflection() && k ? -sign : sign)*d;
                     if (water.shores[site.arc].closed) index=(index+length)%length;
                     if (index<0 || index>=length || chain[index].first!=id) break;
-                    stations.push_back({id,choices[id][chain[index].second]});
+                    const auto& proposal=choices[id][chain[index].second];
+                    // Two different banks can terminate on the same dry
+                    // front. Station distances on either bank alone miss
+                    // their common return. Keep both caps and one approach
+                    // per end clear while extending the whole family.
+                    if (pairedReturns) {
+                        if (std::ranges::any_of(stations,[&](const Incidence& old) {
+                            return old.id==id && old.seat.arc!=site.arc &&
+                                squared(old.seat.bank-proposal.bank)<dryChord*dryChord;
+                        })) break;
+                    }
+                    stations.push_back({id,proposal});
                 }
                 if (stations.size()!=first+n) { stations.resize(first); break; }
             }
@@ -4208,8 +4310,8 @@ ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffR
             ComposeWaterfronts(map,water,rules,faces,share,allowed,preference);
         };
     }
-    planner.intersect=[&](const Spans& footprint,const Spans& core,int budget) {
-        return IntersectPlateau(map,water,rules,footprint,core,budget);
+    planner.intersect=[&](const Spans& footprint,const Spans& core,int budget,const ContactPlanner::Available& open) {
+        return IntersectPlateau(water,map,water,rules,footprint,core,budget,open);
     };
     return planner;
 }

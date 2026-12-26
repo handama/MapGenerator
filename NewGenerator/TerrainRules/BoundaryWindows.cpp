@@ -192,6 +192,12 @@ public:
     const FaceCuts& Cuts() const { return cuts_; }
     std::size_t ReferenceSize() const { return reference_.size(); }
 
+    bool RequiresReturn(Point start,Point end) const {
+        FaceCuts::Word shortcut;
+        cuts_.Append(shortcut,ProjectGuideEnds({},start,end));
+        return shortcut!=reference_;
+    }
+
     bool Matches(std::span<const RimEdge> arc,const BorderSlides& slides) const {
         if (arc.empty()) return false;
         FaceCuts::Word actual;
@@ -289,14 +295,16 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // The native-face predicate is indirect and revisited many times by the
     // frontier; cache its verdict per directed edge and hash the movable set
     // used in the inner loop.
-    std::unordered_map<std::uint64_t,std::uint8_t> acceptedEdges;
+    struct FaceSupport { unsigned known=0,accepted=0; };
+    std::unordered_map<Point,FaceSupport,VertexHash> acceptedEdges;
     const auto edgeAccepted=[&](const RimEdge& edge) {
-        const std::uint64_t key=(std::uint64_t(static_cast<std::uint32_t>(edge.high.x))<<32)
-            |(std::uint64_t(static_cast<std::uint32_t>(edge.high.y))<<8)|std::uint64_t(edge.outward);
-        if (const auto it=acceptedEdges.find(key); it!=acceptedEdges.end()) return it->second!=0;
-        const bool ok=accepts(edge);
-        acceptedEdges.emplace(key,ok ? 1 : 0);
-        return ok;
+        auto& cell=acceptedEdges[edge.high];
+        const unsigned bit=1u<<edge.outward;
+        if (!(cell.known&bit)) {
+            if (accepts(edge)) cell.accepted|=bit;
+            cell.known|=bit;
+        }
+        return (cell.accepted&bit)!=0;
     };
     std::unordered_set<Point,VertexHash> movableHash;
     if (movable.size()>32) movableHash.insert(movable.begin(),movable.end());
@@ -329,8 +337,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // arm just because one end needs to turn into a displaced socket.
     // Prefer paths that leave all other active guides in place.
     // Both kinds of contact share one frontier and predecessor map.
-    using Cost=std::pair<std::size_t,std::size_t>;
-    const auto deviation=freeGuide ? preferred.size()+1 : 4;
+    using Cost=std::pair<std::size_t,std::uint64_t>;
+    const std::uint64_t deviation=freeGuide ? preferred.size()+1 : 4;
     // On equal edit length, retain the existing splice rather than
     // replacing a straight exposed edge by a new edge at the same cost.
     const auto withdraw=deviation+1;
@@ -342,7 +350,17 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // run in the forward direction. Turns and windings are relaxed.
     std::unordered_map<Point,std::size_t,VertexHash> remaining;
     std::size_t contactFloor=0;
-    if (cover && !editable.empty()) {
+    // When the direct connection changes the ordered faces, reaching the
+    // end on the physical graph says nothing about reaching it on the
+    // required sheet. Ranking every contact-free winding ahead of a
+    // single movable contact can consume the entire frontier on detours.
+    // Price entry into a movable run as one full guide. The fixed edges,
+    // exact reduced word and final incidence checks still apply.
+    const bool pricedContacts=cover && !editable.empty() && (exactWord ||
+        (!movable.empty() && entries.size()==1 && exits.size()==1 &&
+        cover->RequiresReturn(editable.front().Start(),editable.back().End())));
+    const auto contactPrice=exactWord ? deviation : withdraw*editable.size();
+    const auto measureContacts=[&]() {
         std::deque<std::pair<Point,std::size_t>> open;
         for (const auto& terminal : suffix) open.emplace_back(terminal.first,0);
         // This 0-1 BFS is on physical vertices, not on winding states.
@@ -358,7 +376,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             }
             open.pop_front();
             if (!remaining.emplace(p,cost).second) continue;
-            const bool inside=movable.contains(p);
+            const bool inside=isMovable(p);
             for (int facing=0;facing<4;++facing) {
                 const RimEdge edge{p-RimEdge{{},facing}.End(),facing};
                 const auto before=edge.Start();
@@ -367,14 +385,27 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 else open.emplace_front(before,cost);
             }
         }
-        if (open.empty()) return {}; // Even the relaxed graph has no splice.
-    }
+        return !open.empty();
+    };
+    const auto disconnected=[&](std::size_t used) {
+        if (status) *status=TraceStatus::FrontierExhausted;
+        if (usedNodes) *usedNodes=used;
+        return std::vector<RimEdge>{};
+    };
+    if (cover && !editable.empty() && !pricedContacts && !measureContacts()) return disconnected(0);
     // All unprocessed points are at least as costly. Clamping to the
     // front of the deque preserves consistency on every directed edge.
     const auto contactBound=[&](Point p) -> std::size_t {
         if (!contactFloor) return 0;
         const auto it=remaining.find(p);
         return it==remaining.end() ? contactFloor : it->second;
+    };
+    const auto estimateCost=[&](Cost paid,Point p) {
+        const auto entriesLeft=contactBound(p);
+        if (pricedContacts) paid.second+=entriesLeft*contactPrice;
+        else paid.first+=entriesLeft;
+        paid.second+=lowerBound(p);
+        return paid;
     };
     std::vector<Point> guideVertices;
     if (!editable.empty()) {
@@ -417,7 +448,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     struct Label { Cost cost; int node; };
     std::unordered_map<State,Label,Hash,Equal> labels(0,Hash{exactWord},Equal{exactWord});
     std::vector<TraceNode> traceNodes{{ -1,{}, {},{} }};
-    traceNodes.reserve(4096);
+    constexpr std::size_t initialPool=4096;
+    traceNodes.reserve(initialPool);
     const bool simple=cover && !editable.empty();
     const std::size_t nodeCap=nodeLimit;
     bool nodeCapHit=false;
@@ -428,18 +460,11 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     constexpr int checkpointStride=64;
     std::unordered_map<Point,int,VertexHash> pointBit;
     int pointCount=0;
-    std::size_t bitWords=0;
     std::vector<std::vector<std::uint64_t>> checkpoints;
     const auto pointIndex=[&](Point p) {
         const auto [it,fresh]=pointBit.try_emplace(p,pointCount);
-        if (!fresh) return it->second;
-        const int id=pointCount++;
-        if (static_cast<std::size_t>(id)>=bitWords*64) {
-            const std::size_t words=(static_cast<std::size_t>(id)+64)/64;
-            for (auto& bits : checkpoints) bits.resize(words,0);
-            bitWords=words;
-        }
-        return id;
+        if (fresh) ++pointCount;
+        return it->second;
     };
     const auto recordNode=[&](int id) {
         auto& node=traceNodes[id];
@@ -455,8 +480,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         node.ckpt=traceNodes[parent].ckpt;
         if (node.depth%checkpointStride) return;
         const auto cover=traceNodes[parent].ckpt;
-        std::vector<std::uint64_t> bits=cover>=0 ? checkpoints[cover]
-            : std::vector<std::uint64_t>(bitWords,0);
+        // A vertex first seen after an ancestor was saved cannot be in
+        // that ancestor. Only extend the bitmap for the new checkpoint.
+        std::vector<std::uint64_t> bits((static_cast<std::size_t>(pointCount)+63)/64,0);
+        if (cover>=0) std::ranges::copy(checkpoints[cover],bits.begin());
         const auto mark=[&](int index) {
             bits[static_cast<std::size_t>(index)>>6]|=std::uint64_t(1)<<(index&63);
         };
@@ -495,7 +522,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // The intact prefix already begins at the reference guide start. When
     // that terminal slid along the border, the hidden transfer still
     // belongs to the winding measured from the reference origin.
-    const auto seed=[&](Point p,std::size_t loss) {
+    const auto seed=[&](Point p,std::uint64_t loss) {
         Winding start=zero;
         if (!editable.empty()) {
             if (const auto i=prefix.at(p)) {
@@ -512,12 +539,13 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         const State initial{p,start};
         // The first vertex may already lie on another arm. Starting
         // on it displaces that arm just as entering it on a later edge.
-        const Cost cost{movable.contains(p),loss};
+        const Cost cost{pricedContacts ? 0u : std::size_t(movable.contains(p)),
+            loss+(pricedContacts && movable.contains(p) ? contactPrice : 0)};
         if (traceNodes.size()>=nodeCap) { nodeCapHit=true; return; }
         traceNodes.push_back(TraceNode{-1,p,p,{}});
         recordNode(static_cast<int>(traceNodes.size())-1);
         labels.emplace(initial,Label{cost,static_cast<int>(traceNodes.size())-1});
-        pending.emplace(Cost{cost.first+contactBound(p),loss+lowerBound(p)},cost,initial,static_cast<int>(traceNodes.size())-1);
+        pending.emplace(estimateCost(cost,p),cost,initial,static_cast<int>(traceNodes.size())-1);
     };
     if (editable.empty()) for (const auto entry : entries) seed(entry,source && entry!=*source);
     else for (auto [point,i] : prefix) {
@@ -555,7 +583,8 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             if (n.end==next) return true;
             if (n.depth%checkpointStride==0) {
                 const auto& bits=checkpoints[n.ckpt];
-                return ((bits[static_cast<std::size_t>(bit->second)>>6]>>(bit->second&63))&1u)!=0;
+                const auto index=static_cast<std::size_t>(bit->second)>>6;
+                return index<bits.size() && ((bits[index]>>(bit->second&63))&1u)!=0;
             }
             id=n.parent;
         }
@@ -564,12 +593,29 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     std::optional<Cost> best;
     std::vector<RimEdge> result;
     std::size_t validExpanded=0;
+    bool deferredBound=pricedContacts;
     while (!pending.empty()) {
         const auto [estimate,length,state,node]=pending.top();
         pending.pop();
         const auto found=labels.find(state);
         if (found==labels.end() || found->second.cost!=length || found->second.node!=node) continue;
         if (best && *best<=estimate) break;
+        // A priced projection can spend its entire frontier on free
+        // detours when every splice crosses a movable arm. Once the
+        // initial pool fills, charge the same relaxed lower bound in
+        // the priced cost component. Old keys can only increase. Repair
+        // them lazily without restarting the search or creating nodes.
+        if (deferredBound && traceNodes.size()>=initialPool) {
+            deferredBound=false;
+            if (!measureContacts()) return disconnected(traceNodes.size());
+        }
+        if (pricedContacts && contactFloor) {
+            const auto revised=estimateCost(length,state.point);
+            if (estimate<revised) {
+                pending.emplace(revised,length,state,node);
+                continue;
+            }
+        }
         if (maximumLength && estimate.second>*maximumLength) continue;
         ++validExpanded;
         if (simple) settled.insert(state.point);
@@ -623,6 +669,11 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             if (score==length) break;
             continue;
         }
+        // When the end cannot slide, every completion includes that
+        // vertex, even if it keeps part of the original suffix. Leaving
+        // it on the wrong sheet can only produce a repeated vertex.
+        if (simple && target && exits.size()==1 && state.point==*target && exits.contains(*target))
+            continue;
         const auto lastEdge=node>0 ? std::optional<RimEdge>(traceNodes[node].edge) : std::optional<RimEdge>{};
         const bool hasArrival=traceNodes[node].parent>=0;
         const auto from=editable.empty() ? 0 : station(state.point);
@@ -635,13 +686,13 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             const bool entering=!onContact && isMovable(edge.End());
             const State to{edge.End(),cross(state.winding,edge),freeGuide ? -1 : edge.outward};
             const auto previous=labels.find(to);
-            Cost cost{length.first+entering,length.second+1};
-            if (previous!=labels.end() && previous->second.cost<=cost) return;
+            Cost cost{length.first+(pricedContacts ? 0 : entering),length.second+1};
             if (!preferred.contains(edge)) {
                 const auto dest=editable.empty() ? 0 : station(to.point);
                 cost.second=length.second+deviation*(1+(from<dest ? dest-from : from-dest));
-                if (previous!=labels.end() && previous->second.cost<=cost) return;
             }
+            if (pricedContacts && entering) cost.second+=contactPrice;
+            if (previous!=labels.end() && previous->second.cost<=cost) return;
             if (freeGuide && !edgeAccepted(edge)) return;
             const bool repeat=repeats(node,to.point);
             if (repeat) return;
@@ -652,7 +703,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             traceNodes.push_back(TraceNode{node,edge.Start(),edge.End(),edge});
             recordNode(id);
             labels.insert_or_assign(to,Label{cost,id});
-            pending.emplace(Cost{cost.first+contactBound(to.point),cost.second+lowerBound(to.point)},cost,to,id);
+            pending.emplace(estimateCost(cost,to.point),cost,to,id);
         };
         if (freeGuide) {
             for (int facing=0; facing<4; ++facing) {
@@ -703,11 +754,11 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // large windows keep the fast result instead of turning into a
         // long exact-word search.
         constexpr std::size_t refinementCap=100000;
-        const auto remaining=std::min(refinementCap,nodeCap-traceNodes.size());
+        const auto refineLimit=std::min(refinementCap,nodeCap-traceNodes.size());
         bool refineCapped=false;
         std::size_t refineUsed=0;
         auto refined=TraceGuide(entries,exits,accepts,preferred,follows,crossing,departures,
-            source,target,marks,movable,editable,slides,maximumLength,cover,&refineCapped,remaining,
+            source,target,marks,movable,editable,slides,maximumLength,cover,&refineCapped,refineLimit,
             true,nullptr,&refineUsed);
         if (!refined.empty()) {
             result=std::move(refined);
@@ -722,6 +773,45 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         return result;
     }
     return result;
+}
+
+bool SealedFaceSeparation(const MapDomain& domain,std::span<const RimEdge> guide,
+    std::span<const Point> witnesses,const BoundaryEdgeSupport& supports)
+{
+    if (witnesses.size()<2 || guide.empty()) return false;
+    // Walk between cell centres across seams unusable in BOTH directions.
+    // The signed crossings of the old guide along such a walk must sum
+    // to zero between any two witnesses. Otherwise the closed difference
+    // of old and new guides has different winding at those witnesses.
+    const auto sealed=[&](RimEdge e) {
+        return e.InMap(domain) && !supports(e) && !supports({e.Low(),e.outward^2});
+    };
+    std::map<RimEdge,int> crossings;
+    for (auto e : guide) if (sealed(e)) {
+        ++crossings[e];
+        --crossings[{e.Low(),e.outward^2}];
+    }
+    if (crossings.empty()) return false;
+    std::map<Point,int> value;
+    std::vector<Point> queue;
+    for (auto p : witnesses) if (value.emplace(p,0).second) queue.push_back(p);
+    if (queue.size()<2) return false;
+    for (std::size_t i=0;i<queue.size();++i) {
+        const auto p=queue[i];
+        const int current=value.at(p);
+        for (int dir=0;dir<4;++dir) {
+            const RimEdge edge{p,dir};
+            const auto crossing=crossings.find(edge);
+            const int expected=current+(crossing==crossings.end() ? 0 : crossing->second);
+            const auto found=value.find(edge.Low());
+            if (found!=value.end() && found->second==expected) continue;
+            if (crossing==crossings.end() && !sealed(edge)) continue;
+            if (found!=value.end()) return true;
+            value.emplace(edge.Low(),expected);
+            queue.push_back(edge.Low());
+        }
+    }
+    return false;
 }
 
 std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set<Point>& exits,

@@ -247,7 +247,7 @@ bool PathGraph::BindJunction(const MapDomain& map,std::span<PathCurve> lines,
 // Reject a prospective fork when its three actual sockets do not lie
 // on the reserved rays. This is the fixed T used by InsertJunction.
 bool PathGraph::CanJoinTrail(const HeightField& domain,const PathCurve& host,int station,Point start,
-    std::span<const PathFixture> fixtures) const
+    std::span<const PathFixture> fixtures,CurveCut& occupied) const
 {
     const Point at=host.Guide()[station];
     const auto d=start-at;
@@ -267,8 +267,10 @@ bool PathGraph::CanJoinTrail(const HeightField& domain,const PathCurve& host,int
         const auto length=socket.cell-at;
         if (GridStep(socket.facing)+dir!=Point{} || length.x*dir.y!=length.y*dir.x
             || !AlongLeg(dir,length) || !AlongLeg(dir,start-socket.cell)) continue;
-        if (CheckJoint(domain,domain.fixtures.Established(),domain.Level(start),{},0,arms,ends,nullptr).empty())
+        if (CheckJoint(domain,domain.fixtures.Established(),domain.Level(start),{},0,arms,ends,nullptr).empty()) {
+            occupied=*cut;
             return true;
+        }
     }
     return false;
 }

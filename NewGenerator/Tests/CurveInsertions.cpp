@@ -1290,6 +1290,27 @@ static void CheckCyclicSupports()
     std::cout<<cases<<" cyclic port networks matched exhaustive support"<<std::endl;
 }
 
+static void CheckDenseSupports()
+{
+    struct Port { std::vector<std::vector<int>> footprints; };
+    // Ten ports can permute the same ten mates. Every row has support
+    // without materialising the 10! complete assignments. The last two
+    // masks straddle the word boundary and share identical footprints.
+    std::array<Port,10> ports;
+    for (auto& port:ports) for (int i=0;i<70;++i) port.footprints.push_back({i%10});
+    const ApproachSupports table{std::span<const Port>(ports)};
+    for (int locked:{0,1,2,0}) {
+        auto live=table.Empty(),expected=table.Empty();
+        for (int i=0;i<10;++i) for (int a=0;a<70;++a) {
+            if (i<locked && a%10!=i) continue;
+            table.Enable(live,i,a);
+            if (i<locked || a%10>=locked) table.Enable(expected,i,a);
+        }
+        table.Filter(live);
+        Check(live==expected,"a supported class was lost in a dense approach block");
+    }
+}
+
 static void CheckCoupledSupports()
 {
     struct Port { std::vector<std::vector<int>> footprints; };
@@ -1998,8 +2019,34 @@ void CheckTraceWordReference()
     std::cout<<"PASS "<<valid<<" two-hole ordered-word reference enumerations"<<std::endl;
 }
 
+static void CheckSealedFaces()
+{
+    HeightField map(40,40);
+    for (int d=0;d<4;++d) {
+        const RimEdge seam{{40,40},d},reverse{seam.Low(),d^2};
+        const auto turn=(d+1)%4;
+        const RimEdge corner{seam.Low(),turn};
+        const std::array marks{seam.high,corner.Low()};
+        const std::array guide{seam};
+        const auto blocked=[&](RimEdge e) {
+            return e==seam || e==reverse || e==corner || e==RimEdge{corner.Low(),turn^2};
+        };
+        const auto open=[&](RimEdge e){return !blocked(e);};
+        Check(SealedFaceSeparation(map,guide,marks,open),"missed separation across a bent fixed footprint");
+        Check(!SealedFaceSeparation(map,std::array{seam,reverse},marks,open),"opposite crossings did not cancel");
+        for (auto gap : {corner,RimEdge{corner.Low(),turn^2}}) {
+            Check(!SealedFaceSeparation(map,guide,marks,[&](RimEdge e){return e==gap || open(e);}),
+                "one-way support treated as a sealed seam");
+        }
+        Check(!SealedFaceSeparation(map,guide,std::array{seam.Low(),corner.Low()},open),
+            "fixed footprint rejected two faces on the same side");
+    }
+    std::cout<<"PASS sealed faces, open directions and cancelling crossings"<<std::endl;
+}
+
 int main()
 try {
+    CheckSealedFaces();
     CheckPassages();
     CheckBendRate();
     CheckContactOrder();
@@ -2017,6 +2064,7 @@ try {
     CheckPrefixOccupancy();
     CheckCyclicSupports();
     CheckCoupledSupports();
+    CheckDenseSupports();
     std::cout<<"live approach tables, withdrawal and cross-word support passed"<<std::endl;
     for (int d=0;d<4;++d) for (bool reverse : {false,true}) {
         const RimEdge edge{{25,25},d};

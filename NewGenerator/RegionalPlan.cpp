@@ -595,24 +595,53 @@ struct Drawing {
             const auto q=action.Plot(p);
             return !map.Contains(q) || std::min(room[map.Index(p)],room[map.Index(q)])<area/Pi;
         });
-        std::vector<double> last(members);
-        double end=std::numeric_limits<double>::lowest();
+        // A bank can be wider than it is long. Keep the ordered straight
+        // row when it fits. Otherwise a stagger still needs the full
+        // centre distance, with half a pitch along the axis so that
+        // non-neighbours are separated without reserving a path.
+        const auto clearPair=[&](Point p,Point q) {
+            const auto d=Position(q)-Position(p);
+            return station(q)>=station(p)+spacing*.5 && Dot(d,d)>=spacing*spacing;
+        };
+        const auto end=std::numeric_limits<double>::lowest();
+        std::vector<double> last(members,end);
+        std::vector<std::vector<Point>> eligible(members);
         for (int i=members-1;i>=0;--i) {
-            last[i]=end;
+            // At each station the two lateral extremes suffice for the
+            // maximum distance to a preceding plot.
+            std::map<double,std::pair<Point,Point>,std::greater<>> envelope;
+            if (i+1<members) for (auto q : eligible[i+1]) {
+                auto& [lo,hi]=envelope.try_emplace(station(q),q,q).first->second;
+                if (Dot(Position(q)-Position(lo),normal)<0) lo=q;
+                if (Dot(Position(q)-Position(hi),normal)>0) hi=q;
+            }
             for (auto p:options) {
                 const auto t=station(p);
-                if (i+1==members || t+spacing<=last[i+1]) last[i]=std::max(t,last[i]);
+                if (i+1==members || t+spacing<=last[i+1]) {
+                    last[i]=std::max(t,last[i]);
+                    eligible[i].push_back(p);
+                    continue;
+                }
+                for (const auto& [u,ends] : envelope) {
+                    if (u<t+spacing*.5) break;
+                    if (clearPair(p,ends.first) || clearPair(p,ends.second)) {
+                        eligible[i].push_back(p);
+                        break;
+                    }
+                }
             }
-            if (last[i]==end) return false;
+            if (eligible[i].empty()) return false;
         }
-        double before=-std::numeric_limits<double>::max();
+        const bool straight=members && last.front()!=end;
+        Point before{};
         for (int i=0;i<members;++i) {
             Point best{};
             double score=std::numeric_limits<double>::max();
             const auto aim=Position(plan.seats[i].slot.target);
-            for (auto p : options) {
+            for (auto p : eligible[i]) {
                 const auto delta=Position(p)-aim;
-                if (station(p)>last[i] || station(p)<before+spacing) continue;
+                if (straight ? station(p)>last[i] || (i && station(p)<station(before)+spacing)
+                             : i && !clearPair(before,p)) continue;
                 const auto q=action.Plot(p);
                 const auto space=std::min(room[map.Index(p)],room[map.Index(q)]);
                 const double d=Dot(delta,delta)+(home*home-space);
@@ -621,7 +650,7 @@ struct Drawing {
                 score=d;
             }
             if (score==std::numeric_limits<double>::max()) return false;
-            before=Dot(Position(best)-centre,axis);
+            before=best;
             for (int k=0;k<n;++k) plan.seats[i+k*members].slot.target=action.Plot(best,k);
         }
         return true;
@@ -1660,8 +1689,15 @@ struct Drawing {
         HomeRoom(anchors,joint,throat);
         if (island) HomeRoom(anchors,joint,bank+2*ShoreClearance);
         for (const auto& body : inflow) HomeRoom(anchors,Position(body.course.back()),width*.5+1);
+        // A shared bowl must not grow up the outside of one tributary
+        // and cut across it a second time. Leave shoreline variation
+        // around the equal-area radius, including every declared mouth.
+        double extent=std::sqrt(demand/Pi)+ShoreClearance;
+        for (const auto& row:anchors) for (int x:{row.first,row.past-1})
+            extent=std::max(extent,(Position({x,row.y})-joint).Length()+ShoreClearance);
         auto rims=DrawShelf(plan.places[pond],bowl,demand,std::move(anchors),
-            [&](Point p){return !Covers(plots,p) && map.FitsInteriorShelf(p,0,level,margin);});
+            [&](Point p){return (!basin.station || count<3 || (Position(p)-joint).Length()<=extent) &&
+                !Covers(plots,p) && map.FitsInteriorShelf(p,0,level,margin);});
         if (island) rims=CombineRegionRims(rims,bar,RimOperation::Subtract,false);
         if (rims.empty()) return Reject("empty receiving basin",joint.Cell());
         if (!Lake(pond,std::move(rims),plots,inflow)) return Reject("invalid receiving shoreline",joint.Cell());
@@ -2652,7 +2688,10 @@ struct Drawing {
             const double station=s/(2*MinimumPlateauSection);
             const double bend=MapGenHills::Noise(station,.5,shapeSeed);
             const double taper=std::min({1.,s/landing,(stemLength-s)/landing});
-            const double offset=CliffPortApproach*taper*std::sin(2*Pi*s/wavelength+bendPhase);
+            // Tangential motion only contributes 1 / factor along the
+            // normal to a spiral. Measure the bend across the stem, just
+            // as we measure wavelength along its length.
+            const double offset=CliffPortApproach*factor*taper*std::sin(2*Pi*s/wavelength+bendPhase);
             return pitch*std::log(r/inner)+std::atan2(head*art.grain*bend+offset,r);
         };
         std::vector<std::pair<double,double>> blocked;
@@ -2699,13 +2738,40 @@ struct Drawing {
             Rows sections;
             auto& stroke=art.strokes.emplace_back(FreeComposition::Stroke{
                 low ? FreeComposition::Valley : FreeComposition::Ridge,{},tier});
+            Vec previous{};
+            std::size_t first=0,past=0;
             for (int i=0;i<=steps;++i) {
                 const double r=radius(i);
                 const auto p=centre+Aim(Polar(phase+twist(r)),k)*r;
                 // Only the outer head needs a landing. Along the stem
                 // reserve the two cliff footprints, not a plateau.
                 const double width=section(tier,i);
+                const auto start=sections.size();
                 HomeRoom(sections,p,width);
+                const auto finish=sections.size();
+                // Stations are spaced along the unbent spiral. A lateral
+                // bend can put successive cross sections more than a stem
+                // diameter apart. Sweep that chord if the two actual disks
+                // have no common cell or edge (a corner is insufficient).
+                bool joined=!i;
+                for (auto a=first;a<past && !joined;++a) for (auto b=start;b<finish;++b) {
+                    const auto& left=sections[a];
+                    const auto& right=sections[b];
+                    const int dy=std::abs(left.y-right.y);
+                    if (dy<=1 && std::max(left.first,right.first)+dy<=std::min(left.past,right.past)) {
+                        joined=true;
+                        break;
+                    }
+                }
+                if (!joined) {
+                    const auto delta=p-previous;
+                    const int count=int(std::ceil(delta.Length()));
+                    for (int j=1;j<count;++j)
+                        HomeRoom(sections,previous+delta*(double(j)/count),std::min(section(tier,i-1),width));
+                }
+                previous=p;
+                first=start;
+                past=finish;
                 if (i%CliffPortApproach==0 || i==steps) stroke.path.push_back({p.x,p.y,width});
             }
             auto outline=OutlineRegionSpans(UnionRegionSpans(std::move(sections)),true);
@@ -3153,6 +3219,12 @@ struct Drawing {
             const auto apron=ExpandRegionRims(map,art.divides.front(),ShoreClearance);
             const auto held=MapInterior(map,apron);
             space.insert(space.end(),held.begin(),held.end());
+            // The end of each divider needs both a native bank apron
+            // and a dry shoulder. The long sides can still meet water.
+            for (std::size_t k=0;k<art.divides.front().size();++k) {
+                const auto cap=art.strokes[k].path.back();
+                HomeRoom(space,{cap.x,cap.y},cap.r+ShoreClearance+MinimumPlateauSection);
+            }
         }
         space=UnionRegionSpans(std::move(space));
         // A free basin is a closed figure in the drawing plane. Its
@@ -3182,7 +3254,7 @@ struct Drawing {
             std::string detail;
             for (const auto& face:s.faces)
                 detail+=" "+std::to_string(face.area)+"/"+std::to_string(face.overlap)+"->"+std::to_string(face.next);
-            return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", room="+std::to_string(s.room)+
+            return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
         // Shore styling is part of the same survey as the drawing.

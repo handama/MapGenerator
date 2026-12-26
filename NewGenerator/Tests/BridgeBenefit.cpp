@@ -3,6 +3,7 @@
 #include "PassageBenefit.h"
 #include "RampPlan.h"
 #include "TerrainRules/AccessGroups.h"
+#include "TerrainRules/BoundaryRules.h"
 #include "TerrainRules/InteriorConnectivity.h"
 #include "ContourSolver.h"
 
@@ -288,6 +289,8 @@ static void CheckNarrowApproach()
     fixed.cells.resize(fixed.keyFrames.size());
     // Isolate a floor that has room for a cardinal approach. Its
     // missing diagonal corner should be offered, without pinning it.
+    // A two-level step isolates this approach. A four-level wall would
+    // additionally remove two playable rows under Recalc_Attributes.
     constexpr int width=2*CliffPortApproach-1;
     constexpr int length=MinimumConnectedRegionArea/width+width;
     const Point corner{41,48},landing=corner+Point{0,width/2};
@@ -295,7 +298,7 @@ static void CheckNarrowApproach()
         if (x>=0 && x<length && y>=0 && y<width && (x || y)) continue;
         const auto i=map.Index(corner+Point{x,y});
         fixed.keyFrames[i]=true;
-        fixed.cells[i].elevation=4;
+        fixed.cells[i].elevation=2;
     }
     fixed.walkEntrances.push_back(landing);
     WalkConnectivity walk(map,{},fixed,{});
@@ -336,32 +339,128 @@ static void CheckCliffBackContacts()
     DescribeRegionLevels({{}},map);
     TerrainDraft fixed;
     fixed.keyFrames.resize(map.Extent()*map.Extent());
-    const Point p{44,50},q=p+Point{2,2};
+    const Point p{44,50},m=p+Point{1,1},q=p+Point{2,2};
     fixed.walkLandings.push_back({p,0,{}});
-    WalkConnectivity walk(map,{},fixed,{});
     using Contact=WalkConnectivity::Contact;
     using Changes=WalkConnectivity::Changes;
-    const auto rock=[](int terrain,int z){return Contact{MapDomain::Outside,terrain,z};};
-    for (int terrain : {7,8,15}) {
-        Changes previous,prior,wrong;
+    constexpr std::array<Point,6> offsets{{{0,-1},{-1,0},{2,2},{1,1},{-1,1},{1,-1}}};
+    static_assert(BackProbes==offsets);
+    for (const auto high : offsets) for (const int terrain : {0,7,8,9,10,11,12,13,14,15}) {
+        WalkConnectivity walk(map,{},fixed,{});
+        Changes previous,wrong;
         std::vector<Point> cut;
-        if (walk.Accept({{p+Point{1,1},rock(terrain,4)},{q,rock(terrain,3)}},previous))
-            throw std::runtime_error("near diagonal or low rock blocked a clear cell");
-        if (!walk.Accept({{q,rock(terrain,4)}},wrong,&cut) || !wrong.empty() || cut!=std::vector<Point>{q})
-            throw std::runtime_error("missed blocking rock or reported the untouched floor");
-        // A dry rough native frame can replace the clear cell at the
-        // same time as a high rock appears. Neither insertion order nor
-        // rollback may transiently invalidate the landing.
-        if (walk.Accept({{q,rock(terrain,5)},{p,Contact{0,14,0}}},prior))
-            throw std::runtime_error("rough landing considered clear");
-        if (!walk.Accept({{p,Contact{0,13,0}}},wrong) || !wrong.empty())
-            throw std::runtime_error("material-only edit failed to close a clear landing");
-        walk.Undo(prior);
-        if (!walk.Accept({{q,rock(terrain,4)}},wrong))
+        const auto at=p+high;
+        const auto probe=[&](int z){return Contact{NativeSurface{terrain}.Wheel() ? z : MapDomain::Outside,terrain,z};};
+        if (walk.Accept({{at,probe(3)}},previous))
+            throw std::runtime_error("three levels must not close a landing");
+        if (!walk.Accept({{at,probe(4)}},wrong,&cut) || !wrong.empty() || cut!=std::vector<Point>{at})
+            throw std::runtime_error("four levels did not identify the changed sample");
+        for (const int ground : {0,1,2,3,4,5,6,11,12,13,14}) {
+            Changes before;
+            const bool closed=walk.Accept({{at,probe(5)},{p,Contact{0,ground,0}}},before).has_value();
+            if (closed!=(ground<=4 || ground==13))
+                throw std::runtime_error("wrong TileType exemption for a high sample");
+            if (!closed) {
+                if (!walk.Accept({{p,Contact{0,13,0}}},wrong) || !wrong.empty())
+                    throw std::runtime_error("material-only edit failed to close a clear landing");
+                walk.Undo(before);
+            }
+        }
+        if (!walk.Accept({{at,probe(4)}},wrong))
             throw std::runtime_error("stale material after undo");
         walk.Undo(previous);
     }
-    std::cout<<"PASS cliff backs: far diagonal, rock 7/8/15, height, material-only change, simultaneous edit and undo\n";
+    for (const auto d : std::array<Point,5>{{{-1,-1},{0,1},{1,0},{2,1},{1,2}}}) {
+        WalkConnectivity walk(map,{},fixed,{});
+        Changes before;
+        if (walk.Accept({{p+d,Contact{8,0,8}}},before))
+            throw std::runtime_error("an unsampled direction closed a landing");
+    }
+    // The two diagonal cells are tested independently. Resurfacing the
+    // farther one never makes the other one's Clear material a Road.
+    for (int material : {0,9,11,12,13,14}) for (int level : {0,1}) {
+        auto landing=fixed;
+        landing.walkLandings={{m,level,{}}};
+        WalkConnectivity near(map,{},landing,{});
+        Changes before,after;
+        if (near.Accept({{p,Contact{material==9 ? MapDomain::Outside : 0,material,0}},
+                         {m,Contact{level,13,level}}},before))
+            throw std::runtime_error("unexpected obstruction before height edit");
+        const bool closed=near.Accept({{q,Contact{4,0,4}}},after).has_value();
+        if (closed!=(level==0)) throw std::runtime_error("intervening tread used its neighbour's height");
+        if (!closed) near.Undo(after);
+        if (near.Accept({{q,Contact{4,0,4}},{m,Contact{level,12,level}}},after))
+            throw std::runtime_error("road on the intervening square was not exempt");
+        near.Undo(after);
+        near.Undo(before);
+    }
+    std::cout<<"PASS six height probes, thresholds, material exemptions, intermediate tread and undo\n";
+}
+
+static void CheckWindowRemoval()
+{
+    const MapDomain map(55,45);
+    std::vector<int> levels(map.Extent()*map.Extent(),MapDomain::Outside);
+    WalkWindow window;
+    // The third row supplies an unrestricted return through the centre.
+    // Only the first two rows count as routes around the divider head.
+    for (int y=45;y<=47;++y) for (int x=50;x<=54;++x) {
+        const int cell=int(map.Index({x,y}));
+        levels[cell]=0;
+        if (y<47) (x==50 ? window.source : x==54 ? window.target : window.interior).push_back(cell);
+    }
+    LocalWalkGraph graph(map,levels,{});
+    std::vector<int> trace;
+    const int first=graph.Index({52,45}),second=graph.Index({52,46});
+    if (!window.Trace(graph,trace) || !window.Trace(graph,trace,std::array{first}) ||
+        std::ranges::find(trace,second)==trace.end() || std::ranges::find(trace,first)!=trace.end())
+        throw std::runtime_error("bypass alternate route lost");
+    if (window.Trace(graph,trace,std::array{first,second}) ||
+        window.Trace(graph,trace,window.source) || window.Trace(graph,trace,window.target))
+        throw std::runtime_error("bypass accepted blocked window");
+    if (!graph.TryBlock({52,45}) || !graph.TryBlock({52,46}) || window.Trace(graph,trace))
+        throw std::runtime_error("global component confused with bypass");
+    std::cout<<"PASS alternate bypass, blocked entrances, removal with global return\n";
+}
+
+static void CheckOppositeSweeps()
+{
+    // A moving arm can pass over a future return. No part of the old
+    // low pocket should become a high island or open water on closing.
+    using Changes=WalkConnectivity::Changes;
+    const Point p{44,50};
+    HeightField map(55,45);
+    DescribeRegionLevels({{}},map);
+    TerrainDraft fixed;
+    fixed.keyFrames.resize(map.Extent()*map.Extent());
+    fixed.walkLandings.push_back({p,0,{}});
+    for (bool shore : {false,true}) {
+        WalkConnectivity walk(map,{},fixed,{});
+        const int dry=shore ? BoundaryProfile::RightLayer : BoundaryProfile::LeftLayer;
+        const BoundarySurfaceCell blocked=shore ? BoundarySurfaceCell{0,1} : BoundarySurfaceCell{4,0};
+        Changes moved,undoMoved;
+        walk.AddArcChange(moved,p,{0,0},7,dry);
+        if (walk.Accept(moved,undoMoved) || !undoMoved.contains(p))
+            throw std::runtime_error("a level-preserving sweep was forgotten");
+        Changes unrelated,discard;
+        walk.AddArcChange(unrelated,p,blocked,8,1-dry);
+        if (!walk.Accept(unrelated,discard) || !discard.empty())
+            throw std::runtime_error("unrelated curves cancelled each other");
+        Changes returned,undoReturn;
+        walk.AddArcChange(returned,p,blocked,7,1-dry);
+        if (walk.Accept(returned,undoReturn) || !undoReturn.contains(p))
+            throw std::runtime_error("opposite sweeps produced an isolated pocket");
+        walk.Undo(undoReturn);
+        Changes restored;
+        walk.AddArcChange(restored,p,blocked,7,1-dry);
+        if (restored!=returned) throw std::runtime_error("withdrawal lost the previous oriented sweep");
+        walk.Undo(undoMoved);
+        Changes alone;
+        walk.AddArcChange(alone,p,blocked,7,1-dry);
+        if (!walk.Accept(alone,discard) || !discard.empty())
+            throw std::runtime_error("a withdrawn sweep still hid a blocked landing");
+    }
+    std::cout<<"PASS opposite sweeps on land and shore, distinct curves and undo\n";
 }
 
 static void CheckProjectedApron()
@@ -373,8 +472,8 @@ static void CheckProjectedApron()
     fixed.walkEntrances={{88,100},{90,100}};
     WalkConnectivity walk(map,{},fixed,{});
     WalkConnectivity::Changes strip,previous;
-    // The walkable strip at x=100 is sandwiched between native rock
-    // at 101 and the real projected shadow at 99. Length exceeds 50.
+    // A vertical cliff now closes x=100 and x=99 independently.
+    // Neither blocked row represents an isolated piece of playable land.
     for (int y=65;y<=135;++y) strip[{101,y}]={MapDomain::Outside,7,4};
     strip[{100,67}]=strip[{100,133}]=MapDomain::Outside;
     if (walk.Accept(strip,previous)) throw std::runtime_error("cliff apron counted as a separate area");
@@ -384,16 +483,21 @@ static void CheckProjectedApron()
         if (y==85 || y==97 || x==110 || x==116) mixed[{x,y}]=MapDomain::Outside;
     WalkConnectivity::Changes refused;
     if (!walk.Accept(mixed,refused)) throw std::runtime_error("apron hid a smaller disconnected floor");
-    // Just one usable extension beyond the projection restores the
-    // ordinary area check, irrespective of the size of the main floor.
-    strip[{101,102}]=MapDomain::Outside;
-    strip[{97,100}]=strip[{98,99}]=strip[{98,101}]=MapDomain::Outside;
+    // A rough strip between the cliff and the covered row is real
+    // land. A single opening beyond that band also restores the
+    // ordinary area check, regardless of the main floor's size.
+    auto exposed=strip;
+    for (int y=68;y<=132;++y) exposed[{100,y}]={0,14,0};
+    exposed[{101,102}]=MapDomain::Outside;
+    exposed[{97,100}]=exposed[{98,99}]=exposed[{98,101}]=MapDomain::Outside;
     WalkConnectivity::Changes rejected;
-    if (!walk.Accept(strip,rejected)) throw std::runtime_error("real peripheral area lost to apron filtering");
-    fixed.walkEntrances.push_back({100,100});
+    if (!walk.Accept(exposed,rejected)) throw std::runtime_error("real peripheral area lost to apron filtering");
+    fixed.walkLandings.push_back({{100,100},0,{}});
     WalkConnectivity withLanding(map,{},fixed,{});
-    strip[{101,102}]={MapDomain::Outside,7,4};
-    if (!withLanding.Accept(strip,rejected)) throw std::runtime_error("explicit landing lost in apron");
+    WalkPassageEvidence evidence;
+    if (!withLanding.Accept(strip,rejected,nullptr,&evidence) ||
+        evidence.coveredBy.at({100,100})!=Point{101,101})
+        throw std::runtime_error("explicit landing lost in apron or wrong height source");
     std::cout<<"PASS projected ribbon, attached real floor and mandatory landing\n";
 }
 
@@ -588,6 +692,26 @@ static void CheckJointPassageOrder()
         if (!order.Matches(pair[0][1],pair[1][0],1) || !order.Insert(pair) || order.Insert(pair))
             throw std::runtime_error("invalid placement or duplicate station in joint order");
     }
+    // A shallow bridge can take both mouths from one island. On its
+    // half-turn partner the native deck lists them in reverse order.
+    // Both assignments fit an empty cycle, only one preserves the gap
+    // that a subsequent link to a different island must use.
+    {
+        const std::array banks{rims[0],rims[1],square(499,275,52)};
+        PassageOrder islands(halfTurn,banks,{});
+        using Deck=PassageOrder::Deck;
+        const auto mapped=[&](int station) {
+            const auto target=halfTurn.Map(banks[1].Edges()[station].high);
+            const auto& other=banks[2].Edges();
+            const auto it=std::ranges::find(other,target,&RimEdge::high);
+            if (it==other.end()) throw std::runtime_error("missing opposite bank");
+            return int(it-other.begin());
+        };
+        const std::array pair{Deck{{{1,10,0},{1,40,0}}},Deck{{{2,mapped(40),0},{2,mapped(10),0}}}};
+        if (!islands.Insert(pair) || !islands.Matches({1,25,0},{2,mapped(25),0},1) ||
+            islands.Matches({1,25,0},{2,mapped(70),0},1))
+            throw std::runtime_error("shallow bridge reversed the next crossing interval");
+    }
     // One crossing of an open river exchanges its mouths. Another
     // crossing can follow it only in the opposite bank direction.
     const MapSymmetry mirror{MapSymmetry::Transform::MirrorX,2,100,{50,50}};
@@ -692,6 +816,7 @@ static void CheckBridgeRows()
 }
 
 int main()
+try
 {
     CheckBridgeRows();
     CheckTeamRelayLinks();
@@ -707,6 +832,8 @@ int main()
     CheckNarrowApproach();
     CheckWalkWithdrawal();
     CheckCliffBackContacts();
+    CheckWindowRemoval();
+    CheckOppositeSweeps();
     CheckProjectedApron();
     CheckTerraceDetour();
     CheckPassageCuts();
@@ -958,4 +1085,9 @@ int main()
     std::cout<<"PASS two axes, all three lanes, independent surface below the deck\n";
     std::cout<<"PASS savings 14/15/16 and optional 19/20/21, blocked, limited, disconnected, axis-only\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    std::cerr<<"FAIL BridgeBenefit: "<<error.what()<<'\n';
+    return 1;
 }

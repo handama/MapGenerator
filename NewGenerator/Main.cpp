@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -31,6 +32,8 @@ namespace fs = std::filesystem;
 struct NewGenerator::GenerationOptions {
     int width=200, height=200, density=100, water=0, wave=50, connectivity=0, slopes=50, hills=0;
     std::uint32_t seed=1;
+    bool userSeed=false;
+    int orePercent=0;
     bool symmetry=false;
     bool guidesOnly=false;
     bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false, regionsOnly=false;
@@ -157,7 +160,10 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
             constexpr std::array<std::wstring_view,4> names{L"low",L"medium",L"high",L"max"};
             const auto preset=std::ranges::find(names,value);
             settings.play.orePreset=preset==names.end() ? -1 : int(preset-names.begin());
-            if (settings.play.orePreset<0) settings.play.ore=Bounded(value,100,"ore must be in the range 0 to 100")*55/2;
+            if (settings.play.orePreset<0) {
+                settings.orePercent=Bounded(value,100,"ore must be in the range 0 to 100");
+                settings.play.ore=settings.orePercent*55/2;
+            }
         }
         else if (option==L"--start-area") settings.play.area=Bounded(value,262144,"start area exceeds maximum map size");
         else if (option==L"--players") settings.play.players=settings.traffic.players=Bounded(value,8,"players must be in the range 0 to 8");
@@ -170,7 +176,10 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
             slopesSpecified=true;
         }
         else if (option==L"--hills") relief=Bounded(value,100,"hills must be in the range 0 to 100");
-        else if (option==L"--seed" || option==L"--user-seed") settings.seed=Number(value);
+        else if (option==L"--seed" || option==L"--user-seed") {
+            settings.seed=Number(value);
+            settings.userSeed=option==L"--user-seed";
+        }
         else if (std::ranges::find(ignoredValues,option)==ignoredValues.end()) {
             std::string message="unknown option ";
             for (auto c : option) message+=c<=127 ? static_cast<char>(c) : '?';
@@ -262,20 +271,47 @@ void Help()
 
 }
 
+// Submit the two flanks and the entire outward cap window to the common
+// reachability check. Neither the endpoints nor the crossing are fixed.
+static std::vector<NewGenerator::WalkWindow> DividerCrossings(const NewGenerator::MapDomain& map,
+    const NewGenerator::FreeComposition& art)
+{
+    using namespace NewGenerator;
+    std::vector<WalkWindow> windows;
+    if (art.divides.empty()) return windows;
+    for (std::size_t k=0;k<art.divides.front().size();++k) {
+        const auto head=art.strokes[k].path.back();
+        auto& window=windows.emplace_back();
+        const double dx=head.x-map.symmetry.center.x,dy=head.y-map.symmetry.center.y;
+        const double len=std::hypot(dx,dy),span=head.r+2*MinimumPlateauSection;
+        const int reach=int(std::ceil(span*std::sqrt(2.)));
+        for (int y=int(head.y)-reach;y<=int(head.y)+reach;++y)
+            for (int x=int(head.x)-reach;x<=int(head.x)+reach;++x) {
+                if (!map.Contains({x,y})) continue;
+                const double u=x-head.x,v=y-head.y;
+                const double along=(dx*u+dy*v)/len,across=(dy*u-dx*v)/len;
+                if (along<0 || along>span || std::abs(across)>span || u*u+v*v<head.r*head.r) continue;
+                auto& cells=across<=-head.r ? window.source : across>=head.r ? window.target : window.interior;
+                cells.push_back(map.Index({x,y}));
+            }
+    }
+    return windows;
+}
+
 // All sectors of a through terrace must still meet without climbing
 // either adjacent cliff. A cycle around the pivot is independent of
 // where the solver finally seated the ramps. Do not freeze a route.
 // A global component cannot distinguish a bypass from a return through
 // the centre. Cross each cap inside its own outward-facing window.
 static void CheckDividerBypasses(const NewGenerator::LocalWalkGraph& graph,
-    const NewGenerator::FreeComposition& art,const fs::path& stages)
+    const NewGenerator::FreeComposition& art,const fs::path& stages,const char* snapshot=nullptr)
 {
     using namespace NewGenerator;
     if (art.divides.empty()) return;
     const auto& map=graph.Domain();
     std::ofstream report;
     if (!stages.empty()) {
-        report.open(stages/"divider-bypasses.tsv");
+        report.open(stages/(snapshot ? snapshot : "divider-bypasses.tsv"));
         report<<"turn\tx\ty\tradius\topen\n";
     }
     int open=0;
@@ -306,7 +342,7 @@ static void CheckDividerBypasses(const NewGenerator::LocalWalkGraph& graph,
         open+=connected;
         if (report.is_open()) report<<k<<'\t'<<head.x<<'\t'<<head.y<<'\t'<<head.r<<'\t'<<connected<<'\n';
     }
-    if (open && open!=int(art.divides.front().size()))
+    if (!snapshot && open && open!=int(art.divides.front().size()))
         throw std::runtime_error("asymmetric outer bypass around divider heads");
 }
 
@@ -808,7 +844,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         requireUnfilled();
         auto preview=settings.out;
         preview.replace_extension(L".guides.svg");
-        SavePlanPreview(preview,curves,drawing,plan,pathBridges,{},settings.seed,true);
+        MakePlanPreview(preview,curves,drawing,plan,pathBridges,{},settings.seed,true);
         // Count the clipped faces themselves. A coastal stroke can be
         // inland after spacing; a river mouth alone is not an open lake.
         int area=0,coastal=0,coastArea=0,coastEdges=0,shore=0,shared=0;
@@ -1110,6 +1146,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         }
     }
     if (const auto why=confirmedFaces.CheckSides()) throw std::runtime_error(why.Describe());
+    // Confirm walk obligations while the plan still owns the player
+    // orbits and the divider geometry. A two-way swap maps its journey
+    // to itself. Longer orbits have distinct pairs of approaches.
+    const bool preserveApproaches=Connectivity::Main(settings.connectivity) || !ground.residences.empty() ||
+        (settings.play.players>1 && ground.symmetry.order>2);
+    auto walkWindows=DividerCrossings(ground,drawing.composition);
     if (snapshots) {
         SaveLevelView(settings.stages/"height.state",ground);
         SaveContours(settings.stages/"confirmed-contours.txt",contours);
@@ -1143,14 +1185,24 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     progress(25);
 
+    // Retain the confirmed geometry even as paving changes the live curves.
+    std::function<void(const MapObjects&)> updatePreview;
     if (settings.symmetry) {
         auto preview=settings.out;
         preview.replace_extension(L".plan.svg");
-        SavePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);
+        updatePreview=MakePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);
     }
     stage="stage-key-terrain";
     const bool hasPathFixtures=path && path->HasFixtures();
     auto terrain=StageKeyTerrain(ground,plan.ramps,bridges,water.junctions,hasPathFixtures ? &*path : nullptr,pathBridges.heads,0,pathBridges.piers);
+    terrain.walkWindows=std::move(walkWindows);
+    for (const auto& link : pathBridges.spans) {
+        const auto& span=link.span;
+        if (span.elevated || span.exitSide>=0 || span.scenic) continue;
+        auto& lanes=terrain.groundDecks[span.AlongX()];
+        for (int row=0;row<=span.Length();++row)
+            for (int lane=-1;lane<=1;++lane) lanes.push_back(span.At(row,lane));
+    }
     protectOpenGround(terrain.boundaryClearance);
     const auto decks=StageGroundBridges(pathBridges,ground,terrain.overhead,terrain.viewCeiling,settings.stages);
     terrain.crossings=ground.fixtures.All().crossings;
@@ -1159,16 +1211,18 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     // A ramp is a condensed edge in the walk graph. Its intermediate
     // clear treads must stay open too, not just the two landing cells.
     for (const auto& ramp : plan.ramps) for (const auto at : RampWalk(ramp)) {
-        const auto local=at-ramp.origin,probe=at+BackProbe;
-        if (!ground.Contains(at) || !ground.Contains(probe)) continue;
+        const auto local=at-ramp.origin;
+        if (!ground.Contains(at)) continue;
         const auto i=ground.Index(at);
         const auto& c=terrain.cells[i];
-        if (terrain.keyFrames[i] && !MapGenHills::CanBeCoveredByCliff(rules.Surface(c.tile,c.subTile).terrain)) continue;
         const int level=terrain.keyFrames[i] ? c.elevation : ramp.datum+(local==ramp.shape->upperLanding ? 4 : 0);
         if (terrain.viewCeiling.empty()) terrain.viewCeiling.resize(terrain.cells.size());
-        FrameCeiling::Lower(terrain.viewCeiling[ground.Index(probe)].cliffBack,level+CliffOcclusionRise);
+        if (!rules.CliffBacks().Converts(terrain.keyFrames[i] ? rules.Surface(c.tile,c.subTile).terrain : 0,c.overlay))
+            continue;
+        for (auto d : BackProbes) if (ground.Contains(at+d))
+            FrameCeiling::Lower(terrain.viewCeiling[ground.Index(at+d)].cliffBack,level+CliffOcclusionRise);
     }
-    if (Connectivity::Main(settings.connectivity) || !ground.residences.empty())
+    if (preserveApproaches)
     for (const auto& ramp : plan.ramps) if (RampWalkLength(ground,ramp)) {
         terrain.walkEntrances.push_back(ramp.origin+ramp.shape->upperLanding);
         terrain.walkEntrances.push_back(ramp.origin+ramp.shape->lowerLanding);
@@ -1286,6 +1340,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     applyDecks(decks);
     const auto finishBeach=[&]() {
         FinishBeachWidths(ground,rules,paving,mapCells,settings.seed);
+        PlaceBackAccess(ground,rules,mapCells,paving.backAccess,settings.stages);
         if (snapshots && !paving.wet.empty()) SaveBeachWidths(settings.stages/"beach-widths.tsv",paving.beach);
     };
     if (!path || path->Sections().empty()) finishBeach();
@@ -1434,6 +1489,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         record(stage);
     }
     PlayableMap world(ground,rules,terrain,paving,pathBridges,water,space,huts,mapCells,walkable,settings.seed,settings.stages);
+    if (snapshots && !drawing.composition.divides.empty())
+        CheckDividerBypasses(world.Walking({}),drawing.composition,settings.stages,"divider-paved.tsv");
     stage="plan-starts";
     auto vacant=world.ChooseStarts(settings.play,settings.connectivity);
     record(stage,settings.play.players ? "done" : "skipped");
@@ -1454,6 +1511,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (settings.hills) {
         stage="grade-surface";
+        if (snapshots && !drawing.composition.divides.empty())
+            CheckDividerBypasses(world.Walking({}),drawing.composition,settings.stages,"divider-before-hills.tsv");
         if (snapshots) SaveMapState(settings.stages/"before-hills.state",ground,mapCells);
         if (!paving.transfers.empty() || !terraceFloor.empty()) {
             world.preGradeFloor.reserve(mapCells.size());
@@ -1504,7 +1563,10 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     stage="export-yrm";
     const auto candidate=YrmCandidate(settings.out);
-    SaveYrm(candidate,ground,mapCells,settings.seed,huts,world.Objects());
+    const ExportSettings metadata{settings.seed,LayoutName(settings.land),timeOfDay,settings.water,settings.density,
+        settings.connectivity,settings.slopes,settings.traffic.Trails(),settings.traffic.Highways(),
+        settings.orePercent,settings.userSeed,settings.ini};
+    SaveYrm(candidate,ground,mapCells,metadata,huts,world.Objects(),rules,settings.play);
     record(stage);
     stage="readback-yrm";
     std::vector<Point> buildings;
@@ -1540,6 +1602,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             std::to_string(failed->lower.x)+","+std::to_string(failed->lower.y)+")");
     record(stage);
     stage="publish-yrm";
+    if (updatePreview) updatePreview(scenario);
     fs::rename(candidate,settings.out);
     fs::remove(candidate.parent_path());
     record(stage);

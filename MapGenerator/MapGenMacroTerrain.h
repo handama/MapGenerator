@@ -85,13 +85,14 @@ inline FitModel FitModelToWindow(const Point* first,const Point* last)
 // Translate once and accumulate its moments so each fit reuses that work.
 struct CourseMoments {
     double x=0,y=0,xx=0,xy=0,yy=0,xr=0,yr=0;
-    double weight=0;
+    double weight=0, fourth=0;
 
     void Append(Point at,Point origin,double mass)
     {
         const double u=at.first-origin.first,v=at.second-origin.second,rr=u*u+v*v;
         x+=mass*u; y+=mass*v; xx+=mass*u*u; xy+=mass*u*v; yy+=mass*v*v; xr+=mass*u*rr; yr+=mass*v*rr;
         weight+=mass;
+        fourth+=mass*rr*rr;
     }
 
     FitModel FitSince(const CourseMoments& first,Point origin,double chord) const
@@ -104,6 +105,29 @@ struct CourseMoments {
         const double cxr=xr-first.xr-mx*(axx+ayy)-2*(mx*cxx+my*cxy);
         const double cyr=yr-first.yr-my*(axx+ayy)-2*(mx*cxy+my*cyy);
         return FitWindow(count,{origin.first+mx,origin.second+my},cxx,cxy,cyy,cxr,cyr,chord);
+    }
+
+    // A residual test for unit grid paths. Let r be the distance to
+    // the fitted centre. Var(r^2) is available from the fourth moment.
+    // If the radial RMS error is at most L, every sample is within
+    // sqrt(2w)*L of the mean (each has mass >= 1/2). Using mean(r)^2
+    // instead of mean(r^2) can only increase the squared error.
+    bool ExceedsCircleLimit(const CourseMoments& base,Point origin,Point center,double limit) const
+    {
+        const double w=weight-base.weight;
+        const double u=center.first-origin.first,v=center.second-origin.second;
+        // Quarter-cell samples give fourth moments in units of 1/512.
+        // Within this bound the prefix and its subtraction are exact.
+        if (fourth>=0x1p43 || w>201 || std::abs(u)>1024 || std::abs(v)>1024) return false;
+        const double a=xx-base.xx,b=xy-base.xy,c=yy-base.yy;
+        const double sum=a+c-2*(u*(x-base.x)+v*(y-base.y));
+        const double variance=fourth-base.fourth-4*(u*(xr-base.xr)+v*(yr-base.yr))
+            +4*(u*u*a+2*u*v*b+v*v*c)-sum*sum/w;
+        const double rms=std::sqrt((std::max)(0.,sum/w+u*u+v*v));
+        const double scale=2*rms+std::sqrt(2*w)*limit;
+        // Retain a margin for rounding when large translated terms
+        // cancel. All borderline fits still use the measured radii.
+        return variance>w*limit*limit*scale*scale+256;
     }
 };
 
@@ -202,9 +226,11 @@ inline bool MeasureArc(FitModel& model,const Point* first,const Point* last,doub
     double px=first->first-center.first, py=first->second-center.second;
     double qx=1, qy=0;
     int wraps=0;
+    bool shortSteps=true;
     for (auto p=first+1; p!=last; ++p) {
         const double x=p->first-center.first, y=p->second-center.second;
         const double dot=px*x+py*y, cross=px*y-py*x;
+        shortSteps&=dot>0;
         const double length=std::sqrt(dot*dot+cross*cross);
         if (length>0) {
             const double nx=(qx*dot-qy*cross)/length, ny=(qx*cross+qy*dot)/length;
@@ -214,11 +240,26 @@ inline bool MeasureArc(FitModel& model,const Point* first,const Point* last,doub
         }
         px=x; py=y;
     }
-    result.angle=std::abs(std::atan2(qy,qx)+wraps*2*std::numbers::pi);
+    const double sweep=std::atan2(qy,qx)+wraps*2*std::numbers::pi;
+    result.angle=std::abs(sweep);
     result.arcLength=radius*result.angle;
     if (!(result.angle>=minTurn && result.angle<=maxTurn && result.arcLength>minLength)) return false;
-    double totalTurn=0;
-    for (auto p=first+1; p!=last; ++p) totalTurn+=std::abs(TurnAt(p[-1],*p,center));
+    // Total turn equals the absolute net sweep plus twice the turn
+    // against it. A monotone arc therefore needs no per-step atan2.
+    double reverse=0;
+    if (shortSteps) for (auto p=first+1; p!=last; ++p) {
+        const double u=p[-1].first-center.first,v=p[-1].second-center.second;
+        const double x=p->first-center.first,y=p->second-center.second;
+        const double cross=u*y-v*x;
+        if (sweep>0 ? cross<0 : cross>0) reverse+=std::abs(std::atan2(cross,u*x+v*y));
+    }
+    double totalTurn=result.angle+2*reverse;
+    // Use the direct sum on degenerate steps and near the acceptance
+    // threshold, where the order of floating-point addition can matter.
+    if (!shortSteps || std::abs(result.angle-.90*totalTurn)<1e-8) {
+        totalTurn=0;
+        for (auto p=first+1; p!=last; ++p) totalTurn+=std::abs(TurnAt(p[-1],*p,center));
+    }
     result.arcProgress=totalTurn>0 ? result.angle/totalTurn : 0.;
     return true;
 }
@@ -237,7 +278,7 @@ inline double ResidualLimit(double length,bool circular)
 // Fitted length excludes little zigzags. A longer reach can visually remain
 // monotonous with greater lateral departures than a shorter one.
 inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last,FitModel model,
-    const double* masses,double weight,bool guide=false)
+    const double* masses,double weight,bool guide=false,const CourseMoments* sums=nullptr,Point origin={})
 {
     const auto& fit=model.measures;
     // A small local zigzag should not mask a long, nearly uniform
@@ -256,7 +297,9 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
     const double dot=a*x+b*y;
     static const double closest=std::cos(minArcTurn-1e-8), widest=std::cos(maxArcTurn+1e-8);
     if (dot>radii*closest || dot<radii*widest) return {};
-    if (!MeasureArc(model,first,last,ResidualLimit(FullToleranceReach,true)+.5*margin,masses,weight,
+    const auto limit=ResidualLimit(FullToleranceReach,true)+.5*margin;
+    if (sums && sums[last-first].ExceedsCircleLimit(*sums,origin,*model.center,limit)) return {};
+    if (!MeasureArc(model,first,last,limit,masses,weight,
         minArcTurn,maxArcTurn,MaximumSimpleReach)) return {};
     const double arcLimit=ResidualLimit(fit.arcLength,true)+.5*margin;
     if (fit.arcProgress>=.90 && fit.circle<=arcLimit)
@@ -266,13 +309,22 @@ inline std::optional<SimpleFit> SimpleReach(const Point* first,const Point* last
 
 enum class ReachStarts { Disjoint, All };
 
+// Local edits need the number of violating starts, up to through + 1.
+// Count one witness per start. When the same edit also needs the
+// disjoint report, extend only the visible fits while counting all
+// intersecting starts. A capped-out report is incomplete.
+struct ReachCount {
+    std::size_t through,found=0;
+    bool disjoint=false;
+};
+
 // The descending scan probes every standard span between two failures.
 // Compare each splice with the original guide. Reuse a successful fit
 // only if the entire descending search and the accepted extension are
 // unchanged. Its next endpoint must still be tested in the new guide.
 struct RejectedWindows {
     struct Row {
-        std::size_t shortest=0,longest=0,probe=0,accepted=0;
+        std::size_t shortest=0,longest=0,probe=0,accepted=0,witness=0;
         SimpleFit fit{};
     };
     std::vector<Point> points;
@@ -299,9 +351,10 @@ struct RejectedWindows {
 // in input order and may cross that seam.
 inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::size_t verifiedThrough=0,
     bool stopAtFirst=false,bool guide=false,ReachStarts starts=ReachStarts::Disjoint,
-    RejectedWindows* history=nullptr)
+    RejectedWindows* history=nullptr,ReachCount* tally=nullptr)
 {
     constexpr std::size_t detailedWindow=48, longWindow=200, longStride=6;
+    if (tally) tally->found=0;
     std::vector<Reach> reaches;
     if (path.size()<2) return reaches;
     std::vector<double> vertices(path.size());
@@ -312,6 +365,10 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
     std::vector<Point> samples;
     std::vector<double> stations;
     std::vector<std::size_t> source;
+    const auto capacity=(path.size()-1)*(closed ? 2 : 1)+1;
+    samples.reserve(capacity);
+    stations.reserve(capacity);
+    source.reserve(capacity);
     // Subdivide each geometric segment in place. Reversing or extending
     // the chain preserves the samples on already paved segments.
     for (std::size_t edge=0; edge+1<path.size(); ++edge) {
@@ -342,38 +399,46 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
     }
     // Suppress the fine grid staircase. Sustained bends still contribute
     // their full lateral departure after this three-sample filter.
-    auto smooth=samples;
+    std::vector<Point> smooth;
+    smooth.reserve(samples.size());
     for (std::size_t i=0; i<samples.size(); ++i) {
         const auto [x,y]=samples[i];
         const auto [px,py]=samples[i ? i-1 : closed ? sampleCount-1 : 0];
         const auto [nx,ny]=samples[i+1<samples.size() ? i+1 : i];
-        smooth[i]={(px+2*x+nx)/4,(py+2*y+ny)/4};
+        smooth.emplace_back((px+2*x+nx)/4,(py+2*y+ny)/4);
     }
     const auto course=smooth.data();
-    std::vector<CourseMoments> moments(smooth.size()+1);
-    std::vector<double> masses(smooth.size());
+    std::vector<CourseMoments> moments;
+    std::vector<double> masses;
+    moments.reserve(smooth.size()+1);
+    masses.reserve(smooth.size());
+    CourseMoments sum;
+    moments.push_back(sum);
     for (std::size_t i=0; i<smooth.size(); ++i) {
         const auto prev=i ? stations[i-1] : closed ? stations[sampleCount-1]-fullLength : 0.;
         const auto next=i+1<stations.size() ? stations[i+1] : stations[i];
-        masses[i]=.5*(next-prev);
-        moments[i+1]=moments[i];
-        moments[i+1].Append(smooth[i],smooth.front(),masses[i]);
+        const double mass=.5*(next-prev);
+        masses.push_back(mass);
+        sum.Append(smooth[i],smooth.front(),mass);
+        moments.push_back(sum);
     }
     bool unit=history && !verifiedThrough && !stopAtFirst;
     if (unit) for (std::size_t i=0; i<=sampleCount; ++i) {
         if (stations[i]!=static_cast<double>(i)) { unit=false; break; }
     }
+    const bool exact=unit && (!closed || path.front()==path.back()) && RejectedWindows::Exact(smooth);
     bool record=false;
     std::size_t prefix=0,suffix=0;
-    if (unit && (!closed || path.front()==path.back())
-        && RejectedWindows::Exact(smooth)) {
+    if (exact) {
         const auto n=sampleCount+(closed ? 0 : 1);
         if (history->rows.empty()) {
-            record=true;
-            history->closed=closed;
-            history->guide=guide;
-            history->points.assign(smooth.begin(),smooth.begin()+n);
-            history->rows.resize(sampleCount);
+            if (!tally) {
+                record=true;
+                history->closed=closed;
+                history->guide=guide;
+                history->points.assign(smooth.begin(),smooth.begin()+n);
+                history->rows.resize(sampleCount);
+            }
         } else if (closed==history->closed && guide==history->guide && smooth.front()==history->points.front()) {
             const auto& old=history->points;
             const auto common=(std::min)(n,old.size());
@@ -389,7 +454,8 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         if (chord<20) return {};
         return SimpleReach(course+first,course+end+1,
             moments[end+1].FitSince(moments[first],smooth.front(),chord),
-            masses.data()+first,moments[end+1].weight-moments[first].weight,guide);
+            masses.data()+first,moments[end+1].weight-moments[first].weight,guide,
+            exact ? &moments[first] : nullptr,smooth.front());
     };
     const auto verifiedStation=vertices[verifiedThrough];
     const auto firstWindow=!closed && verifiedStation>longWindow+3
@@ -397,7 +463,9 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
     // A previous solve already checked windows ending before this point.
     // Keep the two samples near the join, where smoothing can still change.
     const double changedSince=!closed && verifiedThrough ? verifiedStation-2. : 0.;
+    std::size_t reportFrom=firstWindow;
     for (std::size_t i=firstWindow; i<sampleCount;) {
+        const bool report=!tally || (tally->disjoint && i>=reportFrom);
         const std::size_t endLimit=closed ? i+sampleCount : sampleCount;
         const auto station=stations[i];
         if (stations[endLimit]-station<MaximumSimpleReach) break;
@@ -409,6 +477,13 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
         RejectedWindows::Row prior;
         const auto probe=(std::min)(longWindow,endLimit-i);
         const auto reuse=[&](const RejectedWindows::Row& row,std::size_t through) {
+            // The first accepted probe suffices even if the splice has
+            // changed the part of the arc beyond that witness.
+            if (!report && row.witness && row.witness<=through && row.probe==probe) {
+                fit=row.fit;
+                prior.accepted=row.witness;
+                return;
+            }
             if (row.accepted && row.probe==probe && (std::max)(probe,row.accepted)<=through) {
                 fit=row.fit;
                 prior.accepted=row.accepted;
@@ -464,6 +539,11 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
             end=length>detailedWindow ? endAt(detailedWindow+stride*longStride,end-1) : end-1;
         }
         if (!fit) { ++i; continue; }
+        if (tally) {
+            if (++tally->found>tally->through) break;
+            if (!report) { ++i; continue; }
+        }
+        if (record) history->rows[i].witness=end-i;
         if (stopAtFirst) {
             reaches.push_back({source[i],source[end],fit->length,fit->circular,smooth[i],smooth[end],fit->residual,fit->tolerance});
             break;
@@ -484,7 +564,8 @@ inline std::vector<Reach> Scan(const std::vector<Point>& path,bool closed,std::s
             fit->length,fit->circular,smooth[i],smooth[end],fit->residual,fit->tolerance});
         // A report needs distinct examples. A local edit needs every
         // violating start, including ones hidden behind an earlier fit.
-        i=starts==ReachStarts::All ? i+1 : end;
+        reportFrom=end;
+        i=starts==ReachStarts::All || tally ? i+1 : end;
     }
     return reaches;
 }
