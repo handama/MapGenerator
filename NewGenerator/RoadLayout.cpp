@@ -2191,13 +2191,16 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     // leave no dry junction for a transverse road. Survey both axes
     // before choosing the first trunk, including the full joint apron.
     std::map<std::pair<int,int>,int> fullCost;
-    std::array<std::vector<int>,2> viable;
+    std::array<std::vector<int>,2> viable,independent;
     if (through && count>1 && !basins.empty()) for (int axis : {0,1}) for (int t=1;t<extent-1;++t) {
         const auto [lo,hi]=map.AxisRange(t);
         if (hi-lo<16 || (!survey.Central(t) && !islands.ServesLand(axis,t))) continue;
         const int risk=survey.Conflict({axis,t,lo,hi},lo,hi);
         fullCost[{axis,t}]=risk;
-        if (risk<10000) viable[axis].push_back(t);
+        if (risk<10000) {
+            viable[axis].push_back(t);
+            if (survey.Strip({axis,t,lo,hi},lo,hi)<Survey::Coupled) independent[axis].push_back(t);
+        }
     }
     std::map<std::pair<int,int>,bool> dry;
     const auto junction=[&](Corridor c,int station) {
@@ -2213,8 +2216,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             int turn,cost;
             Survey::Support support;
             int served,reach=0;
+            bool trunk=false;
             auto Rank() const {
-                return std::tuple{support>=Survey::Occupied,a.interior,-served,!a.grade,support,-reach,cost,!a.shortcut};
+                return std::tuple{support>=Survey::Occupied,a.interior,-served,!a.grade,support,-reach,!trunk,cost,!a.shortcut};
             }
         };
         std::optional<Option> best;
@@ -2358,16 +2362,16 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     if (!PassageOrder::Ramps(map.symmetry,terrain.relief,fronts,ports)) return;
                 }
                 for (auto c : chosen) if (c.axis!=axis) {
-                    if (a.interior || c.interior) {
-                        // A stop has a real width. A transverse road can
-                        // overlap it without the centre lines meeting.
-                        const int lane=turn<0 || c.lane<=turn ? a.lane : b.lane;
-                        const int along=std::min(c.lane-a.begin,b.end-c.lane);
-                        const int across=std::min(lane-c.begin,c.end-lane);
-                        const int radius=survey.half+CliffPortApproach;
-                        if (std::min(along,across)<-radius) continue;
-                        if (std::min(along,across)<radius) return;
-                    }
+                    // A turn leaves two finite arms and a short link.
+                    // Their infinite extensions do not need a junction
+                    // with the next highway. Keep the actual approach
+                    // width around the ends of a stop or a bend.
+                    const int lane=turn<0 || c.lane<=turn ? a.lane : b.lane;
+                    const int along=std::min(c.lane-a.begin,b.end-c.lane);
+                    const int across=std::min(lane-c.begin,c.end-lane);
+                    const int radius=survey.half+CliffPortApproach;
+                    if (std::min(along,across)<-radius) continue;
+                    if ((a.interior || c.interior) && std::min(along,across)<radius) return;
                     if (turn>=0 && std::abs(c.lane-turn)<12) return;
                     const auto at=(turn<0 || c.lane<turn ? a : b).At(c.lane);
                     if (!survey.LevelGround(at,5)) return;
@@ -2412,7 +2416,22 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     a.shortcut=survey.Shortcut(a);
                 const int reach=islandAxes && a.interior && !a.grade && turn<0 ? islands.Reach(a,servedLand) : 0;
                 if (reach<0) return;
-                const Option offer{a,b,turn,cost,support,islands.Served(a,b,turn),reach};
+                // With multiple transverse roads, a cluster of viable
+                // junctions can still be just one usable crossing. Count
+                // independent lines in lane order at full road spacing.
+                // The trunk keeps the choice open, without pinning a lane.
+                bool trunk=false;
+                if (!n && count>2 && !a.interior && support<Survey::Coupled) {
+                    const int spacing=ParallelClearance+profile.lanes;
+                    int previous=-spacing,room=0;
+                    for (int t:independent[axis^1]) {
+                        if (t-previous<=spacing || (turn>=0 && std::abs(t-turn)<=spacing)) continue;
+                        if (!junction(turn<0 || t<turn ? a : b,t)) continue;
+                        previous=t;
+                        if (++room==count-1) { trunk=true; break; }
+                    }
+                }
+                const Option offer{a,b,turn,cost,support,islands.Served(a,b,turn),reach,trunk};
                 if (!best || offer.Rank()<best->Rank()) best=offer;
             };
             for (auto c : corridors) consider(c,c,-1,fullCost.empty() || c.interior
@@ -2432,7 +2451,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     if (delta<10 || delta>extent/6 || b.c.end-a.c.begin+delta<60) continue;
                     auto support=std::max(a.before,b.after);
                     const auto dominated=[&]() {
-                        return !islands.Active() && best && std::pair{support,10*(a.first+b.last)+135+delta}>=std::pair{best->support,best->cost};
+                        return !islands.Active() && best && (n || count<=2 || best->trunk || independent[axis^1].empty()) && std::pair{support,10*(a.first+b.last)+135+delta}>=std::pair{best->support,best->cost};
                     };
                     if (dominated()) continue;
                     Corridor shelf{axis^1,turn,std::min(a.c.lane,b.c.lane),std::max(a.c.lane,b.c.lane)};
@@ -2454,7 +2473,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             if (!n && through && terrain.water.primary.empty()) throw std::runtime_error("no central highway corridor");
             break;
         }
-        const auto [a,b,turn,cost,support,served,reach]=*best;
+        const auto [a,b,turn,cost,support,served,reach,trunk]=*best;
         if (islandAxes && a.interior) servedLand|=islands.Frontage(a);
         if (a.grade) {
             const auto& group=a.grade->ramps;
@@ -2531,7 +2550,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         else if (through && !a.interior && !crossings(a).empty()) straight.push_back({a,sections_.back().Id()});
         chosen.push_back(a);
         if (turn>=0) {
+            chosen.back().end=turn;
             chosen.push_back(b);
+            chosen.back().begin=turn;
             chosen.push_back({a.axis^1,turn,std::min(a.lane,b.lane),std::max(a.lane,b.lane)});
         }
     }

@@ -1,5 +1,6 @@
 // Directed planning fixtures. Link against Release objects except the CLI entry.
 #include "JunctionPlan.h"
+#include "RiverCourse.h"
 #include "CurveArrangement.h"
 #include "FixedSpaceProjection.h"
 #include "TerrainRules/ShoreBeach.h"
@@ -2622,6 +2623,25 @@ void CheckGuideSamples()
             moved+=row.first!=first || row.past!=past;
         }
         Require(moved>=12,"unbroken diagonal sampling staircase");
+    }
+    // A parallel ribbon one cell inside or outside any diagonal must
+    // not acquire a mouth. A genuine opening must survive the styling.
+    const HeightField diamond(96,96);
+    for (int start : {24,112}) for (int inward : {-1,1}) for (int gap : {-6,-2,1}) {
+        std::vector<GuideSection> strip;
+        const auto edge=[&](int y) {
+            const auto [lo,hi]=diamond.AxisRange(y);
+            return inward>0 ? lo : hi;
+        };
+        for (int y=start;y<=start+48;++y) {
+            const double left=edge(y)+inward*gap-(inward<0 ? 5 : 0);
+            strip.push_back({{left,y+.5},{left+6,y+.5},6});
+        }
+        const auto rows=MapInterior(diamond,SectionRims(diamond,strip,3103,false));
+        for (int y=start;y<start+48;++y) {
+            Require(Covers(rows,{edge(y),y})==(gap==-2),"changed river mouth on a diagonal");
+            if (gap==1) Require(Covers(rows,{edge(y)+inward,y}),"lost interior bank");
+        }
     }
     // Two individually long clipped arcs can still share a single
     // cell of perimeter. Keep the wide return and exclude the pinch.

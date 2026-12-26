@@ -660,7 +660,9 @@ struct Drawing {
     bool Inward(const BasinRecipe& recipe,int highways) {
         WaterBody channel{};
         const auto section=DrawBasin(map,recipe,water.target,shapeSeed,channel);
-        if (!PlanBody(map,water,std::move(channel))) return false;
+        std::string issue;
+        if (!PlanBody(map,water,std::move(channel),{},&issue))
+            return Reject(issue.empty() ? "invalid inflow" : issue+" in inflow",section.sink);
         plan.arrangement="inward";
         if (highways>=50) water.bypasses=static_cast<WaterPlan::Bypasses>(recipe.bypasses);
         plan.basin=recipe;

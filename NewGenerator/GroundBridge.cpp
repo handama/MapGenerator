@@ -891,7 +891,27 @@ void PathBridges::Protect(const MapDomain& map,std::vector<bool>& cells) const
 // traffic survey, instead of keeping the original discovery indices.
 void PathBridges::BindHeadStations(std::span<const Contour> relief,std::span<const Contour> shores)
 {
-    for (auto& bridge : spans) if (bridge.span.elevated) {
+    for (auto& bridge : spans) {
+        if (!bridge.span.elevated) {
+            // A low deck has no fixed head. Its directed dry/wet
+            // crossing, however, still identifies the same shore after
+            // a bank split or a change of the relief prefix.
+            for (auto& hit : bridge.banks) {
+                if (bool(hit.fromOwner)==bool(hit.toOwner)) continue;
+                const auto dry=hit.fromOwner ? hit.to : hit.from;
+                const auto wet=hit.fromOwner ? hit.from : hit.to;
+                for (std::size_t i=0;i<shores.size();++i) {
+                    if (shores[i].waterRegion!=std::size_t(std::max(hit.fromOwner,hit.toOwner))) continue;
+                    const auto& edges=shores[i].Edges();
+                    const auto at=std::ranges::find_if(edges,[&](const auto& e){return e.high==dry && e.Low()==wet;});
+                    if (at==edges.end()) continue;
+                    hit.contour=relief.size()+i;
+                    hit.edge=at-edges.begin();
+                    break;
+                }
+            }
+            continue;
+        }
         for (std::size_t i=0;i<bridge.banks.size();++i) {
             const auto& c=heads.at(bridge.firstHead.value()+i).arc.connection;
             if (c.contour>=relief.size()+shores.size()) throw std::logic_error("lost bridge head contour");
