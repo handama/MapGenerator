@@ -70,6 +70,12 @@ struct BoundaryProfile {
     std::array<bool,2> fillWater;
 
     int ContactWidth() const { return 1+needsBothFaces+needsFlatApron; }
+    bool CheckDryGapWith(const BoundaryProfile& peer) const {
+        return needsFlatApron!=peer.needsFlatApron;
+    }
+    bool NeedsFreeApron(const CliffShape& shape,const CliffFrame& frame) const {
+        return needsFlatApron && !WetShoreFrame(frame) && shape.beach.minimum.empty();
+    }
     bool CoversEdge(bool right,bool left) const { return needsBothFaces ? right && left : right || left; }
     int EditLayer(const Contour& contour,int level,int waterOwner) const;
     int SurfaceLayer(const Contour& contour,BoundarySurfaceCell cell) const;

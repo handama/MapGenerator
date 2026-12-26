@@ -805,3 +805,14 @@ python -X utf8 -B NewGenerator/Tests/VerifyNaturalNetwork.py --cli Release/NewGe
 温和生成开启 `--stages` 后，`relief-coverage.tsv` 记录交通支撑前的陆地格数和三层累计投影。`dry-base`、`dry-second`、`dry-third` 分别扣除本层及更高的水面，`dry-weighted-tenths` 以十分之一格记录加权面积，`dry-percent` 以全部陆地为分母。密度 85 起按这个值计算剩余配额，100 时目标为 50%，可选空间耗尽时允许未达目标。`VerifyRegionalPlan.py` 复算两种面积。`VerifyNaturalNetwork.py --dense <阶段目录>` 还会断言历史投影比例至少为 50%，只适合原先指定的密集陆崖回归，可重复指定目录。
 
 `trail-grades.tsv` 记录实际接上两侧小路的坡口。fitted 为 1 表示用既有坡口的内部解接入小路。remaining-tread 是保留的普通踏面格数。flat-parts、bends、changed-vertices 和 changed-cells 分别记录坡内平片、转弯和实际改动的顶点与单元。小路选线和完整崖线共用长段直线及圆弧拟合，另保留实铺片的局部换向检查。
+
+### 已知可行的局部铺装与端口争用
+
+先构建独立的 Release Win32。从 MapGenerator 目录运行以下命令，使用实际温和资源，输出目录须为空。第一条读取真实图块目录、构造局部输入，进入统一铺装求解后再独立核验。第二条生成无外部依赖的 HTML 对照图册。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyNativePavingModels.py --tiles "../Release/MapGenerator-master/Tile资源/温和" --out Release/NativePavingExercise
+python -X utf8 -B NewGenerator/Tests/ShowNativePavingModels.py Release/NativePavingExercise
+```
+
+可用 `--family pinched --family returns` 运行短对照，用 `--input <原目录>/cases.txt` 重放原始输入。使用 `--before <旧结果目录> --label <版本>` 时，图册会先核对两版输入和原生目录逐字节一致。[实验说明和已冻结结果](../docs/局部结构求解回归.md)包括整图验证范围和未覆盖的情况。

@@ -23,9 +23,20 @@ public:
     // the tightest live port. A loose neighbour can hide a forced
     // choice one step farther away. A settled arm can also split the
     // component, so only traverse the remaining competition graph.
+    enum class Pressure { Free, Nearby, Flanked, Displaced };
+
     template<class Count>
     void Advance(std::span<std::size_t> remaining,Count choices) const {
-        if (remaining.size()<2 || peers_[remaining.front()].empty()) return;
+        Advance(remaining,choices,[](std::size_t){return Pressure::Free;});
+    }
+
+    // A contour whose course must move against a real obstruction
+    // takes precedence over one merely bounded by two mobile arms.
+    template<class Count,class Measure>
+    Pressure Advance(std::span<std::size_t> remaining,Count choices,Measure measure) const {
+        if (remaining.empty()) return Pressure::Free;
+        auto highest=measure(remaining.front());
+        if (remaining.size()==1 || peers_[remaining.front()].empty()) return highest;
         enum State : unsigned char { Settled, Waiting, Connected };
         std::vector<State> state(peers_.size(),Settled);
         for (auto id : remaining) state[id]=Waiting;
@@ -36,20 +47,25 @@ public:
                 state[peer]=Connected;
                 group.push_back(peer);
             }
-        if (group.size()==1) return;
+        if (group.size()==1) return highest;
         const auto first=remaining.begin();
         auto best=first;
         auto least=choices(*first);
         for (auto pos=first+1;pos!=remaining.end();++pos) {
             const auto id=*pos;
-            if (state[id]!=Connected || std::ranges::any_of(before_[id],
+            if (state[id]!=Connected) continue;
+            const auto current=measure(id);
+            if (current<highest) continue;
+            if (current==Pressure::Free && std::ranges::any_of(before_[id],
                 [&](auto arm){return state[arm]!=Settled;})) continue;
             const auto count=choices(id);
-            if (count>=least) continue;
+            if (current==highest && count>=least) continue;
+            highest=current;
             least=count;
             best=pos;
         }
         if (best!=first) std::rotate(first,best,best+1);
+        return highest;
     }
 private:
     std::vector<std::vector<std::size_t>> before_,peers_;

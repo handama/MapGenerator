@@ -1,0 +1,1104 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>岸崖避让 · 局部求解题库</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f2f5f5;
+      color: #143449;
+      font:
+        15px/1.6 system-ui,
+        'Microsoft YaHei',
+        sans-serif;
+      --ink: #143449;
+      --hint: #476575;
+      --green: #006959;
+      --line: #d5e1e2;
+    }
+    header {
+      background: #112f41;
+      color: #fff;
+      padding: 30px max(4%, calc((100vw - 1440px) / 2)) 26px;
+    }
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: clamp(24px, 3vw, 36px);
+      letter-spacing: 0.04em;
+      margin: 6px 0;
+    }
+    header p {
+      color: #d4e7ef;
+      font-size: 15px;
+    }
+    main {
+      margin: 22px auto;
+      max-width: 1440px;
+      width: 92%;
+    }
+    .kicker {
+      color: #97e1c9;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      font-size: 13px;
+    }
+    .tiles,
+    .split,
+    .controls,
+    .line,
+    .entry {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .tiles {
+      align-items: stretch;
+      gap: 1px;
+      background: #376073;
+      border: 1px solid #376073;
+      border-radius: 12px;
+      overflow: hidden;
+      margin-top: 20px;
+    }
+    .tile {
+      background: #193d50;
+      padding: 12px 20px;
+      min-width: 155px;
+      flex: 1;
+    }
+    .tile b {
+      display: block;
+      font-size: 24px;
+      color: #fff;
+      font-variant-numeric: tabular-nums;
+    }
+    .tile span {
+      color: #c4deea;
+      font-size: 14px;
+    }
+    section {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 15px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+    }
+    h2 {
+      font-size: 21px;
+    }
+    h3 {
+      font-size: 16px;
+    }
+    small,
+    .hint,
+    #caption,
+    .meta {
+      font-size: 14px;
+      color: var(--hint);
+    }
+    button,
+    select,
+    input {
+      color: var(--ink);
+      background: #fff;
+      border: 1px solid #cbdadb;
+      border-radius: 7px;
+      padding: 9px 12px;
+      font: inherit;
+      line-height: 1.3;
+      min-height: 38px;
+      max-width: 100%;
+    }
+    button,
+    select,
+    summary {
+      cursor: pointer;
+    }
+    button:hover,
+    summary:hover {
+      color: var(--green);
+      border-color: var(--green);
+    }
+    button.active {
+      background: var(--green);
+      border-color: var(--green);
+      color: white;
+    }
+    button:disabled {
+      color: #a2b1b5;
+      border-color: #e0e8ea;
+      cursor: default;
+    }
+    #presets {
+      margin: 14px 0;
+    }
+    .controls {
+      gap: 8px;
+    }
+    .controls .wide {
+      flex: 1;
+      min-width: 210px;
+    }
+    .line {
+      justify-content: space-between;
+    }
+    #problem {
+      font:
+        14px Consolas,
+        monospace;
+      flex: 1;
+      max-width: 430px;
+    }
+    #filter {
+      width: 180px;
+    }
+    #comparison {
+      margin-top: 18px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+    figure {
+      margin: 0;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+    }
+    figcaption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 15px;
+      font-weight: 650;
+    }
+    figcaption span {
+      font-size: 13px;
+      color: var(--hint);
+      font-weight: 400;
+    }
+    svg {
+      display: block;
+      background: #f7fafb;
+      width: 100%;
+      height: auto;
+      max-height: 490px;
+      min-height: 190px;
+    }
+    #legend {
+      margin: 13px 0 8px;
+      gap: 17px;
+      font-size: 14px;
+    }
+    .swatch {
+      width: 13px;
+      height: 13px;
+      border-radius: 3px;
+      margin-right: 6px;
+      display: inline-block;
+      vertical-align: -1px;
+    }
+    #caption {
+      margin: 6px 0 12px;
+    }
+    #key {
+      font:
+        14px Consolas,
+        monospace;
+      color: var(--hint);
+      word-break: break-all;
+    }
+    .meta {
+      overflow-wrap: anywhere;
+      border-top: 1px solid var(--line);
+      padding: 13px 0 0;
+      margin-top: 12px;
+    }
+    .pill {
+      font-size: 14px;
+      color: var(--green);
+      background: #e2f5ed;
+      padding: 4px 11px;
+      border-radius: 18px;
+      font-weight: 600;
+    }
+    .pill.bad {
+      color: #9f392f;
+      background: #fce8e3;
+    }
+    #checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      margin-top: 14px;
+      font-size: 15px;
+    }
+    #checks b {
+      font-variant-numeric: tabular-nums;
+    }
+    .wrap {
+      overflow: auto;
+      max-height: 430px;
+      margin-top: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 14px;
+    }
+    th,
+    td {
+      text-align: right;
+      padding: 8px 12px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    th {
+      background: #eaf1f2;
+      position: sticky;
+      top: 0;
+      font-weight: 600;
+      color: #34556a;
+    }
+    td {
+      border-top: 1px solid #e3eaeb;
+    }
+    tr:hover td {
+      background: #f2f9f7;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    #records td {
+      text-align: left;
+      vertical-align: top;
+    }
+    #records th {
+      text-align: left;
+    }
+    td.reason {
+      max-width: 500px;
+      min-width: 250px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .inline {
+      min-height: auto;
+      padding: 2px 8px;
+      font-size: 13px;
+      margin-right: 5px;
+      border-color: #b4cecb;
+      color: var(--green);
+    }
+    summary {
+      color: var(--green);
+      font-weight: 600;
+    }
+    details {
+      margin-top: 12px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin: 12px 0;
+    }
+    .grid p {
+      color: var(--hint);
+      margin-top: 4px;
+    }
+    #histnote {
+      margin: 8px 0 12px;
+    }
+    .sep {
+      border-top: 1px solid var(--line);
+      padding-top: 15px;
+      margin-top: 6px;
+    }
+    @media (max-width: 800px) {
+      #comparison,
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      main {
+        width: 96%;
+      }
+      section {
+        padding: 14px 12px;
+      }
+      .tile {
+        min-width: 45%;
+        padding: 10px;
+      }
+      .tile b {
+        font-size: clamp(15px, 4.5vw, 23px);
+      }
+      .tile span {
+        font-size: 13px;
+      }
+      #problem {
+        min-width: 245px;
+      }
+      .controls {
+        gap: 6px;
+      }
+      #filter {
+        width: 100%;
+      }
+      #category,
+      #condition {
+        flex: 1;
+      }
+      #problem {
+        flex-basis: 100%;
+        max-width: none;
+      }
+      #prev,
+      #next,
+      #roll {
+        flex: 1;
+      }
+      .grid {
+        gap: 12px;
+      }
+      button,
+      select,
+      input {
+        font-size: 14px;
+      }
+      svg {
+        min-height: 135px;
+      }
+    }
+  </style>
+  <header>
+    <div class="kicker">温和战区　/　原生铺装回归</div>
+    <h1>岸崖相遇时，哪一条先让？</h1>
+    <p id="deck"></p>
+    <div class="tiles" id="metrics"></div>
+  </header>
+  <main>
+    <section>
+      <div class="line">
+        <h2>从一道局部题开始</h2>
+        <span id="counter" class="hint" aria-live="polite"></span>
+      </div>
+      <div id="presets" class="controls"></div>
+      <div class="controls">
+        <select id="category" aria-label="题型"></select>
+        <select id="condition" aria-label="筛选结果"></select>
+        <input placeholder="搜索种子或题号" id="filter" aria-label="搜索种子或题号" />
+        <select id="problem" class="wide" aria-label="题号"></select>
+        <button id="prev">上一题</button>
+        <button id="next">下一题</button>
+        <button id="roll">随机一题</button>
+      </div>
+      <div class="line sep" style="margin-top: 17px">
+        <h2 id="name"></h2>
+        <span id="key"></span>
+      </div>
+      <p id="caption"></p>
+      <div class="controls" id="modes">
+        <button value="current" class="active">求解器实解</button>
+        <button value="proof">构造时的可行拼法</button>
+        <button value="old">对照版输出</button>
+        <label>
+          <input type="checkbox" style="min-height: auto; vertical-align: middle" id="underlay" />
+          叠加原引导线
+        </label>
+      </div>
+      <div id="comparison">
+        <figure>
+          <figcaption>
+            输入
+            <span id="source"></span>
+          </figcaption>
+          <svg id="left" role="img" aria-label="输入的有向引导线、固定端口和约束"></svg>
+        </figure>
+        <figure>
+          <figcaption id="result"></figcaption>
+          <svg id="right" role="img" aria-label="铺设的原生片和实际子格"></svg>
+        </figure>
+      </div>
+      <div id="legend" class="controls"></div>
+      <div id="checks"></div>
+      <div class="meta" id="info"></div>
+    </section>
+    <section>
+      <h2>同一批局部题的结果</h2>
+      <p class="hint">两端端口、障碍、材料和搜索预算保持一致。点击题型可以查看具体摆法。</p>
+      <div class="wrap"><table id="scores"></table></div>
+      <p class="meta">
+        有解题先单独验过一种合法拼法，再将引导线、端口与约束交给公共求解器。结果允许不同。封口反例会在验完原拼法后锁住入口，应被拒绝。严格验解也会标出净空缩减、额外相交或走势告警。
+      </p>
+    </section>
+    <section>
+      <h2>历史记录如何变成题目</h2>
+      <div id="histnote"></div>
+      <div class="grid" id="context"></div>
+      <details>
+        <summary>查看历史种子与停止阶段</summary>
+        <p class="hint" style="margin: 8px 0">
+          同一种子可能在多个版本停在不同阶段。每个种子和阶段保留一条有代表性的记录。带坐标的曲线记录可以打开按相同端口位移构造的三类新题。
+        </p>
+        <div class="controls">
+          <input id="histfilter" placeholder="搜索种子或关键字" aria-label="搜索历史种子" />
+          <select id="stage" aria-label="停止阶段"></select>
+          <span id="histCount" class="hint"></span>
+        </div>
+        <div class="wrap"><table id="records"></table></div>
+      </details>
+    </section>
+    <p class="hint">
+      本页离线可用。图中展示原生图块占用的子格与接口连线，单个图块内部的细线仅用于辨认方向。整图另做 YRM
+      回读和地形审计。
+    </p>
+  </main>
+  <script type="application/json" id="data">
+    __DATA__
+  </script>
+  <script>
+    'use strict';
+    const data = JSON.parse(document.getElementById('data').textContent);
+    const $ = (id) => document.getElementById(id),
+      esc = (x) =>
+        String(x)
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;');
+    const number = (n) => n.toLocaleString('en-US'),
+      names = ['陆崖', '水岸', '水崖'];
+    const types = {
+      cascade: '四线与多线避让',
+      mix: '混合岸崖',
+      hook: '单个折返弯',
+      nested: '嵌套折返',
+      elbow: '短距离转角',
+      offset: '错位的端口',
+      sealed: '封死入口',
+      walk: '窄颈步行',
+      ring: '单个闭环',
+      twin: '相邻闭环',
+      vector: '历史端口间距',
+      pinch: '双障碍收窄',
+      holdout: '随机交错',
+      squeeze: '随机收窄',
+      pressure: '四线旋转与排列',
+    };
+    const statuses = {
+      solved: '验解通过',
+      miss: '未接通',
+      bad_output: '未通过验解',
+      blocked: '已识别封口',
+      false_open: '误判可通',
+      invalid: '构造无效',
+    };
+    const color = ['#087d71', '#3366b7', '#a65a0c', '#7743ac', '#a63862'],
+      tint = ['#a2ded4', '#b7d0fa', '#f7d39f', '#d7c5f2', '#f5c3d4'];
+    const label = (i) => String.fromCharCode(65 + i),
+      group = (k) => k.split('-')[0];
+    const choices = {
+      'pinch-121-1-0-1-0': '双障碍收窄',
+      'cascade-0-0-4-20-0-1-0123': '四线避让',
+      'nested-0-1-2-10-6-1-1': '双折返',
+      'mix-021-1-0-012': '三种边界',
+      'holdout-894031-016-001-210': '错开两格',
+      'walk-1-0-3-1-18': '留出通路',
+      'squeeze-1487740128-029-2212-2301': '四线交错',
+      'squeeze-1927404612-176-1112-1203': '相邻挤占',
+      'squeeze-891360986-176-2111-1032': '外侧弯折',
+      'pressure-2-3-0123': '旋转后重排',
+      'twin-0-0-2-9-0': '双闭环',
+      'sealed-offset-1-0-1-7-1': '封口反例',
+    };
+    const tips = {
+      pinch: '红格挡住外侧曲线，同时另一条曲线向内挤了一格。所有端口保持不动。',
+      cascade: '两至四条曲线并排争用相邻两行空间。固定件挡住一侧，观察其余曲线如何连带退让。',
+      mix: '相邻区域的标高和水面一致。材料改变了图块足迹以及需要保留的干地宽度。',
+      nested: '黑色圆点必须留在原来一侧。即使两端很近，也不能用直连抄近路。',
+      hook: '折返处的固定件和区域标记同时约束两翼。端口相距很近，但连接必须绕过内弯。',
+      sealed: '验完原来的正例后，只把第一条接缝两侧锁住。正例的拼法在新增的封口下失效。',
+      offset: '两端错开一行，转弯位置会受到固定格限制。',
+      elbow: '两段短线在端口旁转弯，原生转角也需要占地。',
+      ring: '闭环可以换起点，不能翻转方向或把标记点排除在外。',
+      twin: '两个闭合区域需要同时保留并避开固定件。',
+      walk: '暗红墙延伸至地图边缘，图中仅显示墙头。金圈为需要连通的两端，由步行图复核可达性，未预留路线。',
+      holdout: '端口错位量、材料顺序、障碍宽度和输入顺序独立变化。',
+      pressure:
+        '旋转整个夹道，重新按各朝向的原生图块构造可行解，再改变四条边界的输入排列。每种结构有 4 个方向和 24 种排列。',
+      squeeze: '在已错位的曲线中随机选择相邻两条，将其中一条的中段向另一条推近一格。',
+    };
+    const explanations = {
+      'pinch-121-1-0-1-0':
+        '下侧水岸 C 被两格挡住，水崖 B 还向 C 逼近了一格。可比较两种解分别怎样留出岸边的干地。',
+      'cascade-0-0-4-20-0-1-0123':
+        '横向空间很宽，能让四条水岸同时穿过的宽度却有限。最下方 D 先绕开固定格，其余三条需要一起挪动。',
+      'nested-0-1-2-10-6-1-1': '两道陆崖要绕过同一片内侧区域。外圈 B 旁边还有一个固定格，黑点不能被切到外侧。',
+      'holdout-894031-016-001-210':
+        '两排陆崖与一条水岸竞争相邻的空间。水岸的端口错开两格，改变了适合转弯的位置。',
+      'squeeze-1487740128-029-2212-2301':
+        '上方的水崖和水岸在弯道相遇。各自接通端口后，仍需复核边界是否出现交点。',
+      'squeeze-1927404612-176-1112-1203': '外侧的高地和水面都有限制。中间的 B 要给邻线 A 留出转弯空间。',
+      'squeeze-891360986-176-2111-1032':
+        '外侧水岸 C 沿引导线偏向 D。固定端口不动，临时接点可以让开，弯道就能缩短。',
+    };
+    const all = data.inputs.map((x) => x[0]),
+      bodies = new Map(data.inputs),
+      hasOld = !!Object.keys(data.old).length;
+    const sealed = new Set(data.inputs.filter(([, b]) => b.split(' ', 2)[1] === '1').map(([key]) => key));
+    const resultOK = (k, v) => v[0] === (sealed.has(k) ? 'blocked' : 'solved');
+    const sum = (keys, dict, field) => keys.reduce((t, k) => t + dict[k][field], 0);
+    const passes = (keys, dict) => keys.filter((k) => resultOK(k, dict[k])).length;
+    const pair = (arr, dict) => number(passes(arr, dict)) + ' / ' + number(arr.length);
+    const options = (arr) =>
+      arr.map(([k, v]) => '<option value="' + esc(k) + '">' + esc(v) + '</option>').join('');
+    const st = data.stats,
+      yes = all.filter((k) => !sealed.has(k)),
+      no = all.filter((k) => sealed.has(k));
+    $('deck').textContent =
+      '从 ' +
+      st.seeds +
+      ' 个历史失败种子中筛出 ' +
+      st.native +
+      ' 个曲线求解案例，重新组合端口、障碍和相邻曲线。相同输入只计算一次。';
+    const metrics = [
+      ['有解题通过', pair(yes, data.current)],
+      ['封口反例识别', pair(no, data.current)],
+      [hasOld ? '对照版有解题通过' : '去重后题数', hasOld ? pair(yes, data.old) : number(all.length)],
+      [
+        '预算耗尽的窗口',
+        (hasOld ? number(sum(all, data.old, 4)) + ' → ' : '') + number(sum(all, data.current, 4)),
+      ],
+    ];
+    $('metrics').innerHTML = metrics
+      .map(([a, b]) => '<div class="tile"><span>' + a + '</span><b>' + b + '</b></div>')
+      .join('');
+    const groups = [...new Set(all.map(group))];
+    $('category').innerHTML = options([['', '全部题型'], ...groups.map((k) => [k, types[k] || k])]);
+    $('condition').innerHTML = options([
+      ['', '全部结果'],
+      ...(hasOld
+        ? [
+            ['better', '此次解出'],
+            ['before', '对照版未通过'],
+          ]
+        : []),
+      ['issues', '本次未通过'],
+      ['edits', '有局部回撤'],
+    ]);
+    const directions = [
+        [0, -1],
+        [1, 0],
+        [0, 1],
+        [-1, 0],
+      ],
+      corners = [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+      ];
+    const add = (a, b, s = 1) => [a[0] + s * b[0], a[1] + s * b[1]],
+      mid = (p) => add(p, [0.5, 0.5]);
+    const parse = (q) => q.split(',').map(Number);
+    const catalog = new Map(
+      data.catalog.map((line) => {
+        const [part, f] = line.split(' f '),
+          [m, id, p, q] = part.split(' ');
+        return [+id, [[parse(p), parse(q)], f.split(' ').map(parse)]];
+      }),
+    );
+    function model(k) {
+      const fields = bodies.get(k).split(' ');
+      let pos = 0;
+      const value = () => +fields[pos++],
+        point = () => [value(), value()],
+        seed = value(),
+        sealed = value(),
+        n = value(),
+        count = value();
+      const arms = [],
+        proof = [],
+        points = [],
+        marks = [],
+        rocks = [],
+        landings = [],
+        plug = [];
+      for (let a = 0; a < n; a++) {
+        const type = value(),
+          level = value(),
+          water = value();
+        let v = point();
+        const text = fields[pos++].split('/')[0],
+          ring = text.startsWith('*'),
+          dirs = [...text.replace('*', '')].map(Number);
+        const guide = [v];
+        for (const d of dirs) guide.push(add(guide.at(-1), directions[(d + 1) % 4]));
+        const first = add(v, corners[dirs[0]], -1),
+          end = add(guide.at(-2), corners[dirs.at(-1)], -1);
+        const start = add(first, directions[(dirs[0] + 3) % 4]),
+          finish = add(end, directions[(dirs.at(-1) + 1) % 4]);
+        if (sealed && !a) plug.push(first, add(first, directions[dirs[0]]));
+        if (!ring) points.push(mid(start), mid(finish));
+        points.push(...guide);
+        arms.push({ type, level, water, guide, start, finish, ring });
+        for (let j = value(); j > 0; j--) proof.push([a, value(), value(), ...point()]);
+      }
+      for (let j = 0; j < count; j++) rocks.push(point());
+      for (let j = value(); j > 0; j--) marks.push(point());
+      if (fields[pos++] === 'passage') {
+        const origin = point(),
+          side = value(),
+          width = value(),
+          gap = value(),
+          high = value();
+        const cell = (x, y) => add(add(origin, directions[(side + 1) % 4], x), directions[side], -y);
+        for (let x = -(width >> 1); x <= width >> 1; x++)
+          for (let y = gap; y < gap + 4; y++) rocks.push(cell(x, high ? y : -1 - y));
+        for (const x of [-5, 5]) landings.push(cell(x, high ? 3 : -4));
+      }
+      points.push(...[...rocks, ...marks, ...landings, ...plug].map(mid));
+      return { seed, sealed, arms, proof, points, marks, rocks, landings, plug };
+    }
+    function tiles(pieces) {
+      return pieces.map(([i, id, side, x, y]) => {
+        const [ports, offsets] = catalog.get(id);
+        const contacts = [side, 1 - side].map((t) =>
+          add(add(mid([x, y]), ports[t]), directions[ports[t][2]], 0.5),
+        );
+        return { i, id, cells: offsets.map((d) => add([x, y], d)), contacts };
+      });
+    }
+    function draw(node, model, parts, input, show, proof) {
+      const { arms, rocks, marks, plug, points, landings } = model;
+      const bounds = [...points, ...parts.flatMap((t) => t.cells.map(mid))];
+      const xs = bounds.map((p) => p[0]),
+        ys = bounds.map((p) => p[1]);
+      const x0 = Math.floor(Math.min(...xs)) - 1,
+        x1 = Math.ceil(Math.max(...xs)) + 1;
+      const y0 = Math.floor(Math.min(...ys)) - 1,
+        y1 = Math.ceil(Math.max(...ys)) + 1;
+      const w = x1 - x0,
+        h = y1 - y0,
+        W = 720,
+        H = Math.min(500, Math.max(260, Math.round((700 * h) / w)));
+      const unit = Math.min(48, (W - 16) / w, (H - 16) / h),
+        pad = [(W - w * unit) / 2, (H - h * unit) / 2];
+      const xy = (p) => [(p[0] - x0) * unit + pad[0], (p[1] - y0) * unit + pad[1]];
+      let html = '';
+      const ln = (a, b, c, t, more = '') => {
+        html += '<path d="M' + a + ' L' + b + '" stroke="' + c + '" stroke-width="' + t + '" ' + more + '/>';
+      };
+      const box = (pt, c, size, stroke = 'none', rad = 0) => {
+        let [x, y] = xy(mid(pt));
+        html +=
+          '<rect x="' +
+          (x - size / 2) +
+          '" y="' +
+          (y - size / 2) +
+          '" width="' +
+          size +
+          '" height="' +
+          size +
+          '" fill="' +
+          c +
+          '" stroke="' +
+          stroke +
+          '" rx="' +
+          rad +
+          '"/>';
+      };
+      const dot = (p, c, r, stroke = 'none') => {
+        let [x, y] = xy(p);
+        html +=
+          '<circle cx="' +
+          x +
+          '" cy="' +
+          y +
+          '" r="' +
+          r +
+          '" stroke-width="2" stroke="' +
+          stroke +
+          '" fill="' +
+          c +
+          '"/>';
+      };
+      for (let x = x0; x <= x1; x++) ln(xy([x, y0]), xy([x, y1]), '#dce7e8', 1);
+      for (let y = y0; y <= y1; y++) ln(xy([x0, y]), xy([x1, y]), '#dce7e8', 1);
+      if (!input)
+        for (const { i, id, cells, contacts } of parts) {
+          html += '<g><title>' + label(i) + ' · 原生形状 ' + id + ' · ' + cells.length + ' 个子格</title>';
+          const layer = new Set(cells.map(String));
+          for (const p of cells) box(p, tint[i], unit + 0.25);
+          for (const p of cells) {
+            for (let k = 0; k < 4; k++)
+              if (!layer.has(String(add(p, directions[k]))))
+                ln(xy(add(p, corners[k])), xy(add(p, corners[(k + 1) % 4])), '#fff', 2.3);
+            dot(mid(p), color[i], 0.95);
+          }
+          ln(xy(contacts[0]), xy(contacts[1]), color[i], 1.7);
+          for (const p of contacts) dot(p, color[i], 2.25);
+          html += '</g>';
+        }
+      arms.forEach(({ guide, start, finish, ring }, i) => {
+        const c = color[i],
+          pts = guide.map(xy);
+        if (input || show)
+          html +=
+            '<polyline points="' +
+            pts.join(' ') +
+            '" fill="none" stroke="' +
+            c +
+            '" stroke-width="' +
+            (input ? 3.4 : 1.75) +
+            '" ' +
+            (input ? '' : 'stroke-dasharray="5 4"') +
+            '/>';
+        if (input)
+          for (const j of [1, pts.length - 2]) {
+            if (j < 1) continue;
+            const p = pts[j],
+              d = add(p, pts[j - 1], -1).map((x) => (x * 7) / unit),
+              r = [d[1], -d[0]];
+            html +=
+              '<polygon points="' +
+              [add(p, d, 0.8), add(add(p, d, -0.9), r, 0.72), add(add(p, d, -0.9), r, -0.72)].join(' ') +
+              '" fill="' +
+              c +
+              '"/>';
+          }
+        if (!ring)
+          for (const [t, p] of [start, finish].entries()) {
+            const [x, y] = xy(mid(p)),
+              s = Math.min(24, unit * 0.93);
+            box(p, t ? 'white' : c, s, c, 2);
+            html +=
+              '<text x="' +
+              x +
+              '" y="' +
+              (y + s * 0.245) +
+              '" text-anchor="middle" fill="' +
+              (t ? c : 'white') +
+              '" font-size="' +
+              s * 0.72 +
+              '" font-weight="bold">' +
+              label(i) +
+              '</text>';
+          }
+      });
+      for (const p of [...rocks, ...(proof ? [] : plug)]) {
+        box(p, '#b63632', unit * 0.91, 'none', 2);
+        const c = xy(mid(p)),
+          r = unit * 0.19;
+        for (const sign of [-1, 1]) ln(add(c, [r, r * sign]), add(c, [-r, -r * sign]), 'white', 2);
+      }
+      for (const p of marks) {
+        dot(mid(p), 'white', unit * 0.26, '#122e42');
+        dot(mid(p), '#122e42', unit * 0.12);
+      }
+      for (const p of landings) dot(mid(p), '#ffe481', unit * 0.34, '#936200');
+      node.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      node.innerHTML = html;
+    }
+    const otherNames = new Map();
+    for (const [id, key] of Object.entries(data.aliases))
+      if (key !== id) {
+        if (!otherNames.has(key)) otherNames.set(key, []);
+        otherNames.get(key).push(id);
+      }
+    let selected = '',
+      list = all.slice(),
+      mode = 'current';
+    function switchMode(which) {
+      mode = which;
+      render();
+    }
+    function render() {
+      const k = selected;
+      if (!k) return;
+      const m = model(k),
+        a = data.current[k],
+        b = data.old[k],
+        g = group(k);
+      if (mode === 'old' && !b) mode = 'current';
+      const proof = mode === 'proof',
+        visible = mode === 'old' ? b : a;
+      const parts = tiles(proof ? m.proof : visible[2] ? visible[2].split(' ').map(parse) : []);
+      $('key').textContent = k;
+      $('name').textContent = Object.hasOwn(choices, k) ? choices[k] : types[g] || g;
+      const hist =
+        g === 'vector'
+          ? data.history.find((r) => r.seed === k.split('-')[1] && r.stage === 'solve-contours')
+          : null;
+      const aliases = otherNames.get(k) || [];
+      $('caption').textContent = hist
+        ? '沿用该条记录中出口格之间的位移（' +
+          (hist.last_x - hist.first_x) +
+          '，' +
+          (hist.last_y - hist.first_y) +
+          '）。障碍与地形重新构造，原图的停止原因为“' +
+          hist.failure +
+          '”。'
+        : explanations[k] || tips[g] || '';
+      $('source').textContent =
+        m.arms.length + ' 条曲线 · ' + m.arms.filter((x) => !x.ring).length * 2 + ' 个固定端口';
+      $('result').innerHTML =
+        esc(
+          proof
+            ? m.sealed
+              ? '封口前的可行拼法'
+              : '构造时的可行拼法'
+            : (mode === 'old' ? data.baseline : '本次求解') + ' · ' + (statuses[visible[0]] || visible[0]),
+        ) +
+        '<span>' +
+        parts.length +
+        ' 片 · ' +
+        parts.reduce((t, x) => t + x.cells.length, 0) +
+        ' 个子格</span>';
+      draw($('left'), m, parts, true, false, false);
+      draw($('right'), m, parts, false, $('underlay').checked, proof);
+      const sw = (c, text) => '<span><i class="swatch" style="background:' + c + '"></i>' + text + '</span>';
+      $('legend').innerHTML =
+        m.arms.map((a, i) => sw(color[i], label(i) + ' ' + names[a.type])).join('') +
+        (m.rocks.length || m.sealed ? sw('#b63632', '固定占位') : '') +
+        (m.marks.length ? '<span>◉ 区域标记</span>' : '') +
+        (m.landings.length ? sw('#ffdc66', '步行连接端') : '') +
+        (m.arms.some((x) => !x.ring) ? '<span class="hint">实心为入口，空心为出口</span>' : '') +
+        '<span class="hint">白线分隔图块</span>';
+      const tag = (v) =>
+        '<span class="pill ' + (resultOK(k, v) ? '' : 'bad') + '">' + (statuses[v[0]] || esc(v[0])) + '</span>';
+      const metric = (name, x) => '<span>' + name + ' <b>' + x + '</b></span>';
+      const counts = (i) => (b ? number(b[i]) + ' → ' : '') + number(a[i]);
+      $('checks').innerHTML =
+        (b ? '<span>' + esc(data.baseline) + ' ' + tag(b) + '</span>' : '') +
+        '<span>本次 ' +
+        tag(a) +
+        '</span>' +
+        metric('已用搜索预算', counts(3)) +
+        metric('耗尽窗口', counts(4)) +
+        metric('局部回撤', counts(5));
+      let note = '';
+      if (proof)
+        note = '这条答案在构造题目时单独核验，并未传入求解器。可与实际解比较，图块数量和走法都允许不同。';
+      else if (visible[0] === 'blocked') note = '第一条接缝两侧都被锁住，已经确认无法铺设。';
+      else if (visible[0] === 'miss') note = '未完成。右侧仅显示失败前仍保留的片段。';
+      else if (visible[0] === 'bad_output') note = '接片完成，独立验解未通过。';
+      if (!proof && visible[1] && visible[1] !== '-')
+        note += ' 铺设顺序为 ' + [...visible[1]].map((i) => label(+i)).join(' → ') + '。';
+      if (!proof && visible[7] > 0) note += ' 原始长直段先经过公共引导线整形。';
+      if (!proof && visible[6]) note += ' ' + visible[6];
+      $('info').textContent =
+        (note.trim() || '已校验端口、实际子格、接触净空、曲线和必要通行。') +
+        (aliases.length ? ' 同一输入的其他题号为 ' + aliases.join('、') + '。' : '');
+      for (const btn of $('modes').querySelectorAll('button')) {
+        btn.disabled = btn.value === 'old' && !b;
+        btn.classList.toggle('active', btn.value === mode);
+      }
+      for (const btn of $('presets').children) btn.classList.toggle('active', btn.dataset.key === k);
+      $('counter').textContent = list.length
+        ? number(list.indexOf(k) + 1) + ' / ' + number(list.length)
+        : '没有符合条件的题目，下面保留上次选择';
+      document.getElementById('problem').value = k;
+      try {
+        history.replaceState(null, '', '#' + encodeURIComponent(k));
+      } catch {
+        location.hash = encodeURIComponent(k);
+      }
+    }
+    function select(k) {
+      selected = k;
+      mode = 'current';
+      render();
+    }
+    function update(preferred) {
+      const q = $('filter').value.trim().toLowerCase(),
+        cond = $('condition').value,
+        category = $('category').value;
+      const matches = new Set(
+        Object.entries(data.aliases)
+          .filter(([name]) => q && name.toLowerCase().includes(q))
+          .map(([, k]) => k),
+      );
+      list = all.filter((k) => {
+        if (category && group(k) !== category) return false;
+        if (q && !k.toLowerCase().includes(q) && !matches.has(k)) return false;
+        const a = data.current[k],
+          b = data.old[k];
+        return (
+          !cond ||
+          (cond === 'issues' && !resultOK(k, a)) ||
+          (cond === 'before' && b && !resultOK(k, b)) ||
+          (cond === 'better' && b && !resultOK(k, b) && resultOK(k, a)) ||
+          (cond === 'edits' && a[5] > 0)
+        );
+      });
+      $('problem').innerHTML = options(list.map((k) => [k, k]));
+      for (const z of ['prev', 'next', 'roll', 'problem']) $(z).disabled = !list.length;
+      if (!list.length) {
+        $('counter').textContent = '没有符合条件的题目，下面保留上次选择';
+        return;
+      }
+      select(list.includes(preferred) ? preferred : list[0]);
+    }
+    function openCase(k = '', family = '') {
+      $('condition').value = '';
+      $('category').value = family;
+      $('filter').value = '';
+      update(k);
+      $('presets').scrollIntoView({ block: 'nearest' });
+    }
+    for (const [key, text] of Object.entries(choices))
+      if (data.current[key]) {
+        const btn = document.createElement('button');
+        btn.dataset.key = key;
+        btn.textContent = text;
+        btn.onclick = () => openCase(key);
+        $('presets').appendChild(btn);
+      }
+    $('prev').onclick = () => select(list[(list.indexOf(selected) - 1 + list.length) % list.length]);
+    $('next').onclick = () => select(list[(list.indexOf(selected) + 1) % list.length]);
+    $('roll').onclick = () => select(list[Math.floor(Math.random() * list.length)]);
+    $('problem').onchange = (e) => select(e.target.value);
+    for (const id of ['category', 'condition', 'filter']) $(id).oninput = () => update(selected);
+    for (const button of $('modes').querySelectorAll('button')) button.onclick = () => switchMode(button.value);
+    $('underlay').onchange = render;
+    function table(id, columns, values) {
+      $(id).innerHTML =
+        '<thead><tr>' +
+        columns.map((v) => '<th>' + v + '</th>').join('') +
+        '</tr></thead><tbody>' +
+        values
+          .map(
+            (row) =>
+              '<tr>' +
+              row
+                .map((v, i) => '<td' + (id === 'records' && i === 5 ? ' class="reason"' : '') + '>' + v + '</td>')
+                .join('') +
+              '</tr>',
+          )
+          .join('') +
+        '</tbody>';
+    }
+    const compare = (keys, i) =>
+      (hasOld ? number(sum(keys, data.old, i)) + ' → ' : '') + number(sum(keys, data.current, i));
+    table(
+      'scores',
+      [
+        '题型',
+        '去重后题数',
+        ...(hasOld ? [esc(data.baseline) + ' 通过'] : []),
+        '本次通过',
+        '已用搜索预算',
+        '耗尽窗口',
+      ],
+      [...groups, ''].map((g) => {
+        const keys = all.filter((k) => !g || group(k) === g);
+        return [
+          '<button class="inline" data-family="' + esc(g) + '">' + esc(types[g] || g || '全部') + '</button>',
+          number(keys.length),
+          ...(hasOld ? [number(passes(keys, data.old))] : []),
+          number(passes(keys, data.current)),
+          compare(keys, 3),
+          compare(keys, 4),
+        ];
+      }),
+    );
+    $('scores').onclick = (e) => {
+      if (e.target.dataset.family !== undefined) openCase('', e.target.dataset.family);
+    };
+    const stages = new Map();
+    for (const r of data.history) stages.set(r.stage, (stages.get(r.stage) || 0) + 1);
+    const issues = Object.entries(st.issues)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => k + ' ' + n + ' 个')
+      .join('，');
+    const [n, u, v] = st.proximity.primary;
+    const [nc, uc, vc] = st.proximity.control;
+    $('histnote').textContent =
+      '历史索引记录了 ' +
+      st.seeds +
+      ' 个不同种子，其中 ' +
+      st.native +
+      ' 个曾停在曲线求解阶段。' +
+      st.vectors +
+      ' 个能读出端口坐标。其余保留停止阶段或原因，不推测缺失的布局。';
+    $('context').innerHTML =
+      '<div><h3>曲线求解的停止原因</h3><p>' +
+      esc(issues) +
+      '。</p></div>' +
+      '<div><h3>哪些位置更容易被挤住</h3><p>在 ' +
+      n +
+      ' 个有窗口记录的失败现场中，' +
+      u +
+      ' 个附近有固定件，' +
+      v +
+      ' 个附近有别的曲线，两组可以重叠。相邻距离取四格。在同图的 ' +
+      nc +
+      ' 个成功窗口中，两项分别为 ' +
+      uc +
+      ' 个和 ' +
+      vc +
+      ' 个。</p></div>';
+    $('stage').innerHTML = options([
+      ['', '所有阶段'],
+      ...[...stages].sort((x, y) => y[1] - x[1]).map(([k, n]) => [k, k + ' · ' + n]),
+    ]);
+    function historyRows() {
+      const text = $('histfilter').value.trim().toLowerCase(),
+        phase = $('stage').value;
+      const matches = data.history.filter(
+        (r) =>
+          (!phase || r.stage === phase) && (!text || Object.values(r).join(' ').toLowerCase().includes(text)),
+      );
+      $('histCount').textContent = matches.length + ' 条记录';
+      table(
+        'records',
+        ['种子', '来源', '阶段', '端口间距', '构造题', '日志摘要'],
+        matches.map((r) => {
+          const jump =
+            r.stage === 'solve-contours' && r.span !== ''
+              ? names
+                  .map((t, i) => {
+                    const id = data.aliases['vector-' + r.seed + '-' + i];
+                    return id ? '<button class="inline" data-key="' + esc(id) + '">' + t + '</button>' : '';
+                  })
+                  .join('')
+              : '';
+          return [
+            esc(r.seed),
+            esc(r.episode),
+            esc(r.stage),
+            esc(r.span || '—'),
+            jump || '—',
+            esc(r.reason || '原索引仅有停止阶段'),
+          ];
+        }),
+      );
+    }
+    $('records').onclick = (e) => {
+      if (e.target.dataset.key) openCase(e.target.dataset.key);
+    };
+    $('histfilter').oninput = $('stage').oninput = historyRows;
+    historyRows();
+    let first = '';
+    try {
+      first = decodeURIComponent(location.hash.slice(1));
+    } catch {}
+    update(data.aliases[first] || Object.keys(choices).find((k) => data.current[k]));
+  </script>
+</html>

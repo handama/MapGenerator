@@ -54,6 +54,41 @@ void VerifyOrder()
     counts[0]=1;
     exchange.Advance(std::span(actual).subspan(1),live);
     if (actual[1]!=0) throw std::runtime_error("ignored updated physical options");
+
+    // A forced arm takes the slot even when it had many nominal
+    // choices before the wall moved. A wall outside the connected
+    // component must not jump the queue.
+    using Pressure=NewGenerator::ApproachOrder::Pressure;
+    std::vector<Pressure> blocked(6,Pressure::Free);
+    const auto pressure=[&](std::size_t id){return blocked[id];};
+    actual={0,1,2,3,4,5};
+    blocked[3]=blocked[5]=Pressure::Displaced;
+    blocked[2]=Pressure::Flanked;
+    blocked[0]=Pressure::Nearby; // even with fewer port options, this arm still has one free row
+    counts[3]=7;
+    if (exchange.Advance(actual,live,pressure)!=Pressure::Displaced ||
+        actual!=Order{3,0,1,2,4,5}) throw std::runtime_error("forced arm did not lead its own component");
+    if (exchange.Advance(std::span(actual).subspan(1),live,pressure)!=Pressure::Flanked || actual[1]!=2)
+        throw std::runtime_error("settled wall did not affect the adjacent arm");
+    blocked[4]=Pressure::Displaced;
+    if (exchange.Advance(std::span(actual).subspan(2),live,pressure)!=Pressure::Displaced || actual[2]!=4)
+        throw std::runtime_error("mobile walls outranked a real obstruction");
+
+    // The physical order of a fully connected strip must be independent
+    // of which direction the input list happened to be enumerated.
+    NewGenerator::ApproachOrder strip(4);
+    for (std::size_t i=0;i<4;++i) for (std::size_t j=0;j<i;++j) strip.Compete(i,j);
+    blocked={Pressure::Displaced,Pressure::Flanked,Pressure::Nearby,Pressure::Free};
+    counts={9,7,3,1};
+    Order permutation{0,1,2,3};
+    do {
+        actual=permutation;
+        for (std::size_t i=0;i<actual.size();++i) {
+            auto rest=std::span(actual).subspan(i);
+            if (strip.Advance(rest,live,pressure)!=blocked[i] || actual[i]!=i)
+                throw std::runtime_error("lost pressure precedence after a permutation");
+        }
+    } while (std::ranges::next_permutation(permutation).found);
 }
 
 // Read only the port footprint declarations and active rows captured
