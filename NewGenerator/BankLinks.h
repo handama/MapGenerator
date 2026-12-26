@@ -5,6 +5,31 @@
 
 namespace NewGenerator
 {
+// A shore turn has to leave its native return outside the three deck
+// lanes. Use the same dry endpoints in the early contact projection
+// and in the physical survey after the shoreline has been attached.
+struct BankSocketRoom {
+    Point first,last;
+    static constexpr int Room=CliffPortApproach+BankApproach::HalfWidth;
+    static BankSocketRoom Project(const BankApproach& bank) {
+        const auto d=bank.a.x==bank.b.x ? Point{0,BankApproach::Setback} : Point{BankApproach::Setback,0};
+        return {bank.a-d,bank.b+d};
+    }
+    void ExcludeOffsets(Point vertex,std::vector<RegionSpan>& spans) const {
+        for (auto p : {first,last}) {
+            const auto d=p-vertex;
+            for (int y=d.y-Room;y<=d.y+Room;++y) spans.push_back({y,d.x-Room,d.x+Room+1});
+        }
+    }
+    bool Contains(Point vertex) const {
+        return BankApproach::Separation(first,first,vertex,vertex)<=Room ||
+            BankApproach::Separation(last,last,vertex,vertex)<=Room;
+    }
+};
+
+void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face> faces,
+    std::vector<RegionSpan>& clearings);
+
 // Geographic land and travel connectivity are independent partitions.
 // Each required coast is represented by its largest walkable component.
 struct BankNetwork {

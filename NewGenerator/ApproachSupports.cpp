@@ -13,6 +13,15 @@ void ApproachOrder::Between(std::size_t arm,std::size_t a,std::size_t b)
     }
 }
 
+void ApproachOrder::Compete(std::size_t a,std::size_t b)
+{
+    if (a==b) return;
+    auto& peers=peers_.at(a);
+    if (std::ranges::find(peers,b)!=peers.end()) return;
+    peers.push_back(b);
+    peers_.at(b).push_back(a);
+}
+
 void ApproachOrder::Apply(std::vector<std::size_t>& order) const
 {
     // Visit prerequisites first. A later observation at the other

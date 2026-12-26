@@ -40,6 +40,20 @@ void VerifyOrder()
             !earlier(0,1) || !earlier(0,3) || !earlier(0,6) || !earlier(1,5) || !earlier(3,4))
             throw std::runtime_error("priority cycle leaked into independent approaches");
     } while (std::ranges::next_permutation(initial).found);
+
+    Order actual{0,1,2,3,4,5};
+    NewGenerator::ApproachOrder exchange(actual.size());
+    exchange.Compete(0,2);
+    exchange.Compete(2,3);
+    exchange.Compete(0,4);
+    exchange.Between(1,4,5);
+    Order counts{9,7,3,2,1,0};
+    const auto live=[&](auto id){return counts[id];};
+    exchange.Advance(actual,live);
+    if (actual!=Order{3,0,1,2,4,5}) throw std::runtime_error("lost constrained arm or overtook a mandatory predecessor");
+    counts[0]=1;
+    exchange.Advance(std::span(actual).subspan(1),live);
+    if (actual[1]!=0) throw std::runtime_error("ignored updated physical options");
 }
 
 // Read only the port footprint declarations and active rows captured

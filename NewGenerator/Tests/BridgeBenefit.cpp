@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "PassageOrder.h"
 #include "PassageBenefit.h"
 #include "RampPlan.h"
@@ -16,6 +17,32 @@
 #include <sstream>
 
 using namespace NewGenerator;
+
+static void CheckBankSocketRoom()
+{
+    for (const auto step : {Point{1,0},Point{0,1}}) {
+        const Point start{17,15},end=start+Point{22*step.x,22*step.y};
+        const auto bank=BankSocketRoom::Project({start,end,1,2,22});
+        const Point d{step.x*BankApproach::Setback,step.y*BankApproach::Setback};
+        if (bank.first!=start-d || bank.last!=end+d)
+            throw std::logic_error("bank projection missed its dry setback");
+        for (const auto vertex : {start,end,Point{1,5}}) {
+            std::vector<RegionSpan> spans;
+            bank.ExcludeOffsets(vertex,spans);
+            for (int y=-12;y<=12;++y) for (int x=-12;x<=12;++x) {
+                const auto p=vertex+Point{x,y};
+                const auto near=[&](Point q) {
+                    return std::max(std::abs(q.x-p.x),std::abs(q.y-p.y))<=CliffPortApproach+2;
+                };
+                const bool blocked=std::ranges::any_of(spans,[&](auto s) {
+                    return s.y==y && s.first<=x && x<s.past;
+                });
+                if (blocked!=(near(bank.first) || near(bank.last)) || blocked!=bank.Contains(p))
+                    throw std::logic_error("projected and physical bank clearances disagree");
+            }
+        }
+    }
+}
 
 static void CheckSingleConnectorBound()
 {
@@ -818,6 +845,7 @@ static void CheckBridgeRows()
 int main()
 try
 {
+    CheckBankSocketRoom();
     CheckBridgeRows();
     CheckTeamRelayLinks();
     CheckJointPassageOrder();

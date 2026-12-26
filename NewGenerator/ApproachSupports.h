@@ -14,11 +14,37 @@ namespace NewGenerator
 // two others. Keep these preferences together until all ports are known.
 class ApproachOrder {
 public:
-    explicit ApproachOrder(std::size_t count) : before_(count) {}
+    explicit ApproachOrder(std::size_t count) : before_(count),peers_(count) {}
     void Between(std::size_t arm,std::size_t a,std::size_t b);
     void Apply(std::vector<std::size_t>& order) const;
+    void Compete(std::size_t a,std::size_t b);
+
+    // Do not globally sort unrelated work by socket count. Starting at
+    // the next ready arm, advance a more constrained neighbour only if
+    // all its mandatory predecessors have already been handled.
+    template<class Count>
+    void Advance(std::span<std::size_t> remaining,Count choices) const {
+        if (remaining.size()<2 || peers_[remaining.front()].empty()) return;
+        auto first=remaining.begin(),best=first;
+        auto least=choices(*first);
+        for (;;) {
+            const auto active=best;
+            for (auto id : peers_[*active]) {
+                auto pos=std::ranges::find(remaining,id);
+                if (pos==remaining.end()) continue;
+                const auto count=choices(id);
+                if (count>=least || std::ranges::any_of(before_[id],[&](auto arm) {
+                    return std::ranges::find(remaining,arm)!=remaining.end();
+                })) continue;
+                least=count;
+                best=pos;
+            }
+            if (active==best) break;
+        }
+        if (best!=first) std::rotate(first,best,best+1);
+    }
 private:
-    std::vector<std::vector<std::size_t>> before_;
+    std::vector<std::vector<std::size_t>> before_,peers_;
 };
 
 // An option is the visible footprint of one approach. Only pairs of

@@ -6,6 +6,7 @@
 #include "RiverCourse.h"
 #include "StudioRandom.h"
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "../MapGenerator/MapGenHillSurface.h"
 #include "../MapGenerator/MapGenMacroTerrain.h"
 
@@ -3257,6 +3258,7 @@ struct Drawing {
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
+        if (Connectivity::Main(settlement.connectivity)) PlanMainlandLandings(map,lakes,space);
         // Shore styling is part of the same survey as the drawing.
         // It may round a bay into its shoulder but it must not swing
         // through the strip of a designed passage. No traffic route or

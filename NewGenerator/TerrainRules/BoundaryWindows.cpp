@@ -1053,6 +1053,74 @@ bool ProjectedArc::PreservesRetainedTurns(std::span<const RimEdge> source,
     });
 }
 
+// A ring of native contacts can bound a face that the centre line
+// never enters. At fill time that ring owns its interior. If it faces
+// the connected layer but all its frames are across the physical arc,
+// the new face would have only diagonal contact (or none) with that
+// layer. Prove this only within the current chain and its two mates.
+static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
+    const BoundaryProfile& profile,std::size_t id,std::span<const RimEdge> edges,
+    const RetainedArc& retained,std::span<const Point> contacts,const auto& frameAt)
+{
+    const int side=profile.connectedLayer;
+    if (side<0 || contacts.empty()) return false;
+    Point lo=contacts.front(),hi=lo;
+    for (auto at : contacts) {
+        lo.x=std::min(lo.x,at.x); lo.y=std::min(lo.y,at.y);
+        hi.x=std::max(hi.x,at.x); hi.y=std::max(hi.y,at.y);
+    }
+    const auto inside=[&](Point p) {
+        return p.x>lo.x && p.x<hi.x && p.y>lo.y && p.y<hi.y && domain.Contains(p);
+    };
+    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d) {
+        return f.frame && f.shape && f.contour==id &&
+            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==side;
+    };
+    std::map<Point,Point> components;
+    std::vector<Point> cells;
+    const auto sealed=[&](Point start) {
+        cells.assign(1,start);
+        components.emplace(start,start);
+        for (std::size_t i=0;i<cells.size();++i) {
+            const auto p=cells[i];
+            const auto at=domain.Index(p);
+            if ((!fixed.clearLandings.empty() && fixed.clearLandings[at]) ||
+                (!fixed.boundaryFrames.empty() && fixed.boundaryFrames[at])) return false;
+            for (int d=0;d<4;++d) {
+                const auto q=p+Direction[d];
+                if (!domain.Contains(q)) return false;
+                const auto peer=frameAt(q);
+                if (peer.frame) {
+                    if (!faces(peer,q,d^2)) return false;
+                } else {
+                    if (!inside(q)) return false;
+                    const auto [it,fresh]=components.emplace(q,start);
+                    if (fresh) cells.push_back(q);
+                    else if (it->second!=start) return false;
+                }
+            }
+        }
+        // No trace may intervene between the starting frame and any
+        // other frame of this pocket. Otherwise their sides can differ.
+        const auto contains=[&](Point p) {
+            const auto it=components.find(p);
+            return it!=components.end() && it->second==start;
+        };
+        const auto touches=[&](RimEdge e) { return contains(e.high) || contains(e.Low()); };
+        return std::ranges::none_of(edges,touches) && std::ranges::none_of(retained.edges,touches);
+    };
+    for (auto e : edges) {
+        const auto outside=side==BoundaryProfile::LeftLayer ? e.high : e.Low();
+        const auto frame=frameAt(outside);
+        for (int d=0;d<4;++d) {
+            const auto p=outside+Direction[d];
+            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d) && sealed(p))
+                return true;
+        }
+    }
+    return false;
+}
+
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
     std::span<const Contour> contours,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
     const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained,
@@ -1129,6 +1197,8 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         &searchCapped);
     if (edges.empty()) return reject(searchCapped ? "native edge trace search capped before a passage was found"
         : "no continuous native edge trace");
+    if (SealsSeparateFace(domain,fixed,profile,id,edges,retained,contacts,frameAt))
+        return reject("native contacts isolated a connected face");
     // Compare the reduced crossing word of the two directed arcs.
     // An arm may bend freely or double back across a cut. Sweeping a
     // source or separating the branches of a junction changes the word.

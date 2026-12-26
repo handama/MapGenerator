@@ -263,6 +263,22 @@ bool PinchesShelf(const FixedSpace& seat,const MapDomain& map,const PathSurface&
     return false;
 }
 
+// The last projected row of a socket may still be inside LocalSize
+// while its walkable shoulder is already clipped. Price the full turn
+// before a grade fixes the direction. This reserves neither arm.
+bool ClipsShoulder(const FixedSpace& seat,const MapDomain& map)
+{
+    for (const auto& [port,area] : seat.portSpace) {
+        const auto socket=Across(port).cell;
+        const auto level=seat.tops.Plane(socket);
+        if (!level || !map.InsideLocalSize(socket,*level)) continue;
+        const auto tip=ApproachEdge(port,CliffPortApproach);
+        const auto shoulder=tip.high+(tip.high-tip.Low());
+        if (!map.InsideLocalSize(shoulder,*level)) return true;
+    }
+    return false;
+}
+
 // A declaration borrows only the footprint of a fixed interface.
 FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,bool wet)
 {
@@ -385,13 +401,16 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 for (auto q : rules.CrossSection(path.Profile().family,step)) claim(p+q);
         }
     }
-    // The road is seated before the remaining boundary contacts. Each
-    // retained endpoint still needs its incident edges. Account for the
-    // two faces of each edge, without locking any particular exit.
+    // Project both native faces and their flat apron before choosing
+    // road stations. A retained endpoint bounded by a ramp wing needs
+    // room to turn as well as room for the incident edge. The envelope
+    // affects only placement preference, never the actual shoreline.
     const auto endpoints=terrain.water.RetainedEndpoints(map);
-    auto contacts=endpoints;
-    for (auto p : endpoints) for (auto step : Direction)
-        if (map.Contains(p+step)) contacts.insert(p+step);
+    std::set<Point> contacts;
+    const int reach=ProfileFor(BoundaryFamily::Shore).curve.cornerRoom;
+    for (auto p : endpoints) for (int y=-reach;y<=reach;++y)
+        for (int x=-reach;x<=reach;++x)
+            if (map.Contains(p+Point{x,y})) contacts.insert(p+Point{x,y});
     const auto allowed=[&](int p,int q) {
         const auto d=line[q]-line[p];
         const int open=(p==first)+(q==last);
@@ -641,7 +660,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
             }
             const auto& space=claim(j,cut);
-            return {space.CrowdsContacts(contacts),displaced || occupied.MeetsOtherApproach(map,space)
+            return {space.CrowdsContacts(contacts) || ClipsShoulder(space,map),displaced || occupied.MeetsOtherApproach(map,space)
                 || PinchesShelf(space,map,surface)};
         };
         if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},

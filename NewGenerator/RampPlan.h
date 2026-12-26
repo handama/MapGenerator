@@ -59,9 +59,14 @@ struct HighwayGrade {
 
 std::vector<HighwayGrade> HighwayGrades(const HeightField& map,std::span<const Contour> rims,
     const CurveRegionValues& wet,const CliffRules& rules);
+std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const HeightField& map,
+    const std::vector<Contour>& contours,const CliffRules& rules,const CurveRegionValues& wet,
+    const std::vector<bool>& reserve,const FixedSpace& held,const std::set<std::size_t>& exposed);
+struct PathBridges;
 RampPlan PlanRamps(HeightField& ground, std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
-    const CurveRegionValues& wet,std::vector<PlannedRamp> pinned={},bool preferTrail=false);
+    const CurveRegionValues& wet,std::vector<PlannedRamp> pinned={},bool preferTrail=false,
+    const PathBridges* bridges=nullptr);
 RampPlacement ProjectCrossing(const Contour& contour,std::size_t id,std::size_t edge,const RampShape& shape);
 PlannedRamp PlaceCrossing(const Contour& contour,RampPlacement placement,Point offset,CurveCut window);
 RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& ground,

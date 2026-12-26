@@ -1097,7 +1097,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         // Reject a bank in that space before measuring walking benefit.
         if (!span.elevated && std::ranges::any_of(terrain.water.junctions,[&](const auto& joint) {
             const auto vertex=joint.origin+joint.shape->vertex;
-            return std::min(Radius(vertex,span.first),Radius(vertex,span.last))<=CliffPortApproach+2;
+            return BankSocketRoom{span.first,span.last}.Contains(vertex);
         })) continue;
         bridge->passage=span.Passage(offset);
         result.Record(span.first,span.last,span.level,crossesSea ? "sea" : "other");

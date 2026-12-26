@@ -733,20 +733,22 @@ public:
         };
         auto parts=partition();
 
-        // An extension into a corner outside the common playable domain
-        // may join two shelves whose images are separated elsewhere.
+        // Oblique rounding can join two lobes along one axis and leave
+        // their rotated images apart. A frame extension can do the same
+        // thing to two shelves near a clipped corner.
         // Recover their common cores before spacing the shoulders. Grow
         // each extension only from its own core, stopping on the bisector.
         // A declared continuous frame connects the corners by design.
         // Cutting it back to the common core would erase its off-map
         // support and detach its extremities as isolated capes.
-        if (!water && !parent && !open && !action.Exact() && parts.size()>1) {
+        if ((water || (!parent && !open)) && !action.Exact() && parts.size()>1) {
+            const int minimum=water ? MinimumConnectedRegionArea : MinimumMainPlateauArea;
             const bool split=std::ranges::any_of(parts,[&](const Lobe& part) {
                 std::map<int,int> overlap;
                 int peers=0;
                 for (auto p:part) {
                     const auto q=projected(p,1);
-                    if (Has(shape,q) && ++overlap[labels[Index(q)]]==MinimumMainPlateauArea && ++peers>1)
+                    if (Has(shape,q) && ++overlap[labels[Index(q)]]==minimum && ++peers>1)
                         return true;
                 }
                 return false;

@@ -1761,9 +1761,9 @@ private:
         if (witnesses.empty()) return result;
         // Rank the terminals against every incident face. With only the
         // chord witnesses, an unmarked arm falls back to a shortest join
-        // even when its detour would cross an island. During the actual
-        // edit the surrounding arms participate in the exchange. Keep
-        // the displaced faces and explicit landmarks as winding labels.
+        // even when its detour would cross an island. Keep every witness
+        // when both terminals are fixed. A moving end can still exchange
+        // faces with its neighbours, subject to the explicit landmarks.
         if (measuring_ || (arm.access.ends[0] && arm.access.ends[1])) {
             result.insert(result.end(),witnesses.begin(),witnesses.end());
             return result;

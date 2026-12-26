@@ -2252,10 +2252,30 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         for (std::size_t i=0;i<stops.size();) {
                             auto j=i+1;
                             while (j<stops.size() && stops[j]==stops[j-1]+1) ++j;
-                            const int reach=std::min(length,stops[j-1]-stops[i]);
+                            // At the end of a shelf, collars measured only
+                            // on the centre lane let a bank turn into the
+                            // outer lane's approach. Keep both shoulders
+                            // clear when the same shelf has room.
+                            const auto side=axis ? Point{0,survey.half} : Point{survey.half,0};
+                            const auto inset=[&](int end,int step) {
+                                const int room=std::min(CliffPortApproach,stops[j-1]-stops[i]-9);
+                                for (int d=0;d<=room;++d) {
+                                    const auto p=c.At(end+step*d);
+                                    if (survey.LevelGround(p-side,CliffPortApproach) &&
+                                        survey.LevelGround(p+side,CliffPortApproach)) return d;
+                                }
+                                return 0;
+                            };
+                            auto low=stops[i]+inset(stops[i],1);
+                            auto high=stops[j-1]-inset(stops[j-1],-1);
+                            if (high-low<9) {
+                                low=stops[i];
+                                high=stops[j-1];
+                            }
+                            const int reach=std::min(length,high-low);
                             if (reach>=9) {
                                 auto island=c;
-                                island.begin=(stops[i]+stops[j-1]-reach)/2;
+                                island.begin=(low+high-reach)/2;
                                 island.end=island.begin+reach;
                                 island.terminalCost=4*(extent-reach);
                                 island.interior=true;

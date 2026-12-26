@@ -176,6 +176,7 @@ struct PathBridges {
     // Stamps in the path graph borrow stable mouths for the lifetime of the plan.
     std::deque<PathBridge> spans;
     void BindSeaGaps(const MapDomain& map,const PathSurface& actual,const std::filesystem::path& directory);
+    void ProtectSeaGaps(const MapDomain& map,std::vector<bool>& cells) const;
     void PlanIslandLinks(const HeightField& map,WaterPlan& water,const CurveRegionValues& wet,
         int connectivity,const std::filesystem::path& directory);
     void Declare(MapDomain& map,const CliffRules& rules,const PathSurface& surface,std::size_t first=0);

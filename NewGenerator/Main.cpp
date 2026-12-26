@@ -699,6 +699,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     std::vector<PathPassage> pendingPassages;
     std::set<Point> pathClearance;
     const auto protectOpenGround=[&](std::vector<bool>& cells) {
+        pathBridges.ProtectSeaGaps(ground,cells);
         if (drawing.plots.empty() && std::ranges::none_of(water.islands,
             [](const LakeIsland& island) { return !island.lot.empty(); })) return;
         cells.resize(std::size_t(ground.Extent())*ground.Extent());
@@ -752,13 +753,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         // already attached shoreline. Preserve both sides of its edge.
         for (const auto& bank : water.shores) for (auto e : bank.Edges())
             for (auto p : {e.high,e.Low()}) if (ground.Contains(p)) protectedCells[ground.Index(p)]=true;
-        if (generateGuides) {
-            // Shape lower shelves first so the next tier can follow a close reach.
-            const auto highest=std::ranges::max_element(contours,{},&Contour::low);
-            if (highest!=contours.end()) for (int low=4; low<=highest->low; low+=4)
-                for (auto& contour : contours) if (contour.low==low)
-                    ContourEditor(ground,contour,protectedCells).ShapeParallelLedge(settings.seed);
-        }
+        if (generateGuides) ShapeParallelLedges(ground,contours,protectedCells,settings.seed);
         // Ledge shaping can change station numbers before a fixed
         // opening. Rebind the original cuts before measuring its two arms.
         const bool rebindBeforeRelief=generateGuides && (!attachedGuides.empty() || !attachedBanks.empty());
@@ -1018,7 +1013,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,rampReserve,wet,
-            std::move(plan.ramps),density.Trails()>0);
+            std::move(plan.ramps),density.Trails()>0,&pathBridges);
     if (snapshots && !plan.ramps.empty())
         SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);
