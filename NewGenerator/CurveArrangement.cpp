@@ -511,7 +511,39 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
                 const int y=std::min(s.y-spans.front().y,spans.back().y-s.y);
                 return std::pair{std::min(s.past-s.first,2*y+1),-std::abs(s.y-center)};
             });
-            byFace[id].push_back({{std::midpoint(best->first,best->past-1),best->y},{}});
+            // A long scan line can run along the lip of a return.
+            // Place the witness in a square actually contained by the
+            // face. A hole or a break between rows ends the square.
+            // Only the preceding row is needed, even on a large face.
+            const Point target{std::midpoint(best->first,best->past-1),best->y};
+            Point witness=target;
+            int radius=0,distance=0;
+            const int left=std::ranges::min(spans,{},&RegionSpan::first).first;
+            const int past=std::ranges::max(spans,{},&RegionSpan::past).past;
+            std::vector<int> above(past-left+1),row(above.size());
+            int y=spans.front().y;
+            for (auto s : spans) {
+                if (y!=s.y) {
+                    above.swap(row);
+                    if (s.y!=y+1) std::ranges::fill(above,0);
+                    std::ranges::fill(row,0);
+                    y=s.y;
+                }
+                for (int x=s.first;x<s.past;++x) {
+                    const int i=x-left+1;
+                    row[i]=1+std::min({row[i-1],above[i-1],above[i]});
+                    const int r=(row[i]-1)/2;
+                    if (r<radius) continue;
+                    const Point p{x-r,y-r};
+                    const int d=std::abs(p.x-target.x)+std::abs(p.y-target.y);
+                    if (r>radius || d<distance) {
+                        radius=r;
+                        distance=d;
+                        witness=p;
+                    }
+                }
+            }
+            byFace[id].push_back({witness,{}});
         }
     }
 

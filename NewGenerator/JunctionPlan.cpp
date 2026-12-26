@@ -2588,8 +2588,20 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
     std::vector<BankSocketRoom> banks;
     for (const auto& axis : water.approaches)
         if (!axis.elevated) banks.push_back(BankSocketRoom::Project(axis));
-    const auto takesBank=[&](Point p) {
-        return std::ranges::any_of(banks,[&](const auto& bank){return bank.Contains(p);});
+    const auto takesBank=[&](Point before,Point after) {
+        return std::ranges::any_of(banks,[&](const auto& bank) {
+            if (bank.Contains(after)) return true;
+            if (!bank.Contains(before)) return false;
+            // Keep an incident junction on the same side of the
+            // crossing. Sliding through the axis swaps the high and
+            // low banks even if the new socket is outside both seats.
+            // A slide into the channel can still take the deck itself.
+            const auto side=[&](Point p) {
+                return bank.first.x==bank.last.x ? p.x-bank.first.x : p.y-bank.first.y;
+            };
+            return side(before)*side(after)<0 ||
+                BankApproach::Separation(bank.first,bank.last,after,after)<=BankApproach::HalfWidth;
+        });
     };
     // An island's contacts occupy a contiguous range in the record,
     // independent of when they acquire their frame.
@@ -2713,7 +2725,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                         if (shift.x*chord.x+shift.y*chord.y<0) return;
                         if (space.ApproachConflict(it->second.front().Space())) entry.touches=true;
                     }
-                    entry.touches=entry.touches || takesBank(entry.position) || required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks()) ||
+                    entry.touches=entry.touches || takesBank(turn.vertex,entry.position) || required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks()) ||
                         std::ranges::any_of(pending,[&](auto peer) {
                             if (peer==*nextSite) return false;
                             const auto& domain=options[peer-water.junctions.data()-base];

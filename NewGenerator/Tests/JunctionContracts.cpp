@@ -723,6 +723,18 @@ void CheckSocketPlanes(int side)
         flexible.room.upper.Add(4,{lip});
         Require(flexible.AllowsApproaches(view) && view.AllowsApproaches(flexible),
             "a possible turn was treated as a compulsory socket");
+        for (auto offset : BackProbes) {
+            FixedSpace ramp,locked;
+            ramp.treads.emplace_back(lip-offset,0);
+            locked.Add(ramp);
+            Require(!merged.AllowsApproaches(locked) && !locked.AllowsApproaches(merged)
+                && merged.OccludedSocket(locked),"mandatory lip shadows a lower tread");
+            Require(flexible.AllowsApproaches(locked) && locked.AllowsApproaches(flexible),
+                "optional turn suppressed an open tread");
+            locked.treads.front().second=1;
+            Require(merged.AllowsApproaches(locked) && locked.AllowsApproaches(merged),
+                "three levels of rise shadowed a tread");
+        }
         FixedSpace outerLane;
         outerLane.OccupyOverlay(arm.high);
         Require(!outerLane.AllowsApproaches(merged) && !merged.AllowsApproaches(outerLane),
@@ -1358,6 +1370,40 @@ void CheckTerraceBank()
     for (const auto& c : visible) for (auto e : c.Edges())
         if (c.waterRegion && c.heightStep) Require(expected.erase(e)==1,"unexpected or repeated water cliff");
     Require(expected.empty(),"missing visible water cliff");
+}
+
+// The longest row in this face crosses a one-cell return. Its
+// midpoint is unsuitable as an interior witness for either arm.
+void CheckReturnWitness()
+{
+    const HeightField map(64,64);
+    Spans spans;
+    for (int y=55;y<74;++y) spans.push_back({y,y==64 ? 45 : 65,74});
+    const auto loop=OutlineRegionSpans(spans,true);
+    auto ring=loop.front().Edges();
+    const Point a{65,55},b{65,74};
+    std::rotate(ring.begin(),std::ranges::find(ring,a,&RimEdge::Start),ring.end());
+    const auto split=std::ranges::find(ring,b,&RimEdge::Start);
+    Require(ring.front().Start()==a && split!=ring.end(),"missing return terminals");
+    std::vector<Contour> arms;
+    arms.emplace_back(0,false,std::vector<RimEdge>(ring.begin(),split));
+    arms.emplace_back(0,false,std::vector<RimEdge>(split,ring.end()));
+    // The third arm establishes two real junctions.
+    Point p=a;
+    std::vector<RimEdge> outside;
+    for (auto q : {Point{65,52},Point{77,52},Point{77,77},Point{65,77},b}) {
+        const int d=q.y<p.y ? 3 : q.y>p.y ? 1 : q.x>p.x ? 0 : 2;
+        while (p!=q) {
+            outside.push_back({p-RimEdge{{},d}.Start(),d});
+            p=outside.back().End();
+        }
+    }
+    arms.emplace_back(0,false,std::move(outside));
+    const CurveArrangement graph(map,arms);
+    for (int id : {0,1})
+        Require(std::ranges::any_of(graph.Witnesses(id),[](Point q) {
+            return q.x==69 && q.y>=59 && q.y<70;
+        }),"a return had no witness in its nine-cell interior");
 }
 
 void CheckInteriorTouch(bool shore)
@@ -3691,6 +3737,7 @@ try {
     const auto rules=CliffRules::Load(argv[1],argv[2],false,true);
     CheckRiverBasinDrop(rules);
     CheckTerraceBank();
+    CheckReturnWitness();
     for (bool shore : {false,true}) CheckInteriorTouch(shore);
     std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
     for (int i=0; i<4; ++i) {

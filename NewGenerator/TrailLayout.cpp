@@ -1768,6 +1768,10 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         // Match structural access across the family, leaving the native
         // road free to cross another pair of rows on this same tread.
         room.preserveRampAccess=map.symmetry.Enabled();
+        room.bankHeight=[&](Point p) {
+            const auto z=map.Level(p+ramp.origin);
+            return z==MapDomain::Outside ? z : z-ramp.datum;
+        };
         room.approach=[&](CliffPort p,int) { return space.Approach(At(p,ramp.origin)); };
         room.turnsAtLanding=[&](CliffPort p,int) { return !space.Straight(At(p,ramp.origin)); };
         room.landing=[&](Point p,int z) { return space.Landing(p+ramp.origin,z+ramp.datum); };

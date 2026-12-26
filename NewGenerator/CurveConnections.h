@@ -177,6 +177,9 @@ struct FixedSpace {
     // Actual cells whose sight lines must stay clear, on their own
     // plane. A ground overlay has no entry in overhead.
     std::vector<FixturePlanes::Part> exposed;
+    // Only the actual clear steps of a fixed walk need the six
+    // cliff-back probes. A projected road surface may be immune.
+    std::vector<std::pair<Point,int>> treads;
     // A crossing requires contact anywhere on the interval. Its
     // station follows the edited curve until the final connection.
     std::vector<CurveCrossing> crossings;
@@ -255,6 +258,7 @@ struct FixedSpace {
         landings.Include(space.landings);
         overhead.Include(space.overhead);
         exposed.insert(exposed.end(),space.exposed.begin(),space.exposed.end());
+        treads.insert(treads.end(),space.treads.begin(),space.treads.end());
         crossings.insert(crossings.end(),space.crossings.begin(),space.crossings.end());
         faces.Include(space.faces);
         approaches.Include(space.approaches);

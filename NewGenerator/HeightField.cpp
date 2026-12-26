@@ -2724,14 +2724,22 @@ int FreeComposition::Relief(HeightField& map,int density,std::uint32_t seed,int 
                 if (!image.emplace(id,other).second) { image.erase(id); break; }
             }
         }
-        for (const auto& [id,peer] : image) {
+        for (const auto& [id,rim] : inhabitedBanks) {
             int at=id;
             for (int k=0;k<action.AccessOrder(id);++k) {
                 const auto nextBank=image.find(at);
                 if (nextBank==image.end()) { at=-1; break; }
                 at=nextBank->second;
             }
-            if (at==id) action.fronts[id].next=peer;
+            auto& bank=action.fronts[id];
+            if (at==id) bank.next=image.at(id);
+            else {
+                // Only existing enclosed floors need their own exit.
+                // An open sector already drains to the outside bank.
+                // Keep the planned outline and give an unmatched floor
+                // a local access obligation, like a terminal hollow.
+                bank.accessOrder=bank.entrances=1;
+            }
         }
         if (offset) next.resize(1); // Only the continuous frame carries the reduced upper orbit.
         parents=std::move(next);

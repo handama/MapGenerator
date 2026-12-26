@@ -35,6 +35,9 @@ struct TrailGradeSpace {
     // Keep the structural endpoints and crossing cost. The two-lane
     // road may use other sockets on this same ramp.
     bool preserveRampAccess=false;
+    // Relative height of an incident bank beyond the actual frames
+    // and the two required landing rows. Empty in art-only checks.
+    std::function<int(Point)> bankHeight;
 };
 
 struct TrailGradeReport {

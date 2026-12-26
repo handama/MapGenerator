@@ -311,6 +311,16 @@ FixedSpace RampFrames(const RampPlacement& ramp)
     space.ReservePorts(RampConnection(ramp),ramp.datum+4);
     for (const auto& f : ramp.shape->frames) space.OccupyFrame(ramp.origin,f);
     space.tops.AddFrames(ramp.origin,ramp.datum,ramp.shape->frames);
+    // A mandatory lip beside a lower ramp cannot yield during paving.
+    // Give the placement survey the same clear treads as the final lock.
+    for (auto p : RampWalk(ramp)) {
+        const auto local=p-ramp.origin;
+        const auto& frames=ramp.shape->frames;
+        const auto f=std::ranges::find(frames,local,&RampFrame::offset);
+        if (f!=frames.end() && !CliffBackRules::Susceptible(f->terrain)) continue;
+        const int rise=f!=frames.end() ? f->elevation : local==ramp.shape->upperLanding ? 4 : 0;
+        space.treads.emplace_back(p,ramp.datum+rise);
+    }
     return space;
 }
 
@@ -326,6 +336,7 @@ class RampApproaches {
         if (fresh) {
             const auto space=RampFrames(ramp);
             for (auto p : space.body) it->second.Add(p-ramp.origin);
+            for (auto [p,z] : space.treads) for (auto d : BackProbes) it->second.Add(p+d-ramp.origin);
             for (auto [p,z] : space.approaches.Cells()) it->second.Add(p-ramp.origin);
         }
         return {it->second.lo+ramp.origin,it->second.hi+ramp.origin};
@@ -2342,6 +2353,7 @@ struct RampContact {
     RampContact(const RampPlacement& ramp,bool full) {
         const auto space=full ? ramp.Space() : RampFrames(ramp);
         walls=!space.walls.empty();
+        for (auto [p,z] : space.treads) for (auto d : BackProbes) box.Add(p+d-ramp.origin);
         for (const auto* cells : {&space.body,&space.clearance})
             for (auto p : *cells) box.Add(p-ramp.origin);
         for (const auto* planes : {&space.approaches,&space.room.upper,&space.room.dryFeet,
@@ -2384,6 +2396,7 @@ public:
                 sums_[(p.y+1)*stride_+p.x+1]=1;
         };
         for (const auto* part:{&held.body,&held.clearance}) for (auto p:*part) mark(p);
+        for (auto [p,z]:held.treads) for (auto d:BackProbes) mark(p+d);
         for (const auto* planes:{&held.approaches,&held.room.upper,&held.room.dryFeet,&held.landings,&held.faces})
             for (auto [p,z]:planes->Cells()) {
                 mark(p);

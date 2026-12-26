@@ -298,6 +298,11 @@ FixtureLayout::Data& FixtureLayout::Write()
 static SpaceConflict SocketShadow(const FixedSpace& holder,const FixedSpace& receiver)
 {
     if (holder.sockets.empty()) return {};
+    for (const auto& [p,z] : receiver.treads) for (auto offset : BackProbes) {
+        const auto q=p+offset;
+        if (holder.sockets.contains(q) && CastsCliffShadow(z,holder.tops.Plane(q).value_or(-1)))
+            return {q,"fixed socket shadows a required tread"};
+    }
     for (const auto& part : receiver.exposed) for (Point p : part.footprint) {
         MapGenConnections::XY hit;
         if (MapGenConnections::TerrainViewBlocked({p.x,p.y},part.datum,[&](auto xy) {
@@ -893,6 +898,7 @@ void FixedSpace::Clip(MapBounds bounds)
     for (auto* part : {&overlays,&uneven,&clearance,&socketFaces,&apron,&room.flatArms}) std::erase_if(*part,outside);
     for (auto& [port,area] : portSpace) std::erase_if(area,outside);
     for (auto& part : exposed) std::erase_if(part.footprint,outside);
+    std::erase_if(treads,[&](const auto& step) { return outside(step.first); });
     // Overhead is the full cross section of a span, like a wall or a
     // socket. It describes clearance and never writes a ground frame.
     for (auto* plane : {&landings,&faces,&tops,&approaches,&room.upper,&room.aprons,&room.dryFeet})
@@ -1842,6 +1848,11 @@ private:
         }
         const auto shift=FixedOffsets{rows,shape}.Nearest([&](Point d) {
             if (landmark && !shape.clearance.contains(*landmark-d)) return false;
+            // A rigid move has no open arc on which to enforce winding.
+            // Keep both membership and exclusion for every retained
+            // landmark, including those on neighbouring water bodies.
+            for (auto p : graph_->Landmarks())
+                if (shape.clearance.contains(p)!=shape.clearance.contains(p-d)) return false;
             for (auto e : source) {
                 e.high=e.high+d;
                 if (!e.InMap(domain_) || !SupportsGuideEdge(fixtures,guides_[arm.line],arm.access,e)) return false;
@@ -2239,13 +2250,9 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                 break;
             }
             const int along=toward.x*v.x+toward.y*v.y;
-            // Both fixed sockets face into the ordinary run. When
-            // their incident edges have passed one another, a direct
-            // approach is no longer available. Prefer a placement
-            // that reaches both without a return beyond either lip.
-            if (!i && along<0 && arm.access.ends[1] &&
-                arm.access.ends[1]->port.facing==(tip->port.facing^2) && !arm.Joined(a,b))
-                ++fit.separated;
+            // Facing away from the chord may require a return along
+            // the lip. The measured route determines separation. Charge
+            // the approach below without declaring a connected arm cut.
             if (along>=0) continue;
             // Estimate the return through the socket's own declared
             // approach. No extra straight run or space is required.

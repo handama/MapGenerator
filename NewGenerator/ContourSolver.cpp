@@ -5158,9 +5158,13 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
     const auto seatsMeet=[&](CliffPort port) {
         // A provisional split must not freeze one of the two sides
         // against an occupied frame. Leave that bend to the whole arc.
+        // A temporary joint binds both native lips. If either one
+        // faces the outside of the diamond, a compulsory straight
+        // step can create another boundary contact on the next arm.
+        // Leave this bend in the same window as its real neighbours.
         for (const auto p : {port.cell,Across(port).cell}) for (auto d : Direction) {
             const auto near=p+d;
-            if (!ground.Contains(near)) continue;
+            if (!ground.Contains(near)) return false;
             const auto i=ground.Index(near);
             // Do not pin a provisional seam beside an occupied plane.
             // It remains available to a real chain with a lower profile.
