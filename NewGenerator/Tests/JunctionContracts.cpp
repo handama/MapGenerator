@@ -704,6 +704,31 @@ void CheckSocketPlanes(int side)
     verify(4,back+inward,4,false);
     verify(0,back,4,false);
 
+    // A later deck must not take the only exposed seam of a ramp.
+    // Include both orders, a merged claim and the exact height threshold.
+    {
+        FixedSpace seat,merged,view,visible;
+        seat.ReservePort(port,4,0);
+        merged.Add(seat);
+        const auto lip=Across(port).cell;
+        const auto contact=lip-Point{2,2};
+        view.exposed.push_back({0,{contact}});
+        visible.Add(view);
+        Require(!merged.AllowsApproaches(visible) && !visible.AllowsApproaches(merged) &&
+            merged.OccludedSocket(visible),"deck erased a compulsory receiving socket");
+        visible.exposed.front().datum=1;
+        Require(merged.AllowsApproaches(visible) && visible.AllowsApproaches(merged),
+            "deck rejected a lower receiving socket");
+        FixedSpace flexible;
+        flexible.room.upper.Add(4,{lip});
+        Require(flexible.AllowsApproaches(view) && view.AllowsApproaches(flexible),
+            "a possible turn was treated as a compulsory socket");
+        FixedSpace outerLane;
+        outerLane.OccupyOverlay(arm.high);
+        Require(!outerLane.AllowsApproaches(merged) && !merged.AllowsApproaches(outerLane),
+            "an approach took the outer lane of a reserved crossing");
+    }
+
     // The floor under a high deck must remain flat. Cover both orderings
     // and the shifted offsets used for survey, including a level wing.
     for (int kind : {0,1,2}) {

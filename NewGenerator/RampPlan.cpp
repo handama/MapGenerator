@@ -1,4 +1,5 @@
 #include "RampPlan.h"
+#include "../MapGenerator/MapGenConnectionAudit.h"
 #include "StartPlan.h"
 #include "PassageOrder.h"
 #include "PassageBenefit.h"
@@ -2143,6 +2144,7 @@ struct AccessCut {
     int score;
     bool clipped=false;
     int orbitDrift=0;
+    int reversals=0;
 };
 
 static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const std::vector<Contour>& contours,
@@ -2162,7 +2164,7 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
     struct Survey {
         Support support=Support::Outside;
         int penalty=0;
-        bool clipped=false,priced=false;
+        bool clipped=false,priced=false,reversed=false;
     };
     using Site=std::pair<const RampShape*,Point>;
     const auto hash=[](const Site& site) {
@@ -2220,8 +2222,14 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
         if (StraddlesDrop(ground,r)) site.penalty+=8*reach;
         if (anchor || guided) site.penalty+=drift(r)*4*reach;
         site.penalty+=landingRoom.Penalty(r);
-        if (land.At(ground,r.origin+r.shape->upperLanding)!=sides.first) site.penalty+=2*reach;
-        if (land.At(ground,r.origin+r.shape->lowerLanding)!=sides.second) site.penalty+=2*reach;
+        const auto upper=land.At(ground,r.origin+r.shape->upperLanding);
+        const auto lower=land.At(ground,r.origin+r.shape->lowerLanding);
+        if (upper!=sides.first) site.penalty+=2*reach;
+        if (lower!=sides.second) site.penalty+=2*reach;
+        // A shift of one landing can be a simple translation. Swapping
+        // both sides forces a return around the grade on each arm. Keep
+        // these seats available, but prefer a family without the returns.
+        site.reversed=sides.first!=sides.second && upper==sides.second && lower==sides.first;
     };
     // Insertion may move or rotate the interval, but cannot pass an
     // existing fixed port. Exclude whole intervals of the wrong order
@@ -2312,7 +2320,7 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                     if (!site.priced) price(site,ramp);
                     const int widthCost=familyWidth ? 2*reach*std::abs(shape.lanes-familyWidth) : 2*shape.lanes;
                     const int cost=4*best+2*std::abs(offset)+std::abs(along)+4*!aligned+widthCost;
-                    seats.push_back({ramp,start,cost+site.penalty,site.clipped});
+                    seats.push_back({ramp,start,cost+site.penalty,site.clipped,0,site.reversed});
                 }
             }
         }
@@ -2382,6 +2390,9 @@ public:
                 low_=std::min(low_,z);
                 high_=std::max(high_,z);
             }
+        for (const auto& part:held.exposed) for (Point p:part.footprint)
+            MapGenConnections::ForEachTerrainViewHeightLimit({p.x,p.y},part.datum,INT_MAX,
+                [&](MapGenConnections::XY xy,int) { mark({xy.first,xy.second}); });
         for (const auto& [port,area]:held.portSpace) if (port.side) {
             const auto e=ApproachEdge(port,1);
             mark(e.high);
@@ -2452,7 +2463,7 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
     // Only the relative displacement matters for the two arms of the
     // same rim. Source intervals remain separate for DisjointCuts.
     std::map<std::tuple<const RampShape*,const RampShape*,Point>,bool> compatible;
-    struct Match { int price; const AccessCut* peer; std::optional<bool> fits; int error; };
+    struct Match { std::pair<int,int> price; const AccessCut* peer; std::optional<bool> fits; int error; };
     std::vector<Match> matches;
     const RampShape* previous=nullptr;
     std::vector<const Lines::value_type*> directions;
@@ -2480,7 +2491,7 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
                 const auto [a,other]=*it;
                 if (a.y<y0 || a.y>y1) continue;
                 const int error=std::max(gap(hi,a),gap(lo,a+step));
-                matches.push_back({other->score+error*room,other,{},error});
+                matches.push_back({{other->reversals,other->score+error*room},other,{},error});
             }
         }
         std::ranges::make_heap(matches,std::greater<>{},&Match::price);
@@ -2507,7 +2518,8 @@ static void RankSharedCuts(const MapSymmetry& action,int turn,std::vector<Access
                     }
                 }
                 if (*m.fits) {
-                    cost=m.price;
+                    cost=m.price.second;
+                    s->reversals+=m.price.first;
                     s->orbitDrift+=m.error;
                     break;
                 }
@@ -2586,7 +2598,7 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
             peer==id ? originalAxis : std::nullopt,preferTrail);
         RankSharedCuts(ground.symmetry,rotation,seats,options,peer==id ? &contours[id] : nullptr,supported);
     }
-    std::ranges::stable_sort(seats,{},[](const AccessCut& s) { return std::pair{s.clipped,s.score}; });
+    std::ranges::stable_sort(seats,{},[](const AccessCut& s) { return std::tuple{s.clipped,s.reversals,s.score}; });
     std::vector<CurveInsertion> prior;
     for (const auto& earlier : fixed) {
         auto& kept=prior.emplace_back(InsertRamp(earlier));
@@ -2841,7 +2853,7 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
     // preserves its actual landing offsets over one that independently
     // pulls every member to the opposite edge of its allowed interval.
     std::ranges::stable_sort(options[0],{},[](const AccessCut& s) {
-        return std::tuple{s.clipped,s.orbitDrift,s.score};
+        return std::tuple{s.clipped,s.reversals,s.orbitDrift,s.score};
     });
     std::map<const AccessCut*,FixedSpace> optionSpaces;
     const auto spaceOf=[&](const AccessCut* c)->const FixedSpace& {
@@ -2993,21 +3005,21 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
             // disjointness and approach constraints in ascending order.
             // The first passing candidate is the same minimum the full scan
             // would pick, including ties on score and options order.
-            std::vector<std::tuple<int,int,int,int>> ranked;
+            std::vector<std::tuple<int,int,int,int,int>> ranked;
             ranked.reserve(matches.size());
             for (const int index : matches) {
                 const auto& cand=options[k][index];
                 const auto a=top(cand.ramp),b=foot(cand.ramp);
                 const int error=std::max(gap(hi,a),gap(lo,b));
                 if (error>room || !action.SameApproach(foot0-top0,b-a,rotation)) continue;
-                ranked.emplace_back(cand.score+error*room,error,cand.score,index);
+                ranked.emplace_back(cand.reversals,cand.score+error*room,error,cand.score,index);
             }
             // The option index is the final tie breaker, independent of
             // bucket traversal. Only extract as many minima as we inspect.
             std::ranges::make_heap(ranked,std::greater<>{});
             while (!ranked.empty()) {
                 std::ranges::pop_heap(ranked,std::greater<>{});
-                const auto index=std::get<3>(ranked.back());
+                const auto index=std::get<4>(ranked.back());
                 ranked.pop_back();
                 const auto& cand=options[k][index];
                 bool clash=false;
@@ -3409,7 +3421,7 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
         int playable=0,free=0;
         auto options=SurveyAccessCuts(map,contours,rules,land,wet,reserve,pair,id,held,claims,{},
             nullptr,0,fronts,playable,free,false,0,false);
-        std::ranges::stable_sort(options,{},[](const AccessCut& cut){return std::pair{cut.clipped,cut.score};});
+        std::ranges::stable_sort(options,{},[](const AccessCut& cut){return std::tuple{cut.clipped,cut.reversals,cut.score};});
         std::set<std::pair<Point,Point>> seen;
         auto& domain=result[id];
         for (const auto& cut : options) {
@@ -3426,9 +3438,12 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
 
 RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
-    const CurveRegionValues& wet,std::vector<PlannedRamp> fixed,bool preferTrail,const PathBridges* bridges)
+    const CurveRegionValues& wet,std::vector<PlannedRamp> fixed,bool preferTrail,const PathBridges* bridges,
+    const FixedSpace& bankSeats)
 {
     auto held=ground.fixtures.GroundSpace();
+    held.Add(bankSeats);
+    for (auto [p,z] : bankSeats.overhead.Cells()) held.clearance.insert(p);
     std::vector<Point> clearance;
     std::vector<MainCliffAccess> unavailable;
     std::vector<std::string> diagnostics;

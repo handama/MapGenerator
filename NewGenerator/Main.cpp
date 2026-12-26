@@ -1002,8 +1002,9 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     water.DeclareContacts(ground,rules);
     plan.DeclareRamps(ground);
     auto rampReserve=withClearance(water.GuideLocks(ground));
+    FixedSpace bankSeats;
     if (automatic && path && density.walking)
-        path->ReserveBankSeats(landscape,pathBridges,pathClearance,rules,rampReserve,settings.stages);
+        path->ReserveBankSeats(landscape,pathBridges,pathClearance,rules,rampReserve,bankSeats,settings.stages);
     // The deck permits flat ground below, never a sloping tread or wing.
     for (const auto& bridge : pathBridges.spans) if (bridge.span.elevated) {
         rampReserve.resize(std::size_t(ground.Extent())*ground.Extent());
@@ -1013,7 +1014,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,rampReserve,wet,
-            std::move(plan.ramps),density.Trails()>0,&pathBridges);
+            std::move(plan.ramps),density.Trails()>0,&pathBridges,bankSeats);
     if (snapshots && !plan.ramps.empty())
         SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);
@@ -1235,11 +1236,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     for (const auto& bridge : pathBridges.spans) for (int row : {0,bridge.span.Length()}) {
         if (bridge.span.Open(row)) continue;
         const auto landing=bridge.span.Landing(row);
-        if (!water.primary.empty() && Connectivity::Teams(settings.connectivity) && !bridge.span.scenic) {
-            // The outer mouth must still reach its own island. Merely
-            // keeping three bare cells can strand the entire bridge.
+        if (!bridge.span.scenic && (Connectivity::Main(settings.connectivity) ||
+            (!water.primary.empty() && Connectivity::Teams(settings.connectivity)))) {
+            // Each mouth must still reach its own bank with the deck
+            // removed. A bare landing and a route across the span can
+            // both survive while the last exit onto land is lost.
             const auto [x,y]=landing.ApronCell(0);
-            if (ground.Contains({x,y})) terrain.walkEntrances.push_back({x,y});
+            if (ground.Contains({x,y}) && goals.insert({x,y}).second) terrain.walkEntrances.push_back({x,y});
         }
         if (bridge.Direct(row)) continue;
         const auto& stop=bridge.nearby[row!=0];

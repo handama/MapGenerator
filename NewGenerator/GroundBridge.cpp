@@ -728,13 +728,15 @@ FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,con
         }
         space.mounted.push_back(pier);
     }
-    std::vector<Point> deck;
+    std::vector<Point> deck,visible;
     for (int row=DeckFirst(); row<DeckPast(); ++row) for (int lane=-1; lane<=1; ++lane) {
-        if (elevated) deck.push_back(At(row,lane));
-        else if (const auto at=At(row,lane); domain.Contains(at)) {
-            space.OccupyOverlay(at);
-        }
+        const auto at=At(row,lane);
+        if (elevated) deck.push_back(at);
+        if (!domain.Contains(at)) continue;
+        visible.push_back(at);
+        if (!elevated) space.OccupyOverlay(at);
     }
+    if (!visible.empty()) space.exposed.push_back({level,std::move(visible)});
     space.overhead.Add(level,std::move(deck));
     // A trail can use either outer lane of a three-wide landing.
     // Once attached, its actual mouth owns the common socket room.

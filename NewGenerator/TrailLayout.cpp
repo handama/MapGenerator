@@ -1132,7 +1132,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
 }
 
 void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& bridges,
-    const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,
+    const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,FixedSpace& seats,
     const std::filesystem::path& directory) const
 {
     const auto& water=terrain.water;
@@ -1154,6 +1154,10 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     }
     auto projected=SurveyWood(terrain,clearance,rules,bankSurvey);
     const auto reserveDeck=[&](const BridgeSpan& span) {
+        // The guide lock keeps the grade and the edited arc off the deck.
+        // Its projecting sockets can reach farther. Preserve the actual
+        // clearance for the ramp survey without installing a bridge.
+        seats.Add(span.Declaration(rules,map,surface));
         for (int i=-2;i<=span.Length()+2;++i) for (int lane=-1;lane<=1;++lane)
             reserve[map.Index(span.At(i,lane))]=true;
     };

@@ -1847,6 +1847,48 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         };
         const bool comparePlots=privateFields && formation.order>1;
         const bool routeFirst=comparePlots && !home;
+        // A common anchor may sit in the west pocket of one plot and
+        // the east pocket of its mate. Taking both can strand every
+        // subsequent grant. Count common anchors in independent parcels,
+        // using the same four-way growth and the original disk clearance.
+        using Parcel=std::array<int,MapGenControls::MaximumPlayers>;
+        std::vector<int> parcel;
+        std::vector<std::map<Parcel,int>> stock(members);
+        const auto parcelOf=[&](Point p) {
+            Parcel key{};
+            for (int k=0;k<formation.order;++k) {
+                const auto q=k ? domain.symmetry.Map(p,k) : p;
+                if (!domain.Contains(q)) return Parcel{};
+                const auto i=domain.Index(q);
+                if (!parcel[i] || owner[i]!=formation.Slot(district[domain.Index(p)],k))
+                    return Parcel{};
+                key[k]=parcel[i];
+            }
+            return key;
+        };
+        if (home && comparePlots && fields.empty()) {
+            parcel.resize(cells.size());
+            int next=0;
+            std::vector<Point> part;
+            for (auto p : queue) {
+                const auto i=domain.Index(p);
+                if (parcel[i]) continue;
+                part.assign(1,p);
+                parcel[i]=++next;
+                for (std::size_t j=0;j<part.size();++j) for (auto step : Direction) {
+                    const auto q=part[j]+step;
+                    if (!open(q,district[i],cells[i].elevation)) continue;
+                    auto& label=parcel[domain.Index(q)];
+                    if (!label) { label=next; part.push_back(q); }
+                }
+            }
+            for (auto p : queue) {
+                const int a=district[domain.Index(p)];
+                if (a>=members) continue;
+                const auto key=parcelOf(p);
+                if (key[0]) ++stock[a][key];
+            }
+        }
         // Compare like-for-like approaches on the walk graph. Prefer
         // separate distance bands until the two radii no longer overlap.
         std::vector<std::vector<std::pair<int,int>>> previous(participants);
@@ -1863,7 +1905,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int demand=privateFields && !home && !contest && deposits>=4 ? deposits : 0;
         struct Rank {
             bool ring;
-            int capacity,range,added,level,idle,primary;
+            int provision,capacity,range,added,level,idle,primary;
             bool sameLevel;
             int secondary,tertiary;
             std::uint32_t tie;
@@ -1922,7 +1964,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         range=std::min(range,std::abs(steps-radius-prior)-radius-r);
                 }
             }
-            Rank rank{!comparePlots || !pillars || home || gap>1,footprint,range,added,level,idle,
+            Rank rank{!comparePlots || !pillars || home || gap>1,footprint,footprint,range,added,level,idle,
                 routeFirst ? -score : roomScore,sameLevel,
                 routeFirst ? -spread : -score,routeFirst ? roomScore : -spread,key};
             if (centers[a] && rank<=best[a]) continue;
@@ -1938,7 +1980,19 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         return catchment(frame(d),frame.p,b,z);
                     }));
                 }
-                rank.capacity=space;
+                rank.provision=rank.capacity=space;
+                if (!stock[a].empty() && space<footprint) {
+                    const auto group=parcelOf(p);
+                    int left=0;
+                    for (const auto& [other,n] : stock[a]) {
+                        bool free=true;
+                        for (int k=0;k<formation.order;++k) if (group[k]==other[k]) { free=false; break; }
+                        if (free) left+=n;
+                    }
+                    // A full first lot always wins. On divided plots
+                    // prefer a useful remainder before a larger fragment.
+                    rank.provision=std::min(footprint,space+std::min(space,left));
+                }
             }
             if (!centers[a] || rank>best[a]) {
                 for (int k=0;k<formation.order;++k) centers[a+k*members]=sites[k];

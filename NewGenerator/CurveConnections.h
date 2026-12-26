@@ -174,6 +174,9 @@ struct FixedSpace {
         return landings.contains(p) || SurfaceBody(p) || HitsOverhead(p,level);
     }
     FixturePlanes landings,overhead;
+    // Actual cells whose sight lines must stay clear, on their own
+    // plane. A ground overlay has no entry in overhead.
+    std::vector<FixturePlanes::Part> exposed;
     // A crossing requires contact anywhere on the interval. Its
     // station follows the edited curve until the final connection.
     std::vector<CurveCrossing> crossings;
@@ -251,6 +254,7 @@ struct FixedSpace {
         mounted.insert(mounted.end(),space.mounted.begin(),space.mounted.end());
         landings.Include(space.landings);
         overhead.Include(space.overhead);
+        exposed.insert(exposed.end(),space.exposed.begin(),space.exposed.end());
         crossings.insert(crossings.end(),space.crossings.begin(),space.crossings.end());
         faces.Include(space.faces);
         approaches.Include(space.approaches);

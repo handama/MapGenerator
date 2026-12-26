@@ -3807,7 +3807,17 @@ void RegionalPlan::PlanSections(HeightField& map,WaterPlan& water,ContactPlanner
                     pit ? MinimumPlateauSection : CliffPortApproach+1,contacts.shared);
                 Rows inside;
                 for (auto a:line) HomeRoom(inside,Position(a.p),a.radius);
-                nested[k]=OutlineRegionSpans(UnionRegionSpans(std::move(inside)),!pit);
+                inside=UnionRegionSpans(std::move(inside));
+                nested[k]=OutlineRegionSpans(inside,!pit);
+                // Overlapping station disks describe one solid section.
+                // When the spine bends back toward itself their union can
+                // enclose a small void. Keep the envelope only after
+                // proving the stations form one connected component.
+                if (nested[k].size()>1 && RegionComponents(inside).size()==1) {
+                    std::erase_if(nested[k],[&](const Contour& rim) {
+                        return !Covers(std::span{&rim,1},line.front().p);
+                    });
+                }
                 if (nested[k].size()!=1) {
                     if (paired) { valid=false; break; }
                     throw std::logic_error("disconnected inner ledge");

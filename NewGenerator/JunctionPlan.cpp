@@ -1216,13 +1216,14 @@ static int WaterAllowance(const WaterPlan& water)
 // The original upland and the water outline both remain inside their
 // respective regions. The caller owns the buildable space around it.
 static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vector<Spans>& basins,
-    const ContactPlanner::Available& open,int budget)
+    const ContactPlanner::Available& open,int budget,const Spans& core,const Spans& required)
 {
     constexpr int frontage=MinimumPlateauSection+2*CliffPortApproach;
     const auto wet=[&](Point p) {
         return std::ranges::any_of(basins,[&](const Spans& area){return Covers(area,p);});
     };
     auto enlarged=high;
+    Spans released;
     for (const auto& rim : OutlineRegionSpans(high,true)) {
         const auto& edges=rim.Edges();
         if (edges.empty() || !std::ranges::any_of(edges,[&](auto e){return !e.InMap(map);})) continue;
@@ -1232,7 +1233,51 @@ static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vecto
         const int n=int(edges.size());
         int usable=0;
         for (auto e : edges) if (dry(e)) ++usable;
-        if (!usable || usable>=frontage) continue;
+        if (!usable) continue;
+        // Other long arms of a plateau say nothing about a short return
+        // trapped between the coast and the map edge. On a broad shelf
+        // the lower floor can take back a corner of the optional shoulder.
+        if (usable>=frontage) {
+            for (int i=0;i<n;++i) if (shore(edges[i])) for (int sign : {1,-1}) {
+                const auto edge=[&](int k) {return edges[(i+sign*k+n)%n];};
+                if (!dry(edge(1))) continue;
+                int end=1,room=0;
+                for (;end<n && edge(end).InMap(map) && !shore(edge(end));++end)
+                    room+=dry(edge(end));
+                if (end==n || shore(edge(end)) || room>=frontage) continue;
+                const auto along=Direction[(edges[i].outward+(sign==1 ? 1 : 3))%4];
+                const auto in=Direction[edges[i].outward^2];
+                // Follow the incident bank to the first complete section
+                // on the playable shelf. The boundary must still leave
+                // by the same side of the diamond.
+                Spans cut;
+                bool ready=false;
+                for (int k=0;k<n && shore(edge(-k));++k) {
+                    const auto start=edge(-k).high;
+                    const auto delta=edges[i].high-start;
+                    if (delta.x*along.x+delta.y*along.y>=frontage) break;
+                    if (edge(-k).outward!=edges[i].outward) continue;
+                    int width=0;
+                    auto p=start;
+                    for (;map.Contains(p) && Covers(high,p);p=p+in)
+                        width+=map.InsideLocalSize(p,4);
+                    if (map.Contains(p)) break;
+                    if (width>=frontage) {ready=true;break;}
+                    for (p=start;map.Contains(p);p=p+in)
+                        cut.push_back({p.y,p.x,p.x+1});
+                }
+                if (!ready) continue;
+                // Include the old exposed tip up to the original exit.
+                for (int k=1;k<end;++k) {
+                    for (auto p=edge(k).high;map.Contains(p) && Covers(high,p);p=p+in)
+                        cut.push_back({p.y,p.x,p.x+1});
+                }
+                cut=Difference(UnionRegionSpans(std::move(cut)),core);
+                if (Intersection(cut,required).empty())
+                    released.insert(released.end(),cut.begin(),cut.end());
+            }
+            continue;
+        }
         for (int i=0;i<n;++i) {
             const auto e=edges[i];
             if (!shore(e)) continue;
@@ -1270,8 +1315,9 @@ static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vecto
             break;
         }
     }
-    if (enlarged.size()==high.size()) return;
+    if (enlarged.size()==high.size() && released.empty()) return;
     enlarged=UnionRegionSpans(std::move(enlarged));
+    if (!released.empty()) enlarged=Difference(enlarged,UnionRegionSpans(std::move(released)));
     if ((!budget || RegionArea(map,enlarged)<=budget) &&
         RegionComponents(enlarged).size()==RegionComponents(high).size()) high=std::move(enlarged);
 }
@@ -1337,7 +1383,7 @@ static std::vector<RegionGuide> IntersectPlateau(const WaterPlan& before,
     else if (!core.empty() && !projectBank) high=AttachedHigh(map,high,core);
     if (high.empty()) return reject("no attached high region");
     if (available && Connectivity::Main(water.settlement.connectivity) && !projectBank)
-        GiveBankFrontage(map,high,basins,available,budget);
+        GiveBankFrontage(map,high,basins,available,budget,core,required);
     if (!Difference(required,high).empty()) return reject("lost supporting footprint");
     outline=OutlineRegionSpans(high,true);
     for (auto id : touched) {

@@ -265,7 +265,7 @@ using BridgeIslands=std::map<Point,BridgeIsland>;
 class PathGraph {
 public:
     void ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& bridges,
-        const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,
+        const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,FixedSpace& seats,
         const std::filesystem::path& directory) const;
     void PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::span<const WaterBridgePlacement> waterBridges,
         PathBridges& bridges,const std::set<Point>& clearance,const CliffRules& rules,int density,std::uint32_t seed,

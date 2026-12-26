@@ -876,9 +876,13 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     const auto entries=terminals(start,true),exits=terminals(finish,false);
     std::set<Point> originalContacts;
     for (const auto edge : original) if (perimeter(edge.Start())) originalContacts.insert(edge.Start());
+    // The diamond is a retained boundary. Only an actual exposed end
+    // may slide on it. A new contact in an interior window cuts one
+    // containing face into two even if no native frames overlap.
+    const bool exposedEnd=art && start!=finish && (perimeter(start) || perimeter(finish));
     const auto allowed=[&](Point vertex) {
         return entries.contains(vertex) || exits.contains(vertex) || (!retained.contains(vertex)
-            && (art || !perimeter(vertex) || originalContacts.contains(vertex)));
+            && (exposedEnd || !perimeter(vertex) || originalContacts.contains(vertex)));
     };
     const auto accepts=[&](const RimEdge& edge) {
         return allowed(edge.Start()) && allowed(edge.End()) && supports(edge);

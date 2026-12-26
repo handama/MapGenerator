@@ -293,8 +293,24 @@ FixtureLayout::Data& FixtureLayout::Write()
     return *data_;
 }
 
+// The first socket is compulsory. The rest of room.upper is a
+// preference because an editable arm may turn out of the sight line.
+static SpaceConflict SocketShadow(const FixedSpace& holder,const FixedSpace& receiver)
+{
+    if (holder.sockets.empty()) return {};
+    for (const auto& part : receiver.exposed) for (Point p : part.footprint) {
+        MapGenConnections::XY hit;
+        if (MapGenConnections::TerrainViewBlocked({p.x,p.y},part.datum,[&](auto xy) {
+            const Point q{xy.first,xy.second};
+            return holder.sockets.contains(q) ? holder.tops.Plane(q).value_or(-1) : -1;
+        },&hit)) return {{hit.first,hit.second},"fixed socket blocks required view"};
+    }
+    return {};
+}
+
 SpaceConflict FixedSpace::OccludedSocket(const FixedSpace& other) const
 {
+    if (auto why=SocketShadow(*this,other)) return why;
     for (Point p : sockets) {
         if (!other.SurfaceBody(p)) continue;
         // Directly mated native ports have no intervening ordinary frame.
@@ -774,6 +790,8 @@ bool FixedSpace::MeetsOtherApproach(const MapDomain& domain,const FixedSpace& pr
 
 SpaceConflict FixedSpace::ApproachConflict(const FixedSpace& other,const Mates* mates) const
 {
+    if (auto why=SocketShadow(*this,other)) return why;
+    if (auto why=SocketShadow(other,*this)) return why;
     for (const auto* area : {&other.body,&other.clearance}) for (auto p : *area)
         if (approaches.contains(p)) return {p,"reserved port approach"};
     for (auto [p,z] : other.approaches.Cells()) {
@@ -874,6 +892,7 @@ void FixedSpace::Clip(MapBounds bounds)
     }
     for (auto* part : {&overlays,&uneven,&clearance,&socketFaces,&apron,&room.flatArms}) std::erase_if(*part,outside);
     for (auto& [port,area] : portSpace) std::erase_if(area,outside);
+    for (auto& part : exposed) std::erase_if(part.footprint,outside);
     // Overhead is the full cross section of a span, like a wall or a
     // socket. It describes clearance and never writes a ground frame.
     for (auto* plane : {&landings,&faces,&tops,&approaches,&room.upper,&room.aprons,&room.dryFeet})
