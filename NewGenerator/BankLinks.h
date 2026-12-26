@@ -36,8 +36,12 @@ struct BankNetwork {
     using Rows=std::vector<RegionSpan>;
     std::vector<Rows> land;
     std::vector<int> group;
+    enum class Coast { Actual, Movable };
     static BankNetwork Survey(const MapDomain& map,const WaterPlan& water,
-        const std::function<BoundarySurfaceCell(Point)>& surface);
+        const std::function<BoundarySurfaceCell(Point)>& surface,Coast coast=Coast::Actual);
+    // Only distinct banks beyond the reach of a shared short crossing
+    // compete for frontage on a through highway.
+    void CombineShortCrossings(const HeightField& map,const WaterPlan& water,const CurveRegionValues& wet);
     std::vector<std::vector<Point>> Interiors(const MapDomain& map) const;
     std::vector<std::size_t> Representatives(const MapDomain& map,std::span<const std::size_t> labels) const;
     std::size_t Check(const MapDomain& map,std::span<const std::size_t> labels,

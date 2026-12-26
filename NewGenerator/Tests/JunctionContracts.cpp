@@ -6,6 +6,7 @@
 #include "TerrainRules/ShoreBeach.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "ElevatedBridge.h"
 #include <algorithm>
 #include <cmath>
@@ -772,6 +773,25 @@ void CheckSocketPlanes(int side)
     merged.Add(armSpace);
     const auto lip=ApproachEdge(port,CliffPortApproach+2+1);
     const auto corner=lip.high+inward;
+    // A two-wide native return turns beside the port. Its outside
+    // corner needs one more flat cell, even beside a solid road end
+    // with no landing. This is a seating preference in both directions.
+    for (int side : {-1,1}) {
+        const auto step=side>0 ? inward : Point{}-inward;
+        const auto near=(side>0 ? arm.high : arm.Low())+step+step+step;
+        FixedSpace stop,remote,elevated,ordinary;
+        stop.Occupy(near);
+        remote.Occupy(near+step);
+        elevated.OccupyOverlay(near);
+        ordinary.ReservePort(port,0,0,{},false,2);
+        const MapDomain domain(64,64);
+        const auto turns=[&](const FixedSpace& held,const FixedSpace& site) {
+            return Covers(FixedSpaceProjection(held).TurnOffsets(domain,site),{});
+        };
+        Require(stop.Fits(merged) && turns(stop,merged) && !stop.CrowdsApron(merged)
+            && !turns(remote,merged) && !turns(elevated,merged) && !turns(stop,ordinary),
+            "wrong outside turn clearance beside a road end");
+    }
     for (const Point shift : {Point{},Point{3,-7}}) {
         FixedSpace solid,overlay;
         solid.Occupy(corner+shift);
@@ -786,6 +806,51 @@ void CheckSocketPlanes(int side)
         ordinary.ReservePort(port,0,0,{},false,2);
         Require(!Covers(frames.ClearOffsets(ordinary,false),shift),"flat room leaked into another socket profile");
     }
+}
+
+void CheckMovableCoast()
+{
+    const MapDomain map(64,64);
+    Require(map.MainlandArea()==400,"unexpected mainland fixture size");
+    WaterPlan water;
+    water.settlement.connectivity=Connectivity::MainLand;
+    water.regions.emplace_back();
+    using Coast=BankNetwork::Coast;
+    const auto banks=[&](int side,Coast coast) {
+        return BankNetwork::Survey(map,water,[&](Point p) {
+            return BoundarySurfaceCell{0,54<=p.x && p.x<54+side && 54<=p.y && p.y<54+side ? 0 : 1};
+        },coast);
+    };
+    const auto candidate=banks(19,Coast::Movable);
+    Require(candidate.land.size()==1 && RegionArea(map,candidate.land.front())==361 &&
+        banks(19,Coast::Actual).land.empty() && banks(17,Coast::Movable).land.empty() &&
+        banks(20,Coast::Actual).land.size()==1,"coastal fringe confused with actual mainland");
+    water.settlement.connectivity=Connectivity::MainLand-1;
+    Require(banks(20,Coast::Movable).land.empty(),"fringe forced a disconnected coastline to join");
+}
+
+void CheckMainlandSpans()
+{
+    HeightField map(128,128);
+    BankNetwork banks;
+    Spans water;
+    for (int first:{53,98,165}) {
+        auto& dry=banks.land.emplace_back();
+        for (int y=111;y<145;++y) dry.push_back({y,first,first+34});
+        banks.group.push_back(1);
+    }
+    for (int y=111;y<145;++y) {
+        water.push_back({y,87,98});
+        water.push_back({y,132,165});
+    }
+    WaterPlan plan;
+    plan.regions.emplace_back().rims=OutlineRegionSpans(water,false);
+    banks.CombineShortCrossings(map,plan,DescribeWaterOwners(map,plan));
+    Require(banks.land.size()==2 && banks.group.size()==2 &&
+        std::ranges::any_of(banks.land,[](const auto& dry) {
+            return Covers(dry,{75,123}) && Covers(dry,{100,123}) &&
+                !Covers(dry,{150,123}) && !Covers(dry,{180,123});
+        }),"wood span omitted or assigned across an unbridgeable gap");
 }
 
 void CheckContactAtBoundary()
@@ -3792,6 +3857,9 @@ try {
         for (bool locked : {false,true}) CheckContactRings(rules,turn,true,locked);
     }
     std::cout<<"PASS dry holes and shared cut tips, both axes, open and locked"<<std::endl;
+    CheckMainlandSpans();
+    CheckMovableCoast();
+    std::cout<<"PASS movable bank fringe, physical mainland and disconnected controls"<<std::endl;
     CheckContactAtBoundary();
     for (int side=0; side<4; ++side) CheckStraightArm(side);
     std::cout<<"PASS declared straight joins and direct landings, three lengths in four directions"<<std::endl;

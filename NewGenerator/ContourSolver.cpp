@@ -2529,6 +2529,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         int contacts=0;
         bool terminal=false;
         int cells=0,bends=0;
+        bool fromEntry=true;
         std::pair<int,int> bendDemand{};
         std::vector<int> match;
         int drift=0;
@@ -2949,7 +2950,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             // reciprocal centre ports join the same measured run.
             const bool split=edit.rate.minimum && prefix->parent &&
                 (!ground.Contains(entry.cell) || !ground.Contains(Across(entry).cell));
-            if (split && !edit.rate.Fits(prefix->cells,prefix->bends)) {
+            if (split && !edit.rate.FitsVisible(prefix->cells,prefix->bends,prefix->fromEntry,false)) {
                 if (selectDiag) ++diag.bend;
                 trace("reject",entry,step.origin,step.shape,"bend rate");
                 preferFeasibleBends();
@@ -2988,6 +2989,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (edit.rate.minimum) {
                     auto& child=labels.back();
                     const auto& [a,b]=shape.ports;
+                    child.fromEntry=prefix->fromEntry && !split;
                     child.cells=(split ? 0 : prefix->cells)+1+distance(a.cell,b.cell);
                     child.bends=(split ? 0 : prefix->bends)+(a.facing!=(b.facing^2));
                     if (!prefix->parent) child.cells+=edit.rate.ends[0];
@@ -3183,7 +3185,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             continue;
         }
         if (done) {
-            if (edit.rate.minimum && !edit.rate.Fits(prefix.cells,prefix.bends)) {
+            if (edit.rate.minimum && !edit.rate.FitsVisible(prefix.cells,prefix.bends,prefix.fromEntry,true)) {
                 trace("reject",next,prefix.step.origin,prefix.step.shape,"bend rate");
                 preferFeasibleBends();
                 continue;
@@ -6762,6 +6764,12 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
         }
         edit.open={path.Movable(0),path.Movable(1),path.Profile().lanes,path.Profile().directions};
         edit.rate=ThroughRate(path,incidence,balances,domain);
+        if (!edit.rate.minimum && (edit.open.entry || edit.open.exit)) {
+            // An unpriced continuation through a fixture does not
+            // contribute any cells beyond a clipped centre seam.
+            edit.rate.minimum=path.Profile().cellsPerBend;
+            edit.rate.deferred={!edit.open.entry,!edit.open.exit};
+        }
         // Continue the measured line through a fixed mouth, including the
         // half-cell between the terminal image and the ordinary section.
         // A long deck or a grade has its own prescribed axis.

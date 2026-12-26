@@ -139,6 +139,19 @@ struct FixedSpaceProjection {
         return UnionRegionSpans(std::move(shifts));
     }
 
+    // An outside turn spans both contact faces plus the flat apron.
+    // Only real surface bodies compete for this optional room.
+    static constexpr int TurnReach=2+FlatApronReach;
+    Spans TurnOffsets(const MapDomain& map,const FixedSpace& space) const {
+        if (space.room.flatArms.empty() || solid.empty()) return {};
+        std::set<Point> turns;
+        for (auto p:space.room.flatArms)
+            VisitClearanceVicinity(map,p,[&](Point q){turns.insert(q);},TurnReach);
+        Spans offsets;
+        Exclude(offsets,turns,solid);
+        return UnionRegionSpans(std::move(offsets));
+    }
+
     static int Boundary(const Spans& blocked,Point axis,int sign,int first=0) {
         int n=sign*first;
         while (Covers(blocked,{n*axis.x,n*axis.y})) n+=sign;

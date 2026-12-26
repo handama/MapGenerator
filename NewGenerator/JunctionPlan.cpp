@@ -2696,6 +2696,8 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             const auto space=joint.Space();
             auto preferred=bankOffsets;
             const auto reserved=blocksAll(turn.vertex,space,preferred);
+            const auto turns=claims.TurnOffsets(map,space);
+            preferred.insert(preferred.end(),turns.begin(),turns.end());
             const auto positions=ContactPositions(map,joint,water.junctions,required,claims,along,{},
                 space,pending,outside,ordinary,reserved,preferred);
             struct Projection {
@@ -2774,6 +2776,11 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                     })) ++entry.fit->separated;
                 }
                 entry.fit->length+=turnLength;
+                // An outside bend is optional. Prefer room for one at
+                // equal cost, but don't displace the joint past a usable
+                // bank or a nearby arm just to avoid a possible turn.
+                if (Covers(turns,entry.position-turn.vertex))
+                    entry.fit->length+=FixedSpaceProjection::TurnReach;
                 if (accepted && accepted->Rank(crowded)<=entry.fit->Rank(entry.touches)) continue;
                 crowded=entry.touches;
                 shifted.vertex=entry.position;

@@ -962,7 +962,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
     }
     // Only the island graph can propose a sea lane. Ordinary wood
     // proposals still exclude every sea and lake.
-    result.banks=BankNetwork::Survey(map,terrain.water,surface);
+    result.banks=BankNetwork::Survey(map,terrain.water,surface,BankNetwork::Coast::Movable);
     const bool joinInland=terrain.water.primary.empty() && result.banks.land.size()>1;
     const bool joinIslands=terrain.water.settlement.JoinsIslands() || joinInland;
     const auto sea=[&](Point p) {

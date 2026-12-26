@@ -19,13 +19,13 @@ ROOT = Path(__file__).resolve().parents[2]
 # regression also works without the ignored batch results or pinned_run.py.
 FIELDS = 'water connectivity veg slopes roads highways surface-density wetness terrain-wave tech'.split()
 CASES = {
-    394109585: ('5:265,152:275,142:65', 'archipelago', (51, 60, 70, 43, 45, 47, 42, 76, 92, 1)),
-    434924067: ('4:301,159:310,159:181', 'team-continent', (59, 68, 11, 59, 80, 31, 29, 81, 40, 1)),
-    1262938059: ('23:291,225:302,235:651', 'inland', (36, 27, 82, 25, 80, 28, 84, 37, 81, 1)),
-    1882589419: ('9:93,233:92,245:148', 'archipelago', (75, 51, 55, 52, 19, 18, 63, 45, 89, 0)),
-    # This intermediate failure used to serialize uninitialized bytes
-    # in CourseStart. The original whole run succeeds after local withdrawal.
-    154328321: ('6:177,212:163,204:367', 'inland', (95, 59, 17, 50, 42, 22, 72, 81, 63, 0)),
+    394109585: ('5:265,152:275,142:66', 'archipelago', (51, 60, 70, 43, 45, 47, 42, 76, 92, 1)),
+    434924067: ('4:301,159:310,159:184', 'team-continent', (59, 68, 11, 59, 80, 31, 29, 81, 40, 1)),
+    1262938059: ('23:291,225:302,235:653', 'inland', (36, 27, 82, 25, 80, 28, 84, 37, 81, 1)),
+    1882589419: ('9:86,235:92,245:139', 'archipelago', (75, 51, 55, 52, 19, 18, 63, 45, 89, 0)),
+    # Exercise the failed CourseStart path even when the old arc
+    # connects directly. Check the recovered chain after withdrawal.
+    154328321: ('6:128,246:145,235:350', 'inland', (95, 59, 17, 50, 42, 22, 72, 81, 63, 0)),
 }
 
 

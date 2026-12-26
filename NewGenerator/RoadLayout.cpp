@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "MapObjects.h"
 #include "ElevatedBridge.h"
 #include "TerrainRules/BoundaryWindows.h"
@@ -1832,20 +1833,32 @@ class IslandCorridors {
 public:
     IslandCorridors(const Survey& survey,bool through) {
         const auto& water=survey.terrain.water;
-        if (water.primary.empty() || !through) return;
-        join=!water.independentCoasts;
-        passages=water.approaches;
+        if (!through) return;
+        // A shore clipped by LocalSize can leave an independent bank
+        // beyond the range of a wood span. Let a through highway serve
+        // it on the same footing as an island before its axis is fixed.
+        const bool mainland=water.primary.empty();
+        BankNetwork banks;
+        if (mainland) {
+            banks=BankNetwork::Survey(survey.map,water,[&](Point p){return survey.At(p);},
+                BankNetwork::Coast::Movable);
+            banks.CombineShortCrossings(survey.map,water,survey.terrain.wet);
+            if (banks.land.size()<2) return;
+        }
+        join=mainland || !water.independentCoasts;
+        if (!mainland) passages=water.approaches;
         const int extent=survey.map.Extent();
         for (auto& list : lanes) list.resize(extent);
-        for (std::size_t id=0;id<water.primary.size();++id) {
-            const auto& land=water.primary[id];
+        const auto count=mainland ? banks.land.size() : water.primary.size();
+        for (std::size_t id=0;id<count;++id) {
             std::map<int,std::vector<RegionSpan>> levels;
-            const auto original=RegionInterior(land.rims,extent);
+            const auto original=mainland ? std::move(banks.land[id]) :
+                RegionInterior(water.primary[id].rims,extent);
             if (!join) for (int axis : {0,1}) for (auto r : axis ? original : TransposeSpans(original))
                 lanes[axis][r.y].coasts.push_back({r.first,r.past,unsigned(water.settlement.coasts[id].link)});
             // Through islands already belong to a reserved crossing.
             // They are not additional destinations for another road.
-            if (land.relayPeer) continue;
+            if (!mainland && water.primary[id].relayPeer) continue;
             for (auto row : original) for (int x=row.first;x<row.past;++x) {
                 Point p{x,row.y};
                 // Leave the same native shore and beach margin used at
@@ -1865,6 +1878,7 @@ public:
                 }
             }
         }
+        if (mainland) return;
         margin=survey.half+BridgeSpan::HeadDepth+CliffPortApproach;
         constexpr int lead=BankApproach::Setback+BankApproach::ArmRows;
         std::map<Point,int> continuation;
@@ -2045,7 +2059,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     const bool through=arterial && (!coordinated || (!onIslands && flat)) && (!onIslands || mode<50);
     const bool localIslands=(onIslands || coordinated) && !through;
     const Survey survey{terrain,walking,!through && !(coordinated && arterial && !onIslands),rules};
-    IslandCorridors islands(survey,through || localIslands);
+    IslandCorridors islands(survey,through || (onIslands && localIslands));
     // A highway may cross a cliff only if its ordinary counterparts also
     // fit. The group belongs to the proposal, never to a later repair.
     const int capacity=HighwayCapacity(map,density);

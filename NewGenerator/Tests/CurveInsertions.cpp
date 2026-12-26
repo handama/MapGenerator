@@ -1423,6 +1423,13 @@ void CheckBendRate()
 {
     const BendRate rule{7};
     Check(rule.Fits(14,2) && !rule.Fits(13,2),"through length threshold");
+    for (bool reverse:{false,true}) {
+        const BendRate clipped{30,{},std::nullopt,{!reverse,reverse}};
+        Check(clipped.FitsVisible(4,1,true,true) && clipped.FitsVisible(4,1,!reverse,reverse) &&
+            !clipped.FitsVisible(4,1,reverse,!reverse) && !clipped.FitsVisible(29,1,false,false) &&
+            clipped.FitsVisible(30,1,false,false) && clipped.FitsVisible(1,0,false,false),
+            "clipped centreline borrowed the length of a disconnected continuation");
+    }
     const BendRate through{7,{4,2},8};
     Check(through.AllowsTurns(2) && !through.AllowsTurns(3) && rule.AllowsTurns(3),
         "fixed mouths must not earn bends by extending the run");
