@@ -859,6 +859,60 @@ std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set
         [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable,{},nullptr,maximumLength);
 }
 
+static bool OnMapPerimeter(const MapDomain& domain,Point vertex)
+{
+    for (const auto d : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
+        if (!domain.Contains(vertex+d)) return true;
+    return false;
+}
+
+bool RetainedArc::Separates(const MapDomain& domain,std::span<const RimEdge> guide) const
+{
+    if (guide.empty() || vertices.empty()) return false;
+    const auto start=guide.front().Start(),finish=guide.back().End();
+    // TraceArc may slide a terminal on the rim or choose a loop's
+    // opening. Only two distinct, fixed interior joints are a proof.
+    if (start==finish || OnMapPerimeter(domain,start) || OnMapPerimeter(domain,finish))
+        return false;
+
+    // An intact guide witnesses connectivity in the relaxed graph.
+    if (std::ranges::none_of(guide,[&](RimEdge e) {
+        const auto p=e.End();
+        return p!=start && p!=finish && vertices.contains(p);
+    })) return false;
+
+    // Every legal seam is a four-neighbour walk avoiding the retained
+    // vertices except for the two joints. Ignore direction, frames and
+    // footprints, and allow even a shortcut through the entire exterior.
+    // Stop each wave when it first reaches that common exterior.
+    enum : unsigned char { Free, First, Last, Held };
+    std::vector<unsigned char> marked(std::size_t(domain.Extent())*domain.Extent(),Free);
+    for (auto p : vertices) if (domain.Contains(p)) marked[domain.Index(p)]=Held;
+    marked[domain.Index(start)]=First;
+    marked[domain.Index(finish)]=Last;
+    unsigned char escaped=Free;
+    std::vector<Point> queue{start,finish};
+    for (std::size_t i=0;i<queue.size();++i) {
+        const auto p=queue[i];
+        const auto side=marked[domain.Index(p)];
+        if (side==escaped) continue;
+        for (auto step : Direction) {
+            const auto next=p+step;
+            if (!domain.Contains(next)) {
+                if (escaped!=Free) return false;
+                escaped=side;
+                break;
+            }
+            auto& other=marked[domain.Index(next)];
+            if (other==Held || other==side) continue;
+            if (other!=Free) return false;
+            other=side;
+            queue.push_back(next);
+        }
+    }
+    return true;
+}
+
 static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained,const BoundaryFrames* art,
@@ -868,11 +922,7 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     if (capped) *capped=false;
     if (guide.empty()) return {};
     const auto start=guide.front().Start(), finish=guide.back().End();
-    const auto perimeter=[&](Point vertex) {
-        for (const auto delta : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
-            if (!domain.Contains(vertex+delta)) return true;
-        return false;
-    };
+    const auto perimeter=[&](Point vertex) { return OnMapPerimeter(domain,vertex); };
     // A movable end follows the visible terminal image, in any
     // orientation. Retained and interior joints stay exact.
     const auto terminals=[&](Point source,bool first) {

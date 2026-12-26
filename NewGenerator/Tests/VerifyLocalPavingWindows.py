@@ -166,7 +166,7 @@ def main():
     with (args.out / 'variants.tsv').open('w', encoding='utf-8', newline='') as report:
         log = csv.writer(report, delimiter='\t')
         log.writerow(['seed', 'contour', 'family', 'serial', 'variant', 'extra_vertices',
-                      'expected', 'actual', 'same_outcome', 'used', 'allowance', 'chains', 'pass'])
+                      'expected', 'actual', 'same_outcome', 'used', 'allowance', 'chains', 'port_barrier', 'exhausted', 'pass'])
         for seed in dict.fromkeys(args.seed or CASES):
             folder = args.records / str(seed)
             record = folder / 'frozen'
@@ -202,11 +202,20 @@ def main():
                 rejected = row['outcome'] == 'unresolved' and bool(result['failure'])
                 valid = (accepted if positive else rejected) and int(row['complete_chains']) > 0
                 valid &= int(row['allowance']) == 5000 and 0 <= int(row['used']) <= 5000
+                # A legal detour must survive the proof. When all four
+                # neighbours of a fixed joint are held, keep the first
+                # complete rejection and stop before consuming the budget.
+                if positive:
+                    valid &= row['port_barrier'] != 'retained'
+                else:
+                    valid &= (row['port_barrier'] == 'retained' and int(row['complete_chains']) == 1
+                              and int(row['budget_exhausted']) == 0 and int(row['used']) < int(row['allowance']))
                 if not valid:
                     failures += 1
                 log.writerow([seed, manifest['contour'], manifest['family'], manifest['serial'], label,
                               count, int(positive), int(accepted), int(code == 0), row['used'],
-                              row['allowance'], row['complete_chains'], int(valid)])
+                              row['allowance'], row['complete_chains'], row['port_barrier'],
+                              row['budget_exhausted'], int(valid)])
                 report.flush()
                 print('PASS' if valid else 'FAIL', seed, label, row['outcome'], row['complete_chains'],
                       'complete chains', flush=True)

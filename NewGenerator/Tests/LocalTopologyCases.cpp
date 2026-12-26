@@ -36,6 +36,77 @@ struct Results {
     }
 };
 
+// Compare retained-vertex separation with connected components on a
+// padded square. The free border represents the unbounded exterior.
+bool RetainedJoints()
+{
+    Results results;
+    const MapDomain map(16,16);
+    const Point center{16,16};
+    const auto course=[](Point a,Point b) {
+        std::vector<RimEdge> line;
+        while (a!=b) {
+            const int out=a.x<b.x ? 0 : a.x>b.x ? 2 : a.y<b.y ? 1 : 3;
+            RimEdge edge{{},out};
+            edge.high=a-edge.Start();
+            line.push_back(edge);
+            a=edge.End();
+        }
+        return line;
+    };
+    const auto site=[&](int i) {return center+Point{i%3-1,i/3-1};};
+    for (int mask=0;mask<512;++mask) {
+        RetainedArc fixed;
+        for (int i=0;i<9;++i) if (mask&(1<<i)) fixed.vertices.insert(site(i));
+        for (int a=0;a<9;++a) for (int b=0;b<9;++b) {
+            std::array<int,25> component;
+            const auto index=[](int i) {return 6+i%3+5*(i/3);};
+            for (int i=0;i<25;++i) component[i]=i;
+            for (int i=0;i<9;++i) if (i!=a && i!=b && (mask&(1<<i))) component[index(i)]=-1;
+            const auto join=[&](int l,int r) {
+                const auto from=component[l],to=component[r];
+                if (from>=0 && to>=0) std::ranges::replace(component,from,to);
+            };
+            for (int i=0;i<25;++i) {
+                if (i%5) join(i,i-1);
+                if (i>=5) join(i,i-5);
+            }
+            results.Compare(component[index(a)]==component[index(b)],
+                !fixed.Separates(map,course(site(a),site(b))));
+        }
+    }
+    // A diamond of any radius is a separator exactly when every
+    // vertex in this distance layer is held. A single gap suffices.
+    const auto far=center+Point{6,0};
+    for (int radius=1;radius<=3;++radius) {
+        std::vector<Point> layer;
+        for (int x=-radius;x<=radius;++x) {
+            const int y=radius-std::abs(x);
+            layer.push_back(center+Point{x,y});
+            if (y) layer.push_back(center+Point{x,-y});
+        }
+        const auto all=(1u<<layer.size())-1;
+        for (unsigned mask=0;mask<=all;++mask) {
+            RetainedArc fixed;
+            fixed.vertices={center,far};
+            for (std::size_t i=0;i<layer.size();++i)
+                if (mask&(1u<<i)) fixed.vertices.insert(layer[i]);
+            results.Compare(mask!=all,!fixed.Separates(map,course(center,far)));
+            results.Compare(mask!=all,!fixed.Separates(map,course(far,center)));
+        }
+    }
+    // Neither a sliding perimeter socket nor a loop has two fixed
+    // interior terminals, even when the drawn opening is surrounded.
+    RetainedArc fixed;
+    for (auto d : Direction) fixed.vertices.insert(center+d);
+    const Point rim{map.AxisRange(center.y).first,center.y};
+    results.Compare(true,!fixed.Separates(map,course(rim,center)));
+    results.Compare(true,!fixed.Separates(map,course(center,rim)));
+    const std::array<RimEdge,4> loop{{{center,0},{center,1},{center,2},{center,3}}};
+    results.Compare(true,!fixed.Separates(map,loop));
+    return results.Report("retained");
+}
+
 // All directed support patterns on a four-cell ring. Enumerate the
 // clockwise sealed walks from every named cell, up to and including
 // a full circuit. The opposite walks have the same sums with opposite
@@ -419,5 +490,6 @@ int main()
     ok&=Circuits();
     ok&=Barriers();
     ok&=SealedFaces();
+    ok&=RetainedJoints();
     return ok ? 0 : 1;
 }

@@ -668,6 +668,8 @@ struct EditableArc {
     std::optional<Enclosure> enclosure{};
     std::vector<Point>* passageCut=nullptr;
     std::vector<Point>* outlineCut=nullptr;
+    const RetainedArc* retained=nullptr;
+    std::span<const RimEdge> projectionGuide{};
     // Last rejection witness produced by this commit, for diagnostics.
     const PassageWitness* const* failureWitness=nullptr;
 };
@@ -2965,9 +2967,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // and passage evidence for local withdrawal. A port barrier must
     // still separate the banks with every mutable site and every ramp
     // available, for *all* mates at the fixed sockets.
-    enum class Barrier { None, Entry, Pair };
+    enum class Barrier { None, Entry, Pair, Retained };
     Barrier barrier=Barrier::None;
     bool testedBarrier=false;
+    const auto* uncheckedRim=edit.retained;
     const bool fixedPair=work.walking && !anchor && !wholeRing && !edit.open.entry && !edit.open.exit &&
         entries.size()==1 && exits.size()==1 && start!=goal && !departures.empty() && !arrivals.empty();
     struct PortBlocks {
@@ -3001,7 +3004,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     int budget=allowance;
     const auto flushDiag=[&](std::string_view outcome) {
         if (!selectDiag || work.stagesDir.empty()) return;
-        if (fixedPair && (diag.budgetExhausted || barrier!=Barrier::None)) {
+        if (fixedPair && (diag.budgetExhausted || barrier==Barrier::Entry || barrier==Barrier::Pair)) {
             const auto& b=barriers();
             const auto file=work.stagesDir/"optimistic-passages.tsv";
             const bool header=!std::filesystem::exists(file);
@@ -3042,7 +3045,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             <<returns.size()<<'\t'<<settledReturns<<'\t'<<invalidatedReturns<<'\t'<<pricing.adjustments<<'\t'
             <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\t'
             <<guards.front().JointChecks()<<'\t'<<guards.front().JointBlocks()<<'\t'
-            <<(barrier==Barrier::Entry ? "entry" : barrier==Barrier::Pair ? "pair" : "-")<<'\n';
+            <<(barrier==Barrier::Entry ? "entry" : barrier==Barrier::Pair ? "pair" :
+                barrier==Barrier::Retained ? "retained" : "-")<<'\n';
     };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
@@ -3356,6 +3360,16 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 else if (edit.outlineCut && !edit.outlineCut->empty()) ++diag.outline;
                 else ++diag.commitOther;
             }
+            // Preserve a complete chain and its actual rejection for
+            // withdrawal. A proof about the fixed joints applies to
+            // every other chain in this window, never to its successor.
+            if (uncheckedRim) {
+                if (uncheckedRim->Separates(ground,edit.projectionGuide)) {
+                    barrier=Barrier::Retained;
+                    break;
+                }
+                uncheckedRim=nullptr;
+            }
             const auto cleanCut=[](std::vector<Point>& cut) {
                 std::ranges::sort(cut);
                 cut.erase(std::unique(cut.begin(),cut.end()),cut.end());
@@ -3564,7 +3578,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         (barrier==Barrier::None && entryCutsOnly && !walkCuts.empty());
     if (selectDiag && budget<0) ++diag.budgetExhausted;
     reportCuts(selection.cutAtEntry ? "entry-cut" : "unresolved");
-    selection.failure=barrier!=Barrier::None ? "mandatory socket frames separate playable banks" :
+    selection.failure=barrier==Barrier::Retained ? "retained vertices separate the fixed joints" :
+        barrier!=Barrier::None ? "mandatory socket frames separate playable banks" :
         budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
     flushDiag(selection.cutAtEntry ? "entry-cut" : "unresolved");
     if (firstExclusion) selection.failure+=", excluded cell at "+Coordinate(*firstExclusion);
@@ -5112,6 +5127,8 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     if (request.closureSeat) closure.emplace(ground,*request.closureSeat);
     const auto keepFixtureSide=[&](EditableArc& edit,std::span<const RimEdge> original) {
         if (original.empty() || edit.open.entry || edit.open.exit) return;
+        edit.retained=&request.retained;
+        edit.projectionGuide=guide;
         const auto& w=request.window;
         const auto lift=[&](Point p,bool preference,bool contact=false) {
             const Point center=p+p;

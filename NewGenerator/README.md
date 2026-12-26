@@ -816,3 +816,15 @@ python -X utf8 -B NewGenerator/Tests/ShowNativePavingModels.py Release/NativePav
 ```
 
 可用 `--family pinched --family returns` 运行短对照，用 `--input <原目录>/cases.txt` 重放原始输入。使用 `--before <旧结果目录> --label <版本>` 时，图册会先核对两版输入和原生目录逐字节一致。[实验说明和已冻结结果](../docs/局部结构求解回归.md)包括整图验证范围和未覆盖的情况。
+
+### 复查固定窗口的保留顶点
+
+用 `VerifyFrozenWindowReplay.py` 保存并核对真实窗口。将输出的 `windows-*` 目录原样传给 `VerifyLocalPavingWindows.py`。两次运行应使用相同的温和资源和参数。以下命令在 MapGenerator 目录执行，使用已有的独立 Win32 Release。
+
+```powershell
+python -X utf8 -B NewGenerator/Tests/VerifyFrozenWindowReplay.py --out Release/RecordedPaving
+$record = Get-ChildItem -LiteralPath Release/RecordedPaving -Directory -Filter 'windows-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+python -X utf8 -B NewGenerator/Tests/VerifyLocalPavingWindows.py --records $record.FullName --out Release/RetainedChecks
+```
+
+每个原始窗口产生三个可绕行变体和两个封口反例。`variants.tsv` 中的 `pass` 表示验收是否符合预期。封口必须在第一条完整链被拒时留下 `port_barrier=retained`，不能用尽预算。只做小图连通性检查时可运行 `VerifyLocalStructures.py --out Release/LocalStructures`，查看 `topology.tsv` 中的 `retained` 行。整图对照脚本 `MeasurePavingMaps.py` 的用法和适用范围见[配对计时](../docs/局部结构求解回归.md#标准生成的配对计时)。
