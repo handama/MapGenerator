@@ -120,6 +120,9 @@ public:
     void Connect(Point from,int fromLevel,Point to,int toLevel,int length);
     void RestrictToAxis(std::vector<Point> deck,int level,bool alongX);
     void Attach(const WaterBridgePlacement& bridge);
+    // Physical supports occupy the lower floor even when an elevated
+    // deck provides a separate, non-local edge between the two banks.
+    void ExcludeFoundations(std::vector<Point> footprint);
     static int GroundLevel(BoundarySurfaceCell cell);
     static int FrameLevel(const CliffFrame& frame,int datum);
 

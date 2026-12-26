@@ -1314,6 +1314,16 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     using Site=WoodSurvey::Site;
     // Price the same straight approaches that trail growth will need.
     auto terrainWalk=Walking(terrain,ramps,waterBridges);
+    // A deck is a new connection, but its native supports also consume
+    // ground. Include existing supports before pricing any alternatives.
+    const auto foundations=[&](const FixedSpace& space,std::vector<Point>& cells) {
+        for (auto p : space.body)
+            if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+    };
+    std::vector<Point> existing;
+    for (const auto& [id,space] : map.fixtures.Items())
+        if (id.kind==FixtureId::Bridge) foundations(space,existing);
+    terrainWalk.ExcludeFoundations(std::move(existing));
     TrailSpace room(terrain,rules,terrainWalk,seed);
     for (const auto& line : sections_) room.Remember(line);
     for (auto& site : candidates) {
@@ -1548,10 +1558,13 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         if (proposals.size()!=group.size()) continue;
         // Evaluate each bridge with its partners present, before exposing
         // any fixture. An optional group can never leave a lone shortcut.
+        std::vector<Point> supports;
+        for (const auto& proposal : proposals) foundations(proposal.space,supports);
         auto with=baseline;
         bool useful=true;
         for (auto& proposal : proposals) {
             if (&proposal!=&proposals.front()) with=baseline;
+            with.ExcludeFoundations(supports);
             for (const auto& other : proposals)
                 if (&other!=&proposal) other.site->bridge.span.Attach(with);
             const auto& s=proposal.site->bridge.span;
@@ -1588,7 +1601,30 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return detour.status==LocalWalkGraph::Status::Reached && !BridgeBenefit(detour,via,true,false);
             })) { report("prior-bypass"); break; }
         }
+        // Judge the entire group with all decks and supports present.
+        // A shorter upper route cannot pay for splitting a required
+        // component below it. Different old components may still merge.
+        if (!supports.empty() && (joinIslands || !ramps.accessTargets.empty())) {
+            if (linked.label.empty()) linked=baseline.Components();
+            const auto after=with.Components();
+            std::map<std::size_t,std::size_t> image;
+            const auto keeps=[&](std::size_t from,std::size_t to) {
+                return !from || (to && image.try_emplace(from,to).first->second==to);
+            };
+            bool intact=true;
+            if (joinIslands) {
+                const auto before=banks.Representatives(map,linked.label);
+                const auto destinations=banks.Representatives(map,after.label);
+                for (std::size_t i=0;i<before.size();++i) intact&=keeps(before[i],destinations[i]);
+            }
+            for (const auto& access : ramps.accessTargets) for (auto p : {access.upper,access.lower}) {
+                const auto i=map.Index(p);
+                intact&=keeps(linked.label[i],after.label[i]);
+            }
+            if (!intact) { report("bank-cut"); continue; }
+        }
         auto addition=terrainWalk;
+        addition.ExcludeFoundations(supports);
         for (const auto& proposal : proposals) proposal.site->bridge.span.Attach(addition);
         // The candidate is read-only during this batch. Each travel
         // query owns its walk graph, and all must agree before insertion.
@@ -1644,6 +1680,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             network.emplace_back(&bridge);
             if ((!site.crossesSea || !required) && remaining[bridge.span.elevated]) --remaining[bridge.span.elevated];
         }
+        terrainWalk.ExcludeFoundations(std::move(supports));
         baseline=std::move(with);
         linked.label.clear();
         if (required) surveyIslands();

@@ -83,6 +83,13 @@ int LocalWalkGraph::Level(int index) const
     return PlayableLevel(at,guides_->At(at,index));
 }
 
+void LocalWalkGraph::ExcludeFoundations(std::vector<Point> footprint)
+{
+    if (footprint.empty()) return;
+    if (guides_) guides_->frames.Add(MapDomain::Outside,std::move(footprint));
+    else for (auto p : footprint) SetLevel(p,MapDomain::Outside);
+}
+
 void LocalWalkGraph::Attach(const WaterBridgePlacement& bridge)
 {
     guides_.value().frames.AddSections(bridge.origin,bridge.shape->frames,

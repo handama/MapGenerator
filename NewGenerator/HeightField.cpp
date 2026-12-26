@@ -1481,7 +1481,22 @@ private:
                 if (best!=std::numeric_limits<double>::lowest())
                     for (auto d : Block) include(origin+d);
             }
-            while (!frontier.empty() && (areaTaken<target || parts>1)) {
+            // Clipped plateaus later lose every sample outside a
+            // complete cross section. Charge the same visible area
+            // here, while the original growth frontier is still live.
+            // The untrimmed count is a cheap necessary condition.
+            const bool clipped=bounded && !join && !anchors.empty() &&
+                std::ranges::find(support,0)!=support.end();
+            const auto enough=[&] {
+                if (areaTaken<target || parts>1) return false;
+                if (!clipped) return true;
+                const auto surviving=SupportedCells(result,SupportWidth());
+                int visible=0;
+                for (std::size_t i=0;i<surviving.size();++i)
+                    if (surviving[i]) visible+=coverage.empty() ? 1 : coverage[i];
+                return visible>=target;
+            };
+            while (!frontier.empty() && !enough()) {
                 const auto at=frontier.top();
                 frontier.pop();
                 include(at);

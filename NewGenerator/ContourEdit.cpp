@@ -2163,8 +2163,16 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     }
                 }
                 for (const int width : widths) {
-                    const int begin=station-width/2, finish=begin+width;
-                    if (begin<windowFirst+3 || finish>windowLast-3) continue;
+                    int begin=station-width/2;
+                    if (begin<windowFirst+3 || begin+width>windowLast-3) continue;
+                    // A measured reach is not a fixed arc. When only
+                    // one side has room in the middle, use the two
+                    // nearby slots on its shoulders. Keep real joins
+                    // outside the edit; the full curve is remeasured.
+                    const bool shoulder=faceLocks && active && !broad && (slot==1 || slot==2) &&
+                        std::min(depthLimit(center,n),depthLimit(center,Point{}-n))<depths.front();
+                    if (shoulder) begin=std::clamp((slot==1 ? first : last)-width/2,3,count-3-width);
+                    const int finish=begin+width;
                     const auto source=std::span<const RimEdge>(edges).subspan(begin,width);
                     const auto chord=source.back().End()-source.front().Start();
                     const bool straight=std::ranges::all_of(source,[&](const RimEdge& edge) {
@@ -2176,7 +2184,7 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                         // Fit the existing offsets to the available faces. A clipped
                         // crest uses its full width instead of losing its shoulders.
                         const auto shift=[&](int k) { return Point{normal.x*side*k,normal.y*side*k}; };
-                        const int limit=straight ? depthLimit(station,shift(1)) : std::ranges::max(depths);
+                        const int limit=straight ? depthLimit(begin+width/2,shift(1)) : std::ranges::max(depths);
                         if (!limit) continue;
                         bool capped=false;
                         if (!std::ranges::any_of(depths,[&](int depth) {
@@ -2201,12 +2209,6 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return improvesFit(project(edit),edit) && commit(edit);
             });
             if (changed) break;
-            if (seam) {
-                std::rotate(edges.begin(),edges.end()-seam,edges.end());
-                padded={}; actual={};
-                guideFits(contour_);
-                violations(contour_);
-            }
             // Fallback only when the original displacement/wave candidates
             // could not advance this reach. A narrow translation inside a
             // long reach leaves Scan fitting across it, so apply tapered
@@ -2247,6 +2249,12 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 }
             }
             if (changed) break;
+            if (seam) {
+                std::rotate(edges.begin(),edges.end()-seam,edges.end());
+                padded={}; actual={};
+                guideFits(contour_);
+                violations(contour_);
+            }
         }
         if (changed) ++edited;
         else return edited;
