@@ -2543,9 +2543,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             });
         });
     };
-    // A short return between a three-way contact and the playable edge
-    // has no spare direction in which to move its far end. Survey the
-    // real grade openings before the contact claims its socket room.
+    // At the perimeter a short return has only one movable end. Two
+    // contacts on the same short bank must also leave a common grade.
+    // Survey it once, before either contact claims socket room.
     std::set<std::size_t> exposed;
     if (Connectivity::Main(water.settlement.connectivity))
         for (const auto& group : sites) for (const auto& site : group)
@@ -2554,8 +2554,8 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 const auto& edges=rim.Edges();
                 // At most one span for each end and one for the opening.
                 if (rim.waterRegion || edges.size()>3*ContactSpacing) continue;
-                if (faces.OnPerimeter(arm.first ? edges.back().End() : edges.front().Start()))
-                    exposed.insert(arm.curve);
+                const auto far=arm.first ? edges.back().End() : edges.front().Start();
+                if (faces.OnPerimeter(far) || moving.contains(far)) exposed.insert(arm.curve);
             }
     std::map<std::size_t,std::vector<RampPlacement>> grades;
     if (!exposed.empty())

@@ -106,6 +106,7 @@ struct SocketRoom {
     // placement preference, never a reservation of native cells.
     std::set<Point> flatArms;
     std::set<Point> ApronEnvelope() const;
+    std::set<Point> ApronEnvelope(int reach) const;
     // The exposed low side is dry only when the port requires it.
     FixturePlanes dryFeet;
     static bool Conflicts(int landing,int apron);

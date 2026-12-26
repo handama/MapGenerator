@@ -1042,6 +1042,7 @@ bool ClippedApproach(const MapDomain& map,const RampPlacement& ramp)
 // The survey can project many intervals onto the same landing. Spread
 // the Chebyshev distance penalty from the fixed cells once per survey.
 class LandingClearance {
+    std::set<Point> turns_;
     Envelope bounds_;
     int stride_=0;
     std::vector<unsigned char> cost_;
@@ -1051,7 +1052,8 @@ class LandingClearance {
         return bounds_.Meets({p,p}) ? cost_[Index(p)] : 0;
     }
 public:
-    explicit LandingClearance(const FixedSpace& held) {
+    explicit LandingClearance(const FixedSpace& held)
+        : turns_(held.room.ApronEnvelope(CliffPortApproach)) {
         if (held.body.empty()) return;
         const auto upper=held.room.upper.Cells();
         for (auto p:held.body) bounds_.Add(p);
@@ -1072,7 +1074,13 @@ public:
         for (auto [p,z]:upper) add(p);
     }
     int Penalty(const RampPlacement& r) const {
-        return 64*std::max(At(r.origin+r.shape->lowerLanding),At(r.origin+r.shape->upperLanding));
+        const int mouths=std::max(At(r.origin+r.shape->lowerLanding),At(r.origin+r.shape->upperLanding));
+        // The full wing can squeeze a turning arm even when both
+        // landings are clear. This only ranks otherwise legal seats.
+        const bool pinches=!turns_.empty() && std::ranges::any_of(r.shape->frames,[&](const auto& f){
+            return turns_.contains(r.origin+f.offset);
+        });
+        return 64*(mouths+int(pinches));
     }
 };
 

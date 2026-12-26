@@ -691,10 +691,15 @@ SpaceConflict FixedSpace::Conflict(const FixedSpace& other) const
 
 std::set<Point> SocketRoom::ApronEnvelope() const
 {
+    return ApronEnvelope(FlatApronReach);
+}
+
+std::set<Point> SocketRoom::ApronEnvelope(int reach) const
+{
     std::set<Point> cells;
     for (auto at : flatArms)
-        for (int dy=-FlatApronReach;dy<=FlatApronReach;++dy)
-            for (int dx=-FlatApronReach;dx<=FlatApronReach;++dx)
+        for (int dy=-reach;dy<=reach;++dy)
+            for (int dx=-reach;dx<=reach;++dx)
                 cells.insert(at+Point{dx,dy});
     return cells;
 }

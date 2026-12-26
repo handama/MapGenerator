@@ -2259,17 +2259,17 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                             // outer lane's approach. Keep both shoulders
                             // clear when the same shelf has room.
                             const auto side=axis ? Point{0,survey.half} : Point{survey.half,0};
-                            const auto inset=[&](int end,int step) {
-                                const int room=std::min(CliffPortApproach,stops[j-1]-stops[i]-9);
-                                for (int d=0;d<=room;++d) {
-                                    const auto p=c.At(end+step*d);
-                                    if (survey.LevelGround(p-side,CliffPortApproach) &&
-                                        survey.LevelGround(p+side,CliffPortApproach)) return d;
-                                }
-                                return 0;
+                            // Use the extent of the same continuous shelf.
+                            // The first centre that fits can be several
+                            // rows ahead of the last exposed outer lane.
+                            const auto complete=[&](int station) {
+                                const auto p=c.At(station);
+                                return survey.LevelGround(p-side,CliffPortApproach) &&
+                                    survey.LevelGround(p+side,CliffPortApproach);
                             };
-                            auto low=stops[i]+inset(stops[i],1);
-                            auto high=stops[j-1]-inset(stops[j-1],-1);
+                            int low=stops[i],high=stops[j-1];
+                            while (low+9<=high && !complete(low)) ++low;
+                            while (low+9<=high && !complete(high)) --high;
                             if (high-low<9) {
                                 low=stops[i];
                                 high=stops[j-1];

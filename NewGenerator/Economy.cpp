@@ -1278,22 +1278,32 @@ struct MineralOffers {
             for (auto j : neighbours[i]) if (contains(j)) value+=frame(count[j])-frame(count[j]-1);
             return value;
         };
-        // Quoting a pillar on the very first complete 3x3 often prices it
-        // as a fringe site forever. Prefer sites with a full second ring
-        // inside even the most expensive affordable prefix. Keep the
-        // ordinary 3x3 domain for small/narrow fields without that capacity.
+        // A full second ring gives predictable smoothing. A narrow
+        // parcel may support only some such pillars. Compare the actual
+        // loss on the same affordable prefix for all other complete
+        // rings, before committing any of the ordered pillar sites.
         std::set<int> inner;
-        const int paid=maximum/MaxFrame;
-        for (int i=0;i<paid && int(inner.size())<wanted;++i) {
-            if (std::ranges::any_of(inner,[&](int j){return Dist2(growth[i],growth[j])<9;})) continue;
-            const auto supported=[&] {
-                for (int y=-2;y<=2;++y) for (int x=-2;x<=2;++x) {
-                    const auto it=index.find(growth[i]+Point{x,y});
-                    if (it==index.end() || it->second>=paid) return false;
+        if (wanted) {
+            const int paid=maximum/MaxFrame;
+            std::vector<int> density(paid,1);
+            for (int i=0;i<paid;++i) for (int j : neighbours[i])
+                if (j>=0 && j<paid) ++density[i];
+            std::vector<std::pair<int,int>> sites;
+            for (int i=0;i<paid;++i) if (density[i]==9) {
+                int cost=frame(9);
+                bool interior=true;
+                for (int j : neighbours[i]) {
+                    interior&=density[j]==9;
+                    cost+=frame(density[j])-frame(density[j]-1);
                 }
-                return true;
-            };
-            if (supported() && permit(growth[i])) inner.insert(i);
+                sites.emplace_back(interior ? 0 : cost,i);
+            }
+            std::ranges::sort(sites);
+            for (auto [cost,i] : sites) {
+                if (int(inner.size())==wanted) break;
+                if (std::ranges::any_of(inner,[&](int j){return Dist2(growth[i],growth[j])<9;})) continue;
+                if (permit(growth[i])) inner.insert(i);
+            }
         }
         const auto reservePillar=[&](int i) {
             if (count[i]!=9 || int(pillars.size())>=wanted) return;
