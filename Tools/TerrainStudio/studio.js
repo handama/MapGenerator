@@ -45,16 +45,16 @@ function slider(parent,id,text,value,min=0,max=100) {
   Object.assign(input,{type:'range',min,max,value,id});
   label.append(text,input,out);$(parent).append(label);
 }
-slider('basicSliders','terrain-wave','岸崖波动',50);
-slider('basicSliders','connectivity','连通度',35);
-slider('basicSliders','ore','矿产',40);
-slider('extraSliders','highways','公路',0);
-slider('extraSliders','roads','小路',0);
-slider('extraSliders','slopes','悬崖坡口',50);
+slider('basicSliders','terrain-wave','地形波动',50);
+slider('basicSliders','connectivity','连通性',35);
+slider('basicSliders','ore','矿物密度',40);
+slider('extraSliders','highways','公路密度',0);
+slider('extraSliders','roads','小路密度',0);
+slider('extraSliders','slopes','斜坡密度',50);
 slider('extraSliders','hills','普通坡面',0);
-slider('extraSliders','wetness','湿度',50);
-slider('extraSliders','veg','植被',50);
-slider('extraSliders','surface-density','地表细节',45);
+slider('extraSliders','wetness','湿润度',50);
+slider('extraSliders','veg','植被密度',50);
+slider('extraSliders','surface-density','装饰地表',45);
 slider('thresholds','sea','海平面',55,0,255);
 slider('thresholds','tier1','一级高地',125,0,255);
 slider('thresholds','tier2','二级高地',188,0,255);
@@ -852,7 +852,7 @@ function explain(message) {
     ['multiple downstream','该水域连接了多个下游水面，请保留一个下游。'],
     ['misses the map','有区域在地图内不足一格，请放大、移动或删除该区域。'],
     ['not a NewGenerator','请打开 NewGenerator 的规划图、引导图或地形 SVG。普通图片请通过「导入图片」提取轮廓。'],
-    ['failed stage=plan-starts','当前地形无法容纳全部出生点。请检查平地、道路和出生面积。'],
+    ['failed stage=plan-starts','当前地形无法容纳全部出生点。请检查平地、道路和出生区大小。'],
     ['failed stage=read-design','无法读取地形，请检查区域、层级和地图尺寸。'],
   ];
   return rules.find(([match])=>message.includes(match))?.[1] ||
