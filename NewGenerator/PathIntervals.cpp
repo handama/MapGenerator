@@ -3,6 +3,7 @@
 #include "TerrainRules/BoundaryWindows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <stdexcept>
 
@@ -355,6 +356,59 @@ void ApproachOnRoad(const Axis& axis,PathIntervals& plan,int sign,int level,cons
     plan.Set({at(distance),at(distance)},{PathRun::HighBridge,level});
 }
 
+// A diagonal trail can cross a cliff without a single straight reach for
+// the native grade. Give the crossed face its two landings before assigning
+// stations, or a distant straight can pull the whole rim across the map.
+bool AlignGradeApproaches(std::vector<Point>& guide,std::span<const PathIntersection> hits,
+    int distance,const MapDomain& domain,const PathSurface& surface,const std::set<Point>& reserved)
+{
+    const int arm=(distance+1)/2,reach=2*arm;
+    // Work backwards so changes in sample count never move an unprocessed
+    // station. Neighbouring windows may share a knot but never a step.
+    int limit=int(guide.size())-1;
+    bool changed=false;
+    for (auto it=hits.rbegin();it!=hits.rend();++it) {
+        const auto& h=*it;
+        const int i=int(h.station),begin=i-1-reach,end=i+reach;
+        if (begin<=0 || end>=limit || h.fromOwner || h.toOwner || h.fixedBank ||
+            std::abs(h.fromLevel-h.toLevel)!=4) continue;
+        const auto axis=h.to-h.from;
+        const auto delta=guide[end]-guide[begin];
+        if (axis.x*delta.x+axis.y*delta.y<2*arm+1) continue;
+        const auto clear=[&](Point p,int level) {
+            if (!domain.Contains(p) || reserved.contains(p)) return false;
+            const auto cell=surface(p);
+            return !cell.waterOwner && cell.level==level;
+        };
+        // Keep an existing straight and its original bends unchanged.
+        bool straight=true;
+        for (int j=i-arm;j<=i+arm;++j)
+            if (guide[j]-guide[j-1]!=axis) straight=false;
+        if (straight) continue;
+        std::vector<Point> line;
+        const auto join=[&](Point p,Point step,int level,int first,int last) {
+            for (int j=first;j<=last;++j) if (!clear(guide[j],level)) return false;
+            const auto knot=guide[first<i ? first : last];
+            const auto start=line.size();
+            for (int j=0;j<=arm;++j) line.push_back(p+Point{step.x*j,step.y*j});
+            const auto tip=line.back(),tail=knot-tip;
+            if (tail.x*step.x+tail.y*step.y<0) return false;
+            const int n=std::max(std::abs(tail.x),std::abs(tail.y));
+            for (int j=1;j<=n;++j)
+                line.push_back(tip+Point{int(std::lround(double(tail.x)*j/n)),int(std::lround(double(tail.y)*j/n))});
+            return std::ranges::all_of(std::span(line).subspan(start),[&](Point q){return clear(q,level);});
+        };
+        if (!join(h.from,Point{}-axis,h.fromLevel,begin,i-1)) continue;
+        std::ranges::reverse(line);
+        if (!join(h.to,axis,h.toLevel,i,end)) continue;
+        auto pos=guide.erase(guide.begin()+begin,guide.begin()+end+1);
+        guide.insert(pos,line.begin(),line.end());
+        limit=begin+1;
+        changed=true;
+    }
+    return changed;
+}
+
 Axis AtCrossing(PathCurve& path,Point p,const std::set<Point>& footprint)
 {
     const auto line=path.Guide();
@@ -372,7 +426,22 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
 {
     const auto& domain=terrain.levels;
     const auto surface=[&](Point p){return ReadBoundaryCell(domain,terrain.wet,p);};
-    const auto hits=Intersections(sections_,domain,surface,terrain.Boundaries());
+    auto hits=Intersections(sections_,domain,surface,terrain.Boundaries());
+    bool adjusted=false;
+    for (auto& line:sections_) if (line.drawn_ && line.Profile().directions>4) {
+        const auto part=std::ranges::equal_range(hits,line.Id(),{},&PathIntersection::section);
+        if (part.empty()) continue;
+        std::set<Point> reserved;
+        for (const auto& other:sections_) if (&other!=&line)
+            reserved.insert(other.Guide().begin(),other.Guide().end());
+        for (const auto& [ids,site]:sites_) {
+            reserved.insert(site.at);
+            reserved.insert(site.footprint.begin(),site.footprint.end());
+        }
+        adjusted|=AlignGradeApproaches(line.guide_,part,rules.PathRamp(line.Profile().family,0).LandingDistance(),
+            domain,surface,reserved);
+    }
+    if (adjusted) hits=Intersections(sections_,domain,surface,terrain.Boundaries());
     std::span<const PathIntersection> remaining=hits;
     for (auto& line : sections_) {
         const auto end=std::ranges::find_if(remaining,[&](const auto& hit){return hit.section!=line.Id();});

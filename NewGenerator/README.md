@@ -55,11 +55,13 @@ foreach ($seed in 101,202) {
 node --test Tools/TerrainStudio/geometry.test.mjs
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSvg.py Release/SvgCheck --tiles $tiles
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/SketchCheck --tiles $tiles
+# 仅跑 15 组双层台地预览，逐例列出道路规划和各阶段总耗时
+python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailPreviews --tiles $tiles --trail-previews
 ```
 
 几何测试使用 Node.js 22.7 或更高版本。两个 Python 脚本各自需要新输出目录和独立地形检查器，缺少时先运行 `Tools/BuildConnectionCheck.ps1`。在独立工作树中可传 `--checker 主工作树/MapGenerator/Tools/CheckTerrain.py` 使用已有检查器。`VerifyTerrainSvg.py` 默认检查随附的三张样图、非法输入、独立高位湖、自动构图往返、种子差异、路口、阶段与存档。指定 `--maps 主工作树/MapGenerator/Release/Maps` 直接读取五张历史复杂规划图和一张零人引导图，额外核对带路网的双种子输出。
 
-`VerifyTerrainSketch.py` 验证自由轮廓相接后自动分流、种子变体、关闭自动分布后的自动与定宽坡口、公路直角与小路曲线。道路检查覆盖旧稿投影、车道边缘接入、反向绘制、同一主路的两条支路、混合丁字口、小路弯道上的三叉口，以及格心和半格处的贯通十字口。另检查两端出图、离开后回到图内、沿桥出图、跨湖后出图及非可玩边带的路头，对照实铺首尾与确认端口。另用四个出水方向检查直水口两端的局部修整，核对高位湖补岸、相邻水域间的窄陆带和悬空水面拒绝条件。河谷综合示例用种子 101 和 202 分别检查下游湖心、岸线调整后保留的水域和道路实际交点。检查项覆盖规划顺序、子格占位、原生接口、逐段接缝和 YRM 回读。
+`VerifyTerrainSketch.py` 验证自由轮廓相接后自动分流、种子变体、关闭自动分布后的自动与定宽坡口、公路直角与小路曲线。道路检查覆盖旧稿投影、车道边缘接入、反向绘制、同一主路的两条支路、混合丁字口、小路弯道上的三叉口，以及格心和半格处的贯通十字口。另检查两端出图、离开后回到图内、沿桥出图、跨湖后出图及非可玩边带的路头，对照实铺首尾与确认端口。另用四个出水方向检查直水口两端的局部修整，核对高位湖补岸、相邻水域间的窄陆带和悬空水面拒绝条件。双层台地样本检查斜向小路六处过崖点、相邻坡的共用落脚、两层同时画满整圈时的坡面与原生道路子格。仅保留内坡、外坡、取消手画坡和交换顺序的变体也要生成规划图。河谷综合示例用种子 101 和 202 分别检查下游湖心、岸线调整后保留的水域和道路实际交点。检查项覆盖规划顺序、子格占位、原生接口、逐段接缝和 YRM 回读。
 
 [西湾丘陵冻结稿](Tests/Fixtures/TrailGrade.terrain.svg) 保留了跨湖出图的公路、接入公路的弯曲小路和坡口。手绘回归对照原图、两端定宽、跨两处过崖车道的长坡和整圈坡，检查实际小路踏面、坡面覆盖的每条崖边、内侧直连接口、外侧接片空间和 YRM 中的全部坡面子格。另在规划阶段让三座台地同时绕满一圈，逐条核对三条闭合崖线都只覆盖一次，确保手绘坡面不受自动布坡配额限制。
 

@@ -2261,7 +2261,8 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
     };
     // Reachability ranks before crossings and displacement. One sealed
     // arm rules out this projection even if a sibling can take a detour.
-    if (graph_ && (requireReachable || (best && !best->unreachable))) for (const auto& arm : arms_) {
+    const bool mustReach=requireReachable || (best && !best->unreachable);
+    if (graph_ && mustReach) for (const auto& arm : arms_) {
         if (arm.pending[0] || arm.pending[1] || !arm.slides[0].empty() || !arm.slides[1].empty()) continue;
         const auto a=arm.Tip(0),b=arm.Tip(1);
         if (arm.Joined(a,b) || previous.routes.contains({arm.line,*arm.first,*arm.last})) continue;
@@ -2422,6 +2423,8 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
             if (guide.empty()) guide=arm.Project(a,b,graph_);
             return TraceNativeArc(domain_,arm.source,guide,{},accepts,fixed_,&incidence);
         }();
+        // Unreachable arms rank first. Further arms cannot repair a disconnected one.
+        if (mustReach && distance.empty()) return {};
         fit.unreachable+=distance.empty();
         // The nearest station can be on the far arm of a return.
         // A shortcut may then look valid relative to its projection

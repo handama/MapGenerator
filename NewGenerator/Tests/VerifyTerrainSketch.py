@@ -288,7 +288,7 @@ def verify_trail_grade(case, dragged):
     print(f'PASS {case} 3-way junction, 2 bridges, open exit and {len(pavement)} trail tread cells')
 
 
-def verify_course(case, closed, crossings):
+def verify_course(case, closed, crossings, *, min_edges=None, preview_count=None):
     d = case / 'stages'
     # Each passage keeps its own mouths. The two outer shoulders need
     # ordinary seats on an open arc. All other interfaces mate directly.
@@ -310,7 +310,8 @@ def verify_course(case, closed, crossings):
     count = int(lines[head].split()[-1])
     cuts = [(int(r['first']), int(r['last'])) for r in ports if r['port'] == '0']
     stations = [k % count for start, end in cuts for k in range(start, end + 1)]
-    require(len(set(stations)) == len(stations) and (len(stations) == count if closed else 50 * len(owners) < len(stations) < count),
+    minimum = 50 * len(owners) + 1 if min_edges is None else min_edges
+    require(len(set(stations)) == len(stations) and (len(stations) == count if closed else minimum <= len(stations) < count),
             f'{case}: shortened or overlapped the drawn course')
     body = {p for p, index in occupied.items() if index in owners}
     for i in stations:
@@ -323,7 +324,7 @@ def verify_course(case, closed, crossings):
     require(all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
                 for r in pavement), f'{case}: overwrote road grade')
     preview = ET.parse(case / 'map.plan.svg').findall('.//{*}path[@data-ramp="course"]')
-    require(len(preview) == len(owners), f'{case}: missing course footprint in preview')
+    require(len(preview) == (preview_count or len(owners)), f'{case}: missing course footprint in preview')
     print(f'PASS {case} {len(stations)}/{count} edges, {len(body)} locked cells with {len(nodes)} intact crossings')
 
 
@@ -364,28 +365,113 @@ def multiple_courses(args, raw):
     print(f'PASS {name} three closed rims, {len(covered)} distinct edges')
 
 
+def verify_trail_treads(case, expected):
+    d = case / 'stages'
+    trail = {r['node'] for r in rows(d, 'confirmed-path-mouths') if r['kind'] == 'trail'}
+    grades = {svg.point(r): r['node'] for r in rows(d, 'confirmed-path-nodes')
+              if r['kind'] == 'ramp' and r['node'] in trail}
+    require(grades.keys() == expected.keys(), f'{case}: trail crossings moved to {list(grades)}')
+    pavement = rows(d, 'confirmed-path-ramps')
+    cells = svg.decoded(case / 'map.yrm')
+    for at, low in expected.items():
+        tread = [r for r in pavement if r['node'] == grades[at]]
+        require(Counter(int(r['level']) for r in tread) == {z: 2 for z in range(low, low + 4)}
+                and all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
+                        for r in tread), f'{case}: overwritten trail grade at {at}')
+    return cells
+
+
 def stacked_trail(args):
-    # The two rising grades share one flat row. The long arc crosses both
-    # highway grades and ends just past the existing eastern shoulder.
+    # The long arc crosses both highway grades. The two rising trail grades
+    # used to move away from the sketch to share a flat row 20 cells north.
     source = svg.ROOT / 'NewGenerator/Tests/Fixtures/StackedTrail.terrain.svg'
     case = svg.generate(args, 'stacked-trail', source, '--terrain-wave', '100', '--connectivity', '35',
                         '--slopes', '50', '--hills', '74', '--ore', '40')
     svg.verify_case(args, case, None, None)
     svg.verify_mouths(case, 1)
-    d = case / 'stages'
-    verify_road_ports(d)
-    verify_course(case, False, {(72, 127), (110, 71), (116, 127)})
-    grades = {svg.point(r): r['node'] for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'ramp'}
-    pavement = rows(d, 'confirmed-path-ramps')
-    cells = svg.decoded(case / 'map.yrm')
-    for at, low in [((110, 71), 0), ((110, 76), 4)]:
-        tread = [r for r in pavement if r['node'] == grades[at]]
-        require(Counter(int(r['level']) for r in tread) == {z: 2 for z in range(low, low + 4)}
-                and all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
-                        for r in tread), f'{case}: overwritten stacked grade at {at}')
-    require(cells[110, 73][2] == 4 and cells[111, 73][2] == 4,
-            f'{case}: lost the common trail landing')
+    verify_road_ports(case / 'stages')
+    verify_course(case, False, {(72, 127), (112, 82), (116, 127)})
+    verify_trail_treads(case, {(176, 90): 0, (169, 45): 0, (112, 82): 0, (107, 96): 4, (98, 119): 4})
+
+    # Keep a separate fixture where the *drawing* requires a shared landing.
+    design = drawing(args, 'adjacent-grades',
+                     '<path data-type="land" data-level="1" d="M155 34.5L235 114.5L165 184.5L85 104.5Z"/>',
+                     '<path data-type="land" data-level="2" d="M165 54.5L215 104.5L175 144.5L125 94.5Z"/>',
+                     '<polyline data-type="trail" points="220,39.5 155,104.5"/>')
+    case = svg.generate(args, 'adjacent-grades', design, '--terrain-wave', '0', '--connectivity', '0',
+                        '--slopes', '0', '--hills', '0', '--ore', '40')
+    svg.verify_case(args, case, None, None, automatic=False)
+    verify_road_ports(case / 'stages')
+    cells = verify_trail_treads(case, {(130, 100): 0, (130, 105): 4})
+    require(cells[130, 102][2] == cells[131, 102][2] == 4, f'{case}: lost the common trail landing')
     print(f'PASS {case} both trail grades and their shared landing in YRM')
+
+
+def double_trail(args, previews=False):
+    # Diagonal crossings near bends once pulled both rims across the map
+    # and failed at (84,76). Closing both courses also swept over (115,127).
+    source = svg.ROOT / 'NewGenerator/Tests/Fixtures/DoubleTrail.terrain.svg'
+    raw = source.read_text(encoding='utf-8')
+    marks = [line for line in raw.splitlines() if '<circle data-type="ramp"' in line]
+    rims = [p for p in ET.fromstring(raw).findall('{*}path[@data-type="land"]') if p.get('data-level') != '0']
+    rings = []
+    for rim, target in zip(rims[:2], [(74, 135, 178), (90, 119, 79)], strict=True):
+        knots = rim_points(rim)
+        rings.append(ramp_mark(*target, knots + knots[:1]))
+    expected = {(167, 84): 0, (183, 49): 0, (86, 95): 0, (91, 106): 4, (107, 116): 4, (114, 130): 0}
+    options = ('--connectivity', '35', '--slopes', '50', '--hills', '0',
+               '--ore', '40', '--roads', '0', '--highways', '0')
+    omit_roads = {'no-highway': ('highway',), 'no-trail': ('trail',),
+                  'no-roads': ('highway', 'trail'), 'highway-only': ('trail',)}
+    cases = [('double-trail', marks), ('double-ring', rings), ('outer-only', marks[:1]),
+             ('inner-only', marks[1:]), ('no-courses', []), ('reordered', marks[::-1])]
+    if previews:
+        reverse = []
+        for line in marks:
+            mark = ET.fromstring(line)
+            for key in ('data-ends', 'data-via'):
+                points = mark.get(key)
+                line = line.replace(points, ' '.join(reversed(points.split())))
+            reverse.append(line)
+        cases.extend([('reversed', reverse), ('no-highway', marks), ('no-trail', marks),
+                      ('no-roads', marks), ('highway-only', []), ('wave-0', marks), ('wave-100', marks),
+                      ('seed-202', marks), ('seed-303', marks)])
+    for name, strokes in cases:
+        design = args.out / (name + '.terrain.svg')
+        content = raw.replace('\n'.join(marks), '\n'.join(strokes))
+        if omit := omit_roads.get(name):
+            content = '\n'.join(line for line in content.splitlines()
+                                if not any(f'data-type="{kind}"' in line for kind in omit))
+        design.write_text(content, encoding='utf-8')
+        d = args.out / name / 'stages'
+        wave = name.removeprefix('wave-') if name.startswith('wave-') else '50'
+        seed = int(name.removeprefix('seed-')) if name.startswith('seed-') else 101
+        if previews or name not in {'double-trail', 'double-ring'}:
+            svg.generate(args, name, design, *options, '--terrain-wave', wave, '--stages', d,
+                         seed=seed, stop='--plan-only')
+            preview = ET.parse(d.parent / 'map.plan.svg').findall('.//{*}path[@data-ramp="course"]')
+            if previews and name in {'reordered', 'reversed'}:
+                require((d.parent / 'map.plan.svg').read_bytes() == (args.out / 'double-trail/map.plan.svg').read_bytes(),
+                        f'{name}: stroke order or direction changed the plan')
+            require(len(preview) == (4 if name == 'double-ring' else len(strokes)),
+                    f'{name}: lost a course in preview')
+            if 'data-type="trail"' in content:
+                nodes = {svg.point(r) for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'ramp'}
+                require(nodes >= expected.keys(), f'{name}: trail missed its cliff crossings')
+            timing = {r['stage']: float(r['milliseconds']) for r in rows(d, 'timings')}
+            print(f'PASS {name} road-plan={timing["road-plan"]:.0f}ms total stages={sum(timing.values()):.0f}ms')
+            continue
+        case = svg.generate(args, name, design, *options, '--terrain-wave', wave, seed=seed)
+        svg.verify_case(args, case, None, None)
+        svg.verify_mouths(case, 1)
+        verify_road_ports(d)
+        verify_trail_treads(case, expected)
+        if name == 'double-ring':
+            verify_course(case, True, {(86, 95), (114, 130)}, preview_count=4)
+            verify_course(case, True, {(91, 106), (107, 116)}, preview_count=4)
+        else:
+            verify_course(case, False, {(86, 95)}, min_edges=80, preview_count=2)
+            verify_course(case, False, {(107, 116)}, min_edges=26, preview_count=2)
 
 
 def trail_grade(args):
@@ -548,6 +634,7 @@ def run(args):
     drawn_connections(args)
     trail_grade(args)
     stacked_trail(args)
+    double_trail(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),
@@ -581,4 +668,11 @@ def run(args):
 
 
 if __name__ == '__main__':
-    run(svg.argument_parser(__doc__).parse_args())
+    parser = svg.argument_parser(__doc__)
+    parser.add_argument('--trail-previews', action='store_true', help='only run the multi-tier trail preview matrix')
+    args = parser.parse_args()
+    if args.trail_previews:
+        args.out.mkdir(parents=True)
+        double_trail(args, previews=True)
+    else:
+        run(args)

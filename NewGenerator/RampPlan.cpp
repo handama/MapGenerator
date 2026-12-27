@@ -2879,15 +2879,23 @@ static void ClearTreadShelves(HeightField& ground,std::vector<Contour>& rims,std
             if (ground.Contains(p)) visit(p);
         }
     };
-    std::array<std::set<Point>,2> intrusions;
+    std::array<std::set<Point>,2> intrusions,landings;
     for (int i=first;i<=last;++i) {
         const auto edge=rim.Edges()[i%n];
         for (int side:{0,1}) visitSquare(side ? edge.Low() : edge.high,setback,[&](Point p) {
             const auto z=ground.Level(p);
             if (side ? z>rim.low+4 : z<rim.low) intrusions[side].insert(p);
+            // On the inside of a bend the tread can sweep across a flat
+            // approach even though the road grade fits its own straight.
+            // Reserve the native tread depth on both sides of flat rows.
+            const auto delta=p-(side ? edge.Low() : edge.high);
+            if (!reserved.empty() && reserved[ground.Index(p)] && z==rim.low+(side ? 4 : 0) &&
+                std::max(std::abs(delta.x),std::abs(delta.y))<=RimTreadDepth)
+                landings[side].insert(p);
         });
     }
-    if (intrusions[0].empty() && intrusions[1].empty()) return;
+    const auto clear=[&](int side){return intrusions[side].empty() && landings[side].empty();};
+    if (clear(0) && clear(1)) return;
 
     // Region labels and the obligations checked in FitRequiredSeat must
     // refer to the same original guides, including the unedited return.
@@ -2906,12 +2914,13 @@ static void ClearTreadShelves(HeightField& ground,std::vector<Contour>& rims,std
     }
     if (!wet.empty()) for (std::size_t i=0;i<locked.size();++i) if (wet[i]) locked[i]=true;
     for (int side:{0,1}) {
-        if (intrusions[side].empty()) continue;
+        if (clear(side)) continue;
         std::set<Point> patch;
         const auto include=[&](Point p) {
             if (ground.Level(p)==rim.low+(side ? 0 : 4)) patch.insert(p);
         };
         for (auto q:intrusions[side]) visitSquare(q,setback,include);
+        for (auto q:landings[side]) visitSquare(q,RimTreadDepth,include);
         // The neighbouring grade also needs room beyond both of its
         // sockets. Its approach is already one cell inside the shelf.
         for (const auto& r:fixed) if (r.datum==rim.low+(side ? 4 : -4)) {
