@@ -1,8 +1,12 @@
 // Run with Node 22.7 or later. No browser or third-party packages required.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, cliffAt, distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
-        vectorize, fillOf, layer, serialize, example} from './geometry.js';
+import {
+  materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, roadPoints, highwayStroke,
+  trailStroke, highwayLinks, followHighway, moveHighwayNode, moveHighway, spacedHighway, cliffAt,
+  distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
+  vectorize, fillOf, layer, serialize, example
+} from './geometry.js';
 
 test('linked import dimensions use either axis of the original image',()=>{
   const source={width:606,height:390};
@@ -135,12 +139,93 @@ test('road splines pass through all anchors and keep open ends through simplific
   for(const p of controls) assert.ok(curve.some(q=>distance2(p,q)<1e-9));
   assert.ok(curve.some(p=>p[1]<36&&p[0]<71));
   assert.deepEqual(simplify([[1,1],[3,3],[4,4],[7,7]],1,true),[[1,1],[7,7]]);
-  for(const type of ['trail','highway']) {
-    const shapes=[{type,rings:[controls]},{type:'ramp',rings:[[[70,90]]]}];
-    const xml=serialize({w:92,h:82,players:0,starts:[],shapes});
-    assert.ok(xml.includes('<polyline data-type="'+type+'" data-nodes="37,56 81,30 117,60 149,51"'));
-    assert.ok(xml.includes('<circle data-type="ramp" data-x="80" data-y="102"'));
-    assert.doesNotMatch(xml,/<path |data-divide-falls/);
+  const shapes=[{type:'trail',rings:[controls]},{type:'ramp',rings:[[[70,90]]]}];
+  const xml=serialize({w:92,h:82,players:0,starts:[],shapes});
+  assert.ok(xml.includes('<polyline data-type="trail" data-nodes="37,56 81,30 117,60 149,51"'));
+  assert.ok(xml.includes('<circle data-type="ramp" data-x="80" data-y="102"'));
+  assert.doesNotMatch(xml,/<path |data-divide-falls/);
+});
+
+const blank={w:160,h:124,shapes:[],players:0,starts:[]};
+const screen=cells=>cells.map(p=>cellCenter(p,blank.w));
+const highway=cells=>({type:'highway',rings:[screen(cells)]});
+test('snapped road corners survive jitter, brush sampling, preview and exact SVG save',()=>{
+  const raw=screen([[100,175],[115,176],[121,173],[150,175],[151,172],[149,143],[150,109]]);
+  const expected=screen([[100,175],[150,175],[150,109]]);
+  for(const brush of [false,true]) {
+    const {points}=highwayStroke(raw,blank,brush);
+    assert.deepEqual(points,expected);
+    assert.ok(spacedHighway(points));
+    const shape={type:'highway',rings:[points]};
+    assert.equal(roadPoints(shape),points);
+    const svg=serialize({...blank,shapes:[shape]});
+    assert.match(svg,/points="85,114.5 135,164.5 201,98.5"/);
+    assert.doesNotMatch(svg,/data-nodes/);
+  }
+  assert.deepEqual(highwayStroke(screen([[100,175],[107,175],[100,175]]),blank).points,screen([[100,175]]));
+  assert.ok(!spacedHighway(screen([[100,175],[100,178]])));
+  const {points}=highwayStroke(screen([[100,175],[100,350]]),blank);
+  assert.deepEqual(mapCell(points.at(-1),160),[100,259]);
+});
+
+test('a branch snaps at the real carrier, either direction, and only if its end touches',()=>{
+  const doc={...blank,shapes:[highway([[170,109],[115,109]])]};
+  const raw=screen([[150,175],[149,108]]);
+  const expected=screen([[150,175],[150,109]]);
+  const stem=highwayStroke(raw,doc);
+  assert.deepEqual(stem.points,expected);
+  assert.deepEqual(stem.snap,expected[1]);
+  assert.deepEqual(highwayStroke(expected.slice().reverse(),doc).points,expected.slice().reverse());
+  assert.deepEqual(highwayStroke(screen([[100,175],[150,109]]),doc).points,screen([[100,175],[150,175],[150,109]]));
+  for(const y of [114,104,85]) {
+    const path=screen([[150,175],[150,y]]);
+    assert.deepEqual(highwayStroke(path,doc),{points:path,snap:null});
+  }
+});
+
+test('trail endpoints can snap to a highway while intermediate curved anchors stay free',()=>{
+  const doc={...blank,shapes:[highway([[170,109],[115,109]])]};
+  const raw=screen([[143,175],[154,160],[142,135],[150,110]]);
+  const {points,snap}=trailStroke(raw,doc);
+  assert.deepEqual(snap,cellCenter([150,109],160));
+  assert.deepEqual(points,[...raw.slice(0,-1),snap]);
+  assert.equal(roadPoints({type:'trail',rings:[points]}).length>points.length,true);
+  const through=raw.concat([cellCenter([150,80],160)]);
+  assert.deepEqual(trailStroke(through,doc),{points:through,snap:null});
+});
+
+test('dragging a highway elbow preserves grid axes and moving a road preserves corner spacing',()=>{
+  const road=highway([[100,175],[150,175],[150,109]]);
+  assert.deepEqual(moveHighwayNode(road,1,cellCenter([140,170],160),blank),
+    screen([[100,170],[140,170],[140,109]]));
+  assert.equal(moveHighwayNode(road,1,cellCenter([101,175],160),blank),null);
+  assert.deepEqual(moveHighway(road.rings[0],[40,40],[44,48],blank),screen([[106,177],[156,177],[156,111]]));
+  const extra=highway([[100,175],[120,175],[135,175],[150,175],[150,109]]);
+  assert.deepEqual(moveHighwayNode(extra,1,cellCenter([118,170],160),blank),
+    screen([[100,170],[118,170],[135,170],[150,170],[150,109]]));
+  assert.ok(!spacedHighway(screen([[100,175],[110,172]])));
+});
+
+test('moving a carrier follows both stems, but leaves a through stroke and an unrelated end alone',()=>{
+  const host=highway([[170,109],[115,109]]);
+  const doc={...blank,shapes:[highway([[130,109],[130,142]]),host,highway([[150,175],[150,109]]),
+    highway([[140,170],[140,70]]),highway([[157,150],[157,114]])]};
+  const original=structuredClone(doc);
+  const links=highwayLinks(doc,1);
+  assert.equal(links.length,2);
+  followHighway(doc,links,screen([[170,103],[115,103]]));
+  assert.deepEqual(doc.shapes[0].rings[0][0],cellCenter([130,103],160));
+  assert.deepEqual(doc.shapes[2].rings[0][1],cellCenter([150,103],160));
+  assert.deepEqual(doc.shapes.slice(3),original.shapes.slice(3));
+  followHighway(doc,links,host.rings[0]);
+  assert.deepEqual(doc,original);
+});
+
+test('ramp widths distinguish automatic from the narrowest and an explicit tread width',()=>{
+  for(const lanes of [null,0,1,5,9]) {
+    const xml=serialize({...blank,shapes:[{type:'ramp',rings:[screen([[130,146]])],lanes}]});
+    if(lanes===null) assert.doesNotMatch(xml,/data-lanes=/);
+    else assert.ok(xml.includes('data-lanes="'+lanes+'"'));
   }
 });
 

@@ -1024,7 +1024,7 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         for (const auto& entry : catalogue)
             LoadWing(rules.wings_[PortIndex(entry.port)],flanks,sets,entry.port.cell,entry.slot,entry.inner,entry.innerOffset);
         for (int outward=0; outward<4; ++outward)
-            for (int lanes=0; lanes<=9; ++lanes) rules.ramps_[outward].push_back(StraightRamp(outward,lanes,sets,flanks));
+            for (int lanes=0; lanes<=MaximumStraightRampLanes; ++lanes) rules.ramps_[outward].push_back(StraightRamp(outward,lanes,sets,flanks));
     }
     if (ramps) {
         const auto passage=[&](const TileSet& set,int slot,BoundaryFamily family,CliffPort a,CliffPort b,int rise) {

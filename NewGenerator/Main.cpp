@@ -863,7 +863,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         // A drawn access refers to the original cliff. Keep its two sides
         // together during style edits only. The ramp survey below owns the
         // actual cut, the footprint and both landing checks.
-        if (design) for (Point p:design->sketch.ramps) {
+        if (design) for (const auto& request:design->sketch.ramps) {
+            const auto p=request.target;
             protectedCells[ground.Index(p)]=true;
             for (auto d:Direction) if (ground.Contains(p+d)) protectedCells[ground.Index(p+d)]=true;
         }
@@ -1131,7 +1132,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,rampReserve,wet,
             std::move(plan.ramps),density.Trails()>0,&pathBridges,bankSeats,
-            design ? std::span<const Point>(design->sketch.ramps) : std::span<const Point>{});
+            design ? std::span<const RampRequest>(design->sketch.ramps) : std::span<const RampRequest>{});
     if (snapshots && !plan.ramps.empty())
         SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);

@@ -21,6 +21,7 @@ inline constexpr int CliffPortApproach=3;
 inline constexpr int MinimumDropChannel=2,MaximumDropChannel=20;
 // Outward rows measured from the high wing of the fixed ramp.
 inline constexpr std::array RampWingWidths{5,5,3};
+inline constexpr int MaximumStraightRampLanes=9;
 
 enum class BoundaryFamily { Cliff, Shore, WaterCliff, Highway, Trail, Count };
 enum class GuideFit { Natural, Follow };

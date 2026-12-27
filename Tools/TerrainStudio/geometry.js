@@ -55,6 +55,8 @@ export const roadType=k=>k==='highway'||k==='trail';
 const numberList=pts=>pts.map(p=>p.map(svgNumber).join(',')).join(' ');
 const rounded=pts=>pts.map(p=>p.map(svgNumber));
 const maxRoadPoints=8192;
+export const maxRampWidth=9;
+export const roadPoints=s=>s.type==='trail'&&!s.linear?roadCurve(s.rings[0]):s.rings[0];
 
 // Interpolating cubic segments keep the clicked nodes on the road. Use
 // the shorter adjacent chord for each tangent to avoid overshooting a
@@ -89,6 +91,160 @@ export function projectPoint(p,a,b) {
   const dx=b[0]-a[0],dy=b[1]-a[1];
   const t=clamp(((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy||1),0,1);
   return [a[0]+t*dx,a[1]+t*dy];
+}
+
+// Highways follow the two map axes. Work in cells so that a shared
+// endpoint stays on the same station after SVG export and import.
+export const minHighwayLeg=6;
+export const spacedHighway=pts=>pts.length>=2&&pts.every(([x,y],i)=>{
+  if(!i) return true;
+  const [u,v]=pts[i-1];
+  return Math.abs(x-u)===Math.abs(y-v)&&Math.abs(x-u)>=minHighwayLeg;
+});
+const axisOf=(a,b)=>Math.abs(b[0]-a[0])>=Math.abs(b[1]-a[1])?0:1;
+const onAxis=(a,b,axis)=>axis?[a[0],b[1]]:[b[0],a[1]];
+const onMap=([x,y],{w,h})=>Math.abs(x-y)<w&&x+y>w&&x+y<=w+2*h;
+function endOnMap(from,to,axis,{w,h}) {
+  const n=from[1-axis],q=from.slice();
+  q[axis]=clamp(to[axis],Math.max(w+1-n,n-w+1),Math.min(w+2*h-n,n+w-1));
+  return q;
+}
+function pushLeg(path,p) {
+  const a=path.at(-1),b=path.at(-2);
+  if(a&&distance2(p,a)===0) return;
+  if(b&&axisOf(b,a)===axisOf(a,p)) path.pop();
+  if(!b||distance2(b,p)>0) path.push(p);
+}
+
+// Leave room for the two mouths on the carrier. Prefer the true
+// perpendicular intersection to inserting a tiny extra leg at the end.
+function highwayContact(doc,p,from,ignore) {
+  let best=4**2,hit=null;
+  for(const s of doc.shapes) {
+    if(s===ignore||s.type!=='highway') continue;
+    const ring=s.rings[0];
+    for(let i=1;i<ring.length;i++) {
+      const a=mapCell(ring[i-1],doc.w),b=mapCell(ring[i],doc.w),axis=axisOf(a,b);
+      const lo=Math.min(a[axis],b[axis])+minHighwayLeg,hi=Math.max(a[axis],b[axis])-minHighwayLeg;
+      if(lo>hi) continue;
+      const q=a.slice();
+      q[axis]=clamp(mapCell(p,doc.w)[axis],lo,hi);
+      const d=distance2(p,cellCenter(q,doc.w));
+      if(d>best) continue;
+      if(from) {
+        if(Math.abs(q[1-axis]-from[1-axis])<minHighwayLeg) continue;
+        if(Math.abs(q[axis]-from[axis])<minHighwayLeg) {
+          if(from[axis]<lo||from[axis]>hi) continue;
+          q[axis]=from[axis];
+        }
+      }
+      hit={q,axis};best=d;
+    }
+  }
+  return hit;
+}
+
+export function highwayStroke(raw,doc,brush=false) {
+  const samples=brush?simplify(raw,minHighwayLeg*Math.SQRT2,true):raw;
+  const path=[];
+  let snap=null;
+  for(const [i,p] of samples.entries()) {
+    const a=path.at(-1),b=path.at(-2);
+    const hit=(!i||i===samples.length-1)&&highwayContact(doc,p,a);
+    const target=hit?hit.q:mapCell(p,doc.w);
+    snap=hit?cellCenter(target,doc.w):null;
+    if(!a) {
+      if(!onMap(target,doc)) break;
+      path.push(target);
+      continue;
+    }
+    if(hit) {
+      const elbow=onAxis(a,target,hit.axis);
+      if(!onMap(elbow,doc)) {snap=null;continue;}
+      pushLeg(path,elbow);
+      pushLeg(path,target);
+      continue;
+    }
+    const prev=brush?mapCell(samples[i-1],doc.w):a;
+    const axis=axisOf(prev,target);
+    const q=endOnMap(a,target,axis,doc);
+    if(b&&axis!==axisOf(b,a)&&Math.abs(a[axis]-q[axis])<minHighwayLeg) continue;
+    pushLeg(path,q);
+  }
+  return {points:path.map(p=>cellCenter(p,doc.w)),snap};
+}
+
+// Trail tangents stay free. Only their two terminal anchors can snap.
+export function trailStroke(raw,doc,brush=false) {
+  const points=brush?simplify(raw,2.5,true).slice():raw.slice();
+  let snap=null;
+  for(const i of points.length>1?[0,points.length-1]:points.keys()) {
+    const hit=highwayContact(doc,points[i]);
+    if(!hit) continue;
+    points[i]=cellCenter(hit.q,doc.w);
+    if(i===points.length-1) snap=points[i];
+  }
+  return {points,snap};
+}
+
+// Capture contacts before dragging. The host keeps its segment order
+// during a drag. Only move a perpendicular stem along its own last leg,
+// and only while it still lands on the same straight segment.
+export function highwayLinks(doc,index) {
+  const host=doc.shapes[index].rings[0].map(p=>mapCell(p,doc.w)),links=[];
+  doc.shapes.forEach((s,road)=>{
+    if(index===road||!roadType(s.type)) return;
+    const points=s.rings[0];
+    for(const end of [0,points.length-1]) {
+      const tip=mapCell(points[end],doc.w),from=mapCell(points[end?end-1:1],doc.w);
+      for(let i=1;i<host.length;i++) {
+        const a=host[i-1],b=host[i],axis=axisOf(a,b);
+        if(axisOf(tip,from)===axis||tip[1-axis]!==a[1-axis]||
+          (tip[axis]-a[axis])*(tip[axis]-b[axis])>=0) continue;
+        links.push({road,end,tip,from,i,axis,original:points[end]});
+        break;
+      }
+    }
+  });
+  return links;
+}
+
+export function followHighway(doc,links,path) {
+  for(const {road,end,tip,from,i,axis,original} of links) {
+    const a=mapCell(path[i-1],doc.w),b=mapCell(path[i],doc.w),normal=1-axis;
+    const next=onAxis(tip,a,normal);
+    const room=tip[axis]>=Math.min(a[axis],b[axis])+minHighwayLeg&&
+      tip[axis]<=Math.max(a[axis],b[axis])-minHighwayLeg;
+    const length=(next[normal]-from[normal])*Math.sign(tip[normal]-from[normal]);
+    doc.shapes[road].rings[0][end]=room&&length>=minHighwayLeg&&next[normal]!==tip[normal]?
+      cellCenter(next,doc.w):original;
+  }
+}
+
+export function moveHighwayNode(shape,index,p,doc) {
+  const cells=shape.rings[0].map(q=>mapCell(q,doc.w)),old=cells[index];
+  const end=index===0||index===cells.length-1;
+  const adjacent=cells[index?index-1:1];
+  const hit=end&&highwayContact(doc,p,adjacent,shape);
+  const q=hit?hit.q:mapCell(p,doc.w);
+  // A straight run can contain extra editable nodes. Move the whole
+  // shared coordinate up to the next bend, preserving all its axes.
+  for(const step of [-1,1]) {
+    const neighbor=cells[index+step];
+    if(!neighbor) continue;
+    const shared=1-axisOf(old,neighbor);
+    for(let n=index+step;cells[n]&&cells[n][shared]===old[shared];n+=step)
+      cells[n][shared]=q[shared];
+  }
+  cells[index]=q;
+  return cells.every((v,i)=>onMap(v,doc)&&(!i||distance2(v,cells[i-1])>=minHighwayLeg**2))?
+    cells.map(v=>cellCenter(v,doc.w)):null;
+}
+
+export function moveHighway(points,from,to,doc) {
+  const a=mapCell(from,doc.w),b=mapCell(to,doc.w);
+  const cells=points.map(p=>mapCell(p,doc.w).map((v,k)=>v+b[k]-a[k]));
+  return cells.every(v=>onMap(v,doc))?cells.map(v=>cellCenter(v,doc.w)):null;
 }
 
 // Snap only to a visible, single-tier dry edge. A covered land boundary
@@ -203,15 +359,17 @@ export function serialize({w,h,players,shapes,starts}) {
   for(const s of shapes) {
     if(s.type==='ramp') {
       const [u,v]=rounded(s.rings[0])[0],[x,y]=mapCell([u,v],w);
-      lines.push('<circle data-type="ramp" data-x="'+x+'" data-y="'+y+'" cx="'+u+'" cy="'+v+
+      const width=s.lanes==null?'':' data-lanes="'+s.lanes+'"';
+      lines.push('<circle data-type="ramp" data-x="'+x+'" data-y="'+y+'"'+width+' cx="'+u+'" cy="'+v+
         '" r="2" fill="#ffbc67" stroke="#664022"/>');
     } else if(roadType(s.type)) {
       const highway=s.type==='highway',nodes=rounded(s.rings[0]);
       if(nodes.length>maxRoadPoints) throw Error('道路节点超过 8192 个，请分段绘制。');
-      const anchors=s.linear?'':' data-nodes="'+numberList(nodes)+'"';
-      lines.push('<polyline data-type="'+s.type+'"'+anchors+' points="'+numberList(s.linear?nodes:roadCurve(nodes))+
+      const smooth=!highway&&!s.linear;
+      const anchors=smooth?' data-nodes="'+numberList(nodes)+'"':'';
+      lines.push('<polyline data-type="'+s.type+'"'+anchors+' points="'+numberList(smooth?roadCurve(nodes):nodes)+
         '" fill="none" stroke="'+(highway?'#545e65':'#996540')+'" stroke-width="'+(highway?4:2)+
-        '" stroke-linecap="round" stroke-linejoin="round"/>');
+        '" stroke-linecap="'+(highway?'butt':'round')+'" stroke-linejoin="'+(highway?'miter':'round')+'"/>');
     } else lines.push('<path data-type="'+(s.water?'water':'land')+'" data-level="'+s.level+
       '" fill="'+fillOf(s)+'" fill-rule="evenodd" d="'+pathData(s.rings)+'"/>');
   }
@@ -295,10 +453,21 @@ export function parseDesign(text) {
         throw Error('坡口超出地图。');
       const p=['cx','cy'].map(k=>+el.getAttribute(k));
       const point=mapCell(p,w).join() === [+x,+y].join()?p:cellCenter([+x,+y],w);
-      doc.shapes.push({type,rings:[[point]]});
+      const lanes=el.dataset.lanes;
+      if(lanes!=null&&(!/^\d+$/.test(lanes)||+lanes>maxRampWidth)) throw Error('坡口宽度超出范围。');
+      doc.shapes.push({type,rings:[[point]],lanes:lanes==null?null:+lanes});
     } else if(el.localName==='polyline'&&roadType(type)) {
       const linear=!el.dataset.nodes,points=readPoints(el.dataset.nodes||el.getAttribute('points')||'');
-      doc.shapes.push({type,rings:[points],linear});
+      if(type==='highway') {
+        const cells=points.map(p=>mapCell(p,w));
+        const axial=cells.every(([x,y],i)=>!i||x===cells[i-1][0]||y===cells[i-1][1]);
+        const shape={type,rings:[cells.map(c=>cellCenter(c,w))]};
+        if(!axial) {
+          const samples=readPoints(el.getAttribute('points')||'');
+          shape.legacy=samples.every(p=>onMap(mapCell(p,w),doc))?samples:points;
+        }
+        doc.shapes.push(shape);
+      } else doc.shapes.push({type,rings:[points],linear});
     } else if(el.localName==='circle'&&type==='start') {
       if(![+x,+y].every(Number.isInteger)||Math.abs(x-y)>=w||+x + +y<=w||+x + +y>w+2*h)
         throw Error('出生位置超出地图。');

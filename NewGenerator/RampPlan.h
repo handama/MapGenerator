@@ -3,6 +3,7 @@
 #include "CurveConnections.h"
 
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -10,6 +11,13 @@ namespace NewGenerator
 {
 inline constexpr int VeryWideRampWidth=15;
 inline constexpr int MaximumVeryWideRamps=2;
+
+struct RampRequest {
+    Point target;
+    // Native middle tread columns, excluding the two wings. Zero is
+    // the narrowest opening. An omitted width lets the survey choose.
+    std::optional<int> lanes;
+};
 
 struct RampPlacement {
     const RampShape* shape;
@@ -66,7 +74,7 @@ struct PathBridges;
 RampPlan PlanRamps(HeightField& ground, std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> pinned={},bool preferTrail=false,
-    const PathBridges* bridges=nullptr,const FixedSpace& bankSeats={},std::span<const Point> requested={});
+    const PathBridges* bridges=nullptr,const FixedSpace& bankSeats={},std::span<const RampRequest> requested={});
 RampPlacement ProjectCrossing(const Contour& contour,std::size_t id,std::size_t edge,const RampShape& shape);
 PlannedRamp PlaceCrossing(const Contour& contour,RampPlacement placement,Point offset,CurveCut window);
 RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& ground,

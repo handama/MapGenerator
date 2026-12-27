@@ -27,18 +27,29 @@ def drawing(args, name, *shapes):
     return path
 
 
-def verify_ramp(case, target):
+def verify_ramp(case, target, width=None):
     d = case / 'stages'
     seats = (d / 'confirmed-ramps.txt').read_text(encoding='ascii').splitlines()[1:]
     require(len(seats) == 1, f'{case}: expected exactly one ramp')
+    if width is not None:
+        exported = ET.parse(case / 'design.terrain.svg').find('{*}circle[@data-type="ramp"]')
+        require(exported is not None and exported.get('data-lanes') == str(width), f'{case}: lost ramp width')
+        for phase in ('planned', 'confirmed'):
+            values = (d / (phase + '-ramps.txt')).read_text(encoding='ascii').splitlines()[1:]
+            require([int(r.split()[4]) for r in values] == [width], f'{case}: {phase} width changed')
     hx, hy, lx, ly = map(int, seats[0].split()[-4:])
     require(max(abs(hx + lx - 2 * target[0]), abs(hy + ly - 2 * target[1])) <= 6,
             f'{case}: landing moved away from {target}')
     held = {svg.point(r) for r in rows(d, 'confirmed-fixtures') if r['kind'] == 'ramp' and r['role'] == 'body'}
     stamps = state(d / 'ramp-stamps.state')
     cells = svg.decoded(case / 'map.yrm')
-    require(held and all(stamps[p][0] and stamps[p][:3] == cells[p][:3] for p in held),
-            f'{case}: lost native ramp cells')
+    # A wavy tread may contain level, clear-ground cells between rises.
+    # Compare all four rises and both wings, including these flat steps.
+    require(held and all(stamps[p][:3] == cells[p][:3] for p in held), f'{case}: changed ramp cells')
+    require(all(stamps[p][0] or (width and not stamps[p][3] and 0 < stamps[p][2] < 4) for p in held),
+            f'{case}: missing slope or wing')
+    if width is not None:
+        require(len(held) >= 20 + 4 * width, f'{case}: missing tread columns')
     print(f'PASS {case} ramp {target}, {len(held)} confirmed cells in YRM')
 
 
@@ -140,17 +151,18 @@ def bank_edges(args):
     print('PASS four five-cell outlets, supported lake tip, dry gap and two unsupported inputs')
 
 
-def verify_roads(case, arms):
+def verify_roads(case, arms, mixed=True):
     d = case / 'stages'
-    svg.verify_mouths(case, int(bool(arms)))
-    require(len(rows(d, 'confirmed-path-mouths')) == arms, f'{case}: expected {arms} mixed arms')
+    svg.verify_mouths(case, int(mixed and arms > 0))
+    require(len(rows(d, 'confirmed-path-mouths')) == arms, f'{case}: expected {arms} junction arms')
     sections = {r['section']: r['kind'] for r in rows(d, 'confirmed-path-sections')}
     native, actual = rows(d, 'native-path'), rows(d, 'readback-path')
 
     def pieces(records):
         return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in records)
 
-    require(set(sections.values()) == {'highway', 'trail'} and pieces(native) == pieces(actual),
+    kinds = {'highway', 'trail'} if mixed else {'highway'}
+    require(set(sections.values()) == kinds and pieces(native) == pieces(actual),
             f'{case}: missing road or changed native piece')
     for key in sections:
         route = [r for r in actual if r['section'] == key]
@@ -161,6 +173,72 @@ def verify_roads(case, arms):
                         for r in route}
             require(len(headings) > 1, f'{case}: flattened {sections[key]} curve')
     print(f'PASS {case} {arms} junction arms and {len(actual)} road pieces in YRM')
+
+
+def highway_junctions(args):
+    # In a legacy spline the stem stops ON the carrier. The native
+    # carrier is five cells away. The projected stem must end with it.
+    curved = '<polyline data-type="highway" points="221,118.5 206,93.5 166,63.5"/>'
+    straight = '<polyline data-type="highway" points="221,118.5 166,63.5"/>'
+    cases = [('highway-tee', curved, False, 104, 3), ('highway-tee-first', curved, True, 104, 3),
+             ('highway-lane', straight, False, 110, 3), ('highway-cross', curved, False, 75, 4)]
+    for name, host, reverse, y, arms in cases:
+        tip = (150, y)
+        through = arms == 4
+        anchors = [(100, 175), (150, 175), tip]
+        samples = [anchors[0], (145, 177), (150, 175), (152, 168), tip]
+
+        def points(path):
+            return ' '.join(f'{x-y+160},{x+y-160.5}' for x, y in (path[::-1] if reverse else path))
+
+        branch = f'<polyline data-type="highway" data-nodes="{points(anchors)}" points="{points(samples)}"/>'
+        roads = (branch, host) if reverse else (host, branch)
+        case = svg.generate(args, name, drawing(args, name, *roads), '--hills', '0')
+        svg.verify_case(args, case, None, None, boundaries=False)
+        verify_roads(case, arms, mixed=False)
+        d = case / 'stages'
+        nodes = rows(d, 'confirmed-path-nodes')
+        require([svg.point(r) for r in nodes if r['kind'] == 'junction'] == [(150, 109)],
+                f'{case}: missing projected junction')
+        stops = {(170, 109), (115, 109), (100, 175)}
+        if through:
+            stops.add(tip)
+        require({svg.point(r) for r in nodes if r['kind'] == 'stop'} == stops, f'{case}: spurious highway stub')
+        stations = [svg.point(r) for r in rows(d, 'requested-path-guide') if int(r['section']) == int(not reverse)]
+        expected = [(x, 175) for x in range(101, 151)] + [(150, y) for y in range(174, tip[1] if through else 109, -1)]
+        require(stations == (expected[::-1] if reverse else expected), f'{case}: changed right angle or terminal')
+        verify_highway_corner(case)
+        saved = case / 'design.terrain.svg'
+        again = case / 'reloaded.terrain.svg'
+        subprocess.run([args.cli, '--design', saved, '--regions-only', '--export-design', again], check=True)
+        require(saved.read_bytes() == again.read_bytes(), f'{case}: projected highway changed on reopen')
+
+    verify_two_stems(args, straight)
+
+
+def verify_highway_corner(case):
+    # Inspect the actual YRM joins in doubled cell coordinates. The
+    # intersection of the inbound and outbound axes is the intended elbow.
+    bends = [r for r in rows(case / 'stages', 'readback-path')
+             if r['entry-x2'] != r['exit-x2'] and r['entry-y2'] != r['exit-y2']]
+    require(len(bends) == 1, f'{case}: one drawn corner should be a single native turn')
+    bend = bends[0]
+    a, b = [(int(bend[side + '-x2']), int(bend[side + '-y2'])) for side in ('entry', 'exit')]
+    require((300, 350) in {(a[0], b[1]), (b[0], a[1])}, f'{case}: displaced native corner')
+
+
+def verify_two_stems(args, straight):
+    # Both branches must still bind after the first cut has renumbered
+    # the carrier's intervals.
+    name = 'highway-two-stems'
+    stems = ('<polyline data-type="highway" points="181,78.5 148,111.5"/>',
+             '<polyline data-type="highway" points="135,164.5 201,98.5"/>')
+    d = args.out / name / 'stages'
+    svg.generate(args, name, drawing(args, name, straight, *stems), '--stages', d, '--hills', '0', stop='--plan-only')
+    nodes = {r['node']: svg.point(r) for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'junction'}
+    arms = Counter(r['node'] for r in rows(d, 'confirmed-path-mouths'))
+    require(set(nodes.values()) == {(130, 109), (150, 109)} and arms == Counter({k: 3 for k in nodes}),
+            f'{name}: expected two separate three-arm junctions')
 
 
 def verify_lower_lake(d):
@@ -190,6 +268,14 @@ def run(args):
     case = svg.generate(args, 'ramp', request, '--slopes', '0', '--connectivity', '0', '--hills', '0')
     svg.verify_case(args, case, None, None, roads=False)
     verify_ramp(case, target)
+    for width in (0, 5, 9):
+        name = f'ramp-{width}'
+        ramp = RAMP.format(*target).replace('/>', f' data-lanes="{width}"/>')
+        case = svg.generate(args, name, drawing(args, name, PLATEAU, ramp), '--slopes', '0',
+                            '--connectivity', '0', '--hills', '0')
+        svg.verify_case(args, case, None, None, roads=False)
+        verify_ramp(case, target, width)
+    highway_junctions(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),

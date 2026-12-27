@@ -2318,7 +2318,7 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
     std::pair<int,int> sides,std::size_t id,const FixedSpace& held,const RampClaims& claims,
     const std::vector<PlannedRamp>& fixed,const PlannedRamp* anchor,int turn,const std::vector<int>& fronts,
     int& playable,int& clear,bool closingMember,int familyWidth,bool additional,
-    std::optional<Point> originalAxis={},bool preferTrail=false)
+    std::optional<Point> originalAxis={},bool preferTrail=false,std::optional<int> requestedWidth={})
 {
     constexpr int reach=4;
     const auto& contour=contours[id];
@@ -2419,19 +2419,25 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
             const auto& shapes=rules.Ramps(outward);
             const auto facingStart=seats.size();
             for (const auto& shape : shapes) {
-                if (shape.lanes>std::max(PortRoom,familyWidth)) continue;
+                if (requestedWidth ? shape.lanes!=*requestedWidth : shape.lanes>std::max(PortRoom,familyWidth)) continue;
                 if (additional && shape.lanes<2) continue;
                 if (anchor && (anchor->shape->lanes!=shape.lanes || RampSteps(*anchor->shape)!=RampSteps(shape) ||
                     !ground.symmetry.SameApproach(anchor->shape->lowerLanding-anchor->shape->upperLanding,
                         shape.lowerLanding-shape.upperLanding,turn))) continue;
                 const auto tangent=Direction[(outward+1)%4];
                 const int length=Span(shape);
-                const bool aligned=outward==edge.outward;
-                // A wider wall consumes a proportionate length of its
-                // own rim. Anchor its first port at the surveyed station,
-                // allowing only a small normal displacement. Keep short
-                // corner seats available for a confined approach.
                 const bool extended=additional || shape.lanes>PortRoom;
+                // A width chosen at a point fixes the middle of a wall,
+                // not the position of its first wing. On an oblique rim
+                // the ports leave the old arc in opposite directions.
+                // Bind a span about the click and let ConnectCut project
+                // each real port onto its own retained arm.
+                const bool centered=extended && requestedWidth.has_value();
+                const int last=first+length-1;
+                if (centered && last>(contour.closed ? first+count-2 : count-2)) continue;
+                const int half=centered ? (length-1)/2 : 0;
+                const auto& station=contour.Edges()[(first+half)%count];
+                const bool aligned=outward==station.outward;
                 if (extended && !aligned) continue;
                 const int normal=extended ? PortRoom : reach;
                 const int slide=extended ? 0 : PortRoom;
@@ -2442,13 +2448,17 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                 const bool repeated=std::ranges::find(prior,shape.lanes,&RampShape::lanes)!=prior.end();
                 const auto earlierEnd=seats.size();
                 for (int offset=-normal; offset<=normal; ++offset) for (int along=-slide; along<=slide; ++along) {
-                    const auto start=edge.high+Offset(Direction[outward],offset)+Offset(tangent,along-(aligned ? 0 : length/2));
+                    const auto start=station.high+Offset(Direction[outward],offset)+Offset(tangent,along-(aligned ? half : length/2));
                     const auto end=start+Offset(tangent,length-1);
                     if (targeted && std::max(std::abs(start.x+end.x-2*high.x),
                         std::abs(start.y+end.y-2*high.y))>2*CliffPortApproach) continue;
                     PlannedRamp ramp{{&shape,start-shape.ports[0].cell,
                         contour.low,outward,id,first,first},{}};
                     if (!InLandingDistrict(ground.symmetry,home,ramp)) continue;
+                    if (requestedWidth) {
+                        const auto a=ramp.origin+shape.upperLanding,b=ramp.origin+shape.lowerLanding;
+                        if (std::max(std::abs(a.x+b.x-2*high.x),std::abs(a.y+b.y-2*high.y))>2*CliffPortApproach) continue;
+                    }
                     if (anchor && drift(ramp)>RampSteps(*anchor->shape)+CliffPortApproach) continue;
                     if (additional && (land.At(ground,ramp.origin+shape.upperLanding)!=sides.first ||
                         land.At(ground,ramp.origin+shape.lowerLanding)!=sides.second)) continue;
@@ -2461,15 +2471,16 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                     ++clear;
                     // Bind the actual end sockets. The source can turn or
                     // be shorter than the wall. Its two ends must be distinct.
-                    const int limit=std::min(first+length+reach,contour.closed ? first+count-2 : count-2);
-                    int best=reach+1;
-                    for (int i=first+1; i<=limit; ++i) {
+                    const int limit=centered ? last : std::min(first+length+reach,contour.closed ? first+count-2 : count-2);
+                    const int allowance=centered ? half+PortRoom : extended ? PortRoom : reach;
+                    int best=allowance+1;
+                    for (int i=centered ? last : first+1; i<=limit; ++i) {
                         const auto& closing=contour.Edges()[i%count];
                         const auto delta=closing.high-end;
                         const int distance=std::abs(delta.x)+std::abs(delta.y)+(closing.outward!=outward);
                         if (distance<best) { best=distance; ramp.last=i; }
                     }
-                    if (extended && (ramp.last-first+1<length || best>PortRoom)) continue;
+                    if (extended && ramp.last-first+1<length) continue;
                     if (additional) {
                         // Measure both gaps on a circuit, including the
                         // one across the seam. Do not crowd an existing
@@ -2718,7 +2729,8 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     const FixedSpace& held,const RampClaims& claims,std::vector<PlannedRamp>& fixed,
     std::vector<Point>& clearance,std::string& diagnosis,const PlannedRamp* anchor=nullptr,int turn=0,
     std::span<const AccessSeat> family={},int familyWidth=0,bool additional=false,
-    std::optional<Point> originalAxis={},bool preferTrail=false,AccessDomain* measured=nullptr)
+    std::optional<Point> originalAxis={},bool preferTrail=false,AccessDomain* measured=nullptr,
+    std::optional<int> requestedWidth={})
 {
     auto locked=reserve;
     locked.resize(land.labels.size());
@@ -2754,7 +2766,7 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     if (measured) { playable=measured->playable; clear=measured->clear; }
     auto seats=measured ? std::move(measured->seats) :
         SurveyAccessCuts(ground,contours,rules,land,wet,reserve,sides,id,held,claims,fixed,
-            anchor,turn,fronts,playable,clear,closes,familyWidth,additional,originalAxis,preferTrail);
+            anchor,turn,fronts,playable,clear,closes,familyWidth,additional,originalAxis,preferTrail,requestedWidth);
     for (int k=1;k<int(family.size()) && !seats.empty();++k) {
         const auto& [other,peer]=family[k];
         // An entrance on a shared circuit still needs a compatible
@@ -3612,7 +3624,7 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
 RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> fixed,bool preferTrail,const PathBridges* bridges,
-    const FixedSpace& bankSeats,std::span<const Point> requested)
+    const FixedSpace& bankSeats,std::span<const RampRequest> requested)
 {
     auto held=ground.fixtures.GroundSpace();
     held.Add(bankSeats);
@@ -3624,12 +3636,18 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     // Resolve drawn openings on the real dry faces, after road crossings
     // and before distributing the remaining access. A click on a crossing
     // already served by a road uses that same grade.
-    for (Point target : requested) {
+    for (const auto& [target,width] : requested) {
+        const auto where=" at ("+std::to_string(target.x)+","+std::to_string(target.y)+")";
         const auto onSeat=[&](const PlannedRamp& r) {
             const auto a=r.origin+r.shape->ports[0].cell,b=r.origin+r.shape->ports[1].cell;
             return std::max(std::abs(a.x+b.x-2*target.x),std::abs(a.y+b.y-2*target.y))<=2*CliffPortApproach;
         };
-        if (std::ranges::any_of(fixed,onSeat)) continue;
+        if (const auto it=std::ranges::find_if(fixed,onSeat); it!=fixed.end()) {
+            if (width && *width!=it->shape->lanes)
+                throw std::runtime_error("drawn ramp width conflicts with existing crossing"+where+
+                    " requested="+std::to_string(*width)+" actual="+std::to_string(it->shape->lanes));
+            continue;
+        }
         const auto land=PlayableLand(ground,wet);
         std::optional<AccessSeat> seat;
         int nearest=4*CliffPortApproach*CliffPortApproach+1;
@@ -3643,14 +3661,14 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
             seat=AccessSeat{{upper,lower},id};
             nearest=distance;
         }
-        const auto where=" at ("+std::to_string(target.x)+","+std::to_string(target.y)+")";
         if (!seat) throw std::runtime_error("no dry cliff for drawn ramp"+where);
         RampClaims claims(land.labels.size(),contours.size());
         for (const auto& ramp:fixed) claims.Mark(ground,ramp,true);
         std::string detail;
         if (!FitRequiredSeat(ground,contours,rules,land,wet,waterReserve,seat->first,seat->second,
-            held,claims,fixed,clearance,detail,nullptr,0,{},0,false,target,preferTrail))
-            throw std::runtime_error("no landing space for drawn ramp"+where+detail);
+            held,claims,fixed,clearance,detail,nullptr,0,{},0,false,target,preferTrail,nullptr,width))
+            throw std::runtime_error("no landing space for drawn ramp"+where+
+                (width ? " width="+std::to_string(*width) : "")+detail);
         held.Add(RampFrames(fixed.back()));
     }
     const bool allBanks=Connectivity::Main(connectivity);

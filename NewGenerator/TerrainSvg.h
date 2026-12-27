@@ -1,6 +1,7 @@
 #pragma once
 
-#include "WaterPlan.h"
+#include "PathCurve.h"
+#include "RampPlan.h"
 
 namespace NewGenerator
 {
@@ -11,12 +12,8 @@ inline constexpr std::array<std::string_view,6> TerrainPreviewPalette{
 inline constexpr auto TerrainDropColor="#73ffff";
 
 struct TerrainSketch {
-    std::vector<Point> ramps;
-    struct Road {
-        bool highway;
-        std::vector<Point> guide;
-    };
-    std::vector<Road> roads;
+    std::vector<RampRequest> ramps;
+    std::vector<DrawnRoad> roads;
 };
 
 // The import boundary owns the source geometry. No pixels or palette

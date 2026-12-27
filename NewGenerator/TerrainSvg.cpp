@@ -82,8 +82,9 @@ struct Document {
     std::vector<std::pair<Point,int>> waterLevels;
     std::vector<std::pair<double,double>> markers;
     std::string viewBox;
-    std::vector<Point> ramps;
-    std::vector<std::pair<bool,std::string>> roads;
+    std::vector<RampRequest> ramps;
+    struct Road { bool highway; std::string points,nodes; };
+    std::vector<Road> roads;
 };
 
 Document Load(const std::filesystem::path& file) {
@@ -199,12 +200,17 @@ Document Load(const std::filesystem::path& file) {
                 doc.layers.push_back({kind=="water",tier,attr(L"d")});
             } else if (name==L"circle" && attr(L"data-type")=="ramp") {
                 if (doc.ramps.size()>=256) Fail("too many ramp requests");
-                doc.ramps.push_back({Integer(attr(L"data-x")),Integer(attr(L"data-y"))});
+                RampRequest ramp{{Integer(attr(L"data-x")),Integer(attr(L"data-y"))},{}};
+                if (const auto lanes=attr(L"data-lanes"); !lanes.empty()) {
+                    ramp.lanes=Integer(lanes);
+                    if (*ramp.lanes<0 || *ramp.lanes>MaximumStraightRampLanes) Fail("invalid drawn ramp width");
+                }
+                doc.ramps.push_back(ramp);
             } else if (name==L"polyline") {
                 const auto kind=attr(L"data-type");
                 if (kind!="highway" && kind!="trail") Fail("unknown road material");
                 if (doc.roads.size()>=256) Fail("too many road requests");
-                doc.roads.emplace_back(kind=="highway",attr(L"points"));
+                doc.roads.push_back({kind=="highway",attr(L"points"),attr(L"data-nodes")});
             } else if (name==L"circle" && attr(L"data-type")=="start") {
                 doc.markers.emplace_back(Integer(attr(L"data-x")),Integer(attr(L"data-y")));
             } else if (name!=L"rect" || attr(L"data-type")!="background")
@@ -738,22 +744,37 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
     if (!water.regions.empty() && water.shores.empty()) Fail("water covers the whole map");
     water.target=water.area;
     result.water=std::move(water);
-    for (auto at : doc.ramps) {
-        if (!map.Contains(at)) Fail("ramp outside map"+At(at));
-        result.sketch.ramps.push_back(at);
+    for (const auto& ramp : doc.ramps) {
+        if (!map.Contains(ramp.target)) Fail("ramp outside map"+At(ramp.target));
+        result.sketch.ramps.push_back(ramp);
     }
-    for (const auto& [highway,points] : doc.roads) {
+    const auto readGuide=[&](std::string_view points) {
+        std::vector<Point> guide;
         Numbers coords{points};
-        auto& road=result.sketch.roads.emplace_back(TerrainSketch::Road{highway,{}});
         while (!coords.End()) {
             const auto u=coords.Read(),v=coords.Read()+.5;
             const Point p{int(std::floor((u+v)*.5+.5)),int(std::floor((v-u)*.5+.5))+map.Width()};
-            if (!map.Contains(p)) Fail("road outside map"+At(p));
-            if (road.guide.empty() || road.guide.back()!=p) road.guide.push_back(p);
-            if (road.guide.size()>8192) Fail("road guide too long");
+            if (guide.empty() || guide.back()!=p) guide.push_back(p);
+            if (guide.size()>8192) Fail("road guide too long");
         }
-        if (road.guide.size()<2) Fail("a road needs two distinct points");
+        if (guide.size()<2) Fail("a road needs two distinct points");
+        return guide;
+    };
+    for (const auto& [highway,points,nodes] : doc.roads) {
+        auto guide=readGuide(points);
+        if (highway && !nodes.empty()) {
+            // Discard legacy spline rounding of explicit grid corners,
+            // including samples that swung outside the canvas.
+            auto anchors=readGuide(nodes);
+            if (FollowsGridAxes(anchors) || std::ranges::any_of(guide,[&](Point p){return !map.Contains(p);}))
+                guide=std::move(anchors);
+        }
+        for (auto p:guide) if (!map.Contains(p)) Fail("road outside map"+At(p));
+        result.sketch.roads.push_back({highway,std::move(guide)});
     }
+    ProjectDrawnRoads(result.sketch.roads);
+    for (const auto& road:result.sketch.roads)
+        for (auto p:road.guide) if (!map.Contains(p)) Fail("road outside map"+At(p));
     for (auto [u,v]:doc.markers) {
         Point p{int(u),int(v)};
         if (doc.preview) {
@@ -809,9 +830,12 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
             for (const auto& [x,y]:road.guide) out<<x-y+w<<','<<x+y-w-.5<<' ';
             out<<"\"/>\n";
         }
-        for (const auto& [x,y]:sketch->ramps)
-            out<<"<circle data-type=\"ramp\" data-x=\""<<x<<"\" data-y=\""<<y<<"\" cx=\""<<x-y+w
-               <<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"#ffbc67\"/>\n";
+        for (const auto& [target,lanes]:sketch->ramps) {
+            const auto [x,y]=target;
+            out<<"<circle data-type=\"ramp\" data-x=\""<<x<<"\" data-y=\""<<y<<"\"";
+            if (lanes) out<<" data-lanes=\""<<*lanes<<"\"";
+            out<<" cx=\""<<x-y+w<<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"#ffbc67\"/>\n";
+        }
     }
     for (const auto& seat:seats) {
         const auto [x,y]=seat.target;

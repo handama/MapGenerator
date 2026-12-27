@@ -78,6 +78,14 @@ struct DistrictLink {
     bool straight=false;
 };
 
+struct DrawnRoad {
+    bool highway;
+    std::vector<Point> guide;
+};
+
+bool FollowsGridAxes(std::span<const Point> guide);
+void ProjectDrawnRoads(std::span<DrawnRoad> roads);
+
 struct PathDemand {
     std::variant<std::filesystem::path,DistrictLink,std::vector<Point>> source;
     PathProfile profile;

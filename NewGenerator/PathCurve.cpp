@@ -12,6 +12,11 @@ namespace NewGenerator
 {
 namespace
 {
+int ProjectionRadius(const PathProfile& profile)
+{
+    return std::max(profile.lanes,(profile.cellsPerBend+3)/4);
+}
+
 // Convert an open vector stroke into ordered guide stations. Only the
 // stroke and the material's directions/turn spacing enter this projection.
 // The network still owns all crossings, end pieces and grade changes.
@@ -37,7 +42,7 @@ std::vector<Point> SketchStations(std::span<const Point> knots,const PathProfile
             samples.push_back({a.x+int(std::lround(double(d.x)*j/steps)),a.y+int(std::lround(double(d.y)*j/steps))});
     }
     samples.push_back(knots.back());
-    if (profile.directions==8) {
+    if (profile.directions==8 || FollowsGridAxes(knots)) {
         for (auto p:samples) append(p,0);
     } else {
         // Project to alternating axis runs. Keep a single straight
@@ -45,7 +50,7 @@ std::vector<Point> SketchStations(std::span<const Point> knots,const PathProfile
         // Unlike equally spaced corners, the band never forces a bend
         // where the drawing already follows the native road direction.
         const int pitch=std::max(1,profile.cellsPerBend);
-        const int radius=std::max(profile.lanes,(pitch+3)/4);
+        const int radius=ProjectionRadius(profile);
         const auto initial=samples[std::min(int(samples.size())-1,pitch)]-samples.front();
         const bool alongX=std::abs(initial.x)>=std::abs(initial.y);
         bool horizontal=alongX;
@@ -135,6 +140,77 @@ std::vector<Point> ViaGuide(const PathCurve& path,const PathCurve& carrier)
     line.push_back(path.Exit().cell);
     return line;
 }
+}
+
+bool FollowsGridAxes(std::span<const Point> guide)
+{
+    return std::ranges::adjacent_find(guide,[](Point a,Point b) {
+        return a.x!=b.x && a.y!=b.y;
+    })==guide.end();
+}
+
+// Older SVGs used smooth samples even for highways. Project once at the
+// drawing boundary, so the editor, exported guide and native planner all
+// see the same corners. Preserve a stem's contact with the *drawn* road
+// when its carrier moves. A through stroke has no such endpoint.
+void ProjectDrawnRoads(std::span<DrawnRoad> roads)
+{
+    const auto& profile=CliffRules::Highway();
+    std::vector<std::vector<Point>> originals(roads.size());
+    for (std::size_t i=0;i<roads.size();++i) {
+        auto& road=roads[i];
+        if (!road.highway || FollowsGridAxes(road.guide)) continue;
+        originals[i].swap(road.guide);
+        const auto stations=SketchStations(originals[i],profile);
+        road.guide.push_back(stations.front());
+        for (std::size_t j=1;j+1<stations.size();++j)
+            if (stations[j]-stations[j-1]!=stations[j+1]-stations[j]) road.guide.push_back(stations[j]);
+        road.guide.push_back(stations.back());
+    }
+    const int reach=(profile.lanes+1)/2;
+    const auto touches=[&](Point p,std::span<const Point> line) {
+        for (std::size_t k=1;k<line.size();++k) {
+            const auto d=line[k]-line[k-1],v=p-line[k-1];
+            const auto t=std::clamp(double(v.x*d.x+v.y*d.y)/(d.x*d.x+d.y*d.y),0.,1.);
+            const double dx=v.x-t*d.x,dy=v.y-t*d.y;
+            if (dx*dx+dy*dy<=reach*reach) return true;
+        }
+        return false;
+    };
+    // Compute all changes against the same set of uncut axes. A
+    // previous contact must not move the next one in drawing order.
+    std::vector<std::pair<Point*,Point>> changes;
+    for (std::size_t i=0;i<roads.size();++i) {
+        auto& branch=roads[i];
+        if (!branch.highway) continue;
+        auto& g=branch.guide;
+        for (int end:{0,1}) {
+            auto& tip=end ? g.back() : g.front();
+            const auto from=end ? g[g.size()-2] : g[1];
+            const auto step=tip-from;
+            auto at=tip;
+            int best=reach+ProjectionRadius(profile)+1;
+            for (std::size_t j=0;j<roads.size() && best;++j) {
+                if (i==j || !roads[j].highway) continue;
+                const auto& host=roads[j].guide;
+                // A carrier that already follows the grid can only
+                // receive a tip on its own lanes. Only a stroke that
+                // originally touched a displaced road may travel farther.
+                const bool follows=!originals[j].empty() && touches(tip,originals[j]);
+                for (std::size_t k=1;k<host.size();++k) {
+                    const auto a=host[k-1],b=host[k];
+                    const Point p=step.x ? Point{a.x,tip.y} : Point{tip.x,a.y};
+                    if ((step.x ? a.x!=b.x : a.y!=b.y) ||
+                        (p.x-a.x)*(p.x-b.x)+(p.y-a.y)*(p.y-b.y)>=0 ||
+                        (p.x-from.x)*step.x+(p.y-from.y)*step.y<=0) continue;
+                    const auto travel=std::abs(p.x-tip.x)+std::abs(p.y-tip.y);
+                    if (travel<best && (travel<=reach || follows)) { best=travel; at=p; }
+                }
+            }
+            if (at!=tip) changes.emplace_back(&tip,at);
+        }
+    }
+    for (const auto& [tip,at]:changes) *tip=at;
 }
 
 std::optional<int> PathCurve::Project(CliffPort ray) const
