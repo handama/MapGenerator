@@ -324,6 +324,9 @@ Rows PolygonRows(const MapDomain& map,Numbers p,std::size_t& budget,int layer) {
 struct Faces {
     std::array<Rows,5> water;
     std::array<Rows,4> terraces;
+    // Water that actually overlies a drawn plateau of its own height.
+    // The visible tier alone includes the water and cannot prove support.
+    std::array<Rows,4> supported;
 };
 Faces Overlay(const Document& doc,const MapDomain& map) {
     struct Event { int x,id,delta; auto operator<=>(const Event&) const = default; };
@@ -344,17 +347,25 @@ Faces Overlay(const Document& doc,const MapDomain& map) {
         auto& events=lines[y];
         std::ranges::sort(events);
         int from=lo;
-        std::set<int> active;
+        std::set<int> active,land;
         for (auto [x,id,delta]:events) {
             if (from<x && !active.empty()) {
                 const auto& layer=doc.layers[*active.rbegin()];
-                if (layer.wet) faces.water[layer.tier].push_back({y,from,x});
+                if (layer.wet) {
+                    faces.water[layer.tier].push_back({y,from,x});
+                    if (layer.tier && !land.empty() && doc.layers[*land.rbegin()].tier>=layer.tier)
+                        faces.supported[layer.tier-1].push_back({y,from,x});
+                }
                 for (int k=0;k<layer.tier;++k) faces.terraces[k].push_back({y,from,x});
             }
             if (doc.preview && ((from<x && active.size()!=1) || (delta>0 && active.contains(id))))
                 Fail("overlap or gap in preview bands at row "+std::to_string(y));
             if (delta>0) active.insert(id);
             else active.erase(id);
+            if (!doc.preview && !doc.layers[id].wet) {
+                if (delta>0) land.insert(id);
+                else land.erase(id);
+            }
             from=x;
         }
         if (doc.preview && from!=hi+1) Fail("incomplete preview row "+std::to_string(y));
@@ -541,7 +552,15 @@ void AlignWaterContacts(const MapDomain& map,WaterPlan& water,Faces& faces,const
         if (!map.Contains(at(start-1,-1)) || !map.Contains(at(stop,0)))
             Fail("water contact too near map boundary"+At(edges.front().high));
         const auto top=box(lo,hi,0,reach),bottom=box(lo,hi,-reach,0);
-        if (!fit) {
+        if (fit) {
+            // The shared wet interval can be straight while the upper
+            // bank still projects past either end. Keep the opening and
+            // its dividers, and clear just the upper edge facing the dry
+            // approach below. Those cells already belong to the shelf.
+            const auto shoulders=combine(box(start-CliffPortApproach,stop+CliffPortApproach,0,1),
+                box(start,stop,0,1),Subtract);
+            upper.rims=CombineRegionRims(upper.rims,shoulders,Subtract,false);
+        } else {
             // Trim each basin on its own side. Transferring the entire
             // overlap across the plane would produce isolated pockets at
             // oblique shoulders, especially when the drawing order changes.
@@ -570,6 +589,46 @@ void AlignWaterContacts(const MapDomain& map,WaterPlan& water,Faces& faces,const
         for (const auto* body:{&upper,&lower})
             if (RegionComponents(MapInterior(map,body->rims)).size()!=1)
                 Fail("water contact would separate a basin"+At(edges.front().high));
+    }
+}
+
+// A freehand lake can graze the cliff or run slightly past it even
+// without a downstream contact. Extend the dry bank only where the
+// original plateau under this lake is within the normal port approach.
+// Do not create a platform for floating water or span a lower water body.
+void SupportLakeBanks(const MapDomain& map,const WaterPlan& water,const CurveRegionValues& owners,Faces& faces)
+{
+    using enum RimOperation;
+    for (const auto& body:water.regions) if (body.level) {
+        const auto tier=body.level/4-1;
+        auto& shelf=faces.terraces[tier];
+        const auto& supported=faces.supported[tier];
+        if (supported.empty()) continue;
+        std::vector<Point> exposed;
+        bool drop=false;
+        for (const auto& rim:body.rims) for (auto e:rim.Edges()) if (e.InMap(map)) {
+            if (owners[map.Index(e.high)]) drop=true;
+            else if (!Covers(shelf,e.high)) exposed.push_back(e.Low());
+        }
+        if (drop || exposed.empty()) continue; // paired shores belong to AlignWaterContacts
+        const auto bed=CombineRegionRims(body.rims,OutlineRegionSpans(UnionRegionSpans(supported),true),Intersect);
+        if (bed.empty()) continue;
+        const auto reach=MapInterior(map,ExpandRegionRims(map,bed,CliffPortApproach,false));
+        if (!std::ranges::all_of(exposed,[&](Point p) { return Covers(reach,p); })) continue;
+        auto bank=ExpandRegionRims(map,OutlineCellRegion(exposed,true),CliffPortApproach,false);
+        // Keep any dry gap between lakes. It can be narrower than the
+        // preferred bank, but it is not permission to join their water.
+        if (tier) bank=CombineRegionRims(bank,OutlineRegionSpans(
+            UnionRegionSpans(faces.terraces[tier-1]),true),Intersect);
+        std::set<int> below;
+        for (const auto [y,a,b]:MapInterior(map,bank)) for (int x=a;x<b;++x) {
+            const auto id=owners[map.Index({x,y})];
+            if (id && water.regions.at(id-1).level<body.level) below.insert(id);
+        }
+        for (int id:below) bank=CombineRegionRims(bank,water.regions[id-1].rims,Subtract);
+        const auto patch=MapInterior(map,bank);
+        shelf.insert(shelf.end(),patch.begin(),patch.end());
+        shelf=UnionRegionSpans(std::move(shelf));
     }
 }
 
@@ -652,6 +711,8 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
         }
     }
     if (!doc.preview && water.regions.size()>1) AlignWaterContacts(map,water,faces,stages);
+    const auto owners=DescribeWaterOwners(map,water);
+    if (!doc.preview) SupportLakeBanks(map,water,owners,faces);
     int base=0;
     std::vector<RegionGuide> regions{{0,0,{}}};
     std::set<RimEdge> boundaries;
@@ -666,7 +727,6 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
                 Fail("unseparated cliff tiers"+At(e.high));
         regions.push_back({regions.size()-1,4,std::move(rims)});
     }
-    const auto owners=DescribeWaterOwners(map,water);
     for (const auto& body:water.regions) if (body.level)
         for (const auto& rim:body.rims) for (auto e:rim.Edges())
             if (e.InMap(map) && !owners[map.Index(e.high)] && boundaries.contains({e.Low(),e.outward^2}))

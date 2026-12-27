@@ -65,6 +65,81 @@ def contacts(args):
     print('PASS two unmarked pools, identical contact, different islands and outlets')
 
 
+def bank_edges(args):
+    """Exercise native grid corners in all four flow directions without special SVG tags."""
+    plateau = [(-34, -46), (34, -46), (34, 0), (-34, 0)]
+    upstream = [(-13, -26), (-4, -31), (11, -28), (15, -16), (8, -9), (3, -7)]
+    back = [(-2, -6), (-12, -10), (-18, -17)]
+    downstream = [(-2, 0), (3, 0), (3, 8), (12, 11), (18, 22), (9, 32),
+                  (-8, 33), (-16, 23), (-12, 13), (-2, 7)]
+
+    def polygon(points, kind, level, turn=0, mirror=1):
+        def vertex(x, y):
+            x *= mirror
+            for _ in range(turn):
+                x, y = -y, x
+            # True corners relative to (140, 140) on the 160 x 124 drawing.
+            return f'{160+x-y} {118.5+x+y}'
+
+        path = 'L'.join(vertex(*p) for p in points)
+        return f'<path data-type="{kind}" data-level="{level}" d="M{path}Z"/>'
+
+    for turn, overhang in enumerate((1, 2, 3, 1)):
+        # The two waters share a valid five-cell edge. A short extension of
+        # the upper shore used to face dry low ground beyond one end cap.
+        name, side = f'bank-{turn}', -1 if turn == 3 else 1
+        ledge = [(3, -1), (3+overhang, -1), (3+overhang, 0), (-2, 0)]
+        path = drawing(args, name, polygon(plateau, 'land', 1, turn),
+                       polygon(upstream + ledge + back, 'water', 1, turn, side),
+                       polygon(downstream, 'water', 0, turn, side))
+        original = path.read_bytes()
+        d = args.out / name / 'stages'
+        svg.generate(args, name, path, '--hills', '0', '--slopes', '50', '--stages', d, stop='--plan-only')
+        spans = rows(d, 'svg-water-contacts')
+
+        def area(phase, face):
+            return {(x, int(r['y'])) for r in spans if r['phase'] == phase and r['face'] == face
+                    for x in range(int(r['first']), int(r['past']))}
+
+        before, after = (area(phase, 'upper') for phase in ('drawn', 'joined'))
+        require(after < before and len(before - after) == overhang and
+                area('drawn', 'lower') == area('joined', 'lower') and path.read_bytes() == original,
+                f'{d}: expected a local edit of only the projecting upper bank')
+        lips = [r for r in rows(d, 'junction-seams') if int(r['left-owner']) and int(r['right-owner'])]
+        require(len(lips) == 5 and all(int(r['outward']) == (2+turn) % 4 for r in lips),
+                f'{d}: wrong outlet width or flow direction')
+
+    def lake(overhang):
+        return polygon(upstream + [(3, overhang), (-2, overhang)] + back, 'water', 1)
+
+    # Without a drop, retain the full lake and extend its supporting land.
+    shelf = polygon(plateau, 'land', 1)
+    source = drawing(args, 'lake-edge', shelf, lake(3))
+    case = svg.generate(args, 'lake-edge', source, '--hills', '0', '--slopes', '50')
+    svg.verify_case(args, case, None, None)
+    water = {svg.point(r) for r in rows(case / 'stages', 'planned-water') if r['level'] == '4'}
+    require(all((x, y) in water for x in range(138, 143) for y in range(140, 143))
+            and not rows(case / 'stages', 'junction-ports'), 'lost the lake tip or invented a waterfall')
+    # A narrow strip of land is intentional. Filling the whole clearance
+    # around the high shore would cover the lower water or create a drop.
+    lower = polygon([(x, y + 2) for x, y in downstream], 'water', 0)
+    source = drawing(args, 'lake-gap', shelf, lake(1), lower)
+    d = args.out / 'lake-gap' / 'stages'
+    case = svg.generate(args, 'lake-gap', source, '--hills', '0', '--slopes', '50',
+                        '--stages', d, stop='--plan-only')
+    require({r['level'] for r in rows(d, 'confirmed-water')} == {'0', '4'} and not svg.lips(case / 'map.plan.svg'),
+            'closing the dry bank joined two separate lakes')
+
+    for name, layers in [('far', (shelf, lake(10))), ('floating', (lake(1),))]:
+        source = drawing(args, name, *layers)
+        target = args.out / (name + '-normalized.svg')
+        result = subprocess.run([args.cli, '--design', source, '--regions-only', '--export-design', target],
+                                capture_output=True, encoding='utf-8', errors='replace')
+        require(result.returncode and 'water above adjacent land' in result.stderr and not target.exists(),
+                f'{name}: expected unsupported water to be rejected, got {result}')
+    print('PASS four five-cell outlets, supported lake tip, dry gap and two unsupported inputs')
+
+
 def verify_roads(case, arms):
     d = case / 'stages'
     svg.verify_mouths(case, int(bool(arms)))
@@ -109,6 +184,7 @@ def run(args):
     args.read = svg.native_catalog(args.ini, args.tiles)
     args.frames = svg.native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
     contacts(args)
+    bank_edges(args)
     target = (130, 146)
     request = drawing(args, 'ramp', PLATEAU, RAMP.format(*target))
     case = svg.generate(args, 'ramp', request, '--slopes', '0', '--connectivity', '0', '--hills', '0')

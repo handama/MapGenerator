@@ -634,7 +634,7 @@ function options() {
 function explain(message) {
   const rules=[
     ['unseparated cliff tiers','两级崖线重叠，请在高地外侧补上低一级台地，或向内移动高地边缘。'],
-    ['water above adjacent land','水面高于相邻陆地，请降低水位或抬高周围陆地。'],
+    ['water above adjacent land','高位水面超出了自动补岸范围，请把水边往台地内收，或按 V 选中水域调整水位。'],
     ['water covers the whole map','水域覆盖了整张地图，请用平原画出陆地或岛屿。'],
     ['invalid water step','两片水的落差超过一级，请补一片中间水面，或按 V 选中水域调整水位。'],
     ['no dry cliff for drawn ramp','坡口附近没有可用的陆崖，请移到相差一级的陆地交界。'],
