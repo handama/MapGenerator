@@ -4431,6 +4431,38 @@ void RefineShadowedAccessTargets(const HeightField& ground,const CurveRegionValu
 }
 }
 
+// Widening is optional. Do not spend the last opening between two
+// floors beside another ramp's first exposed seam. Test both faces of
+// that seam as occupied for the same before/after comparison. This is
+// only a projection for grading, not a prescribed first cliff piece.
+static bool KeepsGradePassages(const HeightField& surface,const CurveRegionValues& wet,
+    const std::vector<bool>& bodies,std::span<const RimEdge> sockets,
+    const RampPlacement& current,const RampPlacement& fitted)
+{
+    if (sockets.empty()) return true;
+    std::set<Point> added;
+    for (const auto& f:fitted.shape->frames) added.insert(fitted.origin+f.offset);
+    for (const auto& f:current.shape->frames) added.erase(current.origin+f.offset);
+    if (added.empty()) return true;
+    std::optional<LandRegions> floors;
+    for (const auto edge:sockets) {
+        const auto close=[&](Point p) {
+            const auto d=p-edge.high;
+            return std::max(std::abs(d.x),std::abs(d.y))<=CliffPortApproach;
+        };
+        if (std::ranges::none_of(added,close)) continue;
+        if (!floors) floors=PlayableLand(surface,wet);
+        auto claimed=bodies;
+        for (const auto& f:current.shape->frames) {
+            const auto p=current.origin+f.offset;
+            if (surface.Contains(p)) claimed[surface.Index(p)]=true;
+        }
+        for (auto p:{edge.high,edge.Low()}) if (surface.Contains(p)) claimed[surface.Index(p)]=true;
+        if (!RetainsFloorLinks(surface,floors->labels,claimed,added,MinimumConnectedRegionArea)) return false;
+    }
+    return true;
+}
+
 void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const CliffRules& rules,
     RampPlan& plan,const std::vector<bool>& waterReserve,int wave,std::uint32_t seed,const CurveRegionValues& wet)
 {
@@ -4475,10 +4507,8 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
             if (ground.Contains(p)) rampBodies[ground.Index(p)]=occupied;
         }
     };
-    if (plan.preferTrail) {
-        rampBodies.resize(reservations.size());
-        for (const auto& seat : plan.ramps) body(seat,true);
-    }
+    rampBodies.resize(reservations.size());
+    for (const auto& seat : plan.ramps) body(seat,true);
     auto veryWideRamps=std::ranges::count_if(plan.ramps,[](const PlannedRamp& ramp) {
         return RampWidth(ramp)>VeryWideRampWidth;
     });
@@ -4522,8 +4552,11 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
         const bool mobile=!original.turn && original.lanes<=2*TrailRowWidth;
         std::vector<Point> anchors;
         if (!mobile) anchors.assign(landings.begin(),landings.end());
+        std::vector<RimEdge> sockets;
+        for (const auto& other:plan.ramps) if (&other!=&ramp)
+            for (auto port:RampConnection(other).ports) sockets.push_back(ApproachEdge(port,1));
+        body(ramp,false);
         if (plan.preferTrail) {
-            body(ramp,false);
             before=exits(ground,ramp,true);
             // Carry a usable transverse pair into the existing grade
             // calculation. These are vertices on the tread itself, never
@@ -4674,6 +4707,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
                     edited ? edited->cuts[selected] : CurveCut{ramp.first,ramp.last},space)) return false;
             const auto& proposed=edited ? edited->surface : ground;
             if (localWalk && !RampWalkInsideLocalSize(proposed,fitted)) return false;
+            if (!KeepsGradePassages(proposed,wet,rampBodies,sockets,ramp,fitted)) return false;
             if (plan.preferTrail && before.cost<TrailExits{}.cost && exits(proposed,fitted).cost>before.cost)
                 return false;
             if (!connected.empty()) {
@@ -4736,7 +4770,7 @@ void FinalizeRampPlan(HeightField& ground,std::vector<Contour>& contours,const C
                 placed=accept(preferred*amplitude,grade) || (canBend && accept(-preferred*amplitude,grade));
             if (placed || (grade.MaximumGap() && accept(0.,grade))) break;
         }
-        if (plan.preferTrail) body(ramp,true);
+        body(ramp,true);
     }
     {
         RefineShadowedAccessTargets(ground,wet,rules,plan);

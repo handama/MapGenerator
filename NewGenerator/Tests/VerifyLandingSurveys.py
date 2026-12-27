@@ -30,6 +30,9 @@ if __name__ == '__main__':
             ('CorridorSurvey', 'RoadLayout', True),
             ('DeckAccess', 'TrailLayout', True),
             ('WideReach', 'BankLinks', False),
+            ('MainlandLanding', None, False),
+            ('LandingShadow', None, True),
+            ('GradePassage', 'RampPlan', False),
             ('ProjectedRamp', 'RampPlan', True),
             ('LandingPlane', 'ContourSolver', True)):
         source = (src / 'Tests' / f'{case}Cases.cpp').read_text(encoding='utf-8-sig')

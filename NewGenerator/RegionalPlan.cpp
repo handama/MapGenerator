@@ -1057,11 +1057,8 @@ struct Drawing {
         // curves, so there are no fixed home sites at this point.
         Rows landings;
         if (Connectivity::Main(water.settlement.connectivity)) {
-            std::vector<ContactPlanner::Face> faces;
-            for (auto& body:systems) faces.push_back({std::move(body.rims),-1});
             const auto waterFrame=WaterSurveyFrame(art.waterOrder);
-            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,faces,landings,{});
-            for (std::size_t k=0;k<systems.size();++k) systems[k].rims=std::move(faces[k].rims);
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,systems,landings);
         }
         // Keep macro edits out of the other rivers' actual shoulders.
         // Recompute the clearance of each accepted body from its new rims.
@@ -1330,7 +1327,12 @@ struct Drawing {
             plan.foreland=MapInterior(map,ExpandRegionRims(map,course.rims,ShoreClearance+CliffPortApproach));
         }
         std::string issue;
-        if (!PlanBody(map,water,std::move(course),{},&issue)) return Reject("unsupported channel "+issue,mouth);
+        Rows landings;
+        if (course.openMouths.size()>2 && Connectivity::Main(water.settlement.connectivity)) {
+            const auto waterFrame=WaterSurveyFrame(plan.composition.waterOrder);
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,std::span(&course,1),landings);
+        }
+        if (!PlanBody(map,water,std::move(course),landings,&issue)) return Reject("unsupported channel "+issue,mouth);
         plan.arrangement=form==Course::Fork ? (plan.composition.estuary ? "tidal-confluence" : "confluence") :
             form==Course::Meander ? "meander" : plan.composition.estuary ? "estuary" : "river";
         const auto& body=water.regions.front();

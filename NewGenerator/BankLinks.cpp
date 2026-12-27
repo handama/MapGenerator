@@ -1872,7 +1872,9 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
         }
     }
     ProjectLandings(forest.sites,false,caps,fixed,map.symmetry.Enabled() ? int(banks.land.size()) : 0);
-    if (fixed.empty()) return {};
+    // A direct span still needs dry approach room during relief
+    // planning, even when the existing banks need no projection.
+    if (fixed.empty()) return forest.sites;
     std::vector<RegionSpan> additions;
     for (const auto& [id,rows] : caps)
         additions.insert(additions.end(),rows.begin(),rows.end());
@@ -1891,6 +1893,36 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     for (const auto p : fixed) clearings.push_back({p.y,p.x,p.x+1});
     clearings=UnionRegionSpans(std::move(clearings));
     return forest.sites;
+}
+
+// Survey the full set of banks before any dry shoulder takes its place.
+// Keep the original wet opening until the same projection used for road
+// footprints has accounted for any water removed at the map frame.
+std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
+    std::span<WaterBody> bodies,std::vector<RegionSpan>& clearings)
+{
+    std::vector<ContactPlanner::Face> faces;
+    for (const auto& body:bodies) faces.push_back({body.rims,-1});
+    auto links=PlanMainlandLandings(map,faces,clearings,{});
+    for (std::size_t i=0;i<bodies.size();++i) {
+        auto& body=bodies[i];
+        auto& next=faces[i].rims;
+        if (std::ranges::any_of(body.openMouths,[&](const auto& entry) {
+            return entry.second.state==WaterBody::Outlet::Free && !Covers(next,entry.first);
+        })) {
+            WaterPlan survey;
+            survey.regions.push_back(std::move(body));
+            const auto wet=DescribeWaterOwners(map,survey);
+            const auto cut=CombineRegionRims(survey.regions.front().rims,next,RimOperation::Subtract);
+            std::set<Point> removed;
+            for (auto row:MapInterior(map,cut))
+                for (int x=row.first;x<row.past;++x) removed.insert({x,row.y});
+            ProjectWaterJoins(map,survey,wet,removed);
+            body=std::move(survey.regions.front());
+        }
+        body.rims=std::move(next);
+    }
+    return links;
 }
 
 // A prospective seat has three lanes and two deep, dry aprons. It is
