@@ -275,6 +275,78 @@ def function_body(source, name):
     return first, past
 
 
+# Every call in the editor branch still has one owning phase. Keep these
+# separate from the normal and supplemental calls in a new-map run.
+EDITOR_ENTRY = (
+    ('export-yrm', ('SaveYrm',)),
+    ('readback-yrm', ('VerifyYrm',)),
+    ('publish-yrm', ('rename',)),
+)
+EDITOR_PHASES = (
+    ('read-selection', ('ReadSelection',)),
+    ('plan-selection-guides', ('PlanSelection',)),
+    ('lock-selection-frames', ('StageKeyTerrain',)),
+    ('pave-selection-boundaries', ('CompleteBoundaries',)),
+    ('pave-selection-paths', ('PavePaths',)),
+    ('commit-selection', ('CommitSelectionSeats',)),
+    ('grade-selection', ('DeclareRelief', 'CommitRelief', 'VerifyRelief')),
+    ('finish-selection', ('FinishSelection',)),
+    ('check-selection', ('CheckSelectionResult',)),
+)
+EDITOR_HELPERS = {
+    ('ContourSolver.cpp', 'CompleteBoundaries'):
+        ('SolveNativeBoundaries', 'TraceNativeRegionBoundaries', 'FillBoundarySurface',
+         'PlaceSolvedBoundaries', 'PaintShoreBeach'),
+    ('SelectionFinishing.cpp', 'FinishSelection'):
+        ('AllocateEconomy', 'DressSurface', 'ScatterNature', 'FinishSurface'),
+}
+EDITOR_DEFINITIONS = {
+    'CompleteSelection': 'Selection.cpp',
+    'ReadSelection': 'Selection.cpp',
+    'PlanSelection': 'SelectionPlan.cpp',
+    'CompleteBoundaries': 'ContourSolver.cpp',
+    'CommitSelectionSeats': 'Selection.cpp',
+    'FinishSelection': 'SelectionFinishing.cpp',
+    'CheckSelectionResult': 'Selection.cpp',
+}
+
+
+def editor_sites(sources, issues):
+    sites = {}
+    for module, owner, stages in (('Main.cpp', 'Generate', EDITOR_ENTRY),
+                                  ('Selection.cpp', 'CompleteSelection', EDITOR_PHASES)):
+        code = sources[module]
+        _, start, stop = function_definition(code, owner)
+        if module == 'Main.cpp':
+            branch = re.search(r'\bif\s*\(\s*!\s*settings\.selection\.empty\(\)\s*\)\s*\{', code[start:stop])
+            if not branch:
+                issues.append('Main.cpp: missing editor entry')
+                continue
+            start += branch.end()
+            stop = code.index('return;', start, stop)
+        marks = list(re.compile(r'\bnext\s*\(\s*\)\s*;').finditer(code, start, stop))
+        if len(marks) != len(stages):
+            issues.append(f'{module}: incorrect number of editor stage boundaries')
+            continue
+        if module == 'Main.cpp':
+            sites['CompleteSelection'] = module, start, marks[0].start()
+        for i, (stage, names) in enumerate(stages):
+            begin = marks[i].end()
+            end = marks[i + 1].start() if i + 1 < len(marks) else stop
+            if tuple(re.findall(r'\b(' + '|'.join(names) + r')\s*\(', code[begin:end])) != names:
+                issues.append(f'{module}: incorrect call order in {stage}')
+            for name in names:
+                sites[name] = module, begin, end
+    for (module, owner), names in EDITOR_HELPERS.items():
+        code = sources[module]
+        _, start, stop = function_definition(code, owner)
+        if tuple(re.findall(r'\b(' + '|'.join(names) + r')\s*\(', code[start:stop])) != names:
+            issues.append(f'{module}: incorrect call order in {owner}')
+        for name in names:
+            sites[name] = module, start, stop
+    return sites
+
+
 def paving_phase_violations(sources, main_text):
     phases = {}
     for name, stage in GENERATION_PHASES.items():
@@ -301,15 +373,26 @@ def paving_phase_violations(sources, main_text):
             yield f'{module}: regional access targets cannot constrain paving'
     if starts != sorted(starts):
         yield 'Main.cpp: plan drops and contacts, lock fixed terrain, pave boundaries, then fill and overlay the terrain'
-    for name, (definition, (caller, function)) in PAVING_CALLERS.items():
-        declared, _, _ = function_definition(sources[definition], name)
-        _, first, past = function_definition(sources[caller], function)
-        if name in phases:
-            start, finish = phases[name]
-            first, past = max(first, start), min(past, finish)
+    issues = []
+    editor = editor_sites(sources, issues)
+    yield from issues
+    for name in (*PAVING_CALLERS, *EDITOR_DEFINITIONS):
         # Each phase has a separate, exact call count. A duplicate in
         # road planning cannot stand in for a missing supplemental call.
-        sites = [(caller,first,past)]
+        sites = []
+        if name in PAVING_CALLERS:
+            definition, (caller, function) = PAVING_CALLERS[name]
+            _, first, past = function_definition(sources[caller], function)
+            if name in phases:
+                start, finish = phases[name]
+                first, past = max(first, start), min(past, finish)
+            sites.append((caller, first, past))
+        else:
+            definition = EDITOR_DEFINITIONS[name]
+            caller = editor.get(name, (definition,))[0]
+        declared, _, _ = function_definition(sources[definition], name)
+        if name in editor:
+            sites.append(editor[name])
         if name == 'RecordNativeMates':
             sites.append(('ContourSolver.cpp',*function_definition(sources['ContourSolver.cpp'],'PavePaths')[1:]))
         if name == 'SurveyAccess':
@@ -427,7 +510,7 @@ def paving_phase_violations(sources, main_text):
     name = 'PlaceSolvedBoundaries'
     declared, _, _ = function_definition(core, name)
     owners = [function_definition(core, function)[1:] for function in
-              ('SolveContours', 'SaveBlockedMacroReach', 'CloseAndFillTerrain', 'PavePaths')]
+              ('SolveContours', 'SaveBlockedMacroReach', 'CloseAndFillTerrain', 'CompleteBoundaries', 'PavePaths')]
     for path, code in sources.items():
         for use in re.finditer(rf'\b{name}\b', code):
             if path != 'ContourSolver.cpp' or (use.start() != declared
@@ -579,12 +662,19 @@ def verify_curve_architecture():
         except AssertionError:
             continue
         raise AssertionError(f'Header bypass escaped detection: {bypass}')
+    for module, stages in (('Main.cpp', EDITOR_ENTRY), ('Selection.cpp', EDITOR_PHASES)):
+        if re.findall(r'\bnext\s*\(\s*"([\w-]+)"\s*\)\s*;', raw[module]) != [name for name, _ in stages]:
+            raise AssertionError(f'{module}: editor stage names or order have changed')
     problems = list(violations(sources, main))
     if problems:
         raise AssertionError('\n'.join(problems))
 
     # Exercise the rejection paths without editing the workspace.
-    for file, bypass in [('RoadLayout.cpp', 'void Probe() { curve.SelectTiles(); }'),
+    for file, bypass in [('SelectionPlan.cpp', 'void Probe() { CompleteBoundaries(); }'),
+                         ('SelectionFixtures.cpp', 'void Probe() { SolveNativeBoundaries(); }'),
+                         ('SelectionBridges.cpp', 'void Probe() { PavePaths(); }'),
+                         ('Selection.cpp', 'void Early() { FinishSelection(); }'),
+                         ('RoadLayout.cpp', 'void Probe() { curve.SelectTiles(); }'),
                          ('TrailLayout.cpp', 'void Probe() { curve.SelectTiles(); }'),
                          ('DistrictLinks.cpp', 'void Probe() { curve.SelectTiles(); }'),
                          ('PathCurve.cpp', 'void Preview() { curve.SelectTiles(); }'),
@@ -615,6 +705,13 @@ def verify_curve_architecture():
         injected = sources | {file: sources[file] + '\n' + bypass}
         if not list(violations(injected, main)):
             raise AssertionError(f'Undetected planning or diagnostic bypass: {bypass}')
+    for module, a, b in (('Selection.cpp', 'StageKeyTerrain', 'PavePaths'),
+                         ('Selection.cpp', 'DeclareRelief', 'CommitRelief'),
+                         ('SelectionFinishing.cpp', 'AllocateEconomy', 'DressSurface'),
+                         ('Main.cpp', 'SaveYrm', 'VerifyYrm')):
+        swapped = sources[module].replace(a+'(', 'swap_call(', 1).replace(b+'(', a+'(', 1).replace('swap_call(', b+'(', 1)
+        if not list(paving_phase_violations(sources | {module: swapped}, main)):
+            raise AssertionError(f'Editor phase inversion escaped detection: {a} / {b}')
     for call in ('PavePaths', 'StageGroundBridges', 'StageKeyTerrain', 'PlaceFixedTerrain'):
         early = main.replace('stage="supplement-bridges";', 'stage="supplement-bridges"; '+call+'();',1)
         if not list(paving_phase_violations(sources | {'Main.cpp':code_only(early)},early)):

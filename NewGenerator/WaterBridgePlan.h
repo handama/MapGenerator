@@ -11,6 +11,8 @@ namespace NewGenerator
 class LocalWalkGraph;
 struct PathBridges;
 
+inline constexpr int BankApproachLength=2;
+
 struct WaterBridgePlacement {
     const WaterBridgeShape* shape;
     Point origin;

@@ -194,6 +194,30 @@ std::optional<Point> PathGraph::CommonEnd(std::span<const Point> a,std::span<con
     return b[j+length];
 }
 
+PathGraph PathGraph::BetweenSockets(MapDomain& map,const PathProfile& profile,int level,
+    std::array<CliffPort,2> mouths,std::vector<Point> guide,std::array<int,2> retained,
+    std::optional<PathEnd> exit)
+{
+    PathGraph graph;
+    PathCurve path(0,profile);
+    path.level_=level;
+    path.retainedBalance_=retained;
+    path.guide_=std::move(guide);
+    for (int i : {0,1}) path.ends_[i]={mouths[i].cell,Across(mouths[i])};
+    if (exit) {
+        path.ends_[1]=*exit;
+        path.exits_[1].movable=true;
+    }
+    if (path.guide_.empty() || path.guide_.front()!=path.Entry().cell || path.guide_.back()!=path.Exit().cell)
+        throw std::logic_error("path guide lost its original mouths");
+    path.intervals_=PathIntervals(int(path.guide_.size()),{PathRun::Land,level});
+    graph.sections_.push_back(std::move(path));
+    FixtureLayout::Curves curves;
+    curves.emplace(CurveId{CurveId::Path,0},CurveRecord{int(graph.sections_.front().Guide().size()),false,{}});
+    map.fixtures.Connect(std::move(curves));
+    return graph;
+}
+
 void PathGraph::PlanLinks()
 {
     // A later bank service contributes only new contacts. Retain the

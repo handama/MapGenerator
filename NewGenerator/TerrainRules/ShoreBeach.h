@@ -4,6 +4,8 @@
 
 namespace NewGenerator
 {
+void ReserveNativeApron(const MapDomain& domain,const CliffShape& shape,Point origin,int datum,
+    std::span<const MapCell> cells,std::vector<bool>& reserved);
 void ReserveNativeAprons(const MapDomain& domain,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,std::vector<bool>& reserved);
 void FinishBeachWidths(const MapDomain& domain,const CliffRules& rules,

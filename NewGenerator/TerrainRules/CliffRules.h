@@ -392,6 +392,7 @@ public:
     const std::vector<RampShape>& Ramps(int outward) const { return ramps_[outward]; }
     const RampShape* CompactTrailSeat(const RampShape& slope,int outward) const;
     const RampShape& PathRamp(BoundaryFamily family,int outward) const;
+    std::span<const RampShape> PathRamps() const { return passages_; }
     const RampWing& Wing(CliffPort port) const { return wings_[PortIndex(port)]; }
     int TreadTile(int slope) const { return slope ? treadBase_+slope-1 : 0; }
     std::span<const PathFixture> PathFixtures() const { return fixtures_; }
@@ -449,6 +450,10 @@ public:
         return image && image->kind==DetailImage::TrailMark && Surface(tile,sub).Wheel();
     }
     const std::vector<JunctionShape>& Transitions() const { return transitions_; }
+    // Player-placed low caps omit the high vertex used by a new
+    // three-way junction. Keep their socket origins distinct.
+    std::span<const JunctionShape> LowTransitions() const { return lowTransitions_; }
+    std::span<const std::vector<RampFrame>> SupportImages() const { return supportImages_; }
     const std::vector<JunctionShape>& Waterfalls() const { return waterfalls_; }
     std::span<const RampFrame> BridgePier(bool alongX) const { return bridgePiers_[alongX]; }
     std::span<const RampFrame> WreckPier(bool alongX,int variant) const { return wreckPiers_[alongX][variant]; }
@@ -483,7 +488,8 @@ private:
     std::array<std::vector<RampFrame>,2> bridgePiers_;
     std::array<std::array<std::vector<RampFrame>,2>,2> wreckPiers_;
     std::vector<BridgeHeadShape> bridgeHeads_;
-    std::vector<JunctionShape> waterfalls_,transitions_;
+    std::vector<JunctionShape> waterfalls_,transitions_,lowTransitions_;
+    std::vector<std::vector<RampFrame>> supportImages_;
     std::map<std::pair<int,int>,NativeSurface> surfaces_;
     std::set<int> flatTransitions_;
     std::array<std::vector<WaterImage>,2> waterImages_;

@@ -1223,7 +1223,7 @@ namespace
 {
 std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Contour> contours,
     std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,
-    int BoundaryFillCell::* value,int defaultValue=0)
+    int BoundaryFillCell::* value,int defaultValue=0,const std::vector<bool>* scope=nullptr)
 {
     const auto size=static_cast<std::size_t>(domain.Extent())*domain.Extent();
     std::vector<unsigned char> barriers(size);
@@ -1262,7 +1262,10 @@ std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Cont
             barriers[domain.Index(outside)]|=1u<<(direction^2);
         }
     }
+    // A retained native frame or selection edge closes a local domain.
+    // Only the newly solved edges supply labels inside it.
     std::vector<bool> visited(size);
+    if (scope) for (std::size_t i=0;i<size;++i) visited[i]=!(*scope)[i];
     std::vector<Point> component;
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point start{x,y};
@@ -1359,16 +1362,16 @@ FilledBoundarySurface::FilledBoundarySurface(const MapDomain& domain,std::vector
 }
 
 FilledBoundarySurface FilledBoundarySurface::FillBoundarySurface(const MapDomain& domain,int baseLevel,std::span<const Contour> contours,
-    std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,bool hasWater)
+    std::span<const BoundaryFill> fills,std::span<const NativeRegionBoundary> nativeRegions,bool hasWater,const std::vector<bool>* scope)
 {
     FilledBoundarySurface surface(domain,FillBoundaryValues(domain,contours,fills,nativeRegions,
-        &BoundaryFillCell::level,baseLevel));
+        &BoundaryFillCell::level,baseLevel,scope));
     if (hasWater) {
-        surface.wet=FillBoundaryValues(domain,contours,fills,nativeRegions,&BoundaryFillCell::waterOwner);
+        surface.wet=FillBoundaryValues(domain,contours,fills,nativeRegions,&BoundaryFillCell::waterOwner,0,scope);
         std::ranges::replace(surface.wet,-1,0);
     }
     if (std::ranges::any_of(fills,[](const BoundaryFill& fill) { return fill[0].tile || fill[1].tile; }))
-        surface.tiles=FillBoundaryValues(domain,contours,fills,nativeRegions,&BoundaryFillCell::tile);
+        surface.tiles=FillBoundaryValues(domain,contours,fills,nativeRegions,&BoundaryFillCell::tile,0,scope);
     return surface;
 }
 

@@ -261,6 +261,34 @@ int TreadPattern(const std::array<int,4>& heights,int base)
     return Pattern(heights,base);
 }
 
+// Only retained neighbors can fix a single lost ordinary tread.
+// All four corners must be determined, and shared corners must agree.
+std::optional<RampFrame> MissingTread(const CliffRules& rules,Point p,
+    const std::function<std::optional<std::pair<int,int>>(Point)>& neighbor)
+{
+    std::array<int,4> corners{-1,-1,-1,-1};
+    int sloping=0;
+    for (int d=0;d<4;++d) {
+        const auto part=neighbor(p+Direction[d]);
+        if (!part) continue;
+        const auto [z,slope]=*part;
+        if (slope<0 || slope>=std::size(Corners)) return {};
+        sloping+=slope!=0;
+        const auto [a,b]=RampEdge(z,slope,d^2);
+        for (int k : {0,1}) {
+            auto& height=corners[EdgeVertices[d][k]];
+            if (height>=0 && height!=(k ? b : a)) return {};
+            height=k ? b : a;
+        }
+    }
+    const auto base=std::ranges::min(corners);
+    if (sloping<2 || base<0 || std::ranges::max(corners)>14) return {};
+    const auto slope=Pattern(corners,base);
+    if (slope<=0) return {};
+    return RampFrame{p,rules.TreadTile(slope),0,static_cast<std::uint8_t>(base),
+        static_cast<std::uint8_t>(slope)};
+}
+
 bool TraceRampTread(const CliffRules& rules,RampShape& shape)
 {
     Frames frames;
@@ -317,7 +345,7 @@ std::optional<RampShape> GuidedRamp(const CliffRules& rules,CliffPort inlet,Clif
 }
 
 std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
-    double variation,std::span<const Point> fixedLandings,RampGrade grade)
+    double variation,std::span<const Point> fixedLandings,RampGrade grade,std::span<const int> stations)
 {
     if (outlet.facing!=(inlet.facing^2) || outlet.side!=inlet.side) return {};
     const auto tangent=Direction[outlet.facing], outward=Direction[CliffOutward(inlet)];
@@ -364,6 +392,11 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
             offsets[lane]=std::clamp(station,std::max(before-1,end-remaining),std::min(before+1,end+remaining));
         }
         first=last;
+    }
+    if (!stations.empty()) {
+        if (stations.size()!=offsets.size() || stations.front()!=0 || stations.back()!=shift) return {};
+        for (int i=1;i<=lanes;++i) if (std::abs(stations[i]-stations[i-1])>1) return {};
+        std::ranges::copy(stations,offsets.begin());
     }
     const auto [startOffset,endOffset]=std::ranges::minmax(offsets);
     const int uMin=std::min(0,tangent.x)+std::min(0,tangent.y);
@@ -418,6 +451,219 @@ std::optional<RampShape> ParallelRamp(const CliffRules& rules,CliffPort inlet,Cl
     for (int i=1; i<lanes; ++i) shape.wave=std::max(shape.wave,std::abs(offsets[i]-stationAt(i)));
     for (const auto& [at,frame] : frames) shape.frames.push_back(frame);
     return shape;
+}
+
+// Follow the actual intermediate levels between wing faces. Expanding
+// the editor selection over the banks must not extend the ramp to the
+// edge of the mask. A flat shelf can still carry a trail bend.
+ClearedRamp LocateClearedRamp(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
+    const std::function<int(Point)>& value,std::span<const JunctionSocket> approaches)
+{
+    const auto begin=inlet.cell+rules.Wing(inlet).center;
+    const auto end=outlet.cell+rules.Wing(outlet).center;
+    const auto forward=Direction[inlet.facing^2],back=Direction[outlet.facing^2];
+    const auto between=[&](Point p) { return Dot(p-begin,forward)>0 && Dot(p-end,back)>0; };
+    const int gap=RampGrade{0,1.}.MaximumGap();
+    const auto span=[](Point d){return std::max(std::abs(d.x),std::abs(d.y));};
+    // The longest native run has four rises and three terrace gaps.
+    // An open intermediate plateau is not part of this assembly.
+    const int extent=MaximumRampRun+4+3*gap;
+    std::set<Point> core;
+    std::vector<Point> pending{begin+forward};
+    for (std::size_t i=0;i<pending.size();++i) {
+        const auto p=pending[i];
+        if (!between(p) || core.contains(p)) continue;
+        const auto level=value(p);
+        if (level<=0 || level>=4) continue;
+        if (span(p-begin)>extent || span(p-end)>extent) return {};
+        core.insert(p);
+        for (int d=0;d<8;++d) pending.push_back(p+GridStep(d));
+    }
+    if (!core.contains(end+back)) return {};
+
+    // One connected clearing may contain many grades at the same
+    // elevation. Only consider the mouths on this tread's two lips.
+    // A flat landing can extend past the last rise by two terrace
+    // gaps and a turn spanning the two native trail lanes.
+    std::array<std::set<CliffPort>,2> ends;
+    for (const auto& m : approaches) {
+        // A mouth records the joining edge, while an isometric cell
+        // stores its lowest corner. A rising last row is one level lower.
+        const int z=value(m.port.cell);
+        if (!between(m.port.cell) || z<0 || z>m.level || z+1<m.level) continue;
+        if (std::ranges::any_of(core,[&](Point p){return span(p-m.port.cell)<=2*gap+2;}))
+            ends[m.level!=0].insert(m.port);
+    }
+    ClearedRamp result;
+    if (ends[0].size()==1 && ends[1].size()==1)
+        result.trail=std::array{*ends[0].begin(),*ends[1].begin()};
+
+    // A single four-step strip in every lane retains the station
+    // profile of a parallel ramp. Use its exact crest reconstruction.
+    if (!result.trail && inlet.facing==(outlet.facing^2)) {
+        const int lanes=Dot(end-begin,forward)-1;
+        if (lanes>0 && core.size()==std::size_t(3*lanes)) {
+            std::set<std::pair<int,int>> levels;
+            for (const auto p : core) levels.emplace(Dot(p-begin,forward),value(p));
+            if (levels.size()==core.size()) return {};
+        }
+    }
+    std::set<Point> body=core;
+    for (const auto p : core) for (int d=0;d<8;++d) {
+        const auto q=p+GridStep(d);
+        if (between(q) && value(q)==0) body.insert(q);
+    }
+    if (result.trail) {
+        const auto& road=*result.trail;
+        Point first=road.front().cell,last=first;
+        for (const auto p : road) {
+            first={std::min(first.x,p.cell.x),std::min(first.y,p.cell.y)};
+            last={std::max(last.x,p.cell.x),std::max(last.y,p.cell.y)};
+        }
+        // A trail uses two native lanes. Include the two rows on
+        // either side of the mouths for a turn on a level terrace.
+        for (int y=first.y-2;y<=last.y+2;++y) for (int x=first.x-2;x<=last.x+2;++x) {
+            const Point p{x,y};
+            // Public mouths face the retained path. Never extend the
+            // grade around a mouth onto a parallel patch beyond it.
+            if (!between(p) || std::ranges::any_of(road,[&](CliffPort end) {
+                return Dot(p-end.cell,GridStep(end.facing))>0;
+            })) continue;
+            const int z=value(p);
+            if (z==0 || z==4) body.insert(p);
+        }
+    }
+    for (const auto port : {inlet,outlet})
+        for (const auto& f : rules.Wing(port).frames) body.insert(port.cell+f.offset);
+    result.footprint.assign(body.begin(),body.end());
+    return result;
+}
+
+// Recover a cleared fixed footprint. A cell's surviving base height is
+// the minimum of its four corners. Adjacent cells share vertices, and a
+// native tread can rise at most one step along a grid edge. The wings
+// and exposed landing edges are exact pins, including across terraces.
+std::optional<RampShape> RestoreRampTread(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
+    std::span<const Point> footprint,const std::function<int(Point)>& floor)
+{
+    Frames frames;
+    std::map<Point,int> pins;
+    if (!InsertWing(rules.Wing(inlet),inlet,frames,pins) ||
+        !InsertWing(rules.Wing(outlet),outlet,frames,pins)) return {};
+    const std::set<Point> selected(footprint.begin(),footprint.end());
+    for (const auto& [p,f] : frames)
+        if (!selected.contains(p) || floor(p)!=f.elevation) return {};
+
+    std::map<Point,int> heights;
+    std::map<Point,std::set<Point>> neighbors;
+    for (auto p : footprint) {
+        if (frames.contains(p)) continue;
+        const int z=floor(p);
+        if (z<0 || z>4) return {};
+        for (int side=0;side<4;++side) {
+            const auto a=p+Vertex[EdgeVertices[side][0]],b=p+Vertex[EdgeVertices[side][1]];
+            neighbors[a].insert(b);
+            neighbors[b].insert(a);
+            heights[a]=std::max(heights[a],z);
+            heights[b]=std::max(heights[b],z);
+            const auto q=p+Direction[side];
+            std::pair<int,int> edge;
+            if (const auto it=frames.find(q);it!=frames.end()) {
+                if (it->second.terrain==15) continue;
+                edge=RampEdge(it->second.elevation,it->second.slope,side^2);
+            } else {
+                if (selected.contains(q)) continue;
+                const int lip=floor(q);
+                if (lip!=0 && lip!=4) return {};
+                edge={lip,lip};
+            }
+            for (const auto [v,h] : {std::pair{a,edge.first},std::pair{b,edge.second}}) {
+                const auto [it,added]=pins.emplace(v,h);
+                if (!added && it->second!=h) return {};
+            }
+        }
+    }
+    std::vector<Point> pending;
+    for (auto& [p,z] : heights) {
+        if (const auto it=pins.find(p);it!=pins.end()) z=std::max(z,it->second);
+        if (z>1) pending.push_back(p);
+    }
+    for (std::size_t i=0;i<pending.size();++i) {
+        const auto p=pending[i];
+        for (auto q : neighbors.at(p)) if (heights.at(q)<heights.at(p)-1) {
+            heights.at(q)=heights.at(p)-1;
+            pending.push_back(q);
+        }
+    }
+    for (const auto& [p,z] : pins) if (heights.contains(p) && heights.at(p)!=z) return {};
+    RampShape result;
+    result.ports={inlet,outlet};
+    const int turn=(CliffOutward(outlet)-CliffOutward(inlet)+4)%4;
+    result.turn=(turn==3 ? -1 : turn)*90;
+    for (const auto& [p,frame] : frames) result.frames.push_back(frame);
+    for (auto p : footprint) {
+        if (frames.contains(p)) continue;
+        std::array<int,4> z;
+        for (int k=0;k<4;++k) z[k]=heights.at(p+Vertex[k]);
+        const int base=std::ranges::min(z),slope=Pattern(z,base);
+        if (base!=floor(p) || slope<0) return {};
+        result.frames.push_back({p,rules.TreadTile(slope),0,
+            static_cast<std::uint8_t>(base),static_cast<std::uint8_t>(slope)});
+    }
+    if (!TraceRampTread(rules,result)) return {};
+    return result;
+}
+
+std::optional<RampShape> ConnectRampWings(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
+    const std::function<int(Point)>& treadLevel)
+{
+    const auto u=Direction[inlet.facing^2],v=Direction[outlet.facing];
+    const auto shift=outlet.cell-inlet.cell;
+    const int angle=(CliffOutward(outlet)-CliffOutward(inlet)+4)%4;
+    if (angle==1 || angle==3) {
+        const auto from=inlet.cell+rules.Wing(inlet).center,to=outlet.cell+rules.Wing(outlet).center;
+        const auto legs=GridLegLengths(from,u,to,v);
+        if (!legs || legs->first<3 || legs->second<3) return {};
+        const auto corner=from+Point{u.x*legs->first,u.y*legs->first};
+        return GuidedRamp(rules,inlet,outlet,{from,corner,to},angle==1 ? 1 : -1);
+    }
+    if (angle || u!=v) return {};
+    const auto down=Direction[CliffOutward(inlet)];
+    const int lanes=Dot(shift,u)-5,stagger=Dot(shift,down);
+    if (lanes<1 || std::abs(stagger)>lanes) return {};
+    // Each native tread rises four levels. Adjacent stations differ
+    // by at most one. The surviving base heights identify their minimum.
+    std::vector<int> minima;
+    int previous=0;
+    for (int i=0;i<lanes;++i) {
+        const auto at=[&](int d) {
+            return treadLevel(inlet.cell+Point{(3+i)*u.x+d*down.x,(3+i)*u.y+d*down.y});
+        };
+        const int low=previous+std::clamp(at(previous)-2,-1,1);
+        if (at(low-1)!=3 || at(low)!=2 || at(low+1)!=1 || at(low+2)!=0) break;
+        minima.push_back(low);
+        previous=low;
+    }
+    std::vector<int> stations;
+    if (minima.size()==std::size_t(lanes)) {
+        // Recover the shared vertices, not four independent strips.
+        // A flat run has a unique flat solution. On a rising wave the
+        // middle vertex may project one step beyond both sampled toes.
+        stations.resize(lanes+1);
+        stations.back()=stagger;
+        for (int k=1;k<lanes;++k) stations[k]=std::max(minima[k-1],minima[k]);
+        const int crest=lanes/2;
+        if (crest && minima[crest-1]==minima[crest] &&
+            minima[crest]>stagger*crest/lanes && stations[crest-1]==stations[crest] &&
+            stations[crest+1]==stations[crest]) ++stations[crest];
+        for (int k=0;k<lanes;++k) {
+            if (std::abs(stations[k]-stations[k+1])>1 || std::min(stations[k],stations[k+1])!=minima[k]) {
+                stations.clear();
+                break;
+            }
+        }
+    }
+    return ParallelRamp(rules,inlet,outlet,0.,{},{},stations);
 }
 
 std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& original,

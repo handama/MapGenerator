@@ -542,6 +542,103 @@ python -B NewGenerator/Tests/VerifyPathGroups.py --cli Release/NewGenerator/Win3
 
 以 64×64 平地为例，指定公路两端 `64 1 2 0`、`64 127 0 0`，另一个小路文件给出 `111 48 6 0`、`112 80 6 0`。同向的两个目标向内投影到同一条完整公路，平行的两段小路可以经两个实际混合口接通。对照 `initial-route-line.tsv`、`planned-route-line.tsv`、`confirmed-route-line.tsv` 和 `route-line.tsv` 查看全程半格轨迹。对应的 `route-measures.tsv` 含两端节点、中心线格长、方向变化次数和原始终止许可。
 
+## FA2sp 选区补全
+
+在地形生成器的「地图生成」页取消「整图生成」，用矩形或多选给出可编辑范围，保留已有道路、岸线、崖壁、坡口、瀑布或桥梁，点击「应用」。一格也可以提交。只想修复结构时可把新增地貌和装饰密度调到 0。整图生成依然使用普通新图入口。选区补全只验证过温和地形。
+
+在平地上只摆放几块完整的原生崖片或岸片就可以开始。选区应覆盖希望补上的弧段和需要改变的地面。岸线和崖线先按端口方向拼合，再按闭合后的真实边界确定水面和高差。两个背向的岸片可以各自成圈，同向断续岸片也可以接成同一条线。小圈不设面积门槛，四个岸角能围成一个不含独立水格的池塘。
+
+要画一条穿过选区的河，在入口和出口各放一对同高度的岸片，让两片的水侧相向。框选或多选时让边界穿过岸片中间，每片只向区内露出一个端口。中间可以再摆几片岸来引导转弯。点击「应用」后，两岸分别连接，水面铺到选区边界。无需预涂水，未选部分保持原样。
+
+只切到一个河口时，两岸可以沿其余岸片在区内汇合。若两侧朝向实际地图边缘且有接片空间，也能分别通到图边。换到相邻选区，可从上次保留的外侧端口继续画。只切到单侧岸线时可以先接岸片，等两岸能确定水域后再填水。转角要容得下原生图块的完整足迹。
+
+手铺地块的编号、子格和高度保留。补到旧地块的两端时，选片会核对真实接缝，尽量换用不同的原生图块。极窄缺口可能只有同款能放入，此时先保证接通。完整地块的多个子格共用同一编号，检查时按整片计数。
+
+- 悬崖斜坡可以只放坡翼。两翼决定宽度、错位和朝向，已有踏面也会被核对。只留一侧时可推算另一侧。请把坡顶、坡脚和希望抬高的区域选进来。若两翼之间有受保护的格子，补全会保留缺口。
+- 瀑布可以从一个端头、一片中段或一对端头开始。两端已放好时按它们的距离补中间。涉水悬崖可配合过渡片和岸片使用，低位过渡也可以单独放。无需先涂水。
+- 木桥和公路高架桥可以用两端桥头定向。也可以在空地上完整选中一端桥头或完整公路桥墩，给另一端留出接岸和引道空间。已有桥面、破损墩和断口按原桥修补。两端桥头需要同轴，桥面覆盖层、桥下地面和桥台分别核对。
+
+在画面上纵向框选一段悬崖时，选区在地图坐标里可能是一条斜带。即使两端同向且相距多行，也可以只圈这一段。引导线会按两端各自的空间折返，给急弯留出横向接片位置。两组互不接触的选区可以各自闭环。贴近回弯的留空格会引导绕行，紧贴高侧且放不下原生接片时保留原状。
+
+只选到一条未闭合的岸线或崖线时，补全先接这一段。除两岸已确认的河口外，若填面会在选区边缘制造断层，连通的那一面暂时保留原值。之后选中整圈及内部再点「应用」，即使已经没有裸露端口也能填面。多选留洞和物体占用可以成为内岛或低地，前提是原生图块有完整的落位空间。多组已有小路路口按实际出口连路，无需再放一遍连接路段。
+
+编辑器在临时目录写入 `selection.tsv`，把它和温和资源交给同目录的 `NewGeneratorCli.exe`。只有选中且可写的格子可以变化。未选格提供邻接关系。旧地形保留，桥面可以覆盖经核准的无覆盖物水面或岸线。隐藏格、物体占用、已有覆盖物和选区中的洞都不能借用。无法放下完整固定件或无法满足接缝时保留原状。不必按玩家数、对称或出生区设置新图。
+
+多人地图保护路径点。空地上的路径点可以随高地升降，但必须保持干燥且能落脚。单人任务的路径点仅记录位置，不占用地面。两种模式都保留路径点的编号与坐标。路径点与建筑、覆盖物等重叠时，其他对象的保护照常生效。已有岸片紧贴受保护位置时，补全会保留没有接片空间的开口，继续处理同选区可接通的部分。
+
+「地形波动」控制开阔处长段的侧向弯曲。种子相同时，短接缝与狭窄通道优先对接，长段随波动加大而有更大的绕行余地。选择范围包含地图实际菱形边缘时，悬崖、岸线、小路和公路可以接到边缘。普通框选边缘、多选留洞和可玩区边线不能代替地图尽头。瀑布的上游和下游分别按对应标高规划，外圈转弯会给河岸留出空间，无需先画水格。
+
+### 文件与直接调用
+
+第一行是 `FA2SP_SELECTION V W H N`。`V` 可以是 1 或 2，`W H` 为原图宽高，`N = (2*W-1)*H`。之后每行按空白分隔，完整菱形的每格恰好出现一次，不含列名。
+
+```text
+x y tile subtile level overlay overlayData selected occupied
+```
+
+- 坐标按 IsoMapPack5 顺序写入。在 FA2sp 一侧对应 `Y X`，只在输入输出边界转换。
+- `selected` 取 0 或 1，表示选区。两版均以 `occupied=0` 表示没有附加保护，`occupied=1` 表示整格只读。空地使用 `tile=0, subtile=0`，输入 `tile=65535` 也按空地编号处理。已有高差保留在 `level` 中，超过 14 的格子只读。
+- 第 2 版额外允许 `occupied=2`，只适用于选中、无覆盖物且高度合法的空地。宿主读取地图的多人属性，仅对多人图上只有路径点标记的空地赋予此权限。单人任务忽略路径点本身，仍按所有其他占用计算权限。该格可以随高地改变高度，不能铺图、淹水、加物体或覆盖物。标记和原来的空地编号由宿主保留。没有这类格子时仍发第 1 版。
+- `overlay=-1` 表示无覆盖物。0 到 254 随地形回传。扩展覆盖物编号不能无损写到原版覆盖层，留在编辑器原位并保护该格。
+- 返回的 YRM 供宿主回读。地形和原版覆盖层包含全图上下文，物体部分只含本次新增项。请将改动合并到原图，直接拿它替换原地图会丢失原物体、触发器等内容。CLI 不接收编辑器里的玩家或触发器定义。
+
+以下命令在 MapGenerator 根目录执行。令 `$assets` 指向已解包的温和资源目录，`$case` 指向含 `selection.tsv` 的案例目录。用新输出路径运行，避免把已有文件误认为本次结果。编辑器不传 `--stages`，示例开启它供检查。
+
+```powershell
+$cli = Resolve-Path .\Release\NewGenerator\Win32\Release\NewGeneratorCli.exe
+$source = Join-Path $case selection.tsv
+$header = (Get-Content -LiteralPath $source -TotalCount 1) -split '\s+'
+& $cli --ini "$assets/temperatmd.ini" --tiles $assets --width $header[2] --height $header[3] `
+  --complete $source --user-seed 41 --players 0 --tech 0 --ore 0 --vegetation 0 `
+  --surface-density 0 --cliffs 0 --water 0 --roads 0 --highways 0 --slopes 65 --connectivity 100 `
+  --stages "$case/stages" --out "$case/map.yrm"
+if ($LASTEXITCODE) { throw '补全失败' }
+python -B NewGenerator/Tests/VerifySelection.py $case --assets $assets
+```
+
+### 定向回归
+
+用 `SelectionSketchCases.py` 在空白温和地图上从原生图块生成输入。脚本不预涂高差或水面，不传 `--stages`，逐次回读导出的 YRM，核对子格、受保护格、端口互配和图块所属的连通分组。可用 `--case shore-bend` 单测无独立水格的小圈，`--case pair-ponds` 单测双塘，`--case water-steps` 检验连续四次接岸再填水。可选的 `--source` 专用于带八个中心起点的 80×80 稀疏悬崖样图，只读取该文件。
+
+```powershell
+python -B NewGenerator/Tests/SelectionSketchCases.py --cli $cli --assets $assets --pieces
+python -B NewGenerator/Tests/SelectionSeamCases.py --cli $cli --assets $assets
+python -B NewGenerator/Tests/SelectionEdgeCases.py --cli $cli --assets $assets --jobs 3
+python -B NewGenerator/Tests/SelectionSketchCases.py --cli $cli --assets $assets --source "$qa/地形自动补全.yrm" --case source --case source-steps
+python -B NewGenerator/Tests/SelectionSketchCases.py --cli $cli --assets $assets --source "$qa/地形自动补全.yrm" --case source-east --case source-west --case source-separate --case source-hole --case source-pinched --case shore-slanted-hole
+```
+
+`SelectionEdgeCases.py` 在温和地形上回读 111 份 YRM，核对单人和多人路径点、斜切选区、带障碍和不同朝向的瀑布、分离选区、四边与角点、波动和种子。河道样例通过真实岸片端口及水格的四邻接验证两岸和水面，覆盖单端开口、穿越两侧的河道、转角、并排双河、相邻选区续接、重复应用和延伸至地图边缘。可用 `--out` 指定空目录，保留每次输入与成图。该脚本按真实 TMP 校验地图内的子格，并检查常规调用没有附加文件。原图中受保护的缺口按输入对照检查。
+
+`VerifySelection.py` 检查阶段、受保护格、原生足迹、覆盖物和 YRM 回读。加 `--require-connected` 要求所有暴露端口接通，`--no-blocked` 排除已回滚的铺装。只在原图唯一确定时加 `--strict`。普通曲线或有同接口替代图块的固定件可以得到不同的合法解。整图地形检查另用 `Tools/CheckTerrain.py`。
+
+在 Win32 开发者 PowerShell 中先构建 Release。令 `$qa` 为独立验证目录，`$qa/reference1` 与 `$qa/reference2` 分别放置 100×90 和 200×200 参考图的 `map.yrm` 与完整 `stages`。生成用例时保留原始快照，并给各批次使用新的输出目录。
+
+```powershell
+$t = 'NewGenerator/Tests'
+python -B "$t/SelectionCases.py" --qa $qa --assets $assets
+python -B "$t/VerifySelectionProtocol.py" --cli $cli --assets $assets "$qa/cases/reference1-road-one-frame"
+python -B "$t/SelectionRampCases.py" --out "$qa/ramps" "$qa/reference1" "$qa/reference2"
+python -B "$t/SelectionRampCases.py" --together --out "$qa/groups" "$qa/reference1" "$qa/reference2"
+```
+
+`SelectionRampCases.py` 还支持 `--margin 2`、`--keep-wing 0|1|both --assets $assets` 及 `--sample-frames $assets`。单独运行其中一种。对输出的各子目录执行上面的直接调用。另有 `SelectionFixtureCases.py`、`SelectionNetworkCases.py`、`SelectionComposite.py` 和 `SelectionBridgeCases.py`，用于预放固定件、空地路网、多处同时切断和桥梁的完整恢复或拒绝场景。
+
+用本次构建的 `CliffRules.obj` 枚举实际目录。下面的 `$tileDir` 与 `$rampDir` 分别为检查器使用的原生温和 TMP 目录和坡口资源目录。整件移除后只有高度、子格、接口和独立检查全通过，才能接受等价图块。
+
+```powershell
+$obj = 'Release/NewGenerator/Win32/Release/obj/CliffRules.obj'
+cl /nologo /std:c++20 /EHsc /MD /O2 /Gy /utf-8 /c "$t/SelectionCatalogue.cpp" "/Fo$qa/SelectionCatalogue.obj"
+link /nologo /OPT:REF "/OUT:$qa/SelectionCatalogue.exe" "$qa/SelectionCatalogue.obj" $obj
+& "$qa/SelectionCatalogue.exe" "$assets/temperatmd.ini" $assets "$qa/reference1/stages/finished.state" "$qa/catalogue"
+python -B "$t/VerifySelectionCatalogue.py" --cli $cli --assets $assets --cases "$qa/catalogue" --out "$qa/connected" --jobs 3
+python -B "$t/VerifyFixtureRepairs.py" --cli $cli --assets $assets --source "$qa/connected" --mode single --out "$qa/single"
+python -B "$t/VerifyFixtureRepairs.py" --cli $cli --assets $assets --source "$qa/connected" --mode body --out "$qa/body" --tile-dir $tileDir --ramp-dir $rampDir
+python -B "$t/SelectionFixedSketches.py" --cli $cli --assets $assets --cases "$qa/catalogue" --jobs 3 --out "$qa/fixed-sketches"
+```
+
+`SelectionFixedSketches.py` 从平地重组固定件，默认按编辑器示例参数运行。去掉 `--out` 可检查普通调用只产生 YRM。可用 `--group ramp`、`--group falls`、`--group coast`、`--group start`、`--group neighbors` 或 `--group reject` 选测，`--zero` 把新增密度和连通性等滑块置零。负例要求原图保持不动。正例核对输出的原生帧、已铺地块、坡面、标高和桥面。其中 `screen` 保留 C1、C20、R1、R2 四件，`screen-crop` 改用斜向选区。`SelectionSeamCases.py` 逐片比对两端同款和异款的 136 组缺口。宽度在四格以内时独立枚举原生足迹，核对同款接点的最少数量。更宽的用例要求新旧接点没有同款。
+
 ## 从现有界面生成
 
 分别编译独立 CLI 和 `Gui/MapGeneratorGUI.csproj` 的 Release 配置。启动 `Release/MapGeneratorGUI.exe`，在「生成器」中切换到「独立生成器」。界面使用完整参数调用 CLI，种子、尺寸、水量、悬崖密度、地形波动、连通性和斜坡保持生效。`--highways`、`--roads` 控制公路和小路密度。`--players` 和 `--start-area` 参与岛屿配额、随机图幅、实际出生区和经济分配。平地自动路网、定向地貌避让和单路跨普通崖已验证。含悬崖的原界面兼容对照 2829013388 已按原参数通过，详见[执行记录](../docs/交通系统重写执行进度.md)。预览由现有渲染器读取已导出的 YRM。

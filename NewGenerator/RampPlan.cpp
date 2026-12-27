@@ -907,7 +907,7 @@ void SurveyTurns(std::vector<Candidate>& candidates,std::deque<RampShape>& stora
             for (int b=a+1; b<(contour.closed ? a+sides : sides); ++b) {
                 const auto prior=face(b-1), exit=face(b);
                 turn+=(exit.outward-prior.outward+4)%4==1 ? 1 : -1;
-                if (exit.first-entry.last>56 || exit.first-entry.last>count-10 || std::abs(turn)>4) break;
+                if (exit.first-entry.last>MaximumRampRun || exit.first-entry.last>count-10 || std::abs(turn)>4) break;
                 if (exit.last-exit.first<wing) continue;
                 int first=entry.first+1,last=std::min(exit.last-1,exit.first+10);
                 // Set out the wings from the bend. Anchoring one of them
@@ -921,7 +921,7 @@ void SurveyTurns(std::vector<Candidate>& candidates,std::deque<RampShape>& stora
                     first=std::max(first,entry.last+1-reach+legs->first);
                     last=std::min(last,exit.first-1+reach-legs->second);
                     if (entry.last-first+1<wing || last-exit.first+1<wing) continue;
-                } else if (entry.last-entry.first<5 || exit.last-exit.first<5 || exit.first-first>56) continue;
+                } else if (entry.last-entry.first<5 || exit.last-exit.first<5 || exit.first-first>MaximumRampRun) continue;
                 if (last-first>=count-10) continue;
                 const auto inlet=PortAtEdge(edges[first%count],true);
                 const auto outlet=PortAtEdge(edges[last%count],false);

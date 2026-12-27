@@ -190,6 +190,7 @@ public:
     CliffPort Entry() const { return ends_[0].socket; }
     CliffPort Exit() const { return ends_[1].socket; }
     const PathProfile& Profile() const { return profile_; }
+    const std::array<int,2>& RetainedBalance() const { return retainedBalance_; }
     int Level() const { return level_; }
     int EndLevel(int end) const { return end ? finishLevel_.value_or(level_) : level_; }
     bool Closed() const { return closed_; }
@@ -236,6 +237,8 @@ private:
     std::array<std::size_t,2> nodes_;
     PathProfile profile_;
     std::array<PathEnd,2> ends_{};
+    // Centreline credit on the far side of each retained editor seam.
+    std::array<int,2> retainedBalance_{};
     struct ExitBinding {
         bool preferred=false;
         bool movable=false; // belongs to this end, even after splitting a route
@@ -264,6 +267,10 @@ using BridgeIslands=std::map<Point,BridgeIsland>;
 
 class PathGraph {
 public:
+    // The retained images already own the far half of each interface.
+    static PathGraph BetweenSockets(MapDomain& map,const PathProfile& profile,int level,
+        std::array<CliffPort,2> mouths,std::vector<Point> guide,std::array<int,2> retained,
+        std::optional<PathEnd> exit={});
     void ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& bridges,
         const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,
         const std::filesystem::path& directory) const;

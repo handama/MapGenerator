@@ -152,14 +152,18 @@ bool Paired(const MapDomain& map,const BridgeSpan& span,std::span<const RepairHu
 // Internal breaks still need the complete directed pair. ReadIntactSpans
 // validates every restored footprint, bank, pier and physical edge.
 std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,
-    std::span<const MapCell> cells,std::vector<BridgeDamage>* damage)
+    std::span<const MapCell> cells,std::vector<BridgeDamage>* damage,const BridgeSpan* only)
 {
     std::vector<BridgeDamage> found;
     std::vector<MapCell> restored;
     std::set<Point> wrecks;
     std::set<Point> used;
-    for (int y=1;y<domain.Extent();++y) {
-        const auto [lo,hi]=domain.AxisRange(y);
+    // A local read follows just the retained centreline. Damage endpoints
+    // and all their side lanes go through the same checks as a full map.
+    if (only && (!domain.Contains(only->first) || !domain.Contains(only->last) || !only->NativeExtent()))
+        throw std::runtime_error("invalid bridge bounds at "+At(only->first));
+    for (int y=only ? only->first.y : 1;y<=(only ? only->last.y : domain.Extent()-1);++y) {
+        const auto [lo,hi]=only ? std::pair{only->first.x,only->last.x} : domain.AxisRange(y);
         for (int x=lo;x<=hi;++x) {
             const Point p{x,y};
             const auto& head=cells[domain.Index(p)];
@@ -220,7 +224,7 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
             }
         }
     }
-    auto spans=ReadIntactSpans(domain,rules,restored.empty() ? cells : std::span<const MapCell>(restored));
+    auto spans=ReadIntactSpans(domain,rules,restored.empty() ? cells : std::span<const MapCell>(restored),only);
     std::set<Point> cuts;
     for (const auto& change : found) {
         const auto span=std::ranges::find_if(spans,[&](const auto& s){return On(s,change);});

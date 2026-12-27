@@ -9,6 +9,10 @@ namespace NewGenerator
 {
 struct RampPlacement;
 
+struct DeckFrame {
+    std::uint8_t type,frame;
+};
+
 // Ordered in increasing map coordinates. Direction belongs to the
 // route reference, not the bridge or its physical lane numbers.
 struct BridgeSpan {
@@ -58,6 +62,8 @@ struct BridgeSpan {
     static bool OverWater(const TerrainPlan& terrain,std::span<const Point> line,CurveCut cut);
     int DeckFirst() const { return elevated && !Open(0) ? HeadDepth : 0; }
     int DeckPast() const { return Length()+1-(elevated && !Open(Length()) ? HeadDepth : 0); }
+    // Native, undamaged art only. The deck plane skips the raised pier row.
+    std::optional<DeckFrame> Deck(int row,int lane) const;
     int Floor() const { return level-(elevated ? 4 : 0); }
     bool LaneIntersects(int lane,const auto& contains) const {
         for (int i=DeckFirst(); i<DeckPast(); ++i)
@@ -204,9 +210,6 @@ struct PathBridges {
     void Save(const std::filesystem::path& file) const;
 };
 
-struct DeckFrame {
-    std::uint8_t type,frame;
-};
 using BridgeLayer=std::map<Point,DeckFrame>;
 BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
     std::vector<std::uint8_t>& overhead,std::vector<FrameCeiling>& limits,
@@ -219,9 +222,12 @@ struct BridgeDamage {
     int exitSide=-1; // missing tail to the physical boundary, in increasing coordinates
     auto operator<=>(const BridgeDamage&) const = default;
 };
+// A supplied span limits discovery to its own anchor. The reader still
+// recovers both ends, supports and the entire deck from the actual cells.
 std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules& rules,
-    std::span<const MapCell> cells,std::vector<BridgeDamage>* damage=nullptr);
-std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells);
+    std::span<const MapCell> cells,std::vector<BridgeDamage>* damage=nullptr,const BridgeSpan* only=nullptr);
+std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,
+    std::span<const MapCell> cells,const BridgeSpan* only=nullptr);
 void CheckGroundBridges(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells,
     const PathGraph& paths,const PathBridges& plan,std::span<const RampPlacement> ramps,std::span<const int> walkable,
     const std::filesystem::path& file,bool requireTravel=true,std::span<const std::uint8_t> slopes={});

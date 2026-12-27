@@ -7,6 +7,9 @@
 
 namespace NewGenerator
 {
+std::string_view PrepareLighting(MapObjects& scene,const PlayOptions& options,std::span<const MapCell> cells,
+    std::uint32_t seed,const std::filesystem::path& stages);
+
 // Ownership after the structural commit. Only prospective footprints and
 // objects are reserved. Reachability is a predicate, never a painted route.
 class PlayableMap {
@@ -37,6 +40,8 @@ public:
 
 private:
     friend class TerrainGeneration;
+    friend MapObjects FinishSelection(const MapDomain&,const CliffRules&,const PlayOptions&,
+        const std::vector<bool>&,std::vector<MapCell>&,std::uint32_t);
     const MapDomain& domain;
     const CliffRules& rules;
     const TerrainDraft& fixed;
@@ -102,11 +107,18 @@ private:
     struct Detail { const DetailImage* image; Point origin; int gap; };
     std::vector<Detail> details;
 
-    template<class Visit> void Each(const Visit& visit) const {
+    // Only the ecology survey reads the entire physical map in selection
+    // mode. Placement passes enumerate the granted cells in map order.
+    std::span<const Point> selection;
+    template<class Visit> void EachMapCell(const Visit& visit) const {
         for (int y=1; y<domain.Extent(); ++y) {
             const auto [lo,hi]=domain.AxisRange(y);
             for (int x=lo; x<=hi; ++x) visit(Point{x,y},domain.Index({x,y}));
         }
+    }
+    template<class Visit> void Each(const Visit& visit) const {
+        if (selection.empty()) return EachMapCell(visit);
+        for (auto p : selection) visit(p,domain.Index(p));
     }
     bool FreeFlat(Point at,int level) const;
     void Reserve(Point at);

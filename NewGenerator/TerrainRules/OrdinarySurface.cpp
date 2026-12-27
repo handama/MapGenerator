@@ -425,11 +425,9 @@ struct Sheet {
         }
     }
 
-    std::vector<int> Solve(const ElevationField& field,int wave,std::span<const int> owner,
-        std::span<const MapCell> surface,std::ostream* bends) {
+    static constexpr int edge[][2]{{0,1},{1,2},{3,2},{0,3}};
+    SharedCorners Bind(std::vector<bool>& pinned) const {
         SharedCorners sets(cells.size());
-        std::vector<bool> pinned(4*cells.size());
-        constexpr int edge[][2]{{0,1},{1,2},{3,2},{0,3}};
         for (int i=0; i<int(cells.size()); ++i) {
             const auto& cell=cells[i];
             for (int d=0; d<4; ++d) {
@@ -454,6 +452,13 @@ struct Sheet {
                 }
             }
         }
+        return sets;
+    }
+
+    std::vector<int> Solve(const ElevationField& field,int wave,std::span<const int> owner,
+        std::span<const MapCell> surface,std::ostream* bends) {
+        std::vector<bool> pinned(4*cells.size());
+        auto sets=Bind(pinned);
         Elevations graph;
         std::vector<int> variable(4*cells.size(),-1),perimeter;
         for (int i=0; i<int(cells.size()); ++i) {
@@ -501,6 +506,87 @@ struct Sheet {
         return heights;
     }
 };
+
+MapCell GradedCell(const CliffRules& rules,const Cell& c,const Road* road,const MapCell& old,int base,int pattern)
+{
+    auto cell=old;
+    const int tile=!road ? rules.TreadTile(pattern) :
+        (!pattern && !road->split) ? old.tile : rules.GradedTile(old.tile,pattern);
+    if (road && road->split) {
+        const auto origin=road->origin+road->Offset(road->Station(c.at));
+        const auto* row=pattern ? rules.DecodeGradeRow(tile) : rules.DecodeShape(tile);
+        if (!row) throw std::runtime_error("missing split road image at "+Location(c.at));
+        const auto sub=std::ranges::find(row->frames,c.at-origin,&CliffFrame::offset);
+        if (sub==row->frames.end()) throw std::runtime_error("unmatched split road cell at "+Location(c.at));
+        cell.subTile=sub->subTile;
+    }
+    if (tile<0 || rules.Surface(tile,cell.subTile).slope!=pattern)
+        throw std::runtime_error("missing transverse row at "+Location(c.at));
+    cell.tile=tile;
+    cell.elevation=std::uint8_t(base);
+    cell.slope=std::uint8_t(pattern);
+    return cell;
+}
+}
+
+// Retain all physical corner heights along the cut. A straight TMP may
+// split into graded transverse rows, using the same palette and subtiles
+// as ordinary relief. A bend with conflicting heights remains unresolved.
+void OrdinarySurface::JoinRoadGrades(const MapDomain& map,const CliffRules& rules,
+    std::span<const MapCell> before,std::span<MapCell> cells)
+{
+    std::vector<bool> excluded(cells.size(),true);
+    bool grade=false;
+    for (std::size_t i=0;i<cells.size();++i) {
+        if (before[i].tile || !cells[i].tile) continue;
+        const auto* shape=rules.DecodeShape(cells[i].tile);
+        if (!shape || !CliffRules::Material(shape->family)) continue;
+        excluded[i]=false;
+        grade|=before[i].elevation!=cells[i].elevation;
+    }
+    if (!grade) return;
+    Sheet sheet(map);
+    sheet.Collect(rules,cells,excluded);
+    std::vector<bool> pinned(4*sheet.cells.size());
+    auto sets=sheet.Bind(pinned);
+    std::vector<int> fixed(pinned.size(),-1),floor(pinned.size(),-1);
+    for (int i=0;i<int(sheet.cells.size());++i) {
+        auto& c=sheet.cells[i];
+        for (int k=0;k<4;++k) {
+            const int node=sets.Root(4*i+k);
+            c.nodes[k]=node;
+            floor[node]=std::max(floor[node],int(before[map.Index(c.at)].elevation));
+        }
+        for (int d=0;d<4;++d) {
+            const auto neighbor=c.at+Direction[d];
+            if (!map.Contains(neighbor) || sheet.At(neighbor)>=0) continue;
+            const auto& f=cells[map.Index(neighbor)];
+            if (!f.slope && !rules.IsFlatGround(f.tile,f.subTile) && !rules.BuildableRoad(f.tile,f.subTile)) continue;
+            const auto [a,b]=RampEdge(f.elevation,f.slope,d^2);
+            for (int end=0;end<2;++end) {
+                int& claim=fixed[c.nodes[Sheet::edge[d][end]]];
+                const int z=end ? b : a;
+                if (claim>=0 && claim!=z) throw std::runtime_error("conflicting retained road corners at "+Location(c.at));
+                claim=z;
+            }
+        }
+    }
+    for (std::size_t i=0;i<fixed.size();++i) if (fixed[i]<0) fixed[i]=floor[i];
+    for (const auto& c : sheet.cells) {
+        auto& road=sheet.roads.at(c.road);
+        const auto& n=c.nodes;
+        if (road.axis>=0 && rules.GradedTile(road.tile,0)!=road.tile &&
+            (fixed[n[0]]!=fixed[n[1]] || fixed[n[0]]!=fixed[n[3]])) road.split=true;
+    }
+    for (const auto& c : sheet.cells) {
+        auto& f=cells[map.Index(c.at)];
+        std::array<int,4> corners{};
+        for (int k=0;k<4;++k) corners[k]=fixed[c.nodes[k]];
+        const auto base=std::ranges::min(corners);
+        const auto slope=TreadPattern(corners,base);
+        if (slope<0 || base<0 || base>14) throw std::runtime_error("unavailable road grade at "+Location(c.at));
+        f=GradedCell(rules,c,&sheet.roads.at(c.road),f,base,slope);
+    }
 }
 
 void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rules,const TerrainDraft& fixed,
@@ -586,27 +672,12 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
         const Road* road=c.road<0 ? nullptr : &sheet.roads[c.road];
         if (!pattern && base==c.datum && !(road && road->split)) continue;
         const auto& old=cells[i];
-        auto cell=old;
-        const int tile=!road ? rules.TreadTile(pattern) :
-            (!pattern && !road->split) ? old.tile : rules.GradedTile(old.tile,pattern);
-        if (road && road->split) {
-            const auto origin=road->origin+road->Offset(road->Station(c.at));
-            const auto* row=pattern ? rules.DecodeGradeRow(tile) : rules.DecodeShape(tile);
-            if (!row) throw std::runtime_error("missing split road image at "+Location(c.at));
-            const auto sub=std::ranges::find(row->frames,c.at-origin,&CliffFrame::offset);
-            if (sub==row->frames.end()) throw std::runtime_error("unmatched split road cell at "+Location(c.at));
-            cell.subTile=sub->subTile;
-        }
-        if (tile<0 || rules.Surface(tile,cell.subTile).slope!=pattern)
-            throw std::runtime_error("missing transverse row at "+Location(c.at));
-        cell.tile=tile;
-        cell.elevation=std::uint8_t(base);
-        cell.slope=std::uint8_t(pattern);
+        const auto cell=GradedCell(rules,c,road,old,base,pattern);
         edits_.push_back({c.at,old,cell});
         if (log.is_open()) {
             const auto* kind=c.road<0 ? "ground" : CliffRules::Material(sheet.roads[c.road].shape->family)->name;
             log<<c.at.x<<'\t'<<c.at.y<<'\t'<<old.tile<<'\t'<<int(old.subTile)<<'\t'<<int(old.elevation)
-                <<'\t'<<tile<<'\t'<<int(cell.subTile)<<'\t'<<base<<'\t'<<pattern<<'\t'<<kind<<'\n';
+                <<'\t'<<cell.tile<<'\t'<<int(cell.subTile)<<'\t'<<base<<'\t'<<pattern<<'\t'<<kind<<'\n';
         }
     }
     // The immutable frame allocation and physical image were checked above.

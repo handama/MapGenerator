@@ -612,7 +612,7 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
         budget.teams.push_back(members);
         budget.largest=std::max(budget.largest,int(members.size()));
     }
-    const int visible=domain.LocalSize().width*domain.LocalSize().height*2;
+    const int visible=selection.empty() ? domain.LocalSize().width*domain.LocalSize().height*2 : int(selection.size());
     budget.bonus=std::min(2,(visible+int(salt%5001))/28000);
     const auto islands=UnownedIslands();
     const TechnologyGround ground(domain,cells,walkable,islands,hydrology,space.floorGoals,distance,false,

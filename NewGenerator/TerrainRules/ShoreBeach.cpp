@@ -123,6 +123,26 @@ void ShareBendApron(std::vector<BeachStation>& stations,std::span<const Point> n
 }
 }
 
+void ReserveNativeApron(const MapDomain& domain,const CliffShape& shape,Point origin,int datum,
+    std::span<const MapCell> cells,std::vector<bool>& reserved)
+{
+    if (!ProfileFor(shape.family).needsFlatApron) return;
+    const auto hold=[&](Point p) {
+        if (domain.Contains(p)) reserved[domain.Index(p)]=true;
+    };
+    for (const auto offset : shape.beach.minimum) hold(origin+offset);
+    for (const auto& frame : shape.frames) {
+        const auto face=origin+frame.offset;
+        if (!domain.Contains(face)) continue;
+        for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
+            const auto p=face+Point{dx,dy};
+            if (!domain.Contains(p)) continue;
+            const auto& c=cells[domain.Index(p)];
+            if (!c.tile && c.elevation==datum+frame.elevation) hold(p);
+        }
+    }
+}
+
 void ReserveNativeAprons(const MapDomain& domain,const CliffRules& rules,
     const PavingPlan& paving,std::span<const MapCell> cells,std::vector<bool>& reserved)
 {
@@ -132,21 +152,8 @@ void ReserveNativeAprons(const MapDomain& domain,const CliffRules& rules,
     // The beach paint may omit the corner between two dry shore faces.
     // The native apron still owns that same-level ground, even on maps
     // without roads where no paving reservations were requested.
-    for (const auto& piece : paving.placements) {
-        const auto& shape=rules.Shape(piece.shape);
-        if (!ProfileFor(shape.family).needsFlatApron) continue;
-        for (const auto offset : shape.beach.minimum) hold(piece.origin+offset);
-        for (const auto& frame : shape.frames) {
-            const auto face=piece.origin+frame.offset;
-            if (!domain.Contains(face)) continue;
-            for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
-                const auto p=face+Point{dx,dy};
-                if (!domain.Contains(p)) continue;
-                const auto& c=cells[domain.Index(p)];
-                if (!c.tile && c.elevation==piece.datum+frame.elevation) hold(p);
-            }
-        }
-    }
+    for (const auto& piece : paving.placements)
+        ReserveNativeApron(domain,rules.Shape(piece.shape),piece.origin,piece.datum,cells,reserved);
     for (const auto& bank : paving.beach) {
         hold(bank.inner);
         if (bank.outer && bank.width==2) hold(*bank.outer);

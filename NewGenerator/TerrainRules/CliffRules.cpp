@@ -850,6 +850,27 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         if (junctions) LoadWaterfalls(rules.waterfalls_,sets.falls,read);
         if (junctions && sets.waterCliffs.count) {
             LoadTransitions(rules.transitions_,sets,read);
+            // W24 and W25 place the reference cell at the foot of
+            // the corner. The cliff sockets coincide, while the bank
+            // leaves from the next low cell on the water side.
+            for (bool vertical : {false,true}) {
+                const int slot=vertical ? 25 : 24;
+                if (!std::filesystem::exists(tiles/TemplateName(sets.waterCliffs,slot))) continue;
+                const auto dir=[&](int d){return vertical ? 3-d : d;};
+                const Point side=vertical ? Point{1,0} : Point{0,1};
+                JunctionShape joint{dir(2),1,3,{},{
+                    {{{0,0},dir(0),1},BoundaryFamily::Cliff,0},
+                    {{{0,0},dir(3),1},BoundaryFamily::WaterCliff,0},
+                    {{side,dir(1),1},BoundaryFamily::Shore,0}},
+                    {1,1},false,std::array{0,1}};
+                for (const auto& frame : read(sets.waterCliffs,slot))
+                    joint.frames.push_back({frame.offset,sets.waterCliffs.base+slot-1,frame.subTile,
+                        frame.elevation,frame.slope,false,frame.terrain});
+                if (joint.frames.size()==3 && std::ranges::all_of(joint.frames,[&](const auto& f){
+                    return !f.elevation && !f.slope &&
+                        (f.offset==Point{} || f.offset==side || f.offset==side+side);
+                })) rules.lowTransitions_.push_back(std::move(joint));
+            }
             // The rear wall has no water-specific artwork. Its neutral
             // ports continue both families through the same catalog search.
             const auto front=std::ranges::find(cliffPorts,23,&PortGroup::first);
@@ -913,6 +934,18 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
     for (bool paved : {false,true}) {
         const auto& set=paved ? sets.bridgeHeads : sets.woodHeads;
         if (!set.count) continue;
+        // Damaged one-sided supports and the wood set's extra pier
+        // pictures may be restored from native fragments. They cannot
+        // authorize a through lane on a new deck.
+        for (int slot=7;slot<=std::min(set.count,16);++slot) {
+            if (paved && (MapGenBridgeTiles::PavedPier(slot-1) ||
+                MapGenBridgeTiles::BrokenPavedPier(slot-1,false) ||
+                MapGenBridgeTiles::BrokenPavedPier(slot-1,true))) continue;
+            if (!std::filesystem::exists(tiles/TemplateName(set,slot))) continue;
+            auto& frames=rules.supportImages_.emplace_back();
+            for (const auto& f : read(set,slot))
+                frames.push_back({f.offset,set.base+slot-1,f.subTile,f.elevation,f.slope,false,f.terrain});
+        }
         if (paved) for (bool alongX : {false,true}) {
             const int slot=MapGenBridgeTiles::PavedPierOffset(alongX)+1;
             if (slot>set.count) continue;
