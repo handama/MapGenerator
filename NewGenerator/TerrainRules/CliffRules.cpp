@@ -971,6 +971,11 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
                 loadFixture(sets.highways,native.slot+1,std::move(mouths),Point{native.centerX,native.centerY});
             }
             if (native.family!=MapGenHighways::Family::Road || native.roadCount!=2 || native.trailCount) continue;
+            // Two independently surveyed streets may end at the same
+            // corner. Expose that turn as a fixed pair of native mouths.
+            if (MapGenHighways::IsBend(native))
+                loadFixture(sets.highways,native.slot+1,{{port(native.road[0]),BoundaryFamily::Highway},
+                    {port(native.road[1]),BoundaryFamily::Highway}},Point{native.centerX,native.centerY});
             auto& group=groups.emplace_back(PortGroup{native.slot+1,native.slot+1,
                 {port(native.road[0]),port(native.road[1])}});
             if (group.ports[0].facing!=(group.ports[1].facing^2))

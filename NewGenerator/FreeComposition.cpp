@@ -42,7 +42,7 @@ struct Random : StudioRandom {
 };
 }
 void FreeComposition::Draw(const HeightField& map,std::uint32_t seed,int cliffs,int water,int wave,
-    int players,int connectivity,int islands,bool inward,bool forceInward,double dirX,double dirY,bool catchment,double homeRadius)
+    int players,int islands,bool inward,bool forceInward,double dirX,double dirY,bool catchment,double homeRadius)
 {
     const auto& group=map.symmetry;
     dimensions={map.Width(),map.Height()};
@@ -75,75 +75,64 @@ void FreeComposition::Draw(const HeightField& map,std::uint32_t seed,int cliffs,
     // Each stream owns one decision. Increasing ore or highways cannot
     // accidentally roll another mountain range.
     if (cliffs) {
-        // Higher relief makes a shared upland competitive with separate
-        // peaks. It still has to fit the plot and shoreline survey.
-        land=Random(seed,"relief-mode")()<.125*(1.+c*c) ? 8 :
+        // Choose the datum once. Density controls the subsequent cuts
+        // and tiers, never the direction of the first elevation change.
+        land=Random(seed,"relief-mode")()<.25 ? 8 :
             Random(seed,"mountains").choose({7,1,1,2,2,3,3,4,4,5,5,6,6,7});
         growth=Random(seed,"branching").choose({0,0,1,2,3,4,4});
         tiers=1+int(c>.25)+int(c>.65);
     }
-    const double span=std::max(std::abs(dirX+dirY)/map.Width(),std::abs(dirX-dirY)/map.Height());
-    const int width=int(std::lround(map.Height()*(2*map.Width()-1)*(w<=.6?w/4:.15+.875*(w-.6))*span*.5));
-    const bool channel=n==2 && players>=2 && width>=4 && width<=18 && Connectivity::Main(connectivity);
     coastMode=islands;
+    waterOrder=n;
     if (islands) wet=Islands;
     else if (forceInward) { wet=Inflow; pool={}; }
     else if (water) {
-        // All water forms bid once. The narrow domains (two matching
-        // inlets, opposed drops, complete catchments) have fewer eligible
-        // symmetries and water budgets. Give them a corresponding share
-        // when they do fit. An unavailable form consumes no probability.
+        // All seven tickets have fixed probability. Size checks only
+        // resolve a ticket into a course that its banks can support.
         const double area=map.Height()*(2*map.Width()-1)*(w<=.6?w/4:.15+.875*(w-.6));
-        const double bandRoom=area/(scale*MinimumPlateauSection);
-        const bool mirror=n==2 && group.Reflection() && players>=2 && Connectivity::Main(connectivity);
-        const double load=area/std::max(1.,scale*scale);
-        // Two headwaters have to pay for their own width up to the
-        // junction. A wide downstream fan can spend the remaining water.
-        // The lower basin can spend the excess past a crossable river.
-        // Keep two dry banks with a plot and approach for each member.
-        const bool broad=area+players*std::pow(2.*(homeRadius+ShoreClearance),2)<map.Height()*(2*map.Width()-1)
-            && scale>=45.;
-        const bool fork=mirror && area>=3.*scale*(MinimumPlateauSection-1) && width>=7 && (width<=scale/3 || broad) && scale>=45.;
-        const bool mouth=mirror && width>=12 && (width<=scale/3 || broad);
-        const bool ring=pool.innerArea>0;
-        const bool hollow=pool.limit>0 && land==8 && cliffs>25;
+        const double span=std::max(std::abs(dirX+dirY)/map.Width(),std::abs(dirX-dirY)/map.Height());
+        const int width=int(std::lround(area*span*.5));
+        const bool banks=(n==1 || n%2==0) && players>=2;
+        const bool channel=banks && width>=4 && width<=std::max(18.,scale/3.);
+        const bool broad=n==2 && group.Reflection() && scale>=45. && width>=12 &&
+            area+players*std::pow(2.*(homeRadius+ShoreClearance),2)<map.Height()*(2*map.Width()-1);
+        const bool fork=banks && width>=7 && scale>=45. && area>=3.*scale*(MinimumPlateauSection-1);
         const bool scattered=area>=n*MinimumMainPlateauArea;
-        const double onboard=std::clamp((players/double(n)-1.)/3.,0.,1.);
-        const double channelWeight=channel ? 2.+c : mouth ? 2.*w : 0.;
-        const double forkWeight=fork ? 5.+2.*onboard : 0.;
-        const double falls=inward ? 6.+2.*c : 0.;
-        const double fan=catchment ? 3.+c : 0.;
-        const double systems=channelWeight+forkWeight+falls+fan;
-        const double bays=.5+w, chains=scattered ? 1.-.5*w : 0.;
-        const double ponds=scattered ? 1.5-w : 0., sea=2.*w*w;
-        const double loop=ring ? 2. : bandRoom>=pi ? 1. : 0.;
-        const double split=bandRoom>=2 ? 1. : 0.;
-        const double arcs=scattered ? 1. : 0.;
-        // A single lake can spend a small quota shared by all sectors.
-        const bool basin=hollow || (!scattered && pool.limit);
-        const double shores=bays+chains+ponds+sea+loop+split+arcs;
-        if (Random(seed,"drainage")() < systems/(systems+shores)) {
-            constexpr Water types[]={Through,Fork,Inflow,Watershed};
-            wet=types[Random(seed,"river-family").pick({channelWeight,forkWeight,falls,fan})];
-            estuary=mouth && (wet==Through || wet==Fork) &&
-                (!channel || Random(seed,"outlet-shape")()<std::min(1.,load));
-            pool={};
-        } else {
-            constexpr Water types[]={Bay,Reaches,Lakes,Sea,Loop,Split,Arcs};
-            wet=types[Random(seed,"water").pick({bays,chains,ponds,sea,loop,split,arcs})];
-            if (wet!=Loop || !ring) {
-                if (basin) {
-                    pool.innerArea=0;
-                    wet=Lakes;
-                    // Let a small lake occupy the bottom of a large cut,
-                    // leaving a real walkable annulus between successive rims.
-                    if (tiers>1 && pool.limit-std::sqrt(area/pi)>=2*MinimumPlateauSection &&
-                        Random(seed,"raised-country")()<c) land=8;
-                }
-                else pool={};
-            }
+        const double bands=area/(scale*MinimumPlateauSection);
+        Random style(seed,"water");
+        switch (drainage) {
+        case InlandWater::Single:
+        case InlandWater::Fork:
+            if (channel || broad) {
+                wet=drainage==InlandWater::Fork && fork ? Fork : Through;
+                waterOrder=std::min(n,2);
+                estuary=broad && (!channel || Random(seed,"outlet-shape")()<area/(scale*scale));
+            } else wet=scattered ? Reaches : Lakes;
+            break;
+        case InlandWater::Parallel:
+            wet=scattered ? Reaches : Lakes;
+            if (banks && wet==Reaches && scale>=45.) waterOrder=std::min(n,2);
+            break;
+        case InlandWater::Fan:
+            wet=centralArms ? Lakes : catchment ? Watershed : Reaches;
+            if (centralArms && n>centralArms) waterOrder=centralArms;
+            break;
+        case InlandWater::Inland:
+            wet=inward ? Inflow : catchment ? Watershed : Lakes;
+            break;
+        case InlandWater::Lake:
+            wet=pool.innerArea && style()<.5 ? Loop : Lakes;
+            break;
+        default: {
+            constexpr Water types[]={Bay,Sea,Split,Arcs};
+            wet=types[style.pick({1.,.5+w,bands>=2 ? 1. : 0.,scattered ? 1. : 0.})];
+            break;
         }
-        if (wet!=Inflow && wet!=Through && wet!=Fork && wet!=Watershed) {
+        }
+        if (centralArms) wet=Lakes;
+        if (wet==Lakes && !centralArms && pool.limit && (land==8 || !scattered)) pool.innerArea=0;
+        else if (wet!=Loop) pool={};
+        if (drainage!=InlandWater::Parallel && wet!=Inflow && wet!=Through && wet!=Fork && wet!=Watershed && !centralArms) {
             hydro=Random(seed,"tributaries").choose({0,0,0,1,1,2,2,3,3,4});
             if (!land && (hydro==1 || hydro==4)) hydro=0;
         }
@@ -156,22 +145,61 @@ void FreeComposition::Draw(const HeightField& map,std::uint32_t seed,int cliffs,
         for (int j=0;j<=pieces;++j) path.push_back(point(double(j)/pieces));
         if (layer==Ridge) ridges.push_back(path);
         const bool pointOnly=path[0].x==path[1].x && path[0].y==path[1].y;
-        for (int k=0;k<(pointOnly && layer==Valley?1:n);++k) {
+        const int copies=layer==Stream || layer==Bar ? waterOrder : n;
+        for (int k=0;k<(pointOnly && layer==Valley?1:copies);++k) {
             auto& s=strokes.emplace_back(Stroke{layer,{}});
             for (int j=0;j<=(pointOnly?0:pieces);++j) {
-                const auto a=image(path[j],k);
+                const auto a=image(path[j],k*(n/copies));
                 s.path.push_back({mid+scale*a.x,mid+scale*a.y,scale*radius(double(j)/pieces)});
             }
         }
     };
 #include "StudioRidges.inl"
+    if (centralArms) {
+        // One inner arm between every other pair of neighbouring seats.
+        // The outer homes and ridges retain their own twofold orbit.
+        const bool cross=landmark=="four-arms" || landmark=="three-arms";
+        // Straddle the mirror normal so reflected arms occupy the
+        // opposite half. For a half-turn the other pair is a quarter
+        // turn from the first. Keep the head widths close to the root.
+        const double start=cross && group.Reflection() ? axis-pi/4 :
+            std::atan2(dirY,dirX)+pi/(2*centralArms);
+        const double curl=(cross ? .58 : .34)*(flow()-.5);
+        const double length=cross ? .78+.16*flow() : .54+.26*flow();
+        // Endings belong to whole orbits, not to individual copies.
+        // Project onto the actual diamond (the rectangle stretch below
+        // scales the same two coordinates). Continue past an open lip;
+        // an inland tip needs a full bank and a route around its head.
+        const int exits=cross ?
+            int(Random(seed,"arm-endings")()*(n==1 ? centralArms+1 : 3)) : 0;
+        Random stems(seed,"arm-geometry");
+        for (int j=0;j<centralArms/waterOrder;++j) {
+            // With no partners each tributary has its own catchment.
+            // Vary stations within the sector, keeping adjacent mouths apart.
+            const double bearing=start+2*pi*(j+(n==1 ? .38*(stems()-.5) : 0.))/centralArms;
+            const double turn=n==1 ? curl+.74*(stems()-.5) : curl;
+            const double extent=n==1 ? length*(.73+.4*stems()) : length;
+            const auto end=polar(bearing);
+            const auto edge=std::numbers::sqrt2/std::max(std::abs(end.x-end.y),std::abs(end.x+end.y));
+            const auto pad=(ShoreClearance+MinimumPlateauSection)/scale;
+            const double run=!cross ? extent : j<exits ? edge+pad :
+                std::min(extent,edge-pad-.09-.14*w);
+            stroke(Stream,[&](double t){
+                const double bend=cross ? .45*std::sin(pi*std::min(1.,1.8*t)) : t;
+                return polar(bearing+turn*bend)*(.02+run*t);
+            },
+                [&](double t){return (.09+.14*w)*(1.-(cross ? .02 : .4)*t)+
+                    (j<exits ? .024*t*t*t : 0.);});
+        }
+    } else {
 #include "StudioWater.inl"
+    }
 #include "StudioIslands.inl"
     // A winding axis can carry a whole drainage basin, broad relief,
     // or both. Their radii are influences for the normal area survey.
     // Complementary ridges sit between streams, not on top of them.
     Random spiral(seed,"arm-orbit");
-    if (!group.Reflection() && n>=2 && !islands && !pool.limit &&
+    if (landmark=="none" && wet!=Reaches && !centralArms && !group.Reflection() && n>=2 && !islands && !pool.limit &&
         (wet==Dry || wet==Reaches || wet==Lakes || wet==Arcs || wet==Bay || wet==Sea) &&
         (water || cliffs) && spiral()<1./3) {
         armPitch=(spiral()<.5 ? -1. : 1.)*(1.2+.65*spiral());
@@ -244,9 +272,57 @@ void FreeComposition::Draw(const HeightField& map,std::uint32_t seed,int cliffs,
             stroke(Bar,[&](double){return at.a;},[&](double){return std::clamp(.59*at.river,.045,.125);});
         } else setback=.06+.12*relation();
     }
+    // A sector with several homes can share a feature or carry another
+    // complete orbit. Keep the original strokes first, so dependent hydro
+    // operations and their anchors remain a single construction. Dedicated
+    // river courses, islands and spiral arms already have their own layout.
+    if (group.Enabled() && !islands && !armPitch && players>=2*n) {
+        const bool ordinary=wet==Bay || wet==Sea || wet==Reaches || wet==Lakes || wet==Arcs;
+        if (land && Random(seed,"relief-orbits")()<.4) reliefCopies=2;
+        if (ordinary && wet!=Reaches && !centralArms && !pool.limit && Random(seed,"water-orbits")()<.4) waterCopies=2;
+        // Extend the entire primary orbit. Perpendicular mirrors give four
+        // images. A rotation plus reflection gives a dihedral orbit, while
+        // a half-sector turn gives twice the rotational order.
+        const auto secondary=[&](std::string_view label) {
+            MapSymmetry op{T::Rotate,2*n,group.sum,group.center};
+            switch (group.transform) {
+            case T::MirrorXY: op.transform=T::MirrorSum; break;
+            case T::MirrorSum: op.transform=T::MirrorXY; break;
+            case T::MirrorX: op.transform=T::MirrorY; break;
+            case T::MirrorY: op.transform=T::MirrorX; break;
+            default: {
+                Random choose(seed,label);
+                if (choose()<.5) {
+                    constexpr std::array axes{T::MirrorXY,T::MirrorSum,T::MirrorX,T::MirrorY};
+                    op.transform=axes[int(choose()*(map.Width()==map.Height() ? 4 : 2))];
+                }
+                break;
+            }
+            }
+            if (op.Reflection()) op.order=2;
+            return op;
+        };
+        const auto mountain=secondary("relief-transform"),waterImage=secondary("water-transform");
+        if (reliefCopies==2) reliefRepeat=mountain.Name();
+        if (waterCopies==2) waterRepeat=waterImage.Name();
+        const auto original=strokes.size();
+        for (std::size_t i=0;i<original;++i) {
+            const auto layer=strokes[i].layer;
+            const bool river=layer==Stream || layer==Bar;
+            if ((river ? waterCopies : reliefCopies)==1) continue;
+            const auto& op=river ? waterImage : mountain;
+            auto copy=strokes[i];
+            for (auto& knot:copy.path) {
+                const auto [x,y]=op.Project(knot.x,knot.y);
+                knot.x=x;
+                knot.y=y;
+            }
+            strokes.push_back(std::move(copy));
+        }
+    }
     // Stretch the finished orbit only when the symmetry commutes with
     // the screen axes. Preserve circular angles for higher-order turns.
-    if (n==2 && map.Width()!=map.Height()) {
+    if (n<=2 && map.Width()!=map.Height()) {
         const double shortSide=std::min(map.Width(),map.Height());
         for (auto& line:strokes) for (auto& knot:line.path) {
             const double u=(knot.x-knot.y)*map.Width()/shortSide;
@@ -288,7 +364,8 @@ void FreeComposition::PlanPassages(const HeightField& map,const StartPlan& settl
 {
     // A closed receiving basin has two real shorelines to cross.
     // Cutting diameters out of the water here destroys its topology.
-    if (pool.limit) return;
+    if (pool.limit || centralArms ||
+        (wet==Reaches && waterOrder<=2 && scale>=45. && !armPitch)) return;
     const auto& group=map.symmetry;
     const double mid=group.sum*.5;
     const auto add=[&](V at,V dir,double width,bool arterial) {
@@ -378,8 +455,44 @@ void FreeComposition::PlanPassages(const HeightField& map,const StartPlan& settl
             return total;
         };
         V dir=cost({1,0})<cost({0,1}) ? V{1,0} : V{0,1};
+        if (landmark=="parallel") {
+            // Translate an entire dogleg along its bisector. The middle
+            // turn maps onto itself and the outer two exchange ends.
+            const int pitch=std::max(34,int(std::round(scale*.26)));
+            const int shift=int(std::round(scale*.18));
+            // Turn toward the side that leaves the most room around
+            // the nearest starting foundation, including the middle leg.
+            const auto clearance=[&](int sign) {
+                double gap=scale;
+                for (auto seat:settlement.slots) for (int offset:{-pitch,0,pitch}) {
+                    const double x=(dir.x ? seat.target.x : seat.target.y)+.5-mid-sign*offset;
+                    const double y=(dir.x ? seat.target.y : seat.target.x)+.5-mid-offset;
+                    gap=std::min({gap,std::hypot(std::max(x,0.),y-sign*shift),
+                        std::hypot(std::min(x,0.),y+sign*shift),
+                        std::hypot(x,std::max(0.,std::abs(y)-shift))});
+                }
+                return gap;
+            };
+            const int sign=clearance(-1)>clearance(1) ? -1 : 1;
+            const auto leg=[&](V a,V b) {
+                const V d=b-a;
+                const double length=std::hypot(d.x,d.y);
+                passages.push_back({(a.x+b.x)*.5,(a.y+b.y)*.5,d.x/length,d.y/length,
+                    ShoreClearance+CliffPortApproach,true,length*.5});
+            };
+            for (int offset:{-pitch,0,pitch}) {
+                const int lane=int(mid)+offset;
+                const int turn=int(mid)+sign*offset,first=lane+sign*shift,last=lane-sign*shift;
+                const auto at=[&](int s,int l){ return dir.x ? V{double(s),double(l)} : V{double(l),double(s)}; };
+                const auto a=at(map.AxisRange(first).first,first);
+                const auto b=at(turn,first),c=at(turn,last);
+                const auto d=at(map.AxisRange(last).second,last);
+                leg(a,b); leg(b,c); leg(c,d);
+            }
+            return;
+        }
         const auto style=roads;
-        const bool pair=group.order==2 && HighwayCapacity(map,highways)>1 && style=="parallel";
+        const bool pair=group.order<=2 && HighwayCapacity(map,highways)>1 && style=="parallel";
         const double offset=pair ? scale/4 : 0.;
         const double width=ShoreClearance+CliffPortApproach;
         for (int side : {-1,1}) {
@@ -570,13 +683,29 @@ static void SurveyLowerCrossings(FreeComposition& art,const HeightField& map,con
 void FreeComposition::PlanRiverCrossings(const HeightField& map,const WaterPlan& water,int highways)
 {
     const auto& action=map.symmetry;
+    // The complete wetted system owns a single valley, including joined
+    // arms. A drop has already given the upstream reach its own shelf.
+    if (valley.channel && water.drops.empty() && !water.regions.empty()) {
+        const auto floor=water.SurveyExtent(map,WaterPlan::Apron::Valley);
+        const auto cuts=OutlineRegionSpans(floor,true);
+        auto high=CombineRegionRims(MapRims(map),cuts,RimOperation::Subtract);
+        // Thin strips can stay low. Every occupied shoulder has to be
+        // large enough for a bank and must actually contain its seat.
+        std::erase_if(high,[&](const Contour& rim) {
+            return !RoomCentre(MapInterior(map,{rim}),action.center,MinimumPlateauSection);
+        });
+        if (!high.empty() && std::ranges::all_of(water.settlement.slots,[&](const auto& slot){
+                return Covers(high,slot.target);
+            })) valley.cuts=CombineRegionRims(MapRims(map),high,RimOperation::Subtract);
+    }
     if (valley.divided && HighwayCapacity(map,highways)>=2)
         SurveyLowerCrossings(*this,map,water);
+    const bool independent=!action.Enabled();
     if (!valley.cuts.empty() || !passages.empty() || !water.primary.empty() || pool.limit ||
-        !Connectivity::Main(water.settlement.connectivity)) return;
+        (!Connectivity::Main(water.settlement.connectivity) && !independent)) return;
     // A valley owns its banks even with no traffic. The crossing
     // survey may later put a street across them at the upper level.
-    if (action.order==2 && (wet==Through || wet==Fork) && (tiers>=3 || (tiers>=2 && land==8)) &&
+    if (action.order==2 && (wet==Through || (wet==Fork && action.Reflection())) && land==8 &&
         water.drops.empty() && water.regions.size()==1) {
         const auto& body=water.regions.front();
         const std::size_t side=wet==Fork ? 1 : 0;
@@ -592,10 +721,19 @@ void FreeComposition::PlanRiverCrossings(const HeightField& map,const WaterPlan&
     // allocating the dry shoulders to cliffs. The intersection must be
     // on the same bank for both streets, clear of both bridgeheads.
     using Transform=MapSymmetry::Transform;
-    if ((action.transform==Transform::MirrorXY || action.transform==Transform::MirrorSum) &&
-        HighwayCapacity(map,highways)>=2 && water.drops.empty() && water.regions.size()==1) {
-        const auto& body=water.regions.front();
-        const auto wetRows=MapInterior(map,body.rims);
+    const bool axial=action.transform==Transform::MirrorXY || action.transform==Transform::MirrorSum;
+    if ((independent || (axial && water.regions.size()==1)) &&
+        HighwayCapacity(map,highways)>=2 && water.drops.empty() && !water.regions.empty()) {
+        // All through channels at the same level participate. A small
+        // lake alongside the river must not discard a viable bridge site.
+        const auto level=water.regions.front().level;
+        std::vector<RegionSpan> rows;
+        for (const auto& r:water.regions) {
+            if (r.level!=level) return;
+            auto part=MapInterior(map,r.rims);
+            rows.insert(rows.end(),part.begin(),part.end());
+        }
+        const auto wetRows=UnionRegionSpans(std::move(rows));
         const auto cell=[](int axis,int lane,int t){return axis ? Point{t,lane} : Point{lane,t};};
         struct Section { int lane,length; BridgeSpan span; };
         std::array<std::vector<Section>,2> cuts;
@@ -607,12 +745,12 @@ void FreeComposition::PlanRiverCrossings(const HeightField& map,const WaterPlan&
                 a=std::min(a,t); b=t; ++count;
             }
             if (!count || b-a+1!=count || a-lo<arm || hi-b<arm) continue;
-            const BridgeSpan span{cell(axis,lane,a-1),cell(axis,lane,b+1),body.level};
+            const BridgeSpan span{cell(axis,lane,a-1),cell(axis,lane,b+1),level};
             if (!span.ValidExtent() || !water.AllowsLink(map,span.first,span.last)) continue;
             bool fits=true;
             for (int t=a-1;t<=b+1 && fits;++t) {
                 const auto p=cell(axis,lane,t);
-                if (!map.InsideLocalSize(p,body.level)) fits=false;
+                if (!map.InsideLocalSize(p,level)) fits=false;
                 for (int d:{-half,half})
                     if (Covers(wetRows,cell(axis,lane+d,t))!=(a<=t && t<=b)) fits=false;
                 for (const auto& slot:water.settlement.slots) {
@@ -630,11 +768,11 @@ void FreeComposition::PlanRiverCrossings(const HeightField& map,const WaterPlan&
             const Point p{a.lane,b.lane};
             const auto image=action.Map(p);
             const int shift=std::abs(image.x-p.x);
-            if (shift>clear || !map.InsideLocalSize(p,body.level) || Covers(wetRows,p)) continue;
+            if (shift>clear || !map.InsideLocalSize(p,level) || Covers(wetRows,p)) continue;
             const int u=p.y<a.span.first.y ? a.span.first.y-p.y : a.span.last.y-p.y;
             const int v=p.x<b.span.first.x ? b.span.first.x-p.x : b.span.last.x-p.x;
             if (std::min(std::abs(u),std::abs(v))<arm ||
-                (u*v>0)!=(action.transform==Transform::MirrorXY)) continue;
+                (axial && (u*v>0)!=(action.transform==Transform::MirrorXY))) continue;
             const auto rank=std::tuple{-std::min(a.length,b.length),shift,
                 std::abs(std::abs(u)-std::abs(v)),a.span.Length()+b.span.Length()};
             if (!best || rank<*best) { best=rank; joint=p; }
@@ -776,7 +914,10 @@ std::vector<std::pair<Point,Point>> FreeComposition::HighwayChords(const MapDoma
         const auto [first,last]=map.AxisRange(lane);
         const auto at=[&](int station){return alongX ? Point{station,lane} : Point{lane,station};};
         const auto mid=alongX ? p.x : p.y;
-        if (p.reach) chords.emplace_back(at(int(mid-p.reach)),at(int(mid+p.reach)));
+        if (p.reach && landmark=="parallel") {
+            const double span=p.reach*(alongX ? p.dx : p.dy);
+            chords.emplace_back(at(int(std::lround(mid-span))),at(int(std::lround(mid+span))));
+        } else if (p.reach) chords.emplace_back(at(int(mid-p.reach)),at(int(mid+p.reach)));
         else chords.emplace_back(at(first),at(last));
     }
     return chords;
@@ -844,10 +985,11 @@ void FreeComposition::Save(const std::filesystem::path& dir) const
         <<p.width<<'\t'<<(p.arterial ? "highway" : "bank")<<'\t'<<p.reach<<'\n';
     std::ofstream log(dir/"composition.tsv");
     log.precision(16);
-    log<<"land\tgrowth\twater\thydro\ttiers\thighways\tresources\tscale\twidth\theight\tcoast\tinner-area\tsides\tpool-limit\tupper-banks\tshore-contact\testuary\tarm-pitch\tnarrow-divide\tstream-stride\tframe-order\n"
+    log<<"land\tgrowth\twater\thydro\ttiers\thighways\tresources\tscale\twidth\theight\tcoast\tinner-area\tsides\tpool-limit\tupper-banks\tshore-contact\testuary\tarm-pitch\tnarrow-divide\tstream-stride\tframe-order\trelief-copies\twater-copies\trelief-repeat\twater-repeat\tpaired-centre\ttopology\twater-order\n"
         <<lands[land]<<'\t'<<growths[growth]<<'\t'<<waters[wet]<<'\t'<<operations[hydro]<<'\t'
         <<tiers<<'\t'<<roads<<'\t'<<resources<<'\t'<<scale<<'\t'<<dimensions.x<<'\t'<<dimensions.y<<'\t'<<coastMode
-        <<'\t'<<pool.innerArea<<'\t'<<pool.sides<<'\t'<<pool.limit<<'\t'<<upperBanks<<'\t'<<shoreContact<<'\t'<<estuary<<'\t'<<armPitch<<'\t'<<narrowDivide<<'\t'<<streamStride<<'\t'<<frameOrder<<'\n';
+        <<'\t'<<pool.innerArea<<'\t'<<pool.sides<<'\t'<<pool.limit<<'\t'<<upperBanks<<'\t'<<shoreContact<<'\t'<<estuary<<'\t'<<armPitch<<'\t'<<narrowDivide<<'\t'<<streamStride<<'\t'<<frameOrder
+        <<'\t'<<reliefCopies<<'\t'<<waterCopies<<'\t'<<reliefRepeat<<'\t'<<waterRepeat<<'\t'<<pool.paired<<'\t'<<WaterName(drainage)<<'\t'<<waterOrder<<'\n';
     std::ofstream rows(dir/"composition-strokes.tsv");
     rows.precision(16);
     rows<<"stroke\tlayer\tx\ty\tradius\towner\n";

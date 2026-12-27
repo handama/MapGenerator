@@ -172,6 +172,27 @@ struct Survey {
         const auto [lo,hi]=map.AxisRange(c.lane);
         const auto side=Direction[c.axis^1];
         const auto& held=map.fixtures.Established();
+        // A through road may bridge the whole low interval, even when
+        // both abutments are outside every start. Test the deck width
+        // over that interval before comparing the candidate corridors.
+        // Level pavement on an unbroken shelf remains buildable.
+        std::vector<int> overHome;
+        for (const auto& seat:terrain.water.settlement.slots) {
+            const int along=Station(c.axis,seat.target);
+            const int across=Lane(c.axis,seat.target);
+            // The bridge head has an outer wing beyond the paved lanes.
+            const int d=std::max(0,std::abs(across-c.lane)-half-1);
+            const int rest=StartPlot::DiskSquared(terrain.water.startArea)-d*d;
+            if (rest<0 || along<lo || along>hi) continue;
+            const int radius=int(std::sqrt(rest))+CliffPortApproach;
+            const auto level=At(c.At(along)).level;
+            int left=along,right=along;
+            while (left>lo && At(c.At(left)).level<=level) --left;
+            while (right<hi && At(c.At(right)).level<=level) ++right;
+            if (At(c.At(left)).level<=level || At(c.At(right)).level<=level) continue;
+            for (int t=std::max(left,along-radius);t<=std::min(right,along+radius);++t)
+                overHome.push_back(t);
+        }
         // An unbound fall still needs both arms of its surveyed lip.
         // Interfering with either one couples the highway to a move of
         // the whole junction, even when its centre line stays dry.
@@ -187,7 +208,7 @@ struct Survey {
             const auto face=At(p);
             const auto prior=i==lo ? face : At(c.At(i-1));
             const bool crossing=face!=prior;
-            Support state=Direct;
+            Support state=std::ranges::find(overHome,i)!=overHome.end() ? Occupied : Direct;
             if (crossing && !face.waterOwner && !prior.waterOwner && face.level!=prior.level && !held.body.empty()) {
                 const bool down=prior.level>face.level;
                 const int forward=c.axis ? 1 : 2;
@@ -689,13 +710,24 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
     const auto& terrain=survey.terrain;
     const auto& map=survey.map;
     const auto& action=map.symmetry;
-    if (!action.Enabled() || !action.Exact() || !capacity || terrain.water.independentCoasts ||
-        !terrain.water.primary.empty() || !Connectivity::Main(terrain.water.settlement.connectivity))
+    if (!capacity || terrain.water.independentCoasts || !terrain.water.primary.empty())
         return {};
     const auto rims=terrain.Boundaries();
-    if (rims.empty()) return {};
-    const auto peers=action.RimPeers(rims);
-    const auto fronts=action.Fronts(rims);
+    if (rims.empty() && chords.size()<6) return {};
+    const bool axes=action.Exact() && Connectivity::Main(terrain.water.settlement.connectivity);
+    const auto banks=std::ranges::count_if(rims,[](const auto& r){return r.waterRegion && !r.closed;});
+    const int order=action.riverOrder ? action.riverOrder :
+        (banks==2 && action.order%2==0 ? 2 : action.order);
+    const int bankStep=action.order/order;
+    const bool independent=!action.Enabled();
+    const bool rivers=independent ? !terrain.water.regions.empty() : banks && (order==2 || order==4);
+    if (!axes && !rivers) return {};
+    const auto peers=independent ? std::vector<std::size_t>{} : action.RimPeers(rims);
+    const auto fronts=independent ? std::vector<int>{} : action.Fronts(rims);
+    const auto usable=[&](std::size_t rim) {
+        return independent || (peers[rim]<rims.size() &&
+            (fronts[rim]<0 || action.fronts[fronts[rim]].terminalOf<0));
+    };
     const auto& profile=CliffRules::Highway();
     const int margin=survey.rules.PathRamp(profile.family,0).LandingDistance()+CliffPortApproach;
     const auto& held=map.fixtures.Established();
@@ -705,9 +737,8 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
         int edge=0;
         for (const auto& e : rims[i].Edges()) walls.emplace(std::minmax(e.high,e.Low()),Wall{i,edge++});
     }
-    const auto trace=[&](FoldedHighway& road,std::vector<BridgeSpan>& spans,std::vector<RampPlacement>& ramps,
-        bool commonAxis,int& shortest) {
-        const auto& c=road.first;
+    const auto traceLeg=[&](FoldedHighway& road,const Corridor& c,int offset,std::vector<BridgeSpan>& spans,std::vector<RampPlacement>& ramps,
+        bool commonAxis,int& shortest,bool river) {
         if (survey.Strip(c,c.begin,c.end)>=Survey::Coupled) return false;
         if (survey.At(c.At(c.begin)).waterOwner || survey.At(c.At(c.end)).waterOwner) return false;
         int last=c.begin;
@@ -719,8 +750,7 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
             const auto wall=walls.find(std::minmax(a,b));
             if (wall==walls.end() || survey.NearHome(a) || survey.NearHome(b)) return false;
             const auto [rim,edge]=wall->second;
-            const int front=fronts[rim];
-            if (peers[rim]>=rims.size() || (front>=0 && action.fronts[front].terminalOf>=0)) return false;
+            if (!usable(rim)) return false;
             // Read the complete lower interval before assigning a grade
             // to the first cliff. A river with dry shoulders has four
             // surface changes but only two contacts with the upper road.
@@ -741,8 +771,7 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                     const auto opposite=walls.find(std::minmax(toe,land));
                     if (opposite==walls.end() || survey.NearHome(toe) || survey.NearHome(land)) return false;
                     const auto [second,endEdge]=opposite->second;
-                    if (peers[second]>=rims.size() ||
-                        (fronts[second]>=0 && action.fronts[fronts[second]].terminalOf>=0)) return false;
+                    if (!usable(second)) return false;
                     BridgeSpan span{a,land,prev.level,true,true};
                     span.SetHead(0,next.waterOwner!=0);
                     span.SetHead(span.Length(),survey.At(toe).waterOwner!=0);
@@ -750,8 +779,8 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                     for (int t=s;t<far;++t) if (survey.NearHome(c.At(t))) return false;
                     const auto space=span.Space(survey.rules,map,[&](Point p){return survey.At(p);});
                     if (held.PlacementConflict(map,space) || !survey.KeepsBankSupport(space)) return false;
-                    road.cuts.push_back({a,b,s-1-c.begin,prev.level,next.level,rim,edge});
-                    road.cuts.push_back({toe,land,far-1-c.begin,next.level,prev.level,second,endEdge});
+                    road.cuts.push_back({a,b,offset+s-1-c.begin,prev.level,next.level,rim,edge});
+                    road.cuts.push_back({toe,land,offset+far-1-c.begin,next.level,prev.level,second,endEdge});
                     road.decks.insert(a);
                     if (!water) shortest=std::min(shortest,span.Length());
                     spans.push_back(span);
@@ -773,15 +802,19 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                     if (!span.ValidExtent() || !terrain.water.AllowsLink(map,span.first,span.last)) return false;
                     for (int i=0;i<=span.Length();++i) {
                         const auto expected=survey.At(span.At(i));
-                        for (int d : {-survey.half,survey.half})
-                            if (survey.At(span.At(i,d))!=expected) return false;
+                        for (int d : {-survey.half,survey.half}) {
+                            const auto side=survey.At(span.At(i,d));
+                            if (side!=expected && (!river || side.level!=expected.level ||
+                                (side.waterOwner && expected.waterOwner) ||
+                                std::min(i,span.Length()-i)>CliffPortApproach)) return false;
+                        }
                     }
                     if (held.PlacementConflict(map,span.Space(survey.rules,map,[&](Point p){return survey.At(p);})))
                         return false;
                     spans.push_back(span);
                 }
             }
-            road.cuts.push_back({a,b,s-1-c.begin,prev.level,next.level,rim,edge});
+            road.cuts.push_back({a,b,offset+s-1-c.begin,prev.level,next.level,rim,edge});
             last=s;
         }
         return (commonAxis || !road.cuts.empty()) && c.end-last>=margin;
@@ -790,7 +823,28 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
     RoadCourse choice;
     using Rank=std::tuple<int,int,int,std::uint32_t>;
     std::optional<Rank> best;
-    const auto evaluate=[&](RoadCourse roads,std::uint32_t tie,bool commonAxis=false) {
+    const auto useful=[&](const std::vector<BridgeSpan>& spans,const std::vector<RampPlacement>& ramps) {
+        // Include the planned crossings in the bypass distance. One
+        // short deck must not cancel the value of another on the network.
+        std::optional<LocalWalkGraph> graded;
+        if (!spans.empty() && !ramps.empty()) graded.emplace(map,terrain.wet,ramps);
+        for (const auto& span : spans) {
+            auto walking=graded ? *graded : survey.walking;
+            for (const auto& other : spans) if (&span!=&other) other.Attach(walking);
+            const auto [before,after]=span.Measure(walking);
+            if (!BridgeBenefit(before,after)) return false;
+        }
+        return true;
+    };
+    struct Crossing {
+        FoldedHighway road;
+        std::vector<BridgeSpan> spans;
+        std::vector<RampPlacement> ramps;
+        int water,cost;
+        std::uint32_t tie;
+    };
+    std::vector<Crossing> crossings;
+    const auto evaluate=[&](RoadCourse roads,std::uint32_t tie,bool commonAxis=false,bool river=false) {
         bool fits=true;
         int cost=0;
         std::vector<BridgeSpan> spans;
@@ -807,63 +861,277 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                     if (std::abs(a.lane-b.lane)<=ParallelClearance+profile.lanes) fits=false;
                 } else if (!survey.LevelGround(a.At(b.lane),margin)) fits=false;
             }
-            if (!fits || !trace(road,spans,ramps,commonAxis,shortest) || road.cuts.size()!=roads.front().cuts.size() ||
-                road.decks.size()!=roads.front().decks.size()) {
-                fits=false;
-                break;
+            if (!fits || !traceLeg(road,a,0,spans,ramps,commonAxis,shortest,river)) return;
+            int risk=survey.Conflict(a,a.begin,a.end);
+            if (road.turn>=0) {
+                const auto& c=road.last;
+                const int offset=a.end-a.begin+std::abs(c.lane-a.lane);
+                if (!traceLeg(road,c,offset,spans,ramps,commonAxis,shortest,river)) return;
+                risk+=survey.Conflict(c,c.begin,c.end);
             }
-            const int risk=survey.Conflict(a,a.begin,a.end);
-            if (risk>=10000) { fits=false; break; }
+            if (risk>=10000) return;
             cost+=risk+int(road.cuts.size())*profile.lanes;
         }
-        if (!fits) return;
-        const auto count=roads.front().cuts.size();
-        if (!count && roads.size()>1) return;
-        std::vector<PassagePort> ports;
-        for (auto& road : roads) for (std::size_t j=0;j<count;++j) {
-            const auto k=road.reversed ? count-1-j : j;
-            const auto& a=road.cuts[j];
-            const auto& b=roads[*road.partner].cuts[k];
-            const auto before=road.reversed ? b.after : b.before;
-            const auto after=road.reversed ? b.before : b.after;
-            const auto start=road.reversed && k ? k-1 : k;
-            if (road.decks.contains(a.before)!=((!road.reversed || k>0) &&
-                roads[*road.partner].decks.contains(roads[*road.partner].cuts[start].before))) fits=false;
-            if (peers[a.rim]!=b.rim || survey.At(before).level!=a.from || survey.At(after).level!=a.to ||
-                bool(survey.At(a.before).waterOwner)!=bool(survey.At(before).waterOwner) ||
-                bool(survey.At(a.after).waterOwner)!=bool(survey.At(after).waterOwner)) fits=false;
-            ports.push_back({a.rim,a.edge,*road.partner*count+k});
-            const auto error=action.Map(a.before)-before;
-            cost+=std::abs(error.x)+std::abs(error.y);
-        }
-        if (!fits || !PassageOrder::Contacts(action,rims,ports)) return;
-        for (std::size_t i=0;i<ports.size();++i) {
-            if (rims[ports[i].contour].waterRegion) continue;
-            int period=0;
-            for (auto j=i;;) {
-                j=ports[j].next;
-                ++period;
-                if (j==i || period>action.order) break;
+        if (independent && river) {
+            int wet=0;
+            for (const auto& span:spans) for (int i=1;i<span.Length();++i) {
+                if (!survey.At(span.At(i)).waterOwner) continue;
+                ++wet;
+                break;
             }
-            if (period!=action.AccessOrder(fronts[ports[i].contour])) fits=false;
+            if (wet) crossings.push_back({std::move(roads.front()),std::move(spans),std::move(ramps),wet,cost,tie});
+            return;
         }
-        if (!fits) return;
-        const Rank rank{-int(roads.size()),shortest,cost,tie};
+        if (!independent) {
+            // A folded family can have a level outer pair and a graded
+            // centre. Only partner routes must agree on their contacts.
+            std::vector<std::size_t> base;
+            std::size_t total=0;
+            for (const auto& road:roads) {
+                const auto& mate=roads[*road.partner];
+                if (road.cuts.size()!=mate.cuts.size() || road.decks.size()!=mate.decks.size()) return;
+                base.push_back(total);
+                total+=road.cuts.size();
+            }
+            if (!total && roads.size()>1 && roads.front().turn<0) return;
+            std::vector<PassagePort> ports;
+            for (auto& road : roads) for (std::size_t j=0;j<road.cuts.size();++j) {
+                const auto count=road.cuts.size();
+                const auto k=road.reversed ? count-1-j : j;
+                const auto& a=road.cuts[j];
+                const auto& b=roads[*road.partner].cuts[k];
+                const auto before=road.reversed ? b.after : b.before;
+                const auto after=road.reversed ? b.before : b.after;
+                const auto start=road.reversed && k ? k-1 : k;
+                if (road.decks.contains(a.before)!=((!road.reversed || k>0) &&
+                    roads[*road.partner].decks.contains(roads[*road.partner].cuts[start].before))) fits=false;
+                if (peers[a.rim]!=b.rim || survey.At(before).level!=a.from || survey.At(after).level!=a.to ||
+                    bool(survey.At(a.before).waterOwner)!=bool(survey.At(before).waterOwner) ||
+                    bool(survey.At(a.after).waterOwner)!=bool(survey.At(after).waterOwner)) fits=false;
+                ports.push_back({a.rim,a.edge,base[*road.partner]+k});
+                const auto error=action.Map(a.before,river ? bankStep : 1)-before;
+                cost+=std::abs(error.x)+std::abs(error.y);
+            }
+            if (!fits || !PassageOrder::Contacts(action,rims,ports)) return;
+            for (std::size_t i=0;i<ports.size();++i) {
+                if (rims[ports[i].contour].waterRegion) continue;
+                int period=0;
+                for (auto j=i;;) {
+                    j=ports[j].next;
+                    ++period;
+                    if (j==i || period>action.order) break;
+                }
+                if (period!=action.AccessOrder(fronts[ports[i].contour])) fits=false;
+            }
+            if (!fits) return;
+        }
+        if (river) {
+            if (spans.empty() || (!ramps.empty() && bankStep!=1)) return;
+            for (const auto& road:roads) cost-=(road.first.end-road.first.begin)/profile.lanes;
+        }
+        const Rank rank{river ? -int(spans.size()) : -int(roads.size()),shortest,cost,tie};
         if (best && rank>=*best) return;
-        // A shorter bypass provided by another member also counts. Do
-        // not declare a single bridge if any member loses its benefit.
-        std::optional<LocalWalkGraph> graded;
-        if (!spans.empty() && !ramps.empty()) graded.emplace(map,terrain.wet,ramps);
-        for (const auto& span : spans) {
-            auto walking=graded ? *graded : survey.walking;
-            for (const auto& other : spans) if (&span!=&other) other.Attach(walking);
-            const auto [before,after]=span.Measure(walking);
-            if (!BridgeBenefit(before,after)) { fits=false; break; }
-        }
-        if (!fits) return;
+        if (!useful(spans,ramps)) return;
         best=rank;
         choice=std::move(roads);
     };
+    // Start at a river interval and grow the approaches on its two
+    // shelves. An unrelated obstruction further inland need not block
+    // the crossing. Pair the whole street under the bank action.
+    if (rivers) {
+        const int run=std::max(margin*2,std::min(map.Width(),map.Height())/4);
+        for (int axis : {0,1}) for (int lane=1;lane<extent-1;++lane) {
+            const auto [lo,hi]=map.AxisRange(lane);
+            Corridor c{axis,lane,lo,hi};
+            const auto at=[&](int t){return survey.At(c.At(t));};
+            if (independent && hi-lo>=run && survey.Central(lane))
+                evaluate({{c,c,-1}},CoordinateHash(axis,lane,seed),false,true);
+            c.interior=true;
+            for (int t=lo+1;t<hi;) {
+                if (!at(t).waterOwner || at(t-1).waterOwner) { ++t; continue; }
+                const int first=t;
+                while (t<=hi && at(t).waterOwner) ++t;
+                if (t>hi || at(t)!=at(first-1)) continue;
+                const auto shelf=at(t);
+                const auto clear=[&](int x){
+                    return at(x)==shelf && survey.LevelGround(c.At(x),survey.half);
+                };
+                // Only the abutments need a common shelf. Where a
+                // rotated street crosses this one, derive the necessary
+                // extent from the actual junctions. traceLeg can then
+                // reserve grades or elevated spans between junctions.
+                int left=first-margin,right=t+margin;
+                if (left<=lo || right>=hi) continue;
+                const auto transverse=Leg(action.Map(c.At(lo),bankStep),action.Map(c.At(hi),bankStep));
+                if (transverse.axis!=axis) {
+                    for (int i=1;i<order;i+=2) {
+                        const int crossing=Station(axis,action.Map(c.At(lo),i*bankStep));
+                        left=std::min(left,crossing-margin);
+                        right=std::max(right,crossing+margin);
+                    }
+                    if (left<=lo || right>=hi) continue;
+                } else {
+                    if (!clear(left) || !clear(right)) continue;
+                    while (left>lo && clear(left-1)) --left;
+                    while (right<hi && clear(right+1)) ++right;
+                    while (left<=first-margin && !survey.LevelGround(c.At(left),CliffPortApproach)) ++left;
+                    while (right>=t+margin && !survey.LevelGround(c.At(right),CliffPortApproach)) --right;
+                }
+                if (left>first-margin || right<t+margin || right-left<run) continue;
+                c.begin=left;
+                c.end=right;
+                if (independent) {
+                    evaluate({{c,c,-1}},CoordinateHash(first,lane,seed),false,true);
+                    continue;
+                }
+                RoadCourse roads;
+                auto leg=c;
+                for (int i=0;i<order;++i) {
+                    const auto p=action.Map(leg.At(leg.begin),bankStep),q=action.Map(leg.At(leg.end),bankStep);
+                    if (p.x!=q.x && p.y!=q.y) break;
+                    roads.push_back({leg,leg,-1});
+                    leg=Leg(p,q);
+                    leg.interior=true;
+                    roads.back().reversed=Station(leg.axis,q-p)<0;
+                    if (leg.axis==axis && leg.lane==lane) {
+                        roads.back().partner=0;
+                        roads.front().first.begin=std::max(left,leg.begin);
+                        roads.front().first.end=std::min(right,leg.end);
+                        roads.front().last=roads.front().first;
+                        break;
+                    }
+                    roads.back().partner=roads.size();
+                }
+                if (roads.empty() || roads.back().partner!=std::size_t{} ||
+                    (int(roads.size())>capacity && int(roads.size())*(right-left)>capacity*(extent-2)) ||
+                    roads.front().first.end-roads.front().first.begin<run) continue;
+                // A parallel pair needs a common transverse street.
+                // The transverse can itself carry a bridge.
+                const auto a=roads.front().first;
+                if (roads.size()==2 && roads.back().first.axis==axis) {
+                    const auto b=roads.back().first;
+                    if (capacity<3 || a.lane>=b.lane || action.sum%2) continue;
+                    const int mid=action.sum/2;
+                    Corridor link{1-axis,mid,a.lane-margin,b.lane+margin};
+                    link.interior=true;
+                    if (link.begin<1 || link.end>=extent || !map.Contains(link.At(link.begin)) ||
+                        !map.Contains(link.At(link.end))) continue;
+                    roads.push_back({link,link,-1});
+                    roads.back().partner=2;
+                    roads.back().reversed=Station(link.axis,action.Map(link.At(link.end),bankStep)-
+                        action.Map(link.At(link.begin),bankStep))<0;
+                }
+                bool joined=true;
+                for (const auto& r:roads) {
+                    const auto u=r.first;
+                    if (!map.Contains(u.At(u.begin)) || !map.Contains(u.At(u.end))) joined=false;
+                    for (const auto& other:roads) {
+                        const auto v=other.first;
+                        if (u.axis!=v.axis && (v.lane<u.begin+margin || v.lane>u.end-margin)) joined=false;
+                    }
+                }
+                if (joined) evaluate(std::move(roads),CoordinateHash(axis,lane,seed),true,true);
+            }
+        }
+    }
+    if (!crossings.empty()) {
+        // A free road has no compulsory return. Buy the best continuous
+        // crossing first, then attach additional crossings on dry ground.
+        // Only a genuine edge-to-edge street may form its own component.
+        const int arm=std::max(margin,2*(CliffPortApproach+profile.lanes));
+        std::vector<BridgeSpan> bridges;
+        std::vector<RampPlacement> grades;
+        std::set<std::pair<int,int>> requested;
+        for (const auto& [p,q]:chords) {
+            const auto c=Leg(p,q);
+            requested.emplace(c.axis,c.lane);
+        }
+        using Value=std::tuple<int,int,int,int,int,std::uint32_t>;
+        struct Option { std::size_t index; Value value; };
+        while (int(choice.size())<capacity) {
+            std::vector<Option> options;
+            for (std::size_t i=0;i<crossings.size();++i) {
+                const auto& candidate=crossings[i];
+                const auto a=candidate.road.first;
+                const int length=a.end-a.begin;
+                int joints=0;
+                const bool legal=std::ranges::all_of(choice,[&](const auto& previous) {
+                    const auto b=previous.first;
+                    if (a.axis==b.axis) return std::abs(a.lane-b.lane)>ParallelClearance+profile.lanes ||
+                        std::max(a.begin,b.begin)>std::min(a.end,b.end)+arm;
+                    const int room=std::min({b.lane-a.begin,a.end-b.lane,a.lane-b.begin,b.end-a.lane});
+                    if (room<=-arm) return true;
+                    if (room<arm || !survey.LevelGround(a.At(b.lane),margin)) return false;
+                    const auto flat=[&](const FoldedHighway& street,int t) {
+                        for (std::size_t j=0;j<street.cuts.size();++j) {
+                            const auto& c=street.cuts[j];
+                            if (std::abs(c.station-t)<margin) return false;
+                            if (street.decks.contains(c.before) && j+1<street.cuts.size() &&
+                                c.station<=t && t<=street.cuts[j+1].station) return false;
+                        }
+                        return true;
+                    };
+                    if (!flat(candidate.road,b.lane-a.begin) || !flat(previous,a.lane-b.begin)) return false;
+                    ++joints;
+                    return true;
+                });
+                if (!legal || (!joints && !choice.empty() && a.interior)) continue;
+                options.push_back({i,{joints,-int(a.interior),candidate.water,
+                    int(requested.contains({a.axis,a.lane})),length-candidate.cost/profile.lanes,candidate.tie}});
+            }
+            std::ranges::sort(options,std::greater<>{},&Option::value);
+            const auto add=std::ranges::find_if(options,[&](const auto& option) {
+                const auto& c=crossings[option.index];
+                const auto n=bridges.size(),m=grades.size();
+                bridges.insert(bridges.end(),c.spans.begin(),c.spans.end());
+                grades.insert(grades.end(),c.ramps.begin(),c.ramps.end());
+                if (useful(bridges,grades)) return true;
+                bridges.erase(bridges.begin()+n,bridges.end());
+                grades.erase(grades.begin()+m,grades.end());
+                return false;
+            });
+            if (add==options.end()) break;
+            choice.push_back(std::move(crossings[add->index].road));
+            crossings.erase(crossings.begin()+add->index);
+        }
+    }
+    if (!choice.empty() || !axes) return choice;
+    // Connected triples of chords describe a set of folded streets.
+    // Keep the turns flat. Both outer legs may climb or cross water.
+    if ((independent || action.transform==MapSymmetry::Transform::Center) && chords.size()>=6 &&
+        chords.size()%3==0 && int(chords.size()/3)<=capacity) {
+        RoadCourse lines;
+        for (std::size_t j=0;j<chords.size();j+=3) {
+            const auto [p,q]=chords[j];
+            const auto [r,s]=chords[j+1];
+            const auto [t,u]=chords[j+2];
+            const auto a=Leg(p,q),b=Leg(r,s),c=Leg(t,u);
+            const auto clear=[&](Corridor leg) {
+                if (leg.end-leg.begin<2*CliffPortApproach ||
+                    survey.Strip(leg,leg.begin,leg.end)!=Survey::Direct) return false;
+                for (int i=leg.begin;i<=leg.end;++i)
+                    if (!survey.LevelGround(leg.At(i),survey.half,true)) return false;
+                return true;
+            };
+            if (q!=r || s!=t || a.axis==b.axis || c.axis!=a.axis ||
+                p!=a.At(map.AxisRange(a.lane).first) || u!=c.At(map.AxisRange(c.lane).second) ||
+                // The diamond has alternating endpoint parity. Match
+                // both interior bends exactly and clip each exit on
+                // its own real outer row, as for straight diameters.
+                (!independent && (Lane(a.axis,action.Map(p))!=Lane(a.axis,chords[chords.size()-1-j].second) ||
+                    action.Map(q)!=chords[chords.size()-1-j].first ||
+                    action.Map(s)!=chords[chords.size()-2-j].first)) ||
+                !survey.LevelGround(q,CliffPortApproach) || !survey.LevelGround(t,CliffPortApproach) ||
+                !clear(b)) break;
+            lines.push_back({a,c,b.lane});
+            if (!independent) lines.back().partner=chords.size()/3-1-j/3;
+        }
+        if (lines.size()*3==chords.size()) {
+            evaluate(std::move(lines),seed,true);
+            if (best) return choice;
+        }
+    }
+    if (independent) return choice;
     // A diameter carried onto itself is already a complete orbit.
     // Survey it once, including a level crossing on an uncut saddle.
     if (chords.size()==1) {
@@ -1222,21 +1490,22 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
             fixed.resize(before);
         }
         const int preferred=int(CoordinateHash(0,0,seed)&1)^(style=="parallel" ? 0 : n%2);
-        // Once a trunk crosses the map, unused density can fund another
-        // crossing. Do not fill the last slot with a short district arm.
-        // Existing approaches on a mandatory bank or grade keep their role.
         const bool throughNetwork=std::ranges::any_of(course,[](const FoldedHighway& road) {
             return !road.first.interior && !road.last.interior;
         });
         RoadCourse best;
-        using Rank=std::tuple<int,int,bool,int,int,std::uint32_t>;
+        using Rank=std::tuple<int,bool,int,int,bool,int,int,std::uint32_t>;
         std::optional<Rank> quality;
         std::vector<Point> split;
         // All images read the same uncommitted clearance survey. A fixed
         // street (including one with reversed ends) is charged only once.
         // Two distinct members may meet at a real junction, never at
         // their stops, on elbows or on parallel runs facing one another.
-        const auto orbit=[&](const FoldedHighway& root,RoadCourse& family,bool& connected,int slots) -> int {
+        const auto orbit=[&](const FoldedHighway& root,RoadCourse& family,bool& connected,int slots,int& components) -> int {
+            // At most four native images. Merge only surveyed junctions.
+            // Two intersecting images can still leave two others isolated.
+            std::array<int,4> group{0,1,2,3};
+            std::array<bool,4> anchored{connected};
             if (order==1 || root.first.grade) return 0;
             const auto fixed=[&](const auto& points,int k) {
                 bool same=true,reversed=true;
@@ -1334,9 +1603,26 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                             return false;
                     }
                     connected|=hits!=0;
+                    if (hits) {
+                        const int from=group[i],to=group[&other-family.data()];
+                        std::ranges::replace(group,from,to);
+                    }
                 }
+                anchored[i]=joints!=0;
                 family.push_back({a,b,points.size()==2 ? -1 : Station(a.axis,points[1])});
                 family.back().controls=std::move(points);
+            }
+            {
+                unsigned mask=0,linked=0;
+                for (std::size_t k=0;k<family.size();++k) {
+                    mask|=1u<<group[k];
+                    if (anchored[k]) linked|=1u<<group[k];
+                }
+                components=std::popcount(mask);
+                // An intersection on one bank does not attach the
+                // reflected arm on a different bank.
+                if (!localTarget && n && (root.first.interior || root.last.interior) &&
+                    (mask&~linked)) return 0;
             }
             return period;
         };
@@ -1357,7 +1643,11 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                 }
                 if (mileageNeeded>localTarget) return;
             }
-            if (throughNetwork && !(entry && exit) && !grade && !crossLink) return;
+            // Only a boundary-to-boundary route can stand alone once
+            // another arterial is present. An interior end needs a real
+            // junction or a shared section, not just a nearby bridge.
+            const bool attached=joined || host || crossLink;
+            if (!localTarget && n && !(entry && exit) && !attached) return;
             const int turns=int(points.size())-2;
             int share=0;
             if (entry && exit) {
@@ -1395,9 +1685,9 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                 return (first==ends.first && last==ends.second) || (last==ends.first && first==ends.second);
             });
             const auto tie=CoordinateHash(last.x,last.y,seed+n);
-            const int trunk=int(service>0 || crossLink);
-            const int maxValue=localTarget && value>0 ? value*order : value;
-            if (quality && Rank{localTarget ? 1 : trunk,order,true,maxValue,-turns,tie}<=*quality) return;
+            const int trunk=service>0 || crossLink ? 2 : int(attached);
+            const int maxValue=localTarget && value>0 ? value*order : value+(!localTarget && !n && !service ? size*10 : 0);
+            if (quality && Rank{localTarget ? 1 : trunk,true,0,order,true,maxValue,-turns,tie}<=*quality) return;
             if (grade) for (const auto& peer : std::span(grade->ramps).subspan(1)) {
                 const auto space=peer.Space();
                 for (std::size_t j=1;j<points.size();++j)
@@ -1414,15 +1704,54 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
             family.reserve(order);
             bool linked=joined;
             const int slots=localTarget ? localTarget/std::max(mileageNeeded,size/3) : crossLink ? 2 : capacity-n;
-            const int matched=orbit(family.front(),family,linked,slots);
+            int components=1;
+            const int matched=orbit(family.front(),family,linked,slots,components);
             if (crossLink && (!matched || family.size()!=2)) return;
+            // Keep the exits of a symmetric through network paired.
+            // An odd spare route can still join existing trunks inside
+            // the frame without forcing another isolated border elbow.
+            if (throughNetwork && order>1 && entry!=exit && !matched) return;
             if (!matched) family.resize(1);
+            // The spare right-of-way of a single-ended arterial should
+            // lead to a useful crossing. Count straight approaches on
+            // both sides, excluding the elbows of the proposed road.
+            if (!localTarget && !n && !service && !matched && capacity>1) {
+                int bestArm=0;
+                for (std::size_t j=1;j<points.size();++j) {
+                    const auto c=Leg(points[j-1],points[j]);
+                    for (int t=c.begin+arm;t<=c.end-arm;t+=arm/2) {
+                        const auto p=c.At(t);
+                        const int axis=c.axis^1;
+                        if (!allowed[map.Index(p)][axis].open) continue;
+                        const Point step=axis ? Point{1,0} : Point{0,1};
+                        int reach=0;
+                        for (int sign:{-1,1}) {
+                            int depth=0;
+                            const Point d{sign*step.x,sign*step.y};
+                            for (auto q=p+d;depth<size/2 && map.Contains(q) &&
+                                allowed[map.Index(q)][axis].open;q=q+d) ++depth;
+                            if (depth<arm) { reach=0; break; }
+                            reach+=depth;
+                        }
+                        bestArm=std::max(bestArm,reach);
+                    }
+                }
+                value+=bestArm*10;
+            }
             const bool jointPlan=matched && (linked || (!turns && style=="parallel"));
             // A self-mapped street is billed once. Two reflected arms
             // contribute their combined length before style breaks ties.
             if (localTarget) value*=int(family.size());
             const bool servesDistrict=localTarget && mileageNeeded>=size/3;
-            const Rank rank{localTarget ? int(servesDistrict) : trunk,matched,
+            // The district grant buys interior streets only. Prefer a
+            // symmetric network to a single off-centre road. If a full
+            // orbit scatters the grant among short disconnected pieces,
+            // a connected axis or a longer half-turn pair can win.
+            // Through roads have real exits and retain their own ranking.
+            const int fragments=localTarget ?
+                (components>1 && mileageNeeded*int(family.size())<size*components ? components-1 : 0) :
+                (service || attached || !matched ? 0 : components-1);
+            const Rank rank{localTarget ? int(servesDistrict) : trunk,!localTarget || matched!=0,-fragments,matched,
                 designed || (localTarget ? matched && linked : jointPlan),value,-turns,tie};
             if (quality && rank<=*quality) return;
             best=std::move(family);
@@ -1617,8 +1946,12 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
             const auto inspect=[&](Point p,int axis,const Lead& end,bool exit) {
                 const bool seam=order>1 && !end.grade && !end.joined && !exit &&
                     action.Map(p,action.order/2)==p;
-                if (!localTarget && !exit && !seam && quality && std::get<0>(*quality)) return;
-                if (end.length<(localTarget ? bendRun : std::max(arm,size/3)) || end.length<end.turns*profile.cellsPerBend+2*profile.lanes)
+                if (!localTarget && !exit && !seam && quality && std::get<0>(*quality)>int(end.joined!=0)) return;
+                // A crossing street has useful frontage on both sides
+                // of its junction even if the bank is narrower than a
+                // standalone arterial. Keep the full bend allowance.
+                const int minimum=localTarget ? bendRun : end.joined ? 2*arm : std::max(arm,size/3);
+                if (end.length<minimum || end.length<end.turns*profile.cellsPerBend+2*profile.lanes)
                     return;
                 points.clear();
                 points.push_back(p);
@@ -1645,9 +1978,24 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                 };
                 if (bend && std::ranges::any_of(std::span(points).first(points.size()-1),
                     [&](Point q){return sideOf(q)<=0;})) return;
+                // The longest incoming ray can exceed half a district
+                // grant. Clip its first straight run at a legal stop before
+                // reflecting, keeping the full clearance of every elbow.
+                int lengthUsed=end.length,worth=end.value;
+                if (localTarget && lengthUsed>localTarget/2) {
+                    const auto run=Leg(points[0],points[1]);
+                    const auto delta=points[1]-points[0];
+                    const Point step{std::clamp(delta.x,-1,1),std::clamp(delta.y,-1,1)};
+                    while (lengthUsed>localTarget/2 || !allowed[map.Index(points[0])][run.axis].stop) {
+                        if (std::abs(Station(run.axis,points[1]-points[0]))<=bendRun) return;
+                        points[0]=points[0]+step;
+                        worth-=mileage[map.Index(points[0])];
+                        --lengthUsed;
+                    }
+                }
                 const auto length=points.size()-1;
                 if (!bend) points.pop_back();
-                if (2*end.length<(2*end.turns+int(bend))*profile.cellsPerBend+2*profile.lanes) return;
+                if (2*lengthUsed<(2*end.turns+int(bend))*profile.cellsPerBend+2*profile.lanes) return;
                 for (std::size_t j=length;j-->0;) {
                     const auto q=mate(points[j]);
                     const auto line=Leg(points.back(),q);
@@ -1664,8 +2012,12 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
                 }
                 const auto from=points.front(),delta=points[1]-from;
                 const auto before=from-Point{std::clamp(delta.x,-1,1),std::clamp(delta.y,-1,1)};
-                if (map.Contains(before) || map.Contains(mate(before))) return;
-                consider(points,2*end.value-size-int(bend)*profile.cellsPerBend,false,nullptr);
+                if (localTarget) {
+                    const auto other=mate(from);
+                    const auto last=Leg(points[points.size()-2],other);
+                    if (!allowed[map.Index(other)][last.axis].stop) return;
+                } else if (map.Contains(before) || map.Contains(mate(before))) return;
+                consider(points,2*worth-size-int(bend)*profile.cellsPerBend,false,nullptr);
             };
             // Once a leg has its required run-in it can advance one
             // station at a time. A grade is a single directed link: all
@@ -1772,7 +2124,7 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
         // on opposite banks. Each must actually join two separate trunks
         // and the sum must fit in that single diameter. This also avoids
         // a lone, unpaired exit on just one side of a valley.
-        if (order>1 && n>=2 && n+1==capacity && (!quality || !std::get<1>(*quality))) {
+        if (order>1 && n>=2 && n+1==capacity && (!quality || !std::get<3>(*quality))) {
             const int tail=arm+2*CliffPortApproach;
             for (int axis:{0,1}) for (int lane=1;lane<extent-1;++lane) {
                 const Corridor c{axis,lane};
@@ -1817,7 +2169,7 @@ class IslandCorridors {
         std::vector<CurveCut> tooNarrow;
     };
     std::array<std::vector<Line>,2> lanes;
-    bool join=false;
+    bool join=false,transfer=false;
     std::span<const BankApproach> passages;
     // Predicted dry continuation of a planned bank axis. These
     // projections guide the choice of a transverse road only. The
@@ -1873,6 +2225,7 @@ public:
             for (int id : {pass.from,pass.to}) if (water.primary[id-1].roadHub) {
                 const auto mouth=id==pass.from ? pass.a : pass.b;
                 const auto hub=water.primary[id-1].center;
+                transfer=true;
                 const Point end=pass.a.x==pass.b.x ? Point{mouth.x,hub.y} : Point{hub.x,mouth.y};
                 trunks.push_back(Leg(mouth,end));
             }
@@ -1989,6 +2342,9 @@ public:
         // A road terminating on its own island should at least be as
         // useful as the shortest through route already reserved there.
         // Short transverse feeders count the trunk they really meet.
+        // A hub already connects the banks. A parallel island street
+        // cannot replace a spoke or claim the length of its crossing.
+        if (transfer && !tied) return -1;
         int shortest=INT_MAX;
         if (!tied) for (const auto& [island,length] : shortestThrough)
             if (current&island) shortest=std::min(shortest,length);
@@ -2032,15 +2388,16 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     const bool onIslands=!terrain.water.primary.empty();
     const unsigned mode=CoordinateHash(map.Width(),map.Height(),seed^0x498cc3u)%100;
     const bool coordinated=map.symmetry.Enabled();
-    const auto style=coordinated ? FreeHighwayStyle(seed,density,map.symmetry.order) : std::string_view{};
+    const auto style=FreeHighwayStyle(seed,density);
     const bool arterial=density>=50;
-    if (coordinated && onIslands) {
+    if (onIslands) {
         islandRoads_.density=density;
         islandRoads_.seed=seed;
         if (arterial) islandRoads_.RequestCircuit(terrain.water);
     }
     const bool flat=terrain.relief.empty() && terrain.water.shores.empty();
-    const bool through=arterial && (!coordinated || (!onIslands && flat)) && (!onIslands || mode<50);
+    const bool hub=std::ranges::any_of(terrain.water.primary,&PrimaryIsland::roadHub);
+    const bool through=arterial && (!coordinated || (!onIslands && flat)) && (!onIslands || (!hub && mode<50));
     const bool localIslands=(onIslands || coordinated) && !through;
     const Survey survey{terrain,walking,!through && !(coordinated && arterial && !onIslands),rules};
     IslandCorridors islands(survey,through || localIslands);
@@ -2048,11 +2405,11 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     // fit. The group belongs to the proposal, never to a later repair.
     const int capacity=HighwayCapacity(map,density);
     RoadCourse course;
-    if (coordinated && !onIslands && arterial && plan && plan->ramps.empty() && sections_.empty()) {
-        if (!requested.empty()) course=SurveyBankRoads(survey,requested);
-        const bool common=!chords.empty() && requested.empty() && upperRoute.empty() && !flat;
+    if (!onIslands && arterial && plan && plan->ramps.empty() && sections_.empty()) {
+        if (coordinated && !requested.empty()) course=SurveyBankRoads(survey,requested);
+        const bool common=!chords.empty() && requested.empty() && upperRoute.empty() && (!flat || chords.size()>=6);
         if (common) course=SurveyAxisGroup(survey,capacity,seed,chords);
-        if (course.empty()) course=SurveyThroughRoads(survey,capacity,seed,upperRoute);
+        if (coordinated && course.empty()) course=SurveyThroughRoads(survey,capacity,seed,upperRoute);
         if (!common && course.empty() && requested.empty() && upperRoute.empty() && !flat)
             course=SurveyAxisGroup(survey,capacity,seed,chords);
     }
@@ -2060,7 +2417,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         std::ofstream stations(directory/"highway-course.tsv");
         stations<<"route\tpartner\tstation\tx\ty\tfrom\tto\traw-rim\tedge\tbridge\treversed\n";
         for (std::size_t i=0;i<course.size();++i) for (const auto& c : course[i].cuts)
-            stations<<i<<'\t'<<course[i].partner.value_or(course.size()-1-i)<<'\t'<<c.station<<'\t'<<c.before.x<<'\t'<<c.before.y
+            stations<<i<<'\t'<<(coordinated ? int(course[i].partner.value_or(course.size()-1-i)) : -1)<<'\t'<<c.station<<'\t'<<c.before.x<<'\t'<<c.before.y
                 <<'\t'<<c.from<<'\t'<<c.to<<'\t'<<c.rim<<'\t'<<c.edge<<'\t'
                 <<(course[i].decks.contains(c.before) || c.from==c.to)<<'\t'<<course[i].reversed<<'\n';
     }
@@ -2076,14 +2433,14 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
     // buy a single corridor in the ordinary straight survey.
     const int districtRun=std::min(map.Width(),map.Height())/3;
     const bool district=arterial || localTarget>=2*districtRun;
-    const bool compose=coordinated && !onIslands && district && !through && requested.empty() &&
+    const bool compose=!onIslands && district && (!through || !course.empty()) && requested.empty() &&
         upperRoute.empty() && sections_.empty() && (!plan || plan->ramps.empty());
     const auto groups=course.empty() && coordinated && plan && plan->ramps.empty() &&
         Connectivity::Main(terrain.water.settlement.connectivity)
         ? HighwayGrades(map,terrain.relief,terrain.wet,rules) : std::vector<HighwayGrade>{};
     const auto fronts=groups.empty() ? std::vector<int>{} : map.symmetry.Fronts(terrain.relief);
     if (compose) course=ComposeHighways(survey,std::move(course),capacity,groups,fronts,style,seed,chords,localTarget,districtStride);
-    const int count=compose || paired ? int(course.size()) : capacity;
+    const int count=compose || !course.empty() ? int(course.size()) : capacity;
     std::map<std::pair<int,int>,std::vector<const HighwayGrade*>> grades;
     if (!compose) for (const auto& group : groups) {
         const auto& r=group.ramps.front();
@@ -2178,6 +2535,12 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         if (!left || !right || *right-*left<=ParallelClearance+profile.lanes) return {};
         return std::pair{*left,*right};
     };
+    struct SurveyLog {
+        std::size_t route;
+        int index,axis,lane,turn,cost,support,served;
+        std::vector<Point> controls;
+    };
+    std::vector<SurveyLog> surveys;
     std::ofstream log,legsLog;
     if (!directory.empty()) {
         log.open(directory/"highway-layout.tsv");
@@ -2203,7 +2566,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         if (fresh) it->second=survey.LevelGround(c.At(station),5);
         return it->second;
     };
-    const bool islandAxes=coordinated && onIslands && arterial && islandRoads_.order.empty();
+    const bool islandAxes=onIslands && arterial && islandRoads_.order.empty();
     unsigned servedLand=0;
     for (int n=0;n<count;++n) {
         struct Option {
@@ -2320,6 +2683,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     }
                     cost+=480*(4-room);
                 }
+                bool linked=false;
                 if (!groups.empty()) for (const auto& c : chosen) {
                     if (a.grade && (TouchesGrade(c,a.grade->space,survey.half) ||
                         (c.grade && c.grade->space.PlacementConflict(map,a.grade->space)))) return;
@@ -2345,11 +2709,24 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         const int radius=survey.half+CliffPortApproach;
                         if (std::min(along,across)<-radius) continue;
                         if (std::min(along,across)<radius) return;
+                        // An island feeder may lose its short tail at a
+                        // tee. It must still have a useful opposite arm,
+                        // and not strand a stub on a previously split host.
+                        const int arm=2*(profile.lanes+CliffPortApproach);
+                        if (onIslands && a.interior &&
+                            (std::max(c.lane-a.begin,b.end-c.lane)<=arm ||
+                             (c.interior && across<=arm && n>1))) return;
+                        linked=true;
                     }
                     if (turn>=0 && std::abs(c.lane-turn)<12) return;
                     const auto at=(turn<0 || c.lane<turn ? a : b).At(c.lane);
                     if (!survey.LevelGround(at,5)) return;
                 }
+                // Only a real crossing can extend the inland part of an
+                // island network. Independent coasts can have their own
+                // streets and edge-to-edge roads need no artificial tie.
+                if (onIslands && !coordinated && !terrain.water.independentCoasts &&
+                    a.interior && !chosen.empty() && !linked) return;
                 if (a.grade && (support!=Survey::Direct || risk>=10000)) return;
                 if (n && risk>=10000) return;
                 for (const auto& [p,degree] : incidents) {
@@ -2425,8 +2802,11 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         if (!course.empty()) {
             const auto& road=course[n];
             best=Option{road.first,road.last,road.turn,0,Survey::Direct,0};
-            if (std::size_t(n)<paired) returns_.emplace(sections_.size(),
-                ReturnRoute{road.partner.value_or(paired-1-n),road.decks,road.reversed});
+            if (std::size_t(n)<paired && !(road.cuts.empty() && (road.turn>=0 || road.partner.has_value()))) {
+                highwayDecks_.emplace(sections_.size(),road.decks);
+                if (coordinated) returns_.emplace(sections_.size(),
+                    ReturnRoute{road.partner.value_or(paired-1-n),road.reversed});
+            }
         }
         if (!best) {
             if (!n && through && terrain.water.primary.empty()) throw std::runtime_error("no central highway corridor");
@@ -2458,7 +2838,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     [&](Point q){return survey.At(q)==survey.At(p);});
                 if (!stop) throw std::runtime_error("missing interior highway terminal");
                 line.ends_[end]=*stop;
-                line.reasons_[end]=std::size_t(n)<paired ? "upland" : compose && arterial ? "district" :
+                line.reasons_[end]=coordinated && std::size_t(n)<paired ? "upland" : compose && arterial ? "district" :
                     onIslands ? "island" : "low-density";
             }
         }
@@ -2482,21 +2862,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             chosen.push_back(a);
             continue;
         }
-        if (log.is_open()) {
-            int lastLane=a.lane;
-            for (std::size_t i=1;i<controls.size();++i) {
-                const auto from=controls[i-1],to=controls[i];
-                const auto leg=Leg(from,to);
-                if (leg.axis==a.axis) lastLane=leg.lane;
-                legsLog<<line.Id()<<'\t'<<i-1<<'\t'<<leg.axis<<'\t'<<leg.lane<<'\t'<<from.x<<'\t'<<from.y
-                    <<'\t'<<to.x<<'\t'<<to.y<<'\t'<<leg.end-leg.begin<<'\t';
-                if (!course.empty() && course[n].shared && i==course[n].shared->leg+1)
-                    legsLog<<course[n].shared->route;
-                legsLog<<'\n';
-            }
-            log<<line.Id()<<'\t'<<a.axis<<'\t'<<a.lane<<'\t'<<lastLane<<'\t'<<a.begin
-                <<'\t'<<Station(a.axis,controls.back())<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\t'<<served<<'\n';
-        }
+        if (log.is_open()) surveys.push_back({line.Id(),n,a.axis,a.lane,turn,cost,int(support),served,controls});
         DistrictLink link{n,count,int(line.guide_.size()),line.guide_[line.guide_.size()/2]};
         for (int i : {0,1}) link.ends[i]={line.ends_[i].terminal,line.ends_[i].socket.facing,CliffPort::Center};
         districts_.emplace(line.Id(),link);
@@ -2514,6 +2880,28 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         }
     }
     nextNode_=2*routes_.size();
+    BindHighwayEnds(terrain,rules.PathFixtures());
+    for (auto& [id,n,axis,lane,turn,cost,support,served,controls] : surveys) {
+        const auto& line=sharedHighways_.contains(id) ? sharedHighways_.at(id) : Part(id);
+        for (int end : {0,1}) {
+            const auto& tip=line.Ends()[end];
+            if (tip.fixed && !tip.IsStop())
+                (end ? controls.back() : controls.front())=tip.Origin()+tip.fixed->Anchor();
+        }
+        int lastLane=lane;
+        for (std::size_t i=1;i<controls.size();++i) {
+            const auto from=controls[i-1],to=controls[i];
+            const auto leg=Leg(from,to);
+            if (leg.axis==axis) lastLane=leg.lane;
+            legsLog<<id<<'\t'<<i-1<<'\t'<<leg.axis<<'\t'<<leg.lane<<'\t'<<from.x<<'\t'<<from.y
+                <<'\t'<<to.x<<'\t'<<to.y<<'\t'<<leg.end-leg.begin<<'\t';
+            if (!course.empty() && course[n].shared && i==course[n].shared->leg+1)
+                legsLog<<course[n].shared->route;
+            legsLog<<'\n';
+        }
+        log<<id<<'\t'<<axis<<'\t'<<lane<<'\t'<<lastLane<<'\t'<<Station(axis,controls.front())
+            <<'\t'<<Station(axis,controls.back())<<'\t'<<turn<<'\t'<<cost<<'\t'<<support<<'\t'<<served<<'\n';
+    }
     // Bind both native T mouths as one edit, before surveying decks.
     // All users then see the same transverse junction and bridge seats.
     const auto share=[&](std::size_t host,std::size_t guest,std::array<Point,2> limits) {

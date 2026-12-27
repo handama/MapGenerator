@@ -567,7 +567,26 @@ std::vector<PrimaryIsland> CoastalBelt(const HeightField& map,const StartPlan& s
 // Members of one team occupy neighbouring angular districts. Every other
 // team uses the same member indices. A rotation maps a whole district,
 // including its two channels, independently from the representative.
-std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const StartPlan& schedule,
+// One native four-way junction can serve four inhabited banks. The
+// outer islands may have completely independent outlines. Exact layouts
+// additionally need an entire four-arm orbit in their physical frame.
+bool RoadHub(const MapDomain& map,const StartPlan& schedule,std::uint32_t seed,int highways)
+{
+    const auto& action=map.symmetry;
+    const auto& coasts=schedule.coasts;
+    const bool free=!action.Enabled();
+    if (schedule.connectivity<WaterPlan::FullConnectivity || action.Reflection() ||
+        (free ? coasts.size()!=Direction.size() : action.order!=int(Direction.size()))) return false;
+    if (free && !std::ranges::all_of(coasts,[&](const auto& c) {
+        return c.population==coasts.front().population && c.link==coasts.front().link;
+    })) return false;
+    // When several homes share each of four shores, a high traffic
+    // budget can buy a common interchange even for a bent road style.
+    return FreeHighwayStyle(seed,highways)=="cross" || (coasts.size()==Direction.size() &&
+        schedule.slots.size()>coasts.size() && HighwayCapacity(map,highways)>=3);
+}
+
+std::vector<PrimaryIsland> RadialIslands(const HeightField& map,const StartPlan& schedule,
     int target,int growthRadius,std::uint32_t seed,int water,int cliffs,RegionalPlan& drawing,int highways)
 {
     const auto& action=map.symmetry;
@@ -584,7 +603,7 @@ std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const Sta
     // A half-turn cannot exchange the landings of a single off-centre
     // deck. The mirrored banks can meet directly or via a common cape.
     const bool paired=count==2 && schedule.byIsland && action.Reflection();
-    const bool crater=count==1 && sea.art.land==8 && cliffs>25 && water>0;
+    const bool crater=count==1 && sea.art.land==8 && water>0;
     if ((count==1 || paired) && int(schedule.slots.size())>=order &&
         (crater || (water>=40 && tide>=.60))) {
         const double apron=2*(growthRadius+ShoreClearance);
@@ -612,8 +631,7 @@ std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const Sta
     const auto salt=CoordinateHash(count,order,seed);
     // One orbit of banks feeds the junction. The other members of
     // each team can live on additional islands beyond that bank.
-    const bool junction=connected && !action.Reflection() && order==int(Direction.size()) &&
-        FreeHighwayStyle(seed,highways,order)=="cross";
+    const bool junction=RoadHub(map,schedule,seed,highways);
     // A crowded frame has little freedom to spread the seats. Allow
     // larger angular offsets where the outer banks have room to turn.
     const double room=std::clamp(1.-2.*target/(pi*minSide*minSide),0.,1.);
@@ -673,7 +691,7 @@ std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const Sta
     // transfer site for full connectivity. Keep that topology intact.
     std::vector<PrimaryIsland> result;
     std::optional<PrimaryIsland> transfer;
-    if (connected && (exchange || (order>2 && (sea.art.hub || junction) && spokesFit()))) {
+    if (connected && (exchange || ((junction || (order>2 && sea.art.hub)) && spokesFit()))) {
         transfer=Mass(map,frame,origin,int(std::lround(pi*radius*radius)),0,seed^0x43e51a62u,growthRadius,
             sea.Draw(map,{},Archipelago::Transfer),true);
         transfer->roadHub=junction;
@@ -744,7 +762,7 @@ std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const Sta
         // Give the facing banks breadth before the actual deck survey.
         // No bridge centreline or foundation is chosen by this drawing.
         if (transfer) sketch.Add(action,ray*(-.58),.33,false);
-        if (transfer && transfer->roadHub && m==0) {
+        if (transfer && transfer->roadHub && (m==0 || !action.Enabled())) {
             // Aim the serving coast at the actual face of the transfer
             // island. Leave two shore clearances in the sea, then one
             // dry approach before the centre of the terminal lobe.
@@ -788,8 +806,10 @@ std::vector<PrimaryIsland> CorrespondingIslands(const HeightField& map,const Sta
 std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
     int target,int allowance,int growthRadius,std::uint32_t seed,int water,int cliffs,RegionalPlan& drawing,int highways)
 {
-    if (map.symmetry.Enabled())
-        return CorrespondingIslands(map,schedule,target,growthRadius,seed,water,cliffs,drawing,highways);
+    // A single continent has a single outer shore in either frame.
+    // A basin in its interior does not require a paired coastline.
+    if (map.symmetry.Enabled() || schedule.coasts.size()==1 || RoadHub(map,schedule,seed,highways))
+        return RadialIslands(map,schedule,target,growthRadius,seed,water,cliffs,drawing,highways);
     const auto& coasts=schedule.coasts;
     const auto local=map.LocalSize();
     Diagram diagram{2.*local.width,2.*local.height,{},{}};
@@ -823,10 +843,13 @@ std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const Star
         diagram.target.push_back(quotas[i]*diagram.width*diagram.height/target);
     }
     auto parcels=diagram.Balance();
+    const Archipelago sea{water/100.,cliffs/100.,seed,drawing.composition};
+    const auto origin=SharedCenter(map);
     std::vector<PrimaryIsland> result;
     for (int i=0;i<n;++i) {
+        const auto sketch=sea.Draw(map,diagram.sites[i]-origin,i);
         result.push_back(Mass(map,std::move(parcels[i]),diagram.sites[i],quotas[i],coasts[i].population,
-            CoordinateHash(i,0,seed),growthRadius));
+            CoordinateHash(i,0,seed),growthRadius,sketch));
     }
     return result;
 }

@@ -4,6 +4,20 @@
 
 当前架构、实际阶段表、参数行为、美观规则和新旧河湖对照见 [独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)。
 
+自动规划时，对称和非对称都可以用 `--plan-only --out 案例目录/map.yrm --stages 案例目录/stages` 保存确认后的 `map.plan.svg` 与阶段记录。用 `python NewGenerator/Tests/VerifyPlannedSeats.py --area 800 案例目录` 校验阶段顺序、预定出生点和连通面积，面积按实际 `--start-area` 填写。用 `python NewGenerator/Tests/MeasurePlanDensity.py 案例目录` 输出陆崖密度、短闭环、分层高地、12 格高差率、24 格纯陆地跨双崖率、重复折返覆盖率、远离悬崖的面积比例及边缘最长平行与垂直直段，支持多个目录，需要 NumPy 和 SciPy。两项检查都在铺装前进行。
+
+`python NewGenerator/Tests/MeasurePlanRoutes.py 案例目录` 按规划图上的同层连通区域和桥坡端点计算路线。每对出生点取一条最短路，`via` 统计经过起终点以外大平台的对数，`busiest` 统计同一大平台中转的最大对数。每对在同一平台只计一次。此处大平台至少 300 格，不计最终铺装阻挡。
+
+`python -X utf8 NewGenerator/Tests/MeasurePlanWater.py 案例目录 [其他案例目录 ...]` 分别统计入湖记录和规划水体通边情况。`mouths_by_size` 按四邻接水体面积从大到小列出各自的边界开口数。沿地图周界相邻的湿格合为一个开口，首尾相接。
+
+`python -B -X utf8 NewGenerator/Tests/VerifyParallelRivers.py Release/Maps/parallel-test` 使用新目录，验证温和内陆八人图的 2、4、6、8 条独立河、相邻边弯道、四臂汇合、镜像及旋转河环、八向转四向和二向共用河床。核对中心线弯曲、连通水体、边界开口、全水崖实例及未填充快照。实际水系阶数见 `composition.tsv` 的 `water-order`，普通岸和水崖分别对应 `confirmed-shore-owners.tsv` 的 `height-step` 0 和 4。
+
+`python -B -X utf8 NewGenerator/Tests/VerifyReliefAndRivers.py Release/Maps/relief-test` 从项目目录运行四张温和整图，使用新的输出目录。固定 150×150、水量 52，核对同种子 40 和 100 的高地基底、附加山层、可装饰台面，以及两条单河各自的连通水体数和通边口。每张均调用 `VerifyFinishing` 核对阶段与存档。
+
+`python NewGenerator/Tests/MeasureHighways.py 案例目录 ...` 按确认公路的公共节点统计连通组及无出口组，另列路线数、去重长度、三岔及以上路口数和折弯数。对要求内部公路成网的样本可加 `--check-districts`，多个无出口组会报错，分别出图的主干允许独立。
+
+`python NewGenerator/Tests/MeasurePlanRoutes.py 案例目录` 统计出生点之间的路线。按相同标高四连通划分平台，读取确认 SVG 上的坡口和桥梁两端。每对可达出生点取一条最短路线。分别统计途经大平台、必经中间平台、存在替代路线的点对数。统计不锁定任何路径，不能代替实铺通行验收。
+
 针对 2026-12-24 批次修复与审查整改的定向回归脚本为 `NewGenerator/Tests/VerifyBatch20261224Repairs.py`。默认只做源码契约检查（核对投影拒绝代表点取最远而非最近、共享足迹预填后重建堆序、根前缀不查原生 shape 压力、历史足迹不改变 `cutAtEntry`、海岸候选失败回滚 `water`、配对高地重填不越出原连通分量、河口接收湾唯一归属、渐变兜底窗口限定当前区间且数量收敛、祖先链按需构造且不过度预留）。加 `--run-cases` 可对冻结代表样本（野矿下限 `0003`、长直线渐变 `0001`、配对高地 `0047`、慢图 `0011`）实跑完整生成并执行阶段审计：
 
 ```powershell
@@ -67,7 +81,8 @@ python -B -X utf8 NewGenerator/Tests/VerifyIslandComposition.py `
 GUI 中选择「独立生成器」，勾选「对称」。经典生成器不接收此参数。独立 CLI 使用无参数开关 `--symmetry`，默认关闭。每张图在确定尺寸、种子和玩家关系后独立选择一种变换。相同参数与种子给出相同变换，批量时可保留勾选并随机种子。已有的 `--heightfield` 输入不参与自动规划，不能与此开关同时使用。
 
 - 两方按种子随机选中心对称或轴对称。长方形支持两条屏幕中线，正方形还可以沿地图格网的 x 或 y 轴镜像。
-- 三方及以上按队伍数等角旋转。六人分三队时每次旋转 120°，六人各自作战时每次 60°。对称组队岛的奇数玩家各占一个扇区。无玩家时只做地形对称，单人使用镜像地形并只生成一个出生点。
+- 普通偶数人图按可用方式加权。镜像合计权重 1.5，每个旋转阶数权重 1。二人可选半转，四人可选半转和四向，六人可选半转、三向和六向，八人可选半转、四向和八向。镜像份额在合法镜轴间均分。三、五、七人按人数旋转。组队岛仍按岛换位，奇数玩家各占一个扇区。无玩家时只做地形对称，单人使用镜像地形并只生成一个出生点。
+- Win32 Release 构建后，运行 `python -B NewGenerator/Tests/VerifyCompositionSymmetry.py`，可单独检查对称分布、出生分组和岛屿归属，不铺图。规划阶段可对照 `symmetry.tsv`、`regional-seats.tsv` 和 `composition.tsv` 的 `relief-copies`、`water-copies`。普通山水笔画的第二次变换见 `relief-repeat`、`water-repeat`，中心水盆成对共享见 `paired-centre` 和 `sides`。[对称组合图例](../docs/路网与岸崖联合求解研究/symmetry/studio/symmetry51.html)
 - 成组约束作用于岸崖、坡口通行、桥梁、出生核心、矿区和科技目标。平地公路和小路可以各走各的，也能计入出生区。相向的公路桥可以沿各自原岸调整桥位，正对后共用直路。矿区按份额和位置配组，各自生成轮廓。走到矿区和科技建筑的路程仍可能有差别。
 - 普通输出和 GUI 的 `RESULT ok` 行在开启时提供 `symmetry` 与 `order`。`--stages` 记录 `symmetry.tsv` 和有对应桥时的 `symmetry-bridges.tsv`。三方以上内陆选位可查 `starting-access.tsv` 的候选数和实测路差。多人地图的 `symmetry-trips.tsv` 记录回读时玩家两两路程及换位结果，`-1` 表示不通。
 - 对应岸崖要保留区域归属和开口次序。贯穿中心的桥可以和自身对应，交换两个桥端。各对位置差和行程差单独报告。详见[流程手册](../docs/独立地图生成器流程手册.md#对称地形与通行)、[手工图对照及生成实测](../docs/路网与岸崖联合求解研究/27-对称关系与水陆布局.md)。
@@ -158,6 +173,12 @@ python -B Tools/CheckTerrain.py "$d\map.yrm" --ini-dir .\相关INI --tile-dir $a
 ```powershell
 python -B NewGenerator/Tests/MeasurePassages.py @assets --route 174 149 129 193 --route 129 193 128 213 --report "$d\valley.json" $d
 ```
+
+### 只核对规划出生区
+
+使用 `--plan-only --symmetry --out <目录>/map.yrm --stages <目录>/stages` 后，运行 `python -B NewGenerator/Tests/VerifyPlannedSeats.py --area 800 <目录>`，面积参数填写本次实际出生区面积。检查规划图编号和坐标、核心圆与 6×6 地基、同高连通面积、已确认水域和固定件主体。无需生成 YRM。图中色带以四级为单位，检查范围不含后续实铺占位。
+
+长边超过短边 1.25 倍时，普通偶数人图只在镜像和半转间按 3 比 2 抽取。内陆图根据短边可用宽度安排单列、分组或两排。对照 `seat-roles.tsv` 的 `formation`、`sector`、`role`、`level` 与 `regional-seats.tsv`，可区分同一组在不同分区的席位和实际队号。`VerifyCompositionSymmetry.py` 另检查横竖长条、六人窄图和两种八人长方形。`VerifyPlannedSeats.py` 对有固定布局的规划同时检查规划标高与图面。
 
 ### 岛屿公路回归
 

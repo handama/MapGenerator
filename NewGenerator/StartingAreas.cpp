@@ -1089,7 +1089,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         // Keep the requested buildable disk and total area ahead of any
         // landform preference. Among fully usable sites, a declared
         // home shelf outranks extra room on an unrelated plain.
-        using Rank=std::tuple<bool,std::tuple<int,bool,int>,int,int,bool,bool,std::int64_t,std::int64_t,std::uint32_t>;
+        using Rank=std::tuple<bool,std::tuple<int,bool,bool,int>,int,int,bool,bool,std::int64_t,std::int64_t,std::uint32_t>;
         struct Offer { Rank rank; Seats positions; std::int64_t spread; };
         std::vector<Offer> offers;
         Rank best;
@@ -1162,9 +1162,14 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             const auto loss=cost+spread*spread+objectives.cost;
             // Prefer a jointly reachable set of landings within the planned
             // plots. No separate resource is worth relocating a whole front.
-            const bool near=objectives.Comparable() &&
+            // A single seat has no peer to compare. An empty objective
+            // survey must not veto its otherwise usable home.
+            const bool near=(group.size()==1 || objectives.Comparable()) &&
                 farthest<=targetClearance*targetClearance;
-            const auto fit=std::tuple{std::min(roomPerPlayer,demand),onLevel,roomPerPlayer};
+            // A lone home and a complete orbit keep their planned positions
+            // under the same capacity, affiliation and access requirements.
+            const bool retained=!farthest && own && near && roomPerPlayer>=demand && support>=demand;
+            const auto fit=std::tuple{std::min(roomPerPlayer,demand),onLevel,retained,roomPerPlayer};
             // Excess common floor is not a reason to move a whole group
             // away from its planned positions or to lengthen one team's
             // walk. Preserve plot capacity, then price real trips.

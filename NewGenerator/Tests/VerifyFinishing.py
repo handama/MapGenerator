@@ -118,6 +118,7 @@ def final_surface(d, structural=None):
     published = state(d, "landforms") if (d / "landforms.state").is_file() else base
     plots = {r["id"]:r for r in rows(d, "decorative-landforms") if r["result"] == "committed"}
     frames = {}
+    nature = {point(r):int(r["level"]) for r in rows(d, "nature")}
     for r in rows(d, "decorative-frames"):
         p = point(r)
         section = plots[r["id"]]
@@ -125,6 +126,9 @@ def final_surface(d, structural=None):
         require(p not in frames and base[p] == (0,0,int(section["level"]),0)
                 and max(abs(p[0]-x),abs(p[1]-y)) < int(section["radius"]), f"landform overwrite at {p}")
         frames[p] = tuple(int(r[k]) for k in ("tile","subtile","level","slope"))
+        if p in nature:
+            require(frames[p] == (0, 0, nature[p], 0) and int(r["walkable"]) == nature[p],
+                    f"nature occupied decorative wall or cliff back at {p}")
     require(base | frames == published, "unaccounted landform edits")
     if (d / "hills.state").is_file():
         require(state(d, "before-hills") == published, "discontinuous ordinary terrain input")

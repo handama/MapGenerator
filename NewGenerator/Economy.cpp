@@ -1602,6 +1602,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     }
     MineralShelves shelves(domain,cells,walkable,paving.wet,offshore,baseFloor,
         objects.starts,distance,district,used);
+    std::vector<bool> scarce(players);
     // Preserve enough exterior to price the outside grant first.
     // A base may spend a surplus on wider deposits, never its only
     // reachable parcel for an expedition.
@@ -1613,9 +1614,10 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             const int id=district[i];
             if (owner[i]<0 && id>=0 && id<players && !used[i]) ++available[id];
         });
+        for (int a=0;a<players;++a) scarce[a]=available[a]<reserve;
         Each([&](Point,std::size_t i) {
             const int id=district[i];
-            if (owner[i]<0 && id>=0 && id<players && available[id]<reserve)
+            if (owner[i]<0 && id>=0 && id<players && scarce[id])
                 exterior[i]=true;
         });
     }
@@ -1753,7 +1755,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     std::optional<LocalWalkGraph> transfers;
     if (!paving.transfers.empty()) transfers.emplace(Walking());
     auto plan=[&](bool home,bool gems,int count,int pillars,int ceiling,int minimum,int island=0,
-                  bool contest=false,int backedFloor=0) {
+                  bool contest=false,int backedFloor=0,int openingReach=0) {
         const bool privateFields=!island && players;
         const int members=privateFields ? formation.members : 1;
         const int participants=members*formation.order;
@@ -1775,7 +1777,23 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int homeReach=MapGenControls::StartingPlotGrowRadius(area)+radius;
         const auto available=[&](Point p,std::size_t i) {
             if (used[i] || district[i]<0 || (home && exterior[i])) return false;
-            if (!home) return owner[i]<0;
+            if (!home) {
+                if (owner[i]>=0) return false;
+                // Before pricing the opening balance, only the reserved
+                // outside parcel or land beyond its catchment is free.
+                if (!openingReach) return true;
+                // commitField also consumes the eight-neighbour ring.
+                // Do not let that ring leak back into a home catchment.
+                for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+                    const auto q=p+Point{x,y};
+                    if (!domain.Contains(q)) continue;
+                    const auto j=domain.Index(q);
+                    const int a=district[j];
+                    if (!used[j] && !exterior[j] && a>=0 && a<players &&
+                        Dist2(q,objects.starts[a].at)<=Square(openingReach)) return false;
+                }
+                return true;
+            }
             if (owner[i]>=0) return true;
             const int a=district[i];
             return a<players && Dist2(p,objects.starts[a].at)<=Square(homeReach);
@@ -2102,9 +2120,38 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         }
         // Credit only the minimum productive gold grant. The actual gem
         // price book is still capped by committed gold, never this forecast.
-        const int initialCapital=home+gemRoom()/players;
+        // A small first lot can leave too little space on the home
+        // shelf to finance even the opening. Bring the first productive
+        // outside lot forward in that case. Only its *paid* gold backs
+        // the gem allowance. Charge it once to the same exterior ledger,
+        // pillar count and field limit as the ordinary outside grants.
+        const int openingCredit=home+gemRoom()/players;
+        // On a plot with little room above the gem-only floor, buying
+        // more ordinary ore at home directly competes with that floor.
+        const bool advance=main && homeCapacity>=money.lower && homeCapacity<money.lower+main &&
+            openingCredit<minimumTotal;
+        const int requestTotal=requested+MineralBudget::OutsideFloor(requested);
+        const int supportGold=(requestTotal*money.Gold+money.Gold+money.Gems-1)/(money.Gold+money.Gems);
+        const int advancePrice=std::min(MineralBudget::OutsideFloor(money.lower),
+            std::max(rockMinimum,supportGold-main)+MineralPrice(false)*MineralOffers::MaxLoss);
+        const int openingReach=MapGenControls::StartingPlotGrowRadius(area)+
+            FieldRadius(DepositsFor(std::max(0,requested-main),true));
+        const int earlyGold=advance ? plan(false,false,DepositsFor(advancePrice,false),std::min(2,wildPillars),
+            advancePrice,rockMinimum,0,false,0,openingReach) : 0;
+        if (earlyGold) {
+            // The first expedition now owns its exact separation ring
+            // in used. Keep the unsold parcel for the balance, without
+            // charging the potential outline a second ring of its own.
+            std::fill(exterior.begin(),exterior.end(),false);
+            for (auto p:potentialMines) exterior[domain.Index(p)]=true;
+            for (std::size_t i=0;i<district.size();++i) {
+                const int a=district[i];
+                if (owner[i]<0 && a>=0 && a<players && scarce[a]) exterior[i]=true;
+            }
+        }
+        const int initialCapital=home+earlyGold+gemRoom()/players;
         const int support=rockMinimum+MineralBudget::GemLimit(rockMinimum);
-        bool deferGold=formation.order>1 && initialCapital>=money.lower && initialCapital<minimumTotal &&
+        bool deferGold=!advance && formation.order>1 && initialCapital>=money.lower && initialCapital<minimumTotal &&
             initialCapital+support>=minimumTotal && std::ranges::min(reserve)>=DepositsFor(viable,false)+1;
         if (deferGold) {
             // Deferring the ordinary lot also requires a distinct gem
@@ -2129,21 +2176,27 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             });
             deferGold=std::ranges::min(room)>=need;
         }
-        while (!deferGold && home+gemRoom()/players<minimumTotal && home<ordinary) {
+        while (!deferGold && home+earlyGold+gemRoom()/players<minimumTotal && home<ordinary) {
             // Spend only the gold needed to support the target mix.
             // A second full-size ordinary lot can exhaust the common
             // anchor space before the denser gem grant has a seat.
             const int goldFloor=((minimumTotal)*money.Gold+money.Gold+money.Gems-1)/(money.Gold+money.Gems);
-            const int paid=book(true,false,std::min(ordinary,goldFloor+MineralPrice(false)*MineralOffers::MaxLoss)-home,0);
+            const int paid=book(true,false,std::min(ordinary,goldFloor+MineralPrice(false)*MineralOffers::MaxLoss-earlyGold)-home,0);
             if (!paid) break;
             home+=paid;
         }
         const int homeGold=home;
         // Until another ordinary field is secured, reserve three exterior
         // credits for every five opening credits, rounded to whole gem units.
-        const int capital=homeGold+gemRoom()/players+(deferGold ? support : 0);
+        const int capital=homeGold+earlyGold+gemRoom()/players+(deferGold ? support : 0);
         const int funded=capital/money.Unit*5/8*money.Unit;
-        const int target=std::clamp(funded,money.lower,requested);
+        // An advanced lot means the opening and its outside balance
+        // compete for the same small shoulder. Cover the hard floor
+        // plus the usual one-cell smoothing allowance before leaving
+        // the remaining land for the outstanding expedition.
+        const int limit=earlyGold ? std::min(requested,money.lower+MineralPrice(true)*MineralOffers::MaxFrame) :
+            requested;
+        const int target=std::clamp(funded,money.lower,limit);
         // Quote additional compact lots separately. Their outlines can
         // turn in different directions around a base, but none can wind
         // round its protected disk. Spend the remainder in gems.
@@ -2192,7 +2245,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int total=home+goal+(publicReserve+players-1)/players;
         const int rockGoal=std::clamp((MineralBudget::Gold*total+money.mix+3)/
             (MineralBudget::Gold+money.mix)-homeGold,0,goal);
-        int wild=0,grants=0;
+        int wild=earlyGold,grants=int(earlyGold!=0);
         // A regeneration ring and its ordinary apron must not displace
         // the minimum grant. Under pressure prefer the denser gem lots.
         std::vector<int> roomOutside(formation.members);
@@ -2228,11 +2281,11 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         // field size still needs one ordinary lot with a complete ring.
         // Adding g gold pays g directly and frees g * Gems/Gold in gems.
         const int deficit=std::max(0,goal-gemRoom()/players);
-        const int requiredGold=(deficit*MineralBudget::Gold+MineralBudget::Gold+MineralBudget::Gems-1)/
-            (MineralBudget::Gold+MineralBudget::Gems);
+        const int requiredGold=wild+(std::max(0,deficit-wild)*MineralBudget::Gold+
+            MineralBudget::Gold+MineralBudget::Gems-1)/(MineralBudget::Gold+MineralBudget::Gems);
         const int oreGroups=std::min((wildPillars+1)/2,
             std::max(int(requiredGold>0),rockGoal/std::max(1,rockMinimum)));
-        for (int k=0;k<oreGroups;++k) {
+        for (int k=int(advance);k<oreGroups;++k) {
             const int cap=std::min(goal-wild,std::max({(rockGoal-wild)/(oreGroups-k),floor-wild,
                 wild<requiredGold ? std::max(requiredGold-wild,viable) : 0}));
             if (cap<rockMinimum) break;

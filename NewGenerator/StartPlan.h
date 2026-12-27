@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HeightField.h"
+#include "InlandWater.h"
 #include <functional>
 #include "../MapGenerator/MapGenControls.h"
 
@@ -30,6 +31,11 @@ struct StartPlan {
     bool byIsland=false;
     std::vector<Slot> slots;
     std::vector<Coast> coasts;
+    enum class Formation { Free, AxesCorners, File, Ranks, Stagger, Bow, Ends, Paired, Opposed };
+    Formation formation=Formation::Free;
+    bool longitudinal=false; // Sector zero lies on the negative short side.
+    InlandWater drainage=InlandWater::None;
+    std::string_view FormationName() const;
     std::string_view Name() const;
     bool JoinsIslands() const;
     int RequiredGroup(std::size_t player) const;
@@ -41,7 +47,7 @@ struct StartPlan {
 std::vector<int> StartingRoom(const MapDomain& map,std::span<const Point> candidates,
     int limit,const std::function<int(Point)>& shelf);
 
-MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,std::uint32_t seed);
+MapSymmetry SelectSymmetry(const MapDomain& map,WaterLayout layout,int players,std::uint32_t seed,int area=800);
 StartPlan PlanSettlements(const MapDomain& map,WaterLayout layout,int players,int area,
     int connectivity,std::uint32_t seed);
 }

@@ -34,8 +34,11 @@ def verify(case, frames, elevated, layout='ring'):
     planned = rows(d, 'composition-passages')
     requests = [r for r in planned if float(r['reach']) > 0]
     routes = rows(d, 'highway-legs')
-    require(len(requests) == order or (not requests and order == 2), 'missing transverse road family')
-    count = 4 if layout == 'ring' else 2
+    if layout == 'river':
+        require(not requests and order == 4, 'expected a surveyed four-way river circuit')
+    else:
+        require(len(requests) == order or (not requests and order == 2), 'missing transverse road family')
+    count = 4 if layout in ('ring', 'river') else 2
     require(len(routes) == count and len({r['route'] for r in routes}) == count, 'incomplete street family')
     nodes = {r['node']: r for r in rows(d, 'confirmed-path-nodes')}
     members = defaultdict(set)
@@ -53,7 +56,15 @@ def verify(case, frames, elevated, layout='ring'):
         lines[axis].append((int(r['lane']), lo, hi))
     corners = {(x, y) for x, top, bottom in lines[0] for y, left, right in lines[1]
                if top < y < bottom and left < x < right}
-    expected = {'ring': 4, 'mirror': 1, 'parallel': 0}[layout]
+    if layout == 'river':
+        # The surveyed circuit ends each street at its neighbor. A cross
+        # followed by a short stop is not an elbow, even if connected.
+        corners = {(x, y) for x, top, bottom in lines[0] for y, left, right in lines[1]
+                   if y in (top, bottom) and x in (left, right)}
+        junctions = {point(nodes[k]) for k, edges in members.items()
+                     if len(edges) == 2 and nodes[k]['kind'] == 'junction'}
+        require(all(nodes[k]['kind'] != 'stop' for k in members), 'road stub on river circuit')
+    expected = {'ring': 4, 'river': 4, 'mirror': 1, 'parallel': 0}[layout]
     require(len(corners) == expected and corners <= junctions, f'unconnected junctions {corners ^ junctions}')
     if layout == 'mirror':
         require(symmetry['transform'] in ('mirror-xy', 'mirror-sum') and len(planned) == 2,
@@ -89,6 +100,12 @@ def verify(case, frames, elevated, layout='ring'):
             require(len(family) == 2 and sum(line[0] for line in family) == center,
                     f'crossing streets lost their opposing bank on axis {axis}')
     decks = [r for r in rows(d, 'confirmed-ground-bridges') if r['kind'] == 'highway']
+    if layout == 'river':
+        # Dry relays between plateaus do not count as river crossings.
+        decks = [r for r in decks if int(r['water'])]
+        river_nodes = {r['node'] for r in decks}
+        crossed = [r['route'] for r in rows(d, 'confirmed-path-transits') if r['node'] in river_nodes]
+        require(sorted(crossed) == sorted(r['route'] for r in routes), 'missing river on a circuit arm')
     require(len(decks) == order, 'one bridge is required on each crossing')
     groups = {r['node']: r for r in rows(d, 'symmetry-bridges')}
     require(len({groups[r['node']]['group'] for r in decks}) == 1, 'split bridge family')
@@ -135,7 +152,7 @@ if __name__ == '__main__':
     parser.add_argument('--ini', type=Path, required=True)
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--elevated', action='store_true')
-    parser.add_argument('--layout', choices=('ring', 'mirror', 'parallel'), default='ring')
+    parser.add_argument('--layout', choices=('ring', 'river', 'mirror', 'parallel'), default='ring')
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
     data = verify(args.case, native_water_frames(args.ini, args.tiles)[-1](with_paths=True),

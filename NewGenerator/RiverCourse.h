@@ -18,7 +18,11 @@ struct GuidePosition {
 struct GuideSection { GuidePosition left,right; int width; };
 std::vector<Contour> SectionRims(const HeightField& map,std::span<const GuideSection> sections,
     std::uint32_t seed,bool insideOnRight);
-enum class ValleyProfile { Local, Outlet, Reversible, Headwater, Estuary };
+enum class ValleyProfile { Local, Outlet, Reversible, Headwater, Estuary, CentralPool, UpperPool };
+// The endpoints are outside the frame. Resample by arc length before
+// measuring the banks so a bend does not absorb an extra water quota.
+WaterBody SurveyRiverPath(const HeightField& map,std::span<const GuidePosition> path,
+    int area,std::uint32_t seed);
 enum class RiverDestination { Boundary, Basin, ThroughJunction };
 // A guided reach may run between two external banks or spring on land.
 // The same longitudinal walk and bank survey serve either origin.

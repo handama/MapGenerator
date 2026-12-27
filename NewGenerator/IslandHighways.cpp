@@ -505,37 +505,39 @@ void PathGraph::AddBankArm(TerrainPlan& terrain,PathCurve& arm,PathBridge& link,
     sections_.push_back(std::move(arm));
 }
 
-// Extend an approach into a straight host, or consume its short final
-// stub when the two automatic stops actually describe one corner.
-bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_t node,
-    std::set<Point>& clearance,const CliffRules& rules)
+// Only an independent bridge needs its own approach to the network.
+// Paired groups and intentionally separate coasts have their own links.
+bool PathGraph::NeedsBankContact(const TerrainPlan& terrain) const
 {
-    auto& map=terrain.levels;
+    return !terrain.levels.symmetry.Enabled() && !terrain.water.independentCoasts &&
+        std::ranges::any_of(sections_,[](const auto& path){
+            return path.Profile().family==BoundaryFamily::Highway;
+        });
+}
+
+// Survey one and the same set of geometric contacts when choosing a
+// bank and when fitting its physical turn or three-way junction.
+std::vector<PathGraph::BankContact> PathGraph::BankContacts(const PathCurve& arm) const
+{
+    std::vector<BankContact> result;
     const auto& profile=arm.Profile();
     const auto& start=arm.Ends()[1];
     const auto step=GridStep(start.Mouth().facing);
     const auto cap=arm.Ends()[0].terminal;
     const auto at=cap+Point{step.x*(1+profile.lanes/2),step.y*(1+profile.lanes/2)};
-    for (auto& host : sections_) {
+    for (const auto& host : sections_) {
         if (host.Profile().family!=profile.family || host.Level()!=arm.Level() ||
             host.source_>=routes_.size() || host.Closed()) continue;
         const auto line=host.Guide();
         const auto hit=std::ranges::find(line,at);
         if (hit!=line.end() && hit!=line.begin() && hit+1!=line.end()) {
             const auto along=hit[1]-hit[0];
-            if (along!=hit[0]-hit[-1] || along.x*step.x+along.y*step.y) continue;
-            PathCurve incoming(arm.Id(),profile);
-            incoming.level_=arm.Level();
-            incoming.ends_[0]=start;
-            incoming.guide_.assign(arm.guide_.rbegin(),arm.guide_.rend());
-            for (auto p=cap;p!=at;p=p+step) incoming.guide_.push_back(p);
-            incoming.guide_.push_back(at);
-            Proposal proposal{host.source_,std::move(incoming),at};
-            auto edit=InsertJunction(map,proposal,rules.PathFixtures());
-            if (edit.applied) {
-                sections_.back().nodes_[0]=originals_.back().nodes_[0]=node;
-                changes_.push_back(std::move(edit));
-                return true;
+            if (along==hit[0]-hit[-1] && !(along.x*step.x+along.y*step.y)) {
+                const int stub=2*(profile.lanes+CliffPortApproach);
+                const auto gap=[&](Point p){return std::abs(at.x-p.x)+std::abs(at.y-p.y);};
+                if (std::ranges::none_of(host.Ends(),[&](const PathEnd& tip) {
+                    return tip.IsStop() && gap(tip.terminal)<=stub;
+                })) result.push_back({host.Id(),at,-1});
             }
         }
         // A bend may take the place of a stop, never of a retained
@@ -563,42 +565,77 @@ bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_
                     std::abs(d.x)+std::abs(d.y)>profile.lanes/2+CliffPortApproach) continue;
                 if (hit==line.end() && tip.terminal!=at) continue;
             }
-            PathCurve bend(host.Id(),profile);
-            bend.level_=host.Level();
-            bend.source_=id;
-            bend.ends_=host.ends_;
-            bend.ends_[end]=start;
-            bend.nodes_=host.nodes_;
-            bend.nodes_[end]=node;
-            bend.reasons_[1-end]=host.reasons_[1-end];
-            bend.guide_=PathCurve::OpenGuide(bend.Entry(),bend.Exit());
-            if (Turns(bend.guide_,rules)!=1 || std::ranges::find(bend.guide_,corner)==bend.guide_.end()) continue;
-
-            std::set<Point> prior,claimed;
-            const auto keep=[&](Point p){prior.insert(p);};
-            for (const auto* path : std::array<const PathCurve*,2>{&host,&arm}) {
-                path->VisitFootprint(rules,keep);
-                for (const auto& old : path->Ends()) if (old.IsStop())
-                    for (const auto& frame : old.fixed->frames) keep(old.Origin()+frame.offset);
-            }
-            const auto& fixed=map.fixtures.All();
-            bool fits=true;
-            bend.VisitFootprint(rules,[&](Point p) {
-                if (!prior.contains(p) && !FreeLane(terrain,fixed,clearance,bend.Level(),p)) fits=false;
-                claimed.insert(p);
-            });
-            if (!fits) continue;
-            const auto& far=bend.Ends()[1-end];
-            if (far.IsStop()) for (const auto& frame : far.fixed->frames) claimed.insert(far.Origin()+frame.offset);
-            for (auto p : prior) if (!claimed.contains(p)) clearance.erase(p);
-            clearance.insert(claimed.begin(),claimed.end());
-            map.fixtures.Erase({FixtureId::PathNode,host.nodes_[end]});
-            services_.erase(id);
-            districts_.erase(id);
-            originals_[id]=bend;
-            host=std::move(bend);
-            return true;
+            result.push_back({host.Id(),corner,end});
         }
+    }
+    return result;
+}
+
+// Extend an approach into a straight host, or consume its short final
+// stub when the two automatic stops actually describe one corner.
+bool PathGraph::JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_t node,
+    std::set<Point>& clearance,const CliffRules& rules)
+{
+    auto& map=terrain.levels;
+    const auto& profile=arm.Profile();
+    const auto& start=arm.Ends()[1];
+    const auto step=GridStep(start.Mouth().facing);
+    const auto cap=arm.Ends()[0].terminal;
+    for (const auto& [section,at,end]:BankContacts(arm)) {
+        auto& host=Part(section);
+        if (end<0) {
+            PathCurve incoming(arm.Id(),profile);
+            incoming.level_=arm.Level();
+            incoming.ends_[0]=start;
+            incoming.guide_.assign(arm.guide_.rbegin(),arm.guide_.rend());
+            for (auto p=cap;p!=at;p=p+step) incoming.guide_.push_back(p);
+            incoming.guide_.push_back(at);
+            Proposal proposal{host.source_,std::move(incoming),at};
+            auto edit=InsertJunction(map,proposal,rules.PathFixtures());
+            if (edit.applied) {
+                sections_.back().nodes_[0]=originals_.back().nodes_[0]=node;
+                changes_.push_back(std::move(edit));
+                return true;
+            }
+            continue;
+        }
+        const auto id=host.source_;
+        const auto corner=at;
+        PathCurve bend(host.Id(),profile);
+        bend.level_=host.Level();
+        bend.source_=id;
+        bend.ends_=host.ends_;
+        bend.ends_[end]=start;
+        bend.nodes_=host.nodes_;
+        bend.nodes_[end]=node;
+        bend.reasons_[1-end]=host.reasons_[1-end];
+        bend.guide_=PathCurve::OpenGuide(bend.Entry(),bend.Exit());
+        if (Turns(bend.guide_,rules)!=1 || std::ranges::find(bend.guide_,corner)==bend.guide_.end()) continue;
+
+        std::set<Point> prior,claimed;
+        const auto keep=[&](Point p){prior.insert(p);};
+        for (const auto* path : std::array<const PathCurve*,2>{&host,&arm}) {
+            path->VisitFootprint(rules,keep);
+            for (const auto& old : path->Ends()) if (old.IsStop())
+                for (const auto& frame : old.fixed->frames) keep(old.Origin()+frame.offset);
+        }
+        const auto& fixed=map.fixtures.All();
+        bool fits=true;
+        bend.VisitFootprint(rules,[&](Point p) {
+            if (!prior.contains(p) && !FreeLane(terrain,fixed,clearance,bend.Level(),p)) fits=false;
+            claimed.insert(p);
+        });
+        if (!fits) continue;
+        const auto& far=bend.Ends()[1-end];
+        if (far.IsStop()) for (const auto& frame : far.fixed->frames) claimed.insert(far.Origin()+frame.offset);
+        for (auto p : prior) if (!claimed.contains(p)) clearance.erase(p);
+        clearance.insert(claimed.begin(),claimed.end());
+        map.fixtures.Erase({FixtureId::PathNode,host.nodes_[end]});
+        services_.erase(id);
+        districts_.erase(id);
+        originals_[id]=bend;
+        host=std::move(bend);
+        return true;
     }
     return false;
 }
@@ -637,7 +674,7 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
         for (auto& link : bridges.spans) {
             const auto& span=link.span;
             if (!requested.contains(span.first) && !requested.contains(span.last)) continue;
-            if (!link.symmetryGroup || !link.optional || !link.fixture || !link.passage.ports.empty() ||
+            if (!link.optional || !link.fixture || !link.passage.ports.empty() ||
                 span.paved || span.elevated || !span.Repairable()) return false;
             auto& deck=decks.emplace(*link.fixture,Deck{&link,link}).first->second;
             adjacent.Erase(*link.fixture);
@@ -711,6 +748,9 @@ bool PathGraph::BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,
         for (const auto& line : lines) if (!clear(line)) return false;
         for (const auto& [arm,link] : outer) if (!clear(arm)) return false;
         if (other.PlacementConflict(map,space)) return false;
+        if (NeedsBankContact(terrain) && std::ranges::none_of(outer,[&](const auto& candidate) {
+            return !BankContacts(candidate.first).empty();
+        })) return false;
         // Publish the complete joint and its approaches at once. A leg
         // between two fixed nodes is never a withdrawable bank service.
         for (auto& [id,deck] : decks) {

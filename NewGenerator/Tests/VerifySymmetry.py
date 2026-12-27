@@ -41,6 +41,13 @@ class Action:
         self.frame_order = 0
         if (d/'composition.tsv').exists():
             self.frame_order = int(rows(d, 'composition')[0].get('frame-order', 0))
+        self.water_order = self.n
+        self.shore_ids = set()
+        if (d/'composition.tsv').exists():
+            plan = rows(d, 'composition')[0]
+            if plan.get('topology') in ('single', 'parallel') and plan['water'] in ('through', 'reaches'):
+                self.water_order = int(plan['water-order'])
+                require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid water order')
         self.stream_stride = 1
         self.stream_parts = set()
         if (d/'composition.tsv').exists() and (d/'junction-seams.tsv').exists():
@@ -203,6 +210,8 @@ def regions(action, data, label, water=None):
         for i in indices:
             if side is None:
                 step = action.stream_stride if i in action.stream_parts else 1
+                if label.endswith('_shore') and action.water_order < action.n:
+                    step = action.n // action.water_order
                 if action.frame_order and label.endswith('_cliff') and data[i][1] >= 4:
                     step = action.n // action.frame_order
                 ends = tuple(action(p, step) for p in ports[i])
@@ -443,6 +452,8 @@ def boundary_stages(d, action, report):
                 confirmed.update({i+offset if i >= 0 else i:j+offset if j >= 0 else j for i,j in mapping.items()})
             if name == 'paved':
                 owners.update(mapping)
+                if kind == 'shore':
+                    action.shore_ids.update(mapping)
         if name == 'paved':
             action.joined = rings
             action.parts = parts
@@ -508,6 +519,19 @@ def interfaces(d, action, owners, paved):
                 side, value = (1, v>0), u
             result[side].append((value,key))
         return {s:[k for _,k in sorted(values)] for s,values in result.items()}
+    exterior_count = len(border)
+    if action.water_order < action.n:
+        # Check both endpoint families and their interleaving under the
+        # first common turn. Full-order cliffs still advance one sector below.
+        step = action.n // action.water_order
+        combined = {}
+        for k, p in border.items():
+            target = k
+            for _ in range(1 if k[0] in action.shore_ids else step):
+                target = exchanged(*target)
+            combined[target] = action(p, step)
+        require(sides(border) == sides(combined), 'changed mixed-order exterior mouths')
+        border = {k:p for k,p in border.items() if k[0] not in action.shore_ids}
     transformed = {exchanged(*k):action(p) for k,p in border.items()}
     if action.kind == 'rotate' and (action.n != 4 or action.width != action.height):
         # A rotation that moves a corner into the middle of a side
@@ -539,7 +563,7 @@ def interfaces(d, action, owners, paved):
             orbit(order, action.n)
     else:
         require(sides(border) == sides(transformed), f'changed exterior opening order: {sides(border)}')
-    return dict(junctions=len(joins), exterior_ends=len(border))
+    return dict(junctions=len(joins), exterior_ends=exterior_count)
 
 
 def territories(d, action, owners, paved):
@@ -589,7 +613,7 @@ def water_faces(d, action):
         # image on the board. Water-to-land mismatches on the board count.
         comparable = Counter()
         for p,i in owner.items():
-            q = rounded(action(p))
+            q = rounded(action(p, action.n // action.water_order))
             if not action.contains(q):
                 continue
             comparable[i] += 1
@@ -760,7 +784,8 @@ def crossings(d, action, owners, paved, add):
                 i = int(span[side+'-contour'])
                 station = bridge_station(paved[i][2], head, other)
                 add(i, station, head, role, ('bridge', r['node']))
-            a,b = map(action,pair(r))
+            step = action.n // action.water_order if i in action.shore_ids else 1
+            a,b = (action(p, step) for p in pair(r))
             err = min(min(max(gap(a,p),gap(b,q)), max(gap(a,q),gap(b,p))) for p,q in map(pair,members))
             worst = max(worst,err)
     return dict(groups=len(groups), count=sum(map(len,groups.values())),

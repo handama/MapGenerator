@@ -889,6 +889,30 @@ void PathBridges::Protect(const MapDomain& map,std::vector<bool>& cells) const
 // traffic survey, instead of keeping the original discovery indices.
 void PathBridges::BindHeadStations(std::span<const Contour> relief,std::span<const Contour> shores)
 {
+    // A low crossing has no fixed head. Its retained dry-to-wet
+    // edge identifies the bank even if another edit reordered shores.
+    for (auto& bridge : spans) if (!bridge.span.elevated) {
+        for (auto& hit : bridge.banks) {
+            const auto dry=hit.fromOwner ? hit.to : hit.from;
+            const auto wet=hit.fromOwner ? hit.from : hit.to;
+            const auto matches=[&](const RimEdge& edge){return edge.high==dry && edge.Low()==wet;};
+            if (hit.contour>=relief.size() && hit.contour-relief.size()<shores.size()) {
+                const auto& edges=shores[hit.contour-relief.size()].Edges();
+                if (hit.edge<edges.size() && matches(edges[hit.edge])) continue;
+            }
+            bool found=false;
+            for (std::size_t i=0;i<shores.size();++i) {
+                const auto& edges=shores[i].Edges();
+                const auto it=std::ranges::find_if(edges,matches);
+                if (it==edges.end()) continue;
+                hit.contour=relief.size()+i;
+                hit.edge=std::size_t(it-edges.begin());
+                found=true;
+                break;
+            }
+            if (!found) throw std::runtime_error("lost retained bridge bank at "+Location(dry));
+        }
+    }
     for (auto& bridge : spans) if (bridge.span.elevated) {
         for (std::size_t i=0;i<bridge.banks.size();++i) {
             const auto& c=heads.at(bridge.firstHead.value()+i).arc.connection;

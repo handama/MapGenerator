@@ -646,6 +646,22 @@ void PlanReceivingTerraces(const HeightField& map,WaterPlan& water,std::vector<R
     if (basin.upstream) PlanUpperPair(map,water,terraces,basin,need,limit,budget,seed);
 }
 
+static Spans WaterfallClearings(const WaterPlan& water)
+{
+    // Protect the same plot disks during optional shoulder growth as
+    // during final admission. Mandatory banks still have to fit.
+    Spans clearings;
+    const int clear=MapGenControls::StartingPlotGrowRadius(water.startArea);
+    for (const auto& slot:water.settlement.slots) {
+        const auto [x,y]=slot.target;
+        for (int dy=-clear;dy<=clear;++dy) {
+            const int dx=int(std::sqrt(clear*clear-dy*dy));
+            clearings.push_back({y+dy,x-dx,x+dx+1});
+        }
+    }
+    return UnionRegionSpans(std::move(clearings));
+}
+
 // The crest of each closed spring must divide just its own head, leaving
 // the lake and the other reaches downstream. The shared body and the
 // terrace budget change only if the entire family has clear shoulders.
@@ -669,18 +685,7 @@ static void PlanSharedSprings(const HeightField& map,WaterPlan& water,std::vecto
         if (!pair) return;
     }
     const int margin=ShoreClearance+CliffPortApproach;
-    // Protect the same plot disks during optional shoulder growth as
-    // during final admission. Mandatory banks still have to fit.
-    Spans clearings;
-    const int clear=MapGenControls::StartingPlotGrowRadius(water.startArea);
-    for (const auto& slot:water.settlement.slots) {
-        const auto [x,y]=slot.target;
-        for (int dy=-clear;dy<=clear;++dy) {
-            const int dx=int(std::sqrt(clear*clear-dy*dy));
-            clearings.push_back({y+dy,x-dx,x+dx+1});
-        }
-    }
-    clearings=UnionRegionSpans(std::move(clearings));
+    const auto clearings=WaterfallClearings(water);
     for (int k=0;k<=int(low.joinedRivers.size());++k) {
         if (k) std::swap(low.course,low.joinedRivers[k-1]);
         std::optional<Point> near;
@@ -878,6 +883,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
         }
     } else if (!water.primary.empty())
         PlanSpringTerraces(map,water,terraces,narrow->width-2,wide->width-2,density,budget,seed);
+    const auto clearings=WaterfallClearings(water);
     for (std::size_t i=0; i<original; ++i) {
         const auto& river=water.regions[i];
         if (river.kind!=WaterKind::River || river.reversible || !river.joinedRivers.empty() || river.course.size()<16) continue;
@@ -901,7 +907,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
                 false,{},axial && nested ? 3-tier : 0);
             if (!mouth || !DivideReach(map,*mouth,lower,upper)) break;
             auto rims=EncloseReach(map,*mouth,upper,nested && !tier ? 23 : 11,
-                rank+31*tier,terraces[parent].rims,water,int(id+1));
+                rank+31*tier,terraces[parent].rims,water,int(id+1),false,clearings);
             if (rims.empty()) break;
             if (!tier && RegionArea(map,RegionInterior(rims,map.Extent()))>budget) break;
             PlanDropIsland(map,*mouth,footprint,lower,upper,seed,water.dropIslands);
@@ -3888,6 +3894,30 @@ static void ComposeWaterfronts(const HeightField& map,WaterPlan& water,const Cli
         wet.insert(wet.end(),spans.begin(),spans.end());
     }
     wet=UnionRegionSpans(std::move(wet));
+    // When the entire dry complement already belongs to one raised
+    // support, the two sides can use the very same directed water edge.
+    // Do not close a separate pass or absorb an unrelated dry district.
+    if (share==1. && faces.size()==1 && water.sharedEdges.empty() &&
+        !water.shores.empty() && water.junctions.empty() && water.drops.empty() &&
+        std::ranges::all_of(water.regions,[](const auto& b) {
+            return b.kind==WaterKind::River && b.openMouths.size()>=2 && b.level==0;
+        })) {
+        auto support=CombineRegionRims(MapRims(map),OutlineRegionSpans(wet,true),RimOperation::Subtract);
+        const auto high=MapInterior(map,support);
+        const auto extension=Difference(high,dry[0]);
+        const auto apron=water.SurveyExtent(map,WaterPlan::Apron::Valley);
+        if (Difference(dry[0],high).empty() && Difference(extension,apron).empty() &&
+            std::ranges::all_of(extension,[&](RegionSpan row) {
+                for (int x=row.first;x<row.past;++x) if (!available({x,row.y})) return false;
+                return true;
+            })) {
+            faces[0].rims=std::move(support);
+            for (const auto& bank:water.shores)
+                water.sharedEdges.insert(bank.Edges().begin(),bank.Edges().end());
+            RebuildWaterGuides(map,water);
+            return;
+        }
+    }
     // A receiving lake budgets separate shoulders for each incoming
     // course. A transition at a mouth can otherwise cut off an inlet.
     for (const auto& body:water.regions) if (!body.joinedRivers.empty())
@@ -4290,6 +4320,16 @@ ContactPlanner PlanContacts(const HeightField& map,WaterPlan& water,const CliffR
 {
     ContactPlanner planner;
     planner.envelope=[&] { return water.SurveyExtent(map); };
+    if (cliffDensity && water.primary.empty()) for (const auto& bank:water.shores) {
+        if (!bank.waterRegion) continue;
+        const auto& body=water.regions.at(bank.waterRegion-1);
+        if (body.kind!=WaterKind::River || body.level!=map.BaseLevel()) continue;
+        // Sample the shore after unions and fall splits. Interior crossings
+        // must not leave a ghost ridge through the confluence.
+        const auto& edges=bank.Edges();
+        for (std::size_t j=0;j<edges.size();j+=3)
+            if (edges[j].InMap(map)) planner.riverBanks.push_back(edges[j].high);
+    }
     planner.clearings=water.GrowthRoom(map,terraces,cliffDensity,planner.lowApproaches);
     // Several unrelated islands can also face an inner sea. Only a
     // continuous belt or its two residential halves share an upland.

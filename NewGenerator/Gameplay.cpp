@@ -203,6 +203,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
     auto frames=Audit(world.stages,"decorative-frames.tsv","id\tx\ty\ttile\tsubtile\tlevel\tslope\twalkable");
     const auto plots=world.LandformSites();
     if (plots.empty()) return;
+    world.landformFloor.resize(world.cells.size());
     auto traffic=world.Walking();
     struct Draft {
         std::vector<std::tuple<Point,MapCell,int>> edits;
@@ -337,6 +338,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
             const auto i=world.domain.Index(p);
             world.cells[i]=c;
             occupy(p,backs.erase(p) ? MapDomain::Outside : z);
+            world.landformFloor[i]=!c.tile && !c.slope && world.walkable[i]==c.elevation;
             frames<<id<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
                 <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<world.walkable[i]<<'\n';
         }

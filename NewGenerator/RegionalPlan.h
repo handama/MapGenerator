@@ -12,7 +12,10 @@ struct WaterPlan;
 // The image of a place is a role, not a geometric transform. A shared
 // place occurs once, including when its two ends serve different uses.
 struct RegionalPlan {
-    struct { std::string_view requested; } selection;
+    struct {
+        std::string_view requested;
+        std::string rejection; // unsupported geometry, before any ordinary shore placement
+    } selection;
     int wave=50;
     FreeComposition composition;
     std::optional<BasinRecipe> basin;
@@ -36,6 +39,8 @@ struct RegionalPlan {
         double width;
     };
     std::string_view arrangement;
+    std::string_view formation="free";
+    int roles=0;
     std::vector<Place> places;
     std::vector<Station> stations;
     // One extra connection above the ground network. Each witness names
@@ -52,6 +57,9 @@ struct RegionalPlan {
     // A plot reserves space against boundary art. It paints no cells
     // and leaves ordinary level paths usable inside its perimeter.
     std::vector<RegionSpan> plots;
+    void BindSurveyedSeats(const WaterPlan& water);
+    void PlanJourneys(HeightField&,WaterPlan&,std::vector<RegionGuide>&,int density,std::uint32_t seed);
+    void PlanBankHomes(HeightField&,WaterPlan&,std::vector<RegionGuide>&,int density,std::uint32_t seed);
     void PlanNeighbourhoods(const HeightField& map,WaterPlan& water,
         std::vector<RegionGuide>& terraces,int density,std::uint32_t seed);
     // The main drawing owns these supports. Secondary profiles can

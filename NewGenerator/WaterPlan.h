@@ -115,7 +115,7 @@ struct BankApproach {
     static constexpr int ArmRows=2*CliffPortApproach+1;
     bool highway=false;
     std::array<int,2> shortfall{};
-    bool elevated=false;
+    bool elevated=false,meetsHighway=false;
     // Two dry rows for the beach, two for the native mouth, two for
     // the flat bank. The three-lane axis needs one spare row either side.
     static constexpr int Apron=ShoreClearance,HalfWidth=2,Setback=2;
@@ -163,6 +163,12 @@ struct WaterPlan {
     std::vector<Contour> dropIslands;
     std::vector<PrimaryIsland> primary;
     StartPlan settlement;
+    // An orbit of four or more homes cut by one lower-order river
+    // cannot preserve its walk relations on disconnected banks.
+    bool NeedsBankLink(const MapDomain& map) const {
+        return map.symmetry.order>2 && primary.empty() && regions.size()==1 &&
+            regions.front().kind==WaterKind::River && regions.front().openMouths.size()>=2;
+    }
     std::vector<BankApproach> approaches;
     // A proposed road on the common island between two bridges.
     // Only the bridge survey binds the actual crossing coordinates.
@@ -185,6 +191,8 @@ struct WaterPlan {
     // Locations where a full growth envelope did not fit. Constrain
     // discretionary guide variation only, never native piece selection.
     std::vector<RegionSpan> compactStarts;
+    // Dry island catchments already measured against the surveyed shores.
+    std::vector<RegionSpan> islandClearings;
     std::vector<RegionSpan> GrowthRoom(const MapDomain& map,std::span<const RegionGuide> terraces,
         int cliffDensity,std::vector<RegionSpan>& lowApproaches);
     // Which original mainland lies at either end of a proposed crossing?
@@ -253,6 +261,7 @@ std::optional<Point> TransitionConflict(const WaterPlan& water,const FixedSpace&
     std::set<std::size_t>* affected=nullptr);
 int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
     std::span<const RegionSpan> clearings={},std::string* issue=nullptr);
+std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths);
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims);
 enum class TributarySource { MapEdge, Spring };
 std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Contour>& joined);

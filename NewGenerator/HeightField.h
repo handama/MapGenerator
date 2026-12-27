@@ -100,6 +100,7 @@ struct MapSymmetry {
         double approachRadius=0.;
     };
     std::vector<Front> fronts;
+    int riverOrder=0; // open banks and their bridge groups
     // A previously chosen crossing splits the incident rim into ordered
     // intervals. Addresses survive edits to ordinary edges before it.
     struct Approach {
@@ -422,6 +423,9 @@ struct ContactPlanner {
     // A home may sit entirely on a high shelf. Bridge landings and
     // their intervening turns must stay at the planned bank level.
     Spans lowApproaches;
+    // Sampled from the external banks of the current river union.
+    // These are geometry references, never protected walking routes.
+    std::vector<Point> riverBanks;
     bool coastalBelt=false;
     // A complete dry side supported by the surveyed sea, including
     // any inner water holes. No second cliff owns these same edges.
@@ -434,8 +438,10 @@ struct ContactPlanner {
         return intersect(region,core,budget,open);
     }
 };
+struct FreeComposition;
 std::vector<RegionGuide> PlanDryGuides(HeightField& boundary,int density,std::uint32_t seed,
-    int waterArea=0,std::vector<RegionGuide> initial={},const ContactPlanner& contacts={});
+    int waterArea=0,std::vector<RegionGuide> initial={},const ContactPlanner& contacts={},
+    FreeComposition* composition=nullptr);
 // Continuous preferences supplement ordinary relief noise. They never
 // define a rim, a terrain value or a mandatory walk.
 using LandformPreference=std::function<double(Point)>;

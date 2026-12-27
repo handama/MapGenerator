@@ -257,7 +257,7 @@ void Help()
               << "  [--time morning|afternoon|dusk|night]  otherwise roll independently of terrain\n"
               << "  [--veg 0..100 --surface-density 0..100 --wetness 0..100]\n"
               << "  [--ore 0..100|low|medium|high|max --tech 0|1]\n"
-              << "  [--symmetry]  seeded mirror or half-turn for two sides, rotation for three or more\n"
+              << "  [--symmetry]  seeded mirror or rotation with equal player sectors, independent of ordinary teams\n"
               << "  [--basin-plan FILE]  replay an inward river plan on a two-side center map\n"
               << "  [--players 0..8 --start-area " << MapGenControls::DefaultStartingArea << "]  equal connected flat starts (minimum 36 cells)\n"
               << "  [--hills 0..100]  override ordinary relief (uses explicit --slopes on generated terrain, otherwise 0)\n"
@@ -429,6 +429,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
 
     record("parameters");
     const bool generateGuides=settings.heights.empty();
+    const bool localSections=generateGuides && settings.demands.empty() && settings.straightRamps.empty();
+    const bool compose=settings.symmetry || localSections || settings.land!=WaterLayout::Inland;
     std::vector<RegionGuide> importedRegions;
     MapCurves curves{{generateGuides ? HeightField(settings.width,settings.height)
         : ReadHeightField(settings.heights,importedRegions)}};
@@ -436,7 +438,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     auto& [ground,regions,contours,water,wet,relayBanks,originalBanks]=landscape;
     if (settings.symmetry) {
         if (!generateGuides) throw std::runtime_error("--symmetry requires generated guides, not --heightfield");
-        ground.symmetry=SelectSymmetry(ground,settings.land,settings.play.players,settings.seed);
+        ground.symmetry=SelectSymmetry(ground,settings.land,settings.play.players,settings.seed,settings.play.area);
         const auto& group=ground.symmetry;
         if (snapshots) {
             std::ofstream out(settings.stages/"symmetry.tsv");
@@ -468,16 +470,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (settings.land==WaterLayout::Inland) {
         auto settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
             settings.connectivity,settings.seed);
-        water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,
-            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);
+        water=compose ? PlanWaterGuides(ground,settings.water,settings.density,settings.seed,
+            settlement,settings.play.area,drawing,localSections ? settings.traffic.Highways() : 0)
+            : PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement.slots,settings.play.area);
         water.startArea=settings.play.area;
         water.settlement=std::move(settlement);
     } else {
-        if (settings.symmetry) {
-            const int coast=settings.land==WaterLayout::Continent?10:settings.land==WaterLayout::Archipelago?11:12;
-            drawing.composition.Draw(ground,settings.seed,settings.density,settings.water,settings.wave,
-                settings.play.players,settings.connectivity,coast,false,false,1.,0.);
-        }
         WaterPlan::BankSurvey survey;
         if (snapshots) survey=[&](const WaterPlan& plan,std::span<const BankApproach> choices) {
             SaveBankSurvey(settings.stages/"island-survey",plan,choices);
@@ -492,16 +490,22 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         SaveContours(settings.stages/"original-shores.txt",water.shores);
     }
     record(stage,water.regions.empty() ? "skipped" : "done");
-    if (settings.symmetry) {
-        if (drawing.arrangement.empty()) throw std::runtime_error("no symmetric region plan");
+    if (settings.symmetry && drawing.arrangement.empty()) throw std::runtime_error("no symmetric region plan");
+    if (compose) {
         auto& art=drawing.composition;
-        art.roads=FreeHighwayStyle(settings.seed,settings.traffic.Highways(),ground.symmetry.order);
+        if (settings.symmetry && art.drainage==InlandWater::Parallel) ground.symmetry.riverOrder=art.waterOrder;
+        if (drawing.selection.requested.empty() && art.wet==FreeComposition::Islands) {
+            drawing.selection.requested="islands";
+            drawing.arrangement="islands";
+        }
+        if (art.landmark!="parallel") art.roads=FreeHighwayStyle(settings.seed,settings.traffic.Highways());
         art.resources=FreeResourceStyle(settings.seed,settings.play.ore);
         std::cout<<"LAYOUT name="<<drawing.arrangement<<" symmetry="<<ground.symmetry.Name()
             <<" order="<<ground.symmetry.order<<" water="<<settings.water<<" cliffs="<<settings.density
             <<" request="<<drawing.selection.requested<<" planner=free land="<<art.lands[art.land]
             <<" growth="<<art.growths[art.growth]<<" hydro="<<art.operations[art.hydro]
-            <<" highways="<<art.roads<<" resources="<<art.resources<<std::endl;
+            <<" highways="<<art.roads<<" resources="<<art.resources
+            <<" topology="<<WaterName(art.drainage)<<" water-order="<<art.waterOrder<<std::endl;
     }
     if (settings.regionsOnly) {
         if (snapshots) {
@@ -539,16 +543,24 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     record(stage,water.junctions.empty() && water.drops.empty() ? "skipped" : "done");
     stage="plan-guides";
-    if (generateGuides && settings.symmetry && settings.demands.empty() && settings.straightRamps.empty())
+    if (localSections)
         drawing.composition.PlanRiverCrossings(ground,water,density.Highways());
     if (generateGuides && settings.land==WaterLayout::Inland)
         drawing.PlanNeighbourhoods(ground,water,terraces,settings.density,settings.seed);
     drawing.Insert(terraces,ground.symmetry);
+    auto contacts=PlanContacts(ground,water,rules,terraces,settings.density);
+    if (generateGuides) drawing.BindSurveyedSeats(water);
     if (water.primary.empty()) {
         ground.trips=drawing.trips;
         for (const auto& seat : drawing.seats) ground.residences.push_back(seat.slot.target);
     }
-    auto contacts=PlanContacts(ground,water,rules,terraces,settings.density);
+    if (localSections && settings.land==WaterLayout::Inland)
+        drawing.PlanJourneys(ground,water,terraces,settings.density,settings.seed);
+    if (snapshots && !settings.symmetry && generateGuides) {
+        std::ofstream file(settings.stages/"plan-domain.tsv");
+        file<<"width\theight\tplayers\tseed\n"<<ground.Width()<<'\t'<<ground.Height()<<'\t'
+            <<settings.play.players<<'\t'<<settings.seed<<'\n';
+    }
     // A surveyed fall has already divided the full bank envelope at
     // its lip. Extending the low apron upstream would bury the drop.
     if (descending) contacts.envelope={};
@@ -558,8 +570,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         contacts.clearings.insert(contacts.clearings.end(),drawing.foreland.begin(),drawing.foreland.end());
         contacts.clearings=UnionRegionSpans(std::move(contacts.clearings));
     }
-    const bool localSections=generateGuides && settings.demands.empty() && settings.straightRamps.empty();
-    if (localSections && settings.symmetry && drawing.composition.wet==FreeComposition::Islands &&
+    if (localSections && drawing.composition.wet==FreeComposition::Islands &&
         drawing.composition.shoreContact==1. && drawing.composition.tiers>1 && contacts.coast &&
         contacts.lowApproaches.empty())
         contacts.raisedIsland=PlanIslandBase(ground,water,terraces);
@@ -572,7 +583,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         for (const auto& row : contacts.clearings)
             file<<row.y<<'\t'<<row.first<<'\t'<<row.past<<'\n';
     }
-    if (settings.symmetry || !drawing.composition.valley.cuts.empty()) {
+    if (compose && (settings.symmetry || !drawing.composition.valley.cuts.empty() || drawing.composition.land==8)) {
         const auto firstFace=ground.symmetry.fronts.size();
         const int upland=drawing.composition.Relief(ground,settings.density,settings.seed,water.area,terraces,contacts);
         if (upland) {
@@ -606,11 +617,25 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
                     return Covers(r.rims,seat.slot.target);
                 })) seat.level=upland;
             }
+            auto& art=drawing.composition;
+            if (localSections && (art.upperBanks || !art.valley.cuts.empty()) && settings.density>=50) {
+                // A cut and its complement expose the same cliff. The
+                // surrounding floor can support more relief even when
+                // two valleys end inland and share one upper bank.
+                std::vector<std::size_t> banks;
+                for (std::size_t i=1;i<terraces.size();++i)
+                    if (!terraces[i].parent) banks.push_back(i);
+                drawing.PlanBankHomes(ground,water,terraces,settings.density,settings.seed);
+                art.tiers=2+int(settings.density>65);
+                art.GrowRanges(ground,settings.density,settings.seed,water.area,terraces,contacts,
+                    water.SurveyExtent(ground),false,std::move(banks));
+            }
         }
-        if (snapshots) drawing.composition.SaveSurveys(settings.stages);
         regions=std::move(terraces);
-    } else regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.area,std::move(terraces),contacts)
+    } else regions=generateGuides ? PlanDryGuides(ground,settings.density,settings.seed,water.area,
+        std::move(terraces),contacts,localSections ? &drawing.composition : nullptr)
         : std::move(importedRegions);
+    if (snapshots && generateGuides) drawing.composition.SaveSurveys(settings.stages);
     if (localSections && !onShore)
         drawing.PlanSections(ground,water,contacts,regions,settings.density,settings.seed);
     if (snapshots) drawing.Save(settings.stages);
@@ -1076,7 +1101,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         const auto prior=pathBridges.spans.size();
         if (density.walking && (!wet.empty() || !contours.empty()))
             path->PlanWoodBridges(landscape,plan,bridges,pathBridges,pathClearance,rules,density.walking,settings.seed,settings.stages);
-        if (ground.symmetry.Enabled() && density.Highways() && !water.primary.empty() && pathBridges.spans.size()>prior)
+        if (density.Highways() && !water.primary.empty() && pathBridges.spans.size()>prior)
             path->ServeIslandLinks(landscape,pathBridges,pathClearance,rules);
         if (snapshots && !pathBridges.heads.empty())
             pathBridges.SaveHeads(settings.stages/"planned-heads.tsv");
@@ -1187,7 +1212,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
 
     // Retain the confirmed geometry even as paving changes the live curves.
     std::function<void(const MapObjects&)> updatePreview;
-    if (settings.symmetry) {
+    if (compose || (settings.planOnly && generateGuides)) {
         auto preview=settings.out;
         preview.replace_extension(L".plan.svg");
         updatePreview=MakePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);

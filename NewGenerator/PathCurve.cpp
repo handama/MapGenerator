@@ -205,8 +205,16 @@ void PathGraph::PlanLinks()
         // Carry actual apron and exit profiles back to the logical
         // route. Each user sees the same physical bridge interval.
         auto& route=found->second;
+        const auto& uses=routes_.at(part.source_);
+        // A tee can split an axis before its boundary decks have a
+        // level. The two exit demands come from the outer intervals,
+        // not the provisional sea level at the unsplit terminals.
+        const auto& head=Part(uses.front().section);
+        const auto& tail=Part(uses.back().section);
+        if (!route.Ends()[1].fixed) route.finishLevel_=tail.EndLevel(uses.back().End());
+        if (!route.Ends()[0].fixed) route.level_=head.EndLevel(uses.front().Begin());
         route.intervals_=PathIntervals(int(route.Guide().size()),{PathRun::Land,part.Level()});
-        for (const auto& use : routes_.at(part.source_)) {
+        for (const auto& use : uses) {
             const auto& section=Part(use.section);
             for (auto [at,run] : section.Intervals().Starts()) {
                 const auto bounds=section.Intervals().Range(at);

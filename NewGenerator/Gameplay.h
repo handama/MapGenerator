@@ -93,6 +93,9 @@ private:
     void ProtectView(Point at,int level);
     enum class StartSurface : std::uint8_t { Excluded, Flat, Road };
     std::vector<bool> occupied,gradedFrames;
+    // Keep late landforms locked against grading and structural details.
+    // Only surface vegetation may share their unobstructed interior.
+    std::vector<bool> landformFloor;
     std::vector<StartSurface> startSurface;
     LocalWalkGraph::Regions beforeNature;
     void CheckRegionalAccess(std::span<const std::uint8_t> slopes) const;

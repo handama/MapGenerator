@@ -21,10 +21,10 @@ inline int HighwayTarget(int span,int highways)
 }
 
 // Existing bridge and grade commitments take precedence over lane style.
-inline std::string_view FreeHighwayStyle(std::uint32_t seed,int highways,int order)
+inline std::string_view FreeHighwayStyle(std::uint32_t seed,int highways)
 {
     if (!highways) return "off";
-    const auto choice=CoordinateHash(order,0,seed^0x57c01d9bu);
+    const auto choice=CoordinateHash(0,0,seed^0x57c01d9bu);
     if (highways<30) return "straight";
     if (highways<50) return choice&1 ? "parallel" : "straight";
     if (highways<75) return choice%3==0 ? "cross" : choice%3==1 ? "folded" : "parallel";

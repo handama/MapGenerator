@@ -485,6 +485,105 @@ std::optional<PathGraph::ContactSpace> PathGraph::ContactOf(const PathCurve& lin
     return ContactSpace{m->at,m->origin,m->shape,std::move(m->footprint)};
 }
 
+// Short, flat runouts are junction clearance, not destinations. Bind
+// the remaining arms before intervals are assigned or sites reserved.
+void PathGraph::BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures)
+{
+    const auto& map=terrain.levels;
+    const auto face=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
+    const auto shortEnd=[&](const PathCurve& line,Point at) {
+        if (routes_[line.source_].size()!=1 || line.shortcut_) return -1;
+        const auto guide=line.Guide();
+        const auto i=std::ranges::find(guide,at)-guide.begin();
+        for (int end : {0,1}) {
+            if (!line.Ends()[end].IsStop()) continue;
+            const int sign=end ? 1 : -1;
+            const auto step=guide[i+sign]-at;
+            const int length=end ? int(guide.size()-1-i) : int(i);
+            if (length>2*(line.Profile().lanes+CliffPortApproach)) continue;
+            int j=0;
+            while (j<length && guide[i+(j+1)*sign]-guide[i+j*sign]==step &&
+                face(guide[i+(j+1)*sign])==face(at)) ++j;
+            if (j!=length) continue;
+            // A short reach serving a third street is not a dead end.
+            const auto tail=end ? guide.last(length) : guide.first(length);
+            if (std::ranges::none_of(sections_,[&](const auto& other){
+                return other.Id()!=line.Id() && std::ranges::any_of(tail,[&](Point p){
+                    return std::ranges::find(other.Guide(),p)!=other.Guide().end();
+                });
+            })) return end;
+        }
+        return -1;
+    };
+    for (std::size_t i=0;i<sections_.size();++i) for (std::size_t j=0;j<i;++j) {
+        auto* a=&sections_[i];
+        auto* b=&sections_[j];
+        if (a->source_==b->source_ || !districts_.contains(a->source_) || !districts_.contains(b->source_) ||
+            a->Profile().family!=BoundaryFamily::Highway || b->Profile().family!=BoundaryFamily::Highway) continue;
+        const auto meeting=CrossingFootprint(*a,*b,fixtures);
+        if (!meeting) continue;
+        const auto at=meeting->at;
+        const auto ground=face(at);
+        if (ground.waterOwner) continue;
+        int ea=shortEnd(*a,at),eb=shortEnd(*b,at);
+        if (ea<0 && eb<0) continue;
+        if (ea<0) { std::swap(a,b); std::swap(ea,eb); }
+        const auto left=IncidentArms(*a,at),right=IncidentArms(*b,at);
+        std::vector<JointArm> arms{left[1-ea]};
+        if (eb<0) { arms.push_back(right[0]); arms.push_back(right[1]); }
+        else arms.push_back(right[1-eb]);
+        for (const auto& shape:fixtures) {
+            const auto ends=BindMouths(shape,arms);
+            if (ends.empty() || ends[0].Origin()+shape.Anchor()!=at) continue;
+            if (std::ranges::any_of(shape.frames,[&](const auto& f){
+                const auto p=ends[0].Origin()+f.offset;
+                return !map.Contains(p) || face(p)!=ground;
+            })) continue;
+            if (!CheckJoint(map,map.fixtures.Established(),ground.level,FixedNodes(),nextNode_,arms,ends,nullptr).empty()) continue;
+            const auto trim=[&](PathCurve& line,int end,const PathEnd& tip) {
+                const auto g=line.Guide();
+                const int k=int(std::ranges::find(g,tip.socket.cell)-g.begin());
+                if (k<=0 || k+1>=int(g.size()) || g[k]-g[k+(end ? -1 : 1)]!=GridStep(tip.socket.facing))
+                    return false;
+                line.KeepGuide(end ? 0 : k,end ? k+1 : g.size());
+                line.ends_[end]=tip;
+                line.nodes_[end]=nextNode_;
+                line.reasons_[end].clear();
+                return true;
+            };
+            const auto slot=a==&sections_[i] ? i : j;
+            auto first=*a;
+            if (!trim(first,ea,ends[0])) continue;
+            if (eb>=0) {
+                auto second=*b;
+                if (!trim(second,eb,ends[1])) continue;
+                *b=std::move(second);
+            } else {
+                const auto host=std::span(ends).subspan(1);
+                const auto cut=JointCut(*b,host);
+                if (!cut) continue;
+                sharedHighways_.try_emplace(b->source_,*b);
+                grades_[{b->source_,b->first_+cut->first}]=ground.level;
+                Split(b->source_,b->Id(),*cut,nextNode_,host);
+                grades_.clear();
+            }
+            sections_[slot]=std::move(first);
+            ++nextNode_;
+            break;
+        }
+    }
+    for (auto& [id,link] : districts_) {
+        const auto& line=sharedHighways_.contains(id) ? sharedHighways_.at(id) : Part(id);
+        for (int end : {0,1}) {
+            const auto& tip=line.Ends()[end];
+            if (!tip.fixed || tip.IsStop()) continue;
+            link.ends[end]={tip.Origin()+tip.fixed->Anchor(),tip.socket.facing,CliffPort::Center};
+            link.cells=int(line.Guide().size());
+            link.center=line.Guide()[link.cells/2];
+        }
+    }
+}
+
 // Resolve the native joint on intact axes. Leave the graph unsplit
 // while the deck survey determines which crossings are on two planes.
 void PathGraph::PlanJunctionSites(HeightField& domain,std::span<const PathFixture> fixtures,

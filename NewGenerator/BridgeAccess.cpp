@@ -150,7 +150,7 @@ void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::
     };
     for (auto& link : bridges.spans) {
         const auto& deck=link.span;
-        if (!link.symmetryGroup || !link.optional || !link.fixture || !link.passage.ports.empty() ||
+        if (!link.optional || !link.fixture || !link.passage.ports.empty() ||
             deck.paved || deck.elevated || !deck.Repairable() || islandRoads_.throughDecks.contains(deck.first) ||
             !islandRoads_.Wants(deck.first)) continue;
         auto paved=link;
@@ -173,6 +173,9 @@ void PathGraph::ServeIslandLinks(TerrainPlan& terrain,PathBridges& bridges,std::
             arms.push_back(std::move(*arm));
         }
         if (arms.size()!=2 || other.PlacementConflict(map,space)) continue;
+        if (NeedsBankContact(terrain) && std::ranges::none_of(arms,[&](const PathCurve& arm){
+            return !BankContacts(arm).empty();
+        })) continue;
         link=std::move(paved);
         link.unserved={};
         map.fixtures.Set(*link.fixture,std::move(declaration));
