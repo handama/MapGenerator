@@ -173,6 +173,7 @@ struct JointSource {
 };
 using JointSources=std::map<std::size_t,JointSource>;
 struct ContactProjection {
+    static constexpr std::size_t Capacity=4;
     std::vector<Point> positions;
     Spans forbidden;
 };
@@ -195,7 +196,7 @@ ContactProjection ProjectDrop(const MapDomain& map,const Mouth& mouth,const Junc
 void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int datum,
     const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints,
     const CurveArrangement& faces,std::span<const Contour> guides,const JointSources& sources,
-    std::span<const Point> positions);
+    std::span<const Point> positions,std::optional<Point> target);
 
 // The two sides of a drop still belong to the same pair of water owners.
 // Each uninterrupted wet interval gets its own pair of three-way ends.
@@ -209,6 +210,40 @@ static std::vector<std::vector<RimEdge>> Outlets(std::vector<RimEdge> edges)
         result.back().push_back(edge);
     }
     return result;
+}
+
+// Two rigid openings can be individually valid but form one long wall.
+// Keep the more constrained one in place. Use the ordinary projection of
+// the second for its lateral station, then ask for one downstream turn
+// across the dry island. Every reserved offset and incident arm still
+// participates in the same contact comparison.
+static std::optional<Point> DividerTurn(const MapDomain& map,const Mouth& seated,const Mouth& moving,
+    const JunctionShape& shape,int datum,std::span<const RimEdge> retained,ContactProjection& survey)
+{
+    if (moving.direction!=seated.direction) return {};
+    auto& options=survey.positions;
+    // The closest point can be a small axial slide that still crowds
+    // the island. Measure the first *aligned* seat, even in that case.
+    const auto aligned=std::ranges::find_if(options,[&](Point p) { return !seated.V(p); });
+    if (aligned==options.end()) return {};
+    const int u=seated.U(*aligned);
+    const int span=std::max(seated.width,u+moving.width)-std::min(0,u)+2;
+    const int ridge=(u>0 ? u-seated.width : -u-moving.width)-2;
+    if (span<3*MinimumPlateauSection || ridge<2*CliffPortApproach) return {};
+    const auto axis=Direction[moving.direction];
+    const auto target=*aligned+Point{axis.x*CliffPortApproach,axis.y*CliffPortApproach};
+    const auto offset=target-moving.origin;
+    const auto frame=DropFrame(moving,shape,datum).Space();
+    if (Covers(survey.forbidden,offset) || !frame.VisibleAt(map.Bounds(),offset) ||
+        CoversAnchor(frame,offset,retained)) return {};
+    if (std::ranges::find(options,target)==options.end()) {
+        // Reserve the nearest physical fit and the straight divider.
+        // Take the last remaining projection slot, never a fifth.
+        if (options.size()==ContactProjection::Capacity)
+            options[options.size()-(aligned==options.end()-1 ? 2 : 1)]=target;
+        else options.push_back(target);
+    }
+    return target;
 }
 
 void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
@@ -268,6 +303,7 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
         std::ranges::stable_sort(order,std::greater<>{},[](const Outlet& o) {
             return std::pair{o.displacement,o.constrained};
         });
+        std::optional<Mouth> seated;
         for (auto& entry : order) {
             const auto& lip=*entry.edges;
             const auto& shape=*entry.shape;
@@ -286,7 +322,10 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
                 origin.vertices.push_back(section.U(edge.Start())==side ? edge.Start() : edge.End());
             }
             for (auto e : lip) origin.seams.push_back({e,datum,datum+4,int(lower+1),int(upper+1)});
-            SeatDrop(map,mouth,shape,datum,required,retained,water.junctions,faces,guides,sources,entry.seats.positions);
+            const auto target=seated && order.size()==2
+                ? DividerTurn(map,*seated,mouth,shape,datum,retained,entry.seats) : std::nullopt;
+            SeatDrop(map,mouth,shape,datum,required,retained,water.junctions,faces,guides,sources,entry.seats.positions,target);
+            seated=mouth;
             joint.origin=mouth.XY(-1,first);
             const auto mid=mouth.Edge(mouth.width/2);
             if (&lip==&*primary) {
@@ -1680,7 +1719,7 @@ static ContactProjection ContactPositions(const MapDomain& map,Point point,Point
         auto [x,y]=p-point;
         return x*x+y*y;
     });
-    if (positions.size()>4) positions.resize(4);
+    if (positions.size()>ContactProjection::Capacity) positions.resize(ContactProjection::Capacity);
     return {std::move(positions),std::move(rows)};
 }
 
@@ -2190,7 +2229,7 @@ ContactProjection ProjectDrop(const MapDomain& map,const Mouth& mouth,const Junc
 void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int datum,
     const FixedSpace& required,std::span<const RimEdge> retained,std::span<const BoundaryJunction> joints,
     const CurveArrangement& faces,std::span<const Contour> guides,const JointSources& sources,
-    std::span<const Point> positions)
+    std::span<const Point> positions,std::optional<Point> target)
 {
     const auto site=[&]() { return DropFrame(mouth,shape,datum); };
     auto initial=map;
@@ -2212,9 +2251,10 @@ void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int d
         // Compare the existing contact projections as a group. A longer
         // connection can release a bank turn beside the landing of a
         // transverse crossing. Physical reach and incidence still lead.
+        const bool miss=target && candidate!=*target,priorMiss=target && chosen!=*target;
         if (auto fit=MeasureTerminals(draft,guides,retained,faces,{},candidate-point,
-            best && touches==crowded ? &*best : nullptr)) {
-            if (best && best->Rank(crowded)<=fit->Rank(touches)) continue;
+            best && touches==crowded && miss==priorMiss ? &*best : nullptr,target && !miss)) {
+            if (best && best->Rank(crowded,priorMiss)<=fit->Rank(touches,miss)) continue;
             best=std::move(fit);
             crowded=touches;
             chosen=candidate;

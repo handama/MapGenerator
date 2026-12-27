@@ -325,12 +325,14 @@ struct TerminalFit {
     std::size_t intersections=0,ordered=0;
     // A measured connection between declared contacts takes
     // precedence over the envelope of a still mobile junction.
-    auto Rank(bool crowded=false) const {
+    auto Rank(bool crowded=false,bool missesGuide=false) const {
         // A lane order certifies a complete projection only when every
         // contact has one. A remaining crossing forces an exchange and
         // can invalidate any local two-strand ordering in that projection.
         const auto uncertified=intersections==ordered ? 0 : intersections;
-        return std::tuple{unreachable,uncertified,separated,crowded,length+reverse,reverse,ordered,offset};
+        // A preferred bend may cost extra length, never a blocked arm,
+        // unproved intersection, separated face or crowded landing.
+        return std::tuple{unreachable,uncertified,separated,crowded,missesGuide,length+reverse,reverse,ordered,offset};
     }
 };
 std::optional<TerminalFit> MeasureTerminals(const MapDomain& domain,std::span<const Contour> guides,
