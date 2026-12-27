@@ -993,6 +993,7 @@ public:
                     return Has(mandatory,p-origin) && eligible(p);
                 };
                 extend(PlayableFrameSkirts(map,action,level,high,fits));
+                extend(CompleteFrameFronts(map,action,level-4,high,fits));
             }
         }
         if (open && !water && pitch_==1 && action.Enabled() && action.Exact()) {

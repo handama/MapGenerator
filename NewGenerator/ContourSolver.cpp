@@ -2766,7 +2766,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         Cost pressure=0;
         Cost recovery=0;
         std::vector<std::uint64_t> mask;
-        int backDistance=0;
+        int backDistance=0,entryOffset=0;
         int remainingDistance=-1;
         int offset=0;
         std::array<int,2> detour{};
@@ -2921,7 +2921,6 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         if (p.remainingDistance>=0) return;
         const auto v=InterfacePoint(p.step.next);
         int back=guide.empty() ? 0 : std::numeric_limits<int>::max();
-        int remaining=std::numeric_limits<int>::max();
         for (const auto& g : guide) {
             const auto delta=v-(g.at+(g.normal ? g.Peer() : g.at));
             const auto d=distance(delta,{});
@@ -2930,14 +2929,19 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             const auto normal=g.normal ? Direction[*g.normal] : Point{};
             p.offset=delta.x*normal.x+delta.y*normal.y;
         }
-        for (auto end : exits) remaining=std::min(remaining,distance(v,InterfacePoint(end)));
+        if (edit.open.entry)
+            p.entryOffset=p.parent ? p.parent->entryOffset : distance(v,InterfacePoint(start));
+        p.remainingDistance=distance(v,InterfacePoint(goal));
         p.backDistance=back;
-        p.remainingDistance=remaining;
     };
     const auto measureRecovery=[&](Prefix& p) {
         computeDistances(p);
         const int left=p.terminal ? 0 : p.remainingDistance;
-        p.recovery=Cost(p.travel)+left+2*p.backDistance;
+        // A learned cut redirects the chain. Keep the actual distance
+        // from each free socket to its own end of the guide. Otherwise
+        // all rim starts cost zero and closing beside the start wins.
+        const int slide=p.entryOffset+(p.terminal && edit.open.exit ? p.remainingDistance : 0);
+        p.recovery=Cost(p.travel)+left+2*(p.backDistance+slide);
         if (passageCuts.size()>1 && !guide.empty() && !wholeRing && !edit.open.entry && !edit.open.exit) {
             // A pointwise return to the guide repeatedly enters the same
             // barrier. Give both sides room for a continuous bypass, tapering
@@ -4765,6 +4769,11 @@ std::string TerrainCurve::PavingStateDigest(const CurvePavingWork& work)
         number(contour.low); number(contour.closed); number(contour.heightStep);
         number(static_cast<long long>(contour.waterRegion));
         for (const auto& edge : contour.Edges()) { point(edge.high); number(edge.outward); }
+    }
+    if (!work.fixed.frameDivisions.empty()) {
+        mix("frame divisions");
+        number(static_cast<long long>(work.fixed.frameDivisions.size()));
+        for (const auto p:work.fixed.frameDivisions) point(p);
     }
     mix("upcoming"); number(static_cast<long long>(work.upcoming.size()));
     for (const auto value : work.upcoming) number(value);
@@ -6764,14 +6773,29 @@ static void OrderJunctionApproaches(std::span<const Contour> lines,
 // do not belong to its fixture. Measure the opposing walls on the same
 // cross section; proximity on just one side is not a bottleneck.
 static void OrderNarrowApproaches(std::span<const Contour> lines,std::span<const FixedPortSeats> seats,
-    std::span<const std::size_t> order,ApproachOrder& priority)
+    std::span<const std::size_t> order,ApproachOrder& priority,std::span<const CurveCrossing> crossings,
+    std::span<int> crossingGap)
 {
-    if (seats.empty()) return;
+    if (seats.empty() && crossings.empty()) return;
     // Staggered ports can have disjoint mates while their spans
     // compete. Index the two incident rows of facing arms. Where
     // one high lip needs a dry shoulder, include that row as well.
     std::vector<bool> bound(lines.size());
     for (const auto& seat:seats) bound[seat.contour]=true;
+    // A transverse contact constrains an otherwise free loop as well
+    // as an open arm. Index only lines belonging to the same region.
+    std::vector<std::vector<const CurveCrossing*>> required(lines.size());
+    if (!crossings.empty()) for (auto id:order) for (const auto& cut:crossings) {
+        if (cut.owner!=lines[id].waterRegion || !std::ranges::any_of(lines[id].Edges(),
+            [&](RimEdge e){return cut.Touches(e);})) continue;
+        required[id].push_back(&cut);
+        bound[id]=true;
+    }
+    const auto pinned=[&](std::size_t id,RimEdge e) {
+        return std::ranges::any_of(required[id],[&](const CurveCrossing* cut) {
+            return cut->Includes(e.high) || cut->Includes(e.Low());
+        });
+    };
     const auto hash=[](RimEdge e) { return CoordinateHash(e.high.x,e.high.y,e.outward); };
     std::unordered_multimap<RimEdge,std::size_t,decltype(hash)> strips(0,hash);
     for (auto id:order) if (bound[id]) {
@@ -6788,6 +6812,13 @@ static void OrderNarrowApproaches(std::span<const Contour> lines,std::span<const
                         const auto peer=it->second;
                         if (peer==id) continue;
                         if (step>2 && !ProfileFor(line).CheckDryGapWith(ProfileFor(lines[peer]))) continue;
+                        // Both arms may cross the same span. Only one
+                        // of them can be at the required crossing here.
+                        const bool here=pinned(id,e),there=pinned(peer,opposite);
+                        if (here!=there) {
+                            auto& gapAtCut=crossingGap[here ? id : peer];
+                            gapAtCut=std::min(gapAtCut,step);
+                        }
                         priority.Compete(id,peer);
                     }
                 }
@@ -6901,7 +6932,9 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
         // elevated arms meet the same terrace from opposite sides.
         approaches.Compete(a,b);
     });
-    OrderNarrowApproaches(contours,fixedPortSeats,order,approaches);
+    constexpr int unbounded=std::numeric_limits<int>::max();
+    std::vector<int> crossingGap(contours.size(),unbounded);
+    OrderNarrowApproaches(contours,fixedPortSeats,order,approaches,draft.crossings,crossingGap);
     approaches.Apply(order);
     work.pathSupport.paths=paths;
     work.contours=contours;
@@ -6939,6 +6972,13 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
         }
         return bound;
     };
+    // Among equally obstructed arms keep forced sockets first.
+    // Resolve a contested crossing before a freely movable bend.
+    // Distances and counts are separate ordering keys.
+    const auto tightness=[&](std::size_t id) {
+        const auto count=freedom(id);
+        return std::tuple{count>1,crossingGap[id],count};
+    };
     // A direct obstruction moves an arm ahead of one with room to
     // slide. A fixture or an already settled wall removes one degree of
     // freedom even when the incident rows still fit side by side.
@@ -6972,15 +7012,17 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     std::ofstream scheduling;
     if (timings && !stages.empty()) {
         scheduling.open(stages/"approach-order.tsv");
-        scheduling<<"rank\tprevious\tselected\tprevious_options\tselected_options\tprevious_pressure\tselected_pressure\n";
+        scheduling<<"rank\tprevious\tselected\tprevious_options\tselected_options\tprevious_pressure\tselected_pressure\tprevious_crossing_gap\tselected_crossing_gap\n";
     }
     for (std::size_t next=0; next<order.size(); ++next) {
         const auto previous=order[next];
-        const auto urgency=approaches.Advance(std::span(order).subspan(next),freedom,pressure);
+        const auto urgency=approaches.Advance(std::span(order).subspan(next),tightness,pressure);
         const auto id=order[next];
         if (id!=previous && scheduling.is_open())
             scheduling<<next<<'\t'<<previous<<'\t'<<id<<'\t'<<freedom(previous)<<'\t'<<freedom(id)
-                <<'\t'<<int(pressure(previous))<<'\t'<<int(urgency)<<'\n';
+                <<'\t'<<int(pressure(previous))<<'\t'<<int(urgency)<<'\t'
+                <<(crossingGap[previous]==unbounded ? 0 : crossingGap[previous])<<'\t'
+                <<(crossingGap[id]==unbounded ? 0 : crossingGap[id])<<'\n';
         announce(id,false);
         work.constrainedArm=urgency==Pressure::Free ? std::nullopt : std::optional{id};
         const auto started=std::chrono::steady_clock::now();

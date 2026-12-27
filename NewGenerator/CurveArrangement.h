@@ -67,6 +67,7 @@ public:
     std::map<Point,RimEdge> BorderMoves(Point origin,Id curve,Id first,Id past,
         const std::set<Point>& movingEnds,const std::set<Id>& freeLoops) const;
     void Save(const std::filesystem::path& file) const;
+    std::set<Point> FrameDivisions() const;
     SpaceConflict CheckSides() const;
     // After confirmation the directed incidence graph is fixed.
     SpaceConflict CheckPaving(const CurveArrangement& before) const;

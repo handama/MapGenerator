@@ -910,6 +910,15 @@ bool OnMapPerimeter(const MapDomain& domain,Point vertex)
     return false;
 }
 
+// The far end may belong to a later window of the same curve.
+// It is absent from the frame owners until its pieces are placed.
+// A whole-span slide has no retained end: its order is checked by
+// the signed perimeter closures in SweptArcSides.
+bool RetainedArc::Touches(Point vertex) const
+{
+    return std::ranges::any_of(edges,[&](RimEdge e){return e.Start()==vertex || e.End()==vertex;});
+}
+
 bool RetainedArc::Separates(const MapDomain& domain,std::span<const RimEdge> guide) const
 {
     if (guide.empty() || vertices.empty()) return false;
@@ -1473,7 +1482,14 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
                 peer.settled->closed && arc.back()==prev)) return reject("new diagonal contact with a settled bend");
         }
     }
+    if (!fixed.frameDivisions.empty()) for (auto e:original) {
+        const auto v=e.Start();
+        if (fixed.frameDivisions.contains(v) && v!=original.front().Start() &&
+            std::ranges::none_of(edges,[&](RimEdge next){return next.Start()==v;}))
+            return reject("arc would merge enclosing faces at the frame");
+    }
     const auto occupiedEnd=[&](Point vertex) {
+        if (!contour.closed && retained.Touches(vertex)) return true;
         for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}}) {
             const auto p=vertex+d;
             if (!domain.Contains(p)) continue;

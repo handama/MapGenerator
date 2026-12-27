@@ -148,6 +148,35 @@ void CurveArrangement::VisitRings(const Face& face,const std::function<void(std:
     }
 }
 
+// A through bend grazing the frame is normally free. A second bend
+// can cut off a distinct face containing its own inner cycle. Moving
+// either contact off the frame would merge the two sets of siblings.
+std::set<Point> CurveArrangement::FrameDivisions() const
+{
+    std::set<Point> result;
+    std::map<Id,bool> holes;
+    const auto hasHole=[&](Id face) {
+        auto [it,fresh]=holes.emplace(face,false);
+        if (fresh) VisitRings(Region(face),[&](std::span<const Id>,int area) {
+            if (area>0) it->second=true;
+        });
+        return it->second;
+    };
+    for (Id i=0;i<paths_.size();++i) {
+        const auto& path=Path(i);
+        for (Id j=kinds_[i]==Kind::Open ? 1 : 0;j<path.size();++j) {
+            const auto a=j ? path[j-1] : path.back(),b=path[j];
+            const auto separates=[&](Id u,Id v) {
+                const auto from=Half(u).face,to=Half(v).face;
+                return from!=to && from && to && OnPerimeter(Edge(b).Start()) &&
+                    hasHole(from) && hasHole(to);
+            };
+            if (separates(a,b) || separates(Twin(a),Twin(b))) result.insert(Edge(b).Start());
+        }
+    }
+    return result;
+}
+
 SpaceConflict CurveArrangement::CheckEnclosures(const CurveArrangement& before,std::span<const Id> retired) const
 {
     // The surrounding cycle and all its holes belong to the same face.

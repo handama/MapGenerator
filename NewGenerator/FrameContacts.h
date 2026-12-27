@@ -58,6 +58,49 @@ inline std::vector<Point> UnevenFrameContacts(const MapDomain& map,const MapSymm
     return retired;
 }
 
+// A long diagonal of the physical frame has one extra outer
+// row. Complete a broad frontage on that row when every image
+// already reaches the border on the same inner section. Retain
+// playable ground and any reserved or unmatched opening.
+inline std::vector<Point> CompleteFrameFronts(const MapDomain& map,const MapSymmetry& action,int level,
+    const auto& high,const auto& free)
+{
+    std::vector<Point> added;
+    if (!action.Enabled() || !action.Exact()) return added;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int x:{lo,hi}) {
+            const Point p{x,y};
+            if (!map.Contains(p) || high(p)) continue;
+            for (int i=0;i<4;++i) {
+                const auto a=Direction[i],b=Direction[(i+1)%4],along=a-b;
+                const auto lip=[&](Point q) {
+                    return map.Contains(q) && !high(q) && !map.Contains(q-a) && !map.Contains(q-b)
+                        && high(q+a) && high(q+b);
+                };
+                if (!lip(p) || lip(p-along)) continue;
+                std::vector<Point> row;
+                bool match=true,shorter=false;
+                for (auto q=p;lip(q);q=q+along) {
+                    row.push_back(q);
+                    if (!free(q) || map.InsideLocalSize(q,level)) match=false;
+                    for (int k=1;k<action.order;++k) {
+                        const auto img=[&](Point v){return action.Map(v,k);};
+                        for (auto v:{q+a,q+b}) if (!map.Contains(img(v)) || !high(img(v))) match=false;
+                        if (!map.Contains(img(q))) shorter=true;
+                        else if (!high(img(q))) match=false;
+                    }
+                }
+                // The two inward neighbours of each row cell form a
+                // continuous run one station wider than the extension.
+                if (match && shorter && row.size()+1>=MinimumPlateauSection)
+                    added.insert(added.end(),row.begin(),row.end());
+            }
+        }
+    }
+    return added;
+}
+
 // A square corner tangent to the diamond has two invisible sides. It
 // splits a visible rim even though there is no room for a landing at the
 // frame. Its rotated copy may lie a row inside the frame. Trim only the

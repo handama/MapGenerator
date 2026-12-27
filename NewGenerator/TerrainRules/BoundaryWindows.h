@@ -141,6 +141,7 @@ struct RetainedArc {
     std::optional<int> closingArea;
 
     bool Separates(const MapDomain& domain,std::span<const RimEdge> guide) const;
+    bool Touches(Point vertex) const;
 
     void Hold(const RimEdge& edge) {
         vertices.insert(edge.Start());

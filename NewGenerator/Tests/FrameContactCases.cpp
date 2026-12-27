@@ -206,6 +206,45 @@ void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=
     }
 }
 
+// The long diagonal has one spare physical row. Vary the
+// corresponding exposed frontage and break its continuity, support
+// or symmetry to verify that the whole proposal is conditional.
+bool Front(int width,int order,int shift,int count,int control)
+{
+    const HeightField map(width,width);
+    const MapSymmetry action{order==4 ? MapSymmetry::Transform::Rotate : MapSymmetry::Transform::Center,
+        order,2*width,{width,width}};
+    const int x=width*5/4+shift;
+    const Point first{x,3*width-x};
+    std::set<Point> high,expected;
+    for (int k=0;k<order;++k) for (int j=0;j<count;++j) {
+        const auto p=first+Point{j,-j};
+        for (auto d:{Point{0,-1},Point{-1,0}}) {
+            const auto q=action.Map(p+d,k);
+            if (!map.Contains(q)) throw std::logic_error("off-map control");
+            high.insert(q);
+        }
+        expected.insert(p);
+    }
+    const auto middle=first+Point{count/2,-count/2};
+    if (control==1) high.erase(action.Map(middle+Point{0,-1},1));
+    if (control==3) high.erase(first+Point{-1,0});
+    const auto occupied=[&](Point p){return high.contains(p);};
+    const auto free=[&](Point p){return control!=2 || p!=middle;};
+    auto result=CompleteFrameFronts(map,action,4,occupied,free);
+    if (control==1 || control==2 || count+1<MinimumPlateauSection) expected.clear();
+    if (control==3) {
+        expected.erase(first);
+        if (count<MinimumPlateauSection) expected.clear();
+    }
+    if (std::set<Point>(result.begin(),result.end())!=expected)
+        throw std::runtime_error("unexpected extended frontage");
+    high.insert(result.begin(),result.end());
+    if (!result.empty() && !CompleteFrameFronts(map,action,4,occupied,free).empty())
+        throw std::runtime_error("secondary extension");
+    return !result.empty();
+}
+
 // Shallow prongs split one continuous upper shelf on the short side
 // of the diamond. Test the rotation in both orders and keep broad lips,
 // a matching extension, and an incomplete inward ledge as controls.
@@ -348,6 +387,16 @@ int main()
                 if (++bad<=4) std::cout<<"FAIL vertex "<<side<<" "<<offset<<" "<<e.what()<<"\n";
             }
     }
+    int extended=0,unchanged=0;
+    for (int width:{96,120,188}) for (int order:{2,4}) for (int shift:{-6,0,4})
+        for (int length=3;length<=10;++length) for (int control=0;control<4;++control) {
+            try { if (Front(width,order,shift,length,control)) ++extended; else ++unchanged; }
+            catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL front "<<width<<" "<<order<<" "<<shift<<" "<<length
+                    <<" "<<control<<" "<<e.what()<<"\n";
+            }
+        }
+    std::cout<<"frame fronts "<<extended<<" extended "<<unchanged<<" controls\n";
     int cut=0,kept=0;
     for (int width:{96,120,188}) for (int order:{2,4}) for (int offset:{-8,0,5})
         for (int run=1;run<=MinimumPlateauSection+1;++run) for (int control:{0,1,2}) {

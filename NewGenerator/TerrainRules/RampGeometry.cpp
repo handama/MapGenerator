@@ -528,6 +528,23 @@ std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& or
     return result;
 }
 
+// A bend can wrap both wings around a flat cell. Matching the
+// neighboring slopes proves the tread reaches that cell, but the
+// landing also needs a way out onto its own floor. Only search the
+// ramp's local reserve. No direction or escape path is prescribed.
+static bool ReachesBank(Point landing,const Frames& frames,const std::set<Point>& reserve,const auto& open)
+{
+    std::vector<Point> queue{landing};
+    std::set<Point> seen{landing};
+    for (std::size_t i=0;i<queue.size();++i) for (auto d:Direction) {
+        const auto q=queue[i]+d;
+        if (frames.contains(q) || !seen.insert(q).second || !open(q)) continue;
+        if (!reserve.contains(q)) return true;
+        queue.push_back(q);
+    }
+    return false;
+}
+
 bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int datum,RampShape& shape,Point origin,
     std::optional<std::array<Point,2>> landings,std::optional<Point> reference)
 {
@@ -640,6 +657,9 @@ bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int da
                 if (std::ranges::any_of(Direction,[&](Point step) {
                     const auto peer=next+step;
                     return !frames.contains(peer) && levelAt(peer)!=datum+level;
+                })) continue;
+                if (!ReachesBank(next,frames,reserve,[&](Point p) {
+                    return levelAt(p)==datum+level;
                 })) continue;
                 from.emplace(next,at);
                 banks[level/4]=next;

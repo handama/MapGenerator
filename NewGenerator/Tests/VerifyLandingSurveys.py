@@ -31,9 +31,13 @@ if __name__ == '__main__':
             ('DeckAccess', 'TrailLayout', True),
             ('WideReach', 'BankLinks', False),
             ('MainlandLanding', None, True),
+            ('FrameDivision', None, False),
+            ('FreeRim', 'ContourSolver', True),
             ('FacePocket', 'TerrainRules/BoundaryWindows', False),
             ('ReturningCrossing', 'ContourSolver', True),
+            ('CrossingOrder', 'ContourSolver', True),
             ('LandingShadow', None, True),
+            ('GradeBank', 'TerrainRules/RampGeometry', False),
             ('GradePassage', 'RampPlan', False),
             ('ProjectedRamp', 'RampPlan', True),
             ('LandingPlane', 'ContourSolver', True)):

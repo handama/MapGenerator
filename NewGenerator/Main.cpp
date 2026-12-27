@@ -1249,6 +1249,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     terrain.crossings=ground.fixtures.All().crossings;
     const auto& landmarks=confirmedFaces.Landmarks();
     terrain.faceWitnesses.assign(landmarks.begin(),landmarks.end());
+    terrain.frameDivisions=confirmedFaces.FrameDivisions();
     // A ramp is a condensed edge in the walk graph. Its intermediate
     // clear treads must stay open too, not just the two landing cells.
     for (const auto& ramp : plan.ramps) for (const auto at : RampWalk(ramp)) {
