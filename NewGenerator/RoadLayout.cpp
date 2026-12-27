@@ -281,7 +281,28 @@ struct Survey {
         }
         return true;
     }
-    int Conflict(const Corridor& c,int a,int b) const {
+    // Dry streets can move across a shelf. They cannot take the
+    // approach to a surveyed link before its landing is declared.
+    bool LeavesBankRoom(Point p) const {
+        return std::ranges::none_of(terrain.water.approaches,[&](const BankApproach& link) {
+            return link.Overlaps(p,p,half);
+        });
+    }
+    // A raw crossing ends on the first dry row. Measure from behind
+    // both bank shoulders where the road can actually leave the deck.
+    // In particular, on a flared inlet the inner dry rows may force a
+    // detour that disappears when the seated approach is one row back.
+    BridgeSpan TravelSpan(const BridgeSpan& span) const {
+        if (span.elevated || !span.Repairable() || !span.paved ||
+            span.Length()+3>BridgeSpan::MaximumGroundRows) return span;
+        const auto a=span.At(-1),b=span.At(span.Length()+1);
+        if (!LevelGround(a,half) || !LevelGround(b,half) ||
+            At(a).level!=span.level || At(b).level!=span.level ||
+            !map.InsideLocalSize(span.At(-2),span.level) ||
+            !map.InsideLocalSize(span.At(span.Length()+2),span.level)) return span;
+        return {a,b,span.level};
+    }
+    int Conflict(const Corridor& c,int a,int b,std::span<const BridgeSpan> spans={}) const {
         int start=a,value=0;
         const auto side=Direction[c.axis^1];
         for (int i=a;i<=b;++i) {
@@ -308,12 +329,22 @@ struct Survey {
                 // A short interior route should not spend most of its
                 // length climbing onto a plateau and descending again.
                 if (local && current.level!=sample.level) value+=6;
+                // A high deck can span the entire valley, including a
+                // short water interval on its floor. Price travel on
+                // that deck at its actual heads in the group survey.
+                const auto above=[&](const BridgeSpan& span) {
+                    const auto p=c.At(start),q=c.At(i-1);
+                    return span.elevated && span.AlongX()==bool(c.axis) &&
+                        span.first.x<=p.x && span.first.y<=p.y && span.last.x>=q.x && span.last.y>=q.y;
+                };
                 if (current.waterOwner && !sample.waterOwner && start>a+1 && i<b &&
-                    At(c.At(start-1))==sample && current.level==sample.level) {
+                    At(c.At(start-1))==sample && current.level==sample.level && std::ranges::none_of(spans,above)) {
                     // A short known bypass already rules out a useful
                     // ground crossing. A limited query proves nothing.
-                    const int via=i-start+3;
-                    const auto pair=std::pair{c.At(start-2),c.At(i+1)};
+                    const BridgeSpan raw{c.At(start-1),c.At(i),current.level};
+                    const auto seat=start>a+2 && i+1<b ? TravelSpan(raw) : raw;
+                    const int via=seat.Length()+2;
+                    const auto pair=std::pair{seat.At(-1),seat.At(seat.Length()+1)};
                     auto [pos,fresh]=detours.try_emplace(pair);
                     if (fresh) {
                         const auto trip=walking.Measure(pair.first,pair.second,via+14);
@@ -857,7 +888,7 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
         for (const auto& span : spans) {
             auto walking=graded ? *graded : survey.walking;
             for (const auto& other : spans) if (&span!=&other) other.Attach(walking);
-            const auto [before,after]=span.Measure(walking);
+            const auto [before,after]=survey.TravelSpan(span).Measure(walking);
             if (!BridgeBenefit(before,after)) return false;
         }
         return true;
@@ -888,12 +919,12 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                 } else if (!survey.LevelGround(a.At(b.lane),margin)) fits=false;
             }
             if (!fits || !traceLeg(road,a,0,spans,ramps,commonAxis,shortest,river)) return;
-            int risk=survey.Conflict(a,a.begin,a.end);
+            int risk=survey.Conflict(a,a.begin,a.end,spans);
             if (road.turn>=0) {
                 const auto& c=road.last;
                 const int offset=a.end-a.begin+std::abs(c.lane-a.lane);
                 if (!traceLeg(road,c,offset,spans,ramps,commonAxis,shortest,river)) return;
-                risk+=survey.Conflict(c,c.begin,c.end);
+                risk+=survey.Conflict(c,c.begin,c.end,spans);
             }
             if (risk>=10000) return;
             cost+=risk+int(road.cuts.size())*profile.lanes;
@@ -1338,7 +1369,7 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
     std::vector<int> mileage(direct.size());
     const auto& reserved=map.fixtures.Established();
     each([&](Point p) {
-        if (!survey.LevelGround(p,survey.half,true)) return;
+        if (!survey.LevelGround(p,survey.half,true) || !survey.LeavesBankRoom(p)) return;
         const auto index=map.Index(p);
         const auto [lo,hi]=map.AxisRange(p.y);
         const int depth=std::min(p.x-lo,hi-p.x);

@@ -778,13 +778,35 @@ bool WideConnector(const RampPlacement& ramp)
 // The survey and the assignment must agree on what the confirmed ramps
 // already own. The survey has only pinned seats. Assignment adds and
 // withdraws unpinned seats in stack order, none of which share cells.
+// A surveyed deck is still movable. Keep at least one of its dry
+// landing cells on the same principal floor while assigning ramps.
+// The floor and footprint may change. No path to it is reserved.
+struct BankWalk {
+    const FixturePlanes::Part* landing;
+    Point interior;
+    bool Kept(const HeightField& ground,const LandRegions& land,const LandInterior& floors,WalkRegions& walks) const
+    {
+        const int id=land.At(ground,interior);
+        if (id<0 || ground.Level(interior)!=landing->datum) return false;
+        return std::ranges::any_of(landing->footprint,[&](Point p) {
+            return land.At(ground,p)==id && walks.Connected(p,floors.landmarks[id]);
+        });
+    }
+};
+
 struct RampClaims {
+    std::span<const BankWalk> banks;
     std::vector<bool> occupied,frames;
     std::vector<std::vector<PlannedRamp>> byContour;
     int wide=0,veryWide=0;
 
-    RampClaims(std::size_t cells,std::size_t curves)
-        : occupied(cells),frames(cells),byContour(curves) {}
+    RampClaims(std::size_t cells,std::size_t curves,std::span<const BankWalk> mouths={})
+        : banks(mouths),occupied(cells),frames(cells),byContour(curves) {}
+
+    bool KeepsBanks(const HeightField& ground,const LandRegions& land,const LandInterior& floors,WalkRegions& walks) const
+    {
+        return std::ranges::all_of(banks,[&](const auto& bank){return bank.Kept(ground,land,floors,walks);});
+    }
 
     bool Disjoint(const PlannedRamp& ramp,const Contour& contour) const
     {
@@ -1349,6 +1371,31 @@ LandRegions PlayableLand(const HeightField& ground,const CurveRegionValues& wet)
     });
 }
 
+static std::vector<BankWalk> SurveyBankWalks(const HeightField& ground,const CurveRegionValues& wet,
+    std::span<const PlannedRamp> fixed,const FixturePlanes& banks)
+{
+    std::vector<BankWalk> result;
+    if (banks.Parts().empty()) return result;
+    const auto land=PlayableLand(ground,wet);
+    const auto floors=SurveyLandInterior(ground,land,fixed,false);
+    std::vector<bool> occupied(land.labels.size());
+    for (const auto& ramp:fixed) for (const auto& frame:ramp.shape->frames) {
+        const auto p=ramp.origin+frame.offset;
+        if (ground.Contains(p)) occupied[ground.Index(p)]=true;
+    }
+    WalkRegions walks(ground);
+    walks.Refresh(ground,land.labels,occupied);
+    for (const auto& row:banks.Parts()) for (const auto p:row.footprint) {
+        const int id=land.At(ground,p);
+        if (id<0 || land.area[id]<MinimumConnectedRegionArea || ground.Level(p)!=row.datum) continue;
+        if (walks.Connected(p,floors.landmarks[id])) {
+            result.push_back({&row,floors.landmarks[id]});
+            break;
+        }
+    }
+    return result;
+}
+
 class LandingWalks {
 public:
     LandingWalks(const HeightField& ground,const LandRegions& land,const LandInterior& interior)
@@ -1455,6 +1502,7 @@ static bool KeepsLandingWalks(const HeightField& ground,const LandRegions& land,
     const std::function<bool(Point,Point)>& alongRoad={})
 {
     joint.Refresh(ground,land.labels,claims.frames);
+    if (!claims.KeepsBanks(ground,land,interior,joint)) return false;
     const auto reaches=[&](Point at,int id,bool fixedRoad) {
         if (id<0) return false;
         const auto goal=interior.landmarks[id];
@@ -1482,7 +1530,8 @@ struct EntranceRequests {
 RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::span<const PlannedRamp> pinned,const FixedSpace& held,bool preferTrail,
-    std::optional<RampSurvey>& survey,EntranceRequests& requests,const PathBridges* bridges)
+    std::optional<RampSurvey>& survey,EntranceRequests& requests,const PathBridges* bridges,
+    std::span<const BankWalk> banks)
 {
     RampPlan plan;
     plan.preserveLongRampAllocation=true;
@@ -1532,7 +1581,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     const int longProgress=std::max(0,connectivity-50);
     const int longAllowance=2*fullLongAllowance*longProgress*longProgress/(5*2500);
     const int requiredAllowance=longAllowance;
-    RampClaims claims(land.labels.size(),contours.size());
+    RampClaims claims(land.labels.size(),contours.size(),banks);
     std::optional<WalkRegions> joint;
     RampApproaches selectedFrames;
     int longUsed=0, longLimit=requiredAllowance;
@@ -2883,6 +2932,13 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
         // It must preserve cyclic incidence just like a natural family.
         if (closes && !PassageOrder::Ramps(ground.symmetry,edited,fronts,adjusted)) continue;
         if (!KeepsTerraceCircuits(surface,wet,adjusted)) continue;
+        if (!claims.banks.empty()) {
+            RampClaims combined(fitted.labels.size(),edited.size(),claims.banks);
+            for (const auto& r:adjusted) combined.Mark(surface,r,true);
+            WalkRegions joint(surface);
+            joint.Refresh(surface,fitted.labels,combined.frames);
+            if (!combined.KeepsBanks(surface,fitted,fittedInterior,joint)) continue;
+        }
         clearance.insert(clearance.end(),placed.reservation.begin(),placed.reservation.end());
         fixed=std::move(adjusted);
         ground=std::move(surface);
@@ -3412,7 +3468,7 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
         }
         // Test every landing with all new frames present simultaneously.
         // No single ramp can rely on a path through its partner's footprint.
-        RampClaims combined(land.labels.size(),te.size());
+        RampClaims combined(land.labels.size(),te.size(),claims.banks);
         for (const auto& r:adjusted) combined.Mark(ts,r,true);
         WalkRegions joint(ts);
         const bool keptWalks=KeepsLandingWalks(ts,fitted,SurveyLandInterior(ts,fitted,adjusted,false),joint,combined,adjusted);
@@ -3641,6 +3697,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     std::vector<std::string> diagnostics;
     std::optional<RampSurvey> survey;
     const bool allBanks=Connectivity::Main(connectivity);
+    const auto banks=SurveyBankWalks(ground,wet,fixed,bankSeats.landings);
     const auto alreadyFixed=fixed.size();
     const bool occupied=connectivity && std::ranges::any_of(ground.residences,[&](Point p) {
         return ground.Level(p)>ground.BaseLevel();
@@ -3680,7 +3737,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
         }
         const auto interior=SurveyLandInterior(ground,land,fixed);
         LandingWalks walks(ground,land,interior);
-        RampClaims claims(land.labels.size(),contours.size());
+        RampClaims claims(land.labels.size(),contours.size(),banks);
         AccessGroups possible(land.area.size());
         std::vector<SingleConnectorBound::Link> wide;
         for (const auto& ramp : fixed) {
@@ -3833,14 +3890,14 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     if (!allBanks) requests.fittedDescents=int(fixed.size()-alreadyFixed);
     RampPlan plan;
     {
-        plan=PlanRampsOnLayout(ground,contours,rules,connectivity,slopes,seed,waterReserve,wet,fixed,held,preferTrail,survey,requests,bridges);
+        plan=PlanRampsOnLayout(ground,contours,rules,connectivity,slopes,seed,waterReserve,wet,fixed,held,preferTrail,survey,requests,bridges,banks);
     }
     if (const auto& proposedCut=requests.first) {
         const auto land=PlayableLand(ground,wet);
         const auto required=MainCliffPairs(ground,land,contours);
         const auto group=RelatedAccess(ground,land,contours,required,*proposedCut);
         const auto interior=SurveyLandInterior(ground,land,fixed);
-        RampClaims claims(land.labels.size(),contours.size());
+        RampClaims claims(land.labels.size(),contours.size(),banks);
         for (const auto& ramp:fixed) claims.Mark(ground,ramp,true);
         std::string detail;
         if (!FitAccessFamily(ground,contours,rules,land,wet,waterReserve,group,interior,held,claims,plan.ramps,clearance,detail))
@@ -3861,7 +3918,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
                 group.push_back({{a,b},r.contour});
             }
             if (int(group.size())!=period) continue;
-            RampClaims claims(land.labels.size(),contours.size());
+            RampClaims claims(land.labels.size(),contours.size(),banks);
             for (const auto& ramp:plan.ramps) claims.Mark(ground,ramp,true);
             const auto interior=SurveyLandInterior(ground,land,plan.ramps);
             std::string detail;

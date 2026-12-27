@@ -4257,9 +4257,18 @@ static std::vector<Contour> PairedFlank(const MapDomain& map,const std::vector<C
         const auto& edges=rim.Edges();
         const int size=int(edges.size());
         int start=0,length=0,run=0;
-        for (auto e:edges) HomeRoom(excluded,Position(e.Low()),gap);
+        // Only the facing arc can share the narrow parallel ledge.
+        // Its return may fold back beside the tapered end or cross a
+        // junction. Leave the full approach on those other arms even
+        // when they are far apart in station order.
+        std::vector<bool> facing;
+        facing.reserve(size);
+        for (auto e:edges) {
+            facing.push_back(eligible(e));
+            HomeRoom(excluded,Position(e.Low()),facing.back() ? gap : gap+CliffPortApproach);
+        }
         for (int i=0;i<2*size && run<size;++i) {
-            run=eligible(edges[i%size]) ? run+1 : 0;
+            run=facing[i%size] ? run+1 : 0;
             if (run>length) { length=run; start=i-run+1; }
         }
         if (length>int(bank.size())) {
