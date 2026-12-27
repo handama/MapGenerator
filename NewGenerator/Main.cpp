@@ -457,8 +457,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         design=ReadTerrainSvg(settings.design,settings.stages);
         if (!settings.straightRamps.empty() && !design->sketch.ramps.empty())
             throw std::runtime_error("cannot override drawn ramps with --straight-ramps");
-        for (const auto& line:design->sketch.roads)
-            settings.demands.push_back({line.guide,line.highway ? CliffRules::Highway() : CliffRules::Trail()});
+        AppendDrawnDemands(design->domain,design->sketch.roads,settings.demands);
         settings.width=design->domain.Width();
         settings.height=design->domain.Height();
         if (!settings.playersSpecified) settings.play.players=settings.traffic.players=design->players;
@@ -1024,7 +1023,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             fixtures<<name<<'\t'<<path->FixedNodes().size()<<'\t'<<pendingPassages.size()<<'\t'<<state.drops.size()
                 <<'\t'<<state.junctions.size()-turns<<'\t'<<turns<<'\t'<<state.junctionOwner.size()<<std::endl;
         };
-        if (design && design->sketch.roads.size()>1)
+        if (design && !design->sketch.roads.empty() && settings.demands.size()>1)
             path->BindStreetEnds(landscape,rules.PathFixtures(),true);
         path->PlanJunctionSites(ground,rules.PathFixtures(),settings.stages);
         if (joint) {

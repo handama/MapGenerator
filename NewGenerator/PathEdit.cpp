@@ -336,7 +336,9 @@ std::optional<Meeting> CrossingFootprint(const PathCurve& line,const PathCurve& 
     const auto i=int(std::ranges::find(a,at)-a.begin()),j=int(it-b.begin());
     if (!i || !j || i+1>=int(a.size()) || j+1>=int(b.size())) return {};
     const auto u=a[i+1]-at,v=b[j+1]-at;
-    if (at-a[i-1]!=u || at-b[j-1]!=v || std::abs(u.x*v.y-u.y*v.x)!=1 || u.x*v.x+u.y*v.y) return {};
+    // Both axial and diagonal unit steps have perpendicular native
+    // crossings. Their determinants have magnitudes one and two.
+    if (at-a[i-1]!=u || at-b[j-1]!=v || u.x*v.y==u.y*v.x || u.x*v.x+u.y*v.y) return {};
     const auto left=IncidentArms(other,at),right=IncidentArms(line,at);
     const std::array arms{left[0],left[1],right[0],right[1]};
     for (const auto& fixture : fixtures) {
@@ -494,51 +496,111 @@ std::optional<PathGraph::ContactSpace> PathGraph::ContactOf(const PathCurve& lin
 void PathGraph::AlignDrawnCrossings(const TerrainPlan& terrain)
 {
     using Station=std::pair<std::size_t,int>;
-    std::map<Point,std::vector<Station>> stations;
+    std::map<Point,std::vector<Station>> stations,diagonals;
     for (const auto& path:sections_) if (path.drawn_) {
         const auto g=path.Guide();
-        for (int i=0;i<int(g.size());++i) stations[g[i]].emplace_back(path.Id(),i);
+        for (int i=0;i<int(g.size());++i) {
+            stations[g[i]].emplace_back(path.Id(),i);
+            if (!i) continue;
+            const auto a=g[i-1],b=g[i];
+            if (a.x==b.x || a.y==b.y) continue;
+            const Point square{std::min(a.x,b.x),std::min(a.y,b.y)};
+            diagonals[square].emplace_back(path.Id(),a.x<b.x ? i-1 : i);
+        }
     }
     const auto face=[&](Point p){return ReadBoundaryCell(terrain.levels,terrain.wet,p);};
     constexpr int entry=CliffPortApproach,reach=2*entry+1;
-    using Approach=std::array<Point,2*reach+1>;
-    for (const auto& [at,hits]:stations) {
-        if (hits.size()!=2 || hits[0].first==hits[1].first) continue;
+    // Edits are computed on the intact drawing. Diagonal centre lines
+    // may gain or lose a station, so splice disjoint windows back to front.
+    std::map<Station,std::vector<Point>> edits;
+    const auto straighten=[&](Station hit,Point at,std::vector<Point>& out) -> std::optional<Point> {
+        const auto& path=Part(hit.first);
+        const auto g=path.Guide();
+        const int i=hit.second;
+        if (i<=reach || i+reach+1>=int(g.size()) || !terrain.levels.Contains(at)) return {};
+        const auto other=edits.lower_bound({hit.first,i-2*reach});
+        if (other!=edits.end() && other->first.first==hit.first && other->first.second<=i+2*reach) return {};
         const auto ground=face(at);
-        if (ground.waterOwner) continue;
-        const auto straighten=[&](Station hit,Approach& out) -> std::optional<Point> {
-            const auto& path=Part(hit.first);
-            const auto g=path.Guide();
-            const int i=hit.second;
-            if (i<=reach || i+reach+1>=int(g.size()) || g[i]!=at) return {};
-            const auto d=g[i+reach]-g[i-reach];
-            if (std::max(std::abs(d.x),std::abs(d.y))!=2*reach) return {};
-            const Point axis{d.x/(2*reach),d.y/(2*reach)};
-            if (axis.x && axis.y) return {};
-            const Point side{-axis.y,axis.x};
-            for (int k=-reach;k<=reach;++k) {
-                const auto a=g[i+k],end=g[i+(k<0 ? -reach : reach)]-at;
-                const auto original=stations.find(a);
-                if (k && (original==stations.end() || original->second.size()!=1)) return {};
-                const int offset=end.x*side.x+end.y*side.y;
-                if (std::abs(offset)>reach-entry || (path.Profile().directions==4 && offset)) return {};
-                const int v=int(std::lround(double(offset)*std::max(0,std::abs(k)-entry)/(reach-entry)));
-                const auto p=at+Point{axis.x*k+side.x*v,axis.y*k+side.y*v};
-                if (a!=p && (!terrain.levels.Contains(p) || face(a)!=ground || face(p)!=ground ||
-                    stations.contains(p))) return {};
-                out[k+reach]=p;
+        if (ground.waterOwner) return {};
+        const auto d=g[i+reach]-g[i-reach];
+        const auto length=[](Point v){return std::max(std::abs(v.x),std::abs(v.y));};
+        const int span=length(d);
+        if (span<2*(reach-entry)) return {};
+        const Point axis{int(std::lround(double(d.x)/span)),int(std::lround(double(d.y)/span))};
+        if (path.Profile().directions==4 && (axis.x && axis.y)) return {};
+        // Only adjust an unoccupied approach on the same dry surface.
+        for (int k=-reach;k<=reach;++k) {
+            const auto p=g[i+k];
+            if (!terrain.levels.Contains(p) || face(p)!=ground || (k && stations.at(p).size()!=1)) return {};
+        }
+        for (int sign:{-1,1}) {
+            const auto delta=g[i+sign*reach]-at;
+            if (std::abs(axis.x*delta.y-axis.y*delta.x)>reach-entry) return {};
+            const Point step{sign*axis.x,sign*axis.y};
+            for (int k=1;k<=entry;++k) out.push_back(at+Point{k*step.x,k*step.y});
+            const auto last=out.back(),tail=g[i+sign*reach]-last;
+            if (!AlongLeg(step,tail)) return {};
+            for (int k=1,n=length(tail);k<=n;++k)
+                out.push_back(last+Point{int(std::lround(double(tail.x)*k/n)),int(std::lround(double(tail.y)*k/n))});
+            if (sign<0) {
+                std::ranges::reverse(out);
+                out.push_back(at);
             }
-            return axis;
-        };
-        Approach a,b;
-        const auto u=straighten(hits[0],a),v=straighten(hits[1],b);
-        if (!u || !v || u->x*v->x+u->y*v->y) continue;
-        const auto apply=[&](Station hit,const Approach& guide) {
-            auto& line=Part(hit.first).guide_;
-            std::ranges::copy(guide,line.begin()+hit.second-reach);
-        };
-        apply(hits[0],a);
-        apply(hits[1],b);
+        }
+        if (path.Profile().directions==4 && !std::ranges::equal(out,g.subspan(i-reach,2*reach+1))) return {};
+        for (const auto p:out) {
+            if (!terrain.levels.Contains(p) || face(p)!=ground) return {};
+            const auto found=stations.find(p);
+            if (p!=at && found!=stations.end() && std::ranges::any_of(found->second,[&](Station s){
+                return s.first!=hit.first || std::abs(s.second-i)>reach;
+            })) return {};
+        }
+        return axis;
+    };
+    const auto crossing=[&](Point at,const std::vector<Station>& hits) {
+        if (hits.size()!=2 || hits[0].first==hits[1].first) return;
+        std::vector<Point> a,b;
+        const auto u=straighten(hits[0],at,a),v=straighten(hits[1],at,b);
+        if (!u || !v || u->x*v->x+u->y*v->y) return;
+        edits.emplace(hits[0],std::move(a));
+        edits.emplace(hits[1],std::move(b));
+    };
+    for (const auto& [at,hits]:stations) crossing(at,hits);
+    // Opposite diagonals of a unit square intersect between stations.
+    // Use the same corner in either drawing order, and keep the contact
+    // on the existing through guide that already passes through it.
+    for (const auto& [at,hits]:diagonals) {
+        const auto cell=[&](Station s){return Part(s.first).Guide()[s.second];};
+        if (hits.size()==2 && cell(hits[0])!=cell(hits[1]) && stations.at(at).size()==1)
+            crossing(at,hits);
+    }
+    // At a tee the last click is a provisional stop, outside the open
+    // guide. Two independently rounded strokes can land a cell apart.
+    // Fit the carrier to the same contact before binding its native ports.
+    for (const auto& stem:sections_) if (stem.drawn_) for (const auto& tip:stem.Ends()) {
+        if (!tip.IsStop()) continue;
+        const auto at=tip.terminal;
+        std::optional<Station> hit;
+        int best=3;
+        for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y) {
+            const auto found=stations.find(at+Point{x,y});
+            if (found==stations.end() || found->second.size()!=1 || x*x+y*y>=best) continue;
+            const auto s=found->second.front();
+            if (s.first==stem.Id() || Part(s.first).Profile().directions!=8) continue;
+            best=x*x+y*y;
+            hit=s;
+        }
+        if (!hit) continue;
+        std::vector<Point> approach;
+        const auto axis=straighten(*hit,at,approach);
+        const auto step=GridStep(tip.socket.facing);
+        if (axis && axis->x*step.y!=axis->y*step.x) edits.emplace(*hit,std::move(approach));
+    }
+    for (auto it=edits.rbegin();it!=edits.rend();++it) {
+        const auto [id,i]=it->first;
+        auto& line=Part(id).guide_;
+        const auto start=line.erase(line.begin()+i-reach,line.begin()+i+reach+1);
+        line.insert(start,it->second.begin(),it->second.end());
     }
 }
 

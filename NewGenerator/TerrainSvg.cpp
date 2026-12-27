@@ -769,12 +769,9 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
             if (FollowsGridAxes(anchors) || std::ranges::any_of(guide,[&](Point p){return !map.Contains(p);}))
                 guide=std::move(anchors);
         }
-        for (auto p:guide) if (!map.Contains(p)) Fail("road outside map"+At(p));
         result.sketch.roads.push_back({highway,std::move(guide)});
     }
-    ProjectDrawnRoads(result.sketch.roads);
-    for (const auto& road:result.sketch.roads)
-        for (auto p:road.guide) if (!map.Contains(p)) Fail("road outside map"+At(p));
+    ProjectDrawnRoads(map,result.sketch.roads);
     for (auto [u,v]:doc.markers) {
         Point p{int(u),int(v)};
         if (doc.preview) {

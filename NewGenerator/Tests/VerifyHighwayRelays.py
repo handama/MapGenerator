@@ -10,7 +10,7 @@ from VerifyGroundBridges import position, read_map
 from VerifyPathCurves import check_published, instrumented_cli, paved_ports
 from VerifyPathGroups import PhysicalGraph, trace_routes
 from VerifyPathIntersections import verify_crossings, audit_added_region
-from VerifyWater import table
+from VerifyWater import contours, table
 
 
 def highway(args,name,size,height,ends,*,seed=19,level_only=False,bounds=None,support=False,lake=(),river=(),geometry_only=False):
@@ -91,6 +91,31 @@ def isolated_group(d,prefix,trip,route,ends):
                 and line['result']=='connected' and int(line['new-regions'])>=1,'false connection')
 
 
+def verify_span_bindings(d, spans):
+    # Rejoining a closed rim can rotate its first edge. Compare each
+    # signed wall in its own snapshot, including the high cell, outward
+    # direction and datum. All other span fields must remain identical.
+    planned = table(d/'planned-ground-bridges.tsv')
+    source = contours(d/'before-clearance.txt')
+    confirmed = contours(d/'confirmed-contours.txt')
+    shores = d/'confirmed-shore-guides.txt'
+    if shores.exists():
+        offset = len(confirmed)
+        confirmed.update({offset+i: v for i, v in contours(shores).items()})
+
+    def binding(row, curves):
+        result = row.copy()
+        for side in ('from', 'to'):
+            _, datum, edges = curves[int(row[side+'-contour'])]
+            index = int(row[side+'-edge'])
+            require(0 <= index < len(edges), 'invalid bridge wall station')
+            result[side+'-edge'] = datum, edges[index]
+        return result
+
+    require([binding(r, source) for r in planned] == [binding(r, confirmed) for r in spans],
+            'span moved or directed bridge wall changed')
+
+
 def audit(args,d,ends,count,*,grades=0,turns=0,shores=0):
     for name in ('road-plan','path-clearance','plan-ramps','plan-water-bridges','confirm-path'):
         require(not any(any(v) for v in state(d/(name+'-unfilled.state')).values()),'early write at '+name)
@@ -99,7 +124,7 @@ def audit(args,d,ends,count,*,grades=0,turns=0,shores=0):
     cells,overlays = read_map(d)
     heads = inspect_heads(args,d,cells,overlays,False,count=count)
     spans = table(d/'confirmed-ground-bridges.tsv')
-    require(table(d/'planned-ground-bridges.tsv')==spans,'span moved')
+    verify_span_bindings(d, spans)
     nodes = [s['node'] for s in spans]
     sockets = bridge_sockets(spans)
     if grades:

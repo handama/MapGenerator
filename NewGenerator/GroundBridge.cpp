@@ -1523,19 +1523,24 @@ struct HighwayGroup {
         const auto connected=graph.Components();
         // The planning graph is undirected. With no distance report
         // requested its component labels also answer the remote query.
-        const auto sameRegion=[&]() {
-            if (!graph.Domain().Contains(start) || !graph.Domain().Contains(finish)) return false;
-            const auto id=connected.label[graph.Index(start)];
-            return id && id==connected.label[graph.Index(finish)];
+        const auto regionAt=[&](Point p) {
+            return graph.Domain().Contains(p) ? connected.label[graph.Index(p)] : 0;
         };
+        const auto from=regionAt(start),to=regionAt(finish);
         const bool measure=log || !PlanningTravel(stage);
         const auto actual=measure ? graph.Measure(start,finish) : Trip{};
         // Remote route goals can lie on a tread or beyond a playable
         // approach. In geometry mode measure them for the report, while
         // still checking the actual transit and every gate of the group.
-        const bool remote=measure ? actual.status==Status::Reached : sameRegion();
+        const bool remote=measure ? actual.status==Status::Reached : (from && from==to);
         const bool advisory=stage==TravelStage::PlanningAdvisory || stage==TravelStage::AsBuiltAdvisory;
-        if (!remote && !advisory) return "unreachable bridge route at "+Location(start);
+        if (!remote && !advisory) {
+            // Prefer the blocked end. For disconnected regions identify
+            // the end separated from the first landing when possible.
+            const auto near=regionAt(gates.front());
+            const auto where=from && (!to || (from==near && to!=near)) ? finish : start;
+            return "unreachable bridge route at "+Location(where)+" from "+Location(start)+" to "+Location(finish);
+        }
         const auto region=connected.label[graph.Index(advisory ? gates.front() : start)];
         if (!region) return "blocked bridge landing at "+Location(gates.front());
         for (const auto at : gates)
@@ -1645,14 +1650,19 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
     };
     const auto key=std::string(survey)+label(*this);
     if (!wholeRoute) {
-        if (approach.status!=Status::Disconnected && approach.status!=Status::Reached)
-            return "unreachable bridge route at "+Location(first);
+        if (approach.status!=Status::Disconnected && approach.status!=Status::Reached) {
+            const auto where=terrain.Level(terrain.Index(first))==MapDomain::Outside ? first : last;
+            return "unreachable bridge route at "+Location(where)+" from "+Location(first)+" to "+Location(last);
+        }
         const bool reject=PlanningTravel(stage) && !requiredTrail
             && !BridgeBenefit(approach,after,span.paved,span.elevated);
         if (log) RecordTravel(*log,key,first,last,approach,after,approach.status==Status::Disconnected
             ? "connected" : requiredTrail ? "required" : reject ? "insufficient" :
             after.length<approach.length ? "shortened" : "reachable");
-        return reject && stage==TravelStage::Planning ? "insufficient bridge saving at "+Location(first) : std::string{};
+        if (reject && stage==TravelStage::Planning)
+            return "insufficient bridge saving at "+Location(first)+" saving="+std::to_string(approach.length-after.length)
+                +" required="+std::to_string(RequiredBridgeSaving(span.paved,span.elevated));
+        return {};
     }
 
     // Physical registration order need not agree with any one user's

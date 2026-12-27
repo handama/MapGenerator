@@ -114,12 +114,17 @@ struct BridgeSpan {
     auto operator<=>(const BridgeSpan&) const = default;
 };
 
+constexpr int RequiredBridgeSaving(bool paved,bool elevated)
+{
+    return paved ? 15 : elevated ? 30 : 20;
+}
+
 constexpr bool BridgeBenefit(LocalWalkGraph::Trip before,LocalWalkGraph::Trip after,bool paved=true,bool elevated=false)
 {
     using Status=LocalWalkGraph::Status;
     const int saved=before.length-after.length;
     return after.status==Status::Reached && (before.status==Status::Disconnected
-        || (before.status==Status::Reached && (paved ? saved>=15 : elevated ? saved>=30 : saved>=20)));
+        || (before.status==Status::Reached && saved>=RequiredBridgeSaving(paved,elevated)));
 }
 
 struct PathBridge {

@@ -8,6 +8,7 @@ from VerifyBoundaryFill import state
 from VerifyDryCliffs import require
 from VerifyFinishing import rows
 from VerifyJunctions import verify_dividers
+from VerifyGroundBridges import read_map
 
 
 PLATEAU = '<path data-type="land" data-level="1" d="M55 30L240 30L240 115L55 115Z"/>'
@@ -151,9 +152,10 @@ def bank_edges(args):
     print('PASS four five-cell outlets, supported lake tip, dry gap and two unsupported inputs')
 
 
-def verify_roads(case, arms, mixed=True):
+def verify_roads(case, arms, kinds=frozenset({'highway', 'trail'}), curved=True):
     d = case / 'stages'
-    svg.verify_mouths(case, int(mixed and arms > 0))
+    svg.verify_mouths(case, int(len(kinds) > 1 and arms > 0))
+    verify_road_ports(d)
     require(len(rows(d, 'confirmed-path-mouths')) == arms, f'{case}: expected {arms} junction arms')
     sections = {r['section']: r['kind'] for r in rows(d, 'confirmed-path-sections')}
     native, actual = rows(d, 'native-path'), rows(d, 'readback-path')
@@ -161,18 +163,113 @@ def verify_roads(case, arms, mixed=True):
     def pieces(records):
         return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in records)
 
-    kinds = {'highway', 'trail'} if mixed else {'highway'}
     require(set(sections.values()) == kinds and pieces(native) == pieces(actual),
             f'{case}: missing road or changed native piece')
     for key in sections:
         route = [r for r in actual if r['section'] == key]
         require(route and all((a['exit-x2'], a['exit-y2']) == (b['entry-x2'], b['entry-y2'])
                               for a, b in zip(route, route[1:])), f'{case}: gap in section {key}')
-        if not arms:
+        if not arms and curved:
             headings = {(int(r['exit-x2']) - int(r['entry-x2']), int(r['exit-y2']) - int(r['entry-y2']))
                         for r in route}
             require(len(headings) > 1, f'{case}: flattened {sections[key]} curve')
     print(f'PASS {case} {arms} junction arms and {len(actual)} road pieces in YRM')
+
+
+def drawn_connections(args):
+    fixtures = svg.ROOT / 'NewGenerator/Tests/Fixtures'
+    # These are the sampled curves as saved by the editor. The second
+    # contact rounds between diagonal stations. A stop beside the road
+    # previously passed the terrain audit without connecting the branch.
+    cases = [('trail-bend', fixtures / 'TrailBend.terrain.svg', 3, (135, 130), set()),
+             ('trail-exits', fixtures / 'TrailExits.terrain.svg', 3, (138, 46), {(107, 55), (170, 11), (127, 34)}),
+             ('trail-cross', drawing(args, 'trail-cross',
+                 '<polyline data-type="trail" points="100,39.5 235,174.5"/>',
+                 '<polyline data-type="trail" points="93,176.5 233,36.5"/>'), 4, (135, 130), set()),
+             # The diagonals cross at (140.5, 140.5), with no common cell.
+             ('trail-diagonal', drawing(args, 'trail-diagonal',
+                 '<polyline data-type="trail" points="160,29.5 160,213.5"/>',
+                 '<polyline data-type="trail" points="61,120.5 263,120.5"/>'), 4, (140, 140), set())]
+    for name, source, arms, center, exits in cases:
+        case = svg.generate(args, name, source, '--hills', '0')
+        svg.verify_case(args, case, None, None, boundaries=False)
+        verify_roads(case, arms, kinds={'trail'})
+        nodes = rows(case / 'stages', 'confirmed-path-nodes')
+        require([svg.point(r) for r in nodes if r['kind'] == 'junction'] == [center] and
+                {svg.point(r) for r in nodes if r['kind'] == 'exit'} == exits and
+                sum(r['kind'] == 'stop' for r in nodes) == arms - len(exits),
+                f'{case}: detached or extra arm')
+
+    for name, points, exits, count in (
+            ('outside-both', '10,-50.5 354,293.5', {(31, 130), (278, 130)}, 1),
+            ('outside-return', '90,29.5 200,139.5 350,-10.5 395,34.5 225,204.5', {(170, 11), (215, 56)}, 2)):
+        design = drawing(args, name, f'<polyline data-type="highway" points="{points}"/>')
+        case = svg.generate(args, name, design, '--hills', '0')
+        svg.verify_case(args, case, None, None, boundaries=False)
+        verify_roads(case, 0, kinds={'highway'}, curved=False)
+        d = case / 'stages'
+        nodes = rows(d, 'confirmed-path-nodes')
+        require(len(rows(d, 'confirmed-path-sections')) == count and
+                {svg.point(r) for r in nodes if r['kind'] == 'exit'} == exits,
+                f'{case}: clipped routes connected along the frame')
+        guides = ET.parse(case / 'design.terrain.svg').findall('{*}polyline')
+        require(len(guides) == 1 and guides[0].get('points').strip() == points,
+                f'{case}: lost original off-map stroke')
+
+    # A short wet exit uses the actual bridge deck as its last span.
+    for kind in ('highway', 'trail'):
+        name = 'wet-exit-' + kind
+        design = drawing(args, name,
+                         '<path data-type="water" data-level="0" d="M-25 231L355 231L355 260L-25 260Z"/>',
+                         f'<polyline data-type="{kind}" points="270,173.5 167,276.5"/>')
+        case = svg.generate(args, name, design, '--hills', '0')
+        svg.verify_case(args, case, None, None)
+        d = case / 'stages'
+        verify_road_ports(d)
+        span, = rows(d, 'confirmed-ground-bridges')
+        _, overlays = read_map(d, artifact=case / 'map.yrm')
+        deck = {svg.point(r): (int(r['type']), int(r['frame'])) for r in rows(d, 'bridge-stamps')}
+        require(span['kind'] == kind and span['last-service'] == 'exit' and deck == overlays and
+                all((222, y) in deck for y in range(165, 187)), f'{case}: incomplete deck at map edge')
+
+    source = fixtures / 'BridgeExit.terrain.svg'
+    settings = ('--connectivity', '35', '--slopes', '50', '--hills', '0', '--ore', '40')
+    case = svg.generate(args, 'bridge-exit', source, *settings)
+    svg.verify_case(args, case, None, None)
+    d = case / 'stages'
+    nodes = rows(d, 'confirmed-path-nodes')
+    require([svg.point(r) for r in nodes if r['kind'] == 'exit'] == [(222, 186)] and
+            sum(r['kind'] == 'bridge' for r in nodes) == 2, f'{case}: missing crossing or edge')
+    for phase in ('planned-ground-travel', 'ground-travel'):
+        check_bridge_trip(d, phase)
+    verify_road_ports(d)
+    # Short of the actual frame, keep the cap and project only the
+    # walking goal. The checks at both real bridge landings still apply.
+    margin = args.out / 'margin.terrain.svg'
+    margin.write_text(source.read_text(encoding='utf-8').replace('196,247.5', '201,242.5'), encoding='utf-8')
+    d = args.out / 'margin/stages'
+    svg.generate(args, 'margin', margin, *settings, '--stages', d, stop='--plan-only')
+    require((222, 181) in {svg.point(r) for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'stop'},
+            'mistook a drawn cap in the margin for an open exit')
+    check_bridge_trip(d, 'planned-ground-travel')
+
+
+def check_bridge_trip(d, phase):
+    trips = rows(d, phase)
+    require(len(trips) == 1 and trips[0]['result'] == 'reachable' and
+            tuple(int(trips[0][k]) for k in ('from-x', 'from-y', 'to-x', 'to-y')) == (40, 134, 222, 176),
+            f'{d}: {phase} goals must reach the first playable landing')
+
+
+def verify_road_ports(d):
+    ports = {(r['section'], r['node']): (r['seam-x2'], r['seam-y2']) for r in rows(d, 'confirmed-path-ports')}
+    actual = rows(d, 'readback-path')
+    for r in rows(d, 'confirmed-path-sections'):
+        key = r['section']
+        route = [s for s in actual if s['section'] == key]
+        require(route and (route[0]['entry-x2'], route[0]['entry-y2']) == ports[key, r['from']] and
+                (route[-1]['exit-x2'], route[-1]['exit-y2']) == ports[key, r['to']],
+                f'{d}: section {key} does not reach the actual ports in YRM')
 
 
 def highway_junctions(args):
@@ -195,7 +292,7 @@ def highway_junctions(args):
         roads = (branch, host) if reverse else (host, branch)
         case = svg.generate(args, name, drawing(args, name, *roads), '--hills', '0')
         svg.verify_case(args, case, None, None, boundaries=False)
-        verify_roads(case, arms, mixed=False)
+        verify_roads(case, arms, kinds={'highway'})
         d = case / 'stages'
         nodes = rows(d, 'confirmed-path-nodes')
         require([svg.point(r) for r in nodes if r['kind'] == 'junction'] == [(150, 109)],
@@ -276,6 +373,7 @@ def run(args):
         svg.verify_case(args, case, None, None, roads=False)
         verify_ramp(case, target, width)
     highway_junctions(args)
+    drawn_connections(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),

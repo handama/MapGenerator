@@ -104,11 +104,6 @@ export const spacedHighway=pts=>pts.length>=2&&pts.every(([x,y],i)=>{
 const axisOf=(a,b)=>Math.abs(b[0]-a[0])>=Math.abs(b[1]-a[1])?0:1;
 const onAxis=(a,b,axis)=>axis?[a[0],b[1]]:[b[0],a[1]];
 const onMap=([x,y],{w,h})=>Math.abs(x-y)<w&&x+y>w&&x+y<=w+2*h;
-function endOnMap(from,to,axis,{w,h}) {
-  const n=from[1-axis],q=from.slice();
-  q[axis]=clamp(to[axis],Math.max(w+1-n,n-w+1),Math.min(w+2*h-n,n+w-1));
-  return q;
-}
 function pushLeg(path,p) {
   const a=path.at(-1),b=path.at(-2);
   if(a&&distance2(p,a)===0) return;
@@ -119,6 +114,8 @@ function pushLeg(path,p) {
 // Leave room for the two mouths on the carrier. Prefer the true
 // perpendicular intersection to inserting a tiny extra leg at the end.
 function highwayContact(doc,p,from,ignore) {
+  const cell=mapCell(p,doc.w);
+  if(!onMap(cell,doc)) return null;
   let best=4**2,hit=null;
   for(const s of doc.shapes) {
     if(s===ignore||s.type!=='highway') continue;
@@ -128,9 +125,9 @@ function highwayContact(doc,p,from,ignore) {
       const lo=Math.min(a[axis],b[axis])+minHighwayLeg,hi=Math.max(a[axis],b[axis])-minHighwayLeg;
       if(lo>hi) continue;
       const q=a.slice();
-      q[axis]=clamp(mapCell(p,doc.w)[axis],lo,hi);
+      q[axis]=clamp(cell[axis],lo,hi);
       const d=distance2(p,cellCenter(q,doc.w));
-      if(d>best) continue;
+      if(d>best||!onMap(q,doc)) continue;
       if(from) {
         if(Math.abs(q[1-axis]-from[1-axis])<minHighwayLeg) continue;
         if(Math.abs(q[axis]-from[axis])<minHighwayLeg) {
@@ -138,7 +135,7 @@ function highwayContact(doc,p,from,ignore) {
           q[axis]=from[axis];
         }
       }
-      hit={q,axis};best=d;
+      if(onMap(q,doc)) {hit={q,axis};best=d;}
     }
   }
   return hit;
@@ -154,43 +151,132 @@ export function highwayStroke(raw,doc,brush=false) {
     const target=hit?hit.q:mapCell(p,doc.w);
     snap=hit?cellCenter(target,doc.w):null;
     if(!a) {
-      if(!onMap(target,doc)) break;
       path.push(target);
       continue;
     }
     if(hit) {
       const elbow=onAxis(a,target,hit.axis);
-      if(!onMap(elbow,doc)) {snap=null;continue;}
       pushLeg(path,elbow);
       pushLeg(path,target);
       continue;
     }
     const prev=brush?mapCell(samples[i-1],doc.w):a;
     const axis=axisOf(prev,target);
-    const q=endOnMap(a,target,axis,doc);
+    const q=onAxis(a,target,axis);
     if(b&&axis!==axisOf(b,a)&&Math.abs(a[axis]-q[axis])<minHighwayLeg) continue;
     pushLeg(path,q);
   }
   return {points:path.map(p=>cellCenter(p,doc.w)),snap};
 }
 
-// Trail tangents stay free. Only their two terminal anchors can snap.
+// A trail contact belongs on the sampled centreline used by both the
+// preview and SVG export. Remember the parameter between the two
+// editable anchors, not the sample number (which changes on a drag).
+const tracks=new WeakMap();
+function trailTrack(shape) {
+  const nodes=shape.rings[0],cached=tracks.get(shape);
+  // Pointer motion queries every existing trail. Keep samples outside
+  // the saved document and invalidate them as soon as a node changes.
+  if(cached&&cached.linear===shape.linear&&cached.nodes.length===nodes.length&&
+    nodes.every((p,i)=>distance2(p,cached.nodes[i])===0)) return cached;
+  const samples=roadPoints(shape),knots=[0],lengths=[0];
+  for(let i=1;i<samples.length;i++) {
+    lengths.push(lengths[i-1]+Math.sqrt(distance2(samples[i-1],samples[i])));
+    if(samples[i]===nodes[knots.length]) knots.push(i);
+  }
+  const track={samples,knots,lengths,nodes:nodes.map(p=>p.slice()),linear:shape.linear};
+  tracks.set(shape,track);
+  return track;
+}
+const lerpPoint=(a,b,t)=>a.map((v,j)=>v+t*(b[j]-v));
+function nearestTrail(track,p,doc,limit) {
+  const {samples,knots,lengths}=track;
+  let hit=null,k=1;
+  const margin=minHighwayLeg*Math.SQRT2,r=Math.sqrt(limit);
+  for(let i=1;i<samples.length;i++) {
+    if(i>knots[k]) k++;
+    const a=samples[i-1],b=samples[i],len=lengths[i]-lengths[i-1];
+    if(!len||lengths[i]<margin||lengths[i-1]>lengths.at(-1)-margin) continue;
+    if(p[0]<Math.min(a[0],b[0])-r||p[0]>Math.max(a[0],b[0])+r||
+       p[1]<Math.min(a[1],b[1])-r||p[1]>Math.max(a[1],b[1])+r) continue;
+    const q=projectPoint(p,a,b),d=distance2(q,p);
+    if(d>limit||!onMap(mapCell(q,doc.w),doc)) continue;
+    const dist=Math.sqrt(distance2(q,a)),at=lengths[i-1]+dist;
+    if(at<margin||at>lengths.at(-1)-margin) continue;
+    const t=(i-1+dist/len-knots[k-1])/(knots[k]-knots[k-1]);
+    hit={point:q,type:'trail',k,t};
+    limit=d;
+  }
+  return hit;
+}
+export function trailContact(doc,p,ignore) {
+  if(!onMap(mapCell(p,doc.w),doc)) return null;
+  const highway=highwayContact(doc,p,null,ignore);
+  let hit=highway?{point:cellCenter(highway.q,doc.w),type:'highway'}:null;
+  for(const shape of doc.shapes) {
+    if(shape===ignore||shape.type!=='trail') continue;
+    const near=nearestTrail(trailTrack(shape),p,doc,hit?distance2(p,hit.point):4**2);
+    if(near) hit=near;
+  }
+  return hit;
+}
+
+// A pen stroke can follow all eight trail directions. A nearby junction
+// takes precedence, and freehand samples never pass through this filter.
+export function trailPenPoint(from,p,doc,lock=false) {
+  const contact=trailContact(doc,p);
+  if(!from) return contact?.point??p;
+  if(contact) return p;
+  const dx=p[0]-from[0],dy=p[1]-from[1],x=Math.abs(dx),y=Math.abs(dy);
+  const diagonal=Math.min(x,y)>Math.max(x,y)*(Math.SQRT2-1);
+  const q=diagonal?snapEdge(from,p):onAxis(from,p,x>=y?0:1);
+  // A light magnetic pull within five degrees, capped at the same
+  // screen-space distance as endpoint snapping on long strokes.
+  return lock||distance2(q,p)<=Math.min(4**2,distance2(from,p)*Math.sin(Math.PI/36)**2)?q:p;
+}
+
+// Keep both pen and brush tangents free between the two endpoints.
 export function trailStroke(raw,doc,brush=false) {
   const points=brush?simplify(raw,2.5,true).slice():raw.slice();
-  let snap=null;
+  const result={points,snap:null};
   for(const i of points.length>1?[0,points.length-1]:points.keys()) {
-    const hit=highwayContact(doc,points[i]);
+    const hit=trailContact(doc,points[i]);
     if(!hit) continue;
-    points[i]=cellCenter(hit.q,doc.w);
-    if(i===points.length-1) snap=points[i];
+    points[i]=hit.point;
+    if(i===points.length-1) {result.snap=hit.point;result.host=hit.type;}
+    else result.startHost=hit.type;
   }
-  return {points,snap};
+  return result;
+}
+
+function trailLinks(doc,index) {
+  const track=trailTrack(doc.shapes[index]),links=[];
+  doc.shapes.forEach((s,road)=>{
+    if(road===index||s.type!=='trail') return;
+    const points=s.rings[0];
+    for(const end of [0,points.length-1]) {
+      // Only existing contacts follow, never a merely nearby endpoint.
+      const link=nearestTrail(track,points[end],doc,1e-6);
+      if(link) links.push({road,end,k:link.k,t:link.t,original:points[end]});
+    }
+  });
+  return links;
+}
+function followTrail(doc,links,shape) {
+  const {samples,knots}=trailTrack(shape);
+  for(const {road,end,k,t,original} of links) {
+    const pos=knots[k-1]+t*(knots[k]-knots[k-1]);
+    const i=Math.min(samples.length-2,Math.floor(pos));
+    const next=lerpPoint(samples[i],samples[i+1],pos-i);
+    doc.shapes[road].rings[0][end]=distance2(next,original)<1e-6?original:next;
+  }
 }
 
 // Capture contacts before dragging. The host keeps its segment order
 // during a drag. Only move a perpendicular stem along its own last leg,
 // and only while it still lands on the same straight segment.
-export function highwayLinks(doc,index) {
+export function roadLinks(doc,index) {
+  if(doc.shapes[index].type==='trail') return trailLinks(doc,index);
   const host=doc.shapes[index].rings[0].map(p=>mapCell(p,doc.w)),links=[];
   doc.shapes.forEach((s,road)=>{
     if(index===road||!roadType(s.type)) return;
@@ -209,7 +295,10 @@ export function highwayLinks(doc,index) {
   return links;
 }
 
-export function followHighway(doc,links,path) {
+export function followRoad(doc,links,shape) {
+  if(!links.length) return;
+  if(shape.type==='trail') return followTrail(doc,links,shape);
+  const path=shape.rings[0];
   for(const {road,end,tip,from,i,axis,original} of links) {
     const a=mapCell(path[i-1],doc.w),b=mapCell(path[i],doc.w),normal=1-axis;
     const next=onAxis(tip,a,normal);
@@ -237,14 +326,14 @@ export function moveHighwayNode(shape,index,p,doc) {
       cells[n][shared]=q[shared];
   }
   cells[index]=q;
-  return cells.every((v,i)=>onMap(v,doc)&&(!i||distance2(v,cells[i-1])>=minHighwayLeg**2))?
+  return cells.every((v,i)=>!i||distance2(v,cells[i-1])>=minHighwayLeg**2)?
     cells.map(v=>cellCenter(v,doc.w)):null;
 }
 
 export function moveHighway(points,from,to,doc) {
   const a=mapCell(from,doc.w),b=mapCell(to,doc.w);
   const cells=points.map(p=>mapCell(p,doc.w).map((v,k)=>v+b[k]-a[k]));
-  return cells.every(v=>onMap(v,doc))?cells.map(v=>cellCenter(v,doc.w)):null;
+  return cells.map(v=>cellCenter(v,doc.w));
 }
 
 // Snap only to a visible, single-tier dry edge. A covered land boundary

@@ -1,7 +1,7 @@
 import {
   colors, fillOf, materials, maxLevel, clamp, linkedImageSize, cellCenter, mapCell, snapEdge,
-  waterFlows, roadType, roadPoints, spacedHighway, highwayStroke, trailStroke, highwayLinks,
-  followHighway, moveHighwayNode, moveHighway, maxRampWidth, cliffAt, pathData, layer, kindOf,
+  waterFlows, roadType, roadPoints, spacedHighway, highwayStroke, trailStroke, trailContact, trailPenPoint, roadLinks,
+  followRoad, moveHighwayNode, moveHighway, maxRampWidth, cliffAt, pathData, layer, kindOf,
   surfaceAt, serialize, parseDesign, distance2, segmentDistance2, simplify, paletteOf, vectorize, example
 } from './geometry.js';
 
@@ -92,10 +92,10 @@ const drawing=()=>tool==='brush'||tool==='pen';
 function editHint() {
   if(!drawing()) return hints[tool];
   if(kind==='ramp') return '选择宽度后在陆崖边单击。坡面格数不含两翼，按 V 可移动或调整宽度。';
-  if(kind==='highway') return tool==='brush'?'拖动绘制公路，松开后保留主要直角。末端对准主路可吸附。':
-    '沿格线逐点画公路，点击拐点转直角。末端吸附后双击或回车结束，继续画可穿过路口。';
-  if(roadType(kind)) return tool==='brush'?'拖动画出道路，松开结束。按 N 调整曲线。':
-    '逐点画曲线，双击或回车结束。按 N 调整曲线。';
+  if(kind==='highway') return tool==='brush'?'拖动画公路，松开保留主要直角。两端可吸附到公路，也可画出图框。':
+    '沿格线画公路，可画出图框。吸附后双击或回车接入，继续画可穿过路口。';
+  if(kind==='trail') return tool==='brush'?'拖动画小路，松开结束。两端可吸附到小路或公路，也可画出图框。':
+    '逐点画曲线，按住 Shift 锁定八方向。靠近小路或公路出现绿圈时，双击或回车接入。';
   if(kind===0&&!draft.length) return '从台地和低处分别画水。相差一级的水面贴合或重叠时会自动规划瀑布。';
   return hints[tool];
 }
@@ -256,9 +256,10 @@ function draw() {
   else $('reference').removeAttribute('href');
   $('reference').setAttribute('opacity',+(trace?$('blend'):$('opacity')).value/100);
   $('areas').replaceChildren();
+  $('roads').replaceChildren();
   $('features').replaceChildren();
   for(const [i,shape] of doc.shapes.entries()) {
-    if(shape.type) {featureMark($('features'),shape,i);continue;}
+    if(shape.type) {featureMark($(roadType(shape.type)?'roads':'features'),shape,i);continue;}
     svg('path',{d:pathData(shape.rings),fill:fillOf(shape),'fill-rule':'evenodd',
       'data-index':i,class:i===selected?'focus':''},$('areas'));
   }
@@ -299,6 +300,11 @@ function handles() {
       });
     }
   }
+  function showContact([x,y],host='highway') {
+    svg('circle',{cx:x,cy:y,r:8/unit,fill:'#56f3cf55',stroke:'#57f3d2','stroke-width':2/unit,
+      'data-contact':host},group);
+  }
+  if(drag?.contact) showContact(drag.contact.point,drag.contact.type);
   if(drawing()&&kind==='ramp'&&hover) featureMark(group,{type:kind,rings:[[hover]],lanes:rampWidth});
   if(draft.length||drawing()&&roadType(kind)&&hover) {
     const path=hover&&(tool==='pen'||!draft.length)?[...draft,hover]:draft;
@@ -309,11 +315,8 @@ function handles() {
       'stroke-linejoin':'round',fill:kind===0?fillOf({water:true,level:strokeLevel}):colors[kind],'fill-opacity':.6},group);
     for(const [x,y] of kind==='highway'?points:tool==='brush'?points.slice(0,1):points.slice(0,draft.length))
       svg('circle',{cx:x,cy:y,r:4/unit,fill:'white',stroke:'#23404c','stroke-width':1/unit},group);
-    if(projected?.snap) {
-      const [x,y]=projected.snap;
-      svg('circle',{cx:x,cy:y,r:8/unit,fill:'#56f3cf55',stroke:'#57f3d2','stroke-width':2/unit,
-        'data-contact':'highway'},group);
-    }
+    if(projected?.startHost) showContact(points[0],projected.startHost);
+    if(projected?.snap) showContact(projected.snap,projected.host);
   }
 }
 new ResizeObserver(()=>{transform();handles();}).observe($('viewport'));
@@ -339,6 +342,7 @@ function nearest(p,edge=false) {
   return match;
 }
 function penPoint(p,e) {
+  if(kind==='trail') return trailPenPoint(draft.at(-1),p,doc,e.shiftKey);
   return kind!=='highway'&&e.shiftKey&&draft.length?snapEdge(draft.at(-1),p):p;
 }
 function flowMark(group,[a,b],down,invalid=false) {
@@ -378,11 +382,15 @@ function featureMark(group,shape,index=-1) {
   }
   const highway=shape.type==='highway';
   const route=roadPoints(shape);
-  const base={...attrs,'stroke-linejoin':highway?'miter':'round','stroke-linecap':highway?'butt':'round',points:route.map(p=>p.join(',')).join(' '),fill:'none','pointer-events':index<0?'none':'stroke'};
+  const base={...attrs,'stroke-linejoin':highway?'miter':'round','stroke-linecap':highway?'butt':'round',points:route.map(p=>p.join(',')).join(' '),fill:'none'};
   const width=highway?4.2:2.2;
   svg('polyline',{...base,stroke:active?'white':highway?'#39474f':'#835337','stroke-width':width+(active?1.8:.8)},group);
   svg('polyline',{...base,stroke:highway?'#5e6a71':'#d89f60','stroke-width':width},group);
   if(highway) svg('polyline',{...base,stroke:'#fff4d3','stroke-width':.5,'stroke-dasharray':'3 3'},group);
+  // A highway has a flat cap. A click exactly at its tip can be a
+  // fraction of a pixel beyond the painted stroke, especially off paper.
+  if(index>=0&&(tool==='node'||tool==='select')) for(const [x,y] of [points[0],points.at(-1)])
+    svg('circle',{cx:x,cy:y,r:7/unit,fill:'transparent','data-index':index},group);
 }
 function rampPoint(p) {
   const at=cliffAt(doc.shapes,p,Math.max(3,12/unit))?.point;
@@ -404,7 +412,9 @@ function finish() {
   remember();doc.shapes.push(shape);
   draft=[];hover=null;selected=-1;vertex=null;draw();
   if(shape.water) showFlow(shape);
-  if(route?.snap) status(featureLabels[kind]+'末端已吸附到主路，生成时在此接入。');
+  if(route?.startHost&&route.snap) status('小路两端均已吸附，生成时会规划两处路口。');
+  else if(route?.startHost) status('小路起点已吸附到'+featureLabels[route.startHost]+'。');
+  else if(route?.snap) status(featureLabels[kind]+'末端已吸附到'+featureLabels[route.host??'highway']+'，生成时在此接入。');
   else if(kind==='highway') status('公路已沿格线绘制。按 N 拖动拐点，两侧路段会保持直角。');
   else if(road) status('已画好小路。按 N 可继续调整曲线，路口和过崖位置在规划时确定。');
 }
@@ -482,8 +492,6 @@ viewport.onpointerdown=e=>{
       status('已标记坡口。生成时会在崖边确定坡面和上下落脚点。');return;
     }
     if(!draft.length&&kind===0) strokeLevel=surfaceAt(doc.shapes,p).level;
-    if(!draft.length&&kind==='highway'&&!highwayStroke([p],doc).points.length)
-      return notify('请在地图内落下公路起点。');
     if(tool==='brush') {draft=[p];hover=null;drag={type:'brush'};}
     else if(roadType(kind)&&draft.length>=2&&distance2(p,draft.at(-1))*unit*unit<36) {finish();return;}
     else if(!roadType(kind)&&draft.length>=3&&distance2(p,draft[0])*unit*unit<100) {finish();return;}
@@ -519,7 +527,7 @@ viewport.onpointerdown=e=>{
     }
     if(vertex||tool==='select'||shape.type==='ramp') {
       drag={type:vertex?'node':'shape',start:p,before:checkpoint()};
-      if(shape.type==='highway') drag.links=highwayLinks(doc,selected);
+      if(roadType(shape.type)) drag.links=roadLinks(doc,selected);
     }
   }
   draw();
@@ -561,19 +569,23 @@ viewport.onpointermove=e=>{
     const path=drag.type==='node'?moveHighwayNode(source,vertex[1],p,before):
       moveHighway(source.rings[0],drag.start,p,before);
     if(path) {
-      shape.rings=[path];followHighway(doc,drag.links,path);
+      shape.rings=[path];followRoad(doc,drag.links,shape);
       drag.changed=true;draw();
     }
     return;
   }
   drag.changed=true;
-  if(drag.type==='node') shape.rings[vertex[0]][vertex[1]]=p;
-  else {
+  if(drag.type==='node') {
+    const ring=shape.rings[vertex[0]],index=vertex[1];
+    if(shape.type==='trail'&&(index===0||index===ring.length-1))
+      drag.contact=trailContact(doc,p,shape);
+    ring[index]=drag.contact?.point??p;
+  } else {
     const dx=p[0]-drag.start[0],dy=p[1]-drag.start[1];
     shape.rings=drag.before.doc.shapes[selected].rings.map(r=>r.map(([x,y])=>[x+dx,y+dy]));
   }
   $('flow').replaceChildren();
-  if(shape.type) {draw();return;}
+  if(shape.type==='trail') {followRoad(doc,drag.links,shape);draw();return;}
   $('areas').querySelector('[data-index="'+selected+'"]').setAttribute('d',pathData(shape.rings));handles();
 };
 viewport.onpointerup=e=>{
@@ -612,7 +624,7 @@ for(const [i,text] of [...materials.entries(),...Object.entries(featureLabels)])
   const b=document.createElement('button'),swatch=document.createElement('i');
   swatch.className='swatch';
   if(typeof i==='number') swatch.style.background=colors[i];
-  else b.title=i==='ramp'?'设定宽度，在陆崖上单击放置坡口':i==='highway'?'沿格线画公路，靠近主路自动吸附':'逐点或手绘小路，按回车或双击结束';
+  else b.title=i==='ramp'?'设定宽度，在陆崖上单击放置坡口':i==='highway'?'沿格线画公路，靠近主路自动吸附':'小路两端可吸附到小路或公路，按回车或双击结束';
   b.dataset.kind=i;b.append(swatch,text);
   b.onclick=()=>{
     if(view!=='edit') setView('edit');
@@ -710,6 +722,9 @@ function options() {
   return values;
 }
 function explain(message) {
+  const saving=message.match(/insufficient bridge saving .*?saving=(-?\d+) required=(\d+)/);
+  if(saving) return '道路在这里跨水。架桥'+(+saving[1]>0?'只能缩短 '+saving[1]+' 格':'无法缩短路程')+
+    '，至少需要缩短 '+saving[2]+' 格。请调整过水位置或沿岸绕行。';
   const rules=[
     ['unseparated cliff tiers','两级崖线重叠，请在高地外侧补上低一级台地，或向内移动高地边缘。'],
     ['water above adjacent land','高位水面超出了自动补岸范围，请把水边往台地内收，或按 V 选中水域调整水位。'],
@@ -719,11 +734,14 @@ function explain(message) {
     ['drawn ramp width conflicts','这里已有不同宽度的通道，请改为自动宽度，或将坡口移开。'],
     ['invalid drawn ramp width','坡口宽度超出范围。请选择自动、最窄或 1 至 9 格。'],
     ['no landing space for drawn ramp','这个坡口缺少空间，请缩小宽度或沿崖线挪动，避开水面、弯角和路口。'],
-    ['road outside map','道路超出地图边界，请将道路的起点、终点和弯道移回地图内。'],
+    ['road outside map','这条路完全在图框外。道路可以出图，请让其中一段经过地图。'],
+    ['unreachable bridge route','跨水道路的两端在可玩范围内无法连通。请检查标记处的道路及通往桥头的路段。'],
+    ['unreachable bridge landing','跨水道路有一处桥头无法到达，请检查标记附近的岸线和坡口。'],
+    ['blocked bridge landing','这处桥头没有可通行的落脚点，请把过水段移到较平坦的岸边。'],
     ['insufficient bridge saving','这段桥绕行距离太短，未达到架桥条件。请调整过河位置。'],
     ['no compatible road junction','这里放不下路口，请把交点移到直路段，并让两侧留出接入空间。'],
     ['two distinct points','道路起点和终点落在同一格，请拉开两点。'],
-    ['drawn road needs room','道路太短，请拉开起点和终点。'],
+    ['drawn road needs room','这条路在图框内太短，请将图内路段加长。'],
     ['water contact too near map boundary','两片水相接处离地图边缘太近，请把交界移到图内，给两岸留出空间。'],
     ['water contact would separate a basin','调整水口后会截断水面，请加宽交界处的狭窄水道。'],
     ['water levels need an open contact','水面相互包围，无法判断流向。请改成两片水在一侧相接。'],
@@ -936,7 +954,8 @@ async function load(file) {
       const design=await openDesign(raw);
       if(!design) throw Error('无法识别地形格式。');
       replace({...design,name});
-      const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':'道路、坡口和桥位将在规划时确定。';
+      const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
+        design.shapes.some(s=>roadType(s.type))?'道路可延伸到图框外，按 N 调整节点。':'按 N 调整轮廓节点。';
       status('已打开 '+file.name+'。'+message);
       if(design.limitedLevels) notify(message);
     } else {

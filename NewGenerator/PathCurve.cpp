@@ -153,7 +153,7 @@ bool FollowsGridAxes(std::span<const Point> guide)
 // drawing boundary, so the editor, exported guide and native planner all
 // see the same corners. Preserve a stem's contact with the *drawn* road
 // when its carrier moves. A through stroke has no such endpoint.
-void ProjectDrawnRoads(std::span<DrawnRoad> roads)
+void ProjectDrawnRoads(const MapDomain& domain,std::span<DrawnRoad> roads)
 {
     const auto& profile=CliffRules::Highway();
     std::vector<std::vector<Point>> originals(roads.size());
@@ -186,6 +186,7 @@ void ProjectDrawnRoads(std::span<DrawnRoad> roads)
         auto& g=branch.guide;
         for (int end:{0,1}) {
             auto& tip=end ? g.back() : g.front();
+            if (!domain.Contains(tip)) continue;
             const auto from=end ? g[g.size()-2] : g[1];
             const auto step=tip-from;
             auto at=tip;
@@ -201,8 +202,10 @@ void ProjectDrawnRoads(std::span<DrawnRoad> roads)
                     const auto a=host[k-1],b=host[k];
                     const Point p=step.x ? Point{a.x,tip.y} : Point{tip.x,a.y};
                     if ((step.x ? a.x!=b.x : a.y!=b.y) ||
-                        (p.x-a.x)*(p.x-b.x)+(p.y-a.y)*(p.y-b.y)>=0 ||
-                        (p.x-from.x)*step.x+(p.y-from.y)*step.y<=0) continue;
+                        !domain.Contains(p) ||
+                        (step.x ? (p.y<=std::min(a.y,b.y) || p.y>=std::max(a.y,b.y))
+                                : (p.x<=std::min(a.x,b.x) || p.x>=std::max(a.x,b.x))) ||
+                        double(p.x-from.x)*step.x+double(p.y-from.y)*step.y<=0) continue;
                     const auto travel=std::abs(p.x-tip.x)+std::abs(p.y-tip.y);
                     if (travel<best && (travel<=reach || follows)) { best=travel; at=p; }
                 }
@@ -211,6 +214,35 @@ void ProjectDrawnRoads(std::span<DrawnRoad> roads)
         }
     }
     for (const auto& [tip,at]:changes) *tip=at;
+}
+
+void AppendDrawnDemands(const MapDomain& domain,std::span<const DrawnRoad> roads,
+    std::vector<PathDemand>& demands)
+{
+    const auto initial=demands.size();
+    for (const auto& road:roads) {
+        const auto& profile=road.highway ? CliffRules::Highway() : CliffRules::Trail();
+        const auto line=SketchStations(road.guide,profile);
+        const auto before=demands.size();
+        bool touches=false;
+        // Clip ordered stations, never individual control points. A stroke
+        // leaving and re-entering the diamond has no road between its exits.
+        for (std::size_t i=0;i<line.size();) {
+            if (!domain.Contains(line[i])) { ++i; continue; }
+            const auto first=i;
+            do { ++i; } while (i<line.size() && domain.Contains(line[i]));
+            touches=true;
+            if (i-first<4) continue; // a grazing contact has no editable span
+            if (demands.size()-initial>=256) throw std::runtime_error("too many road requests");
+            DrawnReach reach;
+            reach.stations.assign(line.begin()+first,line.begin()+i);
+            if (first) reach.outward[0]=line[first-1]-line[first];
+            if (i<line.size()) reach.outward[1]=line[i]-line[i-1];
+            demands.push_back({std::move(reach),profile});
+        }
+        if (demands.size()==before) throw std::runtime_error(touches ?
+            "drawn road needs room for both terminals" : "road outside map");
+    }
 }
 
 std::optional<int> PathCurve::Project(CliffPort ray) const
@@ -407,7 +439,12 @@ std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
 {
     std::array<Point,2> goals{ends_[0].terminal,ends_[1].terminal};
     if (!closed_) for (int end=0; end<2; ++end) {
-        if (ends_[end].fixed || domain.InsideLocalSize(goals[end],EndLevel(end))) continue;
+        // A drawn cap may sit in the decorative margin, short of an
+        // actual edge exit. Keep its artwork, but measure the playable
+        // part of this route just as for an open exit. Fixed structural
+        // mouths and explicit demand-file stops remain exact goals.
+        if ((ends_[end].fixed && !(drawn_ && ends_[end].IsStop())) ||
+            domain.InsideLocalSize(goals[end],EndLevel(end))) continue;
         // A clipped approach can reach LocalSize halfway across a span
         // or grade. Only an actual dry landing is a walking vertex.
         for (int i=0; i<int(guide_.size()); ++i) {
@@ -541,7 +578,7 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
     const auto& profile=demand.profile;
     std::ifstream in;
     const auto* link=std::get_if<DistrictLink>(&demand.source);
-    const auto* sketch=std::get_if<std::vector<Point>>(&demand.source);
+    const auto* sketch=std::get_if<DrawnReach>(&demand.source);
     const auto* file=std::get_if<std::filesystem::path>(&demand.source);
     if (file) in.open(*file);
     if (file && (in>>std::ws).peek()=='b') {
@@ -553,7 +590,7 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
     PathCurve result(id,profile);
     result.allowSupport_=(link || sketch) && !demand.access;
     result.drawn_=sketch!=nullptr;
-    if (sketch) result.guide_=SketchStations(*sketch,profile);
+    if (sketch) result.guide_=sketch->stations;
     const std::size_t count=target ? 1 : 2;
     for (std::size_t i=0; i<count; ++i) {
         auto& end=result.ends_[i].socket;
@@ -566,13 +603,13 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
         if (sketch) {
             const auto& guide=result.guide_;
             const auto p=i ? guide.back() : guide.front();
-            const auto step=p-(i ? guide[guide.size()-2] : guide[1]);
+            const auto step=sketch->outward[i].value_or(p-(i ? guide[guide.size()-2] : guide[1]));
             int facing=0;
             while (facing<profile.directions && GridStep(facing)!=step) ++facing;
             if (facing==profile.directions) throw std::logic_error("non-adjacent drawn road terminal");
             end={p,facing,CliffPort::Center};
             result.ends_[i].terminal=p;
-            result.reasons_[i]="drawn";
+            if (!ExitsMap(domain.Bounds(),end)) result.reasons_[i]="drawn";
             continue;
         }
         int inward,level;
@@ -651,10 +688,14 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
     }
     if (target) return result;
     if (sketch) {
-        // A stop's mouth is the clicked terminal. Its adjacent station
-        // is the start of the ordinary, editable section.
-        result.guide_.erase(result.guide_.begin());
-        result.guide_.pop_back();
+        // Stops own their mouth. At an open edge keep the last center
+        // station plus any projected rows where only a side lane remains.
+        if (result.ends_[0].IsStop()) result.guide_.erase(result.guide_.begin());
+        else while (result.guide_.front()!=result.Entry().cell)
+            result.guide_.insert(result.guide_.begin(),result.guide_.front()+GridStep(result.Entry().facing));
+        if (result.ends_[1].IsStop()) result.guide_.pop_back();
+        else while (result.guide_.back()!=result.Exit().cell)
+            result.guide_.push_back(result.guide_.back()+GridStep(result.Exit().facing));
         if (result.guide_.front()!=result.Entry().cell || result.guide_.back()!=result.Exit().cell)
             throw std::logic_error("drawn road misses terminal socket");
     } else result.guide_=OpenGuide(result.Entry(),result.Exit());

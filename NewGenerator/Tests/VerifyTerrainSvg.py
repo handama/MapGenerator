@@ -177,7 +177,7 @@ def rejected_inputs(args):
         (root + '<circle data-type="ramp" data-x="32" data-y="36" data-lanes="10"/></svg>', [], 'invalid drawn ramp width'),
         (root + '<circle data-type="ramp" data-x="32" data-y="36" data-lanes="-1"/></svg>', [], 'invalid drawn ramp width'),
         (root + '<polyline data-type="highway" points="22,34 22,34"/></svg>', [], 'two distinct points'),
-        (root + '<polyline data-type="trail" points="22,34 120,20"/></svg>', [], 'road outside map'),
+        (root + '<polyline data-type="trail" points="110,34 120,20"/></svg>', [], 'road outside map'),
         (valid.replace('70Z', '70'), [], 'coordinate'),
         (valid.replace('level="1"', 'level="2"'), [], 'unseparated cliff tiers'),
         (valid.replace('<path ', '<path transform="translate(1)" '), [], 'flat terrain elements'),

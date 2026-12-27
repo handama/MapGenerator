@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
   materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, roadPoints, highwayStroke,
-  trailStroke, highwayLinks, followHighway, moveHighwayNode, moveHighway, spacedHighway, cliffAt,
+  trailStroke, trailContact, trailPenPoint, roadLinks, followRoad, moveHighwayNode, moveHighway, spacedHighway, cliffAt,
   distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
   vectorize, fillOf, layer, serialize, example
 } from './geometry.js';
@@ -164,8 +164,20 @@ test('snapped road corners survive jitter, brush sampling, preview and exact SVG
   }
   assert.deepEqual(highwayStroke(screen([[100,175],[107,175],[100,175]]),blank).points,screen([[100,175]]));
   assert.ok(!spacedHighway(screen([[100,175],[100,178]])));
-  const {points}=highwayStroke(screen([[100,175],[100,350]]),blank);
-  assert.deepEqual(mapCell(points.at(-1),160),[100,259]);
+});
+
+test('road endpoints, elbows and drags retain the part beyond the frame',()=>{
+  const raw=screen([[100,350],[100,175],[150,175],[150,-20]]);
+  for(const brush of [false,true]) {
+    assert.deepEqual(highwayStroke(raw,blank,brush).points,raw);
+    assert.deepEqual(trailStroke(raw,blank,brush).points,raw);
+  }
+  const road={type:'highway',rings:[raw]};
+  assert.deepEqual(moveHighwayNode(road,0,cellCenter([100,360],160),blank)[0],cellCenter([100,360],160));
+  assert.deepEqual(moveHighway(raw,[0,0],[8,8],blank)[0],cellCenter([108,350],160));
+  const xml=serialize({...blank,shapes:[road,{type:'trail',rings:[raw]}]});
+  assert.match(xml,/points="-90,289.5 85,114.5 135,164.5 330,-30.5"/);
+  assert.match(xml,/data-nodes="-90,289.5 85,114.5 135,164.5 330,-30.5"/);
 });
 
 test('a branch snaps at the real carrier, either direction, and only if its end touches',()=>{
@@ -183,6 +195,26 @@ test('a branch snaps at the real carrier, either direction, and only if its end 
   }
 });
 
+test('trail pen snaps close to all eight headings without quantizing arbitrary curves',()=>{
+  const from=[142,120];
+  for(const [x,y] of [[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]]) {
+    const aligned=[from[0]+35*x,from[1]+35*y];
+    const raw=[aligned[0]-y,aligned[1]+x];
+    assert.deepEqual(trailPenPoint(from,raw,blank),aligned);
+  }
+  assert.deepEqual(trailPenPoint(from,[182,133],blank),[182,133]);
+  assert.deepEqual(trailPenPoint(from,[182,133],blank,true),[182,120]);
+  const host={type:'trail',rings:[[[110,101],[110,190]]]};
+  const doc={...blank,shapes:[host]};
+  const nearby=[111,122];
+  assert.deepEqual(trailPenPoint(null,nearby,doc),[110,122]);
+  assert.deepEqual(trailPenPoint(from,nearby,doc,true),nearby);
+  assert.deepEqual(trailStroke([from,nearby],doc).snap,[110,122]);
+  assert.equal(trailStroke([nearby,from],doc).startHost,'trail');
+  host.rings[0][0][0]=92;
+  assert.equal(trailContact(doc,nearby),null);
+});
+
 test('trail endpoints can snap to a highway while intermediate curved anchors stay free',()=>{
   const doc={...blank,shapes:[highway([[170,109],[115,109]])]};
   const raw=screen([[143,175],[154,160],[142,135],[150,110]]);
@@ -192,6 +224,48 @@ test('trail endpoints can snap to a highway while intermediate curved anchors st
   assert.equal(roadPoints({type:'trail',rings:[points]}).length>points.length,true);
   const through=raw.concat([cellCenter([150,80],160)]);
   assert.deepEqual(trailStroke(through,doc),{points:through,snap:null});
+});
+
+test('a trail snaps to the visible curve from either end and follows edits between its anchors',()=>{
+  const host={type:'trail',rings:[[[20,86],[89,74],[174,118],[243,95],[293,110]]]};
+  const doc={...blank,shapes:[host]};
+  const raw=[[124,224],[110,182],[135,136],[140,103]];
+  const {points,snap,host:kind}=trailStroke(raw,doc);
+  assert.equal(kind,'trail');
+  assert.ok(distance2(snap,raw.at(-1))<1&&distance2(snap,raw.at(-1))>0);
+  assert.ok(distance2(trailContact(doc,snap).point,snap)<1e-12);
+  assert.equal(trailContact(doc,snap,host),null);
+  assert.deepEqual(points.slice(0,-1),raw.slice(0,-1));
+  for(const brush of [false,true]) {
+    assert.deepEqual(trailStroke(raw,doc,brush).snap,snap);
+    assert.deepEqual(trailStroke(raw.slice().reverse(),doc,brush).points[0],snap);
+  }
+  const through=raw.concat([[142,45]]);
+  assert.deepEqual(trailStroke(through,doc),{points:through,snap:null});
+  assert.equal(trailContact(doc,host.rings[0][0]),null);
+  doc.shapes.push({type:'trail',rings:[points]},{type:'trail',rings:[through]});
+  const links=roadLinks(doc,0),original=structuredClone(host);
+  assert.equal(links.length,1);
+  host.rings[0][1]=[70,58];
+  followRoad(doc,links,host);
+  const moved=points.at(-1);
+  assert.ok(distance2(moved,snap)>1);
+  assert.ok(distance2(trailContact({...doc,shapes:[host]},moved).point,moved)<1e-8);
+  assert.deepEqual(through.at(-1),[142,45]);
+  followRoad(doc,links,original);
+  assert.deepEqual(points.at(-1),snap);
+});
+
+test('snap to the closer road, leave off-map contacts and unrelated endpoints alone',()=>{
+  const trail={type:'trail',linear:true,rings:[screen([[110,106],[170,106]])]};
+  const doc={...blank,shapes:[trail,highway([[110,109],[170,109]])]};
+  for(const [y,type] of [[107,'trail'],[108,'highway']]) {
+    const hit=trailContact(doc,cellCenter([150,y],160));
+    assert.equal(hit.type,type);
+  }
+  assert.equal(trailContact(doc,cellCenter([150,118],160)),null);
+  const outside=screen([[110,320],[180,320]]);
+  assert.equal(trailContact({...blank,shapes:[{type:'trail',rings:[outside]}]},cellCenter([150,320],160)),null);
 });
 
 test('dragging a highway elbow preserves grid axes and moving a road preserves corner spacing',()=>{
@@ -211,13 +285,13 @@ test('moving a carrier follows both stems, but leaves a through stroke and an un
   const doc={...blank,shapes:[highway([[130,109],[130,142]]),host,highway([[150,175],[150,109]]),
     highway([[140,170],[140,70]]),highway([[157,150],[157,114]])]};
   const original=structuredClone(doc);
-  const links=highwayLinks(doc,1);
+  const links=roadLinks(doc,1);
   assert.equal(links.length,2);
-  followHighway(doc,links,screen([[170,103],[115,103]]));
+  followRoad(doc,links,highway([[170,103],[115,103]]));
   assert.deepEqual(doc.shapes[0].rings[0][0],cellCenter([130,103],160));
   assert.deepEqual(doc.shapes[2].rings[0][1],cellCenter([150,103],160));
   assert.deepEqual(doc.shapes.slice(3),original.shapes.slice(3));
-  followHighway(doc,links,host.rings[0]);
+  followRoad(doc,links,host);
   assert.deepEqual(doc,original);
 });
 

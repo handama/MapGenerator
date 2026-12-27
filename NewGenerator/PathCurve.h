@@ -84,13 +84,23 @@ struct DrawnRoad {
 };
 
 bool FollowsGridAxes(std::span<const Point> guide);
-void ProjectDrawnRoads(std::span<DrawnRoad> roads);
+void ProjectDrawnRoads(const MapDomain& domain,std::span<DrawnRoad> roads);
+
+// One continuous in-map part of an editable stroke. At a cut, retain
+// the outward step even when the stroke bends on the last visible cell.
+struct DrawnReach {
+    std::vector<Point> stations;
+    std::array<std::optional<Point>,2> outward;
+};
 
 struct PathDemand {
-    std::variant<std::filesystem::path,DistrictLink,std::vector<Point>> source;
+    std::variant<std::filesystem::path,DistrictLink,DrawnReach> source;
     PathProfile profile;
     bool access=false; // walking goals, no promised road between them
 };
+
+void AppendDrawnDemands(const MapDomain& domain,std::span<const DrawnRoad> roads,
+    std::vector<PathDemand>& demands);
 
 struct PathSection {
     std::size_t id;

@@ -62,12 +62,13 @@
         <g id="scene">
           <!-- The editable paths span the whole workspace. The paper and its
                full-colour copy are visual only, so clicks reach the same path on either side. -->
-          <g opacity=".45"><g id="areas"></g></g>
+          <g opacity=".45"><g id="areas"></g><g id="roads"></g></g>
           <rect id="paper" fill="#a6c99a" pointer-events="none"/>
           <g clip-path="url(#bounds)">
             <use href="#areas" pointer-events="none"/>
             <image id="reference" preserveAspectRatio="none"/>
             <rect id="gridOverlay" fill="url(#mesh)" pointer-events="none"/>
+            <use href="#roads" pointer-events="none"/>
             <g id="features"></g>
             <g id="flow" pointer-events="none"></g>
             <g id="marks"></g>
@@ -174,7 +175,8 @@
   <p>节点工具可拖动顶点，双击边线增加节点，选中后按 Delete 删除。长按空格移动画布，滚轮缩放，按 0 复位。按 Esc 取消当前绘制。</p>
   <p>高地最多三级，每级相差 4 层。请先画一级高地，再在内部画二级，给相邻崖线留出约 6 格。</p>
   <p>选坡口，设好宽度后在陆崖边单击。按 V 选中已有坡口可改宽度或沿崖移动。宽度按两翼之间的坡面格数计算，选“自动”由生成器安排。</p>
-  <p>公路沿地图格线走直线，点击拐点转直角。末端对准另一条路，出现吸附标记后双击或按回车结束，继续画过路面可形成十字口。小路可自由画曲线。按 B 拖动手绘，按 N 调整节点。</p>
+  <p>公路沿格线转直角，小路可画曲线。逐点画小路时，接近水平、竖直或斜向 45° 会自动对齐，按住 Shift 可锁定八方向。公路两端可吸附到公路，小路两端可吸附到小路或公路。出现绿圈时双击或按回车接入，继续画过路面可形成十字口。按 B 手绘，按 N 拖动节点。</p>
+  <p>两种路都可以从图外起笔或延伸到图外。图框外的浅色路段会保留在设计稿里，生成时只铺图内部分。跨水路段会自动规划桥梁并检查两岸通行。</p>
   <p>画完一块可直接画下一块。画水时，第一点所在区域决定整片水的高度。按 V 切回选择工具，点选水面可修改水位。编号圆点是可拖动的出生提示。</p>
   <p>从台地和低处分别起笔画水，让两片水沿一段边相接或略有重叠。水口两端有少量偏差会自动修整。同高的水面会连成一片。相差一级时，箭头指向下游，生成器会自动规划瀑布。水口够宽、两岸有空间时，还会随种子变化形成分流岛。</p>
   <p>同一张设计稿只改种子，连续生成两张地图后，可在画布左上切换最近两次成图。切换时保留缩放和位置，种子、下载文件和结果目录同步更新。</p>
