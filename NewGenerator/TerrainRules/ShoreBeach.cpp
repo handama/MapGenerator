@@ -319,8 +319,9 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
         const bool dry=profile.needsFlatApron && !WetShoreFrame(frame);
         if (profile.needsFlatApron) {
             if (!HasFlatApron(ground,rules,fixed,at,datum+frame.elevation,frame,settled)) return {at};
-            // An unpaved path can move. Prefer a free landing but never
-            // treat its guide as occupied ground.
+            // Apply the same exposed corner setback that will be
+            // attached to this shore before the road is paved. Free
+            // shoulders and direct bridge landings can still yield.
             if (!fixed.excludesApron.empty() || !fixed.boundaryClearance.empty())
             for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
                 const auto p=at+Point{dx,dy};
@@ -338,6 +339,8 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
                 if (contact!=TerrainDraft::ApronConflict::FaceOrCorner &&
                     contact!=TerrainDraft::ApronConflict::Flexible && !face) continue;
                 if (contact!=TerrainDraft::ApronConflict::None) {
+                    if (contact==TerrainDraft::ApronConflict::FaceOrCorner &&
+                        !BehindNativeFace(ground,fixed,p,datum+frame.elevation,settled,datum)) return {p};
                     result.competes=true;
                     if (competing) competing->insert(p);
                 }

@@ -903,7 +903,7 @@ std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set
         [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable,{},nullptr,maximumLength);
 }
 
-static bool OnMapPerimeter(const MapDomain& domain,Point vertex)
+bool OnMapPerimeter(const MapDomain& domain,Point vertex)
 {
     for (const auto d : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
         if (!domain.Contains(vertex+d)) return true;

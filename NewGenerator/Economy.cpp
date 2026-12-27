@@ -459,6 +459,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
         const int want=std::max(9,DepositsFor(first,true));
         const int reach=FieldReach(want);
         FieldRoom parcel;
+        std::vector<bool> constrained(formation.members);
         for (int m=0;m<formation.members;++m) {
             auto& offers=mines[m];
             std::tuple<int,int,int,int> best{};
@@ -491,6 +492,10 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                 const auto score=std::tuple{total,free,offer.last,-offer.cost};
                 if (score>best) { best=score; selected=j; }
             }
+            // The limiting copy has to borrow plot fringe to make the
+            // exterior grant. Its best connected parcel is scarce even
+            // when many individual 3 x 3 anchor rings are available.
+            constrained[m]=!offers.empty() && std::get<1>(best)<want;
             if (selected) std::rotate(offers.begin(),offers.begin()+selected,offers.begin()+selected+1);
         }
         auto lots=ExteriorOrbits(domain,formation,district,foundations,&type);
@@ -504,9 +509,12 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
             // Compare the latest joint prefix, then the worst approach cost.
             const ExteriorOrbit* mine=mines[m].empty() ? nullptr : &mines[m].front();
             const ExteriorOrbit* lotGroup=nullptr;
-            std::pair<int,int> best{};
+            // A technology foundation can move among many full-prefix
+            // sites. Prefer retaining the measured parcel over a smaller
+            // neighbouring ring that happens to need fewer plot cells.
+            std::tuple<bool,int,int> best{};
             for (const auto& choice : lots[m]) {
-                if (choice.last<best.first) break;
+                if (std::get<0>(best) && choice.last<std::get<1>(best)) break;
                 const auto independent=[&](const ExteriorOrbit& field) {
                     for (int k=0;k<formation.order;++k) {
                         const auto d=field.sites[k]-choice.sites[k];
@@ -515,7 +523,8 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                     return true;
                 };
                 const auto partner=std::ranges::find_if(mines[m],independent);
-                const auto rank=std::pair{partner==mines[m].end() ? (mines[m].empty() ? choice.last : 0)
+                const bool kept=!constrained[m] || partner==mines[m].begin();
+                const auto rank=std::tuple{kept,partner==mines[m].end() ? (mines[m].empty() ? choice.last : 0)
                     : std::min(choice.last,partner->last),-choice.cost};
                 if (lotGroup && rank<=best) continue;
                 bool legal=true;
@@ -529,7 +538,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                 lotGroup=&choice;
                 mine=partner==mines[m].end() ? nullptr : &*partner;
                 best=rank;
-                if (best.first==choice.last) break;
+                if (kept && std::get<1>(best)==choice.last) break;
             }
             for (int k=0;k<formation.order;++k) {
                 const int a=formation.Slot(m,k);

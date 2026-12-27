@@ -1444,6 +1444,13 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     for (const auto& shallow : waterBridges)
         served.insert(surface(shallow.origin+shallow.shape->Offset(0,1)).waterOwner);
     const auto groups=projected.Groups(terrain,bridges,rules,order,&regions,&baseline);
+    // The square frame can cut a symmetric outer district below the
+    // mainland area threshold in just some sectors. A whole group is
+    // needed if it serves a mandatory pair. A smaller counterpart
+    // still has to connect two distinct live banks.
+    const auto neededGroup=[&](const auto& group) {
+        return std::ranges::any_of(group,[&](auto i){return needed(candidates[i].bridge.span);});
+    };
     std::vector<std::size_t> pending(groups.size());
     std::iota(pending.begin(),pending.end(),0);
     const auto opensReach=[&](const PathBridge& bridge) {
@@ -1534,7 +1541,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return crowdedTurn(candidates[i].bridge.span);
             }));
             const bool complete=std::ranges::all_of(group,[&](auto i){return highwayBanks[i];});
-            channel.push_back({needed(candidates[group.front()].bridge.span) ? 0 : fresh ? 1 : 2,
+            channel.push_back({neededGroup(group) ? 0 : fresh ? 1 : 2,
                 shortfall==CliffPortApproach,!complete,shortfall,cost.rank,*it});
         }
         std::ranges::sort(channel);
@@ -1548,7 +1555,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         const auto& group=groups[*it];
         if (std::ranges::any_of(group,[&](auto i){return placed[i];})) continue;
         const auto& first=candidates[group.front()].bridge.span;
-        const bool required=needed(first);
+        const bool required=neededGroup(group);
         // A fractional last orbit is one planning decision. Rounding
         // every orbit down used to rule out all optional crossings on
         // small maps, even at full connectivity. Round to the nearest
@@ -1561,7 +1568,11 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             auto& site=candidates[i];
             const auto& b=site.bridge;
             const auto& s=b.span;
-            if (required!=needed(s) || (!required && ((site.crossesSea && !alternatives) || !allowsShortcut(b)))) break;
+            if (required) {
+                const auto a=regions.label[map.Index(s.At(-1))];
+                const auto z=regions.label[map.Index(s.At(s.Length()+1))];
+                if (!a || !z || a==z) break;
+            } else if ((site.crossesSea && !alternatives) || !allowsShortcut(b)) break;
             if (required) projected.Record(s.first,s.last,s.level,"connects");
             // A four-neighbour detour can look long on staggered banks.
             // Compare both complete axes, including a bend in the river.

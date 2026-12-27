@@ -38,6 +38,42 @@ std::vector<Contour> ClipBanks(const HeightField& boundary,const WaterBody& regi
     return banks;
 }
 
+// Clipping an open water body can leave a separate dry cap beyond
+// the playable frame. Only absorb a complete, unreserved component.
+// A short arc on a larger bank is not evidence that the bank is expendable.
+bool AbsorbExteriorCaps(const MapDomain& map,WaterBody& body,std::span<const Contour> banks,
+    std::span<const RegionSpan> clearings,std::span<const RegionSpan> occupied)
+{
+    const auto exterior=[&](Point p){return !map.InsideLocalSize(p,body.level);};
+    if (std::ranges::none_of(banks,[&](const auto& arc){
+        return !arc.closed && std::ranges::all_of(arc.Edges(),[&](auto e){return exterior(e.high);});
+    })) return false;
+
+    std::vector<Contour> caps;
+    auto dry=CombineRegionRims(MapRims(map),body.rims,RimOperation::Subtract);
+    for (auto& rim:dry) {
+        const int area=TwiceDirectedArea(rim.Edges());
+        if (area<=0 || area>=2*MinimumConnectedRegionArea ||
+            std::ranges::all_of(rim.Edges(),[&](auto e){return e.InMap(map);})) continue;
+        const auto free=[&](RegionSpan row) {
+            for (int x=row.first;x<row.past;++x) {
+                const Point p{x,row.y};
+                if (!exterior(p) || Covers(occupied,p) || Covers(body.rims,p)) return false;
+                // Distinct river margins arrive concatenated in body
+                // order. A binary search across those runs can miss one.
+                if (std::ranges::any_of(clearings,[&](RegionSpan r) {
+                    return r.y==p.y && r.first<=p.x && p.x<r.past;
+                })) return false;
+            }
+            return true;
+        };
+        if (std::ranges::all_of(MapInterior(map,{rim}),free)) caps.push_back(std::move(rim));
+    }
+    if (caps.empty()) return false;
+    body.rims=CombineRegionRims(body.rims,caps,RimOperation::Join,false);
+    return true;
+}
+
 unsigned MapEdges(const MapDomain& map,Point at)
 {
     const int u=at.x-at.y, v=at.x+at.y;
@@ -336,6 +372,10 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
     region.lakeFollowsRims=whole(region.lakeBasins);
     region.seaFollowsRims=whole(region.seaBasins);
     const auto occupied=plan.SurveyExtent(boundary);
+    if (AbsorbExteriorCaps(boundary,region,shores,clearings,occupied)) {
+        shores=ClipBanks(boundary,region,plan.regions.size()+1);
+        inside=RegionInterior(region.rims,boundary.Extent());
+    }
     const auto survey=[&]() {
         if (region.kind==WaterKind::River) {
             if (shores.size()<(region.lakeMouths.empty() ? 2u : 1u)) return 0;

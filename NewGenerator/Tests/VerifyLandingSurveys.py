@@ -19,6 +19,10 @@ if __name__ == '__main__':
             ('CompactPool', 'HeightField', False),
             ('ValleyFront', 'HeightField', False),
             ('ChannelShelf', None, False),
+            ('BankCap', None, False),
+            ('BankOpening', None, False),
+            ('IslandOrbit', 'RegionalPlan', False),
+            ('FrameClearance', None, False),
             ('ProjectedRamp', 'RampPlan', True),
             ('LandingPlane', 'ContourSolver', True)):
         source = (src / 'Tests' / f'{case}Cases.cpp').read_text(encoding='utf-8-sig')

@@ -80,6 +80,24 @@ void HomeRoom(Rows& rows,Vec origin,double r)
     if (r>0) DiskRows(rows,origin,r*r);
 }
 
+// Translate an entire return bend away from its sector boundaries.
+// The bank widths and the two dry aprons are perpendicular distances,
+// while each survey step is along the sector bisector. Measure the
+// limiting station before any ribbon is drawn, retaining the meander.
+double ReturnBendOffset(double sector,double width,double span,double inside,Vec normal,const auto& sample)
+{
+    const double room=(std::max(4.,width)+std::numbers::sqrt2*(2*ShoreClearance+1))*.5+1.;
+    const auto along=normal.Side();
+    const double slope=1./std::tan(sector),origin=room/std::sin(sector);
+    double offset=0.;
+    for (int i=-int(2*span);i<=int(2*span);++i) {
+        const auto p=sample(.5*i);
+        const auto minimum=std::max(inside+room,origin+std::abs(Dot(p,along))*slope);
+        offset=std::max(offset,minimum-Dot(p,normal));
+    }
+    return offset;
+}
+
 struct Drawing {
     const HeightField& map;
     const MapSymmetry& action;
@@ -319,6 +337,10 @@ struct Drawing {
     // Shape changes can move a landmark, so compare the whole face.
     bool RelateInnerBanks() {
         if (!action.Enabled()) return true;
+        // The parent basin already advances by one water orbit, which
+        // can encompass several player sectors. Move its islands with it.
+        const int order=plan.composition.waterOrder ? plan.composition.waterOrder : n;
+        const int step=n/order;
         for (const auto& [id,rows]:innerBanks) {
             auto& island=plan.places[id];
             const int basin=plan.places[island.parent].next;
@@ -327,7 +349,7 @@ struct Drawing {
                 if (plan.places[other].parent!=basin) continue;
                 int overlap=0;
                 for (auto row:rows) for (int x=row.first;x<row.past;++x)
-                    overlap+=Covers(inside,action.Map({x,row.y}));
+                    overlap+=Covers(inside,action.Map({x,row.y},step));
                 if (overlap>best) { best=overlap; peer=other; }
                 else if (overlap==best) peer=-1;
             }
@@ -336,7 +358,7 @@ struct Drawing {
         }
         for (const auto& [id,rows]:innerBanks) {
             int here=id;
-            for (int k=0;k<action.order;++k) here=plan.places[here].next;
+            for (int k=0;k<order;++k) here=plan.places[here].next;
             if (here!=id) return Reject("incomplete island family",plan.places[id].inside);
         }
         return true;
@@ -968,12 +990,24 @@ struct Drawing {
                     flare*bow+bias*t+bend*wave*.46+ripple;
                 return normal*(waist+reach*sway)+along*(reach*t);
             };
+            // Independent U-shaped reaches share a dry sector edge.
+            // The circuit and diameter families intentionally join.
+            double offset=0.;
+            if (!circuit && !diameter && order>2) {
+                // The inner district must fit the same player disks and
+                // chord spacing as FitBankSeats, including grid rounding.
+                const double plot=std::ceil(std::sqrt(area/Pi));
+                const double orbit=(2*plot+ShoreClearance+std::numbers::sqrt2)/(2*std::sin(Pi/n));
+                const double room=std::min(orbit+plot,half-home);
+                offset=ReturnBendOffset(sector,water.target/(2*copies*reach),map.Extent()*.5,room,normal,
+                    [&](double run){return sample(run/reach,0);});
+            }
             for (int k=0;k<copies;++k) {
                 auto& curve=curves.emplace_back();
                 for (int sign:{-1,1}) {
                     if (sign==1) std::ranges::reverse(curve.path);
                     for (int i=sign<0 ? 0 : 1;;++i) {
-                        const auto v=centre+frame(Aim(sample(sign*i*.5/reach,k),k*(n/order)));
+                        const auto v=centre+frame(Aim(sample(sign*i*.5/reach,k)+normal*offset,k*(n/order)));
                         const GuidePosition p{v.x+.5,v.y+.5};
                         if (!map.Contains(p.Cell())) {
                             if (curve.path.empty()) return Reject("river origin outside frame",p.Cell());
@@ -3922,10 +3956,13 @@ struct Drawing {
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
-        if (Connectivity::Main(settlement.connectivity)) {
+        if (action.Enabled() || Connectivity::Main(settlement.connectivity)) {
             std::vector<Point> positions;
             for (const auto& seat:plan.seats) positions.push_back(seat.slot.target);
-            water.approaches=PlanMainlandLandings(map,lakes,space,positions);
+            // Mouths, relay centres and both approach tips turn together
+            // with the water. The homes above still use the full orbit.
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,lakes,space,positions,
+                Connectivity::Main(settlement.connectivity));
         }
         // Shore styling is part of the same survey as the drawing.
         // It may round a bay into its shoulder but it must not swing

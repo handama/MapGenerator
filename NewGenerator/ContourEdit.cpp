@@ -1007,8 +1007,17 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         if (beforeDifference==afterDifference) continue;
         if (beforeDifference && !oldRim.contains(beforeDifference>0 ? RimEdge{at,dir} : RimEdge{next,dir^2}))
             return false;
-        if (afterDifference && !newRim.contains(afterDifference>0 ? RimEdge{at,dir} : RimEdge{next,dir^2}))
-            return false;
+        if (afterDifference) {
+            const auto edge=afterDifference>0 ? RimEdge{at,dir} : RimEdge{next,dir^2};
+            if (!newRim.contains(edge)) return false;
+            // An interior clearance or wave cannot introduce a new
+            // joint with the physical frame. This would split the
+            // containing face before native tracing sees its guide.
+            // Actual end slides include their own perimeter exchange.
+            if (perimeter.empty()) for (auto v:{edge.Start(),edge.End()})
+                if (OnMapPerimeter(ground_,v) && std::ranges::none_of(oldEdges,
+                    [&](auto e){return e.Start()==v || e.End()==v;})) return false;
+        }
     }
     auto retained=contacts_;
     if (!crossings_.lines.empty()) {

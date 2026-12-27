@@ -1459,7 +1459,7 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
 // frame, preserve one coast apron through all the corresponding turns.
 // True open mouths are handled by the physical crossing survey below.
 static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face> faces,
-    std::vector<RegionSpan>& clearings)
+    std::vector<RegionSpan>& clearings,bool connect)
 {
     const auto& action=map.symmetry;
     if (!action.Exact()) return;
@@ -1479,7 +1479,23 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
             if (map.InsideLocalSize(p,0)) interior[i]=t-ShoreClearance;
         }
     }
-    for (auto& face:faces) {
+    // Freeze which side each mouth reaches before moving any of its
+    // images. At a physical corner a bay can just graze the next side.
+    std::vector<std::array<bool,4>> mouths(faces.size());
+    for (std::size_t k=0;k<faces.size();++k) for (const auto& rim:faces[k].rims)
+        for (auto e:rim.Edges()) if (!e.InMap(map))
+            for (int i=0;i<4;++i) mouths[k][i]|=projection(e.Low(),i)>=physical[i];
+    const auto shared=[&](int id,int side) {
+        for (int k=1;k<action.order;++k) {
+            id=faces[id].next;
+            if (id<0 || id>=int(faces.size())) return true;
+            const auto n=action.Map(centre+normal(side),k)-action.Map(centre,k);
+            for (int j=0;j<4;++j) if (normal(j)==n && !mouths[id][j]) return false;
+        }
+        return true;
+    };
+    for (int id=0;id<int(faces.size());++id) {
+        auto& face=faces[id];
         if (face.rims.size()!=1) continue;
         const auto& rim=face.rims.front();
         std::array<int,4> bounds=physical;
@@ -1487,7 +1503,19 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
         for (int i=0;i<4;++i) {
             const int reach=projection(std::ranges::max_element(rim.Edges(),{},
                 [&](auto e){return projection(e.Low(),i);})->Low(),i);
-            if (reach>=physical[i]) continue;
+            if (reach>=physical[i]) {
+                if (shared(id,i)) continue;
+                // Only clip an incidental turn of a common opening.
+                // Independent mouths and long secondary shores stay open.
+                const auto turns=[&](int side) {
+                    return mouths[id][side] && shared(id,side) &&
+                        std::ranges::all_of(rim.Edges(),[&](auto e) {
+                            return projection(e.Low(),i)<physical[i] ||
+                                projection(e.Low(),side)>=physical[side]-2*ShoreClearance;
+                        });
+                };
+                if (!turns((i+1)%4) && !turns((i+3)%4)) continue;
+            } else if (!connect) continue;
             int limit=interior[i];
             for (int k=1;k<action.order;++k) {
                 const auto n=action.Map(centre+normal(i),k)-action.Map(centre,k);
@@ -1524,9 +1552,10 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
 }
 
 std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
-    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes)
+    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes,bool connect)
 {
-    KeepFrameBanks(map,faces,clearings);
+    KeepFrameBanks(map,faces,clearings,connect);
+    if (!connect) return {};
     // A basin clipped by the playable frame can split a continent just
     // as effectively as a closed ring. Use the same physical three-lane
     // survey and rounded landings before the shore is shaped. Interior
