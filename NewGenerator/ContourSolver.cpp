@@ -304,9 +304,18 @@ CliffPort ExitAt(const RimEdge& edge)
 }
 
 std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
-    std::span<CurveConnection* const> connections,const std::function<bool(CliffPort)>& seatsMeet,
+    std::span<CurveConnection* const> connections,const std::function<bool(CliffPort)>& matesFit,
     const TerrainDraft& draft)
 {
+    // A native chain may pass under a higher plane. A provisional
+    // joint there fixes its turn before the two approaches are solved
+    // together. Keep both halves movable, including on curved returns.
+    // Actual fixture ports and open ends bypass this filter.
+    const auto seatsMeet=[&](CliffPort port) {
+        if (!draft.overhead.empty()) for (auto p:{port.cell,Across(port).cell})
+            if (ground.Contains(p) && draft.overhead[ground.Index(p)]) return false;
+        return matesFit(port);
+    };
     const auto& crossings=draft.crossings;
     const auto& rim=contour.Edges();
     const int count=static_cast<int>(rim.size());

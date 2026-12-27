@@ -134,15 +134,15 @@ inline std::vector<Point> DetachedFrameTips(const MapDomain& map,const MapSymmet
     return removed;
 }
 
-// A first-tier shelf may have an uninterrupted lip just outside LocalSize
+// A shelf at any elevation can have an uninterrupted lip just outside LocalSize
 // and two separated playable shoulders. Continue the minimum section
 // between those shoulders, only along an existing, unbroken outer strip.
 // The whole section and its images must fit the terrain survey together.
-inline std::vector<Point> PlayableFrameSkirts(const MapDomain& map,const auto& high,const auto& support)
+inline std::vector<Point> PlayableFrameSkirts(const MapDomain& map,const MapSymmetry& action,int level,
+    const auto& high,const auto& support)
 {
-    const auto live=[&](Point p){return map.InsideLocalSize(p,4);};
+    const auto live=[&](Point p){return map.InsideLocalSize(p,level);};
     std::vector<Point> added;
-    const auto& action=map.symmetry;
     if (!live(action.center) || !action.Exact()) return added;
     for (int k=0;k<4;++k) {
         const Point a=Direction[k],b=Direction[(k+1)%4],t=a-b;
@@ -205,6 +205,30 @@ inline std::vector<Point> PlayableFrameSkirts(const MapDomain& map,const auto& h
             span.assign(1,p);
         }
     }
+    return added;
+}
+
+// Survey the capacity of a lower shelf before drawing its upper one.
+// A possible upper strip needs the full parent inset at every station,
+// including the invisible continuation and all symmetry images.
+inline std::vector<Point> FrameSkirtFootings(const MapDomain& map,const MapSymmetry& action,int level,
+    const auto& inset,const auto& high,const auto& support)
+{
+    const auto square=[](Point p,const auto& visit) {
+        for (int y=-MinimumPlateauSection;y<=MinimumPlateauSection;++y)
+            for (int x=-MinimumPlateauSection;x<=MinimumPlateauSection;++x)
+                if (!visit(p+Point{x,y})) return false;
+        return true;
+    };
+    const auto fits=[&](Point p) {
+        return square(p,[&](Point q){return high(q) || support(q);});
+    };
+    const auto section=PlayableFrameSkirts(map,action,level,inset,fits);
+    std::vector<Point> added;
+    for (auto p:section) square(p,[&](Point q) {
+        if (!high(q)) added.push_back(q);
+        return true;
+    });
     return added;
 }
 }

@@ -147,7 +147,7 @@ void Vertex(int side,int offset,bool gap,bool paired)
 
 // The hidden skirt of a shelf can connect two lobes for the outline
 // while leaving a gap exactly at the edge of the playable diamond.
-void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=0,int lip=8)
+void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=0,int lip=8,int level=4,bool footing=false)
 {
     HeightField map(120,104);
     if (paired) {
@@ -156,7 +156,7 @@ void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=
     }
     const auto a=Direction[turn],b=Direction[(turn+1)%4],t=a-b;
     auto center=map.symmetry.center+Point{t.x*offset,t.y*offset};
-    const auto live=[&](Point p) {return map.InsideLocalSize(p,4);};
+    const auto live=[&](Point p) {return map.InsideLocalSize(p,level);};
     while (live(center-a-b)) center=center-a-b;
     if (live(center-a)) center=center-a;
     if (!live(center) || live(center-a) || live(center-b)) throw std::logic_error("skirt frame");
@@ -177,11 +177,33 @@ void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=
         }
     }
     if (condition==3) blocked.insert(paired ? map.symmetry.Map(center+a) : center+a);
-    const auto added=PlayableFrameSkirts(map,[&](Point p){return high.contains(p);},
+    const auto added=PlayableFrameSkirts(map,map.symmetry,level,[&](Point p){return high.contains(p);},
         [&](Point p){return map.Contains(p) && !blocked.contains(p);});
     const std::set<Point> actual(added.begin(),added.end());
     if (condition ? !actual.empty() : actual!=required)
         throw std::runtime_error("skirt gap, forbidden growth or unmatched image");
+    if (footing) {
+        // Build the original parent by dilating only the two existing
+        // shoulders and their hidden strip. The new section is absent.
+        std::set<Point> base,expected;
+        const auto square=[&](Point at,std::set<Point>& out) {
+            for (int y=-MinimumPlateauSection;y<=MinimumPlateauSection;++y)
+                for (int x=-MinimumPlateauSection;x<=MinimumPlateauSection;++x)
+                    out.insert(at+Point{x,y});
+        };
+        for (auto p:high) square(p,base);
+        if (!condition) for (auto p:required) square(p,expected);
+        for (auto p:base) expected.erase(p);
+        if (!condition && expected.empty()) throw std::logic_error("parent already present");
+        const auto foot=center+Point{8*(a.x+b.x),8*(a.y+b.y)};
+        const auto veto=paired ? map.symmetry.Map(foot) : foot;
+        if (condition==3 && base.contains(veto)) throw std::logic_error("veto buried in parent");
+        const auto footings=FrameSkirtFootings(map,map.symmetry,level,
+            [&](Point p){return high.contains(p);},[&](Point p){return base.contains(p);},
+            [&](Point p){return condition!=3 || p!=veto;});
+        if (std::set<Point>(footings.begin(),footings.end())!=expected)
+            throw std::runtime_error("partial support, reservation or incorrect parent inset");
+    }
 }
 
 // The long diagonal includes one additional row. A tiny second lip
@@ -267,6 +289,17 @@ int main()
                     <<condition<<" "<<paired<<" "<<e.what()<<'\n';
             }
         }
+    int nested=0;
+    for (int side:{0,1,2}) for (int z:{8,12}) for (int half:{8,13,21})
+        for (int condition:{0,1,3}) for (bool paired:{false,true}) {
+            const int reach=side==1 ? 12 : 4;
+            try { Skirt(side,3,half,condition,paired,reach,8,z,true); ++nested; }
+            catch (const std::exception& e) {
+                if (++wrong<=6) std::cout<<"FAIL upper frame "<<side<<" "<<z<<" "<<half<<" "
+                    <<condition<<" "<<paired<<" "<<e.what()<<'\n';
+            }
+        }
+    std::cout<<"upper frame and supporting shelf "<<nested<<" passed\n";
     std::cout<<"skirt variants "<<skirts<<" passed, "<<wrong<<" failed\n";
     using T=MapSymmetry::Transform;
     int corners=0,vertices=0,bad=0;

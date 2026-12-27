@@ -170,10 +170,61 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& test,const fs:
     if (seen.empty()) throw std::runtime_error("missing road frames");
 }
 
+// Move the indexed seam of a closed shore through a deck. On an open
+// course the two real ends must survive even when all joints are covered.
+static int DeckClosures()
+{
+    MapDomain ground(88,88);
+    const auto size=ground.Extent()*ground.Extent();
+    int checked=0;
+    for (int n:{32,43}) for (bool closed:{false,true}) for (int turn=0;turn<4;++turn)
+        for (int shift:{0,1,6,13}) {
+            const Point corners[4]={{65,65},{64+n,65},{64+n,64+n},{65,64+n}};
+            std::vector<RimEdge> rim;
+            for (int k=0;k<(closed ? 4 : 1);++k) {
+                const int side=(turn+k)%4;
+                auto p=corners[side];
+                for (int j=0;j<n;++j,p=p+Direction[(side+1)%4]) rim.push_back({p,side});
+            }
+            if (closed) std::rotate(rim.begin(),rim.begin()+shift,rim.end());
+            const Contour contour{0,closed,rim,1};
+            TerrainDraft fixed{};
+            fixed.keyFrames.resize(size);
+            fixed.boundaryFrames.resize(size);
+            const auto gates=[&] {return FindGates(ground,contour,{},[](CliffPort){return true;},fixed);};
+            const auto original=gates();
+            const auto ends=closed ? 0u : 2u;
+            if (original.size()<=ends) throw std::logic_error("missing provisional gate");
+            const auto first=closed ? 0 : 1+shift%(original.size()-ends);
+            for (int run:{1,2,3,int(original.size())}) for (int half:{1,2,3}) {
+                fixed.overhead.assign(size,0);
+                for (int j=0;j<run;++j) {
+                    const auto port=original[(first+j)%original.size()].exit;
+                    const auto cover=[&](Point p){if (ground.Contains(p)) fixed.overhead[ground.Index(p)]=4;};
+                    if (half&1) cover(port.cell);
+                    if (half&2) cover(Across(port).cell);
+                }
+                if (run==original.size() && half==3) std::ranges::fill(fixed.overhead,4);
+                const auto moved=gates();
+                if (!closed && (moved.size()<2 || moved.front().exit!=original.front().exit ||
+                    moved.back().exit!=original.back().exit)) throw std::logic_error("moved real terminal");
+                for (const auto& gate:moved) {
+                    if (!closed && (gate.station<0 || gate.station==n-1)) continue;
+                    for (auto p:{gate.exit.cell,Across(gate.exit).cell})
+                        if (fixed.overhead[ground.Index(p)]) throw std::runtime_error("pinned a shared crossing");
+                }
+                if (run==1 && moved.size()<=ends) throw std::runtime_error("lost other free joints");
+                ++checked;
+            }
+        }
+    return checked;
+}
+
 int wmain(int argc,wchar_t** argv)
 {
     if (argc!=4) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
+    std::cout<<"provisional closures under decks "<<DeckClosures()<<" passed\n";
     int passed=0,failed=0;
     for (int turn=0;turn<4;++turn) for (int hand:{-1,1}) for (int z:{0,4})
         for (int length:{53,61}) for (int station:{19,32,40}) {

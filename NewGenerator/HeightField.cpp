@@ -941,7 +941,7 @@ public:
             if (open && !parent && pitch_==1) {
                 const auto high=[&](Point p){return Has(shape,p-origin);};
                 const auto free=[&](Point p){return Has(support,p-origin);};
-                for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
+                for (auto p:PlayableFrameSkirts(map,action,4,high,free)) shape[Index(p-origin)]=1;
             }
             parts=partition();
             if (open && pitch_==1 && action.Exact() &&
@@ -960,6 +960,38 @@ public:
             const auto tips=DetachedFrameTips(map,action,[&](Point p){return Has(shape,p-origin);},4*stats.tier);
             for (auto p:tips) shape[Index(p-origin)]=0;
             if (!tips.empty()) parts=partition();
+        }
+        if (open && !water && pitch_==1 && action.Exact() && (parent || supportsUpper)) {
+            const int level=4*(stats.tier+1);
+            const auto high=[&](Point p){return Has(shape,p-origin);};
+            const auto free=[&](Point p){return Has(support,p-origin);};
+            const auto extend=[&](const std::vector<Point>& added) {
+                if (added.empty()) return;
+                for (auto p:added) shape[Index(p-origin)]=1;
+                auto extended=partition();
+                // A strip must never absorb a separate face, even where
+                // only the supporting square touches that face.
+                if (extended.size()<parts.size()) {
+                    for (auto p:added) shape[Index(p-origin)]=0;
+                    parts=partition();
+                } else parts=std::move(extended);
+            };
+            if (supportsUpper) {
+                const auto section=Interior(shape,MinimumPlateauSection,seed,false);
+                const auto inset=[&](Point p){return Has(section,p-origin);};
+                extend(FrameSkirtFootings(map,action,level+4,inset,high,free));
+            }
+            if (parent) {
+                // A decorative setback may yield to the playable strip.
+                // The parent's physical clearance and reservations cannot.
+                Mask mandatory;
+                const auto fits=[&](Point p) {
+                    if (free(p)) return true;
+                    if (mandatory.empty()) mandatory=Interior(SamplesInside(*parent),MinimumPlateauSection,seed,false);
+                    return Has(mandatory,p-origin) && eligible(p);
+                };
+                extend(PlayableFrameSkirts(map,action,level,high,fits));
+            }
         }
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.

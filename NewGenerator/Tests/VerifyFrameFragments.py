@@ -203,6 +203,43 @@ def mixed(n, step, offset, flip):
         raise RuntimeError('accepted changed mixed-order incidence')
 
 
+def corner_crossing(w, turn, reverse, shore):
+    from VerifySymmetry import frame_order_matches
+    a = Action.__new__(Action)
+    a.width = a.height = w
+    a.size = 2*w
+    a.playable = w, (3,5,w-6,w-11)
+    a.shore_ids = set(range(5)) if shore else set()
+    def at(u, v):
+        for _ in range(turn):
+            u,v = -v,u
+        return (2*w+u+v)/2,(2*w-u+v)/2
+    def ends(t):
+        lip = -w+1
+        p = (lip, lip+t) if not reverse else (lip+t, lip)
+        return {(i,0):at(*q) for i,q in enumerate((p,(lip,lip+24),(lip+24,lip),(w-1,0),(0,w-1)))}
+    fixed, other = ends(2), ends(3)
+    p = other[0,0]
+    other[0,0] = at(-w+4, -w+1) if not reverse else at(-w+1, -w+4)
+    rims = {i:(False,0,[]) for i in range(5)}
+    def match(data):
+        return frame_order_matches(fixed, data, a, rims)
+    require(match(fixed) and match(other), 'corner crossing rejected')
+    # Moving past a neighbour, inside the playable projection, onto
+    # the far lip, or dropping a terminal must still fail independently.
+    lip = -w+1
+    for wrong in ({**other, (0,0):at(lip+23,lip) if not reverse else at(lip,lip+23)},
+                  {**other, (0,0):at(w-1,w-5)},
+                  {**other, (1,0):other[2,0], (2,0):other[1,0]},
+                  {k:v for k,v in other.items() if k!=(0,0)}):
+        require(not match(wrong), 'changed border contacts')
+    # Two nearby labels cross the same tip. No playable cell is met,
+    # so only the cyclic order can distinguish this reversal.
+    fixed[1,0] = p
+    other[1,0] = at(lip+4,lip) if not reverse else at(lip,lip+4)
+    require(not match(other), 'swapped two exterior contacts')
+
+
 def retirement(root, width, height):
     from VerifySymmetry import retired_loops, check_retirements
 
@@ -248,6 +285,12 @@ def retirement(root, width, height):
 
 
 if __name__ == '__main__':
+    for w in (92,144,200):
+        for turn in range(4):
+            for reverse in (False,True):
+                for shore in (False,True):
+                    corner_crossing(w, turn, reverse, shore)
+    print('corner crossings 48 cases, 240 mutations rejected')
     with TemporaryDirectory() as temp:
         for w, h in ((1,1),(2,3),(4,4),(1,16)):
             retirement(Path(temp), w, h)

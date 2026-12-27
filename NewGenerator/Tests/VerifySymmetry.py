@@ -705,6 +705,66 @@ def boundary_stages(d, action, report):
     return owners
 
 
+def frame_order_matches(points, expected, action, paved):
+    """Allow a turn around one unplayable corner, never a change in incidence."""
+    def side(p):
+        x,y = p
+        u,v = x-y,x+y-action.size
+        if abs(u)/action.width > abs(v)/action.height:
+            return (0, u>0), v
+        return (1, v>0), u
+
+    def sides(data, keys):
+        result = defaultdict(list)
+        for key in keys:
+            s, pos = side(data[key])
+            result[s].append((pos, key))
+        return {s:[k for _,k in sorted(values)] for s,values in result.items()}
+
+    if points.keys() != expected.keys():
+        return False
+    unchanged = {k for k in points if side(points[k])[0] == side(expected[k])[0]}
+    if sides(points, unchanged) != sides(expected, unchanged):
+        return False
+    if len(unchanged) == len(points):
+        return True
+
+    # A physical corner of the diamond is an extremum of map x or y.
+    # Scan one row just inside the nearer end, including a one-cell rim.
+    # The LocalSize projection at each fixed level is convex. No cell
+    # farther out on the same tip can be playable if this row is not.
+    center = action.size / 2
+    for k in points.keys() - unchanged:
+        a,b = points[k],expected[k]
+        first, second = side(a)[0],side(b)[0]
+        if first[0] == second[0]:
+            return False
+        axis = int(first[1] != second[1])
+        lo,hi = sorted((a[axis], b[axis]))
+        if hi < center:
+            row = math.ceil(hi)+1
+        elif lo > center:
+            row = math.floor(lo)-1
+        else:
+            return False
+        i = k[0]
+        floor = paved[i][1]
+        for value in range(action.size+1):
+            p = (value,row) if axis else (row,value)
+            if inside_local_size(p,floor,0,action.playable) or (
+                    i not in action.shore_ids and inside_local_size(p,floor+4,0,action.playable)):
+                return False
+
+    # A side comparison alone cannot see two ends trading places
+    # across the corner. Anchor both cyclic sequences on the same key.
+    def cycle(data):
+        anchor = min(data)
+        order = sorted(data, key=lambda k: math.atan2(data[k][1]-center, data[k][0]-center))
+        i = order.index(anchor)
+        return order[i:]+order[:i]
+    return cycle(points) == cycle(expected)
+
+
 def interfaces(d, action, owners, paved):
     """A cut next to a waterfall must still meet the same other curves."""
     # Inserting a bridge can reorder open shores before confirmation.
@@ -740,19 +800,6 @@ def interfaces(d, action, owners, paved):
     stride = action.n // action.water_order if not action.headwaters else 1
     incident_sockets(joins.values(), action.shore_ids, exchanged, stride)
 
-    # Each outer side is an interval. Crossing positions on it can
-    # slide independently, but cannot exchange order, or move to the
-    # other end of the board and separate two different territories.
-    def sides(points):
-        result = defaultdict(list)
-        for key, (x,y) in points.items():
-            u,v = x-y,x+y-action.size
-            if abs(u)/action.width > abs(v)/action.height:
-                side, value = (0, u>0), v
-            else:
-                side, value = (1, v>0), u
-            result[side].append((value,key))
-        return {s:[k for _,k in sorted(values)] for s,values in result.items()}
     exterior_count = len(border)
     if action.headwaters:
         # Identify each physical mouth by the surveyed tributary rather
@@ -775,7 +822,7 @@ def interfaces(d, action, owners, paved):
             for _ in range(1 if k[0] in action.shore_ids else step):
                 target = exchanged(*target)
             combined[target] = action(p, step)
-        require(sides(border) == sides(combined), 'changed mixed-order exterior mouths')
+        require(frame_order_matches(border, combined, action, paved), 'changed mixed-order exterior mouths')
         border = {k:p for k,p in border.items() if k[0] not in action.shore_ids}
     transformed = {exchanged(*k):action(p) for k,p in border.items()}
     if action.kind == 'rotate' and (action.n != 4 or action.width != action.height):
@@ -807,7 +854,8 @@ def interfaces(d, action, owners, paved):
         else:
             orbit(order, action.n)
     else:
-        require(sides(border) == sides(transformed), f'changed exterior opening order: {sides(border)}')
+        require(frame_order_matches(border, transformed, action, paved),
+                f'changed exterior opening order: {border}')
     return dict(junctions=len(joins), exterior_ends=exterior_count)
 
 
