@@ -474,6 +474,85 @@ def double_trail(args, previews=False):
             verify_course(case, False, {(107, 116)}, min_edges=26, preview_count=2)
 
 
+def branch_grades(args):
+    # A carrier is both the stem of a highway tee and the host of a
+    # second tee. A later grade edit changed its length from 121 to 125.
+    fixture = svg.ROOT / 'NewGenerator/Tests/Fixtures/BranchGrades.terrain.svg'
+    raw = fixture.read_text(encoding='utf-8')
+    highway, host, branch = roads = [line for line in raw.splitlines() if line.startswith('<polyline')]
+    options = ('--terrain-wave', '50', '--connectivity', '35', '--slopes', '50', '--hills', '0',
+               '--ore', '40', '--roads', '0', '--highways', '0')
+
+    def reverse(line):
+        road = ET.fromstring(line)
+        for key in ('points', 'data-nodes'):
+            if points := road.get(key):
+                line = line.replace(points, ' '.join(reversed(points.split())))
+        return line
+
+    def verify_joints(d, points):
+        nodes = rows(d, 'confirmed-path-nodes')
+        joints = {r['node']: svg.point(r) for r in nodes if r['kind'] == 'junction'}
+        arms = Counter(r['node'] for r in rows(d, 'confirmed-path-mouths') if r['node'] in joints)
+        require(set(joints.values()) == points and arms == Counter({k: 3 for k in joints}),
+                f'{d}: lost a branch or added a fourth arm')
+        return nodes
+
+    for name, lines in [('branch-grades', roads), ('branch-first', roads[::-1]),
+                        ('branch-backwards', list(map(reverse, roads))), ('bridge-alone', [highway]),
+                        ('trail-host', [host, branch]), ('trail-host-backwards', [reverse(host), branch])]:
+        design = args.out / (name + '.terrain.svg')
+        design.write_text(raw.replace('\n'.join(roads), '\n'.join(lines)), encoding='utf-8')
+        d = args.out / name / 'stages'
+        if name == 'branch-grades':
+            case = svg.generate(args, name, design, *options)
+            svg.verify_case(args, case, None, None)
+            svg.verify_mouths(case, 1)
+            verify_road_ports(d)
+            verify_trail_treads(case, {(135, 90): 0, (112, 105): 4, (86, 117): 4, (72, 123): 0,
+                                       (152, 77): 0, (152, 55): 0})
+        else:
+            svg.generate(args, name, design, *options, '--stages', d, stop='--plan-only')
+        paved = any('data-type="highway"' in line for line in lines)
+        trail = name != 'bridge-alone'
+        expected = {(144, 86)} if trail else set()
+        if paved and trail:
+            expected.add((156, 111))
+        nodes = verify_joints(d, expected)
+        if trail:
+            require({(51, 111), (126, 35)} <= {svg.point(r) for r in nodes if r['kind'] == 'exit'},
+                    f'{name}: clipped one of the open trail arms')
+        if paved:
+            require(sum(r['kind'] == 'bridge' for r in nodes) == 2, f'{name}: lost a crossing')
+            plots = {(x, int(r['y'])) for r in rows(d, 'plot-clearance')
+                     for x in range(int(r['first']), int(r['past']))}
+            approach = {svg.point(r) for r in rows(d, 'confirmed-fixtures')
+                        if r['kind'] == 'junction' and r['role'] in {'body', 'approach'}}
+            require((120, 190) in plots and approach and not plots & approach,
+                    f'{name}: bank socket blocks the open starting plot')
+        print(f'PASS {name} junctions, exits and shoreline approaches')
+
+    # Two tees straddle the edited section. The next section must move
+    # by the signed change in sample count, including when it shrinks.
+    for name, bends, delta in [('shorter', '194,65.5 196,67.5 194,69.5 190,69.5', -2),
+                               ('longer', '200,59.5 188,59.5 188,83.5 176,83.5', 3)]:
+        name = 'between-tees-' + name
+        design = drawing(args, name,
+                         '<path data-type="land" data-level="1" d="M155 34.5L235 114.5L165 184.5L85 104.5Z"/>',
+                         f'<polyline data-type="trail" points="220,39.5 {bends} 99,160.5"/>',
+                         '<polyline data-type="trail" points="176,25.5 205,54.5"/>',
+                         '<polyline data-type="trail" points="176,145.5 145,114.5"/>')
+        d = args.out / name / 'stages'
+        svg.generate(args, name, design, '--terrain-wave', '0', '--connectivity', '0', '--slopes', '0',
+                     '--hills', '0', '--stages', d, stop='--plan-only')
+        verify_joints(d, {(130, 85), (130, 145)})
+        original, = [int(r['past']) for r in rows(d, 'requested-path-references') if r['route'] == '0']
+        pieces = [r for r in rows(d, 'confirmed-path-references') if r['route'] == '0']
+        require(len(pieces) == 5 and int(pieces[-1]['past']) == original + delta and
+                int(pieces[-2]['first']) == original + delta - 45, f'{name}: stale offsets beyond the second tee')
+        print(f'PASS {name} carrier length {original} -> {original + delta}')
+
+
 def trail_grade(args):
     # A diagonal trail reaches a cliff after a series of turns. The western
     # hill also crosses two separate grades of the same highway.
@@ -635,6 +714,7 @@ def run(args):
     trail_grade(args)
     stacked_trail(args)
     double_trail(args)
+    branch_grades(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),

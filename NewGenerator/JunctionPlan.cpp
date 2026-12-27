@@ -5,6 +5,7 @@
 #include "RampPlan.h"
 #include "../MapGenerator/MapGenControls.h"
 #include "MapFile.h"
+#include "MapObjects.h"
 #include "FixedSpaceProjection.h"
 #include "CurveConnections.h"
 #include "TerrainRules/BoundaryRules.h"
@@ -675,20 +676,24 @@ void PlanReceivingTerraces(const HeightField& map,WaterPlan& water,std::vector<R
     if (basin.upstream) PlanUpperPair(map,water,terraces,basin,need,limit,budget,seed);
 }
 
-static Spans WaterfallClearings(const WaterPlan& water)
+static Spans PlotDisks(const WaterPlan& water,int squared)
 {
-    // Protect the same plot disks during optional shoulder growth as
-    // during final admission. Mandatory banks still have to fit.
     Spans clearings;
-    const int clear=MapGenControls::StartingPlotGrowRadius(water.startArea);
+    const int clear=int(std::sqrt(squared));
     for (const auto& slot:water.settlement.slots) {
         const auto [x,y]=slot.target;
         for (int dy=-clear;dy<=clear;++dy) {
-            const int dx=int(std::sqrt(clear*clear-dy*dy));
+            const int dx=int(std::sqrt(squared-dy*dy));
             clearings.push_back({y+dy,x-dx,x+dx+1});
         }
     }
     return UnionRegionSpans(std::move(clearings));
+}
+
+static Spans WaterfallClearings(const WaterPlan& water)
+{
+    const int clear=MapGenControls::StartingPlotGrowRadius(water.startArea);
+    return PlotDisks(water,clear*clear);
 }
 
 // The crest of each closed spring must divide just its own head, leaving
@@ -1688,9 +1693,13 @@ static ContactProjection ContactPositions(const MapDomain& map,Point point,Point
 static std::vector<Point> ContactPositions(const MapDomain& map,const BoundaryJunction& j,std::span<const BoundaryJunction> joints,
     const FixedSpace& required,const FixedSpaceProjection& claims,
     Point along,std::optional<int> stop,const FixedSpace& space,const std::set<const BoundaryJunction*>& pending,
-    const Spans& exterior,const Spans& ordinary={},const Spans& reserved={},const Spans& preferred={})
+    const Spans& exterior,const Spans& plots,const Spans& ordinary={},Spans reserved={},const Spans& preferred={})
 {
     const auto point=j.origin+j.shape->vertex,normal=Direction[j.shape->direction];
+    // The open plot is still available to a flat road. A boundary
+    // socket, including its approach, must be able to leave the fixture
+    // without paving over that plot. Apply this before ranking offsets.
+    FixedSpaceProjection::Exclude(reserved,space.Claims(),plots);
     auto frame=space.body;
     for (const auto& socket : j.shape->sockets) {
         const auto first=ApproachEdge(At(socket.port,j.origin),1);
@@ -2326,6 +2335,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
     auto changes=ConnectContacts(draft,proposal.junctions,original,{},faces,conflicts);
     TerminalFit prior;
     std::set<const BoundaryJunction*> pending;
+    const auto plots=PlotDisks(water,StartPlot::DiskSquared(water.startArea));
     for (auto id : conflicts) pending.insert(&proposal.junctions.at(id));
     for (auto id : conflicts) {
         auto& joint=proposal.junctions.at(id);
@@ -2349,7 +2359,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
         }
         const auto point=joint.origin+joint.shape->vertex;
         const auto space=joint.Space();
-        auto positions=ContactPositions(draft,joint,proposal.junctions,required,claims,tangent,stop,space,pending,faces.Outside(origin.vertices));
+        auto positions=ContactPositions(draft,joint,proposal.junctions,required,claims,tangent,stop,space,pending,faces.Outside(origin.vertices),plots);
         std::erase_if(positions,[&](Point target) {
             const auto delta=target-point;
             return std::ranges::any_of(anchors,[&](auto e) {
@@ -2670,6 +2680,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         turn.leading=(turn.direction<2)==enters;
         return turn;
     };
+    const auto plots=PlotDisks(water,StartPlot::DiskSquared(water.startArea));
     std::vector<std::vector<FixedSpace>> options(order.size());
     for (std::size_t i=base; i<water.junctions.size(); ++i) {
         pending.insert(&water.junctions[i]);
@@ -2760,7 +2771,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             const auto turns=claims.TurnOffsets(map,space);
             preferred.insert(preferred.end(),turns.begin(),turns.end());
             const auto positions=ContactPositions(map,joint,water.junctions,required,claims,along,{},
-                space,pending,outside,ordinary,reserved,preferred);
+                space,pending,outside,plots,ordinary,reserved,preferred);
             struct Projection {
                 Point position;
                 std::optional<TerminalFit> fit;

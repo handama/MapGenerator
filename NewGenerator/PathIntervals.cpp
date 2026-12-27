@@ -441,6 +441,39 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         adjusted|=AlignGradeApproaches(line.guide_,part,rules.PathRamp(line.Profile().family,0).LandingDistance(),
             domain,surface,reserved);
     }
+    // A tee cuts the carrier before grade approaches are fitted. The
+    // physical arms may now have different sample counts. Reassemble the
+    // logical drawing from those arms and the original cuts, so ReadPlanes
+    // and PlanLinks use exactly the same stations in both directions.
+    for (auto& [source,route]:sharedHighways_) if (route.drawn_) {
+        std::vector<Point> guide;
+        auto& uses=routes_.at(source);
+        const PathCurve* previous=nullptr;
+        for (auto& use:uses) {
+            auto& section=Part(use.section);
+            if (previous) {
+                // Both insets include the common junction station.
+                const auto left=previous->inset_[1],right=section.inset_[0];
+                if (!left || !right || left+right-1>use.first || use.first>route.Guide().size())
+                    throw std::logic_error("broken junction cut on drawn route "+std::to_string(source));
+                const auto count=left+right-1;
+                const auto cut=route.Guide().subspan(use.first-count,count);
+                guide.insert(guide.end(),cut.begin(),cut.end());
+            }
+            section.first_=use.first=guide.size();
+            guide.insert(guide.end(),section.Guide().begin(),section.Guide().end());
+            previous=&section;
+        }
+        // The first cut can precede a second tee that binds an outer
+        // stop. Record both accepted sockets before freezing the demand.
+        for (int end:{0,1}) {
+            const auto& segment=Part((end ? uses.back() : uses.front()).section);
+            route.ends_[end]=segment.ends_[end];
+            route.nodes_[end]=segment.nodes_[end];
+            route.reasons_[end]=segment.reasons_[end];
+        }
+        route.guide_=std::move(guide);
+    }
     if (adjusted) hits=Intersections(sections_,domain,surface,terrain.Boundaries());
     std::span<const PathIntersection> remaining=hits;
     for (auto& line : sections_) {
