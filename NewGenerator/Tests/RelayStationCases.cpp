@@ -11,6 +11,75 @@ void Check(bool ok,const char* text)
     if (!ok) throw std::runtime_error(text);
 }
 
+// A path crosses the same tier as a neighbouring fixed wall. Both
+// sides may be free of the frame while only one keeps the low return.
+// Build both directed owners and run the actual interval assignment.
+void BesideSeam(const CliffRules& rules)
+{
+    int assigned=0,checks=0;
+    for (int facing=0;facing<4;++facing) for (int hand:{-1,1}) for (bool down:{false,true}) {
+        TerrainPlan terrain{HeightField(90,90)};
+        auto& map=terrain.levels;
+        DescribeRegionLevels({},map);
+        const Point center{90,90};
+        DistrictLink road{facing%2,2,0,center};
+        road.straight=true;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        for (int end:{0,1}) {
+            const int f=(facing+end*2)%4;
+            const auto tip=PathEnd::ToBoundary(map,center,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        const auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        const int mid=int(line.size())/2;
+        const auto u=line[mid+(down ? 1 : -1)]-line[mid];
+        const Point side{hand*u.y,-hand*u.x};
+        const int dir=int(std::ranges::find(Direction,u)-Direction.begin());
+        const auto at=[&](int x,int y){return line[mid]+Point{x*u.x+y*side.x,x*u.y+y*side.y};};
+        for (int gap:{4,5,6}) for (int width:{3,5,7}) {
+            terrain.water.regions.clear();
+            for (bool low:{false,true}) {
+                auto& body=terrain.water.regions.emplace_back();
+                body.level=low ? 0 : 4;
+                std::vector<RegionSpan> area;
+                for (int y=gap;y<gap+width;++y) for (int d=0;d<14;++d) {
+                    const auto p=at(low ? d+1 : -d,y);
+                    area.push_back({p.y,p.x,p.x+1});
+                }
+                body.rims=OutlineRegionSpans(UnionRegionSpans(std::move(area)),false);
+                body.course={at(low ? 1 : 0,gap+width/2),at(low ? 12 : -11,gap+width/2)};
+            }
+            terrain.water.drops={{0,1}};
+            const auto seams=terrain.water.BoundarySeams();
+            Check(int(seams.size())==width,"unexpected source seam width");
+            for (int offset:{-6,-2,0,1,4,6,8}) {
+                const RimEdge mouth{at(offset,0),dir};
+                Check(OverrunsReturn(seams,mouth,0)==(offset>0 && offset<=2*CliffPortApproach),
+                    "misidentified side of return");
+                Check(!OverrunsReturn(seams,mouth,4) && !OverrunsReturn(seams,{mouth.high,dir^2},0),
+                    "foreign seam charged");
+                checks+=3;
+            }
+            terrain.wet=DescribeWaterOwners(map,terrain.water);
+            PathIntervals source(int(line.size()),{PathRun::Land,down ? 4 : 0});
+            const int station=mid+int(down);
+            source.Set({station,source.Size()-1},{PathRun::Land,down ? 0 : 4});
+            FixedSpace claimed;
+            ProjectPathStations(path,source,terrain,rules,claimed,17);
+            Check(source.Range(0).last>=0 && source.Range(0).last+1<int(line.size()),"lost a grade");
+            const int split=source.Range(0).last+1;
+            const auto upper=line[split-(rules.PathRamp(profile.family,dir).LandingDistance()+1)/2+
+                (down ? 0 : rules.PathRamp(profile.family,dir).LandingDistance())];
+            Check(!OverrunsReturn(seams,{upper,dir},0),"grade overran a free return");
+            ++assigned;
+        }
+    }
+    std::cout<<"seam sides "<<checks<<" passed, ordered grades "<<assigned<<" passed\n";
+}
+
 // A preferred shoulder may move an ordinary grade. It must not move
 // the lead of a block whose other slopes have already been chosen.
 void CoupledGrades(const CliffRules& rules)
@@ -421,6 +490,7 @@ int wmain(int argc,wchar_t** argv)
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
     BridgeBends(rules);
+    BesideSeam(rules);
     CoupledGrades(rules);
     const bool plots=PlotGrades(rules);
     const bool bends=PlotBends(rules);

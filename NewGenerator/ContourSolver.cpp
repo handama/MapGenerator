@@ -2713,7 +2713,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         bool fromEntry=true;
         std::pair<int,int> bendDemand{};
         std::vector<int> match;
-        int drift=0;
+        int drift=0,unmatched=0;
         int winding=0;
         int travel=0;
         int lostBend=0;
@@ -2856,7 +2856,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             last=std::max(distance(v,contact),std::min({before,prior,last}));
             p.match.push_back(last);
         }
-        p.drift=p.terminal ? p.match.back() : *std::ranges::min_element(p.match);
+        const auto closest=std::ranges::min_element(p.match);
+        p.drift=p.terminal ? p.match.back() : *closest;
+        p.unmatched=p.terminal ? 0 : int(p.match.end()-closest)-1;
     };
     // Evaluate the amount of bending on this free arc, without tying
     // individual turns to points of the guide. Both legs of a corner
@@ -2940,6 +2942,22 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             };
             if (cost(a)!=cost(b)) return cost(a)>cost(b);
         }
+        if (enforceRate && track) {
+            // Price the length available on the rest of the *ordered*
+            // guide. Approaching the outlet on the wrong arm may look
+            // short and still leave no room to pay for required turns.
+            // This orders prefixes only. FitsVisible charges the actual
+            // native length and both through continuations at the seam.
+            const auto required=[&](const Priority& key) {
+                const auto& p=labels[key.index];
+                const auto turns=p.bendDemand.first;
+                const int credit=p.cells+(p.terminal ? 0 : edit.rate.ends[1]+p.unmatched);
+                const int lack=std::max(0,edit.rate.minimum*turns-credit);
+                const Cost lead=key.total+contactWeight*(p.drift*2+p.unmatched)/2+2*edit.rate.minimum*turns;
+                return std::pair{lack,lead};
+            };
+            if (required(a)!=required(b)) return required(a)>required(b);
+        }
         if (passageCuts.empty() && (favorExit || (!openArcs.empty() && edit.enclosure))) {
             const auto cost=[](const Priority& key) { return key.total+key.suffix; };
             if (cost(a)!=cost(b)) return cost(a)>cost(b);
@@ -2971,9 +2989,18 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         }
         return a>b;
     };
+    const auto followOrder=[&] {
+        if (track || guide.empty()) return;
+        track=true;
+        for (auto& p : labels) align(p);
+        for (auto& key : choices) key.drift=labels[key.index].drift;
+    };
     const auto preferFeasibleBends=[&] {
         if (enforceRate || edit.open.entry || edit.open.exit) return;
         enforceRate=true;
+        // The chord of a folded guide misses its return leg. Retain
+        // the ordered stations after the first real density rejection.
+        if (!guide.empty() && span-1>distance(guide.front().at,guide.back().at)) followOrder();
         std::make_heap(choices.begin(),choices.end(),worse);
     };
     const auto push=[&](Priority p) {
@@ -3580,9 +3607,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 }
                 std::make_heap(choices.begin(),choices.end(),worse);
             } else if (!learned && !track && !guide.empty() && !prefix.closesPassage) {
-                track=true;
-                for (auto& p : labels) align(p);
-                for (auto& key : choices) key.drift=labels[key.index].drift;
+                followOrder();
                 std::make_heap(choices.begin(),choices.end(),worse);
             }
             continue;

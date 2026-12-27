@@ -293,6 +293,31 @@ struct Change {
     }
 };
 
+RimEdge UpperFace(std::span<const Point> line,const Change& change,CurveCut seat)
+{
+    const bool down=change.before.level>change.after.level;
+    const int i=down ? seat.first : seat.last;
+    const auto step=line[i+(down ? 1 : -1)]-line[i];
+    return {line[i],int(std::ranges::find(Direction,step)-Direction.begin())};
+}
+
+// A grade can clear every fixed cell and still extend its upper
+// terrace across the low return of a parallel seam. Compare the
+// actual upper landing with the seam, not the middle of the ramp.
+// The two approaches may meet within one turn length of each end.
+bool OverrunsReturn(std::span<const FixedSeam> seams,RimEdge landing,int datum)
+{
+    const auto normal=Direction[landing.outward];
+    for (const auto& seam:seams) {
+        if (seam.leftLevel!=datum || seam.rightLevel!=datum+4 ||
+            seam.edge.outward!=landing.outward) continue;
+        const auto d=landing.high-seam.edge.high;
+        if (d.x*normal.x+d.y*normal.y>0 &&
+            std::max(std::abs(d.x),std::abs(d.y))<=2*CliffPortApproach) return true;
+    }
+    return false;
+}
+
 // A fixed rim socket consumes its first high cell. Rank a station
 // lower when that cell would be the only local link between two
 // strands of an existing shelf after accounting for the fixed body.
@@ -368,11 +393,8 @@ FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,
     const auto line=path.Guide();
     const auto [before,after,goal]=change;
     if (before.level!=after.level) {
-        const bool down=before.level>after.level;
-        const int i=down ? seat.first : seat.last;
-        const auto step=line[i+(down ? 1 : -1)]-line[i];
-        const auto side=int(std::ranges::find(Direction,step)-Direction.begin());
-        return ReturnGradeSpace(rules,line[i],side,std::min(before.level,after.level),path.Profile());
+        const auto face=UpperFace(line,change,seat);
+        return ReturnGradeSpace(rules,face.high,face.outward,std::min(before.level,after.level),path.Profile());
     }
     FixedSpace space;
     const bool entry=before.form==PathRun::Land;
@@ -525,6 +547,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     // room to turn as well as room for the incident edge. The envelope
     // affects only placement preference, never the actual shoreline.
     const auto endpoints=terrain.water.RetainedEndpoints(map);
+    const auto seams=terrain.water.BoundarySeams();
     std::set<Point> contacts;
     const int reach=ProfileFor(BoundaryFamily::Shore).curve.cornerRoom;
     for (auto p : endpoints) for (int y=-reach;y<=reach;++y)
@@ -811,7 +834,10 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
             }
             const auto& space=claim(j,cut);
-            return {space.CrowdsContacts(contacts) || ClipsShoulder(space,map),displaced || occupied.MeetsOtherApproach(map,space)
+            const bool overruns=!seams.empty() && change.before.level!=change.after.level &&
+                OverrunsReturn(seams,UpperFace(line.subspan(a),change,cut),std::min(change.before.level,change.after.level));
+            return {overruns || space.CrowdsContacts(contacts) || ClipsShoulder(space,map),
+                displaced || occupied.MeetsOtherApproach(map,space)
                 || PinchesShelf(space,map,surface)};
         };
         if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},

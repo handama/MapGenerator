@@ -649,11 +649,43 @@ public:
         }
         stats.room=int(ranked.size());
         if (ranked.empty()) return {};
+        // A nested tier is priced against its entire parent, including
+        // the strips already lost to inset, water and homes. Preserve a
+        // walkable shoulder in the remaining room instead of tracing the
+        // parent at constant minimum offset when the quota exceeds it.
+        const int shelfLimit=parent && !water && minimumFace>MinimumMainPlateauArea ?
+            std::max(minimumFace*action.order,stats.room*MinimumPlateauSection/
+                (MinimumPlateauSection+CliffPortApproach)) : stats.room;
+        const auto cutoff=[&]() {
+            auto cut=ranked.end()-std::min({int(ranked.size()),quota,shelfLimit});
+            std::nth_element(ranked.begin(),cut,ranked.end());
+            return std::max(*cut,minimumScore*1.e7);
+        };
+        double threshold=compact ? 0. : cutoff();
+        // Even a large grant can be spread over several parallel
+        // ridges, each narrower than one supported section. Measure
+        // the width of the score peaks before distributing the area.
+        const auto thin=[&] {
+            if (!water) return false;
+            Mask peaks(count_);
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const auto i=Index({x,y});
+                peaks[i]=support[i] && scores[i]>=threshold && map.Contains(Point{x,y}+origin);
+            }
+            if (!action.Exact()) return std::ranges::count(RoundRoom(peaks,SupportWidth()/2),1)==0;
+            bool found=false;
+            EachSquare(peaks,SupportWidth(),[&](Point){found=true;});
+            return !found;
+        };
         // A small allowance spread over all stroke peaks can leave no
         // complete cross section. Concentrate it on the strongest orbit
         // with room for the equivalent disks and both shore aprons.
-        if (compact) {
-            const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*action.order))));
+        if (compact || thin()) {
+            // Below one minimum face per sector only an invariant
+            // centre or a point on a mirror axis can support the grant.
+            // Keep the full symmetry when grouping the resulting rim.
+            const int images=quota<action.order*MinimumConnectedRegionArea ? 1 : action.order;
+            const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*images))));
             Point focus{};
             // A channel can carry the quota longitudinally. Rank by
             // common inscribed radius first, then by the stroke score.
@@ -663,15 +695,16 @@ public:
             // single level set before distributing the remaining cells.
             const int narrow=std::max(SupportWidth(),int(std::sqrt(MinimumConnectedRegionArea)));
             const int wide=(MinimumConnectedRegionArea+narrow-1)/narrow;
-            const bool core=quota<=action.order*(wide+1)*(wide+1);
+            const bool core=quota<=images*(wide+1)*(wide+1);
             const int minimum=core ? wide/2 : SupportWidth()/2;
             std::pair<int,double> best{minimum-1,0.};
             for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
                 const Point p{x,y};
+                if (images<action.order && projected(p,1)!=p) continue;
                 int clearRadius=std::min(radius,margin[Index(p)]-1);
                 const double score=scores[Index(p)];
                 if (std::pair{clearRadius,score}<=best) continue;
-                for (int k=0;k<action.order && clearRadius>=minimum;++k) {
+                for (int k=0;k<images && clearRadius>=minimum;++k) {
                     const auto q=projected(p,k);
                     if (!Has(support,q)) { clearRadius=0; break; }
                     clearRadius=std::min(clearRadius,margin[Index(q)]-1);
@@ -687,7 +720,7 @@ public:
                     if (!Has(support,p)) continue;
                     int d=columns_*columns_+rows_*rows_;
                     bool nucleus=false;
-                    for (int k=0;k<action.order;++k) {
+                    for (int k=0;k<images;++k) {
                         const auto q=projected(focus,k)-p;
                         d=std::min(d,q.x*q.x+q.y*q.y);
                         if (!core || std::max(std::abs(q.x),std::abs(q.y))>wide/2) continue;
@@ -706,19 +739,10 @@ public:
                     if (map.Contains(p+origin)) ranked.push_back(scores[Index(p)]);
                 }
             }
+            threshold=cutoff();
         }
-        // A nested tier is priced against its entire parent, including
-        // the strips already lost to inset, water and homes. Preserve a
-        // walkable shoulder in the remaining room instead of tracing the
-        // parent at constant minimum offset when the quota exceeds it.
-        const int shelfLimit=parent && !water && minimumFace>MinimumMainPlateauArea ?
-            std::max(minimumFace*action.order,stats.room*MinimumPlateauSection/
-                (MinimumPlateauSection+CliffPortApproach)) : stats.room;
-        auto cut=ranked.end()-std::min({int(ranked.size()),quota,shelfLimit});
-        std::nth_element(ranked.begin(),cut,ranked.end());
         // The area grant is a ceiling. A valley between separate
         // shoulders stays low even when unused area remains.
-        const double threshold=std::max(*cut,minimumScore*1.e7);
         Mask shape(count_);
         for (std::size_t i=0;i<count_;++i) shape[i]=support[i] && scores[i]>=threshold;
 
