@@ -1200,6 +1200,46 @@ bool ProjectedArc::PreservesRetainedTurns(std::span<const RimEdge> source,
     });
 }
 
+// Flood only the incident face cut off by physical pockets. Reaching
+// the edge of this footprint is a possible escape. A local rejection
+// needs a fully enclosed component and another contact outside it.
+static bool PocketCutsFace(std::span<const RimEdge> edges,int side,const std::set<Point>& pockets,
+    const auto& inside)
+{
+    const auto outsideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.Low() : e.high;};
+    std::vector<Point> cells;
+    if (pockets.empty()) return false;
+    std::set<Point> incident;
+    std::set<RimEdge> walls;
+    for (auto e:edges) {
+        if (!pockets.contains(outsideTurn(e))) incident.insert(outsideTurn(e));
+        walls.insert(e);
+        walls.insert({e.Low(),e.outward^2});
+    }
+    std::set<Point> exterior;
+    for (auto p:incident) {
+        if (!inside(p) || !std::ranges::any_of(Direction,[&](Point d){return pockets.contains(p+d);}) ||
+            exterior.contains(p)) continue;
+        std::set<Point> seen{p};
+        cells.assign(1,p);
+        bool open=false;
+        std::size_t contacts=0;
+        for (std::size_t i=0;i<cells.size() && !open;++i) {
+            const auto at=cells[i];
+            if (incident.contains(at)) ++contacts;
+            for (int d=0;d<4;++d) {
+                const auto q=at+Direction[d];
+                if (walls.contains({at,d}) || pockets.contains(q)) continue;
+                if (!inside(q) || exterior.contains(q)) {open=true;break;}
+                if (seen.insert(q).second) cells.push_back(q);
+            }
+        }
+        if (!open && contacts<incident.size()) return true;
+        if (open) exterior.insert(cells.begin(),cells.end());
+    }
+    return false;
+}
+
 // A ring of native contacts can bound a face that the centre line
 // never enters. At fill time that ring owns its interior. If it faces
 // the connected layer but all its frames are across the physical arc,
@@ -1235,13 +1275,13 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
     const auto inside=[&](Point p) {
         return p.x>lo.x && p.x<hi.x && p.y>lo.y && p.y<hi.y && domain.Contains(p);
     };
-    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d) {
+    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d,int layer) {
         return f.frame && f.shape && f.contour==id &&
-            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==side;
+            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==layer;
     };
     std::map<Point,Point> components;
     std::vector<Point> cells;
-    const auto sealed=[&](Point start) {
+    const auto sealed=[&](Point start,int layer) {
         cells.assign(1,start);
         components.emplace(start,start);
         for (std::size_t i=0;i<cells.size();++i) {
@@ -1254,7 +1294,7 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
                 if (!domain.Contains(q)) return false;
                 const auto peer=frameAt(q);
                 if (peer.frame) {
-                    if (!faces(peer,q,d^2)) return false;
+                    if (!faces(peer,q,d^2,layer)) return false;
                 } else {
                     if (!inside(q)) return false;
                     const auto [it,fresh]=components.emplace(q,start);
@@ -1263,6 +1303,7 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
                 }
             }
         }
+        if (layer!=side) return true;
         // No trace may intervene between the starting frame and any
         // other frame of this pocket. Otherwise their sides can differ.
         const auto contains=[&](Point p) {
@@ -1277,11 +1318,27 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
         const auto frame=frameAt(outside);
         for (int d=0;d<4;++d) {
             const auto p=outside+Direction[d];
-            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d) && sealed(p))
+            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d,side) && sealed(p,side))
                 return true;
         }
     }
-    return false;
+    // An enclosed native face overrides the side of the projected
+    // trace on its own cells. An opposite pocket can close the last
+    // narrow outlet *between* the trace and the pocket, even when
+    // neither one separates the connected layer by itself.
+    components.clear();
+    std::set<Point> pockets;
+    for (auto e:edges) {
+        const auto p=outsideTurn(e);
+        const auto frame=frameAt(p);
+        for (int d=0;d<4;++d) {
+            const auto q=p+Direction[d];
+            if (inside(q) && !components.contains(q) && !frameAt(q).frame &&
+                faces(frame,p,d,side^1) && sealed(q,side^1))
+                pockets.insert(cells.begin(),cells.end());
+        }
+    }
+    return PocketCutsFace(edges,side,pockets,inside);
 }
 
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,

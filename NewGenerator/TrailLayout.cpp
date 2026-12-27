@@ -1178,7 +1178,6 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         map.symmetry.transform==MapSymmetry::Transform::Center && !water.sharedEdges.empty() &&
         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()==2; });
     const bool branches=water.primary.empty() && Connectivity::Main(water.settlement.connectivity) &&
-        map.symmetry.Enabled() &&
         (water.approaches.size()>1 ||
          std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; }));
     if (!inland && !branches && !water.settlement.JoinsIslands()) return;

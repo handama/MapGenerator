@@ -5310,6 +5310,32 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             // Prefer its original side early, without forbidding either
             // sheet on the approximate centreline of a native piece.
             for (auto p : work.fixed.faceWitnesses) if (lift(p,true)) return;
+            // When a return must meet several transverse segments,
+            // the chord can miss the entire crossing. Price the two
+            // sides of a point in the deepest contact first. This is
+            // only a preference on the existing graph. The committed
+            // rim may meet each segment anywhere along its length.
+            int reach=0;
+            Point site{};
+            for (const auto& line:work.fixed.crossings) {
+                if (line.owner!=contour.waterRegion) continue;
+                const auto offset=[&](RimEdge e) {
+                    const auto p=line.Contact(e);
+                    return line.first.x==line.last.x ? p.x-line.first.x : p.y-line.first.y;
+                };
+                const int a=offset(original.front()),b=offset(original.back());
+                const int depth=std::min(std::abs(a),std::abs(b));
+                if (a*b<=0 || depth<=reach) continue;
+                std::optional<Point> first,last;
+                for (auto e:original) if (line.Touches(e)) {
+                    if (!first) first=line.Contact(e);
+                    last=line.Contact(e);
+                }
+                if (!first) continue;
+                site={(first->x+last->x)/2,(first->y+last->y)/2};
+                reach=depth;
+            }
+            if (reach && lift(site,true)) return;
             if (work.constrainedArm==id_) for (auto e : original) for (auto p : {e.high,e.Low()}) {
                 if (!ground.Contains(p)) continue;
                 const auto i=ground.Index(p);

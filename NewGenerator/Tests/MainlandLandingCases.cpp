@@ -3,6 +3,7 @@
 // connectivity without relying on the numbering or order of the banks.
 #include "BankLinks.h"
 #include "GroundBridge.h"
+#include "PathCurve.h"
 #include <iostream>
 #include <stdexcept>
 using namespace NewGenerator;
@@ -37,7 +38,59 @@ struct Axis {
     }
 };
 
-void Direct(const Axis& axis,int width,bool fork,int shift)
+// One visible corner and a corresponding exterior tip. The latter
+// would disappear from bank clipping if treated independently.
+bool PairedTips(const Axis& axis,int north,int south,bool paired)
+{
+    HeightField map(200,200);
+    if (paired) map.symmetry={MapSymmetry::Transform::Center,2,400,centre};
+    auto body=axis.Channel(map,[&](int x,int y) {
+        return std::abs(x)<57 && y>=north-199 && y<=199-south;
+    });
+    std::vector<ContactPlanner::Face> faces{{body.rims,0}};
+    std::vector<RegionSpan> held;
+    const auto sites=PlanMainlandLandings(map,faces,held,{},false);
+    Check(sites.empty(),"unrequested crossing");
+    const auto& next=faces.front().rims;
+    const auto before=MapInterior(map,body.rims),after=MapInterior(map,next);
+    const bool expected=paired && south>0 && south<=3;
+    Check(held.empty()!=expected,"unexpected change of a corner");
+    for (int i=0;i<=24;++i) for (int x=-i+1;x<i;++x) {
+        const auto a=axis.At(x,i-199),b=axis.At(-x,199-i);
+        Check(Covers(before,a)==Covers(after,a),"moved the full bank");
+        Check(Covers(after,b)==(expected ? Covers(before,a) : Covers(before,b)),"unpaired shore");
+    }
+    return expected;
+}
+
+// Without symmetry these still are required banks. A ramp must see
+// the deck and its dry returns before taking one of these shoulders.
+void BeforeRamps(const HeightField& map,WaterPlan plan,const CliffRules& rules,const BankNetwork& banks)
+{
+    TerrainPlan terrain{map};
+    DescribeRegionLevels({{}},terrain.levels);
+    terrain.water=std::move(plan);
+    RebuildWaterGuides(map,terrain.water);
+    terrain.wet=DescribeWaterOwners(map,terrain.water);
+    PathGraph graph;
+    std::vector<bool> held;
+    FixedSpace seats;
+    graph.ReserveBankSeats(terrain,{}, {},rules,held,seats,{});
+    Check(!held.empty(),"skipped non-symmetric bank survey");
+    for (const auto& rows:banks.land) {
+        int covered=0;
+        for (auto row:rows) for (int x=row.first;x<row.past;++x)
+            if (held[map.Index({x,row.y})]) ++covered;
+        Check(covered>=9,"lost dry deck approach before grading");
+    }
+    held.clear();
+    seats={};
+    terrain.water.settlement.connectivity=0;
+    graph.ReserveBankSeats(terrain,{}, {},rules,held,seats,{});
+    Check(held.empty(),"reserved unrequested decks");
+}
+
+void Direct(const Axis& axis,int width,bool fork,int shift,const CliffRules& rules)
 {
     HeightField map(200,200);
     WaterPlan plan;
@@ -76,6 +129,7 @@ void Direct(const Axis& axis,int width,bool fork,int shift)
         }
     }
     Check(covered.size()==3,"both axes serve the same banks");
+    if (shift==-13 && (width==10 || width==18)) BeforeRamps(map,plan,rules,banks);
     banks.CombineShortCrossings(map,plan,wet);
     Check(banks.land.size()==1,"required banks disconnected");
 }
@@ -118,20 +172,25 @@ bool Corner(const Axis& axis,int offset,bool mirror,bool branch)
 }
 }
 
-int main()
+int wmain(int argc,wchar_t** argv)
 try
 {
-    int direct=0,moved=0,unchanged=0;
+    if (argc!=3) return 2;
+    const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
+    int direct=0,moved=0,unchanged=0,changed=0,controls=0;
     for (int d=0;d<4;++d) for (int side:{1,3}) {
         const Axis axis{Direction[(d+side)%4],Direction[d]};
         for (int width:{10,14,18,19}) for (int shift:{-13,0,7}) for (bool fork:{false,true}) {
-            Direct(axis,width,fork,shift);
+            Direct(axis,width,fork,shift,rules);
             ++direct;
         }
+        for (int a:{9,11,13}) for (int b:{0,1,2,3,10}) for (bool paired:{false,true})
+            PairedTips(axis,a,b,paired) ? ++changed : ++controls;
         for (bool branch:{false,true}) for (bool mirror:{false,true}) for (int offset:{1,3,5,14})
             Corner(axis,offset,mirror,branch) ? ++moved : ++unchanged;
     }
     Check(moved && unchanged,"missing clipped or unaffected control");
+    std::cout<<"PASS frame tips "<<changed<<", unchanged "<<controls<<", pre-ramp surveys 32 with controls\n";
     std::cout<<"PASS three-bank surveys "<<direct<<", moved river mouths "<<moved<<", unchanged "<<unchanged<<'\n';
 }
 catch (const std::exception& e)

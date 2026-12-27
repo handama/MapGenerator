@@ -1677,6 +1677,69 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
 }
 }
 
+// A dry tip at the intersection of two frame edges can be visible
+// in one image but too small to survive exterior-cap removal in the
+// other. Keep the common shoulder of those existing tips. A missing
+// tip is an open channel and does not authorize filling in a new one.
+static void MatchFrameCaps(const HeightField& map,std::vector<Contour>& rims,std::vector<RegionSpan>& clearings)
+{
+    const auto& action=map.symmetry;
+    if (!action.Enabled() || !action.Exact() || rims.empty()) return;
+    const auto centre=action.center;
+    std::array<Point,4> tips;
+    for (int i=0;i<4;++i) {
+        auto p=centre;
+        while (map.Contains(p+Direction[i])) p=p+Direction[i];
+        tips[i]=p;
+    }
+    const int room=PlayableBankRoom();
+    std::vector<RegionSpan> added;
+    std::set<Point> done;
+    const auto wet=MapInterior(map,rims);
+    for (auto tip:tips) {
+        if (done.contains(tip) || Covers(wet,tip)) continue;
+        std::vector<std::set<Point>> caps;
+        bool small=false,large=false;
+        for (int k=0;k<action.order;++k) {
+            const auto next=action.Map(tip,k);
+            done.insert(next);
+            if (!map.Contains(next) || Covers(wet,next)) break;
+            std::vector<Point> front{next};
+            std::set<Point> cap{next};
+            bool local=true;
+            for (std::size_t j=0;local && j<front.size();++j) {
+                for (auto d:Direction) {
+                    const auto p=front[j]+d;
+                    if (!map.Contains(p) || Covers(wet,p) || !cap.insert(p).second) continue;
+                    const auto v=p-next;
+                    if (std::max(std::abs(v.x),std::abs(v.y))>room) {local=false;break;}
+                    front.push_back(p);
+                }
+            }
+            if (!local) break;
+            if (cap.size()>=MinimumConnectedRegionArea) large=true;
+            else if (std::ranges::none_of(cap,[&](Point p){return map.InsideLocalSize(p,0);})) small=true;
+            caps.push_back(std::move(cap));
+        }
+        if (!small || !large || int(caps.size())!=action.order) continue;
+        for (const auto& cap:caps) for (auto p:cap) for (int k=1;k<action.order;++k) {
+            const auto include=[&](Point q) {
+                const auto at=action.Map(q,k);
+                if (map.Contains(at) && Covers(wet,at)) added.push_back({at.y,at.x,at.x+1});
+            };
+            include(p);
+            // The two physical diagonals can differ by one row.
+            for (auto d:Direction) if (!map.Contains(p+d)) include(p+d);
+        }
+    }
+    if (added.empty()) return;
+    added=UnionRegionSpans(std::move(added));
+    auto next=CombineRegionRims(rims,OutlineRegionSpans(added,true),RimOperation::Subtract,false);
+    if (next.size()!=rims.size()) return;
+    rims=std::move(next);
+    clearings.insert(clearings.end(),added.begin(),added.end());
+}
+
 // A dry lip between a free basin and the physical frame can disappear
 // at the playable boundary. On sides where the water never touched the
 // frame, preserve one coast apron through all the corresponding turns.
@@ -1723,6 +1786,7 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
     };
     for (int id=0;id<int(faces.size());++id) {
         auto& face=faces[id];
+        if (face.next==id) MatchFrameCaps(map,face.rims,clearings);
         // An island does not protect the outer bank against a pinch
         // at the playable perimeter. Only this circuit may be moved.
         const auto outer=[](const Contour& c){return TwiceDirectedArea(c.Edges())<0;};
