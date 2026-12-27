@@ -82,6 +82,7 @@ class Action:
                     self.headwaters = tuple(tuple(map(int, s.split(','))) for s in
                                             (trunk[0], arms[0]['centreline'].split()[0], trunk[-1]))
         self.stream_stride = 1
+        self.upper_streams = set()
         self.stream_parts = set()
         if (d/'composition.tsv').exists() and (d/'junction-seams.tsv').exists():
             stride = int(rows(d, 'composition')[0].get('stream-stride', 1))
@@ -90,6 +91,7 @@ class Action:
             if falls and stride > 1:
                 require(len(falls)*stride == self.n, 'incomplete reduced waterfall group')
                 self.stream_stride = stride
+                self.upper_streams = set(map(int, falls))
         self.terminals, self.enclosing, self.place = {}, {}, {}
         self.faces, self.basins, self.previous = {}, {}, {}
         self.face_order, self.ramp_order, self.paved_rims = {}, {}, {}
@@ -508,12 +510,54 @@ def close_at_border(action, links, outgoing, ends, water):
         ends.append(at)
 
 
+def join_source_tails(action, curves):
+    """Preserve the full directed line when the raw survey splits at a frame vertex."""
+    # This is before fixture binding. Confirmed and paved intervals stay
+    # separate so every declared port and attachment is still checked.
+    def border(vertex):
+        u, v = vertex
+        return any(not action.contains((x, y)) for x in (u-1, u) for y in (v-1, v))
+
+    def outside(level, edges):
+        for x, y, d in edges:
+            dx, dy = DIRECTIONS[d]
+            if (inside_local_size((x, y), level+4, 0, action.playable) or
+                    inside_local_size((x+dx, y+dy), level, 0, action.playable)):
+                return False
+        return True
+
+    curves = curves.copy()
+    while True:
+        incoming, outgoing = defaultdict(list), defaultdict(list)
+        for i, (closed, level, edges) in curves.items():
+            if closed or not edges:
+                continue
+            outgoing[edge_vertices(edges[0])[0]].append(i)
+            incoming[edge_vertices(edges[-1])[1]].append(i)
+        for v, first in incoming.items():
+            if len(first) != 1 or len(outgoing[v]) != 1 or not border(v):
+                continue
+            i, j = first[0], outgoing[v][0]
+            _, z, e = curves[i]
+            _, other, f = curves[j]
+            if i == j or z != other:
+                continue
+            start, end = edge_vertices(e[0])[0], edge_vertices(f[-1])[1]
+            if start == end or not (border(start) and outside(z, e) or border(end) and outside(z, f)):
+                continue
+            curves[i] = False, z, list(e) + list(f)
+            del curves[j]
+            break
+        else:
+            return curves
+
+
 def boundary_stages(d, action, report):
     def read(name):
         path = d/(name+'.txt')
         return contours(path) if path.is_file() else {}
 
-    original = read('raw-guides'), read('original-shores')
+    original = join_source_tails(action, read('raw-guides')), read('original-shores')
     planned = read('confirmed-contours'), read('confirmed-shore-guides') or read('shore-guides')
     paved = read('contours')
     require(len(paved) == sum(map(len, planned)), 'final edge count disagrees with confirmed faces')
@@ -714,6 +758,12 @@ def water_faces(d, action):
     if layouts and layouts[0]['layout'] in ('coastal', 'inlet'):
         n = 1 if layouts[0]['layout'] == 'inlet' else action.n
         require(sum(k == 'coast' for k, _ in meta.values()) == n, 'missing inlet family')
+    # A group of waterfall-fed upper reaches may take several player
+    # sectors per step. The receiving basin keeps its own water action.
+    require(action.upper_streams <= meta.keys(), 'missing upper water owner')
+    def stride(i):
+        return action.stream_stride if i in action.upper_streams else action.n // action.water_order
+
     reference, result = None, {}
     for stage in ('planned-water', 'confirmed-water', 'paved-water'):
         owner, sizes, votes = {}, Counter(), defaultdict(Counter)
@@ -731,7 +781,7 @@ def water_faces(d, action):
         # image on the board. Water-to-land mismatches on the board count.
         comparable = Counter()
         for p,i in owner.items():
-            q = rounded(action.shore(p, action.n // action.water_order))
+            q = rounded(action.shore(p, stride(i)))
             if not action.contains(q):
                 continue
             comparable[i] += 1
@@ -750,7 +800,7 @@ def water_faces(d, action):
             else:
                 def centre(j):
                     return tuple(sum(axis)/sizes[j] for axis in zip(*samples[j]))
-                target = action(centre(i))
+                target = action.shore(centre(i), stride(i))
                 peer = min((j for j in sizes if meta[i] == meta[j]),
                            key=lambda j: math.dist(centre(j),target))
                 matched = 0
@@ -758,6 +808,13 @@ def water_faces(d, action):
             if total:
                 coverage.append(matched/total)
         action.permutation(mapping, stage)
+        if action.upper_streams:
+            start = current = min(action.upper_streams)
+            cycle = set()
+            while current not in cycle:
+                cycle.add(current)
+                current = mapping[current]
+            require(current == start and cycle == action.upper_streams, f'{stage}: broken waterfall orbit')
         require(reference is None or mapping == reference, f'{stage}: changed water correspondence')
         reference = mapping
         result[stage] = dict(min_overlap=round(min(coverage),5) if coverage else None,

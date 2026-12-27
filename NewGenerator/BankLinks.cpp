@@ -1632,8 +1632,11 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
     };
     for (int id=0;id<int(faces.size());++id) {
         auto& face=faces[id];
-        if (face.rims.size()!=1) continue;
-        const auto& rim=face.rims.front();
+        // An island does not protect the outer bank against a pinch
+        // at the playable perimeter. Only this circuit may be moved.
+        const auto outer=[](const Contour& c){return TwiceDirectedArea(c.Edges())<0;};
+        if (std::ranges::count_if(face.rims,outer)!=1) continue;
+        auto& rim=*std::ranges::find_if(face.rims,outer);
         std::array<int,4> bounds=physical;
         bool changed=false;
         for (int i=0;i<4;++i) {
@@ -1676,13 +1679,24 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
                 if (hi<b) skirt.push_back({y,hi+1,b+1});
             }
         }
+        // Keep every inner circuit and its dry-side contacts intact,
+        // with room for the facing shoreline along each clipped plane.
+        long long islands=0;
+        bool clear=true;
+        for (const auto& hole:face.rims) if (&hole!=&rim) {
+            islands+=TwiceDirectedArea(hole.Edges());
+            for (auto e:hole.Edges()) for (int i=0;i<4;++i)
+                if (bounds[i]<physical[i] && projection(e.high,i)+2*ShoreClearance>bounds[i]) clear=false;
+        }
+        if (!clear) continue;
         const auto clip=OutlineRegionSpans(skirt,true);
-        auto kept=CombineRegionRims(face.rims,clip,RimOperation::Subtract,false);
-        if (kept.size()!=1 || -TwiceDirectedArea(kept.front().Edges())<2*MinimumConnectedRegionArea) continue;
-        const auto removed=CombineRegionRims(face.rims,clip,RimOperation::Intersect);
+        const std::vector<Contour> shore{rim};
+        auto kept=CombineRegionRims(shore,clip,RimOperation::Subtract,false);
+        if (kept.size()!=1 || -TwiceDirectedArea(kept.front().Edges())-islands<2*MinimumConnectedRegionArea) continue;
+        const auto removed=CombineRegionRims(shore,clip,RimOperation::Intersect);
         const auto rows=MapInterior(map,removed);
         clearings.insert(clearings.end(),rows.begin(),rows.end());
-        face.rims=std::move(kept);
+        rim=std::move(kept.front());
     }
     clearings=UnionRegionSpans(std::move(clearings));
 }

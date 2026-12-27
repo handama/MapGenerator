@@ -1,5 +1,7 @@
 """Frame-only splits are harmless only as part of another paired face."""
-from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions, join_source_tails, rounded, water_faces
 from VerifyDryCliffs import require
 
 
@@ -76,7 +78,78 @@ def nested_faces(offset, radius, reverse):
         else:
             raise RuntimeError('lost a separate island or its surrounding shelf')
 
+def split_tail(width, offset, level):
+    a = Action.__new__(Action)
+    a.width = a.height = width
+    a.playable = width, (3, 5, width-6, width-11)
+    x, y = 2*width-offset, width+offset
+    lead = [(q, y+1, 0) for q in range(x-24, x)]
+    tip = [(x,y,3), (x,y,0)]
+    curves = {5:(False,level,lead), 7:(False,level,tip)}
+    merged = join_source_tails(a, curves)
+    require(merged == {5:(False,level,lead+tip)}, 'lost the directed exterior extension')
+    # Every change below removes the evidence of a unique, same-level
+    # continuation wholly outside both playable planes.
+    for damaged in (
+        {**curves, 7:(False,level+4,tip)},
+        {**curves, 7:(True,level,tip)},
+        {**curves, 7:(False,level,[(x,y-1,2),(x-1,y,1)])},
+        {**curves, 7:(False,level,[(x+1,y-1,3),(x+1,y-1,0)])},
+        {**curves, 8:curves[7]},
+        {5:(False,8,lead), 7:(False,8,tip)},
+        {5:(False,20,lead), 7:(False,20,tip)},
+    ):
+        require(join_source_tails(a,damaged) == damaged, 'absorbed a structural interval')
+
+
+def streams(root, order, stride, radius, offset):
+    a = Action.__new__(Action)
+    a.kind, a.n, a.size = 'rotate', order, 400
+    a.width = a.height = 200
+    a.headwaters, a.water_order, a.stream_stride = (), order, stride
+    a.upper_streams = set(range(2,2+order//stride))
+    a.basins = {1:1}
+    def table(name, columns, body):
+        (root/(name+'.tsv')).write_text(columns+'\n'+''.join(
+            '\t'.join(map(str,r))+'\n' for r in body), encoding='utf-8')
+    table('water-regions','region\tkind\tlevel',[(1,'lake',0)]+[(i,'river',4) for i in a.upper_streams])
+    points = [(1,200,200,0)]
+    for i in sorted(a.upper_streams):
+        x, y = rounded(a((200+radius,200+offset), (i-2)*stride))
+        points.extend((i,x+u,y+v,4) for u in range(-2,3) for v in range(-2,3))
+    names = ('planned-water','confirmed-water','paved-water')
+    columns = 'region\tx\ty\tlevel'
+    for name in names:
+        table(name, columns, points)
+    matched = water_faces(root,a)
+    require(min(r['min_overlap'] for r in matched.values())>.55, 'rotated a tributary by a player step')
+    # Missing, mislevelled or displaced tributaries must fail even
+    # after the other water stages have passed.
+    for damaged in (
+        [p for p in points if p[0]!=2],
+        [(i,x,y,0 if i==2 else z) for i,x,y,z in points],
+        [p for p in points if p[0]!=2] +
+        [(2,*rounded(a((216.,200.),k)),4) for k in range(0,order,stride)],
+    ):
+        table(names[-1],columns,damaged)
+        try:
+            water_faces(root,a)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted a broken waterfall family')
+
 if __name__ == '__main__':
+    with TemporaryDirectory() as temp:
+        for n, stride in ((4,2), (6,2), (6,3), (8,2), (8,4)):
+            for radius in (40,60,80):
+                for offset in (-9,0,6):
+                    streams(Path(temp), n, stride, radius, offset)
+    print('upper streams 45 cases, 135 mutations rejected')
+    for width in (92,144,200):
+        for offset in (21,26,32):
+            for level in (0,4):
+                split_tail(width,offset,level)
+    print('source edge tails 18 cases, 126 mutations rejected')
     for offset in (-6,0,4):
         for radius in (2,3,5):
             for reverse in (False,True):
