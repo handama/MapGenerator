@@ -67,7 +67,7 @@ function refreshRanges() {
 }
 for(const input of all('input[type=range]')) input.oninput=refreshRanges;
 refreshRanges();
-for(let n=0;n<=8;n++) $('players').add(new Option(n ? n+' 人' : '仅地形',n));
+for(let n=0;n<=8;n++) $('players').add(new Option(n+' 人',n));
 
 const levelName=n=>['海平面','一级','二级','三级'][n];
 for(let n=0;n<=maxLevel;n++) $('waterLevel').add(new Option(levelName(n),n));
@@ -120,7 +120,7 @@ const templates={
   west:['西湾丘陵',160,124],waterfall:['台地与上下游水面',160,124],
   valley:['河谷弯道与坡口',210,162],river:['双级瀑布与路网',200,200],islands:['群岛水崖',200,200]
 };
-const baseOptions={seed:101,'start-area':650,'terrain-wave':50,connectivity:35,ore:40,
+const baseOptions={seed:101,'start-area':800,'terrain-wave':50,connectivity:35,ore:40,
   highways:0,roads:0,slopes:50,veg:50,'surface-density':45,wetness:50,tech:0};
 const roadOptions={...baseOptions,connectivity:80,highways:100,roads:58,slopes:92,
   veg:100,'surface-density':62,wetness:89,'terrain-wave':23,ore:50,tech:1};
@@ -258,11 +258,11 @@ function draw() {
   else $('reference').removeAttribute('href');
   $('reference').setAttribute('opacity',+(trace?$('blend'):$('opacity')).value/100);
   $('areas').replaceChildren();
-  $('roads').replaceChildren();
+  $('roadInk').replaceChildren();
   $('slopesInk').replaceChildren();
   $('stamps').replaceChildren();
   for(const [i,shape] of doc.shapes.entries()) {
-    if(shape.type) {featureMark($(roadType(shape.type)?'roads':'stamps'),shape,i);continue;}
+    if(shape.type) {featureMark($(roadType(shape.type)?'roadInk':'stamps'),shape,i);continue;}
     svg('path',{d:pathData(shape.rings),fill:fillOf(shape),'fill-rule':'evenodd',
       'data-index':i,class:i===selected?'focus':''},$('areas'));
   }
@@ -770,7 +770,7 @@ $('roll').onclick=()=>{
   $('seed').value=crypto.getRandomValues(new Uint32Array(1))[0];invalidate();controls();
 };
 $('opacity').addEventListener('input',draw);
-for(const input of all('#editPanel input:not(#opacity):not(#stages):not(#highlightOre):not(#rampWidth)')) input.addEventListener('input',invalidate);
+for(const input of all('#editPanel input:not(#opacity):not(.outputPanel input):not(#rampWidth)')) input.addEventListener('input',invalidate);
 window.addEventListener('keydown',e=>{
   if(drag&&e.key==='Escape') {cancel();return;}
   if(working||trace||drag||document.querySelector('dialog[open]')||e.target.closest('input,select,textarea')) return;
@@ -815,7 +815,6 @@ function options() {
     values[input.id]=Number(input.value);
   }
   values.tech=+$('tech').checked;
-  if(!doc.players) values.ore=0;
   return values;
 }
 function explain(message) {
@@ -893,8 +892,8 @@ $('locate').onclick=()=>{
 // Keep only result URLs. An edited drawing or a changed non-seed
 // control starts a new pair. Preview-only runs never displace a map.
 let comparisonKey='',comparisons=[];
-function saveComparison(result,design,opts,highlightOre) {
-  const key=JSON.stringify({...opts,seed:undefined,highlightOre})+design;
+function saveComparison(result,design,opts,render) {
+  const key=JSON.stringify({...opts,seed:undefined,...render})+design;
   if(key!==comparisonKey) comparisons=[];
   comparisonKey=key;
   comparisons=comparisons.filter(r=>r.seed!==result.seed).slice(-1);
@@ -933,10 +932,10 @@ async function generate(action) {
     const opts=options();
     busy(full?'正在生成并回读 YRM…':'正在检查区域并规划道路…');
     invalidate();status(full?'正在生成地图…':'正在规划…');
-    const design=serialize(doc),highlightOre=$('highlightOre').checked;
-    const result=await api(action,{svg:design,options:opts,highlightOre,stages:$('stages').checked});
+    const design=serialize(doc),render={highlightOre:$('highlightOre').checked,markPlayers:$('markPlayers').checked};
+    const result=await api(action,{svg:design,options:opts,...render,stages:$('stages').checked});
     result.seed=opts.seed;
-    if(full) saveComparison(result,design,opts,highlightOre);
+    if(full) saveComparison(result,design,opts,render);
     displayResult(result);
     setView(result.image?'image':'plan');
     $('output').scrollIntoView({block:'nearest'});

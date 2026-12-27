@@ -74,9 +74,9 @@
             <g clip-path="url(#bounds)">
               <g id="slopesInk"></g><g id="slopePreview" pointer-events="none"></g>
             </g>
-            <g opacity=".45"><g id="roads"></g></g>
+            <g opacity=".45"><g id="roadInk"></g></g>
             <g clip-path="url(#bounds)">
-              <use href="#roads" pointer-events="none"/>
+              <use href="#roadInk" pointer-events="none"/>
               <g id="stamps"></g>
             </g>
           </g>
@@ -121,7 +121,7 @@
         <label class="row">玩家人数<select id="players"></select></label>
         <div class="row" id="startRow" hidden><span>可拖动出生提示</span><button id="clearStarts">自动选址</button></div>
         <label class="row">种子<span class="inputGroup"><input type="number" id="seed" min="0" max="4294967295" value="101"><button id="roll" data-icon="roll" title="更换种子" aria-label="更换种子"></button></span></label>
-        <label class="row">出生区<input type="number" min="36" max="5000" step="1" id="start-area" value="650"></label>
+        <label class="row">出生区<input type="number" min="36" max="4000" step="1" id="start-area" value="800"></label>
         <div id="basicSliders"></div>
         <details><summary>道路和地表</summary><div id="extraSliders"></div>
           <label class="check"><input id="tech" type="checkbox">科技建筑</label>
@@ -129,9 +129,10 @@
       </section>
       <section class="outputPanel">
         <h2>生成结果</h2>
-        <div class="row">
+        <div class="row" style="flex-wrap:wrap">
           <label class="check"><input id="stages" type="checkbox">保存阶段快照</label>
           <label class="check" title="仅影响下次生成时的预览图"><input id="highlightOre" type="checkbox">强调矿石</label>
+          <label class="check" title="仅影响下次生成时的预览图"><input id="markPlayers" type="checkbox">标记玩家位置</label>
         </div>
         <p id="output">规划预览可检查路网和出生位置。生成完成后可下载 YRM。</p>
         <button id="locate" class="outline" hidden>定位问题</button>

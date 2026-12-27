@@ -20,10 +20,10 @@ STATIC = {"index.html": "text/html", "studio.css": "text/css",
           "examples/river.terrain.svg": "image/svg+xml", "examples/islands.terrain.svg": "image/svg+xml"}
 ARTIFACTS = {"map.yrm": "application/octet-stream", "map.plan.svg": "image/svg+xml",
              "preview.jpg": "image/jpeg"}
-LIMITS = {"seed": (0, 4294967295), "connectivity": (0, 100), "start-area": (36, 5000),
+LIMITS = {"seed": (0, 4294967295), "connectivity": (0, 100), "start-area": (36, 4000),
           "veg": (0, 100), "ore": (0, 100), "surface-density": (0, 100),
           "terrain-wave": (0, 100), "roads": (0, 100), "highways": (0, 100),
-          "slopes": (0, 100), "hills": (0, 100), "wetness": (0, 100), "tech": (0, 1)}
+          "slopes": (0, 100), "wetness": (0, 100), "tech": (0, 1)}
 BUSY = threading.Lock()
 
 
@@ -93,7 +93,7 @@ def generate(args, action, body, folder):
     for key, value in options.items():
         if key not in LIMITS or type(value) is not int or not LIMITS[key][0] <= value <= LIMITS[key][1]:
             raise ValueError(f"参数超出范围 {key}")
-        cmd += ["--" + key, value]
+        cmd += ["--user-seed" if key == "seed" else "--" + key, value]
     if action == "plan":
         cmd.append("--plan-only")
     if body.get("stages") is True:
@@ -106,7 +106,9 @@ def generate(args, action, body, folder):
         reply["map"] = url + "map.yrm"
         if args.renderer and args.fa2:
             command = [args.renderer, "--render-map", folder / "map.yrm", "--render-output", folder / "preview.jpg",
-                       "--render-size", "localsize", "--fa2-root", args.fa2, "--mark-players"]
+                       "--render-size", "localsize", "--fa2-root", args.fa2]
+            if body.get("markPlayers") is True:
+                command.append("--mark-players")
             if body.get("highlightOre") is True:
                 command.append("--emphasize-ore")
             if args.game:
