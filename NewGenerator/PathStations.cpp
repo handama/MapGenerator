@@ -614,17 +614,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             const auto firstBlock=std::ranges::lower_bound(blocked,begin);
             return firstBlock==blocked.end() || *firstBlock>end;
         };
-        // A straight diagonal is a valid stretch of trail but cannot
-        // carry a native grade or bridge. Check every step, since two
-        // opposite diagonal offsets can cancel in the endpoint delta.
-        const auto straight=[&](int i,int j) {
-            const auto u=line[a+i+1]-line[a+i];
-            if (u.x && u.y) return false;
-            if (line[a+j]-line[a+i]!=Point{u.x*(j-i),u.y*(j-i)}) return false;
-            if (path.Profile().directions>4)
-                for (int k=a+i+1;k<a+j;++k) if (line[k+1]-line[k]!=u) return false;
-            return true;
-        };
+        const auto straight=[&](int i,int j) { return path.StraightAxis(a+i,a+j); };
         const auto fits=[&](const Change& step,CurveCut cut) {
             if (!straight(cut.first,cut.last)) return false;
             for (int side : {0,1}) {

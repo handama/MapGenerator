@@ -213,6 +213,7 @@ public:
     int EndLevel(int end) const { return end ? finishLevel_.value_or(level_) : level_; }
     bool Closed() const { return closed_; }
     bool HasFixtures() const { return ends_[0].fixed || ends_[1].fixed; }
+    bool StraightAxis(int first,int last) const;
     bool AllowsSupport() const { return allowSupport_; }
     const PathIntervals& Intervals() const { return intervals_; }
     bool Movable(int end) const { return !closed_ && !ends_[end].fixed && exits_[end].movable; }

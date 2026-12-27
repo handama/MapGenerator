@@ -474,6 +474,68 @@ def double_trail(args, previews=False):
             verify_course(case, False, {(107, 116)}, min_edges=26, preview_count=2)
 
 
+def snapped_branches(args):
+    # A stroke can return to the same highway. Two independently drawn
+    # stems at one station must also share a single four-mouth fixture.
+    fixtures = svg.ROOT / 'NewGenerator/Tests/Fixtures'
+    options = ('--terrain-wave', '50', '--connectivity', '35', '--slopes', '50', '--hills', '0',
+               '--ore', '40', '--roads', '0', '--highways', '0', '--wetness', '50', '--veg', '50',
+               '--surface-density', '45', '--tech', '0')
+    for name, fixture, expected in [
+            ('opposite', 'OppositeBranches', {(183, 71): 4, (129, 176): 3, (148, 116): 3}),
+            ('returning', 'ReturningBranches', {(183, 71): 3, (183, 50): 3, (129, 176): 3,
+                                                 (148, 117): 3, (135, 56): 3})]:
+        raw = (fixtures / (fixture + '.terrain.svg')).read_text(encoding='utf-8')
+        roads = [line for line in raw.splitlines() if line.startswith('<polyline')]
+        for suffix, lines in [('', roads), ('-host-last', roads[::-1]),
+                              ('-backwards', list(map(reverse_road, roads)))]:
+            key = name + suffix
+            design = args.out / (key + '.terrain.svg')
+            design.write_text(raw.replace('\n'.join(roads), '\n'.join(lines)), encoding='utf-8')
+            d = args.out / key / 'stages'
+            if suffix:
+                svg.generate(args, key, design, *options, '--stages', d, stop='--plan-only')
+            else:
+                case = svg.generate(args, key, design, *options)
+                svg.verify_case(args, case, None, None)
+                svg.verify_mouths(case, len(expected) - int(name == 'returning'))
+                verify_road_ports(d)
+                verify_straight_approach(d)
+            nodes = rows(d, 'confirmed-path-nodes')
+            joints = {r['node']: svg.point(r) for r in nodes if r['kind'] == 'junction'}
+            mouths = rows(d, 'confirmed-path-mouths')
+            require(not any(r['kind'] == 'stop' for r in nodes) and len(joints) == len(expected) and
+                    Counter(joints[r['node']] for r in mouths if r['node'] in joints) == expected,
+                    f'{key}: split contact, lost arm or unbound stop')
+            for node, point in joints.items():
+                ports = [r for r in mouths if r['node'] == node]
+                paved = 0 if point == (135, 56) else 2
+                require(len({r['port'] for r in ports}) == expected[point] and
+                        sum(r['kind'] == 'highway' for r in ports) == paved, f'{key}: wrong ports at {point}')
+            if name == 'opposite':
+                grades = {svg.point(r) for r in nodes if r['kind'] == 'ramp'}
+                require({(155, 78), (131, 86)} <= grades, f'{key}: curved valley became a deck')
+            print(f'PASS {key} {len(joints)} connected junctions')
+
+
+def verify_straight_approach(d):
+    # The missed stop once forced four extra bends into the straight
+    # highway between the bridge descent and the authored corner.
+    sections = {r['section'] for r in rows(d, 'confirmed-path-sections') if r['kind'] == 'highway'}
+    ends = {(int(r[side + '-x2']), int(r[side + '-y2'])) for r in rows(d, 'readback-path')
+            if r['section'] in sections for side in ('entry', 'exit')}
+    require(all((x, 352) in ends for x in range(233, 256, 2)) and
+            all((x, 352) in ends for x in range(263, 294, 2)), f'{d}: highway detoured around the trail')
+
+
+def reverse_road(line):
+    road = ET.fromstring(line)
+    for key in ('points', 'data-nodes'):
+        if points := road.get(key):
+            line = line.replace(points, ' '.join(reversed(points.split())))
+    return line
+
+
 def branch_grades(args):
     # A carrier is both the stem of a highway tee and the host of a
     # second tee. A later grade edit changed its length from 121 to 125.
@@ -482,13 +544,6 @@ def branch_grades(args):
     highway, host, branch = roads = [line for line in raw.splitlines() if line.startswith('<polyline')]
     options = ('--terrain-wave', '50', '--connectivity', '35', '--slopes', '50', '--hills', '0',
                '--ore', '40', '--roads', '0', '--highways', '0')
-
-    def reverse(line):
-        road = ET.fromstring(line)
-        for key in ('points', 'data-nodes'):
-            if points := road.get(key):
-                line = line.replace(points, ' '.join(reversed(points.split())))
-        return line
 
     def verify_joints(d, points):
         nodes = rows(d, 'confirmed-path-nodes')
@@ -499,8 +554,8 @@ def branch_grades(args):
         return nodes
 
     for name, lines in [('branch-grades', roads), ('branch-first', roads[::-1]),
-                        ('branch-backwards', list(map(reverse, roads))), ('bridge-alone', [highway]),
-                        ('trail-host', [host, branch]), ('trail-host-backwards', [reverse(host), branch])]:
+                        ('branch-backwards', list(map(reverse_road, roads))), ('bridge-alone', [highway]),
+                        ('trail-host', [host, branch]), ('trail-host-backwards', [reverse_road(host), branch])]:
         design = args.out / (name + '.terrain.svg')
         design.write_text(raw.replace('\n'.join(roads), '\n'.join(lines)), encoding='utf-8')
         d = args.out / name / 'stages'
@@ -715,6 +770,7 @@ def run(args):
     stacked_trail(args)
     double_trail(args)
     branch_grades(args)
+    snapped_branches(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),

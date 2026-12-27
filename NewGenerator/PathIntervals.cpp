@@ -113,6 +113,20 @@ PathIntervals PathIntervals::Slice(CurveCut cut) const
 
 // Both kinds of bridge use three lanes. Survey the intact guide
 // against its incident faces before the banks move to the heads.
+// A diagonal trail cannot carry a native grade or deck. Even when the
+// endpoints line up, opposite diagonal steps can hide a bend in between.
+bool PathCurve::StraightAxis(int first,int last) const
+{
+    const auto line=Guide();
+    if (last<=first) return false;
+    const auto u=line[first+1]-line[first];
+    if (u.x && u.y) return false;
+    if (line[last]-line[first]!=Point{u.x*(last-first),u.y*(last-first)}) return false;
+    if (Profile().directions>4)
+        for (int k=first+1;k<last;++k) if (line[k+1]-line[k]!=u) return false;
+    return true;
+}
+
 bool BridgeSpan::OverWater(const TerrainPlan& terrain,std::span<const Point> line,CurveCut cut)
 {
     if (terrain.wet.empty() || line.size()<2) return false;
@@ -189,9 +203,8 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         const auto& b=interval.back();
         if (!a.station || b.station>=path.Guide().size()) continue;
         const int length=int(b.station-a.station)+1;
-        const auto shift=b.to-a.from;
         if (length<BridgeSpan::MinimumHighLength) continue;
-        const bool straight=length==std::max(std::abs(shift.x),std::abs(shift.y));
+        const bool straight=path.StraightAxis(int(a.station)-1,int(b.station));
         const bool single=straight && length<=BridgeSpan::MaximumHighLength &&
             (path.Profile().family==BoundaryFamily::Highway || length+1<=BridgeSpan::MaximumWoodRows);
         // Without permission to create relay land a preferred bridge has
@@ -369,8 +382,11 @@ bool AlignGradeApproaches(std::vector<Point>& guide,std::span<const PathIntersec
     bool changed=false;
     for (auto it=hits.rbegin();it!=hits.rend();++it) {
         const auto& h=*it;
-        const int i=int(h.station),begin=i-1-reach,end=i+reach;
-        if (begin<=0 || end>=limit || h.fromOwner || h.toOwner || h.fixedBank ||
+        const int i=int(h.station);
+        // Preserve both socket steps when a junction shortens the available
+        // lead. Only the landing itself needs the full straight arm.
+        const int begin=std::max(1,i-1-reach),end=std::min(limit-1,i+reach);
+        if (i-1-begin<=arm || end-i<=arm || h.fromOwner || h.toOwner || h.fixedBank ||
             std::abs(h.fromLevel-h.toLevel)!=4) continue;
         const auto axis=h.to-h.from;
         const auto delta=guide[end]-guide[begin];
