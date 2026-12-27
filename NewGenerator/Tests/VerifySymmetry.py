@@ -800,6 +800,16 @@ def interfaces(d, action, owners, paved):
     stride = action.n // action.water_order if not action.headwaters else 1
     incident_sockets(joins.values(), action.shore_ids, exchanged, stride)
 
+    def raised(k):
+        i = k[0]
+        return (action.frame_order and i not in action.shore_ids and paved[i][1] >= 4 and
+                action.ramp_order.get(i) == action.frame_order)
+
+    def period(k):
+        if k[0] in action.shore_ids:
+            return action.water_order
+        return action.frame_order if raised(k) else action.n
+
     exterior_count = len(border)
     if action.headwaters:
         # Identify each physical mouth by the surveyed tributary rather
@@ -813,16 +823,21 @@ def interfaces(d, action, owners, paved):
                 'exchanged downstream and upstream mouths')
         border = {k:p for k,p in border.items() if k not in mouths}
     elif action.water_order < action.n:
-        # Check both endpoint families and their interleaving under the
-        # first common turn. Full-order cliffs still advance one sector below.
-        step = action.n // action.water_order
-        combined = {}
-        for k, p in border.items():
-            target = k
-            for _ in range(1 if k[0] in action.shore_ids else step):
-                target = exchanged(*target)
-            combined[target] = action(p, step)
-        require(frame_order_matches(border, combined, action, paved), 'changed mixed-order exterior mouths')
+        # Check the banks against the full-order cliffs at the water
+        # turn, and include the raised perimeter at their first common
+        # turn. Each owner step already advances its own sector.
+        turns = {action.water_order}
+        if any(map(raised, border)):
+            turns.add(math.gcd(action.water_order, action.frame_order))
+        for order in sorted(turns, reverse=True):
+            group = {k:p for k,p in border.items() if period(k)%order == 0}
+            combined = {}
+            for k, p in group.items():
+                target = k
+                for _ in range(period(k)//order):
+                    target = exchanged(*target)
+                combined[target] = action(p, action.n//order)
+            require(frame_order_matches(group, combined, action, paved), 'changed mixed-order exterior mouths')
         border = {k:p for k,p in border.items() if k[0] not in action.shore_ids}
     transformed = {exchanged(*k):action(p) for k,p in border.items()}
     if action.kind == 'rotate' and (action.n != 4 or action.width != action.height):
@@ -839,14 +854,11 @@ def interfaces(d, action, owners, paved):
             # Upper perimeter and full-order mouths must each advance
             # their own sector. Compare their interleaving at the first
             # turn common to both groups as well.
-            def upper(key):
-                i = key[0]
-                return paved[i][1] >= 4 and action.ramp_order.get(i) == action.frame_order
-            orbit([k for k in order if upper(k)], action.frame_order)
-            orbit([k for k in order if not upper(k)], action.n)
+            orbit([k for k in order if raised(k)], action.frame_order)
+            orbit([k for k in order if not raised(k)], action.n)
             combined = []
             for k in order:
-                for _ in range(1 if upper(k) else action.n//action.frame_order):
+                for _ in range(1 if raised(k) else action.n//action.frame_order):
                     k = exchanged(*k)
                 combined.append(k)
             step, extra = divmod(len(order), action.frame_order)

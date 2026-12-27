@@ -173,6 +173,69 @@ def through(root, order, size, offset, topology):
 
 
 
+def raised_mouths(root, size, water, full, coasts):
+    # Each upper rim advances a quarter turn. Ordinary cliffs advance
+    # an eighth. Shorelines may advance one quarter or one half.
+    n = 8
+    a = Action.__new__(Action)
+    a.width = a.height = size
+    a.playable = size, (3,5,size-6,size-11)
+    a.n, a.kind, a.mirror, a.size = n, 'rotate', False, 2*size
+    a.frame_order, a.water_order, a.headwaters = 4, water, ()
+    a.shore_ids, a.ramp_order = set(), {}
+    a.frame_fragments = {'paved_cliff':set()}
+    peers, curves = {}, {}
+
+    def ring(period, level, offset, shore=False):
+        first = len(curves)
+        for k in range(period):
+            i = first+k
+            peers[i] = first+(k+1)%period
+            if shore:
+                a.shore_ids.add(i)
+            else:
+                a.ramp_order[i] = period
+            ends = []
+            for end in range(2):
+                u, v = size-1, offset+end*6
+                x,y = a((size+(u+v)/2,size+(v-u)/2), k*n//period)
+                # Only the directed start and end vertices are used here.
+                ends.append((round(x+.5)-end,round(y+.5),0))
+            curves[i] = (False,level,ends)
+
+    ring(4,4,26)
+    ring(4,4,46)
+    if full:
+        ring(8,0,12)
+    if coasts:
+        ring(water,0,66,True)
+    contents = 'family\tclosed\tkind\tstatus\tcurve\tend\n'+''.join(
+        f'boundary\t0\tframe\tedge\t{i}\t{end}\n' for i in curves for end in range(2))
+    for stage in ('incoming','confirmed','paved'):
+        (root/(stage+'-curve-ends.tsv')).write_text(contents, encoding='utf-8')
+    require(interfaces(root,a,peers,curves)['exterior_ends']==2*len(curves), 'lost frame ends')
+    errors = []
+    for i in [0,4] + ([8] if full else []) + ([min(a.shore_ids)] if coasts else []):
+        mapping = {**peers, i:peers[peers[i]], peers[i]:peers[i]}
+        errors.append((mapping,curves))
+        loop,z,pair = curves[i]
+        errors.append((peers,{**curves,i:(loop,z,[(pair[1][0]+1,pair[1][1],0),
+                                                     (pair[0][0]-1,pair[0][1],0)])}))
+    errors.append((peers,{**curves,0:curves[4],4:curves[0]}))
+    if coasts:
+        j = min(a.shore_ids)
+        # Move an entire pair across the adjacent higher pair. The
+        # within-family order still matches for each group on its own.
+        errors.append((peers,{**curves,4:(False,4,curves[j][2]),j:(False,0,curves[4][2])}))
+    for mapping, damaged in errors:
+        try:
+            interfaces(root,a,mapping,damaged)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted changed upper rim or mixed shoreline')
+    return len(errors)
+
+
 def mixed(n, step, offset, flip):
     # Cliff identities move by one sector. The shared banks make one
     # simultaneous turn only after 'step' cliff moves.
@@ -295,6 +358,11 @@ if __name__ == '__main__':
         for w, h in ((1,1),(2,3),(4,4),(1,16)):
             retirement(Path(temp), w, h)
     print('retired loops 4 cases, 32 mutations rejected')
+    with TemporaryDirectory() as temp:
+        count = sum(raised_mouths(Path(temp), size, water, full, shores)
+                    for size in (128,160,200) for water in (2,4)
+                    for full in (False,True) for shores in (False,True))
+    print(f'raised frame 24 cases, {count} mutations rejected')
     checked = 0
     for n, step in ((4,2),(6,2),(6,3),(8,2),(8,4)):
         for offset in range(n):
