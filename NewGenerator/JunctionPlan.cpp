@@ -4258,6 +4258,11 @@ static void ComposeWaterfronts(const HeightField& map,WaterPlan& water,const Cli
     for (int arc=0;arc<int(water.shores.size());++arc) {
         const auto& shore=water.shores[arc];
         if (shore.low || !shore.waterRegion) continue;
+        // Two returns attach the very same directed interval to a dry
+        // face and a bank. Both owners must agree on which end is first
+        // in every image. Proximity alone cannot make a rotation carry
+        // a reflected pair of junction sockets.
+        if (group.Enabled() && group.Reverses(0)!=group.Reverses(shore.waterRegion)) continue;
         const auto& edges=shore.Edges();
         const int length=int(edges.size());
         const int span=length/(shore.closed ? n : 1);

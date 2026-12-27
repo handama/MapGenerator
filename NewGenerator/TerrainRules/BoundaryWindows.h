@@ -191,6 +191,7 @@ struct NativeRegionBoundary {
     int side;
     std::vector<Contour> rims;
     std::vector<Point> cells;
+    std::vector<std::pair<Point,int>> frameSides{};
 };
 
 std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& domain,const CliffRules& rules,

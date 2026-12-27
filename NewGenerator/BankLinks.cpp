@@ -209,11 +209,18 @@ namespace
 {
 using Labels=std::vector<int>;
 
+// Carry the same dry setback used when the three deck lanes are bound.
+constexpr int SingleWaterGap=BridgeSpan::MaximumWoodRows-1-2*BankApproach::Setback;
+
 struct CrossingForest {
     std::vector<BankApproach> sites;
     int exposed=0,totalSpan=0;
     CrossingForest(const Labels& link,std::span<const BankApproach> choices,
-        std::span<const BankApproach> existing={}) {
+        std::span<const BankApproach> existing={},const MapSymmetry* action=nullptr) {
+        using Axis=std::pair<Point,Point>;
+        std::map<Axis,const BankApproach*> projected;
+        if (action && action->Enabled() && action->Exact())
+            for (const auto& c:choices) if (c.length>SingleWaterGap) projected.emplace(Axis{c.a,c.b},&c);
         Labels parent(link.size());
         std::iota(parent.begin(),parent.end(),0);
         const auto root=[&](int n){while (parent[n]!=n) n=parent[n]; return n;};
@@ -227,10 +234,34 @@ struct CrossingForest {
             if (u==v || std::ranges::any_of(sites,[&](const auto& prior){
                 return prior.Overlaps(site.a,site.b,BankApproach::Apron);
             })) continue;
-            sites.push_back(site);
-            parent[u]=v;
-            exposed+=BankApproach::HalfWidth-site.slack;
-            totalSpan+=site.length;
+            // A span that needs new dry land is a commitment to all of
+            // its images. Joining the first pair of components must not
+            // discard another landing that will carry the same crossing.
+            const auto add=[&](const BankApproach& c) {
+                sites.push_back(c);
+                parent[root(c.from)]=root(c.to);
+                exposed+=BankApproach::HalfWidth-c.slack;
+                totalSpan+=c.length;
+            };
+            if (projected.empty() || site.length<=SingleWaterGap) { add(site); continue; }
+            std::vector<const BankApproach*> orbit{&site};
+            bool complete=true;
+            for (int k=1;k<action->order;++k) {
+                auto a=action->Map(site.a,k),b=action->Map(site.b,k);
+                if (b<a) std::swap(a,b);
+                if (a==site.a && b==site.b) break;
+                const auto it=projected.find({a,b});
+                const auto near=[&](const auto& c){return c.Overlaps(a,b,BankApproach::Apron);};
+                if (it==projected.end() || it->second->length!=site.length ||
+                    link[it->second->from]!=link[it->second->to] ||
+                    std::ranges::any_of(sites,near) || std::ranges::any_of(existing,near) ||
+                    std::ranges::any_of(orbit,near,[](const auto* c)->const auto& {return *c;})) {
+                    complete=false;
+                    break;
+                }
+                orbit.push_back(it->second);
+            }
+            if (complete) for (const auto* c:orbit) add(*c);
         }
     }
 };
@@ -364,10 +395,8 @@ struct BankAction {
     bool Leg(int u,int v) const { return u>original || v>original; }
 };
 
-// Carry the same dry setback used when the three deck lanes are bound.
 // Long water crossings are compared as engineering choices, independently
 // of the maximum overlay length supported by the game.
-constexpr int SingleWaterGap=BridgeSpan::MaximumWoodRows-1-2*BankApproach::Setback;
 int Overrun(int length,bool survey) {
     return std::max(0,length-(survey ? SingleWaterGap : BridgeSpan::MaximumWoodRows-1));
 }
@@ -1033,6 +1062,9 @@ static void ProjectLandings(std::span<BankApproach> sites,bool strait,
         // nominal endpoint and the final three parallel native banks.
         const int need=axis.length>SingleWaterGap ? axis.length-(SingleWaterGap-2*shoulder) : 0;
         int left=need/2,right=need-left;
+        // A direct crossing can be reversed by the group. Project
+        // equal caps even when the requested shortening is odd.
+        if (originalBanks && axis.from<=originalBanks && axis.to<=originalBanks) left=right;
         // A turn can reverse the axis. Assign an odd row by the role
         // of the endpoint so every image keeps the same dry approach.
         if (originalBanks && axis.from>originalBanks && axis.to<=originalBanks) std::swap(left,right);
@@ -1682,17 +1714,19 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     const auto axes=MainlandAxes(map,banks,wet,rims);
     std::vector<BankApproach> choices;
     for (const auto& site:axes) if (site.length<=MainlandReach) choices.push_back(site);
-    CrossingForest forest(Labels(banks.land.size()+1,1),choices);
+    CrossingForest forest(Labels(banks.land.size()+1,1),choices,{},&map.symmetry);
     std::map<int,std::vector<RegionSpan>> caps;
     std::vector<Point> fixed;
     std::vector<std::size_t> extra(faces.size()+1);
-    if (forest.sites.size()+1<banks.land.size()) {
-        Labels groups(banks.land.size()+1);
-        std::iota(groups.begin(),groups.end(),0);
-        for (const auto& axis:forest.sites) {
-            const int a=groups[axis.from],b=groups[axis.to];
-            std::ranges::replace(groups,a,b);
-        }
+    // A pair of images may connect the same two banks. Count connected
+    // components, not bridge sites, before assigning turns and relays.
+    Labels groups(banks.land.size()+1);
+    std::iota(groups.begin(),groups.end(),0);
+    for (const auto& axis:forest.sites) {
+        const int a=groups[axis.from],b=groups[axis.to];
+        std::ranges::replace(groups,a,b);
+    }
+    if (std::any_of(groups.begin()+1,groups.end(),[&](int g){return g!=groups[1];})) {
         const auto turns=SurveyTurns(map,banks,groups,wet,rims,forest.sites);
         for (const auto& turn:turns) {
             forest.sites.push_back(turn.first);

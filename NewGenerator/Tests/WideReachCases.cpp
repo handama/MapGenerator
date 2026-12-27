@@ -9,6 +9,52 @@ void Require(bool ok,const char* what)
     if (!ok) throw std::logic_error(what);
 }
 
+// Both narrows connect the same two mainlands. A tree of individual
+// sites takes only one, even though neither site can be built alone.
+void Paired(int width,int distance,int drift,bool vertical,bool join)
+{
+    constexpr int half=120;
+    HeightField field(half,half);
+    field.symmetry={MapSymmetry::Transform::Center,2,half*2,{half,half}};
+    std::vector<RegionSpan> river;
+    for (int y=1;y<field.Extent();++y) {
+        const auto [first,last]=field.AxisRange(y);
+        int begin=-1;
+        for (int x=first;x<=last;++x) {
+            const int t=(vertical ? y : x)-half;
+            const int across=(vertical ? x : y)-half-drift*(t/13);
+            const int delta=std::clamp(std::abs(std::abs(t)-distance)-5,0,18);
+            const int gap=width+2*delta;
+            // The two endpoints of an odd span are exchanged by a half-turn.
+            const bool wet=2*std::abs(across)<gap-1 ||
+                (gap%2 && t && 2*across==(t>0 ? 1 : -1)*(gap-1));
+            if (wet && begin<0) begin=x;
+            if (!wet && begin>=0) { river.push_back({y,begin,x});begin=-1; }
+        }
+        if (begin>=0) river.push_back({y,begin,last+1});
+    }
+    std::vector<ContactPlanner::Face> faces{{OutlineRegionSpans(river,false),-1}};
+    std::vector<RegionSpan> held;
+    const auto spans=PlanMainlandLandings(field,faces,held,{},join);
+    Require(spans.size()==(join ? 2u : 0u),"incomplete pair");
+    if (!join) {Require(held.empty(),"unrequested cap");return;}
+    const auto& a=spans.front();
+    const auto& b=spans.back();
+    Require(a.a==field.symmetry.Map(b.b) && a.b==field.symmetry.Map(b.a),"asymmetric cap");
+    const CurveRegionValues water(field.Extent(),std::array{CurveRegionSource{1,faces.front().rims}});
+    for (const auto& site:spans) {
+        const BridgeSpan shot{site.a,site.b,0,false,false};
+        Require(shot.Length()==site.length && site.length<=SingleWaterGap,"excess water");
+        for (int lane=-1;lane<=1;++lane) {
+            for (int d=-BankApproach::Apron;d<=site.length+BankApproach::Apron;++d) {
+                const auto p=shot.At(d,lane);
+                Require(field.InsideLocalSize(p,0),"approach outside LocalSize");
+                Require(bool(water[field.Index(p)])==(d>0 && d<site.length),"broken lane");
+            }
+        }
+    }
+}
+
 void Wide(int width,bool vertical,int shear,int offset,bool symmetric,bool join)
 {
     const int extent=186;
@@ -95,6 +141,16 @@ int main()
         if (count) Require(length-prev>=2*ShoreClearance+1 && length-prev<=SingleWaterGap,"final interval");
     }
     std::cout<<"station limits 790 passed\n";
+    for (int width:{26,27,30,33,34,37,40,43}) for (int distance:{24,33,41})
+        for (int drift:{-1,0,1}) for (bool vertical:{false,true}) for (bool join:{false,true}) {
+            try {Paired(width,distance,drift,vertical,join);++passed;}
+            catch (const std::exception& e) {
+                if (++failed<=8) std::cerr<<width<<" "<<distance<<" "<<drift<<" "<<vertical<<" "<<join<<" "<<e.what()<<"\n";
+            }
+        }
+    std::cout<<"paired narrows "<<passed<<" passed, "<<failed<<" failed\n";
+    if (failed) return 1;
+    passed=0;
     for (int width:{122,123,132,135,140,143,158,167,174,185,188,193,204,209,210})
         for (bool vertical:{false,true}) for (int shear:{-1,0,1})
         for (int offset:{-9,0,13}) for (bool join:{false,true}) {

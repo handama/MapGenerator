@@ -1099,7 +1099,27 @@ public:
 struct RampSurvey {
     std::deque<RampShape> shapes;
     std::vector<Candidate> candidates;
+    std::vector<bool> cuts;
+
+    const std::vector<bool>& Cuts(const HeightField& ground,const LandRegions& land)
+    {
+        if (cuts.empty()) cuts=MainFloorCuts(ground,land.labels,land.area,MinimumConnectedRegionArea);
+        return cuts;
+    }
 };
+
+// A landing may reach the main floor even when the next socket takes
+// the only cell between two playable lobes of that floor. That seat is
+// not proof of a natural crossing. Keep it in the assignment domain,
+// but let the existing opening survey fit a less intrusive approach.
+bool SplitsFloorAtPort(const MapDomain& map,const std::vector<bool>& cuts,const RampPlacement& ramp)
+{
+    for (auto port : RampConnection(ramp).ports) {
+        const auto contact=Across(port).cell;
+        if (map.Contains(contact) && cuts[map.Index(contact)]) return true;
+    }
+    return false;
+}
 
 bool FitsSurvey(const HeightField& ground,std::span<const Contour> contours,const FixedSpace& held,const Candidate& seat)
 {
@@ -1547,7 +1567,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         // Compare candidates against the uncut playable floors. The
         // declared socket may turn immediately, so a threatened passage
         // changes only priority. Exact acceptance uses the eventual chain.
-        const auto cuts=MainFloorCuts(ground,land.labels,land.area,MinimumConnectedRegionArea);
+        const auto& cuts=survey->Cuts(ground,land);
         const auto crowdsCut=[&](const RampPlacement& ramp) {
             const auto near=[&](Point at){ return ground.Contains(at) && cuts[ground.Index(at)]; };
             for (auto port : RampConnection(ramp).ports) {
@@ -3679,7 +3699,8 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
         for (const auto& candidate : candidates) {
             if (candidate.upperRegion<0 || candidate.lowerRegion<0
                 || possible.Connected(candidate.upperRegion,candidate.lowerRegion)
-                || !RampWalkInsideLocalSize(ground,candidate.ramp)) continue;
+                || !RampWalkInsideLocalSize(ground,candidate.ramp)
+                || SplitsFloorAtPort(ground,survey->Cuts(ground,land),candidate.ramp)) continue;
             if (const auto it=natural.find({candidate.upperRegion,candidate.lowerRegion});
                 it!=natural.end() && !it->second) continue;
             if (!claims.Fits(ground,contours[candidate.ramp.contour],candidate.ramp)) continue;

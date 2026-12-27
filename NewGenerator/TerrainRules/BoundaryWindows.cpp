@@ -1508,6 +1508,7 @@ std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Cont
         }
     }
     std::vector<bool> visited(size);
+    std::vector<int> contact;
     std::vector<Point> component;
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point start{x,y};
@@ -1533,6 +1534,23 @@ std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Cont
                 visited[nextIndex]=true;
                 component.push_back(next);
             }
+        }
+        // The perimeter of a closed native face can isolate a strip of
+        // its own frames against the physical map edge. There is no
+        // unpaved cell to carry a side constraint there. Use the actual
+        // frame side only for a wholly occupied, unlabelled component,
+        // never to seed adjacent ground or override a directed edge.
+        if (label<0 && !nativeRegions.empty()) {
+            if (contact.empty()) {
+                contact.assign(size,-1);
+                for (const auto& region:nativeRegions)
+                    for (const auto& [at,side]:region.frameSides)
+                        contact[domain.Index(at)]=fills[region.contour][side].*value;
+            }
+            const int sideValue=contact[index];
+            if (sideValue>=0 && std::ranges::all_of(component,[&](Point p) {
+                return contact[domain.Index(p)]==sideValue;
+            })) label=sideValue;
         }
         for (const auto at : component) values[domain.Index(at)]=label<0 ? defaultValue : label;
     }
@@ -1586,6 +1604,7 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& d
                 }
                 region.contour=id;
                 region.side=*side;
+                region.frameSides.emplace_back(near,profile.FrameSide(*face.frame));
                 boundary.push_back(*side==BoundaryProfile::RightLayer ? RimEdge{at,direction} : RimEdge{near,direction^2});
             }
         }
