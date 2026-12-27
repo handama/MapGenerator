@@ -14,7 +14,7 @@ void Check(bool condition,const char* why)
     if (!condition) throw std::runtime_error(why);
 }
 
-void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int rate,bool independent=false)
+void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int rate,bool independent=false,bool paired=false)
 {
     HeightField map(200,200);
     using T=MapSymmetry::Transform;
@@ -38,6 +38,20 @@ void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int ra
         levels.push_back({0,4,OutlineRegionSpans(sides,true)});
         levels.push_back({levels.size()-1,4,OutlineRegionSpans(top,true)});
     }
+    // A second, unrelated orbit shares the foot of the hill, but has
+    // its own crest. Both must fit even when one family uses up the
+    // optional link target. Two residents may share one descent.
+    if (paired) for (int i=0;i<count;++i) {
+        const auto p=positions.Map({264-skew,136},i);
+        map.residences.push_back(p);
+        if (skew>0) map.residences.push_back(p+Point{4,5});
+        std::vector<RegionSpan> ledge;
+        for (int y=-19;y<=19;++y) {
+            const int width=std::min(19,29-std::abs(y));
+            ledge.push_back({p.y+y,p.x-width,p.x+width+1});
+        }
+        levels.push_back({0,4,OutlineRegionSpans(ledge,true)});
+    }
     if (independent) {
         // A vacant, larger plateau wins a pure area competition.
         std::vector<RegionSpan> vacant;
@@ -52,7 +66,7 @@ void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int ra
     const auto peers=map.symmetry.RimPeers(rims);
     std::set<std::size_t> descents;
     for (const auto& s:plan.ramps) if (s.datum==0) descents.insert(s.contour);
-    if (independent) {
+    if (independent || paired) {
         // Region descriptions are ordered by boundary position. A cut
         // can renumber the edges, so identify each home by containment.
         for (auto p:map.residences) {
@@ -61,7 +75,11 @@ void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int ra
             };
             Check(std::ranges::any_of(descents,owns),"inhabited ledge has no lower access");
         }
-        if (rate<=10) Check(plan.ramps.size()==std::size_t(count),"optional seat displaced an exit");
+        if (rate<=10) Check(plan.ramps.size()==std::size_t(paired ? 2*count : count),"optional seat displaced an exit");
+        if (paired) {
+            for (auto id:descents) Check(descents.contains(peers.at(id)),"partial descent family");
+            Check(PassageOrder::Ramps(map.symmetry,rims,map.symmetry.Fronts(rims),plan.ramps),"ramp order");
+        }
         Check(!map.HasFilledLevels(),"premature surface");
         return;
     }
@@ -104,5 +122,17 @@ int wmain(int argc,wchar_t** argv)
             }
         }
     std::cout<<"separate home descents "<<ok<<" passed, "<<fail<<" failed\n";
-    return !symmetric || fail!=0;
+    const bool separate=fail==0;
+    ok=fail=0;
+    for (int n:{2,4}) for (int r:{23,27}) for (int bevel:{0,4})
+        for (int skew:{-7,6}) for (int rate:{0,1,9,25}) {
+            try {
+                Home(rules,n,r,bevel,skew,rate,false,true);
+                ++ok;
+            } catch (const std::exception& e) {
+                if (++fail<6) std::cout<<"FAIL paired n="<<n<<" rate="<<rate<<" "<<e.what()<<std::endl;
+            }
+        }
+    std::cout<<"paired home descents "<<ok<<" passed, "<<fail<<" failed\n";
+    return !symmetric || !separate || fail!=0;
 }

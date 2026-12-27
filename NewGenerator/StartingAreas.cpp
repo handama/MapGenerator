@@ -341,6 +341,70 @@ std::vector<int> AssignLandings(const StartPlan& layout,std::span<const int> req
 }
 
 
+using OrbitComponents=std::array<int,Landing::MaxPlayers>;
+
+// Two home roles can have different geometric orbits. The equality
+// relation between their walk components turns with the water network.
+bool ConsistentTrips(int order,int step,const auto& first,const auto& other)
+{
+    if (step==order) return true;
+    for (int a=0;a<order;++a) for (int b=0;b<order;++b)
+        if ((first(a)==other(b))!=(first((a+step)%order)==other((b+step)%order))) return false;
+    return true;
+}
+
+// A sector of a geometric symmetry can contain several independent
+// teams. Join tuples on the actual required group, never the sector
+// number. Price a shared walk component once for all of its occupants.
+std::vector<int> AssignOrbitLandings(const PlayerOrbits& formation,const StartPlan& layout,
+    std::span<const int> required,const std::map<OrbitComponents,Landing>& combinations,
+    std::span<const int> capacity,std::span<const std::size_t> principal,int envelope,int step)
+{
+    const int order=formation.order,count=int(required.size());
+    const int minimum=MapGenControls::MinimumStartingArea;
+    std::vector<std::map<OrbitComponents,Landing>> roles(formation.members);
+    for (const auto& [ids,sites]:combinations) for (int m=0;m<formation.members;++m) {
+        if (sites.room[m]<minimum) continue;
+        OrbitComponents key{};
+        for (int k=0;k<order;++k) if (required[formation.Slot(m,k)]) key[k]=ids[k];
+        roles[m][key].Consider(m,sites.room[m],sites.loss[m]);
+    }
+    std::vector<int> placed(count),assignment;
+    std::optional<std::tuple<int,int,int>> best;
+    const auto assign=[&](auto& self,int m,int room,int other,int cost)->void {
+        if (room<minimum || (best && *best>=std::tuple{room,-other,-cost})) return;
+        if (m==formation.members) {
+            best=std::tuple{room,-other,-cost};
+            assignment=placed;
+            return;
+        }
+        for (const auto& [ids,sites]:roles[m]) {
+            bool valid=true;
+            int available=std::min(room,sites.room[m]),away=other;
+            for (int k=0;k<order && valid;++k) {
+                const int a=formation.Slot(m,k),id=ids[k];
+                placed[a]=id;
+                if (!id) continue;
+                int people=1;
+                for (int j=0;j<=m;++j) for (int t=0;t<(j<m ? order : k);++t) {
+                    const int b=formation.Slot(j,t);
+                    if (required[a]==required[b] && placed[b]!=id) valid=false;
+                    people+=placed[b]==id;
+                }
+                available=std::min(available,capacity[id]/people);
+                const int island=layout.slots[a].island;
+                away+=island && principal[island-1]!=std::size_t(id);
+            }
+            for (int j=0;j<m && valid;++j)
+                valid=ConsistentTrips(order,step,[&](int t){return ids[t];},
+                    [&](int t){return placed[formation.Slot(j,t)];});
+            if (valid) self(self,m+1,available,away,cost+sites.loss[m]);
+        }
+    };
+    assign(assign,0,envelope,0,0);
+    return assignment;
+}
+
 // Compare the choices that an orbit of proposed homes would give its
 // occupants. Bridge lanes form a separator between primary islands.
 // For homes on different islands any walk uses one of these edges, so
@@ -923,6 +987,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     std::vector<Seats> together;
     std::vector<int> common;
     std::vector<int> assignment(count);
+    const int travelStep=formation.order>1 ? formation.order/hydrology.BankOrder(domain) : 1;
     if (formation.order==1) {
         std::map<int,Landing> landings;
         for (auto p : possible) {
@@ -942,11 +1007,10 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         // before assigning any team to a particular walk component.
         std::vector<bool> eligible(floor.size());
         for (auto p : possible) eligible[domain.Index(p)]=true;
-        using Components=std::array<int,Landing::MaxPlayers>;
+        using Components=OrbitComponents;
         std::map<Components,Landing> combinations;
         // All cores share the geometric orbit. Trips follow the turn
         // that also preserves the island teams and their permitted links.
-        const int travelStep=formation.order/hydrology.BankOrder(domain);
         for (auto p : possible) {
             Seats seats{};
             Components ids{};
@@ -955,36 +1019,36 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto q=seats[k]=domain.symmetry.Plot(p,k);
                 if (!domain.Contains(q)) { valid=false; break; }
                 const auto j=domain.Index(q);
-                const int group=groups[formation.Slot(0,k)];
                 // A single coast has a principal bank even below the
                 // connectivity threshold. Only required links bind a
                 // player to that bank. The orbit check below still uses
                 // every actual component, including unbound seats.
-                if (!eligible[j] || floor[j]!=level(p) || (group && main && main!=regions.label[j])) {
+                if (!eligible[j] || floor[j]!=level(p)) {
                     valid=false;
                     break;
                 }
-                ids[k]=group ? int(regions.label[j]) : 0;
+                ids[k]=int(regions.label[j]);
                 for (int b=0;b<k;++b) {
                     const auto d=q-seats[b];
-                    if (std::max(std::abs(d.x),std::abs(d.y))<6 ||
-                        (group==groups[formation.Slot(0,b)] && ids[k]!=ids[b])) valid=false;
+                    if (std::max(std::abs(d.x),std::abs(d.y))<6) valid=false;
                 }
             }
             if (!valid) continue;
             // Rotating the players must preserve their reachability relation,
             // including slots for which the layout requires no particular group.
-            const auto component=[&](int k) { return regions.label[domain.Index(seats[k%formation.order])]; };
-            for (int k=0;k<formation.order;++k) for (int j=0;j<k;++j)
-                if ((component(k)==component(j))!=(component(k+travelStep)==component(j+travelStep))) valid=false;
-            if (!valid) continue;
+            const auto component=[&](int k) { return ids[k]; };
+            if (!ConsistentTrips(formation.order,travelStep,component,component)) continue;
             auto& sites=combinations[ids];
             for (int m=0;m<formation.members;++m) {
                 int roomPerPlayer=envelope,cost=0;
                 for (int k=0;k<formation.order;++k) {
                     const auto& slot=layout.slots[formation.Slot(m,k)];
                     const auto i=domain.Index(seats[k]);
-                    if (!belongs(slot,seats[k])) { roomPerPlayer=0; break; }
+                    if (!belongs(slot,seats[k]) ||
+                        (groups[formation.Slot(m,k)] && main && main!=regions.label[i])) {
+                        roomPerPlayer=0;
+                        break;
+                    }
                     roomPerPlayer=std::min(roomPerPlayer,seatRoom(i));
                     cost+=Squared(seats[k]-slot.target);
                 }
@@ -992,27 +1056,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             }
             together.push_back(seats);
         }
-        std::optional<std::tuple<int,int,int>> best;
-        for (const auto& [ids,sites] : combinations) {
-            int roomPerPlayer=envelope,other=0,cost=0;
-            for (int m=0;m<formation.members;++m) {
-                roomPerPlayer=std::min(roomPerPlayer,sites.room[m]);
-                cost+=sites.loss[m];
-            }
-            for (int k=0;k<formation.order;++k) if (const int id=ids[k]) {
-                const int people=int(std::ranges::count(ids,id))*formation.members;
-                roomPerPlayer=std::min(roomPerPlayer,capacity[id]/people);
-                for (int m=0;m<formation.members;++m) {
-                    const int island=layout.slots[formation.Slot(m,k)].island;
-                    other+=island && principal[island-1]!=std::size_t(id);
-                }
-            }
-            const auto rank=std::tuple{roomPerPlayer,-other,-cost};
-            if (roomPerPlayer<minimum || (best && *best>=rank)) continue;
-            best=rank;
-            for (int a=0;a<count;++a) assignment[a]=ids[a/formation.members];
-        }
-        if (!best) throw std::runtime_error("no common walk components for symmetric 6x6 cores, eligible centers="+
+        assignment=AssignOrbitLandings(formation,layout,groups,combinations,capacity,principal,envelope,travelStep);
+        if (assignment.empty()) throw std::runtime_error("no common walk components for symmetric 6x6 cores, eligible centers="+
             std::to_string(possible.size())+" complete groups="+std::to_string(together.size()));
 
         // Individual growth disks can be large on opposite sides of their
@@ -1128,6 +1173,10 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             bool served=separate && connectivity>=WaterPlan::FullConnectivity,own=true,onLevel=true;
             int roomPerPlayer=envelope,separation=side*side,support=envelope,radius=targetClearance,cost=0;
             int farthest=0;
+            for (int j=0;j<m;++j)
+                if (!ConsistentTrips(formation.order,travelStep,
+                    [&](int k){return int(regions.label[domain.Index(seats[k])]);},
+                    [&](int k){return bases[formation.Slot(j,k)].region;})) return;
             for (int k=0;k<formation.order;++k) {
                 const int a=formation.Slot(m,k);
                 const auto& slot=layout.slots[a];
@@ -1135,11 +1184,6 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 const auto i=domain.Index(p);
                 const int id=static_cast<int>(regions.label[i]);
                 if (!belongs(slot,p) || (assignment[a] && id!=assignment[a])) return;
-                for (int j=0;j<m;++j) for (int b=0;b<formation.order;++b) {
-                    const int next=(k+1)%formation.order;
-                    if ((id==bases[formation.Slot(j,b)].region)!=
-                        (int(regions.label[domain.Index(seats[next])])==bases[formation.Slot(j,(b+1)%formation.order)].region)) return;
-                }
                 onLevel&=slot.preferredLevel<0 || floor[i]==slot.preferredLevel;
                 int onShelf=used[piece[i]];
                 const auto separateFrom=[&](Point other) {

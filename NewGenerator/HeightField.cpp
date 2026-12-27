@@ -899,6 +899,9 @@ public:
                 for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
             }
             parts=partition();
+            if (open && !parent && pitch_==1 && action.Exact() && action.Enabled() &&
+                CompleteFrameLandings(map,origin,shape,support,parts,labels,minimumFace))
+                parts=partition();
         }
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.
@@ -1157,6 +1160,80 @@ private:
                 supported[Index(p+Point{dx,dy})]=1;
         });
         return supported;
+    }
+
+    // A visible edge can lie entirely outside LocalSize on the raised
+    // side of one turn. A wide physical outline is not evidence that
+    // the two landing levels have a common section. Extend only affected
+    // first-tier lips into their own available room before pairing rims.
+    bool CompleteFrameLandings(const MapDomain& map,Point origin,Mask& shape,const Mask& support,
+        const std::vector<std::vector<Point>>& parts,const std::vector<int>& labels,int minimum) const
+    {
+        const auto& action=map.symmetry;
+        Mask deficient(parts.size());
+        for (std::size_t id=0;id<parts.size();++id) {
+            const auto& part=parts[id];
+            if (int(part.size())<minimum) continue;
+            int area=0;
+            bool outer=false;
+            std::vector<RegionSpan> shared;
+            for (auto local:part) {
+                const auto p=local+origin;
+                if (!map.Contains(p)) continue;
+                ++area;
+                bool live=true;
+                for (int k=0;k<action.order && live;++k) {
+                    const auto q=action.Map(p,k);
+                    live=map.InsideLocalSize(q,0) && map.InsideLocalSize(q,4);
+                }
+                if (live) shared.push_back({p.y,p.x,p.x+1});
+                else outer=true;
+            }
+            deficient[id]=outer && area>=minimum && !RoomCentre(UnionRegionSpans(std::move(shared)),
+                action.center,MinimumPlateauSection);
+        }
+        if (std::ranges::none_of(deficient,[](auto v){return v;})) return false;
+
+        // Grow the upper and lower apron together. Do not consume the
+        // clearance of another substantial face or cross a planning claim.
+        constexpr int reach=2*MinimumPlateauSection;
+        auto owner=labels;
+        std::vector<Point> queue;
+        for (std::size_t id=0;id<parts.size();++id) {
+            if (deficient[id]) queue.insert(queue.end(),parts[id].begin(),parts[id].end());
+            else if (int(parts[id].size())<minimum) for (auto p:parts[id]) owner[Index(p)]=-1;
+        }
+        Mask room=shape;
+        std::size_t first=0;
+        for (int depth=1;depth<=reach && first<queue.size();++depth) {
+            const auto last=queue.size();
+            for (;first<last;++first) {
+                const auto p=queue[first];
+                for (int dy=-1;dy<=1;++dy) for (int dx=-1;dx<=1;++dx) {
+                    const auto q=p+Point{dx,dy};
+                    if (!Has(support,q) || owner[Index(q)]>=0 || !map.Contains(q+origin)) continue;
+                    owner[Index(q)]=owner[Index(p)];
+                    queue.push_back(q);
+                    room[Index(q)]=1;
+                }
+            }
+        }
+        for (auto p:queue) if (!shape[Index(p)]) {
+            for (int y=-MinimumPlateauSection;y<=MinimumPlateauSection;++y)
+                for (int x=-MinimumPlateauSection;x<=MinimumPlateauSection;++x) {
+                    const auto q=p+Point{x,y};
+                    if (Has(room,q) && owner[Index(q)]>=0 && owner[Index(q)]!=owner[Index(p)])
+                        room[Index(p)]=0;
+                }
+        }
+        const auto sections=SupportedCells(room,MinimumPlateauSection);
+        for (auto p:queue) if (!shape[Index(p)] && sections[Index(p)]) {
+            bool complete=true;
+            for (int k=1;k<action.order && complete;++k)
+                complete=Has(sections,action.Map(p+origin,k)-origin);
+            if (complete) shape[Index(p)]=1;
+        }
+        return true;
     }
 
     // Union of the round sections fitting on one side of the isolevel.

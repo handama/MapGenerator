@@ -15,3 +15,6 @@ if __name__ == '__main__':
     source = (src / 'Tests/BankTopologyCases.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out, cli, 'Main.cpp', source)
     subprocess.run([test], check=True)
+    inlets = (src / 'Tests/LandingInletCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'inlets', cli, 'Main.cpp', inlets, replacements={Path('BankLinks.cpp'): ''})
+    subprocess.run([test], check=True)

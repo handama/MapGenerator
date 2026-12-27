@@ -38,6 +38,83 @@ void Frame(int width,int height,int offset,int angle,int reach)
         (reach && !top.contains(at+side))) throw std::runtime_error("unpaired frame contact");
 }
 
+// Action images of a notch terminate on different sides of the map
+// vertex. Their interior shoulders can differ, the openings cannot.
+void Corner(MapSymmetry::Transform transform,int side,int overhang,bool split)
+{
+    using T=MapSymmetry::Transform;
+    HeightField map(100,100);
+    map.symmetry={transform,transform==T::Rotate ? 4 : 2,200,{100,100}};
+    const MapSymmetry angles{T::Rotate,4,200,{100,100}};
+    const auto& action=map.symmetry;
+    const auto point=[&](int x,int y,int k){return action.Map(angles.Map({100+x,y},side),k);};
+    std::set<Point> high;
+    for (int k=0;k<action.order;++k) for (int y=0;y<22;++y)
+        for (int x=-22;x<((k && split) ? overhang : -overhang);++x) {
+            const auto p=point(x,y,k);
+            if (map.Contains(p)) high.insert(p);
+        }
+    const auto original=high;
+    for (auto p:TangentFrameTips(map,[&](Point q){return high.contains(q);})) high.erase(p);
+    if (!split && high!=original) throw std::runtime_error("moved aligned corner");
+    for (int k=0;k<action.order;++k) {
+        if (high.contains(point(0,3,k))) throw std::runtime_error("opening passed corner");
+        if (!high.contains(point(-10,15,k))) throw std::runtime_error("lost shoulder");
+    }
+}
+
+// A tangent spur retreats at the short edge. The longer edge has an
+// extra row with no direct peer; it must not retain a second opening.
+void Notch(int turn,int step,int depth)
+{
+    using T=MapSymmetry::Transform;
+    HeightField map(100,100);
+    const MapSymmetry angles{T::Rotate,4,200,{100,100}};
+    map.symmetry=angles;
+    std::set<Point> high;
+    for (int k=0;k<4;++k) for (int y=0;y<=24;++y) for (int x=-24;x<=24;++x) {
+        const auto p=angles.Map({100+x,y},turn+k);
+        if (!map.Contains(p)) continue;
+        const bool longSide=p.x+p.y>=200;
+        const bool cap=y<depth && longSide;
+        const bool spike=x==step && y==step+1;
+        if (cap || spike || y>=20 || x<std::min(y-1,2*y-step-2)) high.insert(p);
+    }
+    for (auto p:TangentFrameTips(map,[&](Point q){return high.contains(q);})) high.erase(p);
+    std::vector<RegionSpan> rows;
+    for (auto p:high) rows.push_back({p.y,p.x,p.x+1});
+    for (const auto& ring:OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true)) {
+        const auto arcs=ClipContourToMap(map,ring);
+        if (arcs.size()!=2) throw std::runtime_error("split corner opening");
+    }
+}
+
+void Vertex(int side,int offset,bool gap,bool paired)
+{
+    HeightField map(120,104);
+    if (paired) {
+        map.symmetry.order=2;
+        map.symmetry.transform=MapSymmetry::Transform::Center;
+    }
+    const auto a=Direction[side],b=Direction[(side+1)%4],t=a-b;
+    auto p=map.symmetry.center+Point{offset*t.x,offset*t.y};
+    while (map.Contains(p-a-b)) p=p-a-b;
+    if (!map.Contains(p-a)) p=p+a;
+    if (!map.Contains(p-b)) p=p+b;
+    if (map.Contains(p-a-b) || !map.Contains(p-a) || !map.Contains(p-b)) throw std::logic_error("vertex");
+    std::set<Point> high;
+    for (int k=0;k<map.symmetry.order;++k)
+        for (int i=-15;i<=15;++i) for (int j=-15;j<=15;++j) {
+            const auto q=map.symmetry.Map(p+Point{i*a.x+j*b.x,i*a.y+j*b.y},k);
+            if (map.Contains(q) && std::abs(i-j)>(gap ? 2 : 0)) high.insert(q);
+        }
+    const auto old=high;
+    for (auto cut:TangentFrameTips(map,[&](Point q){return high.contains(q);})) high.erase(cut);
+    if (gap && high!=old) throw std::runtime_error("moved separated ends");
+    if (!gap && high.contains(p-a) && high.contains(p-b)) throw std::runtime_error("shared exterior vertex");
+    if (!high.contains(p+a+a+a) || !high.contains(p+b+b+b)) throw std::runtime_error("lost wide sides");
+}
+
 // The hidden skirt of a shelf can connect two lobes for the outline
 // while leaving a gap exactly at the edge of the playable diamond.
 void Skirt(int turn,int offset,int length,int condition,bool paired)
@@ -103,5 +180,27 @@ int main()
             }
         }
     std::cout<<"skirt variants "<<skirts<<" passed, "<<wrong<<" failed\n";
-    return missed!=0 || wrong!=0;
+    using T=MapSymmetry::Transform;
+    int corners=0,vertices=0,bad=0;
+    for (int side=0;side<4;++side) for (bool split:{false,true}) {
+        for (auto action:{T::Center,T::Rotate,T::MirrorXY,T::MirrorSum}) for (int shift:{1,3,7})
+            try {Corner(action,side,shift,split); ++corners;}
+            catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL corner "<<side<<" "<<shift<<" "<<e.what()<<"\n";
+            }
+        for (int offset:{-21,0,18}) for (bool paired:{false,true})
+            try {Vertex(side,offset,split,paired); ++vertices;}
+            catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL vertex "<<side<<" "<<offset<<" "<<e.what()<<"\n";
+            }
+    }
+    int notches=0;
+    for (int turn=0;turn<4;++turn) for (int step:{4,5,6,7}) for (int depth:{9,11})
+        try { Notch(turn,step,depth); ++notches; }
+        catch (const std::exception& e) {
+            if (++bad<=4) std::cout<<"FAIL notch "<<turn<<" "<<step<<" "<<e.what()<<"\n";
+        }
+    std::cout<<"frame notches "<<notches<<" passed\n";
+    std::cout<<"frame corners "<<corners<<" vertices "<<vertices<<" failed "<<bad<<"\n";
+    return missed!=0 || wrong!=0 || bad!=0;
 }

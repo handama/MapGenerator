@@ -51,7 +51,18 @@ void Mainland(int shape,int distance,int turn,int skew)
         homes.push_back(p);
         for (int j=-size;j<=size;++j) dry.push_back({p.y+j,p.x-size,p.x+size+1});
     };
-    if (shape>=3) {
+    if (shape>=6) {
+        // No bank faces its peer along either axis. A half-turn needs
+        // two off-centre elbows; four arms need a full rotating ring.
+        map.symmetry={shape==6 ? T::Center : T::Rotate,shape==6 ? 2 : 4,400,{200,200}};
+        const int radius=17+skew;
+        const int pitch=2*radius+distance;
+        for (int k=0;k<map.symmetry.order;++k) {
+            const auto p=map.symmetry.Map(shape==6 ? Point{200-pitch/2,200-pitch/2} :
+                Point{200,200-pitch},k);
+            block(p.x,p.y,radius);
+        }
+    } else if (shape>=3) {
         // Three or four diagonal neighbours have no direct common
         // frontage. In the five-bank case they also share one dry hub.
         const int radius=shape==5 ? 14 : 20;
@@ -87,7 +98,24 @@ void Mainland(int shape,int distance,int turn,int skew)
     Check(banks.land.size()>=2,"missing inhabited shore");
     for (auto p:homes) Check(!at(p).waterOwner,"landing flooded a home");
     if (shape==1) Check(!at(centre).waterOwner || banks.land.size()>2,"no turning island");
-    if (shape>=3) {
+    if (shape>=6) {
+        // With a diagonal gap of 48 and a 56-row reach, both mouths
+        // must be within 8 of the corner. Their two aprons overlap even
+        // at maximum reach, so the whole orbit must remain unclaimed.
+        if (shape==6 && distance==48) {
+            Check(plan.approaches.empty() && banks.land.size()==homes.size(),"overlapping relay arms accepted");
+            return;
+        }
+        Check(banks.land.size()==2*homes.size(),"missing rotating relay");
+        Check(plan.approaches.size()==2*homes.size(),"partial rotating forest");
+        for (const auto& site:plan.approaches) {
+            auto a=map.symmetry.Map(site.a),b=map.symmetry.Map(site.b);
+            if (b<a) std::swap(a,b);
+            Check(std::ranges::any_of(plan.approaches,[&](const auto& peer){return peer.a==a && peer.b==b;}),
+                "rotated landing has no peer");
+            Check(site.length+1+2*BankApproach::Setback<=BridgeSpan::MaximumWoodRows,"oversized turn approach");
+        }
+    } else if (shape>=3) {
         Check(banks.land.size()==2*homes.size()-1,"missing distinct intermediate banks");
         Check(plan.approaches.size()==2*(homes.size()-1),"unnecessary approach or disconnected tree");
         for (const auto& site:plan.approaches)
@@ -100,6 +128,42 @@ void Mainland(int shape,int distance,int turn,int skew)
         plan.approaches.clear();
         Check(BankNetwork::Survey(map,plan,at).land.size()==1,"unoccupied small island became mandatory");
     }
+}
+
+// A basin can cross the playable edge without ever reaching the
+// physical frame. Actual inlets stay open; a surviving dry lip must
+// accommodate the shore even after its native boundary moves.
+void FrameLake(int side,int gap,int width,int skew,bool paired)
+{
+    HeightField map(110,110);
+    using T=MapSymmetry::Transform;
+    if (paired) map.symmetry={T::Center,2,220,{110,110}};
+    const auto a=Direction[side],b=Direction[(side+1)%4];
+    std::vector<RegionSpan> rows;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int x=lo;x<=hi;++x) {
+            const auto d=Point{x,y}-map.symmetry.center;
+            const int s=d.x*(a.x+b.x)+d.y*(a.y+b.y);
+            const int t=d.x*(a.x-b.x)+d.y*(a.y-b.y);
+            if (std::abs(t-(s<0 ? -skew : skew))<=width && s<=(gap ? 110-gap : 110) &&
+                s>=(paired ? gap-110 : -36)) rows.push_back({y,x,x+1});
+        }
+    }
+    const auto rims=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),false);
+    std::vector<ContactPlanner::Face> lakes{{rims,0}};
+    std::vector<RegionSpan> held;
+    PlanMainlandLandings(map,lakes,held,{});
+    if (!gap) {
+        Check(std::ranges::any_of(lakes.front().rims.front().Edges(),[&](auto e){return !e.InMap(map);}),
+            "physical mouth closed");
+        return;
+    }
+    Check(lakes.front().rims.size()==1,"closed basin fragmented");
+    for (auto e:lakes.front().rims.front().Edges())
+        Check(map.FitsInteriorShelf(e.Low(),0,0,ShoreClearance),"dry shoulder lost at playable border");
+    Check(Covers(lakes.front().rims,map.symmetry.center),"water body removed");
+    Check(!map.HasFilledLevels(),"early surface commit");
 }
 
 void CheckMainland(int& passed,int& missed)
@@ -336,6 +400,26 @@ int main()
             if (++missed<6) std::cout<<"FAIL relay forest "<<shape<<" gap "<<gap<<" "<<e.what()<<"\n";
         }
     std::cout<<"relay forest variants "<<passed<<" passed, "<<missed<<" failed\n";
+    mainland|=missed!=0;
+    passed=missed=0;
+    for (int turn=0;turn<4;++turn) for (int offset:{-4,0,4}) for (int shape:{6,7})
+        for (int gap:{30,36,42,46,48}) try {
+            Mainland(shape,gap,turn,offset);
+            ++passed;
+        } catch (const std::exception& e) {
+            if (++missed<6) std::cout<<"FAIL rotating relays "<<shape<<" gap "<<gap<<" "<<e.what()<<"\n";
+        }
+    std::cout<<"rotating relay variants "<<passed<<" passed, "<<missed<<" failed\n";
+    mainland|=missed!=0;
+    passed=missed=0;
+    for (int side=0;side<4;++side) for (int gap:{0,3,7,11,14,24}) for (int width:{16,25})
+        for (int skew:{0,6}) for (bool paired:{false,true}) try {
+            FrameLake(side,gap,width,skew,paired);
+            ++passed;
+        } catch (const std::exception& e) {
+            if (++missed<5) std::cout<<"FAIL frame lake "<<side<<" "<<gap<<" "<<e.what()<<"\n";
+        }
+    std::cout<<"frame lake variants "<<passed<<" passed, "<<missed<<" failed\n";
     mainland|=missed!=0;
     passed=missed=0;
     CheckMouths(passed,missed);

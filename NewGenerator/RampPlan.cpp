@@ -2168,12 +2168,29 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             }
             if (noOpening || requests.first) return plan;
         }
+        // Sharing a symmetry action does not imply sharing a crest.
+        // Count distinct mouths, not the many ways a peer can match one.
+        // Each occupied floor needs one descent even if a previous orbit
+        // has already consumed the whole optional allowance.
+        std::vector<std::set<std::pair<Point,Point>>> mouths(count);
+        for (const auto& family:families) for (const auto* seat:family.members)
+            if (homes[seat->upperRegion]) {
+                const auto& r=seat->ramp;
+                mouths[seat->upperRegion].emplace(r.origin+r.shape->upperLanding,r.origin+r.shape->lowerLanding);
+            }
         std::vector<bool> used(families.size());
-        for (int taken=0;taken<target;) {
+        for (int taken=0;taken<target || std::ranges::any_of(homes,[](int n){return n>0;});) {
             std::size_t best=families.size();
-            std::tuple<int,int,int,int,int> score{};
+            std::pair<int,decltype(bestNatural)> score{};
             for (std::size_t i=0;i<families.size();++i) if (!used[i]) {
-                const auto priority=gain(families[i]);
+                int scarcity=0;
+                for (const auto* seat:families[i].members) {
+                    const int hi=seat->upperRegion;
+                    if (homes[hi] && !connected.Connected(hi,seat->lowerRegion))
+                        scarcity=std::max(scarcity,INT_MAX-int(mouths[hi].size()));
+                }
+                if (!scarcity && taken>=target) continue;
+                const auto priority=std::pair{scarcity,gain(families[i])};
                 if (priority>score) { score=priority; best=i; }
             }
             if (best==families.size()) break;
@@ -2189,6 +2206,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             // Charge the same quantity here. Equivalent entrances to a
             // shared floor are one new connection, not one per player.
             for (const auto* member : group.members) {
+                homes[member->upperRegion]=0;
                 const int a=connected.Root(member->upperRegion),b=connected.Root(member->lowerRegion);
                 if (a==b) continue;
                 connected.Join(a,b);

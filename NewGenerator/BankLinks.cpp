@@ -1023,7 +1023,7 @@ bool DivideCrossings(const HeightField& map,WaterPlan& plan,const BankAction& pe
 // axis. Reserve the three dry lanes through the macro edit. In particular,
 // a coast close to a corner can move along either axis without a dog-leg.
 static void ProjectLandings(std::span<BankApproach> sites,bool strait,
-    std::map<int,std::vector<RegionSpan>>& additions,std::vector<Point>& fixed)
+    std::map<int,std::vector<RegionSpan>>& additions,std::vector<Point>& fixed,int originalBanks=0)
 {
     constexpr int apron=BankApproach::Apron;
     constexpr int shoulder=BankApproach::HalfWidth;
@@ -1033,6 +1033,9 @@ static void ProjectLandings(std::span<BankApproach> sites,bool strait,
         // nominal endpoint and the final three parallel native banks.
         const int need=axis.length>SingleWaterGap ? axis.length-(SingleWaterGap-2*shoulder) : 0;
         int left=need/2,right=need-left;
+        // A turn can reverse the axis. Assign an odd row by the role
+        // of the endpoint so every image keeps the same dry approach.
+        if (originalBanks && axis.from>originalBanks && axis.to<=originalBanks) std::swap(left,right);
         if (strait && &axis==&*narrow && axis.length>4)
             left=right=(axis.length-3)/2;
         // An arterial may be one or two dry rows short at a tip even
@@ -1070,6 +1073,46 @@ static void ProjectLandings(std::span<BankApproach> sites,bool strait,
     }
 }
 
+static void JoinLandings(const HeightField& map,WaterPlan& plan,std::map<int,std::vector<RegionSpan>>& additions)
+{
+    auto& sea=plan.regions.front();
+    for (auto& [id,rows] : additions) {
+        auto& island=plan.primary.at(id-1);
+        const auto caps=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true);
+        // The axis was measured on the current coast. An old outline
+        // can leave a water gap behind a perfectly seated new landing.
+        auto land=CombineRegionRims(CurrentIslandRims(map,plan,island),caps,RimOperation::Join);
+        // A rounded shoulder can seal a shallow inlet. The same pocket
+        // then appears as a hole in the bank and an isolated negative
+        // rim in the sea. Compare both with the *outer* bank, before
+        // requiring a single connected island. Never merge dry fragments.
+        const auto inlet=[&](const Contour& rim,std::span<const Contour> bank) {
+            const auto area=TwiceDirectedArea(rim.Edges());
+            if (!rim.closed || area>=0 || -area>=2*MinimumConnectedRegionArea ||
+                !std::ranges::any_of(rim.Edges(),[&](auto e){ return Covers(caps,e.high); })) return false;
+            for (auto row:MapInterior(map,{rim})) for (int x=row.first;x<row.past;++x)
+                if (!Covers(bank,{x,row.y})) return false;
+            return true;
+        };
+        const auto outer=std::ranges::find_if(land,[](const Contour& rim){
+            return rim.closed && TwiceDirectedArea(rim.Edges())>0;
+        });
+        if (outer==land.end() || std::ranges::any_of(land,[&](const Contour& rim) {
+            return &rim!=&*outer && !inlet(rim,std::span(&*outer,1));
+        })) throw std::runtime_error("disconnected landing on island "+std::to_string(id));
+        if (outer!=land.begin()) std::iter_swap(land.begin(),outer);
+        land.erase(land.begin()+1,land.end());
+        island.rims=std::move(land);
+        island.area=RegionArea(map,RegionInterior(island.rims,map.Extent()));
+        const auto extend=[&](std::vector<Contour>& water) {
+            water=CombineRegionRims(water,caps,RimOperation::Subtract,false);
+            std::erase_if(water,[&](const Contour& rim){return inlet(rim,island.rims);});
+        };
+        extend(sea.rims);
+        extend(sea.seaBasins);
+    }
+}
+
 bool ExtendLandings(const HeightField& map,WaterPlan& plan)
 {
     std::map<int,std::vector<RegionSpan>> additions;
@@ -1085,35 +1128,7 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
         !narrow->highway && narrow->slack==shoulder && narrow->length<=4+2*shoulder;
     ProjectLandings(plan.approaches,strait,additions,fixed);
     if (fixed.empty()) return false;
-    auto& sea=plan.regions.front();
-    for (auto& [id,rows] : additions) {
-        auto& island=plan.primary.at(id-1);
-        const auto caps=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true);
-        // The axis was measured on the current coast. An old outline
-        // can leave a water gap behind a perfectly seated new landing.
-        auto land=CombineRegionRims(CurrentIslandRims(map,plan,island),caps,RimOperation::Join);
-        if (land.size()!=1 || !land.front().closed)
-            throw std::runtime_error("disconnected landing on island "+std::to_string(id));
-        island.rims=std::move(land);
-        island.area=RegionArea(map,RegionInterior(island.rims,map.Extent()));
-        const auto extend=[&](std::vector<Contour>& water) {
-            water=CombineRegionRims(water,caps,RimOperation::Subtract,false);
-            // The actual bank can have a small indentation inside the
-            // original island outline. Where the new landing closes its
-            // mouth, carry the dry shoulder up to the landing instead of
-            // leaving a disconnected shard of the sea inside the island.
-            std::erase_if(water,[&](const Contour& rim) {
-                const auto area=TwiceDirectedArea(rim.Edges());
-                if (area>=0 || -area>=2*MinimumConnectedRegionArea ||
-                    !std::ranges::any_of(rim.Edges(),[&](auto e){ return Covers(caps,e.high); })) return false;
-                for (auto row:MapInterior(map,{rim})) for (int x=row.first;x<row.past;++x)
-                    if (!Covers(island.rims,{x,row.y})) return false;
-                return true;
-            });
-        };
-        extend(sea.rims);
-        extend(sea.seaBasins);
-    }
+    JoinLandings(map,plan,additions);
     ShapeLandings(map,plan,fixed);
     return true;
 }
@@ -1326,7 +1341,7 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
         for (int t=1+std::abs(delta.x)+std::abs(delta.y);t<=radius+MainlandReach;++t) {
             const auto p=a+Point{dir.x*t,dir.y*t};
             if (!map.InsideLocalSize(p,0) || wet[map.Index(p)]!=owner) break;
-            if (t<radius+2*ShoreClearance+1 || (action.Enabled() && action.Map(p)!=p)) continue;
+            if (t<radius+2*ShoreClearance+1) continue;
             arrivals[p].push_back({a,dir,bank,t-radius});
         }
     }
@@ -1347,8 +1362,6 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
     };
     for (const auto& [p,arms]:arrivals) for (const auto& a:arms) for (const auto& b:arms) {
         if (a.bank>=b.bank || groups[a.bank]==groups[b.bank] || a.dir==b.dir) continue;
-        // A fixed relay needs both of its real arms under the action.
-        if (action.Enabled() && (action.order!=2 || action.Map(p-a.dir)!=p-b.dir)) continue;
         const Turn turn{p,a,b};
         if (std::ranges::any_of(direct,[&](const auto& deck){return conflicts(turn,deck);})) continue;
         const auto clear=[&] {
@@ -1363,47 +1376,157 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
         };
         if (clear()) choices.push_back(turn);
     }
-    // A single landing only merges two components. Keep the other
-    // independent mouths in the same survey. A bank with just one
-    // possible neighbour must acquire its space before an easy pair.
-    while (!choices.empty()) {
+    // A turn can have a fixed centre or rotate onto a distinct landing.
+    // Pair the actual tips, not only the centres: on a concave bank two
+    // different mouths may lead to the very same intermediate island.
+    const auto overlap=[&](const Turn& c,const Turn& other) {
+        const auto d=c.point-other.point;
+        constexpr int spacing=2*radius+ShoreClearance;
+        if (d.x*d.x+d.y*d.y<spacing*spacing || conflicts(c,axis(other.a)) || conflicts(c,axis(other.b)))
+            return true;
+        for (const auto& leg:{axis(c.a),axis(c.b)})
+            if (leg.Overlaps(other.point,other.point,radius+ShoreClearance)) return true;
+        return false;
+    };
+    using Signature=std::array<Point,3>;
+    const auto image=[&](const Turn& c,int k) {
+        auto a=action.Map(c.a.tip,k),b=action.Map(c.b.tip,k);
+        if (b<a) std::swap(a,b);
+        return Signature{action.Map(c.point,k),a,b};
+    };
+    std::map<Signature,const Turn*> byPlace;
+    if (action.Enabled()) for (const auto& c:choices) byPlace.emplace(image(c,0),&c);
+    using Family=std::vector<const Turn*>;
+    std::vector<Family> families;
+    for (const auto& c:choices) {
+        Family group{&c};
+        if (action.Enabled()) {
+            const auto start=image(c,0);
+            for (int k=1;k<action.order;++k) {
+                const auto peer=image(c,k);
+                if (peer==start && action.order%k==0) break;
+                const auto it=byPlace.find(peer);
+                if (peer<start || it==byPlace.end() ||
+                    std::ranges::any_of(group,[&](auto prior){return overlap(*prior,*it->second);})) {
+                    group.clear();
+                    break;
+                }
+                group.push_back(it->second);
+            }
+        }
+        if (!group.empty()) families.push_back(std::move(group));
+    }
+    // Protect the bank with the fewest partners before allocating the
+    // easy pairs. Charge and reserve every member of a family at once.
+    while (!families.empty()) {
         std::vector<std::set<int>> peers(groups.size());
         std::vector<int> room(groups.size());
-        for (const auto& c:choices) {
-            const int u=groups[c.a.bank],v=groups[c.b.bank];
+        for (const auto& family:families) for (auto c:family) {
+            const int u=groups[c->a.bank],v=groups[c->b.bank];
             peers[u].insert(v); peers[v].insert(u);
             ++room[u]; ++room[v];
         }
-        const auto rank=[&](const Turn& c) {
+        const auto rank=[&](const Family& family) {
             const auto pressure=[&](int id) {
                 const int g=groups[id];
                 return std::pair{peers[g].size(),room[g]};
             };
+            const auto& c=*family.front();
+            auto tight=pressure(c.a.bank);
+            for (auto t:family) tight=std::min({tight,pressure(t->a.bank),pressure(t->b.bank)});
             const int a=c.a.length,b=c.b.length;
-            return std::tuple{std::min(pressure(c.a.bank),pressure(c.b.bank)),
-                Overrun(a,true)+Overrun(b,true),std::max(a,b),std::abs(a-b)};
+            return std::tuple{tight,family.size(),Overrun(a,true)+Overrun(b,true),std::max(a,b),std::abs(a-b)};
         };
-        const auto best=*std::ranges::min_element(choices,{},rank);
-        const auto& next=result.emplace_back(Relay{best.point,axis(best.a),axis(best.b)});
-        const int u=groups[best.a.bank],v=groups[best.b.bank];
-        std::ranges::replace(groups,u,v);
-        std::erase_if(choices,[&](const Turn& c) {
-            if (groups[c.a.bank]==groups[c.b.bank]) return true;
-            const auto d=c.point-next.centre;
-            constexpr int spacing=2*radius+ShoreClearance;
-            if (d.x*d.x+d.y*d.y<spacing*spacing || conflicts(c,next.first) || conflicts(c,next.last)) return true;
-            for (const auto& leg:{axis(c.a),axis(c.b)})
-                if (leg.Overlaps(next.centre,next.centre,radius+ShoreClearance)) return true;
-            return false;
+        const auto best=*std::ranges::min_element(families,{},rank);
+        for (const auto* member:best) {
+            result.push_back({member->point,axis(member->a),axis(member->b)});
+            const int u=groups[member->a.bank],v=groups[member->b.bank];
+            std::ranges::replace(groups,u,v);
+        }
+        std::erase_if(families,[&](const Family& family) {
+            return std::ranges::all_of(family,[&](auto c){return groups[c->a.bank]==groups[c->b.bank];}) ||
+                std::ranges::any_of(family,[&](auto c) {
+                    return std::ranges::any_of(best,[&](auto placed){return overlap(*c,*placed);});
+                });
         });
     }
     return result;
 }
 }
 
+// A dry lip between a free basin and the physical frame can disappear
+// at the playable boundary. On sides where the water never touched the
+// frame, preserve one coast apron through all the corresponding turns.
+// True open mouths are handled by the physical crossing survey below.
+static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face> faces,
+    std::vector<RegionSpan>& clearings)
+{
+    const auto& action=map.symmetry;
+    if (!action.Exact()) return;
+    const auto centre=action.center;
+    const auto normal=[](int i){return Direction[i]+Direction[(i+1)%4];};
+    const auto projection=[&](Point p,int i){
+        const auto n=normal(i),d=p-centre;
+        return n.x*d.x+n.y*d.y;
+    };
+    std::array<int,4> physical{},interior{};
+    for (int i=0;i<4;++i) {
+        const auto n=normal(i);
+        for (int t=0;;++t) {
+            const auto p=centre+Point{n.x*((t+1)/2),n.y*(t/2)};
+            if (!map.Contains(p)) break;
+            physical[i]=t;
+            if (map.InsideLocalSize(p,0)) interior[i]=t-ShoreClearance;
+        }
+    }
+    for (auto& face:faces) {
+        if (face.rims.size()!=1) continue;
+        const auto& rim=face.rims.front();
+        std::array<int,4> bounds=physical;
+        bool changed=false;
+        for (int i=0;i<4;++i) {
+            const int reach=projection(std::ranges::max_element(rim.Edges(),{},
+                [&](auto e){return projection(e.Low(),i);})->Low(),i);
+            if (reach>=physical[i]) continue;
+            int limit=interior[i];
+            for (int k=1;k<action.order;++k) {
+                const auto n=action.Map(centre+normal(i),k)-action.Map(centre,k);
+                for (int j=0;j<4;++j) if (normal(j)==n) limit=std::min(limit,interior[j]);
+            }
+            if (reach>limit) {bounds[i]=limit; changed=true;}
+        }
+        if (!changed) continue;
+        std::vector<RegionSpan> skirt;
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            int lo=a,hi=b;
+            for (int i=0;i<4;++i) {
+                const auto n=normal(i);
+                const int x=centre.x+n.x*(bounds[i]-n.y*(y-centre.y));
+                if (n.x<0) lo=std::max(lo,x);
+                else hi=std::min(hi,x);
+            }
+            if (lo>hi) skirt.push_back({y,a,b+1});
+            else {
+                if (a<lo) skirt.push_back({y,a,lo});
+                if (hi<b) skirt.push_back({y,hi+1,b+1});
+            }
+        }
+        const auto clip=OutlineRegionSpans(skirt,true);
+        auto kept=CombineRegionRims(face.rims,clip,RimOperation::Subtract,false);
+        if (kept.size()!=1 || -TwiceDirectedArea(kept.front().Edges())<2*MinimumConnectedRegionArea) continue;
+        const auto removed=CombineRegionRims(face.rims,clip,RimOperation::Intersect);
+        const auto rows=MapInterior(map,removed);
+        clearings.insert(clearings.end(),rows.begin(),rows.end());
+        face.rims=std::move(kept);
+    }
+    clearings=UnionRegionSpans(std::move(clearings));
+}
+
 std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes)
 {
+    KeepFrameBanks(map,faces,clearings);
     // A basin clipped by the playable frame can split a continent just
     // as effectively as a closed ring. Use the same physical three-lane
     // survey and rounded landings before the shore is shaped. Interior
@@ -1452,7 +1575,7 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
             fixed.push_back(p);
         }
     }
-    ProjectLandings(forest.sites,false,caps,fixed);
+    ProjectLandings(forest.sites,false,caps,fixed,map.symmetry.Enabled() ? int(banks.land.size()) : 0);
     if (fixed.empty()) return {};
     std::vector<RegionSpan> additions;
     for (const auto& [id,rows] : caps)

@@ -19,3 +19,10 @@ if __name__ == '__main__':
     frame = (src / 'Tests/FrameContactCases.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out/'frame', cli, 'Main.cpp', frame)
     subprocess.run([test], check=True)
+    shelves = (src / 'Tests/FrameLandingCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'lips', cli, 'Main.cpp', shelves, replacements={Path('HeightField.cpp'): ''})
+    subprocess.run([test], check=True)
+    orbits = (src / 'Tests/StartOrbitCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'orbits', cli, 'Main.cpp', orbits,
+                            replacements={Path('StartingAreas.cpp'): ''})
+    subprocess.run([test], check=True)

@@ -22,6 +22,15 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
             for (int k=0;k<4;++k) {
                 const auto a=Direction[k],b=Direction[(k+1)%4];
                 if (map.Contains(p-a) || map.Contains(p-b)) continue;
+                // The exposed ends of two different lips can meet at
+                // one vertex. Open their low notch through the border,
+                // including its images on the longer diagonal.
+                if (map.Contains(p+a-b) && high(p+a-b) && !high(p+a) && !high(p+a+a+b)) {
+                    for (int i=0;i<map.symmetry.order;++i) for (auto at:{p,p+a-b}) {
+                        const auto q=map.symmetry.Map(at,i);
+                        if (map.Contains(q) && high(q)) tips.push_back(q);
+                    }
+                }
                 if (map.Contains(p+a-b) && map.Contains(p+b-a) && !high(p+a-b) && !high(p+b-a) &&
                     high(p+a) && high(p+b) && high(p+a+b) && high(p+a+a) && high(p+b+b)) {
                     tips.push_back(p);
@@ -29,6 +38,37 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
                     tips.push_back(p+b);
                 }
                 break;
+            }
+        }
+    }
+    // A short edge interval meeting the vertex of the diamond may
+    // otherwise slide onto another side after a turn. Keep only the
+    // common lip within the corner, leaving the interior shoulders free.
+    const auto& action=map.symmetry;
+    if (action.Exact() && action.Enabled()) {
+        constexpr int corner=2*MinimumPlateauSection;
+        // A corner has to see the already retracted tangent on its
+        // peer. Otherwise the extra diagonal can keep a one-cell spur
+        // with two new arc ends after that tangent has disappeared.
+        const std::set<Point> retired(tips.begin(),tips.end());
+        const auto remains=[&](Point p){return high(p) && !retired.contains(p);};
+        const auto check=[&](Point p) {
+            if (!high(p)) return;
+            for (int k=1;k<action.order;++k) {
+                const auto q=action.Map(p,k);
+                if (map.Contains(q) ? remains(q) : std::ranges::any_of(Direction,
+                    [&](Point d){return map.Contains(q+d) && remains(q+d);})) continue;
+                tips.push_back(p);
+                break;
+            }
+        };
+        for (int y=1;y<map.Extent();++y) {
+            const auto [first,last]=map.AxisRange(y);
+            if (y<=corner || y>=map.Extent()-corner) {
+                for (int x=first;x<=last;++x) check({x,y});
+            } else {
+                for (int x=first;x<=std::min(last,corner);++x) check({x,y});
+                for (int x=std::max(first,map.Extent()-corner);x<=last;++x) check({x,y});
             }
         }
     }
